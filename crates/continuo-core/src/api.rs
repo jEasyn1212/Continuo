@@ -1,10 +1,10 @@
 use crate::{
     adapters::{LaunchRequest, Registry},
-    capability, crypto, deployment, identity, mcp,
-    model::KINDS,
-    process, session,
+    capability, composition, crypto, deployment, identity, identity_scope, mcp,
+    model::ACTIVE_KINDS,
+    native, process, session, skill, skill_scope,
     store::Store,
-    sync, task, Error, Result,
+    sync, task, workspace, Error, Result,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -76,7 +76,7 @@ pub fn operations() -> Vec<Operation> {
 fn operations_for(registry: &Registry) -> Vec<Operation> {
     let string = json!({"type":"string","minLength":1});
     let data = json!({"type":"object"});
-    let kind = json!({"type":"string","enum":KINDS});
+    let kind = json!({"type":"string","enum":ACTIVE_KINDS});
     let agent =
         json!({"type":"string","enum":registry.list().iter().map(|a| a.id).collect::<Vec<_>>()});
     vec![
@@ -98,9 +98,18 @@ fn operations_for(registry: &Registry) -> Vec<Operation> {
             false,
             false,
         ),
+        op("workspace.inspect", "Inspect a virtual workspace, device-local project bindings and generated directories", json!({"id":string}), &["id"], false,false,false),
+        op("workspace.map_project", "Bind or unbind an existing local project without copying source or changing repositories", json!({"id":string,"expected_revision":string,"expected_mapping_revision":string,"project_id":string,"path":{"type":"string"}}), &["id","expected_revision","expected_mapping_revision","project_id"],true,false,true),
+        op("workspace.choose_directory", "Show the native macOS folder chooser on the device running the service",json!({"purpose":{"type":"string","enum":["source","search","clone"]}}), &["purpose"],false,false,true),
+        op("workspace.find_projects", "Find candidates within one explicitly selected root; bounded, no network or automatic binding",json!({"id":string,"project_id":string,"root":string,"max_depth":{"type":"integer","minimum":0,"maximum":6}}), &["id","project_id","root"],false,false,true),
+        op("workspace.clone_preview", "Preview the repository and new destination directory for explicit source checkout",json!({"id":string,"project_id":string,"parent":string,"directory_name":string}), &["id","project_id","parent","directory_name"],false,false,true),
+        op("workspace.clone_project", "Clone Git or check out SVN after exact preview confirmation; bind locally and never overwrite source",json!({"id":string,"project_id":string,"parent":string,"directory_name":string,"plan_digest":string,"confirm_clone":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":100,"maximum":90000}}), &["id","project_id","parent","directory_name","plan_digest","confirm_clone"],true,true,true),
+        op("workspace.preview", "Compose workspace instructions and on-demand resources for one adapter; no files written",json!({"id":string,"target_agent":agent}), &["id","target_agent"],false,false,true),
+        op("workspace.generate", "Generate an immutable local workspace with verified source symlinks from an exact preview; never clones source or starts agents",json!({"id":string,"target_agent":agent,"plan_digest":string}), &["id","target_agent","plan_digest"],true,false,true),
+        op("workspace.reveal", "Ask the macOS file manager to show a generated workspace directory; does not launch agents",json!({"id":string,"target_agent":agent}), &["id","target_agent"],false,false,true),
         op(
             "entity.list",
-            "List identities, tasks, capabilities, MCP definitions, sessions or devices",
+            "List active product objects; retired metadata remains accessible by ID and history",
             json!({"kind":kind,"include_deleted":{"type":"boolean"}}),
             &[],
             false,
@@ -155,14 +164,65 @@ fn operations_for(registry: &Registry) -> Vec<Operation> {
             false,
             false,
         ),
+        op("filesystem.browse", "Browse existing directories on the selected execution host without reading files or following links",json!({"path":string,"include_hidden":{"type":"boolean"}}),&[],false,false,true),
+        op("system.version", "Report interface version, local index and implemented feature contracts",json!({}),&[],false,false,false),
+        op("document.info", "Locate the device-local Markdown source files and format for one record",json!({"id":string}),&["id"],false,false,false),
+        op("document.reconcile", "Reconcile external source edits and deletions into causal Markdown versions and rebuild the content index",json!({}),&[],true,false,false),
         op("identity.inspect", "Inspect a portable identity and check capability/MCP bindings without deploying them", json!({"id":string}), &["id"], false, false, false),
         op("identity.current", "Read device-local current identity, its selection revision and availability", json!({}), &[], false, false, false),
         op("identity.activate", "Select a live identity on this device with optimistic identity and selection revisions", json!({"id":string,"expected_revision":string,"expected_selection_revision":string}), &["id","expected_revision","expected_selection_revision"], true, false, false),
         op("identity.clear", "Clear device-local current identity using its selection revision", json!({"expected_selection_revision":string}), &["expected_selection_revision"], true, false, false),
+        op("reference.read", "Read one reference body on demand; never preload into identity instructions",json!({"id":string}),&["id"],false,false,false),
+        op("target.discover", "Discover native profile names and deployment paths on this device; never read credentials or session state",json!({"target_agent":agent,"config_root":string}),&["target_agent"],false,false,true),
+        op("target.list", "List device-local native configuration targets and exact profile paths",json!({}),&[],false,false,false),
+        op("target.map", "Bind a native agent instance/profile on this device; does not switch the running agent profile",json!({"id":string,"expected_revision":string,"target_agent":agent,"config_root":string,"profile":string,"label":string}),&["expected_revision","target_agent","config_root","profile","label"],true,false,true),
+        op("target.settings", "Set device-local automatic update policy for an exact target revision; does not update native files",json!({"id":string,"expected_revision":string,"auto_update":{"type":"boolean"}}),&["id","expected_revision","auto_update"],true,false,true),
+        op("target.remove", "Detach an exact local target, retaining native files and rollback backups",json!({"id":string,"expected_revision":string,"confirm_detach":{"type":"boolean"}}),&["id","expected_revision","confirm_detach"],true,false,true),
+        op("target.restore", "Restore a detached local target without changing native files; reject occupied profile homes",json!({"id":string,"expected_revision":string}),&["id","expected_revision"],true,false,true),
+        op("identity.bundle_preview", "Review identity, references, Skills and associated MCP as one complete application; blockers prevent partial writes", json!({"scope_id":string,"id":string,"include_mcp":{"type":"boolean"}}), &["scope_id"], false,false,true),
+        op("identity.bundle_apply", "Apply the exact complete application with local journals and preserved manual disabled choices", json!({"scope_id":string,"id":string,"include_mcp":{"type":"boolean"},"plan_digest":string,"confirm_apply":{"type":"boolean"}}), &["scope_id","plan_digest","confirm_apply"], true,false,true),
+        op("identity.scopes", "List configured identity instances and independent virtual workspaces", json!({}), &[], false,false,true),
+        op("identity.scope_inspect", "Read actual native identity and on-demand reference files without composing a source or claiming current-session loading", json!({"scope_id":string}), &["scope_id"], false,false,true),
+        op("identity.scope_preview", "Preview identity or preset deployment to an instance, or the workspace's configured composition; reference bodies remain on-demand", json!({"scope_id":string,"id":string}), &["scope_id"], false,false,true),
+        op("identity.scope_apply", "Apply reviewed identity files with optimistic verification; workspace publication preserves earlier directories", json!({"scope_id":string,"id":string,"plan_digest":string,"confirm_apply":{"type":"boolean"}}), &["scope_id","plan_digest","confirm_apply"], true,false,true),
+        op("configuration.rollback_preview", "Preview exact restoration of the previous application; externally edited files block rollback", json!({"target_id":string}), &["target_id"], false,false,true),
+        op("configuration.preview", "Preview resident prompts, on-demand resource paths and exact native file differences for an identity or preset",json!({"id":string,"target_id":string}),&["id","target_id"],false,false,true),
+        op("configuration.apply", "Apply an exact reviewed native preview, preserving unmanaged instructions and credentials; never execute/restart an agent",json!({"id":string,"target_id":string,"plan_digest":string,"confirm_apply":{"type":"boolean"}}),&["id","target_id","plan_digest","confirm_apply"],true,false,true),
+        op("configuration.inspect", "Inspect native file integrity, source revisions and reload requirements; file update is not current-session loading",json!({"target_id":string}),&["target_id"],false,false,true),
+        op("configuration.reconcile", "Detect source and mapping changes and refresh only previously applied targets with saved automatic-update permission; never restart agents", json!({}), &[], true,false,true),
+        op("configuration.refresh", "Update previously applied targets after an explicit source edit; external file changes block automatic projection",json!({"changed_id":string}),&["changed_id"],true,false,true),
+        op("configuration.rollback", "Restore previous native files only if current contents match the last application; never overwrite external edits",json!({"target_id":string,"expected_revision":string}),&["target_id","expected_revision"],true,false,true),
+        op("skill.scopes","List registered native/profile and virtual workspace Skill scopes",json!({}),&[],false,false,false),
+        op("skill.scope_inspect","Preview on-disk Skill availability and manifest-proven ownership; never claim runtime loading",json!({"scope_id":string,"inherited_target_id":string}),&["scope_id"],false,false,false),
+        op("skill.scope_toggle","Enable or disable a library Skill in one exact device-local scope; preserve unmanaged files and workspace generations",json!({"scope_id":string,"id":string,"enabled":{"type":"boolean"},"snapshot":string,"expected_revision":string}),&["scope_id","id","enabled","snapshot","expected_revision"],true,false,true),
+        op("skill.scope_read","Preview SKILL.md from one registered scope row",json!({"scope_id":string,"key":string,"inherited_target_id":string}),&["scope_id","key"],false,false,false),
+        op("skill.scope_import_preview","Preview copying a selected unmanaged Skill to the library; preserve its native directory",json!({"scope_id":string,"key":string,"inherited_target_id":string}),&["scope_id","key"],true,false,true),
+        op("skill.choose_source","Choose a complete Skill directory or ZIP on the service device",json!({"kind":{"type":"string","enum":["directory","zip"]}}),&["kind"],false,false,true),
+        op("skill.preview_local", "Preview complete Skills from a selected local directory or ZIP; no installation or scripts",json!({"path":string}), &["path"],true,false,true),
+        op("skill.preview_github", "Fetch only a user-provided GitHub repository/ref and preview its complete Skills; no global marketplace",json!({"url":string,"reference":string,"directory":string}), &["url"],true,true,true),
+        op("skill.import", "Import an exact previewed immutable package, or update an exact Skill revision",json!({"ticket":string,"package_digest":string,"id":string,"expected_revision":string,"confirm_import":{"type":"boolean"}}), &["ticket","package_digest","confirm_import"],true,false,true),
+        op("skill.inspect", "Inspect the complete Skill tree, portable provenance and device-local source",json!({"id":string}), &["id"],false,false,false),
+        op("skill.read_file", "Read one selected package file for preview; no execution",json!({"id":string,"ticket":string,"package_digest":string,"revision":string,"relative":string}), &["relative"],false,false,false),
+        op("skill.compare_preview","Compare one previewed package with an exact current Skill revision",json!({"id":string,"expected_revision":string,"ticket":string,"package_digest":string}),&["id","expected_revision","ticket"],false,false,false),
+        op("skill.update_preview", "Check the recorded GitHub source and preview exact package changes",json!({"id":string}), &["id"],true,true,true),
+        op("skill.versions", "List immutable package versions and causal references",json!({"id":string}), &["id"],false,false,false),
+        op("skill.restore_version", "Create a new causal version using a chosen historical package; never overwrite history",json!({"id":string,"expected_revision":string,"revision":string}), &["id","expected_revision","revision"],true,false,true),
+        op("skill.set_tags", "Set portable organization tags without modifying original Skill files or content review",json!({"id":string,"expected_revision":string,"tags":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":32}}}), &["id","expected_revision","tags"],true,false,false),
         op("capability.inspect", "Inspect text, content digest, provenance, dependency graph and agent applicability without granting permissions", json!({"id":string,"target_agent":agent}), &["id"], false, false, false),
         op("capability.import_text", "Import caller-supplied rule or skill text as an unreviewed record; no fetching, scripts or native installation", json!({"name":string,"body":string,"capability_type":{"type":"string","enum":["rule","skill"]},"version":string,"source_ref":string,"source_revision":string,"source_license":string}), &["name","body"], true, false, false),
         op("capability.review", "Acknowledge the exact content digest and revision; grants no runtime permissions", json!({"id":string,"expected_revision":string,"expected_digest":string}), &["id","expected_revision","expected_digest"], true, false, false),
         op("capability.prepare", "Resolve selected capabilities and dependencies into adapter-specific text applications; no execution or config writes", json!({"capability_ids":{"type":"array","items":{"type":"string"},"maxItems":64},"target_agent":agent}), &["capability_ids","target_agent"], false, false, false),
+        op("mcp.install_recover", "Recover an interrupted native MCP write without overwriting external edits",json!({}), &[],true,false,true),
+        op("mcp.install_forget", "Explicitly detach an MCP management binding, preserving native entries and external edits",json!({"target_id":string,"id":string,"expected_revision":string}), &["target_id","id","expected_revision"],true,false,true),
+        op("mcp.install_import_preview", "Preview importing an external native MCP; secret values never enter portable definitions",json!({"target_id":string,"key":string}), &["target_id","key"],false,false,true),
+        op("mcp.install_import", "Import and explicitly adopt an exact native MCP, keeping credentials local and original config unchanged",json!({"target_id":string,"key":string,"plan_digest":string,"name":string,"confirm_import":{"type":"boolean"}}), &["target_id","key","plan_digest","name","confirm_import"],true,false,true),
+        op("mcp.scopes","List native instances and independent virtual workspaces with adapter MCP support",json!({}),&[],false,false,false),
+        op("mcp.scope_inspect","Inspect redacted native MCP configuration for an instance or workspace",json!({"scope_id":string}),&["scope_id"],false,false,false),
+        op("mcp.scope_preview","Preview MCP enable/disable in an instance or a new immutable workspace generation",json!({"scope_id":string,"id":string,"enabled":{"type":"boolean"},"snapshot":string}),&["scope_id","id","enabled","snapshot"],false,false,true),
+        op("mcp.scope_apply","Apply an exact reviewed MCP scope plan; preserve prior workspace generations",json!({"scope_id":string,"id":string,"enabled":{"type":"boolean"},"plan_digest":string,"confirm_apply":{"type":"boolean"}}),&["scope_id","id","enabled","plan_digest","confirm_apply"],true,false,true),
+        op("mcp.install_inspect", "Inspect registered target MCP entries with redacted native values and proven ownership",json!({"target_id":string}), &["target_id"], false,false,false),
+        op("mcp.install_preview", "Preview an exact native MCP enable/disable plan; preserve external entries and reject collisions",json!({"target_id":string,"id":string,"enabled":{"type":"boolean"},"snapshot":string}), &["target_id","id","enabled","snapshot"], false,false,true),
+        op("mcp.install_apply", "Apply a reviewed native MCP plan with revision checks and local recovery journal; never start an agent",json!({"target_id":string,"id":string,"enabled":{"type":"boolean"},"plan_digest":string,"confirm_apply":{"type":"boolean"}}), &["target_id","id","enabled","plan_digest","confirm_apply"], true,false,true),
         op("mcp.inspect", "Inspect portable definition, device mapping, adaptation, connection state and interface authorization", json!({"id":string,"target_agent":agent}), &["id","target_agent"], false, false, false),
         op("mcp.map", "Set device-local executable/argv/environment references with definition and mapping revision checks", json!({"id":string,"expected_revision":string,"expected_mapping_revision":string,"mapping":data}), &["id","expected_revision","expected_mapping_revision","mapping"], true, false, true),
         op("mcp.clear_mapping", "Clear only the device-local MCP mapping; portable definition remains", json!({"id":string,"expected_mapping_revision":string}), &["id","expected_mapping_revision"], true, false, true),
@@ -303,6 +363,40 @@ impl Service {
             .collect()
     }
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let mut result = self.call_inner(method, params);
+        if result.is_ok()
+            && self.policy.writes
+            && self.policy.admin
+            && [
+                "entity.create",
+                "entity.update",
+                "entity.resolve",
+                "entity.restore",
+                "skill.import",
+                "skill.update",
+                "skill.rollback",
+                "skill.restore_version",
+                "capability.review",
+                "skill.review",
+                "mcp.map",
+                "mcp.clear_mapping",
+                "document.reconcile",
+            ]
+            .contains(&method)
+        {
+            // Configuration errors must not turn a committed content save into an uncertain failure.
+            let refresh = native::reconcile(&self.store, &self.registry)
+                .unwrap_or_else(|e| json!({"changed":false,"error":e}));
+            if let Ok(Value::Object(ref mut value)) = result {
+                value.insert("configuration_updates".into(), refresh);
+            }
+        }
+        if self.store.conn.is_autocommit() {
+            crate::markdown::flush_metadata(&self.store)?;
+        }
+        result
+    }
+    fn call_inner(&self, method: &str, params: Value) -> Result<Value> {
         let operation = operations_for(&self.registry)
             .into_iter()
             .find(|o| o.method == method)
@@ -318,6 +412,7 @@ impl Service {
             ));
         }
         validate(&operation.input_schema, &params)?;
+        crate::markdown::refresh(&self.store)?;
         let text = |key: &str| {
             params
                 .get(key)
@@ -339,10 +434,72 @@ impl Service {
             }
         }
         match method {
+            "system.version" => Ok(
+                json!({"version":env!("CARGO_PKG_VERSION"),"api_version":"1","local_index":10,"features":["bundle_application","source_reconcile","directory_browse"],"agents":self.registry.list().iter().map(|a|a.id).collect::<Vec<_>>()}),
+            ),
+            "filesystem.browse" => crate::filesystem::browse(
+                params.get("path").and_then(Value::as_str),
+                params["include_hidden"] == true,
+            ),
             "system.status" => self.store.status(),
+            "workspace.inspect" => workspace::inspect(&self.store, text("id")?),
+            "workspace.map_project" => workspace::map_project(
+                &self.store,
+                text("id")?,
+                text("expected_revision")?,
+                text("expected_mapping_revision")?,
+                text("project_id")?,
+                params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty()),
+            ),
+            "workspace.choose_directory" => workspace::choose_directory(text("purpose")?),
+            "workspace.find_projects" => workspace::find_projects(
+                &self.store,
+                text("id")?,
+                text("project_id")?,
+                text("root")?,
+                params["max_depth"].as_u64().unwrap_or(3),
+            ),
+            "workspace.clone_preview" => workspace::clone_preview(
+                &self.store,
+                text("id")?,
+                text("project_id")?,
+                text("parent")?,
+                text("directory_name")?,
+            ),
+            "workspace.clone_project" => workspace::clone_project(
+                &self.store,
+                text("id")?,
+                text("project_id")?,
+                text("parent")?,
+                text("directory_name")?,
+                text("plan_digest")?,
+                params["confirm_clone"] == true,
+                params["timeout_ms"].as_u64().unwrap_or(90000),
+            ),
+            "workspace.preview" => workspace::preview(
+                &self.store,
+                &self.registry,
+                text("id")?,
+                text("target_agent")?,
+            ),
+            "workspace.generate" => workspace::generate(
+                &self.store,
+                &self.registry,
+                text("id")?,
+                text("target_agent")?,
+                text("plan_digest")?,
+            ),
+            "workspace.reveal" => {
+                workspace::reveal(&self.store, text("id")?, text("target_agent")?)
+            }
+            "document.info" => crate::markdown::info(&self.store, text("id")?),
+            "document.reconcile" => self.store.status(),
             "system.describe" => Ok(json!({"operations":self.available()})),
             "entity.list" => Ok(
-                json!({"entities":self.store.list(params.get("kind").and_then(Value::as_str),params.get("include_deleted").and_then(Value::as_bool).unwrap_or(false))?}),
+                json!({"entities":self.store.list(params.get("kind").and_then(Value::as_str),params.get("include_deleted").and_then(Value::as_bool).unwrap_or(false))?.into_iter().filter(|e|ACTIVE_KINDS.contains(&e.kind.as_str())).collect::<Vec<_>>()}),
             ),
             "entity.get" => Ok(serde_json::to_value(self.store.get(text("id")?)?)?),
             "entity.history" => self.store.history(text("id")?),
@@ -382,6 +539,96 @@ impl Service {
                 )?)
             }
             "identity.inspect" => identity::inspect(&self.store, text("id")?),
+            "reference.read" => Ok(serde_json::to_value(composition::live(
+                &self.store,
+                text("id")?,
+                "reference",
+            )?)?),
+            "target.discover" => native::discover(
+                self.registry.get(text("target_agent")?)?,
+                params.get("config_root").and_then(Value::as_str),
+            ),
+            "target.list" => native::list(&self.store, &self.registry),
+            "target.map" => native::map(&self.store, &self.registry, &params),
+            "target.settings" => native::settings(
+                &self.store,
+                text("id")?,
+                text("expected_revision")?,
+                params["auto_update"].as_bool().unwrap(),
+            ),
+            "target.remove" => native::remove(
+                &self.store,
+                text("id")?,
+                text("expected_revision")?,
+                params["confirm_detach"].as_bool().unwrap(),
+            ),
+            "target.restore" => native::restore_target(
+                &self.store,
+                &self.registry,
+                text("id")?,
+                text("expected_revision")?,
+            ),
+            "identity.scopes" => identity_scope::scopes(&self.store, &self.registry),
+            "identity.scope_inspect" => {
+                identity_scope::inspect(&self.store, &self.registry, text("scope_id")?)
+            }
+            "identity.bundle_preview" => identity_scope::bundle_preview(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                params.get("id").and_then(Value::as_str),
+                params["include_mcp"] != false,
+            ),
+            "identity.bundle_apply" => identity_scope::bundle_apply(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                params.get("id").and_then(Value::as_str),
+                text("plan_digest")?,
+                params["confirm_apply"] == true,
+                params["include_mcp"] != false,
+            ),
+            "identity.scope_preview" => identity_scope::preview(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                params.get("id").and_then(Value::as_str),
+            ),
+            "identity.scope_apply" => identity_scope::apply(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                params.get("id").and_then(Value::as_str),
+                text("plan_digest")?,
+                params["confirm_apply"].as_bool().unwrap_or(false),
+            ),
+            "configuration.rollback_preview" => {
+                native::rollback_preview(&self.store, &self.registry, text("target_id")?)
+            }
+            "configuration.preview" => {
+                native::preview(&self.store, &self.registry, text("id")?, text("target_id")?)
+            }
+            "configuration.apply" => native::apply(
+                &self.store,
+                &self.registry,
+                text("id")?,
+                text("target_id")?,
+                text("plan_digest")?,
+                params["confirm_apply"].as_bool().unwrap(),
+            ),
+            "configuration.inspect" => {
+                native::inspect(&self.store, &self.registry, text("target_id")?)
+            }
+            "configuration.reconcile" => native::reconcile(&self.store, &self.registry),
+            "configuration.refresh" => {
+                native::refresh(&self.store, &self.registry, text("changed_id")?)
+            }
+            "configuration.rollback" => native::rollback(
+                &self.store,
+                &self.registry,
+                text("target_id")?,
+                text("expected_revision")?,
+            ),
             "identity.current" => identity::current(&self.store),
             "identity.activate" => identity::select(
                 &self.store,
@@ -391,6 +638,84 @@ impl Service {
             "identity.clear" => {
                 identity::select(&self.store, text("expected_selection_revision")?, None)
             }
+            "skill.scopes" => skill_scope::scopes(&self.store, &self.registry),
+            "skill.scope_inspect" => skill_scope::inspect(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                params["inherited_target_id"].as_str(),
+            ),
+            "skill.scope_toggle" => skill_scope::toggle(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                text("id")?,
+                params["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| Error::new("invalid_params", "enabled must be boolean"))?,
+                text("snapshot")?,
+                text("expected_revision")?,
+            ),
+            "skill.scope_read" => skill_scope::read(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                text("key")?,
+                params["inherited_target_id"].as_str(),
+            ),
+            "skill.scope_import_preview" => skill_scope::import_preview(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                text("key")?,
+                params["inherited_target_id"].as_str(),
+            ),
+            "skill.choose_source" => skill::choose_source(text("kind")?),
+            "skill.preview_local" => skill::preview_local(&self.store, text("path")?),
+            "skill.preview_github" => skill::preview_github(
+                &self.store,
+                text("url")?,
+                params["reference"].as_str(),
+                params["directory"].as_str(),
+            ),
+            "skill.import" => skill::import(
+                &self.store,
+                text("ticket")?,
+                text("package_digest")?,
+                params["id"].as_str(),
+                params["expected_revision"].as_str(),
+                params["confirm_import"] == true,
+            ),
+            "skill.inspect" => skill::inspect(&self.store, text("id")?),
+            "skill.read_file" => skill::read_file(
+                &self.store,
+                params["id"].as_str(),
+                params["ticket"].as_str(),
+                params["package_digest"].as_str(),
+                params["revision"].as_str(),
+                text("relative")?,
+            ),
+            "skill.compare_preview" => skill::compare_preview(
+                &self.store,
+                text("id")?,
+                text("expected_revision")?,
+                text("ticket")?,
+                params["package_digest"].as_str(),
+            ),
+            "skill.update_preview" => skill::update_preview(&self.store, text("id")?),
+            "skill.versions" => skill::versions(&self.store, text("id")?),
+            "skill.set_tags" => skill::set_tags(
+                &self.store,
+                text("id")?,
+                text("expected_revision")?,
+                &serde_json::from_value::<Vec<String>>(params["tags"].clone())?,
+            ),
+            "skill.restore_version" => skill::restore_version(
+                &self.store,
+                text("id")?,
+                text("expected_revision")?,
+                text("revision")?,
+            ),
             "capability.inspect" => {
                 let target = params.get("target_agent").and_then(Value::as_str);
                 if let Some(id) = target {
@@ -418,6 +743,78 @@ impl Service {
                     data,
                 )?)?)
             }
+            "mcp.install_recover" => mcp::install::recover_installation(&self.store),
+            "mcp.install_forget" => mcp::install::forget(
+                &self.store,
+                &self.registry,
+                text("target_id")?,
+                text("id")?,
+                text("expected_revision")?,
+            ),
+            "mcp.install_import_preview" => mcp::install::import_preview(
+                &self.store,
+                &self.registry,
+                text("target_id")?,
+                text("key")?,
+            ),
+            "mcp.install_import" => mcp::install::import(
+                &self.store,
+                &self.registry,
+                text("target_id")?,
+                text("key")?,
+                text("plan_digest")?,
+                text("name")?,
+                params["confirm_import"] == true,
+            ),
+            "mcp.scopes" => mcp::scope::scopes(&self.store, &self.registry),
+            "mcp.scope_inspect" => {
+                mcp::scope::inspect(&self.store, &self.registry, text("scope_id")?)
+            }
+            "mcp.scope_preview" => mcp::scope::preview(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                text("id")?,
+                params["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| Error::new("invalid_params", "enabled must be boolean"))?,
+                text("snapshot")?,
+            ),
+            "mcp.scope_apply" => mcp::scope::apply(
+                &self.store,
+                &self.registry,
+                text("scope_id")?,
+                text("id")?,
+                params["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| Error::new("invalid_params", "enabled must be boolean"))?,
+                text("plan_digest")?,
+                params["confirm_apply"] == true,
+            ),
+            "mcp.install_inspect" => {
+                mcp::install::inspect(&self.store, &self.registry, text("target_id")?)
+            }
+            "mcp.install_preview" => mcp::install::preview(
+                &self.store,
+                &self.registry,
+                text("target_id")?,
+                text("id")?,
+                params["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| Error::new("invalid_params", "enabled must be boolean"))?,
+                text("snapshot")?,
+            ),
+            "mcp.install_apply" => mcp::install::apply(
+                &self.store,
+                &self.registry,
+                text("target_id")?,
+                text("id")?,
+                params["enabled"]
+                    .as_bool()
+                    .ok_or_else(|| Error::new("invalid_params", "enabled must be boolean"))?,
+                text("plan_digest")?,
+                params["confirm_apply"] == true,
+            ),
             "mcp.inspect" => mcp::inspect(
                 &self.store,
                 text("id")?,
@@ -608,12 +1005,41 @@ impl Service {
                 }
                 let applications =
                     capability::prepare(&self.store, &roots, self.registry.get(text("agent")?)?)?;
+                let mut indexed_capabilities = std::collections::BTreeSet::new();
+                if let Some(c) = &context {
+                    let composed = composition::compose(
+                        &self.store,
+                        c["identity"]["entity_id"].as_str().unwrap(),
+                        self.registry.get(text("agent")?)?,
+                    )?;
+                    if composed.source.revision != c["identity"]["revision"] {
+                        return Err(Error::new(
+                            "revision_conflict",
+                            "Identity changed during preparation; retry",
+                        ));
+                    }
+                    indexed_capabilities
+                        .extend(composed.capabilities.iter().map(|e| e.entity_id.clone()));
+                    instructions = Some(composition::index_instruction(&composed));
+                }
+                // Extra capabilities contribute discovery metadata only, never resident bodies.
                 for application in applications["applications"].as_array().unwrap() {
-                    let text = application["instructions"].as_str().unwrap();
-                    instructions = Some(match instructions {
-                        Some(i) if !i.is_empty() => format!("{i}\n\n{text}"),
-                        _ => text.into(),
-                    });
+                    if !indexed_capabilities.insert(application["id"].as_str().unwrap().to_owned())
+                    {
+                        continue;
+                    }
+                    let e = self.store.get(application["id"].as_str().unwrap())?;
+                    let index = format!(
+                        "\n- Skill {}: {}. Read using continuo_capability_inspect, id {}.",
+                        composition::one_line(&e.heads[0].name),
+                        composition::one_line(
+                            e.heads[0].data["description"].as_str().unwrap_or("")
+                        ),
+                        e.id
+                    );
+                    instructions
+                        .get_or_insert_with(String::new)
+                        .push_str(&index);
                 }
                 let request = LaunchRequest {
                     cwd: text("cwd")?.into(),
@@ -633,7 +1059,7 @@ impl Service {
                     .as_ref()
                     .is_some_and(|c| !c["bindings"].as_array().unwrap().is_empty())
                 {
-                    plan["warnings"].as_array_mut().unwrap().push(json!("Capability text is included in argv; MCP bindings and native skill files are not installed by this plan."));
+                    plan["warnings"].as_array_mut().unwrap().push(json!("Only discovery indexes are included for skills/references; bodies load on demand. This technical preview does not install native files."));
                 }
                 let mut mcp_context = vec![];
                 if let Some(context) = &context {

@@ -1,12 +1,20 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
 export type Kind =
-  "identity" | "task" | "capability" | "mcp" | "session" | "device";
+  | "identity"
+  | "task"
+  | "capability"
+  | "mcp"
+  | "session"
+  | "prompt"
+  | "reference"
+  | "preset"
+  | "workspace";
 export interface Event {
   revision: string;
   entity_id: string;
   name: string;
-  kind: Kind;
+  kind: Kind | "device";
   data: Record<string, unknown>;
   deleted: boolean;
   timestamp_ms: number;
@@ -15,7 +23,7 @@ export interface Event {
 }
 export interface Entity {
   id: string;
-  kind: Kind;
+  kind: Kind | "device";
   conflicted: boolean;
   heads: Event[];
 }
@@ -45,8 +53,53 @@ export interface Tool {
   description: string;
   inputSchema: Record<string, unknown>;
 }
+export interface Execution {
+  id: string;
+  kind: "local" | "ssh";
+  label: string;
+  destination?: string;
+  data_dir: string;
+  epoch: string;
+  connected: boolean;
+}
+export interface Host {
+  id: string;
+  label: string;
+  destination: string;
+  binary: string;
+  data_dir: string;
+  revision: string;
+  permissions: {
+    writes: boolean;
+    admin: boolean;
+    sync: boolean;
+    probes: boolean;
+    processes: boolean;
+  };
+}
+export interface ConnectionState {
+  revision: string;
+  hosts: Host[];
+  selected: string;
+  execution: Execution;
+  permissions: Connection["permissions"];
+  control_writable: boolean;
+  compatible?: boolean;
+  version?: { version?: string; local_index?: number };
+}
+let execution: Execution | undefined;
+export function remoteExecution() {
+  return execution?.kind === "ssh";
+}
+export function executionLabel() {
+  return execution?.label ?? "本机";
+}
 export interface Connection {
+  execution?: Execution;
+  control_writable?: boolean;
   mode: "app" | "web";
+  compatible?: boolean;
+  version?: { version?: string; local_index?: number };
   permissions: {
     writes: boolean;
     admin: boolean;
@@ -59,6 +112,8 @@ export interface Connection {
 let webToken: string | null = null;
 export async function connect(): Promise<Connection> {
   if (desktopAvailable) {
+    const state = await connectionControl<ConnectionState>("status");
+    execution = state.execution;
     const catalog = await call<{
       operations: {
         tool: string;
@@ -68,13 +123,11 @@ export async function connect(): Promise<Connection> {
     }>("system.describe");
     return {
       mode: "app",
-      permissions: {
-        writes: true,
-        admin: true,
-        sync: true,
-        probes: true,
-        processes: false,
-      },
+      compatible: state.compatible,
+      version: state.version,
+      execution: state.execution,
+      control_writable: state.control_writable,
+      permissions: state.permissions,
       tools: catalog.operations.map((op) => ({
         name: op.tool,
         description: op.description,
@@ -96,7 +149,13 @@ export async function connect(): Promise<Connection> {
     )
       throw new Error("unavailable");
     webToken = envelope.data.token;
-    return envelope.data;
+    execution = envelope.data.execution;
+    return {
+      ...envelope.data,
+      tools: envelope.data.tools.filter(
+        (t: Tool) => t.name !== "continuo_connection_control",
+      ),
+    };
   } catch {
     webToken = null;
     throw new Error(
@@ -109,10 +168,12 @@ export async function call<T>(
   params: Record<string, unknown> = {},
 ): Promise<T> {
   let result: Envelope<T>;
+  let epoch = execution?.epoch;
   if (desktopAvailable)
-    result = await invoke<Envelope<T>>("api_call", { method, params });
+    result = await invoke<Envelope<T>>("api_call", { method, params, epoch });
   else {
     if (!webToken) await connect();
+    epoch = execution?.epoch;
     try {
       const response = await fetch("/api/call", {
         method: "POST",
@@ -121,7 +182,7 @@ export async function call<T>(
           "X-Continuo-Client": "web-v1",
           Authorization: `Bearer ${webToken}`,
         },
-        body: JSON.stringify({ method, params }),
+        body: JSON.stringify({ method, params, epoch }),
         signal: AbortSignal.timeout(125_000),
       });
       result = await response.json();
@@ -135,8 +196,50 @@ export async function call<T>(
       );
     }
   }
+  if (epoch && execution?.epoch !== epoch)
+    throw new Error(
+      "执行主机已切换，这次旧主机的结果已丢弃。请读取当前主机状态。",
+    );
   if (!result.ok) {
     const messages: Record<string, string> = {
+      execution_host_changed: "执行主机已切换，请重新读取状态后再操作。",
+      remote_path_required:
+        "请填写远程主机上的路径，Air 的文件选择框不能选择 Mini 的文件。",
+      ssh_unavailable:
+        "SSH 未连接。请检查 SSH 别名、密钥和已验证的主机指纹，然后明确重新连接。",
+      ssh_disconnected: "SSH 已断开。请重新连接并核对远程状态后再操作。",
+      ssh_result_uncertain:
+        "连接中断或超时，远程修改可能已完成。请重新连接核对结果，不要直接重复提交。",
+      ssh_protocol_error:
+        "远程 CLI 不兼容或输出不是有效 MCP，请检查二进制路径及版本。",
+      unsafe_project_directory:
+        "源码目录与 Continuo 数据目录需要分开放置，避免循环链接和暴露本机数据。",
+      project_destination_exists:
+        "目标目录已经存在或已变化，请选择新目录；已有源码不会覆盖，可直接绑定。",
+      project_clone_plan_changed:
+        "项目、绑定或存放位置已变化，请重新预览后确认获取源码。",
+      project_clone_confirmation_required:
+        "请先核对仓库地址和实际存放位置，再确认获取源码。",
+      project_clone_timeout:
+        "获取源码已超时，已有目录保留。可先用 Git/SVN 获取，再选择本机目录。",
+      project_checkout_failed:
+        "获取源码失败，请检查网络、仓库地址与原生 Git/SVN 凭据；已有目录未改动。",
+      project_tool_unavailable:
+        "本机缺少所需工具。请安装 Git/SVN，或直接填入已有源码的路径。",
+      directory_picker_unsupported:
+        "此平台暂不支持原生目录选择，请在路径框中填写目录。",
+      project_clone_binding_failed:
+        "源码已下载并保留，但绑定未完成。请刷新并选择预览中的实际目录进行绑定。",
+      invalid_workspace:
+        "请检查工作区字段；项目引用使用不含凭据或查询参数的 HTTPS 地址，本机路径单独绑定。",
+      workspace_mapping_conflict:
+        "工作区或本机项目绑定已变化，请刷新核对，草稿保留。",
+      workspace_plan_changed: "工作区内容或本机绑定已变化，请重新预览。",
+      workspace_modified:
+        "生成文件已被外部修改，将保留原文件；请检查后再使用。",
+      workspace_busy: "另一个入口正在更新这个工作区，请稍后重试。",
+      unsafe_workspace_path:
+        "请选择不含符号链接、特殊文件或路径跳转的真实目录。",
       revision_conflict: "这条记录已在其他入口更新，请刷新后重新查看版本。",
       process_busy: "当前 agent 存在尚未结束的受管运行，先停止或检查中断状态。",
       process_revision_conflict: "运行状态或控制版本已变化，请刷新再操作。",
@@ -164,8 +267,27 @@ export async function call<T>(
       mcp_unavailable: "MCP 定义已删除或存在并发版本，请先修复。",
       mcp_not_ready: "MCP 定义或本机环境尚未就绪，请先处理检查项。",
       mcp_adapter_unsupported:
-        "适配器尚未支持这些字段。cwd 暂不能安全写入注册格式，请留空或使用自己审查过的启动器。",
-      mcp_confirmation_required: "运行服务命令前，需要明确确认这一版命令。",
+        "此 agent 不支持这些字段。Codex 支持 cwd；其他 agent 请留空。Codex 环境引用需使用相同的源变量名与目标名。",
+      mcp_confirmation_required: "请明确确认这一版 MCP 操作。",
+      mcp_native_invalid:
+        "原生 MCP 配置无法安全解析，原文件已保留。请检查格式。",
+      mcp_native_modified:
+        "连接被外部修改，Continuo 不会覆盖。可在预览中解除管理，保留原生配置。",
+      mcp_name_conflict:
+        "同名原生连接已存在。请明确纳入管理，或更换仓库中的注册名称。",
+      workspace_mcp_unsupported:
+        "所选 agent 暂不支持工作区级 MCP 配置，请在「实例」管理 profile 的连接。",
+      mcp_scope_invalid: "请选择已登记的实例、工作区或 MCP。",
+      mcp_install_stale: "工作区、原生配置或本机映射已变化，请刷新后重新预览。",
+      mcp_key_collision: "选中的 MCP 使用了相同注册名称，请先调整仓库定义。",
+      mcp_install_changed: "原生配置、定义或管理状态已变化。请刷新后重新预览。",
+      mcp_recovery_required: "需要恢复中断的 MCP 安装，然后重新读取配置。",
+      mcp_recovery_conflict:
+        "中断的安装出现外部修改，已保留文件和恢复记录。请先检查原生文件。",
+      mcp_probe_transport_unsupported:
+        "HTTP 连接检查和 OAuth 登录请在 agent 中进行。",
+      mcp_environment_missing:
+        "当前执行主机的 Continuo 服务读不到引用的环境变量，请检查变量来源。",
       mcp_probe_platform_unsupported:
         "当前只支持 macOS/Linux 的有界连接检查，其他平台可先保存定义和注册计划。",
       mcp_busy: "这个 MCP 的连接检查已在运行，可等待或取消。",
@@ -240,6 +362,17 @@ export async function call<T>(
       invalid_key: "请选择有效的 32 字节加密密钥文件。",
       unsafe_key_permissions: "密钥文件权限过于开放，请设置为仅本人可读写。",
       web_unauthorized: "本机服务已重启，请刷新状态重新连接。",
+      skill_scope_changed:
+        "这个范围的目录或配置已变化。列表已刷新，请核对后再操作。",
+      skill_scope_collision: "目标位置已被外部内容占用或修改，请先确认该目录。",
+      skill_scope_invalid: "请选择本机已登记的实例、工作区或 Skill。",
+      skill_dependency_enabled:
+        "其他启用的 Skill 依赖它，请先停用依赖它的 Skill。",
+      skill_settings_invalid: "无法读取原生 Skill 设置，请检查配置后再操作。",
+      application_not_ready: "应用检查未通过，请先处理缺少的配置。",
+      application_stale: "组合或本机选择已变化，请重新预览。",
+      ssh_timeout: "SSH 检测超时，请检查内网、主机地址和认证。",
+      remote_cli_missing: "未找到远端 Continuo CLI，请安装后重新检测。",
       web_unavailable: "本机核心已停止，请重启 Web 服务，再刷新确认操作结果。",
       not_found: "这条记录已不存在，请刷新列表。",
     };
@@ -247,6 +380,60 @@ export async function call<T>(
       messages[result.error?.code ?? ""] ??
         result.error?.message ??
         "操作未完成，请重试。",
+    );
+  }
+  return result.data;
+}
+
+export async function connectionControl<T>(
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
+  let result: Envelope<T>;
+  if (desktopAvailable)
+    result = await invoke<Envelope<T>>("connection_control", {
+      action,
+      params,
+    });
+  else {
+    if (!webToken) await connect();
+    const response = await fetch("/api/connection", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Continuo-Client": "web-v1",
+        Authorization: `Bearer ${webToken}`,
+      },
+      body: JSON.stringify({ action, params }),
+      signal: AbortSignal.timeout(35000),
+    });
+    result = await response.json();
+    if (response.status === 401) webToken = null;
+    if (result.ok && ["select", "reconnect"].includes(action)) webToken = null;
+  }
+  if (!result.ok) {
+    const messages: Record<string, string> = {
+      connection_revision_conflict: "连接配置已被其他窗口修改，请刷新后核对。",
+      connection_busy: "还有操作正在执行，请完成后再切换主机。",
+      invalid_connection: "请检查 SSH 别名、远程绝对路径及权限。",
+      ssh_result_uncertain:
+        "SSH 连接未完成。检查远程 CLI、SSH 密钥和已验证的主机指纹后再试。",
+      ssh_host_key:
+        "主机指纹未验证或已变更，请先在终端核对。不会自动接受新指纹。",
+      ssh_authentication: "SSH 认证失败，请检查密钥、账号和密钥代理。",
+      ssh_hostname: "SSH 别名无法解析，请检查 ~/.ssh/config。",
+      ssh_refused: "远端拒绝连接，请检查 SSH 服务和端口。",
+      ssh_network: "网络无法到达远端，请检查内网和路由。",
+      ssh_unavailable: "SSH 无法启动或连接，请先在终端验证 SSH 别名。",
+      ssh_timeout: "SSH 检测超时，请检查网络、主机地址和密钥认证。",
+      ssh_protocol_error:
+        "远程不是兼容的 Continuo 核心，请核对 CLI 路径及版本。",
+      permission_denied: "这个入口没有连接管理权限，请开启本地写入和管理权限。",
+    };
+    throw new Error(
+      messages[result.error?.code ?? ""] ??
+        result.error?.message ??
+        "连接操作失败",
     );
   }
   return result.data;

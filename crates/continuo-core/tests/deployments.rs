@@ -53,7 +53,11 @@ fn all_adapters_generate_native_files_and_clean_environment_plans_without_creden
                 "literal $(keep) text"
             );
         } else {
-            let parsed: Value = serde_json::from_str(&text).unwrap();
+            let parsed: Value = if agent == "hermes" {
+                serde_yaml::from_str(&text).unwrap()
+            } else {
+                serde_json::from_str(&text).unwrap()
+            };
             let entries = parsed
                 .get("mcpServers")
                 .or_else(|| parsed.get("mcp_servers"))

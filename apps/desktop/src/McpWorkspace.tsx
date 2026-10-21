@@ -1,4 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { Icon, Tabs, ModulePage, PageActions, HelpTip } from "./ui";
+import {
+  useDiscardConfirmation,
+  useConfirmation,
+} from "./useDiscardConfirmation";
+import {
+  McpInstallations,
+  type McpInstallationSelection,
+} from "./McpInstallations";
+import {
+  useCallback as ReactUseCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { Adapter, call, Entity, Event } from "./api";
 import { useUnsavedChanges } from "./useUnsavedChanges";
 interface Mapping {
@@ -8,6 +22,9 @@ interface Mapping {
   args: string[];
   cwd: string | null;
   env_refs: Record<string, string>;
+  header_refs: Record<string, string>;
+  bearer_env: string | null;
+  native_snapshot?: boolean;
 }
 interface Inspection {
   definition: Event;
@@ -61,14 +78,19 @@ const lines = (s: string) =>
     .map((v) => v.trim())
     .filter(Boolean);
 const issues: Record<string, string> = {
+  native_snapshot_mapping:
+    "正在使用原生私有快照。跨设备安装、导出注册或检查连接前，请手动补齐本机参数与认证引用",
   server_key_missing: "尚未填写注册名称",
+  mapping_transport_mismatch: "本机映射属于另一种连接方式，请重新配置",
   mapping_missing: "这台设备尚未配置运行命令",
+  endpoint_missing: "HTTP 连接地址尚未填写",
   executable_missing: "本机找不到可执行文件",
   executable_not_executable: "文件缺少执行权限",
   cwd_missing: "本机工作目录不存在",
   env_reference_missing: "缺少环境变量引用",
-  credential_resolution_pending: "凭据引用解析尚未实现，暂不能注册或检查",
-  transport_unsupported: "HTTP 定义可保存，连接与注册支持尚未实现",
+  credential_resolution_pending:
+    "旧版凭据引用未绑定使用位置，请在本机映射中配置环境或 HTTP 认证引用",
+  transport_unsupported: "此传输暂未支持",
 };
 const states: Record<string, string> = {
   not_checked: "尚未检查",
@@ -80,7 +102,7 @@ const states: Record<string, string> = {
   stale: "定义或设备映射已变化，需重新检查",
   interrupted: "上次检查被中断",
 };
-export function McpWorkspace({
+export function McpLibrary({
   writable,
   admin,
   probes,
@@ -88,6 +110,8 @@ export function McpWorkspace({
   refreshSignal,
   onChange,
   onDirtyChange,
+  onBusyChange,
+  initialSelected,
 }: {
   writable: boolean;
   admin: boolean;
@@ -96,9 +120,11 @@ export function McpWorkspace({
   refreshSignal: unknown;
   onChange: () => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
+  onBusyChange?: (busy: boolean) => void;
+  initialSelected?: string | null;
 }) {
   const [records, setRecords] = useState<Entity[]>([]),
-    [selected, setSelected] = useState<string | null>(null),
+    [selected, setSelected] = useState<string | null>(initialSelected ?? null),
     [draft, setDraft] = useState<Draft | null>(null),
     [mapDraft, setMapDraft] = useState<{
       revision: string;
@@ -107,6 +133,8 @@ export function McpWorkspace({
       args: string;
       cwd: string;
       env_refs: string;
+      header_refs: string;
+      bearer_env: string;
     } | null>(null),
     [dirty, setDirty] = useState(false),
     [query, setQuery] = useState(""),
@@ -118,6 +146,13 @@ export function McpWorkspace({
     [error, setError] = useState(""),
     [plan, setPlan] = useState<unknown>(null),
     [deleting, setDeleting] = useState(false);
+  const discard = useDiscardConfirmation();
+  const execution = useConfirmation("检查 MCP 连接？", "执行检查", "取消");
+  const clear = useConfirmation("清除本机映射？", "清除映射", "保留映射");
+  useEffect(() => {
+    onBusyChange?.(busy || checking);
+    return () => onBusyChange?.(false);
+  }, [busy, checking, onBusyChange]);
   const activeProbe = useRef<{ id: string; probe_id: string } | null>(null),
     mounted = useRef(true);
   useUnsavedChanges(dirty, onDirtyChange);
@@ -210,9 +245,9 @@ export function McpWorkspace({
       setBusy(false);
     }
   }
-  function choose(id: string | null, next: Draft | null = null) {
+  async function choose(id: string | null, next: Draft | null = null) {
     if (checking) return;
-    if (dirty && !window.confirm("放弃尚未保存的 MCP 修改？")) return;
+    if (dirty && !(await discard.confirm("放弃尚未保存的 MCP 修改？"))) return;
     setSelected(id);
     setDraft(next);
     setMapDraft(null);
@@ -266,10 +301,24 @@ export function McpWorkspace({
     setMapDraft({
       revision: m?.revision ?? "none",
       definition_revision: inspection.definition.revision,
-      executable: m?.executable ?? "",
-      args: JSON.stringify(m?.args ?? [], null, 2),
-      cwd: m?.cwd ?? "",
-      env_refs: Object.entries(m?.env_refs ?? {})
+      executable:
+        inspection.profile.transport === "http" ? "" : (m?.executable ?? ""),
+      args: JSON.stringify(
+        inspection.profile.transport === "http" ? [] : (m?.args ?? []),
+        null,
+        2,
+      ),
+      cwd: inspection.profile.transport === "http" ? "" : (m?.cwd ?? ""),
+      header_refs: Object.entries(
+        inspection.profile.transport === "http" ? (m?.header_refs ?? {}) : {},
+      )
+        .map(([k, v]) => `${k}=${v}`)
+        .join("\n"),
+      bearer_env:
+        inspection.profile.transport === "http" ? (m?.bearer_env ?? "") : "",
+      env_refs: Object.entries(
+        inspection.profile.transport === "http" ? {} : (m?.env_refs ?? {}),
+      )
         .map(([k, v]) => `${k}=${v}`)
         .join("\n"),
     });
@@ -285,6 +334,13 @@ export function McpWorkspace({
         throw new Error("每行填写一个不重复的 NAME=env:VARIABLE 引用。");
       env[line.slice(0, at)] = line.slice(at + 1);
     }
+    const headers: Record<string, string> = {};
+    for (const line of lines(mapDraft.header_refs)) {
+      const at = line.indexOf("=");
+      if (at < 1 || line.slice(0, at) in headers)
+        throw new Error("每行填写 HEADER=env:VARIABLE 引用。");
+      headers[line.slice(0, at)] = line.slice(at + 1);
+    }
     await call("mcp.map", {
       id: selected,
       expected_revision: mapDraft.definition_revision,
@@ -294,6 +350,8 @@ export function McpWorkspace({
         args: JSON.parse(mapDraft.args),
         cwd: mapDraft.cwd || null,
         env_refs: env,
+        header_refs: headers,
+        bearer_env: mapDraft.bearer_env || null,
       },
     });
     setMapDraft(null);
@@ -305,9 +363,9 @@ export function McpWorkspace({
     if (!inspection?.mapping || !selected) return;
     const m = inspection.mapping;
     if (
-      !window.confirm(
+      !(await execution.confirm(
         `这将执行服务程序，程序本身可能访问文件或网络。请确认你信任它的来源。\n\n${m.executable}\n参数：${JSON.stringify(m.args)}\n目录：${m.cwd ?? "未指定"}\n\n仅做一次有超时的协议检查，不调用工具、不改原生配置。`,
-      )
+      ))
     )
       return;
     const job = { id: selected, probe_id: crypto.randomUUID() };
@@ -343,12 +401,10 @@ export function McpWorkspace({
     inspection?.definition.revision === current?.heads[0]?.revision;
   return (
     <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">WORKSPACE / 04</div>
-          <h1>MCP</h1>
-          <p>同步连接定义，在各台设备配置运行环境，检查后准备 agent 注册。</p>
-        </div>
+      <PageActions>
+        <HelpTip label="MCP 仓库">
+          保存可同步的连接定义。在执行主机设置命令与凭据引用。
+        </HelpTip>
         <button
           className="primary"
           disabled={!writable || busy || checking}
@@ -356,7 +412,7 @@ export function McpWorkspace({
         >
           ＋ 新建 MCP
         </button>
-      </div>
+      </PageActions>
       {error && (
         <div className="error" role="alert">
           {error}
@@ -397,7 +453,9 @@ export function McpWorkspace({
             ))}
           {records.length === 0 && (
             <div className="empty">
-              <span>◇</span>
+              <span>
+                <Icon name="file" size={22} />
+              </span>
               <h3>连接你的工具</h3>
               <p>先创建定义，再配置这台设备的命令。不会自动运行服务。</p>
             </div>
@@ -456,9 +514,7 @@ export function McpWorkspace({
                     onChange={(e) => change("transport", e.target.value)}
                   >
                     <option value="stdio">stdio · 本机程序</option>
-                    <option value="http">
-                      HTTP · 先保存定义，连接支持待实现
-                    </option>
+                    <option value="http">HTTP · 远程服务</option>
                   </select>
                 </label>
                 {draft.transport === "stdio" ? (
@@ -489,18 +545,22 @@ export function McpWorkspace({
                     onChange={(e) => change("required_env", e.target.value)}
                   />
                 </label>
-                <label>
-                  凭据引用
-                  <textarea
-                    rows={2}
-                    placeholder="例如 keychain:work-mcp 或 env:MCP_CREDENTIAL"
-                    value={draft.credential_refs}
-                    onChange={(e) => change("credential_refs", e.target.value)}
-                  />
-                </label>
+                {draft.credential_refs && (
+                  <label>
+                    旧版凭据引用（未绑定使用位置）
+                    <textarea
+                      rows={2}
+                      placeholder="例如 keychain:work-mcp 或 env:MCP_CREDENTIAL"
+                      value={draft.credential_refs}
+                      onChange={(e) =>
+                        change("credential_refs", e.target.value)
+                      }
+                    />
+                  </label>
+                )}
                 <p className="help">
-                  这里只同步定义与引用。敏感值、本机路径和运行结果不会放入定义；凭据解析与
-                  HTTP 连接尚未实现。
+                  这里只同步定义与引用。敏感值、本机路径和运行结果不会放入定义；HTTP
+                  可安装到原生配置，连接与 OAuth 登录由 agent 处理。
                 </p>
                 {draft.heads && (
                   <p className="notice">
@@ -528,54 +588,97 @@ export function McpWorkspace({
                 disabled={busy || !admin || !writable}
               >
                 <h2>这台设备的运行环境</h2>
-                <label>
-                  可执行文件
-                  <input
-                    required
-                    placeholder="绝对路径"
-                    value={mapDraft.executable}
-                    onChange={(e) => {
-                      setMapDraft({ ...mapDraft, executable: e.target.value });
-                      setDirty(true);
-                    }}
-                  />
-                </label>
-                <label>
-                  命令参数（JSON 数组）
-                  <textarea
-                    rows={5}
-                    value={mapDraft.args}
-                    onChange={(e) => {
-                      setMapDraft({ ...mapDraft, args: e.target.value });
-                      setDirty(true);
-                    }}
-                  />
-                </label>
-                <label>
-                  运行目录（可选）
-                  <input
-                    value={mapDraft.cwd}
-                    onChange={(e) => {
-                      setMapDraft({ ...mapDraft, cwd: e.target.value });
-                      setDirty(true);
-                    }}
-                  />
-                </label>
-                <label>
-                  本机环境引用
-                  <textarea
-                    rows={3}
-                    placeholder="NAME=env:VARIABLE；不要填敏感值"
-                    value={mapDraft.env_refs}
-                    onChange={(e) => {
-                      setMapDraft({ ...mapDraft, env_refs: e.target.value });
-                      setDirty(true);
-                    }}
-                  />
-                </label>
+                {inspection?.profile.transport !== "http" && (
+                  <>
+                    <label>
+                      可执行文件
+                      <input
+                        required
+                        placeholder="绝对路径"
+                        value={mapDraft.executable}
+                        onChange={(e) => {
+                          setMapDraft({
+                            ...mapDraft,
+                            executable: e.target.value,
+                          });
+                          setDirty(true);
+                        }}
+                      />
+                    </label>
+                    <label>
+                      命令参数（JSON 数组）
+                      <textarea
+                        rows={5}
+                        value={mapDraft.args}
+                        onChange={(e) => {
+                          setMapDraft({ ...mapDraft, args: e.target.value });
+                          setDirty(true);
+                        }}
+                      />
+                    </label>
+                    <label>
+                      运行目录（可选）
+                      <input
+                        value={mapDraft.cwd}
+                        onChange={(e) => {
+                          setMapDraft({ ...mapDraft, cwd: e.target.value });
+                          setDirty(true);
+                        }}
+                      />
+                    </label>
+                    <label>
+                      本机环境引用
+                      <textarea
+                        rows={3}
+                        placeholder="NAME=env:VARIABLE；不要填敏感值"
+                        value={mapDraft.env_refs}
+                        onChange={(e) => {
+                          setMapDraft({
+                            ...mapDraft,
+                            env_refs: e.target.value,
+                          });
+                          setDirty(true);
+                        }}
+                      />
+                    </label>
+                  </>
+                )}
+                {inspection?.profile.transport === "http" && (
+                  <>
+                    <label>
+                      Bearer token 引用
+                      <input
+                        placeholder="env:MY_MCP_TOKEN"
+                        value={mapDraft.bearer_env}
+                        onChange={(e) => {
+                          setMapDraft({
+                            ...mapDraft,
+                            bearer_env: e.target.value,
+                          });
+                          setDirty(true);
+                        }}
+                      />
+                    </label>
+                    <label>
+                      HTTP header 引用
+                      <textarea
+                        placeholder="X-API-Key=env:MY_MCP_KEY"
+                        value={mapDraft.header_refs}
+                        onChange={(e) => {
+                          setMapDraft({
+                            ...mapDraft,
+                            header_refs: e.target.value,
+                          });
+                          setDirty(true);
+                        }}
+                      />
+                    </label>
+                  </>
+                )}
                 <p className="help">
-                  映射仅留在这台设备。参数不要填敏感值；保存不会执行程序。当前凭据引用解析尚未支持，填入引用会阻止注册与检查。三个注册格式暂不支持安全表示
-                  cwd，可留空或使用自己审查过的启动器。
+                  映射仅留在这台设备。参数不要填敏感值；保存不会执行程序。引用会写入原生配置，由
+                  agent 在启动时读取变量。Codex 支持 cwd；其余 agent
+                  需留空或使用自己审查过的启动器。
                 </p>
                 <div className="capability-actions">
                   <button className="primary">保存本机映射</button>
@@ -643,6 +746,11 @@ export function McpWorkspace({
                   {loading && <p className="help">正在核对定义与本机状态…</p>}
                   {inspection && (
                     <>
+                      {inspection.mapping?.native_snapshot && (
+                        <p className="notice">
+                          原生参数和认证保留在此实例的私有快照，尚未带入编辑器。原安装可以继续使用；重新保存本机映射后，需要完整补齐参数及认证引用，再到安装页更新。
+                        </p>
+                      )}
                       {inspection.adaptation.error && (
                         <p className="notice">
                           适配限制：{inspection.adaptation.error.message}
@@ -694,7 +802,10 @@ export function McpWorkspace({
                         {inspection.mapping && !inspection.mapping.cleared && (
                           <>
                             <p>
-                              <code>{inspection.mapping.executable}</code>
+                              <code>
+                                {inspection.mapping.executable ||
+                                  "HTTP 认证引用"}
+                              </code>
                             </p>
                             <pre>
                               {JSON.stringify(inspection.mapping.args, null, 2)}
@@ -745,7 +856,8 @@ export function McpWorkspace({
                               !inspection.ready ||
                               !writable ||
                               !admin ||
-                              !probes
+                              !probes ||
+                              inspection.profile.transport !== "stdio"
                             }
                             onClick={() => void probe()}
                           >
@@ -819,12 +931,17 @@ export function McpWorkspace({
                           <pre>{JSON.stringify(plan, null, 2)}</pre>
                         </details>
                       )}
+                      {inspection.profile.transport === "http" && (
+                        <p className="help">
+                          HTTP 连接检查与 OAuth 登录请在 agent 中进行。
+                        </p>
+                      )}
                       {inspection.mapping && !inspection.mapping.cleared && (
                         <button
                           disabled={!admin || !writable || !available}
-                          onClick={() => {
+                          onClick={async () => {
                             if (
-                              window.confirm(
+                              await clear.confirm(
                                 "清除这台设备的映射？同步定义会保留，后续需要重新配置。",
                               )
                             )
@@ -882,13 +999,98 @@ export function McpWorkspace({
             </>
           ) : (
             <div className="empty">
-              <span>◇</span>
+              <span>
+                <Icon name="file" size={22} />
+              </span>
               <h3>选择一个 MCP 定义</h3>
               <p>连接状态与授权状态分别核对，避免把保存记录当作已连接。</p>
             </div>
           )}
         </section>
       </div>
+      {discard.confirmation}
+      {execution.confirmation}
+      {clear.confirmation}
     </>
+  );
+}
+
+type McpProps = Parameters<typeof McpLibrary>[0] & {
+  onConfigureAgents?: () => void;
+};
+export function McpWorkspace(props: McpProps) {
+  const [tab, setTab] = useState("install"),
+    [dirty, setDirty] = useState(false),
+    [busy, setBusy] = useState(false),
+    [selection, setSelection] = useState<string | null>(null),
+    [installationSelection, setInstallationSelection] = useState<
+      McpInstallationSelection | undefined
+    >();
+  const discard = useDiscardConfirmation();
+  const reportBusy = ReactUseCallback(
+    (value: boolean) => {
+      setBusy(value);
+      props.onBusyChange?.(value);
+    },
+    [props.onBusyChange],
+  );
+  const reportDirty = ReactUseCallback(
+    (value: boolean) => {
+      setDirty(value);
+      props.onDirtyChange?.(value);
+    },
+    [props.onDirtyChange],
+  );
+  async function navigate(value: string) {
+    if (
+      busy ||
+      (dirty && !(await discard.confirm("切换将放弃未保存的 MCP 修改。")))
+    )
+      return;
+    setDirty(false);
+    props.onDirtyChange?.(false);
+    setTab(value);
+  }
+  return (
+    <ModulePage
+      className="capability-center mcp-center"
+      title="MCP"
+      help="安装页查看和管理 agent 的 MCP 配置；仓库保存可同步的连接定义，命令位置和凭据引用在执行主机配置。"
+      tabs={
+        <Tabs
+          items={[
+            { value: "install", label: "安装" },
+            { value: "library", label: "仓库" },
+          ]}
+          value={tab}
+          onChange={(value) => void navigate(value)}
+          label="MCP 页面"
+          disabled={busy}
+        />
+      }
+    >
+      <div role="tabpanel">
+        {tab === "install" ? (
+          <McpInstallations
+            {...props}
+            onBusyChange={reportBusy}
+            initialSelection={installationSelection}
+            onSelectionChange={setInstallationSelection}
+            onManage={(id) => {
+              setSelection(id);
+              setTab("library");
+            }}
+          />
+        ) : (
+          <McpLibrary
+            {...props}
+            initialSelected={selection}
+            onBusyChange={reportBusy}
+            onDirtyChange={reportDirty}
+          />
+        )}
+      </div>
+      {discard.confirmation}
+    </ModulePage>
   );
 }

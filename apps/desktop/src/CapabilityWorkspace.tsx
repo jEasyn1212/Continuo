@@ -1,152 +1,313 @@
-import { useEffect, useState } from "react";
-import { Adapter, call, Entity, Event } from "./api";
+import { remoteExecution, executionLabel } from "./api";
+import { useCallback, useEffect, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { Adapter, call, Entity } from "./api";
+import { Icon, ModulePage, PageActions, HelpTip } from "./ui";
+import { SkillScopes } from "./SkillScopes";
 import { useUnsavedChanges } from "./useUnsavedChanges";
-interface Profile {
-  capability_type: string;
-  description: string;
-  body: string;
-  version: string;
-  source_ref: string | null;
-  source_revision: string | null;
-  source_license: string | null;
-  agent_targets: string[];
-  requires: string[];
-  reviewed_digest: string | null;
-}
-interface Inspection {
-  capability: Event;
-  profile: Profile;
-  digest: string;
-  ready: boolean;
-  issues: { id: string; code: string }[];
-  resolved: Event[];
-}
-interface Draft {
-  id?: string;
-  revision?: string;
-  heads?: string[];
-  base: Record<string, unknown>;
-  name: string;
-  capability_type: string;
-  description: string;
-  body: string;
-  version: string;
-  source_ref: string;
-  source_revision: string;
-  source_license: string;
-  agent_targets: string[];
-  requires: string[];
-}
-function draftOf(event?: Event, record?: Entity): Draft {
-  const p = event?.data ?? {};
-  return {
-    id: record?.id,
-    revision: event?.revision,
-    heads: record?.conflicted ? record.heads.map((h) => h.revision) : undefined,
-    base: p,
-    name: event?.name ?? "",
-    capability_type: String(p.capability_type ?? "rule"),
-    description: String(p.description ?? ""),
-    body: String(p.body ?? ""),
-    version: String(p.version ?? "draft"),
-    source_ref: String(p.source_ref ?? ""),
-    source_revision: String(p.source_revision ?? ""),
-    source_license: String(p.source_license ?? ""),
-    agent_targets: (p.agent_targets as string[]) ?? [],
-    requires: (p.requires as string[]) ?? [],
-  };
-}
-const issueNames: Record<string, string> = {
-  body_missing: "尚未填写正文",
-  review_required: "正文或元信息尚待检查",
-  not_found: "依赖不存在",
-  capability_unavailable: "记录已删除、类型错误或存在冲突",
-  dependency_cycle: "依赖形成循环",
-  agent_incompatible: "不适用于当前 agent",
+import { useDiscardConfirmation } from "./useDiscardConfirmation";
+type PackageFile = {
+  relative: string;
+  hash: string;
+  size: number;
+  executable_bit: boolean;
 };
-export function CapabilityWorkspace({
-  writable,
-  adapters,
-  refreshSignal,
-  onChange,
-  onDirtyChange,
-}: {
+type Package = {
+  name: string;
+  description: string;
+  digest: string;
+  files: PackageFile[];
+};
+type Source = {
+  type: "local" | "github";
+  owner?: string;
+  repo?: string;
+  reference?: string;
+  directory?: string;
+  commit?: string;
+};
+type Preview = {
+  ticket: string;
+  candidates: { package: Package; source: Source }[];
+  expected_revision?: string;
+  update_id?: string;
+  changes?: { relative: string; status: string }[];
+};
+type Inspection = {
+  record: Entity;
+  package: Package;
+  source: Source;
+  directory: string;
+};
+type Version = {
+  revision: string;
+  deleted: boolean;
+  package?: Package;
+  source?: Source;
+};
+type Props = {
+  initialSelected?: string | null;
+  onConfigureAgents?: () => void;
+  onOpenWorkspaces?: () => void;
   writable: boolean;
   adapters: Adapter[];
   refreshSignal: unknown;
   onChange: () => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
-}) {
-  const [records, setRecords] = useState<Entity[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [dirty, setDirty] = useState(false);
-  const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState("all");
-  const [agent, setAgent] = useState("claude-code");
-  const [inspection, setInspection] = useState<Inspection | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [cwd, setCwd] = useState("");
-  const [plan, setPlan] = useState<unknown>(null);
-  const [deleteConfirm, setDeleteConfirm] = useState(false);
-  useUnsavedChanges(dirty, onDirtyChange);
-  const current = records.find((r) => r.id === selected);
-  const revisionKey = current?.heads.map((h) => h.revision).join(",");
-  const contextKey = records
-    .map((r) => r.heads.map((h) => h.revision).join(","))
-    .join(";");
+  admin?: boolean;
+  networkAllowed?: boolean;
+  onBusyChange?: (busy: boolean) => void;
+};
+function bytes(n: number) {
+  return n < 1024
+    ? `${n} B`
+    : n < 1048576
+      ? `${(n / 1024).toFixed(1)} KB`
+      : `${(n / 1048576).toFixed(1)} MB`;
+}
+function sourceLabel(s?: Source) {
+  return s?.type === "github" ? `${s.owner}/${s.repo}` : "本地导入";
+}
+function MarkdownPreview({ text }: { text: string }) {
+  const content = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
+  return (
+    <article className="skill-markdown">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        skipHtml
+        components={{
+          img: ({ alt }) => (
+            <span className="help">[图片：{alt || "包内资源"}]</span>
+          ),
+          a: ({ children, href }) =>
+            href?.startsWith("https://") || href?.startsWith("http://") ? (
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                {children}
+              </a>
+            ) : (
+              <span>{children}</span>
+            ),
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </article>
+  );
+}
+export function CapabilityWorkspace(props: Props) {
+  const [tab, setTab] = useState("scopes"),
+    [librarySelection, setLibrarySelection] = useState<string | null>(null),
+    [dirty, setDirty] = useState(false),
+    [busy, setBusy] = useState(false);
+  const { confirm, confirmation } = useDiscardConfirmation();
+  const reportBusy = useCallback(
+    (b: boolean) => {
+      setBusy(b);
+      props.onBusyChange?.(b);
+    },
+    [props.onBusyChange],
+  );
+  const reportDirty = useCallback(
+    (d: boolean) => {
+      setDirty(d);
+      props.onDirtyChange?.(d);
+    },
+    [props.onDirtyChange],
+  );
+  const navigation = (
+    <div
+      className="ui-tabs capability-tabs"
+      role="tablist"
+      aria-label="Skills 页面"
+    >
+      {[
+        ["scopes", "安装"],
+        ["skills", "仓库"],
+      ].map(([id, label]) => (
+        <button
+          key={id}
+          role="tab"
+          aria-selected={tab === id}
+          aria-controls={`skill-panel-${id}`}
+          disabled={busy}
+          onClick={() =>
+            void (async () => {
+              if (dirty && !(await confirm("切换将放弃未完成的内容。"))) return;
+              setDirty(false);
+              props.onDirtyChange?.(false);
+              setTab(id);
+            })()
+          }
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+  return (
+    <ModulePage
+      className="capability-center"
+      title="Skills"
+      help="管理完整 Skill 文件包。安装页查看各个 agent 和工作区的安装情况，仓库页管理来源、版本和标签。"
+      tabs={navigation}
+    >
+      <div role="tabpanel" id={`skill-panel-${tab}`}>
+        {tab === "skills" ? (
+          <SkillLibrary
+            {...props}
+            initialSelected={librarySelection}
+            onDirtyChange={reportDirty}
+            onBusyChange={reportBusy}
+          />
+        ) : (
+          <SkillScopes
+            {...props}
+            onBusyChange={reportBusy}
+            onManageSkill={(id) => {
+              setLibrarySelection(id);
+              setTab("skills");
+            }}
+          />
+        )}
+      </div>
+      {confirmation}
+    </ModulePage>
+  );
+}
+
+export function SkillLibrary({
+  initialSelected,
+  writable,
+  admin = false,
+  networkAllowed = false,
+  refreshSignal,
+  onChange,
+  onDirtyChange,
+  onBusyChange,
+}: Props) {
+  const [records, setRecords] = useState<Entity[]>([]),
+    [selected, setSelected] = useState<string | null>(initialSelected ?? null),
+    [inspection, setInspection] = useState<Inspection | null>(null);
+  const [query, setQuery] = useState(""),
+    [tagFilter, setTagFilter] = useState(""),
+    [tagDraft, setTagDraft] = useState(""),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(""),
+    [notice, setNotice] = useState("");
+  const [adding, setAdding] = useState(false),
+    [source, setSource] = useState("github"),
+    [url, setUrl] = useState(""),
+    [reference, setReference] = useState(""),
+    [directory, setDirectory] = useState(""),
+    [local, setLocal] = useState("");
+  const [preview, setPreview] = useState<Preview | null>(null),
+    [candidate, setCandidate] = useState(""),
+    [update, setUpdate] = useState<{ id: string; revision: string } | null>(
+      null,
+    );
+  const [file, setFile] = useState("SKILL.md"),
+    [content, setContent] = useState<{
+      content: string | null;
+      size: number;
+      binary_or_large: boolean;
+    } | null>(null),
+    [fileError, setFileError] = useState(""),
+    [raw, setRaw] = useState(false);
+  const [conflictRevision, setConflictRevision] = useState("");
+  const [history, setHistory] = useState<Version[] | null>(null),
+    [remove, setRemove] = useState(false);
+  const { confirm, confirmation } = useDiscardConfirmation();
+  useUnsavedChanges(
+    (adding && (!!url || !!local || !!preview)) || !!tagDraft.trim(),
+    onDirtyChange,
+  );
+  useEffect(() => {
+    onBusyChange?.(busy);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
+  const canWrite = writable && admin;
+  const selectedRecord = records.find((r) => r.id === selected);
+  const selectedRevision = selectedRecord?.heads
+    .map((h) => h.revision)
+    .join(",");
   async function load() {
-    const all = await call<{ entities: Entity[] }>("entity.list", {
+    const result = await call<{ entities: Entity[] }>("entity.list", {
       kind: "capability",
     });
-    setRecords(all.entities);
+    setRecords(result.entities.filter((r) => !!r.heads[0].data.package));
   }
   useEffect(() => {
-    let cancelled = false;
+    let stopped = false;
     void call<{ entities: Entity[] }>("entity.list", { kind: "capability" })
-      .then((all) => {
-        if (!cancelled) setRecords(all.entities);
+      .then((r) => {
+        if (!stopped)
+          setRecords(r.entities.filter((e) => !!e.heads[0].data.package));
       })
       .catch((e) => {
-        if (!cancelled) setError(String(e));
+        if (!stopped) setError(String(e));
       });
     return () => {
-      cancelled = true;
+      stopped = true;
     };
   }, [refreshSignal]);
   useEffect(() => {
-    let cancelled = false;
-    setPlan(null);
-    setDeleteConfirm(false);
-    if (!selected || !current || current.conflicted) {
-      setInspection(null);
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    void call<Inspection>("capability.inspect", {
-      id: selected,
-      target_agent: agent,
-    })
-      .then((value) => {
-        if (!cancelled) setInspection(value);
+    let stopped = false;
+    setInspection(null);
+    setHistory(null);
+    setRemove(false);
+    setConflictRevision("");
+    if (!selected || selectedRecord?.conflicted) return;
+    void call<Inspection>("skill.inspect", { id: selected })
+      .then((r) => {
+        if (!stopped) setInspection(r);
       })
       .catch((e) => {
-        if (!cancelled) {
-          setInspection(null);
-          setError(String(e));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!stopped) setError(String(e));
       });
     return () => {
-      cancelled = true;
+      stopped = true;
     };
-  }, [selected, revisionKey, agent, contextKey, refreshSignal]);
-  async function act(fn: () => Promise<void>, mutates = true) {
+  }, [selected, selectedRevision, refreshSignal]);
+  const conflictHead = selectedRecord?.conflicted
+    ? selectedRecord.heads.find((h) => h.revision === conflictRevision)
+    : undefined;
+  const pkg = adding
+    ? preview?.candidates.find((c) => c.package.digest === candidate)?.package
+    : ((conflictHead?.data.package as Package | undefined) ??
+      inspection?.package);
+  useEffect(() => {
+    let stopped = false;
+    setContent(null);
+    setFileError("");
+    if (!pkg) return;
+    const relative = pkg.files.some((f) => f.relative === file)
+      ? file
+      : "SKILL.md";
+    if (relative !== file) {
+      setFile(relative);
+      return;
+    }
+    const params =
+      preview && adding
+        ? { ticket: preview.ticket, package_digest: pkg.digest, relative }
+        : {
+            id: selected,
+            ...(conflictHead ? { revision: conflictHead.revision } : {}),
+            relative,
+          };
+    void call<typeof content & {}>("skill.read_file", params)
+      .then((r) => {
+        if (!stopped) setContent(r);
+      })
+      .catch((e) => {
+        if (!stopped) setFileError(String(e));
+      });
+    return () => {
+      stopped = true;
+    };
+  }, [pkg?.digest, preview?.ticket, adding, selected, file, conflictRevision]);
+  async function action(fn: () => Promise<void>, mutates = false) {
     setBusy(true);
     setError("");
     try {
@@ -161,610 +322,806 @@ export function CapabilityWorkspace({
       setBusy(false);
     }
   }
-  function choose(id: string | null, next: Draft | null = null) {
-    if (dirty && !window.confirm("放弃尚未保存的能力修改？")) return;
-    setSelected(id);
-    setDraft(next);
-    setDirty(false);
-    setError("");
-    if (id !== selected) setInspection(null);
-    setPlan(null);
-    setDeleteConfirm(false);
+  async function closeAdd() {
+    if (
+      (url || local || preview) &&
+      !(await confirm("关闭将放弃本次添加或更新预览，已安装的 Skill 保留。"))
+    )
+      return;
+    reset();
   }
-  function change<K extends keyof Draft>(key: K, value: Draft[K]) {
-    setDraft((d) => (d ? { ...d, [key]: value } : d));
-    setDirty(true);
+  function reset() {
+    setAdding(false);
+    setPreview(null);
+    setCandidate("");
+    setUpdate(null);
+    setUrl("");
+    setLocal("");
+    setDirectory("");
+    setReference("");
+    setFile("SKILL.md");
   }
-  async function save() {
-    if (!draft) return;
-    const data = {
-      ...draft.base,
-      capability_type: draft.capability_type,
-      description: draft.description,
-      body: draft.body,
-      version: draft.version,
-      source_ref: draft.source_ref || null,
-      source_revision: draft.source_revision || null,
-      source_license: draft.source_license || null,
-      agent_targets: draft.agent_targets,
-      requires: draft.requires,
-    };
-    const result = await call<Entity>(
-      draft.heads
-        ? "entity.resolve"
-        : draft.id
-          ? "entity.update"
-          : "entity.create",
-      draft.heads
-        ? { id: draft.id, expected_heads: draft.heads, name: draft.name, data }
-        : draft.id
-          ? {
-              id: draft.id,
-              expected_revision: draft.revision,
-              name: draft.name,
-              data,
-            }
-          : { kind: "capability", name: draft.name, data },
-    );
-    setDraft(null);
-    setDirty(false);
-    setSelected(result.id);
-    setInspection(null);
-    setPlan(null);
+  function beginLocalUpdate() {
+    reset();
+    setUpdate({
+      id: selected!,
+      revision: inspection!.record.heads[0].revision,
+    });
+    setSource("local");
+    setAdding(true);
   }
-  function toggle(field: "agent_targets" | "requires", id: string) {
-    if (draft)
-      change(
-        field,
-        draft[field].includes(id)
-          ? draft[field].filter((v) => v !== id)
-          : [...draft[field], id],
-      );
+  function acceptPreview(p: Preview) {
+    setPreview(p);
+    setCandidate(p.candidates[0]?.package.digest ?? "");
+    setFile("SKILL.md");
   }
-  const shown = records.filter(
+  const tagsOf = (r: Entity) => (r.heads[0].data.tags ?? []) as string[];
+  const allTags = [
+    ...new Map(
+      records.flatMap(tagsOf).map((t) => [t.toLocaleLowerCase(), t]),
+    ).values(),
+  ].sort((a, b) => a.localeCompare(b));
+  useEffect(() => {
+    if (
+      tagFilter.startsWith("tag:") &&
+      !records.some((r) =>
+        ((r.heads[0].data.tags ?? []) as string[]).some(
+          (t) => `tag:${t.toLocaleLowerCase()}` === tagFilter,
+        ),
+      )
+    )
+      setTagFilter("");
+  }, [records, tagFilter]);
+  const currentTags = inspection
+    ? ((inspection.record.heads[0].data.tags ?? []) as string[])
+    : [];
+  const visible = records.filter(
     (r) =>
-      (filter === "all" ||
-        (filter === "conflict"
-          ? r.conflicted
-          : r.heads.some(
-              (h) => (h.data.capability_type ?? "rule") === filter,
-            ))) &&
-      r.heads.some((h) =>
-        `${h.name} ${h.data.description ?? ""}`
-          .toLowerCase()
-          .includes(query.toLowerCase()),
-      ),
+      `${r.heads[0].name} ${r.heads[0].data.description ?? ""} ${tagsOf(r).join(" ")}`
+        .toLocaleLowerCase()
+        .includes(query.toLocaleLowerCase()) &&
+      (!tagFilter ||
+        (tagFilter === "untagged"
+          ? !tagsOf(r).length
+          : tagsOf(r).some(
+              (t) => `tag:${t.toLocaleLowerCase()}` === tagFilter,
+            ))),
   );
-  const canAct =
-    !busy &&
-    !loading &&
-    inspection?.capability.revision === current?.heads[0]?.revision;
+  async function saveTags(tags: string[]) {
+    if (!inspection) return;
+    await action(async () => {
+      await call("skill.set_tags", {
+        id: inspection.record.id,
+        expected_revision: inspection.record.heads[0].revision,
+        tags,
+      });
+      setTagDraft("");
+    }, true);
+  }
   return (
     <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">WORKSPACE / 03</div>
-          <h1>能力</h1>
-          <p>把规则和 skill 的正文、来源与版本带到不同设备和 agent。</p>
-        </div>
-        <div className="capability-actions">
-          <button
-            disabled={!writable || busy}
-            onClick={() =>
-              choose(null, { ...draftOf(), capability_type: "skill" })
-            }
-          >
-            导入文本
-          </button>
+      <PageActions>
+        <HelpTip label="Skill 仓库">
+          保存完整文件，管理来源、版本和标签。
+        </HelpTip>
+        {!adding && (
           <button
             className="primary"
-            disabled={!writable || busy}
-            onClick={() => choose(null, draftOf())}
+            disabled={!canWrite || busy}
+            onClick={() =>
+              void (async () => {
+                if (
+                  tagDraft.trim() &&
+                  !(await confirm("添加 Skill 将放弃未保存的标签。"))
+                )
+                  return;
+                setTagDraft("");
+                reset();
+                setAdding(true);
+                setNotice("");
+              })()
+            }
           >
-            ＋ 新建能力
+            ＋ 添加 Skill
           </button>
-        </div>
-      </div>
+        )}
+      </PageActions>
       {error && (
         <div className="error" role="alert">
           {error}
         </div>
       )}
-      {!writable && (
-        <div className="notice">当前为只读入口，可以检查适用性并生成计划。</div>
+      {notice && (
+        <div className="notice" role="status">
+          {notice}
+        </div>
       )}
-      <div className="entity-workspace">
+      {!canWrite && (
+        <div className="notice">
+          当前入口可预览 Skill；添加和安装管理需要本机写入及管理权限。
+        </div>
+      )}
+      <div className="entity-workspace skill-library">
         <section className="entity-list">
           <h2>
-            能力库<span>{records.length}</span>
+            仓库 <span>{records.length}</span>
           </h2>
           <input
-            className="identity-search"
-            aria-label="搜索能力"
-            placeholder="搜索名称或说明"
+            aria-label="搜索已添加的 Skill"
+            placeholder="搜索已添加的 Skill"
             value={query}
+            disabled={busy}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <label>
-            能力筛选
-            <select value={filter} onChange={(e) => setFilter(e.target.value)}>
-              <option value="all">全部</option>
-              <option value="rule">规则</option>
-              <option value="skill">Skill</option>
-              <option value="conflict">存在冲突</option>
-            </select>
-          </label>
-          {shown.length === 0 && (
+          <select
+            aria-label="标签筛选"
+            value={tagFilter}
+            disabled={busy}
+            onChange={(e) => setTagFilter(e.target.value)}
+          >
+            <option value="">全部标签</option>
+            <option value="untagged">未添加标签</option>
+            {allTags.map((tag) => (
+              <option
+                key={tag.toLocaleLowerCase()}
+                value={`tag:${tag.toLocaleLowerCase()}`}
+              >
+                {tag}
+              </option>
+            ))}
+          </select>
+          {!records.length && (
             <div className="empty">
-              <span>◇</span>
-              <h3>{records.length ? "没有匹配的能力" : "从一条规则开始"}</h3>
-              <p>填写正文、检查内容，再绑定身份或生成 agent 计划。</p>
+              <Icon name="file" size={24} />
+              <h3>带入你的第一个 Skill</h3>
+              <p>
+                添加 GitHub
+                来源，或导入本机目录、ZIP。完整文件保存在本机，并可跨设备同步。
+              </p>
             </div>
           )}
-          {shown.map((r) => (
+          {visible.map((r) => (
             <button
-              className={selected === r.id ? "entity selected" : "entity"}
-              disabled={busy}
               key={r.id}
-              onClick={() => choose(r.id)}
+              className={`entity ${selected === r.id && !adding ? "selected" : ""}`}
+              disabled={busy || adding}
+              onClick={() =>
+                void (async () => {
+                  if (
+                    selected !== r.id &&
+                    tagDraft.trim() &&
+                    !(await confirm("切换 Skill 将放弃未保存的标签。"))
+                  )
+                    return;
+                  setTagDraft("");
+                  setSelected(r.id);
+                  setFile("SKILL.md");
+                  setError("");
+                })()
+              }
             >
               <strong>{r.heads[0].name}</strong>
               <small>
                 {r.conflicted
-                  ? "需要解决冲突"
-                  : `${r.heads[0].data.capability_type === "skill" ? "Skill" : "规则"} · ${String(r.heads[0].data.version ?? "draft")}`}
+                  ? "存在并发版本"
+                  : sourceLabel(r.heads[0].data.skill_source as Source)}{" "}
+                · {String((r.heads[0].data.package as Package).files.length)}{" "}
+                个文件
               </small>
+              {!!tagsOf(r).length && (
+                <span className="skill-tags">
+                  {tagsOf(r).map((tag) => (
+                    <span className="skill-tag" key={tag}>
+                      {tag}
+                    </span>
+                  ))}
+                </span>
+              )}
             </button>
           ))}
+          {!!records.length && !visible.length && (
+            <p className="skill-list-empty">没有匹配的 Skill。</p>
+          )}
         </section>
-        <section className="detail">
-          {draft ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void act(save);
-              }}
-            >
-              <fieldset
-                className="identity-editor"
-                disabled={busy || !writable}
-              >
-                <h2>
-                  {draft.heads
-                    ? "整理冲突版本"
-                    : draft.id
-                      ? "编辑能力"
-                      : "新建或导入能力"}
-                </h2>
-                <label>
-                  能力名称
-                  <input
-                    required
-                    maxLength={200}
-                    value={draft.name}
-                    onChange={(e) => change("name", e.target.value)}
-                  />
-                </label>
-                <div className="capability-pair">
-                  <label>
-                    能力类型
-                    <select
-                      value={draft.capability_type}
-                      onChange={(e) =>
-                        change("capability_type", e.target.value)
-                      }
-                    >
-                      <option value="rule">规则</option>
-                      <option value="skill">Skill（文本）</option>
-                    </select>
-                  </label>
-                  <label>
-                    内容版本
-                    <input
-                      required
-                      maxLength={256}
-                      value={draft.version}
-                      onChange={(e) => change("version", e.target.value)}
-                    />
-                  </label>
-                </div>
-                <label>
-                  能力说明
-                  <textarea
-                    rows={2}
-                    maxLength={8192}
-                    value={draft.description}
-                    onChange={(e) => change("description", e.target.value)}
-                  />
-                </label>
-                <label>
-                  能力正文
-                  <textarea
-                    className="capability-body"
-                    rows={13}
-                    maxLength={65536}
-                    placeholder="粘贴 Markdown 规则或 SKILL.md 的文本内容"
-                    value={draft.body}
-                    onChange={(e) => change("body", e.target.value)}
-                  />
-                </label>
-                <p className="help">
-                  只保存文本。不会读取来源地址、安装目录资源或执行脚本；正文中不要包含密钥和本机绝对路径。
-                </p>
-                <label>
-                  来源引用
-                  <input
-                    placeholder="https://… 或 project:skills/example/SKILL.md"
-                    value={draft.source_ref}
-                    onChange={(e) => change("source_ref", e.target.value)}
-                  />
-                </label>
-                <div className="capability-pair">
-                  <label>
-                    来源版本或 commit
-                    <input
-                      maxLength={1024}
-                      value={draft.source_revision}
-                      onChange={(e) =>
-                        change("source_revision", e.target.value)
-                      }
-                    />
-                  </label>
-                  <label>
-                    来源许可
-                    <input
-                      maxLength={1024}
-                      placeholder="例如 MIT；以来源实际许可为准"
-                      value={draft.source_license}
-                      onChange={(e) => change("source_license", e.target.value)}
-                    />
-                  </label>
-                </div>
-                <fieldset className="binding-field">
-                  <legend>
-                    适用 agent <small>不选择表示三个均适用</small>
-                  </legend>
-                  {adapters.map((a) => (
-                    <label className="binding-choice" key={a.id}>
-                      <input
-                        type="checkbox"
-                        checked={draft.agent_targets.includes(a.id)}
-                        onChange={() => toggle("agent_targets", a.id)}
-                      />
-                      <span>{a.name}</span>
-                    </label>
-                  ))}
-                  {draft.agent_targets
-                    .filter((id) => !adapters.some((a) => a.id === id))
-                    .map((id) => (
-                      <label className="binding-choice" key={id}>
-                        <input
-                          type="checkbox"
-                          checked
-                          onChange={() => toggle("agent_targets", id)}
-                        />
-                        <span>
-                          未知 agent · {id}
-                          <small>请取消或等待产品支持后再使用</small>
-                        </span>
-                      </label>
-                    ))}
-                </fieldset>
-                <fieldset className="binding-field">
-                  <legend>依赖能力</legend>
-                  {records
-                    .filter((r) => r.id !== draft.id)
-                    .map((r) => (
-                      <label className="binding-choice" key={r.id}>
-                        <input
-                          type="checkbox"
-                          checked={draft.requires.includes(r.id)}
-                          disabled={
-                            r.conflicted && !draft.requires.includes(r.id)
-                          }
-                          onChange={() => toggle("requires", r.id)}
-                        />
-                        <span>
-                          {r.heads[0].name}
-                          <small>
-                            {r.conflicted
-                              ? "先解决冲突"
-                              : String(r.heads[0].data.version ?? "draft")}
-                          </small>
-                        </span>
-                      </label>
-                    ))}
-                  {draft.requires
-                    .filter(
-                      (id) =>
-                        !records.some((r) => r.id === id && r.id !== draft.id),
-                    )
-                    .map((id) => (
-                      <label className="binding-choice" key={id}>
-                        <input
-                          type="checkbox"
-                          checked
-                          onChange={() => toggle("requires", id)}
-                        />
-                        <span>
-                          失效依赖 · {id}
-                          <small>取消关联以修复</small>
-                        </span>
-                      </label>
-                    ))}
-                  {records.filter((r) => r.id !== draft.id).length === 0 && (
-                    <p className="help">暂无可关联能力。</p>
-                  )}
-                </fieldset>
-                {draft.heads && (
-                  <p className="notice">
-                    保存后生成引用全部冲突版本的新版本；旧正文与删除记录保留在历史中。请检查选定正文与其他版本的差异。
-                  </p>
-                )}
-                <div className="capability-actions">
-                  <button className="primary">保存能力</button>
-                  <button type="button" onClick={() => choose(selected)}>
-                    取消编辑
-                  </button>
-                </div>
-              </fieldset>
-            </form>
-          ) : current ? (
+        <section className="detail skill-detail">
+          {adding ? (
             <>
-              <div className="detail-title">
-                <h2>{current.heads[0].name}</h2>
-                <span className="pill">
-                  {current.conflicted
-                    ? "并发版本"
-                    : current.heads[0].data.capability_type === "skill"
-                      ? "Skill"
-                      : "规则"}
-                </span>
+              <div className="skill-detail-heading">
+                <div>
+                  <h2>
+                    {update ? "更新 Skill" : "添加 Skill"}{" "}
+                    <HelpTip label="Skill 来源">
+                      选择 GitHub、本机目录或 ZIP，预览完整文件包后确认保存。
+                    </HelpTip>
+                  </h2>
+                </div>
+                <button disabled={busy} onClick={() => void closeAdd()}>
+                  取消
+                </button>
               </div>
-              {current.conflicted ? (
-                <>
-                  <p className="notice">
-                    两边内容均已保留。选择一个版本作为整理起点，然后逐项检查并保存。
-                  </p>
-                  {current.heads.map((h) => (
-                    <article className="version" key={h.revision}>
-                      <small>
-                        {h.deleted
-                          ? "删除版本"
-                          : String(h.data.version ?? "draft")}{" "}
-                        · {h.revision}
-                      </small>
-                      <h3>{h.name}</h3>
-                      <pre className="capability-preview">
-                        {String(h.data.body ?? "（无正文）")}
-                      </pre>
-                      <details>
-                        <summary>全部版本字段</summary>
-                        <pre>{JSON.stringify(h.data, null, 2)}</pre>
-                      </details>
-                      <button
-                        disabled={!writable || busy}
-                        onClick={() => choose(current.id, draftOf(h, current))}
-                      >
-                        以此版本整理
-                      </button>
-                    </article>
-                  ))}
-                </>
-              ) : (
-                <>
-                  <p className="body-text">
-                    {String(current.heads[0].data.description ?? "")}
-                  </p>
-                  <div className="identity-tags">
-                    <span>
-                      版本 {String(current.heads[0].data.version ?? "draft")}
-                    </span>
-                    <span>文本上下文</span>
-                    <span>权限单独控制</span>
-                  </div>
-                  <div className="capability-source">
-                    <strong>来源与许可</strong>
-                    <p>
-                      {String(
-                        current.heads[0].data.source_ref ??
-                          "本地编写 / 来源未声明",
-                      )}
-                    </p>
-                    <small>
-                      来源版本：
-                      {String(
-                        current.heads[0].data.source_revision ?? "未声明",
-                      )}{" "}
-                      · 许可：
-                      {String(current.heads[0].data.source_license ?? "未声明")}
-                    </small>
-                    <p className="help">来源由导入者提供，尚未远端核验。</p>
-                  </div>
-                  <h3>正文</h3>
-                  <pre className="capability-preview">
-                    {String(current.heads[0].data.body ?? "尚未填写正文") ||
-                      "尚未填写正文"}
-                  </pre>
-                  <button
-                    disabled={!writable || busy}
-                    onClick={() =>
-                      choose(current.id, draftOf(current.heads[0], current))
-                    }
+              {!preview && (
+                <form
+                  className="skill-source-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void action(async () => {
+                      let p = await call<Preview>(
+                        source === "github"
+                          ? "skill.preview_github"
+                          : "skill.preview_local",
+                        source === "github"
+                          ? {
+                              url,
+                              ...(reference ? { reference } : {}),
+                              ...(directory ? { directory } : {}),
+                            }
+                          : { path: local },
+                      );
+                      if (update)
+                        p = await call<Preview>("skill.compare_preview", {
+                          id: update.id,
+                          expected_revision: update.revision,
+                          ticket: p.ticket,
+                        });
+                      acceptPreview(p);
+                    });
+                  }}
+                >
+                  <fieldset
+                    className="skill-source-fields"
+                    disabled={busy || !canWrite}
                   >
-                    编辑能力
-                  </button>
-                  <div className="identity-check">
-                    <h3>检查与应用</h3>
-                    <label>
-                      检查目标 agent
-                      <select
-                        value={agent}
-                        disabled={busy}
-                        onChange={(e) => setAgent(e.target.value)}
-                      >
-                        {adapters.map((a) => (
-                          <option key={a.id} value={a.id}>
-                            {a.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    {loading ? (
-                      <p>正在检查当前版本与依赖…</p>
-                    ) : inspection ? (
+                    <div
+                      className="ui-tabs skill-source-tabs"
+                      role="tablist"
+                      aria-label="Skill 来源"
+                    >
+                      {[
+                        ["github", "GitHub"],
+                        ["local", "本地目录 / ZIP"],
+                      ].map(([id, label]) => (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={source === id}
+                          key={id}
+                          onClick={() => setSource(id)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {source === "github" ? (
                       <>
-                        <p>
-                          {inspection.ready
-                            ? "当前正文与依赖已检查，可加入启动计划。"
-                            : "需要处理以下事项："}
-                        </p>
-                        <ul>
-                          {inspection.issues.map((i, n) => (
-                            <li key={`${i.id}-${i.code}-${n}`}>
-                              {issueNames[i.code] ?? i.code} ·{" "}
-                              {records.find((r) => r.id === i.id)?.heads[0]
-                                .name ?? i.id}
-                            </li>
-                          ))}
-                        </ul>
-                        <details>
-                          <summary>内容摘要与依赖版本</summary>
-                          <p>
-                            <code>{inspection.digest}</code>
+                        <label>
+                          GitHub 仓库
+                          <input
+                            required
+                            placeholder="https://github.com/owner/repo"
+                            value={url}
+                            onChange={(e) => setUrl(e.target.value)}
+                          />
+                        </label>
+                        <div className="capability-pair">
+                          <label>
+                            分支、标签或 commit
+                            <input
+                              placeholder="留空使用仓库默认分支"
+                              value={reference}
+                              onChange={(e) => setReference(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            仓库内目录
+                            <input
+                              placeholder="可选，例如 skills/my-skill"
+                              value={directory}
+                              onChange={(e) => setDirectory(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                        {!networkAllowed && (
+                          <p className="help">
+                            当前连接未开启网络权限，可使用本地导入。
                           </p>
-                          {inspection.resolved.map((e) => (
-                            <p key={e.entity_id}>
-                              {e.name} · {e.revision}
-                            </p>
-                          ))}
-                        </details>
-                        {inspection.issues.some(
-                          (i) =>
-                            i.id === current.id && i.code === "review_required",
-                        ) && (
-                          <>
-                            <p className="help">
-                              请先阅读正文和来源。标记只确认这一版内容，不授予工具、文件或命令执行权限。
-                            </p>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <label>
+                          {remoteExecution()
+                            ? `${executionLabel()} 上的目录或 ZIP 路径`
+                            : "本机目录或 ZIP 路径"}
+                          <input
+                            required
+                            placeholder="运行 Continuo 的设备上的绝对路径"
+                            value={local}
+                            onChange={(e) => setLocal(e.target.value)}
+                          />
+                        </label>
+                        {remoteExecution() && (
+                          <p className="help">
+                            请填写远程主机上的路径；此版本不从客户端自动上传文件。
+                          </p>
+                        )}
+                        <div className="actions">
+                          {[
+                            ["directory", "选择目录…"],
+                            ["zip", "选择 ZIP…"],
+                          ].map(([kind, label]) => (
                             <button
-                              disabled={
-                                !writable ||
-                                !canAct ||
-                                !inspection.profile.body.trim()
-                              }
+                              type="button"
+                              key={kind}
+                              disabled={remoteExecution()}
                               onClick={() =>
-                                void act(async () => {
-                                  await call("capability.review", {
-                                    id: current.id,
-                                    expected_revision:
-                                      inspection.capability.revision,
-                                    expected_digest: inspection.digest,
-                                  });
+                                void action(async () => {
+                                  const r = await call<{
+                                    path: string;
+                                    cancelled: boolean;
+                                  }>("skill.choose_source", { kind });
+                                  if (!r.cancelled) setLocal(r.path);
                                 })
                               }
                             >
-                              标记正文已检查
+                              {label}
                             </button>
-                          </>
-                        )}
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            void act(async () => {
-                              setPlan(
-                                await call("agent.prepare", {
-                                  agent,
-                                  cwd,
-                                  capability_ids: [current.id],
-                                  use_current_identity: false,
-                                }),
-                              );
-                            }, false);
-                          }}
-                        >
-                          <label>
-                            本机工作目录
-                            <input
-                              required
-                              placeholder="绝对路径"
-                              value={cwd}
-                              disabled={busy}
-                              onChange={(e) => {
-                                setCwd(e.target.value);
-                                setPlan(null);
-                              }}
-                            />
-                          </label>
-                          <button
-                            className="primary"
-                            disabled={!canAct || !inspection.ready}
-                          >
-                            生成能力启动计划
-                          </button>
-                        </form>
+                          ))}
+                        </div>
                       </>
-                    ) : (
-                      <p>检查尚未完成，请刷新状态重试。</p>
                     )}
+                    <div className="actions">
+                      <button
+                        className="primary"
+                        disabled={source === "github" && !networkAllowed}
+                      >
+                        预览来源
+                      </button>
+                    </div>
                     <p className="help">
-                      依赖先于当前能力应用。三个适配器使用各自的文本入口；此步骤只生成参数，不启动
-                      agent 或改写配置。
+                      导入完整 Skill
+                      文件，原目录保持不变。确认前可预览内容；不会执行脚本或安装依赖。
                     </p>
-                  </div>
-                  {plan != null && (
+                  </fieldset>
+                </form>
+              )}
+              {preview && (
+                <>
+                  <label>
+                    选择本次来源中的 Skill
+                    <select
+                      disabled={busy}
+                      value={candidate}
+                      onChange={(e) => {
+                        const digest = e.target.value;
+                        if (update)
+                          void action(async () => {
+                            setPreview(
+                              await call<Preview>("skill.compare_preview", {
+                                id: update.id,
+                                expected_revision: update.revision,
+                                ticket: preview.ticket,
+                                package_digest: digest,
+                              }),
+                            );
+                            setCandidate(digest);
+                            setFile("SKILL.md");
+                          });
+                        else {
+                          setCandidate(digest);
+                          setFile("SKILL.md");
+                        }
+                      }}
+                    >
+                      {preview.candidates.map((c) => (
+                        <option key={c.package.digest} value={c.package.digest}>
+                          {c.package.name} · {c.source.directory || "根目录"}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <p className="help">
+                    {sourceLabel(
+                      preview.candidates.find(
+                        (c) => c.package.digest === candidate,
+                      )?.source,
+                    )}{" "}
+                    · {pkg?.files.length} 个文件 ·{" "}
+                    {bytes(pkg?.files.reduce((n, f) => n + f.size, 0) ?? 0)}
+                  </p>
+                  {preview.changes && (
                     <details open>
-                      <summary>能力启动计划</summary>
-                      <pre>{JSON.stringify(plan, null, 2)}</pre>
+                      <summary>文件变化 · {preview.changes.length}</summary>
+                      {preview.changes.length ? (
+                        preview.changes.map((c) => (
+                          <p className="help" key={c.relative}>
+                            {
+                              (
+                                {
+                                  added: "新增",
+                                  modified: "修改",
+                                  removed: "删除",
+                                } as Record<string, string>
+                              )[c.status]
+                            }{" "}
+                            · <code>{c.relative}</code>
+                          </p>
+                        ))
+                      ) : (
+                        <p className="help">Skill 内容未变化。</p>
+                      )}
                     </details>
                   )}
-                  <div className="identity-delete">
-                    {deleteConfirm ? (
-                      <>
-                        <p>
-                          删除会同步为删除记录，已绑定身份或依赖这条能力的计划会被阻止。
-                        </p>
-                        <button
-                          className="danger"
-                          disabled={!writable || busy}
-                          onClick={() =>
-                            void act(async () => {
-                              await call("entity.delete", {
-                                id: current.id,
-                                expected_revision: current.heads[0].revision,
-                              });
-                              choose(null);
-                            })
-                          }
-                        >
-                          确认删除能力
-                        </button>
-                        <button onClick={() => setDeleteConfirm(false)}>
-                          取消
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        className="danger"
-                        disabled={!writable || busy}
-                        onClick={() => setDeleteConfirm(true)}
-                      >
-                        删除能力
-                      </button>
-                    )}
+                  <div className="actions">
+                    <button
+                      className="primary"
+                      disabled={
+                        busy ||
+                        !canWrite ||
+                        !candidate ||
+                        preview.changes?.length === 0
+                      }
+                      onClick={() =>
+                        void action(async () => {
+                          const r = await call<Entity>("skill.import", {
+                            ticket: preview.ticket,
+                            package_digest: candidate,
+                            confirm_import: true,
+                            ...(update
+                              ? {
+                                  id: update.id,
+                                  expected_revision: update.revision,
+                                }
+                              : {}),
+                          });
+                          reset();
+                          setSelected(r.id);
+                          setNotice(
+                            update
+                              ? "新版本已保存。已应用目标请重新应用配置；工作区请重新生成。"
+                              : "完整 Skill 已保存，可在身份、预设或工作区中关联使用。",
+                          );
+                        }, true)
+                      }
+                    >
+                      {update ? "确认更新" : "确认添加"}
+                    </button>
+                    <button
+                      disabled={busy}
+                      onClick={() => {
+                        setPreview(null);
+                        setCandidate("");
+                      }}
+                    >
+                      重新选择来源
+                    </button>
                   </div>
                 </>
               )}
             </>
+          ) : selectedRecord?.conflicted ? (
+            <>
+              <h2>需要整理并发版本</h2>
+              <p className="help">
+                各版本的完整包均保留。选择并预览要使用的版本；确认后创建一个合并版本，引用全部当前版本。
+              </p>
+              <label>
+                选择冲突版本
+                <select
+                  disabled={busy}
+                  value={conflictRevision}
+                  onChange={(e) => {
+                    setConflictRevision(e.target.value);
+                    setFile("SKILL.md");
+                  }}
+                >
+                  <option value="">请选择…</option>
+                  {selectedRecord.heads.map((h) => (
+                    <option key={h.revision} value={h.revision}>
+                      {(h.data.package as Package)?.digest.slice(0, 12)} ·{" "}
+                      {sourceLabel(h.data.skill_source as Source)}
+                      {h.deleted ? " · 已删除" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="primary"
+                disabled={busy || !canWrite || !conflictHead}
+                onClick={() =>
+                  void action(async () => {
+                    await call("entity.resolve", {
+                      id: selected,
+                      expected_heads: selectedRecord.heads.map(
+                        (h) => h.revision,
+                      ),
+                      name: conflictHead!.name,
+                      data: conflictHead!.data,
+                      deleted: conflictHead!.deleted,
+                    });
+                    setConflictRevision("");
+                    setNotice("并发版本已明确整理，完整历史仍保留。");
+                  }, true)
+                }
+              >
+                确认使用所选版本
+              </button>
+            </>
+          ) : inspection ? (
+            <>
+              <div className="skill-detail-heading">
+                <div>
+                  <h2>{inspection.package.name}</h2>
+                  <p className="help">{inspection.package.description}</p>
+                </div>
+                <span className="status">只读预览</span>
+              </div>
+              <div className="skill-provenance">
+                <span>{sourceLabel(inspection.source)}</span>
+                <code>
+                  {inspection.source?.commit?.slice(0, 12) ||
+                    inspection.package.digest.slice(0, 12)}
+                </code>
+                <span>{inspection.package.files.length} 个文件</span>
+                <span>
+                  {bytes(
+                    inspection.package.files.reduce((n, f) => n + f.size, 0),
+                  )}
+                </span>
+              </div>
+              <section className="skill-tag-editor" aria-label="Skill 标签">
+                <div className="skill-tag-heading">
+                  <h3>标签</h3>
+                  <span>仅用于分类，不改变原文件</span>
+                </div>
+                <div className="skill-tags">
+                  {currentTags.map((tag) => (
+                    <span className="skill-tag" key={tag}>
+                      {tag}
+                      <button
+                        type="button"
+                        aria-label={`移除标签 ${tag}`}
+                        disabled={busy || !writable}
+                        onClick={() =>
+                          void saveTags(currentTags.filter((t) => t !== tag))
+                        }
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                  {!currentTags.length && (
+                    <span className="help">还没有标签</span>
+                  )}
+                </div>
+                {writable && (
+                  <form
+                    className="skill-tag-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (tagDraft.trim())
+                        void saveTags([...currentTags, tagDraft.trim()]);
+                    }}
+                  >
+                    <input
+                      aria-label="添加标签"
+                      placeholder="输入标签，按 Enter 添加"
+                      value={tagDraft}
+                      maxLength={32}
+                      list="skill-existing-tags"
+                      disabled={busy || currentTags.length >= 32}
+                      onChange={(e) => setTagDraft(e.target.value)}
+                    />
+                    <datalist id="skill-existing-tags">
+                      {allTags.map((tag) => (
+                        <option key={tag} value={tag} />
+                      ))}
+                    </datalist>
+                    <button
+                      type="submit"
+                      className="secondary"
+                      disabled={
+                        busy || !tagDraft.trim() || currentTags.length >= 32
+                      }
+                    >
+                      添加标签
+                    </button>
+                  </form>
+                )}
+              </section>
+              <div className="actions">
+                <button
+                  disabled={
+                    busy ||
+                    !canWrite ||
+                    (inspection.source?.type === "github" && !networkAllowed)
+                  }
+                  onClick={() =>
+                    inspection.source?.type === "github"
+                      ? void action(async () => {
+                          const p = await call<Preview>(
+                            "skill.update_preview",
+                            { id: selected },
+                          );
+                          if (
+                            p.expected_revision !==
+                            inspection.record.heads[0].revision
+                          )
+                            throw new Error(
+                              "Skill 已变化，请刷新后再检查更新。",
+                            );
+                          setUpdate({
+                            id: selected!,
+                            revision: p.expected_revision,
+                          });
+                          setAdding(true);
+                          acceptPreview(p);
+                        })
+                      : beginLocalUpdate()
+                  }
+                >
+                  {inspection.source?.type === "github"
+                    ? "检查更新"
+                    : "导入新版本"}
+                </button>
+                <button
+                  disabled={busy}
+                  onClick={() =>
+                    void action(async () =>
+                      setHistory(
+                        (
+                          await call<{ versions: Version[] }>(
+                            "skill.versions",
+                            { id: selected },
+                          )
+                        ).versions,
+                      ),
+                    )
+                  }
+                >
+                  版本记录
+                </button>
+                <button
+                  disabled={busy || !canWrite}
+                  onClick={() => setRemove(true)}
+                >
+                  移除
+                </button>
+              </div>
+              {remove && (
+                <div className="notice">
+                  <p>
+                    从仓库移除这个
+                    Skill？历史保留。身份和预设的关联需要调整，现有投递请重新应用配置。
+                  </p>
+                  <div className="actions">
+                    <button
+                      className="danger"
+                      disabled={busy}
+                      onClick={() =>
+                        void action(async () => {
+                          await call("entity.delete", {
+                            id: selected,
+                            expected_revision:
+                              inspection.record.heads[0].revision,
+                          });
+                          setSelected(null);
+                          setTagDraft("");
+                          setRemove(false);
+                        }, true)
+                      }
+                    >
+                      确认移除
+                    </button>
+                    <button disabled={busy} onClick={() => setRemove(false)}>
+                      保留
+                    </button>
+                  </div>
+                </div>
+              )}
+              {history && (
+                <details open>
+                  <summary>已保存版本</summary>
+                  {history
+                    .filter((v) => v.package && !v.deleted)
+                    .map((v) => (
+                      <div className="skill-version" key={v.revision}>
+                        <code>{v.package!.digest.slice(0, 12)}</code>
+                        <small>{sourceLabel(v.source)}</small>
+                        <button
+                          disabled={
+                            busy ||
+                            !canWrite ||
+                            v.package!.digest === inspection.package.digest
+                          }
+                          onClick={() =>
+                            void action(async () => {
+                              await call("skill.restore_version", {
+                                id: selected,
+                                expected_revision:
+                                  inspection.record.heads[0].revision,
+                                revision: v.revision,
+                              });
+                              setNotice(
+                                "所选历史包已成为一个新版本。原历史保留，请重新应用目标配置。",
+                              );
+                            }, true)
+                          }
+                        >
+                          使用此版本
+                        </button>
+                      </div>
+                    ))}
+                </details>
+              )}
+              <p className="help">
+                在身份、预设或工作区中选择此 Skill，然后应用到对应
+                agent/profile。原生目录连接到完整包；是否在当前会话重新加载由
+                agent 决定。
+              </p>
+              <details>
+                <summary>本机文件位置</summary>
+                <code className="skill-path">{inspection.directory}</code>
+                <p className="help">
+                  这是校验后的版本副本。请在原项目中维护 Skill，再导入新版本。
+                </p>
+              </details>
+            </>
           ) : (
-            <div className="empty">
-              <span>◇</span>
-              <h3>选择一条能力</h3>
-              <p>正文与因果版本保存在本机，配置加密同步后可以带到其他设备。</p>
+            !adding && (
+              <div className="empty">
+                <Icon name="file" size={26} />
+                <h3>{selected ? "正在读取完整包…" : "选择一个 Skill"}</h3>
+                <p>预览原文件、查看来源和版本，再组合到你的工作方式中。</p>
+              </div>
+            )
+          )}
+          {pkg && (
+            <div className="skill-files">
+              <aside aria-label="Skill 文件树">
+                {pkg.files.map((f) => (
+                  <button
+                    disabled={busy}
+                    key={f.relative}
+                    className={file === f.relative ? "selected" : ""}
+                    onClick={() => {
+                      setFile(f.relative);
+                      setRaw(false);
+                    }}
+                  >
+                    <Icon name="file" size={13} />
+                    <span>{f.relative}</span>
+                    <small>{bytes(f.size)}</small>
+                  </button>
+                ))}
+              </aside>
+              <section aria-label="Skill 文件预览">
+                <div className="skill-preview-heading">
+                  <code>{file}</code>
+                  {file.endsWith(".md") && (
+                    <button disabled={!content} onClick={() => setRaw(!raw)}>
+                      {raw ? "预览 Markdown" : "查看原文"}
+                    </button>
+                  )}
+                </div>
+                {fileError ? (
+                  <p role="alert">{fileError}</p>
+                ) : !content ? (
+                  <p className="help">正在读取…</p>
+                ) : content.content === null ? (
+                  <p className="help">
+                    此文件为二进制或超过预览大小限制；原文件已完整保存。
+                  </p>
+                ) : file.endsWith(".md") && !raw ? (
+                  <MarkdownPreview text={content.content} />
+                ) : (
+                  <pre className="skill-source">{content.content}</pre>
+                )}
+              </section>
             </div>
           )}
         </section>
       </div>
+      {confirmation}
     </>
   );
 }

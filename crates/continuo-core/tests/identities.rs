@@ -83,7 +83,7 @@ fn identity_profiles_bind_real_records_and_drive_all_adapter_plans() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w.as_str().unwrap().contains("not installed")));
+            .any(|w| w.as_str().unwrap().contains("does not install")));
     }
     let neutral = s
         .call(

@@ -236,6 +236,7 @@ pub fn apply(
         || current.heads[0].deleted
         || current.heads[0].revision != proposed["definition_revision"]
         || mcp::mapping(store, id)?
+            .filter(|m| !m.cleared)
             .map(|m| json!(m.revision))
             .unwrap_or(Value::Null)
             != proposed["mapping_revision"]
@@ -291,7 +292,10 @@ pub fn apply(
         action: "apply".into(),
         definition_id: id.into(),
         definition_revision: proposed["definition_revision"].as_str().unwrap().into(),
-        mapping_revision: proposed["mapping_revision"].as_str().unwrap().into(),
+        mapping_revision: proposed["mapping_revision"]
+            .as_str()
+            .unwrap_or("none")
+            .into(),
         relative_path: file["relative_path"].as_str().unwrap().into(),
         content_digest: digest(file["content"].as_str().unwrap().as_bytes()),
         environment_roots: serde_json::from_value(file["environment_roots"].clone())?,
@@ -377,7 +381,7 @@ pub fn launch_plan(
         mcp::prepare_in_snapshot(store, &current.definition_id, None, adapter)?
     };
     if source["definition_revision"] != current.definition_revision
-        || source["mapping_revision"] != current.mapping_revision
+        || source["mapping_revision"].as_str().unwrap_or("none") != current.mapping_revision
     {
         return Err(Error::new(
             "deployment_source_changed",

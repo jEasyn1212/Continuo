@@ -1,0 +1,25 @@
+{
+  "repository": "https://github.com/farion1231/cc-switch",
+  "commit": "2db86e94da13365caae55bb08d09295e31500d21",
+  "license": "MIT",
+  "additional_svg_credit": {
+    "project": "LobeHub Icons",
+    "license": "MIT",
+    "license_url": "https://github.com/lobehub/lobe-icons/blob/master/LICENSE"
+  },
+  "files": {
+    "claude-code.svg": {
+      "source": "src/icons/extracted/claude.svg",
+      "sha256": "a3101f3047a119aa11825ad9369510f0c472428c8c52d420e31bc62db44a8364"
+    },
+    "codex.svg": {
+      "source": "src/icons/extracted/openai.svg",
+      "sha256": "f3cf560e84bd85915e32b887cb2abd323529be62d8b4001d2f778669b77eda35"
+    },
+    "hermes.png": {
+      "source": "src/icons/extracted/hermes.png",
+      "sha256": "8cf371872844d07db84bc2831c4c80e6ebc7b65e448930e034ce1fde17f4bc7e"
+    }
+  },
+  "brand_marks": "Used to identify third-party agent software; respective owners retain their marks."
+}

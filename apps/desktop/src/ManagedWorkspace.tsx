@@ -1,3 +1,4 @@
+import { PageTitle, HelpTip } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import { Adapter, call, desktopAvailable, Entity } from "./api";
 import { useUnsavedChanges } from "./useUnsavedChanges";
@@ -133,12 +134,6 @@ export function ManagedWorkspace({
     canStart = canWrite && (executionAllowed || desktopAvailable);
   return (
     <div className="managed-workspace">
-      <div className="section-heading">
-        <div>
-          <h1>受管配置与运行</h1>
-          <p>预览生成文件，保留版本，再验证本机进程生命周期。</p>
-        </div>
-      </div>
       <div className="notice">
         <strong>当前只运行 Continuo 自带模拟程序</strong>
         <p>

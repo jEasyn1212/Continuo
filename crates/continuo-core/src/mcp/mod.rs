@@ -1,5 +1,7 @@
 //! Portable MCP definitions and device-local mappings. Connection checks never call tools.
+pub mod install;
 mod probe;
+pub mod scope;
 use crate::{adapters::AgentAdapter, model::Event, store::Store, Error, Result};
 use fs2::FileExt;
 use rusqlite::{Transaction, TransactionBehavior};
@@ -51,6 +53,13 @@ impl Profile {
             "cwd",
             "env",
             "env_refs",
+            "headers",
+            "http_headers",
+            "header_refs",
+            "bearer_env",
+            "bearer_token",
+            "token",
+            "password",
             "mapping",
             "connection",
             "probe_result",
@@ -81,6 +90,14 @@ impl Profile {
             || p.endpoint
                 .as_ref()
                 .is_some_and(|s| !crate::task::reference(s) || !s.starts_with("https://"))
+            || p.endpoint.as_ref().is_some_and(|s| {
+                url::Url::parse(s).map_or(true, |u| {
+                    !u.username().is_empty()
+                        || u.password().is_some()
+                        || u.query().is_some()
+                        || u.fragment().is_some()
+                })
+            })
             || p.required_env.len() > 64
             || p.required_env
                 .iter()
@@ -111,11 +128,15 @@ pub struct Mapping {
     pub args: Vec<String>,
     pub cwd: Option<String>,
     pub env_refs: BTreeMap<String, String>,
+    pub header_refs: BTreeMap<String, String>,
+    pub bearer_env: Option<String>,
+    /// Imported native argv/auth stays in the private ownership snapshot, not public mapping interfaces.
+    pub native_snapshot: bool,
 }
 impl Mapping {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, transport: &str) -> Result<()> {
         if serde_json::to_vec(self)?.len() > 65536
-            || !Path::new(&self.executable).is_absolute()
+            || (transport == "stdio" && !Path::new(&self.executable).is_absolute())
             || self.executable.len() > 8192
             || self.executable.contains('\0')
             || self.args.len() > 128
@@ -124,6 +145,28 @@ impl Mapping {
                 .cwd
                 .as_ref()
                 .is_some_and(|p| !Path::new(p).is_absolute() || p.len() > 8192 || p.contains('\0'))
+            || (transport == "http"
+                && (!self.executable.is_empty()
+                    || !self.args.is_empty()
+                    || self.cwd.is_some()
+                    || !self.env_refs.is_empty()))
+            || (transport == "stdio" && (!self.header_refs.is_empty() || self.bearer_env.is_some()))
+            || self.header_refs.len() > 32
+            || self.header_refs.iter().any(|(k, v)| {
+                k.is_empty()
+                    || k.len() > 128
+                    || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    || !v.strip_prefix("env:").is_some_and(env_name)
+            })
+            || self
+                .bearer_env
+                .as_ref()
+                .is_some_and(|v| !v.strip_prefix("env:").is_some_and(env_name))
+            || (self.bearer_env.is_some()
+                && self
+                    .header_refs
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization")))
             || self.env_refs.len() > 64
             || self
                 .env_refs
@@ -164,13 +207,24 @@ fn state(store: &Store, id: &str) -> Result<Value> {
         .transpose()?
         .unwrap_or(json!({"state":"not_checked"})))
 }
-fn issues(profile: &Profile, map: Option<&Mapping>) -> Vec<Value> {
+pub(crate) fn issues(profile: &Profile, map: Option<&Mapping>) -> Vec<Value> {
     let mut out = vec![];
+    if map.is_some_and(|m| m.native_snapshot && !m.cleared) {
+        out.push(json!({"code":"native_snapshot_mapping"}));
+    }
     if profile.server_key.is_empty() {
         out.push(json!({"code":"server_key_missing"}));
     }
-    if profile.transport != "stdio" {
-        out.push(json!({"code":"transport_unsupported"}));
+    if map.is_some_and(|m| !m.cleared && m.validate(&profile.transport).is_err()) {
+        out.push(json!({"code":"mapping_transport_mismatch"}));
+    }
+    if profile.transport == "http" {
+        if profile.endpoint.is_none() {
+            out.push(json!({"code":"endpoint_missing"}));
+        }
+        if !profile.credential_refs.is_empty() {
+            out.push(json!({"code":"credential_resolution_pending"}));
+        }
         return out;
     }
     match map {
@@ -200,7 +254,7 @@ fn issues(profile: &Profile, map: Option<&Mapping>) -> Vec<Value> {
                     out.push(json!({"code":"env_reference_missing","name":name}));
                 }
             }
-            if !m.env_refs.is_empty() || !profile.credential_refs.is_empty() {
+            if !profile.credential_refs.is_empty() {
                 out.push(json!({"code":"credential_resolution_pending"}));
             }
         }
@@ -229,24 +283,13 @@ pub fn inspect(store: &Store, id: &str, adapter: &dyn AgentAdapter, probes: bool
             }
         }
     }
-    let adaptation = if p.transport == "stdio" {
-        match adapter.prepare_mcp(
-            &p.server_key,
-            m.as_ref()
-                .map(|m| m.executable.as_str())
-                .unwrap_or("/device-local-placeholder"),
-            m.as_ref().map(|m| m.args.as_slice()).unwrap_or(&[]),
-            m.as_ref().and_then(|m| m.cwd.as_deref()),
-        ) {
-            Ok(_) => {
-                json!({"supported":true,"target_agent":adapter.descriptor().id,"runtime_verified":false})
-            }
-            Err(e) => {
-                json!({"supported":false,"target_agent":adapter.descriptor().id,"error":e,"runtime_verified":false})
-            }
+    let adaptation = match adapter.mcp_entry(&p, m.as_ref().filter(|m| !m.cleared)) {
+        Ok(_) => {
+            json!({"supported":true,"target_agent":adapter.descriptor().id,"runtime_verified":false})
         }
-    } else {
-        json!({"supported":false,"target_agent":adapter.descriptor().id,"runtime_verified":false})
+        Err(e) => {
+            json!({"supported":false,"target_agent":adapter.descriptor().id,"error":e,"runtime_verified":false})
+        }
     };
     let out = json!({"definition":e,"profile":p,"mapping":m,"mapping_scope":"device","device_id":store.device_id()?,"issues":checks,"ready":checks.is_empty(),"adaptation":adaptation,"connection":connection,"authorization":{"probes_enabled":probes,"per_request_confirmation_required":true,"tools_invocation_allowed":false,"persistent_permissions_granted":false}});
     tx.commit()?;
@@ -262,7 +305,9 @@ pub fn map(
     let mut new: Mapping = serde_json::from_value(data)
         .map_err(|_| Error::new("invalid_mcp_mapping", "Invalid mapping field types"))?;
     new.cleared = false;
-    new.validate()?;
+    new.native_snapshot = false;
+    let profile = Profile::parse(&live(store, id)?.data)?;
+    new.validate(&profile.transport)?;
     let tx = Transaction::new_unchecked(&store.conn, TransactionBehavior::Immediate)?;
     let e = live(store, id)?;
     if e.revision != expected
@@ -335,10 +380,9 @@ pub(crate) fn prepare_in_snapshot(
         )
         .details(json!({"issues":checks})));
     }
-    let m = m.unwrap();
-    let registration =
-        adapter.prepare_mcp(&p.server_key, &m.executable, &m.args, m.cwd.as_deref())?;
-    let out = json!({"id":id,"definition_revision":e.revision,"mapping_revision":m.revision,"scope":"device","target_agent":adapter.descriptor().id,"registration":registration,"config_written":false,"executed":false,"connection_verified":false,"permissions_granted":false});
+    let m = m.filter(|m| !m.cleared);
+    let registration = adapter.prepare_mcp_profile(&p, m.as_ref())?;
+    let out = json!({"id":id,"definition_revision":e.revision,"mapping_revision":m.as_ref().map(|m|&m.revision),"scope":"device","target_agent":adapter.descriptor().id,"registration":registration,"config_written":false,"executed":false,"connection_verified":false,"permissions_granted":false});
     Ok(out)
 }
 pub fn cancel(store: &Store, id: &str, probe_id: &str) -> Result<Value> {
@@ -396,6 +440,12 @@ pub fn check(
         return Err(Error::new(
             "mcp_mapping_conflict",
             "Definition or mapping changed before confirmation",
+        ));
+    }
+    if p.transport != "stdio" {
+        return Err(Error::new(
+            "mcp_probe_transport_unsupported",
+            "HTTP health checks and OAuth are handled by the native agent",
         ));
     }
     let checks = issues(&p, m.as_ref());

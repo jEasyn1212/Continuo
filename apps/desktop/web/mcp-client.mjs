@@ -20,7 +20,7 @@ export async function connectCore({
     throw new Error(
       "--allow-managed-processes requires --allow-writes and --allow-admin",
     );
-  const args = dataDir ? ["--data-dir", dataDir, "mcp"] : ["mcp"];
+  const args = dataDir ? ["--data-dir", dataDir, "bridge"] : ["bridge"];
   if (writes) args.push("--allow-writes");
   if (sync) args.push("--allow-sync");
   if (admin) args.push("--allow-admin");
@@ -94,13 +94,29 @@ export async function connectCore({
       JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) +
         "\n",
     );
-    const { tools } = await request("tools/list");
-    const enabled = new Set(tools.map((tool) => tool.name));
-    return {
+    let { tools } = await request("tools/list");
+    let enabled = new Set(tools.map((tool) => tool.name));
+    const client = {
       info,
       tools,
       health: () => request("ping"),
-      async call(method, params) {
+      async control(action, params = {}) {
+        const result = await request("tools/call", {
+          name: "continuo_connection_control",
+          arguments: { action, params },
+        });
+        const envelope = result.structuredContent;
+        if (!envelope || typeof envelope.ok !== "boolean")
+          throw new Error("Invalid connection control response");
+        if (envelope.ok && ["select", "reconnect"].includes(action)) {
+          const catalog = await request("tools/list");
+          tools = catalog.tools;
+          enabled = new Set(tools.map((t) => t.name));
+          client.tools = tools;
+        }
+        return envelope;
+      },
+      async call(method, params, epoch) {
         const name = `continuo_${method.replaceAll(".", "_")}`;
         if (!enabled.has(name))
           return {
@@ -111,7 +127,11 @@ export async function connectCore({
               message: "Operation is not enabled for this Web instance",
             },
           };
-        const result = await request("tools/call", { name, arguments: params });
+        const result = await request("tools/call", {
+          name,
+          arguments: params,
+          ...(epoch ? { _meta: { execution_epoch: epoch } } : {}),
+        });
         if (
           !result.structuredContent ||
           typeof result.structuredContent.ok !== "boolean"
@@ -134,6 +154,7 @@ export async function connectCore({
         });
       },
     };
+    return client;
   } catch (error) {
     fail();
     throw error;

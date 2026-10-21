@@ -153,6 +153,18 @@ pub(super) fn run(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for (name, reference) in &mapping.env_refs {
+        let variable = reference.strip_prefix("env:").ok_or_else(|| {
+            Error::new("mcp_environment_missing", "Invalid environment reference")
+        })?;
+        let value = std::env::var_os(variable).ok_or_else(|| {
+            Error::new(
+                "mcp_environment_missing",
+                "An explicitly referenced environment variable is not available to this service",
+            )
+        })?;
+        command.env(name, value);
+    }
     if let Some(cwd) = &mapping.cwd {
         command.current_dir(cwd);
     }

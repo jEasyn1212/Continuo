@@ -1,3 +1,4 @@
+mod bridge;
 mod mcp;
 
 use continuo_core::{
@@ -19,7 +20,7 @@ fn main() {
     }
     let result = run();
     if let Err(error) = result {
-        if std::env::args().any(|a| a == "mcp") {
+        if std::env::args().any(|a| a == "mcp" || a == "bridge") {
             eprintln!("{}", envelope(Err(error)));
         } else {
             println!("{}", envelope(Err(error)));
@@ -30,7 +31,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Continuo {}\n\ncontinuo [--data-dir PATH] status|agents|describe\ncontinuo [--data-dir PATH] call METHOD [--input FILE|-] [--allow-sync] [--allow-mcp-probes] [--allow-managed-processes]\ncontinuo [--data-dir PATH] mcp [--allow-writes] [--allow-sync] [--allow-admin] [--allow-mcp-probes] [--allow-managed-processes]\n\nInput is a JSON object; omitted input defaults to {{}}. All API responses are JSON.\nMCP defaults to read-only; --allow-sync and --allow-admin require --allow-writes.\nSecrets and existing agent configurations are not imported.", env!("CARGO_PKG_VERSION"));
+        println!("Continuo {}\n\ncontinuo [--data-dir PATH] status|agents|describe\ncontinuo [--data-dir PATH] call METHOD [--input FILE|-] [--allow-sync] [--allow-mcp-probes] [--allow-managed-processes]\ncontinuo [--data-dir PATH] connection status|probe|save|select|reconnect|remove [--input FILE|-]\ncontinuo [--data-dir PATH] bridge [--allow-writes] [--allow-admin]\ncontinuo [--data-dir PATH] call METHOD --connection ID|selected [--input FILE|-]\ncontinuo [--data-dir PATH] mcp [--allow-writes] [--allow-sync] [--allow-admin] [--allow-mcp-probes] [--allow-managed-processes]\n\nInput is a JSON object; omitted input defaults to {{}}. All API responses are JSON.\nMCP defaults to read-only; --allow-sync and --allow-admin require --allow-writes.\nSecrets and existing agent configurations are not imported.", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     let data_dir = take_value(&mut args, "--data-dir")?
@@ -41,6 +42,7 @@ fn run() -> Result<()> {
     let admin = take_flag(&mut args, "--allow-admin");
     let probes = take_flag(&mut args, "--allow-mcp-probes");
     let processes = take_flag(&mut args, "--allow-managed-processes");
+    let connection = take_value(&mut args, "--connection")?;
     let input = take_value(&mut args, "--input")?;
     let command = args.first().map(String::as_str).unwrap_or("");
     if command == "describe" {
@@ -53,37 +55,42 @@ fn run() -> Result<()> {
         println!("{}", envelope(Ok(json!({"operations":operations()}))));
         return Ok(());
     }
-    if !matches!(command, "status" | "agents" | "call" | "mcp") {
+    if !matches!(
+        command,
+        "status" | "agents" | "call" | "mcp" | "bridge" | "connection"
+    ) {
         return Err(Error::new("usage", "Unknown command; use --help"));
     }
-    if (command == "call" && args.len() != 2) || (command != "call" && args.len() != 1) {
+    if (matches!(command, "call" | "connection") && args.len() != 2)
+        || (!matches!(command, "call" | "connection") && args.len() != 1)
+    {
         return Err(Error::new("usage", "Unexpected command arguments"));
     }
-    if command == "mcp" && input.is_some() {
+    if matches!(command, "mcp" | "bridge") && input.is_some() {
         return Err(Error::new(
             "usage",
             "MCP owns stdin; --input is not supported",
         ));
     }
-    if command == "mcp" && sync && !writes {
+    if matches!(command, "mcp" | "bridge") && sync && !writes {
         return Err(Error::new(
             "usage",
             "MCP synchronization requires --allow-writes and --allow-sync",
         ));
     }
-    if command == "mcp" && admin && !writes {
+    if matches!(command, "mcp" | "bridge") && admin && !writes {
         return Err(Error::new(
             "usage",
             "MCP administration requires --allow-writes and --allow-admin",
         ));
     }
-    if probes && command == "mcp" && (!writes || !admin) {
+    if probes && matches!(command, "mcp" | "bridge") && (!writes || !admin) {
         return Err(Error::new(
             "usage",
             "--allow-mcp-probes requires --allow-writes and --allow-admin",
         ));
     }
-    if processes && command == "mcp" && (!writes || !admin) {
+    if processes && matches!(command, "mcp" | "bridge") && (!writes || !admin) {
         return Err(Error::new(
             "usage",
             "--allow-managed-processes requires --allow-writes and --allow-admin",
@@ -93,7 +100,7 @@ fn run() -> Result<()> {
         Some(path) => path,
         None => continuo_core::default_data_dir()?,
     };
-    let policy = if command == "mcp" {
+    let policy = if matches!(command, "mcp" | "bridge") {
         Policy {
             writes,
             sync,
@@ -109,10 +116,19 @@ fn run() -> Result<()> {
             ..Policy::local_user()
         }
     };
+    if command == "bridge" || (command == "mcp" && connection.is_some()) {
+        return bridge::serve(continuo_client::Manager::open_for(
+            &path,
+            policy,
+            false,
+            connection.as_deref(),
+        )?);
+    }
     let service = Service::open(&path, policy)?.with_simulator(std::env::current_exe()?);
     if command == "mcp" {
         return mcp::serve(&service);
     }
+
     let params = match input {
         Some(path) => {
             let mut data = String::new();
@@ -137,7 +153,15 @@ fn run() -> Result<()> {
         "agents" => "agent.list",
         _ => &args[1],
     };
-    let result = service.call(method, params);
+    let result = if command == "connection" {
+        continuo_client::Manager::open(&path, policy, false)?.control(&args[1], params)
+    } else if let Some(id) = connection.as_deref() {
+        let manager = continuo_client::Manager::open_for(&path, policy, false, Some(id))?;
+        let info = manager.status()?;
+        manager.call(method, params, info["execution"]["epoch"].as_str())
+    } else {
+        service.call(method, params)
+    };
     let failed = result.is_err();
     println!("{}", envelope(result));
     if failed {

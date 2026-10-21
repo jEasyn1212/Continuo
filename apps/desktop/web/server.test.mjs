@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, mkdir, symlink, rm } from "node:fs/promises";
+import {
+  mkdtemp,
+  writeFile,
+  readFile,
+  lstat,
+  readlink,
+  realpath,
+  mkdir,
+  symlink,
+  rm,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
@@ -13,7 +23,9 @@ const binary = fileURLToPath(
   new URL("../../../target/debug/continuo", import.meta.url),
 );
 async function fixture(t, permissions) {
-  const dir = await mkdtemp(path.join(tmpdir(), "continuo-web-"));
+  const dir = await realpath(
+    await mkdtemp(path.join(tmpdir(), "continuo-web-")),
+  );
   const assets = path.join(dir, "assets");
   await mkdir(assets);
   await writeFile(
@@ -210,8 +222,9 @@ test("production HTML and its compiled assets are served independently of Tauri"
   const page = await fetch(server.url);
   const html = await page.text();
   assert.equal(page.status, 200);
-  assert.match(html, /Continuo · App \/ Web/);
-  assert.match(html, /npm run web/);
+  assert.match(html, /<title>Continuo<\/title>/);
+  assert.match(html, /正在打开工作空间/);
+  assert.match(html, /href="http:\/\/127\.0\.0\.1:1421"/);
   const urls = [...html.matchAll(/(?:src|href)="([^"]*assets[^" ]*)"/g)].map(
     (match) => new URL(match[1], server.url),
   );
@@ -940,4 +953,279 @@ test("Web lifecycle remains off by default and authorized simulation survives br
   );
   assert.equal(done.state, "stopped");
   assert.equal(done.portable, false);
+});
+
+test("Native identity/profile API projects on-demand references through Web and preserves stale native files", async (t) => {
+  const f = await fixture(t, { writes: true, admin: true });
+  const home = path.join(await realpath(f.dir), "hermes");
+  await mkdir(path.join(home, "profiles", "mambo"), { recursive: true });
+  await writeFile(
+    path.join(home, "profiles", "mambo", "SOUL.md"),
+    "Original native role",
+  );
+  // The data directory may traverse macOS /var; bind the service to its canonical fixture location.
+  const p = (
+    await f.call("entity.create", {
+      kind: "prompt",
+      name: "Resident",
+      data: { body: "Verify evidence." },
+    })
+  ).body.data;
+  const ref = (
+    await f.call("entity.create", {
+      kind: "reference",
+      name: "Extra facts",
+      data: { description: "Read for extra facts", body: "ON DEMAND BODY" },
+    })
+  ).body.data;
+  const i = (
+    await f.call("entity.create", {
+      kind: "identity",
+      name: "Role",
+      data: { prompt_ids: [p.id], reference_ids: [ref.id] },
+    })
+  ).body.data;
+  const target = (
+    await f.call("target.map", {
+      expected_revision: "none",
+      target_agent: "hermes",
+      config_root: home,
+      profile: "mambo",
+      label: "Personal",
+    })
+  ).body.data.target;
+  const preview = (
+    await f.call("configuration.preview", { id: i.id, target_id: target.id })
+  ).body.data;
+  assert.match(preview.resident_instructions, /Verify evidence/);
+  assert.doesNotMatch(preview.resident_instructions, /ON DEMAND BODY/);
+  const state = (
+    await f.call("configuration.apply", {
+      id: i.id,
+      target_id: target.id,
+      plan_digest: preview.plan_digest,
+      confirm_apply: true,
+    })
+  ).body;
+  assert.equal(state.ok, true);
+  assert.equal(state.data.current_session_verified, false);
+  assert.doesNotMatch(
+    await readFile(path.join(home, "profiles", "mambo", "SOUL.md"), "utf8"),
+    /ON DEMAND BODY/,
+  );
+  assert.equal(
+    (await f.call("reference.read", { id: ref.id })).body.data.data.body,
+    "ON DEMAND BODY",
+  );
+  await writeFile(
+    path.join(home, "profiles", "mambo", "SOUL.md"),
+    "External change",
+  );
+  const rollback = (
+    await f.call("configuration.rollback", {
+      target_id: target.id,
+      expected_revision: state.data.revision,
+    })
+  ).body;
+  assert.equal(rollback.error.code, "native_file_conflict");
+  assert.equal(
+    await readFile(path.join(home, "profiles", "mambo", "SOUL.md"), "utf8"),
+    "External change",
+  );
+});
+
+test("Virtual workspaces share Web/MCP operations and reject stale previews after local project bindings", async (t) => {
+  const f = await fixture(t, { writes: true, admin: true });
+  const projectId = randomUUID();
+  const w = (
+    await f.call("entity.create", {
+      kind: "workspace",
+      name: "Chat",
+      data: {
+        instructions: "Workspace context",
+        projects: [
+          { id: projectId, name: "Source", kind: "local", remote: null },
+        ],
+      },
+    })
+  ).body.data;
+  const preview = (
+    await f.call("workspace.preview", { id: w.id, target_agent: "codex" })
+  ).body.data;
+  const project = path.join(f.dir, "project-source");
+  await mkdir(project);
+  await writeFile(path.join(project, "main.js"), "PRIVATE SOURCE");
+  assert.equal(
+    (
+      await f.call("workspace.map_project", {
+        id: w.id,
+        expected_revision: w.heads[0].revision,
+        expected_mapping_revision: "none",
+        project_id: projectId,
+        path: project,
+      })
+    ).body.ok,
+    true,
+  );
+  assert.equal(
+    (
+      await f.call("workspace.generate", {
+        id: w.id,
+        target_agent: "codex",
+        plan_digest: preview.plan_digest,
+      })
+    ).body.error.code,
+    "workspace_plan_changed",
+  );
+  const next = (
+    await f.call("workspace.preview", { id: w.id, target_agent: "codex" })
+  ).body.data;
+  const generated = (
+    await f.call("workspace.generate", {
+      id: w.id,
+      target_agent: "codex",
+      plan_digest: next.plan_digest,
+    })
+  ).body;
+  assert.equal(generated.ok, true);
+  assert.match(
+    await readFile(path.join(next.directory, "AGENTS.md"), "utf8"),
+    /Workspace context/,
+  );
+  assert.match(
+    await readFile(path.join(next.directory, "PROJECTS.md"), "utf8"),
+    /project-source/,
+  );
+  await assert.rejects(readFile(path.join(next.directory, "main.js")));
+  assert.equal(
+    await readFile(path.join(project, "main.js"), "utf8"),
+    "PRIVATE SOURCE",
+  );
+});
+
+test("Project discovery and clone preview use the shared API while network permission remains required", async (t) => {
+  const f = await fixture(t, { writes: true, admin: true });
+  const projectId = randomUUID();
+  const w = (
+    await f.call("entity.create", {
+      kind: "workspace",
+      name: "Source setup",
+      data: {
+        projects: [
+          {
+            id: projectId,
+            name: "App",
+            kind: "git",
+            remote: "https://example.invalid/team/app.git",
+          },
+        ],
+      },
+    })
+  ).body.data;
+  const source = path.join(f.dir, "app");
+  await mkdir(path.join(source, ".git"), { recursive: true });
+  await writeFile(
+    path.join(source, ".git/config"),
+    '[remote "origin"]\nurl = https://example.invalid/team/app.git\n',
+  );
+  const found = (
+    await f.call("workspace.find_projects", {
+      id: w.id,
+      project_id: projectId,
+      root: f.dir,
+      max_depth: 1,
+    })
+  ).body;
+  assert.equal(found.ok, true);
+  assert.equal(found.data.candidates[0].path, source);
+  const request = {
+    id: w.id,
+    project_id: projectId,
+    parent: f.dir,
+    directory_name: "new-source",
+  };
+  const preview = (await f.call("workspace.clone_preview", request)).body;
+  assert.equal(preview.ok, true);
+  assert.equal(
+    (
+      await f.call("workspace.clone_project", {
+        ...request,
+        plan_digest: preview.data.plan_digest,
+        confirm_clone: true,
+      })
+    ).body.error.code,
+    "permission_denied",
+  );
+  await assert.rejects(lstat(path.join(f.dir, "new-source")));
+  assert.equal(
+    (
+      await f.call("workspace.map_project", {
+        id: w.id,
+        project_id: projectId,
+        expected_revision: w.heads[0].revision,
+        expected_mapping_revision: "none",
+        path: source,
+      })
+    ).body.ok,
+    true,
+  );
+  const p = (
+    await f.call("workspace.preview", { id: w.id, target_agent: "codex" })
+  ).body.data;
+  assert.equal(
+    (
+      await f.call("workspace.generate", {
+        id: w.id,
+        target_agent: "codex",
+        plan_digest: p.plan_digest,
+      })
+    ).body.ok,
+    true,
+  );
+  const link = path.join(p.directory, p.links[0].path);
+  assert.equal((await lstat(link)).isSymbolicLink(), true);
+  assert.equal(await readlink(link), source);
+});
+
+test("Skill package APIs use the same isolated core, preserve whole files and enforce administrator/network policy", async (t) => {
+  const f = await fixture(t, { writes: true, admin: true });
+  const source = path.join(f.dir, "research");
+  await mkdir(path.join(source, "references"), { recursive: true });
+  const original =
+    "---\nname: research\ndescription: Web Skill\n---\nRead references/guide.md\n";
+  await writeFile(path.join(source, "SKILL.md"), original);
+  await writeFile(path.join(source, "references/guide.md"), "Full resource");
+  const preview = (await f.call("skill.preview_local", { path: source })).body;
+  assert.equal(preview.ok, true);
+  assert.equal(preview.data.candidates[0].package.files.length, 2);
+  const created = (
+    await f.call("skill.import", {
+      ticket: preview.data.ticket,
+      package_digest: preview.data.candidates[0].package.digest,
+      confirm_import: true,
+    })
+  ).body;
+  assert.equal(created.ok, true);
+  const file = (
+    await f.call("skill.read_file", {
+      id: created.data.id,
+      relative: "SKILL.md",
+    })
+  ).body;
+  assert.equal(file.data.content, original);
+  const denied = (
+    await f.call("skill.preview_github", {
+      url: "https://github.com/fixture/skills",
+    })
+  ).body;
+  assert.equal(denied.error.code, "permission_denied");
+  const inspection = (await f.call("skill.inspect", { id: created.data.id }))
+    .body;
+  assert.equal(
+    await readFile(
+      path.join(inspection.data.directory, "references/guide.md"),
+      "utf8",
+    ),
+    "Full resource",
+  );
 });

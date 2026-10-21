@@ -5,7 +5,10 @@ use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 use uuid::Uuid;
 
 const BRANCH: &str = "continuo-sync";
@@ -176,6 +179,8 @@ impl GitBackend {
         let has_remote = !refs.trim().is_empty();
         let mut seen = BTreeSet::new();
         let mut remote_events: Vec<Event> = vec![];
+        let mut remote_blobs = BTreeMap::<String, Vec<u8>>::new();
+        let mut remote_bytes = 0u64;
         if has_remote {
             c.phase("fetching")?;
             c.git(
@@ -193,14 +198,26 @@ impl GitBackend {
             }
             for (path, size) in &entries {
                 c.check()?;
-                if *size > MAX_EVENT_BYTES {
+                remote_bytes += *size;
+                if remote_bytes > 256 * 1024 * 1024 {
+                    return Err(Error::new(
+                        "sync_limit",
+                        "Verified remote snapshot exceeds 256 MiB",
+                    ));
+                }
+                let limit = if path.starts_with("blobs/") {
+                    12 * 1024 * 1024
+                } else {
+                    MAX_EVENT_BYTES
+                };
+                if *size > limit {
                     return Err(Error::new("sync_limit", "Remote event exceeds size limit"));
                 }
                 let bytes = c.bytes(repo, &["show", &format!("FETCH_HEAD:{path}")])?;
                 if path == "manifest.json" {
                     let manifest: Manifest = serde_json::from_slice(&bytes)?;
                     if manifest.format != "continuo-events"
-                        || manifest.version != 1
+                        || ![1, 2].contains(&manifest.version)
                         || manifest.key_id != crypto::key_id(&key)
                     {
                         return Err(Error::new(
@@ -208,6 +225,10 @@ impl GitBackend {
                             "Repository format or encryption key does not match",
                         ));
                     }
+                } else if path.starts_with("blobs/") {
+                    let hash = path.trim_start_matches("blobs/").trim_end_matches(".json");
+                    let plain = crypto::open_blob(&key, hash, &bytes)?;
+                    remote_blobs.insert(crate::skill::hash(&plain), plain);
                 } else {
                     let revision = path.trim_start_matches("events/").trim_end_matches(".json");
                     remote_events.push(crypto::open(&key, revision, &bytes)?);
@@ -218,6 +239,7 @@ impl GitBackend {
             c.git(repo, &["reset", "--soft", "FETCH_HEAD"])?;
             c.git(repo, &["read-tree", "FETCH_HEAD"])?;
             std::fs::create_dir(repo.join("events"))?;
+            std::fs::create_dir(repo.join("blobs"))?;
             for (path, _) in entries {
                 std::fs::write(
                     repo.join(&path),
@@ -232,6 +254,17 @@ impl GitBackend {
             .any(|e| e.parents.iter().any(|p| !seen.contains(p)))
         {
             return Err(Error::new("missing_parent", "Remote history is incomplete"));
+        }
+        for (hash, size) in crate::skill::required_blobs(&remote_events)? {
+            if remote_blobs
+                .get(&hash)
+                .is_none_or(|bytes| bytes.len() as u64 != size)
+            {
+                return Err(Error::new(
+                    "skill_content_missing",
+                    "Remote Skill package is incomplete; no events were imported",
+                ));
+            }
         }
         let downloaded = store.validate_import(&remote_events)?;
         if let Some(old) = checkpoint(store)? {
@@ -263,6 +296,15 @@ impl GitBackend {
             );
         }
         c.phase("importing")?;
+        for (hash, bytes) in &remote_blobs {
+            c.check()?;
+            crate::skill::store_blob(store, hash, bytes)?;
+        }
+        for event in &remote_events {
+            if let Some(package) = crate::skill::package_of(event)? {
+                crate::skill::ensure_package(store, &package)?;
+            }
+        }
         let downloaded = store.import_events(&remote_events)?;
         c.phase("encrypting")?;
         let events = store.events()?;
@@ -278,13 +320,39 @@ impl GitBackend {
                 uploaded += 1;
             }
         }
+        let required = crate::skill::required_blobs(&events)?;
+        let mut blobs_uploaded = 0;
+        if !required.is_empty() {
+            std::fs::create_dir_all(repo.join("blobs"))?;
+        }
+        for (hash, size) in &required {
+            c.check()?;
+            if !remote_blobs.contains_key(hash) {
+                let bytes = crate::skill::read_blob(store, hash)?;
+                if bytes.len() as u64 != *size {
+                    return Err(Error::new(
+                        "skill_content_missing",
+                        "Local Skill manifest is incomplete",
+                    ));
+                }
+                std::fs::write(
+                    repo.join("blobs")
+                        .join(format!("{}.json", crypto::blob_id(&key, hash))),
+                    crypto::seal_blob(&key, hash, &bytes)?,
+                )?;
+                blobs_uploaded += 1;
+            }
+        }
         let manifest = Manifest {
             format: "continuo-events".into(),
-            version: 1,
+            version: if required.is_empty() { 1 } else { 2 },
             key_id: crypto::key_id(&key),
         };
         std::fs::write(repo.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
         c.git(repo, &["add", "--", "manifest.json", "events"])?;
+        if repo.join("blobs").exists() {
+            c.git(repo, &["add", "--", "blobs"])?;
+        }
         let changed = !has_remote
             || !c
                 .output(repo, &["diff", "--cached", "--quiet"])?
@@ -329,7 +397,7 @@ impl GitBackend {
             .iter()
             .filter(|e| e.conflicted)
             .count();
-        let result = json!({"run_id":c.id,"backend":"git","branch":BRANCH,"downloaded":downloaded,"uploaded":uploaded,"conflicts":conflicts,"published":changed,"event_count":events.len()});
+        let result = json!({"run_id":c.id,"backend":"git","branch":BRANCH,"downloaded":downloaded,"uploaded":uploaded,"conflicts":conflicts,"published":changed,"event_count":events.len(),"skill_blobs_uploaded":blobs_uploaded});
         store.set_metadata("last_sync", &serde_json::to_string(&result)?)?;
         Ok(result)
     }
@@ -347,7 +415,11 @@ fn parse_tree(tree: &str) -> Result<Vec<(String, u64)>> {
                 "Only regular protocol files are permitted",
             ));
         }
-        let valid = path == "manifest.json"
+        let valid = path
+            .strip_prefix("blobs/")
+            .and_then(|p| p.strip_suffix(".json"))
+            .is_some_and(crate::skill::valid_hash)
+            || path == "manifest.json"
             || path
                 .strip_prefix("events/")
                 .and_then(|p| p.strip_suffix(".json"))

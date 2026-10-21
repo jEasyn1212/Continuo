@@ -1,3 +1,4 @@
+import { Icon, PageTitle, HelpTip } from "./ui";
 import { useEffect, useState } from "react";
 import { Adapter, call, Entity, Event } from "./api";
 import { useUnsavedChanges } from "./useUnsavedChanges";
@@ -362,11 +363,10 @@ export function TaskWorkspace({
   return (
     <>
       <div className="page-heading">
-        <div>
-          <div className="eyebrow">WORKSPACE / 02</div>
-          <h1>任务</h1>
-          <p>把目标、进展与判断留下来，让下一次继续有据可查。</p>
-        </div>
+        <PageTitle
+          title="任务"
+          help="把目标、进展与判断留下来，让下一次继续有据可查。"
+        />
         <button
           className="primary"
           disabled={!writable || busy}
@@ -435,7 +435,9 @@ export function TaskWorkspace({
           )}
           {tasks.length === 0 && (
             <div className="empty">
-              <span>◇</span>
+              <span>
+                <Icon name="file" size={22} />
+              </span>
               <h3>从一个明确的目标开始</h3>
               <p>记录验收标准和下一步，之后持续补充进展。</p>
             </div>
@@ -921,10 +923,12 @@ export function TaskWorkspace({
                   )}
                   {tab === "artifacts" && (
                     <>
-                      <h3>产物与证据</h3>
-                      <p className="help">
-                        这里只登记引用，不上传文件。验证说明由记录者提供，接续时应重新检查。
-                      </p>
+                      <h3>
+                        产物与证据{" "}
+                        <HelpTip label="产物引用">
+                          只登记引用，不上传文件。验证说明由记录者提供，接续时应重新检查。
+                        </HelpTip>
+                      </h3>
                       {profile.artifact_refs.map((r, i) => (
                         <article className="task-entry" key={i}>
                           <code>{r}</code>
@@ -1156,7 +1160,9 @@ export function TaskWorkspace({
             </>
           ) : (
             <div className="empty">
-              <span>↖</span>
+              <span>
+                <Icon name="overview" size={22} />
+              </span>
               <h3>选择一个任务</h3>
               <p>查看目标、记录工作，或者为另一个 agent 准备接续材料。</p>
             </div>

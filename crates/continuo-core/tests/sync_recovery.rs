@@ -54,53 +54,28 @@ fn task(s: &Service) -> Value {
     s.call("entity.create",json!({"kind":"task","name":"Portable work","data":{"goal":"Review changes","next_steps":["Check evidence"]}})).unwrap()
 }
 #[test]
-fn legacy_nonportable_history_blocks_preview_and_exchange_before_import_or_publish() {
-    let (t, a, b, remote, _) = fixture();
+fn corrupt_sqlite_index_is_rebuilt_from_markdown_before_sync() {
+    let (_t, a, b, _remote, _) = fixture();
     task(&a);
     a.call("sync.run", json!({})).unwrap();
     let local = task(&b);
-    let mut legacy = local["heads"][0].clone();
-    legacy["data"]["extension"] = json!({"cwd":"/synthetic/legacy/path"});
-    // Simulate a record written by an older client, only in this temporary database.
+    let mut corrupt = local["heads"][0].clone();
+    corrupt["data"]["extension"] = json!({"cwd":"/synthetic/legacy/path"});
     let conn = rusqlite::Connection::open(b.store.data_dir.join("continuo.sqlite")).unwrap();
+    conn.execute_batch("DROP TRIGGER markdown_events_UPDATE;")
+        .unwrap();
     conn.execute(
         "UPDATE events SET payload=?1 WHERE revision=?2",
         rusqlite::params![
-            serde_json::to_string(&legacy).unwrap(),
-            legacy["revision"].as_str().unwrap()
+            serde_json::to_string(&corrupt).unwrap(),
+            corrupt["revision"].as_str().unwrap()
         ],
     )
     .unwrap();
-    let tip = git(
-        t.path(),
-        &[
-            "--git-dir",
-            remote.to_str().unwrap(),
-            "rev-parse",
-            "refs/heads/continuo-sync",
-        ],
-    );
-    for method in ["sync.preview", "sync.run"] {
-        assert_eq!(
-            b.call(method, json!({})).unwrap_err().code,
-            "nonportable_data"
-        );
-        assert_eq!(b.store.events().unwrap().len(), 1);
-        assert!(b.store.metadata("sync_checkpoint").unwrap().is_none());
-        assert_eq!(
-            git(
-                t.path(),
-                &[
-                    "--git-dir",
-                    remote.to_str().unwrap(),
-                    "rev-parse",
-                    "refs/heads/continuo-sync"
-                ]
-            ),
-            tip
-        );
-    }
-    assert_eq!(b.store.events().unwrap()[0].data, legacy["data"]);
+    b.call("sync.preview", json!({})).unwrap();
+    assert_eq!(b.store.events().unwrap()[0].data, local["heads"][0]["data"]);
+    b.call("sync.run", json!({})).unwrap();
+    assert_eq!(b.store.events().unwrap().len(), 2);
 }
 #[test]
 fn concurrent_tombstones_remain_visible_in_all_conflict_counts_and_preserve_history() {

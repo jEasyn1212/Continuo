@@ -11,6 +11,8 @@ use uuid::Uuid;
 pub struct Profile {
     pub description: String,
     pub instructions: String,
+    pub prompt_ids: Vec<String>,
+    pub reference_ids: Vec<String>,
     pub preferred_agent: Option<String>,
     pub capability_ids: Vec<String>,
     pub mcp_ids: Vec<String>,
@@ -35,7 +37,12 @@ impl Profile {
                 "Description max 8 KiB; instructions max 64 KiB; agent identifier max 128 bytes",
             ));
         }
-        for ids in [&profile.capability_ids, &profile.mcp_ids] {
+        for ids in [
+            &profile.prompt_ids,
+            &profile.reference_ids,
+            &profile.capability_ids,
+            &profile.mcp_ids,
+        ] {
             let mut seen = BTreeSet::new();
             if ids.len() > 64
                 || ids.iter().any(|id| {
@@ -83,6 +90,8 @@ pub(crate) fn inspect_inner(store: &Store, id: &str) -> Result<Value> {
     let mut bindings = vec![];
     let mut ready = true;
     for (kind, ids) in [
+        ("prompt", &profile.prompt_ids),
+        ("reference", &profile.reference_ids),
         ("capability", &profile.capability_ids),
         ("mcp", &profile.mcp_ids),
     ] {
@@ -201,6 +210,8 @@ pub(crate) fn validate_local(store: &Store, event: &Event) -> Result<()> {
     }
     let profile = Profile::parse(&event.data)?;
     for (kind, ids) in [
+        ("prompt", profile.prompt_ids),
+        ("reference", profile.reference_ids),
         ("capability", profile.capability_ids),
         ("mcp", profile.mcp_ids),
     ] {

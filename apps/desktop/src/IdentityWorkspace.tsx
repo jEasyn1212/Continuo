@@ -1,6 +1,9 @@
+import { Icon, PageActions, PageTitle, HelpTip } from "./ui";
 import { useEffect, useState } from "react";
 import { Adapter, call, Entity, Event } from "./api";
+import { SourceFile } from "./SourceFile";
 import { useUnsavedChanges } from "./useUnsavedChanges";
+import { useDiscardConfirmation } from "./useDiscardConfirmation";
 
 export interface CurrentIdentity {
   selection: { revision: string; identity_id: string | null };
@@ -22,6 +25,8 @@ interface Draft {
   description: string;
   instructions: string;
   preferred_agent: string;
+  prompt_ids: string[];
+  reference_ids: string[];
   capability_ids: string[];
   mcp_ids: string[];
 }
@@ -36,6 +41,8 @@ function fromEvent(event?: Event, entity?: Entity): Draft {
     description: String(data.description ?? ""),
     instructions: String(data.instructions ?? ""),
     preferred_agent: String(data.preferred_agent ?? ""),
+    prompt_ids: (data.prompt_ids as string[] | undefined) ?? [],
+    reference_ids: (data.reference_ids as string[] | undefined) ?? [],
     capability_ids: (data.capability_ids as string[] | undefined) ?? [],
     mcp_ids: (data.mcp_ids as string[] | undefined) ?? [],
   };
@@ -46,12 +53,20 @@ export function IdentityWorkspace({
   refreshSignal,
   onChange,
   onDirtyChange,
+  onBusyChange,
+  onSaved,
+  onApply,
+  compact = false,
 }: {
   writable: boolean;
+  compact?: boolean;
   adapters: Adapter[];
   refreshSignal: unknown;
   onChange: () => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
+  onBusyChange?: (busy: boolean) => void;
+  onSaved?: (id: string) => Promise<void>;
+  onApply?: (id: string) => void;
 }) {
   const [records, setRecords] = useState<Entity[]>([]);
   const [selection, setSelection] = useState<CurrentIdentity | null>(null);
@@ -63,7 +78,12 @@ export function IdentityWorkspace({
   const [error, setError] = useState("");
   const [inspection, setInspection] = useState<Inspection | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const discard = useDiscardConfirmation();
   useUnsavedChanges(dirty, onDirtyChange);
+  useEffect(() => {
+    onBusyChange?.(busy);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
   const identities = records.filter(
     (e) => e.kind === "identity" && !e.heads.every((h) => h.deleted),
   );
@@ -110,8 +130,12 @@ export function IdentityWorkspace({
       setBusy(false);
     }
   }
-  function switchTo(id: string | null, next: Draft | null = null) {
-    if (dirty && !window.confirm("放弃尚未保存的身份修改？")) return;
+  async function switchTo(id: string | null, next: Draft | null = null) {
+    if (
+      busy ||
+      (dirty && !(await discard.confirm("切换将放弃尚未保存的身份修改。")))
+    )
+      return;
     setSelected(id);
     setDraft(next);
     setDirty(false);
@@ -130,6 +154,8 @@ export function IdentityWorkspace({
       description: draft.description,
       instructions: draft.instructions,
       preferred_agent: draft.preferred_agent || null,
+      prompt_ids: draft.prompt_ids,
+      reference_ids: draft.reference_ids,
       capability_ids: draft.capability_ids,
       mcp_ids: draft.mcp_ids,
     };
@@ -153,10 +179,11 @@ export function IdentityWorkspace({
     setSelected(result.id);
     setDraft(null);
     setDirty(false);
+    await onSaved?.(result.id);
   }
   function bindings(
-    kind: "capability" | "mcp",
-    field: "capability_ids" | "mcp_ids",
+    kind: "capability" | "mcp" | "prompt" | "reference",
+    field: "capability_ids" | "mcp_ids" | "prompt_ids" | "reference_ids",
   ) {
     if (!draft) return null;
     const choices = records.filter(
@@ -170,12 +197,27 @@ export function IdentityWorkspace({
     return (
       <fieldset className="binding-field">
         <legend>
-          {kind === "capability" ? "关联能力" : "关联 MCP"}{" "}
+          {
+            {
+              capability: "关联 skills / 能力",
+              mcp: "关联 MCP",
+              prompt: "组合提示词（常驻）",
+              reference: "关联 References（按需）",
+            }[kind]
+          }{" "}
           <small>{draft[field].length}/64</small>
         </legend>
         {choices.length === 0 && missing.length === 0 && (
           <p className="help">
-            暂无{kind === "capability" ? "能力" : "MCP"}
+            暂无
+            {
+              {
+                capability: "能力",
+                mcp: "MCP",
+                prompt: "提示词",
+                reference: "References",
+              }[kind]
+            }
             记录。可以先保存身份，再到对应模块创建后关联。
           </p>
         )}
@@ -229,55 +271,68 @@ export function IdentityWorkspace({
   }
   return (
     <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">WORKSPACE / 01</div>
-          <h1>身份</h1>
-          <p>让角色、指引与工具关系跟随你，在每台设备上选择当前身份。</p>
+      {compact ? (
+        <PageActions>
+          {" "}
+          <button
+            className="primary"
+            disabled={!writable || busy}
+            onClick={() => switchTo(null, fromEvent())}
+          >
+            ＋ 新建身份
+          </button>
+        </PageActions>
+      ) : (
+        <div className="page-heading">
+          <PageTitle title="身份" help="管理角色、常驻提示词与工具关联。" />{" "}
+          <button
+            className="primary"
+            disabled={!writable || busy}
+            onClick={() => switchTo(null, fromEvent())}
+          >
+            ＋ 新建身份
+          </button>
         </div>
-        <button
-          className="primary"
-          disabled={!writable || busy}
-          onClick={() => switchTo(null, fromEvent())}
-        >
-          ＋ 新建身份
-        </button>
-      </div>
+      )}
       {error && (
         <div className="notice error" role="alert">
           {error}
         </div>
       )}
-      <div className="identity-active">
-        <div>
-          <span className="eyebrow">这台设备的当前身份</span>
-          <h2>
-            {selection?.context?.identity.name ??
-              (selection?.selection.identity_id ? "身份不可用" : "尚未选择")}
-          </h2>
-          <p>
-            {selection?.state === "unavailable"
-              ? "身份或关联记录已变化，请修复后再使用；不会自动忽略失效的指引。"
-              : "切换后，新生成的 agent 启动计划默认采用这个身份。其他设备各自选择。"}
-          </p>
-        </div>
-        {selection?.selection.identity_id && (
-          <button
-            disabled={!writable || busy}
-            onClick={() =>
-              void act(async () => {
-                await call("identity.clear", {
-                  expected_selection_revision: selection.selection.revision,
-                });
-              })
-            }
-          >
-            清除当前身份
-          </button>
-        )}
-      </div>
       <div className="entity-workspace">
         <section className="entity-list">
+          <div className="identity-active">
+            <div>
+              <span className="eyebrow">这台设备的当前身份</span>
+              <h2>
+                {selection?.context?.identity.name ??
+                  (selection?.selection.identity_id
+                    ? "身份不可用"
+                    : "尚未选择")}
+              </h2>
+              {selection?.state === "unavailable" ? (
+                <p className="notice">身份或关联记录已变化，请修复后再使用。</p>
+              ) : (
+                <HelpTip label="当前身份">
+                  本机身份选择已保存。在安装页应用内容；当前会话是否加载会单独显示。
+                </HelpTip>
+              )}
+            </div>
+            {selection?.selection.identity_id && (
+              <button
+                disabled={!writable || busy}
+                onClick={() =>
+                  void act(async () => {
+                    await call("identity.clear", {
+                      expected_selection_revision: selection.selection.revision,
+                    });
+                  })
+                }
+              >
+                清除当前身份
+              </button>
+            )}
+          </div>
           <h2>
             全部身份 <span>{identities.length}</span>
           </h2>
@@ -290,7 +345,9 @@ export function IdentityWorkspace({
           />
           {identities.length === 0 && (
             <div className="empty">
-              <span>◇</span>
+              <span>
+                <Icon name="file" size={22} />
+              </span>
               <h3>创建你的第一个身份</h3>
               <p>例如工作、个人研究，或某个项目中的角色。</p>
             </div>
@@ -362,7 +419,7 @@ export function IdentityWorkspace({
                   />
                 </label>
                 <label>
-                  给 agent 的身份指引
+                  身份补充提示词（常驻）
                   <textarea
                     rows={8}
                     placeholder="描述职责、工作偏好、输出约定和应当遵循的规则…"
@@ -390,10 +447,16 @@ export function IdentityWorkspace({
                       )}
                   </select>
                 </label>
-                {bindings("capability", "capability_ids")}
-                {bindings("mcp", "mcp_ids")}
+                <div className="identity-bindings">
+                  {bindings("prompt", "prompt_ids")}
+                  {bindings("reference", "reference_ids")}
+                  {bindings("capability", "capability_ids")}
+                  {bindings("mcp", "mcp_ids")}
+                </div>
                 <p className="help">
-                  身份指引不提供安全隔离。账号登录与操作授权单独管理；这里只保存工具关联，不自动安装原生配置。
+                  身份指引不提供安全隔离。References 与 skills
+                  正文仅按需读取。保存身份后，在「应用到
+                  agent」中预览并投递；账号登录与权限单独管理。
                 </p>
                 <div className="form-actions">
                   <button
@@ -416,6 +479,11 @@ export function IdentityWorkspace({
             <>
               <div className="detail-title">
                 <h2>{current.heads[0].name}</h2>
+                {!current.conflicted && onApply && (
+                  <button disabled={busy} onClick={() => onApply(current.id)}>
+                    应用到…
+                  </button>
+                )}
                 {!current.conflicted && (
                   <button
                     disabled={!writable || busy}
@@ -433,6 +501,10 @@ export function IdentityWorkspace({
                   同步保留了多个并发版本。选择一个起点，编辑并合并后才能使用。
                 </div>
               )}
+              <SourceFile
+                id={current.id}
+                revision={current.heads.map((h) => h.revision).join(",")}
+              />
               {current.heads.map((h, i) => (
                 <article className="version" key={h.revision}>
                   <small>
@@ -517,8 +589,17 @@ export function IdentityWorkspace({
                   ) : (
                     inspection.bindings.map((b) => (
                       <p key={b.id}>
-                        {b.kind === "capability" ? "能力" : "MCP"} ·{" "}
-                        {b.record?.heads[0].name ?? b.id}{" "}
+                        {
+                          (
+                            {
+                              capability: "能力",
+                              mcp: "MCP",
+                              prompt: "提示词",
+                              reference: "References",
+                            } as Record<string, string>
+                          )[b.kind]
+                        }{" "}
+                        · {b.record?.heads[0].name ?? b.id}{" "}
                         <strong>
                           {
                             (
@@ -536,8 +617,8 @@ export function IdentityWorkspace({
                     ))
                   )}
                   <p className="help">
-                    生成计划时会进一步检查能力正文、依赖与 agent 适用性。MCP
-                    和原生 skill 文件尚未安装。
+                    应用前会检查内容版本、能力审核和 agent
+                    适用性。关联有效不代表原生文件已投递或当前会话已加载。
                   </p>
                 </div>
               )}
@@ -588,13 +669,16 @@ export function IdentityWorkspace({
             </>
           ) : (
             <div className="empty">
-              <span>↖</span>
+              <span>
+                <Icon name="overview" size={22} />
+              </span>
               <h3>选择一个身份</h3>
               <p>查看指引、关联工具，或切换这台设备的工作身份。</p>
             </div>
           )}
         </section>
       </div>
+      {discard.confirmation}
     </>
   );
 }

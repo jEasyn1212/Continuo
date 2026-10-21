@@ -1,3 +1,4 @@
+import { PageTitle, HelpTip } from "./ui";
 import { useEffect, useRef, useState } from "react";
 import { call, Entity, Event, Kind } from "./api";
 import { useUnsavedChanges } from "./useUnsavedChanges";
@@ -22,7 +23,7 @@ interface Inspection {
   pending_upload: number | null;
   pending_download: number | null;
   deleted_records: number;
-  conflicts: { id: string; kind: Kind; name: string }[];
+  conflicts: { id: string; kind: Kind | "device"; name: string }[];
   last_success: unknown;
 }
 interface History {
@@ -219,11 +220,10 @@ export function SyncWorkspace({
   return (
     <div className="sync-workspace">
       <div className="page-heading">
-        <div>
-          <div className="eyebrow">YOUR STORAGE, YOUR DATA</div>
-          <h1>同步、检查与恢复。</h1>
-          <p>使用你自己的存储，Continuo 无需运营统一服务端。</p>
-        </div>
+        <PageTitle
+          title="跨设备同步"
+          help="使用你自己的存储，Continuo 无需运营统一服务端。"
+        />
         <button disabled={busy} onClick={() => void action(load)}>
           刷新同步状态
         </button>
@@ -242,14 +242,16 @@ export function SyncWorkspace({
           </strong>
         </div>
         <div>
-          <small>待上传 / 待拉取</small>
+          <small>
+            待上传 / 待拉取{" "}
+            <HelpTip label="同步数量">
+              基于最近一次已验证快照，离线时不是实时远端状态。
+            </HelpTip>
+          </small>
           <strong>
             {state?.pending_upload ?? "待检查"} /{" "}
             {state?.pending_download ?? "待检查"}
           </strong>
-          <p className="help">
-            基于最近一次已验证快照，离线时不是实时远端状态。
-          </p>
         </div>
         <div>
           <small>同步存储</small>
@@ -260,9 +262,9 @@ export function SyncWorkspace({
                 : "这台设备已停用"
               : "尚未配置"}
           </strong>
-          <p className="help">
-            {state?.config?.remote ?? "选择专用私有仓库，先核对再同步。"}
-          </p>
+          {state?.config?.remote && (
+            <code className="sync-remote">{state.config.remote}</code>
+          )}
         </div>
         <div>
           <small>密钥与运行状态</small>
@@ -283,7 +285,13 @@ export function SyncWorkspace({
       )}
       <section className="settings-form">
         <div className="detail-title">
-          <h2>存储与本机设置</h2>
+          <h2>
+            存储与本机设置{" "}
+            <HelpTip label="同步配置">
+              设备共用工作区密钥，本机 Git
+              负责认证。配置、密钥和设备映射分别留在本机。
+            </HelpTip>
+          </h2>
           <button
             disabled={!state || !writable || !admin || busy || active}
             onClick={editConfig}
@@ -291,10 +299,6 @@ export function SyncWorkspace({
             配置同步存储
           </button>
         </div>
-        <p className="help">
-          设备使用同一工作区密钥，本机 Git
-          负责认证。配置、密钥和设备映射分别留在本机。
-        </p>
         {config && (
           <>
             <label>
@@ -409,9 +413,9 @@ export function SyncWorkspace({
             --allow-sync 启动；管理配置另需 --allow-admin。本页面不扩展权限。
           </p>
         )}
-        <p className="help">
+        <HelpTip label="停用同步">
           本机停用保留配置与数据，不撤销其他设备密钥，也不擦除远端历史。
-        </p>
+        </HelpTip>
         {state?.job && (
           <div className="identity-check">
             <h3>{states[state.job.state] ?? state.job.state}</h3>
@@ -448,14 +452,16 @@ export function SyncWorkspace({
         )}
       </section>
       <section className="settings-form">
-        <h2>并发冲突</h2>
-        <p className="help">
-          保留所有并发版本，整理会引用全部当前版本，不按设备时钟选赢家。
-        </p>
+        <h2>
+          并发冲突{" "}
+          <HelpTip label="并发版本">
+            保留所有并发版本，整理会引用全部当前版本，不按设备时钟选赢家。
+          </HelpTip>
+        </h2>
         {state?.conflicts.map((c) => (
           <div className="sync-record" key={c.id}>
             <span>
-              {c.name} · {c.kind}
+              {c.name} · {c.kind === "device" ? "历史资料" : c.kind}
             </span>
             <button
               disabled={busy || active}
@@ -463,7 +469,15 @@ export function SyncWorkspace({
             >
               核对并整理版本
             </button>
-            <button onClick={() => onOpenModule(c.kind)}>在所属模块查看</button>
+            {c.kind !== "device" && (
+              <button
+                onClick={() => {
+                  if (c.kind !== "device") onOpenModule(c.kind);
+                }}
+              >
+                在所属模块查看
+              </button>
+            )}
           </div>
         ))}
         {state?.conflicts.length === 0 && (
@@ -553,11 +567,13 @@ export function SyncWorkspace({
         )}
       </section>
       <section className="settings-form">
-        <h2>恢复删除记录</h2>
-        <p className="help">
-          恢复所选历史版本，保留删除标记和因果历史。不恢复原生 agent
-          历史、丢失密钥或设备映射；失效关联需先修复。
-        </p>
+        <h2>
+          恢复删除记录{" "}
+          <HelpTip label="恢复范围">
+            恢复所选历史版本，保留删除标记和因果历史。不恢复原生 agent
+            历史、丢失密钥或设备映射；失效关联需先修复。
+          </HelpTip>
+        </h2>
         <label>
           已删除的记录
           <select

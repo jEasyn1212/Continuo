@@ -2,7 +2,7 @@
 
 Architecture research reference: [CC Switch](https://github.com/farion1231/cc-switch), MIT License, copyright (c) 2025 Jason Young. Reviewed commit: `2db86e94da13365caae55bb08d09295e31500d21`.
 
-This initial implementation is independently written; no CC Switch source files were copied. If subsequent changes copy or substantially adapt source, retain the upstream copyright and MIT license, identify the affected files and originating commit here, and preserve their notices.
+Application and domain logic are independently written. The agent brand images listed below are copied from CC Switch; no upstream application source code is adapted. If subsequent changes copy or substantially adapt code, retain the upstream copyright and license, identify the affected files and originating commit here, and preserve their notices.
 
 Agent protocol/configuration references: [Claude Code CLI](https://code.claude.com/docs/en/cli-reference), Codex CLI help, Hermes CLI parser, [MCP specification](https://modelcontextprotocol.io/specification/2025-11-25). No private profiles or configurations are included.
 
@@ -10,4 +10,12 @@ Dependencies are tracked in Cargo and npm manifests and lockfiles. Their license
 
 The MCP check client is independently written against the MCP 2025-11-25 lifecycle and stdio transport specification. No SDK or reference-server source was copied. Unix process-group cleanup uses the existing `libc` crate as a direct dependency (MIT OR Apache-2.0); upstream notices remain in the Cargo dependency distribution.
 
-Native registration contract tests use the `toml` parser (MIT OR Apache-2.0) as a dev-only dependency, so generated literal arguments are checked by a real parser.
+Native configuration parsing uses `toml` (MIT OR Apache-2.0); MCP merge-on-write now uses `toml_edit` 0.25.17 (MIT OR Apache-2.0) to preserve unrelated TOML settings and comments. Dependency license texts are included in development distributions. MCP adapter/installation code is independently written; CC Switch is an architecture reference only.
+
+Skill 包重构参考上述 CC Switch 固定版本的流程，没有复制源码。新增 ZIP（zip，MIT）、YAML（serde_yaml，MIT/Apache-2.0）和 URL（url，MIT/Apache-2.0）解析依赖；只读预览使用 react-markdown 与 remark-gfm（MIT）。版本及传递依赖见锁文件，打包保留本说明。
+
+## Agent brand images
+
+Local files under `apps/desktop/src/assets/agent-logos` preserve the original image bytes from CC Switch commit `2db86e94da13365caae55bb08d09295e31500d21`: `src/icons/extracted/claude.svg` → `claude-code.svg`, `openai.svg` → `codex.svg`, and `hermes.png` → `hermes.png`. Source paths and SHA-256 hashes are recorded in `source.json`.
+
+CC Switch's MIT license and Copyright (c) 2025 Jason Young are retained in `LICENSE.cc-switch`. The SVG icon collection also credits [LobeHub Icons](https://github.com/lobehub/lobe-icons); its MIT license, Copyright (c) 2023 LobeHub, is retained in `LICENSE.lobe-icons`. Distributions include both license files and the source manifest under `licenses/agent-logos`. Brand names and marks identify third-party agent software; their respective owners retain their marks, and no endorsement is implied.

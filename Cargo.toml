@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/continuo-core", "crates/continuo-cli"]
+members = ["crates/continuo-core", "crates/continuo-cli", "crates/continuo-client"]
 exclude = ["apps/desktop/src-tauri"]
 resolver = "2"
 

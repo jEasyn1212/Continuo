@@ -1,16 +1,24 @@
 pub mod adapters;
 pub mod api;
 pub mod capability;
+pub mod composition;
 pub mod crypto;
 pub mod deployment;
+pub mod filesystem;
 pub mod identity;
+pub mod identity_scope;
+pub mod markdown;
 pub mod mcp;
 pub mod model;
+pub mod native;
 pub mod process;
 pub mod session;
+pub mod skill;
+pub mod skill_scope;
 pub mod store;
 pub mod sync;
 pub mod task;
+pub mod workspace;
 
 use serde::Serialize;
 use serde_json::Value;

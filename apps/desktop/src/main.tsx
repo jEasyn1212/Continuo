@@ -4,6 +4,8 @@ import {
   Adapter,
   call,
   connect,
+  connectionControl,
+  ConnectionState,
   Connection,
   desktopAvailable,
   Entity,
@@ -11,84 +13,94 @@ import {
   Status,
 } from "./api";
 import "./style.css";
+import { useDiscardConfirmation } from "./useDiscardConfirmation";
+import { Icon, IconName, useTheme, PageTitle, HelpTip } from "./ui";
 import { ManagedWorkspace } from "./ManagedWorkspace";
 import { SyncWorkspace } from "./SyncWorkspace";
 import { SessionWorkspace } from "./SessionWorkspace";
 import { McpWorkspace } from "./McpWorkspace";
+import { ExecutionHosts } from "./ExecutionHosts";
 import { CapabilityWorkspace } from "./CapabilityWorkspace";
 import { TaskWorkspace } from "./TaskWorkspace";
-import { IdentityWorkspace, CurrentIdentity } from "./IdentityWorkspace";
-import { useUnsavedChanges } from "./useUnsavedChanges";
+import { CurrentIdentity } from "./IdentityWorkspace";
+import { IdentityCenter } from "./IdentityCenter";
+import { VirtualWorkspace } from "./VirtualWorkspace";
+import { AgentSettings } from "./AgentSettings";
 
-const domains: {
-  kind: Kind;
-  label: string;
-  mark: string;
-  description: string;
-}[] = [
-  {
-    kind: "identity",
-    label: "身份",
-    mark: "01",
-    description: "在不同角色中保持明确的偏好、规则与工作上下文。",
-  },
-  {
-    kind: "task",
-    label: "任务",
-    mark: "02",
-    description: "记录目标、决策与下一步，让工作可以继续。",
-  },
-  {
-    kind: "capability",
-    label: "能力",
-    mark: "03",
-    description: "管理技能、规则与版本，按需要连接到 agent。",
-  },
-  {
-    kind: "mcp",
-    label: "MCP",
-    mark: "04",
-    description: "记录工具连接和凭据引用，分别检查设备环境。",
-  },
-  {
-    kind: "session",
-    label: "会话",
-    mark: "05",
-    description: "将原生会话与任务、身份及设备关联。",
-  },
-  {
-    kind: "device",
-    label: "设备",
-    mark: "06",
-    description: "记录设备与环境，映射各自的执行位置。",
-  },
-];
-type Page = "overview" | Kind | "agents" | "sync" | "api" | "runtime";
+import {
+  AppNavigation,
+  MODULES,
+  useNavigationPreferences,
+  type NavigationPage,
+  type OptionalModule,
+} from "./Navigation";
+const domains = MODULES;
+type Page = NavigationPage;
+type ConfigurationReport = {
+  changed: boolean;
+  results: {
+    target_id: string;
+    label: string;
+    state: string;
+    reload?: string;
+    error?: { message: string; code: string };
+  }[];
+};
 
 export function App() {
+  const { confirm: confirmDiscard, confirmation } = useDiscardConfirmation();
+  const { theme, toggleTheme } = useTheme();
+  const { preferences, setPreferences } = useNavigationPreferences();
+  const visibleDomains = domains.filter(
+    (d) => !d.optional || preferences.optional[d.optional],
+  );
+  const visibleKind = (kind: Entity["kind"]) =>
+    kind !== "device" &&
+    (kind !== "task" || preferences.optional.task) &&
+    (kind !== "session" || preferences.optional.session);
+  const [hostGeneration, setHostGeneration] = useState(0);
   const [connection, setConnection] = useState<Connection | null>(null);
   const [hasUnsaved, setHasUnsaved] = useState(false);
   const [page, setPage] = useState<Page>("overview");
   const [status, setStatus] = useState<Status | null>(null);
   const [entities, setEntities] = useState<Entity[]>([]);
   const [adapters, setAdapters] = useState<Adapter[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [editingEntity, setEditingEntity] = useState<Entity | null>(null);
-  const [deviceDirty, setDeviceDirty] = useState(false);
   const pageRef = useRef(page),
     refreshSequence = useRef(0);
+  const [configurationReport, setConfigurationReport] =
+    useState<ConfigurationReport | null>(null);
+  const [configurationOpen, setConfigurationOpen] = useState(false);
+  const configurationDialog = useRef<HTMLDialogElement>(null),
+    eventCount = useRef<number | null>(null);
+  useEffect(() => {
+    eventCount.current = status?.event_count ?? null;
+  }, [status?.event_count]);
+  useEffect(() => {
+    setConfigurationReport(null);
+    setConfigurationOpen(false);
+  }, [connection?.execution?.epoch]);
+  useEffect(() => {
+    const node = configurationDialog.current;
+    if (configurationOpen && node && !node.open) {
+      if (typeof node.showModal === "function") node.showModal();
+      else node.setAttribute("open", "");
+    }
+  }, [configurationOpen]);
   pageRef.current = page;
-  useUnsavedChanges(page === "device" && deviceDirty);
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
   const [agentCapabilities, setAgentCapabilities] = useState<string[]>([]);
   const [agentIdentity, setAgentIdentity] = useState("current");
   const [activeIdentity, setActiveIdentity] = useState<CurrentIdentity | null>(
     null,
   );
+  const [applicationRequest, setApplicationRequest] = useState<{
+    sourceId: string;
+    sequence: number;
+  } | null>(null);
+  function openApplication(id: string) {
+    navigate("agents", id);
+  }
   const [agent, setAgent] = useState("claude-code");
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -100,15 +112,38 @@ export function App() {
     (tool) => tool.name === `continuo_${apiMethod.replaceAll(".", "_")}`,
   );
   const domain = domains.find((d) => d.kind === page);
-  const current = entities.find((e) => e.id === selected);
 
-  function navigate(next: Page) {
-    if (next === page || busy) return;
-    if (hasUnsaved && !window.confirm("放弃尚未保存的工作记录并切换模块？"))
-      return;
+  async function navigate(next: Page, sourceId?: string) {
+    if (busy) return false;
+    if (next === page) return true;
+    if (
+      (next === "task" && !preferences.optional.task) ||
+      (next === "session" && !preferences.optional.session)
+    )
+      return false;
+    if (
+      hasUnsaved &&
+      !(await confirmDiscard("放弃尚未保存的工作记录并切换模块？"))
+    )
+      return false;
+    setApplicationRequest((previous) =>
+      next === "agents" && sourceId
+        ? { sourceId, sequence: (previous?.sequence ?? 0) + 1 }
+        : null,
+    );
     setHasUnsaved(false);
-    setDeviceDirty(false);
     setPage(next);
+    return true;
+  }
+  async function toggleOptional(kind: OptionalModule, enabled: boolean) {
+    if (busy) return false;
+    if (!enabled && page === kind && !(await navigate("overview")))
+      return false;
+    setPreferences((previous) => ({
+      ...previous,
+      optional: { ...previous.optional, [kind]: enabled },
+    }));
+    return true;
   }
   async function refresh() {
     if (pageRef.current !== page) return;
@@ -129,7 +164,7 @@ export function App() {
         ]);
       if (!stillCurrent()) return;
       setStatus(nextStatus);
-      setEntities(nextEntities.entities);
+      setEntities(nextEntities.entities.filter((e) => e.kind !== "device"));
       setAdapters(nextAdapters.adapters);
       setActiveIdentity(nextIdentity);
       setConnection(nextConnection);
@@ -157,13 +192,90 @@ export function App() {
     }
   }
   useEffect(() => {
-    setSelected(null);
-    setEditing(false);
     setEntities([]);
     setPlan(null);
     setError("");
     void refresh().catch((e) => setError(String(e)));
-  }, [page]);
+  }, [page, hostGeneration]);
+
+  useEffect(() => {
+    if (
+      !connection?.permissions.writes ||
+      !connection.permissions.admin ||
+      !connection.tools?.some(
+        (t) => t.name === "continuo_configuration_reconcile",
+      ) ||
+      busy ||
+      hasUnsaved
+    )
+      return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function scan() {
+      try {
+        if (document.visibilityState !== "hidden") {
+          const report = await call<ConfigurationReport>(
+            "configuration.reconcile",
+          );
+          if (stopped) return;
+          const next = await call<Status>("system.status");
+          if (stopped) return;
+          setConfigurationReport(report);
+          if (report.changed || eventCount.current !== next.event_count) {
+            eventCount.current = next.event_count;
+            await refresh();
+          }
+        }
+      } catch (error) {
+        if (!stopped) {
+          setConfigurationReport({
+            changed: false,
+            results: [
+              {
+                target_id: "source-check",
+                label: "自动检查",
+                state: "blocked",
+                error: { code: "source_check_failed", message: String(error) },
+              },
+            ],
+          });
+          try {
+            const state = await connectionControl<ConnectionState>("status");
+            if (!stopped)
+              setConnection((previous) =>
+                previous
+                  ? { ...previous, execution: state.execution }
+                  : previous,
+              );
+          } catch {
+            if (!stopped)
+              setConnection((previous) =>
+                previous && previous.execution
+                  ? {
+                      ...previous,
+                      execution: { ...previous.execution, connected: false },
+                    }
+                  : previous,
+              );
+          }
+        }
+      } finally {
+        if (!stopped) timer = setTimeout(scan, 3500);
+      }
+    }
+    timer = setTimeout(scan, 3500);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [
+    connection?.execution?.epoch,
+    connection?.permissions.writes,
+    connection?.permissions.admin,
+    busy,
+    hasUnsaved,
+    page,
+  ]);
 
   const agentContextKey =
     entities.map((e) => e.heads.map((h) => h.revision).join(",")).join(";") +
@@ -172,9 +284,6 @@ export function App() {
   useEffect(() => {
     setPlan(null);
   }, [agentContextKey]);
-  useEffect(() => {
-    if (page === "device") setHasUnsaved(deviceDirty);
-  }, [page, deviceDirty]);
 
   useEffect(() => {
     if (page !== "agents" || agentIdentity !== "current") return;
@@ -186,166 +295,170 @@ export function App() {
       setAgent(preferred);
   }, [page, agentIdentity, activeIdentity?.selection.revision]);
 
-  function discardDevice() {
-    if (busy || (deviceDirty && !window.confirm("放弃尚未保存的设备记录？")))
-      return false;
-    setDeviceDirty(false);
-    setHasUnsaved(false);
-    return true;
-  }
-  function newEntity() {
-    if (!discardDevice()) return;
-    setEditingEntity(null);
-    setName("");
-    setDescription("");
-    setEditing(true);
-    setSelected(null);
-  }
-  function editEntity() {
-    if (!current || current.conflicted) return;
-    setEditingEntity(current);
-    setName(current.heads[0].name);
-    setDescription(
-      String(
-        current.heads[0].data.description ??
-          current.heads[0].data.instructions ??
-          "",
-      ),
-    );
-    setEditing(true);
-  }
-  async function save() {
-    if (!domain || !name.trim()) return;
-    const field = domain.kind === "identity" ? "instructions" : "description";
-    if (editingEntity) {
-      const head = editingEntity.heads[0];
-      await call("entity.update", {
-        id: editingEntity.id,
-        expected_revision: head.revision,
-        name,
-        data: { ...head.data, [field]: description },
-      });
-    } else {
-      const created = await call<Entity>("entity.create", {
-        kind: domain.kind,
-        name,
-        data: { [field]: description },
-      });
-      setSelected(created.id);
-    }
-    setEditing(false);
-    setDeviceDirty(false);
-    setHasUnsaved(false);
-  }
-
   return (
-    <div className="shell">
-      <aside className="sidebar">
-        <a
-          className="brand"
-          href="#"
-          onClick={(e) => {
-            e.preventDefault();
-            navigate("overview");
-          }}
-          aria-label="Continuo 概览"
-        >
-          <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
-            <path
-              d="M23 8a10 10 0 1 0 0 14M7 8a10 10 0 0 1 0 14"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-            />
-          </svg>
-          <span>
-            Continuo<small>工作，持续接续。</small>
-          </span>
-        </a>
-        <div className="workspace">
-          <span className="dot" />
-          <div>
-            本地工作空间
-            <small>
-              {connected
-                ? connection.mode === "app"
-                  ? "App · 已连接本机核心"
-                  : "Web · 已连接本机核心"
-                : "等待本机连接"}
-            </small>
-          </div>
-        </div>
-        <nav aria-label="主导航">
-          <button
-            className={page === "overview" ? "active" : ""}
-            onClick={() => navigate("overview")}
-          >
-            <span>◈</span>概览
-          </button>
-          <p className="nav-label">工作环境</p>
-          {domains.map((d) => (
-            <button
-              key={d.kind}
-              className={page === d.kind ? "active" : ""}
-              onClick={() => navigate(d.kind)}
-            >
-              <span className="nav-number">{d.mark}</span>
-              {d.label}
-              <i>{status?.counts[d.kind] ?? "—"}</i>
-            </button>
-          ))}
-          <p className="nav-label">连接</p>
-          <button
-            className={page === "agents" ? "active" : ""}
-            onClick={() => navigate("agents")}
-          >
-            <span>↗</span>Agent 适配
-          </button>
-          <button
-            className={page === "runtime" ? "active" : ""}
-            onClick={() => navigate("runtime")}
-          >
-            <span>▷</span>受管运行
-          </button>
-          <button
-            className={page === "sync" ? "active" : ""}
-            onClick={() => navigate("sync")}
-          >
-            <span>⇄</span>跨设备同步
-          </button>
-          <button
-            className={page === "api" ? "active" : ""}
-            onClick={() => navigate("api")}
-          >
-            <span>⌘</span>接口控制台
-          </button>
-        </nav>
-        <div className="sidebar-foot">
-          <span className="pill">本地优先</span>
-          <small>0.7.0 · App / Web</small>
-        </div>
-      </aside>
+    <div className={`shell navigation-mode-${preferences.mode}`}>
+      {confirmation}
+      <AppNavigation
+        page={page}
+        status={status}
+        connected={connected}
+        app={connection?.mode === "app"}
+        busy={busy}
+        preferences={preferences}
+        onNavigate={navigate}
+        onOptional={toggleOptional}
+        onMode={(mode) => setPreferences((old) => ({ ...old, mode }))}
+        onPosition={(position) =>
+          setPreferences((old) => ({ ...old, position }))
+        }
+      />
       <main>
         <header className="topbar">
           <span>
-            个人 agent 工作环境 <b>/</b>{" "}
+            工作空间 <b>/</b>{" "}
             {domain?.label ??
               (
                 {
                   overview: "概览",
-                  agents: "Agent 适配",
+                  workspace: "工作区",
+                  preset: "预设",
+                  agents: "Agent 配置",
                   sync: "跨设备同步",
                   runtime: "受管运行",
                   api: "接口控制台",
                 } as Record<string, string>
               )[page]}
           </span>
-          <button disabled={busy} onClick={() => void action(refresh)}>
-            刷新状态 ↻
-          </button>
+          <div className="topbar-actions">
+            <ExecutionHosts
+              disabled={busy}
+              signal={connection?.execution?.epoch}
+              onBusy={setBusy}
+              beforeSwitch={async () =>
+                !hasUnsaved ||
+                (await confirmDiscard(
+                  "切换执行主机将放弃尚未保存的内容。继续？",
+                ))
+              }
+              onChanged={async () => {
+                ++refreshSequence.current;
+                setConnection(null);
+                setStatus(null);
+                setEntities([]);
+                setAdapters([]);
+                setActiveIdentity(null);
+                setApplicationRequest(null);
+                setHasUnsaved(false);
+                setPage("overview");
+                setHostGeneration((n) => n + 1);
+              }}
+            />
+
+            <span
+              className={`connection-state ${connected ? "connected" : ""}`}
+            >
+              <span className="dot" />
+              {connected && connection.execution?.connected === false
+                ? "连接中断"
+                : connected
+                  ? connection.execution?.kind === "ssh"
+                    ? "远程已连接"
+                    : "本机已连接"
+                  : "未连接"}
+            </span>
+            {connection?.mode === "web" && (
+              <HelpTip label="连接权限">
+                当前 Web 连接：
+                {connection.permissions.writes ? "可写入" : "只读"} ·{" "}
+                {connection.permissions.admin ? "可管理配置" : "管理未授权"} ·{" "}
+                {connection.permissions.sync ? "同步已授权" : "同步未授权"}
+                。权限由本机服务启动参数决定。
+              </HelpTip>
+            )}
+            {!!configurationReport?.results.length && (
+              <button
+                className="configuration-status"
+                onClick={() => setConfigurationOpen(true)}
+              >
+                {configurationReport.results.some((r) =>
+                  ["blocked", "pending_apply", "external_changes"].includes(
+                    r.state,
+                  ),
+                )
+                  ? "配置待处理"
+                  : "文件状态"}
+              </button>
+            )}
+            <button
+              className="icon-button"
+              aria-label={theme === "light" ? "切换深色主题" : "切换浅色主题"}
+              title={theme === "light" ? "深色主题" : "浅色主题"}
+              onClick={toggleTheme}
+            >
+              <Icon name={theme === "light" ? "moon" : "sun"} size={16} />
+            </button>
+            <button
+              className="icon-button"
+              aria-label="刷新状态 ↻"
+              title="刷新状态"
+              disabled={busy}
+              onClick={() => void action(refresh)}
+            >
+              <Icon name="refresh" size={16} />
+            </button>
+          </div>
         </header>
-        <div className="content">
+        {configurationOpen && (
+          <dialog
+            ref={configurationDialog}
+            className="configuration-report"
+            aria-label="配置更新状态"
+            onCancel={(e) => {
+              e.preventDefault();
+              setConfigurationOpen(false);
+            }}
+          >
+            <header>
+              <h2>配置更新状态</h2>
+              <button
+                onClick={() => setConfigurationOpen(false)}
+                aria-label="关闭配置更新状态"
+              >
+                <Icon name="close" />
+              </button>
+            </header>
+            {configurationReport?.results.map((r) => (
+              <div className="configuration-result" key={r.target_id}>
+                <strong>{r.label}</strong>
+                <span>
+                  {(
+                    {
+                      updated: "文件已更新",
+                      files_current: "文件为当前版本",
+                      pending_apply: "等待手动应用",
+                      external_changes: "有外部修改",
+                      blocked: "更新受阻",
+                    } as Record<string, string>
+                  )[r.state] ?? r.state}
+                </span>
+                {r.error && <p role="status">{r.error.message}</p>}
+                {r.reload && (
+                  <small>
+                    {r.reload === "on_next_resource_read"
+                      ? "下次读取资料可见"
+                      : "需新会话或重载后加载"}
+                  </small>
+                )}
+              </div>
+            ))}
+            <HelpTip label="更新时机">
+              App/Web
+              运行时检查来源变更，接口编辑也按实例策略刷新。保留外部修改，不自动重启
+              agent，当前会话加载状态未验证。
+            </HelpTip>
+          </dialog>
+        )}
+        <div className="content" key={hostGeneration}>
           {!desktopAvailable && !connected && (
             <div className="notice" role="status">
               <strong>连接本机 Continuo Web</strong>
@@ -368,118 +481,242 @@ export function App() {
               </button>
             </div>
           )}
-          {connection?.mode === "web" && (
-            <div className="notice" role="status">
-              Web 已连接当前设备 ·{" "}
-              {connection.permissions.writes ? "可写入" : "只读"} ·{" "}
-              {connection.permissions.admin ? "可管理配置" : "管理未授权"} ·{" "}
-              {connection.permissions.sync ? "同步已授权" : "同步未授权"}
-              {!connection.permissions.writes && (
-                <p>
-                  需要编辑时，以 --allow-writes 重启本机服务；管理配置另加
-                  --allow-admin，同步另加 --allow-sync。
-                </p>
-              )}
-            </div>
-          )}
           {error && (
             <div className="error" role="alert">
               {error}
             </div>
           )}
           {page === "overview" && (
-            <>
-              <div className="hero">
-                <div className="eyebrow">CONTINUITY, BY DESIGN</div>
-                <h1>
-                  让每一次开始，
-                  <br />
-                  <em>接得上上一次。</em>
-                </h1>
-                <p>
-                  身份、任务、能力与工具连接，在不同 agent 和设备之间保持清晰。
-                </p>
-                <button
-                  className="primary"
-                  disabled={!connected}
-                  onClick={() => {
-                    navigate("identity");
-                  }}
-                >
-                  管理我的工作环境 <span>↗</span>
-                </button>
-                <div className="hero-orbit" aria-hidden="true">
-                  <div />
-                  <div />
-                  <div />
-                  <span>C</span>
+            <div className="overview">
+              <div className="page-heading">
+                <PageTitle
+                  title="工作空间"
+                  help="组合预设与身份，管理工作区、技能和工具连接。"
+                />
+                <span className="workspace-location">
+                  <Icon name="device" size={15} />
+                  {connection?.execution?.kind === "ssh"
+                    ? connection.execution.label
+                    : "当前设备"}{" "}
+                  · {connection?.mode === "web" ? "Web" : "App"}
+                </span>
+              </div>
+              <section className="overview-context">
+                <div className="context-avatar">
+                  <Icon name="identity" size={23} />
                 </div>
-              </div>
-              <div className="section-title">
-                <h2>你的工作环境</h2>
-                <span>六个领域，一个工作空间</span>
-              </div>
-              <div className="domain-grid">
-                {domains.map((d) => (
-                  <button
-                    className="domain-card"
-                    key={d.kind}
-                    onClick={() =>
-                      navigate(d.kind === "device" ? "sync" : d.kind)
-                    }
-                  >
-                    <div>
-                      <span className="card-mark">{d.mark}</span>
-                      <span className="arrow">↗</span>
-                    </div>
-                    <h3>
-                      {d.kind === "device" ? "跨设备同步" : d.label}
-                      <strong>
-                        {d.kind === "device"
-                          ? "⇄"
-                          : (status?.counts[d.kind] ?? "—")}
-                      </strong>
-                    </h3>
-                    <p>
-                      {d.kind === "device"
-                        ? "使用你自己的存储，在设备之间携带工作环境和进展。"
-                        : d.description}
-                    </p>
-                  </button>
-                ))}
-              </div>
-              <div className="status-row">
-                <div>
-                  <span className="dot" />
-                  <strong>设备本地保存</strong>
+                <div className="context-copy">
+                  <small>当前身份</small>
+                  <h2>
+                    {activeIdentity?.context?.identity.name ??
+                      (activeIdentity?.state === "unavailable"
+                        ? "身份需要修复"
+                        : "尚未选择身份")}
+                  </h2>
                   <p>
-                    {status
-                      ? `${status.event_count} 条版本记录`
-                      : "等待本机连接"}
+                    {activeIdentity?.context?.identity.data.description
+                      ? String(activeIdentity.context.identity.data.description)
+                      : "为 agent 设置角色、提示词和按需资源。"}
                   </p>
                 </div>
-                <div>
-                  <strong>
-                    {status?.sync_configured
-                      ? "已配置同步存储"
-                      : "同步存储待配置"}
-                  </strong>
-                  <p>使用你自己的 GitHub 私有仓库</p>
-                </div>
-                <div>
-                  <strong>
-                    {status
-                      ? `${status.conflicts} 个待解决冲突`
-                      : "冲突状态未知"}
-                  </strong>
-                  <p>并发修改保留双方版本</p>
-                </div>
+                <button
+                  disabled={!connected}
+                  onClick={() => navigate("identity")}
+                >
+                  管理身份
+                  <Icon name="arrow" size={15} />
+                </button>
+              </section>
+              <div className="overview-columns">
+                <section className="overview-panel">
+                  <div className="panel-title">
+                    <h2>配置与资源</h2>
+                    <small>5 个基础模块</small>
+                  </div>
+                  <div className="module-list">
+                    {visibleDomains.map((d, index) => (
+                      <React.Fragment key={d.kind}>
+                        {d.optional && !visibleDomains[index - 1]?.optional && (
+                          <p className="overview-addons-label">可选功能</p>
+                        )}
+                        <button
+                          className="module-row"
+                          onClick={() => navigate(d.kind)}
+                        >
+                          <span className={`module-icon module-${d.kind}`}>
+                            <Icon name={d.kind as IconName} />
+                          </span>
+                          <span className="module-copy">
+                            <strong>{d.label}</strong>
+                            <small>{d.description}</small>
+                          </span>
+                          <span className="module-count">
+                            {status?.counts[d.kind] ?? "—"}
+                          </span>
+                          <Icon name="chevron" size={14} />
+                        </button>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </section>
+                <section className="overview-panel">
+                  <div className="panel-title">
+                    <h2>最近更新</h2>
+                    <small>
+                      {status ? `${status.event_count} 条版本记录` : "等待连接"}
+                    </small>
+                  </div>
+                  <div className="recent-list">
+                    {entities
+                      .filter(
+                        (e) =>
+                          visibleKind(e.kind) &&
+                          !e.heads.every((h) => h.deleted),
+                      )
+                      .sort(
+                        (a, b) =>
+                          Math.max(...b.heads.map((h) => h.timestamp_ms)) -
+                          Math.max(...a.heads.map((h) => h.timestamp_ms)),
+                      )
+                      .slice(0, 6)
+                      .map((e) => (
+                        <button
+                          key={e.id}
+                          className="recent-row"
+                          onClick={() => {
+                            if (e.kind === "device") return;
+                            void navigate(
+                              ["prompt", "reference"].includes(e.kind)
+                                ? "identity"
+                                : e.kind,
+                            );
+                          }}
+                        >
+                          <span className="recent-icon">
+                            <Icon
+                              name={
+                                (domains.some((d) => d.kind === e.kind)
+                                  ? e.kind
+                                  : "file") as IconName
+                              }
+                              size={16}
+                            />
+                          </span>
+                          <span>
+                            <strong>{e.heads[0].name}</strong>
+                            <small>
+                              {e.conflicted
+                                ? "存在并发版本"
+                                : (domains.find((d) => d.kind === e.kind)
+                                    ?.label ??
+                                  (
+                                    {
+                                      prompt: "提示词",
+                                      reference: "Reference",
+                                      preset: "预设",
+                                    } as Record<string, string>
+                                  )[e.kind])}
+                            </small>
+                          </span>
+                          <time>
+                            {new Date(
+                              Math.max(...e.heads.map((h) => h.timestamp_ms)),
+                            ).toLocaleDateString(undefined, {
+                              month: "short",
+                              day: "numeric",
+                            })}
+                          </time>
+                        </button>
+                      ))}
+                    {entities.filter(
+                      (e) =>
+                        visibleKind(e.kind) && !e.heads.every((h) => h.deleted),
+                    ).length === 0 && (
+                      <div className="overview-empty">
+                        <span className="empty-icon">
+                          <Icon name="file" size={25} />
+                        </span>
+                        <h3>工作空间已就绪</h3>
+                        <p>创建第一条记录后，最近更新会显示在这里。</p>
+                        <button
+                          disabled={!connected}
+                          onClick={() => navigate("identity")}
+                        >
+                          开始配置身份
+                          <Icon name="arrow" size={14} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </section>
               </div>
-            </>
+              <section className="overview-bottom">
+                <div className="agent-summary">
+                  <small>已接入</small>
+                  {adapters.map((a) => (
+                    <span key={a.id}>
+                      <span className={`agent-monogram agent-${a.id}`}>
+                        {a.id === "claude-code"
+                          ? "C"
+                          : a.id === "codex"
+                            ? "O"
+                            : "H"}
+                      </span>
+                      {a.name}
+                    </span>
+                  ))}
+                  <button
+                    className="text-button"
+                    onClick={() => navigate("agents")}
+                  >
+                    查看适配
+                    <Icon name="chevron" size={13} />
+                  </button>
+                </div>
+                <button
+                  className="sync-summary"
+                  onClick={() => navigate("sync")}
+                >
+                  <Icon name="sync" />
+                  <span>
+                    <strong>
+                      {status?.sync_configured
+                        ? "已配置同步存储"
+                        : "配置跨设备同步"}
+                    </strong>
+                    <small>
+                      {status?.conflicts
+                        ? `${status.conflicts} 个冲突待处理`
+                        : "使用你自己的存储"}
+                    </small>
+                  </span>
+                  <Icon name="chevron" size={14} />
+                </button>
+              </section>
+            </div>
           )}
-          {page === "identity" && connected && (
-            <IdentityWorkspace
+          {page === "workspace" && connected && (
+            <VirtualWorkspace
               writable={writable}
+              admin={!!connection?.permissions.admin}
+              networkAllowed={!!connection?.permissions.sync}
+              onBusyChange={setBusy}
+              adapters={adapters}
+              refreshSignal={status}
+              onChange={refresh}
+              onDirtyChange={setHasUnsaved}
+            />
+          )}
+          {(page === "identity" || page === "preset") && connected && (
+            <IdentityCenter
+              onApply={openApplication}
+              onConfigureAgents={() => void navigate("agents")}
+              onConfigureWorkspace={() => void navigate("workspace")}
+              onBusyChange={setBusy}
+              key={page}
+              mode={page === "preset" ? "preset" : "identity"}
+              writable={writable}
+              admin={!!connection?.permissions.admin}
               adapters={adapters}
               refreshSignal={status}
               onChange={refresh}
@@ -497,6 +734,11 @@ export function App() {
           )}
           {page === "capability" && connected && (
             <CapabilityWorkspace
+              onConfigureAgents={() => void navigate("agents")}
+              onOpenWorkspaces={() => void navigate("workspace")}
+              admin={!!connection?.permissions.admin}
+              networkAllowed={!!connection?.permissions.sync}
+              onBusyChange={setBusy}
               writable={writable}
               adapters={adapters}
               refreshSignal={status}
@@ -509,6 +751,8 @@ export function App() {
               writable={writable}
               admin={!!connection?.permissions.admin}
               probes={!!connection?.permissions.probes}
+              onBusyChange={setBusy}
+              onConfigureAgents={() => void navigate("agents")}
               adapters={adapters}
               refreshSignal={status}
               onChange={refresh}
@@ -516,412 +760,219 @@ export function App() {
             />
           )}
           {page === "session" && connected && (
-            <SessionWorkspace
-              writable={writable}
-              admin={connection.permissions.admin}
-              adapters={adapters}
-              refreshSignal={status}
-              onChange={refresh}
-              onDirtyChange={setHasUnsaved}
-            />
-          )}
-          {domain &&
-            page !== "identity" &&
-            page !== "task" &&
-            page !== "capability" &&
-            page !== "mcp" &&
-            page !== "session" && (
-              <>
-                <div className="page-heading">
-                  <div>
-                    <div className="eyebrow">WORKSPACE / {domain.mark}</div>
-                    <h1>{domain.label}</h1>
-                    <p>{domain.description}</p>
-                  </div>
-                  <button
-                    className="primary"
-                    disabled={!writable || busy}
-                    onClick={newEntity}
-                  >
-                    ＋ 新建{domain.label}
-                  </button>
-                </div>
-                <div className="entity-workspace">
-                  <section className="entity-list">
-                    <h2>
-                      全部{domain.label}
-                      <span>{entities.length}</span>
-                    </h2>
-                    {entities.length === 0 && (
-                      <div className="empty">
-                        <span>◇</span>
-                        <h3>从第一条{domain.label}开始</h3>
-                        <p>创建后保存在本机，配置同步后可以带到其他设备。</p>
-                      </div>
-                    )}
-                    {entities.map((e) => (
-                      <button
-                        className={
-                          selected === e.id ? "entity selected" : "entity"
-                        }
-                        key={e.id}
-                        disabled={busy}
-                        onClick={() => {
-                          if (!discardDevice()) return;
-                          setSelected(e.id);
-                          setEditing(false);
-                        }}
-                      >
-                        <strong>{e.heads[0].name}</strong>
-                        <small>
-                          {e.conflicted ? "需要解决冲突" : "已保存到本机"}
-                        </small>
-                      </button>
-                    ))}
-                  </section>
-                  <section className="detail">
-                    {editing ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          void action(save);
-                        }}
-                      >
-                        <h2>
-                          {editingEntity ? "编辑" : "新建"}
-                          {domain.label}
-                        </h2>
-                        <label>
-                          名称
-                          <input
-                            autoFocus
-                            required
-                            disabled={busy || !writable}
-                            value={name}
-                            onChange={(e) => {
-                              setName(e.target.value);
-                              setDeviceDirty(true);
-                            }}
-                            maxLength={200}
-                          />
-                        </label>
-                        <label>
-                          {domain.kind === "identity"
-                            ? "身份指引"
-                            : "说明与工作记录"}
-                          <textarea
-                            value={description}
-                            disabled={busy || !writable}
-                            onChange={(e) => {
-                              setDescription(e.target.value);
-                              setDeviceDirty(true);
-                            }}
-                            rows={9}
-                          />
-                        </label>
-                        <p className="help">
-                          这里只登记可携带的设备说明；本机路径、账号引用和登录凭据分别留在设备上。
-                        </p>
-                        <div className="form-actions">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => {
-                              if (discardDevice()) setEditing(false);
-                            }}
-                          >
-                            取消
-                          </button>
-                          <button
-                            className="primary"
-                            disabled={busy || !writable || !name.trim()}
-                          >
-                            保存到本机
-                          </button>
-                        </div>
-                      </form>
-                    ) : current ? (
-                      <>
-                        <div className="detail-title">
-                          <h2>{current.heads[0].name}</h2>
-                          {!current.conflicted && (
-                            <button
-                              onClick={editEntity}
-                              disabled={!writable || busy}
-                            >
-                              编辑
-                            </button>
-                          )}
-                        </div>
-                        {current.conflicted && (
-                          <div className="notice">
-                            不同设备产生了多个版本。选择保留的版本，或通过 agent
-                            接口提交合并后的内容。
-                          </div>
-                        )}
-                        {current.heads.map((head, index) => (
-                          <article className="version" key={head.revision}>
-                            <small>
-                              {current.conflicted ? `版本 ${index + 1} · ` : ""}
-                              {new Date(
-                                head.timestamp_ms,
-                              ).toLocaleString()}{" "}
-                              {head.deleted ? "· 已删除" : ""}
-                            </small>
-                            <p className="body-text">
-                              {String(
-                                head.data.instructions ??
-                                  head.data.description ??
-                                  "暂无说明",
-                              )}
-                            </p>
-                            {current.conflicted && (
-                              <button
-                                disabled={busy || !writable}
-                                onClick={() =>
-                                  void action(async () => {
-                                    await call("entity.resolve", {
-                                      id: current.id,
-                                      expected_heads: current.heads.map(
-                                        (h) => h.revision,
-                                      ),
-                                      name: head.name,
-                                      data: head.data,
-                                      deleted: head.deleted,
-                                    });
-                                  })
-                                }
-                              >
-                                保留这个版本
-                              </button>
-                            )}
-                          </article>
-                        ))}
-                        <details>
-                          <summary>查看完整记录</summary>
-                          <pre>{JSON.stringify(current, null, 2)}</pre>
-                        </details>
-                      </>
-                    ) : (
-                      <div className="empty">
-                        <span>↖</span>
-                        <h3>选择一条{domain.label}</h3>
-                        <p>在这里查看内容与版本。</p>
-                      </div>
-                    )}
-                  </section>
-                </div>
-              </>
-            )}
-          {page === "agents" && (
             <>
               <div className="page-heading">
-                <div>
-                  <div className="eyebrow">AGENT ADAPTERS</div>
-                  <h1>不同 agent，同一套工作入口。</h1>
-                  <p>
-                    首版接入 Claude
-                    Code、Codex、Hermes。接口能力由适配器分别声明。
-                  </p>
-                </div>
+                <PageTitle
+                  title="会话"
+                  help="关联原生会话、身份和任务，准备恢复与接续材料。"
+                />
               </div>
-              <div className="adapter-grid">
-                {adapters.map((a) => (
-                  <article className="adapter-card" key={a.id}>
-                    <span className="pill">启动计划</span>
-                    <h2>{a.name}</h2>
-                    <p>原生恢复参数 · MCP 注册文档</p>
-                    <small>尚未验证本机登录与运行时版本</small>
-                  </article>
-                ))}
-              </div>
-              <form
-                className="settings-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void action(async () =>
-                    setPlan(
-                      await call("agent.prepare", {
-                        agent,
-                        cwd,
-                        capability_ids: agentCapabilities,
-                        ...(prompt ? { prompt } : {}),
-                        ...(agentIdentity === "none"
-                          ? { use_current_identity: false }
-                          : agentIdentity !== "current"
-                            ? { identity_id: agentIdentity }
-                            : {}),
-                      }),
-                    ),
-                  );
-                }}
-              >
-                <h2>准备启动计划</h2>
-                <label>
-                  Agent
-                  <select
+              <SessionWorkspace
+                writable={writable}
+                admin={connection.permissions.admin}
+                adapters={adapters}
+                refreshSignal={status}
+                onChange={refresh}
+                onDirtyChange={setHasUnsaved}
+              />
+            </>
+          )}
+          {page === "agents" && connected && (
+            <AgentSettings
+              writable={writable}
+              admin={!!connection?.permissions.admin}
+              adapters={adapters}
+              refreshSignal={status}
+              applicationRequest={applicationRequest}
+              onDirtyChange={setHasUnsaved}
+            >
+              <details>
+                <summary>开发接口：查看启动参数（高级）</summary>
+                <form
+                  className="settings-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void action(async () =>
+                      setPlan(
+                        await call("agent.prepare", {
+                          agent,
+                          cwd,
+                          capability_ids: agentCapabilities,
+                          ...(prompt ? { prompt } : {}),
+                          ...(agentIdentity === "none"
+                            ? { use_current_identity: false }
+                            : agentIdentity !== "current"
+                              ? { identity_id: agentIdentity }
+                              : {}),
+                        }),
+                      ),
+                    );
+                  }}
+                >
+                  <h2>查看启动参数</h2>
+                  <label>
+                    Agent
+                    <select
+                      disabled={busy || !connected}
+                      value={agent}
+                      onChange={(e) => {
+                        setAgent(e.target.value);
+                        setPlan(null);
+                      }}
+                    >
+                      <option value="claude-code">Claude Code</option>
+                      <option value="codex">Codex</option>
+                      <option value="hermes">Hermes</option>
+                    </select>
+                  </label>
+                  <label>
+                    工作身份
+                    <select
+                      disabled={busy || !connected}
+                      value={agentIdentity}
+                      onChange={(e) => {
+                        setAgentIdentity(e.target.value);
+                        setPlan(null);
+                        const profile =
+                          e.target.value === "current"
+                            ? activeIdentity?.context?.identity.data
+                            : entities.find(
+                                (item) => item.id === e.target.value,
+                              )?.heads[0].data;
+                        if (
+                          typeof profile?.preferred_agent === "string" &&
+                          adapters.some((a) => a.id === profile.preferred_agent)
+                        )
+                          setAgent(profile.preferred_agent);
+                      }}
+                    >
+                      <option value="current">
+                        使用本机当前身份 ·{" "}
+                        {activeIdentity?.context?.identity.name ??
+                          (activeIdentity?.state === "unavailable"
+                            ? "不可用"
+                            : "未选择")}
+                      </option>
+                      <option value="none">本次不使用身份</option>
+                      {entities
+                        .filter(
+                          (e) =>
+                            e.kind === "identity" &&
+                            !e.conflicted &&
+                            !e.heads[0].deleted,
+                        )
+                        .map((e) => (
+                          <option key={e.id} value={e.id}>
+                            {e.heads[0].name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <fieldset
+                    className="binding-field"
                     disabled={busy || !connected}
-                    value={agent}
-                    onChange={(e) => {
-                      setAgent(e.target.value);
-                      setPlan(null);
-                    }}
                   >
-                    <option value="claude-code">Claude Code</option>
-                    <option value="codex">Codex</option>
-                    <option value="hermes">Hermes</option>
-                  </select>
-                </label>
-                <label>
-                  工作身份
-                  <select
-                    disabled={busy || !connected}
-                    value={agentIdentity}
-                    onChange={(e) => {
-                      setAgentIdentity(e.target.value);
-                      setPlan(null);
-                      const profile =
-                        e.target.value === "current"
-                          ? activeIdentity?.context?.identity.data
-                          : entities.find((item) => item.id === e.target.value)
-                              ?.heads[0].data;
-                      if (
-                        typeof profile?.preferred_agent === "string" &&
-                        adapters.some((a) => a.id === profile.preferred_agent)
-                      )
-                        setAgent(profile.preferred_agent);
-                    }}
-                  >
-                    <option value="current">
-                      使用本机当前身份 ·{" "}
-                      {activeIdentity?.context?.identity.name ??
-                        (activeIdentity?.state === "unavailable"
-                          ? "不可用"
-                          : "未选择")}
-                    </option>
-                    <option value="none">本次不使用身份</option>
+                    <legend>本次额外能力</legend>
+                    <p className="help">
+                      身份绑定的能力自动加入；这里可以追加选择。生成时会检查正文、依赖与适用性。
+                    </p>
                     {entities
                       .filter(
                         (e) =>
-                          e.kind === "identity" &&
+                          e.kind === "capability" &&
                           !e.conflicted &&
                           !e.heads[0].deleted,
                       )
                       .map((e) => (
-                        <option key={e.id} value={e.id}>
-                          {e.heads[0].name}
-                        </option>
+                        <label className="binding-choice" key={e.id}>
+                          <input
+                            type="checkbox"
+                            checked={agentCapabilities.includes(e.id)}
+                            onChange={() => {
+                              setAgentCapabilities((ids) =>
+                                ids.includes(e.id)
+                                  ? ids.filter((id) => id !== e.id)
+                                  : [...ids, e.id],
+                              );
+                              setPlan(null);
+                            }}
+                          />
+                          <span>{e.heads[0].name}</span>
+                        </label>
                       ))}
-                  </select>
-                </label>
-                <fieldset
-                  className="binding-field"
-                  disabled={busy || !connected}
-                >
-                  <legend>本次额外能力</legend>
+                    {agentCapabilities
+                      .filter(
+                        (id) =>
+                          !entities.some(
+                            (e) =>
+                              e.id === id &&
+                              e.kind === "capability" &&
+                              !e.conflicted &&
+                              !e.heads[0].deleted,
+                          ),
+                      )
+                      .map((id) => (
+                        <label className="binding-choice" key={id}>
+                          <input
+                            type="checkbox"
+                            checked
+                            onChange={() => {
+                              setAgentCapabilities((ids) =>
+                                ids.filter((value) => value !== id),
+                              );
+                              setPlan(null);
+                            }}
+                          />
+                          <span>
+                            失效或冲突的额外能力
+                            <small>{id} · 取消选择或在能力模块修复</small>
+                          </span>
+                        </label>
+                      ))}
+                  </fieldset>
+                  <label>
+                    本机工作目录
+                    <input
+                      required
+                      placeholder="绝对路径"
+                      disabled={busy || !connected}
+                      value={cwd}
+                      onChange={(e) => {
+                        setCwd(e.target.value);
+                        setPlan(null);
+                      }}
+                    />
+                  </label>
+                  <label>
+                    开始时的工作指令
+                    <textarea
+                      disabled={busy || !connected}
+                      value={prompt}
+                      onChange={(e) => {
+                        setPrompt(e.target.value);
+                        setPlan(null);
+                      }}
+                      rows={3}
+                    />
+                  </label>
+                  <button className="primary" disabled={busy || !connected}>
+                    查看参数
+                  </button>
                   <p className="help">
-                    身份绑定的能力自动加入；这里可以追加选择。生成时会检查正文、依赖与适用性。
+                    当前只生成计划，不启动进程或改写原生配置。
                   </p>
-                  {entities
-                    .filter(
-                      (e) =>
-                        e.kind === "capability" &&
-                        !e.conflicted &&
-                        !e.heads[0].deleted,
-                    )
-                    .map((e) => (
-                      <label className="binding-choice" key={e.id}>
-                        <input
-                          type="checkbox"
-                          checked={agentCapabilities.includes(e.id)}
-                          onChange={() => {
-                            setAgentCapabilities((ids) =>
-                              ids.includes(e.id)
-                                ? ids.filter((id) => id !== e.id)
-                                : [...ids, e.id],
-                            );
-                            setPlan(null);
-                          }}
-                        />
-                        <span>{e.heads[0].name}</span>
-                      </label>
-                    ))}
-                  {agentCapabilities
-                    .filter(
-                      (id) =>
-                        !entities.some(
-                          (e) =>
-                            e.id === id &&
-                            e.kind === "capability" &&
-                            !e.conflicted &&
-                            !e.heads[0].deleted,
-                        ),
-                    )
-                    .map((id) => (
-                      <label className="binding-choice" key={id}>
-                        <input
-                          type="checkbox"
-                          checked
-                          onChange={() => {
-                            setAgentCapabilities((ids) =>
-                              ids.filter((value) => value !== id),
-                            );
-                            setPlan(null);
-                          }}
-                        />
-                        <span>
-                          失效或冲突的额外能力
-                          <small>{id} · 取消选择或在能力模块修复</small>
-                        </span>
-                      </label>
-                    ))}
-                </fieldset>
-                <label>
-                  本机工作目录
-                  <input
-                    required
-                    placeholder="绝对路径"
-                    disabled={busy || !connected}
-                    value={cwd}
-                    onChange={(e) => {
-                      setCwd(e.target.value);
-                      setPlan(null);
-                    }}
-                  />
-                </label>
-                <label>
-                  开始时的工作指令
-                  <textarea
-                    disabled={busy || !connected}
-                    value={prompt}
-                    onChange={(e) => {
-                      setPrompt(e.target.value);
-                      setPlan(null);
-                    }}
-                    rows={3}
-                  />
-                </label>
-                <button className="primary" disabled={busy || !connected}>
-                  生成计划
-                </button>
-                <p className="help">
-                  当前只生成计划，不启动进程或改写原生配置。
-                </p>
-                {plan != null && <pre>{JSON.stringify(plan, null, 2)}</pre>}
-              </form>
-            </>
+                  {plan != null && <pre>{JSON.stringify(plan, null, 2)}</pre>}
+                </form>
+              </details>
+            </AgentSettings>
           )}
           {page === "api" && (
             <>
               <div className="page-heading">
-                <div>
-                  <div className="eyebrow">SHARED OPERATIONS</div>
-                  <h1>每个入口，同一套接口。</h1>
-                  <p>
-                    这里列出当前入口获授权的操作，与 agent 的 MCP
-                    工具共享业务核心。输入真实参数，结果保存在当前设备。
-                  </p>
-                </div>
+                <PageTitle
+                  title="接口控制台"
+                  help="这里列出当前入口获授权的操作，与 agent 的 MCP 工具共享业务核心。输入真实参数，结果保存在当前设备。"
+                />
               </div>
               <form
                 className="settings-form"
@@ -1000,15 +1051,23 @@ export function App() {
             </>
           )}
           {page === "runtime" && connected && (
-            <ManagedWorkspace
-              adapters={adapters}
-              writable={writable}
-              admin={!!connection?.permissions.admin}
-              executionAllowed={!!connection?.permissions.processes}
-              refreshSignal={status}
-              onChange={refresh}
-              onDirtyChange={setHasUnsaved}
-            />
+            <>
+              <div className="page-heading">
+                <PageTitle
+                  title="受管运行"
+                  help="检查受管配置，验证内置模拟程序的生命周期。"
+                />
+              </div>
+              <ManagedWorkspace
+                adapters={adapters}
+                writable={writable}
+                admin={!!connection?.permissions.admin}
+                executionAllowed={!!connection?.permissions.processes}
+                refreshSignal={status}
+                onChange={refresh}
+                onDirtyChange={setHasUnsaved}
+              />
+            </>
           )}
           {page === "sync" && connected && (
             <SyncWorkspace
@@ -1023,8 +1082,13 @@ export function App() {
           )}
         </div>
         <footer>
-          Continuo 0.7.0{" "}
-          <span>本地优先 · 用户自选存储 · App / Web / CLI / MCP 共享核心</span>
+          <span>
+            <span className="dot" /> 数据保存在
+            {connection?.execution?.kind === "ssh"
+              ? connection.execution.label
+              : "当前设备"}
+          </span>
+          <span>App · Web · CLI · MCP</span>
         </footer>
       </main>
     </div>

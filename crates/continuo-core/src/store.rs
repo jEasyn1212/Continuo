@@ -1,5 +1,5 @@
 use crate::{
-    model::{EntityView, Event, KINDS},
+    model::{EntityView, Event, ACTIVE_KINDS, KINDS},
     Error, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -20,6 +20,7 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if path.exists()
             && !path.join("continuo.sqlite").exists()
+            && !path.join(".continuo/history.json").exists()
             && std::fs::read_dir(path)?.next().is_some()
         {
             return Err(Error::new(
@@ -32,23 +33,47 @@ impl Store {
         let conn = Connection::open(path.join("continuo.sqlite"))?;
         private_permissions(&path.join("continuo.sqlite"), false)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        // Connection-local capability fences already-running pre-Markdown clients.
+        // This is an upgrade compatibility guard, not an authorization boundary.
+        conn.create_scalar_function(
+            "continuo_markdown_writer",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |_| Ok(10_i32),
+        )?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        if version > 10 {
             return Err(Error::new(
                 "unsupported_schema",
                 "Database was created by a newer Continuo",
             ));
         }
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS events (revision TEXT PRIMARY KEY, entity_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS events_entity ON events(entity_id); CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL); PRAGMA user_version=1;")?;
-        conn.execute(
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS events (revision TEXT PRIMARY KEY, entity_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL); CREATE INDEX IF NOT EXISTS events_entity ON events(entity_id); CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?;
+        let store = Self {
+            conn,
+            data_dir: path.to_path_buf(),
+        };
+        let _lock = crate::markdown::lock(&store)?;
+        // Atomically replace legacy writer fences before restoring metadata.
+        // Already-open older clients must not drop source-link manifests, per-scope Skill selections or user Skill tags.
+        let tx = store.conn.unchecked_transaction()?;
+        for table in ["events", "metadata"] {
+            for action in ["INSERT", "UPDATE", "DELETE"] {
+                store.conn.execute_batch(&format!("DROP TRIGGER IF EXISTS markdown_{table}_{action}; CREATE TRIGGER markdown_{table}_{action} BEFORE {action} ON {table} BEGIN SELECT CASE WHEN continuo_markdown_writer()!=10 THEN RAISE(ABORT, 'This workspace requires a newer Continuo writer') END; END;"))?;
+            }
+        }
+        tx.commit()?;
+        crate::markdown::restore_metadata(&store)?;
+        store.conn.execute(
             "INSERT OR IGNORE INTO metadata(key,value) VALUES ('device_id',?1)",
             [Uuid::new_v4().to_string()],
         )?;
-        Ok(Self {
-            conn,
-            data_dir: path.to_path_buf(),
-        })
+        crate::markdown::initialize_locked(&store)?;
+        // Earlier SQLite-source clients refuse this schema before they can write.
+        store.conn.pragma_update(None, "user_version", 10)?;
+
+        Ok(store)
     }
     pub fn device_id(&self) -> Result<String> {
         Ok(self.conn.query_row(
@@ -67,6 +92,9 @@ impl Store {
     }
     pub fn set_metadata(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute("INSERT INTO metadata(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,value])?;
+        if self.conn.is_autocommit() {
+            crate::markdown::flush_metadata(self)?;
+        }
         Ok(())
     }
     pub fn events(&self) -> Result<Vec<Event>> {
@@ -141,14 +169,26 @@ impl Store {
         })
     }
     pub fn create(&self, kind: &str, name: &str, data: Value) -> Result<EntityView> {
+        if !ACTIVE_KINDS.contains(&kind) {
+            return Err(Error::new(
+                "invalid_kind",
+                "This entity kind is not available for new records",
+            ));
+        }
+        let _lock = crate::markdown::lock(self)?;
+        crate::markdown::refresh_locked(self)?;
         let event = self.new_event(Uuid::new_v4().to_string(), kind, name, data, false, vec![])?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         crate::identity::validate_local(self, &event)?;
+        crate::composition::validate_local(self, &event)?;
+        crate::workspace::validate_local(self, &event)?;
         crate::task::validate_local(self, &event)?;
         crate::session::validate_local(self, &event)?;
         crate::capability::validate_local(self, &event)?;
+        crate::markdown::publish(self, std::slice::from_ref(&event))?;
         self.insert(&event)?;
         tx.commit()?;
+        crate::markdown::finish_locked(self)?;
         self.get(&event.entity_id)
     }
     pub fn update(
@@ -159,6 +199,8 @@ impl Store {
         data: Option<Value>,
         deleted: bool,
     ) -> Result<EntityView> {
+        let _lock = crate::markdown::lock(self)?;
+        crate::markdown::refresh_locked(self)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let view = self.get(id)?;
         if view.heads.len() != 1 || view.heads[0].revision != expected || view.heads[0].deleted {
@@ -178,11 +220,15 @@ impl Store {
             vec![expected.into()],
         )?;
         crate::identity::validate_local(self, &event)?;
+        crate::composition::validate_local(self, &event)?;
+        crate::workspace::validate_local(self, &event)?;
         crate::task::validate_local(self, &event)?;
         crate::session::validate_local(self, &event)?;
         crate::capability::validate_local(self, &event)?;
+        crate::markdown::publish(self, std::slice::from_ref(&event))?;
         self.insert(&event)?;
         tx.commit()?;
+        crate::markdown::finish_locked(self)?;
         self.get(id)
     }
     pub fn resolve(
@@ -193,6 +239,8 @@ impl Store {
         data: Value,
         deleted: bool,
     ) -> Result<EntityView> {
+        let _lock = crate::markdown::lock(self)?;
+        crate::markdown::refresh_locked(self)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let view = self.get(id)?;
         let actual: BTreeSet<String> = view.heads.iter().map(|e| e.revision.clone()).collect();
@@ -215,11 +263,15 @@ impl Store {
             expected.to_vec(),
         )?;
         crate::identity::validate_local(self, &event)?;
+        crate::composition::validate_local(self, &event)?;
+        crate::workspace::validate_local(self, &event)?;
         crate::task::validate_local(self, &event)?;
         crate::session::validate_local(self, &event)?;
         crate::capability::validate_local(self, &event)?;
+        crate::markdown::publish(self, std::slice::from_ref(&event))?;
         self.insert(&event)?;
         tx.commit()?;
+        crate::markdown::finish_locked(self)?;
         self.get(id)
     }
     fn history_events(&self, id: &str) -> Result<Vec<Event>> {
@@ -289,6 +341,8 @@ impl Store {
         )
     }
     pub fn restore(&self, id: &str, expected: &str, source: &str) -> Result<EntityView> {
+        let _lock = crate::markdown::lock(self)?;
+        crate::markdown::refresh_locked(self)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let view = self.get(id)?;
         if view.conflicted || !view.heads[0].deleted || view.heads[0].revision != expected {
@@ -313,11 +367,15 @@ impl Store {
             vec![expected.into()],
         )?;
         crate::identity::validate_local(self, &event)?;
+        crate::composition::validate_local(self, &event)?;
+        crate::workspace::validate_local(self, &event)?;
         crate::task::validate_local(self, &event)?;
         crate::session::validate_local(self, &event)?;
         crate::capability::validate_local(self, &event)?;
+        crate::markdown::publish(self, std::slice::from_ref(&event))?;
         self.insert(&event)?;
         tx.commit()?;
+        crate::markdown::finish_locked(self)?;
         self.get(id)
     }
     fn new_event(
@@ -361,12 +419,36 @@ impl Store {
     }
     /// Validate the complete causal graph before committing any remote event.
     pub fn validate_import(&self, incoming: &[Event]) -> Result<usize> {
-        self.import_checked(incoming, false)
+        self.import_checked(incoming, false, false)
     }
     pub fn import_events(&self, incoming: &[Event]) -> Result<usize> {
-        self.import_checked(incoming, true)
+        let _lock = crate::markdown::lock(self)?;
+        crate::markdown::refresh_locked(self)?;
+        let result = self.import_checked(incoming, true, false)?;
+        crate::markdown::finish_locked(self)?;
+        Ok(result)
     }
-    fn import_checked(&self, incoming: &[Event], write: bool) -> Result<usize> {
+    pub(crate) fn markdown_event(&self, source: &Event, parents: Vec<String>) -> Result<Event> {
+        self.new_event(
+            source.entity_id.clone(),
+            &source.kind,
+            &source.name,
+            source.data.clone(),
+            source.deleted,
+            parents,
+        )
+    }
+    pub(crate) fn import_markdown_edits(&self, incoming: &[Event]) -> Result<usize> {
+        self.import_checked(incoming, true, false)
+    }
+    pub(crate) fn rebuild_markdown_index(&self, incoming: &[Event]) -> Result<()> {
+        if self.events().is_ok_and(|old| old == incoming) {
+            return Ok(());
+        }
+        self.import_checked(incoming, true, true)?;
+        Ok(())
+    }
+    fn import_checked(&self, incoming: &[Event], write: bool, rebuild: bool) -> Result<usize> {
         let tx = Transaction::new_unchecked(
             &self.conn,
             if write {
@@ -375,7 +457,7 @@ impl Store {
                 TransactionBehavior::Deferred
             },
         )?;
-        let existing = self.events()?;
+        let existing = if rebuild { vec![] } else { self.events()? };
         let mut graph: BTreeMap<String, Event> = existing
             .into_iter()
             .map(|e| (e.revision.clone(), e))
@@ -453,6 +535,14 @@ impl Store {
             ));
         }
         if write {
+            if rebuild {
+                self.conn.execute("DELETE FROM events", [])?;
+            } else {
+                crate::markdown::publish(
+                    self,
+                    &added.iter().map(|e| (*e).clone()).collect::<Vec<_>>(),
+                )?;
+            }
             for event in &added {
                 self.insert(event)?;
             }
@@ -462,7 +552,7 @@ impl Store {
     }
     pub fn status(&self) -> Result<Value> {
         let entities = self.list(None, true)?;
-        let counts: BTreeMap<&str, usize> = KINDS
+        let counts: BTreeMap<&str, usize> = ACTIVE_KINDS
             .iter()
             .map(|k| {
                 (
@@ -475,7 +565,7 @@ impl Store {
             })
             .collect();
         Ok(
-            json!({"device_id":self.device_id()?,"counts":counts,"conflicts":entities.iter().filter(|e|e.conflicted).count(),"event_count":self.events()?.len(),"sync_configured":self.metadata("sync_config")?.is_some(),"last_sync":self.metadata("last_sync")?}),
+            json!({"device_id":self.device_id()?,"counts":counts,"conflicts":entities.iter().filter(|e|e.conflicted).count(),"event_count":self.events()?.len(),"sync_configured":self.metadata("sync_config")?.is_some(),"last_sync":self.metadata("last_sync")?,"source_of_truth":"markdown","content_index":"sqlite","markdown_root":self.data_dir}),
         )
     }
 }

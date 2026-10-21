@@ -121,3 +121,79 @@ pub fn open(key: &[u8; 32], revision: &str, bytes: &[u8]) -> Result<Event> {
     }
     Ok(event)
 }
+
+/// Opaque per-key storage names do not expose plaintext package checksums.
+pub fn blob_id(key: &[u8; 32], hash: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"continuo-skill-blob-id/v1");
+    digest.update(key);
+    digest.update(hash.as_bytes());
+    format!("{:x}", digest.finalize())
+}
+/// Package blobs have an independent authenticated namespace, never event AAD.
+pub fn seal_blob(key: &[u8; 32], hash: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    if crate::skill::hash(bytes) != hash {
+        return Err(Error::new(
+            "invalid_skill_package",
+            "Blob checksum mismatch",
+        ));
+    }
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let id = blob_id(key, hash);
+    let aad = format!("continuo-skill-blob/v1/{}/{id}", key_id(key));
+    let ciphertext = ChaCha20Poly1305::new(key.into())
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: bytes,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| Error::new("encryption_failed", "Could not encrypt Skill blob"))?;
+    Ok(serde_json::to_vec(&Envelope {
+        version: 1,
+        nonce: STANDARD.encode(nonce),
+        ciphertext: STANDARD.encode(ciphertext),
+    })?)
+}
+pub fn open_blob(key: &[u8; 32], hash: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    let env: Envelope = serde_json::from_slice(bytes)?;
+    if env.version != 1 {
+        return Err(Error::new(
+            "unsupported_schema",
+            "Unsupported Skill blob envelope",
+        ));
+    }
+    let nonce = STANDARD
+        .decode(env.nonce)
+        .map_err(|_| Error::new("invalid_ciphertext", "Invalid nonce"))?;
+    if nonce.len() != 12 {
+        return Err(Error::new("invalid_ciphertext", "Invalid nonce length"));
+    }
+    let ciphertext = STANDARD
+        .decode(env.ciphertext)
+        .map_err(|_| Error::new("invalid_ciphertext", "Invalid Skill ciphertext"))?;
+    let aad = format!("continuo-skill-blob/v1/{}/{hash}", key_id(key));
+    let plain = ChaCha20Poly1305::new(key.into())
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| {
+            Error::new(
+                "decryption_failed",
+                "Skill blob key or authenticated content is invalid",
+            )
+        })?;
+    if plain.len() > 8 * 1024 * 1024 || blob_id(key, &crate::skill::hash(&plain)) != hash {
+        return Err(Error::new(
+            "invalid_skill_package",
+            "Decrypted Skill checksum or size is invalid",
+        ));
+    }
+    Ok(plain)
+}

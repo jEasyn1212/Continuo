@@ -49,8 +49,8 @@ export async function startWebServer(options = {}) {
     binary: options.binary ?? path.join(root, "target/debug/continuo"),
     ...options,
   });
-  const token = randomBytes(32).toString("hex");
-  const expectedToken = Buffer.from(`Bearer ${token}`);
+  let token = randomBytes(32).toString("hex");
+  let expectedToken = Buffer.from(`Bearer ${token}`);
   let authority;
   const server = http.createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
@@ -86,6 +86,8 @@ export async function startWebServer(options = {}) {
         }
         if (url.pathname === "/api/bootstrap" && request.method === "GET") {
           await core.health();
+          const state = await core.control("status");
+          if (!state.ok) return json(response, 503, state);
           return json(response, 200, {
             api_version: "1",
             ok: true,
@@ -94,13 +96,11 @@ export async function startWebServer(options = {}) {
               mode: "web",
               server: core.info.serverInfo,
               tools: core.tools,
-              permissions: {
-                writes: !!options.writes,
-                sync: !!options.sync,
-                admin: !!options.admin,
-                probes: !!options.probes,
-                processes: !!options.processes,
-              },
+              execution: state.data.execution,
+              compatible: state.data.compatible,
+              version: state.data.version,
+              control_writable: state.data.control_writable,
+              permissions: state.data.permissions,
             },
           });
         }
@@ -112,7 +112,10 @@ export async function startWebServer(options = {}) {
             failure("web_unauthorized", "Reconnect to the local Web service"),
           );
         }
-        if (url.pathname !== "/api/call" || request.method !== "POST") {
+        if (
+          !["/api/call", "/api/connection"].includes(url.pathname) ||
+          request.method !== "POST"
+        ) {
           request.resume();
           return json(
             response,
@@ -148,6 +151,27 @@ export async function startWebServer(options = {}) {
             failure("invalid_request", "Invalid or oversized JSON input"),
           );
         }
+        if (url.pathname === "/api/connection") {
+          if (
+            !input ||
+            typeof input.action !== "string" ||
+            !input.params ||
+            typeof input.params !== "object" ||
+            Array.isArray(input.params) ||
+            Object.keys(input).some((k) => !["action", "params"].includes(k))
+          )
+            return json(
+              response,
+              400,
+              failure("invalid_request", "Expected {action, params}"),
+            );
+          const result = await core.control(input.action, input.params);
+          if (result.ok && ["select", "reconnect"].includes(input.action)) {
+            token = randomBytes(32).toString("hex");
+            expectedToken = Buffer.from(`Bearer ${token}`);
+          }
+          return json(response, 200, result);
+        }
         if (
           !input ||
           typeof input.method !== "string" ||
@@ -155,14 +179,20 @@ export async function startWebServer(options = {}) {
           !input.params ||
           typeof input.params !== "object" ||
           Array.isArray(input.params) ||
-          Object.keys(input).some((key) => !["method", "params"].includes(key))
+          Object.keys(input).some(
+            (key) => !["method", "params", "epoch"].includes(key),
+          )
         )
           return json(
             response,
             400,
             failure("invalid_request", "Expected {method, params}"),
           );
-        return json(response, 200, await core.call(input.method, input.params));
+        return json(
+          response,
+          200,
+          await core.call(input.method, input.params, input.epoch),
+        );
       }
       if (!["GET", "HEAD"].includes(request.method)) {
         request.resume();

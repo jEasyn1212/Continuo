@@ -8,7 +8,7 @@ use serde_json::json;
 fn portable_objects_reject_nested_local_paths_accounts_and_runtime_history_atomically() {
     let root = tempfile::tempdir().unwrap();
     let service = Service::open(&root.path().join("vault"), Policy::local_user()).unwrap();
-    for kind in ["identity", "task", "capability", "device"] {
+    for kind in ["identity", "task", "capability", "reference"] {
         for data in [
             json!({"cwd":root.path()}),
             json!({"extension":{"LOCAL-PATH":root.path()}}),
@@ -61,7 +61,7 @@ fn secret_field_spelling_cannot_bypass_recursive_portability_validation() {
         "API-KEY",
         "access_token",
     ] {
-        assert_eq!(service.call("entity.create", json!({"kind":"device","name":"fixture","data":{"extension":{key:"synthetic-not-a-secret"}}})).unwrap_err().code, "credential_not_allowed");
+        assert_eq!(service.call("entity.create", json!({"kind":"reference","name":"fixture","data":{"extension":{key:"synthetic-not-a-secret"}}})).unwrap_err().code, "credential_not_allowed");
     }
     assert!(service.store.events().unwrap().is_empty());
 }

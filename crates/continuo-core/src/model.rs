@@ -4,7 +4,31 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-pub const KINDS: [&str; 6] = ["identity", "task", "capability", "mcp", "session", "device"];
+/// Active product kinds. Legacy device records remain valid history, not a creation interface.
+pub const ACTIVE_KINDS: [&str; 9] = [
+    "identity",
+    "task",
+    "capability",
+    "mcp",
+    "session",
+    "prompt",
+    "reference",
+    "preset",
+    "workspace",
+];
+/// Persisted schema compatibility, including the retired device metadata kind.
+pub const KINDS: [&str; 10] = [
+    "identity",
+    "task",
+    "capability",
+    "mcp",
+    "session",
+    "device",
+    "prompt",
+    "reference",
+    "preset",
+    "workspace",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +80,7 @@ impl Event {
             }
         }
         reject_credentials(&self.data)?;
+        crate::composition::validate(&self.kind, &self.data)?;
         if self.kind == "task" {
             crate::task::Profile::parse(&self.data)?;
         }
@@ -73,6 +98,9 @@ impl Event {
         }
         if self.kind == "session" {
             crate::session::Profile::parse(&self.data)?;
+        }
+        if self.kind == "workspace" {
+            crate::workspace::Profile::parse(&self.data)?;
         }
         reject_nonportable(&self.data)?;
         Ok(())

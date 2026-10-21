@@ -98,7 +98,11 @@ fn real_isolated_stdio_handshake_and_registration_keep_definition_mapping_connec
                 args.iter().map(String::as_str).collect::<Vec<_>>()
             );
         } else {
-            let parsed: Value = serde_json::from_str(native).unwrap();
+            let parsed: Value = if agent == "hermes" {
+                serde_yaml::from_str(native).unwrap()
+            } else {
+                serde_json::from_str(native).unwrap()
+            };
             assert_eq!(parsed, p["registration"]["document"]);
         }
         assert_eq!(p["config_written"], false);

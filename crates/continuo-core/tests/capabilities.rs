@@ -78,12 +78,14 @@ fn imported_text_requires_exact_review_and_adapters_apply_dependency_first_witho
         } else {
             args.iter()
                 .filter_map(Value::as_str)
-                .find(|a| a.contains(literal))
+                .find(|a| a.contains("Be precise"))
                 .unwrap()
                 .into()
         };
-        assert!(text.contains(literal));
-        assert!(text.find("Check primary evidence").unwrap() < text.find(literal).unwrap());
+        assert!(!text.contains(literal));
+        assert!(!text.contains("Check primary evidence"));
+        assert!(text.contains("continuo_capability_inspect"));
+        assert!(text.contains(cap["id"].as_str().unwrap()));
     }
     let old = s
         .call("capability.inspect", json!({"id":cap["id"]}))

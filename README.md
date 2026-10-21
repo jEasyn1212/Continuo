@@ -12,10 +12,11 @@ Continuo is an open-source, local-first workspace for identities, tasks, capabil
 
 | 已实现 | 范围 |
 | --- | --- |
-| 六类对象 | 身份、任务、能力、MCP 定义、会话、设备的本地登记与版本管理 |
+| 虚拟工作区 | Markdown 组合身份/预设、工作区指令、按需资料和 skills；选择/受限查找已有源码或确认 Git/SVN 获取，绑定本机路径，生成三种 agent 的原生目录与源码软链接 |
+| 内容对象 | 身份、提示词、References、预设、任务、能力、MCP、会话与工作区的本地记录和因果版本 |
 | 身份工作区 | 角色说明、指引、偏好 agent、能力/MCP 关联、设备当前身份、关联检查、冲突编辑合并 |
 | 任务工作区 | 目标/验收、六种状态、原因日志、进展/检查、决策/理由、产物引用、版本绑定接续材料 |
-| 能力工作区 | 规则/skill 文本、声明来源与许可、内容版本、精确摘要检查、依赖图、agent 适用性与启动计划应用 |
+| Skill 作用空间与资料库 | 完整包与来源版本管理；按 agent/profile/工作区预览原生目录、管理关系及启停，保留外部文件与旧工作区 |
 | MCP 工作区 | 同步定义、本机映射、适配/连接/授权分离、需确认的 stdio 协议检查、超时/取消及注册计划 |
 | 会话工作区 | 原生引用登记、状态原因、任务/身份关联、本机环境、原生恢复计划及跨 agent 材料接续 |
 | CLI | JSON 输入输出、稳定错误码、乐观并发检查 |
@@ -26,7 +27,9 @@ Continuo is an open-source, local-first workspace for identities, tasks, capabil
 | 受管配置与运行 | 单个 MCP 配置的新 home、版本投递/回滚；内置模拟程序的启动、受限输出、停止、超时与中断恢复 |
 | 独立 Web 入口 | 普通浏览器经本机 HTTP → MCP → Rust 核心操作真实数据；默认只读 |
 
-原型支持用户确认后的有限 MCP 服务检查，以及受管 home 内的配置生成和内置模拟程序生命周期；仍不执行真实 agent、不投递 Skills、不改写个人原生配置，不读取现有账号与会话日志。运行入口与边界见 [受管运行](docs/managed-processes.md)。原生恢复参数需要目标运行时和本机数据支持；跨 agent 接续输出工作材料，不迁移内部状态。设备记录不等于设备授权，首版尚未实现配对、密钥恢复/轮换、细粒度权限和实时会话同步。
+原型支持用户确认后的有限 MCP 服务检查，以及受管 home 内的配置生成和内置模拟程序生命周期；仍不执行真实 agent；支持经预览确认的身份/skill 原生投递与工作区生成，不自动迁移个人配置，不读取现有账号与会话日志。运行入口与边界见 [受管运行](docs/managed-processes.md)。原生恢复参数需要目标运行时和本机数据支持；跨 agent 接续输出工作材料，不迁移内部状态。设备资料登记模块已移除；SSH 执行主机、同步来源标识仍保留。首版尚未实现配对、密钥恢复/轮换、细粒度权限和实时会话同步。
+
+「工作区」首版使用流程与限制见 [虚拟工作区](docs/workspaces.md)。生成后需手动将目录加入桌面 agent 的项目列表或使用 CLI 命令，新版本从新目录开启会话。
 
 ## 构建
 
@@ -119,7 +122,11 @@ JSON
 }
 ```
 
-Codex 与 Hermes 的注册结构由 `agent.mcp_registration` 生成。它返回目标格式及文档数据，供客户端或 agent 审查后使用；当前不自动写入原生配置。
+Codex 与 Hermes 的 Continuo 工具注册结构由 `agent.mcp_registration` 生成，供审查后使用。MCP 模块另提供「安装」「仓库」：可读取、明确纳入管理并合并写入三家 agent 的现有实例/profile，支持 stdio/HTTP 注册；工作区另支持 Claude Code `.mcp.json` 与 Codex `.codex/config.toml`，启停生成新版本目录并保留 Skills 和项目链接。工具授权、OAuth 登录和运行中重载仍由 agent 处理。详见 [MCP 设计与 CC Switch 对照](docs/mcp.md)。
+
+## Markdown 真源
+
+身份、提示词、References 与独立预设均为 Markdown 文件，正文可以直接编辑。SQLite 仅作辅助索引；文件中保留完整因果版本与删除记录，缺失数据库时可重建。完整迁移应携带历史目录和清单，设备目标与秘密单独处理。详见 [文件格式与迁移](docs/markdown-source.md)。
 
 ## 配置 GitHub 同步
 
@@ -159,10 +166,16 @@ docs/                      产品边界、架构、接口、同步协议与决�
 
 MIT，见 [LICENSE](LICENSE)。参考来源及代码借用规则见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。Continuo 名称尚未完成商标或域名可用性检索。
 
-能力模块的字段、检查流程和文本导入边界见 [docs/capability.md](docs/capability.md)。
+历史文本能力兼容接口见 [docs/capability.md](docs/capability.md)；当前界面使用完整 Skill 包，文本规则入口已移除。
 
 MCP 模块与一次连接检查的执行授权、边界见 [docs/mcp.md](docs/mcp.md)。
 
 会话关联、设备环境与原生恢复/跨 agent 接续的区别见 [docs/session.md](docs/session.md)。
 
 六大领域的真实可用程度、未实现和未验收项目见 [可用性清单](docs/readiness.md)，包含下一轮真实双设备流程与具体授权范围。当前测试全部使用临时目录和 bare Git 存储，没有创建个人同步仓或读取 token。
+
+完整 Skill 包管理：GitHub / 本机目录 / ZIP 添加，原始文件只读预览、版本更新/回退、三种 agent 原生目录链接和完整包加密同步。没有全局发现市场。见 [Skills](docs/skills.md)。
+
+SSH 执行端首版：App/Web 的主机选择通过持久 MCP-over-SSH 操作远端核心；CLI/agent 共用接口。使用和验证边界见 [SSH](docs/ssh.md)，Air 的固定位置交付约定见 [交付](docs/delivery.md)。
+
+导航按「预设、身份、工作区、SKILL、MCP」组织基础配置入口。任务与会话可在导航设置中按需开启；支持完整侧栏、图标栏和可拖动的应用内悬浮球，偏好仅保存在当前客户端。

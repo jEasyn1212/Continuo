@@ -1,0 +1,13 @@
+[package]
+name = "continuo-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+continuo-core = { path = "../continuo-core" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+fs2 = "0.4"
+tempfile = "3"

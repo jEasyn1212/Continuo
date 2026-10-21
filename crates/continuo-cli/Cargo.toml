@@ -9,6 +9,7 @@ name = "continuo"
 path = "src/main.rs"
 
 [dependencies]
+continuo-client = { path = "../continuo-client" }
 continuo-core = { path = "../continuo-core" }
 serde_json.workspace = true
 
