@@ -430,6 +430,42 @@ impl Staging {
         Ok(commit)
     }
 
+    /// `commit` for a source change this machine confirmed against its live library (a
+    /// reclaim). When the parent was itself recognized (the live checkout at `worktree`, the
+    /// reviewed tip or the trusted remote tip), the child is recorded as reviewed in the same
+    /// ref transaction, so sync does not mistake this machine's own confirmed commit for an
+    /// unrecognized tip (review B M2). An unrecognized parent stays unrecognized: a reclaim
+    /// never vouches for history it did not review.
+    pub fn commit_confirmed(
+        &self,
+        lock: &TxLock,
+        changes: &RepoChangeset,
+        worktree: &Path,
+    ) -> Result<String> {
+        self.check_lock(lock)?;
+        self.require()?;
+        let head = self.head()?;
+        let Some(parent) = head.clone() else {
+            return self.commit(lock, changes);
+        };
+        if changes.parent.as_deref() != Some(parent.as_str()) {
+            return Err(Code::PlanChanged.err("main moved since the preview; preview again"));
+        }
+        let recognized = self.worktree_head(worktree)?.as_deref() == Some(parent.as_str())
+            || self.reviewed(&parent)
+            || self.is_trusted_tip(&parent)?;
+        if !recognized {
+            return self.commit(lock, changes);
+        }
+        let commit = self.build_commit(lock, changes, None, None)?;
+        if commit == parent {
+            return Ok(commit);
+        }
+        self.reviewed_update(&parent, &commit)
+            .map_err(|_| Code::PlanChanged.err("main moved while committing; preview again"))?;
+        Ok(commit)
+    }
+
     // Build an unreachable commit. Callers validate it before the compare-and-swap on main.
     fn build_commit(
         &self,

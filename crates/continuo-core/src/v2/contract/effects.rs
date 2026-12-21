@@ -93,6 +93,18 @@ impl Effects {
         self.0.is_empty()
     }
 
+    /// The same effects with exact repeats dropped (several landings or regions rendering the
+    /// same thing report it once).
+    pub fn dedup(self) -> Self {
+        let mut out: Vec<Effect> = Vec::with_capacity(self.0.len());
+        for e in self.0 {
+            if !out.contains(&e) {
+                out.push(e);
+            }
+        }
+        Self(out)
+    }
+
     /// Every reported effect except `Unknown` is high risk; `Unknown` pauses.
     pub fn tier(&self) -> Tier {
         if self.0.iter().any(|e| e.kind == EffectKind::Unknown) {

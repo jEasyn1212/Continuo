@@ -153,7 +153,7 @@ impl Fixture {
     fn resolve(&self, row: &Review, action: Action) -> Resolution {
         let preview = self.drift().prepare(row, action).unwrap();
         let proof = approve(&preview);
-        self.drift().apply(row, action, &proof).unwrap()
+        self.drift().apply(row, action, &proof, None).unwrap()
     }
 }
 
@@ -203,8 +203,14 @@ fn confirmed_reclaim(mut f: Fixture) {
     }
     assert_eq!(f.staging.head().unwrap(), Some(first.clone()));
     let proof = approve(&p);
-    assert!(f.drift().apply(&row, Action::Restore, &proof).is_err());
-    let result = f.drift().apply(&row, Action::Reclaim, &proof).unwrap();
+    assert!(f
+        .drift()
+        .apply(&row, Action::Restore, &proof, None)
+        .is_err());
+    let result = f
+        .drift()
+        .apply(&row, Action::Reclaim, &proof, None)
+        .unwrap();
     let head = result.commit.unwrap();
     assert_eq!(
         f.staging.changed(&first, &head).unwrap(),
@@ -216,7 +222,10 @@ fn confirmed_reclaim(mut f: Fixture) {
     );
     assert_eq!(f.native(), edited);
     assert!(result.receipt.is_none());
-    assert!(f.drift().apply(&row, Action::Reclaim, &proof).is_err());
+    assert!(f
+        .drift()
+        .apply(&row, Action::Reclaim, &proof, None)
+        .is_err());
     // Once the reviewed target advances, an identical rendering only updates ownership.
     for (_, t) in &mut f.targets {
         t.always[0] = note("desk", EDIT)
@@ -242,7 +251,10 @@ fn restore_and_rollback(f: Fixture) {
     let approved = approve(&f.drift().prepare(&row, Action::Restore).unwrap());
     f.edit("local comment", "later comment");
     let later = f.native();
-    assert!(f.drift().apply(&row, Action::Restore, &approved).is_err());
+    assert!(f
+        .drift()
+        .apply(&row, Action::Restore, &approved, None)
+        .is_err());
     assert_eq!(f.native(), later);
     let r = f.resolve(&f.row(), Action::Restore);
     assert!(r.commit.is_none());
@@ -314,7 +326,10 @@ fn conflict(mut f: Fixture) {
     assert_ne!(row.current, row.desired);
     let proof = approve(&f.drift().prepare(&row, Action::Restore).unwrap());
     f.edit(EDIT, "Later edit.");
-    assert!(f.drift().apply(&row, Action::Restore, &proof).is_err());
+    assert!(f
+        .drift()
+        .apply(&row, Action::Restore, &proof, None)
+        .is_err());
     assert!(f.native().contains("Later edit."));
     f.resolve(&f.row(), Action::Restore);
     assert!(f.native().contains("Incoming."));
@@ -672,7 +687,10 @@ fn shared_readers(mut f: Fixture) {
     let approved = approve(&f.drift().prepare(&row, Action::Restore).unwrap());
     f.targets[1].1.always[0] = note("desk", "Disagrees.");
     assert_eq!(f.row().status, Status::Blocked);
-    assert!(f.drift().apply(&row, Action::Restore, &approved).is_err());
+    assert!(f
+        .drift()
+        .apply(&row, Action::Restore, &approved, None)
+        .is_err());
     assert!(f.native().contains(EDIT));
     f.targets[1].1.always[0] = note("desk", BEFORE);
     f.resolve(&f.row(), Action::Restore);
@@ -695,7 +713,10 @@ fn stale_source(f: Fixture) {
         }],
     };
     let next = f.staging.commit(&f.lock, &incoming).unwrap();
-    assert!(f.drift().apply(&row, Action::Reclaim, &approval).is_err());
+    assert!(f
+        .drift()
+        .apply(&row, Action::Reclaim, &approval, None)
+        .is_err());
     assert_eq!(f.staging.head().unwrap(), Some(next));
     assert!(f.native().contains(EDIT));
 }

@@ -519,11 +519,16 @@ impl Drift<'_> {
 
     /// Recreate the exact approved operation. The service must re-resolve fresh
     /// reviewed targets under the lock; neither old snapshots nor paths grant access.
+    ///
+    /// `live` is the active worktree the targets were resolved from. A source commit on a
+    /// recognized parent is recorded as reviewed with it (`Staging::commit_confirmed`), so
+    /// the confirmed reclaim is not mistaken for an unrecognized staging tip.
     pub fn apply(
         &self,
         review: &Review,
         action: Action,
         confirmation: &Confirmation,
+        live: Option<&std::path::Path>,
     ) -> Result<Resolution> {
         let prepared = self.build(review, action)?;
         if prepared.preview.effects.tier() == Tier::Pause
@@ -537,7 +542,10 @@ impl Drift<'_> {
         let commit = prepared
             .source
             .as_ref()
-            .map(|c| self.staging.commit(self.lock, c))
+            .map(|c| match live {
+                Some(worktree) => self.staging.commit_confirmed(self.lock, c, worktree),
+                None => self.staging.commit(self.lock, c),
+            })
             .transpose()?;
         Ok(Resolution { receipt, commit })
     }

@@ -330,7 +330,9 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
-    let mut effects = plan.effects.clone();
+    // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
+    // writes nothing and asks nothing (review B M4).
+    let mut effects = transforms::moving_effects(&plan.effects, &changes, &owned);
     effects.extend(transforms::derive_effects(&changes, &owned));
     effects.extend(transforms::fragment_effects(&changes, &owned));
     if !approved_landing(&ledger, &resolved)? {
@@ -343,6 +345,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             ),
         );
     }
+    let effects = effects.dedup();
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(duplicate_steps(&target, &changes));
     let binding = ConfirmationBinding::new(

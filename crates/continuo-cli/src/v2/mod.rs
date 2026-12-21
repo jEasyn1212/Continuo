@@ -41,6 +41,8 @@ continuo encrypt notes/ID.md | skills/ID
 continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote
+continuo sync repair --action review_main|resume_import|abandon
+continuo sync rebuild [--path PATH]...
 continuo unpin --item TARGET:SLOT:ID
 continuo acknowledge [--kind notices|summary|disclosure]
 continuo held
@@ -255,6 +257,15 @@ pub fn parse(args: &[String]) -> Result<Command> {
             require(&parsed.0, &["entry", "choice"])?;
             ("sync.resolve", parsed)
         }
+        "sync" if rest.first().is_some_and(|s| s == "repair") => {
+            let parsed = flags(&rest[1..], &[("--action", "action", false)], &[])?;
+            require(&parsed.0, &["action"])?;
+            ("sync.repair", parsed)
+        }
+        "sync" if rest.first().is_some_and(|s| s == "rebuild") => (
+            "sync.rebuild",
+            flags(&rest[1..], &[("--path", "paths", true)], &[])?,
+        ),
         "unpin" => {
             let parsed = flags(rest, &[("--item", "item", false)], &[])?;
             require(&parsed.0, &["item"])?;
@@ -483,6 +494,16 @@ mod tests {
                 .unwrap()
                 .method,
             "sync.resolve"
+        );
+        let repair = parse(&args("sync repair --action review_main")).unwrap();
+        assert_eq!(repair.method, "sync.repair");
+        assert_eq!(repair.params, json!({"action": "review_main"}));
+        assert!(parse(&args("sync repair")).is_err());
+        let rebuild = parse(&args("sync rebuild --path notes/a.md --path notes/b.md")).unwrap();
+        assert_eq!(rebuild.method, "sync.rebuild");
+        assert_eq!(
+            rebuild.params,
+            json!({"paths": ["notes/a.md", "notes/b.md"]})
         );
         assert_eq!(
             parse(&args("unpin --item x:always:y")).unwrap().method,

@@ -360,10 +360,16 @@ impl Engine<'_> {
 
     /// B8 on every approved landing: keys whose region was edited by hand, and the regions
     /// that must not be written.
+    ///
+    /// A region whose native bytes already are exactly what the `candidate` landing renders
+    /// (a reclaim, or the same edit made on both sides) converged: applying the candidate
+    /// overwrites nothing, so it is not a hand edit (review B M2). Only the region's
+    /// ownership moves, with the rest of the apply.
     #[allow(clippy::type_complexity)]
     fn hand_edits(
         &self,
         approved: &[(Instance, ResolvedTarget)],
+        candidate: &[(Instance, ResolvedTarget)],
         known: &dyn Fn(&EntryKey) -> bool,
     ) -> Result<(
         BTreeMap<EntryKey, Reason>,
@@ -378,14 +384,27 @@ impl Engine<'_> {
             targets: approved,
             lock: self.lock,
         };
+        let next = Drift {
+            targets: candidate,
+            ..drift
+        };
         for (_, t) in approved {
+            let mut converged: Option<BTreeSet<(PathBuf, Option<String>)>> = None;
             for review in drift.inspect(&t.id)? {
                 let reason = match review.status {
                     DriftStatus::Clean | DriftStatus::Update | DriftStatus::Converged => continue,
-                    DriftStatus::Edited
-                    | DriftStatus::Conflict
-                    | DriftStatus::Deleted
-                    | DriftStatus::PendingReview => Reason::HandEdit,
+                    DriftStatus::Edited | DriftStatus::Conflict => {
+                        let converged = match &mut converged {
+                            Some(c) => c,
+                            None => converged.insert(self.converged(&next, t)?),
+                        };
+                        let region = (review.region.path.clone(), review.region.locator.clone());
+                        if converged.contains(&region) {
+                            continue;
+                        }
+                        Reason::HandEdit
+                    }
+                    DriftStatus::Deleted | DriftStatus::PendingReview => Reason::HandEdit,
                     DriftStatus::Blocked => Reason::Effect {
                         kind: EffectKind::Unknown,
                     },
@@ -399,6 +418,31 @@ impl Engine<'_> {
             }
         }
         Ok((keys, regions))
+    }
+
+    /// Regions of `approved`'s target `t` whose native bytes equal what the same target
+    /// renders in the candidate landing. A target the candidate drops, or whose instance or
+    /// address changed, converges nowhere.
+    fn converged(
+        &self,
+        next: &Drift<'_>,
+        t: &ResolvedTarget,
+    ) -> Result<BTreeSet<(PathBuf, Option<String>)>> {
+        let same = next.targets.iter().filter(|(_, c)| c.id == t.id).count() == 1
+            && next.targets.iter().any(|(i, c)| {
+                c.id == t.id && c.agent == t.agent && c.home == t.home && i.agent == t.agent
+            });
+        if !same {
+            return Ok(BTreeSet::new());
+        }
+        // A candidate that cannot be inspected proves nothing; keep the hand edit.
+        Ok(next
+            .inspect(&t.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.status == DriftStatus::Converged)
+            .map(|r| (r.region.path, r.region.locator))
+            .collect())
     }
 
     /// The source a worktree-backed item has in the worktree at `w`, if it is that version.
@@ -808,7 +852,7 @@ impl Engine<'_> {
             })
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let (hand, regions) = self.hand_edits(&approved_rendered, &known)?;
+        let (hand, regions) = self.hand_edits(&approved_rendered, &pairs, &known)?;
 
         // Classify.
         let mut tiers = Tiers::default();

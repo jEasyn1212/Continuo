@@ -38,7 +38,10 @@ use tempfile::TempDir;
 const RULES: &str = "---\ntitle: Rules\n---\n# Rules\n\nKeep labels short.\n\nUse archival ink.\n";
 const SKILL: &str = "---\nname: paper\ndescription: fold a sheet\n---\nFold along the grain.\n";
 const SCRIPT: &str = "#!/bin/sh\necho fold\n";
-const MCP: &str = "transport = \"stdio\"\ncommand = \"fold-mcp\"\nargs = [\"--quiet\"]\n";
+/// A fixed program (absolute path, literal arguments): its loaded code is what it names, so a
+/// code change elsewhere in the library does not hold it (a bare name would, review B M5).
+const MCP: &str =
+    "transport = \"stdio\"\ncommand = \"/opt/paper/bin/fold-mcp\"\nargs = [\"--quiet\"]\n";
 const NOW: u64 = 1_800_000_000;
 
 /// Recipient review belongs to C2 and is out of scope here: the fictional list was reviewed.
@@ -669,7 +672,10 @@ fn exit_10_text_auto_applies_scripts_and_commands_freeze_undo_then_ask() {
     let r = ctx.accept(&[key(Slot::Skill, "paper"), key(Slot::Mcp, "fold")]);
     assert_eq!(r.applied.len(), 2);
     assert_eq!(script_via_link(&b), "#!/bin/sh\necho fold twice\n");
-    assert_eq!(b.mcp_json()["mcpServers"]["fold"]["command"], "fold-mcp-v2");
+    assert_eq!(
+        b.mcp_json()["mcpServers"]["fold"]["command"],
+        "/opt/paper/bin/fold-mcp-v2"
+    );
     assert!(ctx.engine().held().unwrap().is_empty());
 
     // 3. After the undo, A edits the same rule again: B asks first.

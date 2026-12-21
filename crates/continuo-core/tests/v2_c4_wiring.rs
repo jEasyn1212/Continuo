@@ -442,6 +442,84 @@ fn a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round() {
     lab.sentinel_intact();
 }
 
+/// Review B M4: once a target with an executable script and an MCP connection is live, a plan
+/// whose files are all unchanged shows no effects and needs no confirmation, so batch and MCP
+/// callers can apply again and it writes nothing.
+#[test]
+fn applying_what_is_already_live_needs_no_confirmation_and_writes_nothing() {
+    let lab = Lab::new();
+    lab.imported();
+    let set = fs::read_to_string(lab.library().join("sets/common.toml")).unwrap();
+    let set = format!("{set}skills = [\"fold\"]\nmcp = [\"fold\"]\n");
+    lab.reviewed_files(&[
+        ("skills/fold/SKILL.md", FOLD_SKILL, false),
+        ("skills/fold/run.sh", FOLD_RUN, true),
+        ("mcp/fold.toml", FOLD_MCP, false),
+        ("sets/common.toml", set.as_bytes(), false),
+    ]);
+    // The first apply carries the script and the connection: a batch caller cannot do it.
+    let first = lab.ok("local.plan", json!({}));
+    assert_eq!(first["tier"], "confirm", "{first}");
+    lab.fail(
+        "local.apply",
+        json!({"plan": first["binding"]}),
+        "needs_local_confirmation",
+    );
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": first["binding"]}));
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let native = fs::read(lab.home.join(".claude.json")).unwrap();
+    let claude_md = lab.claude_md();
+
+    let again = lab.ok("local.plan", json!({}));
+    assert_eq!(again["tier"], "auto", "{again}");
+    assert_eq!(again["effects"], json!([]), "{again}");
+    assert!(
+        again["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["change"] == "unchanged"),
+        "{again}"
+    );
+    let receipts = fs::read_dir(lab.config().join("state/writer"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    let applied = lab.ok("local.apply", json!({"plan": again["binding"]}));
+    assert_eq!(applied["writes"], 0, "{applied}");
+    let applied = lab
+        .service
+        .call(
+            &Caller::mcp(Policy::FULL),
+            "local.apply",
+            json!({"plan": again["binding"]}),
+        )
+        .unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(applied["writes"], 0, "{applied}");
+    assert_eq!(fs::read(lab.home.join(".claude.json")).unwrap(), native);
+    assert_eq!(lab.claude_md(), claude_md);
+    assert_eq!(
+        fs::read_dir(lab.config().join("state/writer"))
+            .map(|d| d.count())
+            .unwrap_or(0),
+        receipts,
+        "no receipt for an apply that writes nothing"
+    );
+
+    // A plain text change next to them moves only the note: no effect from the script or the
+    // connection, so a batch caller applies it.
+    let mut note = fs::read(lab.library().join(NOTE)).unwrap();
+    note.extend_from_slice(b"Fold along the grain.\n");
+    lab.reviewed_edit(NOTE, &note);
+    let third = lab.ok("local.plan", json!({}));
+    assert_eq!(third["tier"], "auto", "{third}");
+    assert_eq!(third["effects"], json!([]), "{third}");
+    let applied = lab.ok("local.apply", json!({"plan": third["binding"]}));
+    assert_eq!(applied["writes"], 1, "{applied}");
+    assert!(lab.claude_md().contains("Fold along the grain."));
+    assert_eq!(fs::read(lab.home.join(".claude.json")).unwrap(), native);
+    lab.sentinel_intact();
+}
+
 #[test]
 fn revoke_keeps_the_approved_version_and_a_stale_plan_is_refused() {
     let lab = Lab::new();
@@ -734,6 +812,20 @@ fn three_agents_are_taken_over_and_reverted_through_the_service() {
     assert!(lab.config().join("state/takeover").is_dir());
     let status = lab.ok("local.status", json!({}));
     assert_eq!(status["takeover"]["alerts"], json!([]), "{status}");
+
+    // Review B M4: what the takeover made live is applied again by a batch caller with no
+    // confirmation and no write, target by target.
+    for target in ["claude-code", "codex", "hermes"] {
+        let plan = lab.ok("local.plan", json!({"target": target}));
+        assert_eq!(plan["tier"], "auto", "{target}: {plan}");
+        assert_eq!(plan["effects"], json!([]), "{target}: {plan}");
+        let applied = lab.ok(
+            "local.apply",
+            json!({"target": target, "plan": plan["binding"]}),
+        );
+        assert_eq!(applied["writes"], 0, "{target}: {applied}");
+    }
+    assert_eq!(native(&lab), taken);
 
     // A takeover is reverted as a batch, never as one receipt.
     lab.fail("local.rollback", json!({}), "not_found");

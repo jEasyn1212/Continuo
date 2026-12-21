@@ -346,8 +346,13 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
             .and_then(|fragments| fragments.iter().find(|f| f.locator == locator))
             .and_then(|f| f.sha256.clone());
         let at = || serde_json::json!({ "path": path, "locator": locator });
+        // A recorded region that already holds exactly what this plan writes converged (a
+        // reclaim, or the same edit made on both sides): nothing is overwritten and only its
+        // ownership record moves (review B M2).
+        let desired = fragment_sha256(&planned.op, change.after.as_ref())?;
         match (recorded, current) {
             (Some(recorded), Some(current)) if recorded == current => {}
+            (Some(_), Some(current)) if desired.as_ref() == Some(&current) => {}
             (Some(_), Some(_)) => {
                 return Err(Code::ExternalChange
                     .err("a managed region was edited by hand since Continuo wrote it; nothing was written")
@@ -373,6 +378,42 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
 /// recorded bytes and is judged by `derive_effects` alone): a managed region that disappears
 /// or becomes empty, and an entry that a remaining region stops rendering (the last use
 /// through a reference).
+/// The rendered effects of what a change set actually moves (review B M4). A node moves when it
+/// is written or its ownership record changes; a rendered effect is kept when a moving node is
+/// at, inside or above its path, and one without a path when anything moves. When nothing moves
+/// there is nothing to confirm. Repeats are dropped.
+pub fn moving_effects(rendered: &Effects, changes: &Changeset, owned: &Ownership) -> Effects {
+    let moving: Vec<&Path> = changes
+        .changes
+        .iter()
+        .filter(|c| {
+            let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
+            !c.is_noop() || recorded != c.fragments.as_slice()
+        })
+        .map(|c| c.path.as_path())
+        .collect();
+    if moving.is_empty() {
+        return Effects::none();
+    }
+    Effects(
+        rendered
+            .0
+            .iter()
+            .filter(|e| match &e.path {
+                None => true,
+                Some(p) => {
+                    let p = Path::new(p);
+                    moving
+                        .iter()
+                        .any(|m| p == *m || p.starts_with(m) || m.starts_with(p))
+                }
+            })
+            .cloned()
+            .collect(),
+    )
+    .dedup()
+}
+
 pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {

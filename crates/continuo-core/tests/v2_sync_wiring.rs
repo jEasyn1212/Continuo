@@ -801,3 +801,83 @@ fn local_choice_and_other_conflicts_are_atomic_and_external_secrets_never_enter_
     assert_eq!(b.head(), head);
     assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), head);
 }
+
+impl Device {
+    /// Hand-edit the managed block of CLAUDE.md, then reclaim it into the library through the
+    /// service (review B M2): confirmed locally, never by hand-writing the source.
+    fn reclaim_hand_edit(&self, from: &str, to: &str) -> Value {
+        let written = self.instructions();
+        let edited = written.replace(from, to);
+        assert_ne!(edited, written, "{written}");
+        fs::write(self.home.join(".claude/CLAUDE.md"), &edited).unwrap();
+        let params =
+            json!({"target":"claude-code","path":"~/.claude/CLAUDE.md","action":"reclaim"});
+        self.deny("local.reclaim", params.clone());
+        let done = self.call("local.reclaim", params).unwrap();
+        assert_eq!(
+            self.instructions(),
+            edited,
+            "a reclaim never rewrites native"
+        );
+        done
+    }
+
+    fn quiet(&self) {
+        let held = self.call("sync.held", json!({})).unwrap();
+        assert_eq!(held["held"], json!([]), "{held}");
+        assert_eq!(held["pins"], json!([]), "{held}");
+        let status = self.call("local.status", json!({})).unwrap();
+        for target in status["targets"].as_array().unwrap() {
+            for region in target["regions"].as_array().unwrap() {
+                assert!(
+                    matches!(region["status"].as_str(), Some("clean")),
+                    "{status}"
+                );
+            }
+        }
+    }
+}
+
+/// Review B M2: a reclaim is this machine's own confirmed commit. The next sync must neither
+/// stop at an "unrecognized staging tip" nor hold the converged region as a hand edit.
+#[test]
+fn a_reclaimed_hand_edit_syncs_without_repair_or_holds() {
+    let (a, _b) = Device::sync_pair();
+    let before = a.head();
+    let done = a.reclaim_hand_edit("Start with a pencil.", "Start with a brush.");
+    let commit = done["commit"].as_str().unwrap().to_owned();
+    assert_eq!(a.head(), commit);
+    assert_eq!(a.s.parents(&commit).unwrap(), [before]);
+    assert_eq!(
+        a.s.show(&commit, PAPER).unwrap().unwrap(),
+        b"# Paper\n\nStart with a brush.\n"
+    );
+    // The reclaim already went through C4: nothing held, the region is clean again.
+    assert_eq!(done["apply"]["held"], json!([]), "{done}");
+    a.quiet();
+    let got = a.timed().unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(got["pushed"], true, "{got}");
+    assert_eq!(got["apply"]["held"], json!([]), "{got}");
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), commit);
+    assert!(a.instructions().contains("brush"));
+    a.quiet();
+    // A second round changes nothing and still asks for nothing.
+    let again = a.timed().unwrap();
+    assert_eq!(again["apply"]["held"], json!([]), "{again}");
+    a.quiet();
+}
+
+/// Review A M2 (the other path): A reclaims a native edit and syncs; B receives it as plain text
+/// and applies it automatically.
+#[test]
+fn a_reclaim_on_one_device_auto_applies_on_the_other() {
+    let (a, b) = Device::sync_pair();
+    a.reclaim_hand_edit("Start with a pencil.", "Start with a quill.");
+    assert_eq!(a.timed().unwrap()["pushed"], true);
+    let got = b.timed().unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(got["apply"]["held"], json!([]), "{got}");
+    assert!(b.instructions().contains("quill"), "{got}");
+    assert_eq!(b.head(), a.head());
+    b.quiet();
+    a.quiet();
+}

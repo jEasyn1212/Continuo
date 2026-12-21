@@ -172,13 +172,29 @@ pub(super) fn reclaim_commit(
     let plan: ReclaimPlan = downcast(prepared)?;
     let inputs = Inputs::load(ctx)?;
     let resolution = inputs.with(ctx, &tx.lock, |drift| {
-        drift.apply(&plan.review, plan.action, &confirmation)
+        drift.apply(
+            &plan.review,
+            plan.action,
+            &confirmation,
+            Some(&inputs.approved.active.state.repo),
+        )
     })?;
-    Ok(json!({
+    let mut out = json!({
         "action": plan.action,
         "target": plan.review.region.target,
         "commit": resolution.commit,
         "receipt": resolution.receipt.as_ref().map(|r| &r.id),
-        "next": "a library commit from a reclaim takes effect after review (C4); nothing was pushed",
-    }))
+        "next": "the reclaimed source went through this machine's apply rules (C4); nothing was pushed until the next sync",
+    });
+    // Review B M2: the confirmed reclaim commit goes through C4 in the same transaction, so
+    // the effective ledger, the ownership record and the active worktree move with it. The
+    // reclaimed region already holds the new text and is only re-recorded; other readers of
+    // the same source follow the ordinary risk tiers (auto for plain text, held otherwise).
+    if let Some(commit) = &resolution.commit {
+        out["apply"] = match super::effective_ops::round(ctx.env, &tx.lock, commit, None) {
+            Ok(report) => report,
+            Err(e) => json!({"error": e}),
+        };
+    }
+    Ok(out)
 }

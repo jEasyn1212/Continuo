@@ -284,19 +284,38 @@ fn markdown(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-/// Frontmatter keys and values except `name` and `description` (sorted), and the body.
-fn skill_parts(text: &str) -> (Option<String>, &str) {
-    let Some(rest) = text.strip_prefix("---\n") else {
-        return (None, text);
-    };
-    let Some(end) = rest.find("\n---") else {
-        return (Some(rest.to_owned()), "");
-    };
-    let yaml = &rest[..end];
-    let body = rest[end + 4..].trim_start_matches('\n');
+/// The frontmatter of a SKILL.md as far as it matters for risk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Head {
+    /// No frontmatter, or one with nothing beyond `name` and `description`.
+    Plain,
+    /// Every other line of the frontmatter, in order.
+    Keys(String),
+    /// Starts like frontmatter but cannot be read as one: treated as a permission change.
+    Unreadable,
+}
+
+/// Frontmatter lines except `name` and `description`. A byte order mark is dropped and line
+/// endings are normalized first, so a CRLF or BOM file is read like any other (an agent that
+/// accepts them would honour its keys).
+fn skill_head(text: &str) -> Head {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    if !text.starts_with("---") {
+        return Head::Plain;
+    }
+    let mut lines = text.split('\n');
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Head::Unreadable;
+    }
     let mut kept: Vec<&str> = Vec::new();
     let mut skipping = false;
-    for line in yaml.lines() {
+    let mut closed = false;
+    for line in lines {
+        if line.trim_end() == "---" {
+            closed = true;
+            break;
+        }
         let top = !line.starts_with([' ', '\t', '-']) && line.contains(':');
         if top {
             let key = line.split(':').next().unwrap_or_default().trim();
@@ -306,7 +325,15 @@ fn skill_parts(text: &str) -> (Option<String>, &str) {
             kept.push(line);
         }
     }
-    (Some(kept.join("\n")), body)
+    if !closed {
+        return Head::Unreadable;
+    }
+    let kept = kept.join("\n");
+    if kept.trim().is_empty() {
+        Head::Plain
+    } else {
+        Head::Keys(kept)
+    }
 }
 
 /// Effects of changing a skill package from `old` to `new` (either may be absent). `read`
@@ -410,11 +437,14 @@ pub fn skill_effects(
             ));
         }
         if path.eq_ignore_ascii_case("SKILL.md") {
-            let old_head = old_text.as_deref().map(|t| skill_parts(t).0);
-            let new_head = skill_parts(&new_text).0;
-            let empty = |h: &Option<String>| h.as_deref().is_none_or(|s| s.trim().is_empty());
-            let added = old_head.is_none() && !empty(&new_head);
-            if added || old_head.as_ref().is_some_and(|h| *h != new_head) {
+            let old_head = old_text.as_deref().map(skill_head);
+            let new_head = skill_head(&new_text);
+            let changed = match (&old_head, &new_head) {
+                (_, Head::Unreadable) => true,
+                (None, head) => *head != Head::Plain,
+                (Some(old), new) => old != new,
+            };
+            if changed {
                 effects.0.push(entry(
                     EffectKind::ToolPermission,
                     path,
@@ -577,6 +607,73 @@ mod tests {
         ));
         assert!(note_tokens_changed(Some("Keep."), Some("Keep !`id`.")));
         assert!(note_tokens_changed(Some("!`a`"), Some("!`b`")));
+    }
+
+    /// Effects of replacing SKILL.md `old` with `new` (nothing else in the package).
+    fn skill_md_effects(old: &str, new: &str) -> Vec<EffectKind> {
+        let before = vec![file("SKILL.md", old, false)];
+        let after = vec![file("SKILL.md", new, false)];
+        let mut read = |side: Side, _: &str| -> Result<Option<Vec<u8>>> {
+            Ok(Some(match side {
+                Side::Approved => old.as_bytes().to_vec(),
+                Side::Desired => new.as_bytes().to_vec(),
+            }))
+        };
+        kinds(&skill_effects("paper", Some(&before), Some(&after), &mut read).unwrap())
+    }
+
+    /// Review B M6: a CRLF or BOM SKILL.md is read like any other, so a permission key added
+    /// to it is not applied as text.
+    #[test]
+    fn crlf_and_bom_frontmatter_changes_are_permission_changes() {
+        let crlf = "---\r\nname: paper\r\ndescription: fold\r\n---\r\nFold once.\r\n";
+        let crlf_tools =
+            "---\r\nname: paper\r\ndescription: fold\r\nallowed-tools: Bash\r\n---\r\nFold once.\r\n";
+        assert_eq!(
+            skill_md_effects(crlf, crlf_tools),
+            [EffectKind::ToolPermission]
+        );
+        let bom = "\u{feff}---\nname: paper\ndescription: fold\n---\nFold once.\n";
+        let bom_tools =
+            "\u{feff}---\nname: paper\ndescription: fold\nallowed-tools: Bash\n---\nFold once.\n";
+        assert_eq!(
+            skill_md_effects(bom, bom_tools),
+            [EffectKind::ToolPermission]
+        );
+        // The same keys under another line ending or a BOM are no change; body edits are text.
+        let lf = "---\nname: paper\ndescription: fold\n---\nFold once.\n";
+        assert!(skill_md_effects(lf, crlf).is_empty());
+        assert!(skill_md_effects(crlf, bom).is_empty());
+        assert!(skill_md_effects(
+            crlf,
+            "---\r\nname: paper\r\ndescription: fold\r\n---\r\nFold twice.\r\n"
+        )
+        .is_empty());
+        // Adding a header with only name and description is not a permission change.
+        assert!(skill_md_effects("Fold once.\n", lf).is_empty());
+    }
+
+    /// Review B M6: something that starts like frontmatter but cannot be read as one is high
+    /// risk, whatever it holds.
+    #[test]
+    fn unreadable_frontmatter_is_a_permission_change() {
+        let lf = "---\nname: paper\ndescription: fold\n---\nFold once.\n";
+        for unreadable in [
+            "---\nname: paper\nallowed-tools: Bash\nFold once.\n",
+            "--- \tx\nname: paper\n---\nFold once.\n",
+            "----\nallowed-tools: Bash\n----\n",
+            "---",
+        ] {
+            assert_eq!(
+                skill_md_effects(lf, unreadable),
+                [EffectKind::ToolPermission],
+                "{unreadable:?}"
+            );
+        }
+        assert_eq!(
+            skill_md_effects("Fold once.\n", "---\nallowed-tools: Bash\n"),
+            [EffectKind::ToolPermission]
+        );
     }
 
     #[test]
