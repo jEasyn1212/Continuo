@@ -238,14 +238,61 @@ impl PathGuard {
     ///   neither lie inside nor contain one (`legacy_path_refused`).
     pub fn verify(&self, path: &Path) -> Result<()> {
         self.refuse(path)?;
+        self.physical(path, false)
+    }
+
+    /// `verify` for a native node the writer replaces, e.g. `~/.claude.json`:
+    /// * the node itself must neither be, lie inside nor contain a 0.7 directory;
+    /// * its parent chain is checked like `verify`, except that the parent may hold a 0.7
+    ///   directory as a sibling (the home directory holds both `.claude.json` and `.continuo`);
+    /// * the last component may itself be a symbolic link: it is replaced, never followed.
+    pub fn verify_node(&self, path: &Path) -> Result<()> {
+        self.refuse(path)?;
         let path =
             lexical(path).ok_or_else(|| Code::OutOfScope.err("v2 paths must be absolute"))?;
+        let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+            return Err(Code::OutOfScope.err("a native node needs a parent directory"));
+        };
+        self.physical(parent, true)?;
+        let legacy = self.existing_legacy()?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {}
+            Ok(meta) => {
+                if legacy.iter().any(|(_, id)| *id == identity(&meta)) {
+                    return Err(legacy_refused());
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if !legacy.is_empty() && parent.exists() {
+            let physical = fs::canonicalize(parent)?.join(leaf);
+            if legacy
+                .iter()
+                .any(|(real, _)| physical.starts_with(real) || real.starts_with(&physical))
+            {
+                return Err(legacy_refused());
+            }
+        }
+        Ok(())
+    }
+
+    fn existing_legacy(&self) -> Result<Vec<(PathBuf, (u64, u64))>> {
         let mut legacy = Vec::new();
         for dir in self.legacy.dirs() {
             if let Ok(meta) = fs::metadata(dir) {
                 legacy.push((fs::canonicalize(dir)?, identity(&meta)));
             }
         }
+        Ok(legacy)
+    }
+
+    /// Link and identity checks along `path`; `siblings` allows `path` to contain a 0.7
+    /// directory (it must still not be one or lie inside one).
+    fn physical(&self, path: &Path, siblings: bool) -> Result<()> {
+        let path =
+            lexical(path).ok_or_else(|| Code::OutOfScope.err("v2 paths must be absolute"))?;
+        let legacy = self.existing_legacy()?;
         let mut existing = PathBuf::new();
         let mut missing = PathBuf::new();
         let mut prefix = PathBuf::new();
@@ -280,10 +327,9 @@ impl PathGuard {
         }
         if !legacy.is_empty() && !existing.as_os_str().is_empty() {
             let physical = fs::canonicalize(&existing)?.join(&missing);
-            if legacy
-                .iter()
-                .any(|(real, _)| physical.starts_with(real) || real.starts_with(&physical))
-            {
+            if legacy.iter().any(|(real, _)| {
+                physical.starts_with(real) || (!siblings && real.starts_with(&physical))
+            }) {
                 return Err(legacy_refused());
             }
         }

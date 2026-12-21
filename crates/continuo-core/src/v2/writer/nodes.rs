@@ -1,0 +1,304 @@
+//! Unix primitives for the transactional writer. Keep the parent open across
+//! staging, verification and rename so a replaced parent cannot redirect a write.
+//! Guard, write and link handling extracted from K/native.rs @ fb30d4a.
+//! Read-back check extracted from K/mcp/install.rs @ fb30d4a.
+use super::{changed, same, Code, NodeState, Result, Writer};
+use crate::v2::contract::plan::node_sha256;
+use std::{
+    ffi::{CStr, CString, OsStr, OsString},
+    fs::{self, File},
+    io::{self, Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
+};
+
+fn unsafe_path() -> crate::Error {
+    Code::OutOfScope.err(
+        "expected an absolute path without traversal, linked parents, hard links or special files",
+    )
+}
+
+fn name(s: &OsStr) -> Result<CString> {
+    CString::new(s.as_bytes()).map_err(|_| unsafe_path())
+}
+
+fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc)
+    }
+}
+
+// All *at operations below use a live directory fd and a single component
+// (never a slash or ".."). No lookup traverses a caller-supplied symlink.
+fn open_at(dir: &File, leaf: &CStr, flags: i32) -> io::Result<File> {
+    let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    // SAFETY: fd and string outlive the call. The variadic mode is promoted to int.
+    let fd = check(unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, 0o600) })?;
+    // SAFETY: openat returned a new, owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn validate(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|c| c == Component::ParentDir)
+        || path.to_str().is_none()
+        || path.as_os_str().as_bytes().contains(&0)
+    {
+        return Err(unsafe_path());
+    }
+    Ok(())
+}
+
+fn mkdir(dir: &File, leaf: &CStr) -> Result<()> {
+    // SAFETY: dir and leaf are live and the mode is valid.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), leaf.as_ptr(), 0o700) })?;
+    Ok(())
+}
+
+fn directory(path: &Path, create: bool) -> Result<Option<File>> {
+    let mut dir = File::open("/")?;
+    // macOS gives temporary HOMEs a /var or /tmp prefix. Use the fixed
+    // physical system directories, never the destination of a symlink.
+    #[cfg(target_os = "macos")]
+    if path.starts_with("/var") || path.starts_with("/tmp") {
+        dir = open_at(&dir, c"private", libc::O_DIRECTORY)?;
+    }
+    for part in path.components() {
+        let Component::Normal(s) = part else {
+            if part == Component::RootDir {
+                continue;
+            }
+            return Err(unsafe_path());
+        };
+        let component = name(s)?;
+        dir = match open_at(&dir, &component, libc::O_DIRECTORY) {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(None);
+                }
+                mkdir(&dir, &component)?;
+                dir.sync_all()?;
+                open_at(&dir, &component, libc::O_DIRECTORY)?
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                return Err(unsafe_path());
+            }
+            Err(e) => return Err(e.into()),
+        };
+    }
+    Ok(Some(dir))
+}
+
+pub(super) fn names(path: &Path) -> Result<Vec<OsString>> {
+    validate(path)?;
+    let Some(_dir) = directory(path, false)? else {
+        return Ok(vec![]);
+    };
+    fs::read_dir(path)?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect()
+}
+
+pub(super) fn private_dir(path: &Path) -> Result<()> {
+    validate(path)?;
+    let dir = directory(path, true)?.ok_or_else(unsafe_path)?;
+    if dir.metadata()?.permissions().mode() & 0o7777 != 0o700 {
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn sync_parent(path: &Path) -> Result<()> {
+    if let Some(dir) = directory(path.parent().ok_or_else(unsafe_path)?, false)? {
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
+fn stat(dir: &File, leaf: &CStr) -> Result<Option<libc::stat>> {
+    let mut buf = MaybeUninit::uninit();
+    // SAFETY: fstatat initializes buf on success, with no final link traversal.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            buf.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    match check(rc) {
+        // SAFETY: fstatat succeeded.
+        Ok(_) => Ok(Some(unsafe { buf.assume_init() })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_at(dir: &File, leaf: &CStr) -> Result<Option<NodeState>> {
+    let Some(meta) = stat(dir, leaf)? else {
+        return Ok(None);
+    };
+    let kind = meta.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFDIR {
+        return Ok(Some(NodeState::Dir));
+    }
+    if meta.st_nlink != 1 {
+        return Err(unsafe_path());
+    }
+    match kind {
+        libc::S_IFREG => {
+            use std::os::unix::fs::MetadataExt;
+            let mut file = open_at(dir, leaf, libc::O_RDONLY | libc::O_NONBLOCK)?;
+            let info = file.metadata()?;
+            if !info.is_file() || info.nlink() != 1 {
+                return Err(unsafe_path());
+            }
+            let mut content = Vec::new();
+            file.read_to_end(&mut content)?;
+            Ok(Some(NodeState::File {
+                content,
+                mode: info.mode() & 0o7777,
+            }))
+        }
+        libc::S_IFLNK => {
+            let mut bytes = vec![0; libc::PATH_MAX as usize + 1];
+            // SAFETY: writable buffer has bytes.len() bytes. readlinkat does not append NUL.
+            let len = unsafe {
+                libc::readlinkat(
+                    dir.as_raw_fd(),
+                    leaf.as_ptr(),
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                )
+            };
+            if len < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            if len as usize == bytes.len() {
+                return Err(unsafe_path());
+            }
+            let target = PathBuf::from(OsStr::from_bytes(&bytes[..len as usize]));
+            Ok(Some(NodeState::Symlink { target }))
+        }
+        _ => Err(unsafe_path()),
+    }
+}
+
+pub(super) fn read(path: &Path) -> Result<Option<NodeState>> {
+    validate(path)?;
+    let Some(dir) = directory(path.parent().ok_or_else(unsafe_path)?, false)? else {
+        return Ok(None);
+    };
+    read_at(&dir, &name(path.file_name().ok_or_else(unsafe_path)?)?)
+}
+
+fn unlink(dir: &File, leaf: &CStr, is_dir: bool) -> io::Result<()> {
+    let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
+    // SAFETY: both inputs live through unlinkat; directory deletion is nonrecursive.
+    check(unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), flags) })?;
+    Ok(())
+}
+
+struct Temp<'a> {
+    dir: &'a File,
+    name: &'a CStr,
+}
+
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        let _ = unlink(self.dir, self.name, false);
+    }
+}
+
+impl Writer {
+    pub(super) fn replace(
+        &self,
+        phase: &str,
+        path: &Path,
+        before: &Option<NodeState>,
+        after: &Option<NodeState>,
+        temp: &str,
+    ) -> Result<()> {
+        validate(path)?;
+        let dir = directory(
+            path.parent().ok_or_else(unsafe_path)?,
+            before.is_none() && after.is_some(),
+        )?
+        .ok_or_else(changed)?;
+        let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
+        let tmp = name(OsStr::new(temp))?;
+        let staged = match after {
+            Some(NodeState::File { content, mode }) => {
+                let mut file = open_at(&dir, &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+                let staged = Temp {
+                    dir: &dir,
+                    name: &tmp,
+                };
+                self.checkpoint(phase, "temp")?;
+                file.write_all(content)?;
+                // Exact bits from the plan; fchmod is not subject to the umask.
+                file.set_permissions(fs::Permissions::from_mode(*mode))?;
+                self.checkpoint(phase, "write")?;
+                file.sync_all()?;
+                self.checkpoint(phase, "fsync")?;
+                Some(staged)
+            }
+            Some(NodeState::Symlink { target }) => {
+                let target = name(target.as_os_str())?;
+                // SAFETY: live strings. Only the link itself is created; its target is opaque.
+                check(unsafe { libc::symlinkat(target.as_ptr(), dir.as_raw_fd(), tmp.as_ptr()) })?;
+                let staged = Temp {
+                    dir: &dir,
+                    name: &tmp,
+                };
+                self.checkpoint(phase, "link")?;
+                Some(staged)
+            }
+            _ => None,
+        };
+
+        // Do not publish (or clean up) a replaced temporary file.
+        if staged.is_some() && !read_at(&dir, &tmp).is_ok_and(|node| same(&node, after)) {
+            std::mem::forget(staged);
+            return Err(changed());
+        }
+        // Re-check late, after potentially slow staging and immediately before publication.
+        if !same(&read_at(&dir, &leaf)?, before) {
+            return Err(changed());
+        }
+        if let Some(staged) = staged {
+            // SAFETY: both names are single components of the same pinned directory.
+            check(unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    tmp.as_ptr(),
+                    dir.as_raw_fd(),
+                    leaf.as_ptr(),
+                )
+            })?;
+            std::mem::forget(staged);
+            self.checkpoint(phase, "rename")?;
+        } else if after.is_some() {
+            mkdir(&dir, &leaf)?;
+            self.checkpoint(phase, "mkdir")?;
+        } else {
+            unlink(&dir, &leaf, matches!(before, Some(NodeState::Dir)))?;
+            self.checkpoint(phase, "remove")?;
+        }
+        dir.sync_all()?;
+        self.checkpoint(phase, "dirsync")?;
+        if node_sha256(&read(path)?) != node_sha256(after) {
+            return Err(changed());
+        }
+        self.checkpoint(phase, "readback")
+    }
+}

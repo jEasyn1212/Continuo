@@ -1618,6 +1618,15 @@ fn legacy_aliases_are_refused_before_any_io() {
         tilde.refuse(&h.join("old/x")).unwrap_err().code,
         "legacy_path_refused"
     );
+    // A native node next to the 0.7 directory is fine; its parent alone is not a v2 root.
+    assert_eq!(guard.verify(&h).unwrap_err().code, "legacy_path_refused");
+    guard.verify_node(&h.join(".claude.json")).unwrap();
+    for inside in [h.join(".continuo/x"), h.join(".continuo")] {
+        assert_eq!(
+            guard.verify_node(&inside).unwrap_err().code,
+            "legacy_path_refused"
+        );
+    }
     // None of this created anything next to the sentinels.
     assert_eq!(
         fs::read_dir(h.join(".continuo")).unwrap().count(),
