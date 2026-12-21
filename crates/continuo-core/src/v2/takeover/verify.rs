@@ -1,0 +1,225 @@
+//! Post-write, post-rollback, and post-revert verification helpers.
+//!
+//! Every managed node's bytes, mode, and raw symlink target, plus ownership, worktree HEAD,
+//! effective ledger, and merge drivers are verified BEFORE switching the active writer to
+//! Continuo OR BEFORE restoring controllable legacy entries on rollback/revert.
+use super::store::{BackedNode, DriverSnapshot, TakeoverBackup};
+use crate::{
+    v2::{
+        contract::{node_sha256, sha256_hex, Code, LocalPaths, NodeState, Ownership, PathGuard},
+        effective::{exec::MergeDriver, Ledger},
+        git::publish::Staging,
+        writer::Writer,
+    },
+    Result,
+};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+/// Read a single native node without following a final symlink (same semantics as A3 `Writer`).
+pub fn read_node(guard: &PathGuard, path: &Path) -> Result<Option<NodeState>> {
+    guard.verify_node(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Ok(Some(NodeState::Symlink {
+            target: fs::read_link(path)?,
+        }));
+    }
+    if ft.is_dir() {
+        return Ok(Some(NodeState::Dir));
+    }
+    if !ft.is_file() {
+        return Err(Code::OutOfScope.err("special file encountered while verifying native node"));
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    Ok(Some(NodeState::file_mode(fs::read(path)?, mode)))
+}
+
+/// Optional read-only check on a companion repo / external driver file (e.g. fake task repo's
+/// `.git/config` or merge driver script inside a temporary HOME).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverCheck {
+    pub id: String,
+    pub path: PathBuf,
+}
+
+/// Snapshot and verify configured `MergeDriver` scripts plus any monitored `DriverCheck` files.
+/// Never touches real external repositories; all paths pass `PathGuard::verify_node`.
+pub fn snapshot_drivers(
+    guard: &PathGuard,
+    drivers: &[MergeDriver],
+    checks: &[DriverCheck],
+    mut resolve_skill: impl FnMut(&str) -> Result<PathBuf>,
+) -> Result<Vec<DriverSnapshot>> {
+    let mut out = Vec::new();
+    for driver in drivers {
+        // Resolve verifies program absolute path, regular file, and exact approved sha256.
+        let argv = driver.resolve(&mut resolve_skill)?;
+        let program = driver
+            .command
+            .iter()
+            .zip(argv.iter())
+            .find(|(raw, _)| raw.contains("${skill_dir:"))
+            .map(|(_, exp)| exp.clone())
+            .unwrap_or_else(|| argv[0].clone());
+        let path = PathBuf::from(&program);
+        guard.verify_node(&path)?;
+        out.push(DriverSnapshot {
+            id: driver.id.clone(),
+            path,
+            sha256: driver.sha256.clone(),
+        });
+    }
+    for check in checks {
+        guard.verify_node(&check.path)?;
+        let meta = fs::symlink_metadata(&check.path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                Code::NotFound.err("monitored merge driver file not found")
+            } else {
+                e.into()
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(Code::Blocked.err("monitored merge driver path is not a regular file"));
+        }
+        let digest = sha256_hex(&fs::read(&check.path)?);
+        out.push(DriverSnapshot {
+            id: check.id.clone(),
+            path: check.path.clone(),
+            sha256: digest,
+        });
+    }
+    out.sort_by(|a, b| (&a.id, &a.path).cmp(&(&b.id, &b.path)));
+    Ok(out)
+}
+
+/// Verify every driver snapshot still has its exact pre-takeover bytes & SHA-256.
+pub fn verify_drivers(guard: &PathGuard, expected: &[DriverSnapshot]) -> Result<Vec<PathBuf>> {
+    let mut mismatches = Vec::new();
+    for snap in expected {
+        if guard.verify_node(&snap.path).is_err() {
+            mismatches.push(snap.path.clone());
+            continue;
+        }
+        match fs::symlink_metadata(&snap.path) {
+            Ok(meta) if meta.is_file() => match fs::read(&snap.path) {
+                Ok(bytes) if sha256_hex(&bytes) == snap.sha256 => {}
+                _ => mismatches.push(snap.path.clone()),
+            },
+            _ => mismatches.push(snap.path.clone()),
+        }
+    }
+    Ok(mismatches)
+}
+
+/// Verify every backed node is back at its exact pre-takeover bytes, mode, and symlink target.
+pub fn verify_nodes_restored(guard: &PathGuard, nodes: &[BackedNode]) -> Result<Vec<PathBuf>> {
+    let mut mismatches = Vec::new();
+    for node in nodes {
+        match read_node(guard, &node.path) {
+            Ok(actual) if actual == node.before => {}
+            _ => mismatches.push(node.path.clone()),
+        }
+    }
+    Ok(mismatches)
+}
+
+/// Verify every backed node matches its expected post-takeover digest (`after_sha256`).
+pub fn verify_nodes_applied(guard: &PathGuard, nodes: &[BackedNode]) -> Result<Vec<PathBuf>> {
+    let mut mismatches = Vec::new();
+    for node in nodes {
+        match read_node(guard, &node.path) {
+            Ok(actual) if node_sha256(&actual) == node.after_sha256 => {}
+            _ => mismatches.push(node.path.clone()),
+        }
+    }
+    Ok(mismatches)
+}
+
+/// Check whether any backed node has drifted from the post-takeover state before explicit revert.
+pub fn external_edits_since_takeover(
+    guard: &PathGuard,
+    backup: &TakeoverBackup,
+) -> Result<Vec<PathBuf>> {
+    verify_nodes_applied(guard, &backup.nodes)
+}
+
+/// Full verification required AFTER rollback or explicit revert, BEFORE restoring controllable
+/// legacy entries: bytes, modes, symlink targets, ownership, worktree HEAD, ledger, and drivers.
+pub struct RestoreCheck {
+    pub mismatches: Vec<PathBuf>,
+    pub reasons: Vec<String>,
+}
+
+impl RestoreCheck {
+    pub fn ok(&self) -> bool {
+        self.mismatches.is_empty() && self.reasons.is_empty()
+    }
+}
+
+pub fn verify_full_restore(
+    guard: &PathGuard,
+    paths: &LocalPaths,
+    writer: &Writer,
+    staging: &Staging,
+    worktree: &Path,
+    backup: &TakeoverBackup,
+) -> Result<RestoreCheck> {
+    let mut mismatches = verify_nodes_restored(guard, &backup.nodes)?;
+    let mut reasons = Vec::new();
+    if !mismatches.is_empty() {
+        reasons
+            .push("native bytes, modes, or link targets did not match pre-takeover backup".into());
+    }
+    let active = |o: &Ownership| -> Ownership {
+        o.iter()
+            .filter(|(_, frags)| !frags.is_empty())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let current_owned = writer.ownership()?;
+    if active(&current_owned) != active(&backup.ownership_before) {
+        reasons.push("recorded ownership did not return to pre-takeover state".into());
+    }
+    let current_head = staging.worktree_head(worktree)?;
+    if current_head != backup.worktree_commit_before {
+        reasons.push("active worktree HEAD did not return to pre-takeover commit".into());
+    }
+    match Ledger::load(paths, writer) {
+        Ok(loaded) => {
+            if node_sha256(&loaded.node) != backup.ledger_before {
+                reasons.push("effective ledger did not return to pre-takeover state".into());
+                mismatches.push(Ledger::path(paths));
+            }
+        }
+        Err(_) => {
+            reasons.push("effective ledger failed trust verification after rollback".into());
+            mismatches.push(Ledger::path(paths));
+        }
+    }
+    let driver_bad = verify_drivers(guard, &backup.drivers)?;
+    if !driver_bad.is_empty() {
+        reasons.push("merge driver digests changed unexpectedly".into());
+        mismatches.extend(driver_bad);
+    }
+    mismatches.sort();
+    mismatches.dedup();
+    Ok(RestoreCheck {
+        mismatches,
+        reasons,
+    })
+}

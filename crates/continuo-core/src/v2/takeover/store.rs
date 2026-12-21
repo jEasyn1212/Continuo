@@ -1,0 +1,403 @@
+//! Permanent takeover backup & durable takeover state under `<config>/state/takeover/`.
+//!
+//! Per `docs/format-v1.md` §8:
+//! * `state/takeover/<batch>/backup.json` holds ONLY the nodes Continuo touches during takeover,
+//!   along with pre-takeover link targets, ownership, legacy entry states, merge driver digests,
+//!   worktree commit, and ledger digest. It is PERMANENT (excluded from backup rotation).
+//! * `state/takeover/state.json` holds active/completed/reverted batches, background write pause
+//!   status, controllable legacy pause status, any `RevertIncomplete` («退回未完成») freeze,
+//!   post-takeover legacy writeback alerts & paused targets, and the in-flight takeover journal.
+//! * Raw backup bytes stay private on disk (0600, dirs 0700) and are never leaked in `Debug`,
+//!   previews, reports, or errors.
+use super::legacy::LegacyEntry;
+use crate::{
+    v2::contract::{
+        digest_json, node_sha256, redact::redact, Code, LocalPaths, NodeState, Ownership, TxLock,
+    },
+    Result,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+
+const STATE_FILE: &str = "state.json";
+const BACKUP_FILE: &str = "backup.json";
+const STATE_LIMIT: u64 = 16 * 1024 * 1024;
+const BACKUP_LIMIT: u64 = 64 * 1024 * 1024;
+
+pub fn root(paths: &LocalPaths) -> PathBuf {
+    paths.state().join("takeover")
+}
+
+fn state_file(paths: &LocalPaths) -> PathBuf {
+    root(paths).join(STATE_FILE)
+}
+
+pub fn batch_dir(paths: &LocalPaths, batch_id: &str) -> Result<PathBuf> {
+    validate_batch_id(batch_id)?;
+    Ok(root(paths).join(batch_id))
+}
+
+pub fn backup_file(paths: &LocalPaths, batch_id: &str) -> Result<PathBuf> {
+    Ok(batch_dir(paths, batch_id)?.join(BACKUP_FILE))
+}
+
+pub fn validate_batch_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !id.starts_with('-');
+    if ok {
+        Ok(())
+    } else {
+        Err(Code::InvalidParams.err("invalid takeover batch ID"))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checked<T> {
+    digest: String,
+    data: T,
+}
+
+/// Snapshot of a merge driver or companion driver config verified before and after takeover/revert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverSnapshot {
+    pub id: String,
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+/// One backed-up node (raw bytes/mode/link target stored ONLY in the 0600 permanent backup file).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackedNode {
+    pub path: PathBuf,
+    pub before: Option<NodeState>,
+    /// Expected `NodeState::sha256` after takeover (used for verification & revert conflict checks).
+    pub after_sha256: Option<String>,
+    pub targets: Vec<String>,
+}
+
+// Never dump raw bytes (which might hold pre-takeover native secrets) in Debug logs.
+impl std::fmt::Debug for BackedNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackedNode")
+            .field("path", &self.path)
+            .field("before_sha256", &node_sha256(&self.before))
+            .field("after_sha256", &self.after_sha256)
+            .field("targets", &self.targets)
+            .finish()
+    }
+}
+
+/// Permanent pre-takeover backup for one batch (`state/takeover/<batch_id>/backup.json`).
+/// Permanently excluded from retention/rotation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverBackup {
+    pub batch_id: String,
+    pub created_at: u64,
+    /// Permanent flag: never rotated or auto-deleted.
+    pub permanent: bool,
+    pub repo_id: String,
+    pub layout: String,
+    pub commit: String,
+    /// Active worktree commit before takeover (may be `None` or an earlier commit).
+    pub worktree_commit_before: Option<String>,
+    /// `effective.json` digest before takeover (`None` if no ledger existed yet).
+    pub ledger_before: Option<String>,
+    /// `Writer` receipt ID created by this takeover batch (set once apply succeeds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    /// C4 `Switch` journal ID created for this takeover batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_id: Option<String>,
+    /// ONLY the native nodes Continuo touches (never whole shared directories or auto-memory).
+    pub nodes: Vec<BackedNode>,
+    /// Original symlink targets recorded before takeover (`path -> original raw target`).
+    pub original_links: BTreeMap<PathBuf, PathBuf>,
+    /// Full ownership map before takeover.
+    pub ownership_before: Ownership,
+    /// Legacy entries and their original states before takeover.
+    pub legacy_entries: Vec<LegacyEntry>,
+    /// Verified merge driver & companion driver digests before takeover.
+    pub drivers: Vec<DriverSnapshot>,
+}
+
+impl std::fmt::Debug for TakeoverBackup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakeoverBackup")
+            .field("batch_id", &self.batch_id)
+            .field("permanent", &self.permanent)
+            .field("commit", &self.commit)
+            .field("nodes", &self.nodes.len())
+            .field("links", &self.original_links.len())
+            .finish()
+    }
+}
+
+/// Safe public metadata view of a permanent backup (zero raw file bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverBackupMeta {
+    pub batch_id: String,
+    pub path: PathBuf,
+    pub created_at: u64,
+    pub permanent: bool,
+    pub layout: String,
+    pub commit: String,
+    pub receipt_id: Option<String>,
+    pub switch_id: Option<String>,
+    pub node_count: usize,
+    pub backed_paths: Vec<PathBuf>,
+    pub original_links: BTreeMap<PathBuf, PathBuf>,
+    pub legacy_entries: Vec<LegacyEntry>,
+    pub drivers: Vec<DriverSnapshot>,
+}
+
+impl TakeoverBackup {
+    pub fn meta(&self, path: PathBuf) -> TakeoverBackupMeta {
+        TakeoverBackupMeta {
+            batch_id: self.batch_id.clone(),
+            path,
+            created_at: self.created_at,
+            permanent: self.permanent,
+            layout: self.layout.clone(),
+            commit: self.commit.clone(),
+            receipt_id: self.receipt_id.clone(),
+            switch_id: self.switch_id.clone(),
+            node_count: self.nodes.len(),
+            backed_paths: self.nodes.iter().map(|n| n.path.clone()).collect(),
+            original_links: self.original_links.clone(),
+            legacy_entries: self.legacy_entries.clone(),
+            drivers: self.drivers.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchStatus {
+    /// Takeover completed, verified, and writer switched to Continuo.
+    Active,
+    /// Takeover failed mid-way and rolled back cleanly to pre-takeover state.
+    RolledBack,
+    /// Explicit overall revert (`local.takeover_revert`) completed and verified cleanly.
+    Reverted,
+    /// Rollback or revert encountered external modification; scene preserved, both writers paused.
+    RevertIncomplete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchRecord {
+    pub batch_id: String,
+    pub layout: String,
+    pub commit: String,
+    pub targets: Vec<String>,
+    pub status: BatchStatus,
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_id: Option<String>,
+    pub backup_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalKind {
+    Takeover,
+    Revert,
+}
+
+/// In-flight journal persisted BEFORE pausing legacy entries or writing any native file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverJournal {
+    pub batch_id: String,
+    pub kind: JournalKind,
+    pub binding: String,
+    pub commit: String,
+    pub started_at: u64,
+    pub pre_background_paused: bool,
+    pub pre_legacy_entries: Vec<LegacyEntry>,
+    pub backup_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_id: Option<String>,
+}
+
+/// Recorded when rollback or explicit revert encounters external edits or verification failure.
+/// Both Continuo's background writes and controllable legacy entries remain paused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertIncomplete {
+    pub batch_id: String,
+    /// Always `"退回未完成"`.
+    pub label: String,
+    pub reason: String,
+    pub paths: Vec<PathBuf>,
+    pub recorded_at: u64,
+}
+
+/// Alert recorded when legacy markers or pre-takeover link targets reappear after takeover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WritebackAlert {
+    pub batch_id: String,
+    pub path: PathBuf,
+    pub targets: Vec<String>,
+    pub marker: String,
+    pub observed_digest: Option<String>,
+    pub detected_at: u64,
+}
+
+/// Durable takeover state stored at `<config>/state/takeover/state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TakeoverState {
+    /// Active writer has switched to Continuo (`true` ONLY after full readback & receipt).
+    #[serde(default)]
+    pub writer_switched: bool,
+    /// Continuo's own background automatic writes are paused.
+    #[serde(default)]
+    pub background_paused: bool,
+    /// Controllable legacy automatic entries are currently paused.
+    #[serde(default)]
+    pub legacy_paused: bool,
+    /// Active batch ID when `writer_switched` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_batch: Option<String>,
+    /// In-flight takeover or revert journal (cleared once finalized).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<TakeoverJournal>,
+    /// Set when a rollback or explicit revert met external edits and could not finish safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert_incomplete: Option<RevertIncomplete>,
+    /// Landings paused because legacy markers were written back after takeover.
+    #[serde(default)]
+    pub paused_targets: BTreeSet<String>,
+    /// Recorded writeback alerts (observed states preserved).
+    #[serde(default)]
+    pub writeback_alerts: Vec<WritebackAlert>,
+    /// History of all takeover batches (oldest first).
+    #[serde(default)]
+    pub batches: Vec<BatchRecord>,
+}
+
+impl TakeoverState {
+    pub fn batch(&self, batch_id: &str) -> Option<&BatchRecord> {
+        self.batches.iter().find(|b| b.batch_id == batch_id)
+    }
+
+    pub fn batch_mut(&mut self, batch_id: &str) -> Option<&mut BatchRecord> {
+        self.batches.iter_mut().find(|b| b.batch_id == batch_id)
+    }
+
+    pub fn is_target_paused(&self, target_id: &str) -> bool {
+        self.paused_targets.contains(target_id)
+    }
+}
+
+fn damaged(msg: &str) -> crate::Error {
+    Code::Io.err(msg)
+}
+
+fn read_checked<T: Serialize + DeserializeOwned>(path: &Path, limit: u64) -> Result<Option<T>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || meta.len() > limit {
+        return Err(damaged("takeover state file is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o177 != 0 {
+            return Err(damaged("takeover state file permissions are too wide"));
+        }
+    }
+    let bytes = fs::read(path)?;
+    let checked: Checked<T> =
+        serde_json::from_slice(&bytes).map_err(|_| damaged("takeover state file is damaged"))?;
+    if checked.digest != digest_json(&checked.data)? {
+        return Err(damaged("takeover state file checksum mismatch"));
+    }
+    Ok(Some(checked.data))
+}
+
+fn write_checked<T: Serialize + DeserializeOwned>(
+    lock: &TxLock,
+    path: &Path,
+    data: &T,
+    limit: u64,
+) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Code::OutOfScope.err("missing parent directory for takeover state"))?;
+    lock.guard().verify(dir)?;
+    lock.guard().create_dir_all(dir)?;
+    let checked = Checked {
+        digest: digest_json(data)?,
+        data,
+    };
+    let bytes = serde_json::to_vec(&checked)?;
+    let tmp = dir.join(format!(".takeover-{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let res = (|| -> Result<()> {
+        let mut f = options.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res?;
+    // Read back and verify integrity before returning.
+    let read_back: Option<T> = read_checked(path, limit)?;
+    if read_back.is_none() {
+        return Err(damaged("takeover state file vanished on read-back"));
+    }
+    Ok(())
+}
+
+/// Read-only load of `state/takeover/state.json`. Never writes anything.
+pub fn load_state(paths: &LocalPaths) -> Result<TakeoverState> {
+    Ok(read_checked(&state_file(paths), STATE_LIMIT)?.unwrap_or_default())
+}
+
+/// Save `state/takeover/state.json` atomically under `TxLock`.
+pub fn save_state(lock: &TxLock, state: &TakeoverState) -> Result<()> {
+    let mut sanitized = state.clone();
+    if let Some(inc) = &mut sanitized.revert_incomplete {
+        inc.reason = redact(&inc.reason);
+    }
+    for alert in &mut sanitized.writeback_alerts {
+        alert.marker = redact(&alert.marker);
+    }
+    write_checked(lock, &state_file(lock.paths()), &sanitized, STATE_LIMIT)
+}
+
+/// Read-only load of a permanent takeover backup.
+pub fn load_backup(paths: &LocalPaths, batch_id: &str) -> Result<Option<TakeoverBackup>> {
+    let path = backup_file(paths, batch_id)?;
+    read_checked(&path, BACKUP_LIMIT)
+}
+
+/// Persist and read-back-verify a permanent takeover backup under `state/takeover/<batch_id>/`.
+pub fn save_backup(lock: &TxLock, backup: &TakeoverBackup) -> Result<PathBuf> {
+    let path = backup_file(lock.paths(), &backup.batch_id)?;
+    write_checked(lock, &path, backup, BACKUP_LIMIT)?;
+    Ok(path)
+}
