@@ -193,7 +193,6 @@ fn d1_registers_the_batch_two_operations() {
         "layout.select",
         "local.status",
         "local.reclaim",
-        "secret.grant",
         "secret.list",
         "secret.set",
         "secret.publish",
@@ -208,6 +207,9 @@ fn d1_registers_the_batch_two_operations() {
     ] {
         assert!(Service::implemented(method), "{method}");
     }
+    // N1 (docs/m1-interfaces.md §6): no grant may be released before C4 freezes executable
+    // changes in the active tree.
+    assert!(!Service::implemented("secret.grant"));
 }
 
 #[test]
@@ -302,18 +304,17 @@ fn a_hand_edit_is_resolved_only_with_local_confirmation() {
 }
 
 #[test]
-fn secret_grants_and_device_reads_reach_their_packages() {
+fn secret_grants_wait_for_c4_and_device_reads_reach_their_package() {
     let lab = Lab::new();
     lab.imported();
-    // C3 resolves destinations from the trusted host: with nothing configured it stays
-    // pending, never `not_implemented`.
+    // Until C4 lands, even a confirming local caller gets `not_implemented` and nothing moves.
     let e = lab
         .confirmed(
             "secret.grant",
             json!({"id": "paper", "target": "claude-code"}),
         )
         .unwrap_err();
-    assert_ne!(e.code, "not_implemented", "{e}");
+    assert_eq!(e.code, "not_implemented", "{e}");
     let e = lab.batch("device.list", json!({}));
     if let Err(e) = e {
         assert_ne!(e.code, "not_implemented", "{e}");

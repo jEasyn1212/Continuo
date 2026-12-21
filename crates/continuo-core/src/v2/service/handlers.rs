@@ -2,7 +2,8 @@
 //! batch-1 handlers (sibling files `repo_ops`, `import_ops`, `native_ops`); afterwards only the
 //! integrator edits this table. Anything not listed answers `not_implemented` without side effects.
 //! D1 registered the batch-2 handlers: B1 `compose.preview`, B2 `layout.*`, B8 `local.status` and
-//! `local.reclaim`, C2's secret and device operations and C3's `secret.grant`.
+//! `local.reclaim`, and C2's secret and device operations. C3's `secret.grant` stays unregistered
+//! until C4 freezes executable changes in the active tree (docs/m1-interfaces.md §6, N1).
 use super::{
     drift_ops, import_ops, library_ops, native_ops, repo_ops, targets, Ctx, Prepared, Service,
     ServiceEnv, Tx,
@@ -73,18 +74,18 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: drift_ops::reclaim_prepare,
             commit: drift_ops::reclaim_commit,
         },
-        "secret.grant" => grants::handler(),
         other => return publish::handler(other),
     })
 }
 
 /// Run `call` with the trusted adapter host C3 resolves secret destinations with: the built-in
 /// adapters and the version probed for every target of the approved layout on this machine.
-/// Only operations that read grants get it; the host never comes from request parameters or
-/// the synced repository. Native variable names have no local configuration yet, so
-/// `variables` stays empty and such a secret stays pending (C3 README).
+/// Only `local.rollback` reads grants today (`grants::rollback_plan`); `secret.grant` joins it
+/// once registered. The host never comes from request parameters or the synced repository.
+/// Native variable names and `programs` have no local configuration yet, so both stay empty and
+/// such a secret stays pending (C3 README).
 pub(super) fn with_grant_host<T>(env: &ServiceEnv, method: &str, call: impl FnOnce() -> T) -> T {
-    if !matches!(method, "secret.grant" | "local.rollback") {
+    if method != "local.rollback" {
         return call();
     }
     let mut host = grants::Host::new(AdapterHost::new(env.home()));

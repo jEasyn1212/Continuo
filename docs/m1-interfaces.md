@@ -576,6 +576,14 @@ sequenceDiagram
 | 审查 10 | `state/git` 的清理改成在已打开的目录句柄下 `openat`/`unlinkat`，彻底消除核验到删除之间的窗口 | C1（扩展 Git 状态时一起） |
 | 本轮发现 | 写入器日志用 JSON 数组存前后字节，几 MB 的原生文件在 debug 构建里一次 apply 要十几秒（release 快得多，但日志体积约为文件的 3–4 倍）。应改成二进制侧文件或分块 | B9 之前（写入器维护方） |
 | A6 发现 | `local.toml` 的 `key` 先写占位 `keychain:continuo` | C2 |
+| C2 审查 7 | 在独立 macOS 测试用户中注入临时钥匙串，覆盖锁定、拒绝交互、签名 ACL 和读回，不能打开登录钥匙串 | C2、打包方，签名构建验收前 |
+| C2 审查 8、14 | 单独设计本机确认的部分恢复、丢失条目标记和 `secret.discard_draft` 操作。不能静默跳过损坏条目 | C2、D1，开放对应操作前 |
+| C2 审查 11、16 | 将 `library.encrypt`、`secret.forget`、`recovery.create` 改为 WNA，注册 C2/C3 服务与 CLI，增加实际二进制用例。首次加密的清理回执不得用于普通回滚 | D1 已落实大部分（§12.2）：三项已改 WNA；C2 服务全部注册，CLI 的 `encrypt` 和 `call` 走同一服务；`local.rollback` 拒绝改动库内路径的回执，不指定回执时跳过它。`secret.grant` 按下一行暂不注册。二进制用例目前只测到 `needs_local_confirmation`，完整加密要临时钥匙串环境，随 C2 审查 7 补 |
+| C2 审查 15 | 审批并登记 Unicode 归一化依赖，tar 路径分量按 NFC 和大小写折叠判重，覆盖 APFS 等价路径 | C2、D1，跨文件系统验收前 |
+| C3 审查 4、6、16（含复核 N1） | 本机提供 `Host::programs` 可信程序映射。C4 在切换前冻结受影响的连接及脚本，调用 `inspect`，回滚走 `grants::rollback_plan`。N1：用 `sh -c`、`python -m`、`node .`、`PYTHONPATH` 等间接加载的库内代码不受放行绑定（反例见 C2/C3 复核报告 N1） | D1、C4。收口条件：D1 注册 `secret.grant` 之前，必须有 C4 冻结活动树里的可执行变化，或对带不透明参数/环境变量的 stdio 连接保守处理（把所在技能目录整体纳入 `touch`）。在此之前 `secret.grant` 不在服务和 CLI 注册（D1 已撤下，任何调用者都得到 `not_implemented`）。`local.rollback` 已改走 `grants::rollback_plan`；`Host::programs` 暂为空 |
+| C2/C3 复核 N2 | `publish/transaction.rs` 的 `complete()`：`Cleanup::finish` 报错时在 `pending.take()` 之前返回，`reconcile` 每次重报同样的错，所有敏感操作一直停在「sensitive operation paused」，而密文其实已发布。改成把 `finish` 的错误当作「未清理」，照常结束事务并返回 `external_change` 附原因 | C2/C3 后续（`m1-c23-fixes` 修好后再合进集成分支） |
+| C2/C3 复核 N3 | `cwd` 绑定时按库根解析，写进原生配置却保留相对路径（实测 `"cwd":"skills/tool"`），运行时相对 agent 进程目录解析，审核看到的和实际运行目录不一致。改成写入解析后的绝对 `cwd`（原生配置只在本机），或拒绝相对 `cwd` | 同上 |
+| C2/C3 复核 N4 | 带密钥的 HTTP 只接受 HTTPS，本机回环 `http://127.0.0.1` 的 MCP 也不能放行。是否给回环开例外由负责人决定，决定前保持现状 | 负责人决定 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -890,8 +898,9 @@ App、Web、CLI、MCP 全部只走 `Service::call` 和同一份目录（`contrac
 | B8 | A3 提供安全的基线读取接口 | 暂不做：B8 现在通过 `Drift` 读收据，够用。等 C4 需要跨重启读基线时，再由 A3 维护方提供 |
 | B9 | §10 更新 | 已在 e429fd1 完成 |
 | C1 | join、init 续做、远端重批、修复操作、服务记录 | 本轮没接：`repo.join`、`sync.status`、`sync.resolve` 等仍返回 `not_implemented`。这些流程需要多次确认（远端计划 → 加入绑定），还要和 C4 的生效清单配合，留给 C1/C4 联调包，见 12.6 |
-| C2 | 注册 `publish::handler` 和 `encrypt::parse`；`LocalConfirmer` 加本机安全输入；三项改 WNA | handlers 末尾转给 `secrets::publish::handler`。CLI 的 `encrypt` 子命令走 C2 的 `encrypt::parse`。`LocalInput` 挪进 `contract::caller`，只能通过 `LocalConfirmer::local_input()` 取得，`Service::call` 每次调用时用 `with_local_input` 装入。`library.encrypt`、`recovery.create`、`secret.forget` 改为 WNA；`device.*` 的归属由 M2 改为 C2 |
-| C3 | 注册 `secret.grant`、导出 compose、注入可信宿主和安全输入、用 `grants::rollback_plan` 回滚、接 Publication 复检 | `secret.grant => grants::handler()`。`handlers::with_grant_host` 只对 `secret.grant` 和 `local.rollback` 注入 `grants::Host`：内置适配器，加上已批准布局里每个落点探测到的版本；`variables` 暂时为空，因为本机还没有变量名配置，对应密钥保持「待配置」。`local.rollback` 改走 `grants::rollback_plan`。`sync.run` 推送前调用 `Publication::capture`；推送报 `git_failed` 时，用同一把锁调用 `reconcile`：`Published` 记为已推，`NotPublished` 或 `Unknown` 保留原错误码并附上 `publication` 和 `next`，不重试推送。C3 的 resolve 原先对 MCP 的 `x` 再按 agent 取一层，compose 已经展平，这一层会把选项清空，已删除 |
+| C2 | 注册 `publish::handler` 和 `encrypt::parse`；`LocalConfirmer` 加本机安全输入；三项改 WNA；首次加密的清理回执不能拿来普通回滚 | handlers 末尾转给 `secrets::publish::handler`。清理回执走的是同一个写入器，`local.rollback` 不指定回执时会选中它，把明文放回活动树：现在凡是改动库内路径的回执，指定时拒绝、不指定时跳过（`native_ops::touches_library`，用例 `the_first_encryption_cleanup_is_never_an_ordinary_rollback`）。CLI 的 `encrypt` 子命令走 C2 的 `encrypt::parse`。`LocalInput` 挪进 `contract::caller`，只能通过 `LocalConfirmer::local_input()` 取得，`Service::call` 每次调用时用 `with_local_input` 装入。`library.encrypt`、`recovery.create`、`secret.forget` 改为 WNA；`device.*` 的归属由 M2 改为 C2 |
+| C3 | 注册 `secret.grant`、导出 compose、注入可信宿主和安全输入、用 `grants::rollback_plan` 回滚、接 Publication 复检 | `secret.grant` 暂不注册：复核 N1 发现间接加载的库内代码不受放行绑定，按 §6 的收口条件要等 C4 冻结活动树里的可执行变化（或保守绑定）之后再接，`grants::handler()` 留在 C3 包里，收口后在注册表加一行即可。现在任何调用者（含能确认的 CLI 和 App）都得到 `not_implemented`。`handlers::with_grant_host` 只对 `local.rollback` 注入 `grants::Host`：内置适配器，加上已批准布局里每个落点探测到的版本；`variables` 和 `programs` 暂时为空，因为本机还没有变量名和可信程序配置，对应密钥保持「待配置」。`local.rollback` 改走 `grants::rollback_plan`。`sync.run` 推送前调用 `Publication::capture`；推送报 `git_failed` 时，用同一把锁调用 `reconcile`：`Published` 记为已推，`NotPublished` 或 `Unknown` 保留原错误码并附上 `publication` 和 `next`，不重试推送。C3 的 resolve 原先对 MCP 的 `x` 再按 agent 取一层，compose 已经展平，这一层会把选项清空，已删除 |
+| C2/C3 修复 | 合入 `m1-c23-fixes`（30aeb97）；`Host::programs`、本机安全输入、WNA 目录与二进制入口、保护清理回执（`secrets/REVIEW.md`） | 合并无冲突，§6 待办按 `secrets/REVIEW.md` 补入。安全输入由 `with_local_input` 接入；WNA 和清理回执见 C2 行；`Host::programs` 随 `secret.grant` 一起等 N1 收口 |
 | B7 | SkipReason、Codex 注册、Batch 服务接线、PrivateInputs 和仓库变更走同一个 C2 发布事务 | 契约加 `SkipReason::{Managed, Existing}`；A4 的「已受管」「内容相同」和 B7 的 `Omitted` 都改用它们。B7 测试里重复注册 Codex 的代码已删除。Batch 服务接线（`Batch::preview/store` 加同一事务发布）本轮没做：C2 还没有 `publish_import`，按 B7 的要求，在它提供之前不发布非空 `PrivateInputs`。A4 的单来源 `import.preview/commit` 照常可用 |
 | §6 | 终端确认加固、取消通道（审查 17）、四入口一致性（审查 18）、B7 的 SkipReason 契约 | 见 12.3–12.5 和 §6 表 |
 
@@ -921,7 +930,7 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
   - 预先取消的调用不留痕迹；
   - 布局、组合、状态都来自已批准的库；
   - 手改必须本机确认后才能 `restore`；
-  - C2/C3 的处理器已注册。
+  - C2 的处理器已注册；`secret.grant` 未注册，能确认的调用者也得到 `not_implemented`。
 - `crates/continuo-cli/tests/v2_mcp.rs`：
   - 握手和只读默认；
   - 全部权限打开时仍不能代批；
@@ -942,4 +951,4 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
 - App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。对话框和确认界面归 D2。
-- 未接：C1 的 join、续做、修复、换远端（需要多次确认的流程和服务记录）；B7 的批量导入服务（等 C2 的 `publish_import`）；C4 的生效清单。这些操作仍返回 `not_implemented`，不会被静默降级。
+- 未接：C1 的 join、续做、修复、换远端（需要多次确认的流程和服务记录）；B7 的批量导入服务（等 C2 的 `publish_import`）；C4 的生效清单；C3 的 `secret.grant`（等 §6 N1 收口）。这些操作仍返回 `not_implemented`，不会被静默降级。

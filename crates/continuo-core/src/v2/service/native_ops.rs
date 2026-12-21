@@ -29,7 +29,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
 /// The plan of the selected layout's only target, as `local.plan` shows it and `local.apply`
 /// recomputes it.
@@ -277,7 +277,14 @@ pub(super) fn apply_commit(
 
 /// Newest receipt that wrote native bytes, is not itself a rollback and was not rolled back;
 /// limited to `target` when given.
-fn latest_rollbackable(receipts: &[Receipt], target: Option<&str>) -> Result<String> {
+/// C2's first encryption removes the plaintext originals from the active tree through the same
+/// writer. That receipt is never an ordinary rollback: restoring it would put the plaintext back
+/// next to its ciphertext. Native rollback only reverts receipts outside the library.
+fn touches_library(receipt: &Receipt, repo: &Path) -> bool {
+    receipt.entries.iter().any(|e| e.path.starts_with(repo))
+}
+
+fn latest_rollbackable(receipts: &[Receipt], target: Option<&str>, repo: &Path) -> Result<String> {
     let reverted: BTreeSet<&str> = receipts
         .iter()
         .filter_map(|r| r.reverts.as_deref())
@@ -286,6 +293,7 @@ fn latest_rollbackable(receipts: &[Receipt], target: Option<&str>) -> Result<Str
         .iter()
         .rev()
         .filter(|r| r.writes > 0 && r.reverts.is_none() && !reverted.contains(r.id.as_str()))
+        .filter(|r| !touches_library(r, repo))
         .find(|r| {
             target.is_none_or(|t| {
                 r.entries
@@ -299,14 +307,21 @@ fn latest_rollbackable(receipts: &[Receipt], target: Option<&str>) -> Result<Str
 }
 
 pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    active(ctx.env)?;
+    let repo = active(ctx.env)?.state.repo;
     let writer = writer(ctx);
     let target = text(params, "target");
     let id = match text(params, "receipt") {
         // A named receipt must belong wholly to the named target.
         Some(id) => {
+            let receipts = writer.receipts()?;
+            if receipts
+                .iter()
+                .any(|r| r.id == id && touches_library(r, &repo))
+            {
+                return Err(Code::NotFound
+                    .err("that receipt belongs to the library, not to an agent's native files"));
+            }
             if let Some(t) = target {
-                let receipts = writer.receipts()?;
                 let owned = receipts.iter().find(|r| r.id == id).is_some_and(|r| {
                     let mut readers = r
                         .entries
@@ -322,7 +337,7 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             }
             id.to_owned()
         }
-        None => latest_rollbackable(&writer.receipts()?, target)?,
+        None => latest_rollbackable(&writer.receipts()?, target, &repo)?,
     };
     // C3: a rollback never brings back an old native secret value; connections whose grant
     // changed are rebuilt from the verified earlier source, or the rollback pauses.
@@ -602,5 +617,37 @@ mod tests {
                 changes.reverts = Some("initial".into());
             }
         }
+    }
+
+    #[test]
+    fn the_first_encryption_cleanup_is_never_an_ordinary_rollback() {
+        use crate::v2::contract::ReceiptEntry;
+        let receipt = |id: &str, path: &str| Receipt {
+            id: id.into(),
+            changeset: id.into(),
+            writes: 1,
+            entries: vec![ReceiptEntry {
+                path: path.into(),
+                before: Some("plain".into()),
+                after: None,
+                backup: None,
+                baseline: None,
+                written: true,
+                fragments: vec![],
+            }],
+            reverts: None,
+        };
+        let repo = Path::new("/lab/library");
+        let native = receipt("native", "/lab/home/.claude/CLAUDE.md");
+        let cleanup = receipt("cleanup", "/lab/library/notes/paper.md");
+        let receipts = [native, cleanup];
+        assert_eq!(
+            latest_rollbackable(&receipts, None, repo).unwrap(),
+            "native"
+        );
+        let e = latest_rollbackable(&receipts[1..], None, repo).unwrap_err();
+        assert_eq!(e.code, "not_found");
+        assert!(touches_library(&receipts[1], repo));
+        assert!(!touches_library(&receipts[0], repo));
     }
 }
