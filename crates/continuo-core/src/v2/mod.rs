@@ -29,5 +29,6 @@ pub mod library;
 pub mod secrets;
 pub mod service;
 pub mod sync;
+pub mod takeover;
 pub mod vendor;
 pub mod writer;
