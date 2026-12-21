@@ -1,0 +1,177 @@
+//! Response bodies (`data` in the envelope) of the batch-1 operations. Every interface returns
+//! `{"api_version": "2", "ok": true, "data": <one of these>}` or
+//! `{"api_version": "2", "ok": false, "error": {"code", "message", "details"?}}`.
+//! Request parameters are the catalog schemas. Later packages add their response types here
+//! through the integrator.
+use super::{
+    adapter::Instance,
+    effects::{Effects, Tier},
+    import::{Column, EntryKind, Skipped, SourceRef},
+    plan::{Budget, Degradation},
+    receipt::Recovery,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const API_VERSION: &str = "2";
+
+/// `system.version`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub version: String,
+    pub api_version: String,
+    /// Data repository format (`continuo.toml` `format`).
+    pub format: u32,
+}
+
+/// One row of `system.describe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationView {
+    pub method: String,
+    pub tool: String,
+    pub description: String,
+    pub owner: String,
+    pub write: bool,
+    pub network: bool,
+    pub admin: bool,
+    /// `never`, `if_high_risk` or `always`.
+    pub confirm: String,
+    /// False until a handler is registered; calling it returns `not_implemented`.
+    pub implemented: bool,
+    pub input_schema: serde_json::Value,
+}
+
+/// `system.describe`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Describe {
+    pub api_version: String,
+    /// Only operations the caller's policy enables.
+    pub operations: Vec<OperationView>,
+}
+
+/// `repo.init`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Init {
+    pub repo_id: String,
+    /// Active worktree.
+    pub repo: PathBuf,
+    pub staging: PathBuf,
+    pub commit: String,
+}
+
+/// `local.scan`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scan {
+    pub instances: Vec<Instance>,
+}
+
+/// One importable item as shown in the review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportPreviewItem {
+    pub kind: EntryKind,
+    pub id: String,
+    pub source: SourceRef,
+    /// Repository path the item becomes, e.g. `notes/guardrails.md`.
+    pub target: String,
+    /// `sha256_hex` of the exact bytes that will be committed.
+    pub sha256: String,
+    pub column: Column,
+}
+
+/// Summary of one repository file in a change set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoFileSummary {
+    pub path: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+/// `import.preview`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportPreview {
+    /// Pass back as `preview` to `import.commit`; changes whenever sources or the library change.
+    pub digest: String,
+    pub agent: String,
+    pub root: PathBuf,
+    pub items: Vec<ImportPreviewItem>,
+    pub skipped: Vec<Skipped>,
+    /// Exactly the repository files the commit will write.
+    pub changes: Vec<RepoFileSummary>,
+}
+
+/// `import.commit`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportCommit {
+    pub commit: String,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Create,
+    Modify,
+    Remove,
+    Unchanged,
+}
+
+/// One native node in a plan or apply result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSummary {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+    pub change: Change,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// Unified diff for text files; never contains secret values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+}
+
+/// `local.plan`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPreview {
+    pub layout: String,
+    pub targets: Vec<String>,
+    /// `ConfirmationBinding::digest()`; pass as `plan` to `local.apply`, or pre-approve it in
+    /// the App. Any change to inputs or native bytes changes it.
+    pub binding: String,
+    pub tier: Tier,
+    pub effects: Effects,
+    pub degradations: Vec<Degradation>,
+    pub budget: Budget,
+    pub manual_steps: Vec<String>,
+    pub files: Vec<FileSummary>,
+}
+
+/// `local.apply`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Apply {
+    pub receipt: String,
+    /// 0 when nothing changed.
+    pub writes: usize,
+    pub files: Vec<FileSummary>,
+    /// What startup recovery did before applying, if a journal was pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
+}
+
+/// `local.rollback`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rollback {
+    pub receipt: String,
+    pub reverted: String,
+    pub writes: usize,
+    pub files: Vec<FileSummary>,
+}
+
+/// `sync.run`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRun {
+    /// Local `main` after the run.
+    pub head: String,
+    /// Remote `main` after the run; `None` when no remote is configured.
+    pub remote: Option<String>,
+    pub pushed: bool,
+}

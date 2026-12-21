@@ -1,0 +1,127 @@
+//! Local confirmation bound to the actual plan (core-model 7.6, AGENTS.md).
+//!
+//! A confirmation is never a request parameter. `Service::call` prepares the real plan, builds a
+//! `ConfirmationBinding` over the old content digest, target version, expanded operations and
+//! scope, and asks the caller's `LocalConfirmer` about exactly that digest. Any change in those
+//! inputs changes the digest, so an earlier approval becomes `confirmation_stale`. Callers
+//! without a confirmer get `needs_local_confirmation` with the digest and summary.
+use super::{
+    caller::{Caller, Decision},
+    catalog::Confirm,
+    digest_json,
+    effects::{Effects, Tier},
+    error::Code,
+};
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationBinding {
+    pub method: String,
+    /// Sorted target IDs, resource paths or entry IDs the plan touches.
+    pub scope: Vec<String>,
+    /// Digest of the current local content the plan was computed from
+    /// (e.g. `Changeset` before-states, staging head, native bytes).
+    pub before: String,
+    /// Version the plan renders (e.g. `ResolvedTarget::digest()` or a commit ID).
+    pub target_version: String,
+    /// Digest of the expanded operations (e.g. `Changeset::digest()`).
+    pub operations: String,
+}
+
+impl ConfirmationBinding {
+    pub fn new(
+        method: &str,
+        mut scope: Vec<String>,
+        before: impl Into<String>,
+        target_version: impl Into<String>,
+        operations: impl Into<String>,
+    ) -> Self {
+        scope.sort();
+        scope.dedup();
+        Self {
+            method: method.into(),
+            scope,
+            before: before.into(),
+            target_version: target_version.into(),
+            operations: operations.into(),
+        }
+    }
+
+    pub fn digest(&self) -> String {
+        digest_json(self)
+    }
+}
+
+/// What a confirmer is shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationRequest {
+    pub method: String,
+    /// `ConfirmationBinding::digest()`.
+    pub binding: String,
+    /// Human-readable lines: affected targets and files, versions, counts.
+    pub summary: Vec<String>,
+    pub effects: Effects,
+}
+
+/// Proof that the person approved one binding. Only `authorize` can create it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmation {
+    binding: String,
+}
+
+impl Confirmation {
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+}
+
+/// Decide whether the prepared plan may proceed for this caller.
+///
+/// * undetermined effects → `blocked` (cannot be confirmed);
+/// * no high-risk effect and the operation is not `Confirm::Always` → `Ok(None)`;
+/// * otherwise the caller's confirmer must approve this exact binding, else
+///   `needs_local_confirmation`, `confirmation_declined` or `confirmation_stale`.
+pub fn authorize(
+    confirm: Confirm,
+    caller: &Caller,
+    binding: &ConfirmationBinding,
+    effects: &Effects,
+    summary: &[String],
+) -> Result<Option<Confirmation>> {
+    let tier = effects.tier();
+    if tier == Tier::Pause {
+        return Err(Code::Blocked
+            .err("the effect of this change could not be determined; it stays paused")
+            .details(json!({"effects": effects})));
+    }
+    if confirm != Confirm::Always && tier == Tier::Auto {
+        return Ok(None);
+    }
+    let request = ConfirmationRequest {
+        method: binding.method.clone(),
+        binding: binding.digest(),
+        summary: summary.to_vec(),
+        effects: effects.clone(),
+    };
+    let Some(confirmer) = caller.confirmer() else {
+        return Err(Code::NeedsLocalConfirmation
+            .err("confirm this change in the Continuo App or an interactive CLI")
+            .details(json!({
+                "method": request.method,
+                "binding": request.binding,
+                "summary": request.summary,
+                "effects": request.effects,
+            })));
+    };
+    match confirmer.confirm(&request) {
+        Decision::Approve => Ok(Some(Confirmation {
+            binding: request.binding,
+        })),
+        Decision::Decline => Err(Code::ConfirmationDeclined.err("the change was not confirmed")),
+        Decision::Stale => Err(Code::ConfirmationStale
+            .err("the plan changed since it was confirmed; preview again")
+            .details(json!({"binding": request.binding}))),
+    }
+}

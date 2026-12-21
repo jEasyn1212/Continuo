@@ -1,0 +1,6 @@
+# Claude Code first-party manifest (adapter API 1).
+# Owned by A2 in M1 batch 1; this is the A0 placeholder with only the outer fields that
+# format v1 section 7 checks. A2 defines the body and its schema in `adapter/manifest/`.
+id = "claude-code"
+name = "Claude Code"
+api = 1

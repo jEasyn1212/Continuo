@@ -19,6 +19,7 @@ pub mod skill_scope;
 pub mod store;
 pub mod sync;
 pub mod task;
+pub mod v2;
 pub mod workspace;
 
 use serde::Serialize;

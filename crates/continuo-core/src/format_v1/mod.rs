@@ -157,6 +157,21 @@ fn invalid(path: &str, reason: impl std::fmt::Display) -> Error {
     Error::new("invalid_format_v1", format!("{path}: {reason}"))
 }
 
+/// Fixed `.gitattributes` template of format 1 (section 7). Order and trailing newline are part of it.
+pub const GITATTRIBUTES: &str = concat!(
+    "*.md merge=continuo\n",
+    "*.toml merge=continuo\n",
+    "skills/** -text\n",
+    "vendor/** -text -merge\n",
+    "*.age binary\n",
+    "*.part-[0-9]* binary\n",
+);
+
+/// Format-1 ID rule (section 2): 1–64 ASCII characters matching `[a-z][a-z0-9]*(-[a-z0-9]+)*`.
+pub fn is_id(name: &str) -> bool {
+    id(name)
+}
+
 fn id(name: &str) -> bool {
     name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_lowercase())

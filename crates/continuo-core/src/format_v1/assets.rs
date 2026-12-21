@@ -342,20 +342,12 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
 }
 
 pub(super) fn check(tree: &Tree, skills: &mut Names, connections: &Names) -> Result<()> {
-    const ATTRS: &str = concat!(
-        "*.md merge=continuo\n",
-        "*.toml merge=continuo\n",
-        "skills/** -text\n",
-        "vendor/** -text -merge\n",
-        "*.age binary\n",
-        "*.part-[0-9]* binary\n",
-    );
     let needs_attrs = tree.paths.contains(".gitattributes")
         || tree
             .paths
             .iter()
             .any(|p| p.starts_with("vendor/") || p.starts_with("skills/") || p.ends_with(".age"));
-    if needs_attrs && tree.text(".gitattributes")?.replace("\r\n", "\n") != ATTRS {
+    if needs_attrs && tree.text(".gitattributes")?.replace("\r\n", "\n") != super::GITATTRIBUTES {
         return Err(invalid(
             ".gitattributes",
             "expected fixed format 1 attributes",

@@ -1,0 +1,323 @@
+//! Shared operation catalog (操作目录) for App, Web, CLI and MCP (core-model 11.1).
+//! Every interface lists and calls exactly these methods through `Service::call`.
+//!
+//! * `access` is checked against the caller's `Policy` before anything else runs.
+//! * `confirm` says when a local interactive confirmation is needed: `Always` (★ in 11.1),
+//!   `IfHighRisk` (decided from the real plan's effects) or `Never` (reads).
+//! * `owner` is the package whose code answers the operation; batch-1 handlers are registered by
+//!   A6, later ones by the integrator. Unregistered operations return `not_implemented`.
+//! * Schemas use a small JSON Schema subset (see `service::validate`) and always forbid extra
+//!   properties. No parameter may carry a confirmation (names containing `confirm` or `approv`).
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Access {
+    pub write: bool,
+    pub network: bool,
+    pub admin: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confirm {
+    Never,
+    IfHighRisk,
+    Always,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Operation {
+    pub method: &'static str,
+    pub description: &'static str,
+    pub owner: &'static str,
+    pub access: Access,
+    pub confirm: Confirm,
+    pub input_schema: Value,
+}
+
+impl Operation {
+    /// MCP tool name: `continuo_<group>_<name>`.
+    pub fn tool(&self) -> String {
+        format!("continuo_{}", self.method.replace('.', "_"))
+    }
+}
+
+/// Packages that may own an operation. `M2`/`M3` mark later milestones.
+pub const OWNERS: &[&str] = &[
+    "A0", "A4", "A6", "B1", "B2", "B3", "B8", "C1", "C2", "C3", "C4", "C5", "M2", "M3",
+];
+
+/// Operations whose handlers A6 registers for the batch-1 CLI loop.
+pub const BATCH_ONE: &[&str] = &[
+    "system.describe",
+    "system.version",
+    "repo.init",
+    "local.scan",
+    "import.preview",
+    "import.commit",
+    "local.plan",
+    "local.apply",
+    "local.rollback",
+    "sync.run",
+];
+
+pub fn catalog() -> &'static [Operation] {
+    static CATALOG: OnceLock<Vec<Operation>> = OnceLock::new();
+    CATALOG.get_or_init(build)
+}
+
+pub fn operation(method: &str) -> Option<&'static Operation> {
+    catalog().iter().find(|o| o.method == method)
+}
+
+// Access shorthands.
+const R: Access = Access {
+    write: false,
+    network: false,
+    admin: false,
+};
+const RA: Access = Access {
+    write: false,
+    network: false,
+    admin: true,
+};
+const W: Access = Access {
+    write: true,
+    network: false,
+    admin: false,
+};
+const WA: Access = Access {
+    write: true,
+    network: false,
+    admin: true,
+};
+const WN: Access = Access {
+    write: true,
+    network: true,
+    admin: false,
+};
+const WNA: Access = Access {
+    write: true,
+    network: true,
+    admin: true,
+};
+
+fn string() -> Value {
+    json!({"type": "string", "minLength": 1})
+}
+fn id() -> Value {
+    json!({"type": "string", "format": "id"})
+}
+fn sha256() -> Value {
+    json!({"type": "string", "format": "sha256"})
+}
+fn ids() -> Value {
+    json!({"type": "array", "items": {"type": "string", "format": "id"}, "minItems": 1, "uniqueItems": true})
+}
+fn strings() -> Value {
+    json!({"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true})
+}
+fn one_of(values: &[&str]) -> Value {
+    json!({"type": "string", "enum": values})
+}
+fn kind() -> Value {
+    one_of(&["note", "skill", "mcp", "set", "layout"])
+}
+
+fn schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
+    let properties: Map<String, Value> = properties
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn op(
+    method: &'static str,
+    owner: &'static str,
+    access: Access,
+    confirm: Confirm,
+    description: &'static str,
+    input_schema: Value,
+) -> Operation {
+    Operation {
+        method,
+        description,
+        owner,
+        access,
+        confirm,
+        input_schema,
+    }
+}
+
+fn build() -> Vec<Operation> {
+    use Confirm::{Always, IfHighRisk as Risk, Never};
+    let none = || schema(&[], &[]);
+    vec![
+        // System
+        op("system.describe", "A0", R, Never,
+            "Operations enabled for this caller, with access, confirmation class, owner and schema",
+            none()),
+        op("system.version", "A0", R, Never,
+            "Product version, API version and data format version",
+            none()),
+        // Repository
+        op("repo.init", "A6", WA, Risk,
+            "Create an empty library, the staging repository and local.toml; commits the initial tree",
+            schema(&[("repo", string()), ("device", id()), ("remote", string())], &["repo", "device"])),
+        op("repo.join", "C1", WNA, Risk,
+            "Restore from a private repository: clone without checkout, verify, then build the active worktree",
+            schema(&[("remote", string()), ("repo", string()), ("device", id())], &["remote", "repo", "device"])),
+        // Library
+        op("library.list", "B1", R, Never,
+            "List library entries by kind",
+            schema(&[("kind", kind())], &[])),
+        op("library.read", "B1", R, Never,
+            "Read one library entry",
+            schema(&[("kind", kind()), ("id", id())], &["kind", "id"])),
+        op("library.write", "B1", W, Risk,
+            "Write one library entry against its expected digest and commit it",
+            schema(&[("kind", kind()), ("id", id()), ("content", string()), ("expected", sha256())], &["kind", "id", "content"])),
+        op("library.delete", "B1", W, Risk,
+            "Delete one entry with a deletion marker; removing an in-use resource needs confirmation",
+            schema(&[("kind", kind()), ("id", id()), ("expected", sha256())], &["kind", "id", "expected"])),
+        op("library.rename_id", "B1", W, Risk,
+            "Change an entry ID and every reference in one commit",
+            schema(&[("kind", kind()), ("id", id()), ("new_id", id())], &["kind", "id", "new_id"])),
+        op("library.encrypt", "C2", W, Risk,
+            "Encrypt a whole note or skill package for every confirmed recipient",
+            schema(&[("kind", one_of(&["note", "skill"])), ("id", id())], &["kind", "id"])),
+        op("compose.preview", "B1", R, Never,
+            "Resolve the composition of a target with impact, sources and budget",
+            schema(&[("target", string())], &[])),
+        op("vendor.update", "M2", WN, Risk,
+            "Fetch a third-party skill from its source and preview the snapshot change",
+            schema(&[("id", id()), ("commit", string())], &["id"])),
+        // This machine
+        op("local.scan", "A6", RA, Never,
+            "Detect agent configuration roots on this machine; reads nothing outside declared paths",
+            schema(&[("roots", strings())], &[])),
+        op("local.status", "B8", RA, Never,
+            "Per-target state of the current layout: applied, pending, frozen, edited, unmanaged, blocked",
+            none()),
+        op("local.plan", "A6", RA, Never,
+            "Render the current layout and preview exact native changes, effects and the confirmation binding",
+            schema(&[("target", string())], &[])),
+        op("local.apply", "A6", WA, Risk,
+            "Apply the current plan through the transactional writer; re-applying writes nothing",
+            schema(&[("target", string()), ("plan", sha256())], &[])),
+        op("local.rollback", "A6", WA, Risk,
+            "Restore native files from a receipt; external edits are kept and block the rollback",
+            schema(&[("target", string()), ("receipt", string())], &[])),
+        op("local.reclaim", "B8", WA, Risk,
+            "Resolve a native hand edit: reclaim into the library, restore the library version, or unmanage",
+            schema(&[("target", string()), ("path", string()), ("action", one_of(&["reclaim", "restore", "unmanage"]))], &["target", "path", "action"])),
+        op("local.takeover", "C5", WA, Risk,
+            "Take over all three agents from earlier tools in one plan, or roll the whole batch back",
+            schema(&[("plan", sha256()), ("revert", json!({"type": "boolean"}))], &[])),
+        // Import
+        op("import.preview", "A4", RA, Never,
+            "Preview importing one agent root: sources, target repository paths and content digests",
+            schema(&[("agent", id()), ("root", string()), ("select", ids())], &["agent", "root"])),
+        op("import.commit", "A4", WA, Risk,
+            "Commit exactly the previewed repository change set; native files are never written",
+            schema(&[("agent", id()), ("root", string()), ("select", ids()), ("preview", sha256())], &["agent", "root", "preview"])),
+        // Layouts
+        op("layout.list", "B2", R, Never,
+            "List layouts and their targets",
+            none()),
+        op("layout.preview_switch", "B2", RA, Never,
+            "Preview switching layout: targets added, kept and removed",
+            schema(&[("layout", id())], &["layout"])),
+        op("layout.select", "B2", WA, Risk,
+            "Switch this machine to a layout from an exact preview",
+            schema(&[("layout", id()), ("plan", sha256())], &["layout", "plan"])),
+        op("layout.save_from_local", "M2", W, Risk,
+            "Save this machine's differences as a new layout",
+            schema(&[("layout", id())], &["layout"])),
+        // Sync
+        op("sync.status", "C1", R, Never,
+            "Unpushed commits, oldest backlog, last fetch, blocked entries",
+            none()),
+        op("sync.check", "C1", RA, Never,
+            "Run the pre-commit and pre-push checks without committing or pushing",
+            none()),
+        op("sync.run", "A6", WNA, Risk,
+            "Commit reviewed changes, scan outgoing history and fast-forward push; never forces",
+            none()),
+        op("sync.held", "C4", RA, Never,
+            "List frozen changes awaiting confirmation, from the effective version to the latest candidate",
+            none()),
+        op("sync.decide", "C4", WA, Risk,
+            "Accept, defer or revoke one frozen change",
+            schema(&[("item", string()), ("decision", one_of(&["accept", "defer", "revoke"])), ("plan", sha256())], &["item", "decision"])),
+        op("sync.undo_apply", "C4", WA, Risk,
+            "Undo one automatic apply on this machine without touching later changes",
+            schema(&[("record", string()), ("revert_repository", json!({"type": "boolean"}))], &["record"])),
+        op("sync.resolve", "C1", W, Risk,
+            "Resolve a double edit of one logical entry",
+            schema(&[("entry", string()), ("choice", one_of(&["local", "remote", "merged"])), ("content", string())], &["entry", "choice"])),
+        // Secrets and devices. Secret values and passphrases never travel as parameters; the
+        // confirming interface collects them.
+        op("secret.list", "C2", R, Never,
+            "List secret names and states, never values",
+            none()),
+        op("secret.set", "C2", WA, Always,
+            "Set a secret value entered on this machine; stays a local draft until published",
+            schema(&[("id", id())], &["id"])),
+        op("secret.forget", "C2", WA, Risk,
+            "Remove a secret",
+            schema(&[("id", id())], &["id"])),
+        op("secret.publish", "C2", WNA, Risk,
+            "Re-encrypt and publish secrets serially against the current recipient generation",
+            none()),
+        op("secret.grant", "C3", WA, Always,
+            "Release a secret to one target, program and destination fingerprint",
+            schema(&[("id", id()), ("target", string())], &["id", "target"])),
+        op("device.list", "C2", R, Never,
+            "List devices and recipients",
+            none()),
+        op("device.request", "M2", WNA, Risk,
+            "Request to join as a new device",
+            none()),
+        op("device.approve", "M2", WNA, Always,
+            "Approve a pairing request after checking its code",
+            schema(&[("device", id())], &["device"])),
+        op("device.confirm_recipient", "C2", WA, Always,
+            "Confirm a new recipient list on this machine",
+            schema(&[("generation", json!({"type": "integer", "minimum": 1}))], &["generation"])),
+        op("device.revoke", "M2", WNA, Risk,
+            "Revoke a device and re-encrypt for the remaining recipients",
+            schema(&[("device", id())], &["device"])),
+        op("recovery.create", "C2", WA, Always,
+            "Create or replace the recovery key; the passphrase is entered on this machine",
+            none()),
+        op("merge_driver.register", "M2", WA, Always,
+            "Map a merge driver ID to a trusted local program and hash",
+            schema(&[("id", id())], &["id"])),
+        // Adapters
+        op("adapter.list", "B3", R, Never,
+            "List built-in, installed and repository-carried adapters with trust state",
+            none()),
+        op("adapter.install", "M3", WA, Always,
+            "Install an adapter on this machine; a subprocess adapter is fully trusted once installed",
+            schema(&[("id", id())], &["id"])),
+        op("adapter.trust", "M3", WA, Always,
+            "Trust an adapter by hash on this machine",
+            schema(&[("id", id()), ("sha256", sha256())], &["id", "sha256"])),
+        // 0.7 migration (reads only a person-made read-only snapshot)
+        op("migrate07.preview", "M2", RA, Never,
+            "Preview importing a read-only snapshot of a 0.7 plaintext vault",
+            schema(&[("snapshot", string())], &["snapshot"])),
+        op("migrate07.commit", "M2", WA, Risk,
+            "Commit the previewed 0.7 import",
+            schema(&[("snapshot", string()), ("preview", sha256())], &["snapshot", "preview"])),
+    ]
+}
