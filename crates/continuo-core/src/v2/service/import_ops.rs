@@ -49,10 +49,29 @@ fn host(ctx: &Ctx, roots: Vec<PathBuf>) -> HostEnv {
     }
 }
 
+/// Lexical and physical check of every scope before a view opens it.
+/// File-only scopes (such as `~/.claude.json` under home) verify each declared file via
+/// `verify_node` so home itself is never opened as a tree while `.continuo` remains refused.
+pub(super) fn check_scope(env: &super::ServiceEnv, scope: &PathScope) -> Result<()> {
+    scope.validate()?;
+    if scope.trees.is_empty() && !scope.files.is_empty() {
+        for rel in &scope.files {
+            let path = rel
+                .split('/')
+                .fold(scope.root.clone(), |p, seg| p.join(seg));
+            env.check_path(&path)?;
+            env.guard().verify_node(&path)?;
+        }
+    } else {
+        checked(env, &scope.root)?;
+    }
+    Ok(())
+}
+
 /// Lexical and physical check of every root before a view opens it.
 fn view(ctx: &Ctx, scopes: &[PathScope]) -> Result<ScopedView> {
     for scope in scopes {
-        checked(ctx.env, &scope.root)?;
+        check_scope(ctx.env, scope)?;
     }
     ScopedView::new(scopes)
 }

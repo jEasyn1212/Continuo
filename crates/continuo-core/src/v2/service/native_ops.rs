@@ -2,7 +2,7 @@
 //! its adapter, materialize it against current bytes, and hand the exact change set to the
 //! writer. The writer and the lock both come from `ServiceEnv::paths()`.
 use super::{
-    import_ops::instance_at,
+    import_ops::{check_scope, instance_at},
     repo_ops::{downcast, text},
     state::{active, batch_one_gate, checked, reviewed_head, trusted_staging, Landing, Landings},
     Ctx, Prepared, Tx,
@@ -203,7 +203,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     }
     let scope = adapter.scope(&instance)?;
     for s in &scope.write {
-        checked(env, &s.root)?;
+        check_scope(env, s)?;
     }
     let view = ScopedView::new(&scope.write)?;
     let changes = transforms::changeset(&plan, &scope.write, &view)?;

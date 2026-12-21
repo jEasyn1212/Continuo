@@ -1,0 +1,39 @@
+{
+  "oauthAccount": {
+    "accountUuid": "00000000-0000-4000-8000-000000000001",
+    "emailAddress": "curator@paper-demo.invalid",
+    "accessToken": "fictional-oauth-access-value-not-real-0001"
+  },
+  "theme": "dark",
+  "projects": {
+    "/fictional/studio/paper-lab": {
+      "allowedTools": ["Read"],
+      "hasTrustDialogAccepted": true
+    }
+  },
+  "mcpServers": {
+    "archive": {
+      "type": "http",
+      "url": "https://catalog.paper.invalid/mcp?locale=zh&api_key=fictional-query-key-998877",
+      "headers": {
+        "Authorization": "Bearer fictional-bearer-value-not-real-0001",
+        "X-Paper-Client": "desk"
+      },
+      "timeout": 15000,
+      "headersHelper": "local-unportable-helper"
+    },
+    "catalog-cli": {
+      "type": "stdio",
+      "command": "paper-catalog-mcp",
+      "args": ["--mode", "readonly"],
+      "env": {
+        "CATALOG_TOKEN": "fictional-env-secret-value-not-real-0001",
+        "LOG_LEVEL": "info"
+      }
+    },
+    "other-unmanaged": {
+      "type": "http",
+      "url": "https://keep-untouched.paper.invalid/mcp"
+    }
+  }
+}

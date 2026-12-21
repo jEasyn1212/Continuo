@@ -1,17 +1,77 @@
-# Claude Code first-party manifest (adapter API 1). Schema: `adapter/manifest/mod.rs`.
-# Batch 1 declares the resident instruction file only; skills, MCP and native profiles come
-# with later API revisions and are refused until then.
-id   = "claude-code"
-name = "Claude Code"
-api  = 1
+# Claude Code first-party manifest (adapter API 1, M1 B4).
+# Schema and host contract: `docs/m1-interfaces-b3.md`.
+# Covers two configuration roots (`~/.claude` and custom roots such as `~/.claude-personal`),
+# shared skills, on-demand notes (common as skill, persona as index), and partial `/mcpServers`
+# merge in `~/.claude.json` (default root) or `{home}/.claude.json` (custom root) while
+# preserving `oauthAccount`, `projects` and all other native subtrees untouched.
+id                 = "claude-code"
+name               = "Claude Code"
+api                = 1
+supported_versions = ">=1.0, <3.0"
+exclude            = ["projects", ".credentials.json", "history.jsonl", "sessions", "statsig", "todos", "debug"]
 
 [detect]
 home = "~/.claude"
 
 [instructions]
-file      = "CLAUDE.md"
-transform = "marked_block"
-scope     = "user"
-import_id = "claude-code-instructions"
+file            = "CLAUDE.md"
+transform       = "marked_block"
+scope           = "user"
+include_persona = true
+import_id       = "claude-code-instructions"
 # `!`cmd`` runs a command when the text loads; `@path` pulls in another file.
-effects   = ["bang_command", "at_import"]
+effects         = ["bang_command", "at_import"]
+
+[on_demand]
+common_mode  = "skill"
+persona_mode = "index"
+
+[skills]
+writes        = ["skills"]
+reads         = ["skills"]
+scope         = "user"
+install_modes = ["symlink", "copy"]
+
+[mcp]
+file              = "{home}/.claude.json"
+default_root_file = "~/.claude.json"
+transform         = "json_pointer_merge"
+table             = "mcpServers"
+scope             = "user"
+type_field        = "type"
+secret_style      = "dollar_brace"
+
+[mcp.stdio]
+command = "command"
+args    = "args"
+env     = "env"
+
+[mcp.http]
+url     = "url"
+headers = "headers"
+
+# Portable target extensions (`targets.x.claude-code`).
+# Never allows absolute local paths, secrets, commands or permissions.
+[x.target.import_roots]
+type    = "string_array"
+default = []
+
+[x.target.mcp_config]
+type    = "string"
+default = "auto"
+enum    = ["auto", "home", "root"]
+
+# Portable per-server MCP extensions (`mcp.x.claude-code`).
+[x.mcp.disabled]
+type    = "boolean"
+default = false
+
+[x.mcp.timeout]
+type = "integer"
+min  = 1000
+max  = 600000
+
+# Pre-1.0 versions are unverified and kept read-only.
+[[variants]]
+version   = "<1.0"
+read_only = true

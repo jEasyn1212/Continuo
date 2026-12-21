@@ -1,0 +1,44 @@
+{
+  "mcpServers": {
+    "archive": {
+      "disabled": false,
+      "headers": {
+        "Authorization": "Bearer ${ARCHIVE_PASS}",
+        "X-Paper-Client": "desk"
+      },
+      "timeout": 15000,
+      "type": "http",
+      "url": "https://catalog.paper.invalid/mcp?locale=zh"
+    },
+    "catalog-cli": {
+      "args": [
+        "--mode",
+        "readonly"
+      ],
+      "command": "paper-catalog-mcp",
+      "env": {
+        "CATALOG_TOKEN": "fictional-env-secret-value-not-real-0001",
+        "LOG_LEVEL": "info"
+      },
+      "type": "stdio"
+    },
+    "other-unmanaged": {
+      "type": "http",
+      "url": "https://keep-untouched.paper.invalid/mcp"
+    }
+  },
+  "oauthAccount": {
+    "accessToken": "fictional-oauth-access-value-not-real-0001",
+    "accountUuid": "00000000-0000-4000-8000-000000000001",
+    "emailAddress": "curator@paper-demo.invalid"
+  },
+  "projects": {
+    "/fictional/studio/paper-lab": {
+      "allowedTools": [
+        "Read"
+      ],
+      "hasTrustDialogAccepted": true
+    }
+  },
+  "theme": "dark"
+}
