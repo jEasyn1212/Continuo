@@ -1,12 +1,12 @@
-//! A5 · staging repository, commits from confirmed bytes and fast-forward push
+//! A5/C1 · isolated history, validated incoming trees and fast-forward publication
 //! (`docs/m1-interfaces.md` § A5).
 //!
 //! The staging repository (`LocalPaths::staging()`) holds `main`; the active worktree is a
 //! detached checkout. Commits are built with an isolated index from exactly the bytes in a
 //! `RepoChangeset` (never `git add -A`), on top of the change set's `parent`, after
 //! `scan::precommit`. Push runs `scan::outgoing` first, only fast-forwards `main`, never
-//! forces, and stops on a race (`push_rejected`). Batch 1 pushes only to a local bare
-//! repository; other remotes are `blocked` until C1 verifies privacy.
+//! forces, and stops on a race (`push_rejected`). Remote approval and the trusted history anchor
+//! are checked independently. Receiving never switches a worktree.
 //! Every mutating method takes `&TxLock` and refuses one taken for other `LocalPaths`.
 //! Bookkeeping lives under `LocalPaths::git_state()`; `recover` clears scratch files an
 //! interrupted call left there (each commit, checkout and push is otherwise atomic on its own).
@@ -15,13 +15,16 @@
 //! `main` and fixed configuration. The active worktree is a linked worktree of it
 //! (`git worktree add --detach`), so its root `.git` is a file pointing at
 //! `staging/worktrees/<name>`. Each commit reads `main` into a fresh index file
-//! `state/git/index-<uuid>`, feeds the confirmed blobs with `hash-object -w --no-filters` and
+//! `state/git/tree-<uuid>/index`, feeds the confirmed blobs with `hash-object -w --no-filters` and
 //! `update-index --index-info` (removals as mode 0), re-reads the index and blobs to prove nothing else was staged
 //! and no byte was converted, then `write-tree`, `commit-tree` and `update-ref` with the old
 //! value. The last commit known to be on the remote is `state/git/remote.json`.
 use crate::{
     v2::{
-        contract::{sha256_hex, Code, LocalPaths, PathGuard, RepoChangeset, RepoEntry, TxLock},
+        contract::{
+            digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, LocalPaths,
+            PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, TxLock,
+        },
         git::{
             control::{export_tree, failure, ls_tree, read_blobs, safe_relative, Entry, Git},
             scan,
@@ -54,6 +57,7 @@ pub struct Staging {
     guard: Option<PathGuard>,
     /// Test synchronization point, called with the staging directory and a step name.
     hook: Option<fn(&Path, &str)>,
+    visibility: fn(&str) -> Result<Visibility>,
 }
 
 /// Result of a push attempt that did not fail.
@@ -65,24 +69,12 @@ pub struct Pushed {
     pub updated: bool,
 }
 
-/// `state/git/remote.json`: the last commit this device saw on the remote, per remote URL.
-#[derive(Serialize, Deserialize)]
-struct Trusted {
-    /// `sha256_hex` of the remote URL, so a changed remote starts over.
-    remote: String,
-    commit: String,
-}
-
-/// Removes scratch files (isolated index and its lock) on every exit path.
-struct Scratch(Vec<PathBuf>);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
+// These extensions share Staging's private index, scanner and transaction checks.
+include!("remote.rs");
+include!("cleanup.rs");
+include!("../history/recovery.rs");
+include!("../conflict/entries.rs");
+include!("../incoming/receive.rs");
 
 fn trim(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes)
@@ -123,7 +115,7 @@ fn check_remote(url: &str) -> Result<()> {
         return Ok(());
     }
     if let Some(rest) = url.strip_prefix("file://") {
-        return if rest.starts_with('/') {
+        return if rest.starts_with('/') && !rest.contains('%') {
             Ok(())
         } else {
             Err(bad())
@@ -188,13 +180,9 @@ pub fn local_remote_path(url: &str) -> Option<PathBuf> {
     local_remote(url).map(Path::to_path_buf)
 }
 
-/// Batch 1 only sends to a local bare repository; anything else waits for C1's privacy check.
+/// Legacy local-only initialization. Hosted destinations go through preview_remote.
 fn check_local_bare(url: &str) -> Result<()> {
-    let blocked = || {
-        Code::Blocked.err(
-            "this version only pushes to a local bare repository; other remotes need the privacy check of a later release",
-        )
-    };
+    let blocked = || Code::Blocked.err("hosted repositories require a local privacy review");
     let path = local_remote(url).ok_or_else(blocked)?;
     let bare =
         path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir();
@@ -214,6 +202,7 @@ impl Staging {
             host: scan::Host::default(),
             guard: None,
             hook: None,
+            visibility: github_visibility,
         }
     }
 
@@ -236,6 +225,15 @@ impl Staging {
     pub fn with_hook(mut self, hook: fn(&Path, &str)) -> Self {
         self.hook = Some(hook);
         self
+    }
+
+    fn host_with_roots(&self, lock: &TxLock) -> scan::Host {
+        let mut host = scan::Host::with_roots(
+            &[lock.guard().home(), lock.paths().config_dir()],
+            self.host.repo_id.as_deref(),
+        );
+        host.roots.extend(self.host.roots.clone());
+        host
     }
 
     fn at(&self, step: &str) {
@@ -407,11 +405,35 @@ impl Staging {
         if changes.parent != head {
             return Err(Code::PlanChanged.err("main moved since the preview; preview again"));
         }
-        if changes.changes.is_empty() {
+        let commit = self.build_commit(lock, changes, local, None)?;
+        if head.as_ref() == Some(&commit) {
+            return Ok(commit);
+        }
+        let old = head.as_deref().unwrap_or("");
+        let update = ["update-ref", "-m", "continuo: commit", MAIN, &commit, old];
+        let out = self.git.output(&self.dir, &update, None, &[])?;
+        if !out.status.success() {
+            if self.head()? != head {
+                return Err(Code::PlanChanged.err("main moved while committing; preview again"));
+            }
+            return Err(failure(&update, &out));
+        }
+        Ok(commit)
+    }
+
+    // Build an unreachable commit. Callers validate it before the compare-and-swap on main.
+    fn build_commit(
+        &self,
+        lock: &TxLock,
+        changes: &RepoChangeset,
+        local: Option<&str>,
+        second: Option<&str>,
+    ) -> Result<String> {
+        let head = changes.parent.clone();
+        if second.is_none() && changes.changes.is_empty() {
             return head.ok_or_else(|| Code::Internal.err("the first commit needs files"));
         }
-        let state = self.state_dir(lock)?;
-        let base = tempfile::Builder::new().prefix("tree-").tempdir_in(state)?;
+        let base = self.scratch(lock)?;
         let (tree, special) = match &head {
             Some(head) => {
                 let tree: BTreeMap<String, Entry> = ls_tree(&self.git, &self.dir, head)?
@@ -433,7 +455,7 @@ impl Staging {
                     && tree.get(&c.path).is_some_and(|e| e.mode == mode)
             }
         });
-        if let (true, Some(head)) = (unchanged, &head) {
+        if let (true, Some(head)) = (unchanged && second.is_none(), &head) {
             return Ok(head.clone());
         }
         // A symlink or submodule already on `main` blocks every commit that does not remove it.
@@ -461,13 +483,12 @@ impl Staging {
         scan::precommit_with(
             changes,
             head.as_ref().map(|_| base.path()),
-            &self.host,
+            &self.host_with_roots(lock),
             local,
         )?;
-        drop(base);
-
-        let index = state.join(format!("index-{}", uuid::Uuid::new_v4()));
-        let _scratch = Scratch(vec![index.clone(), index.with_extension("lock")]);
+        // The candidate export has already been consumed. Put the index in the
+        // same private scratch directory so its lock shares the pinned cleanup.
+        let index = base.path().join("index");
         let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.as_os_str())];
         let indexed =
             |args: &[&str], stdin: Option<&[u8]>| self.git.run_env(&self.dir, args, stdin, &env);
@@ -503,7 +524,9 @@ impl Staging {
         self.verify_index(&env, &expected, changes)?;
         let tree_oid = trim(indexed(&["write-tree"], None)?)?;
         if let Some(head) = &head {
-            if trim(self.run(&["rev-parse", &format!("{head}^{{tree}}")], None)?)? == tree_oid {
+            if second.is_none()
+                && trim(self.run(&["rev-parse", &format!("{head}^{{tree}}")], None)?)? == tree_oid
+            {
                 return Ok(head.clone());
             }
         }
@@ -515,17 +538,10 @@ impl Staging {
         if let Some(head) = &head {
             args.extend(["-p", head.as_str()]);
         }
-        let commit = trim(self.run(&args, Some(message.as_bytes()))?)?;
-        let old = head.as_deref().unwrap_or("");
-        let update = ["update-ref", "-m", "continuo: commit", MAIN, &commit, old];
-        let out = self.git.output(&self.dir, &update, None, &[])?;
-        if !out.status.success() {
-            if self.head()? != head {
-                return Err(Code::PlanChanged.err("main moved while committing; preview again"));
-            }
-            return Err(failure(&update, &out));
+        if let Some(remote) = second {
+            args.extend(["-p", remote]);
         }
-        Ok(commit)
+        trim(self.run(&args, Some(message.as_bytes()))?)
     }
 
     /// Every `before` must equal the current file on `main` in bytes and executable bit
@@ -755,8 +771,7 @@ impl Staging {
         self.check_lock(lock)?;
         self.require()?;
         let commit = self.resolve(commit)?;
-        let state = self.state_dir(lock)?;
-        let base = tempfile::Builder::new().prefix("tree-").tempdir_in(state)?;
+        let base = self.scratch(lock)?;
         export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
         crate::format_v1::validate(base.path(), Some(local))?;
         Ok(())
@@ -764,7 +779,11 @@ impl Staging {
 
     /// Is `worktree` a linked worktree of this staging repository?
     fn owns(&self, worktree: &Path) -> Result<bool> {
-        let Ok(text) = fs::read_to_string(worktree.join(".git")) else {
+        let pointer = worktree.join(".git");
+        if !fs::symlink_metadata(&pointer).is_ok_and(|meta| meta.is_file()) {
+            return Ok(false);
+        }
+        let Ok(text) = fs::read_to_string(pointer) else {
             return Ok(false);
         };
         let Some(admin) = text.trim().strip_prefix("gitdir: ") else {
@@ -776,7 +795,11 @@ impl Staging {
         ) else {
             return Ok(false);
         };
-        Ok(admin.starts_with(root))
+        if admin.parent() != Some(root.as_path()) {
+            return Ok(false);
+        }
+        let back = fs::read_to_string(admin.join("gitdir"))?;
+        Ok(fs::canonicalize(back.trim())? == fs::canonicalize(worktree.join(".git"))?)
     }
 
     /// Only the worktree root may hold Git metadata (its `.git` file).
@@ -886,6 +909,12 @@ impl Staging {
             .to_str()
             .ok_or_else(|| Code::OutOfScope.err("the worktree path must be UTF-8"))?;
         let target = self.resolve(commit)?;
+        let main = self
+            .head()?
+            .ok_or_else(|| Code::Blocked.err("integrate a verified branch before checkout"))?;
+        if !self.ancestor(&target, &main)? {
+            return Err(Code::Blocked.err("unintegrated commits cannot enter the active checkout"));
+        }
         let fresh = match fs::symlink_metadata(worktree) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(e) => return Err(e.into()),
@@ -939,11 +968,21 @@ impl Staging {
                     .filter(|r| !r.is_empty())
                     .map(|r| String::from_utf8_lossy(r).into_owned())
                     .collect();
-                let conflicts: Vec<String> = self
+                let mut conflicts: BTreeSet<String> = self
                     .dirty(worktree)?
                     .into_iter()
                     .filter(|p| changed.contains(p))
                     .collect();
+                // The Git index can hide ignored neighbours and assume-unchanged files.
+                // Verify actual bytes and modes even when status says clean.
+                for path in &changed {
+                    lock.guard().verify_node(&worktree.join(path))?;
+                }
+                conflicts.extend(self.unreviewed(
+                    worktree,
+                    &current,
+                    &changed.iter().cloned().collect::<Vec<_>>(),
+                )?);
                 if !conflicts.is_empty() {
                     return Err(Code::ExternalChange
                         .err("the worktree has unreviewed edits on files this checkout changes")
@@ -951,7 +990,13 @@ impl Staging {
                 }
                 self.git.run(
                     worktree,
-                    &["checkout", "--detach", "--quiet", &target],
+                    &[
+                        "checkout",
+                        "--detach",
+                        "--quiet",
+                        "--no-overwrite-ignore",
+                        &target,
+                    ],
                     None,
                 )?;
                 self.verify_worktree(worktree, &target, Some(&changed))?;
@@ -967,19 +1012,28 @@ impl Staging {
         Ok(())
     }
 
-    /// Set the remote URL (no credentials in it). Batch 1: only an existing local bare
-    /// repository (absolute path or `file://`); any other remote is `blocked`. A different URL
-    /// forgets nothing on disk, but the recorded remote commit only applies to the URL it was
-    /// recorded for.
+    /// Batch-one local initialization, after Service has authorized repo.init. Changing
+    /// an existing destination or using a hosted repository requires approve_remote.
     pub fn set_remote(&self, lock: &TxLock, url: &str) -> Result<()> {
         self.check_lock(lock)?;
         self.require()?;
-        check_remote_url(url)?;
         if let Some(path) = local_remote(url) {
             lock.guard().verify(path)?;
         }
-        self.run(&["config", "remote.origin.url", url], None)?;
-        Ok(())
+        check_remote_url(url)?;
+        let head = self
+            .head()?
+            .ok_or_else(|| Code::Blocked.err("initialize the library before setting a remote"))?;
+        let approval = self.remote_identity(lock, url, &self.library_id(&head)?)?;
+        if let Some(state) = self.remote_record()? {
+            if state.approval.as_ref() != Some(&approval) {
+                return Err(Code::NeedsLocalConfirmation
+                    .err("approve the changed repository on this device"));
+            }
+        } else if self.remote_url()?.is_some() {
+            return Err(Code::Blocked.err("remote approval is missing"));
+        }
+        self.install_remote(lock, url, approval, None)
     }
 
     /// Configured remote URL, `None` when no remote is set. Read-only; `sync.run` skips the
@@ -994,27 +1048,7 @@ impl Staging {
     /// mutating operation, so nothing else can be using them.
     pub fn recover(&self, lock: &TxLock) -> Result<()> {
         self.check_lock(lock)?;
-        // Only a real directory that passed the guard is cleaned; nothing is followed.
-        match fs::symlink_metadata(&self.state) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-            Ok(_) => return Err(Code::OutOfScope.err("the Git state directory is not a directory")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        }
-        let entries = fs::read_dir(&self.state)?;
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let kind = entry.file_type()?;
-            if name.starts_with("tree-") && kind.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else if (name.starts_with("index-") || name.starts_with(".remote-")) && kind.is_file()
-            {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        Ok(())
+        self.clean_scratch(lock)
     }
 
     fn remote_url(&self) -> Result<Option<String>> {
@@ -1029,42 +1063,6 @@ impl Staging {
 
     fn remote_state(&self) -> PathBuf {
         self.state.join("remote.json")
-    }
-
-    /// Last commit recorded on `url`, if it still exists locally.
-    fn trusted(&self, url: &str) -> Result<Option<String>> {
-        let text = match fs::read(self.remote_state()) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let trusted: Trusted = serde_json::from_slice(&text)
-            .map_err(|_| Code::Internal.err("state/git/remote.json is unreadable"))?;
-        if trusted.remote != sha256_hex(url.as_bytes()) {
-            return Ok(None);
-        }
-        let spec = format!("{}^{{commit}}", trusted.commit);
-        let out = self
-            .git
-            .output(&self.dir, &["cat-file", "-e", &spec], None, &[])?;
-        Ok(out.status.success().then_some(trusted.commit))
-    }
-
-    fn record_trusted(&self, lock: &TxLock, url: &str, commit: &str) -> Result<()> {
-        let state = self.state_dir(lock)?;
-        let body = serde_json::to_vec_pretty(&Trusted {
-            remote: sha256_hex(url.as_bytes()),
-            commit: commit.to_owned(),
-        })?;
-        let mut file = tempfile::Builder::new()
-            .prefix(".remote-")
-            .tempfile_in(state)?;
-        file.write_all(&body)?;
-        file.as_file().sync_all()?;
-        private(file.path(), 0o600)?;
-        file.persist(self.remote_state())
-            .map_err(|e| crate::Error::from(e.error))?;
-        Ok(())
     }
 
     /// Scan outgoing history, then fast-forward push `main`.
@@ -1091,6 +1089,17 @@ impl Staging {
         expected: &str,
         remote: Option<&str>,
     ) -> Result<Pushed> {
+        self.push_checked(lock, expected, remote, &pause_on_recipient_change)
+    }
+
+    /// C2 supplies the host-side check. It receives only digests, generations and OIDs.
+    pub fn push_checked(
+        &self,
+        lock: &TxLock,
+        expected: &str,
+        remote: Option<&str>,
+        check: &RecipientCheck<'_>,
+    ) -> Result<Pushed> {
         self.check_lock(lock)?;
         self.require()?;
         let url = self
@@ -1101,17 +1110,29 @@ impl Staging {
                 Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
             );
         }
-        check_remote_url(&url)?;
-        if let Some(path) = local_remote(&url) {
-            lock.guard().verify(path)?;
-        }
+        let (approval, trusted) = self.approved(lock, &url)?;
         let head = self.resolve(expected)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         if self.head()?.as_deref() != Some(head.as_str()) {
             return Err(moved());
         }
-        let trusted = self.trusted(&url)?;
-        scan::outgoing_with(&self.git, &self.dir, trusted.as_deref(), &head, &self.host)?;
+        let host = self.scan_host(lock, &approval.repo_id);
+        if let Err(error) =
+            scan::outgoing_with(&self.git, &self.dir, trusted.as_deref(), &head, &host)
+        {
+            if Code::ScanRejected.is(&error) {
+                self.quarantine(&head)?;
+            }
+            return Err(error);
+        }
+        if self
+            .remote_record()?
+            .is_some_and(|state| state.joining.is_some())
+        {
+            return Err(Code::Blocked.err("complete the verified join before publishing"));
+        }
+        self.check_publication(&head, trusted.as_deref(), check)?;
+        self.validate_deletions(trusted.as_deref(), &head)?;
         self.at("push:scanned");
         if self.head()?.as_deref() != Some(head.as_str()) {
             return Err(moved());
@@ -1123,12 +1144,38 @@ impl Staging {
                 Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
             );
         }
-        if let Some(path) = local_remote(&url) {
-            lock.guard().verify(path)?;
+        if self.approved(lock, &url)? != (approval, trusted.clone()) {
+            return Err(moved());
         }
+        let actual = self.advertised(&url)?;
+        if let Some(base) = &trusted {
+            if actual.as_ref() != Some(base) || !self.ancestor(base, &head)? {
+                return Err(
+                    Code::PushRejected.err("the trusted remote changed; fetch before publishing")
+                );
+            }
+        } else if let Some(base) = actual {
+            if self.resolve(&base).ok().as_ref() != Some(&base) || !self.ancestor(&base, &head)? {
+                return Err(Code::PushRejected.err("fetch the remote before publishing"));
+            }
+        }
+        self.root_commit(&head)?;
         let refspec = format!("{head}:{MAIN}");
-        let args = ["push", "--porcelain", "--no-verify", "--", &url, &refspec];
-        let out = self.git.output(&self.dir, &args, None, &[])?;
+        let args = [
+            "-c",
+            "push.followTags=false",
+            "-c",
+            "http.followRedirects=false",
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--",
+            &url,
+            &refspec,
+        ];
+        let out = self.git.output(&self.dir, &args, None, &transport_env())?;
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find(|l| {
             l.split('\t')
@@ -1139,18 +1186,17 @@ impl Staging {
             Some('=') => false,
             Some(' ' | '*') => true,
             Some('!') => {
-                let reason = line.and_then(|l| l.split('\t').nth(2)).unwrap_or_default();
-                return Err(Code::PushRejected
-                    .err("the remote main has moved; nothing was forced. Fetch and merge, then sync again")
-                    .details(json!({ "reason": reason })));
+                return Err(
+                    Code::PushRejected.err("remote main moved; fetch and merge before publishing")
+                )
             }
             Some(flag) => {
                 return Err(Code::Internal.err(format!("unexpected push result `{flag}`")))
             }
-            None => return Err(failure(&args, &out)),
+            None => return Err(Code::GitFailed.err("Git did not report a publication result")),
         };
         if !out.status.success() {
-            return Err(failure(&args, &out));
+            return Err(Code::GitFailed.err("Git could not complete publication"));
         }
         self.record_trusted(lock, &url, &head)?;
         Ok(Pushed {

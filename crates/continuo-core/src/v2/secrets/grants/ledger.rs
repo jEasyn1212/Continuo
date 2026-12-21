@@ -1,0 +1,179 @@
+//! The only persistent grant data is a set of fingerprints bound to the
+//! actual installed entry. Use A3 for the ledger and native file together.
+//! Restoring an old ledger file cannot grant access: the latest writer
+//! receipt must match and must not be a rollback.
+use super::*;
+type Records = BTreeMap<String, String>;
+pub(super) struct Ledger {
+    path: PathBuf,
+    before: Option<NodeState>,
+    revision: String,
+    grants: Records,
+}
+fn path(env: &ServiceEnv) -> PathBuf {
+    env.paths().config_dir().join("grants.json")
+}
+impl Ledger {
+    pub fn load(env: &ServiceEnv) -> Result<Self> {
+        let path = path(env);
+        let before = identity::read(env.guard(), &path, true)?
+            .map(|b| NodeState::file_mode(b.to_vec(), 0o600));
+        let receipts = Writer::new(env.paths()).receipts()?;
+        let latest = receipts
+            .iter()
+            .rev()
+            .find_map(|r| r.entries.iter().find(|e| e.path == path).map(|e| (r, e)));
+        let actual = node_sha256(&before);
+        if latest.and_then(|(_, e)| e.after.as_ref()) != actual.as_ref() {
+            return Err(pending());
+        }
+        let revision = digest_json(&(latest.map(|(r, _)| &r.id), actual))?;
+        let grants = match (&before, latest) {
+            (Some(NodeState::File { content, .. }), Some((r, _))) if r.reverts.is_none() => {
+                let map: Records = serde_json::from_slice(content).map_err(|_| pending())?;
+                if map.iter().any(|(k, v)| !is_sha256(k) || !is_sha256(v)) {
+                    return Err(pending());
+                }
+                map
+            }
+            _ => Records::new(),
+        };
+        Ok(Self {
+            path,
+            before,
+            revision,
+            grants,
+        })
+    }
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+    pub fn clear(&mut self) {
+        self.grants.clear();
+    }
+    pub fn retain(&mut self, routes: &[Route]) -> Result<()> {
+        let mut live = Records::new();
+        for r in routes {
+            for n in 0..r.slots.len() {
+                let key = r.key(n)?;
+                if self.grants.get(&key) == Some(&r.current) {
+                    live.insert(key, r.current.clone());
+                }
+            }
+        }
+        self.grants = live;
+        Ok(())
+    }
+    pub fn approve(&mut self, r: &Route, n: usize) -> Result<()> {
+        self.grants.insert(r.key(n)?, r.current.clone());
+        Ok(())
+    }
+    pub fn ready(&self, r: &Route) -> Result<bool> {
+        for n in 0..r.slots.len() {
+            if self.grants.get(&r.key(n)?) != Some(&r.current) {
+                return Ok(false);
+            }
+        }
+        Ok(!r.slots.is_empty())
+    }
+    pub fn installed(&mut self, r: &Route, after: String) -> Result<()> {
+        for n in 0..r.slots.len() {
+            self.grants.insert(r.key(n)?, after.clone());
+        }
+        Ok(())
+    }
+    pub fn apply(
+        self,
+        env: &ServiceEnv,
+        lock: &TxLock,
+        native: Option<FileChange>,
+    ) -> Result<Option<String>> {
+        if lock.paths().config_dir() != env.paths().config_dir() {
+            return Err(pending());
+        }
+        let mut changes = Vec::new();
+        if self.before.is_some() || !self.grants.is_empty() {
+            let after = Some(NodeState::file_mode(
+                serde_json::to_vec(&self.grants)?,
+                0o600,
+            ));
+            if after != self.before {
+                changes.push(FileChange {
+                    path: self.path,
+                    before: self.before,
+                    after,
+                    fragments: vec![],
+                });
+            }
+        }
+        changes.extend(native);
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Writer::new(lock.paths())
+            .apply(
+                lock,
+                &Changeset {
+                    changes,
+                    reverts: None,
+                },
+            )?
+            .map(|r| r.id))
+    }
+}
+
+/// Use this in place of Writer::rollback_plan in the service. Keep the
+/// writer's CAS checks. A previous grant is never a rollback payload, and
+/// neither a raw credential nor a live environment reference may return
+/// from backup. Only restore a changed server from its reviewed handle-only
+/// plan. If the former source isn't available for verification, freeze.
+pub fn rollback_plan(env: &ServiceEnv, id: &str) -> Result<Changeset> {
+    let writer = Writer::new(env.paths());
+    let mut plan = writer.rollback_plan(id)?;
+    let ledger = path(env);
+    if !plan.changes.iter().any(|c| c.path == ledger) {
+        return Ok(plan);
+    }
+    let receipt = writer.receipt(id)?.ok_or_else(pending)?;
+    let mut batch = None;
+    for change in &mut plan.changes {
+        if change.path == ledger {
+            change.after = change
+                .after
+                .as_ref()
+                .map(|_| NodeState::file_mode(b"{}".to_vec(), 0o600));
+            continue;
+        }
+        let entry = receipt
+            .entries
+            .iter()
+            .find(|e| e.path == change.path)
+            .ok_or_else(pending)?;
+        for previous in &mut change.fragments {
+            if previous.sha256.is_none() || entry.fragments.contains(previous) {
+                continue;
+            }
+            if batch.is_none() {
+                batch = Some(Batch::read(env).map_err(|_| pending())?);
+            }
+            let route = batch
+                .as_ref()
+                .ok_or_else(pending)?
+                .routes
+                .iter()
+                .find(|r| {
+                    r.op.op.path() == change.path
+                        && Some(&r.pointer) == previous.locator.as_ref()
+                        && r.op.sources == previous.sources
+                        && previous.readers == [r.target.as_str()]
+                })
+                .ok_or_else(pending)?;
+            let op = &route.op.op;
+            change.after =
+                transforms::materialize(op, change.after.as_ref()).map_err(|_| pending())?;
+            previous.sha256 =
+                transforms::fragment_sha256(op, change.after.as_ref()).map_err(|_| pending())?;
+        }
+    }
+    Ok(plan)
+}

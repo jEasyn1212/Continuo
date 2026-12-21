@@ -1,0 +1,380 @@
+//! Only a verified, confirmed child of the current remote can publish
+//! ciphertext. Detached worktrees never move as a side effect of this code.
+use super::{
+    blocked, checked, encode, encrypt, envelope, identity, invalid, parse, LIST, MANIFEST, WRAP,
+};
+use crate::{
+    v2::{
+        contract::{
+            digest_json, sha256_hex, Changeset, Code, Confirmation, ConfirmationBinding,
+            EffectKind, Effects, FileChange, NodeState, RepoBlob, RepoChangeset, RepoEntry,
+            RepoFileChange, TxLock,
+        },
+        git::{
+            control::Git,
+            publish::{Drafts, RecipientReview, Staging},
+            scan::Host,
+        },
+        service::{Ctx, Handler, Prepared, ServiceEnv, Tx},
+        writer::Writer,
+    },
+    Result,
+};
+use age::x25519::Identity;
+use envelope::{LocalInput, Secret};
+use identity::Backend;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+mod model;
+mod restore;
+mod service;
+mod transaction;
+use model::*;
+pub use service::{handler, with_local_input};
+
+#[derive(Deserialize)]
+struct Repo {
+    repo_id: String,
+    device: String,
+    repo: PathBuf,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct Trust {
+    generation: u64,
+    list: String,
+    public: String,
+    repo_id: String,
+    remote: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Draft {
+    base: Option<String>,
+    #[serde(with = "crate::v2::contract::b64")]
+    cipher: Vec<u8>,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    backend: Option<Backend>,
+    approved: Option<Trust>,
+    // A different remote list pauses publication, even if content also conflicts.
+    hold: Option<String>,
+    pending: Option<transaction::Attempt>,
+    drafts: BTreeMap<String, Draft>,
+}
+pub struct Vault<'a> {
+    env: &'a ServiceEnv,
+    s: Staging,
+    repo: Repo,
+    backend: Backend,
+    original: Option<Vec<u8>>,
+    state: State,
+    config: Option<Vec<u8>>,
+}
+
+/// Bootstrap only. C1 still requires a locally approved destination, a
+/// verified history and a separate initial-checkout confirmation. No device
+/// becomes trusted merely because the repository can be parsed.
+pub fn review_join(s: &Staging, r: &RecipientReview<'_>) -> Result<()> {
+    let oid = r.remote.ok_or_else(blocked)?;
+    if r.publishing || r.sensitive_outgoing || r.local.is_some_and(|l| l != oid) {
+        return Err(blocked());
+    }
+    if let Some(version) = &r.remote_list {
+        let bytes = s.show(oid, LIST)?.ok_or_else(invalid)?;
+        let list: List = parse(&bytes)?;
+        list.keys()?;
+        if version.generation != list.generation || version.sha256 != sha256_hex(&bytes) {
+            return Err(invalid());
+        }
+        let recovery = s.show(oid, WRAP)?.ok_or_else(invalid)?;
+        envelope::check_wrapped(&recovery)?;
+    }
+    Ok(())
+}
+
+impl<'a> Vault<'a> {
+    pub fn open(env: &'a ServiceEnv) -> Result<Self> {
+        let guard = env.guard();
+        let repo: Repo =
+            parse(&identity::read(guard, &env.paths().repo_state(), true)?.ok_or_else(blocked)?)?;
+        if !repo.repo.is_absolute() {
+            return Err(invalid());
+        }
+        checked(&repo.device)?;
+        crate::format_v1::check_header(&repo.repo_id, "common").map_err(|_| invalid())?;
+        guard.verify(&repo.repo)?;
+        let s = Staging::new(env.paths(), Git::default())
+            .with_guard(guard.clone())
+            .with_host(Host::with_roots(
+                &[env.home(), env.paths().config_dir(), &repo.repo],
+                Some(&repo.repo_id),
+            ));
+        if s.staged_repo_id()?.as_ref() != Some(&repo.repo_id) {
+            return Err(Code::RepoMismatch.err("wrong library for this device"));
+        }
+        let config = identity::read(guard, &env.paths().local_toml(), true)?.map(|b| b.to_vec());
+        let original = identity::read(guard, &state_path(env), true)?.map(|b| b.to_vec());
+        let state = match &original {
+            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| invalid())?,
+            None => State::default(),
+        };
+        if state
+            .approved
+            .as_ref()
+            .is_some_and(|a| a.repo_id != repo.repo_id)
+        {
+            return Err(blocked());
+        }
+        let fallback = state.backend.unwrap_or(Backend::Keychain);
+        let backend = match &config {
+            Some(bytes) => {
+                #[derive(Deserialize)]
+                struct Config {
+                    key: String,
+                }
+                let cfg: Config = parse(bytes)?;
+                match cfg.key.as_str() {
+                    "keychain:continuo" => fallback,
+                    key if key == Backend::Keychain.reference() => Backend::Keychain,
+                    key if key == Backend::File.reference() => Backend::File,
+                    _ => return Err(blocked()),
+                }
+            }
+            None => fallback,
+        };
+        if state.backend.is_some_and(|b| b != backend) {
+            return Err(blocked());
+        }
+        Ok(Self {
+            env,
+            s,
+            repo,
+            backend,
+            original,
+            state,
+            config,
+        })
+    }
+    /// For first run without a layout. Never fall back to a different
+    /// device identity merely because the configured store was unavailable.
+    pub fn setup_binding(&self, backend: Backend) -> Result<ConfirmationBinding> {
+        if self.state.approved.is_some()
+            || self.state.pending.is_some()
+            || self.state.backend.is_some()
+        {
+            return Err(blocked());
+        }
+        if let Some(bytes) = &self.config {
+            let t: toml::Table = parse(bytes)?;
+            let reference = t.get("key").and_then(|v| v.as_str()).ok_or_else(invalid)?;
+            if reference != "keychain:continuo" && reference != backend.reference() {
+                return Err(blocked());
+            }
+        }
+        Ok(ConfirmationBinding::new(
+            "device.setup",
+            vec![self.repo.repo_id.clone(), self.repo.device.clone()],
+            digest_json(&(&self.config, &self.original, self.env.paths().config_dir()))?,
+            self.head()?,
+            digest_json(&backend.reference())?,
+        ))
+    }
+    pub fn setup(
+        &mut self,
+        lock: &TxLock,
+        backend: Backend,
+        proof: &Confirmation,
+    ) -> Result<String> {
+        self.current(lock)?;
+        if proof.binding() != Self::open(self.env)?.setup_binding(backend)?.digest()? {
+            return Err(Code::ConfirmationStale.err("review device key storage again"));
+        }
+        self.backend = backend;
+        let key = self.key(lock, true)?;
+        self.state.backend = Some(backend);
+        self.save(lock)?;
+        Ok(key.to_public().to_string())
+    }
+    fn current(&self, lock: &TxLock) -> Result<()> {
+        if lock.paths().config_dir() != self.env.paths().config_dir()
+            || identity::read(lock.guard(), &state_path(self.env), true)?.as_deref()
+                != self.original.as_ref()
+        {
+            return Err(Code::PlanChanged.err("device state has changed"));
+        }
+        Ok(())
+    }
+    fn save(&mut self, lock: &TxLock) -> Result<()> {
+        self.current(lock)?;
+        if self.state.approved.is_some() {
+            self.state.backend = Some(self.backend);
+        }
+        let bytes = serde_json::to_vec(&self.state)?;
+        identity::save(lock, &state_path(self.env), &bytes, self.original.is_some())?;
+        self.original = Some(bytes);
+        Ok(())
+    }
+    fn key(&self, lock: &TxLock, create: bool) -> Result<Identity> {
+        self.current(lock)?;
+        let account = digest_json(&(&self.repo.repo_id, &self.repo.device))?;
+        let key = identity::load(
+            lock,
+            self.backend,
+            &account,
+            create && self.state.approved.is_none() && self.state.backend.is_none(),
+        )?;
+        if let Some(before) = &self.config {
+            let mut config = std::str::from_utf8(before)
+                .map_err(|_| invalid())?
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| invalid())?;
+            if config.get("key").and_then(|k| k.as_str()) == Some("keychain:continuo") {
+                config["key"] = toml_edit::value(self.backend.reference());
+                let change = FileChange {
+                    path: self.env.paths().local_toml(),
+                    before: Some(NodeState::file_mode(before.clone(), 0o600)),
+                    after: Some(NodeState::file_mode(config.to_string(), 0o600)),
+                    fragments: vec![],
+                };
+                Writer::new(lock.paths()).apply(
+                    lock,
+                    &Changeset {
+                        changes: vec![change],
+                        reverts: None,
+                    },
+                )?;
+            }
+        }
+        Ok(key)
+    }
+    fn head(&self) -> Result<String> {
+        self.s.head()?.ok_or_else(blocked)
+    }
+    fn remote(&self) -> Result<String> {
+        let url = Git::default()
+            .run(
+                self.s.dir(),
+                &["config", "--get", "remote.origin.url"],
+                None,
+            )
+            .map_err(|_| blocked())?;
+        Ok(sha256_hex(&url))
+    }
+    fn bytes(&self, head: &str, path: &str) -> Result<Vec<u8>> {
+        self.s.show(head, path)?.ok_or_else(invalid)
+    }
+    fn list(&self, head: &str) -> Result<Option<List>> {
+        let Some(data) = self.s.show(head, LIST)? else {
+            return Ok(None);
+        };
+        let list: List = parse(&data)?;
+        list.keys()?;
+        Ok(Some(list))
+    }
+    fn manifest(&self, head: &str) -> Result<Manifest> {
+        let Some(data) = self.s.show(head, MANIFEST)? else {
+            if self.list(head)?.is_some() {
+                return Err(invalid());
+            }
+            return Ok(Manifest::default());
+        };
+        parse(&data)
+    }
+    fn trust(&self, head: &str, public: &str) -> Result<Trust> {
+        let list = self.list(head)?.ok_or_else(blocked)?;
+        if !list.member(&self.repo.device, public) {
+            return Err(blocked());
+        }
+        Ok(Trust {
+            generation: list.generation,
+            list: sha256_hex(&self.bytes(head, LIST)?),
+            public: public.into(),
+            repo_id: self.repo.repo_id.clone(),
+            remote: self.remote()?,
+        })
+    }
+    fn require_trust(&self, head: &str, key: &Identity) -> Result<()> {
+        if self.state.hold.is_some()
+            || self.state.pending.is_some()
+            || Some(&self.trust(head, &key.to_public().to_string())?)
+                != self.state.approved.as_ref()
+        {
+            return Err(blocked());
+        }
+        Ok(())
+    }
+
+    /// Pass this to C1 for ordinary fetch/integrate/push. A changed or
+    /// removed device freezes new ciphertext before C1 compares entries.
+    /// After local confirmation, reopen the Vault and fetch a new plan.
+    pub fn check(&self, lock: &TxLock, r: &RecipientReview<'_>) -> Result<()> {
+        self.current(lock)?;
+        if self.state.pending.is_some() || r.sensitive_outgoing {
+            return Err(blocked());
+        }
+        let approved = &self.state.approved;
+        if r.remote_list.is_none()
+            && r.local_list.is_none()
+            && approved.is_none()
+            && self.state.hold.is_none()
+        {
+            return Ok(());
+        }
+        let remote = r.remote.ok_or_else(blocked)?;
+        if let Some(old) = approved {
+            if self.trust(remote, &old.public).ok().as_ref() == Some(old)
+                && self.state.hold.is_none()
+            {
+                if r.local_list == r.remote_list
+                    || (!r.publishing
+                        && r.local_list
+                            .as_ref()
+                            .is_none_or(|l| l.generation < old.generation))
+                {
+                    // Merging a local sensitive commit into a new generation
+                    // would retain the old ciphertext in the parent history.
+                    if !r.publishing {
+                        if let Some(local) = r.local.filter(|&l| l != remote) {
+                            let range = format!("{remote}..{local}");
+                            if !Git::default()
+                                .run(
+                                    self.s.dir(),
+                                    &[
+                                        "rev-list",
+                                        "-1",
+                                        "--full-history",
+                                        &range,
+                                        "--",
+                                        "secrets/",
+                                        "*.age",
+                                    ],
+                                    None,
+                                )?
+                                .is_empty()
+                            {
+                                return Err(blocked());
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if !r.publishing {
+            let mut latest = Self::open(self.env)?;
+            latest.state.hold = Some(remote.to_owned());
+            latest.save(lock)?;
+        }
+        Err(blocked())
+    }
+}
+
+fn state_path(env: &ServiceEnv) -> PathBuf {
+    env.paths().state().join("secrets/device.json")
+}

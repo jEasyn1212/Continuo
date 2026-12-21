@@ -19,3 +19,12 @@ Skill 包重构参考上述 CC Switch 固定版本的流程，没有复制源码
 Local files under `apps/desktop/src/assets/agent-logos` preserve the original image bytes from CC Switch commit `2db86e94da13365caae55bb08d09295e31500d21`: `src/icons/extracted/claude.svg` → `claude-code.svg`, `openai.svg` → `codex.svg`, and `hermes.png` → `hermes.png`. Source paths and SHA-256 hashes are recorded in `source.json`.
 
 CC Switch's MIT license and Copyright (c) 2025 Jason Young are retained in `LICENSE.cc-switch`. The SVG icon collection also credits [LobeHub Icons](https://github.com/lobehub/lobe-icons); its MIT license, Copyright (c) 2023 LobeHub, is retained in `LICENSE.lobe-icons`. Distributions include both license files and the source manifest under `licenses/agent-logos`. Brand names and marks identify third-party agent software; their respective owners retain their marks, and no endorsement is implied.
+
+## Device keys and encrypted entries
+
+- [age 0.11.5](https://github.com/str4d/rage/tree/7f29934dc58e058e7a588ac3a9a7e946198a73a7/age) (MIT OR Apache-2.0) supplies the age v1 X25519, scrypt and authenticated stream implementations.
+- [security-framework 3.5.1](https://github.com/kornelski/rust-security-framework) (MIT OR Apache-2.0) accesses macOS Keychain.
+- [tar 0.4.47](https://github.com/alexcrichton/tar-rs) (MIT OR Apache-2.0) handles uncompressed skill archives.
+- [zeroize](https://github.com/RustCrypto/utils/tree/master/zeroize) (Apache-2.0 OR MIT) clears sensitive buffers.
+
+These are linked dependencies. Retain their upstream license texts when distributing the application. Cargo.lock records the resolved versions and checksums.

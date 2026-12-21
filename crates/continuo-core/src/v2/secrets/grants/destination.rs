@@ -1,0 +1,344 @@
+//! Identify complete, unambiguous slots on the host. Never expand secrets
+//! in adapter code or perform substring replacement in a serialized file.
+use super::*;
+use crate::v2::adapter::transforms::mcp::SecretStyle;
+use url::Url;
+
+#[derive(Clone, Serialize)]
+pub(super) enum Field {
+    Header(String, String),
+    Environment(String),
+    Query(String, usize),
+}
+#[derive(Clone, Serialize)]
+pub(super) struct Slot {
+    pub id: String,
+    pub field: Field,
+    pub variable: Option<String>,
+}
+
+fn handle(text: &str) -> Option<&str> {
+    text.strip_prefix("${secret:")?
+        .strip_suffix('}')
+        .filter(|s| is_id(s) && *s != "recovery-key")
+}
+fn safe(text: &str) -> bool {
+    !text.chars().any(char::is_control)
+        && !text.contains("${")
+        && redact::suspect(text.as_bytes()).is_none()
+}
+fn identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+fn sensitive(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    [
+        "token",
+        "key",
+        "password",
+        "secret",
+        "auth",
+        "cookie",
+        "credential",
+        "signature",
+        "pass",
+        "private",
+        "session",
+    ]
+    .iter()
+    .any(|v| lower.contains(v))
+}
+
+fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
+    let url = Url::parse(raw).map_err(|_| pending())?;
+    let base = raw.split('?').next().ok_or_else(pending)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !raw.starts_with(&format!("{}://", url.scheme()))
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !safe(base)
+        || base.contains('@')
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.match_indices('%').any(|(i, _)| {
+            raw.as_bytes()
+                .get(i + 1..i + 3)
+                .is_none_or(|v| !v.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return Err(pending());
+    }
+    let mut names = BTreeSet::new();
+    if let Some((_, query)) = raw.split_once('?') {
+        for (index, pair) in query.split('&').enumerate() {
+            let (_, value) = pair.split_once('=').ok_or_else(pending)?;
+            let (name, decoded) = url::form_urlencoded::parse(pair.as_bytes())
+                .next()
+                .ok_or_else(pending)?;
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                || !names.insert(name.to_ascii_lowercase())
+                || decoded.contains('\u{fffd}')
+                || pair.contains(';')
+            {
+                return Err(pending());
+            }
+            if let Some(id) = handle(value) {
+                slots.push(Slot {
+                    id: id.into(),
+                    field: Field::Query(name.into_owned(), index),
+                    variable: None,
+                });
+            } else if sensitive(&name) || !safe(&decoded) || decoded.contains('%') {
+                return Err(pending());
+            }
+        }
+    }
+    // Query values are never shown, even in an interactive prompt.
+    Ok(format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        url.path()
+    ))
+}
+
+pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
+    let fields = &mcp.fields;
+    let mut slots = vec![];
+    let http = mcp.transport == "http";
+    let destination = if http {
+        query(fields["url"].as_str().ok_or_else(pending)?, &mut slots)?
+    } else if mcp.transport == "stdio" {
+        let command = fields["command"].as_str().ok_or_else(pending)?;
+        if command.is_empty()
+            || !safe(command)
+            || command.starts_with('-')
+            || command
+                .chars()
+                .any(|c| c.is_whitespace() || ";|&`$<>()\"'".contains(c))
+        {
+            return Err(pending());
+        }
+        if let Some(args) = fields.get("args") {
+            for arg in args.as_array().ok_or_else(pending)? {
+                let arg = arg.as_str().ok_or_else(pending)?;
+                if !safe(arg)
+                    || arg.starts_with('-') && sensitive(arg.split('=').next().unwrap_or_default())
+                {
+                    return Err(pending());
+                }
+            }
+        }
+        if let Some(cwd) = fields.get("cwd") {
+            if !safe(cwd.as_str().ok_or_else(pending)?) {
+                return Err(pending());
+            }
+        }
+        format!(
+            "{command} {}",
+            fields.get("args").cloned().unwrap_or_else(|| json!([]))
+        )
+    } else {
+        return Err(pending());
+    };
+
+    let mut names = BTreeSet::new();
+    if let Some(map) = fields.get(if http { "headers" } else { "env" }) {
+        for (name, v) in map.as_object().ok_or_else(pending)? {
+            if http
+                && (name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                    || !names.insert(name.to_ascii_lowercase())
+                    || name.eq_ignore_ascii_case("host"))
+                || !http && !identifier(name)
+            {
+                return Err(pending());
+            }
+            let value = v.as_str().ok_or_else(pending)?;
+            let prefix = if http && value.starts_with("Bearer ") {
+                "Bearer "
+            } else {
+                ""
+            };
+            let Some(id) = handle(&value[prefix.len()..]) else {
+                if sensitive(name) || !safe(value) {
+                    return Err(pending());
+                }
+                continue;
+            };
+            slots.push(Slot {
+                id: id.into(),
+                field: if http {
+                    Field::Header(name.clone(), prefix.into())
+                } else {
+                    Field::Environment(name.clone())
+                },
+                variable: None,
+            });
+        }
+    }
+    if slots.len() != mcp_codec::find_secret_handles(fields).len() {
+        return Err(pending());
+    }
+    Ok((destination, slots))
+}
+
+impl Slot {
+    pub fn label(&self) -> String {
+        match &self.field {
+            Field::Header(name, _) => format!("headers.{name}"),
+            Field::Environment(name) => format!("env.{name}"),
+            Field::Query(name, _) => format!("query.{name}"),
+        }
+    }
+
+    /// Only explicitly provisioned names from the local host. Never read
+    /// the process environment or derive a variable from the repository.
+    pub fn prefer_reference(
+        &mut self,
+        codec: &McpCodec,
+        fields: &mut Value,
+        name: &str,
+    ) -> Result<()> {
+        if !identifier(name) {
+            return Err(pending());
+        }
+        let (family, key, prefix) = match &self.field {
+            Field::Query(..) => return Ok(()),
+            Field::Header(k, prefix) => {
+                if codec.secret_style == SecretStyle::EnvKey
+                    && !(prefix.is_empty() && codec.http.headers_env.is_some()
+                        || k.eq_ignore_ascii_case("authorization")
+                            && prefix == "Bearer "
+                            && codec.http.bearer_env.is_some())
+                {
+                    return Ok(());
+                }
+                ("headers", k, prefix.as_str())
+            }
+            Field::Environment(k) => {
+                if codec.secret_style == SecretStyle::EnvKey
+                    && (name != k || codec.stdio.env_vars.is_none())
+                {
+                    return Ok(());
+                }
+                ("env", k, "")
+            }
+        };
+        if codec.secret_style == SecretStyle::Handle {
+            return Ok(());
+        }
+        fields[family][key] = Value::String(format!("{prefix}${{env:{name}}}"));
+        self.variable = Some(name.into());
+        Ok(())
+    }
+
+    pub fn fill(&self, codec: &McpCodec, entry: &mut Value, value: &str) -> Result<()> {
+        if value.is_empty() || value.chars().any(char::is_control) || value.contains("${") {
+            return Err(pending());
+        }
+        let expected = format!("${{secret:{}}}", self.id);
+        let (family, key, prefix) = match &self.field {
+            Field::Query(_, index) => {
+                let url = entry.get_mut(&codec.http.url).ok_or_else(pending)?;
+                let (base, query) = url
+                    .as_str()
+                    .and_then(|s| s.split_once('?'))
+                    .ok_or_else(pending)?;
+                let mut terms: Vec<_> = query.split('&').map(str::to_owned).collect();
+                let pair = terms.get_mut(*index).ok_or_else(pending)?;
+                let (name, placeholder) = pair.split_once('=').ok_or_else(pending)?;
+                if placeholder != expected {
+                    return Err(pending());
+                }
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+                *pair = format!("{name}={encoded}");
+                *url = Value::String(format!("{base}?{}", terms.join("&")));
+                return Ok(());
+            }
+            Field::Header(k, prefix) => (codec.http.headers.as_ref(), k, prefix.as_str()),
+            Field::Environment(k) => (codec.stdio.env.as_ref(), k, ""),
+        };
+        let current = entry
+            .get_mut(family.ok_or_else(pending)?)
+            .and_then(|m| m.get_mut(key))
+            .ok_or_else(pending)?;
+        if current.as_str() != Some(format!("{prefix}{expected}").as_str()) {
+            return Err(pending());
+        }
+        *current = Value::String(format!("{prefix}{value}"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::contract::Layer;
+    fn rejected(transport: &str, fields: Value) {
+        let result = parse(&ResolvedMcp {
+            id: "archive".into(),
+            layer: Layer::Common,
+            transport: transport.into(),
+            fields,
+            sha256: sha256_hex(b"sample"),
+        });
+        assert!(matches!(result,Err(e) if e.message==WAIT));
+    }
+    #[test]
+    fn reject_unsafe_endpoints_and_hidden_or_ambiguous_credentials() {
+        for url in [
+            "https://user@site.invalid/",
+            "https://site.invalid/#hidden",
+            "https://site.invalid/?k%65y=literal",
+            "https://site.invalid/?auth=Bearer-${secret:paper}",
+            "https://site.invalid/?key=${secret:paper}&KEY=${secret:another}",
+            "https://site.invalid/?token=%24%7Bsecret%3Apaper%7D",
+            "https://site.invalid/?key%ZZ=bad",
+            "https://site.invalid/?k=%0a",
+            "https://site.invalid/?a=%2526key",
+            "https://site.invalid/?${secret:paper}=k",
+            "https://site.invalid/${secret:paper}",
+            "https://${secret:paper}.invalid/",
+            "file:///never",
+        ] {
+            rejected("http", json!({"url":url}));
+        }
+        for headers in [
+            json!({"Authorization":"Bearer literal"}),
+            json!({"Host":"${secret:paper}"}),
+            json!({"Authorization":"${secret:paper}","authorization":"${secret:another}"}),
+            json!({"X-Token":"${secret:paper}\r\nInjected"}),
+            json!({"X-Token":"${secret:paper}","X-Key":"${secret:paper}"}),
+            json!({"Authorization":"Bearer ${secret:recovery-key}"}),
+        ] {
+            rejected(
+                "http",
+                json!({"url":"https://site.invalid/","headers":headers}),
+            );
+        }
+    }
+    #[test]
+    fn never_expand_into_argv_or_shell_and_leave_oauth_to_native_login() {
+        rejected("oauth", json!({}));
+        for fields in [
+            json!({"command":"test | other"}),
+            json!({"command":"${secret:paper}"}),
+            json!({"command":"test","args":["--auth","literal"]}),
+            json!({"command":"test","args":["--arg=${secret:paper}"]}),
+            json!({"command":"test","cwd":"${secret:paper}"}),
+            json!({"command":"test","env":{"A-B":"${secret:paper}"}}),
+            json!({"command":"test","env":{"TOKEN":"literal"}}),
+        ] {
+            rejected("stdio", fields);
+        }
+    }
+}

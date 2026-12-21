@@ -1,0 +1,388 @@
+// Recoveries are host operations. The service owns repo.toml and pending.toml;
+// this layer owns only Git, and never fabricates either record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Repair {
+    /// Restore main to the commit verified against the pending import.
+    ResumeImport,
+    /// Keep main and validate the candidate for a separate C4 activation.
+    ReviewMain,
+    /// Return main to the detached checkout, keeping the discarded tip locally.
+    Abandon,
+}
+
+#[derive(Debug)]
+pub struct RepairPlan {
+    binding: ConfirmationBinding,
+    action: Repair,
+    active: PathBuf,
+    repo_id: String,
+    current: String,
+    target: String,
+    pending_digest: Option<String>,
+}
+
+impl RepairPlan {
+    pub fn binding(&self) -> &ConfirmationBinding {
+        &self.binding
+    }
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    /// Only clear the service-owned pending record matching this digest after
+    /// an explicit abandonment. ResumeImport re-enters normal import recovery.
+    pub fn abandoned_record(&self) -> Option<&str> {
+        self.pending_digest
+            .as_deref()
+            .filter(|_| self.action == Repair::Abandon)
+    }
+}
+
+impl Staging {
+    fn quarantine(&self, head: &str) -> Result<String> {
+        let name = format!("refs/continuo/quarantine/{head}");
+        if self.resolve(&name).ok().as_deref() != Some(head) {
+            self.run(&["update-ref", &name, head, ""], None)?;
+        }
+        Ok(name)
+    }
+
+    fn trusted_base(&self, lock: &TxLock) -> Result<Option<String>> {
+        let Some(url) = self.remote_url()? else {
+            if self.remote_record()?.is_some() {
+                return Err(Code::Blocked.err("approved remote is missing"));
+            }
+            return Ok(None);
+        };
+        let (_, base) = self.approved(lock, &url)?;
+        if self.advertised(&url)? != base {
+            return Err(
+                Code::PushRejected.err("verify remote history before rebuilding local commits")
+            );
+        }
+        Ok(base)
+    }
+
+    /// Bind the exact sanitized replacement to the polluted tip and trusted
+    /// baseline. A replacement is a reviewed delta, never an automatic replay.
+    pub fn rebuild_binding(
+        &self,
+        lock: &TxLock,
+        changes: &RepoChangeset,
+    ) -> Result<ConfirmationBinding> {
+        self.check_lock(lock)?;
+        let head = self
+            .head()?
+            .ok_or_else(|| Code::NotFound.err("no history to rebuild"))?;
+        let base = self
+            .trusted_base(lock)?
+            .ok_or_else(|| Code::Blocked.err("no trusted remote baseline"))?;
+        if changes.parent.as_ref() != Some(&base) || head == base || !self.ancestor(&base, &head)? {
+            return Err(Code::PlanChanged.err("rebuild must start at the trusted remote commit"));
+        }
+        Ok(ConfirmationBinding::new(
+            "sync.rebuild",
+            changes.paths().map(str::to_owned).collect(),
+            head,
+            base,
+            digest_json(&(self.remote_record()?, changes.digest()?))?,
+        ))
+    }
+
+    pub fn rebuild(
+        &self,
+        lock: &TxLock,
+        changes: &RepoChangeset,
+        proof: &Confirmation,
+    ) -> Result<String> {
+        let binding = self.rebuild_binding(lock, changes)?;
+        require_confirmation(&binding, proof)?;
+        let base = &binding.target_version;
+        let old = &binding.before;
+        let id = self.library_id(base)?;
+        let host = self.scan_host(lock, &id);
+        self.quarantine(old)?;
+        let clean = self
+            .clone()
+            .with_host(host)
+            .build_commit(lock, changes, None, None)?;
+        self.validate_history(lock, &id, Some(base), &clean)?;
+        self.check_publication(&clean, Some(base), &pause_on_recipient_change)?;
+        require_confirmation(&self.rebuild_binding(lock, changes)?, proof)?;
+        self.run(&["update-ref", MAIN, &clean, old], None)?;
+        Ok(clean)
+    }
+
+    /// Read the identity for the service's interrupted-init preview. A header
+    /// by itself is not proof that the initialization may be resumed.
+    pub fn staged_repo_id(&self) -> Result<Option<String>> {
+        self.head()?.map(|head| self.library_id(&head)).transpose()
+    }
+
+    /// Resume the Git half of repo.init. The service supplies the approved
+    /// repo_id (or adopts the verified initial header in a fresh confirmation).
+    /// Only the exact empty-library root may be used without a repo.toml.
+    pub fn resume_init(
+        &self,
+        lock: &TxLock,
+        active: &Path,
+        repo_id: &str,
+        remote: Option<&str>,
+    ) -> Result<String> {
+        self.check_lock(lock)?;
+        lock.guard().verify(active)?;
+        lock.guard().verify(&lock.paths().repo_state())?;
+        if lock.paths().repo_state().try_exists()? {
+            return Err(Code::AlreadyExists.err("this device already has a library"));
+        }
+        let initial = crate::v2::library::Library::init_changeset(repo_id, "common")?;
+        self.init(lock)?;
+        let configured = self.remote_url()?;
+        if configured.is_some() && configured.as_deref() != remote {
+            return Err(Code::Blocked.err("resume with the approved remote"));
+        }
+        if let Some(url) = remote {
+            let (approval, _) = self.approved(lock, url)?;
+            if approval.repo_id != repo_id {
+                return Err(Code::RepoMismatch.err("remote approval belongs to another library"));
+            }
+        } else if self.remote_record()?.is_some() {
+            return Err(Code::Blocked.err("restore the approved remote first"));
+        }
+        let head = match self.head()? {
+            None => self.commit(lock, &initial)?,
+            Some(head) => head,
+        };
+        if self.library_id(&head)? != repo_id || !self.parents(&head)?.is_empty() {
+            return Err(Code::RepoMismatch.err("staging is not the expected initial library"));
+        }
+        let tree = self.entries(&head)?;
+        if tree.len() != initial.changes.len() {
+            return Err(Code::Blocked.err("review unexpected initial files"));
+        }
+        for c in initial.changes {
+            if tree.get(&c.path).map(|e| self.blob(e)).transpose()? != c.after {
+                return Err(
+                    Code::Blocked.err("initial tree differs from the approved empty library")
+                );
+            }
+        }
+        self.validate_history(lock, repo_id, None, &head)?;
+        if let (None, Some(url)) = (configured, remote) {
+            // Interrupted after fsync of the approval and before git config.
+            self.approved(lock, url)?;
+            self.run(&["config", "remote.origin.url", url], None)?;
+        }
+        self.finish_bootstrap(lock, active, &head)?;
+        Ok(head)
+    }
+
+    fn finish_bootstrap(&self, lock: &TxLock, active: &Path, head: &str) -> Result<()> {
+        lock.guard().verify(active)?;
+        if let Some(actual) = self.worktree_head(active)? {
+            for path in self.files(head)?.keys() {
+                lock.guard().verify_node(&active.join(path))?;
+            }
+            if actual != head {
+                return Err(Code::RepoMismatch.err("active worktree belongs to another revision"));
+            }
+            if !self.dirty(active)?.is_empty()
+                || !self
+                    .unreviewed(
+                        active,
+                        head,
+                        &self.files(head)?.into_keys().collect::<Vec<_>>(),
+                    )?
+                    .is_empty()
+            {
+                return Err(Code::ExternalChange.err("unfinished checkout has unreviewed files"));
+            }
+        }
+        if self.head()?.as_deref() != Some(head) {
+            return Err(Code::PlanChanged.err("staging moved"));
+        }
+        self.checkout(lock, active, head)
+    }
+
+    /// Only for the first detached checkout. Service invokes this after
+    /// validation and local review. Later worktree switches belong to C4.
+    pub fn finish_join(
+        &self,
+        lock: &TxLock,
+        active: &Path,
+        plan: &Incoming,
+        proof: &Confirmation,
+    ) -> Result<()> {
+        self.check_lock(lock)?;
+        require_confirmation(&plan.join_binding(active)?, proof)?;
+        lock.guard().verify(&lock.paths().repo_state())?;
+        if lock.paths().repo_state().try_exists()? || self.head()?.as_deref() != Some(plan.remote())
+        {
+            return Err(
+                Code::PlanChanged.err("initial checkout no longer matches the verified tree")
+            );
+        }
+        let url = self
+            .remote_url()?
+            .ok_or_else(|| Code::Blocked.err("missing join remote"))?;
+        if self.approved(lock, &url)? != (plan.destination.clone(), Some(plan.remote.clone()))
+            || self.advertised(&url)?.as_deref() != Some(plan.remote())
+        {
+            return Err(Code::PlanChanged.err("join remote changed"));
+        }
+        self.validate_history(lock, &plan.destination.repo_id, None, plan.remote())?;
+        self.finish_bootstrap(lock, active, plan.remote())
+    }
+
+    /// Reconcile a mismatched import without trusting a commit message. Re-read
+    /// the service's immutable evidence and check the exact parent, delta,
+    /// every reviewed byte digest and executable bit before restoring main.
+    fn pending_target(&self, bytes: &[u8], repo_id: &str, current: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Evidence {
+            repo_id: String,
+            parent: String,
+            commit: Option<String>,
+            files: Vec<Written>,
+        }
+        #[derive(Deserialize)]
+        struct Written {
+            path: String,
+            sha256: Option<String>,
+            executable: bool,
+        }
+        let record: Evidence = parse_list(bytes)?;
+        let mismatch = || Code::Blocked.err("no verified import commit matches the pending record");
+        if record.repo_id != repo_id || !full_oid(&record.parent) || record.files.is_empty() {
+            return Err(mismatch());
+        }
+        let commit = match record.commit {
+            Some(oid) if full_oid(&oid) => oid,
+            None => {
+                let range = format!("{}..{current}", record.parent);
+                let chain =
+                    trim(self.run(&["rev-list", "--first-parent", "--reverse", &range], None)?)?;
+                chain.lines().next().ok_or_else(mismatch)?.to_owned()
+            }
+            _ => return Err(mismatch()),
+        };
+        if self.parents(&commit)? != [record.parent.clone()] || !self.ancestor(&commit, current)? {
+            return Err(mismatch());
+        }
+        let changed = self.changed(&record.parent, &commit)?;
+        let paths: BTreeSet<_> = record.files.iter().map(|e| e.path.clone()).collect();
+        if paths.len() != record.files.len() || changed.is_empty() || !changed.is_subset(&paths) {
+            return Err(mismatch());
+        }
+        let tree = self.entries(&commit)?;
+        for entry in record.files {
+            let actual = tree.get(&entry.path).map(|e| self.blob(e)).transpose()?;
+            if actual.as_ref().map(|b| sha256_hex(&b.content)) != entry.sha256
+                || actual.is_some_and(|b| b.executable != entry.executable)
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(commit)
+    }
+
+    pub fn preview_repair(
+        &self,
+        lock: &TxLock,
+        active: &Path,
+        repo_id: &str,
+        action: Repair,
+    ) -> Result<RepairPlan> {
+        self.check_lock(lock)?;
+        lock.guard().verify(active)?;
+        let main = self
+            .head()?
+            .ok_or_else(|| Code::NotFound.err("no local main"))?;
+        let live = self
+            .worktree_head(active)?
+            .ok_or_else(|| Code::RepoMismatch.err("not this library's worktree"))?;
+        if self.library_id(&live)? != repo_id
+            || self.library_id(&main)? != repo_id
+            || self.common_base(&live, &main)? != live
+        {
+            return Err(Code::RepoMismatch.err("check the active library and staging ancestry"));
+        }
+        let path = lock.paths().import_state().join("pending.toml");
+        lock.guard().verify(&path)?;
+        let record = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Some(fs::read(path)?),
+            Ok(_) => return Err(Code::OutOfScope.err("invalid import state file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let target = match action {
+            Repair::ResumeImport => self.pending_target(
+                record
+                    .as_deref()
+                    .ok_or_else(|| Code::NotFound.err("no pending import"))?,
+                repo_id,
+                &main,
+            )?,
+            Repair::ReviewMain if record.is_some() => {
+                return Err(Code::Blocked.err("resolve the recorded import first"))
+            }
+            Repair::ReviewMain => main.clone(),
+            Repair::Abandon => live.clone(),
+        };
+        if !self.ancestor(&live, &target)? {
+            return Err(Code::Blocked.err("repair would rewind the active checkout"));
+        }
+        if target != main {
+            if let Some(base) = self.trusted_base(lock)? {
+                if !self.ancestor(&base, &target)? {
+                    return Err(Code::Blocked.err("repair would rewind published history"));
+                }
+            }
+        }
+        self.validate_history(lock, repo_id, None, &target)?;
+        let pending_digest = record.as_deref().map(sha256_hex);
+        let binding = ConfirmationBinding::new(
+            "sync.repair",
+            vec![repo_id.into()],
+            &main,
+            &target,
+            digest_json(&(active, live, action, &pending_digest, self.remote_record()?))?,
+        );
+        Ok(RepairPlan {
+            binding,
+            action,
+            active: active.into(),
+            repo_id: repo_id.into(),
+            current: main,
+            target,
+            pending_digest,
+        })
+    }
+
+    /// Returns the verified candidate. Never check out an unreviewed import,
+    /// remove service-owned records or write agent files during repair.
+    pub fn repair(&self, lock: &TxLock, plan: &RepairPlan, proof: &Confirmation) -> Result<String> {
+        require_confirmation(&plan.binding, proof)?;
+        let current = self.preview_repair(lock, &plan.active, &plan.repo_id, plan.action)?;
+        require_confirmation(&current.binding, proof)?;
+        if current.current != current.target {
+            self.quarantine(&current.current)?;
+            self.run(
+                &["update-ref", MAIN, &current.target, &current.current],
+                None,
+            )?;
+        }
+        Ok(current.target)
+    }
+}
+
+impl Incoming {
+    pub fn join_binding(&self, active: &Path) -> Result<ConfirmationBinding> {
+        Ok(ConfirmationBinding::new(
+            "repo.join",
+            vec![self.destination.repo_id.clone()],
+            self.local.clone().unwrap_or_default(),
+            &self.remote,
+            digest_json(&(active, &self.destination))?,
+        ))
+    }
+}

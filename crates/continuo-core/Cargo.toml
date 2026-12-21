@@ -11,6 +11,9 @@ uuid.workspace = true
 rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 chacha20poly1305 = "0.10"
 rand = "0.8"
+age = { version = "=0.11.5", features = ["armor"] }
+tar = { version = "=0.4.47", default-features = false }
+zeroize = "1"
 base64 = "0.22"
 sha2 = "0.10"
 fs2 = "0.4"
@@ -24,3 +27,6 @@ toml_edit = { version = "=0.25.17", features = ["serde"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "=3.5.1"
