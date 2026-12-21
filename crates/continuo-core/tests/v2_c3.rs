@@ -660,6 +660,40 @@ fn separate_native_bearer_variable_does_not_write_a_literal() {
     clean(&native.to_string());
 }
 
+#[test]
+fn relative_stdio_cwd_is_absolute_in_confirmation_and_native_config_only() {
+    struct Check(PathBuf);
+    impl LocalConfirmer for Check {
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            clean(&format!("{r:?}"));
+            let cwd = format!("工作目录 {}", self.0.display());
+            assert!(r.summary.iter().any(|line| line.contains(&cwd)));
+            Decision::Approve
+        }
+    }
+    let source = format!("cwd='skills/tool'\n{}", stdio("sh", "run", "PAPER_TOKEN"));
+    let a = Rig::init(&source);
+    a.change(&[
+        (
+            "skills/tool/SKILL.md",
+            "---\nname: tool\ndescription: helper\n---\nbody\n",
+        ),
+        ("skills/tool/run", "echo local\n"),
+    ]);
+    let cwd = a.root.join("skills/tool");
+    let caller = Caller::app(Policy::FULL, Box::new(Check(cwd.clone())));
+    a.call(&caller, json!({"target":"desk","id":"paper"}))
+        .unwrap();
+    let server = &a.native()["mcpServers"]["archive"];
+    assert_eq!(server["cwd"], cwd.to_str().unwrap());
+    assert_eq!(server["args"][0], cwd.join("run").to_str().unwrap());
+    assert_eq!(a.status(), Status::Granted);
+    assert_eq!(
+        a.s.show(&a.head(), MCP).unwrap().unwrap(),
+        source.as_bytes()
+    );
+}
+
 // Cross-review fixtures. Only the bytes of a reviewed script change.
 #[test]
 fn review_program_content_in_library_requires_fresh_grant() {
@@ -673,6 +707,10 @@ fn review_program_content_in_library_requires_fresh_grant() {
     a.grant();
     assert_eq!(a.status(), Status::Granted);
     let installed = a.native();
+    assert_eq!(
+        installed["mcpServers"]["archive"]["cwd"],
+        a.root.to_str().unwrap()
+    );
     assert_eq!(
         installed["mcpServers"]["archive"]["args"][0],
         a.root.join(script).to_str().unwrap()
@@ -753,7 +791,41 @@ fn local_executable_must_be_pinned_and_unchanged() {
 }
 
 #[test]
-fn refuse_plain_http_even_for_header_and_query_references() {
+fn literal_loopback_http_requires_approval_for_each_address() {
+    let ipv4 = http("one").replace("https://one.invalid", "http://127.0.0.1");
+    let a = Rig::init(&ipv4);
+    assert_eq!(a.status(), Status::Pending);
+    assert!(!a.file().exists());
+    a.grant();
+    let installed = a.native();
+    let server = &installed["mcpServers"]["archive"];
+    assert_eq!(server["url"], "http://127.0.0.1/mcp?lang=zh");
+    assert_eq!(
+        server["headers"]["Authorization"],
+        format!("Bearer {TOKEN}")
+    );
+    let ipv6 = query("token").replace("https://paper.invalid", "http://[::1]:8123");
+    a.change(&[(MCP, &ipv6)]);
+    assert_eq!(a.status(), Status::Pending);
+    assert_eq!(a.native(), installed);
+    a.grant();
+    let native = a.native();
+    let url = native["mcpServers"]["archive"]["url"].as_str().unwrap();
+    assert!(url.starts_with("http://[::1]:8123/mcp?"));
+    assert_eq!(
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .nth(1)
+            .unwrap()
+            .1,
+        TOKEN
+    );
+    assert_eq!(a.status(), Status::Granted);
+}
+
+#[test]
+fn refuse_non_loopback_http_for_header_and_query_references() {
     let a = Rig::init(&http("one").replace("https://", "http://"));
     for m in [http("one"), query("token")] {
         let insecure = m.replace("https://", "http://");

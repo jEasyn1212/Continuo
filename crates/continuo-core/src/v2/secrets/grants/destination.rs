@@ -51,12 +51,31 @@ fn sensitive(s: &str) -> bool {
     .any(|v| lower.contains(v))
 }
 
+fn allowed_transport(raw: &str, url: &Url) -> bool {
+    let Some(rest) = raw.strip_prefix(&format!("{}://", url.scheme())) else {
+        return false;
+    };
+    let host = match url.host() {
+        Some(url::Host::Domain(_)) => return url.scheme() == "https",
+        Some(ip) => ip.to_string(),
+        None => return false,
+    };
+    // The URL parser normalizes numeric IP spellings. Require the literal
+    // authority too, including brackets for IPv6 and an optional decimal port.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let literal = authority == host
+        || url
+            .port_or_known_default()
+            .is_some_and(|port| authority == format!("{host}:{port}"));
+    literal
+        && (url.scheme() == "https"
+            || url.scheme() == "http" && matches!(host.as_str(), "127.0.0.1" | "[::1]"))
+}
+
 fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
     let url = Url::parse(raw).map_err(|_| pending())?;
     let base = raw.split('?').next().ok_or_else(pending)?;
-    if url.scheme() != "https"
-        || !raw.starts_with(&format!("{}://", url.scheme()))
-        || !url.has_host()
+    if !allowed_transport(raw, &url)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
@@ -300,6 +319,50 @@ mod tests {
             sha256: sha256_hex(b"sample"),
         });
         assert!(matches!(result,Err(e) if e.message==WAIT));
+    }
+    #[test]
+    fn plain_http_accepts_only_literal_loopback_hosts() {
+        for url in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:80/mcp",
+            "http://127.0.0.1:1234/mcp",
+            "http://[::1]/mcp",
+            "http://[::1]:8080/mcp",
+            "https://service.invalid/mcp",
+            "https://192.168.1.2:443/mcp",
+        ] {
+            let mut slots = vec![];
+            query(&format!("{url}?token=${{secret:paper}}"), &mut slots).unwrap();
+            assert_eq!(slots.len(), 1);
+        }
+        for url in [
+            "http://localhost:8080/",
+            "http://127.0.0.2/",
+            "http://0.0.0.0/",
+            "http://192.168.1.2/",
+            "http://[::]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[0:0:0:0:0:0:0:1]/",
+            "http://127.0.0.1.example.invalid/",
+            "http://127.0.0.1@site.invalid/",
+            "http://user:pass@127.0.0.1/",
+            "http://user:pass@[::1]:8080/",
+            "https://user:pass@site.invalid/",
+            "http://127.0.0.1./",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0177.0.0.1/",
+            "http://0x7f000001/",
+            "http://%31%32%37.0.0.1/",
+            "http:////127.0.0.1/",
+            "https://2130706433/",
+            "https://0177.0.0.1/",
+        ] {
+            rejected(
+                "http",
+                json!({"url":url,"headers":{"Authorization":"Bearer ${secret:paper}"}}),
+            );
+        }
     }
     #[test]
     fn reject_unsafe_endpoints_and_hidden_or_ambiguous_credentials() {

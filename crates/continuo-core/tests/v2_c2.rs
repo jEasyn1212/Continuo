@@ -1234,6 +1234,66 @@ fn review_first_encrypt_removes_untracked_plaintext_from_active_tree() {
 }
 
 #[test]
+fn cleanup_failure_after_confirmed_push_reports_once_and_unpauses() {
+    use continuo_core::v2::contract::{digest_json, NodeState, RepoEntry};
+
+    let a = Device::source();
+    a.create();
+    let state_path = a.env().paths().state().join("secrets/device.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let parent = a.head();
+    let path = a.active.join("notes/fresh.md");
+    private(&path, NOTE);
+    let active = a.s.worktree_head(&a.active).unwrap().unwrap();
+    let meta = fs::symlink_metadata(&a.active).unwrap();
+    let checkout = digest_json(&(&a.active, &active, meta.dev(), meta.ino())).unwrap();
+    let digest = NodeState::file_mode(NOTE.as_bytes(), 0o600).sha256();
+    a.run("library.encrypt", json!({"kind":"note","id":"fresh"}))
+        .unwrap();
+    let child = a.head();
+
+    // Replay the crash window after remote acceptance and before local cleanup.
+    // Reconstruct the durable intent from the actual published child.
+    let after: BTreeMap<_, _> =
+        a.s.changed(&parent, &child)
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                let entry =
+                    a.s.show(&child, &p)
+                        .unwrap()
+                        .map(|b| RepoEntry::of(&b, false));
+                (p, entry)
+            })
+            .collect();
+    state["pending"] = json!({
+        "parent":parent, "remote":state["approved"]["remote"], "public":state["approved"]["public"],
+        "after":after, "clear_drafts":false,
+        "cleanup":{"checkout":checkout, "nodes":{"notes/fresh.md":digest}}
+    });
+    private(&state_path, serde_json::to_vec(&state).unwrap());
+    // A new hard link makes the protected read fail, even with unchanged bytes.
+    let other = a.env().home().join("other.md");
+    private(&other, NOTE);
+    fs::hard_link(&other, &path).unwrap();
+    let error = a.vault().reconcile(&a.lock()).unwrap_err();
+    assert_eq!(error.code, "external_change");
+    assert_eq!(error.details.as_ref().unwrap()["published"], true);
+    assert_eq!(error.details.as_ref().unwrap()["cleanup_error"], "blocked");
+    assert!(error.message.contains("密文已发布"));
+    assert!(error.message.contains("文件保护检查未通过"));
+    assert!(!format!("{error:?}").contains("Private paper note"));
+    assert!(!format!("{error:?}").contains(path.to_str().unwrap()));
+    assert_eq!(fs::read(&path).unwrap(), NOTE.as_bytes());
+    a.vault().reconcile(&a.lock()).unwrap();
+    assert_eq!(a.run("device.list", json!({})).unwrap()["paused"], false);
+    a.run("secret.set", json!({"id":"later"})).unwrap();
+    assert_eq!(a.head(), child);
+    assert_eq!(git(&a.remote, &["rev-parse", "main"]), child);
+    assert_eq!(a.plaintext("notes/fresh.md.age"), NOTE.as_bytes());
+}
+
+#[test]
 fn publication_requires_network_and_admin_before_confirmation() {
     let a = Device::source();
     let policy = Policy {
