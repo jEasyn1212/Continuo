@@ -1,0 +1,27 @@
+# Fictional Hermes configuration (not a real profile).
+model:
+  default: demo/paper-model
+  provider: demo
+terminal:
+  backend: local   # keep local
+memories:
+  enabled: true
+skills:
+  external_dirs: []
+display:
+  compact: false
+mcp_servers:
+  # written by hand
+  ledger:
+    url: https://catalog.paper.invalid/mcp
+    headers:
+      Authorization: Bearer ${ARCHIVE_TOKEN}
+    enabled: true
+    tools:
+      include: [search_catalog]
+  scanner:
+    command: paper-scan
+    args: [--quiet]
+    enabled: false
+logging:
+  level: info
