@@ -51,17 +51,6 @@ fn parse_list<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         .ok_or_else(|| Code::InvalidFormat.err("invalid structured library entry"))
 }
 
-fn list_merge(path: &str, base: &[u8], left: &[u8], right: &[u8]) -> Result<RepoBlob> {
-    use crate::format_v1::{Set, SkillMetadata};
-    let merged = if path.starts_with("sets/") {
-        Set::merge(&parse_list(base)?, &parse_list(left)?, &parse_list(right)?)?.canonical_toml()?
-    } else {
-        SkillMetadata::merge(&parse_list(base)?, &parse_list(left)?, &parse_list(right)?)?
-            .canonical_toml()?
-    };
-    Ok(RepoBlob::text(merged))
-}
-
 #[derive(Default)]
 struct Merge {
     conflicts: BTreeSet<String>,
@@ -126,8 +115,17 @@ impl Staging {
             .unwrap_or_else(|| RepoBlob::text(""));
         let left = self.blob(l)?;
         let right = self.blob(r)?;
-        match list_merge(&path, &original.content, &left.content, &right.content) {
-            Ok(value) => Ok(Some((path, value))),
+        let text = |bytes| {
+            std::str::from_utf8(bytes)
+                .map_err(|_| Code::InvalidFormat.err("expected a UTF-8 reference list"))
+        };
+        match crate::format_v1::merge_list(
+            &path,
+            text(&original.content)?,
+            text(&left.content)?,
+            text(&right.content)?,
+        ) {
+            Ok(value) => Ok(Some((path, RepoBlob::text(value)))),
             Err(e) if Code::InvalidFormat.is(&e) => Ok(None),
             Err(e) => Err(e),
         }
