@@ -681,12 +681,17 @@ fn untracked_layout_files_do_not_suppress_the_first_layout() {
     assert!(paths.contains(&"layouts/default.toml"), "{paths:?}");
     lab.import();
     assert!(lab.config().join("local.toml").is_file());
+    let tracked = git(&lab.staging(), &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(!tracked.contains("spare"), "{tracked}");
+    // D1: rendering reads B1's reviewed view, which refuses any library file the reviewed
+    // commit does not have; the untracked layout is named instead of silently skipped.
+    let e = lab.fail("local.plan", json!({}), "blocked");
+    assert_eq!(e.details.unwrap()["paths"], json!(["layouts/spare.toml"]));
+    fs::remove_file(layouts.join("spare.toml")).unwrap();
     assert_eq!(
         lab.ok("local.plan", json!({}))["targets"],
         json!(["claude-code"])
     );
-    let tracked = git(&lab.staging(), &["ls-tree", "-r", "--name-only", "main"]);
-    assert!(!tracked.contains("spare"), "{tracked}");
 }
 
 #[test]
@@ -941,8 +946,13 @@ fn paused_unknown_and_unsupported_local_choices_stop_the_plan() {
     fs::write(&local, format!("{text}disabled = [\"claude-code\"]\n")).unwrap();
     let e = lab.fail("local.apply", json!({}), "blocked");
     assert!(e.message.contains("paused"), "{e}");
+    // D1 follows B2: a choice for a target the layout no longer has is a stale-local notice,
+    // never a reason to stop the targets that do exist.
     fs::write(&local, format!("{text}disabled = [\"nowhere\"]\n")).unwrap();
-    lab.fail("local.plan", json!({}), "invalid_format_v1");
+    assert_eq!(
+        lab.ok("local.plan", json!({}))["targets"],
+        json!(["claude-code"])
+    );
     fs::write(&local, format!("{text}auto_apply = \"text\"\n")).unwrap();
     lab.fail("local.plan", json!({}), "blocked");
     fs::write(
@@ -950,7 +960,8 @@ fn paused_unknown_and_unsupported_local_choices_stop_the_plan() {
         format!("{text}\n[set_override]\nclaude-code = \"common\"\n"),
     )
     .unwrap();
-    lab.fail("local.plan", json!({}), "blocked");
+    // B2 honours persona overrides now; one naming no persona set is refused, not ignored.
+    lab.fail("local.plan", json!({}), "invalid_format_v1");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
     fs::write(&local, &text).unwrap();
     assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);

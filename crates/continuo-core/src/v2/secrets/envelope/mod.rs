@@ -13,15 +13,9 @@ use rand::{rngs::OsRng, Rng};
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
-pub type Secret = Zeroizing<Vec<u8>>;
-
-/// A private channel supplied by the interactive host. Never put its return
-/// values in a request, confirmation summary, journal, or response.
-pub trait LocalInput {
-    fn retype(&self, displayed_once: &SecretString) -> Result<SecretString>;
-    fn passphrase(&self) -> Result<SecretString>;
-    fn value(&self, id: &str) -> Result<Secret>;
-}
+/// The secure local input channel is part of the contract (D1): an interactive host supplies
+/// it through `LocalConfirmer::local_input`, and `Service::call` installs it for the call.
+pub use crate::v2::contract::caller::{LocalInput, Secret};
 
 pub(super) fn public(s: &str) -> Result<Recipient> {
     let key: Recipient = s.parse().map_err(|_| invalid())?;

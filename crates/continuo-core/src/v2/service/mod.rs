@@ -13,11 +13,14 @@
 //!    otherwise), and only then calls `commit` with the lock and the confirmation proof.
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
+mod drift_ops;
 mod handlers;
 mod import_ops;
+mod library_ops;
 mod native_ops;
 mod repo_ops;
 mod state;
+mod targets;
 
 use super::{
     contract::{
@@ -103,6 +106,10 @@ pub struct Ctx<'a> {
     pub env: &'a ServiceEnv,
     pub caller: &'a Caller,
     pub op: &'static Operation,
+    /// The service's transaction lock while the second `prepare` runs under it (D1). `None` in
+    /// read handlers and the first `prepare`; a handler that needs a lock there takes and drops
+    /// its own, never while this one is held.
+    pub lock: Option<&'a TxLock>,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -160,8 +167,19 @@ impl Service {
             .collect()
     }
 
+    /// The one entry point of every interface. Installs, for this call only and on this
+    /// thread, the caller's cancellation token, the confirming host's secure local input (App
+    /// or controlling terminal; never Web, MCP, background or batch) and the trusted adapter
+    /// host that secret grants resolve destinations with.
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
-        self.run(caller, method, params, |m| handlers::handler(m))
+        caller.cancel().check()?;
+        super::contract::cancel::scope(caller.cancel(), || {
+            with_local_input(caller, || {
+                handlers::with_grant_host(&self.env, method, || {
+                    self.run(caller, method, params, |m| handlers::handler(m))
+                })
+            })
+        })
     }
 
     /// Same pipeline with a handler supplied by the caller instead of the registry. For
@@ -175,7 +193,12 @@ impl Service {
         handler: Handler,
     ) -> Result<Value> {
         let mut handler = Some(handler);
-        self.run(caller, method, params, move |_| handler.take())
+        caller.cancel().check()?;
+        super::contract::cancel::scope(caller.cancel(), || {
+            with_local_input(caller, || {
+                self.run(caller, method, params, move |_| handler.take())
+            })
+        })
     }
 
     fn run(
@@ -207,6 +230,7 @@ impl Service {
             env: &self.env,
             caller,
             op,
+            lock: None,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -230,6 +254,7 @@ impl Service {
                     &prepared.effects,
                     &prepared.summary,
                 )?;
+                caller.cancel().check()?;
                 let lock = self.env.lock()?;
                 let mut writer = recover(&self.env, &lock)?;
                 if writer.action == Recovery::None {
@@ -237,7 +262,13 @@ impl Service {
                         writer = early;
                     }
                 }
-                let again = prepare(&ctx, &params)?;
+                let again = prepare(
+                    &Ctx {
+                        lock: Some(&lock),
+                        ..ctx
+                    },
+                    &params,
+                )?;
                 if again.binding != prepared.binding || again.effects != prepared.effects {
                     return Err(if confirmation.is_some() {
                         Code::ConfirmationStale
@@ -246,9 +277,39 @@ impl Service {
                         Code::PlanChanged.err("the plan changed while waiting; preview again")
                     });
                 }
-                commit(&ctx, Tx { lock, writer }, again, confirmation)
+                // Last point a cancellation is honoured. From here the transaction runs to its
+                // end (or to recovery), never cut in half.
+                caller.cancel().check()?;
+                super::contract::cancel::uncancellable(|| {
+                    commit(&ctx, Tx { lock, writer }, again, confirmation)
+                })
             }
         }
+    }
+}
+
+/// Install the confirming host's secure input for one call (C2 `with_local_input`).
+fn with_local_input<T>(caller: &Caller, call: impl FnOnce() -> T) -> T {
+    use super::contract::LocalInput;
+    use std::{rc::Rc, sync::Arc};
+    struct Shared(Arc<dyn LocalInput + Send + Sync>);
+    impl LocalInput for Shared {
+        fn retype(
+            &self,
+            displayed_once: &age::secrecy::SecretString,
+        ) -> Result<age::secrecy::SecretString> {
+            self.0.retype(displayed_once)
+        }
+        fn passphrase(&self) -> Result<age::secrecy::SecretString> {
+            self.0.passphrase()
+        }
+        fn value(&self, id: &str) -> Result<super::contract::Secret> {
+            self.0.value(id)
+        }
+    }
+    match caller.local_input() {
+        Some(input) => super::secrets::publish::with_local_input(Rc::new(Shared(input)), call),
+        None => call(),
     }
 }
 

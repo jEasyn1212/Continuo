@@ -338,7 +338,7 @@ fn batch_one_closed_loop_through_the_cli() {
         &[
             "import",
             "--agent",
-            "codex",
+            "cursor",
             "--root",
             "~/.claude",
             "--preview",

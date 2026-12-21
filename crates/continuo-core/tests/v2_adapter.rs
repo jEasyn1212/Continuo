@@ -265,10 +265,10 @@ fn builtin_manifest_loads_and_describes_claude_code() {
     );
     assert_eq!(
         adapter::builtin_ids().collect::<Vec<_>>(),
-        ["claude-code", "hermes"]
+        ["claude-code", "codex", "hermes"]
     );
     assert_eq!(
-        adapter::builtin("codex").err().map(|e| e.code).as_deref(),
+        adapter::builtin("cursor").err().map(|e| e.code).as_deref(),
         Some("not_found")
     );
     let home = Path::new("/h/.claude");

@@ -1625,6 +1625,7 @@ fn on_demand_notes_become_skills_for_everyone_and_a_one_line_index_for_a_persona
             title: "Palette".into(),
             body: "Pick colours from the shelf.\n".into(),
             sha256: sha256_hex(b"palette"),
+            paths: Vec::new(),
         },
         ResolvedOnDemand {
             id: "captions".into(),
@@ -1634,6 +1635,7 @@ fn on_demand_notes_become_skills_for_everyone_and_a_one_line_index_for_a_persona
             title: "Captions".into(),
             body: "Short captions only.\n".into(),
             sha256: sha256_hex(b"captions"),
+            paths: Vec::new(),
         },
     ];
     env.run(&inst, &target, None).unwrap().unwrap();

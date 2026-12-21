@@ -1,7 +1,5 @@
-// D1 owns v2/mod.rs. Compile the exact module here until registration.
+use continuo_core::v2::compose;
 use continuo_core::{format_v1, v2, Result};
-#[path = "../src/v2/compose/mod.rs"]
-mod compose;
 
 use format_v1::{merge_list, Set, SkillMetadata, SnapshotFile, SnapshotVerifier};
 use sha2::{Digest, Sha256};

@@ -1,0 +1,159 @@
+//! `compose.preview` (B1) and `layout.list / preview_switch / select` (B2), wired by D1.
+//! Every read comes from the approved library (`targets::Approved`), never the worktree alone.
+use super::{
+    repo_ops::{downcast, text},
+    state::write_private,
+    targets::{self, Approved},
+    Ctx, Prepared, Tx,
+};
+use crate::{
+    v2::{
+        contract::{
+            digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
+        },
+        layout::single::{self, select_in_local},
+        writer::Writer,
+    },
+    Result,
+};
+use serde_json::{json, Value};
+
+/// Resolution of each target of the selected layout (or the one named): notes, skills and
+/// servers it would receive, where each came from, and the resident and index budget.
+pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let approved = Approved::load(ctx.env)?;
+    let view = approved.view()?;
+    let expansion = approved.expansion(ctx.env, &view)?;
+    let ids: Vec<String> = match text(params, "target") {
+        Some(id) => vec![targets::pick(&expansion, Some(id))?],
+        None => expansion.landings.iter().map(|l| l.id.clone()).collect(),
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        let row = match targets::compose_landing(&view, &expansion, &id) {
+            Ok(c) => {
+                let sources: Vec<Value> = c
+                    .origins
+                    .iter()
+                    .map(|o| {
+                        json!({
+                            "kind": o.source.kind,
+                            "id": o.source.id,
+                            "set": o.set,
+                            "layer": o.source.layer,
+                            "required_by": o.required_by,
+                        })
+                    })
+                    .collect();
+                let t = &c.target;
+                json!({
+                    "target": id,
+                    "agent": t.agent,
+                    "persona": t.persona,
+                    "always": t.always.iter().map(|n| &n.id).collect::<Vec<_>>(),
+                    "on_demand": t.on_demand.iter().map(|n| json!({"id": n.id, "when": n.when, "paths": n.paths})).collect::<Vec<_>>(),
+                    "manual": t.manual,
+                    "skills": t.skills.iter().map(|s| json!({"id": s.id, "install": s.install})).collect::<Vec<_>>(),
+                    "mcp": t.mcp.iter().map(|m| &m.id).collect::<Vec<_>>(),
+                    "budget": c.budget,
+                    "sources": sources,
+                })
+            }
+            Err(e) => json!({"target": id, "error": {"code": e.code, "message": e.message}}),
+        };
+        out.push(row);
+    }
+    Ok(json!({"layout": expansion.layout, "head": approved.head, "targets": out}))
+}
+
+/// Every layout of the approved library and what it would do on this machine.
+pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
+    let approved = Approved::load(ctx.env)?;
+    let view = approved.view()?;
+    let layouts = single::list(
+        &view,
+        ctx.env.home(),
+        &approved.selection(),
+        &targets::rules(),
+    )?;
+    Ok(json!({"layouts": layouts}))
+}
+
+fn preview(ctx: &Ctx, approved: &Approved, to: &str) -> Result<single::SwitchPreview> {
+    let view = approved.view()?;
+    let ownership = Writer::new(ctx.env.paths()).ownership()?;
+    single::preview_switch(
+        &view,
+        ctx.env.home(),
+        &approved.local()?.selection,
+        to,
+        &ownership,
+        &targets::rules(),
+    )
+}
+
+/// Targets added, kept and removed by following another layout, and the digest `select` binds.
+pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let approved = Approved::load(ctx.env)?;
+    let to = text(params, "layout").ok_or_else(|| Code::InvalidParams.err("layout is required"))?;
+    Ok(serde_json::to_value(preview(ctx, &approved, to)?)?)
+}
+
+struct SelectPlan {
+    layout: String,
+    text: String,
+}
+
+/// Switch this machine to another layout from the exact preview the person saw. Only
+/// `local.toml` changes here (comments and order kept); native files change on the next
+/// `local.apply` per target, and a retired target keeps its files until rollback or C5.
+pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let approved = Approved::load(ctx.env)?;
+    let to = text(params, "layout").ok_or_else(|| Code::InvalidParams.err("layout is required"))?;
+    let expected =
+        text(params, "plan").ok_or_else(|| Code::InvalidParams.err("plan is required"))?;
+    let local = approved.local()?;
+    let preview = preview(ctx, &approved, to)?;
+    if preview.digest != expected {
+        return Err(Code::PlanChanged.err("the layout preview is stale; preview the switch again"));
+    }
+    let text = select_in_local(&local.text, to)?;
+    let mut effects = Effects::none();
+    // Switching layouts changes what every target of this machine renders: always confirmed.
+    effects.push(
+        EffectKind::LayoutChange,
+        None,
+        format!("follow layout {to} instead of {}", local.layout),
+    );
+    Ok(Prepared {
+        binding: ConfirmationBinding::new(
+            "layout.select",
+            vec![to.to_owned()],
+            digest_json(&(&approved.head, &local.text))?,
+            to,
+            preview.digest.clone(),
+        ),
+        effects,
+        summary: vec![
+            format!("switch this machine from layout {} to {to}", local.layout),
+            format!("preview {}", preview.digest),
+        ],
+        state: Box::new(SelectPlan {
+            layout: to.to_owned(),
+            text,
+        }),
+    })
+}
+
+pub(super) fn select_commit(
+    ctx: &Ctx,
+    _: Tx,
+    prepared: Prepared,
+    _: Option<Confirmation>,
+) -> Result<Value> {
+    let plan: SelectPlan = downcast(prepared)?;
+    write_private(ctx.env, &ctx.env.paths().local_toml(), &plan.text)?;
+    Ok(
+        json!({"layout": plan.layout, "next": "preview and apply each target with local.plan and local.apply"}),
+    )
+}

@@ -1,11 +1,8 @@
 //! B2 · layouts and this machine's choices: expansion, priorities, missing variables, a deleted
 //! layout, switching with a preview, and cleanup only when the last reader leaves.
 //! Every test copies the fictional sample repository into a temporary directory.
-// D1 registers `compose`; until then the exact module is compiled here, as `v2_b1.rs` does.
+use continuo_core::v2::compose;
 use continuo_core::{format_v1, v2, Result};
-#[path = "../src/v2/compose/mod.rs"]
-#[allow(dead_code)]
-mod compose;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

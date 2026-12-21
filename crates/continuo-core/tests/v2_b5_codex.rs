@@ -2,11 +2,8 @@
 //! All native files and symlinks live under a temporary HOME.
 #![cfg(unix)]
 
-use continuo_core::{format_v1, v2, Result};
-// D1 owns module and builtin registration.
-#[path = "../src/v2/compose/mod.rs"]
-#[allow(dead_code)]
-mod compose;
+use continuo_core::v2::compose;
+use continuo_core::{v2, Result};
 
 use serde_json::json;
 use std::{

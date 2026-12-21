@@ -194,6 +194,24 @@ impl AdapterHost {
         prepared
     }
 
+    /// Files that would make the agent ignore the instruction file Continuo writes
+    /// (`instructions.shadowed_by`, e.g. a non-empty Codex `AGENTS.override.md`). Only paths
+    /// that exist and are non-empty are returned; the service pauses such a target.
+    pub fn shadowed(&self, instance: &Instance) -> Result<Vec<PathBuf>> {
+        let AdapterStatus::Available(adapter) = self.resolve(&instance.agent) else {
+            return Ok(Vec::new());
+        };
+        Ok(adapter
+            .shadowing_files(instance)?
+            .into_iter()
+            .filter(|p| {
+                std::fs::symlink_metadata(p)
+                    .map(|m| !m.is_file() || m.len() > 0)
+                    .unwrap_or(false)
+            })
+            .collect())
+    }
+
     /// D1 layout expansion calls this before install modes become mandatory on
     /// ResolvedTarget and ResolvedSkill. None means no explicit layout choice.
     pub fn skill_install(

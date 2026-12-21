@@ -1,15 +1,25 @@
 //! Handler registry (服务注册表). A0 registered the two catalog-only system operations, A6 the
 //! batch-1 handlers (sibling files `repo_ops`, `import_ops`, `native_ops`); afterwards only the
 //! integrator edits this table. Anything not listed answers `not_implemented` without side effects.
-use super::{import_ops, native_ops, repo_ops, Ctx, Prepared, Service, Tx};
+//! D1 registered the batch-2 handlers: B1 `compose.preview`, B2 `layout.*`, B8 `local.status` and
+//! `local.reclaim`, C2's secret and device operations and C3's `secret.grant`.
+use super::{
+    drift_ops, import_ops, library_ops, native_ops, repo_ops, targets, Ctx, Prepared, Service,
+    ServiceEnv, Tx,
+};
 use crate::{
-    v2::contract::{
-        api::{Describe, OperationView, Version, API_VERSION},
-        Confirmation,
+    v2::{
+        adapter::host::AdapterHost,
+        contract::{
+            api::{Describe, OperationView, Version, API_VERSION},
+            Confirmation,
+        },
+        secrets::{grants, publish},
     },
     Result,
 };
 use serde_json::Value;
+use std::{collections::BTreeMap, rc::Rc};
 
 pub enum Handler {
     /// No persistent side effects at all (no files, locks, Git or network writes).
@@ -51,8 +61,46 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: repo_ops::sync_prepare,
             commit: repo_ops::sync_commit,
         },
-        _ => return None,
+        "compose.preview" => Handler::Read(library_ops::compose_preview),
+        "layout.list" => Handler::Read(library_ops::layout_list),
+        "layout.preview_switch" => Handler::Read(library_ops::preview_switch),
+        "layout.select" => Handler::Mutate {
+            prepare: library_ops::select_prepare,
+            commit: library_ops::select_commit,
+        },
+        "local.status" => Handler::Read(drift_ops::status),
+        "local.reclaim" => Handler::Mutate {
+            prepare: drift_ops::reclaim_prepare,
+            commit: drift_ops::reclaim_commit,
+        },
+        "secret.grant" => grants::handler(),
+        other => return publish::handler(other),
     })
+}
+
+/// Run `call` with the trusted adapter host C3 resolves secret destinations with: the built-in
+/// adapters and the version probed for every target of the approved layout on this machine.
+/// Only operations that read grants get it; the host never comes from request parameters or
+/// the synced repository. Native variable names have no local configuration yet, so
+/// `variables` stays empty and such a secret stays pending (C3 README).
+pub(super) fn with_grant_host<T>(env: &ServiceEnv, method: &str, call: impl FnOnce() -> T) -> T {
+    if !matches!(method, "secret.grant" | "local.rollback") {
+        return call();
+    }
+    let mut host = grants::Host::new(AdapterHost::new(env.home()));
+    host.versions = probed_versions(env).unwrap_or_default();
+    grants::with_host(Rc::new(host), call)
+}
+
+fn probed_versions(env: &ServiceEnv) -> Result<BTreeMap<String, String>> {
+    let approved = targets::Approved::load(env)?;
+    let view = approved.view()?;
+    let expansion = approved.expansion(env, &view)?;
+    let (resolved, _) = targets::resolve_all(env, &approved, &view, &expansion);
+    Ok(resolved
+        .into_iter()
+        .filter_map(|r| r.instance.version.map(|v| (r.target.id, v)))
+        .collect())
 }
 
 fn describe(ctx: &Ctx, _: &Value) -> Result<Value> {

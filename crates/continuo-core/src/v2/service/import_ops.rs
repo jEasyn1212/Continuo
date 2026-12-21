@@ -6,7 +6,7 @@ use super::{
         trusted_staging, write_private, Active, Landing, Landings, Pending, PendingImport,
         RepoState, DEFAULT_LAYOUT,
     },
-    Ctx, Prepared, Tx,
+    Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -44,9 +44,9 @@ fn strings(params: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn host(ctx: &Ctx, roots: Vec<PathBuf>) -> HostEnv {
+fn host(env: &ServiceEnv, roots: Vec<PathBuf>) -> HostEnv {
     HostEnv {
-        home: ctx.env.home().to_path_buf(),
+        home: env.home().to_path_buf(),
         env: Default::default(),
         roots,
     }
@@ -57,38 +57,64 @@ fn host(ctx: &Ctx, roots: Vec<PathBuf>) -> HostEnv {
 /// `verify_node` so home itself is never opened as a tree while `.continuo` remains refused.
 pub(super) fn check_scope(env: &super::ServiceEnv, scope: &PathScope) -> Result<()> {
     scope.validate()?;
-    if scope.trees.is_empty() && !scope.files.is_empty() {
-        for rel in &scope.files {
-            let path = rel
-                .split('/')
-                .fold(scope.root.clone(), |p, seg| p.join(seg));
-            env.check_path(&path)?;
-            env.guard().verify_node(&path)?;
-        }
-    } else {
-        checked(env, &scope.root)?;
+    let node = |rel: &str| {
+        rel.split('/')
+            .filter(|seg| !seg.is_empty())
+            .fold(scope.root.clone(), |p, seg| p.join(seg))
+    };
+    if (scope.trees.is_empty() && scope.files.is_empty())
+        || scope.trees.iter().any(|t| t.is_empty())
+    {
+        return checked(env, &scope.root);
+    }
+    // Only the named files and trees are opened, so only they are checked. A scope rooted at
+    // HOME (Codex reads `~/.agents/skills`) never opens the 0.7 directory beside them (D1).
+    for rel in &scope.trees {
+        checked(env, &node(rel))?;
+    }
+    for rel in &scope.files {
+        let path = node(rel);
+        env.check_path(&path)?;
+        env.guard().verify_node(&path)?;
     }
     Ok(())
 }
 
 /// Lexical and physical check of every root before a view opens it.
-fn view(ctx: &Ctx, scopes: &[PathScope], fields: &[FieldRule]) -> Result<HostView> {
+fn view(env: &ServiceEnv, scopes: &[PathScope], fields: &[FieldRule]) -> Result<HostView> {
     for scope in scopes {
-        check_scope(ctx.env, scope)?;
+        check_scope(env, scope)?;
     }
     HostView::open(scopes, fields)
 }
 
 /// The instance of `adapter` whose configuration root is exactly `root`.
-pub(super) fn instance_at(ctx: &Ctx, adapter: &dyn Adapter, root: &PathBuf) -> Result<Instance> {
-    let host = host(ctx, vec![root.clone()]);
-    let scopes = adapter.detect_scope(&host)?;
-    let detect = view(ctx, &scopes, &[])?;
-    AdapterHost::new(ctx.env.home())
-        .detect(adapter, &host, &detect, ctx.env.guard())?
+pub(super) fn instance_at(
+    env: &ServiceEnv,
+    adapter: &dyn Adapter,
+    root: &PathBuf,
+) -> Result<Instance> {
+    instances_at(env, adapter, root)?
         .into_iter()
         .find(|i| &i.home == root)
         .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))
+}
+
+/// Every instance (default and named native profiles) of `adapter` detected at `root`, with
+/// the version the host probed.
+pub(super) fn instances_at(
+    env: &ServiceEnv,
+    adapter: &dyn Adapter,
+    root: &PathBuf,
+) -> Result<Vec<Instance>> {
+    let host = host(env, vec![root.clone()]);
+    let scopes = adapter.detect_scope(&host)?;
+    let detect = view(env, &scopes, &[])?;
+    Ok(AdapterHost::new(env.home())
+        .detect(adapter, &host, &detect, env.guard())?
+        .into_iter()
+        .filter(|i| &i.home == root)
+        .collect())
 }
 
 pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
@@ -98,12 +124,12 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         checked(ctx.env, &root)?;
         roots.push(root);
     }
-    let host = host(ctx, roots);
+    let host = host(ctx.env, roots);
     let mut instances = Vec::new();
     for id in adapter::builtin_ids() {
         let adapter = adapter::builtin(id)?;
         let scopes = adapter.detect_scope(&host)?;
-        let detect = view(ctx, &scopes, &[])?;
+        let detect = view(ctx.env, &scopes, &[])?;
         instances.extend(AdapterHost::new(ctx.env.home()).detect(
             adapter.as_ref(),
             &host,
@@ -139,9 +165,9 @@ impl Source {
         let root = expand_path(ctx.env, text(params, "root").unwrap_or_default())?;
         checked(ctx.env, &root)?;
         let adapter = adapter::builtin(text(params, "agent").unwrap_or_default())?;
-        let instance = instance_at(ctx, adapter.as_ref(), &root)?;
+        let instance = instance_at(ctx.env, adapter.as_ref(), &root)?;
         let scope = adapter.scope(&instance)?;
-        let view = view(ctx, &scope.read, &scope.fields)?;
+        let view = view(ctx.env, &scope.read, &scope.fields)?;
         let staging = trusted_staging(ctx.env, &active.state);
         let parent = staging.head()?;
         let layout = active

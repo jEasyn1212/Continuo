@@ -685,6 +685,28 @@ impl Staging {
             .collect())
     }
 
+    /// The approved inventory of `commit` for `Library::reviewed` (D1): every regular file's
+    /// byte digest and executable bit, read from the commit's blobs, never from a worktree.
+    /// A link or any other node kind makes the inventory unusable (`blocked`).
+    pub fn approved_entries(&self, commit: &str) -> Result<BTreeMap<String, RepoEntry>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let tree = ls_tree(&self.git, &self.dir, &commit)?;
+        if tree.iter().any(|e| !e.regular() || !safe_relative(&e.path)) {
+            return Err(Code::Blocked.err("the approved tree holds a link or a special entry"));
+        }
+        let oids: Vec<&str> = tree.iter().map(|e| e.oid.as_str()).collect();
+        let blobs = read_blobs(&self.git, &self.dir, &oids, MAX_BLOB)?;
+        tree.iter()
+            .map(|e| {
+                let bytes = blobs
+                    .get(&e.oid)
+                    .ok_or_else(|| Code::GitFailed.err("a blob of the approved tree is missing"))?;
+                Ok((e.path.clone(), RepoEntry::of(bytes, e.mode == "100755")))
+            })
+            .collect()
+    }
+
     /// Commit checked out in `worktree`, `None` when it is not a worktree of this repository.
     pub fn worktree_head(&self, worktree: &Path) -> Result<Option<String>> {
         self.require()?;

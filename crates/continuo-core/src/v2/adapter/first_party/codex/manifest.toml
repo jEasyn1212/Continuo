@@ -19,6 +19,9 @@ transform = "marked_block"
 scope = "shared"
 include_persona = false
 import_id = "codex-instructions"
+# A non-empty global AGENTS.override.md replaces AGENTS.md for Codex: pause instead of
+# writing shared instructions nobody reads (samples/README.md).
+shadowed_by = ["AGENTS.override.md"]
 
 [persona]
 file = "{native_profile}.config.toml"

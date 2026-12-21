@@ -90,6 +90,10 @@ pub struct ResolvedOnDemand {
     pub title: String,
     pub body: String,
     pub sha256: String,
+    /// Project globs from the note's `paths` (format 1). Empty means everywhere. An adapter
+    /// without native path scoping degrades to an on-demand hint (B1, §10).
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

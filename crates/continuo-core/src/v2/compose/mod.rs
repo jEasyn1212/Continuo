@@ -141,7 +141,12 @@ pub fn resolve(
             if !scope.emit {
                 continue;
             }
-            if mode == LoadMode::OnDemand && !meta.paths.is_empty() {
+            let paths = if mode == LoadMode::OnDemand {
+                meta.paths.clone()
+            } else {
+                Vec::new()
+            };
+            if !paths.is_empty() {
                 on_demand_paths.insert(id.clone(), meta.paths);
             }
             let title = meta.title.unwrap_or_else(|| id.clone());
@@ -162,6 +167,7 @@ pub fn resolve(
                     sha256,
                     when: when.unwrap_or_default(),
                     path: view.library().root().join(format!("notes/{id}.md")),
+                    paths,
                 }),
             }
         }

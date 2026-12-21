@@ -2,8 +2,29 @@
 //! `Caller`; request parameters never influence it. Only App and an interactive CLI can carry a
 //! `LocalConfirmer`, and the constructors make that structural: Web, MCP, background and
 //! non-interactive CLI callers have no way to attach one.
-use super::confirm::ConfirmationRequest;
+use super::{cancel::Cancel, confirm::ConfirmationRequest};
+use crate::Result;
+use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+/// Secret bytes read on this machine; zeroed on drop.
+pub type Secret = Zeroizing<Vec<u8>>;
+
+/// Secure local input (本机安全输入): passphrases and secret values typed on this machine,
+/// never carried by a request, a confirmation summary, a journal, a log or a response. Only an
+/// interactive host (App dialog, controlling terminal with echo off) implements it, and only a
+/// `LocalConfirmer` can hand it to the service, so Web, MCP, background and batch callers can
+/// never provide one. Supplying input never authorizes anything by itself.
+pub trait LocalInput {
+    /// Ask the person to type back a value shown to them once (a new recovery passphrase).
+    fn retype(&self, displayed_once: &SecretString) -> Result<SecretString>;
+    /// Ask for an existing passphrase.
+    fn passphrase(&self) -> Result<SecretString>;
+    /// Ask for the value of secret `id`.
+    fn value(&self, id: &str) -> Result<Secret>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +72,12 @@ pub enum Decision {
 /// the App. It sees the binding digest, summary and effects, never secret values.
 pub trait LocalConfirmer: Send + Sync {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision;
+
+    /// The secure input channel of the same interactive host, if it has one. `Service::call`
+    /// installs it for the duration of one call.
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        None
+    }
 }
 
 /// Approves exactly one binding digest, e.g. the one the App showed when the person pressed
@@ -78,6 +105,7 @@ pub struct Caller {
     origin: Origin,
     policy: Policy,
     confirmer: Option<Box<dyn LocalConfirmer>>,
+    cancel: Cancel,
 }
 
 impl Caller {
@@ -87,6 +115,7 @@ impl Caller {
             origin: Origin::App,
             policy,
             confirmer: Some(confirmer),
+            cancel: Cancel::new(),
         }
     }
 
@@ -96,6 +125,7 @@ impl Caller {
             origin: Origin::Cli,
             policy,
             confirmer: Some(confirmer),
+            cancel: Cancel::new(),
         }
     }
 
@@ -123,7 +153,23 @@ impl Caller {
             origin,
             policy,
             confirmer: None,
+            cancel: Cancel::new(),
         }
+    }
+
+    /// Attach the interface's cancellation token (MCP `notifications/cancelled`).
+    pub fn with_cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+
+    /// Secure local input of the confirming host. Callers without a confirmer have none.
+    pub fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        self.confirmer.as_ref().and_then(|c| c.local_input())
     }
 
     pub fn origin(&self) -> Origin {

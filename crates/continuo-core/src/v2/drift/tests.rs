@@ -536,6 +536,7 @@ fn on_demand(f: &Fixture, layer: Layer) -> ResolvedOnDemand {
         when: "When asked".into(),
         body: BEFORE.into(),
         sha256: note("desk", BEFORE).sha256,
+        paths: Vec::new(),
         path: f.host.user_home().join("active/notes/desk.md"),
     }
 }

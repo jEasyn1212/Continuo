@@ -155,4 +155,8 @@ pub enum SkipReason {
     /// Recognized but not supported in this milestone.
     Unsupported,
     TooLarge,
+    /// Already a managed fragment or copy of this library (a Continuo block, an owned path).
+    Managed,
+    /// The library already holds the same content (same logical entry and digest).
+    Existing,
 }

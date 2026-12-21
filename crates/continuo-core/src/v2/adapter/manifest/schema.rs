@@ -118,6 +118,10 @@ struct RawInstructions {
     import_id: String,
     #[serde(default)]
     effects: Vec<String>,
+    /// Files that, when present and non-empty, replace `file` for the agent (Codex
+    /// `AGENTS.override.md`). The host pauses the target instead of writing a file nobody reads.
+    #[serde(default)]
+    shadowed_by: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,6 +326,7 @@ pub(super) struct Instructions {
     pub import_id: String,
     pub managed_id: String,
     pub detectors: Vec<Detector>,
+    pub shadowed_by: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +499,9 @@ fn parse_text_transform(field: &str, name: &str, key: Option<&str>) -> Result<Te
 
 fn parse_instructions(raw: RawInstructions) -> Result<Instructions> {
     path_template("instructions.file", &raw.file, false)?;
+    for shadow in &raw.shadowed_by {
+        path_template("instructions.shadowed_by", shadow, false)?;
+    }
     let transform = parse_text_transform("instructions", &raw.transform, raw.key.as_deref())?;
     if !is_id(&raw.scope) {
         return Err(invalid(
@@ -515,6 +523,7 @@ fn parse_instructions(raw: RawInstructions) -> Result<Instructions> {
         import_id: raw.import_id,
         managed_id,
         detectors,
+        shadowed_by: raw.shadowed_by,
     })
 }
 

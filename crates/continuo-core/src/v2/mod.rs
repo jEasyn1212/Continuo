@@ -18,6 +18,7 @@
 //! v2 never opens, writes or reuses `~/.continuo` or `CONTINUO_DATA_DIR`
 //! (`contract::paths::LegacyDirs`). Nothing here touches the 0.7 `Store`.
 pub mod adapter;
+pub mod compose;
 pub mod contract;
 pub mod drift;
 pub mod git;

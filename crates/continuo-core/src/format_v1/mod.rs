@@ -269,6 +269,11 @@ impl<'a> Tree<'a> {
                     continue;
                 }
                 let kind = entry.file_type()?;
+                // Finder metadata is never library content: not listed, read or committed, so
+                // opening the folder does not block rendering (D1, A6 review item 13).
+                if name == ".DS_Store" && kind.is_file() {
+                    continue;
+                }
                 if !dir.is_empty()
                     && matches!(
                         name.to_ascii_lowercase().as_str(),

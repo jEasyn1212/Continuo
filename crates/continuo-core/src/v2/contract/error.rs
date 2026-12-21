@@ -56,10 +56,13 @@ pub enum Code {
     Io,
     /// A contract invariant was broken inside Continuo.
     Internal,
+    /// The interface cancelled the call before it committed anything (MCP
+    /// `notifications/cancelled`, a closed Web request). Nothing was written.
+    Cancelled,
 }
 
 impl Code {
-    pub const ALL: [Code; 25] = [
+    pub const ALL: [Code; 26] = [
         Code::UnknownMethod,
         Code::InvalidParams,
         Code::InputTooLarge,
@@ -85,6 +88,7 @@ impl Code {
         Code::GitFailed,
         Code::Io,
         Code::Internal,
+        Code::Cancelled,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -114,6 +118,7 @@ impl Code {
             Code::GitFailed => "git_failed",
             Code::Io => "io_error",
             Code::Internal => "internal_error",
+            Code::Cancelled => "cancelled",
         }
     }
 

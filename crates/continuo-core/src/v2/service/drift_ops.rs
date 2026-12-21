@@ -1,0 +1,179 @@
+//! `local.status` and `local.reclaim` (B8 drift, wired by D1).
+//!
+//! Drift compares, per managed fragment, the receipt's base, the current native bytes and
+//! what the approved library renders now. Only digests and provenance leave the service.
+//! `local.reclaim` is `Confirm::Always`: the request's action chooses a preview and never
+//! authorizes it; the person confirms the exact binding on this machine, and `commit` rebuilds
+//! the operation under the lock and refuses when it changed.
+use super::{
+    repo_ops::{downcast, text},
+    state::{expand_path, trusted_staging},
+    targets::{self, Approved},
+    Ctx, Prepared, Tx,
+};
+use crate::{
+    v2::{
+        adapter::host::AdapterHost,
+        contract::{error::Code, Confirmation, Instance, ResolvedTarget, TxLock},
+        drift::{Action, Drift, Review},
+        writer::Writer,
+    },
+    Result,
+};
+use serde_json::{json, Value};
+
+/// Everything a `Drift` borrows, owned in one place.
+struct Inputs {
+    approved: Approved,
+    host: AdapterHost,
+    writer: Writer,
+    pairs: Vec<(Instance, ResolvedTarget)>,
+    unavailable: Vec<Value>,
+}
+
+impl Inputs {
+    fn load(ctx: &Ctx) -> Result<Self> {
+        let approved = Approved::load(ctx.env)?;
+        let (pairs, unavailable) = {
+            let view = approved.view()?;
+            let expansion = approved.expansion(ctx.env, &view)?;
+            let (resolved, failed) = targets::resolve_all(ctx.env, &approved, &view, &expansion);
+            (
+                resolved
+                    .into_iter()
+                    .map(|r| (r.instance, r.target))
+                    .collect::<Vec<_>>(),
+                failed
+                    .into_iter()
+                    .map(|(id, e)| json!({"target": id, "error": {"code": e.code, "message": e.message}}))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        Ok(Self {
+            host: AdapterHost::new(ctx.env.home()),
+            writer: Writer::new(ctx.env.paths()),
+            approved,
+            pairs,
+            unavailable,
+        })
+    }
+
+    fn with<T>(
+        &self,
+        ctx: &Ctx,
+        lock: &TxLock,
+        call: impl FnOnce(&Drift<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let staging = trusted_staging(ctx.env, &self.approved.active.state);
+        let drift = Drift {
+            host: &self.host,
+            writer: &self.writer,
+            staging: &staging,
+            targets: &self.pairs,
+            lock,
+        };
+        call(&drift)
+    }
+}
+
+/// Per-target state of the selected layout: each managed fragment's status, candidates and the
+/// actions that would resolve it. Takes the transaction lock briefly to read the receipts.
+pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
+    let inputs = Inputs::load(ctx)?;
+    let lock = ctx.env.lock()?;
+    let mut rows = Vec::new();
+    for (_, target) in &inputs.pairs {
+        let reviews = inputs.with(ctx, &lock, |d| d.inspect(&target.id))?;
+        rows.push(json!({"target": target.id, "agent": target.agent, "regions": reviews}));
+    }
+    Ok(json!({"targets": rows, "unavailable": inputs.unavailable}))
+}
+
+struct ReclaimPlan {
+    review: Review,
+    action: Action,
+}
+
+fn action(params: &Value) -> Result<Action> {
+    match text(params, "action") {
+        Some("reclaim") => Ok(Action::Reclaim),
+        Some("restore") => Ok(Action::Restore),
+        Some("unmanage") => Ok(Action::Unmanage),
+        _ => Err(Code::InvalidParams.err("action must be reclaim, restore or unmanage")),
+    }
+}
+
+/// The one review the request addresses: target, native path and, when the file holds several
+/// managed fragments, the locator. Ambiguity is refused, never guessed.
+fn addressed(ctx: &Ctx, drift: &Drift<'_>, params: &Value) -> Result<Review> {
+    let target =
+        text(params, "target").ok_or_else(|| Code::InvalidParams.err("target is required"))?;
+    let path = expand_path(
+        ctx.env,
+        text(params, "path").ok_or_else(|| Code::InvalidParams.err("path is required"))?,
+    )?;
+    let locator = text(params, "locator");
+    let matches: Vec<Review> = drift
+        .inspect(target)?
+        .into_iter()
+        .filter(|r| r.region.path == path)
+        .filter(|r| locator.is_none_or(|l| r.region.locator.as_deref() == Some(l)))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().expect("one")),
+        0 => Err(Code::NotFound.err("no managed fragment of that target at that path")),
+        _ => Err(Code::InvalidParams
+            .err("that file holds several managed fragments; pass locator")
+            .details(
+                json!({"locators": matches.iter().map(|r| &r.region.locator).collect::<Vec<_>>()}),
+            )),
+    }
+}
+
+pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let inputs = Inputs::load(ctx)?;
+    let own;
+    let lock = match ctx.lock {
+        Some(lock) => lock,
+        None => {
+            own = ctx.env.lock()?;
+            &own
+        }
+    };
+    let action = action(params)?;
+    let preview = inputs.with(ctx, lock, |drift| {
+        let review = addressed(ctx, drift, params)?;
+        drift.prepare(&review, action)
+    })?;
+    Ok(Prepared {
+        binding: preview.binding,
+        effects: preview.effects,
+        summary: preview.summary,
+        state: Box::new(ReclaimPlan {
+            review: preview.review,
+            action: preview.action,
+        }),
+    })
+}
+
+pub(super) fn reclaim_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    prepared: Prepared,
+    confirmation: Option<Confirmation>,
+) -> Result<Value> {
+    let confirmation = confirmation
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("a reclaim is always confirmed locally"))?;
+    let plan: ReclaimPlan = downcast(prepared)?;
+    let inputs = Inputs::load(ctx)?;
+    let resolution = inputs.with(ctx, &tx.lock, |drift| {
+        drift.apply(&plan.review, plan.action, &confirmation)
+    })?;
+    Ok(json!({
+        "action": plan.action,
+        "target": plan.review.region.target,
+        "commit": resolution.commit,
+        "receipt": resolution.receipt.as_ref().map(|r| &r.id),
+        "next": "a library commit from a reclaim takes effect after review (C4); nothing was pushed",
+    }))
+}

@@ -163,6 +163,8 @@ fn catalog_is_complete_and_consistent() {
         "adapter.trust",
         "local.takeover",
         "local.takeover_revert",
+        // D1: resolving a hand edit is always confirmed on this machine (B8).
+        "local.reclaim",
     ];
     for op in ops {
         assert!(OWNERS.contains(&op.owner), "{} owner", op.method);

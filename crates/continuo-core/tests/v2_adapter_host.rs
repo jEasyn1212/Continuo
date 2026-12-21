@@ -1089,6 +1089,7 @@ fn planner_requires_confirmation_when_persona_item_expands_readers_and_merges_mc
         title: "Captions".into(),
         body: "Caption guide.\n".into(),
         sha256: "c".repeat(64),
+        paths: Vec::new(),
     });
     // Work-only MCP server written into Codex's shared config.toml -> expands visibility to personal!
     t_work.mcp.push(ResolvedMcp {

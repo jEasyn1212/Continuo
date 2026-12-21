@@ -4,6 +4,7 @@ pub mod adapter;
 pub mod api;
 pub(crate) mod b64;
 pub mod caller;
+pub mod cancel;
 pub mod catalog;
 pub mod confirm;
 pub mod effects;
@@ -20,7 +21,10 @@ pub mod view;
 pub use adapter::{
     Adapter, AdapterInfo, Capabilities, Capability, HostEnv, Instance, InstanceScope, Resource,
 };
-pub use caller::{ApprovedBinding, Caller, Decision, LocalConfirmer, Origin, Policy};
+pub use caller::{
+    ApprovedBinding, Caller, Decision, LocalConfirmer, LocalInput, Origin, Policy, Secret,
+};
+pub use cancel::Cancel;
 pub use catalog::{catalog, operation, Access, Confirm, Operation};
 pub use confirm::{authorize, Confirmation, ConfirmationBinding, ConfirmationRequest};
 pub use effects::{Effect, EffectKind, Effects, Tier};

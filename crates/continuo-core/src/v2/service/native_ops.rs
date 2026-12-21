@@ -2,14 +2,17 @@
 //! its adapter, materialize it against current bytes, and hand the exact change set to the
 //! writer. The writer and the lock both come from `ServiceEnv::paths()`.
 use super::{
-    import_ops::{check_scope, instance_at},
+    import_ops::check_scope,
     repo_ops::{downcast, text},
-    state::{active, batch_one_gate, checked, reviewed_head, trusted_staging, Landing, Landings},
-    Ctx, Prepared, Tx,
+    state::{active, batch_one_gate, trusted_staging},
+    targets, Ctx, Prepared, Tx,
 };
 use crate::{
     v2::{
-        adapter::{self, host::HostView, transforms},
+        adapter::{
+            host::{AdapterHost, HostView},
+            transforms,
+        },
         contract::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
             digest_json,
@@ -19,7 +22,8 @@ use crate::{
             Changeset, Confirmation, ConfirmationBinding, Effects, Fragment, NodeState, Ownership,
             Receipt, Recovery, ResolvedTarget, ScopedView,
         },
-        layout::single,
+        drift::Drift,
+        secrets::grants,
         writer::Writer,
     },
     Result,
@@ -58,85 +62,46 @@ fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
     Ok(())
 }
 
-/// Library files the plan reads must be exactly the reviewed commit's (bytes and executable
-/// bit); a hand edit, an untracked file or a missing file in the active worktree is `blocked`.
-fn require_reviewed(
-    ctx: &Ctx,
-    state: &super::state::RepoState,
-    head: &str,
-    paths: Vec<String>,
-) -> Result<()> {
-    let differ = trusted_staging(ctx.env, state).unreviewed(&state.repo, head, &paths)?;
-    if differ.is_empty() {
-        return Ok(());
-    }
-    Err(Code::Blocked
-        .err("the active worktree has changes that were never reviewed; nothing is rendered")
-        .details(json!({"paths": differ})))
+/// The addressed target of the selected layout, from reviewed library bytes only and checked
+/// against this machine's choices (see `targets`).
+fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<targets::Resolved> {
+    let approved = targets::Approved::load(ctx.env)?;
+    let view = approved.view()?;
+    let expansion = approved.expansion(ctx.env, &view)?;
+    let id = targets::pick(&expansion, text(params, "target"))?;
+    targets::resolve(ctx.env, &approved, &view, &expansion, &id)
 }
 
-/// The selected layout's only target, from reviewed library bytes only, and checked against
-/// this machine's choices: paused targets, unsupported local overrides and approved roots.
-fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<ResolvedTarget> {
-    let env = ctx.env;
-    let active = active(env)?;
-    let local = active.local.as_ref().ok_or_else(|| {
-        Code::NotFound.err("no layout is selected on this machine yet; import first")
-    })?;
-    if local.unsupported {
-        return Err(Code::Blocked
-            .err("local.toml uses a setting this release cannot honour yet; nothing is rendered"));
-    }
-    let head = reviewed_head(env, &active.state)?;
-    let library = &active.library;
-    require_reviewed(
-        ctx,
-        &active.state,
-        &head,
-        vec![
-            "continuo.toml".into(),
-            format!("layouts/{}.toml", local.layout),
-            format!("sets/{}.toml", library.common()),
-        ],
-    )?;
-    // The common set is reviewed now, so its references name the notes to check before any
-    // note is read for rendering.
-    let common = library
-        .set(library.common())?
-        .ok_or_else(|| Code::InvalidFormat.err("missing common set"))?;
-    let notes = common
-        .always
-        .iter()
-        .flat_map(|id| [format!("notes/{id}.md"), format!("notes/{id}.md.age")])
-        .collect();
-    require_reviewed(ctx, &active.state, &head, notes)?;
-    let target = single::resolve(library, &local.layout, env.home(), &local.vars)?;
-    if text(params, "target").is_some_and(|t| t != target.id) {
-        return Err(Code::NotFound.err("the selected layout has no such target"));
-    }
-    if local.disabled.iter().any(|d| *d != target.id) {
-        return Err(
-            Code::InvalidFormat.err("local.toml: unknown target (not in the selected layout)")
-        );
-    }
-    if local.disabled.contains(&target.id) {
-        return Err(Code::Blocked.err(
-            "this target is paused on this machine (local.toml disabled); nothing is written",
-        ));
-    }
-    checked(env, &target.home)?;
-    let landing = Landing {
-        layout: target.layout.clone(),
-        id: target.id.clone(),
-        agent: target.agent.clone(),
-        home: target.home.clone(),
+/// B8: a fragment or copy the person unmanaged on this machine stays out of every plan until
+/// rollback or a new approved takeover. Reads the writer's receipts under the transaction lock
+/// (the service's during the second `prepare`, a short one of its own otherwise).
+fn exclude_unmanaged(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    plan: &mut crate::v2::contract::Plan,
+) -> Result<()> {
+    let own;
+    let lock = match ctx.lock {
+        Some(lock) => lock,
+        None => {
+            own = ctx.env.lock()?;
+            &own
+        }
     };
-    if !Landings::load(env, &active.state)?.approves(&landing) {
-        return Err(Code::Blocked.err(
-            "the target's configuration root was never approved on this machine; import from it first",
-        ));
-    }
-    Ok(target)
+    let state = active(ctx.env)?.state;
+    let host = AdapterHost::new(ctx.env.home());
+    let writer = writer(ctx);
+    let staging = trusted_staging(ctx.env, &state);
+    let pairs = [(resolved.instance.clone(), resolved.target.clone())];
+    let drift = Drift {
+        host: &host,
+        writer: &writer,
+        staging: &staging,
+        targets: &pairs,
+        lock,
+    };
+    let mut copies = resolved.target.skills.clone();
+    drift.exclude_unmanaged(plan, &mut copies)
 }
 
 /// Every file the plan would write must still be readable by the next plan (the same limit as
@@ -186,10 +151,13 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
-    let target = reviewed_target(ctx, params)?;
-    let adapter = adapter::builtin(&target.agent)?;
-    let instance = instance_at(ctx, adapter.as_ref(), &target.home)?;
-    let plan = adapter.render(&instance, &target)?;
+    let resolved = reviewed_target(ctx, params)?;
+    // B3: the host filters target options and swaps secret references for handles before the
+    // adapter sees anything, and refuses operations outside the declared write scope.
+    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &resolved.target)?;
+    let mut plan = rendered.plan;
+    exclude_unmanaged(ctx, &resolved, &mut plan)?;
+    let target = resolved.target;
     if plan.blocked() {
         let items: Vec<_> = plan
             .degradations
@@ -201,7 +169,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             .err("the plan contains a blocked item; nothing will be written")
             .details(serde_json::json!({"blocked": items})));
     }
-    let scope = adapter.scope(&instance)?;
+    let scope = rendered.scope;
     for s in &scope.write {
         check_scope(env, s)?;
     }
@@ -356,7 +324,9 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         None => latest_rollbackable(&writer.receipts()?, target)?,
     };
-    let changes = writer.rollback_plan(&id)?;
+    // C3: a rollback never brings back an old native secret value; connections whose grant
+    // changed are rebuilt from the verified earlier source, or the rollback pauses.
+    let changes = grants::rollback_plan(ctx.env, &id)?;
     check_nodes(ctx, &changes)?;
     let owned = writer.ownership()?;
     if changes.is_noop() && !changes.ownership_changed(&owned) {

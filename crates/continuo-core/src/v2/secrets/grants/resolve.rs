@@ -264,17 +264,11 @@ impl Batch {
             device.backend,
         ))?;
         for target in expansion.ready().filter_map(|l| l.ready()) {
-            let mut resolved =
-                compose::resolve(&view, target.clone(), None, &expansion.vars)?.target;
+            // Composition already narrows `x` to the selected agent's flat options (B5), the
+            // only members B3's codec accepts.
+            let resolved = compose::resolve(&view, target.clone(), None, &expansion.vars)?.target;
             if resolved.mcp.is_empty() {
                 continue;
-            }
-            // Composition keeps the agent namespace. B3's codec accepts
-            // only the selected agent's validated extension members.
-            for m in &mut resolved.mcp {
-                if let Some(x) = m.fields.get_mut("x") {
-                    *x = x.get(&target.agent).cloned().unwrap_or_else(|| json!({}));
-                }
             }
             let AdapterStatus::Available(adapter) = host.adapters.resolve(&resolved.agent) else {
                 continue;

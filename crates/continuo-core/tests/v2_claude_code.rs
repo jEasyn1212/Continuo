@@ -155,6 +155,7 @@ fn two_roots_claude_md_shared_symlink_skills_and_on_demand_notes() {
         title: "Palette".into(),
         body: "Use archival ink tones.\n".into(),
         sha256: sha256_hex(b"Use archival ink tones.\n"),
+        paths: Vec::new(),
     };
     let captions_od = ResolvedOnDemand {
         id: "captions".into(),
@@ -164,6 +165,7 @@ fn two_roots_claude_md_shared_symlink_skills_and_on_demand_notes() {
         title: "Captions".into(),
         body: "Keep captions under 20 words.\n".into(),
         sha256: sha256_hex(b"Keep captions under 20 words.\n"),
+        paths: Vec::new(),
     };
 
     let mut t_work = target("claude-work", &work_root);

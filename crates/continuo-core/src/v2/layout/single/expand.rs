@@ -92,6 +92,12 @@ pub struct Landing {
     pub status: Status,
     /// The empty binding. `None` only when the root could not be expanded.
     pub target: Option<ResolvedTarget>,
+    /// The install mode someone chose explicitly (machine, binding or layout); `None` when
+    /// nobody did. `target.install` falls back to `symlink`; the service asks the adapter
+    /// host instead (`AdapterHost::skill_install`), so a manifest that prefers copies gets
+    /// them (B6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_install: Option<SkillInstall>,
 }
 
 impl Landing {
@@ -217,7 +223,10 @@ pub fn expand_layout(
     let mut landings = Vec::new();
     let mut roots = BTreeSet::new();
     for binding in &spec.targets {
-        let install = |id: &str| {
+        // The explicit choice, if any: this machine, the binding, the layout's per-agent value,
+        // the layout default. `None` lets the adapter's manifest pick (D1 calls
+        // `AdapterHost::skill_install` with it before rendering).
+        let requested = |id: &str| {
             selection
                 .install
                 .get(id)
@@ -225,8 +234,8 @@ pub fn expand_layout(
                 .or(binding.install.as_ref().map(mode))
                 .or(per_agent.and_then(|m| m.get(&binding.agent)).map(mode))
                 .or(defaults.and_then(|s| s.install.as_ref()).map(mode))
-                .unwrap_or(SkillInstall::Symlink)
         };
+        let install = |id: &str| requested(id).unwrap_or(SkillInstall::Symlink);
         let root_dir = expand_path(&binding.home, home, &spec.vars, &selection.vars, true);
         // Options are the binding's, shared by every landing it expands to.
         let options = options(binding, rules);
@@ -313,6 +322,7 @@ pub fn expand_layout(
                 }
             };
             landings.push(Landing {
+                requested_install: requested(&id),
                 id,
                 binding: binding.id.clone(),
                 agent: binding.agent.clone(),

@@ -331,6 +331,12 @@ impl Reviewed<'_> {
         self.library
     }
 
+    /// Repository paths of the approved inventory (B2), in order. (`paths(kind, id)` is the
+    /// private membership helper of one entry.)
+    pub fn approved_paths(&self) -> impl Iterator<Item = &str> + '_ {
+        self.entries.keys().map(String::as_str)
+    }
+
     pub fn recheck(&self) -> Result<()> {
         if !format_v1::inventory(&self.library.root)?
             .iter()

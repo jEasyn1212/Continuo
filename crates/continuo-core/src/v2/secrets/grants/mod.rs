@@ -6,6 +6,7 @@ use super::{
     publish::Vault,
     LIST, MANIFEST,
 };
+use crate::v2::compose;
 use crate::{
     v2::{
         adapter::{
@@ -40,10 +41,6 @@ use std::{
     rc::Rc,
 };
 
-// D1 replaces this private path with use crate::v2::compose.
-#[allow(dead_code)]
-#[path = "../../compose/mod.rs"]
-mod compose;
 mod destination;
 mod ledger;
 mod publication;

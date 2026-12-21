@@ -1,7 +1,6 @@
 #![cfg(unix)]
-use continuo_core::{format_v1, v2, Result};
-#[path = "../src/v2/compose/mod.rs"]
-mod compose;
+use continuo_core::v2::compose;
+use continuo_core::{v2, Result};
 use std::{
     collections::BTreeMap,
     fs,

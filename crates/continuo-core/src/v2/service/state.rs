@@ -10,6 +10,7 @@ use crate::{
     v2::{
         contract::{error::Code, is_id, sha256_hex, Effects, RepoChangeset},
         git::{control::Git, publish::Staging, scan::Host},
+        layout::single::Selection,
         library::Library,
     },
     Result,
@@ -535,16 +536,17 @@ pub(super) fn pending_import(
     })
 }
 
-/// What the batch-1 handlers use from `local.toml`.
+/// What the handlers use from `local.toml`.
 #[derive(Debug, Clone)]
 pub(super) struct LocalChoice {
     pub layout: String,
-    pub vars: BTreeMap<String, String>,
-    /// Targets paused on this machine.
-    pub disabled: Vec<String>,
-    /// A local override this release cannot honour yet (`set_override`, per-target skills,
-    /// merge drivers, projects, trusted adapters, `auto_apply = "text"`). Planning stops on it
-    /// instead of ignoring it.
+    /// The machine's choices as B2 expands them: layout, variables, paused targets, persona
+    /// overrides and per-target install modes (D1 replaced the batch-1 subset with this).
+    pub selection: Selection,
+    /// The file as read, for `select_in_local` (comments and order kept byte for byte).
+    pub text: String,
+    /// A local setting this release cannot honour yet (merge drivers, projects, trusted
+    /// adapters, `auto_apply = "text"`). Planning stops on it instead of ignoring it.
     pub unsupported: bool,
 }
 
@@ -587,16 +589,14 @@ pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
                     "local.toml names another repository or device than this machine trusts",
                 ));
             }
-            let unsupported = !local.set_override.is_empty()
-                || !local.skills.per_target.is_empty()
-                || local.merge_drivers.is_some()
+            let unsupported = local.merge_drivers.is_some()
                 || local.projects.is_some()
                 || local.trusted_adapters.is_some()
                 || local.auto_apply.as_deref() == Some("text");
             Some(LocalChoice {
-                layout: local.layout,
-                vars: local.vars,
-                disabled: local.disabled,
+                layout: local.layout.clone(),
+                selection: Selection::from_local(&local)?,
+                text,
                 unsupported,
             })
         }

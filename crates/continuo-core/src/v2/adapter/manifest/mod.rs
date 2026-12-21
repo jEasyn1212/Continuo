@@ -155,6 +155,20 @@ impl DeclarativeAdapter {
         self
     }
 
+    /// Absolute paths of the files that shadow this instance's instruction file
+    /// (`instructions.shadowed_by`). The host checks them before writing (D1, B5).
+    pub fn shadowing_files(&self, instance: &Instance) -> Result<Vec<PathBuf>> {
+        let (body, _) = self.effective(instance.version.as_deref());
+        let profile = instance.native_profile.as_deref();
+        let mut out = Vec::new();
+        for template in &body.instructions.shadowed_by {
+            if let Some((root, rel)) = self.resolve_template(template, &instance.home, profile)? {
+                out.push(rel.split('/').fold(root, |p, seg| p.join(seg)));
+            }
+        }
+        Ok(out)
+    }
+
     /// Validate a `targets.x.<agent>` map against this manifest's `[x.target]` schema.
     pub fn validate_target_extension(
         &self,
