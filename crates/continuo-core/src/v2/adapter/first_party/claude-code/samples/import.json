@@ -1,0 +1,16 @@
+[
+  {
+    "id": "claude-code-instructions",
+    "class": "external",
+    "column": "common",
+    "locator": null,
+    "markdown": "# Lantern workshop\n\nPrefer short answers.\nKeep the glossary in sync with `docs/terms.md`.\n\n\n## Local notes\n\nLine without a trailing newline stays exactly as it is."
+  },
+  {
+    "id": "claude-code-instructions-managed",
+    "class": "managed",
+    "column": "common",
+    "locator": "<!-- continuo:start -->",
+    "markdown": "<!-- continuo:note old-rule -->\nAn older rule written by Continuo.\n"
+  }
+]
