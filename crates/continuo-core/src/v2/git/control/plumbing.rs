@@ -141,7 +141,8 @@ fn parse_batch(out: &[u8], oids: &[&str], blobs: &mut BTreeMap<String, Vec<u8>>)
 /// Relative, `/`-separated, no empty, `.` or `..` segment, no backslash or control character,
 /// no `.git` segment. Anything else is never written to disk by `export_tree`.
 pub(crate) fn safe_relative(path: &str) -> bool {
-    !path.is_empty()
+    crate::format_v1::nfc(path) == path
+        && !path.is_empty()
         && !path.contains('\\')
         && !path.chars().any(char::is_control)
         && path
@@ -159,7 +160,67 @@ pub(crate) fn export_tree(
     dir: &Path,
     max: u64,
 ) -> Result<Vec<Entry>> {
-    let entries = ls_tree(git, repo, commit)?;
+    export_entries(git, repo, ls_tree(git, repo, commit)?, dir, max)
+}
+
+/// Project legacy skill paths in memory only. File contents, modes and even
+/// the number of entries are invariant. A twin receives a deterministic
+/// distinct name, never whichever bytes a filesystem happened to keep.
+pub(crate) fn project_paths(entries: &mut [Entry]) -> Result<BTreeMap<String, String>> {
+    let mut mapping = BTreeMap::new();
+    let mut names = std::collections::BTreeSet::new();
+    let rejected = || Code::ScanRejected.err("unsafe or colliding repository path");
+    for e in entries.iter() {
+        if !names.insert(e.path.to_lowercase()) {
+            return Err(rejected());
+        }
+    }
+    for e in entries.iter_mut() {
+        let canonical = crate::format_v1::nfc(&e.path);
+        if canonical == e.path {
+            continue;
+        }
+        if !e.regular() || !canonical.starts_with("skills/") || !safe_relative(&canonical) {
+            return Err(rejected());
+        }
+        let mut name = canonical.into_owned();
+        if !names.insert(name.to_lowercase()) {
+            let hash = crate::v2::contract::sha256_hex(e.path.as_bytes());
+            let leaf = name.rsplit('/').next().unwrap_or_default();
+            let end = leaf
+                .rfind('.')
+                .map_or(name.len(), |p| name.len() - leaf.len() + p);
+            name.insert_str(end, &format!("-recovered-{}", &hash[..12]));
+            if !names.insert(name.to_lowercase()) {
+                return Err(rejected());
+            }
+        }
+        mapping.insert(std::mem::replace(&mut e.path, name.clone()), name);
+    }
+    Ok(mapping)
+}
+
+pub(crate) fn export_entries(
+    git: &Git,
+    repo: &Path,
+    entries: Vec<Entry>,
+    dir: &Path,
+    max: u64,
+) -> Result<Vec<Entry>> {
+    // Do not let APFS collapse distinct Git entries before the scanner sees them.
+    let mut seen = BTreeMap::new();
+    for e in &entries {
+        if crate::format_v1::nfc(&e.path) != e.path {
+            return Err(Code::ScanRejected.err("non-NFC repository path").details(serde_json::json!({"reason":"non_nfc","next":"sync.repair","action":"normalize_paths"})));
+        }
+        for path in Path::new(&e.path).ancestors() {
+            let key = path.to_string_lossy().to_lowercase();
+            let value = (path, path == Path::new(&e.path));
+            if seen.insert(key, value).is_some_and(|prior| prior != value) {
+                return Err(Code::ScanRejected.err("colliding repository paths"));
+            }
+        }
+    }
     let (regular, skipped): (Vec<Entry>, Vec<Entry>) = entries
         .into_iter()
         .partition(|e| e.regular() && safe_relative(&e.path));

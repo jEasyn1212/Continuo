@@ -15,7 +15,8 @@ fn names<'a>(paths: impl Iterator<Item = &'a String>) -> Result<()> {
     for path in paths {
         let mut prefix = String::new();
         for component in path.split('/') {
-            if component.is_empty()
+            if crate::format_v1::nfc(component) != component
+                || component.is_empty()
                 || component == "."
                 || component == ".."
                 || component.eq_ignore_ascii_case(".git")
@@ -136,4 +137,13 @@ pub fn preview(first: bool) -> &'static str {
     } else {
         HISTORY_WARNING
     }
+}
+
+#[test]
+fn archive_paths_have_one_canonical_spelling() {
+    let canonical = "dir/café.md".to_string();
+    let alias = "dir/cafe\u{301}.md".to_string();
+    assert!(names([&canonical].into_iter()).is_ok());
+    assert!(names([&alias].into_iter()).is_err());
+    assert!(names([&canonical, &alias].into_iter()).is_err());
 }

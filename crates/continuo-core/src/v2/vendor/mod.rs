@@ -422,6 +422,7 @@ fn check_names<'a>(paths: impl Iterator<Item = &'a String>) -> Result<()> {
     let mut directories = Names::new();
     for path in paths {
         if !relative(path)
+            || crate::format_v1::nfc(path) != path.as_str()
             || directories.contains(&path.to_lowercase())
             || !names.insert(path.to_lowercase())
         {

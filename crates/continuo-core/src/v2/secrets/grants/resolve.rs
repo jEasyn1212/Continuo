@@ -59,6 +59,7 @@ struct Item {
 
 pub(super) struct Batch {
     pub routes: Vec<Route>,
+    pub effective: effective::Loaded,
     pub head: String,
     pub generation: u64,
     staging: Staging,
@@ -73,6 +74,7 @@ pub(super) struct Batch {
 }
 pub(super) struct Route {
     pub server: String,
+    pub active: bool,
     program: Program,
     pub pointer: String,
     pub target: String,
@@ -131,7 +133,7 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
         let meta = std::fs::symlink_metadata(path)?;
         if !meta.is_file() || meta.mode() & 0o7111 != 0 || meta.uid() != unsafe { libc::geteuid() }
         {
-            return Err(pending());
+            return Err(reason("native_mode"));
         }
         Ok(Some(NodeState::file_mode(bytes.to_vec(), meta.mode())))
     }
@@ -237,6 +239,8 @@ impl Batch {
         }
         let mut result = Self {
             routes: vec![],
+            effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
+                .map_err(|_| reason("effective_ledger"))?,
             staging,
             remote: anchor.remote,
             inventory: entries,
@@ -249,7 +253,9 @@ impl Batch {
             inputs: digest_json(&local)?,
             ciphers,
         };
-        let view = library.reviewed(&result.inventory)?;
+        let view = library
+            .reviewed(&result.inventory)
+            .map_err(|_| reason("worktree_dirty"))?;
         let selection = single::Selection::from_local(&cfg)?;
         let rules = single::Rules {
             options: Some(options),
@@ -270,10 +276,14 @@ impl Batch {
             &approval.public,
             device.backend,
         ))?;
-        for target in expansion.ready().filter_map(|l| l.ready()) {
+        for landing in expansion.ready() {
+            let Some(target) = landing.ready() else {
+                continue;
+            };
             // Composition already narrows `x` to the selected agent's flat options (B5), the
             // only members B3's codec accepts.
-            let resolved = compose::resolve(&view, target.clone(), None, &expansion.vars)?.target;
+            let mut resolved =
+                compose::resolve(&view, target.clone(), None, &expansion.vars)?.target;
             if resolved.mcp.is_empty() {
                 continue;
             }
@@ -290,18 +300,31 @@ impl Batch {
             let Some(codec) = adapter.mcp_codec(instance.version.as_deref()) else {
                 continue;
             };
+            resolved.install = host
+                .adapters
+                .skill_install(&instance, landing.requested_install)
+                .map_err(|_| reason("plan_blocked"))?;
             let mut parsed = BTreeMap::new();
             for m in &resolved.mcp {
                 if !mcp_codec::find_secret_handles(&m.fields).is_empty() {
                     parsed.insert(&m.id, destination::parse(m)?);
                 }
             }
-            let rendered = host.adapters.render(&instance, &resolved)?;
+            // C3 writes exactly one structured member. Do not plan unrelated
+            // instruction blocks, copies or links when releasing a secret.
+            let mut connections = resolved.clone();
+            connections.always.clear();
+            connections.on_demand.clear();
+            connections.skills.clear();
+            let rendered = host
+                .adapters
+                .render(&instance, &connections)
+                .map_err(|_| reason("plan_blocked"))?;
             if rendered.plan.blocked()
                 || !rendered.secrets.is_empty()
                 || rendered.instance.read_only
             {
-                return Err(pending());
+                return Err(reason("plan_blocked"));
             }
             for m in &resolved.mcp {
                 let pointer = codec.server_pointer(&m.id);
@@ -417,16 +440,33 @@ impl Batch {
         if !final_entry.unsupported.is_empty() {
             return Err(pending());
         }
-        let before = native(env, path)?;
-        let current = transforms::fragment_sha256(&op.op, before.as_ref())?;
+        let before = native(env, path).map_err(|_| reason("native_mode"))?;
+        let current = transforms::fragment_sha256(&op.op, before.as_ref())
+            .map_err(|_| reason("native_format"))?;
         let owners = owned.get(path).cloned().unwrap_or_default();
         let owner = owners.iter().find(|f| f.locator.as_ref() == Some(pointer));
-        if current.is_some() && before.as_ref().and_then(NodeState::mode) != Some(0o600)
-            || owner.and_then(|f| f.sha256.as_ref()) != current.as_ref()
+        if owner.and_then(|f| f.sha256.as_ref()) != current.as_ref()
             || owner.is_some_and(|f| f.readers != [target.id.as_str()])
         {
-            return Err(pending());
+            return Err(reason("native_changed"));
         }
+        let key = EntryKey::new(&target.id, EntrySlot::Mcp, &m.id);
+        let live = &self.effective.ledger;
+        let active = if let Some(landing) = live.landings.get(&target.id) {
+            let instance = Instance {
+                agent: target.agent.clone(),
+                home: target.home.clone(),
+                native_profile: target.native_profile.clone(),
+                version: None,
+                read_only: false,
+            };
+            live.state(&key) == effective::State::Effective
+                && effective::identity(&landing.instance, &landing.target)?
+                    == effective::identity(&instance, target)?
+                && landing.target.mcp.iter().any(|old| old == m)
+        } else {
+            false
+        };
         // Detect a changed-then-reverted Git destination even if no process
         // was running while the intermediate version was current.
         let mcp_path = format!("mcp/{}.toml", m.id);
@@ -480,6 +520,7 @@ impl Batch {
             touch,
         ))?;
         Ok(Route {
+            active,
             program,
             target: target.id.clone(),
             server: m.id.clone(),
@@ -504,9 +545,23 @@ impl Batch {
             .enumerate()
             .filter(|(_, r)| r.target == target)
             .flat_map(|(i, r)| r.slots.iter().filter(move |s| s.id == id).map(move |_| i));
-        let i = found.next().ok_or_else(pending)?;
+        let i = found.next().ok_or_else(|| reason("no_route"))?;
         if found.next().is_some() {
-            return Err(pending());
+            return Err(reason("ambiguous_route"));
+        }
+        let route = &self.routes[i];
+        if !route.active {
+            let key = EntryKey::new(target, EntrySlot::Mcp, &route.server);
+            let (code, next) = if self.effective.ledger.held(&key).is_some() {
+                ("held", "sync.decide")
+            } else if self.effective.ledger.pin(&key).is_some() {
+                ("pinned", "sync.unpin")
+            } else {
+                ("not_effective", "sync.run")
+            };
+            return Err(Code::Blocked
+                .err(WAIT)
+                .details(json!({"reason":code,"item":key.to_string(),"next":next})));
         }
         Ok(i)
     }

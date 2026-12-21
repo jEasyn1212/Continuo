@@ -17,7 +17,9 @@ use crate::{
         },
         git::{
             control::safe_relative,
-            publish::{local_remote_path, Drafts, RemotePlan, Repair, RepairPlan, Staging},
+            publish::{
+                local_remote_path, Drafts, PathRepair, RemotePlan, Repair, RepairPlan, Staging,
+            },
         },
         secrets::publish::review_join,
     },
@@ -219,6 +221,32 @@ pub(super) fn remote_commit(
 pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let record = state(ctx)?;
     let s = trusted_staging(ctx.env, &record);
+    if text(params, "action") == Some("normalize_paths") {
+        let plan = locked(ctx, |lock| {
+            s.path_repair_plan(lock, &record.repo, &record.repo_id)
+        })?;
+        let mut summary = vec![format!(
+            "核对远端 {}，保留两种拼法的全部内容和执行位，以后继提交修复路径，不改写历史",
+            plan.binding.target_version
+        )];
+        if plan.current {
+            summary.push(format!(
+                "本机已检出旧路径。复核后将旧工作树完整保留在 {}，在原位检出更正提交",
+                plan.backup.display()
+            ));
+        }
+        summary.extend(
+            plan.names
+                .iter()
+                .map(|(a, b)| format!("{} → {}", a.escape_debug(), b.escape_debug())),
+        );
+        return Ok(Prepared {
+            binding: plan.binding.clone(),
+            summary,
+            effects: Effects::none(),
+            state: Box::new(plan),
+        });
+    }
     let action = match text(params, "action") {
         Some("abandon") => Repair::Abandon,
         Some("resume_import") => Repair::ResumeImport,
@@ -249,6 +277,14 @@ pub(super) fn repair_commit(
     p: Prepared,
     proof: Option<Confirmation>,
 ) -> Result<Value> {
+    if p.state.is::<PathRepair>() {
+        let plan: PathRepair = downcast(p)?;
+        let s = trusted_staging(ctx.env, &state(ctx)?);
+        let commit = s.normalize_paths(&tx.lock, &plan, &proof.ok_or_else(missing)?)?;
+        return Ok(
+            json!({"commit":commit,"active_changed":plan.current,"backup":plan.current.then_some(plan.backup),"normalized":plan.names.len(),"next":"sync.run"}),
+        );
+    }
     let plan: RepairPlan = downcast(p)?;
     let s = trusted_staging(ctx.env, &state(ctx)?);
     let commit = s.repair(&tx.lock, &plan, &proof.ok_or_else(missing)?)?;

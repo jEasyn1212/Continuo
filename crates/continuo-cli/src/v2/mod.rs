@@ -28,6 +28,7 @@ use std::{
 
 const USAGE: &str = "\
 continuo init --repo PATH --device ID [--remote PATH]
+continuo join --repo PATH --device ID --remote URL
 continuo scan [--root PATH]...
 continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
 continuo plan [--target ID]
@@ -126,7 +127,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
         .ok_or_else(|| usage("no command; see --help"))?;
     let none: Spec = &[];
     let (method, (params, switches)) = match name.as_str() {
-        "init" => {
+        "init" | "join" => {
             let parsed = flags(
                 rest,
                 &[
@@ -137,7 +138,12 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[],
             )?;
             require(&parsed.0, &["repo", "device"])?;
-            ("repo.init", parsed)
+            if name == "join" {
+                require(&parsed.0, &["remote"])?;
+                ("repo.join", parsed)
+            } else {
+                ("repo.init", parsed)
+            }
         }
         "scan" => (
             "local.scan",
@@ -457,6 +463,24 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn join_requires_all_three_fields_and_has_no_confirmation_flag() {
+        let c = parse(&args(
+            "join --device beta --repo library --remote origin.git",
+        ))
+        .unwrap();
+        assert_eq!(c.method, "repo.join");
+        assert_eq!(
+            c.params,
+            json!({"repo":"library","device":"beta","remote":"origin.git"})
+        );
+        assert!(parse(&args("join --device beta --repo library")).is_err());
+        assert!(parse(&args(
+            "join --device beta --repo library --remote origin.git --yes"
+        ))
+        .is_err());
     }
 
     #[test]

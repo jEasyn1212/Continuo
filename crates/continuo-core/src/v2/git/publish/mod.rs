@@ -82,6 +82,7 @@ pub struct Pushed {
 include!("remote.rs");
 include!("cleanup.rs");
 include!("../history/recovery.rs");
+include!("../history/normalize.rs");
 include!("../conflict/entries.rs");
 include!("../incoming/receive.rs");
 
@@ -1220,7 +1221,18 @@ impl Staging {
                 return Err(Code::PushRejected.err("fetch the remote before publishing"));
             }
         }
-        self.root_commit(&head)?;
+        let updated = self.push_ref(&url, &head)?;
+        self.record_trusted(lock, &url, &head)?;
+        Ok(Pushed {
+            remote: head,
+            updated,
+        })
+    }
+
+    // Transport only. The caller validates history, recipients and the
+    // remote identity first, and decides when it may advance the anchor.
+    fn push_ref(&self, url: &str, head: &str) -> Result<bool> {
+        self.root_commit(head)?;
         let refspec = format!("{head}:{MAIN}");
         let args = [
             "-c",
@@ -1259,11 +1271,7 @@ impl Staging {
         if !out.status.success() {
             return Err(Code::GitFailed.err("Git could not complete publication"));
         }
-        self.record_trusted(lock, &url, &head)?;
-        Ok(Pushed {
-            remote: head,
-            updated,
-        })
+        Ok(updated)
     }
 }
 

@@ -54,6 +54,14 @@ impl Ledger {
     pub fn retain(&mut self, routes: &[Route]) -> Result<()> {
         let mut live = Records::new();
         for r in routes {
+            if !r.active
+                || r.before
+                    .as_ref()
+                    .and_then(NodeState::mode)
+                    .is_some_and(|m| m != 0o600)
+            {
+                continue;
+            }
             for n in 0..r.slots.len() {
                 let key = r.key(n)?;
                 if self.grants.get(&key) == Some(&r.current) {
@@ -112,9 +120,21 @@ impl Ledger {
         if changes.is_empty() {
             return Ok(None);
         }
-        Ok(Writer::new(lock.paths())
-            .apply(lock, &writes.0)?
-            .map(|r| r.id))
+        install(&Writer::new(lock.paths()), lock, &writes.0)
+    }
+}
+
+fn install(writer: &Writer, lock: &TxLock, changes: &Changeset) -> Result<Option<String>> {
+    match writer.apply(lock, changes) {
+        Ok(receipt) => Ok(receipt.map(|r| r.id)),
+        Err(error) => {
+            // A partial batch must not survive the failed call. Journal
+            // recovery never overwrites an unknown (hand-edited) state.
+            match writer.recover(lock)?.action {
+                crate::v2::contract::Recovery::Completed { receipt } => Ok(Some(receipt)),
+                _ => Err(error),
+            }
+        }
     }
 }
 
@@ -181,4 +201,39 @@ pub fn rollback_plan_except(
         }
     }
     Ok(plan)
+}
+
+#[cfg(test)]
+#[test]
+fn failed_release_reverts_both_ledgers_and_native_file_before_returning() {
+    use crate::v2::contract::LegacyDirs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RENAMES: AtomicUsize = AtomicUsize::new(0);
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+    let lock = env.lock().unwrap();
+    let changes = Changeset {
+        changes: [
+            path(&env),
+            home.join("native.json"),
+            effective::Ledger::path(env.paths()),
+        ]
+        .into_iter()
+        .map(|path| FileChange {
+            path,
+            before: None,
+            after: Some(NodeState::file_mode(b"{}".to_vec(), 0o600)),
+            fragments: vec![],
+        })
+        .collect(),
+        ..Default::default()
+    };
+    let writer = Writer::new(env.paths()).with_fault(|phase, step| {
+        phase == "node" && step == "rename" && RENAMES.fetch_add(1, Ordering::SeqCst) == 1
+    });
+    assert!(install(&writer, &lock, &changes).is_err());
+    assert_eq!(RENAMES.load(Ordering::SeqCst), 2);
+    assert!(changes.changes.iter().all(|c| !c.path.exists()));
+    assert!(writer.receipts().unwrap().is_empty());
 }

@@ -323,13 +323,14 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         check_scope(env, s)?;
     }
     let view = HostView::open(&scope.write, &scope.fields)?;
-    let changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
+    let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     check_nodes(ctx, &changes)?;
     check_readable(&changes)?;
     let owned = writer(ctx).ownership()?;
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
+    crate::v2::secrets::grants::preserve(&ledger, &target.id, &plan, &mut changes, |_| false)?;
     let mut effects = plan.effects.clone();
     effects.extend(transforms::derive_effects(&changes, &owned));
     effects.extend(transforms::fragment_effects(&changes, &owned));
@@ -405,6 +406,15 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if text(params, "plan").is_some_and(|p| p != planned.preview.binding) {
         return Err(Code::PlanChanged.err("the plan changed since it was previewed; preview again"));
     }
+    let mut summary = summary_lines(&planned.preview.files);
+    let live = effective_ops::ledger(ctx.env)?;
+    let prior = live.landings.get(&planned.resolved.target.id);
+    for m in &planned.resolved.target.mcp {
+        let old = prior.and_then(|p| p.target.mcp.iter().find(|old| old.id == m.id));
+        if old != Some(m) {
+            crate::v2::secrets::grants::describe(&mut summary, old, Some(m));
+        }
+    }
     // C4 tiers replace the batch-1 refusal: effects are confirmed on this machine (callers
     // that cannot confirm get `needs_local_confirmation`; `unknown` pauses).
     // Held copies and the ledger are Continuo's bookkeeping, written in the same batch.
@@ -416,7 +426,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     Ok(Prepared {
         binding: planned.binding,
         effects: planned.preview.effects,
-        summary: summary_lines(&planned.preview.files),
+        summary,
         state: Box::new(WritePlan {
             changes,
             files: planned.preview.files,

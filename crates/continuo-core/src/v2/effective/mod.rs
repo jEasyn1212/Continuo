@@ -320,6 +320,11 @@ pub struct Ledger {
     pub checkout: Option<String>,
     #[serde(default)]
     pub landings: BTreeMap<String, Landing>,
+    /// Hashes only. Maps an approved symbolic MCP operation to its exact
+    /// materialized fragment. This is evidence of installation, never authority
+    /// to release a value. C3 still requires a fresh destination grant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub released: BTreeMap<String, String>,
     #[serde(default)]
     pub held: Vec<Held>,
     #[serde(default)]

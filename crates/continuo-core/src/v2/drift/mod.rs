@@ -354,6 +354,23 @@ impl Drift<'_> {
         plan.ops = original;
         let actual = transforms::fragment_sha256(&op.op, change.before.as_ref())?;
         row.desired = change.fragments[0].sha256.clone();
+        if actual.is_some()
+            && actual == row.base
+            && change
+                .before
+                .as_ref()
+                .and_then(crate::v2::contract::NodeState::mode)
+                == Some(0o600)
+            && fragment.sources.iter().any(|s| s.kind == EntryKind::Mcp)
+        {
+            let live = crate::v2::effective::Ledger::load(self.lock.paths(), self.writer)?.ledger;
+            if crate::v2::secrets::grants::installed(&live, &region.target, &op, &actual)? {
+                row.current = actual.clone();
+                row.desired = actual;
+                row.status = Status::Clean;
+                return Ok(());
+            }
+        }
         // A filtered value can omit credentials or native-only fields. Never
         // replace such a subtree with a projection or write handles as plaintext.
         if actual != row.current {

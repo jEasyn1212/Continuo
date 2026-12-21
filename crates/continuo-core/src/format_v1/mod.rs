@@ -242,6 +242,11 @@ pub(crate) fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T> {
     })
 }
 
+/// Repository names must have one portable spelling before touching a filesystem.
+pub(crate) fn nfc(path: &str) -> std::borrow::Cow<'_, str> {
+    icu_normalizer::ComposingNormalizer::new_nfc().normalize(path)
+}
+
 struct Tree<'a> {
     root: &'a Path,
     paths: Names,
@@ -257,6 +262,7 @@ impl<'a> Tree<'a> {
             paths: Names::new(),
         };
         let mut dirs = vec![String::new()];
+        let mut names = Names::new();
         while let Some(dir) = dirs.pop() {
             for entry in fs::read_dir(root.join(&dir))? {
                 let entry = entry?;
@@ -284,6 +290,9 @@ impl<'a> Tree<'a> {
                 }
                 if name.contains(['\\', ':']) || kind.is_symlink() {
                     return Err(invalid(&path, "invalid path or symlink"));
+                }
+                if nfc(&path) != path || !names.insert(path.to_lowercase()) {
+                    return Err(invalid(&path, "non-NFC or colliding repository path"));
                 }
                 if kind.is_dir() {
                     dirs.push(format!("{path}/"));

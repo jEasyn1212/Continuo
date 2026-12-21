@@ -17,7 +17,7 @@ use crate::{
     format_v1::{self, SkillMetadata},
     v2::{
         contract::{sha256_hex, Code, RepoChangeset},
-        git::control::{export_tree, ls_tree, read_blobs, Entry, Git},
+        git::control::{export_entries, ls_tree, project_paths, read_blobs, Entry, Git},
     },
     Result,
 };
@@ -214,6 +214,9 @@ pub fn precommit_with(
 ) -> Result<()> {
     let mut by_path = BTreeMap::new();
     for change in &changes.changes {
+        if format_v1::nfc(&change.path) != change.path {
+            return Err(Code::ScanRejected.err("repository paths require NFC"));
+        }
         if by_path.insert(change.path.as_str(), change).is_some() {
             return Err(Code::Internal.err(format!("change set lists {} twice", change.path)));
         }
@@ -375,6 +378,8 @@ fn commit_object(git: &Git, repo: &Path, commit: &str) -> Result<(Vec<String>, S
     Ok((parents, message.to_owned()))
 }
 
+pub(crate) const NORMALIZE: &str = "sync: normalize skill paths to NFC";
+
 /// Check every commit reachable from `head` and not from `remote` (all outgoing history): the
 /// content each commit introduced, its modes and its message, so a secret added and deleted
 /// again in unpushed history is still refused. Then the final tree of `head` must pass
@@ -410,9 +415,24 @@ pub fn outgoing_with(
     let mut findings = Findings::default();
     // (commit, path, oid) of every regular file to read, after the cheap checks.
     let mut queue: Vec<(String, Entry)> = Vec::new();
+    let mut corrected = BTreeSet::new();
     for commit in &commits {
         let (parents, message) = commit_object(git, repo, commit)?;
         message_rules(&mut findings, &message, Some(commit), host);
+        // An old tree is safe to audit under its projected names only when
+        // a single-parent child proves that precise lossless correction.
+        // Never accept an uncorrected tip, or trust a commit message alone.
+        if message.trim() == NORMALIZE {
+            if let [parent] = parents.as_slice() {
+                let mut old = ls_tree(git, repo, parent)?;
+                if !project_paths(&mut old)?.is_empty() {
+                    old.sort_by(|a, b| a.path.cmp(&b.path));
+                    if old == ls_tree(git, repo, commit)? {
+                        corrected.insert(parent.clone());
+                    }
+                }
+            }
+        }
         for entry in introduced(git, repo, commit, &parents)? {
             match entry.mode.as_str() {
                 "120000" => findings.add(&entry.path, rules::SYMLINK, Some(commit)),
@@ -462,19 +482,24 @@ pub fn outgoing_with(
     }
     for commit in order {
         let tree = git.run(repo, &["rev-parse", &format!("{commit}^{{tree}}")], None)?;
-        if !trees.insert(tree) {
+        let repair = commit != head && corrected.contains(commit);
+        if !trees.insert((tree, repair)) {
             continue;
         }
-        whole_tree(git, repo, commit, host)?;
+        whole_tree(git, repo, commit, host, repair)?;
     }
     Ok(())
 }
 
 /// Export one commit's tree and run the whole-tree rules on it: no special entries,
 /// `format_v1::validate`, and the trusted `repo_id`.
-fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host) -> Result<()> {
+fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -> Result<()> {
     let scratch = tempfile::tempdir()?;
-    let skipped = export_tree(git, repo, commit, scratch.path(), rules::MAX_FILE)?;
+    let mut entries = ls_tree(git, repo, commit)?;
+    if repair {
+        project_paths(&mut entries)?;
+    }
+    let skipped = export_entries(git, repo, entries, scratch.path(), rules::MAX_FILE)?;
     let mut findings = Findings::default();
     for entry in skipped {
         let rule = match entry.mode.as_str() {

@@ -391,7 +391,7 @@ impl Vault<'_> {
             for (id, cipher) in &intent.local_imports {
                 let account = digest_json(&(&self.repo.repo_id, &self.repo.device, checked(id)?))?;
                 let value = envelope::decrypt(cipher, &key)?;
-                identity::store_local(&account, &value)?;
+                identity::store_local(lock, &account, &value)?;
             }
         }
         let pending = self.state.pending.take().ok_or_else(blocked)?;
