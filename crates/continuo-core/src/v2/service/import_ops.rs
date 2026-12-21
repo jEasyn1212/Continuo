@@ -10,7 +10,10 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::HostView},
+        adapter::{
+            self,
+            host::{AdapterHost, HostView},
+        },
         contract::{
             api::{ImportCommit, Scan},
             digest_json,
@@ -81,8 +84,8 @@ pub(super) fn instance_at(ctx: &Ctx, adapter: &dyn Adapter, root: &PathBuf) -> R
     let host = host(ctx, vec![root.clone()]);
     let scopes = adapter.detect_scope(&host)?;
     let detect = view(ctx, &scopes, &[])?;
-    adapter
-        .detect(&host, &detect)?
+    AdapterHost::new(ctx.env.home())
+        .detect(adapter, &host, &detect, ctx.env.guard())?
         .into_iter()
         .find(|i| &i.home == root)
         .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))
@@ -101,7 +104,12 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         let adapter = adapter::builtin(id)?;
         let scopes = adapter.detect_scope(&host)?;
         let detect = view(ctx, &scopes, &[])?;
-        instances.extend(adapter.detect(&host, &detect)?);
+        instances.extend(AdapterHost::new(ctx.env.home()).detect(
+            adapter.as_ref(),
+            &host,
+            &detect,
+            ctx.env.guard(),
+        )?);
     }
     Ok(serde_json::to_value(Scan { instances })?)
 }

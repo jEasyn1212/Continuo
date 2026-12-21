@@ -263,7 +263,10 @@ fn builtin_manifest_loads_and_describes_claude_code() {
         (info.id.as_str(), info.name.as_str(), info.api),
         ("claude-code", "Claude Code", 1)
     );
-    assert_eq!(adapter::builtin_ids().collect::<Vec<_>>(), ["claude-code"]);
+    assert_eq!(
+        adapter::builtin_ids().collect::<Vec<_>>(),
+        ["claude-code", "hermes"]
+    );
     assert_eq!(
         adapter::builtin("codex").err().map(|e| e.code).as_deref(),
         Some("not_found")

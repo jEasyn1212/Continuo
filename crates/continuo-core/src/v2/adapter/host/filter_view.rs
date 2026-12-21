@@ -50,6 +50,26 @@ fn link_target(dir: &Path, target: &Path) -> PathBuf {
     out
 }
 
+// A single directory entry in `files` permits listing it and inspecting the immediate
+// children's metadata. Reading those children or descending into them still requires an
+// explicit file/tree grant. This keeps profile discovery out of automatic memory.
+fn can_stat(scope: &PathScope, path: &Path) -> bool {
+    if scope.reaches(path) {
+        return true;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    scope
+        .relative(parent)
+        .is_some_and(|rel| scope.files.contains(&rel))
+        && scope.allows(parent)
+        && !scope
+            .exclude
+            .iter()
+            .any(|ex| path.starts_with(scope.root.join(ex)))
+}
+
 fn screen_plain(bytes: &[u8]) -> Result<()> {
     match redact::suspect(bytes) {
         Some(s) => Err(Code::Blocked
@@ -228,7 +248,7 @@ impl MemBackend {
     fn allowed(&self, path: &Path, stat: bool) -> bool {
         self.scopes.iter().any(|s| {
             if stat {
-                s.reaches(path)
+                can_stat(s, path)
             } else {
                 s.allows(path)
             }
@@ -524,7 +544,7 @@ mod unix_raw {
                     };
                     let probe = root.scope.root.join(parts.join("/"));
                     let ok = if stat {
-                        root.scope.reaches(&probe)
+                        can_stat(&root.scope, &probe)
                     } else {
                         root.scope.allows(&probe)
                     };

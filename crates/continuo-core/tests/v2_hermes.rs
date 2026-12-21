@@ -1,12 +1,6 @@
 //! B6 acceptance: the Hermes first-party manifest. Round trip, unknown fields kept, idempotence,
 //! hand-edit blocking, rollback, interruption, degradation without a confirmed version, scope
-//! refusal and real symbolic links, all on temporary homes with fictional configuration. The
-//! manifest is loaded from its data directory directly, because registering it in
-//! `first_party::BUILTIN` belongs to the integrator.
-//!
-//! Tests named `gap_*` are `#[ignore]`d: they state the behaviour the manifest needs from the
-//! shared host, planner or transforms (B3's code), which this package may not change. Run them
-//! with `cargo test --test v2_hermes -- --ignored` to see what is still missing.
+//! refusal and real symbolic links, all on temporary homes with fictional configuration.
 #![cfg(unix)]
 use continuo_core::v2::{
     adapter::{
@@ -119,8 +113,7 @@ impl Env {
         let guard = PathGuard::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
         let lock = TxLock::acquire(&guard, &paths).unwrap();
         let writer = Writer::new(&paths);
-        let mut host = AdapterHost::new(&home);
-        host.register_verified(MANIFEST).unwrap();
+        let host = AdapterHost::new(&home);
         Env {
             _tmp: tmp,
             home,
@@ -195,12 +188,12 @@ impl Env {
             read_paths: vec![],
             skills: target.skills.clone(),
         };
-        let view = HostView::open(&rendered.scope.write, &[])?;
+        let view = HostView::open(&rendered.scope.write, &rendered.scope.fields)?;
         let merged = planner::plan(
             &[tp],
             &[],
             &PhysicalPaths::from_fs(),
-            &view,
+            view.materializer(),
             sources,
             &self.writer.ownership()?,
         )?;
@@ -1869,11 +1862,9 @@ fn secret_values_never_reach_plans_files_receipts_or_notes() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Gaps in the shared host, planner and transforms (B3). Each test states the behaviour this
-// manifest needs; they are ignored until that behaviour exists.
+// Shared host, planner and transform regressions.
 
 #[test]
-#[ignore = "B3 gap: `.bundled_manifest` is written as `name:hash` lines (v2) and the host compares whole lines"]
 fn gap_bundled_manifest_in_hermes_own_format_marks_the_built_ins() {
     let env = Env::new();
     copy_tree(&Path::new(SAMPLES).join("skills"), &env.hm.join("skills"));
@@ -1890,7 +1881,6 @@ fn gap_bundled_manifest_in_hermes_own_format_marks_the_built_ins() {
 }
 
 #[test]
-#[ignore = "B3 gap: a skill that is a link leaving the read scope is dropped without a record"]
 fn gap_a_linked_skill_leaving_the_scope_is_reported_not_silently_dropped() {
     let env = Env::new();
     let project = env.home.join("project/.claude/skills/linked");
@@ -1911,7 +1901,7 @@ fn gap_a_linked_skill_leaving_the_scope_is_reported_not_silently_dropped() {
         imported
             .skipped
             .iter()
-            .any(|s| s.path == env.hm.join("skills/linked")),
+            .any(|s| s.path == env.hm.join("skills/linked") && s.reason == SkipReason::OutOfScope),
         "the link must be listed so the person (and B7) can decide about it"
     );
 }
@@ -1958,7 +1948,6 @@ fn a_server_written_by_hand_is_not_taken_over_and_keeps_its_native_only_keys() {
 }
 
 #[test]
-#[ignore = "B3 gap: a comment line right below `mcp_servers:` belongs to the next key but is rewritten with the block"]
 fn gap_a_comment_that_follows_the_server_block_is_not_part_of_it() {
     let env = Env::new();
     let native = "mcp_servers:\n  scanner:\n    command: paper-scan\n# logging section\nlogging:\n  level: info\n";
@@ -1974,7 +1963,6 @@ fn gap_a_comment_that_follows_the_server_block_is_not_part_of_it() {
 }
 
 #[test]
-#[ignore = "B3 gap: `exclude` names are relative to the instance home only, so `profiles/*/memories` is still readable by the detect scope"]
 fn gap_detection_never_reaches_a_profiles_automatic_memory() {
     let env = Env::new();
     let adapter = env.adapter();
@@ -1990,4 +1978,194 @@ fn gap_detection_never_reaches_a_profiles_automatic_memory() {
     assert!(scopes
         .iter()
         .all(|s| !s.allows(&env.hm.join("profiles/postcards/.env"))));
+}
+
+#[test]
+fn host_resolves_the_first_install_mode_only_when_the_layout_omits_it() {
+    let env = Env::new();
+    let inst = env.instance(None);
+    assert_eq!(
+        env.host.skill_install(&inst, None).unwrap(),
+        SkillInstall::Copy
+    );
+    assert_eq!(
+        env.host
+            .skill_install(&inst, Some(SkillInstall::Symlink))
+            .unwrap(),
+        SkillInstall::Symlink
+    );
+    let reversed = MANIFEST.replace(r#"["copy", "symlink"]"#, r#"["symlink", "copy"]"#);
+    assert_eq!(
+        manifest::load(&reversed)
+            .unwrap()
+            .skill_install(Some(VERSION), None)
+            .unwrap(),
+        SkillInstall::Symlink
+    );
+    let copy_only =
+        manifest::load(&MANIFEST.replace(r#"["copy", "symlink"]"#, r#"["copy"]"#)).unwrap();
+    assert!(copy_only
+        .skill_install(Some(VERSION), Some(SkillInstall::Symlink))
+        .is_err());
+}
+
+#[test]
+fn scan_uses_install_metadata_then_a_local_launcher_and_unknown_is_read_only() {
+    use continuo_core::v2::{
+        contract::{Caller, Policy},
+        service::{Service, ServiceEnv},
+    };
+    let env = Env::new();
+    let service =
+        Service::new(ServiceEnv::new(env.home.clone(), LegacyDirs::new(&env.home, None)).unwrap());
+    let profile = env.root(Some("paper"));
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(profile.join("VERSION"), VERSION).unwrap();
+    let scan = |version: Option<&str>, read_only: bool| {
+        let output = service
+            .call(&Caller::cli_batch(Policy::FULL), "local.scan", json!({}))
+            .unwrap();
+        let instances: Vec<Instance> = serde_json::from_value(output["instances"].clone()).unwrap();
+        assert_eq!(instances.len(), 2);
+        for instance in instances {
+            assert_eq!(instance.agent, "hermes");
+            assert_eq!(instance.version.as_deref(), version);
+            assert_eq!(instance.read_only, read_only);
+            assert_eq!(
+                env.host.scope(&instance).unwrap().write.is_empty(),
+                read_only
+            );
+        }
+    };
+    scan(None, true);
+    let cli = env.home.join(".local/bin/hermes");
+    fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    fs::write(&cli, "#!/bin/sh\necho 'Hermes v0.22.6'\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    scan(Some("0.22.6"), false);
+    let install = env.hm.join("hermes-agent");
+    fs::create_dir_all(install.join("hermes_cli")).unwrap();
+    fs::write(
+        install.join("pyproject.toml"),
+        "[project]\nname='hermes-agent'\nversion='0.22.7'\n",
+    )
+    .unwrap();
+    scan(Some("0.22.7"), false);
+    fs::write(
+        install.join("hermes_cli/__init__.py"),
+        "__version__ = '0.22.5'\nraise RuntimeError()\n",
+    )
+    .unwrap();
+    scan(Some(VERSION), false);
+    fs::write(install.join("VERSION"), "0.22.8\n").unwrap();
+    scan(Some("0.22.8"), false);
+    fs::write(
+        install.join("install-stamp.json"),
+        r#"{"baseVersion":"0.23.0"}"#,
+    )
+    .unwrap();
+    scan(Some("0.23.0"), true);
+}
+
+#[test]
+fn profile_detection_and_skill_links_never_open_automatic_memory() {
+    let env = Env::new();
+    let profile = env.root(Some("paper"));
+    let memories = profile.join("memories");
+    fs::create_dir_all(&memories).unwrap();
+    fs::write(memories.join("SKILL.md"), "automatic-memory-canary").unwrap();
+    fs::create_dir_all(profile.join("skills/category")).unwrap();
+    let link = profile.join("skills/category/linked");
+    symlink(&memories, &link).unwrap();
+    let host = HostEnv {
+        home: env.home.clone(),
+        ..HostEnv::default()
+    };
+    let adapter = env.adapter();
+    let view = HostView::open(&adapter.detect_scope(&host).unwrap(), &[]).unwrap();
+    assert!(adapter
+        .detect(&host, &view)
+        .unwrap()
+        .iter()
+        .any(|i| i.native_profile.as_deref() == Some("paper")));
+    for rel in [
+        "memories",
+        "memories/SKILL.md",
+        "sessions",
+        "auth.json",
+        ".env",
+    ] {
+        let path = profile.join(rel);
+        assert_eq!(view.stat(&path).unwrap_err().code, "out_of_scope");
+        assert_eq!(view.read(&path).unwrap_err().code, "out_of_scope");
+        assert_eq!(view.list(&path).unwrap_err().code, "out_of_scope");
+    }
+    let inst = env.instance(Some("paper"));
+    let imported = env.import(&inst);
+    assert!(imported
+        .skipped
+        .iter()
+        .any(|s| s.path == link && s.reason == SkipReason::OutOfScope));
+    assert!(skill_ids(&imported).is_empty());
+    assert!(!serde_json::to_string(&imported)
+        .unwrap()
+        .contains("automatic-memory-canary"));
+    let scope = adapter.scope(&inst).unwrap();
+    for s in scope.read.iter().chain(&scope.write) {
+        assert!(s.exclude.contains(&"profiles/paper/memories".to_owned()));
+        assert!(!s.allows(&memories.join("SKILL.md")));
+    }
+}
+
+#[test]
+fn empty_resident_set_does_not_create_soul_or_ownership_but_clears_an_owned_block() {
+    let env = Env::new();
+    let inst = env.instance(None);
+    let empty = env.target(None, None);
+    let (_, merged) = env.merge(&inst, &empty, None).unwrap();
+    assert!(merged.changeset.changes.is_empty());
+    assert!(env.apply(&merged).unwrap().is_none());
+    assert!(!env.hm.join("SOUL.md").exists());
+    let mut target = empty.clone();
+    target.always = sample_notes();
+    env.run(&inst, &target, None).unwrap().unwrap();
+    let (_, clear) = env.merge(&inst, &empty, None).unwrap();
+    assert!(clear
+        .effects
+        .0
+        .iter()
+        .any(|e| e.kind == EffectKind::Deletion));
+    env.apply(&clear).unwrap();
+    assert!(!fs::read_to_string(env.hm.join("SOUL.md"))
+        .unwrap()
+        .contains("continuo:start"));
+}
+
+#[test]
+fn yaml_preserves_inline_and_block_comments_on_unmanaged_servers() {
+    let before = r#"mcp_servers: # server settings
+  # handwritten
+  keep:
+    enabled: true  # local
+  edit:
+    # managed comment
+    command: "old # in value" # inline
+
+# logging
+logging: {}
+"#;
+    let changed = transforms::structured::apply(
+        continuo_core::v2::contract::StructFormat::Yaml,
+        Some(before),
+        "/mcp_servers/edit",
+        Some(&json!({"command":"new"})),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(changed.starts_with(before.split("  edit:").next().unwrap()));
+    assert!(changed.contains("# managed comment"));
+    assert!(changed.contains("# inline"));
+    assert!(!changed.contains("# in value"));
+    assert!(changed.contains("command: new"));
+    assert!(changed.ends_with("\n\n# logging\nlogging: {}\n"));
 }

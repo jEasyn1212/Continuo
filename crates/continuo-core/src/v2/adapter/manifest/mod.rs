@@ -23,8 +23,8 @@ use crate::{
             Capability, Column, Degradation, Effect, EffectKind, Effects, EntryKind, FieldRule,
             FileOp, FragmentSource, HostEnv, ImportClass, ImportContent, ImportItem, ImportSet,
             Instance, InstanceScope, Layer, LoadMode, NodeKind, OwnedRegion, OwnedState, PathScope,
-            Plan, PlanOp, ReadOnlyView, Receipt, ResolvedTarget, Resource, SkipReason, Skipped,
-            SourceRef, StructFormat, Support,
+            Plan, PlanOp, ReadOnlyView, Receipt, ResolvedTarget, Resource, SkillInstall,
+            SkipReason, Skipped, SourceRef, StructFormat, Support,
         },
     },
     Result,
@@ -189,6 +189,24 @@ impl DeclarativeAdapter {
             .iter()
             .find(|v| v.version.matches_str(ver))
             .map(|v| v.version.as_str())
+    }
+
+    /// Resolve the layout choice before building ResolvedTarget. An explicit unsupported
+    /// mode is never silently replaced by the default.
+    pub fn skill_install(
+        &self,
+        version: Option<&str>,
+        requested: Option<SkillInstall>,
+    ) -> Result<SkillInstall> {
+        let skills = self
+            .effective(version)
+            .0
+            .skills
+            .ok_or_else(|| Code::Blocked.err("this adapter does not install skills"))?;
+        requested
+            .or_else(|| skills.install_modes.first().copied())
+            .filter(|mode| skills.install_modes.contains(mode))
+            .ok_or_else(|| Code::Blocked.err("unsupported skill install mode"))
     }
 
     /// Active MCP codec for `version`, if `[mcp]` is declared.
@@ -385,16 +403,22 @@ impl DeclarativeAdapter {
     /// Add `(root, rel, is_tree)` entries into a root-grouped `Vec<PathScope>`.
     fn collect_scopes(
         &self,
-        instance_home: &Path,
+        instance: &Instance,
         entries: Vec<(PathBuf, String, bool)>,
     ) -> Result<Vec<PathScope>> {
         let mut by_root: BTreeMap<PathBuf, PathScope> = BTreeMap::new();
         for (root, rel, is_tree) in entries {
             let scope = by_root.entry(root.clone()).or_insert_with(|| {
                 let mut s = PathScope::new(&root);
-                if root == instance_home {
+                if root == instance.home {
                     for ex in &self.spec.exclude {
                         s = s.exclude(ex);
+                        if let (Some(template), Some(profile)) =
+                            (&self.spec.profile_dir_template, &instance.native_profile)
+                        {
+                            let prefix = template.replace("{native_profile}", profile);
+                            s = s.exclude(format!("{prefix}/{ex}"));
+                        }
                     }
                 }
                 s
@@ -541,7 +565,9 @@ impl Adapter for DeclarativeAdapter {
                 }
             }
             if let Some(pd) = &self.spec.profiles_dir {
-                scope = scope.tree(pd);
+                // List the profile directory and stat its immediate entries only.
+                // No profile contents belong in the detection view.
+                scope = scope.file(pd);
             }
             if self.spec.profile_file_suffix.is_some() {
                 scope = scope.tree("");
@@ -594,11 +620,11 @@ impl Adapter for DeclarativeAdapter {
             }
         }
 
-        let read = self.collect_scopes(&instance.home, read_entries)?;
+        let read = self.collect_scopes(instance, read_entries)?;
         let write = if read_only {
             Vec::new()
         } else {
-            self.collect_scopes(&instance.home, write_entries)?
+            self.collect_scopes(instance, write_entries)?
         };
         let fields = self.field_rules(instance, &body)?;
         Ok(InstanceScope {
@@ -1546,10 +1572,7 @@ fn import_skills_dir(
             );
             continue;
         }
-        let skill_md = entry_path.join("SKILL.md");
-        if view.stat(&skill_md).ok().flatten().is_some() {
-            import_one_skill(&name, &entry_path, &skill_md, view, set)?;
-        } else if skills.categories {
+        if !try_import_skill(&name, &entry_path, view, set)? && skills.categories {
             // Hermes categorized skill subdirectories: `<skills>/<category>/<skill>/SKILL.md`
             if let Ok(sub) = view.list(&entry_path) {
                 for sub_name in sub {
@@ -1565,15 +1588,40 @@ fn import_skills_dir(
                         );
                         continue;
                     }
-                    let sub_md = sub_path.join("SKILL.md");
-                    if view.stat(&sub_md).ok().flatten().is_some() {
-                        import_one_skill(&sub_name, &sub_path, &sub_md, view, set)?;
-                    }
+                    try_import_skill(&sub_name, &sub_path, view, set)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+// Propagate unexpected I/O errors and report a link at its install location. Once
+// the scope has refused it, do not retry it as a category directory.
+fn try_import_skill(
+    name: &str,
+    dir: &Path,
+    view: &dyn ReadOnlyView,
+    set: &mut ImportSet,
+) -> Result<bool> {
+    let file = dir.join("SKILL.md");
+    match view.stat(&file) {
+        Ok(None) => Ok(false),
+        Ok(Some(_)) => {
+            import_one_skill(name, dir, &file, view, set)?;
+            Ok(true)
+        }
+        Err(e) if Code::OutOfScope.is(&e) => {
+            DeclarativeAdapter::skip(
+                set,
+                dir,
+                SkipReason::OutOfScope,
+                "skill link leaves the read scope",
+            );
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn read_bundled_manifest(view: &dyn ReadOnlyView, path: &Path) -> BTreeSet<String> {
@@ -1601,7 +1649,13 @@ fn read_bundled_manifest(view: &dyn ReadOnlyView, path: &Path) -> BTreeSet<Strin
     for line in text.lines() {
         let trimmed = line.trim();
         if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            out.insert(trimmed.to_string());
+            // Both the original one-name-per-line and name:hash formats.
+            let name = trimmed
+                .split_once(':')
+                .map_or(trimmed, |(name, _)| name.trim());
+            if !name.is_empty() {
+                out.insert(name.to_string());
+            }
         }
     }
     out

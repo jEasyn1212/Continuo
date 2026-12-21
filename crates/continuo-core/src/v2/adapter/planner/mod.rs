@@ -668,6 +668,17 @@ pub fn inspect<'a>(
             }
 
             let before = target_view.current(&folded_ops[0].0)?;
+            // An empty resident set is a removal intent. If the file never existed,
+            // don't create a block or a phantom ownership receipt. An owned missing
+            // block must still go through hand-edit detection.
+            if before.is_none()
+                && !owned.contains_key(&path)
+                && folded_ops
+                    .iter()
+                    .all(|(op, _, _)| matches!(op, FileOp::MarkedBlock { body: None, .. }))
+            {
+                continue;
+            }
             let mut after = before.clone();
             for (op, _, _) in &folded_ops {
                 after = target_view.apply(op, after.as_ref())?;

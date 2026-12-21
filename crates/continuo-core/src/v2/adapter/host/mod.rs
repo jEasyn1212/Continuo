@@ -5,6 +5,7 @@ pub mod filter;
 pub mod filter_view;
 mod json_splice;
 mod materialize;
+mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
@@ -18,7 +19,8 @@ use crate::{
         },
         contract::{
             error::Code, redact, sha256_hex, view, Adapter, Degradation, EffectKind, Effects,
-            ImportSet, Instance, InstanceScope, Plan, ResolvedMcp, ResolvedTarget, Support,
+            HostEnv, ImportSet, Instance, InstanceScope, PathGuard, Plan, ResolvedMcp,
+            ResolvedTarget, SkillInstall, Support,
         },
     },
     Result,
@@ -155,6 +157,26 @@ impl AdapterHost {
         }
     }
 
+    /// Complete pure detection with device-local version evidence. All the profiles
+    /// share one installation, so probe only once per scan.
+    pub fn detect(
+        &self,
+        adapter: &dyn Adapter,
+        env: &HostEnv,
+        view: &HostView,
+        guard: &PathGuard,
+    ) -> Result<Vec<Instance>> {
+        let mut found = adapter.detect(env, view)?;
+        if !found.is_empty() && adapter.info().id == "hermes" {
+            let version = version_probe::hermes(guard);
+            for instance in &mut found {
+                instance.version = version.clone();
+                *instance = self.prepare_instance(instance);
+            }
+        }
+        Ok(found)
+    }
+
     /// Prepare an instance according to plugin availability and version support: missing plugin
     /// or unknown/unsupported version forces `read_only = true`.
     pub fn prepare_instance(&self, instance: &Instance) -> Instance {
@@ -170,6 +192,21 @@ impl AdapterHost {
             }
         }
         prepared
+    }
+
+    /// D1 layout expansion calls this before install modes become mandatory on
+    /// ResolvedTarget and ResolvedSkill. None means no explicit layout choice.
+    pub fn skill_install(
+        &self,
+        instance: &Instance,
+        requested: Option<SkillInstall>,
+    ) -> Result<SkillInstall> {
+        match self.resolve(&instance.agent) {
+            AdapterStatus::Available(adapter) => {
+                adapter.skill_install(instance.version.as_deref(), requested)
+            }
+            AdapterStatus::Missing { reason, .. } => Err(Code::Blocked.err(reason)),
+        }
     }
 
     /// Compute the effective `InstanceScope` for `instance` (empty write scope when plugin is

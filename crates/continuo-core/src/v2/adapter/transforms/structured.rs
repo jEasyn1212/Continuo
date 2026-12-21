@@ -310,6 +310,11 @@ fn apply_toml(current: Option<&str>, segments: &[String], value: Option<&Value>)
 fn apply_yaml(current: Option<&str>, segments: &[String], value: Option<&Value>) -> Result<String> {
     let mut expected = parse_document(StructFormat::Yaml, current)?;
     let pointer = encode_pointer(segments.iter().map(String::as_str));
+    if let Some(original) = current {
+        if get_pointer(&expected, &pointer)? == value {
+            return Ok(original.to_owned());
+        }
+    }
     if let Some(v) = value {
         set_segments(&mut expected, segments, v.clone())?;
     } else {
@@ -349,7 +354,17 @@ fn apply_yaml(current: Option<&str>, segments: &[String], value: Option<&Value>)
                 !l.starts_with([' ', '\t', '#', '\n', '\r']) && !l.trim().is_empty()
             })
             .unwrap_or(lines.len());
-        lines[..start].concat() + &fragment + &lines[end..].concat()
+        // Trailing comments and whitespace introduce the following section. In a
+        // block mapping edit just the selected child, keeping hand-written siblings.
+        let end = yaml_content_end(&lines, start, end);
+        let block = &lines[start..end];
+        let replacement = if segments.len() == 2 {
+            yaml_child(block, &segments[1], top_value)?
+                .unwrap_or_else(|| yaml_keep_comments(block, &fragment))
+        } else {
+            yaml_keep_comments(block, &fragment)
+        };
+        lines[..start].concat() + &replacement + &lines[end..].concat()
     } else if fragment.is_empty() {
         original.to_string()
     } else {
@@ -364,6 +379,84 @@ fn apply_yaml(current: Option<&str>, segments: &[String], value: Option<&Value>)
         return Err(malformed(StructFormat::Yaml));
     }
     Ok(result)
+}
+
+fn yaml_content_end(lines: &[&str], start: usize, mut end: usize) -> usize {
+    while end > start + 1 && yaml_trivia(lines[end - 1]) {
+        end -= 1;
+    }
+    end
+}
+
+fn yaml_trivia(line: &str) -> bool {
+    line.trim().is_empty() || line.trim_start().starts_with('#')
+}
+
+// Keep comments from the managed member as separate lines. A # inside a
+// quoted scalar does not end a complete YAML value, so leave it in the scalar.
+fn yaml_keep_comments(old: &[&str], replacement: &str) -> String {
+    let mut out = String::new();
+    for line in old {
+        if line.trim_start().starts_with('#') {
+            out.push_str(line);
+        } else if let Some((pos, _)) = line.match_indices('#').find(|(pos, _)| {
+            let prefix = &line[..*pos];
+            prefix.ends_with(char::is_whitespace)
+                && serde_yaml::from_str::<Value>(prefix.trim()).is_ok()
+        }) {
+            out.push_str(&line[..line.len() - line.trim_start().len()]);
+            out.push_str(&line[pos..]);
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out + replacement
+}
+
+// Return None for inline/flow mappings, where the whole table must be re-encoded.
+// apply_yaml checks the semantic result against the fully parsed expected document.
+fn yaml_child(block: &[&str], key: &str, table: Option<&Value>) -> Result<Option<String>> {
+    let Some(table) = table.and_then(Value::as_object).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(first) = block.iter().skip(1).find(|line| !yaml_trivia(line)) else {
+        return Ok(None);
+    };
+    let pad = &first[..first.len() - first.trim_start().len()];
+    let mut members = block.iter().enumerate().skip(1).filter_map(|(i, line)| {
+        let text = line.strip_prefix(pad)?;
+        (!yaml_trivia(text) && !text.starts_with(' ')).then_some((i, text))
+    });
+    let key_forms = [
+        format!("{key}:"),
+        format!("'{key}':"),
+        format!("\"{key}\":"),
+    ];
+    let (start, end) = if let Some((start, _)) =
+        members.find(|(_, text)| key_forms.iter().any(|prefix| text.starts_with(prefix)))
+    {
+        let end = members.next().map_or(block.len(), |(index, _)| index);
+        (start, yaml_content_end(block, start, end))
+    } else {
+        (block.len(), block.len())
+    };
+    let mut entry = String::new();
+    if let Some(value) = table.get(key) {
+        let yaml = serde_yaml::to_string(&json!({key:value}))
+            .map_err(|_| malformed(StructFormat::Yaml))?;
+        for line in yaml.split_inclusive('\n') {
+            entry.push_str(pad);
+            entry.push_str(line);
+        }
+    }
+    let mut out = block[..start].concat();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&yaml_keep_comments(&block[start..end], &entry));
+    out.push_str(&block[end..].concat());
+    Ok(Some(out))
 }
 
 /// Serialize a filtered JSON object back into the requested structured format.
