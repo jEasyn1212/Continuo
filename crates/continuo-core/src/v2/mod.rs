@@ -24,4 +24,5 @@ pub mod import;
 pub mod layout;
 pub mod library;
 pub mod service;
+pub mod vendor;
 pub mod writer;

@@ -12,7 +12,10 @@ use crate::{
     Result,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Debug)]
 pub struct Origin {
@@ -286,9 +289,16 @@ impl State {
                         target.skills.push(ResolvedSkill {
                             id,
                             layer: scope.layer,
-                            source: view.library().root().join(&root),
+                            source: view
+                                .vendor_copy(&root)
+                                .map(Path::to_owned)
+                                .unwrap_or_else(|| view.library().root().join(&root)),
+                            install: if view.vendor_copy(&root).is_some() {
+                                crate::v2::contract::SkillInstall::Copy
+                            } else {
+                                target.install
+                            },
                             root,
-                            install: target.install,
                             sha256,
                             files,
                         });

@@ -122,19 +122,8 @@ fn reviewed(path: &str, bytes: &[u8], read: &dyn Fn(&str) -> Option<Vec<u8>>) ->
                 .and_then(|t| toml::from_str::<SkillMetadata>(&t).ok())
                 .is_some_and(|m| m.binary_sha256.get(&relative) == Some(&digest))
         }
-        ["vendor", skill, variant, relative] => text(&format!("vendor/{skill}/lock.toml"))
-            .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
-            .and_then(|lock| lock.get("snapshot")?.as_array().cloned())
-            .is_some_and(|snapshots| {
-                snapshots.iter().any(|s| {
-                    s.get("root").and_then(|r| r.as_str())
-                        == Some(&format!("vendor/{skill}/{variant}"))
-                        && s.get("binary_sha256")
-                            .and_then(|m| m.get(*relative))
-                            .and_then(|d| d.as_str())
-                            == Some(digest.as_str())
-                })
-            }),
+        ["vendor", skill, _, _] => text(&format!("vendor/{skill}/lock.toml"))
+            .is_some_and(|lock| crate::v2::vendor::reviewed_blob(&lock, path, bytes, &digest)),
         _ => false,
     }
 }
