@@ -1,0 +1,716 @@
+//! A3 contract tests. Each fixture owns an isolated HOME and state lock.
+#![cfg(unix)]
+
+use continuo_core::v2::{
+    adapter::transforms::changeset,
+    contract::{
+        Changeset, FileChange, FileOp, LocalPaths, NodeState, Plan, Recovery, ScopedView, TxLock,
+    },
+    writer::Writer,
+};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    fs,
+    os::unix::{
+        fs::{symlink, MetadataExt, PermissionsExt},
+        net::UnixListener,
+    },
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+struct Home {
+    _home: TempDir,
+    root: PathBuf,
+    paths: LocalPaths,
+    writer: Writer,
+    lock: TxLock,
+}
+
+impl Home {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let paths = LocalPaths::for_home(home.path());
+        let root = home.path().join("fake-agent");
+        fs::create_dir(&root).unwrap();
+        let writer = Writer::new(&paths);
+        let lock = TxLock::acquire(&paths).unwrap();
+        Self {
+            _home: home,
+            paths,
+            root,
+            writer,
+            lock,
+        }
+    }
+
+    fn batch(&self, count: usize) -> Changeset {
+        let mut changes = Vec::new();
+        for n in 0..count {
+            let path = self.root.join(format!("note-{n}"));
+            fs::write(&path, b"old").unwrap();
+            changes.push(change(path, file("old"), file("new")));
+        }
+        Changeset { changes }
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.writer.dir().join("journal.json")
+    }
+}
+
+fn file(text: &str) -> Option<NodeState> {
+    Some(NodeState::file(text))
+}
+
+fn change(path: PathBuf, before: Option<NodeState>, after: Option<NodeState>) -> FileChange {
+    FileChange {
+        path,
+        before,
+        after,
+        locator: Some("block".into()),
+        readers: vec!["one".into(), "two".into()],
+    }
+}
+
+// A byte-only snapshot would miss a rewrite of the same content.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u64, i64, Vec<u8>)> {
+    let mut result = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let bytes = if meta.is_file() {
+            fs::read(&path).unwrap()
+        } else {
+            Vec::new()
+        };
+        result.insert(path, (meta.ino(), meta.mtime_nsec(), bytes));
+    }
+    result
+}
+
+thread_local! {
+    static FAIL: Cell<(&'static str, &'static str, usize)> = const { Cell::new(("", "", 0)) };
+}
+
+fn interrupt(h: &Home, stage: &'static str, point: &'static str, hit: usize) -> Writer {
+    FAIL.set((stage, point, hit));
+    h.writer.clone().with_fault(|s, p| {
+        let (stage, point, hit) = FAIL.get();
+        if s == stage && p == point && hit > 0 {
+            FAIL.set((stage, point, hit - 1));
+            return hit == 1;
+        }
+        false
+    })
+}
+
+#[test]
+fn lock_and_read_only_operations_do_not_initialize_writer_state() {
+    let h = Home::new();
+    assert_eq!(TxLock::acquire(&h.paths).unwrap_err().code, "busy");
+    assert!(h.writer.receipt("../journal").unwrap().is_none());
+    assert!(h.writer.receipts().unwrap().is_empty());
+    assert_eq!(h.writer.recover(&h.lock).unwrap().action, Recovery::None);
+    assert_eq!(
+        h.writer.rollback(&h.lock, "missing").unwrap_err().code,
+        "not_found"
+    );
+    let missing = h.root.join("not/created");
+    let changes = Changeset {
+        changes: vec![change(missing, None, None)],
+    };
+    let receipt = h.writer.apply(&h.lock, &changes).unwrap();
+    assert_eq!(receipt.writes, 0);
+    assert!(!receipt.entries[0].written);
+    assert!(!h.writer.dir().exists());
+    assert!(!h.root.join("not").exists());
+}
+
+#[test]
+fn rematerialized_plan_has_zero_native_and_state_writes() {
+    let h = Home::new();
+    let path = h.root.join("rules.md");
+    fs::write(&path, b"original\r\n").unwrap();
+    let plan = Plan {
+        target: "sample".into(),
+        agent: "fake".into(),
+        ops: vec![FileOp::WholeFile {
+            path: path.clone(),
+            content: b"new\0\xff".to_vec(),
+            executable: true,
+        }],
+        effects: Default::default(),
+        degradations: vec![],
+        budget: Default::default(),
+        manual_steps: vec![],
+    };
+    let view = ScopedView::new(std::slice::from_ref(&h.root)).unwrap();
+    let first = changeset(&plan, &view).unwrap();
+    let r = h.writer.apply(&h.lock, &first).unwrap();
+    assert_eq!(r.changeset, first.digest());
+    assert_eq!(r.writes, 1);
+    assert_eq!(Uuid::parse_str(&r.id).unwrap().get_version_num(), 4);
+    assert_eq!(r.entries[0].readers, ["sample"]);
+    assert_eq!(
+        r.entries[0].before,
+        Some(NodeState::file("original\r\n").sha256())
+    );
+    assert_eq!(
+        r.entries[0].after,
+        first.changes[0].after.as_ref().map(NodeState::sha256)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"new\0\xff");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(h.writer.dir()).unwrap().mode() & 0o777, 0o700);
+    for entry in fs::read_dir(h.writer.dir()).unwrap() {
+        assert_eq!(entry.unwrap().metadata().unwrap().mode() & 0o777, 0o600);
+    }
+    let state = snapshot(h.writer.dir());
+    let native = snapshot(&h.root);
+    let second = changeset(&plan, &view).unwrap();
+    assert!(second.is_noop());
+    let noop = h.writer.apply(&h.lock, &second).unwrap();
+    assert_eq!(noop.writes, 0);
+    assert!(!noop.entries[0].written);
+    assert!(noop.entries[0].backup.is_none());
+    assert_ne!(noop.id, r.id);
+    assert!(h.writer.receipt(&noop.id).unwrap().is_none());
+    // Replaying a stale before is different from rematerializing the plan.
+    assert_eq!(
+        h.writer.apply(&h.lock, &first).unwrap_err().code,
+        "external_change"
+    );
+    assert_eq!(state, snapshot(h.writer.dir()));
+    assert_eq!(native, snapshot(&h.root));
+    let undo = h.writer.rollback(&h.lock, &r.id).unwrap();
+    assert_eq!(undo.reverts.as_ref(), Some(&r.id));
+    assert_eq!(fs::read(&path).unwrap(), b"original\r\n");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o111, 0);
+    let redo = h.writer.rollback(&h.lock, &undo.id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new\0\xff");
+    assert_eq!(h.writer.receipts().unwrap(), [r, undo, redo]);
+}
+
+#[test]
+fn external_change_anywhere_prevents_the_entire_apply_and_rollback() {
+    let h = Home::new();
+    let mut changes = h.batch(3);
+    let last = changes.changes[2].path.clone();
+    changes.changes[2].after = file("old");
+    fs::write(&last, b"hand edit").unwrap();
+    let before = snapshot(&h.root);
+    assert_eq!(
+        h.writer.apply(&h.lock, &changes).unwrap_err().code,
+        "external_change"
+    );
+    assert_eq!(before, snapshot(&h.root));
+    assert!(!h.writer.dir().exists());
+    fs::write(&last, b"old").unwrap();
+    let r = h.writer.apply(&h.lock, &changes).unwrap();
+    assert_eq!(r.writes, 2);
+    assert_eq!(r.entries[0].locator.as_deref(), Some("block"));
+    assert_eq!(r.entries[0].readers, ["one", "two"]);
+    assert!(!r.entries[2].written);
+    fs::write(&last, b"unmanaged").unwrap();
+    let first = &changes.changes[0].path;
+    fs::set_permissions(first, fs::Permissions::from_mode(0o700)).unwrap();
+    let before = snapshot(&h.root);
+    let state = snapshot(h.writer.dir());
+    assert_eq!(
+        h.writer.rollback(&h.lock, &r.id).unwrap_err().code,
+        "external_change"
+    );
+    assert_eq!(before, snapshot(&h.root));
+    assert_eq!(state, snapshot(h.writer.dir()));
+    fs::set_permissions(first, fs::Permissions::from_mode(0o600)).unwrap();
+    let undo = h.writer.rollback(&h.lock, &r.id).unwrap();
+    assert_eq!(undo.entries.len(), 2);
+    assert_eq!(fs::read(last).unwrap(), b"unmanaged");
+}
+
+#[test]
+fn files_links_and_owned_directories_round_trip_without_following_links() {
+    let h = Home::new();
+    let dir = h.root.join("package");
+    let path = dir.join("README");
+    let target = h.root.join("outside");
+    fs::write(&target, b"untouched").unwrap();
+    let link = h.root.join("current");
+    symlink(&target, &link).unwrap();
+    let old = h.root.join("delete-me");
+    fs::write(&old, b"saved").unwrap();
+    let batch = Changeset {
+        changes: vec![
+            change(path.clone(), None, file("package")),
+            change(dir.clone(), None, Some(NodeState::Dir)),
+            change(
+                link.clone(),
+                Some(NodeState::Symlink {
+                    target: target.clone(),
+                }),
+                Some(NodeState::Symlink {
+                    target: "package".into(),
+                }),
+            ),
+            change(old.clone(), file("saved"), None),
+        ],
+    };
+    let r = h.writer.apply(&h.lock, &batch).unwrap();
+    assert_eq!(r.writes, 4);
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("package"));
+    assert_eq!(fs::read(&path).unwrap(), b"package");
+    assert!(!old.exists());
+    fs::write(dir.join("unowned"), b"keep").unwrap();
+    assert_eq!(
+        h.writer.rollback(&h.lock, &r.id).unwrap_err().code,
+        "external_change"
+    );
+    assert!(!old.exists());
+    assert!(!h.journal().exists());
+    fs::remove_file(dir.join("unowned")).unwrap();
+    h.writer.rollback(&h.lock, &r.id).unwrap();
+    assert!(!dir.exists());
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    assert_eq!(fs::read(&target).unwrap(), b"untouched");
+    assert_eq!(fs::read(&old).unwrap(), b"saved");
+}
+
+#[test]
+fn rejects_linked_parents_hard_links_special_files_and_state_overlap_before_any_write() {
+    let h = Home::new();
+    let ordinary = h.batch(1);
+    let source = &ordinary.changes[0].path;
+    let alias = h.root.join("alias");
+    symlink(&h.root, &alias).unwrap();
+    // macOS sockaddr_un is shorter than many temporary HOME paths.
+    let sockets = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = sockets.path().canonicalize().unwrap().join("socket");
+    let _server = UnixListener::bind(&socket).unwrap();
+    let hard = h.root.join("hard");
+    let original = h.root.join("original");
+    fs::write(&original, b"old").unwrap();
+    fs::hard_link(original, &hard).unwrap();
+    for path in [
+        alias.join("new"),
+        hard,
+        socket,
+        h.root.join("../escape"),
+        "relative".into(),
+        h.journal(),
+        h.paths.lock_file(),
+    ] {
+        let mut batch = ordinary.clone();
+        batch.changes.push(change(path, None, file("bad")));
+        assert_eq!(
+            h.writer.apply(&h.lock, &batch).unwrap_err().code,
+            "out_of_scope"
+        );
+        assert!(!h.writer.dir().exists());
+        assert_eq!(fs::read(source).unwrap(), b"old");
+    }
+    symlink(&h.root, h.writer.dir()).unwrap();
+    assert_eq!(
+        h.writer.apply(&h.lock, &ordinary).unwrap_err().code,
+        "out_of_scope"
+    );
+    assert!(!h.journal().exists());
+}
+
+#[test]
+fn damaged_backup_or_journal_cannot_be_used_as_native_content() {
+    let h = Home::new();
+    let batch = h.batch(2);
+    let r = h.writer.apply(&h.lock, &batch).unwrap();
+    let backup = h.writer.dir().join(r.entries[0].backup.as_ref().unwrap());
+    fs::write(backup, b"bad backup").unwrap();
+    let state = snapshot(h.writer.dir());
+    let before = snapshot(&h.root);
+    assert_eq!(
+        h.writer.rollback(&h.lock, &r.id).unwrap_err().code,
+        "io_error"
+    );
+    assert_eq!(state, snapshot(h.writer.dir()));
+    assert_eq!(before, snapshot(&h.root));
+    fs::write(h.journal(), b"bad journal").unwrap();
+    let e = h.writer.recover(&h.lock).unwrap_err();
+    assert_eq!(e.code, "io_error");
+    assert!(!e.message.contains("bad journal"));
+    assert_eq!(fs::read(h.journal()).unwrap(), b"bad journal");
+    assert_eq!(before, snapshot(&h.root));
+}
+
+const WRITE_STEPS: [&str; 6] = ["temp", "write", "fsync", "rename", "dirsync", "readback"];
+
+#[test]
+fn fault_at_every_publication_boundary_recovers_exactly_once() {
+    let mut cases = vec![
+        ("apply", "locked", 1),
+        ("apply", "verified", 1),
+        ("apply", "readback", 1),
+    ];
+    for phase in ["backup", "journal", "node", "receipt"] {
+        for step in WRITE_STEPS {
+            cases.push((phase, step, 1));
+            if phase == "node" || phase == "backup" {
+                cases.push((phase, step, 2));
+            }
+        }
+    }
+    for step in ["remove", "dirsync", "readback"] {
+        cases.push(("clear", step, 1));
+    }
+
+    for (phase, step, hit) in cases {
+        let h = Home::new();
+        let batch = h.batch(2);
+        let err = interrupt(&h, phase, step, hit)
+            .apply(&h.lock, &batch)
+            .unwrap_err();
+        let case = format!("{phase}.{step} #{hit}");
+        assert_eq!(err.code, "io_error", "{case}");
+        assert_eq!(FAIL.get().2, 0, "{case}");
+        let published = matches!(step, "rename" | "dirsync" | "readback");
+        let complete = phase == "node" && hit == 2 && published
+            || phase == "apply" && step == "readback"
+            || matches!(phase, "receipt" | "clear");
+        let pending = phase == "journal" && published
+            || matches!(phase, "node" | "receipt")
+            || (phase == "apply" && step == "readback");
+        assert_eq!(h.journal().exists(), pending, "{case}");
+        if pending {
+            assert_eq!(
+                h.writer.apply(&h.lock, &batch).unwrap_err().code,
+                "journal_pending"
+            );
+            assert_eq!(
+                h.writer.rollback(&h.lock, "unknown").unwrap_err().code,
+                "journal_pending"
+            );
+        }
+        let restart = Writer::new(&h.paths);
+        let report = restart.recover(&h.lock).unwrap();
+        if !pending {
+            assert_eq!(report.action, Recovery::None, "{case}");
+        } else if complete {
+            assert_eq!(
+                report.action,
+                Recovery::Completed {
+                    receipt: report.journal.unwrap()
+                },
+                "{case}"
+            );
+        } else {
+            assert_eq!(report.action, Recovery::RolledBack, "{case}");
+        }
+        assert_eq!(
+            restart.receipts().unwrap().len(),
+            usize::from(complete),
+            "{case}"
+        );
+        assert!(!h.journal().exists());
+        assert_eq!(restart.recover(&h.lock).unwrap().action, Recovery::None);
+        for c in &batch.changes {
+            assert_eq!(
+                fs::read(&c.path).unwrap(),
+                if complete { b"new" } else { b"old" },
+                "{case}"
+            );
+        }
+        assert_eq!(fs::read_dir(&h.root).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn recovery_and_rollback_are_themselves_restartable() {
+    for step in WRITE_STEPS {
+        let h = Home::new();
+        let batch = h.batch(3);
+        let r = h.writer.apply(&h.lock, &batch).unwrap();
+        interrupt(&h, "node", "rename", 2)
+            .rollback(&h.lock, &r.id)
+            .unwrap_err();
+        interrupt(&h, "undo", step, 1).recover(&h.lock).unwrap_err();
+        assert!(h.journal().exists());
+        assert_eq!(
+            h.writer.recover(&h.lock).unwrap().action,
+            Recovery::RolledBack
+        );
+        assert_eq!(h.writer.receipts().unwrap(), [r.clone()]);
+        for c in &batch.changes {
+            assert_eq!(fs::read(&c.path).unwrap(), b"new");
+        }
+        interrupt(&h, "receipt", step, 1)
+            .rollback(&h.lock, &r.id)
+            .unwrap_err();
+        let report = h.writer.recover(&h.lock).unwrap();
+        assert!(matches!(report.action, Recovery::Completed { .. }));
+        let undo = h.writer.receipt(&report.journal.unwrap()).unwrap().unwrap();
+        assert_eq!(undo.reverts, Some(r.id));
+        assert_eq!(h.writer.receipts().unwrap().len(), 2);
+        for c in &batch.changes {
+            assert_eq!(fs::read(&c.path).unwrap(), b"old");
+        }
+    }
+}
+
+#[test]
+fn third_bytes_block_all_compensation_even_for_an_unchanged_node() {
+    let h = Home::new();
+    let mut batch = h.batch(4);
+    batch.changes[3].after = file("old");
+    interrupt(&h, "node", "dirsync", 2)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    let second = batch.changes[1].path.clone();
+    let unchanged = batch.changes[3].path.clone();
+    fs::write(&second, b"third").unwrap();
+    fs::write(&unchanged, b"manual").unwrap();
+    let state = snapshot(h.writer.dir());
+    let native = snapshot(&h.root);
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(
+        report.action,
+        Recovery::Blocked {
+            paths: vec![second.clone(), unchanged.clone()]
+        }
+    );
+    assert_eq!(state, snapshot(h.writer.dir()));
+    assert_eq!(native, snapshot(&h.root));
+    assert_eq!(fs::read(&batch.changes[0].path).unwrap(), b"new");
+    fs::write(&second, b"old").unwrap();
+    fs::write(unchanged, b"old").unwrap();
+    assert_eq!(
+        h.writer.recover(&h.lock).unwrap().action,
+        Recovery::RolledBack
+    );
+    assert_eq!(fs::read(&batch.changes[0].path).unwrap(), b"old");
+    assert!(h.writer.receipts().unwrap().is_empty());
+}
+
+#[test]
+fn interrupted_directory_link_and_removal_are_compensated() {
+    for step in ["mkdir", "link", "rename", "remove"] {
+        let h = Home::new();
+        let dir = h.root.join("package");
+        let link = dir.join("link");
+        let old = h.root.join("gone");
+        fs::write(&old, b"old").unwrap();
+        let mut batch = h.batch(1);
+        batch.changes.splice(
+            0..0,
+            [
+                change(dir.clone(), None, Some(NodeState::Dir)),
+                change(
+                    link.clone(),
+                    None,
+                    Some(NodeState::Symlink {
+                        target: "missing".into(),
+                    }),
+                ),
+                change(old.clone(), file("old"), None),
+            ],
+        );
+        interrupt(&h, "node", step, 1)
+            .apply(&h.lock, &batch)
+            .unwrap_err();
+        assert_eq!(
+            h.writer.recover(&h.lock).unwrap().action,
+            Recovery::RolledBack
+        );
+        assert!(!dir.exists());
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+    }
+}
+
+#[test]
+fn recovery_freezes_if_parent_was_replaced_or_owned_directory_gained_a_foreign_child() {
+    let h = Home::new();
+    let mut batch = h.batch(1);
+    let dir = h.root.join("package");
+    batch.changes.splice(
+        0..0,
+        [
+            change(dir.clone(), None, Some(NodeState::Dir)),
+            change(dir.join("owned"), None, file("managed")),
+        ],
+    );
+    interrupt(&h, "node", "rename", 1)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    fs::write(dir.join("extra"), b"foreign").unwrap();
+    let native = snapshot(&dir);
+    assert_eq!(
+        h.writer.recover(&h.lock).unwrap().action,
+        Recovery::Blocked {
+            paths: vec![dir.clone()]
+        }
+    );
+    assert_eq!(native, snapshot(&dir));
+    let moved = h.root.join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    symlink(&moved, &dir).unwrap();
+    assert!(matches!(
+        h.writer.recover(&h.lock).unwrap().action,
+        Recovery::Blocked { .. }
+    ));
+    assert_eq!(fs::read(moved.join("owned")).unwrap(), b"managed");
+    assert!(h.journal().exists());
+}
+
+#[test]
+fn process_exit_after_staging_leaves_a_recoverable_journal_and_releases_the_lock() {
+    const CHILD: &str = "CONTINUO_A3_TEST_CHILD_ROOT";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let home = PathBuf::from(path);
+        let paths = LocalPaths::for_home(&home);
+        let lock = TxLock::acquire(&paths).unwrap();
+        let writer = Writer::new(&paths).with_fault(|phase, step| {
+            if (phase, step) == ("node", "fsync") {
+                std::process::exit(42);
+            }
+            false
+        });
+        let batch = Changeset {
+            changes: vec![change(home.join("sample"), file("old"), file("new"))],
+        };
+        writer.apply(&lock, &batch).unwrap();
+        panic!("expected process interruption");
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("sample"), b"old").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("process_exit_after_staging_leaves_a_recoverable_journal_and_releases_the_lock")
+        .env("HOME", home.path())
+        .env(CHILD, home.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let paths = LocalPaths::for_home(home.path());
+    let lock = TxLock::acquire(&paths).unwrap();
+    let writer = Writer::new(&paths);
+    assert_eq!(writer.recover(&lock).unwrap().action, Recovery::RolledBack);
+    assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn recheck_after_temp_fsync_preserves_a_late_hand_edit() {
+    thread_local! {
+        static EDIT: Cell<Option<PathBuf>> = const { Cell::new(None) };
+    }
+    let h = Home::new();
+    let batch = h.batch(1);
+    let path = batch.changes[0].path.clone();
+    EDIT.set(Some(path.clone()));
+    let racing = h.writer.clone().with_fault(|phase, step| {
+        if (phase, step) == ("node", "fsync") {
+            fs::write(EDIT.take().unwrap(), b"late edit").unwrap();
+        }
+        false
+    });
+    assert_eq!(
+        racing.apply(&h.lock, &batch).unwrap_err().code,
+        "external_change"
+    );
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(
+        report.action,
+        Recovery::Blocked {
+            paths: vec![path.clone()]
+        }
+    );
+    assert_eq!(fs::read(path).unwrap(), b"late edit");
+    assert!(h.journal().exists());
+    assert!(h.writer.receipts().unwrap().is_empty());
+}
+
+#[test]
+fn recovery_compares_raw_link_bytes_even_if_paths_look_equal() {
+    let h = Home::new();
+    let mut batch = h.batch(1);
+    let link = h.root.join("link");
+    batch.changes.insert(
+        0,
+        change(
+            link.clone(),
+            None,
+            Some(NodeState::Symlink {
+                target: "a/b".into(),
+            }),
+        ),
+    );
+    interrupt(&h, "node", "rename", 1)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    fs::remove_file(&link).unwrap();
+    symlink("a//b", &link).unwrap();
+    assert_eq!(
+        h.writer.recover(&h.lock).unwrap().action,
+        Recovery::Blocked {
+            paths: vec![link.clone()]
+        }
+    );
+    assert_eq!(fs::read_link(link).unwrap().as_os_str(), "a//b");
+}
+
+#[test]
+fn recovered_receipt_has_a_verified_backup_and_private_permissions() {
+    let h = Home::new();
+    fs::create_dir(h.writer.dir()).unwrap();
+    fs::set_permissions(h.writer.dir(), fs::Permissions::from_mode(0o755)).unwrap();
+    let batch = h.batch(1);
+    interrupt(&h, "receipt", "fsync", 1)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    let journal = fs::read(h.journal()).unwrap();
+    assert_eq!(fs::metadata(h.writer.dir()).unwrap().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(h.journal()).unwrap().mode() & 0o777, 0o600);
+    let parsed: serde_json::Value = serde_json::from_slice(&journal).unwrap();
+    assert_eq!(
+        parsed["data"]["changes"],
+        serde_json::to_value(&batch).unwrap()
+    );
+    let backup = h.writer.dir().join(
+        parsed["data"]["receipt"]["entries"][0]["backup"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::remove_file(&backup).unwrap();
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert!(matches!(report.action, Recovery::Completed { .. }));
+    assert!(backup.is_file());
+    h.writer
+        .rollback(&h.lock, &report.journal.unwrap())
+        .unwrap();
+    assert_eq!(fs::read(&batch.changes[0].path).unwrap(), b"old");
+}
+
+#[test]
+fn completed_receipt_is_not_duplicated_or_left_active_after_compensation() {
+    let h = Home::new();
+    let batch = h.batch(2);
+    interrupt(&h, "receipt", "readback", 1)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    assert_eq!(h.writer.receipts().unwrap().len(), 1);
+    fs::write(&batch.changes[0].path, b"old").unwrap();
+    let restart = interrupt(&h, "recover", "verified", 1);
+    restart.recover(&h.lock).unwrap_err();
+    assert_eq!(fs::read(&batch.changes[1].path).unwrap(), b"new");
+    interrupt(&h, "withdraw", "remove", 1)
+        .recover(&h.lock)
+        .unwrap_err();
+    assert!(h.journal().exists());
+    assert_eq!(
+        h.writer.recover(&h.lock).unwrap().action,
+        Recovery::RolledBack
+    );
+    assert!(h.writer.receipts().unwrap().is_empty());
+    assert_eq!(fs::read(&batch.changes[1].path).unwrap(), b"old");
+}
