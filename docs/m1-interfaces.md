@@ -3,7 +3,7 @@
 > A0 的产出：第一批 A1、A2、A3、A5 并行开工、A4 随后、A6 接线所需的全部接口。读这份说明加 [plan-m1.md](plan-m1.md) 就能开工。
 > 代码真源在 `crates/continuo-core/src/v2/`，本文是它的导读；两者不一致时以代码签名为准，并告诉集成人修文档。
 > 缩写沿用计划：`K` = `crates/continuo-core/src`，`V` = `K/v2`，`C` = `crates/continuo-cli/src`。
-> 修订记录：570b7a6 是 A0 初版；a3acd9f 按 Codex 交叉审查（19 项明细 + 9 项偏差结论）和 A1、A2、A3、A5 的反馈修订，第一批据此 rebase；集成分支 `jEasyn1212/m1-batch1` 合入 A1、A2、A3、A5 时又补了几处，见 0.11。
+> 修订记录：570b7a6 是 A0 初版；a3acd9f 按 Codex 交叉审查（19 项明细 + 9 项偏差结论）和 A1、A2、A3、A5 的反馈修订，第一批据此 rebase；集成分支 `jEasyn1212/m1-batch1` 合入 A1、A2、A3、A5 时又补了几处，见 0.11；A4 合入后 A6 在同一分支接线并跑通闭环，见 0.12。
 
 ## 0. 本轮接口变更（570b7a6 → 本版）
 
@@ -154,6 +154,24 @@
 | `Staging::push` | 有远端就推 | 推之前也查「本地 bare 仓」，绕过 `set_remote` 直接改 git config 设的网络地址同样 `blocked` |
 | `Staging::recover` | 「清理或完成」 | 只**清理**：删 `git_state()` 下的 `tree-*` 目录、`index-*` 和 `.remote-*` 文件；`remote.json`（可信远端提交）保留。`commit` 和 `push` 的 `update-ref`、记账本身是原子的，没有要「完成」的半步 |
 | `Staging::checkout` / `set_remote` | — | 工作树路径、本地远端路径先过 `lock.guard().verify` |
+
+### 0.12 A6 接线（第一批闭环）
+
+A6 没有改契约类型；下面是服务层和 CLI 的约定，D1 接手时以此为准。
+
+| 项 | 做法 |
+|---|---|
+| 服务层文件 | `V/service/{state,repo_ops,import_ops,native_ops}.rs`，注册表 `handlers.rs` 登记 `BATCH_ONE` 的 8 个操作 |
+| `state/repo.toml` | `repo`（活跃工作树绝对路径）、`repo_id`、`device`，文件 0600、目录 0700；`repo.init` 在检出并校验库之后才写。之后每个操作都 `Library::open` 再比 `repo_id`，`local.toml` 的 `repo`、`device` 也必须一致，否则 `repo_mismatch` |
+| `local.toml` | 只在 `import.commit` 检出后、`layouts/<layout>.toml` 已在工作树里时写，写前用 `format_v1::validate(repo, Some(local))` 校验；`key` 先写占位 `keychain:continuo`（C2 换成设备密钥）。没有可导入项时 A4 不建布局，`local.toml` 也不写 |
+| 布局 | 首次导入的布局 ID 是 `default`，落点 ID 等于 agent ID（A4 生成）；`local.plan` 只认 `local.toml` 选中的布局，没有就 `not_found` |
+| 路径参数 | 绝对路径或 `~/…`；含 `..` → `out_of_scope`，相对路径 → `invalid_params`；读写前一律 `check_path` + `verify_path`，原生节点再过 `verify_node` |
+| 效果 | 导入：A4 的 `commit` 已把非空效果转成 `blocked`，服务层不重复。应用：`local.apply` 的 `prepare` 把补算后的非空效果转成 `blocked`（`details.effects` 只列 `kind`、`path`、`entry`），发生在确认之前，交互终端答 y 也过不去。回滚：按真实效果走 `authorize`，删掉 apply 新建的文件要本机确认 |
+| `repo.init` 的远端 | 只接受已存在的本地 bare 仓（绝对路径或 `file://`）：网络地址 → `blocked`，不存在或不是 bare → `not_found`。有远端时效果报 `RemoteChange`，非交互调用方只得到 `needs_local_confirmation`（带 `binding`） |
+| `sync.run` | 没有远端 → `remote: null, pushed: false`；有远端 → `Staging::push`，`pushed` 取 `Pushed.updated`。推送本身不再报效果：远端只能在 `repo.init` 时设置，那时已经本机确认 |
+| 锁与写入器 | 服务层的 `TxLock` 和 `Writer`、`Staging` 都从 `ServiceEnv::paths()` 构造，是同一套 `LocalPaths` |
+| CLI | `crates/continuo-cli/src/bin/continuo-v2.rs` + `src/v2/mod.rs`：`init / scan / import (--preview | --digest SHA) / plan / apply / rollback / sync / describe / version`。stdout 只有一行 envelope JSON；失败非零退出（用法错误 2，其余 1）；stderr 只写错误码和固定消息。stdin 是终端时用 `Caller::cli_interactive`，在终端显示脱敏摘要、效果和 binding 后问 `Confirm? [y/N]`；否则 `Caller::cli_batch`。没有任何参数或开关能代替确认 |
+| 依赖 | `continuo-cli` 加了 unix 开发依赖 `libc`（core 早已直接依赖、许可已登记），只给 `v2_smoke.rs` 开伪终端、真跑一次交互确认；运行时依赖没变 |
 
 ## 1. 所有包都要守的规矩
 
@@ -429,7 +447,7 @@ sequenceDiagram
 
 ### A6 · 串起本机服务与 CLI（A1–A5 之后单人）
 
-- **只改**：`V/service/`（注册表 `handlers.rs` 和新增的同级文件）、`C/bin/continuo-v2.rs`（`src/bin/` 下自动识别为二进制，不用改 `Cargo.toml`；要用 `C/v2/` 就 `#[path = "../v2/mod.rs"] mod v2;`）、`C/v2/`、`crates/continuo-cli/tests/v2_smoke.rs`。A6 同时是第一批合并后的集成人，可串行改契约，改了同步本文。
+- **只改**：`V/service/`（注册表 `handlers.rs` 和新增的同级文件）、`C/bin/continuo-v2.rs`（`src/bin/` 下自动识别为二进制，不用改 `Cargo.toml`；要用 `C/v2/` 就 `#[path = "../v2/mod.rs"] mod v2;`。实际为测试加了开发依赖 `libc`，见 §8 第 9 条）、`C/v2/`、`crates/continuo-cli/tests/v2_smoke.rs`。A6 同时是第一批合并后的集成人，可串行改契约，改了同步本文。
 - **要实现**：`contract::catalog::BATCH_ONE` 里除 `system.*`（A0 已注册）外的 8 个操作。参数看目录 schema，响应用 `contract::api` 里对应的类型。所有修改操作的 `commit` 拿到的是 `Tx`，不要再拿锁。
 
 | 操作 | 种类 | 做法 |
@@ -443,7 +461,7 @@ sequenceDiagram
 | `local.rollback` | 修改 | `prepare`：取参数 `receipt`，或该落点最近一份 `writes > 0` 的回执 → `Writer::rollback_plan(id)` → `derive_effects`，按真实效果授权。`commit`：`Writer::apply(&tx.lock, plan)`。返回 `api::Rollback` |
 | `sync.run` | 修改 | `prepare`：`Staging::remote()` 为 `None` → 直接返回 `remote: None, pushed: false`。`commit`：`Staging::push(&tx.lock)`。返回 `api::SyncRun` |
 
-- **第一批的临时规则**：计划要求第一批遇到脚本、外部引用、未知效果直接阻断，所以 A6 在 `prepare` 里把补算后的非空 `Effects` 一律转成 `blocked`（导入和应用都适用；C4 接入分级后撤掉这条）。确认关口本身在 A0 已测。
+- **第一批的临时规则**：计划要求第一批遇到脚本、外部引用、未知效果直接阻断，所以补算后的非空 `Effects` 一律转成 `blocked`：导入由 A4 在 `import::commit` 里转，应用由 A6 在 `local.apply` 的 `prepare` 里转；回滚按真实效果授权（见 0.12）。C4 接入分级后撤掉这条。确认关口本身在 A0 已测。
 - **CLI**：`continuo-v2 init / scan / import [--preview] / plan / apply / rollback / sync`，全部经 `Service::call`；标准输入是终端用 `Caller::cli_interactive`（终端提示确认），否则 `Caller::cli_batch`；输出 `envelope` JSON；任何错误非零退出；协议和日志不出现密钥原文。
 - **必须守**：读处理函数不写任何东西（A0 的测试会用样例参数调用所有读处理函数并比对临时 HOME 快照）；修改一律 `Handler::Mutate`，`prepare` 无副作用（`Confirm::Always` 的操作 A0 测试也会跑它们的 `prepare`）；`commit` 不拿锁。
 - **验收**：计划「A6 通过脚本的断言顺序」五步；第二次 `apply` 通过整条服务链（不是直接调 `Writer`）检查零写、`receipt: None`。
@@ -504,14 +522,19 @@ sequenceDiagram
 | 审查 19 | 远端计划要等真实 fetch 后才知道：隔离收取、校验合并、实际生效分阶段，得到真实差异后仍由 Service 逐资源授权；后台只记冻结候选，不代批 | C1、C4 接线前 |
 | 审查 5 | 跨写入器和 Git 的同一事务阶段（旧检出、链接、冻结副本、基线、所有权、旧入口），全部核验落回执后才清日志；失效放行只还原引用 | C4、C5 接线前 |
 | 审查 11 | 正式远端按 `docs/sync.md` 校验私有性，无法核实时本机交互确认，批准绑定具体仓库和远端，变更即失效 | C1 接线前 |
-| A1 建议 | 初始化时在本机（`repo_state()`）留存 `repo_id`，每次 `Library::open` 后用 `Library::repo_id()` 比对，不同返回 `repo_mismatch` | A6 |
-| A3 建议 | 服务层的 `TxLock` 和 `Writer` 必须来自同一个 `LocalPaths`（写入器会以 `internal_error` 拒绝，A6 不要构造第二套路径） | A6 |
-| A5 建议 | 没有远端时 `sync.run` 不调 `push`，直接返回 `remote: None, pushed: false`（用 `Staging::remote()`） | A6 |
-| A5 建议 | `repo.init` 时 `checkout(repo)` 的目标必须不存在、是空目录或本仓的 worktree，否则 `already_exists`；A6 在 `prepare` 里先查，给出可读的错误 | A6 |
-| 审查 9、13 | 第二次 `apply` 通过整条服务链检查零写；`repo_state()` 先于 `local.toml`；补算后效果非空一律 `blocked` | A6 |
+| A1 建议 | 初始化时在本机（`repo_state()`）留存 `repo_id`，每次 `Library::open` 后用 `Library::repo_id()` 比对，不同返回 `repo_mismatch` | A6（已落实，`m1-batch1`，见 0.12） |
+| A3 建议 | 服务层的 `TxLock` 和 `Writer` 必须来自同一个 `LocalPaths`（写入器会以 `internal_error` 拒绝，A6 不要构造第二套路径） | A6（已落实，`m1-batch1`，见 0.12） |
+| A5 建议 | 没有远端时 `sync.run` 不调 `push`，直接返回 `remote: None, pushed: false`（用 `Staging::remote()`） | A6（已落实，`m1-batch1`，见 0.12） |
+| A5 建议 | `repo.init` 时 `checkout(repo)` 的目标必须不存在、是空目录或本仓的 worktree，否则 `already_exists`；A6 在 `prepare` 里先查，给出可读的错误 | A6（已落实，`m1-batch1`，见 0.12） |
+| 审查 9、13 | 第二次 `apply` 通过整条服务链检查零写；`repo_state()` 先于 `local.toml`；补算后效果非空一律 `blocked` | A6（已落实，`m1-batch1`，见 0.12） |
 | A5 后续 | 推送前核对收件人名单代数（`secrets/manifest.toml`），在 `Staging::push` 的 `outgoing` 之后加检查点 | C1（与 C2、C3 对齐） |
 | A5 后续 | 隔离引用 `refs/continuo/quarantine/`：污染的未推历史隔离后从可信远端基线重建 | C2 |
 | A5 后续 | 推送结果未知（超时、断线）时先查远端再决定是否记为已推 | C3 |
+| A4 提醒 | `SkipReason` 补「已受管」（`Managed`）和「库里已有相同内容」（`Existing`）两类；A4 暂用 `Unsupported` 加 `detail` 顶替 | B7 接线前（改契约经集成人 D1） |
+| A6 发现 | `local.plan` / `local.apply` 从活跃工作树读笔记，工作树里没提交的手改也会被渲染（`v2_smoke` 正是用它测效果闸门）。应只读生效清单里批准过的版本，或渲染前先确认工作树干净 | C4（生效清单）；B8 之前先加干净检查 |
+| A6 发现 | 导入的块外原文在 apply 后既留在块外又进了受管块，内容重复，因为第一批没有接管 | C5（接管时移走块外原文） |
+| A6 发现 | `repo.init` 在 staging 建好、`repo.toml` 写入之前中断，再次 init 得到 `already_exists`，要手工删 staging；应改成可续做 | C1（与 `repo.join` 的恢复一起） |
+| A6 发现 | `local.toml` 的 `key` 先写占位 `keychain:continuo` | C2 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -531,6 +554,10 @@ sequenceDiagram
 6. **A0 退出项 ⑧ 只做到接口层**：密钥只以 `SecretHandle` 出现、参数里不能带密钥值和确认、`secret.set` 必须本机确认；「换地址后未重批不流向新地址」的实际校验是 C3。
 7. **A4 的签名改成 `ImportRequest` 结构**：生成首个布局需要用户主目录和布局 ID，原计划的接口没有；本轮又加了 `parent`。
 8. **A5 的 staging 是 bare 仓 + linked worktree**，hooks 用 `core.hooksPath=/dev/null`，提交作者固定 `Continuo <continuo@continuo.invalid>`（不关联任何 GitHub 账号）。
+9. **A6 改了 `continuo-cli/Cargo.toml`**：A6 节原说不用改。为了用伪终端真跑一次交互确认，加了 unix 开发依赖 `libc`；运行时依赖没变。
+10. **效果闸门分在两处**：原计划是 A6 在导入和应用的 `prepare` 里都转 `blocked`。A4 已在 `import::commit` 里转，A6 不再重复，只管应用；回滚不套闸门，按真实效果授权，这样 apply 新建的文件也能回滚（要本机确认）。
+11. **`sync.run` 不单独报 `RemoteChange`**：远端只能在 `repo.init` 时设，那时已经本机确认。C1 接正式远端时，按「远端变更即失效」重新批准。
+12. **CLI 的导入分两步**：`import --preview` 看审核，`import --digest <预览摘要>` 才提交，提交始终绑定看过的那份预览。
 
 **并行边界**：A1、A5 都要格式层的 ID 规则和属性模板（见 2）；A2、A3 都会去做意图到字节（见 3）；A3、A5、A6 都要锁（统一成服务层拿一把 `TxLock`，下游只收 `&TxLock`）；本机状态目录按包拆开；测试文件按包拆开；`v2_contract.rs` 的结构体字面量由集成人统一改。
 
@@ -546,3 +573,5 @@ sequenceDiagram
 - **checkout 的字节复验是事后发现**：staging 的 `info/attributes` 强制转换时，工作树先被写坏再报 `git_failed`（A5）。
 - **App 构造 `Caller::app` 的时机**：是否只在真用户点击后构造、`ApprovedBinding` 是否只来自本机点击，要在 D1 接入时审。
 - **参数名过滤**是辅助规则，以后的参数名不能含 `confirm` / `approv`。
+- **没提交的工作树手改会被渲染、导入后 apply 内容重复**：见 §6 的两条 A6 发现，分别归 C4 和 C5。
+- **CLI 的交互确认只看 stdin 是不是终端**：能拿到伪终端的程序（包括在终端里跑的 agent 会话）也能答 y。第一批 CLI 只能做到这一步；D1 审入口时再收紧，例如只认控制终端、要求前台进程组，或把高风险确认都交给 App。

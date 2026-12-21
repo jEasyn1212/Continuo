@@ -1,0 +1,613 @@
+//! A6 · the batch-1 closed loop through `continuo-v2` and `Service::call`
+//! (`docs/plan-m1.md`, "A6 通过脚本的断言顺序").
+//!
+//! Every run uses a temporary HOME with a fictional Claude Code configuration, a temporary
+//! bare repository as remote and 0.7 sentinels that must stay untouched. Fake credentials are
+//! assembled at run time, so this file never carries one, and every byte the CLI prints is
+//! checked for them.
+#![cfg(unix)]
+
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    ffi::CStr,
+    fs,
+    io::Write,
+    os::unix::{fs::PermissionsExt, io::FromRawFd},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tempfile::TempDir;
+
+const ORIGINAL: &[u8] = b"# Paper rules\n\nWrite the test first.\nKeep commits small.\n";
+
+/// A credential-shaped value that exists only at run time.
+fn fake_token() -> String {
+    ["gh", "p_", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5"].concat()
+}
+
+/// Plain Git for test setup and inspection only.
+fn git(dir: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_ASKPASS", "/usr/bin/true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=tester@example.invalid",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+    )
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let (ok, out) = git(dir, args);
+    assert!(ok, "git {args:?} failed");
+    out
+}
+
+/// A pseudo-terminal pair: (controller, terminal). The CLI sees the terminal on stdin.
+fn pty() -> (fs::File, fs::File) {
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt");
+        assert_eq!(libc::grantpt(master), 0);
+        assert_eq!(libc::unlockpt(master), 0);
+        let name = libc::ptsname(master);
+        assert!(!name.is_null(), "ptsname");
+        let path = CStr::from_ptr(name).to_owned();
+        let slave = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        assert!(slave >= 0, "open terminal");
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    }
+}
+
+/// Every node under `root`, with bytes and mode (links not followed).
+fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let bytes = if meta.is_dir() {
+                dirs.push(path.clone());
+                None
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            out.push((path, bytes, meta.permissions().mode()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Every file under `root` except `.git`, as `/`-separated relative paths.
+fn tree(root: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            } else {
+                let rel = entry.path().strip_prefix(root).unwrap().to_owned();
+                out.insert(rel.to_str().unwrap().to_owned());
+            }
+        }
+    }
+    out
+}
+
+struct Lab {
+    tmp: TempDir,
+    home: PathBuf,
+    remote: PathBuf,
+    /// Everything the CLI printed, on both streams.
+    printed: RefCell<String>,
+}
+
+impl Lab {
+    /// HOME with a fictional Claude Code root, an adjacent credential file the import must not
+    /// read, 0.7 sentinels, and an empty bare repository next to it.
+    fn new(instructions: &[u8]) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let claude = home.join(".claude");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(claude.join("CLAUDE.md"), instructions).unwrap();
+        fs::set_permissions(claude.join("CLAUDE.md"), fs::Permissions::from_mode(0o644)).unwrap();
+        let settings = format!("{{\"env\": {{\"GITHUB_TOKEN\": \"{}\"}}}}\n", fake_token());
+        fs::write(claude.join("settings.json"), settings).unwrap();
+        fs::create_dir_all(home.join(".continuo")).unwrap();
+        fs::write(
+            home.join(".continuo/sentinel.txt"),
+            b"0.7 data, never touched\n",
+        )
+        .unwrap();
+        let remote = tmp.path().join("remote.git");
+        fs::create_dir_all(&remote).unwrap();
+        git_ok(&remote, &["init", "--bare", "--quiet"]);
+        Self {
+            tmp,
+            home,
+            remote,
+            printed: RefCell::default(),
+        }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_continuo-v2"));
+        cmd.env_clear()
+            .env("HOME", &self.home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_ASKPASS", "/usr/bin/true")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(self.tmp.path())
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn finish(&self, out: std::process::Output) -> (i32, Value) {
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        self.printed.borrow_mut().push_str(&stdout);
+        self.printed.borrow_mut().push_str(&stderr);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "one JSON envelope per call: {stdout}");
+        (
+            out.status.code().unwrap(),
+            serde_json::from_str(lines[0]).unwrap(),
+        )
+    }
+
+    /// Without a terminal: a batch caller that can never confirm.
+    fn run(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.command(args).stdin(Stdio::null()).output().unwrap();
+        self.finish(out)
+    }
+
+    /// With a terminal on stdin, answering the confirmation prompt with `answer`.
+    fn run_tty(&self, args: &[&str], answer: &str) -> (i32, Value) {
+        let (mut controller, terminal) = pty();
+        let child = self
+            .command(args)
+            .stdin(Stdio::from(terminal))
+            .spawn()
+            .unwrap();
+        controller.write_all(answer.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        drop(controller);
+        self.finish(out)
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let (code, envelope) = self.run(args);
+        assert_eq!(envelope["ok"], true, "{args:?}: {envelope}");
+        assert_eq!(code, 0, "{args:?}");
+        envelope["data"].clone()
+    }
+
+    fn fail(&self, args: &[&str], expected: &str) -> Value {
+        let (code, envelope) = self.run(args);
+        assert_eq!(envelope["ok"], false, "{args:?}: {envelope}");
+        assert_eq!(envelope["error"]["code"], expected, "{args:?}: {envelope}");
+        assert_ne!(code, 0, "{args:?} must exit non-zero");
+        envelope["error"].clone()
+    }
+
+    fn claude_md(&self) -> PathBuf {
+        self.home.join(".claude/CLAUDE.md")
+    }
+
+    fn library(&self) -> PathBuf {
+        self.home.join("library")
+    }
+
+    fn config(&self) -> PathBuf {
+        self.home.join(".config/continuo")
+    }
+
+    fn staging_head(&self) -> String {
+        git_ok(&self.config().join("staging"), &["rev-parse", "main"])
+    }
+
+    fn remote_main(&self) -> Option<String> {
+        let (ok, out) = git(&self.remote, &["rev-parse", "--verify", "-q", "main"]);
+        ok.then_some(out)
+    }
+
+    fn mode(&self, path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Nothing the CLI printed carries the fake credential, and the 0.7 data is untouched.
+    fn assert_clean(&self, legacy: &[(PathBuf, Option<Vec<u8>>, u32)]) {
+        assert!(!self.printed.borrow().contains(&fake_token()));
+        assert!(!self.printed.borrow().contains("aB3dE5gH7jK9"));
+        assert_eq!(snapshot(&self.home.join(".continuo")), legacy);
+    }
+}
+
+#[test]
+fn batch_one_closed_loop_through_the_cli() {
+    let lab = Lab::new(ORIGINAL);
+    let legacy = snapshot(&lab.home.join(".continuo"));
+    let original_mode = lab.mode(&lab.claude_md());
+    let remote = lab.remote.to_str().unwrap();
+
+    // Step 1. A remote is a high-risk effect: a batch caller cannot confirm it and nothing is
+    // created; a declined prompt changes nothing either; a confirmed one creates the library.
+    let init = [
+        "init",
+        "--repo",
+        "~/library",
+        "--device",
+        "paper-desk",
+        "--remote",
+        remote,
+    ];
+    let error = lab.fail(&init, "needs_local_confirmation");
+    let binding = error["details"]["binding"].as_str().unwrap();
+    assert_eq!(binding.len(), 64);
+    assert_eq!(error["details"]["effects"][0]["kind"], "remote_change");
+    assert!(!lab.home.join(".config").exists());
+    let (code, declined) = lab.run_tty(&init, "n\n");
+    assert_eq!(declined["error"]["code"], "confirmation_declined");
+    assert_ne!(code, 0);
+    assert!(!lab.home.join(".config").exists());
+    let (code, created) = lab.run_tty(&init, "y\n");
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(code, 0);
+    assert!(lab.printed.borrow().contains("Confirm? [y/N]"));
+    let created = &created["data"];
+    let repo_id = created["repo_id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(repo_id).is_ok());
+    assert_eq!(created["repo"], lab.library().to_str().unwrap());
+    assert!(lab.library().join("continuo.toml").is_file());
+    assert!(!lab.config().join("local.toml").exists(), "no layout yet");
+    let repo_state = fs::read_to_string(lab.config().join("state/repo.toml")).unwrap();
+    assert!(repo_state.contains(repo_id));
+    assert_eq!(lab.mode(&lab.config().join("state/repo.toml")), 0o600);
+    lab.fail(&init, "already_exists");
+
+    let scan = lab.ok(&["scan"]);
+    assert_eq!(scan["instances"][0]["agent"], "claude-code");
+    assert_eq!(
+        scan["instances"][0]["home"],
+        lab.home.join(".claude").to_str().unwrap()
+    );
+
+    // Out-of-scope roots are refused before anything is read.
+    let elsewhere = lab.tmp.path().join("elsewhere/.claude");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("CLAUDE.md"), b"# Elsewhere\n").unwrap();
+    let preview = ["import", "--agent", "claude-code", "--root"];
+    lab.fail(
+        &[&preview[..], &["~/.continuo", "--preview"]].concat(),
+        "legacy_path_refused",
+    );
+    lab.fail(
+        &[&preview[..], &[".claude", "--preview"]].concat(),
+        "invalid_params",
+    );
+    lab.fail(
+        &[&preview[..], &[elsewhere.to_str().unwrap(), "--preview"]].concat(),
+        "blocked",
+    );
+    lab.fail(
+        &[
+            "import",
+            "--agent",
+            "codex",
+            "--root",
+            "~/.claude",
+            "--preview",
+        ],
+        "not_found",
+    );
+    let review = lab.ok(&[&preview[..], &["~/.claude", "--preview"]].concat());
+    let digest = review["digest"].as_str().unwrap().to_owned();
+    assert_eq!(review["items"].as_array().unwrap().len(), 1);
+    assert_eq!(review["items"][0]["id"], "claude-code-instructions");
+    assert_eq!(review["items"][0]["column"]["column"], "common");
+    assert_eq!(review["effects"], serde_json::json!([]));
+    let planned: Vec<&str> = review["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        planned,
+        [
+            "notes/claude-code-instructions.md",
+            "sets/common.toml",
+            "layouts/default.toml"
+        ]
+    );
+    // A preview goes stale when the source changes after it.
+    let commit = [
+        "import",
+        "--agent",
+        "claude-code",
+        "--root",
+        "~/.claude",
+        "--digest",
+        &digest,
+    ];
+    fs::write(
+        lab.claude_md(),
+        [ORIGINAL, b"Edited after the preview.\n"].concat(),
+    )
+    .unwrap();
+    lab.fail(&commit, "plan_changed");
+    fs::write(lab.claude_md(), ORIGINAL).unwrap();
+    assert_eq!(
+        lab.ok(&[&preview[..], &["~/.claude", "--preview"]].concat())["digest"],
+        digest.as_str()
+    );
+
+    // Step 2. The confirmed import becomes readable library files and one reviewed commit;
+    // native bytes stay the same and nothing has left the machine.
+    let init_commit = lab.staging_head();
+    let imported = lab.ok(&commit);
+    let import_commit = imported["commit"].as_str().unwrap().to_owned();
+    assert_ne!(import_commit, init_commit);
+    assert_eq!(lab.staging_head(), import_commit);
+    assert_eq!(
+        fs::read(lab.library().join("notes/claude-code-instructions.md")).unwrap(),
+        ORIGINAL
+    );
+    let common = fs::read_to_string(lab.library().join("sets/common.toml")).unwrap();
+    assert!(common.contains("claude-code-instructions"), "{common}");
+    let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
+    assert!(layout.contains("home = \"~/.claude\""), "{layout}");
+    let local = fs::read_to_string(lab.config().join("local.toml")).unwrap();
+    assert!(local.contains("layout = \"default\""), "{local}");
+    assert_eq!(lab.mode(&lab.config().join("local.toml")), 0o600);
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
+    assert_eq!(
+        git_ok(&lab.config().join("staging"), &["log", "-1", "--format=%s"]),
+        "import: claude-code (1 note)"
+    );
+    assert_eq!(lab.remote_main(), None, "nothing is published before sync");
+    // Importing the same bytes again commits nothing.
+    let again = lab.ok(&[&preview[..], &["~/.claude", "--preview"]].concat());
+    assert_eq!(again["changes"], serde_json::json!([]));
+
+    // Step 3. The plan shows the new managed block; apply writes it once, a second apply
+    // writes nothing, and rollback restores the exact bytes. None of it commits anything.
+    let plan = lab.ok(&["plan"]);
+    assert_eq!(plan["tier"], "auto");
+    assert_eq!(plan["effects"], serde_json::json!([]));
+    assert_eq!(plan["targets"], serde_json::json!(["claude-code"]));
+    let files = plan["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["change"], "modify");
+    assert_eq!(files[0]["path"], lab.claude_md().to_str().unwrap());
+    let diff = files[0]["diff"].as_str().unwrap();
+    assert!(diff.contains("+<!-- continuo:start -->"), "{diff}");
+    assert!(diff.contains("+<!-- continuo:note claude-code-instructions -->"));
+    let binding = plan["binding"].as_str().unwrap().to_owned();
+    lab.fail(&["apply", "--plan", &"0".repeat(64)], "plan_changed");
+    lab.fail(&["apply", "--target", "codex"], "not_found");
+    let applied = lab.ok(&["apply", "--plan", &binding]);
+    assert_eq!(applied["writes"], 1);
+    let receipt = applied["receipt"].as_str().unwrap().to_owned();
+    let written = fs::read_to_string(lab.claude_md()).unwrap();
+    assert!(written.starts_with(std::str::from_utf8(ORIGINAL).unwrap()));
+    assert!(written.contains("<!-- continuo:note claude-code-instructions -->\n# Paper rules"));
+    assert!(written.ends_with("<!-- continuo:end -->\n"), "{written}");
+    assert_eq!(lab.mode(&lab.claude_md()), original_mode);
+    let second = lab.ok(&["apply"]);
+    assert_eq!(second["writes"], 0);
+    assert_eq!(second["receipt"], Value::Null);
+    assert_eq!(second["files"][0]["change"], "unchanged");
+    assert_eq!(fs::read_to_string(lab.claude_md()).unwrap(), written);
+    assert_eq!(lab.staging_head(), import_commit);
+    let rolled = lab.ok(&["rollback"]);
+    assert_eq!(rolled["reverted"], receipt.as_str());
+    assert_eq!(rolled["writes"], 1);
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
+    assert_eq!(lab.mode(&lab.claude_md()), original_mode);
+    lab.fail(&["rollback"], "not_found");
+    assert_eq!(lab.staging_head(), import_commit);
+
+    // Step 4. An injected push failure (the remote moved) leaves the local import alone and
+    // pushes nothing; once the remote is back to empty, sync fast-forwards it. A stray file in
+    // the worktree and the adjacent credential file never leave the machine.
+    let foreign = lab.tmp.path().join("foreign");
+    git_ok(lab.tmp.path(), &["clone", "--quiet", remote, "foreign"]);
+    fs::write(foreign.join("other.txt"), b"someone else\n").unwrap();
+    git_ok(&foreign, &["add", "other.txt"]);
+    git_ok(&foreign, &["commit", "--quiet", "-m", "foreign"]);
+    git_ok(&foreign, &["push", "--quiet", "origin", "main"]);
+    let foreign_head = lab.remote_main().unwrap();
+    lab.fail(&["sync"], "push_rejected");
+    assert_eq!(lab.staging_head(), import_commit);
+    assert_eq!(lab.remote_main().as_deref(), Some(foreign_head.as_str()));
+    git_ok(&lab.remote, &["update-ref", "-d", "refs/heads/main"]);
+    fs::write(lab.library().join("notes/stray.md"), b"# Unreviewed\n").unwrap();
+    let synced = lab.ok(&["sync"]);
+    assert_eq!(synced["pushed"], true);
+    assert_eq!(synced["head"], import_commit.as_str());
+    assert_eq!(synced["remote"], import_commit.as_str());
+    assert_eq!(lab.remote_main().as_deref(), Some(import_commit.as_str()));
+    assert_eq!(lab.ok(&["sync"])["pushed"], false);
+
+    let clone = lab.tmp.path().join("clone");
+    git_ok(lab.tmp.path(), &["clone", "--quiet", remote, "clone"]);
+    assert_eq!(git_ok(&clone, &["rev-parse", "HEAD"]), import_commit);
+    assert_eq!(
+        tree(&clone),
+        [
+            ".gitattributes",
+            "continuo.toml",
+            "layouts/default.toml",
+            "notes/claude-code-instructions.md",
+            "sets/common.toml",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
+    assert_eq!(
+        fs::read(clone.join("notes/claude-code-instructions.md")).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(
+        git_ok(&clone, &["log", "--format=%s"]),
+        "import: claude-code (1 note)\ninit: create format-1 library"
+    );
+    for file in tree(&clone) {
+        let bytes = fs::read(clone.join(&file)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(&fake_token()));
+        assert!(!String::from_utf8_lossy(&bytes).contains(lab.home.to_str().unwrap()));
+    }
+    lab.assert_clean(&legacy);
+}
+
+#[test]
+fn credentials_are_never_read_and_an_empty_import_builds_no_layout() {
+    let instructions = format!("# Rules\n\ntoken = {}\n", fake_token());
+    let lab = Lab::new(instructions.as_bytes());
+    let legacy = snapshot(&lab.home.join(".continuo"));
+    lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);
+    let preview = lab.ok(&[
+        "import",
+        "--agent",
+        "claude-code",
+        "--root",
+        "~/.claude",
+        "--preview",
+    ]);
+    assert_eq!(preview["items"], serde_json::json!([]));
+    assert_eq!(preview["changes"], serde_json::json!([]));
+    assert_eq!(preview["skipped"][0]["reason"], "not_read");
+    let head = lab.staging_head();
+    let digest = preview["digest"].as_str().unwrap();
+    let committed = lab.ok(&[
+        "import",
+        "--agent",
+        "claude-code",
+        "--root",
+        "~/.claude",
+        "--digest",
+        digest,
+    ]);
+    assert_eq!(committed["commit"], head.as_str());
+    assert_eq!(lab.staging_head(), head);
+    assert!(!lab.library().join("layouts").exists());
+    assert!(!lab.config().join("local.toml").exists());
+    lab.fail(&["plan"], "not_found");
+    lab.fail(&["apply"], "not_found");
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), instructions.as_bytes());
+    lab.assert_clean(&legacy);
+}
+
+#[test]
+fn identity_effects_and_remotes_are_checked_on_every_call() {
+    let lab = Lab::new(b"# Rules\n\nSee @docs/extra.md for more.\n");
+    let legacy = snapshot(&lab.home.join(".continuo"));
+    lab.fail(&["plan"], "not_found");
+    lab.fail(&["sync"], "not_found");
+    // Only an existing local bare repository can be a remote in batch 1.
+    let init = ["init", "--repo", "~/library", "--device", "paper-desk"];
+    lab.fail(
+        &[
+            &init[..],
+            &["--remote", "https://example.invalid/library.git"],
+        ]
+        .concat(),
+        "blocked",
+    );
+    let missing = lab.tmp.path().join("missing.git");
+    lab.fail(
+        &[&init[..], &["--remote", missing.to_str().unwrap()]].concat(),
+        "not_found",
+    );
+    assert!(!lab.home.join(".config").exists());
+    lab.ok(&init);
+    // Without a remote, sync commits nothing and pushes nothing.
+    let synced = lab.ok(&["sync"]);
+    assert_eq!(synced["remote"], Value::Null);
+    assert_eq!(synced["pushed"], false);
+    assert_eq!(lab.remote_main(), None);
+    // An external reference is an effect: the review shows it, the commit refuses it.
+    let args = ["import", "--agent", "claude-code", "--root", "~/.claude"];
+    let preview = lab.ok(&[&args[..], &["--preview"]].concat());
+    assert_eq!(preview["effects"][0]["kind"], "external_reference");
+    let digest = preview["digest"].as_str().unwrap();
+    lab.fail(&[&args[..], &["--digest", digest]].concat(), "blocked");
+    assert!(!lab.library().join("notes").exists());
+    // The trusted identity is compared on every open.
+    let state = lab.config().join("state/repo.toml");
+    let text = fs::read_to_string(&state).unwrap();
+    let recorded = text
+        .lines()
+        .find_map(|l| l.strip_prefix("repo_id = \""))
+        .unwrap()
+        .trim_end_matches('"')
+        .to_owned();
+    let other = uuid::Uuid::new_v4().to_string();
+    fs::write(&state, text.replace(&recorded, &other)).unwrap();
+    lab.fail(&[&args[..], &["--preview"]].concat(), "repo_mismatch");
+    lab.fail(&["sync"], "repo_mismatch");
+    lab.fail(&["rollback"], "repo_mismatch");
+    lab.assert_clean(&legacy);
+}
+
+#[test]
+fn effects_block_apply_even_when_the_terminal_would_confirm() {
+    let lab = Lab::new(ORIGINAL);
+    let legacy = snapshot(&lab.home.join(".continuo"));
+    lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);
+    let args = ["import", "--agent", "claude-code", "--root", "~/.claude"];
+    let digest = lab.ok(&[&args[..], &["--preview"]].concat())["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lab.ok(&[&args[..], &["--digest", &digest]].concat());
+    // A hand edit in the active worktree adds a dynamic command to the rendered block.
+    let note = lab.library().join("notes/claude-code-instructions.md");
+    fs::write(&note, [ORIGINAL, b"Run !`make check` first.\n"].concat()).unwrap();
+    let plan = lab.ok(&["plan"]);
+    assert_eq!(plan["tier"], "confirm");
+    assert_eq!(plan["effects"][0]["kind"], "dynamic_command");
+    let binding = plan["binding"].as_str().unwrap();
+    let error = lab.fail(&["apply", "--plan", binding], "blocked");
+    assert_eq!(error["details"]["effects"][0]["kind"], "dynamic_command");
+    let (code, confirmed) = lab.run_tty(&["apply", "--plan", binding], "y\n");
+    assert_eq!(confirmed["error"]["code"], "blocked", "{confirmed}");
+    assert_ne!(code, 0);
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
+    assert!(!lab.config().join("state/writer").exists());
+    lab.fail(&["rollback"], "not_found");
+    lab.assert_clean(&legacy);
+}

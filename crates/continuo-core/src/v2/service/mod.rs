@@ -14,6 +14,10 @@
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod handlers;
+mod import_ops;
+mod native_ops;
+mod repo_ops;
+mod state;
 
 use super::{
     contract::{

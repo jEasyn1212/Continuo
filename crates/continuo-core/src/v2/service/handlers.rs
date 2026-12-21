@@ -1,7 +1,7 @@
-//! Handler registry (服务注册表). A0 registers the two catalog-only system operations; A6 registers
-//! the batch-1 handlers here (and may add sibling files under `service/`); afterwards only the
+//! Handler registry (服务注册表). A0 registered the two catalog-only system operations, A6 the
+//! batch-1 handlers (sibling files `repo_ops`, `import_ops`, `native_ops`); afterwards only the
 //! integrator edits this table. Anything not listed answers `not_implemented` without side effects.
-use super::{Ctx, Prepared, Service, Tx};
+use super::{import_ops, native_ops, repo_ops, Ctx, Prepared, Service, Tx};
 use crate::{
     v2::contract::{
         api::{Describe, OperationView, Version, API_VERSION},
@@ -28,7 +28,29 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
     Some(match method {
         "system.describe" => Handler::Read(describe),
         "system.version" => Handler::Read(version),
-        // A6: batch-1 handlers (see contract::catalog::BATCH_ONE).
+        "repo.init" => Handler::Mutate {
+            prepare: repo_ops::init_prepare,
+            commit: repo_ops::init_commit,
+        },
+        "local.scan" => Handler::Read(import_ops::scan),
+        "import.preview" => Handler::Read(import_ops::preview),
+        "import.commit" => Handler::Mutate {
+            prepare: import_ops::commit_prepare,
+            commit: import_ops::commit_commit,
+        },
+        "local.plan" => Handler::Read(native_ops::plan),
+        "local.apply" => Handler::Mutate {
+            prepare: native_ops::apply_prepare,
+            commit: native_ops::apply_commit,
+        },
+        "local.rollback" => Handler::Mutate {
+            prepare: native_ops::rollback_prepare,
+            commit: native_ops::rollback_commit,
+        },
+        "sync.run" => Handler::Mutate {
+            prepare: repo_ops::sync_prepare,
+            commit: repo_ops::sync_commit,
+        },
         _ => return None,
     })
 }

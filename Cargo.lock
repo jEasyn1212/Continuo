@@ -123,6 +123,7 @@ version = "0.7.0"
 dependencies = [
  "continuo-client",
  "continuo-core",
+ "libc",
  "serde_json",
  "tempfile",
  "uuid",
