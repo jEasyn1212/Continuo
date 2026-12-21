@@ -46,7 +46,7 @@ impl Staging {
         Ok(name)
     }
 
-    fn trusted_base(&self, lock: &TxLock) -> Result<Option<String>> {
+    pub(crate) fn trusted_base(&self, lock: &TxLock) -> Result<Option<String>> {
         let Some(url) = self.remote_url()? else {
             if self.remote_record()?.is_some() {
                 return Err(Code::Blocked.err("approved remote is missing"));
@@ -382,7 +382,7 @@ impl Incoming {
             vec![self.destination.repo_id.clone()],
             self.local.clone().unwrap_or_default(),
             &self.remote,
-            digest_json(&(active, &self.destination))?,
+            digest_json(&(active, &self.destination, &self.join_device))?,
         ))
     }
 }

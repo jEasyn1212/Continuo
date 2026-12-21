@@ -204,17 +204,28 @@ struct Prepared {
 
 impl Batch<'_> {
     pub fn preview(&self, choices: &Selection) -> Result<Preview> {
-        Ok(self.prepare(choices)?.preview)
+        Ok(self.prepare(choices, None)?.preview)
     }
 
-    fn prepare(&self, choices: &Selection) -> Result<Prepared> {
+    pub(crate) fn preview_for(&self, choices: &Selection, context: &str) -> Result<Preview> {
+        Ok(self.prepare(choices, Some(context))?.preview)
+    }
+
+    fn prepare(&self, choices: &Selection, context: Option<&str>) -> Result<Prepared> {
         if self.parent.is_empty() || self.host.user_home() != self.guard.home() {
             return Err(invalid());
         }
         self.library.recheck()?;
         let mut inventory = self.discover()?;
         inventory.deduplicate()?;
-        self.plan(inventory, choices)
+        let mut plan = self.plan(inventory, choices)?;
+        if let Some(context) = context {
+            let binding = &mut plan.preview.binding;
+            binding.method = "import.batch_commit".into();
+            binding.before = digest_json(&(&binding.before, context))?;
+            plan.preview.digest = binding.digest()?;
+        }
+        Ok(plan)
     }
 
     /// Service obtains Confirm::Always on preview.binding, then reopens the
@@ -228,6 +239,17 @@ impl Batch<'_> {
         proof: &Confirmation,
         publish: impl FnOnce(&RepoChangeset, PrivateInputs) -> Result<()>,
     ) -> Result<Outcome> {
+        self.store_for(lock, choices, proof, None, publish)
+    }
+
+    pub(crate) fn store_for(
+        &self,
+        lock: &TxLock,
+        choices: &Selection,
+        proof: &Confirmation,
+        context: Option<&str>,
+        publish: impl FnOnce(&RepoChangeset, PrivateInputs) -> Result<()>,
+    ) -> Result<Outcome> {
         if lock.guard() != self.guard {
             return Err(invalid());
         }
@@ -236,7 +258,7 @@ impl Batch<'_> {
             changes,
             private,
             vendors,
-        } = self.prepare(choices).map_err(|e| {
+        } = self.prepare(choices, context).map_err(|e| {
             if Code::InvalidParams.is(&e) {
                 stale()
             } else {

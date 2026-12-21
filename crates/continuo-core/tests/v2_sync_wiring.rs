@@ -1,0 +1,503 @@
+//! Real local service and two isolated homes. No system identity or keychain.
+#![cfg(unix)]
+use age::secrecy::SecretString;
+use continuo_core::{
+    v2::{
+        contract::{
+            authorize, ApprovedBinding, Caller, Confirm, ConfirmationRequest, Decision, Effects,
+            LegacyDirs, LocalConfirmer, LocalInput, Policy, Secret,
+        },
+        git::{control::Git, publish::Staging},
+        library::Library,
+        secrets::{identity::Backend, publish::Vault},
+        service::{Service, ServiceEnv},
+    },
+    Result,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tempfile::TempDir;
+
+struct Yes;
+impl LocalConfirmer for Yes {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        assert!(!format!("{r:?}").contains(PRIVATE));
+        Decision::Approve
+    }
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        Some(Arc::new(Yes))
+    }
+}
+impl LocalInput for Yes {
+    fn retype(&self, p: &SecretString) -> Result<SecretString> {
+        Ok(p.clone())
+    }
+    fn passphrase(&self) -> Result<SecretString> {
+        unreachable!()
+    }
+    fn value(&self, _: &str) -> Result<Secret> {
+        unreachable!()
+    }
+}
+const PRIVATE: &str = "fictional-value-from-home";
+struct Device {
+    _tmp: TempDir,
+    home: PathBuf,
+    svc: Service,
+    s: Staging,
+}
+impl Device {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        fs::create_dir(&home).unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let s = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
+        Self {
+            _tmp: dir,
+            home,
+            svc: Service::new(env),
+            s,
+        }
+    }
+    fn call(&self, m: &str, p: Value) -> Result<Value> {
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+        let result = self.svc.call(&caller, m, p);
+        assert!(!format!("{result:?}").contains(PRIVATE));
+        result
+    }
+    fn head(&self) -> String {
+        self.s.head().unwrap().unwrap()
+    }
+    fn root(&self) -> PathBuf {
+        self.home.join("library")
+    }
+    fn remote(&self) -> PathBuf {
+        self.home.join("origin.git")
+    }
+    fn publish(&self) {
+        bare(&self.remote());
+        self.call(
+            "repo.init",
+            json!({"device":"alpha","repo":"~/library","remote":self.remote()}),
+        )
+        .unwrap();
+        self.call("sync.run", json!({})).unwrap();
+        assert_eq!(
+            git(&self.remote(), &["rev-parse", "main"], None),
+            self.head()
+        );
+    }
+    fn deny(&self, m: &str, p: Value) {
+        for caller in [
+            Caller::web(Policy::FULL),
+            Caller::mcp(Policy::FULL),
+            Caller::background(Policy::FULL),
+            Caller::cli_batch(Policy::FULL),
+        ] {
+            let error = self.svc.call(&caller, m, p.clone()).unwrap_err();
+            assert_eq!(error.code, "needs_local_confirmation", "{m}: {error}");
+        }
+    }
+}
+fn git(dir: &Path, args: &[&str], input: Option<&[u8]>) -> String {
+    String::from_utf8(Git::default().run(dir, args, input).unwrap())
+        .unwrap()
+        .trim()
+        .into()
+}
+
+fn bare(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    git(
+        path,
+        &["init", "--bare", "--template=", "--initial-branch=main"],
+        None,
+    );
+}
+
+fn raw(dir: &Path, path: &str, bytes: &[u8], mode: &str) -> String {
+    let parent = git(dir, &["rev-parse", "main"], None);
+    git(dir, &["read-tree", &parent], None);
+    let oid = git(
+        dir,
+        &["hash-object", "-w", "--stdin", "--no-filters"],
+        Some(bytes),
+    );
+    git(
+        dir,
+        &["update-index", "--add", "--cacheinfo", mode, &oid, path],
+        None,
+    );
+    let tree = git(dir, &["write-tree"], None);
+    let new = git(
+        dir,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &parent,
+            "-m",
+            "edit: test fixture",
+        ],
+        None,
+    );
+    git(dir, &["update-ref", "refs/heads/main", &new, &parent], None);
+    new
+}
+
+struct Capture(Arc<Mutex<String>>);
+impl LocalConfirmer for Capture {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        *self.0.lock().unwrap() = r.binding.clone();
+        Decision::Decline
+    }
+}
+#[test]
+fn join_resumes_between_local_reviews_and_rechecks_checkout_identity() {
+    let a = Device::new();
+    a.publish();
+    let b = Device::new();
+    let params = json!({"device":"bravo","repo":"~/library","remote":a.remote()});
+    b.deny("repo.join", params.clone());
+    assert!(!b.s.dir().exists());
+    let shown = Arc::new(Mutex::new(String::new()));
+    let present = Caller::app(Policy::FULL, Box::new(Capture(shown.clone())));
+    let err = b
+        .svc
+        .call(&present, "repo.join", params.clone())
+        .unwrap_err();
+    assert_eq!(err.code, "confirmation_declined");
+    assert!(!b.root().exists());
+    assert!(b.s.head().unwrap().is_none());
+    let approve = Caller::app(
+        Policy::FULL,
+        Box::new(ApprovedBinding::new(shown.lock().unwrap().clone())),
+    );
+    let next = b
+        .svc
+        .call(&approve, "repo.join", params.clone())
+        .unwrap_err();
+    assert_eq!(next.code, "needs_local_confirmation");
+    let digest = next.details.unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let checkout = Caller::app(Policy::FULL, Box::new(ApprovedBinding::new(digest)));
+    let mut changed = params.clone();
+    changed["device"] = json!("different");
+    assert_eq!(
+        b.svc
+            .call(&checkout, "repo.join", changed)
+            .unwrap_err()
+            .code,
+        "confirmation_stale"
+    );
+    assert!(!b.root().exists());
+    let out = b.svc.call(&checkout, "repo.join", params.clone()).unwrap();
+    assert_eq!(out["commit"], a.head());
+    assert_eq!(b.s.worktree_head(&b.root()).unwrap(), Some(a.head()));
+    // Lost final service record after the Git half. No unreviewed edit can be adopted.
+    fs::remove_file(b.svc.env().paths().repo_state()).unwrap();
+    let edit = b.root().join("sets/common.toml");
+    let original = fs::read(&edit).unwrap();
+    fs::write(&edit, "# hand edited").unwrap();
+    assert_eq!(
+        b.call("repo.join", params.clone()).unwrap_err().code,
+        "external_change"
+    );
+    assert_eq!(fs::read_to_string(&edit).unwrap(), "# hand edited");
+    fs::write(&edit, original).unwrap();
+    b.call("repo.join", params).unwrap();
+    b.call("sync.run", json!({})).unwrap();
+}
+#[test]
+fn interrupted_init_and_destination_change_require_real_local_review() {
+    let a = Device::new();
+    let id = uuid::Uuid::new_v4().to_string();
+    let lock = a.svc.env().lock().unwrap();
+    a.s.init(&lock).unwrap();
+    let head =
+        a.s.commit(&lock, &Library::init_changeset(&id, "common").unwrap())
+            .unwrap();
+    drop(lock);
+    let params = json!({"repo":"~/library","device":"alpha"});
+    a.deny("repo.init", params.clone());
+    assert!(!a.root().exists());
+    let out = a.call("repo.init", params).unwrap();
+    assert_eq!(out["commit"], head);
+    assert_eq!(out["repo_id"], id);
+    bare(&a.remote());
+    a.call("repo.remote", json!({"remote":a.remote()})).unwrap();
+    a.call("sync.run", json!({})).unwrap();
+    let other = a.home.join("new.git");
+    bare(&other);
+    git(
+        a.s.dir(),
+        &["config", "remote.origin.url", other.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(a.call("sync.run", json!({})).unwrap_err().code, "blocked");
+    a.deny("repo.remote", json!({"remote":other}));
+    assert!(git(&other, &["for-each-ref"], None).is_empty());
+    a.call("repo.remote", json!({"remote":other})).unwrap();
+    a.call("sync.run", json!({})).unwrap();
+    assert_eq!(git(&other, &["rev-parse", "main"], None), head);
+}
+
+#[test]
+fn quarantine_then_rebuild_from_trusted_base_without_replaying_unselected_files() {
+    let a = Device::new();
+    a.publish();
+    let base = a.head();
+    let bad = raw(a.s.dir(), "unexpected.txt", b"not reviewed", "100644");
+    let tip = raw(a.s.dir(), "notes/ok.md", b"reviewed\n", "100644");
+    a.deny("sync.repair", json!({"action":"abandon"}));
+    a.deny("sync.rebuild", json!({}));
+    assert_eq!(a.head(), tip);
+    let out = a
+        .call("sync.rebuild", json!({"paths":["notes/ok.md"]}))
+        .unwrap();
+    assert_eq!(
+        git(
+            a.s.dir(),
+            &["rev-parse", out["quarantine"].as_str().unwrap()],
+            None
+        ),
+        tip
+    );
+    assert_eq!(a.s.parents(&a.head()).unwrap(), [base.clone()]);
+    assert!(a.s.show(&a.head(), "unexpected.txt").unwrap().is_none());
+    assert_eq!(
+        a.s.show(&a.head(), "notes/ok.md").unwrap().unwrap(),
+        b"reviewed\n"
+    );
+    assert_eq!(a.s.worktree_head(&a.root()).unwrap(), Some(base.clone()));
+    assert!(!git(&a.remote(), &["rev-list", "--all"], None).contains(&bad));
+    a.call("sync.repair", json!({"action":"abandon"})).unwrap();
+    assert_eq!(a.head(), base);
+    raw(a.s.dir(), "unexpected.txt", b"unreviewed", "100644");
+    a.call("sync.rebuild", json!({})).unwrap();
+    assert_eq!(a.head(), base);
+}
+
+fn private_batch(d: &Device) -> Value {
+    let files=[
+        ("desk/CLAUDE.md", "Private desk instructions.\n".to_owned()),
+        ("desk/.claude.json",json!({"mcpServers":{"gallery":{"type":"http","url":"https://gallery.invalid","headers":{"Authorization":format!("Bearer {PRIVATE}")}}}}).to_string()),
+        ("desk/skills/guide/SKILL.md","---\nname: guide\ndescription: guide\n---\nPrivate guide.\n".into()),
+        ("cx/AGENTS.md","Private project instructions.\n".into()),
+        ("hm/SOUL.md","Private identity.\n".into()),
+        (".hermes/hermes-agent/VERSION","0.22.5\n".into()),
+    ];
+    for (name, content) in files {
+        let p = d.home.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, content).unwrap();
+    }
+    let mut params = json!({"sources":[
+        {"agent":"claude-code","root":"~/desk"},
+        {"agent":"codex","root":"~/cx"},
+        {"agent":"hermes","root":"~/hm"}
+    ]});
+    let found = d.call("import.batch_preview", params.clone()).unwrap();
+    let items = found["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5, "{found}");
+    let mut choices = json!({});
+    for row in items {
+        let agent = row["sources"][0]["agent"].as_str().unwrap();
+        let kind = row["kind"].as_str().unwrap();
+        let mut routes = json!({});
+        for field in row["secrets"].as_array().unwrap() {
+            routes[field["key"].as_str().unwrap()] = json!("encrypted");
+        }
+        let id = if kind == "note" {
+            agent
+        } else if kind == "skill" {
+            "guide"
+        } else {
+            "gallery"
+        };
+        choices[row["key"].as_str().unwrap()] =
+            json!({"id":id,"set":"common","encrypt":kind!="mcp","secrets":routes});
+    }
+    params["choices"] = choices;
+    let preview = d.call("import.batch_preview", params.clone()).unwrap();
+    assert!(!preview.to_string().contains("Private desk"));
+    params["preview"] = preview["digest"].clone();
+    params
+}
+
+fn setup_device(d: &Device) {
+    let mut vault = Vault::open(d.svc.env()).unwrap();
+    let binding = vault.setup_binding(Backend::File).unwrap();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+    let proof = authorize(Confirm::Always, &caller, &binding, &Effects::none(), &[])
+        .unwrap()
+        .unwrap();
+    vault
+        .setup(&d.svc.env().lock().unwrap(), Backend::File, &proof)
+        .unwrap();
+    d.call("recovery.create", json!({})).unwrap();
+}
+
+#[test]
+fn batch_import_rechecks_three_native_sources_and_publishes_one_ciphertext_child() {
+    use std::io::Read;
+    let a = Device::new();
+    a.publish();
+    setup_device(&a);
+    let parent = a.head();
+    let params = private_batch(&a);
+    a.deny("import.batch_commit", params.clone());
+    let file = a.home.join("cx/AGENTS.md");
+    let old = fs::read(&file).unwrap();
+    fs::write(&file, "external edit\n").unwrap();
+    assert_eq!(
+        a.call("import.batch_commit", params.clone())
+            .unwrap_err()
+            .code,
+        "plan_changed"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "external edit\n");
+    assert_eq!(a.head(), parent);
+    fs::write(&file, old).unwrap();
+    let result = a.call("import.batch_commit", params.clone()).unwrap();
+    assert_eq!(result["published"], true);
+    let child = a.head();
+    assert_eq!(a.s.parents(&child).unwrap(), [parent.clone()]);
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), child);
+    assert_eq!(a.s.worktree_head(&a.root()).unwrap(), Some(child.clone()));
+    let files = a.s.files(&child).unwrap();
+    let changed = a.s.changed(&parent, &child).unwrap();
+    let credential = files
+        .keys()
+        .find(|p| p.starts_with("secrets/import-") && p.ends_with(".age"))
+        .unwrap();
+    let key: age::x25519::Identity =
+        fs::read_to_string(a.svc.env().paths().config_dir().join("keys/device.key"))
+            .unwrap()
+            .parse()
+            .unwrap();
+    for (path, plain) in [
+        ("notes/claude-code.md.age", "Private desk"),
+        ("notes/codex.md.age", "Private project"),
+        ("notes/hermes.md.age", "Private identity"),
+        ("skills/guide.tar.age", "Private guide"),
+        (credential.as_str(), PRIVATE),
+    ] {
+        assert!(changed.contains(path), "{path}");
+        let bytes = a.s.show(&child, path).unwrap().unwrap();
+        let mut reader = age::Decryptor::new(&bytes[..])
+            .unwrap()
+            .decrypt(std::iter::once(&key as &dyn age::Identity))
+            .unwrap();
+        let mut data = vec![];
+        reader.read_to_end(&mut data).unwrap();
+        assert!(String::from_utf8_lossy(&data).contains(plain), "{path}");
+    }
+    assert!(changed.contains("secrets/manifest.toml") && changed.contains("mcp/gallery.toml"));
+    assert!(
+        String::from_utf8(a.s.show(&child, "mcp/gallery.toml").unwrap().unwrap())
+            .unwrap()
+            .contains("${secret:import-")
+    );
+    for commit in git(&a.remote(), &["rev-list", "--all"], None).lines() {
+        for path in a.s.files(commit).unwrap().keys() {
+            let bytes = a.s.show(commit, path).unwrap().unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            for hidden in [
+                PRIVATE,
+                "Private desk",
+                "Private guide",
+                "Private identity",
+                "Private project",
+                a.home.to_str().unwrap(),
+            ] {
+                assert!(!text.contains(hidden), "unexpected plaintext at {path}");
+            }
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "Private project instructions.\n"
+    );
+    assert!(a.call("import.batch_commit", params).is_err());
+    assert_eq!(a.head(), child);
+}
+
+#[test]
+fn private_batch_without_recipients_never_partially_commits() {
+    let a = Device::new();
+    a.publish();
+    let head = a.head();
+    let params = private_batch(&a);
+    assert_eq!(
+        a.call("import.batch_commit", params).unwrap_err().code,
+        "blocked"
+    );
+    assert_eq!(a.head(), head);
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), head);
+    assert!(!a.root().join("mcp/gallery.toml").exists());
+}
+
+#[test]
+fn joining_a_published_layout_never_grants_native_access_or_blocks_sync() {
+    let a = Device::new();
+    a.publish();
+    let dir = a.home.join("desk");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("CLAUDE.md"), "One reviewed note.\n").unwrap();
+    let mut params = json!({"agent":"claude-code","root":"~/desk"});
+    let plan = a.call("import.preview", params.clone()).unwrap();
+    params["preview"] = plan["digest"].clone();
+    a.call("import.commit", params).unwrap();
+    a.call("sync.run", json!({})).unwrap();
+    let b = Device::new();
+    let join = json!({"device":"bravo","repo":"~/library","remote":a.remote()});
+    b.call("repo.join", join.clone()).unwrap();
+    assert!(b.root().join("layouts/default.toml").is_file());
+    assert!(!b.svc.env().paths().local_toml().exists());
+    assert!(!b.home.join("desk").exists());
+    assert_eq!(b.call("sync.run", json!({})).unwrap()["pushed"], false);
+    raw(&a.remote(), "untrusted.txt", b"unexpected", "100644");
+    let c = Device::new();
+    assert_eq!(c.call("repo.join", join).unwrap_err().code, "scan_rejected");
+    assert!(!c.root().exists() && !c.svc.env().paths().repo_state().exists());
+}
+
+#[test]
+fn local_only_never_uses_a_file_or_publishes_a_partial_batch_and_discard_omits_the_field() {
+    let a = Device::new();
+    a.publish();
+    setup_device(&a);
+    let head = a.head();
+    let mut args = private_batch(&a);
+    for route in ["local_only", "discard"] {
+        args.as_object_mut().unwrap().remove("preview");
+        for choice in args["choices"].as_object_mut().unwrap().values_mut() {
+            for value in choice["secrets"].as_object_mut().unwrap().values_mut() {
+                *value = json!(route);
+            }
+        }
+        let preview = a.call("import.batch_preview", args.clone()).unwrap();
+        args["preview"] = preview["digest"].clone();
+        let result = a.call("import.batch_commit", args.clone());
+        if route == "local_only" {
+            assert_eq!(result.unwrap_err().code, "blocked");
+            assert_eq!(a.head(), head);
+            assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), head);
+        } else {
+            assert_eq!(result.unwrap()["published"], true);
+            let mcp = fs::read_to_string(a.root().join("mcp/gallery.toml")).unwrap();
+            assert!(!mcp.contains("Authorization") && !mcp.contains(PRIVATE));
+            assert!(fs::read_to_string(a.home.join("desk/.claude.json"))
+                .unwrap()
+                .contains(PRIVATE));
+        }
+    }
+}

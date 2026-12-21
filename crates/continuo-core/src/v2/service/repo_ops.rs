@@ -61,10 +61,13 @@ struct InitPlan {
     repo: PathBuf,
     device: String,
     remote: Option<String>,
+    resume: bool,
+    initial_id: Option<String>,
+    recorded: bool,
 }
 
 /// Fails unless `repo` is absent or an empty directory (the worktree is created there).
-fn check_target(repo: &std::path::Path) -> Result<()> {
+pub(super) fn check_target(repo: &std::path::Path) -> Result<()> {
     match fs::symlink_metadata(repo) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
@@ -81,22 +84,55 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if RepoState::load(env)?.is_some() {
         return Err(Code::AlreadyExists.err("this machine already has a library"));
     }
-    if fs::symlink_metadata(env.paths().staging()).is_ok() {
-        return Err(Code::AlreadyExists.err(
-            "a staging repository exists without a library record; an earlier init did not finish",
-        ));
+    let s = staging(env);
+    checked(env, s.dir())?;
+    let resume = s.dir().try_exists()?;
+    let mut initial_id = None;
+    let mut recorded = false;
+    let mut head = None;
+    let mut live = None;
+    if resume && fs::read_dir(s.dir())?.next().is_some() {
+        initial_id = s.staged_repo_id()?;
+        head = s.head()?;
+        recorded = s.has_remote_record()?;
+        let configured = s.remote()?;
+        if configured.is_some() && configured.as_deref() != text(params, "remote") {
+            return Err(Code::Blocked.err("resume with the originally approved remote"));
+        }
+        live = s.worktree_head(&repo)?;
     }
-    check_target(&repo)?;
+    if live.is_none() {
+        check_target(&repo)?;
+    }
     let remote = text(params, "remote").map(str::to_owned);
     let mut effects = Effects::none();
     let mut summary = vec![format!(
         "create an empty library at {} for device {device}",
         repo.display()
     )];
+    if resume {
+        effects.push(
+            EffectKind::LayoutChange,
+            None,
+            "verify and finish the interrupted initialization",
+        );
+        summary.push(format!(
+            "续做初始化，仅接受原始空库，库 ID {}，提交 {}",
+            initial_id.as_deref().unwrap_or("待创建"),
+            head.as_deref().unwrap_or("无")
+        ));
+    }
+    let mut destination: Option<(PathBuf, u64, u64)> = None;
     if let Some(url) = &remote {
         // The same checks `set_remote` runs after the confirmation, so nothing that would be
         // refused later reaches the prompt or leaves a half-built library behind.
-        local_bare(ctx, url)?;
+        let dir = local_bare(ctx, url)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&dir)?;
+            destination = Some((fs::canonicalize(dir)?, meta.dev(), meta.ino()));
+        }
         check_remote_url(url)?;
         effects.push(
             EffectKind::RemoteChange,
@@ -108,9 +144,9 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let binding = ConfirmationBinding::new(
         "repo.init",
         vec![repo.display().to_string()],
-        "",
+        digest_json(&(resume, &head, &initial_id, live, recorded))?,
         device.clone(),
-        digest_json(&(&repo, &device, &remote))?,
+        digest_json(&(&repo, &device, &remote, &destination))?,
     );
     Ok(Prepared {
         binding,
@@ -120,6 +156,9 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             repo,
             device,
             remote,
+            resume,
+            initial_id,
+            recorded,
         }),
     })
 }
@@ -132,10 +171,24 @@ pub(super) fn init_commit(
 ) -> Result<Value> {
     let plan: InitPlan = downcast(prepared)?;
     let staging = staging(ctx.env);
-    staging.init(&tx.lock)?;
-    let repo_id = uuid::Uuid::new_v4().to_string();
-    let commit = staging.commit(&tx.lock, &Library::init_changeset(&repo_id, COMMON)?)?;
-    staging.checkout(&tx.lock, &plan.repo, &commit)?;
+    let repo_id = plan
+        .initial_id
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let commit = if plan.resume {
+        // A crash before remote installation leaves an initial commit but no
+        // approval. Verify the empty root first, then install the reviewed URL.
+        let remote = if plan.recorded {
+            plan.remote.as_deref()
+        } else {
+            None
+        };
+        staging.resume_init(&tx.lock, &plan.repo, &repo_id, remote)?
+    } else {
+        staging.init(&tx.lock)?;
+        let commit = staging.commit(&tx.lock, &Library::init_changeset(&repo_id, COMMON)?)?;
+        staging.checkout(&tx.lock, &plan.repo, &commit)?;
+        commit
+    };
     let library = Library::open(&plan.repo)?;
     library.validate()?;
     if library.repo_id() != repo_id {
@@ -148,7 +201,7 @@ pub(super) fn init_commit(
         RemoteState {
             repo_id: repo_id.clone(),
             url: url.clone(),
-            path,
+            path: Some(path),
         }
         .save(ctx.env)?;
     }
@@ -172,10 +225,9 @@ struct SyncPlan {
     state: RepoState,
 }
 
-/// The configured remote must be the one approved at `init` for this library and still
-/// resolve to the same directory; anything else is `blocked` (batch 1 approves remotes only
-/// at `init`; C1 adds re-approval).
-fn approved_remote(ctx: &Ctx, state: &RepoState, url: &str) -> Result<RemoteState> {
+/// Check service approval first. C1 independently verifies the physical
+/// repository or the hosted repository identity again before publishing.
+pub(super) fn approved_remote(ctx: &Ctx, state: &RepoState, url: &str) -> Result<RemoteState> {
     let changed = || {
         Code::Blocked
             .err("the configured remote is not the one approved on this machine; nothing is pushed")
@@ -183,7 +235,8 @@ fn approved_remote(ctx: &Ctx, state: &RepoState, url: &str) -> Result<RemoteStat
     let approved = RemoteState::load(ctx.env)?.ok_or_else(changed)?;
     if approved.repo_id != state.repo_id
         || approved.url != url
-        || remote_dir(ctx.env, url)?.as_ref() != Some(&approved.path)
+        || remote_dir(ctx.env, url)? != approved.path
+        || approved.path.is_none() && crate::v2::git::publish::local_remote_path(url).is_some()
     {
         return Err(changed());
     }
@@ -206,7 +259,10 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
             .err("an import was committed but not finished on this machine; finish it with the same import command first")
             .details(json!({"commit": head})));
     }
+    // A joined device can hold a published default layout without having
+    // selected one locally. Only an unpublished layout can be an A4 half-import.
     if active.local.is_none()
+        && !staging.is_trusted_tip(&head)?
         && staging
             .files(&head)?
             .contains_key(&format!("layouts/{DEFAULT_LAYOUT}.toml"))
@@ -217,7 +273,7 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
     }
     let remote = staging.remote()?;
     let remote_id = match &remote {
-        Some(url) => digest_json(&approved_remote(ctx, &active.state, url)?.path)?,
+        Some(url) => digest_json(&(url, approved_remote(ctx, &active.state, url)?.path))?,
         None => String::new(),
     };
     let summary = vec![match &remote {

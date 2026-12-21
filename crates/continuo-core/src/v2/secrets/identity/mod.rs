@@ -185,6 +185,45 @@ impl Store for security_framework::os::macos::keychain::SecKeychain {
 
 #[cfg(target_os = "macos")]
 fn keychain(account: &str, create: bool) -> Result<Identity> {
+    quiet_keychain(|kc| access(kc, account, create))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn store_local(_: &str, _: &[u8]) -> Result<()> {
+    Err(blocked())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn store_local(account: &str, value: &[u8]) -> Result<()> {
+    quiet_keychain(|kc| {
+        const SERVICE: &str = "continuo-local-secret";
+        match kc.find_generic_password(SERVICE, account) {
+            Ok((prior, _)) => {
+                return if &*prior == value {
+                    Ok(())
+                } else {
+                    Err(blocked())
+                }
+            }
+            Err(e) if e.code() == -25300 => {}
+            Err(e) => return Err(keychain_error(e.code())),
+        }
+        kc.add_generic_password(SERVICE, account, value)
+            .map_err(|e| keychain_error(e.code()))?;
+        let (check, _) = kc
+            .find_generic_password(SERVICE, account)
+            .map_err(|e| keychain_error(e.code()))?;
+        if &*check != value {
+            return Err(blocked());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn quiet_keychain<T>(
+    action: impl FnOnce(&security_framework::os::macos::keychain::SecKeychain) -> Result<T>,
+) -> Result<T> {
     use security_framework::os::macos::keychain::SecKeychain;
     use std::sync::Mutex;
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -195,7 +234,7 @@ fn keychain(account: &str, create: bool) -> Result<Identity> {
         None
     };
     let kc = SecKeychain::default().map_err(|e| keychain_error(e.code()))?;
-    access(&kc, account, create)
+    action(&kc)
 }
 
 #[cfg(test)]

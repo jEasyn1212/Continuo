@@ -15,6 +15,8 @@ pub(super) struct Attempt {
     approved_id: Option<String>,
     #[serde(default)]
     cleanup: Option<encrypt::Cleanup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    local_imports: BTreeMap<String, Vec<u8>>,
 }
 type Edits = BTreeMap<String, Option<Vec<u8>>>;
 
@@ -245,7 +247,6 @@ impl Vault<'_> {
     ) -> Result<String> {
         let files = self.s.files(&p.head)?;
         let mut changes = vec![];
-        let mut after = BTreeMap::new();
         for (path, next) in edits {
             let before = self
                 .s
@@ -255,7 +256,6 @@ impl Vault<'_> {
             if before == entry {
                 continue;
             }
-            after.insert(path.clone(), entry);
             changes.push(RepoFileChange {
                 path,
                 before,
@@ -273,20 +273,45 @@ impl Vault<'_> {
             message: format!("secrets: {}", p.method),
             changes,
         };
+        self.submit_changes(lock, &change, public, Some(p), BTreeMap::new())
+    }
+
+    pub(super) fn submit_changes(
+        &mut self,
+        lock: &TxLock,
+        change: &RepoChangeset,
+        public: Option<String>,
+        operation: Option<&Plan>,
+        local_imports: BTreeMap<String, Vec<u8>>,
+    ) -> Result<String> {
+        let parent = change.parent.as_deref().ok_or_else(invalid)?;
+        let mut after = BTreeMap::new();
+        for c in &change.changes {
+            let entry = c.after.as_ref().map(RepoBlob::entry);
+            if entry != c.before && after.insert(c.path.clone(), entry).is_some() {
+                return Err(invalid());
+            }
+        }
+        if after.is_empty() {
+            return Err(blocked());
+        }
         self.state.pending = Some(Attempt {
-            parent: p.head.clone(),
+            parent: parent.to_owned(),
             remote: self.remote()?,
             public,
             after,
-            clear_drafts: p.method == "secret.publish",
-            cleanup: p.cleanup.clone(),
-            approved_id: (p.method == "device.approve").then(|| p.id.clone()),
+            clear_drafts: operation.is_some_and(|p| p.method == "secret.publish"),
+            cleanup: operation.and_then(|p| p.cleanup.clone()),
+            approved_id: operation
+                .filter(|p| p.method == "device.approve")
+                .map(|p| p.id.clone()),
+            local_imports,
         });
         self.save(lock)?;
-        let oid = match self.s.commit(lock, &change) {
+        let oid = match self.s.commit(lock, change) {
             Ok(id) => id,
             Err(e) => {
-                if self.head()? == p.head {
+                if self.head()? == parent {
                     self.state.pending = None;
                     self.save(lock)?;
                 }
@@ -294,7 +319,7 @@ impl Vault<'_> {
             }
         };
         let pushed = self.s.push_checked(lock, &oid, None, &|r| {
-            if !r.publishing || r.local != Some(&oid) || r.remote != Some(&p.head) {
+            if !r.publishing || r.local != Some(&oid) || r.remote != Some(parent) {
                 return Err(blocked());
             }
             self.verify_child(&oid)
@@ -354,6 +379,21 @@ impl Vault<'_> {
 
     fn complete(&mut self, lock: &TxLock, oid: &str) -> Result<()> {
         self.verify_child(oid)?;
+        let intent = self.state.pending.as_ref().ok_or_else(blocked)?;
+        if !intent.local_imports.is_empty() {
+            if self.backend != Backend::Keychain {
+                return Err(blocked());
+            }
+            let key = self.key(lock, false)?;
+            if intent.public.as_deref() != Some(&key.to_public().to_string()) {
+                return Err(blocked());
+            }
+            for (id, cipher) in &intent.local_imports {
+                let account = digest_json(&(&self.repo.repo_id, &self.repo.device, checked(id)?))?;
+                let value = envelope::decrypt(cipher, &key)?;
+                identity::store_local(&account, &value)?;
+            }
+        }
         let pending = self.state.pending.take().ok_or_else(blocked)?;
         // Publication is proven. Persist its outcome even when the local
         // original cannot be removed, so replay won't retry a failed cleanup.

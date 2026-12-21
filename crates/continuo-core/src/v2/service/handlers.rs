@@ -5,8 +5,8 @@
 //! `local.reclaim`, and C2's secret and device operations. C3's `secret.grant` stays unregistered
 //! until C4 freezes executable changes in the active tree (docs/m1-interfaces.md §6, N1).
 use super::{
-    drift_ops, import_ops, library_ops, native_ops, repo_ops, targets, Ctx, Prepared, Service,
-    ServiceEnv, Tx,
+    batch_ops, drift_ops, import_ops, library_ops, native_ops, repo_ops, sync_ops, targets, Ctx,
+    Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -23,6 +23,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, rc::Rc};
 
 pub enum Handler {
+    /// Isolated fetch, local remote approval, then a separate checked-out tree approval.
+    Join,
     /// No persistent side effects at all (no files, locks, Git or network writes).
     Read(fn(&Ctx, &Value) -> Result<Value>),
     /// `prepare` must be free of side effects and compute the real plan, including the
@@ -43,7 +45,25 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: repo_ops::init_prepare,
             commit: repo_ops::init_commit,
         },
+        "repo.join" => Handler::Join,
+        "repo.remote" => Handler::Mutate {
+            prepare: sync_ops::remote_prepare,
+            commit: sync_ops::remote_commit,
+        },
+        "sync.repair" => Handler::Mutate {
+            prepare: sync_ops::repair_prepare,
+            commit: sync_ops::repair_commit,
+        },
+        "sync.rebuild" => Handler::Mutate {
+            prepare: sync_ops::rebuild_prepare,
+            commit: sync_ops::rebuild_commit,
+        },
         "local.scan" => Handler::Read(import_ops::scan),
+        "import.batch_preview" => Handler::Read(batch_ops::preview),
+        "import.batch_commit" => Handler::Mutate {
+            prepare: batch_ops::prepare,
+            commit: batch_ops::commit,
+        },
         "import.preview" => Handler::Read(import_ops::preview),
         "import.commit" => Handler::Mutate {
             prepare: import_ops::commit_prepare,

@@ -13,6 +13,7 @@
 //!    otherwise), and only then calls `commit` with the lock and the confirmation proof.
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
+mod batch_ops;
 mod drift_ops;
 mod handlers;
 mod import_ops;
@@ -20,6 +21,7 @@ mod library_ops;
 mod native_ops;
 mod repo_ops;
 mod state;
+mod sync_ops;
 mod targets;
 
 use super::{
@@ -155,7 +157,7 @@ impl Service {
     pub fn handler_kind(method: &str) -> Option<HandlerKind> {
         handlers::handler(method).map(|h| match h {
             Handler::Read(_) => HandlerKind::Read,
-            Handler::Mutate { .. } => HandlerKind::Mutate,
+            Handler::Mutate { .. } | Handler::Join => HandlerKind::Mutate,
         })
     }
 
@@ -234,6 +236,10 @@ impl Service {
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
+            Handler::Join if op.method == "repo.join" && op.confirm == Confirm::Always => {
+                sync_ops::join(&ctx, &params)
+            }
+            Handler::Join => Err(Code::Internal.err("wrong join operation")),
             Handler::Mutate { prepare, commit } => {
                 // An interrupted transaction is finished (or reported) before anything is
                 // planned, so no plan is ever judged against half-written bytes. Nothing is
@@ -410,7 +416,7 @@ fn refuse_confirmation_params(value: &Value) -> Result<()> {
 
 /// Validator for the catalog's schema subset: object with `properties`, `required`,
 /// `additionalProperties: false`; strings (`minLength`, `enum`, `format: id | sha256`),
-/// integers (`minimum`, `maximum`), booleans, and arrays of strings
+/// integers (`minimum`, `maximum`), booleans, nested closed objects, typed maps, and arrays
 /// (`minItems`, `uniqueItems`, item `format`). Adapted from the 0.7 `api::validate`.
 /// Errors name only schema fields, never a caller-supplied name or value.
 pub fn validate(schema: &Value, params: &Value) -> Result<()> {
@@ -463,6 +469,15 @@ fn value_ok(spec: &Value, value: &Value) -> bool {
                 && n <= spec["maximum"].as_u64().unwrap_or(u64::MAX)
         }),
         Some("boolean") => value.is_boolean(),
+        Some("object") if spec["additionalProperties"].is_object() => {
+            value.as_object().is_some_and(|map| {
+                map.iter().all(|(k, v)| {
+                    string_ok(&spec["propertyNames"], k)
+                        && value_ok(&spec["additionalProperties"], v)
+                })
+            })
+        }
+        Some("object") => validate(spec, value).is_ok(),
         Some("array") => value.as_array().is_some_and(|items| {
             let min = spec["minItems"].as_u64().unwrap_or(0) as usize;
             let unique = !spec["uniqueItems"].as_bool().unwrap_or(false)
