@@ -5,7 +5,7 @@
 //! (`ADAPTER_API`). Unknown keys, unknown transforms or forbidden extension fields are rejected,
 //! never ignored. No file, network or process access anywhere in this module.
 //!
-//! See `docs/m1-interfaces-b3.md` for the full manifest schema and B4/B5/B6 authoring guide.
+//! See `docs/m1-interfaces.md` §11 for the full manifest schema and B4/B5/B6 authoring guide.
 pub mod extension;
 mod scan;
 mod schema;

@@ -1,5 +1,5 @@
 # Claude Code first-party manifest (adapter API 1, M1 B4).
-# Schema and host contract: `docs/m1-interfaces-b3.md`.
+# Schema and host contract: `docs/m1-interfaces.md` §11.
 # Covers two configuration roots (`~/.claude` and custom roots such as `~/.claude-personal`),
 # shared skills, on-demand notes (common as skill, persona as index), and partial `/mcpServers`
 # merge in `~/.claude.json` (default root) or `{home}/.claude.json` (custom root) while
