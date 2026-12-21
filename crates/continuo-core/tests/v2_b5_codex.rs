@@ -281,6 +281,7 @@ fn unverified_version_or_capability_and_missing_profile_stop_writes() {
         Some("unknown"),
         Some("0.133.0"),
         Some("0.177.5"),
+        Some("0.177.4-rc.1"),
         Some("0.177.4"),
     ] {
         inst.version = version.map(String::from);
@@ -608,10 +609,7 @@ fn http_round_trip_requires_actual_readers_preserves_siblings_and_rejects_stale_
     );
     let receipt = p.writer.apply(&p.lock, &plan.changeset).unwrap().unwrap();
     let current = fs::read_to_string(&path).unwrap();
-    // toml_edit may insert the new tables between existing ones.
-    for block in CONFIG.trim_end().split("\n\n") {
-        assert!(current.contains(block), "changed native block: {block}");
-    }
+    assert!(current.starts_with(CONFIG));
     let doc: toml::Value = toml::from_str(&current).unwrap();
     let expected: toml::Value = toml::from_str(ARCHIVE).unwrap();
     assert_eq!(
@@ -625,22 +623,8 @@ fn http_round_trip_requires_actual_readers_preserves_siblings_and_rejects_stale_
         archive.fields
     );
     let again = p.plan(&targets).unwrap();
-    // B3 currently reorders nested header tables on a second merge into
-    // multi-table TOML. Check semantic stability here and byte stability
-    // separately for the paper layout's bearer-only connection.
-    let config = again
-        .changeset
-        .changes
-        .iter()
-        .find(|c| c.path == path)
-        .unwrap();
-    let Some(v2::contract::NodeState::File { content, .. }) = &config.after else {
-        panic!("expected config")
-    };
-    assert_eq!(
-        toml::from_str::<toml::Value>(std::str::from_utf8(content).unwrap()).unwrap(),
-        doc
-    );
+    assert!(again.changeset.is_noop());
+    assert!(p.writer.apply(&p.lock, &again.changeset).unwrap().is_none());
     let undo = p.writer.rollback_plan(&receipt.id).unwrap();
     p.writer.apply(&p.lock, &undo).unwrap().unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), CONFIG);
@@ -762,12 +746,9 @@ fn deny_out_of_scope_reads_writes_and_real_symlink_escape() {
 #[test]
 fn paper_connection_uses_the_validated_codex_extension_and_secret_handle() {
     let p = Paper::new();
-    let mut targets = p.targets();
-    let work = &mut targets[1];
-    // B1 emits x.<agent>. API 1 expects the selected agent's validated map in x.
-    let fields = &mut work.mcp[0].fields;
-    let x = fields["x"]["codex"].as_object().unwrap();
-    fields["x"] = p.host.validate_mcp_extension("codex", x).unwrap().into();
+    let targets = p.targets();
+    let work = &targets[1];
+    assert_eq!(work.mcp[0].fields["x"], json!({"startup_timeout_sec":30}));
     let r = p.host.render(&p.instance(Some("work")), work).unwrap();
     assert!(r
         .plan
@@ -891,4 +872,18 @@ fn redirected_shared_skill_is_not_followed_or_replaced() {
         fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
         "foreign"
     );
+}
+
+#[test]
+fn codex_mcp_options_do_not_leak_to_other_agents() {
+    let p = Paper::new();
+    let (lib, approved) = p.library();
+    let reviewed = lib.reviewed(&approved).unwrap();
+    let mut target = p.binding(Some("work"));
+    target.agent = "hermes".into();
+    let resolved = compose::resolve(&reviewed, target, None, &BTreeMap::new()).unwrap();
+    let archive = &resolved.target.mcp[0];
+    assert_eq!(archive.id, "archive");
+    assert!(archive.fields.get("x").is_none());
+    assert!(!archive.fields.to_string().contains("startup_timeout_sec"));
 }

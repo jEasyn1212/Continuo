@@ -321,8 +321,12 @@ impl State {
             .ok_or_else(|| Code::InvalidFormat.err("invalid connection"))?;
         object.remove("targets");
         object.remove("description");
-        if let Some(x) = object.get_mut("x").and_then(Value::as_object_mut) {
-            x.retain(|agent, _| agent == &target.agent);
+        // The repository namespaces options by agent. The host validates the selected
+        // adapter's flat map; never forward options belonging to a different adapter.
+        if let Some(Value::Object(mut extensions)) = object.remove("x") {
+            if let Some(options) = extensions.remove(&target.agent) {
+                object.insert("x".into(), options);
+            }
         }
         let transport = object
             .remove("transport")

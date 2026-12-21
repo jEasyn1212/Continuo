@@ -1,29 +1,68 @@
 //! B3 · zero-dependency semantic version and range comparator for manifest `supported_versions`
 //! and `[[variants]]`.
 use crate::{v2::contract::error::Code, Result};
-use std::cmp::Ordering;
+
+// Declaration order implements SemVer precedence. Numeric identifiers sort by digit
+// count and then lexically, without constraining prerelease numbers to u64.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Identifier {
+    Numeric(usize, String),
+    Text(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Release {
+    Pre(Vec<Identifier>),
+    Stable,
+}
+
+fn valid_identifier(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
 
 /// Parsed numeric version `major.minor.patch` (missing minor/patch default to 0).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    release: Release,
 }
 
 impl Version {
     /// Parse a version string such as `0.177.4`, `v0.22.5`, `2.1.341`, or `0.150`.
-    /// Optional `-prerelease` or `+build` suffixes are stripped after numeric components.
+    /// Build metadata is validated but does not participate in comparison.
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim();
         let s = s
             .strip_prefix('v')
             .or_else(|| s.strip_prefix('V'))
             .unwrap_or(s);
-        let core = s.split(['-', '+']).next()?;
-        if core.is_empty() {
-            return None;
-        }
+        let version = match s.split_once('+') {
+            Some((version, build)) if build.split('.').all(valid_identifier) => version,
+            Some(_) => return None,
+            None => s,
+        };
+        let (core, release) = match version.split_once('-') {
+            None => (version, Release::Stable),
+            Some((core, suffix)) => {
+                let mut identifiers = Vec::new();
+                for id in suffix.split('.') {
+                    if !valid_identifier(id) {
+                        return None;
+                    }
+                    identifiers.push(if id.bytes().all(|b| b.is_ascii_digit()) {
+                        if id.len() > 1 && id.starts_with('0') {
+                            return None;
+                        }
+                        Identifier::Numeric(id.len(), id.into())
+                    } else {
+                        Identifier::Text(id.into())
+                    });
+                }
+                (core, Release::Pre(identifiers))
+            }
+        };
         let parts: Vec<&str> = core.split('.').collect();
         if parts.is_empty() || parts.len() > 3 {
             return None;
@@ -43,6 +82,7 @@ impl Version {
             major,
             minor,
             patch,
+            release,
         })
     }
 }
@@ -64,14 +104,14 @@ struct Clause {
 }
 
 impl Clause {
-    fn matches(&self, v: Version) -> bool {
+    fn matches(&self, v: &Version) -> bool {
         match self.op {
-            Op::Eq => v == self.version,
-            Op::Ne => v != self.version,
-            Op::Lt => v.cmp(&self.version) == Ordering::Less,
-            Op::Le => v.cmp(&self.version) != Ordering::Greater,
-            Op::Gt => v.cmp(&self.version) == Ordering::Greater,
-            Op::Ge => v.cmp(&self.version) != Ordering::Less,
+            Op::Eq => v == &self.version,
+            Op::Ne => v != &self.version,
+            Op::Lt => v < &self.version,
+            Op::Le => v <= &self.version,
+            Op::Gt => v > &self.version,
+            Op::Ge => v >= &self.version,
         }
     }
 }
@@ -128,7 +168,10 @@ impl VersionReq {
     }
 
     pub fn matches(&self, version: Version) -> bool {
-        self.clauses.iter().all(|c| c.matches(version))
+        // A broad range of verified stable releases must not authorize a preview.
+        // Require the manifest to name the specific prerelease before testing bounds.
+        (version.release == Release::Stable || self.clauses.iter().any(|c| c.version == version))
+            && self.clauses.iter().all(|c| c.matches(&version))
     }
 
     /// Parse `version_str` and evaluate the requirement; unparseable versions never match.

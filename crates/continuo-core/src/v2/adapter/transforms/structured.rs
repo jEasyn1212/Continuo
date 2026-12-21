@@ -16,7 +16,9 @@ use crate::{
     v2::contract::{error::Code, sha256_hex, StructFormat},
     Result,
 };
+use serde::Serialize;
 use serde_json::{json, Map, Value};
+use toml_edit::{Item, Table, TableLike};
 
 fn malformed(format: StructFormat) -> crate::Error {
     let name = match format {
@@ -124,18 +126,13 @@ pub fn parse_document(format: StructFormat, text: Option<&str>) -> Result<Value>
 
 /// Read the value at `pointer` inside `doc`. Returns `Ok(None)` if any segment is missing.
 pub fn get_pointer<'a>(doc: &'a Value, pointer: &str) -> Result<Option<&'a Value>> {
-    let segments = parse_pointer(pointer)?;
-    let mut cur = doc;
-    for seg in &segments {
-        let Some(obj) = cur.as_object() else {
-            return Ok(None);
-        };
-        let Some(next) = obj.get(seg) else {
-            return Ok(None);
-        };
-        cur = next;
-    }
-    Ok(Some(cur))
+    Ok(get_segments(doc, &parse_pointer(pointer)?))
+}
+
+fn get_segments<'a>(doc: &'a Value, segments: &[String]) -> Option<&'a Value> {
+    segments
+        .iter()
+        .try_fold(doc, |item, key| item.as_object()?.get(key))
 }
 
 /// Read the value at `pointer` directly from a structured text document.
@@ -212,19 +209,6 @@ fn check_no_null(value: &Value) -> Result<()> {
     }
 }
 
-/// Convert a JSON value into a `toml_edit::Item`.
-/// Extracted from `crates/continuo-core/src/adapters/mcp.rs @ fb30d4a`.
-fn json_to_toml_item(value: &Value) -> Result<toml_edit::Item> {
-    check_no_null(value)?;
-    let serialized = toml_edit::ser::to_string_pretty(&json!({ "entry": value }))
-        .map_err(|_| Code::InvalidParams.err("value cannot be represented in TOML"))?;
-    let mut doc: toml_edit::DocumentMut = serialized
-        .parse()
-        .map_err(|_| Code::InvalidParams.err("value cannot be represented in TOML"))?;
-    doc.remove("entry")
-        .ok_or_else(|| Code::InvalidParams.err("value cannot be represented in TOML"))
-}
-
 /// Apply one `StructKey` mutation to `current` text, returning the updated text.
 /// Returns `Ok(None)` when `current` is `None` and `value` is `None` (no file should be created).
 pub fn apply(
@@ -239,67 +223,139 @@ pub fn apply(
             return Err(Code::InvalidParams
                 .err("structured key value cannot be null; use None to remove a key"));
         }
+        if format == StructFormat::Toml {
+            check_no_null(v)?;
+        }
     }
-    if current.is_none() && value.is_none() {
-        return Ok(None);
+    let mut doc = parse_document(format, current)?;
+    let previous = get_segments(&doc, &segments);
+    // A semantic no-op must not normalize whitespace, comments or line endings.
+    // This includes deleting a missing key (even in a missing file).
+    if previous == value {
+        return Ok(current.map(str::to_owned));
     }
-    match format {
-        StructFormat::Json => apply_json(current, &segments, value).map(Some),
-        StructFormat::Toml => apply_toml(current, &segments, value).map(Some),
-        StructFormat::Yaml => apply_yaml(current, &segments, value).map(Some),
+    if format == StructFormat::Toml {
+        return apply_toml(current.unwrap_or(""), &segments, previous, value).map(Some);
     }
+    if let Some(v) = value {
+        set_segments(&mut doc, &segments, v.clone())?;
+    } else {
+        remove_pointer(&mut doc, pointer)?;
+    }
+    if format == StructFormat::Yaml {
+        return apply_yaml(current, &segments[0], &doc).map(Some);
+    }
+    let out = serde_json::to_string_pretty(&doc).map_err(|_| malformed(format))? + "\n";
+    Ok(Some(out))
 }
 
-fn apply_json(current: Option<&str>, segments: &[String], value: Option<&Value>) -> Result<String> {
-    let mut doc = parse_document(StructFormat::Json, current)?;
-    let pointer = encode_pointer(segments.iter().map(String::as_str));
-    if let Some(v) = value {
-        set_segments(&mut doc, segments, v.clone())?;
-    } else {
-        remove_pointer(&mut doc, &pointer)?;
+fn toml_value(value: &Value) -> Result<toml_edit::Value> {
+    value
+        .serialize(toml_edit::ser::ValueSerializer::new())
+        .map_err(|_| Code::InvalidParams.err("value cannot be represented in TOML"))
+}
+
+/// Update existing nodes in place. Reinserting a key resets its formatting, and
+/// importing a parsed table from a second document imports its positions too.
+fn set_toml_key(
+    parent: &mut dyn TableLike,
+    key: &str,
+    previous: Option<&Value>,
+    desired: &Value,
+) -> Result<()> {
+    if previous == Some(desired) {
+        return Ok(());
     }
-    let out = serde_json::to_string_pretty(&doc).map_err(|_| malformed(StructFormat::Json))? + "\n";
-    Ok(out)
+    if let Some(item) = parent.get_mut(key) {
+        if let (Some(table), Some(Value::Object(old)), Value::Object(new)) =
+            (item.as_table_like_mut(), previous, desired)
+        {
+            for name in old.keys().filter(|name| !new.contains_key(*name)) {
+                table.remove(name);
+            }
+            for (name, child) in new {
+                set_toml_key(table, name, old.get(name), child)?;
+            }
+            // Without a header an empty, formerly implicit parent would disappear.
+            if new.is_empty() {
+                if let Some(table) = item.as_table_mut() {
+                    table.set_implicit(false);
+                    table.set_dotted(false);
+                }
+            }
+            return Ok(());
+        }
+        if let (Some(array), Some(Value::Array(old)), Value::Array(new)) =
+            (item.as_array_mut(), previous, desired)
+        {
+            for index in (new.len()..array.len()).rev() {
+                array.remove(index);
+            }
+            for (index, child) in new.iter().enumerate() {
+                if index >= array.len() {
+                    array.push(toml_value(child)?);
+                } else if old.get(index) != Some(child) {
+                    array.replace(index, toml_value(child)?);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(current) = item.as_value_mut() {
+            let mut next = toml_value(desired)?;
+            *next.decor_mut() = current.decor().clone();
+            *current = next;
+            return Ok(());
+        }
+    }
+
+    let replacement = if let Value::Object(fields) = desired {
+        let mut table = Table::new();
+        // Append new sections together, after all existing, possibly interleaved tables.
+        table.set_position(Some(isize::MAX));
+        for (name, child) in fields {
+            set_toml_key(&mut table, name, None, child)?;
+        }
+        Item::Table(table)
+    } else {
+        Item::Value(toml_value(desired)?)
+    };
+    parent.insert(key, replacement);
+    Ok(())
 }
 
 /// Format-preserving TOML partial update using `toml_edit`.
 /// Extracted from `crates/continuo-core/src/adapters/mcp.rs @ fb30d4a`.
-fn apply_toml(current: Option<&str>, segments: &[String], value: Option<&Value>) -> Result<String> {
-    // Validate the existing document as valid TOML first.
-    let _ = parse_document(StructFormat::Toml, current)?;
-    let raw = current.unwrap_or("");
+fn apply_toml(
+    raw: &str,
+    segments: &[String],
+    previous: Option<&Value>,
+    value: Option<&Value>,
+) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|_| malformed(StructFormat::Toml))?;
-
     let (leaf, parents) = segments.split_last().expect("non-empty segments");
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    for seg in parents {
+        if !table.contains_key(seg) {
+            let mut t = Table::new();
+            t.set_implicit(true);
+            table.insert(seg, Item::Table(t));
+        }
+        table = table
+            .get_mut(seg)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| malformed(StructFormat::Toml))?;
+    }
     if let Some(v) = value {
-        let item = json_to_toml_item(v)?;
-        let mut table = doc.as_table_mut();
-        for seg in parents {
-            if !table.contains_key(seg) {
-                let mut t = toml_edit::Table::new();
-                t.set_implicit(true);
-                table.insert(seg, toml_edit::Item::Table(t));
-            }
-            let next = table
-                .get_mut(seg)
-                .and_then(toml_edit::Item::as_table_mut)
-                .ok_or_else(|| malformed(StructFormat::Toml))?;
-            table = next;
-        }
-        table.insert(leaf, item);
+        set_toml_key(table, leaf, previous, v)?;
     } else {
-        let mut table = doc.as_table_mut();
-        for seg in parents {
-            let Some(next) = table.get_mut(seg).and_then(toml_edit::Item::as_table_mut) else {
-                return Ok(doc.to_string());
-            };
-            table = next;
-        }
         table.remove(leaf);
     }
     let mut out = doc.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    if !raw.is_empty() && !raw.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    if raw.contains("\r\n") {
+        out = out.replace('\n', "\r\n");
     }
     Ok(out)
 }
@@ -307,17 +363,8 @@ fn apply_toml(current: Option<&str>, segments: &[String], value: Option<&Value>)
 /// Format-preserving YAML partial update: keeps unrelated top-level blocks byte-for-byte,
 /// rewriting only the affected top-level key block and verifying round-trip equality.
 /// Extracted from `crates/continuo-core/src/adapters/mcp.rs @ fb30d4a`.
-fn apply_yaml(current: Option<&str>, segments: &[String], value: Option<&Value>) -> Result<String> {
-    let mut expected = parse_document(StructFormat::Yaml, current)?;
-    let pointer = encode_pointer(segments.iter().map(String::as_str));
-    if let Some(v) = value {
-        set_segments(&mut expected, segments, v.clone())?;
-    } else {
-        remove_pointer(&mut expected, &pointer)?;
-    }
-
+fn apply_yaml(current: Option<&str>, top_key: &str, expected: &Value) -> Result<String> {
     let original = current.unwrap_or("");
-    let top_key = &segments[0];
     let top_value = expected.get(top_key);
 
     if original.trim().is_empty() || original.trim() == "{}" {
@@ -360,7 +407,7 @@ fn apply_yaml(current: Option<&str>, segments: &[String], value: Option<&Value>)
         base + &fragment
     };
 
-    if parse_document(StructFormat::Yaml, Some(&result))? != expected {
+    if &parse_document(StructFormat::Yaml, Some(&result))? != expected {
         return Err(malformed(StructFormat::Yaml));
     }
     Ok(result)
