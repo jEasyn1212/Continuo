@@ -102,11 +102,40 @@ enum Mode {
 }
 
 impl Set {
+    pub(super) fn check_fields(&self, path: &str) -> Result<()> {
+        if self
+            .always
+            .iter()
+            .chain(&self.manual)
+            .chain(&self.skills)
+            .chain(&self.mcp)
+            .chain(self.on_demand.iter().map(|d| &d.note))
+            .any(|name| !super::is_id(name))
+        {
+            return Err(invalid(path, "invalid reference ID"));
+        }
+        if self.title.as_ref().is_some_and(|v| v.trim().is_empty())
+            || self
+                .on_demand
+                .iter()
+                .any(|d| d.when.as_ref().is_some_and(|w| w.trim().is_empty()))
+        {
+            return Err(invalid(path, "empty title or trigger"));
+        }
+        Ok(())
+    }
+
     pub fn canonical_toml(&self) -> Result<String> {
+        self.check_fields("sets")?;
         encode(self)
     }
 
+    pub(super) fn check_modes(&self) -> Result<()> {
+        self.modes().map(|_| ())
+    }
+
     fn modes(&self) -> Result<Map<Mode>> {
+        self.check_fields("sets")?;
         let mut out = Map::new();
         let entries = self
             .always
@@ -167,10 +196,14 @@ impl Set {
 
 impl SkillMetadata {
     pub fn canonical_toml(&self) -> Result<String> {
+        self.check_fields("skills.d")?;
         encode(self)
     }
 
     pub fn merge(base: &Self, left: &Self, right: &Self) -> Result<Self> {
+        for side in [base, left, right] {
+            side.check_fields("skills.d")?;
+        }
         Ok(Self {
             requires: members("requires", &base.requires, &left.requires, &right.requires)?,
             exclude: members("exclude", &base.exclude, &left.exclude, &right.exclude)?,
@@ -181,5 +214,31 @@ impl SkillMetadata {
                 &right.binary_sha256,
             )?,
         })
+    }
+}
+
+/// Merge only set and skill metadata files. For two independent additions pass
+/// an empty base. A missing *side* is a file deletion and belongs to the caller.
+pub fn merge_list(path: &str, base: &str, left: &str, right: &str) -> Result<String> {
+    let Some((dir, leaf)) = path.split_once('/') else {
+        return Err(invalid("list", "expected a list path"));
+    };
+    if !leaf.strip_suffix(".toml").is_some_and(super::is_id) {
+        return Err(invalid("list", "invalid list ID"));
+    }
+    match dir {
+        "sets" => Set::merge(
+            &super::parse(path, base)?,
+            &super::parse(path, left)?,
+            &super::parse(path, right)?,
+        )?
+        .canonical_toml(),
+        "skills.d" => SkillMetadata::merge(
+            &super::parse(path, base)?,
+            &super::parse(path, left)?,
+            &super::parse(path, right)?,
+        )?
+        .canonical_toml(),
+        _ => Err(invalid("list", "unsupported list kind")),
     }
 }
