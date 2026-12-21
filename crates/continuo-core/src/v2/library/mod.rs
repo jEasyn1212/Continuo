@@ -176,6 +176,11 @@ fn change(path: String, before: Option<RepoEntry>, text: impl Into<String>) -> R
 
 /// Current entry of a library file (bytes and executable bit), `None` when absent.
 fn entry(root: &Path, path: &str) -> Result<Option<RepoEntry>> {
+    if path.starts_with("vendor/") {
+        return checked_file(root, path)?
+            .map(|_| crate::v2::vendor::physical_entry(root, path))
+            .transpose();
+    }
     Ok(read_blob(root, path)?.map(|blob| blob.entry()))
 }
 
@@ -285,6 +290,7 @@ pub struct Reviewed<'a> {
     library: &'a Library,
     entries: &'a BTreeMap<String, RepoEntry>,
     vendor: BTreeMap<String, SnapshotFile>,
+    pub(crate) copies: BTreeMap<String, PathBuf>,
 }
 
 impl Library {
@@ -304,6 +310,7 @@ impl Library {
             library: self,
             entries,
             vendor: BTreeMap::new(),
+            copies: BTreeMap::new(),
         };
         reviewed.recheck()?;
         self.check_identity()?;
@@ -330,6 +337,9 @@ impl Reviewed<'_> {
             .eq(self.entries.keys())
         {
             return Err(Code::ExternalChange.err("library inventory changed"));
+        }
+        for (root, path) in &self.copies {
+            crate::v2::vendor::verify_copy(path, &self.vendor_files(root))?;
         }
         self.check_bytes()
     }
@@ -461,10 +471,31 @@ impl Reviewed<'_> {
         Ok(logical_digest(records))
     }
 
+    pub(crate) fn vendor_files(&self, root: &str) -> BTreeMap<String, SnapshotFile> {
+        let prefix = format!("{root}/");
+        self.vendor
+            .iter()
+            .filter_map(|(path, file)| Some((path.strip_prefix(&prefix)?.to_owned(), file.clone())))
+            .collect()
+    }
+
+    pub fn vendor_copy(&self, root: &str) -> Option<&Path> {
+        self.copies.get(root).map(PathBuf::as_path)
+    }
+
     pub fn skill_files(&self, root: &str) -> Result<Vec<SkillFile>> {
         let prefix = format!("{root}/");
         let mut files = Vec::new();
-        if root.starts_with("vendor/") {
+        if let Some(copy) = self.vendor_copy(root) {
+            let expected = self.vendor_files(root);
+            crate::v2::vendor::verify_copy(copy, &expected)?;
+            files.extend(expected.into_iter().map(|(path, file)| SkillFile {
+                path,
+                sha256: crate::v2::vendor::hex(&file.sha256),
+                len: file.len,
+                executable: file.executable,
+            }));
+        } else if root.starts_with("vendor/") {
             for (path, file) in &self.vendor {
                 if let Some(relative) = path.strip_prefix(&prefix) {
                     let Some(entry) = self.entries.get(path) else {
@@ -504,6 +535,9 @@ impl Reviewed<'_> {
     }
 
     pub fn skill_name(&self, root: &str) -> Result<String> {
+        if let Some(copy) = self.vendor_copy(root) {
+            return crate::v2::vendor::copy_name(copy);
+        }
         let text = self.text(&format!("{root}/SKILL.md"))?;
         let mut lines = text.lines();
         let malformed = || Code::InvalidFormat.err("invalid SKILL.md frontmatter");
@@ -803,4 +837,22 @@ fn rewrite_skill_dir(value: &mut toml::Value, id: &str, new: Option<&str>) -> Re
         _ => (),
     }
     Ok(changed)
+}
+
+impl Reviewed<'_> {
+    pub(crate) fn vendor_inventory(&self, prefix: &str) -> (BTreeMap<String, RepoEntry>, u64) {
+        let existing = self
+            .entries
+            .iter()
+            .filter(|(path, _)| path.starts_with(prefix))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        let other = self
+            .vendor
+            .iter()
+            .filter(|(path, _)| !path.starts_with(prefix))
+            .map(|(_, file)| file.len)
+            .sum();
+        (existing, other)
+    }
 }

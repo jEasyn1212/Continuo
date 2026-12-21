@@ -11,6 +11,7 @@ use std::{
     path::Path,
 };
 
+pub(crate) use assets::git_remote;
 pub use assets::UnchunkedSnapshots;
 pub use lists::merge_list;
 
@@ -34,7 +35,7 @@ pub trait SnapshotVerifier {
 }
 
 /// Single integration point for B9, shared by Git, library and compose.
-pub const SNAPSHOTS: &dyn SnapshotVerifier = &UnchunkedSnapshots;
+pub const SNAPSHOTS: &dyn SnapshotVerifier = &crate::v2::vendor::Verifier;
 
 type Names = BTreeSet<String>;
 type Map<T> = BTreeMap<String, T>;

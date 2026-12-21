@@ -259,7 +259,7 @@ fn uncredentialed(url: &url::Url) -> bool {
         && url.fragment().is_none()
 }
 
-pub(super) fn git_remote(remote: &str) -> bool {
+pub(crate) fn git_remote(remote: &str) -> bool {
     if remote.contains("${")
         || remote.contains(['?', '#'])
         || remote.chars().any(char::is_whitespace)
