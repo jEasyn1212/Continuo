@@ -28,7 +28,8 @@ impl Vault<'_> {
         {
             return Err(invalid());
         }
-        self.fresh(lock, parent, false)?;
+        self.fresh(lock, parent, None)?;
+        self.require_member()?;
         let mut plan = change.clone();
         let mut public = None;
         let mut local = BTreeMap::new();

@@ -41,7 +41,7 @@ impl Vault<'_> {
             );
         }
         let head = binding.target_version;
-        self.fresh(lock, &head, false)?;
+        self.fresh(lock, &head, None)?;
         let key = self.key(lock, false)?;
         self.require_trust(&head, &key)?;
         let path = format!("skills/{id}.tar.age");

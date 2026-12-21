@@ -83,6 +83,17 @@ pub struct Vault<'a> {
     config: Option<Vec<u8>>,
 }
 
+pub(crate) const ENROLL: &str = "本机尚未加入收件人名单。请用恢复口令执行 recovery.create，或执行 device.request 后在可信设备上核对配对码并批准。本地修改会保留，加入后请再次同步。";
+
+pub(crate) fn enrollment_steps() -> Value {
+    json!({"reason":"not_recipient", "next":"recovery.create", "alternative":"device.request",
+        "on_trusted_device":"device.approve", "message":ENROLL})
+}
+
+fn non_member() -> crate::Error {
+    Code::Blocked.err(ENROLL).details(enrollment_steps())
+}
+
 /// Bootstrap only. C1 still requires a locally approved destination, a
 /// verified history and a separate initial-checkout confirmation. No device
 /// becomes trusted merely because the repository can be parsed.
@@ -316,6 +327,24 @@ impl<'a> Vault<'a> {
         Ok(())
     }
 
+    /// Check the last verified remote even when main is still on an
+    /// older generation. Fetch remains available to a joining device.
+    pub(crate) fn require_member(&self) -> Result<()> {
+        if self.state.approved.is_none() {
+            if let Some(oid) = self.s.anchor()? {
+                if let Some(list) = self.list(&oid)? {
+                    if !list.devices.iter().any(|d| d.id == self.repo.device) {
+                        return Err(non_member());
+                    }
+                    return Err(Code::Blocked
+                        .err("先同步并在本机核对收件人名单，再发布修改")
+                        .details(json!({"reason":"recipient_confirmation","next":"sync.run"})));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pass this to C1 for ordinary fetch/integrate/push. A changed or
     /// removed device freezes new ciphertext before C1 compares entries.
     /// After local confirmation, reopen the Vault and fetch a new plan.
@@ -347,23 +376,7 @@ impl<'a> Vault<'a> {
                     // would retain the old ciphertext in the parent history.
                     if !r.publishing {
                         if let Some(local) = r.local.filter(|&l| l != remote) {
-                            let range = format!("{remote}..{local}");
-                            if !Git::default()
-                                .run(
-                                    self.s.dir(),
-                                    &[
-                                        "rev-list",
-                                        "-1",
-                                        "--full-history",
-                                        &range,
-                                        "--",
-                                        "secrets/",
-                                        "*.age",
-                                    ],
-                                    None,
-                                )?
-                                .is_empty()
-                            {
+                            if self.s.sensitive_history(Some(remote), local)? {
                                 return Err(blocked());
                             }
                         }
@@ -375,11 +388,13 @@ impl<'a> Vault<'a> {
         // Non-members cannot authorize a list yet. Only hold a candidate
         // for confirmation once a pairing response actually names us.
         if approved.is_none()
-            && !r.publishing
             && self
                 .list(remote)?
                 .is_some_and(|l| !l.devices.iter().any(|d| d.id == self.repo.device))
         {
+            if r.publishing {
+                return Err(non_member());
+            }
             envelope::check_wrapped(&self.bytes(remote, WRAP)?)?;
             return Ok(());
         }
@@ -387,6 +402,12 @@ impl<'a> Vault<'a> {
             let mut latest = Self::open(self.env)?;
             latest.state.hold = Some(remote.to_owned());
             latest.save(lock)?;
+            if approved.is_none() {
+                if let Some(list) = &r.remote_list {
+                    return Err(Code::Blocked.err("请在本机核对新收件人名单，确认后再次同步")
+                        .details(json!({"reason":"recipient_confirmation","next":"device.confirm_recipient","generation":list.generation})));
+                }
+            }
         }
         Err(blocked())
     }

@@ -29,6 +29,7 @@ use std::{
 const USAGE: &str = "\
 continuo init --repo PATH --device ID [--remote PATH]
 continuo join --repo PATH --device ID --remote URL
+continuo device setup --backend file|keychain
 continuo scan [--root PATH]...
 continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
 continuo plan [--target ID]
@@ -43,6 +44,7 @@ continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote
 continuo sync repair --action review_main|resume_import|abandon|normalize_paths
+continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
 continuo unpin --item TARGET:SLOT:ID
 continuo acknowledge [--kind notices|summary|disclosure]
@@ -239,6 +241,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 _ => return Err(usage("layout needs list, preview or select")),
             }
         }
+        "device" if rest.first().is_some_and(|s| s == "setup") => {
+            let parsed = flags(&rest[1..], &[("--backend", "backend", false)], &[])?;
+            require(&parsed.0, &["backend"])?;
+            ("device.setup", parsed)
+        }
         "encrypt" => {
             let (method, params) = encrypt::parse(rest)?;
             let Value::Object(params) = params else {
@@ -267,6 +274,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
             let parsed = flags(&rest[1..], &[("--action", "action", false)], &[])?;
             require(&parsed.0, &["action"])?;
             ("sync.repair", parsed)
+        }
+        "sync" if rest.first().is_some_and(|s| s == "remove-path-backup") => {
+            let parsed = flags(&rest[1..], &[("--commit", "commit", false)], &[])?;
+            require(&parsed.0, &["commit"])?;
+            ("sync.remove_path_backup", parsed)
         }
         "sync" if rest.first().is_some_and(|s| s == "rebuild") => (
             "sync.rebuild",
@@ -519,6 +531,14 @@ mod tests {
                 .method,
             "sync.resolve"
         );
+        let setup = parse(&args("device setup --backend file")).unwrap();
+        assert_eq!(setup.method, "device.setup");
+        assert_eq!(setup.params, json!({"backend":"file"}));
+        assert!(parse(&args("device setup")).is_err());
+        let cleanup = parse(&args("sync remove-path-backup --commit abc")).unwrap();
+        assert_eq!(cleanup.method, "sync.remove_path_backup");
+        assert_eq!(cleanup.params, json!({"commit":"abc"}));
+        assert!(parse(&args("sync remove-path-backup")).is_err());
         let repair = parse(&args("sync repair --action review_main")).unwrap();
         assert_eq!(repair.method, "sync.repair");
         assert_eq!(repair.params, json!({"action": "review_main"}));

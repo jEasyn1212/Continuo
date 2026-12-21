@@ -145,14 +145,15 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
 }
 impl Batch {
     pub fn read(env: &ServiceEnv) -> Result<Self> {
+        let device_error = || reason("device_or_library");
         let host = HOST
             .with(|h| h.borrow().clone())
             .unwrap_or_else(|| Rc::new(Host::new(AdapterHost::new(env.home()))));
         if host.adapters.user_home() != env.home() {
-            return Err(pending());
+            return Err(device_error());
         }
         Vault::open(env)?;
-        let local = local_inputs(env)?;
+        let local = local_inputs(env).map_err(|_| device_error())?;
         let repo: Repo = super::super::parse(&local[0])?;
         let cfg: crate::format_v1::Local = super::super::parse(&local[1])?;
         let anchor: Anchor = serde_json::from_slice(&local[2])?;
@@ -170,15 +171,15 @@ impl Batch {
             || approval.repo_id != repo.repo_id
             || (cfg.key != "keychain:continuo" && cfg.key != device.backend.reference())
         {
-            return Err(pending());
+            return Err(device_error());
         }
         let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
-        let head = staging.head()?.ok_or_else(pending)?;
-        let url = staging.remote()?.ok_or_else(pending)?;
+        let head = staging.head()?.ok_or_else(device_error)?;
+        let url = staging.remote()?.ok_or_else(device_error)?;
         if anchor.remote != sha256_hex(url.as_bytes())
             || approval.remote != sha256_hex(format!("{url}\n").as_bytes())
         {
-            return Err(pending());
+            return Err(device_error());
         }
         if head != anchor.commit || staging.worktree_head(&root)?.as_ref() != Some(&head) {
             return Err(Code::PlanChanged.err(WAIT));
@@ -191,9 +192,9 @@ impl Batch {
             let blobs = read_blobs(&git, staging.dir(), &ids, super::super::MAX as u64)?;
             for file in chunk {
                 if !file.regular() {
-                    return Err(pending());
+                    return Err(device_error());
                 }
-                let bytes = blobs.get(&file.oid).ok_or_else(pending)?;
+                let bytes = blobs.get(&file.oid).ok_or_else(device_error)?;
                 entries.insert(
                     file.path.clone(),
                     RepoEntry::of(bytes, file.mode == "100755"),
@@ -205,7 +206,8 @@ impl Batch {
         if paths.iter().any(|p| !entries.contains_key(p)) {
             return Err(Code::PlanChanged.err(WAIT));
         }
-        let list: List = super::super::parse(&staging.show(&head, LIST)?.ok_or_else(pending)?)?;
+        let list: List =
+            super::super::parse(&staging.show(&head, LIST)?.ok_or_else(device_error)?)?;
         if entries.get(LIST).map(|e| &e.sha256) != Some(&approval.list)
             || list.generation != approval.generation
             || !list
@@ -213,16 +215,16 @@ impl Batch {
                 .iter()
                 .any(|d| d.id == repo.device && d.public_key == approval.public)
         {
-            return Err(pending());
+            return Err(device_error());
         }
         let manifest: Manifest =
-            super::super::parse(&staging.show(&head, MANIFEST)?.ok_or_else(pending)?)?;
+            super::super::parse(&staging.show(&head, MANIFEST)?.ok_or_else(device_error)?)?;
         let mut ciphers = BTreeMap::new();
         for item in manifest.files {
             if item.generation != list.generation
                 || entries.get(&item.path).map(|e| &e.sha256) != Some(&item.sha256)
             {
-                return Err(pending());
+                return Err(device_error());
             }
             if let Some(id) = item
                 .path
@@ -233,7 +235,7 @@ impl Batch {
                     || id == "recovery-key"
                     || ciphers.insert(id.to_string(), item.sha256).is_some()
                 {
-                    return Err(pending());
+                    return Err(device_error());
                 }
             }
         }

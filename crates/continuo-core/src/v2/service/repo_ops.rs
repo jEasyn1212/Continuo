@@ -346,11 +346,15 @@ pub(super) fn sync_commit(
         return finish(ctx, tx, plan, None, false);
     };
     let drafts = s.source_drafts(&plan.state.repo)?;
-    let vault = Vault::open(ctx.env)?;
+    let mut vault = Vault::open(ctx.env)?;
+    vault.resume_enrollment(&tx.lock)?;
     let incoming = s.receive(&tx.lock, url, &plan.head, &drafts, &|r| {
         vault.check(&tx.lock, r)
     })?;
     if let Some(i) = &incoming {
+        if i.local() != i.base() {
+            vault.require_member()?;
+        }
         if !i.conflicts().is_empty() || !i.overlapping_drafts().is_empty() {
             let stop = SourceStop {
                 local: plan.head,
@@ -502,6 +506,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     Ok(json!({
         "head": head,
         "checkout": s.worktree_head(&active.state.repo)?,
+        "path_backups":s.path_backups(&active.state.repo)?.into_iter()
+            .map(|(commit,path)| json!({"commit":commit,"name":path.file_name().and_then(|n| n.to_str()),"remove":"sync.remove_path_backup"}))
+            .collect::<Vec<_>>(),
         "remote": remote,
         "unpushed": unpushed,
         "oldest": oldest,
@@ -547,6 +554,7 @@ struct Resolution(SyncPlan, Incoming, BTreeMap<String, Side>);
 
 pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     super::effective_ops::locked(ctx, |lock| {
+        Vault::open(ctx.env)?.require_member()?;
         let plan = sync_plan(ctx)?;
         let url = plan
             .remote

@@ -7,6 +7,10 @@ use sha2::{Digest, Sha256};
 #[derive(Serialize, Deserialize)]
 pub(super) struct Attempt {
     parent: String,
+    // Set only when the enrollment child was built off the remote
+    // independently of the local branch. Reconciliation never resets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrollment: Option<String>,
     remote: String,
     public: Option<String>,
     after: BTreeMap<String, Option<RepoEntry>>,
@@ -21,7 +25,14 @@ pub(super) struct Attempt {
 type Edits = BTreeMap<String, Option<Vec<u8>>>;
 
 impl Vault<'_> {
-    pub(super) fn fresh(&self, lock: &TxLock, head: &str, joining: bool) -> Result<()> {
+    pub(super) fn fresh(
+        &self,
+        lock: &TxLock,
+        head: &str,
+        enrollment_base: Option<&str>,
+    ) -> Result<()> {
+        let joining = enrollment_base.is_some();
+        let target = enrollment_base.unwrap_or(head);
         self.current(lock)?;
         if self.state.pending.is_some()
             || (self.state.hold.is_some() && !(joining && self.state.approved.is_none()))
@@ -31,7 +42,7 @@ impl Vault<'_> {
         let incoming = self.s.fetch_incoming(lock, &Drafts::new(), &|r| {
             if joining
                 && self.state.approved.is_none()
-                && r.remote == Some(head)
+                && r.remote == Some(target)
                 && r.local == Some(head)
             {
                 return Ok(());
@@ -39,21 +50,24 @@ impl Vault<'_> {
             self.check(lock, r)
         })?;
         if incoming.local() != Some(head)
-            || incoming.remote() != head
-            || !incoming.conflicts().is_empty()
+            || incoming.remote() != target
+            || (head == target && !incoming.conflicts().is_empty())
         {
             return Err(
                 Code::PushRejected.err("synchronize and review both tips before publishing")
             );
         }
+        if head != target && self.s.sensitive_history(Some(target), head)? {
+            return Err(Code::Blocked.err("本机尚有未发布的密钥或密文修改，请先核对敏感历史"));
+        }
         Ok(())
     }
 
     pub(super) fn publish(&mut self, lock: &TxLock, p: &Plan) -> Result<Value> {
-        let head = &p.head;
+        let head = &p.target;
         let joining = matches!(p.method, "device.request" | "recovery.create")
             && self.state.approved.is_none();
-        self.fresh(lock, head, joining)?;
+        self.fresh(lock, &p.head, joining.then_some(head.as_str()))?;
         if joining {
             // Clear a legacy non-member pause only after a fresh verified fetch.
             self.state.hold = None;
@@ -220,6 +234,10 @@ impl Vault<'_> {
         }
         let oid = self.submit(lock, p, edits, approval)?;
         result["commit"] = json!(oid);
+        if p.head != p.target {
+            result["retained"] = json!(p.head);
+            result["next"] = json!("sync.run");
+        }
         Ok(result)
     }
 
@@ -245,12 +263,12 @@ impl Vault<'_> {
         edits: Edits,
         public: Option<String>,
     ) -> Result<String> {
-        let files = self.s.files(&p.head)?;
+        let files = self.s.files(&p.target)?;
         let mut changes = vec![];
         for (path, next) in edits {
             let before = self
                 .s
-                .show(&p.head, &path)?
+                .show(&p.target, &path)?
                 .map(|b| RepoEntry::of(&b, files.get(&path) == Some(&true)));
             let entry = next.as_ref().map(|b| RepoEntry::of(b, false));
             if before == entry {
@@ -269,7 +287,7 @@ impl Vault<'_> {
             return Err(blocked());
         }
         let change = RepoChangeset {
-            parent: Some(p.head.clone()),
+            parent: Some(p.target.clone()),
             message: format!("secrets: {}", p.method),
             changes,
         };
@@ -295,7 +313,12 @@ impl Vault<'_> {
         if after.is_empty() {
             return Err(blocked());
         }
+        let separate = operation.filter(|p| p.head != parent);
+        let enrollment = separate
+            .map(|p| self.s.enrollment_child(lock, &p.head, change))
+            .transpose()?;
         self.state.pending = Some(Attempt {
+            enrollment: enrollment.clone(),
             parent: parent.to_owned(),
             remote: self.remote()?,
             public,
@@ -308,7 +331,7 @@ impl Vault<'_> {
             local_imports,
         });
         self.save(lock)?;
-        let oid = match self.s.commit(lock, change) {
+        let oid = match enrollment.map_or_else(|| self.s.commit(lock, change), Ok) {
             Ok(id) => id,
             Err(e) => {
                 if self.head()? == parent {
@@ -318,7 +341,8 @@ impl Vault<'_> {
                 return Err(e);
             }
         };
-        let pushed = self.s.push_checked(lock, &oid, None, &|r| {
+        let main = separate.map_or(oid.as_str(), |p| p.head.as_str());
+        let pushed = self.s.push_candidate(lock, &oid, main, None, &|r| {
             if !r.publishing || r.local != Some(&oid) || r.remote != Some(parent) {
                 return Err(blocked());
             }
@@ -431,6 +455,20 @@ impl Vault<'_> {
         }
     }
 
+    /// Only reconcile the isolated child here. It never moves the branch
+    /// bound by sync.run and has no native installation or secret inputs.
+    pub(crate) fn resume_enrollment(&mut self, lock: &TxLock) -> Result<()> {
+        if self
+            .state
+            .pending
+            .as_ref()
+            .is_some_and(|a| a.enrollment.is_some())
+        {
+            self.reconcile(lock)?;
+        }
+        Ok(())
+    }
+
     /// C3 can repeat this after a dropped push response. Only the precise
     /// unpublished child recorded here may be abandoned. Never rewrite a
     /// remote ref or advance the active tree.
@@ -443,8 +481,9 @@ impl Vault<'_> {
         if pending.remote != self.remote()? {
             return Err(blocked());
         }
-        if head != pending.parent {
-            self.verify_child(&head)?;
+        let child = pending.enrollment.as_ref().unwrap_or(&head);
+        if child != &pending.parent {
+            self.verify_child(child)?;
             // This read resolves only the outcome of a single commit. It
             // cannot authorize a merge or any publication.
             let incoming = self.s.fetch_incoming(lock, &Drafts::new(), &|r| {
@@ -456,16 +495,17 @@ impl Vault<'_> {
             let git = Git::default();
             let base = git.run(
                 self.s.dir(),
-                &["merge-base", &head, incoming.remote()],
+                &["merge-base", child, incoming.remote()],
                 None,
             )?;
             let base = std::str::from_utf8(&base).map_err(|_| blocked())?.trim();
             let observed = self.s.show(incoming.remote(), LIST)?;
-            if base == head {
-                if observed != self.s.show(&head, LIST)? {
+            if base == child {
+                if observed != self.s.show(child, LIST)? {
                     self.state.hold = Some(incoming.remote().into());
                 }
-                return self.complete(lock, &head);
+                let child = child.clone();
+                return self.complete(lock, &child);
             }
             if observed != self.s.show(&pending.parent, LIST)? {
                 self.state.hold = Some(incoming.remote().into());
@@ -473,11 +513,13 @@ impl Vault<'_> {
             if base != pending.parent {
                 return Err(blocked());
             }
-            git.run(
-                self.s.dir(),
-                &["update-ref", "refs/heads/main", &pending.parent, &head],
-                None,
-            )?;
+            if pending.enrollment.is_none() {
+                git.run(
+                    self.s.dir(),
+                    &["update-ref", "refs/heads/main", &pending.parent, &head],
+                    None,
+                )?;
+            }
         }
         self.state.pending = None;
         self.save(lock)

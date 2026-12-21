@@ -25,6 +25,10 @@ pub(super) fn input() -> Result<Rc<dyn LocalInput>> {
 pub fn handler(method: &str) -> Option<Handler> {
     Some(match method {
         "device.list" | "secret.list" => Handler::Read(list),
+        "device.setup" => Handler::Mutate {
+            prepare: setup_prepare,
+            commit: setup_commit,
+        },
         "library.encrypt"
         | "recovery.create"
         | "secret.set"
@@ -36,6 +40,55 @@ pub fn handler(method: &str) -> Option<Handler> {
         | "device.confirm_recipient" => Handler::Mutate { prepare, commit },
         _ => return None,
     })
+}
+
+fn setup_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let v = Vault::open(ctx.env)?;
+    let backend = match params["backend"].as_str() {
+        Some("file") => Backend::File,
+        Some("keychain") => Backend::Keychain,
+        _ => return Err(Code::InvalidParams.err("choose file or keychain")),
+    };
+    let mut effects = Effects::none();
+    effects.push(
+        EffectKind::SecretDestination,
+        None,
+        "选择本机设备私钥的存放位置",
+    );
+    Ok(Prepared {
+        binding: v.setup_binding(backend)?,
+        effects,
+        summary: vec![
+            format!(
+                "库 {}，设备 {}，密钥位置 {}",
+                v.repo.repo_id,
+                v.repo.device,
+                backend.reference()
+            ),
+            match backend {
+                Backend::File => "私钥将保存在本机独立文件中（0600），请保护本机账户和备份。",
+                Backend::Keychain => "私钥将保存在本机登录钥匙串中。",
+            }
+            .into(),
+        ],
+        state: Box::new(backend),
+    })
+}
+
+fn setup_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    prepared: Prepared,
+    proof: Option<Confirmation>,
+) -> Result<Value> {
+    let backend = *prepared
+        .state
+        .downcast::<Backend>()
+        .map_err(|_| invalid())?;
+    let proof =
+        proof.ok_or_else(|| Code::NeedsLocalConfirmation.err("review key storage locally"))?;
+    let public = Vault::open(ctx.env)?.setup(&tx.lock, backend, &proof)?;
+    Ok(json!({"backend":backend.reference(), "fingerprint":review::fingerprint(&public)}))
 }
 
 fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
@@ -85,6 +138,12 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         return Err(blocked());
     }
     let method = ctx.op.method;
+    if !matches!(
+        method,
+        "device.request" | "recovery.create" | "device.confirm_recipient"
+    ) {
+        v.require_member()?;
+    }
     // These labels are used for bootstrap and passphrase recovery, never
     // as the name of a local signer.
     if matches!(v.repo.device.as_str(), "init" | "recovery") && v.state.approved.is_none() {
@@ -107,6 +166,14 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     ];
     if !id.is_empty() {
         scope.push(checked(&id)?.to_owned());
+    }
+    if matches!(method, "device.request" | "recovery.create") && v.state.approved.is_none() {
+        if let Some(anchor) = v.s.anchor()? {
+            if anchor != head && v.list(&anchor)?.is_some() {
+                target = anchor;
+                summary.push(format!("只在已核验的远端提交 {target} 上办理入名单。本地提交 {head} 将保留，批准后再次同步才会发布。"));
+            }
+        }
     }
     let mut destinations = vec![];
     match method {
@@ -198,7 +265,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             method,
             "device.approve" | "device.revoke" | "recovery.create"
         ) {
-            destinations.extend(v.manifest(&head)?.files.into_iter().map(|item| item.path));
+            destinations.extend(v.manifest(&target)?.files.into_iter().map(|item| item.path));
         }
     }
     for path in destinations {

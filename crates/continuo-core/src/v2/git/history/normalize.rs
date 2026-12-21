@@ -112,11 +112,16 @@ impl Staging {
             return Err(dirty());
         }
         let mut known: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+        let mut directories = BTreeSet::new();
         for entry in ls_tree(&self.git, &self.dir, head)? {
-            known
-                .entry(crate::format_v1::nfc(&entry.path).into_owned())
-                .or_default()
-                .push(entry);
+            let name = crate::format_v1::nfc(&entry.path);
+            directories.extend(
+                Path::new(name.as_ref())
+                    .ancestors()
+                    .skip(1)
+                    .map(Path::to_owned),
+            );
+            known.entry(name.into_owned()).or_default().push(entry);
         }
         let mut dirs = vec![active.to_owned()];
         let mut seen = BTreeSet::new();
@@ -129,19 +134,19 @@ impl Staging {
                 }
                 lock.guard().verify(&path)?;
                 let meta = fs::symlink_metadata(&path)?;
-                if meta.is_dir() {
-                    dirs.push(path);
-                    continue;
-                }
-                if !meta.is_file() || meta.len() > MAX_BLOB {
-                    return Err(dirty());
-                }
                 let relative = path
                     .strip_prefix(active)
                     .ok()
                     .and_then(Path::to_str)
                     .ok_or_else(dirty)?;
                 let name = crate::format_v1::nfc(relative);
+                if meta.is_dir() && directories.contains(Path::new(name.as_ref())) {
+                    dirs.push(path);
+                    continue;
+                }
+                if !meta.is_file() || meta.len() > MAX_BLOB {
+                    return Err(dirty());
+                }
                 let possible = known.get(name.as_ref()).ok_or_else(dirty)?;
                 let oid = trim(self.git.run(
                     active,
@@ -160,7 +165,12 @@ impl Staging {
                 seen.insert(name.into_owned());
             }
         }
-        if seen.len() != known.len() {
+        if seen.len() != known.len()
+            || known
+                .values()
+                .flatten()
+                .any(|e| !active.join(&e.path).is_file())
+        {
             return Err(dirty());
         }
         Ok(())
@@ -283,5 +293,105 @@ impl Staging {
         // For a rejected incoming tree, leave all three local books alone.
         // Normal sync must still check recipients, conflicts and C4 effects.
         Ok(child)
+    }
+}
+
+// Only Git-registered, detached backups of this library, never caller-supplied
+// paths or a directory glob in HOME. Keep the quarantine ref after removal.
+impl Staging {
+    pub(crate) fn path_backups(&self, active: &Path) -> Result<BTreeMap<String, PathBuf>> {
+        self.require()?;
+        let mut backups = BTreeMap::new();
+        let records = self.run(&["worktree", "list", "--porcelain", "-z"], None)?;
+        let mut fields = records.split(|&b| b == 0);
+        while let Some(field) = fields.next() {
+            let Some(path) = field
+                .strip_prefix(b"worktree ")
+                .and_then(|b| std::str::from_utf8(b).ok())
+            else {
+                continue;
+            };
+            let Some(oid) = fields
+                .next()
+                .and_then(|b| b.strip_prefix(b"HEAD "))
+                .and_then(|b| std::str::from_utf8(b).ok())
+            else {
+                continue;
+            };
+            if !full_oid(oid) || fields.next() != Some(b"detached") {
+                continue;
+            }
+            let backup = active.with_file_name(format!(".continuo-before-nfc-{oid}"));
+            if backup != active
+                && backup == Path::new(path)
+                && self
+                    .resolve(&format!("refs/continuo/quarantine/{oid}"))
+                    .ok()
+                    .as_deref()
+                    == Some(oid)
+            {
+                backups.insert(oid.into(), backup);
+            }
+        }
+        Ok(backups)
+    }
+
+    pub(crate) fn backup_removal(
+        &self,
+        lock: &TxLock,
+        active: &Path,
+        oid: &str,
+    ) -> Result<(PathBuf, ConfirmationBinding)> {
+        self.check_lock(lock)?;
+        let backup = self
+            .path_backups(active)?
+            .remove(oid)
+            .ok_or_else(|| Code::NotFound.err("no matching path repair backup"))?;
+        lock.guard().verify(active)?;
+        lock.guard().verify(&backup)?;
+        let blocked = || Code::Blocked.err("finish path repair before removing its backup");
+        let live = self.worktree_head(active)?.ok_or_else(blocked)?;
+        let main = self.head()?.ok_or_else(blocked)?;
+        if self.worktree_head(&backup)?.as_deref() != Some(oid)
+            || main == oid
+            || live == oid
+            || !self.ancestor(oid, &main)?
+            || !self.ancestor(oid, &live)?
+            || !ls_tree(&self.git, &self.dir, oid)?
+                .iter()
+                .any(|e| crate::format_v1::nfc(&e.path) != e.path)
+        {
+            return Err(blocked());
+        }
+        self.clean_legacy_tree(lock, &backup, oid)?;
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&backup)?;
+        let binding = ConfirmationBinding::new(
+            "sync.remove_path_backup",
+            vec![oid.to_owned()],
+            digest_json(&(active, &live, &main, &backup, meta.dev(), meta.ino()))?,
+            oid,
+            digest_json(&("remove linked worktree", &backup))?,
+        );
+        Ok((backup, binding))
+    }
+
+    pub(crate) fn remove_path_backup(
+        &self,
+        lock: &TxLock,
+        active: &Path,
+        oid: &str,
+        proof: &Confirmation,
+    ) -> Result<()> {
+        let (backup, binding) = self.backup_removal(lock, active, oid)?;
+        require_confirmation(&binding, proof)?;
+        let path = backup
+            .to_str()
+            .ok_or_else(|| Code::InvalidFormat.err("invalid backup path"))?;
+        // APFS can show only one of two canonical twins, so even a
+        // byte-verified checkout looks dirty to Git. backup_removal above
+        // checked the exact index, files, modes, extra entries and identity.
+        self.run(&["worktree", "remove", "--force", "--", path], None)?;
+        Ok(())
     }
 }

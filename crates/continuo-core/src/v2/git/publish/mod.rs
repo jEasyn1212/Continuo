@@ -1178,17 +1178,48 @@ impl Staging {
         self.push_checked(lock, expected, remote, &pause_on_recipient_change)
     }
 
+    // A new device may have unpublished source commits from before it
+    // joined the recipient list. Build only the enrollment child on the
+    // verified remote. Never reset main or publish the pending sources.
+    pub(crate) fn enrollment_child(
+        &self,
+        lock: &TxLock,
+        local: &str,
+        change: &RepoChangeset,
+    ) -> Result<String> {
+        self.check_lock(lock)?;
+        let parent = change
+            .parent
+            .as_deref()
+            .ok_or_else(|| Code::Blocked.err("missing enrollment parent"))?;
+        if self.head()?.as_deref() != Some(local)
+            || self.anchor()?.as_deref() != Some(parent)
+            || change
+                .changes
+                .iter()
+                .any(|c| !c.path.starts_with("secrets/") && !c.path.ends_with(".age"))
+        {
+            return Err(Code::PlanChanged.err("review enrollment again"));
+        }
+        self.build_commit(lock, change, None, None)
+    }
+
     fn publication_plan(
         &self,
         lock: &TxLock,
         url: &str,
         expected: &str,
+        main: &str,
         check: &RecipientCheck<'_>,
     ) -> Result<(Destination, Option<String>, String)> {
         let (approval, trusted) = self.approved(lock, url)?;
         let head = self.resolve(expected)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
-        if self.head()?.as_deref() != Some(head.as_str()) {
+        if self.head()?.as_deref() != Some(main)
+            || (main != head
+                && (trusted.is_none()
+                    || self.parents(&head)? != [trusted.as_deref().unwrap_or_default()]))
+        {
             return Err(moved());
         }
         let host = self.scan_host(lock, &approval.repo_id);
@@ -1219,6 +1250,17 @@ impl Staging {
         remote: Option<&str>,
         check: &RecipientCheck<'_>,
     ) -> Result<Pushed> {
+        self.push_candidate(lock, expected, expected, remote, check)
+    }
+
+    pub(crate) fn push_candidate(
+        &self,
+        lock: &TxLock,
+        expected: &str,
+        main: &str,
+        remote: Option<&str>,
+        check: &RecipientCheck<'_>,
+    ) -> Result<Pushed> {
         self.check_lock(lock)?;
         self.require()?;
         let url = self
@@ -1229,10 +1271,10 @@ impl Staging {
                 Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
             );
         }
-        let (approval, trusted, head) = self.publication_plan(lock, &url, expected, check)?;
+        let (approval, trusted, head) = self.publication_plan(lock, &url, expected, main, check)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         self.at("push:scanned");
-        if self.head()?.as_deref() != Some(head.as_str()) {
+        if self.head()?.as_deref() != Some(main) {
             return Err(moved());
         }
         // The remote must still be the one checked before the scan (and the one the caller

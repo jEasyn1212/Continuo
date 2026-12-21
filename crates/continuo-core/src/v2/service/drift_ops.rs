@@ -146,6 +146,9 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
     };
     let action = action(params)?;
+    if matches!(action, Action::Reclaim) {
+        crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
+    }
     let preview = inputs.with(ctx, lock, |drift| {
         let review = addressed(ctx, drift, params)?;
         drift.prepare(&review, action)
