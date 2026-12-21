@@ -222,6 +222,16 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables)> {
 }
 
 fn probed_versions(env: &ServiceEnv) -> Result<BTreeMap<String, String>> {
+    // While C4 holds the worktree back, the live landings carry the versions (review B N2).
+    if let Some(live) = targets::Live::load(env)? {
+        return Ok(live
+            .back
+            .ledger
+            .landings
+            .values()
+            .filter_map(|l| Some((l.target.id.clone(), l.instance.version.clone()?)))
+            .collect());
+    }
     let approved = targets::Approved::load(env)?;
     let view = approved.view()?;
     let expansion = approved.expansion(env, &view)?;

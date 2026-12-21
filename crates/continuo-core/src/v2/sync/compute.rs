@@ -95,6 +95,13 @@ struct Served {
     bound: BTreeMap<String, Vec<Bound>>,
 }
 
+/// What the candidate landing finds in a target's native regions (see `hand_edits`).
+#[derive(Default)]
+struct Converged {
+    regions: BTreeSet<(PathBuf, Option<String>)>,
+    written: BTreeSet<EntryKey>,
+}
+
 struct Rendered {
     native: Changeset,
     conflicts: Vec<PlanConflict>,
@@ -340,22 +347,7 @@ impl Engine<'_> {
     /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to
     /// verified copies.
     fn approved_rendered(&self, l: &Ledger) -> Result<Vec<(Instance, ResolvedTarget)>> {
-        let paths = self.lock.paths();
-        let mut out = Vec::new();
-        for landing in l.landings.values() {
-            let mut t = landing.target.clone();
-            for m in &mut t.mcp {
-                let bound = landing.bound.get(&m.id).cloned().unwrap_or_default();
-                exec::expand(&mut m.fields, &mut |id| {
-                    let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
-                        Code::Blocked.err("an approved connection lost its skill copy")
-                    })?;
-                    held::verify_skill(paths, &b.skill)
-                })?;
-            }
-            out.push((landing.instance.clone(), t));
-        }
-        Ok(out)
+        l.rendered(self.lock.paths())
     }
 
     /// B8 on every approved landing: keys whose region was edited by hand, and the regions
@@ -364,7 +356,9 @@ impl Engine<'_> {
     /// A region whose native bytes already are exactly what the `candidate` landing renders
     /// (a reclaim, or the same edit made on both sides) converged: applying the candidate
     /// overwrites nothing, so it is not a hand edit (review B M2). Only the region's
-    /// ownership moves, with the rest of the apply.
+    /// ownership moves, with the rest of the apply. Keys whose every region converged or stays
+    /// clean are returned too: the person wrote them, so the round's apply record leaves them
+    /// out and undoing the round never takes their text back (review B N3).
     #[allow(clippy::type_complexity)]
     fn hand_edits(
         &self,
@@ -374,9 +368,11 @@ impl Engine<'_> {
     ) -> Result<(
         BTreeMap<EntryKey, Reason>,
         BTreeSet<(PathBuf, Option<String>)>,
+        BTreeSet<EntryKey>,
     )> {
         let mut keys = BTreeMap::new();
         let mut regions = BTreeSet::new();
+        let mut reclaimed = BTreeSet::new();
         let drift = Drift {
             host: self.host,
             writer: self.writer,
@@ -389,17 +385,25 @@ impl Engine<'_> {
             ..drift
         };
         for (_, t) in approved {
-            let mut converged: Option<BTreeSet<(PathBuf, Option<String>)>> = None;
+            let mut converged: Option<Converged> = None;
             for review in drift.inspect(&t.id)? {
                 let reason = match review.status {
                     DriftStatus::Clean | DriftStatus::Update | DriftStatus::Converged => continue,
                     DriftStatus::Edited | DriftStatus::Conflict => {
                         let converged = match &mut converged {
                             Some(c) => c,
-                            None => converged.insert(self.converged(&next, t)?),
+                            None => converged.insert(self.converged(&next, t, known)?),
                         };
                         let region = (review.region.path.clone(), review.region.locator.clone());
-                        if converged.contains(&region) {
+                        if converged.regions.contains(&region) {
+                            for source in &review.candidates {
+                                reclaimed.extend(keys_for(
+                                    &review.region.target,
+                                    source.kind,
+                                    &source.id,
+                                    known,
+                                ));
+                            }
                             continue;
                         }
                         Reason::HandEdit
@@ -416,33 +420,52 @@ impl Engine<'_> {
                     }
                 }
             }
+            if let Some(c) = converged {
+                reclaimed.retain(|k| !c.written.contains(k));
+            }
         }
-        Ok((keys, regions))
+        reclaimed.retain(|k| !keys.contains_key(k));
+        Ok((keys, regions, reclaimed))
     }
 
     /// Regions of `approved`'s target `t` whose native bytes equal what the same target
-    /// renders in the candidate landing. A target the candidate drops, or whose instance or
-    /// address changed, converges nowhere.
+    /// renders in the candidate landing, and the keys of every other region the candidate
+    /// would still write. A target the candidate drops, or whose instance or address changed,
+    /// converges nowhere.
     fn converged(
         &self,
         next: &Drift<'_>,
         t: &ResolvedTarget,
-    ) -> Result<BTreeSet<(PathBuf, Option<String>)>> {
+        known: &dyn Fn(&EntryKey) -> bool,
+    ) -> Result<Converged> {
+        let mut out = Converged::default();
         let same = next.targets.iter().filter(|(_, c)| c.id == t.id).count() == 1
             && next.targets.iter().any(|(i, c)| {
                 c.id == t.id && c.agent == t.agent && c.home == t.home && i.agent == t.agent
             });
         if !same {
-            return Ok(BTreeSet::new());
+            return Ok(out);
         }
         // A candidate that cannot be inspected proves nothing; keep the hand edit.
-        Ok(next
-            .inspect(&t.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| r.status == DriftStatus::Converged)
-            .map(|r| (r.region.path, r.region.locator))
-            .collect())
+        for r in next.inspect(&t.id).unwrap_or_default() {
+            match r.status {
+                DriftStatus::Converged => {
+                    out.regions.insert((r.region.path, r.region.locator));
+                }
+                DriftStatus::Clean => {}
+                _ => {
+                    for source in &r.candidates {
+                        out.written.extend(keys_for(
+                            &r.region.target,
+                            source.kind,
+                            &source.id,
+                            known,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The source a worktree-backed item has in the worktree at `w`, if it is that version.
@@ -863,7 +886,7 @@ impl Engine<'_> {
             })
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let (hand, regions) = self.hand_edits(&approved_rendered, &pairs, &known)?;
+        let (hand, regions, reclaimed) = self.hand_edits(&approved_rendered, &pairs, &known)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -1410,7 +1433,13 @@ impl Engine<'_> {
             }
         }
         next.checkout = w.clone();
-        let record_id = (!moved.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
+        // What the person already wrote by hand and reclaimed is not this round's to undo.
+        let recorded: Vec<Change> = moved
+            .iter()
+            .filter(|c| !reclaimed.contains(&c.key))
+            .cloned()
+            .collect();
+        let record_id = (!recorded.is_empty()).then(|| uuid::Uuid::new_v4().to_string());
         if let Some(id) = &record_id {
             let kind = match request {
                 Request::Round { .. } => RecordKind::Auto,
@@ -1432,7 +1461,7 @@ impl Engine<'_> {
                 kind,
                 at: self.now,
                 commit: commit.clone(),
-                changes: moved.clone(),
+                changes: recorded,
                 files: rendered
                     .native
                     .effective()

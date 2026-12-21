@@ -6,9 +6,10 @@
 //! authorizes it; the person confirms the exact binding on this machine, and `commit` rebuilds
 //! the operation under the lock and refuses when it changed.
 use super::{
+    effective_ops,
     repo_ops::{downcast, text},
-    state::{expand_path, trusted_staging},
-    targets::{self, Approved},
+    state::{expand_path, trusted_staging, Active},
+    targets::{self, Approved, Live},
     Ctx, Prepared, Tx,
 };
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
         adapter::host::AdapterHost,
         contract::{error::Code, Confirmation, Instance, ResolvedTarget, TxLock},
         drift::{Action, Drift, Review},
+        effective::Ledger,
         writer::Writer,
     },
     Result,
@@ -24,15 +26,30 @@ use serde_json::{json, Value};
 
 /// Everything a `Drift` borrows, owned in one place.
 struct Inputs {
-    approved: Approved,
+    active: Active,
     host: AdapterHost,
     writer: Writer,
     pairs: Vec<(Instance, ResolvedTarget)>,
     unavailable: Vec<Value>,
+    /// While C4 holds the active worktree back, the entries it waits on: the fragments are
+    /// judged against what this machine has live, the effective ledger's landings (review B N2).
+    held_back: Option<Vec<String>>,
 }
 
 impl Inputs {
     fn load(ctx: &Ctx) -> Result<Self> {
+        let host = AdapterHost::new(ctx.env.home());
+        let writer = Writer::new(ctx.env.paths());
+        if let Some(live) = Live::load(ctx.env)? {
+            return Ok(Self {
+                held_back: Some(live.back.ledger.waiting(None)),
+                active: live.active,
+                host,
+                writer,
+                pairs: live.pairs,
+                unavailable: Vec::new(),
+            });
+        }
         let approved = Approved::load(ctx.env)?;
         let (pairs, unavailable) = {
             let view = approved.view()?;
@@ -50,11 +67,12 @@ impl Inputs {
             )
         };
         Ok(Self {
-            host: AdapterHost::new(ctx.env.home()),
-            writer: Writer::new(ctx.env.paths()),
-            approved,
+            active: approved.active,
+            host,
+            writer,
             pairs,
             unavailable,
+            held_back: None,
         })
     }
 
@@ -64,7 +82,7 @@ impl Inputs {
         lock: &TxLock,
         call: impl FnOnce(&Drift<'_>) -> Result<T>,
     ) -> Result<T> {
-        let staging = trusted_staging(ctx.env, &self.approved.active.state);
+        let staging = trusted_staging(ctx.env, &self.active.state);
         let drift = Drift {
             host: &self.host,
             writer: &self.writer,
@@ -87,6 +105,12 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         rows.push(json!({"target": target.id, "agent": target.agent, "regions": reviews}));
     }
     let mut out = json!({"targets": rows, "unavailable": inputs.unavailable});
+    if let Some(items) = &inputs.held_back {
+        out["held_back"] = json!({
+            "items": items,
+            "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
+        });
+    }
     // C5: legacy write-back since a takeover is reported (and pauses its landings) here too.
     if let Some(report) = super::takeover_ops::writeback(ctx.env, &lock)? {
         out["takeover"] = report;
@@ -135,6 +159,29 @@ fn addressed(ctx: &Ctx, drift: &Drift<'_>, params: &Value) -> Result<Review> {
     }
 }
 
+/// An entry that waits for a decision on this machine, or that it undid, is decided through
+/// `sync.decide` first: its native region is still the approved version, not the library's.
+fn refuse_waiting(ledger: &Ledger, review: &Review) -> Result<()> {
+    let target = &review.region.target;
+    let waiting: Vec<String> = ledger
+        .held
+        .iter()
+        .map(|h| &h.key)
+        .chain(ledger.pins.iter().map(|p| &p.key))
+        .filter(|k| &k.target == target && review.candidates.iter().any(|c| c.id == k.id))
+        .map(|k| k.to_string())
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    Err(Code::Blocked
+        .err("this fragment's entry waits for a decision on this machine; decide it before reclaiming")
+        .details(json!({
+            "items": waiting,
+            "next": "list it with sync.held and accept or revoke it with sync.decide",
+        })))
+}
+
 pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let inputs = Inputs::load(ctx)?;
     let own;
@@ -146,8 +193,10 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
     };
     let action = action(params)?;
+    let ledger = effective_ops::ledger(ctx.env)?;
     let preview = inputs.with(ctx, lock, |drift| {
         let review = addressed(ctx, drift, params)?;
+        refuse_waiting(&ledger, &review)?;
         drift.prepare(&review, action)
     })?;
     Ok(Prepared {
@@ -176,7 +225,7 @@ pub(super) fn reclaim_commit(
             &plan.review,
             plan.action,
             &confirmation,
-            Some(&inputs.approved.active.state.repo),
+            Some(&inputs.active.state.repo),
         )
     })?;
     let mut out = json!({

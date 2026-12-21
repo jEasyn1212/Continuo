@@ -57,6 +57,9 @@ struct NativePlan {
     bound: BTreeMap<String, Vec<effective::Bound>>,
     /// Held copies those references need that are not on this machine yet.
     copies: Vec<FileChange>,
+    /// Rendered from the effective landing while C4 holds the worktree back: the ledger
+    /// already records it, and the checkout must stay where the round left it.
+    held_back: bool,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -84,26 +87,73 @@ fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
 
 /// The addressed target of the selected layout, from reviewed library bytes only and checked
 /// against this machine's choices (see `targets`).
-fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<(targets::Resolved, String)> {
+fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
+    if let Some(live) = targets::Live::load(ctx.env)? {
+        return held_back_target(live, params);
+    }
     let approved = targets::Approved::load(ctx.env)?;
     let view = approved.view()?;
     let expansion = approved.expansion(ctx.env, &view)?;
     let id = targets::pick(&expansion, text(params, "target"))?;
     let resolved = targets::resolve(ctx.env, &view, &expansion, &id)?;
-    Ok((resolved, approved.head.clone()))
+    Ok(Source {
+        resolved,
+        head: approved.head.clone(),
+        live: None,
+    })
+}
+
+/// What `local.plan` renders and where it comes from.
+struct Source {
+    resolved: targets::Resolved,
+    head: String,
+    /// While C4 holds the active worktree back: the landing rendered as the last round rendered
+    /// it, and what its connections are bound to (review B N2).
+    live: Option<(ResolvedTarget, BTreeMap<String, Vec<effective::Bound>>)>,
+}
+
+/// While C4 holds the active worktree back, a target is what this machine has live: its
+/// effective landing. The plan then only restores what is approved; a landing the ledger does
+/// not hold yet (new, or changed by a layout edit) waits for the decisions like the worktree.
+fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
+    let landings = &live.back.ledger.landings;
+    let id = match text(params, "target") {
+        Some(id) => id.to_owned(),
+        None => {
+            let ids: Vec<&String> = landings.keys().collect();
+            match ids.as_slice() {
+                [only] => (*only).clone(),
+                _ => {
+                    return Err(Code::InvalidParams
+                        .err("this machine has several targets; pass target")
+                        .details(json!({"targets": ids})))
+                }
+            }
+        }
+    };
+    let Some(landing) = landings.get(&id) else {
+        return Err(live.back.refusal());
+    };
+    let shown = live
+        .pairs
+        .iter()
+        .find(|(_, t)| t.id == id)
+        .map(|(_, t)| t.clone())
+        .ok_or_else(|| Code::Internal.err("an approved landing was not rendered"))?;
+    Ok(Source {
+        resolved: targets::Resolved {
+            instance: landing.instance.clone(),
+            target: landing.target.clone(),
+        },
+        head: live.back.head.clone(),
+        live: Some((shown, landing.bound.clone())),
+    })
 }
 
 /// C4 keeps every entry of this target that waits for a decision, or that this machine undid;
 /// writing the target here would overwrite them.
 fn refuse_waiting(ledger: &Ledger, target: &str) -> Result<()> {
-    let waiting: Vec<String> = ledger
-        .held
-        .iter()
-        .map(|h| &h.key)
-        .chain(ledger.pins.iter().map(|p| &p.key))
-        .filter(|k| k.target == target)
-        .map(|k| k.to_string())
-        .collect();
+    let waiting = ledger.waiting(Some(target));
     if waiting.is_empty() {
         return Ok(());
     }
@@ -297,10 +347,19 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
-    let (resolved, head) = reviewed_target(ctx, params)?;
+    let source = reviewed_target(ctx, params)?;
+    let (resolved, head) = (source.resolved, source.head);
     let ledger = effective_ops::ledger(env)?;
-    refuse_waiting(&ledger, &resolved.target.id)?;
-    let (shown, bound, copies) = bind_skill_dirs(ctx, &resolved.target, &head)?;
+    let held_back = source.live.is_some();
+    // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
+    // render from `main` would overwrite them.
+    if !held_back {
+        refuse_waiting(&ledger, &resolved.target.id)?;
+    }
+    let (shown, bound, copies) = match source.live {
+        Some((shown, bound)) => (shown, bound, Vec::new()),
+        None => bind_skill_dirs(ctx, &resolved.target, &head)?,
+    };
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
     let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &shown)?;
@@ -349,6 +408,11 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let effects = effects.dedup();
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(duplicate_steps(&target, &changes));
+    if held_back {
+        manual_steps.push(
+            "changes wait for a decision on this machine (sync.held, sync.decide), so this plan renders what this machine approved; library and layout changes made since apply after them".into(),
+        );
+    }
     let binding = ConfirmationBinding::new(
         "local.apply",
         vec![target.id.clone()],
@@ -375,6 +439,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         head,
         bound,
         copies,
+        held_back,
     })
 }
 
@@ -423,7 +488,13 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // Held copies and the ledger are Continuo's bookkeeping, written in the same batch.
     let mut changes = planned.changes;
     changes.changes.extend(planned.copies);
-    if let Some(ledger) = recorded(ctx, &planned.resolved, &planned.head, &planned.bound)? {
+    // Held back: the landing is the ledger's own, and the checkout stays where the round left it.
+    let record = if planned.held_back {
+        None
+    } else {
+        recorded(ctx, &planned.resolved, &planned.head, &planned.bound)?
+    };
+    if let Some(ledger) = record {
         changes.changes.push(ledger);
     }
     Ok(Prepared {

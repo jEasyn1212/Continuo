@@ -291,6 +291,11 @@ enum Head {
     Plain,
     /// Every other line of the frontmatter, in order.
     Keys(String),
+    /// Opens frontmatter that never closes. Readers differ on what that means, so moving to
+    /// or from it is a permission change; between two unclosed heads only the key lines count
+    /// (top-level `key:` lines other than `name` and `description`, with their nested lines),
+    /// so editing the prose under it is not (review B N4).
+    Unclosed(String),
     /// Starts like frontmatter but cannot be read as one: treated as a permission change.
     Unreadable,
 }
@@ -309,24 +314,33 @@ fn skill_head(text: &str) -> Head {
         return Head::Unreadable;
     }
     let mut kept: Vec<&str> = Vec::new();
+    // Only key blocks: what a reader that takes an unclosed head to the end of the file sees.
+    let mut keys: Vec<&str> = Vec::new();
     let mut skipping = false;
+    let mut block = false;
     let mut closed = false;
     for line in lines {
         if line.trim_end() == "---" {
             closed = true;
             break;
         }
-        let top = !line.starts_with([' ', '\t', '-']) && line.contains(':');
-        if top {
+        let nested = line.starts_with([' ', '\t', '-']);
+        if !nested && line.contains(':') {
             let key = line.split(':').next().unwrap_or_default().trim();
             skipping = key == "name" || key == "description";
+            block = true;
+        } else if !nested && !line.trim().is_empty() {
+            block = false;
         }
         if !skipping {
             kept.push(line);
+            if block {
+                keys.push(line);
+            }
         }
     }
     if !closed {
-        return Head::Unreadable;
+        return Head::Unclosed(keys.join("\n"));
     }
     let kept = kept.join("\n");
     if kept.trim().is_empty() {
@@ -674,6 +688,33 @@ mod tests {
             skill_md_effects("Fold once.\n", "---\nallowed-tools: Bash\n"),
             [EffectKind::ToolPermission]
         );
+    }
+
+    /// Review B N4: under a head that never closes, editing the prose is text; a key line
+    /// added, changed or moved anywhere below it, and closing or opening the head, is not.
+    #[test]
+    fn prose_under_an_unclosed_head_is_text_but_its_keys_are_not() {
+        let open = "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold once.\n";
+        for prose in [
+            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold twice.\n",
+            "---\nname: paper\ndescription: fold it\nallowed-tools: Read\n\nFold once.\n",
+            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold once.\nThen crease.\n",
+        ] {
+            assert_eq!(skill_md_effects(open, prose), [], "{prose:?}");
+        }
+        for keys in [
+            "---\nname: paper\ndescription: fold\nallowed-tools: Bash\n\nFold once.\n",
+            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n\nFold once.\nmodel: x\n",
+            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n  - Bash\n\nFold once.\n",
+            "---\nname: paper\ndescription: fold\nallowed-tools: Read\n---\nFold once.\n",
+            "Fold once.\n",
+        ] {
+            assert_eq!(
+                skill_md_effects(open, keys),
+                [EffectKind::ToolPermission],
+                "{keys:?}"
+            );
+        }
     }
 
     #[test]

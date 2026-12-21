@@ -178,13 +178,31 @@ fn library_path(value: &str, bare_files: bool) -> bool {
         && Path::new(value).extension().is_some()
 }
 
-/// The program is fixed: an absolute path, or a file inside the bound skill copy.
+/// The program is fixed: an absolute path, or a file inside the bound skill copy. A command
+/// with whitespace, quotes or shell metacharacters is a command line, not one program: some
+/// agents hand it to a shell, so it is indirect whatever it starts with (review B N1).
 fn fixed_program(command: &str) -> bool {
-    let fixed = command.starts_with('/')
-        || command
-            .strip_prefix("${skill_dir:")
-            .is_some_and(|rest| rest.contains("}/"));
-    fixed && !command.split(['/', '\\']).any(|part| part == "..") && !interpreter(command)
+    // `${skill_dir:ID}` is the one expansion a fixed program may carry.
+    let program = match command.strip_prefix("${skill_dir:") {
+        Some(rest) => match rest.split_once('}') {
+            Some((id, path)) if path.starts_with('/') && !command_line(id) => path,
+            _ => return false,
+        },
+        None if command.starts_with('/') => command,
+        None => return false,
+    };
+    !command_line(program)
+        && !program.split(['/', '\\']).any(|part| part == "..")
+        && !interpreter(command)
+}
+
+/// Quotes and anything a shell expands or splits on.
+const SHELL: &str = ";&|$`'\"<>()*?[]{}!\\";
+
+/// Whitespace, control characters or a [`SHELL`] character.
+fn command_line(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || SHELL.contains(c))
 }
 
 /// A stdio connection whose loaded code is not pinned by the programs it names.
@@ -324,6 +342,20 @@ mod tests {
             serde_json::json!({"command": "${skill_dir:tool}/../../library/run"}),
             serde_json::json!({"command": "${skill_dir:tool}"}),
             serde_json::json!({"command": "/opt/bin/../../library/run"}),
+            // Review B N1: a command line is handed to a shell, whatever it starts with.
+            serde_json::json!({"command": "/bin/sh -c 'skills/tool/run'"}),
+            serde_json::json!({"command": "/opt/bin/server --config skills/tool/conf"}),
+            serde_json::json!({"command": "/opt/bin/server;skills/tool/run"}),
+            serde_json::json!({"command": "/opt/bin/server|tee"}),
+            serde_json::json!({"command": "/opt/bin/$(cat skills/tool/x)"}),
+            serde_json::json!({"command": "/opt/bin/`x`"}),
+            serde_json::json!({"command": "/opt/bin/server\tskills"}),
+            serde_json::json!({"command": "/opt/bin/server\nskills/tool/run"}),
+            serde_json::json!({"command": "/opt/bin/serv*"}),
+            serde_json::json!({"command": "/opt/bin/server>out"}),
+            serde_json::json!({"command": "${skill_dir:tool}/run --quiet"}),
+            serde_json::json!({"command": "${skill_dir:tool}/run&&skills/x"}),
+            serde_json::json!({"command": "${skill_dir:to ol}/run"}),
         ];
         for fields in indirect {
             assert!(opaque(&mcp(fields.clone())), "{fields}");
@@ -336,6 +368,7 @@ mod tests {
                 "env": {"TOKEN": "${secret:tool-token}", "LANG": "en_US.UTF-8", "HOME_DIR": "/srv"},
             }),
             serde_json::json!({"command": "${skill_dir:tool}/run", "args": ["--quiet"]}),
+            serde_json::json!({"command": "/opt/my-tools/server_v2.1"}),
         ];
         for fields in direct {
             assert!(!opaque(&mcp(fields.clone())), "{fields}");

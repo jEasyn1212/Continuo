@@ -1398,3 +1398,128 @@ fn noncanonical_legacy_checkout_recovers_without_overwriting_local_edits() {
         assert!(git(&a.root(), &["status", "--porcelain"], None).is_empty());
     }
 }
+
+impl Device {
+    /// B approves an opaque connection (its command is not a fixed program), then A changes
+    /// library code and the paper note: B keeps the active worktree at the commit it approved
+    /// (the connection waits for a decision) while the note's new text is live (review B N2).
+    fn held_back_pair() -> (Device, Device) {
+        let (a, b) = Device::sync_pair();
+        let server = "transport = \"stdio\"\ncommand = \"paper-desk\"\nargs = []\n";
+        a.reviewed(SERVER, server);
+        a.reviewed(
+            "sets/common.toml",
+            "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\n",
+        );
+        a.timed().unwrap();
+        b.timed().unwrap();
+        b.call(
+            "sync.decide",
+            json!({"item":"claude-code:mcp:desk","decision":"accept"}),
+        )
+        .unwrap();
+        assert_eq!(b.s.worktree_head(&b.root()).unwrap(), Some(b.head()));
+        a.reviewed(
+            "skills/tool/SKILL.md",
+            "---\nname: tool\ndescription: A fictional tool.\n---\nRun it.\n",
+        );
+        a.reviewed("skills/tool/run", "#!/bin/sh\necho fictional\n");
+        a.reviewed(PAPER, UPDATED);
+        a.timed().unwrap();
+        let got = b.timed().unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert_eq!(got["apply"]["held"][0]["key"]["id"], "desk", "{got}");
+        assert!(b.instructions().contains("ink"), "{got}");
+        assert_ne!(b.s.worktree_head(&b.root()).unwrap(), Some(b.head()));
+        (a, b)
+    }
+
+    fn clean(&self) -> Value {
+        let status = self.call("local.status", json!({})).unwrap();
+        for target in status["targets"].as_array().unwrap() {
+            for region in target["regions"].as_array().unwrap() {
+                assert_eq!(region["status"], "clean", "{status}");
+            }
+        }
+        status
+    }
+}
+
+/// Review B N2: while held entries keep the active worktree back, only those entries are
+/// frozen. Status and plan judge what is live, a hand edit of a live note is reclaimed, and
+/// whatever needs the worktree at `main` says to decide first instead of "run the import".
+#[test]
+fn a_held_back_worktree_freezes_only_the_waiting_entries() {
+    let (_a, b) = Device::held_back_pair();
+    let status = b.clean();
+    assert_eq!(
+        status["held_back"]["items"],
+        json!(["claude-code:mcp:desk"]),
+        "{status}"
+    );
+    let plan = b.call("local.plan", json!({})).unwrap();
+    for file in plan["files"].as_array().unwrap() {
+        assert_eq!(file["change"], "unchanged", "{plan}");
+    }
+    assert!(
+        plan["manual_steps"].to_string().contains("sync.decide"),
+        "{plan}"
+    );
+    assert_eq!(b.call("local.apply", json!({})).unwrap()["writes"], 0);
+    let refused = b.call("layout.list", json!({})).unwrap_err();
+    assert_eq!(refused.code, "blocked");
+    assert!(!refused.message.contains("import"), "{refused}");
+    let details = refused.details.unwrap();
+    assert_eq!(details["items"], json!(["claude-code:mcp:desk"]));
+    assert!(details["next"].as_str().unwrap().contains("sync.decide"));
+
+    let held_at = b.s.worktree_head(&b.root()).unwrap();
+    let done = b.reclaim_hand_edit("Start with ink.", "Start with a brush.");
+    let commit = done["commit"].as_str().unwrap().to_owned();
+    assert_eq!(b.head(), commit);
+    assert_eq!(
+        b.s.show(&commit, PAPER).unwrap().unwrap(),
+        b"# Paper\n\nStart with a brush.\n"
+    );
+    assert_eq!(done["apply"]["held"][0]["key"]["id"], "desk", "{done}");
+    assert_eq!(b.s.worktree_head(&b.root()).unwrap(), held_at);
+    b.clean();
+
+    b.call(
+        "sync.decide",
+        json!({"item":"claude-code:mcp:desk","decision":"accept"}),
+    )
+    .unwrap();
+    assert_eq!(b.s.worktree_head(&b.root()).unwrap(), Some(commit));
+    assert!(b.instructions().contains("brush"));
+    b.quiet();
+    b.call("layout.list", json!({})).unwrap();
+}
+
+/// Review B N3: the round a reclaim runs moves the reclaimed entry without recording it as an
+/// apply, since the person wrote that text: no undo on this machine takes it back. The other
+/// device receives the same commit as an ordinary automatic apply, which it can undo.
+#[test]
+fn undo_never_takes_back_a_reclaimed_hand_edit() {
+    let (a, b) = Device::sync_pair();
+    let done = a.reclaim_hand_edit("Start with a pencil.", "Start with a brush.");
+    let applied = done["apply"]["applied"].to_string();
+    assert!(applied.contains("claude-code-instructions"), "{done}");
+    assert!(done["apply"]["record"].is_null(), "{done}");
+    let status = a.call("sync.status", json!({})).unwrap();
+    assert!(
+        !status["notices"]
+            .to_string()
+            .contains("claude-code-instructions"),
+        "{status}"
+    );
+    assert_eq!(a.timed().unwrap()["pushed"], true);
+    assert!(a.instructions().contains("brush"));
+    a.quiet();
+    let got = b.timed().unwrap();
+    let record = got["apply"]["record"].clone();
+    assert!(record.is_string(), "{got}");
+    assert!(b.instructions().contains("brush"));
+    b.call("sync.undo_apply", json!({"record":record})).unwrap();
+    assert!(b.instructions().contains("pencil"));
+    assert!(a.instructions().contains("brush"));
+}

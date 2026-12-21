@@ -415,6 +415,39 @@ impl Ledger {
         self.records.iter().find(|r| r.id == id)
     }
 
+    /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to the
+    /// verified held copies each connection is bound to. What is live on this machine, and what
+    /// hand edits are judged against.
+    pub fn rendered(&self, paths: &LocalPaths) -> Result<Vec<(Instance, ResolvedTarget)>> {
+        let mut out = Vec::new();
+        for landing in self.landings.values() {
+            let mut t = landing.target.clone();
+            for m in &mut t.mcp {
+                let bound = landing.bound.get(&m.id).cloned().unwrap_or_default();
+                exec::expand(&mut m.fields, &mut |id| {
+                    let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
+                        Code::Blocked.err("an approved connection lost its skill copy")
+                    })?;
+                    held::verify_skill(paths, &b.skill)
+                })?;
+            }
+            out.push((landing.instance.clone(), t));
+        }
+        Ok(out)
+    }
+
+    /// Entries of `target` that wait for a decision on this machine or that it undid: C4
+    /// keeps them at their approved version, and nothing else may overwrite them.
+    pub fn waiting(&self, target: Option<&str>) -> Vec<String> {
+        self.held
+            .iter()
+            .map(|h| &h.key)
+            .chain(self.pins.iter().map(|p| &p.key))
+            .filter(|k| target.is_none_or(|t| k.target == t))
+            .map(|k| k.to_string())
+            .collect()
+    }
+
     /// Approved item of a key.
     pub fn item(&self, key: &EntryKey) -> Option<Item> {
         self.landings

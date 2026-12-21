@@ -1071,3 +1071,21 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 解析前去掉 BOM，`\r\n` 和 `\r` 归一成 `\n`。
   - 以 `---` 开头但读不出完整头部的，按权限变更处理（高风险）。
   - 用例：`crlf_and_bom_frontmatter_changes_are_permission_changes`、`unreadable_frontmatter_is_a_permission_change`。
+
+### 12.10 审查 B 复核 f89f66c 的 N1–N4
+
+复核发现四项，本版都改了，每项都有用例。M3 仍等负责人定确认方式（§6）。
+
+- **N2 冻结只挡被冻结的条目**（中）：
+  - 「冻结」指 C4 有意把活动工作树留在本机批准过的提交，没有跟到 `main`：有条目等本机决定、被本机撤销，或者某个目标渲染不了。判断条件是三条同时成立：工作树的 HEAD 等于生效清单的 `checkout`；`main` 等于生效清单的 `applied`；两者不同（`state::HeldBack`）。
+  - `local.status`、`local.reclaim`：冻结时按生效清单的落点判断（`Ledger::rendered`：来源按上轮实际服务的路径，`${skill_dir}` 展开到已核实的副本），和 C4 判断手改用的是同一份。工作树照旧按它被留住的那个提交核对，有未审的改动仍然 `blocked`。`local.status` 另外返回 `held_back.items`，列出等待决定的条目。`local.reclaim` 收回提交以 `main` 为父，再跑一轮 C4，工作树仍留在原处。
+  - 被冻结或被撤销的条目本身不能 reclaim，提示先 `sync.held` / `sync.decide`（冻结与否都这样）。
+  - `local.plan`、`local.apply`：冻结时按该目标在生效清单里的落点渲染。等待中的条目保持批准版本，和 C4 一致，所以有等待条目的目标也能出计划。`manual_steps` 说明当前渲染的是本机批准的版本。应用不改生效清单，也不移动 `checkout`。生效清单里还没有的落点（新目标，或布局改了），返回和下一条相同的提示。
+  - 其余要求工作树在 `main` 的操作（`layout.*`、`compose`、`import.*`、接管等）：冻结时 `reviewed_head` 返回 `blocked`，提示「有改动等本机决定，先决定」，附 `items` 和 `next: sync.held / sync.decide`，不再提示「再导入一次」。冻结时，C3 的 `grants::Host` 取各落点探测到的版本，改从生效清单的落点读。
+  - 用例：`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。B 批准一个间接加载的连接后，A 改库内代码并改一条笔记。B 的工作树被留住，连接等待决定，笔记新文字已生效。此时 `local.status` 全部干净并列出等待项；`local.plan` 全部 unchanged，`local.apply` 零写入；`layout.list` 给出先决定的提示。手改笔记后 reclaim 成功，工作树仍留在原处；`sync.decide` 之后工作树跟到 reclaim 的提交，收回的文字还在。
+- **N3 撤销不收回 reclaim 的文字**（低）：
+  - C4 的 `hand_edits` 额外返回一组条目：它们在原生文件里的所有区域，要么已收敛到候选渲染，要么本来就干净。也就是说，文字是人自己写进去的，这一轮什么都没写。
+  - 这些条目照常在生效清单里前进，但不进这一轮的应用记录。只有这些条目移动时，这一轮没有记录，也没有通知，`sync.undo_apply` 和 `local.rollback` 都不会把它们退回去。同一来源在别的目标或别的设备上照常记录，照常可以撤销。
+  - 用例：`v2_sync_wiring::undo_never_takes_back_a_reclaimed_hand_edit`。A 收回后，这一轮的 `record` 为空，没有通知；B 收到同一提交，是普通自动应用，可以撤销；撤销后 A 的文字不变。
+- **N1 命令行一律按间接处理**（低）：`command` 里有空白、控制字符、引号或 shell 元字符（``;&|$`'"<>()*?[]{}!\``）时，不算固定程序。`${skill_dir:ID}` 前缀本身除外，它后面的路径照样检查。用例：`only_fixed_programs_without_loaders_are_direct` 新增 `/bin/sh -c '…'`、`/opt/bin/server --config …` 等反例。
+- **N4 未闭合头部只比较键**（低）：以 `---` 开头、没有闭合的 SKILL.md 头部记作 `Head::Unclosed`，只取顶层 `key:` 行（`name`、`description` 除外）和它们的缩进续行。两边都未闭合且键一样时，改正文不算权限变更。闭合与未闭合之间的切换，以及新增、改动、挪动键行，仍按权限变更处理。用例：`prose_under_an_unclosed_head_is_text_but_its_keys_are_not`。

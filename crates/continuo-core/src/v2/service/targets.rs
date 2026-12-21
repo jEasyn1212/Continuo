@@ -14,7 +14,10 @@
 //! 4. `landings_at` does the same for any commit of `main` on an isolated export (C4 hooks).
 use super::{
     import_ops::instances_at,
-    state::{active, checked, reviewed_head, trusted_staging, Active, LocalChoice, RepoState},
+    state::{
+        active, checked, held_back, reviewed_head, trusted_staging, Active, HeldBack, LocalChoice,
+        RepoState,
+    },
     ServiceEnv,
 };
 use crate::{
@@ -40,26 +43,34 @@ pub(super) struct Approved {
     pub entries: BTreeMap<String, RepoEntry>,
 }
 
+/// The inventory of `commit`, after checking the active worktree holds exactly it.
+fn checked_out(
+    env: &ServiceEnv,
+    active: &Active,
+    commit: &str,
+) -> Result<BTreeMap<String, RepoEntry>> {
+    let staging = trusted_staging(env, &active.state);
+    let entries = staging.approved_entries(commit)?;
+    // Approved files and every library file present in the worktree: an edit, a deletion
+    // and an untracked file (B1 refuses any inventory the reviewed commit does not have)
+    // are reported together, by path.
+    let mut paths: BTreeSet<String> = entries.keys().cloned().collect();
+    paths.extend(crate::format_v1::inventory(&active.state.repo)?);
+    let paths: Vec<String> = paths.into_iter().collect();
+    let differ = staging.unreviewed(&active.state.repo, commit, &paths)?;
+    if !differ.is_empty() {
+        return Err(Code::Blocked
+            .err("the active worktree has changes that were never reviewed; nothing is rendered")
+            .details(json!({"paths": differ})));
+    }
+    Ok(entries)
+}
+
 impl Approved {
     pub fn load(env: &ServiceEnv) -> Result<Self> {
         let active = active(env)?;
         let head = reviewed_head(env, &active.state)?;
-        let staging = trusted_staging(env, &active.state);
-        let entries = staging.approved_entries(&head)?;
-        // Approved files and every library file present in the worktree: an edit, a deletion
-        // and an untracked file (B1 refuses any inventory the reviewed commit does not have)
-        // are reported together, by path.
-        let mut paths: BTreeSet<String> = entries.keys().cloned().collect();
-        paths.extend(crate::format_v1::inventory(&active.state.repo)?);
-        let paths: Vec<String> = paths.into_iter().collect();
-        let differ = staging.unreviewed(&active.state.repo, &head, &paths)?;
-        if !differ.is_empty() {
-            return Err(Code::Blocked
-                .err(
-                    "the active worktree has changes that were never reviewed; nothing is rendered",
-                )
-                .details(json!({"paths": differ})));
-        }
+        let entries = checked_out(env, &active, &head)?;
         Ok(Self {
             active,
             head,
@@ -98,6 +109,33 @@ impl Approved {
         let expansion = single::expand(view, env.home(), &self.local()?.selection, &rules())?;
         expansion.require_active()?;
         Ok(expansion)
+    }
+}
+
+/// What is live on this machine while C4 holds the active worktree back (review B N2): every
+/// landing at its approved versions, from the effective ledger, rendered as the last round
+/// rendered it. The worktree is still checked against the commit it is held at, since served
+/// sources may read it.
+pub(super) struct Live {
+    pub active: Active,
+    pub back: HeldBack,
+    pub pairs: Vec<(Instance, ResolvedTarget)>,
+}
+
+impl Live {
+    /// `None` unless the worktree is held back (see `state::HeldBack`).
+    pub fn load(env: &ServiceEnv) -> Result<Option<Self>> {
+        let active = active(env)?;
+        let Some(back) = held_back(env, &active.state)? else {
+            return Ok(None);
+        };
+        checked_out(env, &active, &back.checkout)?;
+        let pairs = back.ledger.rendered(env.paths())?;
+        Ok(Some(Self {
+            active,
+            back,
+            pairs,
+        }))
     }
 }
 

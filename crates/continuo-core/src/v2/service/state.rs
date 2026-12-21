@@ -9,11 +9,12 @@ use crate::{
     format_v1,
     v2::{
         contract::{error::Code, is_id, sha256_hex, RepoChangeset},
+        effective::Ledger,
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
     },
-    Result,
+    Error, Result,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -114,11 +115,64 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
         .ok_or_else(|| Code::NotFound.err("the library has no commit yet"))?;
     check_commit_identity(&staging, &head, state)?;
     if staging.worktree_head(&state.repo)?.as_deref() != Some(head.as_str()) {
+        // Review B N2: C4 keeping the worktree back is not an unfinished import.
+        if let Some(back) = held_back(env, state)? {
+            return Err(back.refusal());
+        }
         return Err(Code::Blocked
-            .err("the active worktree is not at the library's latest commit; run the import again to finish it")
+            .err("the active worktree is not at the library's latest commit; run sync, or the import that stopped, again to finish it")
             .details(json!({"commit": head})));
     }
     Ok(head)
+}
+
+/// C4 kept the active worktree at the commit this machine approved: the last round applied
+/// `main` (`applied`) but left the checkout behind on purpose (`checkout`), because entries wait
+/// for a decision, were undone here, or a target could not render. Only those entries are
+/// frozen; everything else on this machine is live at `main` (review B N2).
+pub(super) struct HeldBack {
+    pub head: String,
+    pub checkout: String,
+    pub ledger: Ledger,
+}
+
+impl HeldBack {
+    /// What an operation that needs the active worktree at `main` answers meanwhile.
+    pub fn refusal(&self) -> Error {
+        Code::Blocked
+            .err("changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first")
+            .details(json!({
+                "commit": self.head,
+                "checkout": self.checkout,
+                "items": self.ledger.waiting(None),
+                "next": "list them with sync.held and accept or revoke each with sync.decide; local.status, local.plan and local.reclaim keep working on everything else",
+            }))
+    }
+}
+
+/// `Some` when the active worktree is behind `main` because a C4 round kept it there (see
+/// [`HeldBack`]); `None` when it is at `main` or behind it for any other reason.
+pub(super) fn held_back(env: &ServiceEnv, state: &RepoState) -> Result<Option<HeldBack>> {
+    let staging = trusted_staging(env, state);
+    let (Some(head), Some(checkout)) = (staging.head()?, staging.worktree_head(&state.repo)?)
+    else {
+        return Ok(None);
+    };
+    if head == checkout {
+        return Ok(None);
+    }
+    let ledger = super::effective_ops::ledger(env)?;
+    if ledger.applied.as_deref() != Some(head.as_str())
+        || ledger.checkout.as_deref() != Some(checkout.as_str())
+    {
+        return Ok(None);
+    }
+    check_commit_identity(&staging, &head, state)?;
+    Ok(Some(HeldBack {
+        head,
+        checkout,
+        ledger,
+    }))
 }
 
 /// Read a small local state file without following a link at the leaf. `None` when absent.
