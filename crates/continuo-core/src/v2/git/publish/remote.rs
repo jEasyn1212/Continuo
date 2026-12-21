@@ -184,6 +184,22 @@ impl Staging {
         })
     }
 
+    pub(crate) fn is_trusted_tip(&self, head: &str) -> Result<bool> {
+        Ok(self
+            .remote_record()?
+            .is_some_and(|r| r.approval.is_some() && r.commit == head))
+    }
+
+    pub(crate) fn has_remote_record(&self) -> Result<bool> {
+        self.remote_record().map(|r| r.is_some())
+    }
+
+    pub(crate) fn approved_repo(&self, lock: &TxLock, url: &str) -> Result<String> {
+        self.check_lock(lock)?;
+        let (destination, _) = self.approved(lock, url)?;
+        Ok(destination.repo_id)
+    }
+
     fn remote_record(&self) -> Result<Option<Trusted>> {
         let mut options = fs::OpenOptions::new();
         options.read(true);

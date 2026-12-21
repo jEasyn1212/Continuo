@@ -54,7 +54,7 @@ impl Operation {
 
 /// Packages that may own an operation. `M2`/`M3` mark later milestones.
 pub const OWNERS: &[&str] = &[
-    "A0", "A4", "A6", "B1", "B2", "B3", "B8", "C1", "C2", "C3", "C4", "C5", "M2", "M3",
+    "A0", "A4", "A6", "B1", "B2", "B3", "B7", "B8", "C1", "C2", "C3", "C4", "C5", "M2", "M3",
 ];
 
 /// Operations whose handlers A6 registers for the batch-1 CLI loop.
@@ -165,6 +165,44 @@ fn op(
     }
 }
 
+fn batch(commit: bool) -> Value {
+    let source = schema(
+        &[
+            ("agent", id()),
+            ("root", string()),
+            ("native_profile", id()),
+            ("persona", id()),
+        ],
+        &["agent", "root"],
+    );
+    let routes = json!({"type":"object","propertyNames":id(),"additionalProperties":one_of(&["encrypted","local_only","discard"])});
+    let choice = schema(
+        &[
+            ("id", id()),
+            ("set", id()),
+            ("encrypt", json!({"type":"boolean"})),
+            ("secrets", routes),
+        ],
+        &["id", "set"],
+    );
+    let mut fields = vec![
+        (
+            "sources",
+            json!({"type":"array","minItems":1,"uniqueItems":true,"items":source}),
+        ),
+        (
+            "choices",
+            json!({"type":"object","propertyNames":sha256(),"additionalProperties":choice}),
+        ),
+    ];
+    if commit {
+        fields.push(("preview", sha256()));
+        schema(&fields, &["sources", "choices", "preview"])
+    } else {
+        schema(&fields, &["sources"])
+    }
+}
+
 fn build() -> Vec<Operation> {
     use Confirm::{Always, IfHighRisk as Risk, Never};
     let none = || schema(&[], &[]);
@@ -180,9 +218,12 @@ fn build() -> Vec<Operation> {
         op("repo.init", "A6", WA, Risk,
             "Create an empty library and the staging repository and record the trusted repository; local.toml follows the first layout. Batch 1 accepts only a local bare repository as remote",
             schema(&[("repo", string()), ("device", id()), ("remote", string())], &["repo", "device"])),
-        op("repo.join", "C1", WNA, Risk,
+        op("repo.join", "C1", WNA, Always,
             "Restore from a private repository: clone without checkout, verify, then build the active worktree",
             schema(&[("remote", string()), ("repo", string()), ("device", id())], &["remote", "repo", "device"])),
+        op("repo.remote", "C1", WNA, Always,
+            "Review and approve the exact private remote for this library on this device",
+            schema(&[("remote",string())],&["remote"])),
         // Library
         op("library.list", "B1", R, Never,
             "List library entries by kind",
@@ -243,6 +284,10 @@ fn build() -> Vec<Operation> {
         op("import.commit", "A4", WA, Risk,
             "Commit exactly the previewed repository change set; native files are never written",
             schema(&[("agent", id()), ("root", string()), ("select", ids()), ("preview", sha256())], &["agent", "root", "preview"])),
+        op("import.batch_preview","B7",RA,Never,
+            "Review native sources and explicit per-item choices, with no private input values",batch(false)),
+        op("import.batch_commit","B7",WNA,Always,
+            "Recheck and publish the selected batch with all encrypted items in one verified commit",batch(true)),
         // Layouts
         op("layout.list", "B2", R, Never,
             "List layouts and their targets",
@@ -257,6 +302,12 @@ fn build() -> Vec<Operation> {
             "Save this machine's differences as a new layout",
             schema(&[("layout", id())], &["layout"])),
         // Sync
+        op("sync.repair", "C1", WNA, Always,
+            "Review staging, resume an interrupted import or quarantine an unpublished tip and abandon it",
+            schema(&[("action",one_of(&["review_main","resume_import","abandon"]))],&["action"])),
+        op("sync.rebuild", "C1", WNA, Always,
+            "Quarantine unpublished history and rebuild from the trusted remote, retaining only explicitly selected paths",
+            schema(&[("paths",strings())],&[])),
         op("sync.status", "C1", R, Never,
             "Unpushed commits, oldest backlog, last fetch, blocked entries",
             none()),

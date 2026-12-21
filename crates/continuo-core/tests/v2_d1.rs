@@ -106,6 +106,8 @@ fn sample(spec: &Value) -> Value {
         },
         Some("integer") => json!(spec["minimum"].as_u64().unwrap_or(1).max(1)),
         Some("boolean") => json!(false),
+        Some("object") if spec["properties"].is_object() => required(spec),
+        Some("object") => json!({}),
         Some("array") => json!([sample(&spec["items"])]),
         _ => Value::Null,
     }

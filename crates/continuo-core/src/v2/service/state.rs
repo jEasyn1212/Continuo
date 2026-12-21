@@ -122,7 +122,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
 }
 
 /// Read a small local state file without following a link at the leaf. `None` when absent.
-fn read_state(env: &ServiceEnv, path: &Path) -> Result<Option<String>> {
+pub(super) fn read_state(env: &ServiceEnv, path: &Path) -> Result<Option<String>> {
     env.check_path(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {}
@@ -217,7 +217,7 @@ impl RepoState {
     }
 }
 
-/// `state/remote.toml`: the remote this machine approved for the trusted library, at `init`.
+/// `state/remote.toml`: the remote this machine approved for the trusted library.
 /// `sync.run` pushes only while the configured remote is still this URL and resolves to the
 /// same directory; anything else is `blocked` until it is approved again.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -225,8 +225,8 @@ impl RepoState {
 pub(super) struct RemoteState {
     pub repo_id: String,
     pub url: String,
-    /// Canonical path of the local bare repository the URL named when it was approved.
-    pub path: PathBuf,
+    /// Canonical path for a local bare repository. Hosted identity lives in C1.
+    pub path: Option<PathBuf>,
 }
 
 fn remote_file(env: &ServiceEnv) -> PathBuf {
@@ -244,12 +244,14 @@ impl RemoteState {
     }
 
     pub fn save(&self, env: &ServiceEnv) -> Result<()> {
-        let text = format!(
-            "repo_id = {}\nurl = {}\npath = {}\n",
+        let mut text = format!(
+            "repo_id = {}\nurl = {}\n",
             quoted(&self.repo_id),
-            quoted(&self.url),
-            quoted(utf8(&self.path)?)
+            quoted(&self.url)
         );
+        if let Some(path) = &self.path {
+            text.push_str(&format!("path = {}\n", quoted(utf8(path)?)));
+        }
         write_private(env, &remote_file(env), &text)
     }
 }

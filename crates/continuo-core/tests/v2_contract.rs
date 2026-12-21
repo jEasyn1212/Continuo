@@ -65,6 +65,14 @@ fn sample(spec: &Value) -> Value {
         },
         Some("integer") => json!(spec["minimum"].as_u64().unwrap_or(0)),
         Some("boolean") => json!(false),
+        Some("object") => Value::Object(
+            spec["properties"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| (key.clone(), sample(value)))
+                .collect(),
+        ),
         Some("array") => json!([sample(&spec["items"])]),
         other => panic!("schema type {other:?} has no sample"),
     }
@@ -153,6 +161,11 @@ fn catalog_is_complete_and_consistent() {
         assert!(["A0", "A4", "A6"].contains(&op.owner), "{method}");
     }
     let star = [
+        "import.batch_commit",
+        "repo.join",
+        "repo.remote",
+        "sync.repair",
+        "sync.rebuild",
         "secret.set",
         "secret.grant",
         "device.approve",

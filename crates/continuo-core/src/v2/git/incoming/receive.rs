@@ -43,6 +43,7 @@ pub fn pause_on_recipient_change(review: &RecipientReview<'_>) -> Result<()> {
 #[derive(Debug)]
 pub struct Incoming {
     destination: Destination,
+    join_device: Option<String>,
     local: Option<String>,
     remote: String,
     base: Option<String>,
@@ -52,6 +53,11 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    pub(crate) fn for_device(mut self, device: &str) -> Self {
+        self.join_device = Some(device.to_owned());
+        self
+    }
+
     pub fn local(&self) -> Option<&str> {
         self.local.as_deref()
     }
@@ -100,7 +106,7 @@ impl Staging {
             .map_err(|_| invalid())
     }
 
-    fn ancestor(&self, base: &str, tip: &str) -> Result<bool> {
+    pub(crate) fn ancestor(&self, base: &str, tip: &str) -> Result<bool> {
         let args = ["merge-base", "--is-ancestor", base, tip];
         let out = self.git.output(&self.dir, &args, None, &[])?;
         match out.status.code() {
@@ -311,6 +317,7 @@ impl Staging {
         self.record_trusted(lock, &url, &remote)?;
         Ok(Incoming {
             destination,
+            join_device: None,
             local,
             remote,
             base,
