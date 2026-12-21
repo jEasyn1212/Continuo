@@ -673,8 +673,10 @@ fn identity_effects_and_remotes_are_checked_on_every_call() {
     lab.assert_clean(&legacy);
 }
 
+/// C4: an effect of the plan is no longer blocked outright (the batch-one gate is gone); it asks
+/// for local confirmation, which a batch caller cannot give and a controlling terminal can.
 #[test]
-fn effects_block_apply_even_when_the_terminal_would_confirm() {
+fn effects_need_local_confirmation_and_apply_once_confirmed() {
     let lab = Lab::new(ORIGINAL);
     let legacy = snapshot(&lab.home.join(".continuo"));
     lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);
@@ -701,14 +703,93 @@ fn effects_block_apply_even_when_the_terminal_would_confirm() {
     assert_eq!(plan["tier"], "confirm");
     assert_eq!(plan["effects"][0]["kind"], "dynamic_command");
     let binding = plan["binding"].as_str().unwrap();
-    let error = lab.fail(&["apply", "--plan", binding], "blocked");
+    let error = lab.fail(&["apply", "--plan", binding], "needs_local_confirmation");
     assert_eq!(error["details"]["effects"][0]["kind"], "dynamic_command");
-    let (code, confirmed) = lab.run_tty(&["apply", "--plan", binding], "y\n");
-    assert_eq!(confirmed["error"]["code"], "blocked", "{confirmed}");
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
+    lab.fail(&["rollback"], "not_found");
+    let (code, declined) = lab.run_tty(&["apply", "--plan", binding], "n\n");
+    assert_eq!(
+        declined["error"]["code"], "confirmation_declined",
+        "{declined}"
+    );
     assert_ne!(code, 0);
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
-    assert!(!lab.config().join("state/writer").exists());
-    lab.fail(&["rollback"], "not_found");
+    let (code, confirmed, terminal) = lab.on_tty(&["apply", "--plan", binding], "y\n", true);
+    assert_eq!(confirmed["ok"], true, "{confirmed}");
+    assert_eq!(code, 0);
+    assert!(terminal.contains("dynamic_command"), "{terminal}");
+    assert_eq!(confirmed["data"]["writes"], 1);
+    let written = fs::read_to_string(lab.claude_md()).unwrap();
+    assert!(written.contains("Run !`make check` first."), "{written}");
+    // The landing is recorded in the effective ledger in the same transaction.
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(lab.config().join("effective.json")).unwrap()).unwrap();
+    assert!(
+        ledger["landings"]["claude-code"]["commits"]
+            .as_object()
+            .is_some_and(|c| !c.is_empty()),
+        "{ledger}"
+    );
+    let rolled = lab.ok(&["rollback"]);
+    assert_eq!(rolled["writes"], 1);
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
+    lab.assert_clean(&legacy);
+}
+
+/// N1 is closed by C4, so `secret.grant` is registered. Through the real binary a batch caller
+/// only learns it needs local confirmation, a controlling terminal reaches C3 (there is no such
+/// secret here), and this machine's `programs.toml` is checked before anything is asked. The
+/// C4 commands answer from the same service.
+#[test]
+fn secret_grant_and_held_through_the_binary() {
+    let lab = Lab::new(ORIGINAL);
+    let legacy = snapshot(&lab.home.join(".continuo"));
+    lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);
+    let args = ["import", "--agent", "claude-code", "--root", "~/.claude"];
+    let digest = lab.ok(&[&args[..], &["--preview"]].concat())["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lab.ok(&[&args[..], &["--digest", &digest]].concat());
+    let held = lab.ok(&["held"]);
+    assert_eq!(held["held"], serde_json::json!([]), "{held}");
+    assert_eq!(held["records"], serde_json::json!([]), "{held}");
+    lab.fail(&["undo", "--record", "nowhere"], "not_found");
+
+    let input = lab.tmp.path().join("grant.json");
+    fs::write(&input, br#"{"id": "paper", "target": "claude-code"}"#).unwrap();
+    let call = ["call", "secret.grant", "--input", input.to_str().unwrap()];
+    lab.fail(&call, "needs_local_confirmation");
+    let (code, reached) = lab.run_tty(&call, "y\n");
+    assert_ne!(code, 0);
+    let reached_code = reached["error"]["code"].as_str().unwrap();
+    assert!(
+        ![
+            "not_implemented",
+            "needs_local_confirmation",
+            "invalid_format_v1"
+        ]
+        .contains(&reached_code),
+        "{reached}"
+    );
+    // A program path that is not absolute is refused before anything is shown.
+    fs::write(
+        lab.config().join("programs.toml"),
+        "[programs.claude-code]\nnode = \"bin/node\"\n",
+    )
+    .unwrap();
+    lab.fail(&call, "invalid_format_v1");
+    let (code, refused) = lab.run_tty(&call, "y\n");
+    assert_ne!(code, 0);
+    assert_eq!(refused["error"]["code"], "invalid_format_v1", "{refused}");
+    assert!(!lab.printed.borrow().contains("needs your confirmation"));
+    fs::write(
+        lab.config().join("programs.toml"),
+        "[programs.claude-code]\nnode = \"/usr/bin/env\"\n\n[variables.claude-code]\npaper = \"PAPER_TOKEN\"\n",
+    )
+    .unwrap();
+    let (_, reached) = lab.run_tty(&call, "y\n");
+    assert_eq!(reached["error"]["code"], reached_code, "{reached}");
     lab.assert_clean(&legacy);
 }
 

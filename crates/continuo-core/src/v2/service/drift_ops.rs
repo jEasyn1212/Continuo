@@ -37,7 +37,7 @@ impl Inputs {
         let (pairs, unavailable) = {
             let view = approved.view()?;
             let expansion = approved.expansion(ctx.env, &view)?;
-            let (resolved, failed) = targets::resolve_all(ctx.env, &approved, &view, &expansion);
+            let (resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
             (
                 resolved
                     .into_iter()

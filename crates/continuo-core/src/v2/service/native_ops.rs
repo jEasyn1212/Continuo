@@ -1,10 +1,17 @@
 //! `local.plan`, `local.apply` and `local.rollback` (A6): render the selected layout through
 //! its adapter, materialize it against current bytes, and hand the exact change set to the
 //! writer. The writer and the lock both come from `ServiceEnv::paths()`.
+//!
+//! D1 with C4: what this machine approved is the effective ledger. A landing the ledger does
+//! not hold (new, or its root, agent or options changed) is a `LayoutChange` that needs a local
+//! confirmation; `local.apply` records the landing in the ledger in the same writer
+//! transaction; a target with frozen or pinned entries is decided through `sync.decide`, never
+//! overwritten here; and a C4 round's receipt is undone with `sync.undo_apply`.
 use super::{
+    effective_ops,
     import_ops::check_scope,
     repo_ops::{downcast, text},
-    state::{active, batch_one_gate, trusted_staging},
+    state::{active, trusted_staging},
     targets, Ctx, Prepared, Tx,
 };
 use crate::{
@@ -19,10 +26,11 @@ use crate::{
             error::Code,
             node_sha256,
             redact::redact,
-            Changeset, Confirmation, ConfirmationBinding, Effects, Fragment, NodeState, Ownership,
-            Receipt, Recovery, ResolvedTarget, ScopedView,
+            Changeset, Confirmation, ConfirmationBinding, EffectKind, Fragment, NodeState,
+            Ownership, Receipt, Recovery, ResolvedTarget, ScopedView,
         },
         drift::Drift,
+        effective::{self, Ledger, RecordKind},
         secrets::grants,
         writer::Writer,
     },
@@ -37,6 +45,9 @@ struct NativePlan {
     preview: PlanPreview,
     binding: ConfirmationBinding,
     changes: Changeset,
+    resolved: targets::Resolved,
+    /// Commit the target was rendered from (`main`, which the worktree is checked out at).
+    head: String,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -64,12 +75,78 @@ fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
 
 /// The addressed target of the selected layout, from reviewed library bytes only and checked
 /// against this machine's choices (see `targets`).
-fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<targets::Resolved> {
+fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<(targets::Resolved, String)> {
     let approved = targets::Approved::load(ctx.env)?;
     let view = approved.view()?;
     let expansion = approved.expansion(ctx.env, &view)?;
     let id = targets::pick(&expansion, text(params, "target"))?;
-    targets::resolve(ctx.env, &approved, &view, &expansion, &id)
+    let resolved = targets::resolve(ctx.env, &view, &expansion, &id)?;
+    Ok((resolved, approved.head.clone()))
+}
+
+/// C4 keeps every entry of this target that waits for a decision, or that this machine undid;
+/// writing the target here would overwrite them.
+fn refuse_waiting(ledger: &Ledger, target: &str) -> Result<()> {
+    let waiting: Vec<String> = ledger
+        .held
+        .iter()
+        .map(|h| &h.key)
+        .chain(ledger.pins.iter().map(|p| &p.key))
+        .filter(|k| k.target == target)
+        .map(|k| k.to_string())
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    Err(Code::Blocked
+        .err("changes for this target wait for a decision on this machine; nothing is written")
+        .details(json!({
+            "items": waiting,
+            "next": "list them with sync.held and accept or revoke each with sync.decide",
+        })))
+}
+
+/// Whether the ledger holds this landing as it resolves now (same agent, root, profile, layout
+/// target and options). Anything else is a new landing for this machine.
+fn approved_landing(ledger: &Ledger, resolved: &targets::Resolved) -> Result<bool> {
+    Ok(match ledger.landings.get(&resolved.target.id) {
+        Some(l) => {
+            effective::identity(&l.instance, &l.target)?
+                == effective::identity(&resolved.instance, &resolved.target)?
+        }
+        None => false,
+    })
+}
+
+/// The ledger after `local.apply` of `resolved` at `head`: the landing with every entry
+/// approved at that commit. `None` when nothing changes, so a second apply writes nothing.
+fn recorded(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    head: &str,
+) -> Result<Option<crate::v2::contract::FileChange>> {
+    let paths = ctx.env.paths();
+    let loaded = Ledger::load(paths, &writer(ctx))?;
+    let mut next = loaded.ledger.clone();
+    let commits = effective::items(&resolved.target)
+        .keys()
+        .map(|(slot, id)| (effective::slot_key(*slot, id), head.to_owned()))
+        .collect();
+    next.landings.insert(
+        resolved.target.id.clone(),
+        effective::Landing {
+            instance: resolved.instance.clone(),
+            target: resolved.target.clone(),
+            commits,
+            bound: Default::default(),
+        },
+    );
+    next.applied = Some(head.to_owned());
+    next.checkout = Some(head.to_owned());
+    if next == loaded.ledger {
+        return Ok(None);
+    }
+    Ok(Some(next.change(paths, &loaded.node)?))
 }
 
 /// B8: a fragment or copy the person unmanaged on this machine stays out of every plan until
@@ -151,13 +228,15 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
-    let resolved = reviewed_target(ctx, params)?;
+    let (resolved, head) = reviewed_target(ctx, params)?;
+    let ledger = effective_ops::ledger(env)?;
+    refuse_waiting(&ledger, &resolved.target.id)?;
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
     let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &resolved.target)?;
     let mut plan = rendered.plan;
     exclude_unmanaged(ctx, &resolved, &mut plan)?;
-    let target = resolved.target;
+    let target = resolved.target.clone();
     if plan.blocked() {
         let items: Vec<_> = plan
             .degradations
@@ -184,6 +263,16 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let mut effects = plan.effects.clone();
     effects.extend(transforms::derive_effects(&changes, &owned));
     effects.extend(transforms::fragment_effects(&changes, &owned));
+    if !approved_landing(&ledger, &resolved)? {
+        effects.push(
+            EffectKind::LayoutChange,
+            Some(target.home.display().to_string()),
+            format!(
+                "target {} is new on this machine, or its root, agent or options changed",
+                target.id
+            ),
+        );
+    }
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(duplicate_steps(&target, &changes));
     let binding = ConfirmationBinding::new(
@@ -208,6 +297,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         preview,
         binding,
         changes,
+        resolved,
+        head,
     })
 }
 
@@ -242,13 +333,18 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if text(params, "plan").is_some_and(|p| p != planned.preview.binding) {
         return Err(Code::PlanChanged.err("the plan changed since it was previewed; preview again"));
     }
-    batch_one_gate(&planned.preview.effects)?;
+    // C4 tiers replace the batch-1 refusal: effects are confirmed on this machine (callers
+    // that cannot confirm get `needs_local_confirmation`; `unknown` pauses).
+    let mut changes = planned.changes;
+    if let Some(ledger) = recorded(ctx, &planned.resolved, &planned.head)? {
+        changes.changes.push(ledger);
+    }
     Ok(Prepared {
         binding: planned.binding,
-        effects: Effects::none(),
+        effects: planned.preview.effects,
         summary: summary_lines(&planned.preview.files),
         state: Box::new(WritePlan {
-            changes: planned.changes,
+            changes,
             files: planned.preview.files,
             reverts: None,
         }),
@@ -267,8 +363,15 @@ pub(super) fn apply_commit(
 ) -> Result<Value> {
     let plan: WritePlan = downcast(prepared)?;
     let receipt = writer(ctx).apply(&tx.lock, &plan.changes)?;
+    // Native files only: the ledger node is bookkeeping.
+    let ledger = effective::ledger_path(ctx.env.paths());
     Ok(serde_json::to_value(Apply {
-        writes: receipt.as_ref().map_or(0, |r| r.writes),
+        writes: receipt.as_ref().map_or(0, |r| {
+            r.entries
+                .iter()
+                .filter(|e| e.written && e.path != ledger)
+                .count()
+        }),
         receipt: receipt.map(|r| r.id),
         files: plan.files,
         recovery: recovery(&tx),
@@ -284,42 +387,85 @@ fn touches_library(receipt: &Receipt, repo: &Path) -> bool {
     receipt.entries.iter().any(|e| e.path.starts_with(repo))
 }
 
-fn latest_rollbackable(receipts: &[Receipt], target: Option<&str>, repo: &Path) -> Result<String> {
+/// Continuo's own bookkeeping (the effective ledger alone, held copies under `out/held/`) is
+/// not an agent's configuration and is never restored by a native rollback.
+fn internal(receipt: &Receipt, config: &Path) -> bool {
+    receipt.entries.iter().all(|e| e.path.starts_with(config))
+}
+
+fn reads(receipt: &Receipt, target: &str) -> bool {
+    receipt
+        .entries
+        .iter()
+        .flat_map(|e| &e.fragments)
+        .any(|f| f.readers.iter().any(|reader| reader == target))
+}
+
+/// Receipts a rollback may revert, newest first: they wrote native bytes, are not themselves
+/// rollbacks, were not rolled back, and are neither library nor bookkeeping writes.
+fn candidates<'a>(
+    receipts: &'a [Receipt],
+    repo: &'a Path,
+    config: &'a Path,
+) -> impl Iterator<Item = &'a Receipt> + 'a {
     let reverted: BTreeSet<&str> = receipts
         .iter()
         .filter_map(|r| r.reverts.as_deref())
         .collect();
-    receipts
-        .iter()
-        .rev()
-        .filter(|r| r.writes > 0 && r.reverts.is_none() && !reverted.contains(r.id.as_str()))
-        .filter(|r| !touches_library(r, repo))
-        .find(|r| {
-            target.is_none_or(|t| {
-                r.entries
-                    .iter()
-                    .flat_map(|e| &e.fragments)
-                    .any(|f| f.readers.iter().any(|reader| reader == t))
-            })
-        })
+    receipts.iter().rev().filter(move |r| {
+        r.writes > 0
+            && r.reverts.is_none()
+            && !reverted.contains(r.id.as_str())
+            && !touches_library(r, repo)
+            && !internal(r, config)
+    })
+}
+
+#[cfg(test)]
+fn latest_rollbackable(
+    receipts: &[Receipt],
+    target: Option<&str>,
+    repo: &Path,
+    config: &Path,
+) -> Result<String> {
+    candidates(receipts, repo, config)
+        .find(|r| target.is_none_or(|t| reads(r, t)))
         .map(|r| r.id.clone())
         .ok_or_else(|| Code::NotFound.err("nothing to roll back"))
 }
 
+/// A C4 round's receipt is undone as its apply record (`sync.undo_apply`): restoring its bytes
+/// here would bypass the record and the pins, and move the ledger back with them.
+fn undo_round(ctx: &Ctx, record: &str) -> Result<Prepared> {
+    if record.is_empty() {
+        return Err(Code::NotFound
+            .err("that receipt is a sync round that applied no entries; nothing to undo"));
+    }
+    effective_ops::undo_record(ctx, record)
+}
+
 pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let repo = active(ctx.env)?.state.repo;
+    let config = ctx.env.paths().config_dir().to_path_buf();
     let writer = writer(ctx);
     let target = text(params, "target");
     let id = match text(params, "receipt") {
         // A named receipt must belong wholly to the named target.
         Some(id) => {
             let receipts = writer.receipts()?;
-            if receipts
-                .iter()
-                .any(|r| r.id == id && touches_library(r, &repo))
-            {
-                return Err(Code::NotFound
-                    .err("that receipt belongs to the library, not to an agent's native files"));
+            if let Some(r) = receipts.iter().find(|r| r.id == id) {
+                if touches_library(r, &repo) {
+                    return Err(Code::NotFound.err(
+                        "that receipt belongs to the library, not to an agent's native files",
+                    ));
+                }
+                if internal(r, &config) {
+                    return Err(Code::NotFound
+                        .err("that receipt is Continuo's own bookkeeping, not an agent's files"));
+                }
+                if let Some(record) = effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
+                    return undo_round(ctx, &record);
+                }
             }
             if let Some(t) = target {
                 let owned = receipts.iter().find(|r| r.id == id).is_some_and(|r| {
@@ -337,8 +483,51 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             }
             id.to_owned()
         }
-        None => latest_rollbackable(&writer.receipts()?, target, &repo)?,
+        None => {
+            let receipts = writer.receipts()?;
+            let ledger = effective_ops::ledger(ctx.env)?;
+            let mut chosen = None;
+            for r in candidates(&receipts, &repo, &config) {
+                match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
+                    // The newest live C4 record for this target is undone as a record.
+                    Some(record) => {
+                        let live = ledger.record(&record).is_some_and(|rec| {
+                            rec.kind != RecordKind::Undo
+                                && rec.undo.is_none()
+                                && target
+                                    .is_none_or(|t| rec.changes.iter().any(|c| c.key.target == t))
+                        });
+                        if live {
+                            return undo_round(ctx, &record);
+                        }
+                    }
+                    None => {
+                        if target.is_none_or(|t| reads(r, t)) {
+                            chosen = Some(r.id.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            chosen.ok_or_else(|| Code::NotFound.err("nothing to roll back"))?
+        }
     };
+    // The apply recorded its landing in the effective ledger. Once a later C4 round, decision
+    // or undo rewrote the ledger, that receipt can no longer be reverted byte for byte.
+    if let Some(r) = writer.receipt(&id)? {
+        let path = effective::ledger_path(ctx.env.paths());
+        if let Some(entry) = r.entries.iter().find(|e| e.written && e.path == path) {
+            let live = Ledger::load(ctx.env.paths(), &writer)?.node;
+            if live.as_ref().map(crate::v2::contract::NodeState::sha256) != entry.after {
+                return Err(Code::ExternalChange
+                    .err("sync rounds changed what is live on this machine since this apply; it can no longer be rolled back")
+                    .details(json!({
+                        "receipt": id,
+                        "next": "undo those rounds with sync.undo_apply, or apply the version you want again",
+                    })));
+            }
+        }
+    }
     // C3: a rollback never brings back an old native secret value; connections whose grant
     // changed are rebuilt from the verified earlier source, or the rollback pauses.
     let changes = grants::rollback_plan(ctx.env, &id)?;
@@ -350,7 +539,11 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
     let effects = transforms::derive_effects(&changes, &owned);
-    let files = summaries(&changes, &owned);
+    // The ledger node an apply recorded is reverted with it, but it is bookkeeping, not a file
+    // of the agent's.
+    let ledger = effective::ledger_path(ctx.env.paths());
+    let mut files = summaries(&changes, &owned);
+    files.retain(|f| f.path != ledger);
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "local.rollback",
@@ -373,16 +566,24 @@ pub(super) fn rollback_commit(
     ctx: &Ctx,
     tx: Tx,
     prepared: Prepared,
-    _: Option<Confirmation>,
+    confirmation: Option<Confirmation>,
 ) -> Result<Value> {
+    if effective_ops::is_undo(&prepared) {
+        return effective_ops::undo_commit(ctx, tx, prepared, confirmation);
+    }
     let plan: WritePlan = downcast(prepared)?;
     let receipt = writer(ctx)
         .apply(&tx.lock, &plan.changes)?
         .ok_or_else(|| Code::Internal.err("the rollback wrote nothing"))?;
+    let ledger = effective::ledger_path(ctx.env.paths());
     Ok(serde_json::to_value(Rollback {
+        writes: receipt
+            .entries
+            .iter()
+            .filter(|e| e.written && e.path != ledger)
+            .count(),
         receipt: receipt.id,
         reverted: plan.reverts.unwrap_or_default(),
-        writes: receipt.writes,
         files: plan.files,
     })?)
 }
@@ -638,16 +839,20 @@ mod tests {
             reverts: None,
         };
         let repo = Path::new("/lab/library");
+        let config = Path::new("/lab/home/.config/continuo");
         let native = receipt("native", "/lab/home/.claude/CLAUDE.md");
+        let held = receipt("held", "/lab/home/.config/continuo/out/held/x/y/run.sh");
         let cleanup = receipt("cleanup", "/lab/library/notes/paper.md");
-        let receipts = [native, cleanup];
+        let receipts = [native, held, cleanup];
         assert_eq!(
-            latest_rollbackable(&receipts, None, repo).unwrap(),
-            "native"
+            latest_rollbackable(&receipts, None, repo, config).unwrap(),
+            "native",
+            "neither the library cleanup nor Continuo's own held copy is rolled back"
         );
-        let e = latest_rollbackable(&receipts[1..], None, repo).unwrap_err();
+        let e = latest_rollbackable(&receipts[1..], None, repo, config).unwrap_err();
         assert_eq!(e.code, "not_found");
-        assert!(touches_library(&receipts[1], repo));
+        assert!(touches_library(&receipts[2], repo));
+        assert!(!touches_library(&receipts[1], repo));
         assert!(!touches_library(&receipts[0], repo));
     }
 }

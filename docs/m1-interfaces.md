@@ -550,12 +550,12 @@ sequenceDiagram
 |---|---|---|
 | 审查 14 | `LocalConfirmer` 增本机专用输入回调（密钥值、口令不走 JSON）；`secret.grant` 唯一放行候选；宿主重算密钥、落点、程序与参数或远端、字段（含查询参数名）的指纹，绑定名单摘要及代数，变更重批，回滚不复活 | C2、C3 接线前 |
 | 审查 15 | 批量来源、稳定候选 ID、逐项选择、总预览摘要 | B7 接线前 |
-| 审查 15 | 本机覆盖、恢复排除项、暂停自动应用、撤回后解除钉住、历史入口；区分 `main`、实际检出、生效状态；`sync.resolve` 的冲突标识绑定两个父提交和草稿版本 | D1、C4 接线前 |
+| 审查 15 | 本机覆盖、恢复排除项、暂停自动应用、撤回后解除钉住、历史入口；区分 `main`、实际检出、生效状态；`sync.resolve` 的冲突标识绑定两个父提交和草稿版本 | 部分落实（C4 接线，§12.7）：`sync.held` 列出冻结项、钉住项、应用记录和摘要，生效清单分开记 `applied`、`checkout`；`auto_apply = "off"` 可暂停自动应用。还没做：解除钉住和确认摘要（引擎有 `unpin`、`acknowledge_*`）没有注册成服务操作；`sync.resolve` 仍归 C1 |
 | 审查 16 | `StructKey.value = Some(null)` 往返变 `None`（写空值变删键）：改成显式 Set/Remove，或拒绝 null | 已落实：B3 拒绝 null（§11.6）；D1 保留 `Option` 形态，不改契约（§12） |
 | 审查 17 | Git 和调用上下文的取消通道 | 已落实（D1，§12.3）：`Caller` 带 `Cancel`，Git 子进程轮询后整组终止，`commit` 不可取消 |
 | 审查 17 | 经审核的大文件（≤ 50 MB 分块）分块读和流式扫描，普通调用保留 8 MiB 上限 | B9、A5 后续（vendor 快照接入前） |
 | 审查 18 | 计数已改为按当前目录动态计算，并用 `call_with` 测了真实 `Mutate` 路径；四个入口（App、Web、CLI、MCP）实测一致性 | 已落实（D1，§12.5）：`v2_d1`、`v2_mcp`、`v2_smoke`、`web/server.test.mjs` |
-| 审查 19 | 远端计划要等真实 fetch 后才知道：隔离收取、校验合并、实际生效分阶段，得到真实差异后仍由 Service 逐资源授权；后台只记冻结候选，不代批 | C1、C4 接线前 |
+| 审查 19 | 远端计划要等真实 fetch 后才知道：隔离收取、校验合并、实际生效分阶段，得到真实差异后仍由 Service 逐资源授权；后台只记冻结候选，不代批 | C4 一侧已落实：`sync.run` 推送后对本机 `main` 跑一轮 C4，按条目冻结，`sync.decide` 本机逐项确认，`--background` 调用者只记冻结候选。C1 一侧未接：`sync.run` 还不收取远端（`fetch_incoming`/`integrate` 没进服务），轮次的 `fetched_at` 为空，离线摘要不会触发 |
 | 审查 5 | 跨写入器和 Git 的同一事务阶段（旧检出、链接、冻结副本、基线、所有权、旧入口），全部核验落回执后才清日志；失效放行只还原引用 | C4、C5 接线前 |
 | 审查 11 | 正式远端按 `docs/sync.md` 校验私有性，无法核实时本机交互确认，批准绑定具体仓库和远端，变更即失效 | C1 接线前 |
 | A1 建议 | 初始化时在本机（`repo_state()`）留存 `repo_id`，每次 `Library::open` 后用 `Library::repo_id()` 比对，不同返回 `repo_mismatch` | A6（已落实，`m1-batch1`，见 0.12） |
@@ -567,7 +567,7 @@ sequenceDiagram
 | A5 后续 | 隔离引用 `refs/continuo/quarantine/`：污染的未推历史隔离后从可信远端基线重建 | C2 |
 | A5 后续 | 推送结果未知（超时、断线）时先查远端再决定是否记为已推 | C3 |
 | A4 提醒 | `SkipReason` 补「已受管」（`Managed`）和「库里已有相同内容」（`Existing`）两类；A4 暂用 `Unsupported` 加 `detail` 顶替 | 已落实（D1）：契约加 `managed`、`existing`，A4 与 B7 的 `Omitted` 都改用它 |
-| A6 发现 | `local.plan` / `local.apply` 从活跃工作树读笔记，没提交的手改也会被渲染 | 已改（审查 01，见 0.13）：只渲染与审核提交一致的字节。C4 用生效清单取代 `state/targets.toml` 和「工作树 = `main`」这两条临时规则 |
+| A6 发现 | `local.plan` / `local.apply` 从活跃工作树读笔记，没提交的手改也会被渲染 | 已改（审查 01，见 0.13）：只渲染与审核提交一致的字节。`state/targets.toml` 已由生效清单取代（§12.7）；「工作树 = `main`」这条临时规则仍在，等 C1 收取接进 `sync.run` 后由 C4 推进工作树时再撤 |
 | A6 发现 | 导入的块外原文在 apply 后既留在块外又进了受管块，agent 会读到两遍，因为第一批没有接管 | C5：接管必须把导入时的块外原文替换成受管块（原文只留一份，在块内），agent 不能读两遍；接管前 `local.plan` 的 `manual_steps` 已提示「原文仍在，接管前会出现重复」 |
 | A6 发现、审查 14 | `repo.init` 在 staging 建好、`repo.toml` 写入之前中断，再次 init 得到 `already_exists`，要手工删 staging。可预知的拒绝已挪到确认之前（审查 14）；进程崩溃留下的半成品仍要在核验身份（staging 的 `repo_id` 与活跃树一致、远端与批准一致）后续做 | C1（与 `repo.join` 的恢复一起） |
 | A6 发现 | CLI 的交互确认只看 stdin 是不是终端，伪终端也能答 y：只认控制终端、要求前台进程组，或把高风险确认都交给 App | 已落实（D1，§12.4）：stdin 必须是本会话的控制终端且在前台，提示和回答只走 `/dev/tty` |
@@ -578,12 +578,17 @@ sequenceDiagram
 | A6 发现 | `local.toml` 的 `key` 先写占位 `keychain:continuo` | C2 |
 | C2 审查 7 | 在独立 macOS 测试用户中注入临时钥匙串，覆盖锁定、拒绝交互、签名 ACL 和读回，不能打开登录钥匙串 | C2、打包方，签名构建验收前 |
 | C2 审查 8、14 | 单独设计本机确认的部分恢复、丢失条目标记和 `secret.discard_draft` 操作。不能静默跳过损坏条目 | C2、D1，开放对应操作前 |
-| C2 审查 11、16 | 将 `library.encrypt`、`secret.forget`、`recovery.create` 改为 WNA，注册 C2/C3 服务与 CLI，增加实际二进制用例。首次加密的清理回执不得用于普通回滚 | D1 已落实大部分（§12.2）：三项已改 WNA；C2 服务全部注册，CLI 的 `encrypt` 和 `call` 走同一服务；`local.rollback` 拒绝改动库内路径的回执，不指定回执时跳过它。`secret.grant` 按下一行暂不注册。二进制用例目前只测到 `needs_local_confirmation`，完整加密要临时钥匙串环境，随 C2 审查 7 补 |
+| C2 审查 11、16 | 将 `library.encrypt`、`secret.forget`、`recovery.create` 改为 WNA，注册 C2/C3 服务与 CLI，增加实际二进制用例。首次加密的清理回执不得用于普通回滚 | D1 已落实大部分（§12.2）：三项已改 WNA；C2 服务全部注册，CLI 的 `encrypt` 和 `call` 走同一服务；`local.rollback` 拒绝改动库内路径的回执，不指定回执时跳过它。`secret.grant` 已在 C4 接线时注册（见下一行）。二进制用例目前只测到 `needs_local_confirmation`，完整加密要临时钥匙串环境，随 C2 审查 7 补 |
 | C2 审查 15 | 审批并登记 Unicode 归一化依赖，tar 路径分量按 NFC 和大小写折叠判重，覆盖 APFS 等价路径 | C2、D1，跨文件系统验收前 |
-| C3 审查 4、6、16（含复核 N1） | 本机提供 `Host::programs` 可信程序映射。C4 在切换前冻结受影响的连接及脚本，调用 `inspect`，回滚走 `grants::rollback_plan`。N1：用 `sh -c`、`python -m`、`node .`、`PYTHONPATH` 等间接加载的库内代码不受放行绑定（反例见 C2/C3 复核报告 N1） | D1、C4。收口条件：D1 注册 `secret.grant` 之前，必须有 C4 冻结活动树里的可执行变化，或对带不透明参数/环境变量的 stdio 连接保守处理（把所在技能目录整体纳入 `touch`）。在此之前 `secret.grant` 不在服务和 CLI 注册（D1 已撤下，任何调用者都得到 `not_implemented`）。`local.rollback` 已改走 `grants::rollback_plan`；`Host::programs` 暂为空 |
+| C3 审查 4、6、16（含复核 N1） | 本机提供 `Host::programs` 可信程序映射。C4 在切换前冻结受影响的连接及脚本，调用 `inspect`，回滚走 `grants::rollback_plan`。N1：用 `sh -c`、`python -m`、`node .`、`PYTHONPATH` 等间接加载的库内代码不受放行绑定（反例见 C2/C3 复核报告 N1） | 已落实（C4 接线，§12.7）。N1 由 C4 按方案一收口：间接加载的连接在库内代码变化时连同它的凭据一起冻结，等本机确认（`v2_c4::n1_indirectly_loaded_library_code_freezes_the_connection_and_its_credential`）。`secret.grant` 已注册，只有能本机确认的调用者走得到 C3。`Host::programs` 和 `Host::variables` 读本机 `<config>/programs.toml`（§12.7），不进同步库。已知缺口：用户自编程序在程序内部 `cd` 进库目录再加载代码，命令行和环境里都看不到库路径，C4 识别不到；只能靠 C3 的程序内容绑定和发送端扫描兜底 |
 | C2/C3 复核 N2 | `publish/transaction.rs` 的 `complete()`：`Cleanup::finish` 报错时在 `pending.take()` 之前返回，`reconcile` 每次重报同样的错，所有敏感操作一直停在「sensitive operation paused」，而密文其实已发布。改成把 `finish` 的错误当作「未清理」，照常结束事务并返回 `external_change` 附原因 | 已落实（`m1-c23-fixes` a0f07c2，合入 `m1-batch2`）：核实已发布后清理失败或原文件被手改，结束事务并返回 `external_change`、`published: true`，清理报错另附 `cleanup_error`；用例 `cleanup_failure_after_confirmed_push_reports_once_and_unpauses` |
 | C2/C3 复核 N3 | `cwd` 绑定时按库根解析，写进原生配置却保留相对路径（实测 `"cwd":"skills/tool"`），运行时相对 agent 进程目录解析，审核看到的和实际运行目录不一致。改成写入解析后的绝对 `cwd`（原生配置只在本机），或拒绝相对 `cwd` | 已落实（同上）：确认页和原生配置使用同一个绝对工作目录，相对路径从库根解析，省略时用库根，同步库保留原始配置；用例 `relative_stdio_cwd_is_absolute_in_confirmation_and_native_config_only` |
 | C2/C3 复核 N4 | 带密钥的 HTTP 原先只接受 HTTPS，本机回环 `http://127.0.0.1` 的 MCP 也不能放行。负责人已定：除 HTTPS 外只放开字面 `127.0.0.1` 和 `::1`，不含 `localhost` 等名字 | 已落实（同上）：HTTP 只接受字面 `127.0.0.1` 和 `[::1]`（可带端口），域名含 `localhost` 一律要求 HTTPS，两种协议都拒绝 URL 里的用户名、密码和非标准数字 IP 写法，换地址仍须本机重新确认；用例 `plain_http_accepts_only_literal_loopback_hosts`、`literal_loopback_http_requires_approval_for_each_address`、`refuse_non_loopback_http_for_header_and_query_references` |
+| C4 接线 | `sync.undo_apply` 的 `revert_repository = true`（在仓库里提交一个 revert） | 未做：现在返回 `blocked`，只能撤回本机。要 C1 的发布事务配合，C1/C4 联调时做 |
+| C4 接线 | `out/held/` 下冻结副本的回收：解冻、接受或撤回之后，旧副本不再被读取，但仍留在磁盘上 | 未做：按生效清单里仍被引用的副本做标记清除，要放在锁内、核验路径后删除。C4 维护方，M1 收尾前 |
+| C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 现在拒绝并返回 `external_change`，`next` 指向 `sync.undo_apply`（用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round`）。没有新变化的轮次不改清单，不受影响。要彻底解决，得让写入器和 C3 的 `rollback_plan` 跳过清单节点，再把这次 apply 改过的落点重新套到当前清单上。A3、C3 维护方 |
+| C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 真实 HOME 一般是物理路径，不受影响。测试用物理路径（`v2_c4_wiring`）。要修的话，`ServiceEnv` 或写入器统一规范化路径。A3、B3 维护方 |
+| C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 偏保守：下一轮 C4 可能把这些连接再冻结一次，等本机确认后补齐。C4 维护方 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -897,12 +902,14 @@ App、Web、CLI、MCP 全部只走 `Service::call` 和同一份目录（`contrac
 | B8 | 注册 `local.status`、`local.reclaim`；reclaim 加 locator、强制 Always；规划前调 `exclude_unmanaged` | `service/drift_ops.rs`。`local.reclaim` 的确认方式改为 `Always`，新增可选 `locator`；一个文件里有多个受管片段时，不带 locator 会拒绝并列出可选值。`native_ops::native_plan` 在渲染后调 `Drift::exclude_unmanaged`（第二次 prepare 用服务持有的锁，第一次 prepare 自己短暂取锁） |
 | B8 | A3 提供安全的基线读取接口 | 暂不做：B8 现在通过 `Drift` 读收据，够用。等 C4 需要跨重启读基线时，再由 A3 维护方提供 |
 | B9 | §10 更新 | 已在 e429fd1 完成 |
-| C1 | join、init 续做、远端重批、修复操作、服务记录 | 本轮没接：`repo.join`、`sync.status`、`sync.resolve` 等仍返回 `not_implemented`。这些流程需要多次确认（远端计划 → 加入绑定），还要和 C4 的生效清单配合，留给 C1/C4 联调包，见 12.6 |
+| C1 | join、init 续做、远端重批、修复操作、服务记录 | 已落实（Codex，`m1-d1-sync-wiring` a7a385e，合入 `m1-batch2` 9f65645）：`repo.join` 分两次本机确认（远端计划，再确认实际检出目标），中断后重调会复核已持久化的远端和检出；`repo.init` 用原参数重调即可续做；`repo.remote` 用 C1 的计划重新批准实际仓库；`sync.repair`（`review_main`、`resume_import`、`abandon`）和 `sync.rebuild`（先把旧头留在本机隔离引用，再从可信远端基线重建）。`sync.status`、`sync.check`、`sync.resolve` 仍返回 `not_implemented`；`sync.run` 还不收取远端（§6 审查 19） |
+| C2 | `Vault::publish_import` | 已落实（同上）：B7 在锁内回调，已审仓库内容、整文件密文、MCP 密文和清单只产生一个子提交，沿用串行发布和结果复核 |
 | C2 | 注册 `publish::handler` 和 `encrypt::parse`；`LocalConfirmer` 加本机安全输入；三项改 WNA；首次加密的清理回执不能拿来普通回滚 | handlers 末尾转给 `secrets::publish::handler`。清理回执走的是同一个写入器，`local.rollback` 不指定回执时会选中它，把明文放回活动树：现在凡是改动库内路径的回执，指定时拒绝、不指定时跳过（`native_ops::touches_library`，用例 `the_first_encryption_cleanup_is_never_an_ordinary_rollback`）。CLI 的 `encrypt` 子命令走 C2 的 `encrypt::parse`。`LocalInput` 挪进 `contract::caller`，只能通过 `LocalConfirmer::local_input()` 取得，`Service::call` 每次调用时用 `with_local_input` 装入。`library.encrypt`、`recovery.create`、`secret.forget` 改为 WNA；`device.*` 的归属由 M2 改为 C2 |
-| C3 | 注册 `secret.grant`、导出 compose、注入可信宿主和安全输入、用 `grants::rollback_plan` 回滚、接 Publication 复检 | `secret.grant` 暂不注册：复核 N1 发现间接加载的库内代码不受放行绑定，按 §6 的收口条件要等 C4 冻结活动树里的可执行变化（或保守绑定）之后再接，`grants::handler()` 留在 C3 包里，收口后在注册表加一行即可。现在任何调用者（含能确认的 CLI 和 App）都得到 `not_implemented`。`handlers::with_grant_host` 只对 `local.rollback` 注入 `grants::Host`：内置适配器，加上已批准布局里每个落点探测到的版本；`variables` 和 `programs` 暂时为空，因为本机还没有变量名和可信程序配置，对应密钥保持「待配置」。`local.rollback` 改走 `grants::rollback_plan`。`sync.run` 推送前调用 `Publication::capture`；推送报 `git_failed` 时，用同一把锁调用 `reconcile`：`Published` 记为已推，`NotPublished` 或 `Unknown` 保留原错误码并附上 `publication` 和 `next`，不重试推送。C3 的 resolve 原先对 MCP 的 `x` 再按 agent 取一层，compose 已经展平，这一层会把选项清空，已删除 |
+| C3 | 注册 `secret.grant`、导出 compose、注入可信宿主和安全输入、用 `grants::rollback_plan` 回滚、接 Publication 复检 | C4 接线时补齐：`secret.grant` 已注册，`handlers::with_grant_host` 对 `secret.grant`、`local.rollback`、`sync.run`、`sync.decide`、`sync.undo_apply` 注入 `grants::Host`，`programs`、`variables` 来自本机 `programs.toml`（§12.7）。以下是 D1 当时的处理，留作记录：`secret.grant` 暂不注册：复核 N1 发现间接加载的库内代码不受放行绑定，按 §6 的收口条件要等 C4 冻结活动树里的可执行变化（或保守绑定）之后再接，`grants::handler()` 留在 C3 包里，收口后在注册表加一行即可。现在任何调用者（含能确认的 CLI 和 App）都得到 `not_implemented`。`handlers::with_grant_host` 只对 `local.rollback` 注入 `grants::Host`：内置适配器，加上已批准布局里每个落点探测到的版本；`variables` 和 `programs` 暂时为空，因为本机还没有变量名和可信程序配置，对应密钥保持「待配置」。`local.rollback` 改走 `grants::rollback_plan`。`sync.run` 推送前调用 `Publication::capture`；推送报 `git_failed` 时，用同一把锁调用 `reconcile`：`Published` 记为已推，`NotPublished` 或 `Unknown` 保留原错误码并附上 `publication` 和 `next`，不重试推送。C3 的 resolve 原先对 MCP 的 `x` 再按 agent 取一层，compose 已经展平，这一层会把选项清空，已删除 |
 | C2/C3 修复 | 合入 `m1-c23-fixes`（30aeb97）；`Host::programs`、本机安全输入、WNA 目录与二进制入口、保护清理回执（`secrets/REVIEW.md`） | 合并无冲突，§6 待办按 `secrets/REVIEW.md` 补入。安全输入由 `with_local_input` 接入；WNA 和清理回执见 C2 行；`Host::programs` 随 `secret.grant` 一起等 N1 收口 |
-| B7 | SkipReason、Codex 注册、Batch 服务接线、PrivateInputs 和仓库变更走同一个 C2 发布事务 | 契约加 `SkipReason::{Managed, Existing}`；A4 的「已受管」「内容相同」和 B7 的 `Omitted` 都改用它们。B7 测试里重复注册 Codex 的代码已删除。Batch 服务接线（`Batch::preview/store` 加同一事务发布）本轮没做：C2 还没有 `publish_import`，按 B7 的要求，在它提供之前不发布非空 `PrivateInputs`。A4 的单来源 `import.preview/commit` 照常可用 |
+| B7 | SkipReason、Codex 注册、Batch 服务接线、PrivateInputs 和仓库变更走同一个 C2 发布事务 | 契约加 `SkipReason::{Managed, Existing}`；A4 的「已受管」「内容相同」和 B7 的 `Omitted` 都改用它们。B7 测试里重复注册 Codex 的代码已删除。Batch 服务接线已落实（Codex，`m1-d1-sync-wiring` a7a385e）：`import.batch_preview` 接受 `sources` 数组，按返回的 `items[].key` 组成 `choices`，再预览一次后把同样的 `sources`、`choices` 和预览摘要交给 `import.batch_commit`（总要本机确认），仓库变更和 `PrivateInputs` 走 C2 的 `publish_import` 同一事务。用设备文件后端时 `local_only` 会挡住整批，必须选加密同步或丢弃，不会降级成明文。A4 的单来源 `import.preview/commit` 不变 |
 | §6 | 终端确认加固、取消通道（审查 17）、四入口一致性（审查 18）、B7 的 SkipReason 契约 | 见 12.3–12.5 和 §6 表 |
+| C4 | 注册 `sync.held`、`sync.decide`（目录改 `Always`）、`sync.undo_apply`；用生效清单取代 `batch_one_gate` 和 `state/targets.toml`；实现 `Hooks`；`local.rollback` 遇到 C4 回执改走撤回 | 已落实，见 12.7 |
 
 ### 12.3 取消
 
@@ -951,4 +958,38 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
 - App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。对话框和确认界面归 D2。
-- 未接：C1 的 join、续做、修复、换远端（需要多次确认的流程和服务记录）；B7 的批量导入服务（等 C2 的 `publish_import`）；C4 的生效清单；C3 的 `secret.grant`（等 §6 N1 收口）。这些操作仍返回 `not_implemented`，不会被静默降级。
+- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。仍返回 `not_implemented` 的有：`sync.status`、`sync.check`、`sync.resolve`（C1），`library.*` 读写（B1），`local.takeover*`（C5），以及 M2/M3 的 `adapter.*`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
+
+### 12.7 C4 接线（生效清单进服务）
+
+C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务。每次调用都用本机可信状态新建一个引擎：staging、写入器、内置适配器宿主、活动工作树、`local.toml` 的 `auto_apply`，再加一个 `ServiceHooks`。
+
+- **`Hooks`**：`landings(commit)` 只从已审核的库计算落点。`targets::landings_at` 先用 `Staging::export` 把该提交导出到隔离目录，打开 B1 的 `Reviewed`，用 B2 展开本机选择，逐落点解析，最后把按需笔记和技能的路径改写回活动工作树。没有选布局的机器没有落点。`granted` 走 C3 的放行记录；`drivers` 读 `local.toml` 的合并驱动映射。
+- **确认走服务管道**：引擎给出的 `ConfirmationBinding` 就是调用者确认的内容，引擎在锁内提交前还会再核一遍证明。
+
+| 操作 | 种类 | 说明 |
+|---|---|---|
+| `sync.held` | 读 | 冻结项（已批准版本 → 最新候选、原因、效果）、撤回后的钉住项、应用记录（最新在前）、离线摘要和提示。每个冻结项带 `item`（`目标:槽位:ID`），可以直接交给 `sync.decide` |
+| `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed` |
+| `sync.undo_apply` | 变更，按风险确认 | 本机撤回一条应用记录，撤回的条目被钉住。`revert_repository = true` 返回 `blocked`（§6） |
+| `sync.run` | 变更 | 推送后对本机 `main` 跑一轮 C4，结果放在 `apply` 字段。轮次出错时只记 `apply.error`，不影响已推送的结果。`--background` 的调用者只会让条目冻结，不会代批 |
+
+- **生效清单取代 `targets.toml`**：落点批准就是清单里的落点身份（agent、根、原生配置、目标形状）。`import.commit` 在写 `local.toml` 之前记一个只有身份的落点。`local.plan` 和 `local.apply` 遇到没有批准或身份变了的落点，会加一条 `layout_change` 效果，必须本机确认，不再直接 `blocked`。`local.apply` 在同一个写入事务里把每个条目记成当前 `main` 的提交，并更新 `applied`、`checkout`。
+- **`batch_one_gate` 删除**：计划里的高风险效果（动态命令、删除、布局变化等）改走正常的按风险确认，`unknown` 仍暂停。目标有冻结项或钉住项时，`local.apply` 返回 `blocked`，`next` 指向 `sync.held` 和 `sync.decide`，不允许绕过冻结。`auto_apply = "text"` 不再算不支持的本机选择。
+- **回滚分流**：`Switch` 新增 `record`，记下这次切换属于哪条应用记录。`local.rollback` 指定的回执如果属于某轮 C4，就转去撤回那条记录；不指定回执时，从新到旧找：仍然有效的 C4 记录（不是撤回、也没被撤回）走撤回，普通 `local.apply` 回执走原来的回滚。库内回执（首次加密的清理）和 Continuo 自己的记账回执（只动 `config_dir` 下的文件，比如 `out/held/` 副本和清单）一律跳过，指定时拒绝。返回的 `writes` 和 `files` 不算清单节点。
+- **本机可信程序（`<config>/programs.toml`，0600，不进同步库）**：
+
+  ```toml
+  [programs.claude-code]
+  node = "/opt/homebrew/bin/node"   # 命令名 → 绝对路径
+  [variables.claude-code]
+  paper = "PAPER_TOKEN"             # 密钥 ID → 环境变量名
+  ```
+
+  命令名不能带 `/`，路径必须是绝对路径，变量名只能用字母、数字和下划线，未知表一律拒绝。格式错误返回 `invalid_format_v1`，而且在弹出任何确认之前就返回。
+- **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--plan SHA256]`、`continuo undo --record ID`，以及 `sync --background`（后台调用者，从不确认）。
+- **验证**：
+  - `crates/continuo-core/tests/v2_c4_wiring.rs`：apply 在同一事务里记落点，没有新变化的轮次不改清单，回滚时清单一起回退；动态命令被轮次冻结，`local.apply` 被挡住，`sync.decide` 只有能本机确认的调用者才能接受，`local.rollback` 把这轮转成撤回并留下钉住项；`revoke` 和过期的 `plan`；`programs.toml` 的格式检查。
+  - `v2_smoke::secret_grant_and_held_through_the_binary`：真实二进制下，批处理得到 `needs_local_confirmation`，控制终端能走到 C3，`programs.toml` 格式错误时直接返回 `invalid_format_v1`，不弹确认；另测 `held`、`undo`。
+  - `v2_smoke::effects_need_local_confirmation_and_apply_once_confirmed`：动态命令在批处理里得到 `needs_local_confirmation`，终端拒绝时不写入，确认后写入并记入清单，之后能回滚。
+  - `v2_service`、`v2_d1`、`v2_contract` 改成新的预期：效果要确认而不是被挡；导入中断的障碍物改放在清单的位置；`sync.decide` 列入 `Always`；`secret.grant` 等已注册。

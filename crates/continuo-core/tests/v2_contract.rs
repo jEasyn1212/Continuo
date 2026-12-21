@@ -178,6 +178,8 @@ fn catalog_is_complete_and_consistent() {
         "local.takeover_revert",
         // D1: resolving a hand edit is always confirmed on this machine (B8).
         "local.reclaim",
+        // C4 wiring: accepting a held entry is always a local decision.
+        "sync.decide",
     ];
     for op in ops {
         assert!(OWNERS.contains(&op.owner), "{} owner", op.method);

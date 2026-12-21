@@ -322,8 +322,10 @@ fn reviewed_changes_still_need_an_approved_root_and_a_screened_note() {
     let lab = Lab::new(ORIGINAL);
     lab.init();
     lab.import();
-    let landings = fs::read_to_string(lab.config().join("state/targets.toml")).unwrap();
-    assert!(landings.contains("id = \"claude-code\""), "{landings}");
+    // The approved root is the landing identity in the effective ledger.
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(lab.config().join("effective.json")).unwrap()).unwrap();
+    assert!(ledger["landings"]["claude-code"].is_object(), "{ledger}");
     // A reviewed layout that points somewhere this machine never approved.
     let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
     let other = lab.home.join("other/.claude");
@@ -333,8 +335,10 @@ fn reviewed_changes_still_need_an_approved_root_and_a_screened_note() {
         "layouts/default.toml",
         layout.replace("~/.claude", "~/other/.claude").as_bytes(),
     );
-    let e = lab.fail("local.apply", json!({}), "blocked");
-    assert!(e.message.contains("approved"), "{e}");
+    // C4: a root this machine never approved is a layout change of the landing; it waits for
+    // a local confirmation instead of being refused outright.
+    let e = lab.fail("local.apply", json!({}), "needs_local_confirmation");
+    assert_eq!(e.details.unwrap()["effects"][0]["kind"], "layout_change");
     assert_eq!(fs::read(other.join("CLAUDE.md")).unwrap(), b"# Other\n");
     lab.reviewed_edit("layouts/default.toml", layout.as_bytes());
     // A reviewed note that carries a credential-shaped value is never handed to the adapter.
@@ -403,10 +407,11 @@ fn a_managed_block_this_machine_has_no_record_of_is_not_taken_over() {
     lab.import();
     assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
     let written = fs::read(lab.claude_md()).unwrap();
-    // The file carries a managed block, but this machine holds no receipt for it.
+    // The file carries a managed block, but this machine holds no receipt for it. The
+    // effective ledger is no longer the one the newest receipt wrote, so C4 refuses first.
     fs::remove_dir_all(lab.config().join("state/writer")).unwrap();
-    lab.fail("local.plan", json!({}), "blocked");
-    lab.fail("local.apply", json!({}), "blocked");
+    lab.fail("local.plan", json!({}), "external_change");
+    lab.fail("local.apply", json!({}), "external_change");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), written);
 }
 
@@ -445,13 +450,19 @@ fn removing_the_last_reference_is_a_deletion_that_waits_for_confirmation() {
         .collect();
     assert!(kinds.contains(&"deletion"), "{kinds:?}");
     let before = fs::read(lab.claude_md()).unwrap();
-    let e = lab.fail("local.apply", json!({}), "blocked");
+    // C4: the deletion is no longer refused outright; it waits for a local confirmation.
+    let e = lab.fail("local.apply", json!({}), "needs_local_confirmation");
     assert_eq!(e.details.unwrap()["effects"][0]["kind"], "deletion");
-    let e = lab
-        .confirmed("local.apply", json!({}))
-        .expect_err("batch 1 never applies a deletion");
-    assert_eq!(e.code, "blocked");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), before);
+    let applied = lab
+        .confirmed("local.apply", json!({}))
+        .unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(applied["writes"], 1, "{applied}");
+    let after = fs::read_to_string(lab.claude_md()).unwrap();
+    assert!(
+        !after.contains("continuo:note claude-code-instructions"),
+        "{after}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -651,7 +662,15 @@ fn a_rendered_file_this_machine_cannot_read_back_is_never_written() {
     assert!(size > LIMIT as u64 && size <= LIMIT as u64 + 2, "{size}");
     lab.fail("local.apply", json!({}), "too_large");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), sized(over));
-    assert!(!lab.config().join("state/writer").exists());
+    // The import recorded the landing's identity; no apply recorded any entry.
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(lab.config().join("effective.json")).unwrap()).unwrap();
+    assert!(
+        ledger["landings"]["claude-code"]["commits"]
+            .as_object()
+            .is_none_or(|c| c.is_empty()),
+        "{ledger}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -710,22 +729,23 @@ fn an_untracked_neighbour_does_not_break_an_import_or_get_published() {
 const PENDING: &str = "state/import/pending.toml";
 
 /// A real interruption after the commit: the approved-root record cannot be written (a
-/// directory stands where `state/targets.toml` goes), so the import stops at stage `local`
+/// directory stands where the effective ledger goes), so the import stops at stage `local`
 /// with `main` and the worktree at the new commit and no `local.toml`. Returns the preview
 /// digest and the commit; the obstacle is gone afterwards.
 fn interrupted_import(lab: &Lab) -> (String, String) {
     lab.init_with_remote();
-    let obstacle = lab.config().join("state/targets.toml");
+    let obstacle = lab.config().join("effective.json");
     fs::create_dir_all(&obstacle).unwrap();
     let preview = lab.ok(
         "import.preview",
         json!({"agent": "claude-code", "root": "~/.claude"}),
     );
     let digest = preview["digest"].as_str().unwrap().to_owned();
+    // The ledger guard refuses a node it cannot read back as the one it last wrote.
     let e = lab.fail(
         "import.commit",
         json!({"agent": "claude-code", "root": "~/.claude", "preview": digest}),
-        "out_of_scope",
+        "external_change",
     );
     let details = e.details.unwrap();
     assert_eq!(details["stage"], "local");
@@ -759,7 +779,7 @@ fn an_interrupted_import_is_finished_by_the_request_that_started_it() {
     );
     assert_eq!(finished["commit"], commit.as_str());
     assert!(lab.config().join("local.toml").is_file());
-    assert!(lab.config().join("state/targets.toml").is_file());
+    assert!(lab.config().join("effective.json").is_file());
     assert!(!lab.config().join(PENDING).exists());
     lab.ok("local.plan", json!({}));
     assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
@@ -791,10 +811,7 @@ fn another_root_or_digest_never_finishes_an_interrupted_import() {
         assert_eq!(lab.head(), commit, "{params}");
         assert_eq!(lab.worktree_head(), commit, "{params}");
         assert!(!lab.config().join("local.toml").exists(), "{params}");
-        assert!(
-            !lab.config().join("state/targets.toml").exists(),
-            "{params}"
-        );
+        assert!(!lab.config().join("effective.json").exists(), "{params}");
         assert_eq!(fs::read(lab.config().join(PENDING)).unwrap(), record);
         assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
         assert_eq!(
@@ -953,8 +970,9 @@ fn paused_unknown_and_unsupported_local_choices_stop_the_plan() {
         lab.ok("local.plan", json!({}))["targets"],
         json!(["claude-code"])
     );
+    // C4 implements `auto_apply = "text"` (sync rounds only; local.apply is explicit).
     fs::write(&local, format!("{text}auto_apply = \"text\"\n")).unwrap();
-    lab.fail("local.plan", json!({}), "blocked");
+    lab.ok("local.plan", json!({}));
     fs::write(
         &local,
         format!("{text}\n[set_override]\nclaude-code = \"common\"\n"),

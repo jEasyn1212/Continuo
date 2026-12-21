@@ -154,6 +154,12 @@ impl Prepared {
     pub fn confirm(&self) -> Confirm {
         self.confirm
     }
+
+    /// What a confirmation binds to (D1: the service confirms through its own pipeline;
+    /// `binding` is this binding's digest).
+    pub fn confirmation_binding(&self) -> &crate::v2::contract::ConfirmationBinding {
+        &self.planned.binding
+    }
 }
 
 fn redacted(effects: &Effects) -> Effects {

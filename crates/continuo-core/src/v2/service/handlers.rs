@@ -5,8 +5,8 @@
 //! `local.reclaim`, and C2's secret and device operations. C3's `secret.grant` stays unregistered
 //! until C4 freezes executable changes in the active tree (docs/m1-interfaces.md §6, N1).
 use super::{
-    batch_ops, drift_ops, import_ops, library_ops, native_ops, repo_ops, sync_ops, targets, Ctx,
-    Prepared, Service, ServiceEnv, Tx,
+    batch_ops, drift_ops, effective_ops, import_ops, library_ops, native_ops, repo_ops,
+    state::read_state, sync_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -82,6 +82,15 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: repo_ops::sync_prepare,
             commit: repo_ops::sync_commit,
         },
+        "sync.held" => Handler::Read(effective_ops::held),
+        "sync.decide" => Handler::Mutate {
+            prepare: effective_ops::decide_prepare,
+            commit: effective_ops::decide_commit,
+        },
+        "sync.undo_apply" => Handler::Mutate {
+            prepare: effective_ops::undo_prepare,
+            commit: effective_ops::undo_commit,
+        },
         "compose.preview" => Handler::Read(library_ops::compose_preview),
         "layout.list" => Handler::Read(library_ops::layout_list),
         "layout.preview_switch" => Handler::Read(library_ops::preview_switch),
@@ -94,30 +103,105 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: drift_ops::reclaim_prepare,
             commit: drift_ops::reclaim_commit,
         },
+        // N1 is closed by C4: a connection that loads library code indirectly is frozen
+        // whenever that code changes, until this machine confirms (docs/m1-interfaces.md §6).
+        "secret.grant" => grants::handler(),
         other => return publish::handler(other),
     })
 }
 
 /// Run `call` with the trusted adapter host C3 resolves secret destinations with: the built-in
 /// adapters and the version probed for every target of the approved layout on this machine.
-/// Only `local.rollback` reads grants today (`grants::rollback_plan`); `secret.grant` joins it
-/// once registered. The host never comes from request parameters or the synced repository.
-/// Native variable names and `programs` have no local configuration yet, so both stay empty and
-/// such a secret stays pending (C3 README).
-pub(super) fn with_grant_host<T>(env: &ServiceEnv, method: &str, call: impl FnOnce() -> T) -> T {
-    if method != "local.rollback" {
-        return call();
+/// Operations that read grants get it: `secret.grant`, `local.rollback`
+/// (`grants::rollback_plan`) and every C4 round (`sync.run`, `sync.decide`, `sync.undo_apply`
+/// ask `grants::inspect` before a connection with a credential moves). The host never comes
+/// from request parameters or the synced repository.
+///
+/// Programs and native variable names come from `<config>/programs.toml`, a machine-local file
+/// the person edits (see `local_programs`). A mapping only says which local file a command
+/// name means; C3 binds that file's path and digest into the grant, so changing the mapping or
+/// the program makes the grant pending again until it is confirmed on this machine.
+pub(super) fn with_grant_host<T>(
+    env: &ServiceEnv,
+    method: &str,
+    call: impl FnOnce() -> Result<T>,
+) -> Result<Result<T>> {
+    if !matches!(
+        method,
+        "secret.grant" | "local.rollback" | "sync.run" | "sync.decide" | "sync.undo_apply"
+    ) {
+        return Ok(call());
     }
     let mut host = grants::Host::new(AdapterHost::new(env.home()));
     host.versions = probed_versions(env).unwrap_or_default();
-    grants::with_host(Rc::new(host), call)
+    let (programs, variables) = local_programs(env)?;
+    host.programs = programs;
+    host.variables = variables;
+    Ok(grants::with_host(Rc::new(host), call))
+}
+
+type Programs = BTreeMap<(String, String), std::path::PathBuf>;
+type Variables = BTreeMap<(String, String), String>;
+
+/// `<config>/programs.toml`, never synced:
+///
+/// ```toml
+/// [programs.desk]                       # landing (target) ID
+/// fold-mcp = "/opt/fold/bin/fold-mcp"   # stdio command name -> absolute executable
+///
+/// [variables.desk]
+/// paper-token = "PAPER_TOKEN"           # secret ID -> native variable already provisioned
+/// ```
+fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables)> {
+    use crate::v2::contract::error::Code;
+    #[derive(serde::Deserialize, Default)]
+    #[serde(deny_unknown_fields, default)]
+    struct File {
+        programs: BTreeMap<String, BTreeMap<String, std::path::PathBuf>>,
+        variables: BTreeMap<String, BTreeMap<String, String>>,
+    }
+    let path = env.paths().config_dir().join("programs.toml");
+    let Some(text) = read_state(env, &path)? else {
+        return Ok(Default::default());
+    };
+    let file: File = toml::from_str(&text).map_err(|_| {
+        Code::InvalidFormat.err(
+            "programs.toml is unreadable: only [programs.<target>] and [variables.<target>] tables",
+        )
+    })?;
+    let mut programs = Programs::new();
+    for (target, map) in file.programs {
+        for (command, program) in map {
+            if !program.is_absolute() || command.is_empty() || command.contains('/') {
+                return Err(Code::InvalidFormat
+                    .err("programs.toml: map a bare command name to an absolute executable path"));
+            }
+            programs.insert((target.clone(), command), program);
+        }
+    }
+    let mut variables = Variables::new();
+    for (target, map) in file.variables {
+        for (secret, name) in map {
+            let valid = name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid {
+                return Err(Code::InvalidFormat
+                    .err("programs.toml: a variable name is letters, digits and underscores"));
+            }
+            variables.insert((target.clone(), secret), name);
+        }
+    }
+    Ok((programs, variables))
 }
 
 fn probed_versions(env: &ServiceEnv) -> Result<BTreeMap<String, String>> {
     let approved = targets::Approved::load(env)?;
     let view = approved.view()?;
     let expansion = approved.expansion(env, &view)?;
-    let (resolved, _) = targets::resolve_all(env, &approved, &view, &expansion);
+    let (resolved, _) = targets::resolve_all(env, &view, &expansion);
     Ok(resolved
         .into_iter()
         .filter_map(|r| r.instance.version.map(|v| (r.target.id, v)))

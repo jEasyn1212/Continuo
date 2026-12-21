@@ -8,7 +8,7 @@ use super::ServiceEnv;
 use crate::{
     format_v1,
     v2::{
-        contract::{error::Code, is_id, sha256_hex, Effects, RepoChangeset},
+        contract::{error::Code, is_id, sha256_hex, RepoChangeset},
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
@@ -265,73 +265,6 @@ pub(super) fn remote_dir(env: &ServiceEnv, url: &str) -> Result<Option<PathBuf>>
     Ok(fs::canonicalize(&path).ok())
 }
 
-/// `state/targets.toml`: configuration roots this machine approved for a layout target. The
-/// import that creates a layout approves the root it read; a plan whose target resolves
-/// anywhere else is `blocked` (C4 replaces this with the effective ledger).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Landings {
-    pub repo_id: String,
-    #[serde(default)]
-    pub targets: Vec<Landing>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Landing {
-    pub layout: String,
-    pub id: String,
-    pub agent: String,
-    pub home: PathBuf,
-}
-
-fn landings_file(env: &ServiceEnv) -> PathBuf {
-    env.paths().state().join("targets.toml")
-}
-
-impl Landings {
-    pub fn load(env: &ServiceEnv, state: &RepoState) -> Result<Self> {
-        let Some(text) = read_state(env, &landings_file(env))? else {
-            return Ok(Self {
-                repo_id: state.repo_id.clone(),
-                targets: Vec::new(),
-            });
-        };
-        let landings: Self = toml::from_str(&text)
-            .map_err(|_| Code::InvalidFormat.err("state/targets.toml is unreadable"))?;
-        if landings.repo_id != state.repo_id {
-            return Err(Code::RepoMismatch
-                .err("state/targets.toml belongs to a different library than the one this machine trusts"));
-        }
-        Ok(landings)
-    }
-
-    pub fn approves(&self, landing: &Landing) -> bool {
-        self.targets.contains(landing)
-    }
-
-    pub fn save(&self, env: &ServiceEnv) -> Result<()> {
-        let mut text = format!("repo_id = {}\n", quoted(&self.repo_id));
-        for t in &self.targets {
-            text.push_str(&format!(
-                "\n[[targets]]\nlayout = {}\nid = {}\nagent = {}\nhome = {}\n",
-                quoted(&t.layout),
-                quoted(&t.id),
-                quoted(&t.agent),
-                quoted(utf8(&t.home)?)
-            ));
-        }
-        write_private(env, &landings_file(env), &text)
-    }
-
-    /// Approve `landing` (idempotent).
-    pub fn approve(&mut self, landing: Landing) {
-        if !self.approves(&landing) {
-            self.targets.push(landing);
-        }
-    }
-}
-
 /// `state/import/pending.toml`: the import this machine is committing. Written before `main`
 /// moves and removed only after the worktree, the approved root and `local.toml` are in place.
 /// It is the only evidence that a commit in `main` came from a reviewed import: an interrupted
@@ -548,7 +481,7 @@ pub(super) struct LocalChoice {
     /// The file as read, for `select_in_local` (comments and order kept byte for byte).
     pub text: String,
     /// A local setting this release cannot honour yet (merge drivers, projects, trusted
-    /// adapters, `auto_apply = "text"`). Planning stops on it instead of ignoring it.
+    /// adapters). Planning stops on it instead of ignoring it. `auto_apply` is C4's.
     pub unsupported: bool,
 }
 
@@ -593,8 +526,7 @@ pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
             }
             let unsupported = local.merge_drivers.is_some()
                 || local.projects.is_some()
-                || local.trusted_adapters.is_some()
-                || local.auto_apply.as_deref() == Some("text");
+                || local.trusted_adapters.is_some();
             Some(LocalChoice {
                 layout: local.layout.clone(),
                 selection: Selection::from_local(&local)?,
@@ -608,21 +540,4 @@ pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
         library,
         local,
     })
-}
-
-/// Batch 1 does not import or apply anything with an effect (scripts, external references,
-/// executable bits, permission or link changes, unknown effects); C4 replaces this with tiers.
-/// Only kinds and paths are reported, never effect details.
-pub(super) fn batch_one_gate(effects: &Effects) -> Result<()> {
-    if effects.is_empty() {
-        return Ok(());
-    }
-    let listed: Vec<_> = effects
-        .0
-        .iter()
-        .map(|e| json!({"kind": e.kind, "path": e.path, "entry": e.entry}))
-        .collect();
-    Err(Code::Blocked
-        .err("this release does not import or apply content with effects; nothing was written")
-        .details(json!({"effects": listed})))
 }

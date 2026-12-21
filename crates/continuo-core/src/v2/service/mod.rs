@@ -15,6 +15,7 @@
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod batch_ops;
 mod drift_ops;
+mod effective_ops;
 mod handlers;
 mod import_ops;
 mod library_ops;
@@ -179,7 +180,7 @@ impl Service {
             with_local_input(caller, || {
                 handlers::with_grant_host(&self.env, method, || {
                     self.run(caller, method, params, |m| handlers::handler(m))
-                })
+                })?
             })
         })
     }

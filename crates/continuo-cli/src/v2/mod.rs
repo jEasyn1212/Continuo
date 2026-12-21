@@ -38,7 +38,10 @@ continuo reclaim --target ID --path PATH --action reclaim|restore|unmanage [--lo
 continuo compose [--target ID]
 continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo encrypt notes/ID.md | skills/ID
-continuo sync
+continuo sync [--background]
+continuo held
+continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--plan SHA256]
+continuo undo --record ID
 continuo describe | version
 continuo call METHOD [--input FILE|-]
 continuo mcp [--allow-writes] [--allow-network] [--allow-admin] [--client mcp|web]
@@ -46,13 +49,16 @@ continuo mcp [--allow-writes] [--allow-network] [--allow-admin] [--client mcp|we
 Output is one JSON envelope per call. Any error exits non-zero (2 for usage errors).
 On a controlling terminal in the foreground, changes that need your confirmation are
 confirmed at the prompt; otherwise they return needs_local_confirmation and nothing is
-changed. MCP is read-only unless each capability is allowed; it can never confirm.";
+changed. MCP is read-only unless each capability is allowed; it can never confirm.
+`sync --background` (the launchd template) never confirms anything, even on a terminal.";
 
 /// One parsed command: the catalog method and its parameters.
 #[derive(Debug, PartialEq)]
 pub struct Command {
     pub method: &'static str,
     pub params: Value,
+    /// `sync --background`: `Caller::background`, which never confirms.
+    pub background: bool,
 }
 
 fn usage(message: &str) -> Error {
@@ -228,7 +234,33 @@ pub fn parse(args: &[String]) -> Result<Command> {
             };
             (method, (params, Vec::new()))
         }
-        "sync" => ("sync.run", flags(rest, none, &[])?),
+        "sync" => {
+            let (params, switches) = flags(rest, none, &["--background"])?;
+            return Ok(Command {
+                method: "sync.run",
+                params: Value::Object(params),
+                background: !switches.is_empty(),
+            });
+        }
+        "held" => ("sync.held", flags(rest, none, &[])?),
+        "decide" => {
+            let parsed = flags(
+                rest,
+                &[
+                    ("--item", "item", false),
+                    ("--decision", "decision", false),
+                    ("--plan", "plan", false),
+                ],
+                &[],
+            )?;
+            require(&parsed.0, &["item", "decision"])?;
+            ("sync.decide", parsed)
+        }
+        "undo" => {
+            let parsed = flags(rest, &[("--record", "record", false)], &[])?;
+            require(&parsed.0, &["record"])?;
+            ("sync.undo_apply", parsed)
+        }
         "describe" => ("system.describe", flags(rest, none, &[])?),
         "version" => ("system.version", flags(rest, none, &[])?),
         "call" => return call_command(rest),
@@ -238,6 +270,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
     Ok(Command {
         method,
         params: Value::Object(params),
+        background: false,
     })
 }
 
@@ -278,7 +311,11 @@ fn call_command(args: &[String]) -> Result<Command> {
     if !params.is_object() {
         return Err(usage("the input must be one JSON object"));
     }
-    Ok(Command { method, params })
+    Ok(Command {
+        method,
+        params,
+        background: false,
+    })
 }
 
 const INPUT_LIMIT: usize = 1024 * 1024;
@@ -326,8 +363,13 @@ pub fn main() -> i32 {
     let (result, code) = match parse(&args) {
         Err(e) => (Err(e), 2),
         Ok(command) => {
+            let caller = if command.background {
+                Caller::background(Policy::FULL)
+            } else {
+                caller()
+            };
             let result = service_env()
-                .and_then(|env| Service::new(env).call(&caller(), command.method, command.params));
+                .and_then(|env| Service::new(env).call(&caller, command.method, command.params));
             let code = i32::from(result.is_err());
             (result, code)
         }
@@ -395,6 +437,17 @@ mod tests {
         assert_eq!(c.method, "import.commit");
         assert_eq!(c.params["preview"], "abc");
         assert_eq!(parse(&args("sync")).unwrap().method, "sync.run");
+        assert!(!parse(&args("sync")).unwrap().background);
+        assert!(parse(&args("sync --background")).unwrap().background);
+        assert_eq!(parse(&args("held")).unwrap().method, "sync.held");
+        let d = parse(&args("decide --item desk:mcp:fold --decision accept")).unwrap();
+        assert_eq!(d.method, "sync.decide");
+        assert_eq!(d.params["item"], "desk:mcp:fold");
+        assert!(parse(&args("decide --item desk:mcp:fold")).is_err());
+        assert_eq!(
+            parse(&args("undo --record r1")).unwrap().params["record"],
+            "r1"
+        );
         assert_eq!(parse(&args("status")).unwrap().method, "local.status");
         let c = parse(&args(
             "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m",

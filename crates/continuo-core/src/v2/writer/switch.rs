@@ -62,6 +62,10 @@ pub struct Switch {
     pub held: Vec<String>,
     /// Ledger bytes digest before and after (the effective baseline and the expected state).
     pub ledger: SwitchNode,
+    /// Apply record this round wrote, if any (D1: `local.rollback` routes the round's writer
+    /// receipt to `sync.undo_apply` of this record instead of restoring bytes itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
 }
 
 /// Outcome of a journaled round, kept after the journal is cleared.

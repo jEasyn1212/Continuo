@@ -6,32 +6,31 @@
 //!    `Reviewed` (inventory and bytes rechecked at use time);
 //! 2. `expansion` expands the layout `local.toml` selects with this machine's choices (B2:
 //!    variables, paused targets, persona overrides, per-target install modes);
-//! 3. `resolve` turns one ready landing into what an adapter renders: the root must be one
-//!    this machine approved, the instance is detected with its probed version, a non-empty
-//!    shadowing file pauses it (B5), the install mode comes from the adapter host (B6), and the
-//!    five resource lists come from `compose::resolve` (B1).
+//! 3. `resolve` turns one ready landing into what an adapter renders: the instance is
+//!    detected with its probed version, a non-empty shadowing file pauses it (B5), the install
+//!    mode comes from the adapter host (B6), and the five resource lists come from
+//!    `compose::resolve` (B1). Whether this machine approved the landing is the effective
+//!    ledger's business (C4): a landing it does not hold is a layout change for the caller.
+//! 4. `landings_at` does the same for any commit of `main` on an isolated export (C4 hooks).
 use super::{
     import_ops::instances_at,
-    state::{
-        active, checked, reviewed_head, trusted_staging, Active, Landing as Approval, Landings,
-        LocalChoice,
-    },
+    state::{active, checked, reviewed_head, trusted_staging, Active, LocalChoice, RepoState},
     ServiceEnv,
 };
 use crate::{
     v2::{
         adapter::{self, host::AdapterHost},
         compose::{self, Composition},
-        contract::{error::Code, Instance, RepoEntry, ResolvedTarget},
+        contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
         layout::single::{self, Expansion, Landing, Rules, Selection},
-        library::Reviewed,
+        library::{Library, Reviewed},
     },
     Result,
 };
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 /// The library this machine trusts, pinned to the approved commit.
@@ -173,7 +172,6 @@ pub(super) struct Resolved {
 
 pub(super) fn resolve(
     env: &ServiceEnv,
-    approved: &Approved,
     view: &Reviewed<'_>,
     expansion: &Expansion,
     id: &str,
@@ -183,17 +181,6 @@ pub(super) fn resolve(
         .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
     let mut target = ready(landing)?;
     checked(env, &target.home)?;
-    let approval = Approval {
-        layout: target.layout.clone(),
-        id: target.id.clone(),
-        agent: target.agent.clone(),
-        home: target.home.clone(),
-    };
-    if !Landings::load(env, &approved.active.state)?.approves(&approval) {
-        return Err(Code::Blocked.err(
-            "the target's configuration root was never approved on this machine; import from it first",
-        ));
-    }
     let adapter = adapter::builtin(&target.agent)?;
     let instance = instances_at(env, adapter.as_ref(), &target.home)?
         .into_iter()
@@ -225,17 +212,63 @@ pub(super) fn resolve(
 /// not (for status views).
 pub(super) fn resolve_all(
     env: &ServiceEnv,
-    approved: &Approved,
     view: &Reviewed<'_>,
     expansion: &Expansion,
 ) -> (Vec<Resolved>, Vec<(String, crate::Error)>) {
     let mut ok = Vec::new();
     let mut failed = Vec::new();
     for landing in &expansion.landings {
-        match resolve(env, approved, view, expansion, &landing.id) {
+        match resolve(env, view, expansion, &landing.id) {
             Ok(r) => ok.push(r),
             Err(e) => failed.push((landing.id.clone(), e)),
         }
     }
     (ok, failed)
+}
+
+/// Every landing of this machine at `commit` of `main` (C4 `Hooks::landings`): the commit is
+/// exported into a private scratch directory, opened as B1's `Reviewed` with that commit's
+/// inventory, expanded with this machine's current choices and composed. Worktree-backed
+/// sources are then pointed at the active worktree, where agents read them once the round has
+/// switched to that commit. A landing that does not resolve here (paused, agent missing,
+/// shadowed) is left out, which C4 treats as a layout change.
+pub(super) fn landings_at(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    state: &RepoState,
+    selection: &Selection,
+    commit: &str,
+) -> Result<Vec<(Instance, ResolvedTarget)>> {
+    let staging = trusted_staging(env, state);
+    let entries = staging.approved_entries(commit)?;
+    let export = staging.export(lock, commit)?;
+    let library = Library::open(export.path())?;
+    if library.repo_id() != state.repo_id {
+        return Err(Code::RepoMismatch.err("that commit holds a different library"));
+    }
+    let view = library.reviewed(&entries)?;
+    let expansion = single::expand(&view, env.home(), selection, &rules())?;
+    let (resolved, _) = resolve_all(env, &view, &expansion);
+    Ok(resolved
+        .into_iter()
+        .map(|r| {
+            let target = rebase(r.target, export.path(), &state.repo);
+            (r.instance, target)
+        })
+        .collect())
+}
+
+/// Paths under the export, moved to the same place in the active worktree.
+fn rebase(mut target: ResolvedTarget, from: &Path, to: &Path) -> ResolvedTarget {
+    let moved = |p: &Path| match p.strip_prefix(from) {
+        Ok(rest) => to.join(rest),
+        Err(_) => p.to_path_buf(),
+    };
+    for n in &mut target.on_demand {
+        n.path = moved(&n.path);
+    }
+    for s in &mut target.skills {
+        s.source = moved(&s.source);
+    }
+    target
 }

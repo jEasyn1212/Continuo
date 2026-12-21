@@ -369,6 +369,7 @@ impl<'a> Lib<'a> {
                     id: d.note.clone(),
                     layer: Layer::Common,
                     path: self.d.active.join(format!("notes/{}.md", d.note)),
+                    paths: Vec::new(),
                     when: d.when.clone().unwrap_or_default(),
                     title: d.note.clone(),
                     body: Self::body(&text),

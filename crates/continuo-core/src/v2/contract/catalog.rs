@@ -320,7 +320,9 @@ fn build() -> Vec<Operation> {
         op("sync.held", "C4", RA, Never,
             "List frozen changes awaiting confirmation, from the effective version to the latest candidate",
             none()),
-        op("sync.decide", "C4", WA, Risk,
+        // Accepting a frozen change always asks, even when it carries no high-risk effect
+        // (ask-first and `off` entries); C4's `Prepared::confirm` is `Always` for it (D1).
+        op("sync.decide", "C4", WA, Always,
             "Accept, defer or revoke one frozen change",
             schema(&[("item", string()), ("decision", one_of(&["accept", "defer", "revoke"])), ("plan", sha256())], &["item", "decision"])),
         op("sync.undo_apply", "C4", WA, Risk,

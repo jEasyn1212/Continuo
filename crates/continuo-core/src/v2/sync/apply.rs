@@ -113,6 +113,7 @@ impl Engine<'_> {
                 before: node_sha256(&ledger_change.before),
                 after: node_sha256(&ledger_change.after),
             },
+            record: p.record.clone(),
         };
         self.writer.begin_switch(self.lock, &switch)?;
         self.fault("native")?;

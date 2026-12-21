@@ -46,6 +46,15 @@ use std::{
 const MAX_BLOB: u64 = 50 * 1024 * 1024;
 const MAIN: &str = "refs/heads/main";
 
+/// An isolated export of one commit (`Staging::export`), removed on drop.
+pub struct Export(Scratch);
+
+impl Export {
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Staging {
     dir: PathBuf,
@@ -797,6 +806,18 @@ impl Staging {
         export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
         crate::format_v1::validate(base.path(), Some(local))?;
         Ok(())
+    }
+
+    /// `commit`'s tree exported into a private scratch directory under the Git state, never
+    /// the active worktree (D1: C4 resolves every landing of a commit on it). The directory
+    /// is removed when the export is dropped.
+    pub fn export(&self, lock: &TxLock, commit: &str) -> Result<Export> {
+        self.check_lock(lock)?;
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let base = self.scratch(lock)?;
+        export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
+        Ok(Export(base))
     }
 
     /// Is `worktree` a linked worktree of this staging repository?

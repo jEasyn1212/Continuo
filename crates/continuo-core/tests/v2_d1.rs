@@ -209,9 +209,16 @@ fn d1_registers_the_batch_two_operations() {
     ] {
         assert!(Service::implemented(method), "{method}");
     }
-    // N1 (docs/m1-interfaces.md §6): no grant may be released before C4 freezes executable
-    // changes in the active tree.
-    assert!(!Service::implemented("secret.grant"));
+    // N1 (docs/m1-interfaces.md §6) is closed by C4: library code a connection loads indirectly
+    // freezes the connection and its credential until confirmed, so grants are registered.
+    for method in [
+        "secret.grant",
+        "sync.held",
+        "sync.decide",
+        "sync.undo_apply",
+    ] {
+        assert!(Service::implemented(method), "{method}");
+    }
 }
 
 #[test]
@@ -306,17 +313,17 @@ fn a_hand_edit_is_resolved_only_with_local_confirmation() {
 }
 
 #[test]
-fn secret_grants_wait_for_c4_and_device_reads_reach_their_package() {
+fn secret_grants_reach_c3_and_device_reads_reach_their_package() {
     let lab = Lab::new();
     lab.imported();
-    // Until C4 lands, even a confirming local caller gets `not_implemented` and nothing moves.
-    let e = lab
-        .confirmed(
-            "secret.grant",
-            json!({"id": "paper", "target": "claude-code"}),
-        )
-        .unwrap_err();
-    assert_eq!(e.code, "not_implemented", "{e}");
+    let params = json!({"id": "paper", "target": "claude-code"});
+    // A grant is always confirmed on this machine; a batch caller cannot give it ...
+    let e = lab.batch("secret.grant", params.clone()).unwrap_err();
+    assert_eq!(e.code, "needs_local_confirmation", "{e}");
+    // ... and a confirming caller reaches C3 (there is no such secret here).
+    let e = lab.confirmed("secret.grant", params).unwrap_err();
+    assert_ne!(e.code, "not_implemented", "{e}");
+    assert_ne!(e.code, "needs_local_confirmation", "{e}");
     let e = lab.batch("device.list", json!({}));
     if let Err(e) = e {
         assert_ne!(e.code, "not_implemented", "{e}");

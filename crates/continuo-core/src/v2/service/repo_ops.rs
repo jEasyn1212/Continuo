@@ -352,5 +352,13 @@ pub(super) fn sync_commit(
             pushed: false,
         }
     };
-    Ok(serde_json::to_value(result)?)
+    // C4: the published `main` is applied on this machine by tiers. Only plain text moves;
+    // everything else is frozen for `sync.held`. A failed round never undoes the push.
+    let mut value = serde_json::to_value(&result)?;
+    match super::effective_ops::round(ctx.env, &tx.lock, &result.head) {
+        Ok(Some(report)) => value["apply"] = report,
+        Ok(None) => {}
+        Err(e) => value["apply"] = json!({ "error": e }),
+    }
+    Ok(value)
 }

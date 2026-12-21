@@ -3,10 +3,9 @@ use super::{
     repo_ops::{downcast, text},
     state::{
         active, check_commit_identity, checked, expand_path, local_toml, pending_import,
-        trusted_staging, write_private, Active, Landing, Landings, Pending, PendingImport,
-        RepoState, DEFAULT_LAYOUT,
+        trusted_staging, write_private, Active, Pending, PendingImport, RepoState, DEFAULT_LAYOUT,
     },
-    Ctx, Prepared, ServiceEnv, Tx,
+    targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -382,7 +381,9 @@ fn at_stage(mut error: Error, stage: &str, commit: &str) -> Error {
 /// Approve the root the new layout's target resolves to, then record the layout in
 /// `local.toml`. Validated on the isolated commit tree first. The target must resolve to the
 /// root the import read; otherwise nothing is approved, `local.toml` is not written and the
-/// machine stays paused.
+/// machine stays paused. The approval is the landing's identity in the effective ledger (C4)
+/// with no entries yet: the import read that root, so applying to it is not a layout change,
+/// while every entry still moves only through `local.apply` or a sync round.
 fn finish_local(
     ctx: &Ctx,
     tx: &Tx,
@@ -400,15 +401,62 @@ fn finish_local(
             "the layout's target is not the configuration root this import read; local.toml is not written",
         ));
     }
-    let mut landings = Landings::load(ctx.env, &plan.state)?;
-    landings.approve(Landing {
-        layout: target.layout,
-        id: target.id,
-        agent: target.agent,
-        home: target.home,
-    });
-    landings.save(ctx.env)?;
+    let selection = single::Selection::from_local(&crate::format_v1::parse("local.toml", &text)?)?;
+    approve_root(ctx, tx, &selection, commit, &target.id)?;
     write_private(ctx.env, &ctx.env.paths().local_toml(), &text)
+}
+
+/// Record `id`'s landing identity in the effective ledger unless the ledger already holds that
+/// target. A landing that does not resolve here (agent not found) is left unapproved; applying
+/// it then needs a local confirmation.
+fn approve_root(
+    ctx: &Ctx,
+    tx: &Tx,
+    selection: &single::Selection,
+    commit: &str,
+    id: &str,
+) -> Result<()> {
+    use crate::v2::{
+        contract::Changeset,
+        effective::{Landing, Ledger},
+        writer::Writer,
+    };
+    let state = &active(ctx.env)?.state;
+    let Some((instance, mut shape)) =
+        targets::landings_at(ctx.env, &tx.lock, state, selection, commit)?
+            .into_iter()
+            .find(|(_, t)| t.id == id)
+    else {
+        return Ok(());
+    };
+    let paths = ctx.env.paths();
+    let writer = Writer::new(paths);
+    let loaded = Ledger::load(paths, &writer)?;
+    if loaded.ledger.landings.contains_key(id) {
+        return Ok(());
+    }
+    shape.always.clear();
+    shape.on_demand.clear();
+    shape.skills.clear();
+    shape.mcp.clear();
+    let mut next = loaded.ledger.clone();
+    next.landings.insert(
+        id.to_owned(),
+        Landing {
+            instance,
+            target: shape,
+            commits: Default::default(),
+            bound: Default::default(),
+        },
+    );
+    writer.apply(
+        &tx.lock,
+        &Changeset {
+            changes: vec![next.change(paths, &loaded.node)?],
+            reverts: None,
+        },
+    )?;
+    Ok(())
 }
 
 pub(super) fn commit_commit(
