@@ -583,7 +583,7 @@ sequenceDiagram
 | C3 审查 4、6、16（含复核 N1） | 本机提供 `Host::programs` 可信程序映射。C4 在切换前冻结受影响的连接及脚本，调用 `inspect`，回滚走 `grants::rollback_plan`。N1：用 `sh -c`、`python -m`、`node .`、`PYTHONPATH` 等间接加载的库内代码不受放行绑定（反例见 C2/C3 复核报告 N1） | D1、C4。收口条件：D1 注册 `secret.grant` 之前，必须有 C4 冻结活动树里的可执行变化，或对带不透明参数/环境变量的 stdio 连接保守处理（把所在技能目录整体纳入 `touch`）。在此之前 `secret.grant` 不在服务和 CLI 注册（D1 已撤下，任何调用者都得到 `not_implemented`）。`local.rollback` 已改走 `grants::rollback_plan`；`Host::programs` 暂为空 |
 | C2/C3 复核 N2 | `publish/transaction.rs` 的 `complete()`：`Cleanup::finish` 报错时在 `pending.take()` 之前返回，`reconcile` 每次重报同样的错，所有敏感操作一直停在「sensitive operation paused」，而密文其实已发布。改成把 `finish` 的错误当作「未清理」，照常结束事务并返回 `external_change` 附原因 | C2/C3 后续（`m1-c23-fixes` 修好后再合进集成分支） |
 | C2/C3 复核 N3 | `cwd` 绑定时按库根解析，写进原生配置却保留相对路径（实测 `"cwd":"skills/tool"`），运行时相对 agent 进程目录解析，审核看到的和实际运行目录不一致。改成写入解析后的绝对 `cwd`（原生配置只在本机），或拒绝相对 `cwd` | 同上 |
-| C2/C3 复核 N4 | 带密钥的 HTTP 只接受 HTTPS，本机回环 `http://127.0.0.1` 的 MCP 也不能放行。是否给回环开例外由负责人决定，决定前保持现状 | 负责人决定 |
+| C2/C3 复核 N4 | 带密钥的 HTTP 原先只接受 HTTPS，本机回环 `http://127.0.0.1` 的 MCP 也不能放行。负责人已定：除 HTTPS 外只放开字面 `127.0.0.1` 和 `::1`，不含 `localhost` 等名字 | 已定，随 C2/C3 后续（N2、N3）一起在 `m1-c23-fixes` 上改好后再合 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
