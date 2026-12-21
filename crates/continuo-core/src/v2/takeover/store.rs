@@ -30,7 +30,7 @@ const STATE_LIMIT: u64 = 16 * 1024 * 1024;
 const BACKUP_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub fn root(paths: &LocalPaths) -> PathBuf {
-    paths.state().join("takeover")
+    paths.takeover_state()
 }
 
 fn state_file(paths: &LocalPaths) -> PathBuf {

@@ -475,6 +475,8 @@ impl Takeover<'_> {
         let switch = Switch {
             id: switch_id.clone(),
             kind: "local.takeover".into(),
+            // Not a C4 apply record: `local.rollback` leaves takeovers to `local.takeover_revert`.
+            record: None,
             plan: computed.preview.plan.clone(),
             worktree: self.worktree.to_path_buf(),
             from: computed.worktree_before.clone(),
@@ -1130,6 +1132,7 @@ impl Takeover<'_> {
         let switch = Switch {
             id: switch_id.clone(),
             kind: "local.takeover_revert".into(),
+            record: None,
             plan: proof.binding().to_owned(),
             worktree: self.worktree.to_path_buf(),
             from: current_head.clone(),

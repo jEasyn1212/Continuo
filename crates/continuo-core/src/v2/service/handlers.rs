@@ -6,7 +6,7 @@
 //! until C4 freezes executable changes in the active tree (docs/m1-interfaces.md §6, N1).
 use super::{
     batch_ops, drift_ops, effective_ops, import_ops, library_ops, native_ops, repo_ops,
-    state::read_state, sync_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
+    state::read_state, sync_ops, takeover_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -102,6 +102,15 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         "local.reclaim" => Handler::Mutate {
             prepare: drift_ops::reclaim_prepare,
             commit: drift_ops::reclaim_commit,
+        },
+        "local.takeover_preview" => Handler::Read(takeover_ops::preview),
+        "local.takeover" => Handler::Mutate {
+            prepare: takeover_ops::takeover_prepare,
+            commit: takeover_ops::takeover_commit,
+        },
+        "local.takeover_revert" => Handler::Mutate {
+            prepare: takeover_ops::revert_prepare,
+            commit: takeover_ops::revert_commit,
         },
         // N1 is closed by C4: a connection that loads library code indirectly is frozen
         // whenever that code changes, until this machine confirms (docs/m1-interfaces.md §6).

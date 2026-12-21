@@ -86,7 +86,12 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         let reviews = inputs.with(ctx, &lock, |d| d.inspect(&target.id))?;
         rows.push(json!({"target": target.id, "agent": target.agent, "regions": reviews}));
     }
-    Ok(json!({"targets": rows, "unavailable": inputs.unavailable}))
+    let mut out = json!({"targets": rows, "unavailable": inputs.unavailable});
+    // C5: legacy write-back since a takeover is reported (and pauses its landings) here too.
+    if let Some(report) = super::takeover_ops::writeback(ctx.env, &lock)? {
+        out["takeover"] = report;
+    }
+    Ok(out)
 }
 
 struct ReclaimPlan {

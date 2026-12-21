@@ -216,6 +216,9 @@ fn d1_registers_the_batch_two_operations() {
         "sync.held",
         "sync.decide",
         "sync.undo_apply",
+        "local.takeover_preview",
+        "local.takeover",
+        "local.takeover_revert",
     ] {
         assert!(Service::implemented(method), "{method}");
     }

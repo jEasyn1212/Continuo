@@ -41,7 +41,6 @@ use std::{
 use tempfile::TempDir;
 
 const NOW: u64 = 1_800_000_000;
-const CODEX_MANIFEST: &str = include_str!("../src/v2/adapter/first_party/codex/manifest.toml");
 
 const COMMON_NOTE_ID: &str = "labels";
 const COMMON_NOTE_MD: &str = "---\ntitle: Labels\n---\nKeep labels short and archival.\n";
@@ -595,8 +594,8 @@ impl ThreeAgentEnv {
         staging.checkout(&lock, &worktree, &commit).unwrap();
         drop(lock);
 
-        let mut host = AdapterHost::new(&home);
-        host.register_verified(CODEX_MANIFEST).unwrap();
+        // Codex is a built-in first-party adapter since D1.
+        let host = AdapterHost::new(&home);
 
         Self {
             _temp: temp,
@@ -737,6 +736,7 @@ impl ThreeAgentEnv {
             body: ON_DEMAND_COMMON_BODY.into(),
             path: self.worktree.join("notes/palette.md"),
             sha256: sha256_hex(ON_DEMAND_COMMON_MD.as_bytes()),
+            paths: Vec::new(),
         }
     }
 
@@ -749,6 +749,7 @@ impl ThreeAgentEnv {
             body: ON_DEMAND_WORK_BODY.into(),
             path: self.worktree.join("notes/captions.md"),
             sha256: sha256_hex(ON_DEMAND_WORK_MD.as_bytes()),
+            paths: Vec::new(),
         }
     }
 

@@ -23,6 +23,7 @@ mod native_ops;
 mod repo_ops;
 mod state;
 mod sync_ops;
+mod takeover_ops;
 mod targets;
 
 use super::{
@@ -321,9 +322,14 @@ fn with_local_input<T>(caller: &Caller, call: impl FnOnce() -> T) -> T {
 }
 
 /// Recover unfinished writer and Git transactions under the lock, before anything is
-/// re-planned. A package without state yet has nothing to recover.
+/// re-planned. A package without state yet has nothing to recover. An interrupted C5 takeover
+/// or revert goes first: C5 finishes or rolls back its own journal (running the writer's and
+/// C4's switch recovery itself) and only then restores legacy entries.
 fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     let paths = env.paths();
+    if paths.takeover_state().exists() {
+        takeover_ops::recover(env, lock)?;
+    }
     let writer = if paths.writer_state().exists() {
         Writer::new(paths).recover(lock)?
     } else {

@@ -589,6 +589,8 @@ sequenceDiagram
 | C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 现在拒绝并返回 `external_change`，`next` 指向 `sync.undo_apply`（用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round`）。没有新变化的轮次不改清单，不受影响。要彻底解决，得让写入器和 C3 的 `rollback_plan` 跳过清单节点，再把这次 apply 改过的落点重新套到当前清单上。A3、C3 维护方 |
 | C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 真实 HOME 一般是物理路径，不受影响。测试用物理路径（`v2_c4_wiring`）。要修的话，`ServiceEnv` 或写入器统一规范化路径。A3、B3 维护方 |
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 偏保守：下一轮 C4 可能把这些连接再冻结一次，等本机确认后补齐。C4 维护方 |
+| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 未做。要在宿主加一个只读的 Codex 安装探测，规则与 Hermes 一样：不查 PATH，不执行清单或数据仓给出的命令。B3、B5 维护方，C5 验收前 |
+| C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | Codex 探测补上后，在 `v2_c4_wiring` 补一条服务层的完整流程 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -958,7 +960,7 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
 - App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。对话框和确认界面归 D2。
-- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。仍返回 `not_implemented` 的有：`sync.status`、`sync.check`、`sync.resolve`（C1），`library.*` 读写（B1），`local.takeover*`（C5），以及 M2/M3 的 `adapter.*`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
+- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。仍返回 `not_implemented` 的有：`sync.status`、`sync.check`、`sync.resolve`（C1），`library.*` 读写（B1），以及 M2/M3 的 `adapter.*`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
 
 ### 12.7 C4 接线（生效清单进服务）
 
@@ -993,3 +995,33 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
   - `v2_smoke::secret_grant_and_held_through_the_binary`：真实二进制下，批处理得到 `needs_local_confirmation`，控制终端能走到 C3，`programs.toml` 格式错误时直接返回 `invalid_format_v1`，不弹确认；另测 `held`、`undo`。
   - `v2_smoke::effects_need_local_confirmation_and_apply_once_confirmed`：动态命令在批处理里得到 `needs_local_confirmation`，终端拒绝时不写入，确认后写入并记入清单，之后能回滚。
   - `v2_service`、`v2_d1`、`v2_contract` 改成新的预期：效果要确认而不是被挡；导入中断的障碍物改放在清单的位置；`sync.decide` 列入 `Always`；`secret.grant` 等已注册。
+
+### 12.8 C5 接管接线（`m1-c5-takeover` a5b0851）
+
+C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进服务。每次调用都用本机可信状态新建一个协调器：staging、写入器、内置适配器宿主、活动工作树，再加一个 `ServiceHooks`。
+
+- **`Hooks`**：
+  - `commit` 和 `layout` 取自 `targets::Approved`，也就是已批准的 `main` 和本机选中的布局；活动树有未审核的改动时直接拒绝。
+  - `landings` 与 C4 共用 `targets::landings_at`，从该提交的隔离导出里解析落点。
+  - `legacy` 固定为五个只能手动的旧入口（`ManualOnlyLegacy`）：Continuo 不停止、不修改、也不宣称禁用任何旧工具。
+  - `drivers` 读 `local.toml` 的合并驱动映射。
+  - `commit` 和 `layout` 只在 C5 要用时才读。这样中断后工作树不在 `main` 上时，恢复和写回检测仍然能跑。
+- **三个操作**：
+
+  | 操作 | 种类 | 说明 |
+  |---|---|---|
+  | `local.takeover_preview` | 读 | 单页预览：落点、资源、链接、所有权、旧入口、合并驱动、手动步骤，以及要确认的 `plan`；被挡住时列出 `blockers` |
+  | `local.takeover` | 变更，`Always` | prepare 重新预览，要求 `ready`，并要求 `plan` 等于预览的绑定摘要，否则返回 `plan_changed`。确认后 commit 调 `execute`，C5 在锁内再核一遍证明 |
+  | `local.takeover_revert` | 变更，`Always` | prepare 调 `preview_revert(batch)`。接管后有外部改动时返回 `external_change` 并列出路径，什么都不覆盖。确认后 commit 调 `revert` |
+
+  MCP、Web、后台和批处理 CLI 只会得到 `needs_local_confirmation`。CLI 走 `continuo call local.takeover_preview` 等命令。
+- **恢复**：服务的锁内恢复（`service::recover`）在跑写入器恢复之前先看 `state/takeover/state.json`。有未完成的接管或退回日志时，交给 `Takeover::recover`：它自己调写入器恢复和 C4 的切换恢复，再处理旧入口。没有这类日志时不调用它，所以写入器原有的恢复报告不会丢。
+- **写回检测**：`sync.run`（推送之后、C4 轮次之前）和 `local.status` 在有活跃接管批次时调 `detect_writeback`，结果放在 `takeover` 字段。检测到旧标记会报警，并暂停受影响的落点（C4 的 `Status.paused`）。
+- **其他改动**：
+  - `LocalPaths::takeover_state()` 返回 `state/takeover`，`store::root` 改用它。
+  - 第一方注册表在 D1 已经内置 `codex`，`v2_c5` 不再另外 `register_verified`。C5 测试里的 `ResolvedOnDemand` 补上 D1 加的 `paths`。
+  - C5 的两个 `Switch` 写 `record: None`。`local.rollback` 认出接管和退回的回执：指定这类回执时拒绝，并指向 `local.takeover_revert`；不指定回执时跳过它们。
+- **验证**：
+  - `v2_c5`：接管、退回、中断恢复、写回检测的完整流程，7 项，直接驱动协调器。
+  - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没有，只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
+- **限制**：宿主只探测 Hermes 的版本（`version_probe::hermes`），没有 Codex 的探测。Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读，真实机器上的接管会停在 `adapter_read_only`（§6）。

@@ -8,7 +8,7 @@
 //! transaction; a target with frozen or pinned entries is decided through `sync.decide`, never
 //! overwritten here; and a C4 round's receipt is undone with `sync.undo_apply`.
 use super::{
-    effective_ops,
+    effective_ops::{self, SwitchOwner},
     import_ops::check_scope,
     repo_ops::{downcast, text},
     state::{active, trusted_staging},
@@ -463,8 +463,14 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                     return Err(Code::NotFound
                         .err("that receipt is Continuo's own bookkeeping, not an agent's files"));
                 }
-                if let Some(record) = effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
-                    return undo_round(ctx, &record);
+                match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
+                    Some(SwitchOwner::Round(record)) => return undo_round(ctx, &record),
+                    Some(SwitchOwner::Takeover) => {
+                        return Err(Code::NotFound.err(
+                            "that receipt is a takeover; revert the whole batch with local.takeover_revert",
+                        ))
+                    }
+                    None => {}
                 }
             }
             if let Some(t) = target {
@@ -489,8 +495,10 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             let mut chosen = None;
             for r in candidates(&receipts, &repo, &config) {
                 match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
+                    // A takeover is reverted as a whole batch, never one receipt at a time.
+                    Some(SwitchOwner::Takeover) => {}
                     // The newest live C4 record for this target is undone as a record.
-                    Some(record) => {
+                    Some(SwitchOwner::Round(record)) => {
                         let live = ledger.record(&record).is_some_and(|rec| {
                             rec.kind != RecordKind::Undo
                                 && rec.undo.is_none()

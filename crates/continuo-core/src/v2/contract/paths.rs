@@ -73,6 +73,11 @@ impl LocalPaths {
         self.state().join("import")
     }
 
+    /// Permanent takeover backups, takeover state and its journal (C5 only).
+    pub fn takeover_state(&self) -> PathBuf {
+        self.state().join("takeover")
+    }
+
     /// The single local transaction lock shared by App, CLI, Web and background runs.
     pub fn lock_file(&self) -> PathBuf {
         self.state().join("transaction.lock")

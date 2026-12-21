@@ -325,16 +325,30 @@ pub(super) fn undo_commit(
     })
 }
 
-/// The C4 apply record a writer receipt belongs to: the round whose switch wrote exactly that
-/// change set. `None` for every receipt C4 did not write.
-pub(super) fn record_of_receipt(env: &ServiceEnv, changeset: &str) -> Result<Option<String>> {
+/// Who wrote a writer receipt through a switch.
+pub(super) enum SwitchOwner {
+    /// A C4 round, decision or undo; the apply record (empty when the round recorded none).
+    Round(String),
+    /// A C5 takeover or its revert: only `local.takeover_revert` undoes it.
+    Takeover,
+}
+
+/// The switch that wrote exactly that change set. `None` for receipts no switch wrote (an
+/// ordinary `local.apply`, a reclaim, an encryption cleanup).
+pub(super) fn record_of_receipt(env: &ServiceEnv, changeset: &str) -> Result<Option<SwitchOwner>> {
     let writer = Writer::new(env.paths());
     Ok(writer
         .switch_receipts()?
         .into_iter()
         .rev()
         .find(|r| r.switch.changeset == changeset)
-        .map(|r| r.switch.record.unwrap_or_default()))
+        .map(|r| {
+            if r.switch.kind.starts_with("local.takeover") {
+                SwitchOwner::Takeover
+            } else {
+                SwitchOwner::Round(r.switch.record.unwrap_or_default())
+            }
+        }))
 }
 
 /// The live ledger, for interfaces that check what C4 holds (local.apply, local.plan).

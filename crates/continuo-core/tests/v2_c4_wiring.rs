@@ -1,7 +1,8 @@
 //! C4 wiring (D1): `local.apply` records its landing in the effective ledger, `sync.run` runs a
 //! C4 round on what it published, frozen entries are listed by `sync.held` and decided by
 //! `sync.decide` (always on this machine), `local.rollback` sends a C4 round's receipt to
-//! `sync.undo_apply`, and `secret.grant` reads this machine's trusted programs.
+//! `sync.undo_apply`, and `secret.grant` reads this machine's trusted programs. C5's three
+//! takeover operations go through the same pipeline (always confirmed on this machine).
 //!
 //! Every test uses a temporary HOME with a fictional Claude Code configuration and a 0.7
 //! sentinel that must stay untouched.
@@ -394,5 +395,121 @@ fn secret_grant_reads_trusted_programs_from_this_machine_only() {
     // Background callers never get there.
     let e = lab.fail("secret.grant", grant, "needs_local_confirmation");
     assert!(e.details.is_some());
+    lab.sentinel_intact();
+}
+
+/// C5 through the service: the preview is one page that names what blocks it, a takeover and a
+/// revert are always confirmed on this machine, and nothing is written while it is blocked.
+/// (The full takeover and revert run in `v2_c5` against the engine; on a real machine the
+/// service cannot reach `ready` yet because the host has no Codex version probe, see §6.)
+#[test]
+fn takeover_is_previewed_on_one_page_and_only_confirmed_locally() {
+    let lab = Lab::new();
+    lab.imported();
+    // Codex and Hermes notes come in through ordinary imports.
+    for (agent, dir, file, text) in [
+        (
+            "codex",
+            ".codex",
+            "AGENTS.md",
+            "# Codex rules\n\nSmall diffs.\n",
+        ),
+        ("hermes", ".hermes", "SOUL.md", "# Soul\n\nBe calm.\n"),
+    ] {
+        fs::create_dir_all(lab.home.join(dir)).unwrap();
+        fs::write(lab.home.join(dir).join(file), text).unwrap();
+        let root = format!("~/{dir}");
+        let preview = lab.ok("import.preview", json!({"agent": agent, "root": root}));
+        lab.ok(
+            "import.commit",
+            json!({"agent": agent, "root": root, "preview": preview["digest"]}),
+        );
+    }
+    let kinds = |v: &Value| -> Vec<(String, String)> {
+        v["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["kind"].as_str().unwrap().to_owned(),
+                    b["detail"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    };
+    // The layout lands on Claude Code only: the other two agents are missing.
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], false, "{preview}");
+    assert_eq!(preview["plan"], "", "{preview}");
+    let blockers = kinds(&preview);
+    assert!(
+        blockers
+            .iter()
+            .filter(|(k, _)| k == "missing_required_resource")
+            .count()
+            == 2,
+        "{blockers:?}"
+    );
+    assert_eq!(preview["legacy_entries"].as_array().unwrap().len(), 5);
+    assert!(
+        !lab.config().join("state/takeover").exists(),
+        "a preview writes nothing"
+    );
+
+    // A reviewed layout adds both landings; Hermes has a version this machine can verify,
+    // Codex does not, so the whole batch stays in preview.
+    let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
+    let more = format!(
+        "{layout}\n[[targets]]\nid = \"codex\"\nagent = \"codex\"\nhome = \"~/.codex\"\n\n[[targets]]\nid = \"hermes\"\nagent = \"hermes\"\nhome = \"~/.hermes\"\n"
+    );
+    lab.reviewed_edit("layouts/default.toml", more.as_bytes());
+    fs::create_dir_all(lab.home.join(".hermes/hermes-agent")).unwrap();
+    fs::write(lab.home.join(".hermes/hermes-agent/VERSION"), b"0.22.5\n").unwrap();
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], false, "{preview}");
+    let blockers = kinds(&preview);
+    assert_eq!(
+        blockers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["adapter_read_only"],
+        "{blockers:?}"
+    );
+    let targets: Vec<&str> = preview["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, ["claude-code", "codex", "hermes"]);
+
+    // Always local: batch and MCP callers are refused before anything is planned ...
+    lab.fail(
+        "local.takeover",
+        json!({"plan": "0".repeat(64)}),
+        "needs_local_confirmation",
+    );
+    let e = lab
+        .service
+        .call(
+            &Caller::mcp(Policy::FULL),
+            "local.takeover_revert",
+            json!({"batch": "nowhere"}),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "needs_local_confirmation");
+    // ... and a confirming caller is never asked to confirm a blocked batch.
+    let (result, shown) = lab.confirmed("local.takeover", json!({"plan": "0".repeat(64)}));
+    let e = result.unwrap_err();
+    assert_eq!(e.code, "blocked", "{e}");
+    assert!(e.details.unwrap()["blockers"].is_array());
+    assert!(shown.is_empty());
+    let (result, shown) = lab.confirmed("local.takeover_revert", json!({"batch": "nowhere"}));
+    assert_eq!(result.unwrap_err().code, "not_found");
+    assert!(shown.is_empty());
+    // No takeover on this machine: status carries no write-back report, nothing was written.
+    let status = lab.ok("local.status", json!({}));
+    assert!(status.get("takeover").is_none(), "{status}");
+    assert_eq!(lab.claude_md().as_bytes(), ORIGINAL);
+    assert!(!lab.config().join("state/takeover").exists());
     lab.sentinel_intact();
 }

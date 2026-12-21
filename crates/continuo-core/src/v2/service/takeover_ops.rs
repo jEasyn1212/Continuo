@@ -1,0 +1,239 @@
+//! C5 operations (D1): `local.takeover_preview`, `local.takeover`, `local.takeover_revert`, and
+//! the two places the service runs takeover under its lock: recovery of an interrupted takeover
+//! or revert journal, and legacy write-back detection on the sync and status paths.
+//!
+//! Every call builds one `takeover::Takeover` over this machine's trusted state: the approved
+//! `main` and layout (`targets::Approved`, so an unreviewed worktree never reaches C5), the
+//! writer, the built-in adapter host, the active worktree, and `ServiceHooks` that resolve
+//! landings from an isolated export of the approved commit (`targets::landings_at`). Legacy
+//! entries are the five manual-only ones (`ManualOnlyLegacy`): Continuo never stops, edits or
+//! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
+//! preview's own binding; C5 checks the proof again under the lock before anything moves.
+use super::{
+    repo_ops::{downcast, text},
+    state::{active, trusted_staging, RepoState},
+    targets, Ctx, Prepared, ServiceEnv, Tx,
+};
+use crate::{
+    v2::{
+        adapter::host::AdapterHost,
+        contract::{error::Code, Confirmation, TxLock},
+        effective::exec,
+        layout::single::Selection,
+        takeover::{self, LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding},
+        writer::Writer,
+    },
+    Result,
+};
+use serde_json::{json, Value};
+
+/// What C5 asks of the integrator, answered from this machine's approved state.
+/// Commit and layout are read when C5 asks for them: recovery and write-back detection never
+/// need them, and must still run when an interruption left the worktree off `main`.
+struct ServiceHooks<'a> {
+    env: &'a ServiceEnv,
+    lock: &'a TxLock,
+    state: &'a RepoState,
+    selection: Option<Selection>,
+    local: Option<String>,
+}
+
+impl takeover::Hooks for ServiceHooks<'_> {
+    fn commit(&self) -> Result<String> {
+        Ok(targets::Approved::load(self.env)?.head)
+    }
+
+    fn layout(&self) -> Result<String> {
+        let approved = targets::Approved::load(self.env)?;
+        let view = approved.view()?;
+        Ok(approved.expansion(self.env, &view)?.layout)
+    }
+
+    fn landings(&self, commit: &str) -> Result<Vec<TakeoverLanding>> {
+        let Some(selection) = &self.selection else {
+            return Ok(Vec::new());
+        };
+        Ok(
+            targets::landings_at(self.env, self.lock, self.state, selection, commit)?
+                .into_iter()
+                .map(|(instance, target)| TakeoverLanding::ready(instance, target))
+                .collect(),
+        )
+    }
+
+    fn legacy(&self) -> &dyn LegacyController {
+        &ManualOnlyLegacy
+    }
+
+    fn drivers(&self) -> Result<Vec<exec::MergeDriver>> {
+        match &self.local {
+            Some(text) => exec::merge_drivers(text),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Run `f` with the takeover coordinator of this machine under `lock`.
+fn with_takeover<T>(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    f: impl FnOnce(&Takeover<'_>) -> Result<T>,
+) -> Result<T> {
+    let active = active(env)?;
+    let staging = trusted_staging(env, &active.state);
+    let writer = Writer::new(env.paths());
+    let host = AdapterHost::new(env.home());
+    let hooks = ServiceHooks {
+        env,
+        lock,
+        state: &active.state,
+        selection: active.local.as_ref().map(|l| l.selection.clone()),
+        local: active.local.as_ref().map(|l| l.text.clone()),
+    };
+    let takeover = Takeover {
+        paths: env.paths(),
+        guard: env.guard(),
+        staging: &staging,
+        writer: &writer,
+        host: &host,
+        worktree: &active.state.repo,
+        hooks: &hooks,
+        now: now(),
+    };
+    f(&takeover)
+}
+
+/// The service's lock during the second `prepare`, a short one of its own otherwise.
+fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Result<T> {
+    match ctx.lock {
+        Some(lock) => f(lock),
+        None => {
+            // A machine without a library has nothing to take over; taking the lock would
+            // create state for it.
+            active(ctx.env)?;
+            let own = ctx.env.lock()?;
+            f(&own)
+        }
+    }
+}
+
+/// `local.takeover_preview`: the single page to confirm, or what blocks it.
+pub(super) fn preview(ctx: &Ctx, _: &Value) -> Result<Value> {
+    locked(ctx, |lock| {
+        with_takeover(ctx.env, lock, |t| Ok(serde_json::to_value(t.preview()?)?))
+    })
+}
+
+/// The plan the person previewed; `execute` checks it against the proof again under the lock.
+struct Plan(String);
+
+pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let preview = locked(ctx, |lock| with_takeover(ctx.env, lock, |t| t.preview()))?;
+    if !preview.ready {
+        return Err(Code::Blocked
+            .err("the takeover preview is blocked; resolve every blocker and preview again")
+            .details(json!({"blockers": preview.blockers})));
+    }
+    let binding = preview
+        .binding
+        .clone()
+        .ok_or_else(|| Code::Blocked.err("the takeover preview has no binding to confirm"))?;
+    if text(params, "plan") != Some(preview.plan.as_str()) {
+        return Err(Code::PlanChanged
+            .err("the takeover changed since it was previewed; preview again")
+            .details(json!({"plan": preview.plan})));
+    }
+    Ok(Prepared {
+        binding,
+        effects: preview.effects,
+        summary: preview.summary,
+        state: Box::new(Plan(preview.plan)),
+    })
+}
+
+pub(super) fn takeover_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    prepared: Prepared,
+    confirmation: Option<Confirmation>,
+) -> Result<Value> {
+    let Plan(plan) = downcast(prepared)?;
+    let proof = confirmation.ok_or_else(|| {
+        Code::NeedsLocalConfirmation.err("a takeover is always confirmed locally")
+    })?;
+    with_takeover(ctx.env, &tx.lock, |t| {
+        Ok(serde_json::to_value(t.execute(&tx.lock, &plan, &proof)?)?)
+    })
+}
+
+struct Batch(String);
+
+pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let batch = text(params, "batch").unwrap_or_default().to_owned();
+    let preview = locked(ctx, |lock| {
+        with_takeover(ctx.env, lock, |t| t.preview_revert(&batch))
+    })?;
+    if !preview.ready {
+        return Err(Code::ExternalChange
+            .err("files changed since the takeover; nothing is overwritten, resolve them first")
+            .details(json!({
+                "batch": batch,
+                "paths": preview.external_conflicts,
+                "summary": preview.summary,
+            })));
+    }
+    let binding = preview
+        .binding
+        .clone()
+        .ok_or_else(|| Code::Blocked.err("the revert preview has no binding to confirm"))?;
+    Ok(Prepared {
+        binding,
+        effects: preview.effects,
+        summary: preview.summary,
+        state: Box::new(Batch(batch)),
+    })
+}
+
+pub(super) fn revert_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    prepared: Prepared,
+    confirmation: Option<Confirmation>,
+) -> Result<Value> {
+    let Batch(batch) = downcast(prepared)?;
+    let proof = confirmation
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("a revert is always confirmed locally"))?;
+    with_takeover(ctx.env, &tx.lock, |t| {
+        Ok(serde_json::to_value(t.revert(&tx.lock, &batch, &proof)?)?)
+    })
+}
+
+/// Startup recovery under the service's lock: an interrupted takeover or revert journal is
+/// finished or rolled back by C5 (which runs the writer's recovery itself) before anything else
+/// is planned. Nothing happens when no takeover journal is pending.
+pub(super) fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
+    if takeover::store::load_state(env.paths())?.pending.is_none() {
+        return Ok(None);
+    }
+    let outcome = with_takeover(env, lock, |t| t.recover(lock))?;
+    Ok(outcome.map(|o| serde_json::to_value(o)).transpose()?)
+}
+
+/// Legacy write-back after a takeover (sync and status paths): alerts and paused landings.
+/// `None` before any takeover on this machine.
+pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
+    if takeover::store::load_state(env.paths())?
+        .active_batch
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let report = with_takeover(env, lock, |t| t.detect_writeback(lock))?;
+    Ok(Some(serde_json::to_value(report)?))
+}
