@@ -155,6 +155,22 @@ fn rejects_broken_references_and_shapes_with_file_context() {
 }
 
 #[test]
+fn home_placeholder_and_crlf_note_are_portable() {
+    let tmp = sample();
+    let root = tmp.path();
+    let layout = "layouts/day.toml";
+    fs::write(
+        root.join(layout),
+        "[[targets]]\nid='desk'\nagent='demo'\nhome='${home}/desk'\n",
+    )
+    .unwrap();
+    fs::write(root.join("notes/test.md"), "---\r\nname: test\r\n---").unwrap();
+    assert!(validate(root, None).unwrap()["day"].contains("desk"));
+    replace(root, layout, "${home}/desk", "${home}/../escape");
+    rejects(root, LOCAL, layout, "home");
+}
+
+#[test]
 fn minimal_repository_needs_only_a_header_and_common_set() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
