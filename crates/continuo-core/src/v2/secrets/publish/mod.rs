@@ -32,6 +32,7 @@ use std::{
 
 mod model;
 mod restore;
+mod review;
 mod service;
 mod transaction;
 use model::*;
@@ -62,6 +63,10 @@ struct Draft {
 struct State {
     backend: Option<Backend>,
     approved: Option<Trust>,
+    #[serde(default)]
+    reviewed_at: Option<String>,
+    #[serde(default)]
+    issued: BTreeMap<String, String>,
     // A different remote list pauses publication, even if content also conflicts.
     hold: Option<String>,
     pending: Option<transaction::Attempt>,
@@ -365,6 +370,17 @@ impl<'a> Vault<'a> {
                     return Ok(());
                 }
             }
+        }
+        // Non-members cannot authorize a list yet. Only hold a candidate
+        // for confirmation once a pairing response actually names us.
+        if approved.is_none()
+            && !r.publishing
+            && self
+                .list(remote)?
+                .is_some_and(|l| !l.devices.iter().any(|d| d.id == self.repo.device))
+        {
+            envelope::check_wrapped(&self.bytes(remote, WRAP)?)?;
+            return Ok(());
         }
         if !r.publishing {
             let mut latest = Self::open(self.env)?;

@@ -60,9 +60,9 @@ pub(super) fn read(
             return Err(blocked());
         }
     }
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(MAX as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize + 1));
+    file.take(meta.len() + 1).read_to_end(&mut bytes)?;
+    if bytes.len() != meta.len() as usize {
         return Err(invalid());
     }
     Ok(Some(bytes))
@@ -154,13 +154,23 @@ fn keychain(_account: &str, _create: bool) -> Result<Identity> {
     Err(blocked())
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn keychain_error(code: i32) -> crate::Error {
+    crate::v2::contract::Code::Blocked.err(match code {
+        -25308 => "钥匙串需要用户交互，自动化已暂停。请在本机检查解锁和访问权限。",
+        -25293 => "钥匙串认证失败，请在本机核对访问权限。",
+        -25307 | -25294 => "未找到可用的默认钥匙串。",
+        _ => "无法访问设备钥匙串。",
+    })
+}
+
 #[cfg(target_os = "macos")]
 impl Store for security_framework::os::macos::keychain::SecKeychain {
     fn find(&self, account: &str) -> Result<Option<Identity>> {
         match self.find_generic_password("continuo-device", account) {
             Ok((password, _)) => identity(&password).map(Some),
             Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
-            Err(_) => Err(blocked()),
+            Err(e) => Err(keychain_error(e.code())),
         }
     }
     fn insert(&self, account: &str, key: &Identity) -> Result<()> {
@@ -169,7 +179,7 @@ impl Store for security_framework::os::macos::keychain::SecKeychain {
             account,
             key.to_string().expose_secret().as_bytes(),
         )
-        .map_err(|_| blocked())
+        .map_err(|e| keychain_error(e.code()))
     }
 }
 
@@ -179,12 +189,12 @@ fn keychain(account: &str, create: bool) -> Result<Identity> {
     use std::sync::Mutex;
     static SERIAL: Mutex<()> = Mutex::new(());
     let _held = SERIAL.lock().map_err(|_| blocked())?;
-    let _quiet = if SecKeychain::user_interaction_allowed().map_err(|_| blocked())? {
-        Some(SecKeychain::disable_user_interaction().map_err(|_| blocked())?)
+    let _quiet = if SecKeychain::user_interaction_allowed().map_err(|e| keychain_error(e.code()))? {
+        Some(SecKeychain::disable_user_interaction().map_err(|e| keychain_error(e.code()))?)
     } else {
         None
     };
-    let kc = SecKeychain::default().map_err(|_| blocked())?;
+    let kc = SecKeychain::default().map_err(|e| keychain_error(e.code()))?;
     access(&kc, account, create)
 }
 
@@ -245,4 +255,13 @@ mod tests {
             public
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn keychain_failures_are_distinct_and_never_include_raw_diagnostics() {
+    assert!(keychain_error(-25308).message.contains("交互"));
+    assert!(keychain_error(-25293).message.contains("认证失败"));
+    assert!(keychain_error(-25307).message.contains("默认钥匙串"));
+    assert_eq!(keychain_error(-42).message, "无法访问设备钥匙串。");
 }

@@ -11,13 +11,19 @@ pub(super) struct Attempt {
     public: Option<String>,
     after: BTreeMap<String, Option<RepoEntry>>,
     clear_drafts: bool,
+    #[serde(default)]
+    approved_id: Option<String>,
+    #[serde(default)]
+    cleanup: Option<encrypt::Cleanup>,
 }
 type Edits = BTreeMap<String, Option<Vec<u8>>>;
 
 impl Vault<'_> {
     pub(super) fn fresh(&self, lock: &TxLock, head: &str, joining: bool) -> Result<()> {
         self.current(lock)?;
-        if self.state.pending.is_some() || self.state.hold.is_some() {
+        if self.state.pending.is_some()
+            || (self.state.hold.is_some() && !(joining && self.state.approved.is_none()))
+        {
             return Err(blocked());
         }
         let incoming = self.s.fetch_incoming(lock, &Drafts::new(), &|r| {
@@ -46,6 +52,10 @@ impl Vault<'_> {
         let joining = matches!(p.method, "device.request" | "recovery.create")
             && self.state.approved.is_none();
         self.fresh(lock, head, joining)?;
+        if joining {
+            // Clear a legacy non-member pause only after a fresh verified fetch.
+            self.state.hold = None;
+        }
         let old = self.list(head)?;
         let key = self.key(lock, joining)?;
         let public = key.to_public().to_string();
@@ -123,7 +133,11 @@ impl Vault<'_> {
                         &p.kind,
                         &p.id,
                     )?;
-                    if Some(src.digest()) != p.source {
+                    if Some(src.digest()) != p.source
+                        || p.cleanup.as_ref().is_some_and(|c| {
+                            c.nodes != src.cleanup.nodes || c.checkout != src.cleanup.checkout
+                        })
+                    {
                         return Err(Code::ExternalChange.err("source changed during encryption"));
                     }
                     result["notice"] = json!(encrypt::preview(src.tracked.is_empty()));
@@ -142,7 +156,8 @@ impl Vault<'_> {
                         if id == "recovery-key"
                             || self.s.show(head, &path)?.map(|b| sha256_hex(&b)) != draft.base
                         {
-                            return Err(blocked());
+                            return Err(Code::Blocked
+                                .err(format!("草稿 {id} 的基线已变化，请重新核对后再发布")));
                         }
                         let data = envelope::decrypt(&draft.cipher, &key)?;
                         edits.insert(path, Some(envelope::encrypt(&data, &keys)?));
@@ -173,7 +188,14 @@ impl Vault<'_> {
                 }
                 let keys = list.keys()?;
                 for item in &manifest.files {
-                    let data = self.plaintext(head, item, recovery.as_ref().unwrap_or(&key))?;
+                    let data = self
+                        .plaintext(head, item, recovery.as_ref().unwrap_or(&key))
+                        .map_err(|_| {
+                            Code::Blocked.err(format!(
+                                "密文条目无法验证或解密，已停止重新加密 {}",
+                                item.path
+                            ))
+                        })?;
                     edits.insert(item.path.clone(), Some(envelope::encrypt(&data, &keys)?));
                 }
                 edits.insert(LIST.into(), Some(encode(&list)?));
@@ -257,6 +279,8 @@ impl Vault<'_> {
             public,
             after,
             clear_drafts: p.method == "secret.publish",
+            cleanup: p.cleanup.clone(),
+            approved_id: (p.method == "device.approve").then(|| p.id.clone()),
         });
         self.save(lock)?;
         let oid = match self.s.commit(lock, &change) {
@@ -310,14 +334,30 @@ impl Vault<'_> {
     }
     fn complete(&mut self, lock: &TxLock, oid: &str) -> Result<()> {
         self.verify_child(oid)?;
+        let cleaned = match self.state.pending.as_ref().and_then(|p| p.cleanup.as_ref()) {
+            Some(intent) => {
+                let root = &self.repo.repo;
+                let active = self.s.worktree_head(root)?;
+                let checkout = active
+                    .as_deref()
+                    .map(|id| encrypt::Cleanup::checkout(root, id))
+                    .transpose()?;
+                checkout.as_ref() == Some(&intent.checkout) && intent.finish(lock, root)?
+            }
+            None => true,
+        };
         let pending = self.state.pending.take().ok_or_else(blocked)?;
         if let Some(key) = pending.public {
-            self.state.approved = Some(self.trust(oid, &key)?);
+            self.remember(oid, &key, pending.approved_id.as_deref())?;
         }
         if pending.clear_drafts {
             self.state.drafts.clear();
         }
-        self.save(lock)
+        self.save(lock)?;
+        if !cleaned {
+            return Err(Code::ExternalChange.err("密文已发布，原文件已变化，保留本机明文待核对"));
+        }
+        Ok(())
     }
 
     /// C3 can repeat this after a dropped push response. Only the precise

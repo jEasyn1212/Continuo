@@ -46,6 +46,8 @@ use std::{
 mod compose;
 mod destination;
 mod ledger;
+mod private;
+mod program;
 mod publication;
 mod resolve;
 pub use ledger::rollback_plan;
@@ -64,6 +66,8 @@ fn pending() -> crate::Error {
 pub struct Host {
     pub adapters: AdapterHost,
     pub versions: BTreeMap<String, String>,
+    /// (expanded target, stdio command) -> absolute executable chosen by the local host.
+    pub programs: BTreeMap<(String, String), PathBuf>,
     /// (expanded target, secret ID) -> already provisioned native variable.
     pub variables: BTreeMap<(String, String), String>,
 }
@@ -72,6 +76,7 @@ impl Host {
         Self {
             adapters,
             versions: BTreeMap::new(),
+            programs: BTreeMap::new(),
             variables: BTreeMap::new(),
         }
     }
@@ -110,12 +115,13 @@ pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Resul
                 _ => Status::Pending,
             }
         }
+        Err(e) if Code::PlanChanged.is(&e) => return Ok(Status::Pending),
         Err(_) => {
             ledger.clear();
             Status::Pending
         }
     };
-    ledger.apply(env, lock, None)?;
+    ledger.apply(env, lock, private::Writes::default())?;
     Ok(status)
 }
 
@@ -220,12 +226,14 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         slot,
     } = *prepared.state.downcast::<Grant>().map_err(|_| pending())?;
     let route = &batch.routes[index];
+    batch.check_release(ctx.env).map_err(|_| pending())?;
     ledger.approve(route, slot)?;
-    let mut change = None;
+    let mut change = private::Writes::default();
     let status = if ledger.ready(route)? {
-        let (native, installed) = batch.materialize(&tx.lock, route).map_err(|_| pending())?;
+        let installed = batch
+            .materialize(&tx.lock, route, &mut change)
+            .map_err(|_| pending())?;
         ledger.installed(route, installed)?;
-        change = Some(native);
         Status::Granted
     } else {
         Status::Pending
