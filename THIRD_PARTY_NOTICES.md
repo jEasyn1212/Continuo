@@ -14,6 +14,8 @@ Native configuration parsing uses `toml` (MIT OR Apache-2.0); MCP merge-on-write
 
 Skill 包重构参考上述 CC Switch 固定版本的流程，没有复制源码。新增 ZIP（zip，MIT）、YAML（serde_yaml，MIT/Apache-2.0）和 URL（url，MIT/Apache-2.0）解析依赖；只读预览使用 react-markdown 与 remark-gfm（MIT）。版本及传递依赖见锁文件，打包保留本说明。
 
+Repository path checks use [ICU4X icu_normalizer](https://github.com/unicode-org/icu4x) 2.2.0 (Unicode-3.0) and its compiled normalization data. Retain the upstream Unicode license and copyright notice with distributions.
+
 ## Agent brand images
 
 Local files under `apps/desktop/src/assets/agent-logos` preserve the original image bytes from CC Switch commit `2db86e94da13365caae55bb08d09295e31500d21`: `src/icons/extracted/claude.svg` → `claude-code.svg`, `openai.svg` → `codex.svg`, and `hermes.png` → `hermes.png`. Source paths and SHA-256 hashes are recorded in `source.json`.

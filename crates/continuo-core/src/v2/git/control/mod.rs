@@ -12,7 +12,9 @@
 //! nor edited. Unix only, like the original.
 mod plumbing;
 
-pub(crate) use plumbing::{export_tree, ls_tree, read_blobs, safe_relative, Entry};
+pub(crate) use plumbing::{
+    export_entries, export_tree, ls_tree, project_paths, read_blobs, safe_relative, Entry,
+};
 
 use crate::{v2::contract::Code, Error, Result};
 use serde_json::json;

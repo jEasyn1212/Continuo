@@ -565,10 +565,13 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             for (key, value) in others {
                 choices.insert(
                     key.clone(),
-                    if value == "local" {
-                        Side::Local
-                    } else {
-                        Side::Remote
+                    match value.as_str() {
+                        Some("local") => Side::Local,
+                        Some("remote") => Side::Remote,
+                        _ => {
+                            return Err(Code::InvalidParams
+                                .err("others requires local or remote for every entry"))
+                        }
                     },
                 );
             }

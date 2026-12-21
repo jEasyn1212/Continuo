@@ -569,6 +569,8 @@ impl Engine<'_> {
         approved: &[(Instance, ResolvedTarget)],
         regions: &BTreeSet<(PathBuf, Option<String>)>,
         owned: &Ownership,
+        ledger: &Ledger,
+        moving: &BTreeSet<EntryKey>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
             native: Changeset::default(),
@@ -656,6 +658,15 @@ impl Engine<'_> {
         out.conflicts = outcome.conflicts;
         if let Some(merged) = outcome.merged {
             out.native = merged.changeset;
+            for p in &plans {
+                crate::v2::secrets::grants::preserve(
+                    ledger,
+                    &p.target_id,
+                    &p.plan,
+                    &mut out.native,
+                    |k| moving.contains(k),
+                )?;
+            }
         }
         Ok(out)
     }
@@ -1182,8 +1193,15 @@ impl Engine<'_> {
                     continue;
                 }
                 self.write_copies(copies.values().cloned().collect())?;
-                let rendered = self.render(&served, &approved_rendered, &regions, &owned)?;
                 let moving_keys: BTreeSet<EntryKey> = moving.keys().cloned().collect();
+                let rendered = self.render(
+                    &served,
+                    &approved_rendered,
+                    &regions,
+                    &owned,
+                    &l,
+                    &moving_keys,
+                )?;
                 let derived = self.derived(&rendered, &owned, &moving_keys);
                 if let Request::Round { .. } = request {
                     let mut added = false;
@@ -1334,6 +1352,7 @@ impl Engine<'_> {
         }
         let mut moved = Vec::new();
         for (k, target) in &moving {
+            next.released.remove(&k.to_string());
             let from = approved.get(k);
             let served_item = next
                 .landings
@@ -1473,6 +1492,17 @@ impl Engine<'_> {
                 _ => "update",
             };
             summary.push(format!("{state} {}", c.key));
+            fn mcp(item: Option<&Item>) -> Option<&crate::v2::contract::ResolvedMcp> {
+                match item {
+                    Some(Item::Mcp(m)) => Some(m),
+                    _ => None,
+                }
+            }
+            crate::v2::secrets::grants::describe(
+                &mut summary,
+                mcp(c.from.as_ref()),
+                mcp(c.to.as_ref()),
+            );
         }
         for path in &next
             .records

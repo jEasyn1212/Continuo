@@ -252,7 +252,11 @@ impl Staging {
             |e| {
                 // Path names and Git diagnostics from an untrusted tree can themselves
                 // contain credentials. Never forward them to a client.
-                if Code::RepoMismatch.is(&e) {
+                if Code::ScanRejected.is(&e)
+                    && e.details.as_ref().is_some_and(|d| d["reason"] == "non_nfc")
+                {
+                    e
+                } else if Code::RepoMismatch.is(&e) {
                     Code::RepoMismatch.err("library ID changed in history")
                 } else {
                     Code::ScanRejected.err("isolated history failed the publication checks")

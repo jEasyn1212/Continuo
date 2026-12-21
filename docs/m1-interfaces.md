@@ -596,7 +596,7 @@ sequenceDiagram
 | 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | C5，M1 退出前 |
 | 第二批审查 B L3 | 第三方技能不能经服务导入：`batch_ops` 的 `vendors` 固定为空，`discover` 把外部技能标成不可选，`vendor.update` 未实现。没有降级，但退出条件 ① 的「第三方快照」在服务层不可达 | B9、D1，M1 退出评审单列 |
 | 第二批审查 B L4 | `reclaim` 确认框和 `local.plan` 的效果带出整个目标的全部效果，并按落点重复 | 已落实（§12.9，随 M4） |
-| 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | C1；合并审查 A 修复时核对是否已一并覆盖 |
+| 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | C1（审查 A 的 L5 是 `sync.resolve` 的 `others` 校验，已在 `m1-review-a-fixes` 修，和这一条无关） |
 | 第二批审查 B L6 | Claude Code 不探测版本（清单 `>=1.0,<3.0`，没开 `require_version`），未知版本照样写；Hermes、Codex 已按「未知版本只读」 | B3/C5：补探测，或在 M1 写明例外 |
 | 第二批审查 B L7 | 接管后有外部改动时，`local.takeover_revert` 在预览阶段就返回 `external_change`，不记「退回未完成」，也没有引导；写入中途遇外改只靠 `v2_c5` 的故障钩子测 | C5 |
 | 第二批审查 B L8 | `MergeDriver::resolve`（`effective/exec.rs`）在命令不含 `${skill_dir:}` 时只核对程序本身（如 `/bin/sh`），不核对脚本参数 | C1、C4 |
@@ -1045,7 +1045,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 ### 12.9 第二批交叉审查 B 修订（75863ce → 本版）
 
-审查 B 列出合 main 前必须改的 M1–M6。本版改了 M1、M2、M4、M5、M6，每项都按报告里的复现写成了用例；M3 等负责人定确认方式，没动（§6）。L1–L9 记在 §6，其中 L4 随 M4 一起改了。
+审查 B 列出合 main 前必须改的 M1–M6。本版改了 M1、M2、M4、M5、M6，每项都按报告里的复现写成了用例；M3 等负责人定确认方式，没动（§6）。L1–L9 记在 §6，其中 L4 随 M4 一起改了。同一版合入了 Codex 的审查 A 修复 `m1-review-a-fixes`（fd4904a：审查 A 的 M1、M3、L2、L5、L6、L9）。合并时 `native_ops` 的冲突是这样解的：先按 C3 的 `grants::preserve` 保留已放行的连接，再用 M4 的 `moving_effects` 只统计会变的条目；CLI 的 `sync repair` 用法说明补上了 `normalize_paths`。
 
 - **M1 三家布局走得通**：
   - `import.batch_commit` 在同一个已确认的发布提交里，给本机所跟随的布局（还没选过就是 `default`）补上勾选的每个根对应的 `[[targets]]`。根要在 HOME 下，写成 `~/…`；同一 agent、根和原生配置已经绑定过就跳过；ID 用 agent 名，重名时加 `-2`、`-3`；原有文本、注释和顺序都保留（`layout::single::add_targets`）。

@@ -238,6 +238,62 @@ impl Rig {
         let head = self.commit(edits);
         self.s.push(&self.lock()).unwrap();
         self.s.checkout(&self.lock(), &self.root, &head).unwrap();
+        self.approve_connection();
+    }
+    // Model C4 approval for this fixture's synthetic adapter. The service test
+    // uses the built-in adapter and sync.decide.
+    fn approve_connection(&self) {
+        use continuo_core::v2::{
+            compose,
+            contract::{Changeset, Instance},
+            effective::{Landing, Ledger},
+            layout::single,
+        };
+        let paths = self.env().paths();
+        let writer = Writer::new(paths);
+        let mut loaded = Ledger::load(paths, &writer).unwrap();
+        let lib = Library::open(&self.root).unwrap();
+        let entries = self.s.approved_entries(&self.head()).unwrap();
+        let view = lib.reviewed(&entries).unwrap();
+        let selection = single::Selection {
+            layout: Some("work".into()),
+            ..Default::default()
+        };
+        let expansion =
+            single::expand(&view, self.env().home(), &selection, &Default::default()).unwrap();
+        let target = compose::resolve(
+            &view,
+            expansion.get("desk").unwrap().ready().unwrap().clone(),
+            None,
+            &expansion.vars,
+        )
+        .unwrap()
+        .target;
+        let instance = Instance {
+            agent: target.agent.clone(),
+            home: target.home.clone(),
+            native_profile: None,
+            version: None,
+            read_only: false,
+        };
+        loaded.ledger.landings.insert(
+            target.id.clone(),
+            Landing {
+                target,
+                instance,
+                commits: Default::default(),
+                bound: Default::default(),
+            },
+        );
+        writer
+            .apply(
+                &self.lock(),
+                &Changeset {
+                    changes: vec![loaded.ledger.change(paths, &loaded.node).unwrap()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
     }
     fn status(&self) -> Status {
         grants::with_host(Rc::new(self.host.clone()), || {
@@ -520,7 +576,10 @@ fn rollback_restores_only_handles_and_never_the_old_grant() {
         })
     };
     assert!(plan().is_err());
-    a.change(&[(MCP, &http("original"))]);
+    // Keep the effective ledger of this receipt while checking the inverse.
+    let head = a.commit(&[(MCP, &http("original"))]);
+    a.s.push(&a.lock()).unwrap();
+    a.s.checkout(&a.lock(), &a.root, &head).unwrap();
     let changes = plan().unwrap();
     Writer::new(a.env().paths())
         .apply(&a.lock(), &changes)
@@ -532,6 +591,7 @@ fn rollback_restores_only_handles_and_never_the_old_grant() {
     assert_eq!(server["url"], "https://original.invalid/mcp?lang=zh");
     assert_eq!(server["headers"]["Authorization"], "Bearer ${secret:paper}");
     clean(&native.to_string());
+    a.approve_connection();
     assert_eq!(a.status(), Status::Pending);
     a.grant();
     assert_eq!(a.status(), Status::Granted);

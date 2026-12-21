@@ -61,9 +61,17 @@ struct Merge {
 
 impl Staging {
     fn entries(&self, commit: &str) -> Result<Tree> {
+        self.checked_entries(commit, false)
+    }
+    fn checked_entries(&self, commit: &str, historical: bool) -> Result<Tree> {
         let mut tree = Tree::new();
         let mut names = BTreeSet::new();
-        for e in ls_tree(&self.git, &self.dir, commit)? {
+        let mut entries = ls_tree(&self.git, &self.dir, commit)?;
+        // Only deletion-marker comparisons against already scanned history.
+        if historical {
+            crate::v2::git::control::project_paths(&mut entries)?;
+        }
+        for e in entries {
             if !e.regular() || !safe_relative(&e.path) || !names.insert(e.path.to_lowercase()) {
                 return Err(Code::ScanRejected.err("unsafe entry or ambiguous repository path"));
             }
@@ -287,7 +295,7 @@ impl Staging {
         for line in log.lines() {
             let mut fields = line.split_whitespace();
             let Some(oid) = fields.next() else { continue };
-            let current = grouped(&self.entries(oid)?);
+            let current = grouped(&self.checked_entries(oid, oid != head)?);
             let mut markers = BTreeMap::new();
             for (key, files) in &current {
                 if let Some(marker) = files.get(&format!("deleted/{key}.toml")) {
@@ -302,7 +310,7 @@ impl Staging {
             let mut inherited = BTreeSet::new();
             let mut removed = BTreeMap::new();
             for parent in fields {
-                for (key, files) in grouped(&self.entries(parent)?) {
+                for (key, files) in grouped(&self.checked_entries(parent, true)?) {
                     if !matches!(
                         key.split_once('/').map(|(kind, _)| kind),
                         Some(

@@ -21,6 +21,7 @@ tempfile = "3"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 serde_yaml = "0.9.34"
 url = "2.5"
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 
 toml = { version = "=0.9.12", default-features = false, features = ["parse", "serde", "std"] }
 toml_edit = { version = "=0.25.17", features = ["serde"] }

@@ -303,8 +303,8 @@ fn build() -> Vec<Operation> {
             schema(&[("layout", id())], &["layout"])),
         // Sync
         op("sync.repair", "C1", WNA, Always,
-            "Review staging, resume an interrupted import or quarantine an unpublished tip and abandon it",
-            schema(&[("action",one_of(&["review_main","resume_import","abandon"]))],&["action"])),
+            "Repair non-NFC skill paths, review staging, resume an interrupted import or quarantine an unpublished tip and abandon it",
+            schema(&[("action",one_of(&["review_main","resume_import","abandon","normalize_paths"]))],&["action"])),
         op("sync.rebuild", "C1", WNA, Always,
             "Quarantine unpublished history and rebuild from the trusted remote, retaining only explicitly selected paths",
             schema(&[("paths",strings())],&[])),

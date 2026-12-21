@@ -6,7 +6,10 @@ use super::{
     publish::Vault,
     LIST, MANIFEST,
 };
-use crate::v2::compose;
+use crate::v2::{
+    compose, effective,
+    effects::{EntryKey, Slot as EntrySlot},
+};
 use crate::{
     v2::{
         adapter::{
@@ -54,7 +57,19 @@ use resolve::{Batch, Route};
 
 const WAIT: &str = "待配置";
 fn pending() -> crate::Error {
-    Code::Blocked.err(WAIT)
+    reason("unsafe_destination")
+}
+fn reason(code: &str) -> crate::Error {
+    Code::Blocked.err(WAIT).details(json!({"reason":code}))
+}
+fn diagnostic(e: crate::Error) -> crate::Error {
+    if Code::NeedsLocalConfirmation.is(&e) || e.message == WAIT && Code::Blocked.is(&e) {
+        e
+    } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {
+        reason("worktree_dirty")
+    } else {
+        reason("device_or_library")
+    }
 }
 
 /// Trusted process-local adapter registry and environment *names*. The
@@ -137,8 +152,8 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     let id = params["id"].as_str().ok_or_else(pending)?;
     let target = params["target"].as_str().ok_or_else(pending)?;
-    let batch = Batch::read(ctx.env).map_err(|_| pending())?;
-    let mut ledger = Ledger::load(ctx.env).map_err(|_| pending())?;
+    let batch = Batch::read(ctx.env).map_err(diagnostic)?;
+    let mut ledger = Ledger::load(ctx.env).map_err(|_| reason("grant_ledger"))?;
     ledger.retain(&batch.routes)?;
     let index = batch.unique(target, id)?;
     let route = &batch.routes[index];
@@ -155,6 +170,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         .unwrap_or_else(|| "仅写入权限 0600 的本机配置".into());
     let before = digest_json(&(
         ledger.revision(),
+        node_sha256(&batch.effective.node),
         &batch.inputs,
         node_sha256(&route.before),
         &route.owners,
@@ -183,7 +199,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         None,
         "全部字段获准后写入这一个连接",
     );
-    let summary = vec![
+    let mut summary = vec![
         format!(
             "设备名单第 {} 代，落点 {target}，连接 {}",
             batch.generation, route.server
@@ -197,6 +213,16 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         ),
         format!("放行指纹 {}", route.fingerprint),
     ];
+    // Only reviewed symbolic data. Never serialize a native before-image.
+    summary.push(format!("连接的全部目标字段 {}", route.entry));
+    if let Some(mode) = route
+        .before
+        .as_ref()
+        .and_then(NodeState::mode)
+        .filter(|m| *m != 0o600)
+    {
+        summary.push(format!("写入时将本机配置权限从 {mode:04o} 收紧到 0600"));
+    }
     Ok(Prepared {
         binding,
         effects,
@@ -218,26 +244,152 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
     }
     let Grant {
         mut ledger,
-        batch,
+        mut batch,
         index,
         slot,
     } = *prepared.state.downcast::<Grant>().map_err(|_| pending())?;
     let route = &batch.routes[index];
-    batch.check_release(ctx.env).map_err(|_| pending())?;
+    batch.check_release(ctx.env).map_err(diagnostic)?;
     ledger.approve(route, slot)?;
     let mut change = private::Writes::default();
     let status = if ledger.ready(route)? {
         let installed = batch
             .materialize(&tx.lock, route, &mut change)
-            .map_err(|_| pending())?;
-        ledger.installed(route, installed)?;
+            .map_err(diagnostic)?;
+        ledger.installed(route, installed.clone())?;
+        let live = &mut batch.effective;
+        live.ledger.released.insert(
+            EntryKey::new(&route.target, EntrySlot::Mcp, &route.server).to_string(),
+            digest_json(&(&route.op, installed))?,
+        );
+        change
+            .0
+            .changes
+            .push(live.ledger.change(ctx.env.paths(), &live.node)?);
         Status::Granted
     } else {
+        // If this is the first of several fields, tighten the permissions
+        // now so the next approval sees the same private destination.
+        if let Some(NodeState::File { content, mode }) = &route.before {
+            if *mode != 0o600 {
+                change.0.changes.push(FileChange {
+                    path: route.op.op.path().to_owned(),
+                    before: route.before.clone(),
+                    after: Some(NodeState::file_mode(content.clone(), 0o600)),
+                    fragments: route.owners.clone(),
+                });
+            }
+        }
         Status::Pending
     };
-    batch.check_release(ctx.env).map_err(|_| pending())?;
+    batch.check_release(ctx.env).map_err(diagnostic)?;
     let receipt = ledger
         .apply(ctx.env, &tx.lock, change)
-        .map_err(|_| pending())?;
+        .map_err(|_| reason("write_failed"))?;
     Ok(json!({"status":status,"receipt":receipt}))
+}
+
+/// A filtered adapter cannot attest to the bytes it never saw. The host
+/// compares the symbolic operation and the raw member with C3's receipt.
+pub(crate) fn installed(
+    live: &effective::Ledger,
+    target: &str,
+    op: &PlanOp,
+    raw: &Option<String>,
+) -> Result<bool> {
+    let [source] = op.sources.as_slice() else {
+        return Ok(false);
+    };
+    if source.kind != crate::v2::contract::EntryKind::Mcp || raw.is_none() {
+        return Ok(false);
+    }
+    let key = EntryKey::new(target, EntrySlot::Mcp, &source.id);
+    Ok(live.released.get(&key.to_string()) == Some(&digest_json(&(op, digest_json(raw)?))?))
+}
+
+/// Do not replace a live credential with its handle on unrelated applies.
+/// Run only on the host after shared planning and ownership checks. A
+/// moving connection always installs the symbolic version first.
+pub(crate) fn preserve(
+    live: &effective::Ledger,
+    target: &str,
+    plan: &crate::v2::contract::Plan,
+    changes: &mut Changeset,
+    moving: impl Fn(&EntryKey) -> bool,
+) -> Result<()> {
+    if live.released.is_empty() {
+        return Ok(());
+    }
+    for op in &plan.ops {
+        let [source] = op.sources.as_slice() else {
+            continue;
+        };
+        if source.kind != crate::v2::contract::EntryKind::Mcp
+            || moving(&EntryKey::new(target, EntrySlot::Mcp, &source.id))
+        {
+            continue;
+        }
+        let FileOp::StructKey {
+            format,
+            path,
+            pointer,
+            ..
+        } = &op.op
+        else {
+            continue;
+        };
+        let Some(c) = changes.changes.iter_mut().find(|c| &c.path == path) else {
+            continue;
+        };
+        let Some(f) = c
+            .fragments
+            .iter_mut()
+            .find(|f| f.locator.as_ref() == Some(pointer))
+        else {
+            continue;
+        };
+        let raw = transforms::fragment_sha256(&op.op, c.before.as_ref())?;
+        if !installed(live, target, op, &raw)? {
+            continue;
+        }
+        if f.readers != [target] || f.sources != op.sources {
+            return Err(reason("shared_destination"));
+        }
+        let Some(NodeState::File {
+            content,
+            mode: 0o600,
+        }) = &c.before
+        else {
+            return Err(reason("native_mode"));
+        };
+        let mut restore = private::Op(op.op.clone());
+        if let FileOp::StructKey { value, .. } = &mut restore.0 {
+            *value = transforms::structured::extract(
+                *format,
+                std::str::from_utf8(content).map_err(|_| pending())?,
+                pointer,
+            )?;
+        }
+        c.after = transforms::materialize(&restore.0, c.after.as_ref())?;
+        f.sha256 = raw;
+        // Preserve the exact original bytes on a no-op, including JSON spacing.
+        if c.fragments.len() == 1 {
+            c.after.clone_from(&c.before);
+        }
+    }
+    Ok(())
+}
+
+/// Render both complete symbolic snapshots, including removed fields.
+/// No native before-image or decrypted material can enter this review.
+pub(crate) fn describe(
+    summary: &mut Vec<String>,
+    before: Option<&ResolvedMcp>,
+    after: Option<&ResolvedMcp>,
+) {
+    for (label, item) in [("原连接", before), ("目标连接", after)] {
+        if let Some(m) = item {
+            summary.push(format!("{label} {} {} {}", m.id, m.transport, m.fields));
+        }
+    }
 }

@@ -124,7 +124,7 @@ pub(super) fn load(
             )?;
             Ok(key)
         }
-        Backend::Keychain => keychain(account, create),
+        Backend::Keychain => keychain(lock, account, create),
     }
 }
 // The only Keychain operations used here are read and insert-if-absent.
@@ -150,13 +150,18 @@ fn access(store: &dyn Store, account: &str, create: bool) -> Result<Identity> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain(_account: &str, _create: bool) -> Result<Identity> {
+fn keychain(_: &TxLock, _account: &str, _create: bool) -> Result<Identity> {
     Err(blocked())
 }
 
 #[cfg(any(test, target_os = "macos"))]
 fn keychain_error(code: i32) -> crate::Error {
-    crate::v2::contract::Code::Blocked.err(match code {
+    use crate::v2::contract::Code;
+    let reason = match code {
+        -25308 | -25293 => Code::NeedsLocalConfirmation,
+        _ => Code::Blocked,
+    };
+    reason.err(match code {
         -25308 => "钥匙串需要用户交互，自动化已暂停。请在本机检查解锁和访问权限。",
         -25293 => "钥匙串认证失败，请在本机核对访问权限。",
         -25307 | -25294 => "未找到可用的默认钥匙串。",
@@ -184,18 +189,18 @@ impl Store for security_framework::os::macos::keychain::SecKeychain {
 }
 
 #[cfg(target_os = "macos")]
-fn keychain(account: &str, create: bool) -> Result<Identity> {
-    quiet_keychain(|kc| access(kc, account, create))
+fn keychain(lock: &TxLock, account: &str, create: bool) -> Result<Identity> {
+    quiet_keychain(lock, |kc| access(kc, account, create))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn store_local(_: &str, _: &[u8]) -> Result<()> {
+pub(super) fn store_local(_: &TxLock, _: &str, _: &[u8]) -> Result<()> {
     Err(blocked())
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn store_local(account: &str, value: &[u8]) -> Result<()> {
-    quiet_keychain(|kc| {
+pub(super) fn store_local(lock: &TxLock, account: &str, value: &[u8]) -> Result<()> {
+    quiet_keychain(lock, |kc| {
         const SERVICE: &str = "continuo-local-secret";
         match kc.find_generic_password(SERVICE, account) {
             Ok((prior, _)) => {
@@ -221,11 +226,51 @@ pub(super) fn store_local(account: &str, value: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn login_home(home: &Path) -> bool {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+    if cfg!(test)
+        || std::env::var_os("CONTINUO_TEST").is_some()
+        || std::env::var_os("HOME").as_deref() != Some(home.as_os_str())
+    {
+        return false;
+    }
+    let mut buffer = vec![0; 16384];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    // SAFETY: getpwuid_r stores the returned strings in our live buffer.
+    unsafe {
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            pwd.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || (*found).pw_dir.is_null()
+        {
+            return false;
+        }
+        home.as_os_str() == OsStr::from_bytes(CStr::from_ptr((*found).pw_dir).to_bytes())
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn quiet_keychain<T>(
+    lock: &TxLock,
     action: impl FnOnce(&security_framework::os::macos::keychain::SecKeychain) -> Result<T>,
 ) -> Result<T> {
     use security_framework::os::macos::keychain::SecKeychain;
     use std::sync::Mutex;
+    // The login keychain is process-global, independent of HOME. Never open
+    // it for a test, a redirected HOME or a service scoped to another user.
+    if !login_home(lock.guard().home()) {
+        return Err(crate::v2::contract::Code::NeedsLocalConfirmation
+            .err("隔离环境不能访问登录钥匙串。请在本机选择独立的文件密钥库。"));
+    }
     static SERIAL: Mutex<()> = Mutex::new(());
     let _held = SERIAL.lock().map_err(|_| blocked())?;
     let _quiet = if SecKeychain::user_interaction_allowed().map_err(|e| keychain_error(e.code()))? {
@@ -299,6 +344,8 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn keychain_failures_are_distinct_and_never_include_raw_diagnostics() {
+    assert!(crate::v2::contract::Code::NeedsLocalConfirmation.is(&keychain_error(-25308)));
+    assert!(crate::v2::contract::Code::NeedsLocalConfirmation.is(&keychain_error(-25293)));
     assert!(keychain_error(-25308).message.contains("交互"));
     assert!(keychain_error(-25293).message.contains("认证失败"));
     assert!(keychain_error(-25307).message.contains("默认钥匙串"));
