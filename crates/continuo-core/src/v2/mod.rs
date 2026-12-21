@@ -19,6 +19,7 @@
 //! (`contract::paths::LegacyDirs`). Nothing here touches the 0.7 `Store`.
 pub mod adapter;
 pub mod contract;
+pub mod drift;
 pub mod git;
 pub mod import;
 pub mod layout;
