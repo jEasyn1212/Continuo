@@ -99,7 +99,7 @@ pub fn unpack(data: &[u8]) -> Result<Skill> {
         if end > data.len() || data[stop..end].iter().any(|&b| b != 0) {
             return Err(invalid());
         }
-        let mut content = Vec::new();
+        let mut content = Vec::with_capacity(size);
         e.read_to_end(&mut content).map_err(|_| invalid())?;
         if content.len() != size
             || result
@@ -125,12 +125,14 @@ pub fn unpack(data: &[u8]) -> Result<Skill> {
     Ok(result)
 }
 
+mod cleanup;
+pub(super) use cleanup::Cleanup;
 mod source;
 pub(super) use source::{source, verify};
 pub const HISTORY_WARNING: &str = "历史里的明文仍然看得到";
 pub fn preview(first: bool) -> &'static str {
     if first {
-        "首次提交前请选择是否加密。选择加密只提交密文，明文不会进入 Git。"
+        "首次发布只提交密文。确认发布成功后删除活跃树中的原明文，本机私有备份仍可能保留。"
     } else {
         HISTORY_WARNING
     }

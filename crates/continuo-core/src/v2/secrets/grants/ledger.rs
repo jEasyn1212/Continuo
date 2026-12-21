@@ -86,38 +86,34 @@ impl Ledger {
         self,
         env: &ServiceEnv,
         lock: &TxLock,
-        native: Option<FileChange>,
+        mut writes: private::Writes,
     ) -> Result<Option<String>> {
         if lock.paths().config_dir() != env.paths().config_dir() {
             return Err(pending());
         }
-        let mut changes = Vec::new();
+        let changes = &mut writes.0.changes;
         if self.before.is_some() || !self.grants.is_empty() {
             let after = Some(NodeState::file_mode(
                 serde_json::to_vec(&self.grants)?,
                 0o600,
             ));
             if after != self.before {
-                changes.push(FileChange {
-                    path: self.path,
-                    before: self.before,
-                    after,
-                    fragments: vec![],
-                });
+                changes.insert(
+                    0,
+                    FileChange {
+                        path: self.path,
+                        before: self.before,
+                        after,
+                        fragments: vec![],
+                    },
+                );
             }
         }
-        changes.extend(native);
         if changes.is_empty() {
             return Ok(None);
         }
         Ok(Writer::new(lock.paths())
-            .apply(
-                lock,
-                &Changeset {
-                    changes,
-                    reverts: None,
-                },
-            )?
+            .apply(lock, &writes.0)?
             .map(|r| r.id))
     }
 }

@@ -170,13 +170,20 @@ impl Rig {
                 &format!("sha256:{}", sha256_hex(MANIFEST.as_bytes())),
             )
             .unwrap();
+        let mut host = Host::new(adapters);
+        for name in ["paper", "different", "sh"] {
+            let path = env.home().join(format!("fake-{name}"));
+            fs::write(&path, b"fixture program").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            host.programs.insert(("desk".into(), name.into()), path);
+        }
         let rig = Self {
             _dir: dir,
             service: Service::new(env),
             s,
             root,
             remote,
-            host: Host::new(adapters),
+            host,
         };
         rig.c2("recovery.create", json!({}));
         rig.c2("secret.set", json!({"id":"paper"}));
@@ -651,4 +658,112 @@ fn separate_native_bearer_variable_does_not_write_a_literal() {
     assert_eq!(server["bearer_token_env_var"], "LOCAL_TOKEN");
     assert!(server.get("headers").is_none());
     clean(&native.to_string());
+}
+
+// Cross-review fixtures. Only the bytes of a reviewed script change.
+#[test]
+fn review_program_content_in_library_requires_fresh_grant() {
+    let skill = "---\nname: tool\ndescription: helper\n---\nbody\n";
+    let a = Rig::init(&stdio("sh", "skills/tool/run.sh", "PAPER_TOKEN"));
+    let script = "skills/tool/run.sh";
+    assert!(a
+        .call(&interactive(), json!({"target":"desk","id":"paper"}))
+        .is_err());
+    a.change(&[("skills/tool/SKILL.md", skill), (script, "echo first\n")]);
+    a.grant();
+    assert_eq!(a.status(), Status::Granted);
+    let installed = a.native();
+    assert_eq!(
+        installed["mcpServers"]["archive"]["args"][0],
+        a.root.join(script).to_str().unwrap()
+    );
+    a.change(&[(script, "echo changed\n")]);
+    assert_eq!(a.status(), Status::Pending);
+    assert_eq!(a.native(), installed);
+    a.grant();
+    a.change(&[(script, "echo temporary\n")]);
+    a.change(&[(script, "echo changed\n")]);
+    assert_eq!(a.status(), Status::Pending);
+}
+
+#[test]
+fn review_local_unpushed_commit_preserves_grants() {
+    let a = Rig::init(&http("one"));
+    a.grant();
+    let ledger = fs::read(a.ledger()).unwrap();
+    let head = a.commit(&[("notes/offline.md", "local edit\n")]);
+    a.s.checkout(&a.lock(), &a.root, &head).unwrap();
+    assert_eq!(a.status(), Status::Pending);
+    assert_eq!(fs::read(a.ledger()).unwrap(), ledger);
+    a.s.push(&a.lock()).unwrap();
+    assert_eq!(a.status(), Status::Granted);
+}
+#[test]
+fn review_untracked_file_in_active_tree_preserves_grants() {
+    let a = Rig::init(&http("one"));
+    a.grant();
+    let path = a.root.join("notes/leftover.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "---\ndescription: x\n---\nplain\n").unwrap();
+    assert_eq!(a.status(), Status::Pending);
+    fs::remove_file(path).unwrap();
+    assert_eq!(a.status(), Status::Granted);
+}
+
+#[test]
+fn review_lagging_active_tree_preserves_grants() {
+    let a = Rig::init(&http("one"));
+    a.grant();
+    let head = a.commit(&[("notes/frozen.md", "awaiting review\n")]);
+    a.s.push(&a.lock()).unwrap();
+    assert_eq!(a.status(), Status::Pending);
+    a.s.checkout(&a.lock(), &a.root, &head).unwrap();
+    assert_eq!(a.status(), Status::Granted);
+}
+
+#[test]
+fn first_encrypt_does_not_remove_an_unrelated_grant() {
+    let a = Rig::init(&http("one"));
+    a.grant();
+    let path = a.root.join("notes/new.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "temporary note\n").unwrap();
+    a.c2("library.encrypt", json!({"kind":"note","id":"new"}));
+    assert!(!path.exists());
+    assert_eq!(a.status(), Status::Pending);
+    a.s.checkout(&a.lock(), &a.root, &a.head()).unwrap();
+    assert_eq!(a.status(), Status::Granted);
+}
+
+#[test]
+fn local_executable_must_be_pinned_and_unchanged() {
+    let mut a = Rig::init(&stdio("paper", "one", "PAPER_TOKEN"));
+    a.grant();
+    let path = a.host.programs[&("desk".into(), "paper".into())].clone();
+    assert_eq!(
+        a.native()["mcpServers"]["archive"]["command"],
+        path.to_str().unwrap()
+    );
+    fs::write(&path, b"another fixture program").unwrap();
+    assert_eq!(a.status(), Status::Pending);
+    a.host.programs.clear();
+    assert!(a
+        .call(&interactive(), json!({"target":"desk","id":"paper"}))
+        .is_err());
+}
+
+#[test]
+fn refuse_plain_http_even_for_header_and_query_references() {
+    let a = Rig::init(&http("one").replace("https://", "http://"));
+    for m in [http("one"), query("token")] {
+        let insecure = m.replace("https://", "http://");
+        if a.s.show(&a.head(), MCP).unwrap().unwrap() != insecure.as_bytes() {
+            a.change(&[(MCP, &insecure)]);
+        }
+        assert_eq!(a.status(), Status::Pending);
+        assert!(a
+            .call(&interactive(), json!({"target":"desk","id":"paper"}))
+            .is_err());
+        assert!(!a.file().exists());
+    }
 }

@@ -1,7 +1,7 @@
-use super::{pack, unpack, Skill};
+use super::{pack, unpack, Cleanup, Skill};
 use crate::{
     v2::{
-        contract::{sha256_hex, Code, PathGuard, RepoBlob},
+        contract::{sha256_hex, Code, NodeState, PathGuard, RepoBlob},
         git::publish::Staging,
         secrets::{blocked, checked, identity, invalid, MAX},
     },
@@ -23,6 +23,7 @@ pub(crate) struct Source {
     pub path: String,
     pub bytes: Zeroizing<Vec<u8>>,
     pub tracked: BTreeSet<String>,
+    pub cleanup: Cleanup,
 }
 impl Source {
     pub fn digest(&self) -> String {
@@ -52,11 +53,27 @@ pub(crate) fn source(
         .filter(|p| *p == &base || kind == "skill" && p.starts_with(&base))
         .cloned()
         .collect();
+    let mut cleanup = Cleanup::default();
+    if tracked.is_empty() {
+        let active = s.worktree_head(repo)?.ok_or_else(blocked)?;
+        cleanup.checkout = Cleanup::checkout(repo, &active)?;
+        if active != head
+            && s.files(&active)?
+                .keys()
+                .any(|p| p == &base || kind == "skill" && p.starts_with(&base))
+        {
+            return Err(blocked());
+        }
+    }
     let root = repo.join(base.trim_end_matches('/'));
     let mut actual = BTreeSet::new();
     let bytes = if kind == "note" {
+        let bytes = identity::read(guard, &root, false)?.ok_or_else(blocked)?;
+        if tracked.is_empty() {
+            cleanup.file(repo, base.clone(), &bytes)?;
+        }
         actual.insert(base);
-        identity::read(guard, &root, false)?.ok_or_else(blocked)?
+        bytes
     } else {
         let mut dirs = vec![root.clone()];
         let mut skill = Skill::new();
@@ -65,6 +82,16 @@ pub(crate) fn source(
             guard.verify(&dir)?;
             if !fs::symlink_metadata(&dir)?.is_dir() {
                 return Err(invalid());
+            }
+            if tracked.is_empty() {
+                let relative = dir
+                    .strip_prefix(repo)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or_else(invalid)?;
+                cleanup
+                    .nodes
+                    .insert(relative.to_owned(), NodeState::Dir.sha256());
             }
             for e in fs::read_dir(dir)? {
                 let e = e?;
@@ -84,6 +111,9 @@ pub(crate) fn source(
                     .ok_or_else(invalid)?;
                 actual.insert(format!("{base}{name}"));
                 let data = identity::read(guard, &p, false)?.ok_or_else(blocked)?;
+                if tracked.is_empty() {
+                    cleanup.file(repo, format!("{base}{name}"), &data)?;
+                }
                 total += data.len();
                 if total > MAX || skill.len() >= 10_000 {
                     return Err(invalid());
@@ -121,5 +151,6 @@ pub(crate) fn source(
         path,
         bytes,
         tracked,
+        cleanup,
     })
 }

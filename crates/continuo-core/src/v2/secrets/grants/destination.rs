@@ -3,6 +3,7 @@
 use super::*;
 use crate::v2::adapter::transforms::mcp::SecretStyle;
 use url::Url;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Serialize)]
 pub(super) enum Field {
@@ -53,7 +54,7 @@ fn sensitive(s: &str) -> bool {
 fn query(raw: &str, slots: &mut Vec<Slot>) -> Result<String> {
     let url = Url::parse(raw).map_err(|_| pending())?;
     let base = raw.split('?').next().ok_or_else(pending)?;
-    if !matches!(url.scheme(), "http" | "https")
+    if url.scheme() != "https"
         || !raw.starts_with(&format!("{}://", url.scheme()))
         || !url.has_host()
         || !url.username().is_empty()
@@ -252,16 +253,23 @@ impl Slot {
                     .as_str()
                     .and_then(|s| s.split_once('?'))
                     .ok_or_else(pending)?;
-                let mut terms: Vec<_> = query.split('&').map(str::to_owned).collect();
+                let mut terms =
+                    Zeroizing::new(query.split('&').map(str::to_owned).collect::<Vec<_>>());
                 let pair = terms.get_mut(*index).ok_or_else(pending)?;
                 let (name, placeholder) = pair.split_once('=').ok_or_else(pending)?;
                 if placeholder != expected {
                     return Err(pending());
                 }
-                let encoded: String =
-                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
-                *pair = format!("{name}={encoded}");
-                *url = Value::String(format!("{base}?{}", terms.join("&")));
+                let encoded = Zeroizing::new(
+                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>(),
+                );
+                *pair = format!("{name}={}", encoded.as_str());
+                let combined = Zeroizing::new(terms.join("&"));
+                let next = format!("{base}?{}", combined.as_str());
+                if let Value::String(old) = url {
+                    old.zeroize();
+                }
+                *url = Value::String(next);
                 return Ok(());
             }
             Field::Header(k, prefix) => (codec.http.headers.as_ref(), k, prefix.as_str()),

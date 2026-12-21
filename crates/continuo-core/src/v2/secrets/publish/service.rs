@@ -70,14 +70,26 @@ pub(super) struct Plan {
     pub id: String,
     pub kind: String,
     pub source: Option<String>,
+    pub cleanup: Option<encrypt::Cleanup>,
 }
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let policy = ctx.caller.policy();
+    if !matches!(ctx.op.method, "secret.set" | "device.confirm_recipient")
+        && (!policy.network || !policy.admin)
+    {
+        return Err(Code::PermissionDenied.err("publication requires network and device access"));
+    }
     let v = Vault::open(ctx.env)?;
     let head = v.head()?;
     if v.state.pending.is_some() {
         return Err(blocked());
     }
     let method = ctx.op.method;
+    // These labels are used for bootstrap and passphrase recovery, never
+    // as the name of a local signer.
+    if matches!(v.repo.device.as_str(), "init" | "recovery") && v.state.approved.is_none() {
+        return Err(Code::Blocked.err("请使用可区分于初始化和恢复标记的设备名"));
+    }
     let id = params["id"]
         .as_str()
         .or_else(|| params["device"].as_str())
@@ -86,6 +98,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let kind = params["kind"].as_str().unwrap_or_default().to_owned();
     let mut target = head.clone();
     let mut source = None;
+    let mut cleanup = None;
     let mut scope = vec![v.repo.repo_id.clone(), v.repo.device.clone()];
     let mut effects = Effects::none();
     let mut summary = vec![
@@ -102,7 +115,14 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             source = Some(data.digest());
             summary.push(encrypt::preview(data.tracked.is_empty()).into());
             summary.push(format!("{}，完整内容摘要 {}", data.path, data.digest()));
-            if !data.tracked.is_empty() {
+            if data.tracked.is_empty() {
+                effects.push(EffectKind::Deletion, None, "远端确认发布后从活跃树删除明文");
+                for path in data.cleanup.nodes.keys() {
+                    summary.push(format!("删除本机明文 {path}"));
+                    scope.push(path.clone());
+                }
+                cleanup = Some(data.cleanup);
+            } else {
                 effects.push(EffectKind::Deletion, None, "同一提交移除原明文");
                 scope.extend(data.tracked);
             }
@@ -111,6 +131,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         "device.confirm_recipient" => {
             target = v.state.hold.clone().ok_or_else(blocked)?;
             let new = v.list(&target)?.ok_or_else(blocked)?;
+            v.describe_review(&new, &mut summary)?;
             let digest = sha256_hex(&v.bytes(&target, LIST)?);
             if Some(new.generation) != params["generation"].as_u64()
                 || v.state.approved.as_ref().is_some_and(|t| {
@@ -127,6 +148,10 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             summary.push(format!(
                 "请与申请设备核对配对码 {}，一致才批准",
                 pending.code(&v.repo.repo_id)?
+            ));
+            summary.push(format!(
+                "申请设备 {id}，公钥指纹 {}",
+                review::fingerprint(&pending.public_key)
             ));
             scope.push(path);
         }
@@ -150,17 +175,23 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         return Err(invalid());
     }
     if let Some(list) = v.list(&target)? {
+        if method == "recovery.create" && v.state.approved.is_none() {
+            v.describe_review(&list, &mut summary)?;
+            summary.push(format!("恢复将向以下 {} 个收件人重加密全部密钥和加密文件，包括恢复公钥及本机新设备。请在另一台可信设备核对名单和指纹。",list.devices.len()+2));
+        } else if method != "device.confirm_recipient" && v.state.approved.is_some() {
+            v.check_attribution(&list)?;
+        }
         summary.push(format!(
             "名单第 {} 代，恢复公钥指纹 {}",
             list.generation,
-            sha256_hex(list.recovery.as_bytes())
+            review::fingerprint(&list.recovery)
         ));
         for d in &list.devices {
             summary.push(format!(
-                "{} 由 {} 批准，公钥指纹 {}",
+                "{}，名单标注批准方 {}，公钥指纹 {}",
                 d.id,
                 d.approved_by,
-                sha256_hex(d.public_key.as_bytes())
+                review::fingerprint(&d.public_key)
             ));
         }
         if matches!(
@@ -185,7 +216,9 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         Some(v.remote()?)
     };
     let before = digest_json(&(&head, &v.repo.repo, &v.original, &v.config, &remote))?;
-    let operations = digest_json(&(params, &scope, &source, &effects, &target))?;
+    let operations = digest_json(&(
+        params, &scope, &source, &effects, &target, &summary, &cleanup,
+    ))?;
     let binding = ConfirmationBinding::new(method, scope, before, &target, operations);
     Ok(Prepared {
         binding,
@@ -196,6 +229,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             id,
             kind,
             source,
+            cleanup,
             head,
             target,
         }),
@@ -247,11 +281,11 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         }
         "device.confirm_recipient" => {
             let key = v.key(lock, false)?;
-            let trust = v.trust(&plan.target, &key.to_public().to_string())?;
+
             if v.state.hold.as_deref() != Some(&plan.target) {
                 return Err(blocked());
             }
-            v.state.approved = Some(trust);
+            v.remember(&plan.target, &key.to_public().to_string(), None)?;
             v.state.hold = None;
             v.save(lock)?;
             Ok(json!({"confirmed":true}))
