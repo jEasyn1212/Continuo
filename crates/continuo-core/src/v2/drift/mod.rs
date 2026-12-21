@@ -1,0 +1,544 @@
+//! Native drift is a read-only comparison. D1 supplies the complete set of reviewed
+//! targets, calls prepare for an explicit choice, then obtains a local Confirmation.
+//! Resolve again under the transaction lock before apply. C4 owns worktree advancement.
+//! A successful source commit does not by itself approve a native deployment.
+mod connection;
+mod reclaim;
+mod skills;
+#[cfg(all(test, unix))]
+mod tests;
+
+use super::{
+    adapter::{
+        host::{AdapterHost, AdapterStatus, HostView},
+        transforms,
+    },
+    contract::*,
+    git::publish::Staging,
+    writer::Writer,
+};
+use crate::Result;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Clean,
+    Update,
+    Edited,
+    Conflict,
+    /// Both changes produced the same bytes. Only ownership may need updating.
+    Converged,
+    Deleted,
+    PendingReview,
+    Blocked,
+}
+
+fn compare(base: &Option<String>, current: &Option<String>, desired: &Option<String>) -> Status {
+    if current == base {
+        if desired == base {
+            Status::Clean
+        } else {
+            Status::Update
+        }
+    } else if current.is_none() {
+        Status::Deleted
+    } else if current == desired {
+        Status::Converged
+    } else if desired == base {
+        Status::Edited
+    } else {
+        Status::Conflict
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Reclaim,
+    Restore,
+    Unmanage,
+}
+
+/// A local address, never a repository path. A path by itself cannot select a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Region {
+    pub target: String,
+    pub path: PathBuf,
+    pub locator: Option<String>,
+}
+
+/// Only digests and provenance cross the service boundary. In particular, never
+/// serialize OwnedRegion.text or FileChange.before, even for failed comparisons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Review {
+    pub region: Region,
+    pub status: Status,
+    pub base: Option<String>,
+    pub current: Option<String>,
+    pub desired: Option<String>,
+    pub candidates: Vec<FragmentSource>,
+    pub other_targets: Vec<String>,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Preview {
+    pub review: Review,
+    pub action: Action,
+    pub binding: ConfirmationBinding,
+    pub effects: Effects,
+    pub summary: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Resolution {
+    pub commit: Option<String>,
+    pub receipt: Option<Receipt>,
+}
+
+/// Instances and targets come from the host and reviewed library, never request JSON.
+/// Use the effective reader set, including other profiles sharing a physical resource.
+pub struct Drift<'a> {
+    pub host: &'a AdapterHost,
+    pub writer: &'a Writer,
+    pub staging: &'a Staging,
+    pub targets: &'a [(Instance, ResolvedTarget)],
+    pub lock: &'a TxLock,
+}
+
+// These internal values can contain unfiltered bytes. No Debug or Serialize.
+struct Snapshot {
+    review: Review,
+    change: Option<FileChange>,
+    effects: Effects,
+    candidate: Option<Candidate>,
+}
+
+enum Candidate {
+    Note(reclaim::Edit),
+    Connection(connection::Edit),
+    Copy(RepoFileChange),
+    Converged,
+}
+
+struct Prepared {
+    preview: Preview,
+    native: Changeset,
+    source: Option<RepoChangeset>,
+}
+
+fn stale() -> crate::Error {
+    Code::PlanChanged.err("the managed fragment or its inputs changed; preview again")
+}
+
+impl Drift<'_> {
+    fn target(&self, id: &str) -> Result<&(Instance, ResolvedTarget)> {
+        let mut found = self.targets.iter().filter(|(_, t)| t.id == id);
+        let pair = found
+            .next()
+            .ok_or_else(|| Code::NotFound.err("unknown target"))?;
+        if found.next().is_some()
+            || pair.0.agent != pair.1.agent
+            || pair.0.native_profile != pair.1.native_profile
+        {
+            return Err(Code::Blocked.err("ambiguous target or mismatched instance"));
+        }
+        Ok(pair)
+    }
+
+    // Same order and path replacement semantics as Writer::ownership, including
+    // ownership-only and rollback receipts. Never resurrect an older fragment.
+    fn latest(&self) -> Result<BTreeMap<PathBuf, Receipt>> {
+        let mut latest = BTreeMap::new();
+        for mut receipt in self.writer.receipts()? {
+            for entry in std::mem::take(&mut receipt.entries) {
+                latest.insert(
+                    entry.path.clone(),
+                    Receipt {
+                        entries: vec![entry],
+                        ..receipt.clone()
+                    },
+                );
+            }
+        }
+        Ok(latest)
+    }
+
+    /// D1 calls this before handing a freshly rendered plan to the planner.
+    /// A zero-write removal of ownership is an explicit local opt-out. It survives
+    /// even a missing native file, until rollback or a new approved takeover.
+    pub fn exclude_unmanaged(&self, plan: &mut Plan, copies: &mut [ResolvedSkill]) -> Result<()> {
+        let mut detached = BTreeSet::new();
+        let mut previous = Ownership::new();
+        for receipt in self.writer.receipts()? {
+            for entry in receipt.entries {
+                if !entry.written {
+                    for old in previous.get(&entry.path).into_iter().flatten() {
+                        if old.sha256.is_some()
+                            && !entry.fragments.iter().any(|f| f.locator == old.locator)
+                        {
+                            detached.insert((entry.path.clone(), old.locator.clone()));
+                        }
+                    }
+                }
+                for f in &entry.fragments {
+                    detached.remove(&(entry.path.clone(), f.locator.clone()));
+                }
+                previous.insert(entry.path, entry.fragments);
+            }
+        }
+        // The planner expands copy directories after render, using its own
+        // copy of the approved file list. Filter those child operations too.
+        for op in &plan.ops {
+            if let FileOp::Dir { path } = &op.op {
+                for skill in copies.iter_mut().filter(|s| {
+                    s.install == SkillInstall::Copy
+                        && op
+                            .sources
+                            .iter()
+                            .any(|src| src.kind == EntryKind::Skill && src.id == s.id)
+                }) {
+                    skill
+                        .files
+                        .retain(|file| !detached.contains(&(path.join(&file.path), None)));
+                }
+            }
+        }
+        plan.ops
+            .retain(|p| !detached.contains(&(p.op.path().to_owned(), p.op.locator())));
+        Ok(())
+    }
+
+    pub fn inspect(&self, target: &str) -> Result<Vec<Review>> {
+        self.target(target)?;
+        let latest = self.latest()?;
+        let mut rows = Vec::new();
+        for (path, receipt) in &latest {
+            for fragment in &receipt.entries[0].fragments {
+                if fragment.sha256.is_none() || !fragment.readers.iter().any(|r| r == target) {
+                    continue;
+                }
+                let region = Region {
+                    target: target.into(),
+                    path: path.clone(),
+                    locator: fragment.locator.clone(),
+                };
+                let row = self.snapshot(&region, &latest)?;
+                rows.push(row.review);
+            }
+        }
+        Ok(rows)
+    }
+
+    fn impacts(
+        &self,
+        region: &Region,
+        candidates: &[FragmentSource],
+        latest: &BTreeMap<PathBuf, Receipt>,
+    ) -> Vec<String> {
+        let mut readers = BTreeSet::new();
+        for receipt in latest.values() {
+            for f in &receipt.entries[0].fragments {
+                if f.sha256.is_some()
+                    && f.sources
+                        .iter()
+                        .any(|s| candidates.iter().any(|c| c.kind == s.kind && c.id == s.id))
+                {
+                    readers.extend(f.readers.iter().cloned());
+                }
+            }
+        }
+        for (_, t) in self.targets {
+            if candidates.iter().any(|s| match s.kind {
+                EntryKind::Note => {
+                    t.always.iter().any(|n| n.id == s.id)
+                        || t.on_demand.iter().any(|n| n.id == s.id)
+                }
+                EntryKind::Skill => t.skills.iter().any(|n| n.id == s.id),
+                EntryKind::Mcp => t.mcp.iter().any(|n| n.id == s.id),
+                _ => false,
+            }) {
+                readers.insert(t.id.clone());
+            }
+        }
+        readers.remove(&region.target);
+        readers.into_iter().collect()
+    }
+
+    fn snapshot(&self, region: &Region, latest: &BTreeMap<PathBuf, Receipt>) -> Result<Snapshot> {
+        let mut receipt = latest.get(&region.path).ok_or_else(stale)?.clone();
+        receipt.entries[0].fragments.retain(|f| {
+            f.locator == region.locator && f.sha256.is_some() && f.readers.contains(&region.target)
+        });
+        let [fragment] = receipt.entries[0].fragments.as_slice() else {
+            return Err(stale());
+        };
+        let mut snapshot = Snapshot {
+            review: Review {
+                region: region.clone(),
+                status: Status::Blocked,
+                base: fragment.sha256.clone(),
+                current: None,
+                desired: None,
+                candidates: fragment.sources.clone(),
+                other_targets: vec![],
+                actions: vec![],
+            },
+            change: None,
+            effects: Effects::none(),
+            candidate: None,
+        };
+        // Fail closed per fragment. A malformed or credential-bearing file does
+        // not hide other targets, and adapter errors never carry native text out.
+        if self.compare_region(&receipt, &mut snapshot).is_err() {
+            snapshot.review.status = Status::Blocked;
+            snapshot.review.actions.clear();
+        }
+        snapshot.review.other_targets = self.impacts(region, &snapshot.review.candidates, latest);
+        Ok(snapshot)
+    }
+
+    fn compare_region(&self, receipt: &Receipt, snapshot: &mut Snapshot) -> Result<()> {
+        let row = &mut snapshot.review;
+        let region = &row.region;
+        let (instance, target) = self.target(&region.target)?;
+        let AdapterStatus::Available(adapter) = self.host.resolve(&target.agent) else {
+            return Err(stale());
+        };
+        self.lock.guard().verify_node(&region.path)?;
+        let rendered = self.host.render(instance, target)?;
+        let view = HostView::open(&rendered.scope.read, &rendered.scope.fields)?;
+        if region.locator.is_some()
+            && view
+                .stat(&region.path)?
+                .is_some_and(|s| s.kind != NodeKind::File)
+        {
+            return Err(stale());
+        }
+        let state = adapter.read_owned(&rendered.instance, &view, receipt)?;
+        let [owned] = state.regions.as_slice() else {
+            return Err(stale());
+        };
+        if owned.path != region.path
+            || owned.locator != region.locator
+            || owned.recorded != row.base
+        {
+            return Err(stale());
+        }
+        row.current = owned.current.clone();
+        let mut plan = rendered.plan;
+        if plan.blocked() {
+            return Err(stale());
+        }
+        let fragment = &receipt.entries[0].fragments[0];
+        let op = skills::operation(&plan, target, region, self.lock.guard())?;
+        let Some(op) = op else {
+            // An absent desired operation is never authority to delete a node.
+            row.status = compare(&row.base, &row.current, &None);
+            return Ok(());
+        };
+        if skills::pending(&op, target, self.lock.guard()) {
+            row.status = Status::PendingReview;
+            return Ok(());
+        }
+        let original = std::mem::replace(&mut plan.ops, vec![op.clone()]);
+        let write_view = HostView::open(&rendered.scope.write, &rendered.scope.fields)?;
+        let mut changes =
+            transforms::changeset(&plan, &rendered.scope.write, write_view.materializer())?;
+        let mut change = changes.changes.pop().ok_or_else(stale)?;
+        plan.ops = original;
+        let actual = transforms::fragment_sha256(&op.op, change.before.as_ref())?;
+        row.desired = change.fragments[0].sha256.clone();
+        // A filtered value can omit credentials or native-only fields. Never
+        // replace such a subtree with a projection or write handles as plaintext.
+        if actual != row.current {
+            return Err(stale());
+        }
+        row.status = compare(&row.base, &row.current, &row.desired);
+        if matches!(row.status, Status::Clean | Status::Update) {
+            return Ok(());
+        }
+        change.fragments[0].readers.clone_from(&fragment.readers);
+        snapshot.candidate = if row.status == Status::Converged {
+            Some(Candidate::Converged)
+        } else if let Some(edit) = reclaim::identify(fragment, &op, target, owned, &change) {
+            row.candidates.retain(|s| s.id == edit.id);
+            Some(Candidate::Note(edit))
+        } else if let Some(edit) =
+            connection::identify(fragment, &op, target, owned, &adapter, &rendered.instance)
+        {
+            Some(Candidate::Connection(edit))
+        } else {
+            skills::copy_change(&plan, fragment, target, &change).map(Candidate::Copy)
+        };
+        if snapshot.candidate.is_some() {
+            row.actions.push(Action::Reclaim);
+        } else if row.current.is_some() && row.candidates.len() > 1 {
+            // The boundaries no longer identify a unique source. Show candidates
+            // only, without offering a destructive action on the combined block.
+            return Ok(());
+        }
+        // Do not let one reader choose a different desired value for a shared path.
+        let agrees = fragment.readers.iter().all(|id| {
+            id == &region.target
+                || self.target(id).is_ok_and(|(i, t)| {
+                    self.host.render(i, t).is_ok_and(|r| {
+                        !r.plan.blocked()
+                            && skills::operation(&r.plan, t, region, self.lock.guard())
+                                .is_ok_and(|p| p.as_ref() == Some(&op))
+                    })
+                })
+        });
+        if !agrees {
+            row.actions.clear();
+            row.status = Status::Blocked;
+            return Ok(());
+        }
+        if row.status != Status::Converged && row.desired.is_some() && rendered.secrets.is_empty() {
+            row.actions.push(Action::Restore);
+        }
+        row.actions.push(Action::Unmanage);
+        snapshot.change = Some(change);
+        snapshot.effects = plan.effects;
+        Ok(())
+    }
+
+    /// Service must require local confirmation even for plain text. A request's
+    /// action selects the preview, it does not authorize the change.
+    pub fn prepare(&self, review: &Review, action: Action) -> Result<Preview> {
+        Ok(self.build(review, action)?.preview)
+    }
+
+    fn build(&self, review: &Review, action: Action) -> Result<Prepared> {
+        let latest = self.latest()?;
+        let region = &review.region;
+        let snapshot = self.snapshot(region, &latest)?;
+        if &snapshot.review != review {
+            return Err(stale());
+        }
+        if !review.actions.contains(&action) {
+            return Err(Code::Blocked.err("this action is unavailable for this fragment"));
+        }
+        let mut change = snapshot.change.ok_or_else(stale)?;
+        let mut effects = Effects::none();
+        let mut source = None;
+        let owned = self.writer.ownership()?;
+        let mut fragments = owned.get(&region.path).ok_or_else(stale)?.clone();
+        let idx = fragments
+            .iter()
+            .position(|f| f.locator == region.locator)
+            .ok_or_else(stale)?;
+        let mut replacement = change.fragments.remove(0);
+        match action {
+            Action::Unmanage => {
+                change.after.clone_from(&change.before);
+                fragments.remove(idx);
+            }
+            Action::Restore => {
+                effects = snapshot.effects;
+                fragments[idx] = replacement;
+            }
+            Action::Reclaim => {
+                change.after.clone_from(&change.before);
+                // Keep the active baseline intact until C4 approves deployment.
+                match snapshot.candidate.ok_or_else(stale)? {
+                    Candidate::Note(edit) => {
+                        let (repo, rendered) = self.reclaim(region, &edit, &change)?;
+                        effects = rendered;
+                        source = Some(repo);
+                    }
+                    Candidate::Connection(edit) => {
+                        let (repo, rendered) = self.reclaim_connection(region, edit)?;
+                        effects = rendered;
+                        source = Some(repo);
+                    }
+                    Candidate::Copy(file) => {
+                        effects = snapshot.effects;
+                        source = Some(self.reclaim_copy(file, &mut effects)?);
+                    }
+                    Candidate::Converged => {
+                        effects = snapshot.effects;
+                        // Equal renderings need only an ownership receipt.
+                        replacement.sha256.clone_from(&review.current);
+                        fragments[idx] = replacement;
+                    }
+                }
+            }
+        }
+        change.fragments = fragments;
+        let native = Changeset {
+            changes: vec![change],
+            reverts: None,
+        };
+        effects.extend(transforms::derive_effects(&native, &owned));
+        effects.extend(transforms::fragment_effects(&native, &owned));
+        let mut scope = review.other_targets.clone();
+        scope.push(region.target.clone());
+        scope.push(region.path.display().to_string());
+        let binding = ConfirmationBinding::new(
+            "local.reclaim",
+            scope,
+            digest_json(&(review, self.staging.head()?, &owned))?,
+            digest_json(&self.targets)?,
+            digest_json(&(action, &native, &source, &effects))?,
+        );
+        let summary = vec![
+            format!("{action:?} {} ({})", region.target, region.path.display()),
+            format!(
+                "Region: {}",
+                region.locator.as_deref().unwrap_or("whole node")
+            ),
+            format!(
+                "Sources: {}",
+                review
+                    .candidates
+                    .iter()
+                    .map(|s| s.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            format!("Other targets: {}", review.other_targets.join(", ")),
+        ];
+        Ok(Prepared {
+            preview: Preview {
+                review: review.clone(),
+                action,
+                binding,
+                effects,
+                summary,
+            },
+            native,
+            source,
+        })
+    }
+
+    /// Recreate the exact approved operation. The service must re-resolve fresh
+    /// reviewed targets under the lock; neither old snapshots nor paths grant access.
+    pub fn apply(
+        &self,
+        review: &Review,
+        action: Action,
+        confirmation: &Confirmation,
+    ) -> Result<Resolution> {
+        let prepared = self.build(review, action)?;
+        if prepared.preview.effects.tier() == Tier::Pause
+            || confirmation.binding() != prepared.preview.binding.digest()?
+        {
+            return Err(Code::ConfirmationStale.err("the confirmed drift resolution changed"));
+        }
+        // In the commit case this is a zero-write verification of the exact native
+        // before state. Source and deployment are deliberately separate transactions.
+        let receipt = self.writer.apply(self.lock, &prepared.native)?;
+        let commit = prepared
+            .source
+            .as_ref()
+            .map(|c| self.staging.commit(self.lock, c))
+            .transpose()?;
+        Ok(Resolution { receipt, commit })
+    }
+}

@@ -10,13 +10,16 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter,
+        adapter::{
+            self,
+            host::{AdapterHost, HostView},
+        },
         contract::{
             api::{ImportCommit, Scan},
             digest_json,
             error::Code,
-            is_id, Adapter, Confirmation, ConfirmationBinding, Effects, HostEnv, Instance,
-            PathScope, RepoChangeset, ScopedView,
+            is_id, Adapter, Confirmation, ConfirmationBinding, Effects, FieldRule, HostEnv,
+            Instance, PathScope, RepoChangeset,
         },
         git::publish::Staging,
         import::{self, ImportRequest},
@@ -49,21 +52,40 @@ fn host(ctx: &Ctx, roots: Vec<PathBuf>) -> HostEnv {
     }
 }
 
-/// Lexical and physical check of every root before a view opens it.
-fn view(ctx: &Ctx, scopes: &[PathScope]) -> Result<ScopedView> {
-    for scope in scopes {
-        checked(ctx.env, &scope.root)?;
+/// Lexical and physical check of every scope before a view opens it.
+/// File-only scopes (such as `~/.claude.json` under home) verify each declared file via
+/// `verify_node` so home itself is never opened as a tree while `.continuo` remains refused.
+pub(super) fn check_scope(env: &super::ServiceEnv, scope: &PathScope) -> Result<()> {
+    scope.validate()?;
+    if scope.trees.is_empty() && !scope.files.is_empty() {
+        for rel in &scope.files {
+            let path = rel
+                .split('/')
+                .fold(scope.root.clone(), |p, seg| p.join(seg));
+            env.check_path(&path)?;
+            env.guard().verify_node(&path)?;
+        }
+    } else {
+        checked(env, &scope.root)?;
     }
-    ScopedView::new(scopes)
+    Ok(())
+}
+
+/// Lexical and physical check of every root before a view opens it.
+fn view(ctx: &Ctx, scopes: &[PathScope], fields: &[FieldRule]) -> Result<HostView> {
+    for scope in scopes {
+        check_scope(ctx.env, scope)?;
+    }
+    HostView::open(scopes, fields)
 }
 
 /// The instance of `adapter` whose configuration root is exactly `root`.
 pub(super) fn instance_at(ctx: &Ctx, adapter: &dyn Adapter, root: &PathBuf) -> Result<Instance> {
     let host = host(ctx, vec![root.clone()]);
     let scopes = adapter.detect_scope(&host)?;
-    let detect = view(ctx, &scopes)?;
-    adapter
-        .detect(&host, &detect)?
+    let detect = view(ctx, &scopes, &[])?;
+    AdapterHost::new(ctx.env.home())
+        .detect(adapter, &host, &detect, ctx.env.guard())?
         .into_iter()
         .find(|i| &i.home == root)
         .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))
@@ -81,8 +103,13 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
     for id in adapter::builtin_ids() {
         let adapter = adapter::builtin(id)?;
         let scopes = adapter.detect_scope(&host)?;
-        let detect = view(ctx, &scopes)?;
-        instances.extend(adapter.detect(&host, &detect)?);
+        let detect = view(ctx, &scopes, &[])?;
+        instances.extend(AdapterHost::new(ctx.env.home()).detect(
+            adapter.as_ref(),
+            &host,
+            &detect,
+            ctx.env.guard(),
+        )?);
     }
     Ok(serde_json::to_value(Scan { instances })?)
 }
@@ -92,7 +119,7 @@ struct Source {
     active: Active,
     adapter: Box<dyn Adapter>,
     instance: Instance,
-    view: ScopedView,
+    view: HostView,
     parent: Option<String>,
     layout: String,
     select: Option<Vec<String>>,
@@ -114,7 +141,7 @@ impl Source {
         let adapter = adapter::builtin(text(params, "agent").unwrap_or_default())?;
         let instance = instance_at(ctx, adapter.as_ref(), &root)?;
         let scope = adapter.scope(&instance)?;
-        let view = view(ctx, &scope.read)?.with_fields(&scope.fields);
+        let view = view(ctx, &scope.read, &scope.fields)?;
         let staging = trusted_staging(ctx.env, &active.state);
         let parent = staging.head()?;
         let layout = active

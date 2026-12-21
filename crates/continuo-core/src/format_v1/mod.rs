@@ -11,6 +11,31 @@ use std::{
     path::Path,
 };
 
+pub use assets::UnchunkedSnapshots;
+pub use lists::merge_list;
+
+/// A verified, logical vendor file, after reassembling any chunks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotFile {
+    pub sha256: [u8; 32],
+    pub executable: bool,
+    pub len: u64,
+}
+
+/// Offline, read-only. Verify the *entire* vendor subtree, including correspondence
+/// in both directions. Input and output paths are relative to the repository root.
+/// Output excludes locks and storage parts. Do not resolve symlinks or fetch sources.
+pub trait SnapshotVerifier {
+    fn verify(
+        &self,
+        root: &Path,
+        paths: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, SnapshotFile>>;
+}
+
+/// Single integration point for B9, shared by Git, library and compose.
+pub const SNAPSHOTS: &dyn SnapshotVerifier = &UnchunkedSnapshots;
+
 type Names = BTreeSet<String>;
 type Map<T> = BTreeMap<String, T>;
 
@@ -22,16 +47,20 @@ pub struct Header {
     pub common: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Note {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Set {
     pub title: Option<String>,
@@ -47,14 +76,14 @@ pub struct Set {
     pub mcp: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Demand {
     pub note: String,
     pub when: Option<String>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkillMetadata {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -247,7 +276,7 @@ impl<'a> Tree<'a> {
                 {
                     return Err(invalid(&path, "nested Git metadata is forbidden"));
                 }
-                if name.contains('\\') || kind.is_symlink() {
+                if name.contains(['\\', ':']) || kind.is_symlink() {
                     return Err(invalid(&path, "invalid path or symlink"));
                 }
                 if kind.is_dir() {
@@ -298,7 +327,11 @@ pub(crate) fn split_note<'a>(path: &str, name: &str, text: &'a str) -> Result<(N
                     .description
                     .as_deref()
                     .is_some_and(|t| t.trim().is_empty())
-                || note.paths.iter().any(|p| p.trim().is_empty())
+                || note.paths.iter().any(|p| {
+                    p.trim().is_empty()
+                        || p.contains([':', '\\'])
+                        || p.split('/').any(|s| matches!(s, "" | "." | ".."))
+                })
             {
                 return Err(invalid(path, "empty title, description or paths entry"));
             }
@@ -311,15 +344,13 @@ pub(crate) fn split_note<'a>(path: &str, name: &str, text: &'a str) -> Result<(N
 
 impl Set {
     fn check(
-        &self,
+        mut self,
         path: &str,
         notes: &Map<Option<Note>>,
         skills: &Names,
         connections: &Names,
     ) -> Result<()> {
-        if self.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
-            return Err(invalid(path, "empty title"));
-        }
+        self.check_fields(path)?;
         for name in self
             .always
             .iter()
@@ -330,10 +361,12 @@ impl Set {
                 return Err(invalid(path, format!("missing note {name}")));
             }
         }
-        for demand in &self.on_demand {
+        for demand in &mut self.on_demand {
             let meta = notes[&demand.note].as_ref();
-            let when = demand.when.as_ref().or_else(|| meta?.description.as_ref());
-            if when.is_none_or(|w| w.trim().is_empty()) {
+            if demand.when.is_none() {
+                demand.when = meta.and_then(|note| note.description.clone());
+            }
+            if demand.when.is_none() {
                 let reason = if meta.is_none() {
                     "encrypted note requires explicit when"
                 } else {
@@ -342,6 +375,8 @@ impl Set {
                 return Err(invalid(path, format!("{} {reason}", demand.note)));
             }
         }
+        self.check_modes()
+            .map_err(|_| invalid(path, "conflicting note modes or triggers"))?;
         for (kind, refs, available) in [
             ("skill", &self.skills, skills),
             ("MCP", &self.mcp, connections),
@@ -520,7 +555,34 @@ pub(crate) fn check_header(repo_id: &str, common: &str) -> Result<()> {
 /// Read a caller-supplied fixture and return expanded target IDs by layout.
 /// Local settings are supplied separately and their paths are never opened.
 pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    validate_with(root, local, SNAPSHOTS)
+}
+
+pub fn validate_with(
+    root: &Path,
+    local: Option<&str>,
+    verifier: &dyn SnapshotVerifier,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    Ok(inspect(root, local, verifier)?.targets)
+}
+
+pub(crate) fn inventory(root: &Path) -> Result<Names> {
+    Ok(Tree::open(root)?.paths)
+}
+
+pub(crate) struct Verified {
+    pub paths: Names,
+    pub vendor: Map<SnapshotFile>,
+    targets: Map<Names>,
+}
+
+pub(crate) fn inspect(
+    root: &Path,
+    local: Option<&str>,
+    verifier: &dyn SnapshotVerifier,
+) -> Result<Verified> {
     let tree = Tree::open(root)?;
+    let mut deleted = Vec::new();
     let header = parse_header(&tree.text("continuo.toml")?)?;
     let mut notes = Map::new();
     let mut sets = Names::new();
@@ -597,13 +659,25 @@ pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTr
                 if leaf != format!("{}.toml", marker.id) || !assets::hex_digest(&marker.previous) {
                     return Err(invalid(path, "expected matching id and previous SHA-256"));
                 }
+                deleted.push((path, kind, marker.id));
             }
             "skills.d" if file.strip_suffix(".toml").is_some_and(id) => (),
             "secrets" | "vendor" => (),
             _ => return Err(invalid(path, "unexpected repository path")),
         }
     }
-    assets::check(&tree, &mut skills, &connections)?;
+    let (vendor, secrets) = assets::check(&tree, &mut skills, &connections, verifier)?;
+    for (path, kind, name) in deleted {
+        let live = match kind {
+            "skills" => skills.contains(&name),
+            "notes" => notes.contains_key(&name),
+            "secrets" => secrets.contains(&name),
+            _ => tree.paths.contains(&format!("{kind}/{name}.toml")),
+        };
+        if live {
+            return Err(invalid(path, "deletion marker conflicts with live entry"));
+        }
+    }
     for name in &sets {
         let path = format!("sets/{name}.toml");
         tree.toml::<Set>(&path)?
@@ -623,5 +697,9 @@ pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTr
     if let Some(text) = local {
         parse::<Local>("local.toml", text)?.check(&targets, &sets)?;
     }
-    Ok(targets)
+    Ok(Verified {
+        paths: tree.paths,
+        vendor,
+        targets,
+    })
 }

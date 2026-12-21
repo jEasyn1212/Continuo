@@ -1,0 +1,96 @@
+# Hermes first-party manifest (adapter API 1). Schema: `adapter/manifest/schema.rs`.
+# Sources: Hermes documentation (configuration, skills, MCP, profiles) and
+# `docs/proposals/core-model-v2.md` section 6.8. Fictional samples live in `samples/`.
+#
+# Default home is `~/.hermes`; a named profile is `~/.hermes/profiles/<name>/`. `{profile_root}`
+# is the home itself for the default instance and the profile directory for a named one.
+id   = "hermes"
+name = "Hermes"
+api  = 1
+
+# Only the version whose file layout was checked is written to. Anything else, and a version
+# nobody could determine, pauses writes: the adapter still imports and reports read only.
+supported_versions = ">=0.22.5, <0.23.0"
+require_version    = true
+
+# Automatic memory, sessions and credentials are never read or written (core model 2: the
+# adapter must not touch what an agent writes by itself).
+exclude = ["memories", "sessions", "auth.json", ".env"]
+
+[detect]
+home         = "~/.hermes"
+profiles_dir = "profiles"
+
+[profiles]
+dir = "profiles/{native_profile}"
+
+# `SOUL.md` has no include mechanism: resident text is inlined into one marked block, and the
+# person's own text outside the block stays as it is. Persona notes share the same file because
+# every profile has its own home. Hermes runs no command and follows no `@path` from SOUL.md,
+# so no effect detector applies.
+[instructions]
+file            = "{profile_root}/SOUL.md"
+transform       = "marked_block"
+scope           = "profile"
+include_persona = true
+import_id       = "hermes-soul"
+
+# Common on-demand notes become skills; persona-only ones stay a one-line index in SOUL.md.
+[on_demand]
+common_mode  = "skill"
+persona_mode = "index"
+
+# Hermes keeps categories (`<category>/<skill>/SKILL.md`), a built-in list, curator state and
+# hub state next to the person's skills. The listed names are other tools' and never imported.
+# Copy comes first because the curator may write into a skill directory, and a link would let
+# it change the library's working tree.
+[skills]
+writes           = ["{profile_root}/skills"]
+scope            = "profile"
+categories       = true
+bundled_manifest = ".bundled_manifest"
+ignore           = [".curator_*", ".bundled_manifest", ".hub", ".archive"]
+install_modes    = ["copy", "symlink"]
+
+# Only the `mcp_servers` block of `config.yaml` is touched; the file has dozens of other keys.
+[mcp]
+file           = "{profile_root}/config.yaml"
+transform      = "yaml_block_merge"
+table          = "mcp_servers"
+scope          = "profile"
+default_enabled = true
+secret_style   = "dollar_brace"
+
+[mcp.stdio]
+command = "command"
+args    = "args"
+env     = "env"
+cwd     = "cwd"
+
+[mcp.http]
+url     = "url"
+headers = "headers"
+
+# Portable per-server options. `tools` filters and other nested options are not portable and
+# stay in the native file.
+[x.mcp.timeout]
+type = "integer"
+min  = 1
+max  = 3600
+
+[x.mcp.connect_timeout]
+type = "integer"
+min  = 1
+max  = 3600
+
+[x.mcp.idle_timeout_seconds]
+type = "integer"
+min  = 0
+max  = 604800
+
+[x.mcp.lazy]
+type = "boolean"
+
+[x.mcp.enabled]
+type    = "boolean"
+default = true

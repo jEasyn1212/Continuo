@@ -99,3 +99,68 @@ fn at_imports(text: &str) -> Vec<String> {
     }
     found
 }
+
+/// Inspect `SKILL.md` YAML frontmatter for any key beyond `name` and `description`
+/// (e.g. `allowed-tools`, `hooks`, `disable-model-invocation`), which requires confirmation as
+/// `EffectKind::ToolPermission` (core-model 7.6).
+pub fn scan_skill_frontmatter(markdown: &str) -> Option<Finding> {
+    let mut lines = markdown.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut yaml = String::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    if !closed || yaml.trim().is_empty() {
+        return None;
+    }
+    let Ok(val) = serde_yaml::from_str::<serde_json::Value>(&yaml) else {
+        return Some(Finding {
+            kind: EffectKind::Unknown,
+            detail: "SKILL.md frontmatter could not be parsed".into(),
+        });
+    };
+    let Some(map) = val.as_object() else {
+        return Some(Finding {
+            kind: EffectKind::Unknown,
+            detail: "SKILL.md frontmatter is not a YAML mapping".into(),
+        });
+    };
+    let extra: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "name" && *k != "description")
+        .collect();
+    (!extra.is_empty()).then(|| Finding {
+        kind: EffectKind::ToolPermission,
+        detail: format!(
+            "SKILL.md declares frontmatter keys beyond name/description: {}",
+            extra.join(", ")
+        ),
+    })
+}
+
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "py", "rb", "pl", "js", "mjs", "cjs", "ts", "mts", "ps1", "bat",
+    "cmd", "exe", "bin", "so", "dylib", "dll",
+];
+
+/// True when a relative skill file path looks like a script or binary (executable content).
+pub fn is_script_path(rel_path: &str) -> bool {
+    if rel_path.starts_with("scripts/") || rel_path.contains("/scripts/") {
+        return true;
+    }
+    let ext = rel_path
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase());
+    ext.is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e.as_str()))
+}

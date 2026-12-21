@@ -1,0 +1,23 @@
+[
+  {
+    "id": "archive",
+    "transport": "http",
+    "fields": {
+      "transport": "http",
+      "url": "https://catalog.paper.invalid/mcp",
+      "headers": { "Authorization": "Bearer ${secret:archive-token}" },
+      "x": { "timeout": 45 }
+    }
+  },
+  {
+    "id": "loupe",
+    "transport": "stdio",
+    "fields": {
+      "transport": "stdio",
+      "command": "paper-loupe",
+      "args": ["--serve"],
+      "cwd": "/srv/paper-demo",
+      "env": { "LOUPE_KEY": "${secret:loupe-key}" }
+    }
+  }
+]

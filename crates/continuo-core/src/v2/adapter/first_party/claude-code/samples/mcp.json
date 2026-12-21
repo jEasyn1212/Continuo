@@ -1,0 +1,15 @@
+{
+  "id": "archive",
+  "transport": "http",
+  "fields": {
+    "transport": "http",
+    "url": "https://catalog.paper.invalid/mcp?locale=zh",
+    "headers": {
+      "Authorization": "Bearer ${env:ARCHIVE_PASS}",
+      "X-Paper-Client": "desk"
+    },
+    "x": {
+      "timeout": 15000
+    }
+  }
+}

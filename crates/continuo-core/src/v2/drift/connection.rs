@@ -1,0 +1,172 @@
+//! Literal connection changes only. A native server can contain credentials,
+//! expanded variables or vendor options. Never copy a server object to the repo.
+use super::*;
+use crate::v2::{
+    adapter::{manifest::DeclarativeAdapter, transforms::structured},
+    library::logical_digest,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(super) struct Edit {
+    id: String,
+    sha256: String,
+    fields: Vec<(&'static str, Value, Value)>,
+    current: String,
+}
+
+pub(super) fn identify(
+    recorded: &Fragment,
+    desired: &PlanOp,
+    target: &ResolvedTarget,
+    current: &OwnedRegion,
+    adapter: &DeclarativeAdapter,
+    instance: &Instance,
+) -> Option<Edit> {
+    let (
+        [s],
+        [old],
+        FileOp::StructKey {
+            value: Some(value), ..
+        },
+    ) = (
+        desired.sources.as_slice(),
+        recorded.sources.as_slice(),
+        &desired.op,
+    )
+    else {
+        return None;
+    };
+    if s.kind != EntryKind::Mcp || !is_id(&s.id) || old.kind != s.kind || old.id != s.id {
+        return None;
+    }
+    let mcp = target.mcp.iter().find(|m| m.id == s.id)?;
+    let codec = adapter.mcp_codec(instance.version.as_deref())?;
+    let actual: Value = serde_json::from_str(current.text.as_deref()?).ok()?;
+    let mut trial = value.clone();
+    let mut fields = vec![];
+    for (key, native) in [
+        ("url", codec.http.url),
+        ("command", codec.stdio.command),
+        ("args", codec.stdio.args),
+    ] {
+        if actual.get(&native) == value.get(&native) {
+            continue;
+        }
+        let before = mcp.fields.get(key)?;
+        let after = actual.get(&native)?;
+        if before != value.get(&native)? || before == after {
+            return None;
+        }
+        let portable = |v: &Value| {
+            v.as_str().is_some_and(|s| {
+                !s.contains('$')
+                    && !s.starts_with(['/', '~'])
+                    && !s.contains(":\\")
+                    && !s.contains("file:/")
+                    && redact::suspect(s.as_bytes()).is_none()
+            })
+        };
+        if !(portable(after) || (key == "args" && after.as_array()?.iter().all(portable))) {
+            return None;
+        }
+        trial[&native] = after.clone();
+        fields.push((key, before.clone(), after.clone()));
+    }
+    if fields.is_empty() || trial != actual {
+        return None;
+    }
+    Some(Edit {
+        id: s.id.clone(),
+        sha256: s.sha256.clone(),
+        fields,
+        current: current.current.clone()?,
+    })
+}
+
+pub(super) fn digest(path: &str, bytes: &[u8]) -> String {
+    logical_digest(BTreeMap::from([(
+        path,
+        (false, Sha256::digest(bytes).into()),
+    )]))
+}
+
+impl Drift<'_> {
+    pub(super) fn reclaim_connection(
+        &self,
+        region: &Region,
+        edit: Edit,
+    ) -> Result<(RepoChangeset, Effects)> {
+        let parent = self.staging.head()?.ok_or_else(stale)?;
+        let path = format!("mcp/{}.toml", edit.id);
+        let bytes = self.staging.show(&parent, &path)?.ok_or_else(stale)?;
+        if digest(&path, &bytes) != edit.sha256 {
+            return Err(stale());
+        }
+        let mut text = String::from_utf8(bytes).map_err(|_| stale())?;
+        let before = RepoEntry::of(text.as_bytes(), false);
+        for (key, old, new) in &edit.fields {
+            let pointer = format!("/{key}");
+            if structured::extract(StructFormat::Toml, &text, &pointer)?.as_ref() != Some(old) {
+                return Err(stale());
+            }
+            text = structured::apply(StructFormat::Toml, Some(&text), &pointer, Some(new))?
+                .ok_or_else(stale)?;
+        }
+        if text.contains(self.host.user_home().to_string_lossy().as_ref()) {
+            return Err(stale());
+        }
+        let mut effects = Effects::none();
+        for (instance, target) in self.targets {
+            let mut next = target.clone();
+            let Some(mcp) = next.mcp.iter_mut().find(|m| m.id == edit.id) else {
+                continue;
+            };
+            if mcp.sha256 != edit.sha256 {
+                return Err(stale());
+            }
+            for (key, old, new) in &edit.fields {
+                if mcp.fields.get(*key) != Some(old) {
+                    return Err(stale());
+                }
+                mcp.fields[*key] = new.clone();
+            }
+            mcp.sha256 = digest(&path, text.as_bytes());
+            let r = self.host.render(instance, &next)?;
+            if r.plan.blocked() || !r.secrets.is_empty() {
+                return Err(stale());
+            }
+            if target.id == region.target {
+                let op = r
+                    .plan
+                    .ops
+                    .iter()
+                    .find(|p| p.op.path() == region.path && p.op.locator() == region.locator)
+                    .ok_or_else(stale)?;
+                let FileOp::StructKey {
+                    value: Some(ref value),
+                    ..
+                } = op.op
+                else {
+                    return Err(stale());
+                };
+                if structured::canonical_digest(value)? != edit.current {
+                    return Err(stale());
+                }
+            }
+            effects.extend(r.plan.effects);
+        }
+        Ok((
+            RepoChangeset {
+                parent: Some(parent),
+                message: format!("reclaim: connection {}", edit.id),
+                changes: vec![RepoFileChange {
+                    path,
+                    before: Some(before),
+                    after: Some(RepoBlob::text(text)),
+                }],
+            },
+            effects,
+        ))
+    }
+}

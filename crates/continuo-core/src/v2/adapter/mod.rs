@@ -3,7 +3,9 @@
 //! `first_party/claude-code/`. B3 later adds `host/` and `planner/` and owns `manifest/` and
 //! `transforms/`. Agent-specific behaviour lives only in manifests, never in this file.
 pub mod first_party;
+pub mod host;
 pub mod manifest;
+pub mod planner;
 pub mod transforms;
 
 use crate::{

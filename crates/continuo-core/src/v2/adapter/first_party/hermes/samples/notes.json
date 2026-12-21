@@ -1,0 +1,14 @@
+[
+  {
+    "id": "labels",
+    "layer": "common",
+    "title": "Labels",
+    "body": "Label every exhibit with its catalogue number.\n"
+  },
+  {
+    "id": "catalog",
+    "layer": "persona",
+    "title": "Catalog",
+    "body": "\n## Catalog rules\n\n- Work notes only apply to the catalog desk."
+  }
+]

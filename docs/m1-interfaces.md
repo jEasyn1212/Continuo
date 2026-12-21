@@ -622,3 +622,38 @@ sequenceDiagram
 - **批准落点和批准远端是临时规则**：`state/targets.toml` 只认建布局的那次导入读的根；`state/remote.toml` 按 URL 和物理路径比对，同一路径下整个目录被换成另一个仓库发现不了（C1 按仓库身份绑定）。
 - **`state/git` 清理仍按路径**：核验后按路径删除，都在锁内；持锁期间有人改写状态目录仍有窗口（§6，C1）。
 - **CLI 的交互确认只看 stdin 是不是终端**：能拿到伪终端的程序（包括在终端里跑的 agent 会话）也能答 y。第一批 CLI 只能做到这一步；D1 审入口时再收紧，例如只认控制终端、要求前台进程组，或把高风险确认都交给 App。
+
+## 10. B1 格式与组合
+
+### C1 按项合并
+
+`format_v1::merge_list(path: &str, base: &str, left: &str, right: &str) -> crate::Result<String>`。只收仓根相对的 `sets/<id>.toml` 和 `skills.d/<id>.toml`。解析后调用 M0 的 `Set::merge` 或 `SkillMetadata::merge`（三个 `&Self`，返回 `crate::Result<Self>`）和 `canonical_toml()`。两端并发创建同一文件时基线传空串。文件缺失和空文件不同，整文件删改冲突由 C1 先拦。返回错误时保留三版，不写冲突标记。成功后仍需整树复验和效果审核。
+
+### B9 离线快照校验
+
+```rust
+// crate::format_v1
+pub trait SnapshotVerifier {
+    fn verify(&self, root: &Path, paths: &BTreeSet<String>)
+        -> crate::Result<BTreeMap<String, SnapshotFile>>;
+}
+pub struct SnapshotFile {
+    pub sha256: [u8; 32],
+    pub executable: bool,
+    pub len: u64,
+}
+```
+
+`root` 是隔离仓根，`paths` 只含全量 `vendor/` 实体（锁、快照、存储分片），已经拒绝软链、特殊文件及嵌套 Git 元数据。输入、输出键都用仓根相对路径。实现须离线核对锁、全部变体、归属、执行位、二进制审核、分片及拼回后的摘要，任何缺项都返回错误。输出是按原文件路径索引的逻辑清单，不含锁、分片；库计算删除前摘要时另加锁和同 ID 安装元数据。校验不下载、不写副本、不授予执行权。
+
+`format_v1::validate_with(root, local, &verifier)` 供 B9 联调。原有 `validate(root, local)`（含预提交、推前逐树扫描、布局和库校验）统一使用 `format_v1::SNAPSHOTS`。目前为拒绝分块的 `&UnchunkedSnapshots`，B9 实现完成后集成人将该常量指向 B9 实例即可。
+
+### B2、B3、C4 与 D1 接线
+
+- D1 在 `V/mod.rs` 登记 `pub mod compose;`。登记前 `tests/v2_b1.rs` 用 `#[path]` 直接编译 `V/compose/mod.rs`，登记后可改成 `use continuo_core::v2::compose;`。没有更改服务注册表或既有单目标处理函数。
+- `Library::reviewed(&BTreeMap<String, RepoEntry>) -> Result<Reviewed<'_>>` 接收宿主从已批准提交或生效清单取得的**完整**相对路径、原字节摘要和执行位。不得现场扫描活跃树当作批准依据。当前要求传入的库是一份干净的已核验检出或隔离副本。清单不符、文件手改、包内新增未审核文件都暂停。C4 有冻结项时必须给对应的已批准版本。B9 联调用 `reviewed_with(entries, &verifier)`。
+- `compose::resolve(view: &Reviewed<'_>, target: ResolvedTarget, project: Option<&str>, vars: &BTreeMap<String, String>) -> Result<Composition>`。B2 先定落点、装法、人格、非敏感变量和通过清单校验的落点选项，五类资源留空。普通落点传 `None`。项目落点传项目自己的目标目录和补充组合 ID，检查三层冲突，只输出项目增量。依赖先于使用者，按声明顺序深度优先。跨层冲突阻断本次解析。
+- `Composition.target` 是组合结果。调用适配器前 B3 仍须按可信清单过滤 `x`、把密钥引用转为句柄，执行入口中的 `skill_dir` 由宿主解析到批准副本。HTTP 同服务按规范化协议、主机、端口和路径判断，比较请求头和查询参数绑定的密钥引用；stdio 按程序、参数和工作目录判断。B1 不接触密钥值，不授予写入或执行权限。
+- `Composition.origins` 按层保留所有引用（含重复和依赖），`sources(kind, id)` 可反查组合、层、摘要和直接依赖方。`on_demand_paths` 保留按需文字的项目 glob，当前 `ResolvedOnDemand` 没有对应字段，建议 D1 增加默认空的 `paths: Vec<String>` 以便交给适配器。无原生支持时降为按需提示。预算按 Unicode 字符计常驻正文和每条 `标题: 触发语\n`，两者合计除四向上取整估算 token，不计手动或按需正文，实际渲染预算由适配器核算。
+- `Library::skill_metadata(id)` 读取可选安装清单，`put_skill_metadata(id, &meta)` 生成单文件变更。`Reviewed::previous(kind, id)` 算逻辑条目摘要，`previous_secret(id)` 只用密文或虚拟记录。`rename_id(parent, kind, id, new_id)`、`delete(parent, kind, id, expected)` 各返回一个 `RepoChangeset`，含旧 ID 删除标记、所有相关文件和引用。仍被依赖的技能、共用组合和在用人格不能直接删除。改 ID 后提示核对仓外本机选择与覆盖，README 由 C1 重建。删除与改名都须由服务层按实际效果授权，锁内复算，交 A5 扫描和提交。
+- 整文件密文的编辑要由 C2 联动清单，分片技能安装要由 B9 提供已核验副本，缺少这两项时对应操作返回 `blocked`。本节无新增依赖，§6 没有单独分给 B1 的待办。

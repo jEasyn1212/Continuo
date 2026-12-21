@@ -5,10 +5,10 @@ use continuo_core::v2::{
     adapter::{self, first_party, manifest, transforms, transforms::marked},
     contract::{
         sha256_hex, Adapter, Capability, Changeset, Column, EffectKind, EntryKind, FileOp,
-        Fragment, FragmentSource, HostEnv, ImportClass, ImportContent, Instance, InstanceScope,
-        Layer, LoadMode, MemoryView, NodeState, OwnedRegion, PathScope, PlanOp, ReadOnlyView,
-        Receipt, ReceiptEntry, ResolvedNote, ResolvedSkill, ResolvedTarget, Resource, ScopedView,
-        SkillInstall, SkipReason, Support, Tier,
+        Fragment, FragmentSource, HostEnv, ImportClass, ImportContent, Instance, Layer, LoadMode,
+        MemoryView, NodeState, OwnedRegion, PathScope, PlanOp, ReadOnlyView, Receipt, ReceiptEntry,
+        ResolvedNote, ResolvedSkill, ResolvedTarget, Resource, ScopedView, SkillInstall,
+        SkipReason, Support, Tier,
     },
 };
 use serde_json::Value;
@@ -263,39 +263,68 @@ fn builtin_manifest_loads_and_describes_claude_code() {
         (info.id.as_str(), info.name.as_str(), info.api),
         ("claude-code", "Claude Code", 1)
     );
-    assert_eq!(adapter::builtin_ids().collect::<Vec<_>>(), ["claude-code"]);
+    assert_eq!(
+        adapter::builtin_ids().collect::<Vec<_>>(),
+        ["claude-code", "hermes"]
+    );
     assert_eq!(
         adapter::builtin("codex").err().map(|e| e.code).as_deref(),
         Some("not_found")
     );
     let home = Path::new("/h/.claude");
-    let only = PathScope::new(home).file("CLAUDE.md");
-    assert_eq!(
-        cc.scope(&instance(home)).unwrap(),
-        InstanceScope {
-            read: vec![only.clone()],
-            write: vec![only],
-            fields: vec![],
-        }
-    );
-    // Detection looks only at the default root's instruction file.
+    let scope = cc.scope(&instance(home)).unwrap();
+    assert!(scope.read.iter().any(|s| s.allows(&home.join("CLAUDE.md"))));
+    assert!(scope
+        .read
+        .iter()
+        .any(|s| s.allows(&home.join("skills/folio/SKILL.md"))));
+    assert!(scope
+        .read
+        .iter()
+        .any(|s| s.allows(Path::new("/h/.claude.json"))));
+    assert!(!scope.read.iter().any(|s| s.allows(Path::new("/h/.other"))));
+    assert!(!scope
+        .read
+        .iter()
+        .any(|s| s.allows(&home.join("projects/p/session.jsonl"))));
+    assert_eq!(scope.read, scope.write);
+    assert_eq!(scope.fields.len(), 1);
+    assert_eq!(scope.fields[0].path, Path::new("/h/.claude.json"));
+    // Detection looks only at the default root's instruction file (excluding runtime dirs).
     let host = HostEnv {
         home: "/h".into(),
         ..Default::default()
     };
+    let detect = cc.detect_scope(&host).unwrap();
+    assert_eq!(detect.len(), 1);
+    assert!(detect[0].allows(Path::new("/h/.claude/CLAUDE.md")));
+    assert!(!detect[0].allows(Path::new("/h/.claude/projects/x")));
+    let caps = cc.capabilities(&instance(home));
     assert_eq!(
-        cc.detect_scope(&host).unwrap(),
-        [PathScope::new("/h/.claude").file("CLAUDE.md")]
-    );
-    assert_eq!(
-        cc.capabilities(&instance(home)).0,
-        [Capability {
-            scope: "user".into(),
-            resource: Resource::Instructions,
-            read: true,
-            write: true,
-            reclaim: true,
-        }]
+        caps.0,
+        [
+            Capability {
+                scope: "user".into(),
+                resource: Resource::Instructions,
+                read: true,
+                write: true,
+                reclaim: true,
+            },
+            Capability {
+                scope: "user".into(),
+                resource: Resource::Skills,
+                read: true,
+                write: true,
+                reclaim: true,
+            },
+            Capability {
+                scope: "user".into(),
+                resource: Resource::Mcp,
+                read: true,
+                write: true,
+                reclaim: true,
+            },
+        ]
     );
     let read_only = Instance {
         read_only: true,
@@ -361,16 +390,15 @@ fn manifest_rejects_unknown_keys_transforms_and_behaviours() {
     }
     let blocked = [
         edit("api = 1", "api = 2"),
-        format!("{MINIMAL}\n[skills]\nwrites = [\"~/.lamp/skills\"]\n"),
-        format!("{MINIMAL}\n[mcp]\nfile = \"config.toml\"\n"),
-        format!("{MINIMAL}\n[[variants]]\nversion = \"<1\"\n"),
+        format!("{MINIMAL}\n[portable]\nkeys = [\"x\"]\n"),
         edit("[detect]\n", "[detect]\nbinary = \"lamp\"\n"),
         edit(
             "[detect]\n",
             "[detect]\nversion = [\"lamp\", \"--version\"]\n",
         ),
         edit("[detect]\n", "[detect]\nhome_env = \"LAMP_HOME\"\n"),
-        edit("marked_block", "toml_string_key"),
+        edit("marked_block", "plugin_bundle"),
+        edit("marked_block", "mdc_rule"),
     ];
     for text in &blocked {
         let e = manifest::load(text).unwrap_err();
@@ -701,8 +729,23 @@ fn render_reports_effects_and_blocks_what_the_manifest_does_not_declare() {
         blocked_items(&target(home, vec![note("a", "x")]), &read_only),
         ["claude-desk"]
     );
-    let mut more = target(home, vec![note("a", "x")]);
-    more.persona = Some("work".into());
+    // Claude Code has no native_profile (uses separate config roots) -> blocked; a minimal
+    // manifest without persona or skills blocks both.
+    let mut with_profile = target(home, vec![note("a", "x")]);
+    with_profile.native_profile = Some("work".into());
+    assert_eq!(blocked_items(&with_profile, &inst), ["claude-desk"]);
+    let lamp = manifest::load(MINIMAL).unwrap();
+    let lamp_home = Path::new("/h/.lamp");
+    let lamp_inst = Instance {
+        agent: "lamp".into(),
+        ..instance(lamp_home)
+    };
+    let mut more = ResolvedTarget {
+        agent: "lamp".into(),
+        home: lamp_home.to_path_buf(),
+        persona: Some("work".into()),
+        ..target(lamp_home, vec![note("a", "x")])
+    };
     more.skills.push(ResolvedSkill {
         id: "folio".into(),
         layer: Layer::Common,
@@ -712,7 +755,16 @@ fn render_reports_effects_and_blocks_what_the_manifest_does_not_declare() {
         source: "/h/approved/skills/folio".into(),
         files: vec![],
     });
-    assert_eq!(blocked_items(&more, &inst), ["claude-desk", "folio"]);
+    let lamp_plan = lamp.render(&lamp_inst, &more).unwrap();
+    assert!(lamp_plan.blocked());
+    assert_eq!(
+        lamp_plan
+            .degradations
+            .into_iter()
+            .map(|d| d.item)
+            .collect::<Vec<_>>(),
+        ["claude-desk", "folio"]
+    );
     for evil in [
         format!("x\n{}\n", marked::END),
         format!("  {}\n", marked::START),
