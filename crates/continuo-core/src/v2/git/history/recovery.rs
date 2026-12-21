@@ -108,7 +108,7 @@ impl Staging {
         self.validate_history(lock, &id, Some(base), &clean)?;
         self.check_publication(&clean, Some(base), &pause_on_recipient_change)?;
         require_confirmation(&self.rebuild_binding(lock, changes)?, proof)?;
-        self.run(&["update-ref", MAIN, &clean, old], None)?;
+        self.reviewed_update(old, &clean)?;
         Ok(clean)
     }
 
@@ -366,11 +366,8 @@ impl Staging {
         require_confirmation(&current.binding, proof)?;
         if current.current != current.target {
             self.quarantine(&current.current)?;
-            self.run(
-                &["update-ref", MAIN, &current.target, &current.current],
-                None,
-            )?;
         }
+        self.reviewed_update(&current.current, &current.target)?;
         Ok(current.target)
     }
 }
@@ -384,5 +381,130 @@ impl Incoming {
             &self.remote,
             digest_json(&(active, &self.destination, &self.join_device))?,
         ))
+    }
+}
+
+impl Staging {
+    /// Invert only the source entries of this record on the latest staging
+    /// tree. Layout-only moves, package membership changes, ciphertext and
+    /// deletions need a source edit with their own reference/tombstone review.
+    pub(crate) fn inverse(
+        &self,
+        record: &crate::v2::effective::Record,
+        merge: fn(&str, &str, &str) -> Option<String>,
+    ) -> Result<RepoChangeset> {
+        use crate::v2::effects::Slot;
+        let blocked = || {
+            Code::Blocked.err("cannot isolate this source change; use local undo and review a separate source edit")
+        };
+        let head = self.head()?.ok_or_else(blocked)?;
+        let current = grouped(&self.entries(&head)?);
+        let mut changes = BTreeMap::new();
+        let mut seen = BTreeMap::new();
+        for change in &record.changes {
+            let from = change.from_commit.as_deref().ok_or_else(blocked)?;
+            let to = change.to_commit.as_deref().ok_or_else(blocked)?;
+            let prefix = match change.key.slot {
+                Slot::Always | Slot::OnDemand => "notes",
+                Slot::Skill => "skills",
+                Slot::Mcp => "mcp",
+            };
+            let key = format!("{prefix}/{}", change.key.id);
+            if let Some(previous) = seen.insert(key.clone(), (from, to)) {
+                if previous != (from, to) {
+                    return Err(blocked());
+                }
+                continue;
+            }
+            if !self.ancestor(to, &head)? || !self.ancestor(from, to)? {
+                return Err(blocked());
+            }
+            let old = grouped(&self.entries(from)?)
+                .remove(&key)
+                .ok_or_else(blocked)?;
+            let new = grouped(&self.entries(to)?)
+                .remove(&key)
+                .ok_or_else(blocked)?;
+            let live = current.get(&key).ok_or_else(blocked)?;
+            if new == old
+                || new.keys().ne(old.keys())
+                || new.keys().ne(live.keys())
+                || (prefix != "notes" && live != &new)
+            {
+                return Err(blocked());
+            }
+            for (path, entry) in &old {
+                if path.ends_with(".age") || path.starts_with("deleted/") {
+                    return Err(blocked());
+                }
+                if new[path] == *entry {
+                    continue;
+                }
+                let now = self.blob(&live[path])?;
+                let mut after = self.blob(entry)?;
+                if new[path] != live[path] {
+                    let then = self.blob(&new[path])?;
+                    let text = |bytes: Vec<u8>| {
+                        String::from_utf8(bytes)
+                            .ok()
+                            .filter(|s| s.lines().count() <= 2048)
+                            .ok_or_else(blocked)
+                    };
+                    let merged = merge(
+                        &text(then.content)?,
+                        &text(now.content.clone())?,
+                        &text(after.content)?,
+                    )
+                    .ok_or_else(|| {
+                        Code::Blocked
+                            .err("overlapping later source edits; review the conflict first")
+                    })?;
+                    after = RepoBlob::text(merged);
+                }
+                if now != after {
+                    changes.insert(
+                        path.clone(),
+                        RepoFileChange {
+                            path: path.clone(),
+                            before: Some(now.entry()),
+                            after: Some(after),
+                        },
+                    );
+                }
+            }
+        }
+        if changes.is_empty() {
+            return Err(blocked());
+        }
+        Ok(RepoChangeset {
+            parent: Some(head),
+            message: "revert: undo reviewed library entries".into(),
+            changes: changes.into_values().collect(),
+        })
+    }
+
+    /// The writer's receipt-backed undo record will name this unreachable
+    /// commit. main moves only once that record and native bytes are durable.
+    pub(crate) fn stage_inverse(&self, lock: &TxLock, changes: &RepoChangeset) -> Result<String> {
+        self.check_lock(lock)?;
+        if self.head()? != changes.parent {
+            return Err(Code::PlanChanged.err("staging moved before undo"));
+        }
+        self.build_commit(lock, changes, None, None)
+    }
+
+    pub(crate) fn finish_inverse(&self, lock: &TxLock, commit: &str) -> Result<()> {
+        self.check_lock(lock)?;
+        let head = self
+            .head()?
+            .ok_or_else(|| Code::Blocked.err("missing staging history"))?;
+        if head == commit {
+            return Ok(());
+        }
+        if !full_oid(commit) || self.parents(commit)? != [head.clone()] {
+            return Err(Code::PlanChanged
+                .err("staging moved during undo; restore the reviewed parent to resume"));
+        }
+        self.reviewed_update(&head, commit)
     }
 }

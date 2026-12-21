@@ -87,7 +87,10 @@ pub(super) fn merge3(base: &str, ours: &str, theirs: &str) -> Option<String> {
     let mut chosen: Vec<Hunk> = Vec::new();
     for (h, _) in all {
         if let Some(last) = chosen.last() {
-            let overlap = h.start <= last.end && last.start <= h.end;
+            // Hunk ranges are half-open. An append at the end of the
+            // previous replacement is independent. Two insertions at the
+            // same point still need review.
+            let overlap = h.start < last.end || h.start == last.start;
             if overlap {
                 if *last == h {
                     continue;
@@ -158,6 +161,8 @@ mod tests {
         assert!(merge3(mon_after, tue_same, mon_before).is_none());
         // Identical change on both sides merges once.
         assert_eq!(merge3("a\n", "b\n", "b\n").unwrap(), "b\n");
+        assert_eq!(merge3("a\n", "a\nx\n", "b\n").unwrap(), "b\nx\n");
+        assert!(merge3("a\n", "a\nx\n", "a\ny\n").is_none());
         // Insertions at the end.
         assert_eq!(merge3("a\n", "a\nx\n", "a\n").unwrap(), "a\nx\n");
     }

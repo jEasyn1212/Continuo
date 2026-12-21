@@ -180,6 +180,9 @@ fn catalog_is_complete_and_consistent() {
         "local.reclaim",
         // C4 wiring: accepting a held entry is always a local decision.
         "sync.decide",
+        "sync.unpin",
+        "sync.acknowledge",
+        "sync.resolve",
     ];
     for op in ops {
         assert!(OWNERS.contains(&op.owner), "{} owner", op.method);

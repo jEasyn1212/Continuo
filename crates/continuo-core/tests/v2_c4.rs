@@ -1224,3 +1224,34 @@ fn counterexamples_no_secret_values_local_paths_or_unreviewed_content_leak() {
     let err = ctx.engine().round(&b.head(), None).unwrap_err();
     assert!(Code::ExternalChange.is(&err));
 }
+
+#[test]
+fn repository_undo_recovers_the_bound_child_after_native_write() {
+    let a = initial();
+    let b = joined(&a);
+    let ctx = Ctx::new(&b);
+    a.publish(&[("notes/rules.md", &RULES.replace("short", "brief"), false)]);
+    let id = ctx.round().unwrap().record.unwrap();
+    let head = b.head();
+    let e = ctx.engine();
+    let p = e.prepare_revert(&id).unwrap();
+    let proof = approve(p.confirmation_binding());
+    *ctx.lib.fault.borrow_mut() = Some("checkout");
+    assert!(e.commit(p, Some(&proof)).is_err());
+    assert_eq!(b.head(), head);
+    assert!(b.claude_md().contains("Keep labels short."));
+    drop(ctx);
+    let ctx = Ctx::new(&b);
+    assert_eq!(
+        ctx.engine().recover().unwrap(),
+        Some(SwitchOutcome::Completed)
+    );
+    let reverted = b.head();
+    assert_eq!(b.s.parents(&reverted).unwrap(), [head]);
+    assert_eq!(
+        b.s.show(&reverted, "notes/rules.md").unwrap().unwrap(),
+        RULES.as_bytes()
+    );
+    assert!(ctx.engine().recover().unwrap().is_none());
+    assert_eq!(b.head(), reverted);
+}

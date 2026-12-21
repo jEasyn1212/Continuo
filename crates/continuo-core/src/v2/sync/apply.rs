@@ -34,13 +34,24 @@ fn paused(detail: &str) -> crate::Error {
 }
 
 impl Engine<'_> {
-    pub(super) fn execute(&self, p: Planned) -> Result<Report> {
+    pub(super) fn execute(&self, mut p: Planned) -> Result<Report> {
         let paths = self.lock.paths();
         let mut status = Status::load(paths)?;
         if status.stopped(&p.plan) {
             return Err(Code::Blocked.err(
                 "this change failed twice in a row and is not retried automatically; review it on this machine",
             ));
+        }
+        let mut revert = None;
+        if let Some(inverse) = &p.inverse {
+            let undo = p
+                .ledger
+                .records
+                .last_mut()
+                .filter(|r| r.kind == RecordKind::Undo && Some(&r.id) == p.record.as_ref())
+                .ok_or_else(|| Code::Internal.err("missing undo record"))?;
+            revert = Some(self.staging.stage_inverse(self.lock, inverse)?);
+            undo.commit = revert.clone();
         }
         let ledger_change = p.ledger.change(paths, &p.loaded)?;
         let ledger_path = ledger_change.path.clone();
@@ -123,6 +134,10 @@ impl Engine<'_> {
             let to = p.to.as_deref().unwrap_or_default();
             self.staging.checkout(self.lock, self.worktree, to)?;
         }
+        if let Some(commit) = revert {
+            self.staging.finish_inverse(self.lock, &commit)?;
+            report.commit = Some(commit);
+        }
         self.fault("receipt")?;
         self.writer
             .finish_switch(self.lock, &switch, SwitchOutcome::Completed, self.now)?;
@@ -137,6 +152,7 @@ impl Engine<'_> {
         status.paused = None;
         if let Some(at) = p.fetched_at {
             status.last_remote_check = Some(at);
+            status.acknowledged = None;
         }
         if p.offline.is_some() {
             status.summary = p.offline.clone();
@@ -155,7 +171,14 @@ impl Engine<'_> {
         for (target, secret) in &p.grants {
             self.hooks.granted(self.lock, target, secret)?;
         }
-        Ok(())
+        // The switch has its receipt and no active reader points to discarded
+        // copies. The cleanup gets its own journal and rechecks every node.
+        crate::v2::effective::held::collect(
+            self.lock,
+            self.writer,
+            &p.ledger,
+            &self.hooks.drivers()?,
+        )
     }
 
     /// Complete or roll back an interrupted switch. `None` when nothing was pending.
@@ -210,6 +233,19 @@ impl Engine<'_> {
                         status.save(self.lock)?;
                         return Ok(Some(SwitchOutcome::RolledBack));
                     }
+                }
+            }
+            if sw.kind == "sync.undo_apply" {
+                let ledger =
+                    crate::v2::effective::Ledger::load(self.lock.paths(), self.writer)?.ledger;
+                let undo = sw
+                    .record
+                    .as_deref()
+                    .and_then(|id| ledger.record(id))
+                    .filter(|r| r.kind == RecordKind::Undo)
+                    .ok_or_else(|| paused("missing receipt-backed undo record"))?;
+                if let Some(commit) = &undo.commit {
+                    self.staging.finish_inverse(self.lock, commit)?;
                 }
             }
             self.writer

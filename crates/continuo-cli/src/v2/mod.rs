@@ -39,9 +39,13 @@ continuo compose [--target ID]
 continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo encrypt notes/ID.md | skills/ID
 continuo sync [--background]
+continuo sync status | check
+continuo sync resolve --entry KIND/ID --choice local|remote
+continuo unpin --item TARGET:SLOT:ID
+continuo acknowledge [--kind notices|summary|disclosure]
 continuo held
 continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--plan SHA256]
-continuo undo --record ID
+continuo undo --record ID [--revert-repository]
 continuo describe | version
 continuo call METHOD [--input FILE|-]
 continuo mcp [--allow-writes] [--allow-network] [--allow-admin] [--client mcp|web]
@@ -234,6 +238,32 @@ pub fn parse(args: &[String]) -> Result<Command> {
             };
             (method, (params, Vec::new()))
         }
+        "sync" if rest.first().is_some_and(|s| s == "status" || s == "check") => (
+            if rest[0] == "status" {
+                "sync.status"
+            } else {
+                "sync.check"
+            },
+            flags(&rest[1..], none, &[])?,
+        ),
+        "sync" if rest.first().is_some_and(|s| s == "resolve") => {
+            let parsed = flags(
+                &rest[1..],
+                &[("--entry", "entry", false), ("--choice", "choice", false)],
+                &[],
+            )?;
+            require(&parsed.0, &["entry", "choice"])?;
+            ("sync.resolve", parsed)
+        }
+        "unpin" => {
+            let parsed = flags(rest, &[("--item", "item", false)], &[])?;
+            require(&parsed.0, &["item"])?;
+            ("sync.unpin", parsed)
+        }
+        "acknowledge" => (
+            "sync.acknowledge",
+            flags(rest, &[("--kind", "kind", false)], &[])?,
+        ),
         "sync" => {
             let (params, switches) = flags(rest, none, &["--background"])?;
             return Ok(Command {
@@ -257,9 +287,16 @@ pub fn parse(args: &[String]) -> Result<Command> {
             ("sync.decide", parsed)
         }
         "undo" => {
-            let parsed = flags(rest, &[("--record", "record", false)], &[])?;
-            require(&parsed.0, &["record"])?;
-            ("sync.undo_apply", parsed)
+            let (mut params, switches) = flags(
+                rest,
+                &[("--record", "record", false)],
+                &["--revert-repository"],
+            )?;
+            require(&params, &["record"])?;
+            if !switches.is_empty() {
+                params.insert("revert_repository".into(), json!(true));
+            }
+            ("sync.undo_apply", (params, Vec::new()))
         }
         "describe" => ("system.describe", flags(rest, none, &[])?),
         "version" => ("system.version", flags(rest, none, &[])?),
@@ -439,6 +476,28 @@ mod tests {
         assert_eq!(parse(&args("sync")).unwrap().method, "sync.run");
         assert!(!parse(&args("sync")).unwrap().background);
         assert!(parse(&args("sync --background")).unwrap().background);
+        assert_eq!(parse(&args("sync status")).unwrap().method, "sync.status");
+        assert_eq!(parse(&args("sync check")).unwrap().method, "sync.check");
+        assert_eq!(
+            parse(&args("sync resolve --entry notes/test --choice remote"))
+                .unwrap()
+                .method,
+            "sync.resolve"
+        );
+        assert_eq!(
+            parse(&args("unpin --item x:always:y")).unwrap().method,
+            "sync.unpin"
+        );
+        assert_eq!(
+            parse(&args("acknowledge --kind notices")).unwrap().method,
+            "sync.acknowledge"
+        );
+        assert_eq!(
+            parse(&args("undo --record record --revert-repository"))
+                .unwrap()
+                .params["revert_repository"],
+            true
+        );
         assert_eq!(parse(&args("held")).unwrap().method, "sync.held");
         let d = parse(&args("decide --item desk:mcp:fold --decision accept")).unwrap();
         assert_eq!(d.method, "sync.decide");

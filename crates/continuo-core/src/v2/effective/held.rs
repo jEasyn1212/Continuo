@@ -280,9 +280,201 @@ pub fn serve(item: &mut Item, copy: &Copy) {
     }
 }
 
+/// Sweep only copies the writer actually created. Capture all live readers,
+/// including the skill version bound to a frozen MCP rather than the current
+/// visible skill. Old records need only the Git objects to rebuild their copies.
+pub(crate) fn collect(
+    lock: &crate::v2::contract::TxLock,
+    writer: &crate::v2::writer::Writer,
+    ledger: &super::Ledger,
+    drivers: &[super::exec::MergeDriver],
+) -> Result<()> {
+    let paths = lock.paths();
+    let mut keep = BTreeSet::new();
+    // A local driver can pin a script in a different version from the
+    // installed skill. Keep its resource until the driver is unregistered.
+    for driver in drivers {
+        for id in driver.skills() {
+            keep.insert(root(paths).join(format!("skills-{}", safe_id(&id)?)));
+        }
+        keep.extend(
+            driver
+                .command
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
+        );
+    }
+    for l in ledger.landings.values() {
+        keep.extend(l.target.skills.iter().map(|s| s.source.clone()));
+        keep.extend(l.target.on_demand.iter().map(|n| n.path.clone()));
+        for b in l.bound.values().flatten() {
+            keep.insert(skill_dir(paths, &b.skill.id, &b.skill.files)?);
+        }
+    }
+    sweep(lock, writer, &keep)
+}
+
+fn sweep(
+    lock: &crate::v2::contract::TxLock,
+    writer: &crate::v2::writer::Writer,
+    keep: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    let root = root(lock.paths());
+    lock.guard().verify(&root)?;
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut copies: BTreeMap<PathBuf, BTreeMap<PathBuf, String>> = BTreeMap::new();
+    for receipt in writer.receipts()? {
+        for entry in receipt.entries {
+            let Ok(rel) = entry.path.strip_prefix(&root) else {
+                continue;
+            };
+            let mut parts = rel.iter().filter_map(|p| p.to_str());
+            let (Some(name), Some(hash), Some(_)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if !name
+                .strip_prefix("skills-")
+                .or_else(|| name.strip_prefix("notes-"))
+                .is_some_and(|id| safe_id(id).is_ok())
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let dir = root.join(name).join(hash);
+            if keep.contains(&root.join(name)) || keep.iter().any(|p| p.starts_with(&dir)) {
+                continue;
+            }
+            let files = copies.entry(dir).or_default();
+            match entry.after {
+                Some(digest) if entry.written => {
+                    files.insert(entry.path, digest);
+                }
+                None => {
+                    files.remove(&entry.path);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    'copy: for (dir, files) in copies {
+        if files.is_empty() {
+            continue;
+        }
+        let mut nodes = Vec::new();
+        let mut dirs = BTreeSet::new();
+        for (path, digest) in files {
+            // An edit, an extra file, or a redirected path preserves the whole package.
+            if lock.guard().verify(&path).is_err()
+                || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            {
+                continue 'copy;
+            }
+            let Some(node) = read_node(&path)? else {
+                continue 'copy;
+            };
+            if node.sha256() != digest {
+                continue 'copy;
+            }
+            dirs.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|p| p.starts_with(&dir))
+                    .map(Path::to_owned),
+            );
+            nodes.push((path, node));
+        }
+        if !matches!(verify_dir(&dir, &nodes), Ok(true)) {
+            continue;
+        }
+        nodes.extend(dirs.into_iter().map(|path| (path, NodeState::Dir)));
+        changes.extend(nodes.into_iter().map(|(path, node)| FileChange {
+            path,
+            before: Some(node),
+            after: None,
+            fragments: vec![],
+        }));
+    }
+    if !changes.is_empty() {
+        writer.apply(
+            lock,
+            &crate::v2::contract::Changeset {
+                changes,
+                reverts: None,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_only_unreferenced_receipted_unmodified_copies() {
+        use crate::v2::{
+            contract::{Changeset, LegacyDirs},
+            service::ServiceEnv,
+            writer::Writer,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let lock = env.lock().unwrap();
+        let writer = Writer::new(lock.paths());
+        let path = |id: &str| note_path(lock.paths(), id, &sha256_hex(id.as_bytes())).unwrap();
+        let script = root(lock.paths())
+            .join("skills-merge")
+            .join("a".repeat(64))
+            .join("merge.sh");
+        let files = ["keep", "old", "edit", "extra", "link"];
+        let changes = create(
+            files
+                .iter()
+                .map(|id| (path(id), file_node(id.as_bytes().to_vec(), false)))
+                .chain([(script.clone(), file_node(b"approved".to_vec(), true))])
+                .collect(),
+        );
+        writer
+            .apply(
+                &lock,
+                &Changeset {
+                    changes,
+                    reverts: None,
+                },
+            )
+            .unwrap();
+        fs::write(path("edit"), b"manual").unwrap();
+        fs::write(path("extra").with_file_name("other"), b"untouched").unwrap();
+        fs::remove_file(path("link")).unwrap();
+        std::os::unix::fs::symlink(path("edit"), path("link")).unwrap();
+        let driver = crate::v2::effective::exec::MergeDriver {
+            id: "local".into(),
+            command: vec![
+                path("keep").display().to_string(),
+                "${skill_dir:merge}/merge.sh".into(),
+            ],
+            sha256: sha256_hex(b"approved"),
+        };
+        collect(&lock, &writer, &super::super::Ledger::default(), &[driver]).unwrap();
+        assert!(script.exists());
+        let keep = BTreeSet::from([path("keep"), script]);
+        assert!(!path("old").parent().unwrap().exists());
+        assert_eq!(fs::read(path("keep")).unwrap(), b"keep");
+        assert_eq!(fs::read(path("edit")).unwrap(), b"manual");
+        assert!(path("extra").exists() && path("link").is_symlink());
+        let count = writer.receipts().unwrap().len();
+        sweep(&lock, &writer, &keep).unwrap();
+        assert_eq!(writer.receipts().unwrap().len(), count);
+    }
 
     #[test]
     fn ids_and_paths_never_escape_the_held_root() {

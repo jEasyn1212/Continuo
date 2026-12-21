@@ -78,6 +78,16 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: native_ops::rollback_prepare,
             commit: native_ops::rollback_commit,
         },
+        "sync.status" => Handler::Read(repo_ops::status),
+        "sync.check" => Handler::Read(repo_ops::check),
+        "sync.resolve" => Handler::Mutate {
+            prepare: repo_ops::resolve_prepare,
+            commit: repo_ops::resolve_commit,
+        },
+        "sync.unpin" | "sync.acknowledge" => Handler::Mutate {
+            prepare: effective_ops::release_prepare,
+            commit: effective_ops::release_commit,
+        },
         "sync.run" => Handler::Mutate {
             prepare: repo_ops::sync_prepare,
             commit: repo_ops::sync_commit,
@@ -137,7 +147,12 @@ pub(super) fn with_grant_host<T>(
 ) -> Result<Result<T>> {
     if !matches!(
         method,
-        "secret.grant" | "local.rollback" | "sync.run" | "sync.decide" | "sync.undo_apply"
+        "secret.grant"
+            | "local.rollback"
+            | "sync.run"
+            | "sync.resolve"
+            | "sync.decide"
+            | "sync.undo_apply"
     ) {
         return Ok(call());
     }

@@ -1,3 +1,6 @@
+// A validated merge, a reviewed repair or a confirmed inverse can outlive a
+// failed push. Keep its exact OID independently of the detached checkout.
+const REVIEWED: &str = "refs/continuo/reviewed";
 const INCOMING: &str = "refs/continuo/incoming";
 const RECIPIENTS: &str = "secrets/recipients.toml";
 
@@ -48,6 +51,7 @@ pub struct Incoming {
     remote: String,
     base: Option<String>,
     revisions: String,
+    note: Option<(String, RepoBlob)>,
     conflicts: BTreeSet<String>,
     overlapping_drafts: BTreeSet<String>,
 }
@@ -86,7 +90,7 @@ impl Incoming {
             self.conflicts.iter().cloned().collect(),
             digest_json(&(&self.local, &self.base, &self.revisions))?,
             &self.remote,
-            digest_json(&(&self.destination, choices))?,
+            digest_json(&(&self.destination, choices, &self.note))?,
         ))
     }
 }
@@ -288,7 +292,16 @@ impl Staging {
                 );
             }
         }
-        self.root_commit(&remote)?;
+        let remote_root = self.root_commit(&remote)?;
+        if let (None, Some(head)) = (&trusted, &local) {
+            // A previously empty destination may have received its own
+            // unrelated first publication. Never adopt it as our baseline.
+            if self.root_commit(head)? != remote_root {
+                return Err(
+                    Code::PushRejected.err("another library was published to the empty remote")
+                );
+            }
+        }
         self.validate_history(lock, &destination.repo_id, trusted.as_deref(), &remote)?;
         self.recipients(local.as_deref(), Some(&remote), false, check)?;
         let base = local
@@ -297,7 +310,12 @@ impl Staging {
             .transpose()?;
         let mut merge = Merge::default();
         if let (Some(head), Some(base)) = (&local, &base) {
-            self.validate_history(lock, &destination.repo_id, Some(base), head)?;
+            if let Err(e) = self.validate_history(lock, &destination.repo_id, Some(base), head) {
+                if Code::ScanRejected.is(&e) {
+                    self.quarantine(head)?;
+                }
+                return Err(e);
+            }
             merge = self.compare_entries(
                 &self.entries(base)?,
                 &self.entries(head)?,
@@ -322,6 +340,7 @@ impl Staging {
             remote,
             base,
             revisions: digest_json(drafts)?,
+            note: None,
             conflicts: merge.conflicts,
             overlapping_drafts: merge.drafts,
         })
@@ -376,7 +395,17 @@ impl Staging {
                 let left = self.entries(head)?;
                 let right = self.entries(&plan.remote)?;
                 let merge = self.compare_entries(&self.entries(base)?, &left, &right, drafts)?;
-                let changes = self.merged_changes(head, merge, choices, &left, &right)?;
+                let mut changes = self.merged_changes(head, merge, choices, &left, &right)?;
+                if let Some((path, blob)) = &plan.note {
+                    let change = changes
+                        .changes
+                        .iter_mut()
+                        .find(|c| &c.path == path)
+                        .ok_or_else(|| {
+                            Code::Blocked.err("merge requires a changed plaintext note")
+                        })?;
+                    change.after = Some(blob.clone());
+                }
                 self.at("merge:prepared");
                 self.recheck_incoming(lock, plan)?;
                 self.build_commit(lock, &changes, None, Some(&plan.remote))?
@@ -396,11 +425,251 @@ impl Staging {
             .map(str::to_owned)
             .unwrap_or_else(|| "0".repeat(candidate.len()));
         let txn = format!(
-            "verify {INCOMING} {}\nupdate {MAIN} {candidate} {old}\n",
+            "verify {INCOMING} {}\nupdate {MAIN} {candidate} {old}\nupdate {REVIEWED} {candidate}\n",
             plan.remote
         );
         self.run(&["update-ref", "--stdin"], Some(txn.as_bytes()))
             .map_err(|_| Code::PlanChanged.err("history moved while advancing main"))?;
         Ok(candidate)
+    }
+}
+
+impl Incoming {
+    pub(crate) fn stamp(&self) -> Result<String> {
+        digest_json(&(
+            &self.destination,
+            &self.local,
+            &self.remote,
+            &self.base,
+            &self.revisions,
+            &self.conflicts,
+            &self.overlapping_drafts,
+        ))
+    }
+}
+
+impl Staging {
+    fn reviewed_update(&self, old: &str, new: &str) -> Result<()> {
+        let txn = format!("update {MAIN} {new} {old}\nupdate {REVIEWED} {new}\n");
+        self.run(&["update-ref", "--stdin"], Some(txn.as_bytes()))
+            .map_err(|_| Code::PlanChanged.err("main changed during review"))?;
+        Ok(())
+    }
+
+    pub(crate) fn reviewed(&self, head: &str) -> bool {
+        self.resolve(REVIEWED).as_deref().ok() == Some(head)
+    }
+
+    pub(crate) fn anchor(&self) -> Result<Option<String>> {
+        let Some(s) = self.remote_record()? else {
+            return Ok(None);
+        };
+        if s.commit.is_empty() {
+            return Ok(None);
+        }
+        if !full_oid(&s.commit) || self.resolve(&s.commit)? != s.commit {
+            return Err(Code::Blocked.err("trusted remote commit is missing"));
+        }
+        Ok(Some(s.commit))
+    }
+
+    pub(crate) fn backlog(&self, head: &str) -> Result<(usize, Option<u64>)> {
+        let range = self
+            .anchor()?
+            .map_or_else(|| head.to_owned(), |b| format!("{b}..{head}"));
+        let out = trim(self.run(&["rev-list", "--timestamp", &range, "--"], None)?)?;
+        let oldest = out
+            .lines()
+            .filter_map(|l| l.split_once(' ')?.0.parse::<u64>().ok())
+            .min();
+        Ok((out.lines().count(), oldest))
+    }
+
+    /// These edits stay outside the index. Only revision digests enter the incoming plan.
+    pub(crate) fn source_drafts(&self, worktree: &Path) -> Result<Drafts> {
+        self.external_changes(worktree)?
+            .into_iter()
+            .map(|change| {
+                Ok((
+                    change.path,
+                    digest_json(&change.after.as_ref().map(RepoBlob::entry))?,
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn external_count(&self, worktree: &Path) -> Result<usize> {
+        self.worktree_head(worktree)?
+            .ok_or_else(|| Code::Blocked.err("missing active tree"))?;
+        Ok(self.dirty(worktree)?.len())
+    }
+
+    fn external_changes(&self, worktree: &Path) -> Result<Vec<RepoFileChange>> {
+        self.worktree_head(worktree)?
+            .ok_or_else(|| Code::Blocked.err("missing active tree"))?;
+        let mut drafts = Vec::new();
+        for name in self.dirty(worktree)? {
+            if !safe_relative(&name) {
+                return Err(Code::ExternalChange.err("review unsafe paths in the active tree"));
+            }
+            let path = worktree.join(&name);
+            if let Some(guard) = &self.guard {
+                guard.verify_node(&path)?;
+            }
+            let revision = match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+                Ok(m) if m.is_file() && m.len() <= MAX_BLOB => {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                    }
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    opts.open(&path)?
+                        .take(MAX_BLOB + 1)
+                        .read_to_end(&mut bytes)?;
+                    #[cfg(unix)]
+                    let mode = {
+                        use std::os::unix::fs::PermissionsExt;
+                        m.permissions().mode()
+                    };
+                    #[cfg(not(unix))]
+                    let mode = 0;
+                    Some(RepoBlob {
+                        content: bytes,
+                        executable: mode & 0o111 != 0,
+                    })
+                }
+                _ => {
+                    return Err(
+                        Code::ExternalChange.err("review special or oversized local entries first")
+                    )
+                }
+            };
+            drafts.push(RepoFileChange {
+                path: name,
+                before: None,
+                after: revision,
+            });
+        }
+        Ok(drafts)
+    }
+
+    /// Run the same scans on the proposed tree and its outgoing history, without
+    /// advancing refs or writing to the repository. A dirty worktree is never staged.
+    pub(crate) fn check_sync(
+        &self,
+        head: &str,
+        local: Option<&str>,
+        worktree: Option<&Path>,
+    ) -> Result<usize> {
+        let anchor = self.anchor()?;
+        scan::outgoing_with(&self.git, &self.dir, anchor.as_deref(), head, &self.host)?;
+        self.validate_deletions(anchor.as_deref(), head)?;
+        let base = tempfile::tempdir()?;
+        export_tree(&self.git, &self.dir, head, base.path(), MAX_BLOB)?;
+        let changes = worktree
+            .map(|w| self.external_changes(w))
+            .transpose()?
+            .unwrap_or_default();
+        let count = changes.len();
+        let changes = RepoChangeset {
+            parent: Some(head.into()),
+            message: "check: library".into(),
+            changes,
+        };
+        scan::precommit_with(&changes, Some(base.path()), &self.host, local)?;
+        Ok(count)
+    }
+
+    /// Only the first publication may encounter an empty, approved remote.
+    pub(crate) fn receive(
+        &self,
+        lock: &TxLock,
+        url: &str,
+        expected: &str,
+        drafts: &Drafts,
+        check: &RecipientCheck<'_>,
+    ) -> Result<Option<Incoming>> {
+        self.check_lock(lock)?;
+        if self.remote_url()?.as_deref() != Some(url) || self.head()?.as_deref() != Some(expected) {
+            return Err(Code::PlanChanged.err("sync destination or head changed"));
+        }
+        let (destination, trusted) = self.approved(lock, url)?;
+        if trusted.is_none() && self.advertised(url)?.is_none() {
+            // No incoming commit to validate the local side against. Run the
+            // full publication checks before C4 considers it for activation.
+            self.publication_plan(lock, url, expected, check)?;
+            return Ok(None);
+        }
+        let incoming = self.fetch_incoming(lock, drafts, check)?;
+        if incoming.local() != Some(expected) || incoming.destination != destination {
+            return Err(Code::PlanChanged.err("sync destination or head changed during fetch"));
+        }
+        Ok(Some(incoming))
+    }
+
+    /// Recompute a stopped merge from the verified private ref, never from client OIDs.
+    /// integrate() also checks the live destination, both parents and C2 again.
+    pub(crate) fn stopped(
+        &self,
+        lock: &TxLock,
+        url: &str,
+        drafts: &Drafts,
+        stamp: &str,
+    ) -> Result<Incoming> {
+        let stale = || Code::PlanChanged.err("source conflict changed; run sync again");
+        let (destination, anchor) = self.approved(lock, url)?;
+        let remote = anchor.ok_or_else(stale)?;
+        let head = self.head()?.ok_or_else(stale)?;
+        if self.resolve(INCOMING).ok().as_ref() != Some(&remote) {
+            return Err(stale());
+        }
+        let base = self.common_base(&head, &remote)?;
+        let merge = self.compare_entries(
+            &self.entries(&base)?,
+            &self.entries(&head)?,
+            &self.entries(&remote)?,
+            drafts,
+        )?;
+        let plan = Incoming {
+            destination,
+            join_device: None,
+            local: Some(head),
+            remote,
+            base: Some(base),
+            revisions: digest_json(drafts)?,
+            note: None,
+            conflicts: merge.conflicts,
+            overlapping_drafts: merge.drafts,
+        };
+        if plan.stamp()? != stamp {
+            return Err(stale());
+        }
+        Ok(plan)
+    }
+
+    /// A custom merge is a single, existing plaintext note. Never accept a path
+    /// or bytes for a package, a deletion, a manifest or a sensitive entry here.
+    pub(crate) fn merge_note(&self, plan: &mut Incoming, entry: &str, body: &str) -> Result<()> {
+        let path = format!("{entry}.md");
+        if !entry.starts_with("notes/")
+            || !plan.conflicts.contains(entry)
+            || logical_entry(&path).as_deref() != Some(entry)
+            || self
+                .show(plan.local().unwrap_or_default(), &path)?
+                .is_none()
+            || self.show(plan.remote(), &path)?.is_none()
+        {
+            return Err(
+                Code::InvalidParams.err("custom content requires a plaintext note on both sides")
+            );
+        }
+        plan.note = Some((path, RepoBlob::text(body)));
+        Ok(())
     }
 }
