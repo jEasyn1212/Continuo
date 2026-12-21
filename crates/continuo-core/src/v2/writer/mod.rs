@@ -20,6 +20,9 @@ mod nodes;
 #[path = "unsupported.rs"]
 mod nodes;
 mod state;
+mod switch;
+
+pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{

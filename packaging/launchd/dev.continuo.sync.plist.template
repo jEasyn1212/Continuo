@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Optional background sync for Continuo (C4). Not installed by default.
+  Placeholders are filled by `continuo_core::v2::sync::launchd::render`:
+    __CONTINUO__  absolute path of the installed continuo CLI
+    __LOG_DIR__   absolute directory for the two log files
+  The job runs as a background caller: it fetches, merges and applies plain text only.
+  It never approves anything, never prompts for credentials and never pushes force.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.continuo.sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__CONTINUO__</string>
+    <string>sync</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GIT_TERMINAL_PROMPT</key>
+    <string>0</string>
+    <key>GIT_ASKPASS</key>
+    <string>/usr/bin/true</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/sync.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/sync.err.log</string>
+</dict>
+</plist>

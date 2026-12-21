@@ -1,0 +1,470 @@
+//! C4 · the effective ledger (core-model 7.6 「本机分开记三本账」, format v1 section 8).
+//!
+//! Three books, kept apart:
+//! * what Git received: `main` in the staging repository (C1);
+//! * what the active worktree checked out: its detached HEAD (`Ledger::checkout` records what
+//!   the last completed round put there);
+//! * what is live on this machine: this ledger. For every landing it keeps the approved
+//!   resolved target (each entry at its approved version, plus the commit worktree-backed
+//!   entries were approved at), the frozen entries with their first approved base and latest
+//!   candidate, the pins left by an undo, and the apply records. It only changes together with
+//!   the native bytes it describes: the file is one more node of the round's `Writer::apply`.
+//!
+//! The writer refuses nodes under `state/`, so the ledger lives at
+//! `<config>/effective.json` (0600), next to C3's `grants.json`. A copy restored by hand is not
+//! trusted: its bytes must be what the newest writer receipt for that path wrote.
+//!
+//! `held`: content-addressed approved copies under `out/held/<resource>/<digest>/`;
+//! `status`: volatile sync bookkeeping (last remote check, offline summary, failure count,
+//! notices) under `state/effective/`; `exec`: execution entries (`${skill_dir:}` in MCP
+//! commands and merge drivers) and the reader inventory used before freezing.
+pub mod exec;
+pub mod held;
+pub mod status;
+
+use crate::{
+    v2::{
+        contract::{
+            digest_json, Code, Effects, FileChange, Instance, LocalPaths, NodeState, ResolvedMcp,
+            ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+        },
+        effects::{Class, EntryKey, Reason, Slot},
+        writer::Writer,
+    },
+    Result,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+pub const FORMAT: u32 = 1;
+const LEDGER: &str = "effective.json";
+/// Largest ledger accepted (it carries note bodies of every landing).
+const LIMIT: u64 = 32 * 1024 * 1024;
+
+pub fn ledger_path(paths: &LocalPaths) -> PathBuf {
+    paths.config_dir().join(LEDGER)
+}
+
+/// One resolved entry of a target, at one version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "item", rename_all = "snake_case")]
+pub enum Item {
+    Always(ResolvedNote),
+    OnDemand(ResolvedOnDemand),
+    Skill(ResolvedSkill),
+    Mcp(ResolvedMcp),
+}
+
+impl Item {
+    pub fn slot(&self) -> Slot {
+        match self {
+            Item::Always(_) => Slot::Always,
+            Item::OnDemand(_) => Slot::OnDemand,
+            Item::Skill(_) => Slot::Skill,
+            Item::Mcp(_) => Slot::Mcp,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Item::Always(n) => &n.id,
+            Item::OnDemand(n) => &n.id,
+            Item::Skill(s) => &s.id,
+            Item::Mcp(m) => &m.id,
+        }
+    }
+
+    /// Version identity without local paths (`source`, `path`): the same version renders the
+    /// same, whether it is read from the worktree or from a held copy.
+    pub fn version(&self) -> Result<String> {
+        let mut plain = self.clone();
+        match &mut plain {
+            Item::OnDemand(n) => n.path = PathBuf::new(),
+            Item::Skill(s) => s.source = PathBuf::new(),
+            _ => {}
+        }
+        digest_json(&plain)
+    }
+
+    /// Backed by a file or directory of the active worktree (read through a path).
+    pub fn worktree_backed(&self) -> bool {
+        matches!(self, Item::OnDemand(_) | Item::Skill(_))
+    }
+
+    /// Text of a note item.
+    pub fn body(&self) -> Option<&str> {
+        match self {
+            Item::Always(n) => Some(&n.body),
+            Item::OnDemand(n) => Some(&n.body),
+            _ => None,
+        }
+    }
+}
+
+pub type Items = BTreeMap<(Slot, String), Item>;
+
+/// Entries of a resolved target by slot and ID.
+pub fn items(target: &ResolvedTarget) -> Items {
+    let mut out = Items::new();
+    for n in &target.always {
+        out.insert((Slot::Always, n.id.clone()), Item::Always(n.clone()));
+    }
+    for n in &target.on_demand {
+        out.insert((Slot::OnDemand, n.id.clone()), Item::OnDemand(n.clone()));
+    }
+    for s in &target.skills {
+        out.insert((Slot::Skill, s.id.clone()), Item::Skill(s.clone()));
+    }
+    for m in &target.mcp {
+        out.insert((Slot::Mcp, m.id.clone()), Item::Mcp(m.clone()));
+    }
+    out
+}
+
+/// `shape` with its entries replaced by `chosen`, keeping `order`'s order for entries it
+/// has and appending the others in their previous order.
+pub fn with_items(
+    shape: &ResolvedTarget,
+    order: &[ResolvedTarget],
+    chosen: &Items,
+) -> ResolvedTarget {
+    let mut t = shape.clone();
+    t.always.clear();
+    t.on_demand.clear();
+    t.skills.clear();
+    t.mcp.clear();
+    let mut placed = std::collections::BTreeSet::new();
+    let mut push = |key: &(Slot, String), t: &mut ResolvedTarget| {
+        if placed.contains(key) {
+            return;
+        }
+        if let Some(item) = chosen.get(key) {
+            placed.insert(key.clone());
+            match item {
+                Item::Always(n) => t.always.push(n.clone()),
+                Item::OnDemand(n) => t.on_demand.push(n.clone()),
+                Item::Skill(s) => t.skills.push(s.clone()),
+                Item::Mcp(m) => t.mcp.push(m.clone()),
+            }
+        }
+    };
+    for source in order {
+        for key in ordered_keys(source) {
+            push(&key, &mut t);
+        }
+    }
+    for key in chosen.keys() {
+        push(key, &mut t);
+    }
+    t
+}
+
+fn ordered_keys(t: &ResolvedTarget) -> Vec<(Slot, String)> {
+    let mut keys = Vec::new();
+    keys.extend(t.always.iter().map(|n| (Slot::Always, n.id.clone())));
+    keys.extend(t.on_demand.iter().map(|n| (Slot::OnDemand, n.id.clone())));
+    keys.extend(t.skills.iter().map(|s| (Slot::Skill, s.id.clone())));
+    keys.extend(t.mcp.iter().map(|m| (Slot::Mcp, m.id.clone())));
+    keys
+}
+
+/// Identity of a landing apart from its entries: a change here is a layout change.
+pub fn identity(instance: &Instance, target: &ResolvedTarget) -> Result<String> {
+    let mut shape = target.clone();
+    shape.always.clear();
+    shape.on_demand.clear();
+    shape.skills.clear();
+    shape.mcp.clear();
+    digest_json(&(
+        &instance.agent,
+        &instance.home,
+        &instance.native_profile,
+        &shape,
+    ))
+}
+
+/// Live state of one entry on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Effective,
+    NotInstalled,
+    Pending,
+    HandEdited,
+    Reverted,
+}
+
+/// One approved landing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Landing {
+    pub instance: Instance,
+    /// Approved entries at their approved versions (logical: `${skill_dir:}` unexpanded,
+    /// sources as resolved for the worktree).
+    pub target: ResolvedTarget,
+    /// Commit each entry was approved at (`slot:id`): held copies are rebuilt from it.
+    #[serde(default)]
+    pub commits: BTreeMap<String, String>,
+    /// For each MCP ID, the approved skill copies its `${skill_dir:}` references run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bound: BTreeMap<String, Vec<Bound>>,
+}
+
+/// A skill version an execution entry is bound to, and the commit its copy is built from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bound {
+    pub skill: ResolvedSkill,
+    pub commit: String,
+}
+
+pub fn slot_key(slot: Slot, id: &str) -> String {
+    EntryKey::new("", slot, id).to_string()[1..].to_owned()
+}
+
+impl Landing {
+    pub fn commit_of(&self, slot: Slot, id: &str) -> Option<&str> {
+        self.commits.get(&slot_key(slot, id)).map(String::as_str)
+    }
+}
+
+/// A frozen entry. `base` is what was live when it was first frozen (A); `candidate` follows
+/// every later arrival (B, then C), so a confirmation always shows A→C.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Held {
+    pub key: EntryKey,
+    pub class: Class,
+    pub reasons: Vec<Reason>,
+    /// Approved version when first frozen; `None` when not installed.
+    pub base: Option<String>,
+    /// Latest candidate version; `None` when the candidate removes the entry.
+    pub candidate: Option<String>,
+    /// Commits seen while frozen, oldest first.
+    pub commits: Vec<String>,
+    /// Seconds since the epoch when first frozen.
+    pub since: u64,
+    /// Effects that hold it (details redacted when shown).
+    #[serde(default)]
+    pub effects: Effects,
+}
+
+/// An entry undone on this machine: it stays at the restored version until it is unpinned,
+/// and any newer candidate asks first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pin {
+    pub key: EntryKey,
+    /// The version that was undone; arriving again it is not re-applied.
+    pub undone: Option<String>,
+    pub record: String,
+    pub at: u64,
+}
+
+/// One entry moved by a record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub key: EntryKey,
+    pub from: Option<Item>,
+    pub to: Option<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_bound: Vec<Bound>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_bound: Vec<Bound>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    /// Plain text applied automatically.
+    Auto,
+    /// Frozen entries applied after a local confirmation.
+    Confirmed,
+    /// A local undo of an earlier record (no commit).
+    Undo,
+}
+
+/// Apply record: when, which commit, which entries and files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub id: String,
+    pub kind: RecordKind,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub changes: Vec<Change>,
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    /// For `Undo`, the record it undid; for others, the undo that undid them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+}
+
+/// Records and backups are kept for at least the 50 newest and at least 30 days.
+pub const KEEP_RECORDS: usize = 50;
+pub const KEEP_SECS: u64 = 30 * 24 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Ledger {
+    pub format: u32,
+    /// Commit whose rendering is live, apart from `held` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<String>,
+    /// Commit the last completed round checked out in the active worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
+    #[serde(default)]
+    pub landings: BTreeMap<String, Landing>,
+    #[serde(default)]
+    pub held: Vec<Held>,
+    #[serde(default)]
+    pub pins: Vec<Pin>,
+    #[serde(default)]
+    pub records: Vec<Record>,
+}
+
+/// The ledger as loaded, with the node it was read from (the writer's `before`).
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub ledger: Ledger,
+    pub node: Option<NodeState>,
+}
+
+fn untrusted() -> crate::Error {
+    Code::ExternalChange
+        .err("the effective ledger is not the one this machine last wrote; nothing is applied")
+}
+
+impl Ledger {
+    pub fn path(paths: &LocalPaths) -> PathBuf {
+        ledger_path(paths)
+    }
+
+    /// Read and verify against the newest writer receipt for the ledger path.
+    pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
+        let path = ledger_path(paths);
+        let node = read_private(&path)?;
+        let latest = writer
+            .receipts()?
+            .into_iter()
+            .rev()
+            .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
+        let actual = node.as_ref().map(NodeState::sha256);
+        match &latest {
+            Some(entry) if entry.after == actual => {}
+            None if node.is_none() => {}
+            _ => return Err(untrusted()),
+        }
+        let ledger = match &node {
+            Some(NodeState::File { content, .. }) => {
+                let ledger: Ledger = serde_json::from_slice(content).map_err(|_| untrusted())?;
+                if ledger.format != FORMAT {
+                    return Err(Code::InvalidFormat
+                        .err("the effective ledger has an unknown format; upgrade Continuo"));
+                }
+                ledger
+            }
+            Some(_) => return Err(untrusted()),
+            None => Ledger {
+                format: FORMAT,
+                ..Ledger::default()
+            },
+        };
+        Ok(Loaded { ledger, node })
+    }
+
+    pub fn node(&self) -> Result<NodeState> {
+        Ok(NodeState::file_mode(serde_json::to_vec(self)?, 0o600))
+    }
+
+    /// The ledger write as one node of a writer change set.
+    pub fn change(&self, paths: &LocalPaths, before: &Option<NodeState>) -> Result<FileChange> {
+        Ok(FileChange {
+            path: ledger_path(paths),
+            before: before.clone(),
+            after: Some(self.node()?),
+            fragments: Vec::new(),
+        })
+    }
+
+    pub fn held(&self, key: &EntryKey) -> Option<&Held> {
+        self.held.iter().find(|h| &h.key == key)
+    }
+
+    pub fn pin(&self, key: &EntryKey) -> Option<&Pin> {
+        self.pins.iter().find(|p| &p.key == key)
+    }
+
+    pub fn record(&self, id: &str) -> Option<&Record> {
+        self.records.iter().find(|r| r.id == id)
+    }
+
+    /// Approved item of a key.
+    pub fn item(&self, key: &EntryKey) -> Option<Item> {
+        self.landings
+            .get(&key.target)
+            .and_then(|l| items(&l.target).remove(&(key.slot, key.id.clone())))
+    }
+
+    /// Live state of an entry on this machine.
+    pub fn state(&self, key: &EntryKey) -> State {
+        if let Some(h) = self.held(key) {
+            return if h.reasons.contains(&Reason::HandEdit) {
+                State::HandEdited
+            } else if h.base.is_none() {
+                State::NotInstalled
+            } else {
+                State::Pending
+            };
+        }
+        if self.pin(key).is_some() {
+            return State::Reverted;
+        }
+        if self.item(key).is_some() {
+            State::Effective
+        } else {
+            State::NotInstalled
+        }
+    }
+
+    /// Keep the 50 newest records and every record younger than 30 days, plus anything a pin
+    /// still depends on.
+    pub fn prune(&mut self, now: u64) {
+        let keep_from = self.records.len().saturating_sub(KEEP_RECORDS);
+        let pinned: std::collections::BTreeSet<String> =
+            self.pins.iter().map(|p| p.record.clone()).collect();
+        let mut index = 0;
+        self.records.retain(|r| {
+            let keep = index >= keep_from
+                || now.saturating_sub(r.at) < KEEP_SECS
+                || pinned.contains(&r.id);
+            index += 1;
+            keep
+        });
+    }
+}
+
+/// Read a private state node without following a final link.
+pub(crate) fn read_private(path: &Path) -> Result<Option<NodeState>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(untrusted());
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    Ok(Some(NodeState::file_mode(fs::read(path)?, mode)))
+}

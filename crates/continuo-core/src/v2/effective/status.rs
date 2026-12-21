@@ -1,0 +1,202 @@
+//! Sync bookkeeping that is not part of the effective state (`state/effective/status.json`):
+//! the last successful remote check, the persisted offline summary, the failure counter that
+//! stops a plan failing twice in a row, after-the-fact notices of automatic applies and the
+//! one-time `auto_apply` disclosure. Required local state, not a cache, but nothing here can
+//! make content live: only the ledger and the native bytes written with it can.
+use crate::{
+    v2::contract::{Code, LocalPaths, TxLock},
+    Result,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{ErrorKind, Write},
+    path::PathBuf,
+};
+
+/// Offline for at least 7×24 hours, counted from the last successful remote check.
+pub const OFFLINE_SECS: u64 = 7 * 24 * 3600;
+/// More than 30 distinct logical entries changed at once.
+pub const SUMMARY_ENTRIES: usize = 31;
+
+pub fn dir(paths: &LocalPaths) -> PathBuf {
+    paths.state().join("effective")
+}
+
+fn file(paths: &LocalPaths) -> PathBuf {
+    dir(paths).join("status.json")
+}
+
+/// The summary shown before anything is applied after a long absence or a large batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    /// Seconds between the last successful remote check and this fetch.
+    pub offline: u64,
+    /// Distinct logical entries (`slot:id`) that differ from the live state.
+    pub entries: Vec<String>,
+    pub commit: String,
+    pub at: u64,
+}
+
+impl Summary {
+    /// `None` below both thresholds.
+    pub fn check(
+        last_check: Option<u64>,
+        fetched_at: u64,
+        entries: BTreeSet<String>,
+        commit: &str,
+    ) -> Option<Summary> {
+        let offline = last_check.map_or(0, |t| fetched_at.saturating_sub(t));
+        (offline >= OFFLINE_SECS || entries.len() >= SUMMARY_ENTRIES).then(|| Summary {
+            offline,
+            entries: entries.into_iter().collect(),
+            commit: commit.to_owned(),
+            at: fetched_at,
+        })
+    }
+}
+
+/// An automatic apply, kept until the user has seen it (notify afterwards).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub record: String,
+    pub at: u64,
+    pub entries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    /// Digest of the plan that failed.
+    pub plan: String,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remote_check: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+    #[serde(default)]
+    pub notices: Vec<Notice>,
+    /// The `auto_apply = "text"` default was disclosed to the user.
+    #[serde(default)]
+    pub disclosed: bool,
+    /// Why the last round paused, until a round completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
+}
+
+/// A plan that failed this many times in a row is not retried automatically.
+pub const MAX_FAILURES: u32 = 2;
+
+impl Status {
+    pub fn load(paths: &LocalPaths) -> Result<Status> {
+        let path = file(paths);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => {}
+            Ok(_) => return Err(Code::Blocked.err("sync status is not a regular file")),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Status::default()),
+            Err(e) => return Err(e.into()),
+        }
+        serde_json::from_slice(&fs::read(&path)?)
+            .map_err(|_| Code::Blocked.err("sync status is damaged; nothing is applied"))
+    }
+
+    /// Same-directory temp file, fsync, rename (owner-only).
+    pub fn save(&self, lock: &TxLock) -> Result<()> {
+        let paths = lock.paths();
+        let dir = dir(paths);
+        lock.guard().verify(&dir)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        let tmp = dir.join(format!(".status-{}.tmp", uuid::Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let result = (|| {
+            let mut f = options.open(&tmp)?;
+            f.write_all(&serde_json::to_vec(self)?)?;
+            f.sync_all()?;
+            fs::rename(&tmp, file(paths))?;
+            fs::File::open(&dir)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    pub fn failed(&mut self, plan: &str) {
+        match &mut self.failure {
+            Some(f) if f.plan == plan => f.count += 1,
+            _ => {
+                self.failure = Some(Failure {
+                    plan: plan.to_owned(),
+                    count: 1,
+                })
+            }
+        }
+    }
+
+    /// The same plan already failed twice in a row.
+    pub fn stopped(&self, plan: &str) -> bool {
+        self.failure
+            .as_ref()
+            .is_some_and(|f| f.plan == plan && f.count >= MAX_FAILURES)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(n: usize) -> BTreeSet<String> {
+        (0..n).map(|i| format!("always:n{i}")).collect()
+    }
+
+    #[test]
+    fn offline_summary_thresholds() {
+        let day = 24 * 3600;
+        // Exactly 7×24 h triggers; one second less does not.
+        assert!(Summary::check(Some(0), 7 * day, keys(1), "c").is_some());
+        assert!(Summary::check(Some(1), 7 * day, keys(1), "c").is_none());
+        assert!(Summary::check(Some(0), 8 * day, keys(0), "c").is_some());
+        // 30 entries do not trigger, 31 do.
+        assert!(Summary::check(Some(0), 60, keys(30), "c").is_none());
+        let s = Summary::check(Some(0), 60, keys(31), "c").unwrap();
+        assert_eq!(s.entries.len(), 31);
+        // Never checked: no offline time to count.
+        assert!(Summary::check(None, 99 * day, keys(2), "c").is_none());
+    }
+
+    #[test]
+    fn same_plan_twice_stops() {
+        let mut s = Status::default();
+        s.failed("p");
+        assert!(!s.stopped("p"));
+        s.failed("q");
+        s.failed("p");
+        assert!(
+            !s.stopped("p"),
+            "a different plan in between resets the count"
+        );
+        s.failed("p");
+        assert!(s.stopped("p"));
+        assert!(!s.stopped("q"));
+    }
+}

@@ -1,0 +1,685 @@
+//! C4 · apply tiers (core-model 7.6, `docs/sync.md` 「拉取后怎么应用」).
+//!
+//! Tiers are decided per rendered entry of one target (`EntryKey`), from the difference between
+//! what the effective ledger says is live and what `main` renders, never from file types:
+//!
+//! | class | when | what happens |
+//! |---|---|---|
+//! | `Auto` | plain text only, no hand edit, `auto_apply = "text"` | written, recorded, undoable |
+//! | `Confirm` | any high-risk effect, `off` mode, new or changed target, secret not granted | frozen at the approved version until a local confirmation |
+//! | `Ask` | hand edit on the native region, double edit, pinned after an undo | nothing written; three-way review first |
+//! | `Pause` | the effect cannot be determined (missing plugin, read-only adapter, parse failure), or a reader cannot be isolated this round | frozen; cannot be confirmed |
+//!
+//! An effect only counts when it belongs to an entry that changed. Effects of entries that did
+//! not change were approved with them. Notes are judged by the adapter's report for each reader
+//! (the same body is plain text in one agent and a dynamic command in another), filtered by
+//! whether the commands and imports in the body actually changed. Skills are judged by the
+//! package diff (`skill_effects`): Markdown paragraphs are text; any other file, execute bit,
+//! dynamic command or frontmatter key beyond `name` and `description` is high risk.
+use crate::{
+    v2::contract::{
+        sha256_hex, Code, Effect, EffectKind, Effects, EntryKind, ResolvedMcp, SkillFile,
+    },
+    Result,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// `local.toml` `auto_apply`. There is no "everything automatic" mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoApply {
+    /// Plain text applies automatically (default).
+    #[default]
+    Text,
+    /// Everything is frozen until confirmed; Git still merges and pushes.
+    Off,
+}
+
+impl AutoApply {
+    /// `None` means the key is absent: `text`. `all` and anything else are refused.
+    pub fn parse(value: Option<&str>) -> Result<Self> {
+        match value {
+            None | Some("text") => Ok(AutoApply::Text),
+            Some("off") => Ok(AutoApply::Off),
+            Some("all") => Err(Code::InvalidFormat
+                .err("local.toml: auto_apply has no `all` mode; use `text` or `off`")),
+            Some(_) => {
+                Err(Code::InvalidFormat.err("local.toml: auto_apply must be `text` or `off`"))
+            }
+        }
+    }
+
+    /// Top-level `auto_apply` of a `local.toml` text (keys before the first table).
+    pub fn from_local_toml(text: &str) -> Result<Self> {
+        let table: toml::Table = toml::from_str(text)
+            .map_err(|_| Code::InvalidFormat.err("local.toml is unreadable"))?;
+        match table.get("auto_apply") {
+            None => Ok(AutoApply::Text),
+            Some(toml::Value::String(s)) => Self::parse(Some(s)),
+            Some(_) => {
+                Err(Code::InvalidFormat.err("local.toml: auto_apply must be `text` or `off`"))
+            }
+        }
+    }
+}
+
+/// Shown the first time automatic text application is enabled (core-model 7.6).
+pub const AUTO_APPLY_DISCLOSURE: [&str; 3] = [
+    "能往仓库推送的人或设备写的文字，会自动生效",
+    "已经开着的会话可能继续用旧内容",
+    "撤回只能恢复配置，撤不回 agent 已经做过的事",
+];
+
+/// Where an entry lands in a resolved target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Slot {
+    Always,
+    OnDemand,
+    Skill,
+    Mcp,
+}
+
+impl Slot {
+    pub fn kind(self) -> EntryKind {
+        match self {
+            Slot::Always | Slot::OnDemand => EntryKind::Note,
+            Slot::Skill => EntryKind::Skill,
+            Slot::Mcp => EntryKind::Mcp,
+        }
+    }
+
+    pub fn of(kind: EntryKind) -> &'static [Slot] {
+        match kind {
+            EntryKind::Note => &[Slot::Always, Slot::OnDemand],
+            EntryKind::Skill => &[Slot::Skill],
+            EntryKind::Mcp => &[Slot::Mcp],
+            EntryKind::Set | EntryKind::Layout => &[],
+        }
+    }
+}
+
+/// One entry as one target renders it. Tiers, freezes and pins are per key, so the same note
+/// can auto-apply as an instruction for one agent and wait as a skill for another.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EntryKey {
+    pub target: String,
+    pub slot: Slot,
+    pub id: String,
+}
+
+impl EntryKey {
+    pub fn new(target: &str, slot: Slot, id: &str) -> Self {
+        Self {
+            target: target.into(),
+            slot,
+            id: id.into(),
+        }
+    }
+
+    /// Logical library entry (`kind/id`), shared by every target and slot.
+    pub fn logical(&self) -> String {
+        format!("{}/{}", self.slot.kind().dir(), self.id)
+    }
+}
+
+impl std::fmt::Display for EntryKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let slot = match self.slot {
+            Slot::Always => "always",
+            Slot::OnDemand => "on_demand",
+            Slot::Skill => "skill",
+            Slot::Mcp => "mcp",
+        };
+        write!(f, "{}:{slot}:{}", self.target, self.id)
+    }
+}
+
+/// Apply class, ordered by severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    Auto,
+    Confirm,
+    Ask,
+    Pause,
+}
+
+/// Why an entry is not applied automatically.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum Reason {
+    /// A high-risk (or `unknown`) effect of the rendered change.
+    Effect { kind: EffectKind },
+    /// `auto_apply = "off"`.
+    Off,
+    /// Undone on this machine; a later change asks first.
+    Pinned,
+    /// The native region was edited, removed or replaced by hand (B8).
+    HandEdit,
+    /// Both devices changed the same logical entry (C1).
+    DoubleEdit,
+    /// The target is new, gone, or its root, agent, profile, persona or install mode changed.
+    Layout,
+    /// A secret this connection references is not granted on this machine (C3, 待配置).
+    NotGranted,
+    /// A reader of the active worktree cannot be redirected to the approved copy this round.
+    Unisolated,
+    /// Another target reads the same physical resource and holds it.
+    Shared,
+    /// An offline or large-batch summary is waiting to be seen (sync.md 「长时间离线后的汇总」).
+    Summary,
+}
+
+impl Reason {
+    pub fn class(&self) -> Class {
+        match self {
+            Reason::Effect {
+                kind: EffectKind::Unknown,
+            }
+            | Reason::Unisolated => Class::Pause,
+            Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
+            Reason::Effect { .. }
+            | Reason::Off
+            | Reason::Layout
+            | Reason::NotGranted
+            | Reason::Shared
+            | Reason::Summary => Class::Confirm,
+        }
+    }
+}
+
+/// Most severe class of `reasons`; `Auto` when empty.
+pub fn class_of<'a>(reasons: impl IntoIterator<Item = &'a Reason>) -> Class {
+    reasons
+        .into_iter()
+        .map(Reason::class)
+        .max()
+        .unwrap_or(Class::Auto)
+}
+
+/// Reasons per key; adding to a key never lowers its class.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tiers(pub BTreeMap<EntryKey, BTreeSet<Reason>>);
+
+impl Tiers {
+    pub fn add(&mut self, key: &EntryKey, reason: Reason) -> bool {
+        self.0.entry(key.clone()).or_default().insert(reason)
+    }
+
+    pub fn class(&self, key: &EntryKey) -> Class {
+        self.0.get(key).map_or(Class::Auto, class_of)
+    }
+
+    pub fn held(&self, key: &EntryKey) -> bool {
+        self.class(key) != Class::Auto
+    }
+
+    pub fn reasons(&self, key: &EntryKey) -> Vec<Reason> {
+        self.0
+            .get(key)
+            .map(|r| r.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// `` !`…` `` spans and word-initial `@…` tokens of a text: what makes a note body executable
+/// or widen what the agent reads. Same recognition rules as the adapter detectors.
+pub fn note_tokens(text: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("!`") {
+        let after = &rest[start + 2..];
+        match after.find('`') {
+            Some(end) => {
+                found.insert(format!("!`{}`", &after[..end]));
+                rest = &after[end + 1..];
+            }
+            None => {
+                found.insert(format!("!`{after}"));
+                break;
+            }
+        }
+    }
+    let mut prev: Option<char> = None;
+    for (i, c) in text.char_indices() {
+        let word_start = prev.is_none_or(|p| {
+            p.is_whitespace() || matches!(p, '(' | '[' | '{' | '"' | '\'' | '`' | '<')
+        });
+        if c == '@' && word_start {
+            let token: String = text[i + 1..]
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace()
+                        && !matches!(
+                            c,
+                            ')' | ']' | '}' | '"' | '\'' | '`' | ',' | ';' | '<' | '>'
+                        )
+                })
+                .collect();
+            if !token.is_empty() {
+                found.insert(format!("@{token}"));
+            }
+        }
+        prev = Some(c);
+    }
+    found
+}
+
+/// Whether the dynamic commands and imports of a note changed between two bodies.
+pub fn note_tokens_changed(old: Option<&str>, new: Option<&str>) -> bool {
+    old.map(note_tokens) != new.map(note_tokens)
+}
+
+/// Side of a package diff, for the byte reader of `skill_effects`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Approved,
+    Desired,
+}
+
+fn markdown(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
+}
+
+/// Frontmatter keys and values except `name` and `description` (sorted), and the body.
+fn skill_parts(text: &str) -> (Option<String>, &str) {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return (None, text);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return (Some(rest.to_owned()), "");
+    };
+    let yaml = &rest[..end];
+    let body = rest[end + 4..].trim_start_matches('\n');
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in yaml.lines() {
+        let top = !line.starts_with([' ', '\t', '-']) && line.contains(':');
+        if top {
+            let key = line.split(':').next().unwrap_or_default().trim();
+            skipping = key == "name" || key == "description";
+        }
+        if !skipping {
+            kept.push(line);
+        }
+    }
+    (Some(kept.join("\n")), body)
+}
+
+/// Effects of changing a skill package from `old` to `new` (either may be absent). `read`
+/// returns the bytes of a package file on one side; it is only asked for Markdown files.
+pub fn skill_effects(
+    id: &str,
+    old: Option<&[SkillFile]>,
+    new: Option<&[SkillFile]>,
+    read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
+) -> Result<Effects> {
+    let mut effects = Effects::none();
+    let at = |path: &str| Some(format!("{id}/{path}"));
+    let entry = |kind, path: &str, detail: &str| Effect {
+        kind,
+        path: at(path),
+        entry: Some(id.to_owned()),
+        detail: detail.to_owned(),
+    };
+    let Some(new) = new else {
+        if old.is_some() {
+            effects.0.push(Effect {
+                kind: EffectKind::Deletion,
+                path: None,
+                entry: Some(id.to_owned()),
+                detail: "removes an installed skill".into(),
+            });
+        }
+        return Ok(effects);
+    };
+    let old: BTreeMap<&str, &SkillFile> = old
+        .unwrap_or_default()
+        .iter()
+        .map(|f| (f.path.as_str(), f))
+        .collect();
+    let next: BTreeMap<&str, &SkillFile> = new.iter().map(|f| (f.path.as_str(), f)).collect();
+    for (path, before) in &old {
+        if !next.contains_key(path) && !markdown(path) {
+            effects.0.push(entry(
+                EffectKind::ExecutableContent,
+                path,
+                "removes a non-Markdown file from the skill",
+            ));
+        }
+        if !next.contains_key(path) && before.executable {
+            effects.0.push(entry(
+                EffectKind::ExecutableBit,
+                path,
+                "removes an executable file",
+            ));
+        }
+    }
+    for (path, file) in &next {
+        let before = old.get(path);
+        if before.is_some_and(|b| b.sha256 == file.sha256 && b.executable == file.executable) {
+            continue;
+        }
+        let bit_changed = match before {
+            None => file.executable,
+            Some(b) => b.executable != file.executable,
+        };
+        if bit_changed {
+            effects.0.push(entry(
+                EffectKind::ExecutableBit,
+                path,
+                "new or changed execute bit",
+            ));
+        }
+        if file.executable || !markdown(path) {
+            effects.0.push(entry(
+                EffectKind::ExecutableContent,
+                path,
+                "new or changed script, binary or other non-Markdown file",
+            ));
+            continue;
+        }
+        let new_text = read(Side::Desired, path)?
+            .and_then(|b| String::from_utf8(b).ok())
+            .ok_or_else(|| Code::PlanChanged.err("a skill file changed while it was compared"))?;
+        if sha256_hex(new_text.as_bytes()) != file.sha256 {
+            return Err(Code::PlanChanged.err("a skill file changed while it was compared"));
+        }
+        let old_text = match before {
+            Some(b) => {
+                let text = read(Side::Approved, path)?
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .ok_or_else(|| Code::PlanChanged.err("the approved skill is unavailable"))?;
+                if sha256_hex(text.as_bytes()) != b.sha256 {
+                    return Err(Code::PlanChanged.err("the approved skill is unavailable"));
+                }
+                Some(text)
+            }
+            None => None,
+        };
+        if note_tokens_changed(old_text.as_deref(), Some(&new_text))
+            && !note_tokens(&new_text).is_empty()
+        {
+            effects.0.push(entry(
+                EffectKind::DynamicCommand,
+                path,
+                "new or changed dynamic command or import in skill text",
+            ));
+        }
+        if path.eq_ignore_ascii_case("SKILL.md") {
+            let old_head = old_text.as_deref().map(|t| skill_parts(t).0);
+            let new_head = skill_parts(&new_text).0;
+            let empty = |h: &Option<String>| h.as_deref().is_none_or(|s| s.trim().is_empty());
+            let added = old_head.is_none() && !empty(&new_head);
+            if added || old_head.as_ref().is_some_and(|h| *h != new_head) {
+                effects.0.push(entry(
+                    EffectKind::ToolPermission,
+                    path,
+                    "SKILL.md frontmatter beyond name and description changed",
+                ));
+            }
+        }
+    }
+    Ok(effects)
+}
+
+/// Connection changes are always high risk: command, arguments, environment, URL, working
+/// directory and authentication fields all live in `fields`.
+pub fn mcp_effects(old: Option<&ResolvedMcp>, new: Option<&ResolvedMcp>) -> Effects {
+    let mut effects = Effects::none();
+    let id = new.or(old).map(|m| m.id.clone());
+    match (old, new) {
+        (Some(_), None) => effects.0.push(Effect {
+            kind: EffectKind::Deletion,
+            path: None,
+            entry: id,
+            detail: "removes an MCP connection".into(),
+        }),
+        (None, Some(_)) => effects.0.push(Effect {
+            kind: EffectKind::McpConnection,
+            path: None,
+            entry: id,
+            detail: "adds an MCP connection".into(),
+        }),
+        (Some(a), Some(b)) if a.fields != b.fields || a.transport != b.transport => {
+            effects.0.push(Effect {
+                kind: EffectKind::McpConnection,
+                path: None,
+                entry: id.clone(),
+                detail: "changes an MCP command, argument, environment, URL or auth field".into(),
+            });
+            if secret_ids(&a.fields) != secret_ids(&b.fields) {
+                effects.0.push(Effect {
+                    kind: EffectKind::SecretDestination,
+                    path: None,
+                    entry: id,
+                    detail: "changes which secrets the connection uses".into(),
+                });
+            }
+        }
+        _ => {}
+    }
+    effects
+}
+
+/// `${secret:ID}` references anywhere in a value (format v1 handle syntax).
+pub fn secret_ids(value: &serde_json::Value) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    walk_strings(value, &mut |s| {
+        let mut rest = s;
+        while let Some(start) = rest.find("${secret:") {
+            let after = &rest[start + 9..];
+            let Some(end) = after.find('}') else { break };
+            ids.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        }
+    });
+    ids
+}
+
+/// `${skill_dir:ID}` references anywhere in a value.
+pub fn skill_dir_ids(value: &serde_json::Value) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    walk_strings(value, &mut |s| {
+        let mut rest = s;
+        while let Some(start) = rest.find("${skill_dir:") {
+            let after = &rest[start + 12..];
+            let Some(end) = after.find('}') else { break };
+            ids.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        }
+    });
+    ids
+}
+
+fn walk_strings(value: &serde_json::Value, f: &mut dyn FnMut(&str)) {
+    match value {
+        serde_json::Value::String(s) => f(s),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| walk_strings(v, f)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| walk_strings(v, f)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, text: &str, executable: bool) -> SkillFile {
+        SkillFile {
+            path: path.into(),
+            sha256: sha256_hex(text.as_bytes()),
+            executable,
+            len: text.len() as u64,
+        }
+    }
+
+    fn kinds(e: &Effects) -> Vec<EffectKind> {
+        e.0.iter().map(|e| e.kind).collect()
+    }
+
+    #[test]
+    fn auto_apply_has_only_text_and_off() {
+        assert_eq!(AutoApply::parse(None).unwrap(), AutoApply::Text);
+        assert_eq!(AutoApply::parse(Some("off")).unwrap(), AutoApply::Off);
+        assert_eq!(
+            AutoApply::parse(Some("all")).unwrap_err().code,
+            "invalid_format_v1"
+        );
+        assert!(AutoApply::parse(Some("TEXT")).is_err());
+        let local = "repo = '~/x'\nauto_apply = 'off'\n[vars]\nauto_apply = 'text'\n";
+        assert_eq!(AutoApply::from_local_toml(local).unwrap(), AutoApply::Off);
+        assert_eq!(
+            AutoApply::from_local_toml("repo = '~/x'\n[vars]\nauto_apply = 'off'\n").unwrap(),
+            AutoApply::Text
+        );
+    }
+
+    #[test]
+    fn severity_order_pause_ask_confirm_auto() {
+        let mut t = Tiers::default();
+        let k = EntryKey::new("t", Slot::Skill, "paper");
+        assert_eq!(t.class(&k), Class::Auto);
+        t.add(
+            &k,
+            Reason::Effect {
+                kind: EffectKind::ExecutableContent,
+            },
+        );
+        assert_eq!(t.class(&k), Class::Confirm);
+        t.add(&k, Reason::HandEdit);
+        assert_eq!(t.class(&k), Class::Ask);
+        t.add(
+            &k,
+            Reason::Effect {
+                kind: EffectKind::Unknown,
+            },
+        );
+        assert_eq!(t.class(&k), Class::Pause);
+    }
+
+    #[test]
+    fn note_tokens_only_change_when_commands_or_imports_change() {
+        assert!(note_tokens("plain text, mail a@b.c").is_empty());
+        assert_eq!(
+            note_tokens("run !`date` then read @docs/a.md"),
+            ["!`date`", "@docs/a.md"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert!(!note_tokens_changed(
+            Some("Keep !`date`.\nOld para."),
+            Some("Keep !`date`.\nNew para.")
+        ));
+        assert!(note_tokens_changed(Some("Keep."), Some("Keep !`id`.")));
+        assert!(note_tokens_changed(Some("!`a`"), Some("!`b`")));
+    }
+
+    #[test]
+    fn skill_markdown_paragraph_is_text_but_scripts_bits_and_frontmatter_are_not() {
+        let head = "---\nname: paper\ndescription: fold\n---\n";
+        let old_md = format!("{head}Fold once.\n");
+        let new_md = format!("{head}Fold twice.\n");
+        let old = vec![
+            file("SKILL.md", &old_md, false),
+            file("tool.sh", "echo a\n", true),
+        ];
+        let text = vec![
+            file("SKILL.md", &new_md, false),
+            file("tool.sh", "echo a\n", true),
+        ];
+        let mut read = |side: Side, _: &str| -> Result<Option<Vec<u8>>> {
+            Ok(Some(match side {
+                Side::Approved => old_md.clone().into_bytes(),
+                Side::Desired => new_md.clone().into_bytes(),
+            }))
+        };
+        assert!(skill_effects("paper", Some(&old), Some(&text), &mut read)
+            .unwrap()
+            .is_empty());
+        let script = vec![
+            file("SKILL.md", &old_md, false),
+            file("tool.sh", "echo b\n", true),
+        ];
+        let mut same =
+            |_: Side, _: &str| -> Result<Option<Vec<u8>>> { Ok(Some(old_md.clone().into_bytes())) };
+        assert_eq!(
+            kinds(&skill_effects("paper", Some(&old), Some(&script), &mut same).unwrap()),
+            [EffectKind::ExecutableContent]
+        );
+        let bit = vec![
+            file("SKILL.md", &old_md, false),
+            file("tool.sh", "echo a\n", false),
+        ];
+        assert!(
+            kinds(&skill_effects("paper", Some(&old), Some(&bit), &mut same).unwrap())
+                .contains(&EffectKind::ExecutableBit)
+        );
+        let tools =
+            format!("---\nname: paper\ndescription: fold\nallowed-tools: Bash\n---\nFold once.\n");
+        let perm = vec![
+            file("SKILL.md", &tools, false),
+            file("tool.sh", "echo a\n", true),
+        ];
+        let mut read_perm = |side: Side, _: &str| -> Result<Option<Vec<u8>>> {
+            Ok(Some(match side {
+                Side::Approved => old_md.clone().into_bytes(),
+                Side::Desired => tools.clone().into_bytes(),
+            }))
+        };
+        assert_eq!(
+            kinds(&skill_effects("paper", Some(&old), Some(&perm), &mut read_perm).unwrap()),
+            [EffectKind::ToolPermission]
+        );
+        let described = format!("---\nname: paper\ndescription: fold well\n---\nFold once.\n");
+        let desc = vec![
+            file("SKILL.md", &described, false),
+            file("tool.sh", "echo a\n", true),
+        ];
+        let mut read_desc = |side: Side, _: &str| -> Result<Option<Vec<u8>>> {
+            Ok(Some(match side {
+                Side::Approved => old_md.clone().into_bytes(),
+                Side::Desired => described.clone().into_bytes(),
+            }))
+        };
+        assert!(
+            skill_effects("paper", Some(&old), Some(&desc), &mut read_desc)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            kinds(&skill_effects("paper", Some(&old), None, &mut same).unwrap()),
+            [EffectKind::Deletion]
+        );
+    }
+
+    #[test]
+    fn mcp_changes_and_handles() {
+        let a = ResolvedMcp {
+            id: "fold".into(),
+            layer: crate::v2::contract::Layer::Common,
+            transport: "stdio".into(),
+            fields: serde_json::json!({"command": "python3", "args": ["${skill_dir:paper}/a.py"], "env": {"K": "${secret:key}"}}),
+            sha256: "a".repeat(64),
+        };
+        let mut b = a.clone();
+        b.fields["args"][0] = "${skill_dir:paper}/b.py".into();
+        assert!(mcp_effects(Some(&a), Some(&a)).is_empty());
+        assert_eq!(
+            kinds(&mcp_effects(Some(&a), Some(&b))),
+            [EffectKind::McpConnection]
+        );
+        assert_eq!(
+            secret_ids(&a.fields).into_iter().collect::<Vec<_>>(),
+            ["key"]
+        );
+        assert_eq!(
+            skill_dir_ids(&a.fields).into_iter().collect::<Vec<_>>(),
+            ["paper"]
+        );
+    }
+}
