@@ -1,0 +1,7 @@
+[mcp_servers.archive]
+url = "https://catalog.paper.invalid/mcp"
+bearer_token_env_var = "PAPER_ARCHIVE"
+env_http_headers = { X-Branch = "PAPER_BRANCH" }
+http_headers = { X-Locale = "zh" }
+startup_timeout_sec = 30
+enabled = true

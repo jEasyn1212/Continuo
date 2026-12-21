@@ -1,0 +1,4 @@
+# 编目台
+paper_layout = "wide"
+developer_instructions = """
+按馆藏编号排序。"""

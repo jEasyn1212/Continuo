@@ -1,0 +1,68 @@
+# Codex CLI. Only the version verified in core-model-v2 §6.8 is writable.
+id = "codex"
+name = "Codex"
+api = 1
+supported_versions = "=0.177.4"
+require_version = true
+exclude = [
+  "auth.json", "sessions", "archived_sessions", "history.jsonl",
+  "memories", "memories_1.sqlite", "skills/.system", ".env",
+]
+
+[detect]
+home = "~/.codex"
+profile_file_suffix = ".config.toml"
+
+[instructions]
+file = "AGENTS.md"
+transform = "marked_block"
+scope = "shared"
+include_persona = false
+import_id = "codex-instructions"
+
+[persona]
+file = "{native_profile}.config.toml"
+transform = "toml_string_key"
+key = "/developer_instructions"
+scope = "profile"
+import_id = "codex-persona"
+
+[on_demand]
+common_mode = "skill"
+persona_mode = "index"
+
+[skills]
+writes = ["~/.agents/skills"]
+reads = ["~/.agents/skills", "{home}/skills"]
+scope = "shared"
+ignore = [".system", ".skill-lock.json", "orca-*"]
+install_modes = ["symlink", "copy"]
+
+# Global servers are visible to every profile. A persona source must trigger
+# VisibilityExpansion even when only the work profile is currently enabled.
+[mcp]
+file = "config.toml"
+transform = "toml_table_merge"
+table = "mcp_servers"
+scope = "shared"
+secret_style = "env_key"
+
+[mcp.stdio]
+command = "command"
+args = "args"
+env = "env"
+env_vars = "env_vars"
+cwd = "cwd"
+
+[mcp.http]
+url = "url"
+headers = "http_headers"
+headers_env = "env_http_headers"
+bearer_env = "bearer_token_env_var"
+
+[x.mcp.startup_timeout_sec]
+type = "integer"
+min = 1
+
+[x.mcp.enabled]
+type = "boolean"

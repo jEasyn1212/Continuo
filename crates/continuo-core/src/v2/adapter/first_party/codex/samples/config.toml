@@ -1,0 +1,21 @@
+# 纸馆的本机配置
+paper_theme = 'indigo' # 本机保留
+
+[projects."paper-demo"]
+trust_level = "trusted"
+
+[plugins."print@paper"]
+enabled = true
+
+[hooks]
+paper_event = "shelf"
+
+# 另一项服务由馆员手工维护
+[mcp_servers.printer]
+command = "paper-printer"
+args = ["--proof"]
+cwd = "print-room"
+env_vars = ["PAPER_INK"]
+env = { PAPER_SIZE = "A5" }
+enabled = false
+paper_tray = 3 # 不可移植
