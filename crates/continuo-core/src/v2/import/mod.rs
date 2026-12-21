@@ -5,6 +5,7 @@
 //! (for A5). Native files are never written. The preview digest covers the source bytes, the
 //! library state, the selection and `parent`, so any change after the preview makes `commit`
 //! fail with `plan_changed`. Items carry their effects; batch 1 imports none that have any.
+pub mod batch;
 use crate::{
     v2::{
         contract::{

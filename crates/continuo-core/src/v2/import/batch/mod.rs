@@ -1,0 +1,355 @@
+//! B7. The host supplies selected roots and a verified library. Scan produces only
+//! metadata. Store repeats the whole scan under TxLock, then hands exact source
+//! bytes to the service's staging transaction. There is no native apply here.
+mod discover;
+mod external;
+pub use external::external_sources;
+mod plan;
+mod private;
+mod state;
+
+use crate::{
+    format_v1::{Demand, Set},
+    v2::{
+        adapter::host::{AdapterHost, HostView, SecretLedger},
+        contract::*,
+        library::Reviewed,
+        secrets::encrypt,
+        vendor::{self, Checkout, Import, ImportStatus},
+        writer::Writer,
+    },
+    Result,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+pub use private::PrivateInputs;
+pub use state::incomplete;
+
+/// One selected instance. A persona is the host's proposed set for an
+/// instance-specific instruction, not permission to widen its readership.
+#[derive(Clone, Serialize)]
+pub struct Source {
+    pub instance: Instance,
+    pub persona: Option<String>,
+}
+
+pub struct Batch<'a> {
+    pub host: &'a AdapterHost,
+    pub library: &'a Reviewed<'a>,
+    pub parent: &'a str,
+    pub sources: &'a [Source],
+    pub ownership: &'a Ownership,
+    /// Additional explicit grants for @imports and skill links only.
+    pub trusted: &'a [PathScope],
+    /// Host-verified checkout locations, never derived from a native link alone.
+    pub vendors: &'a BTreeMap<String, Vec<Checkout>>,
+    pub capacity: u64,
+    pub guard: &'a PathGuard,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Instructions,
+    Identity,
+    Rules,
+    Reference,
+    Package,
+    Vendor,
+    LocalLink,
+    Connection,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Location {
+    pub agent: String,
+    pub profile: Option<String>,
+    pub source: SourceRef,
+    pub origin: Origin,
+    pub persona: Option<String>,
+    pub takeover: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    Encrypted,
+    LocalOnly,
+    Discard,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SecretField {
+    pub key: String,
+    pub field: String,
+    pub options: [Destination; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    /// Explicit destination, never guessed from an ambiguous proposed name.
+    pub id: String,
+    pub set: String,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, Destination>,
+    /// Encrypt an entire note or own skill before its first commit.
+    #[serde(default)]
+    pub encrypt: bool,
+}
+
+pub type Selection = BTreeMap<String, Choice>;
+
+#[derive(Debug, Serialize)]
+pub struct VendorPin {
+    pub variant: String,
+    pub repo: String,
+    pub commit: String,
+    pub subdir: String,
+    pub license: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Candidate {
+    pub key: String,
+    pub id: String,
+    pub kind: EntryKind,
+    pub column: Column,
+    pub sources: Vec<Location>,
+    pub sha256: String,
+    pub load: Option<LoadMode>,
+    pub effects: Effects,
+    pub secrets: Vec<SecretField>,
+    pub encryption_prompt: Option<&'static str>,
+    pub fields: Vec<String>,
+    pub pins: Vec<VendorPin>,
+    pub warnings: Vec<String>,
+    pub selectable: bool,
+}
+
+/// Kept local to B7 until D1 extends contract::SkipReason.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Omitted {
+    Managed,
+    Existing,
+    Native(SkipReason),
+}
+
+#[derive(Debug, Serialize)]
+pub struct Skip {
+    pub path: PathBuf,
+    pub reason: Omitted,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Preview {
+    pub digest: String,
+    pub items: Vec<Candidate>,
+    pub skipped: Vec<Skip>,
+    pub choices: Selection,
+    pub effects: Effects,
+    pub changes: Vec<api::RepoFileSummary>,
+    pub incomplete: Vec<String>,
+    pub binding: ConfirmationBinding,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Outcome {
+    pub incomplete: Vec<String>,
+    pub published: bool,
+}
+
+// No Debug or Serialize on payloads, including native server arguments.
+enum Content {
+    Note(String),
+    Package(BTreeMap<String, RepoBlob>),
+    Vendor(Import),
+    Connection(Value, usize),
+    Local,
+}
+struct Found {
+    row: Candidate,
+    content: Content,
+    real: PathBuf,
+}
+#[derive(Default)]
+struct Inventory {
+    found: Vec<Found>,
+    ledgers: Vec<SecretLedger>,
+    skipped: Vec<Skip>,
+    // Include even unselected and empty sources and changes of mode/link identity.
+    evidence: Vec<String>,
+}
+
+fn invalid() -> crate::Error {
+    Code::InvalidParams.err("invalid import choice or source")
+}
+fn stale() -> crate::Error {
+    Code::PlanChanged.err("import changed since review; preview again")
+}
+fn blocked() -> crate::Error {
+    Code::Blocked.err("this import needs local review")
+}
+fn attention(reason: &str) -> Column {
+    Column::Attention {
+        reason: reason.into(),
+    }
+}
+
+struct Prepared {
+    preview: Preview,
+    changes: RepoChangeset,
+    private: PrivateInputs,
+    vendors: Vec<String>,
+}
+
+impl Batch<'_> {
+    pub fn preview(&self, choices: &Selection) -> Result<Preview> {
+        Ok(self.prepare(choices)?.preview)
+    }
+
+    fn prepare(&self, choices: &Selection) -> Result<Prepared> {
+        if self.parent.is_empty() || self.host.user_home() != self.guard.home() {
+            return Err(invalid());
+        }
+        self.library.recheck()?;
+        let mut inventory = self.discover()?;
+        inventory.deduplicate()?;
+        self.plan(inventory, choices)
+    }
+
+    /// Service obtains Confirm::Always on preview.binding, then reopens the
+    /// reviewed parent and passes the same selection here. The callback must
+    /// store the complete batch atomically, including C2 inputs, or return Err.
+    /// Only the service may supply the callback. Never infer success from preview.
+    pub fn store(
+        &self,
+        lock: &TxLock,
+        choices: &Selection,
+        proof: &Confirmation,
+        publish: impl FnOnce(&RepoChangeset, PrivateInputs) -> Result<()>,
+    ) -> Result<Outcome> {
+        if lock.guard() != self.guard {
+            return Err(invalid());
+        }
+        let Prepared {
+            preview,
+            changes,
+            private,
+            vendors,
+        } = self.prepare(choices).map_err(|e| {
+            if Code::InvalidParams.is(&e) {
+                stale()
+            } else {
+                e
+            }
+        })?;
+        if preview.binding.digest()? != proof.binding() {
+            return Err(stale());
+        }
+        if preview.effects.tier() == Tier::Pause {
+            return Err(blocked());
+        }
+        let repo_id = self.library.library().repo_id();
+        let mut pending = incomplete(lock, repo_id)?;
+        // Mark before storage so even interruption or an unknown push outcome
+        // cannot be interpreted as a recoverable, complete import.
+        if !vendors.is_empty() {
+            let prior = pending.clone();
+            pending.extend(vendors.iter().cloned());
+            state::save(lock, repo_id, &prior, &pending)?;
+        }
+        let published = if let Some(id) = preview.incomplete.first() {
+            let item = Import::Incomplete { id: id.clone() };
+            matches!(item.store(|_| Err(blocked()))?, ImportStatus::Stored)
+        } else if changes.changes.is_empty() && private.is_empty() {
+            false
+        } else if let Some(id) = vendors.first() {
+            // B9 classifies capacity / I/O / push failures. The plan includes
+            // every selected snapshot, lock, reference and other source together.
+            let item = Import::Ready {
+                id: id.clone(),
+                plan: changes,
+                warnings: vec![],
+            };
+            matches!(
+                item.store(|plan| publish(plan, private))?,
+                ImportStatus::Stored
+            )
+        } else {
+            publish(&changes, private)?;
+            true
+        };
+        if published && !vendors.is_empty() {
+            let prior = pending.clone();
+            for id in &vendors {
+                pending.remove(id);
+            }
+            state::save(lock, repo_id, &prior, &pending)?;
+        }
+        Ok(Outcome {
+            incomplete: pending.into_iter().collect(),
+            published,
+        })
+    }
+}
+
+impl Inventory {
+    fn deduplicate(&mut self) -> Result<()> {
+        // Physical path and locator first. A changed observation of the same
+        // resource is a stale scan, never a reason to discard a conflicting copy.
+        let mut paths = BTreeMap::new();
+        let mut hashes = BTreeMap::new();
+        let mut rows: Vec<Found> = vec![];
+        for item in std::mem::take(&mut self.found) {
+            let first = &item.row.sources[0];
+            let address = (
+                item.row.kind,
+                item.real.clone(),
+                first.source.locator.clone(),
+            );
+            let hash = (item.row.kind, item.row.sha256.clone(), item.row.selectable);
+            let prior = paths.get(&address).or_else(|| hashes.get(&hash)).copied();
+            let index: usize = prior.unwrap_or(rows.len());
+            paths.insert(address, index);
+            hashes.insert(hash, index);
+            if let Some(existing) = rows.get_mut(index) {
+                if existing.row.sha256 != item.row.sha256 {
+                    return Err(stale());
+                }
+                existing.row.effects.extend(item.row.effects);
+                if existing.row.column != item.row.column {
+                    existing.row.column = attention("多个来源建议不同组合，请确认归属");
+                }
+                if existing.row.load != item.row.load {
+                    existing.row.column = attention("相同内容有不同加载方式，需确认");
+                    existing
+                        .row
+                        .warnings
+                        .push("常驻和按需来源相同，默认按需".into());
+                    existing.row.load = Some(LoadMode::OnDemand);
+                }
+                existing.row.sources.extend(item.row.sources);
+            } else {
+                rows.push(item);
+            }
+        }
+        let mut ids = BTreeMap::new();
+        for item in &rows {
+            *ids.entry((item.row.kind, item.row.id.clone())).or_insert(0) += 1;
+        }
+        for item in &mut rows {
+            if item.row.column != Column::Local && ids[&(item.row.kind, item.row.id.clone())] > 1 {
+                item.row.column = attention("同名但内容不同，请分别选择 ID");
+            }
+        }
+        self.found = rows;
+        Ok(())
+    }
+}
