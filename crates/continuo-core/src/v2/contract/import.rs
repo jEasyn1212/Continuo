@@ -1,6 +1,7 @@
 //! `ImportSet` (core-model 6.2, 6.6): native configuration translated to library candidates.
 //! Adapters produce it from a `ReadOnlyView`; the host has already filtered fields and replaced
 //! suspected secrets with handles. Importing never writes native files.
+use super::effects::Effects;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -55,6 +56,11 @@ pub struct ImportItem {
     /// Review column (four columns of the import page).
     pub column: Column,
     pub content: ImportContent,
+    /// Complete effect report of the imported content (dynamic commands, external references,
+    /// executable content…). Required: import never passes through `render`, so this is the
+    /// only place the host learns what the content does. Batch 1 does not import items with
+    /// any effect.
+    pub effects: Effects,
     /// Handles that replaced suspected secret values in `content`.
     #[serde(default)]
     pub secrets: Vec<SecretHandle>,

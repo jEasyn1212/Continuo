@@ -1,18 +1,18 @@
 //! A2 · declarative manifest (`docs/m1-interfaces.md` § A2).
 //!
 //! `load` parses and validates one manifest TOML (adapter API 1) and returns an adapter that
-//! implements `contract::Adapter` purely from it: declared read paths become `read_scope`,
+//! implements `contract::Adapter` purely from it: declared paths become `detect_scope` and
+//! `scope` (read, write, field rules),
 //! named built-in transforms do import and render. Unknown keys, transforms or behaviours are
 //! rejected, never ignored. No file, network or process access anywhere in this module.
 //! Stub: `load` returns `not_implemented`.
 use crate::{
     v2::contract::{
         not_implemented, Adapter, AdapterInfo, Capabilities, HostEnv, ImportSet, Instance,
-        OwnedState, Plan, ReadOnlyView, Receipt, ResolvedTarget,
+        InstanceScope, OwnedState, PathScope, Plan, ReadOnlyView, Receipt, ResolvedTarget,
     },
     Result,
 };
-use std::path::PathBuf;
 
 const OWNER: &str = "A2";
 
@@ -33,14 +33,19 @@ impl Adapter for DeclarativeAdapter {
         &self.info
     }
 
-    fn read_scope(&self, instance: &Instance) -> Vec<PathBuf> {
-        let _ = instance;
-        Vec::new()
+    fn detect_scope(&self, host: &HostEnv) -> Result<Vec<PathScope>> {
+        let _ = host;
+        Err(not_implemented("adapter::manifest::detect_scope", OWNER))
     }
 
     fn detect(&self, host: &HostEnv, view: &dyn ReadOnlyView) -> Result<Vec<Instance>> {
         let _ = (host, view);
         Err(not_implemented("adapter::manifest::detect", OWNER))
+    }
+
+    fn scope(&self, instance: &Instance) -> Result<InstanceScope> {
+        let _ = instance;
+        Err(not_implemented("adapter::manifest::scope", OWNER))
     }
 
     fn capabilities(&self, instance: &Instance) -> Capabilities {

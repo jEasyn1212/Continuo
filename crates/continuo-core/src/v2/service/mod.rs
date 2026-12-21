@@ -6,13 +6,23 @@
 //! 3. input ≤ 1 MiB; no parameter that tries to carry a confirmation; schema;
 //! 4. `Confirm::Always` operations from callers that cannot confirm → `needs_local_confirmation`;
 //! 5. no registered handler → `not_implemented`;
-//! 6. read handlers run; mutating handlers `prepare` (no side effects), then `authorize` decides
-//!    from the real plan, then `commit` runs with the confirmation proof.
+//! 6. read handlers run. Mutating handlers `prepare` (no side effects) and `authorize` decides
+//!    from the real plan; then the service takes the one `TxLock`, recovers any unfinished
+//!    writer or Git transaction, runs `prepare` again under the lock and requires the same
+//!    binding and effects (`confirmation_stale` when a confirmation was given, `plan_changed`
+//!    otherwise), and only then calls `commit` with the lock and the confirmation proof.
+//!
+//! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod handlers;
 
-use super::contract::{
-    authorize, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256, operation,
-    Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths,
+use super::{
+    contract::{
+        authorize, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256, operation,
+        Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths, PathGuard,
+        Recovery, RecoveryReport, TxLock,
+    },
+    git::{control::Git, publish::Staging},
+    writer::Writer,
 };
 use crate::Result;
 use serde_json::{json, Value};
@@ -37,7 +47,7 @@ const INPUT_LIMIT: usize = 1024 * 1024;
 pub struct ServiceEnv {
     home: PathBuf,
     paths: LocalPaths,
-    legacy: LegacyDirs,
+    guard: PathGuard,
 }
 
 impl ServiceEnv {
@@ -51,12 +61,9 @@ impl ServiceEnv {
         if !home.is_absolute() {
             return Err(Code::OutOfScope.err("home must be absolute"));
         }
-        legacy.refuse(paths.config_dir())?;
-        Ok(Self {
-            home,
-            paths,
-            legacy,
-        })
+        let guard = PathGuard::new(home.clone(), legacy)?;
+        guard.refuse(paths.config_dir())?;
+        Ok(Self { home, paths, guard })
     }
 
     pub fn home(&self) -> &Path {
@@ -67,9 +74,23 @@ impl ServiceEnv {
         &self.paths
     }
 
-    /// Every caller-supplied or configured path (repository, roots, staging) passes here first.
+    pub fn guard(&self) -> &PathGuard {
+        &self.guard
+    }
+
+    /// Lexical check, no I/O: every caller-supplied or configured path passes here first.
     pub fn check_path(&self, path: &Path) -> Result<()> {
-        self.legacy.refuse(path)
+        self.guard.refuse(path)
+    }
+
+    /// Physical check before any I/O on a path (aliases of 0.7 directories, unapproved links).
+    pub fn verify_path(&self, path: &Path) -> Result<()> {
+        self.guard.verify(path)
+    }
+
+    /// Take the one local transaction lock.
+    pub fn lock(&self) -> Result<TxLock> {
+        TxLock::acquire(&self.guard, &self.paths)
     }
 }
 
@@ -84,12 +105,20 @@ pub struct Ctx<'a> {
 pub struct Prepared {
     /// What a confirmation would bind to.
     pub binding: ConfirmationBinding,
-    /// Effects of the real plan; decide whether confirmation is needed.
+    /// Effects of the real plan (reported and derived); decide whether confirmation is needed.
     pub effects: Effects,
-    /// Human-readable lines for the confirmation prompt.
+    /// Human-readable lines for the confirmation prompt; redacted before display.
     pub summary: Vec<String>,
     /// Handler-private plan carried to `commit` (downcast there).
     pub state: Box<dyn Any + Send>,
+}
+
+/// The transaction a `commit` runs in: the held lock and what recovery found.
+pub struct Tx {
+    pub lock: TxLock,
+    /// Writer recovery run before the second `prepare` (`Recovery::None` when there was no
+    /// writer state yet).
+    pub writer: RecoveryReport,
 }
 
 pub struct Service {
@@ -128,11 +157,35 @@ impl Service {
     }
 
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
+        self.run(caller, method, params, |m| handlers::handler(m))
+    }
+
+    /// Same pipeline with a handler supplied by the caller instead of the registry. For
+    /// contract tests of the mutating path only; interfaces always use `call`.
+    #[doc(hidden)]
+    pub fn call_with(
+        &self,
+        caller: &Caller,
+        method: &str,
+        params: Value,
+        handler: Handler,
+    ) -> Result<Value> {
+        let mut handler = Some(handler);
+        self.run(caller, method, params, move |_| handler.take())
+    }
+
+    fn run(
+        &self,
+        caller: &Caller,
+        method: &str,
+        params: Value,
+        mut lookup: impl FnMut(&str) -> Option<Handler>,
+    ) -> Result<Value> {
         let op = operation(method).ok_or_else(|| Code::UnknownMethod.err("unknown method"))?;
         if !permitted(op, caller) {
             return Err(Code::PermissionDenied
                 .err("this interface does not enable the operation")
-                .details(json!({"method": method, "access": op.access})));
+                .details(json!({"method": op.method, "access": op.access})));
         }
         if serde_json::to_vec(&params)?.len() > INPUT_LIMIT {
             return Err(Code::InputTooLarge.err("input exceeds 1 MiB"));
@@ -142,10 +195,10 @@ impl Service {
         if op.confirm == Confirm::Always && !caller.can_confirm() {
             return Err(Code::NeedsLocalConfirmation
                 .err("this operation is only available in the Continuo App or an interactive CLI")
-                .details(json!({"method": method})));
+                .details(json!({"method": op.method})));
         }
-        let handler = handlers::handler(method)
-            .ok_or_else(|| super::contract::not_implemented(method, op.owner))?;
+        let handler =
+            lookup(method).ok_or_else(|| super::contract::not_implemented(op.method, op.owner))?;
         let ctx = Ctx {
             env: &self.env,
             caller,
@@ -162,10 +215,43 @@ impl Service {
                     &prepared.effects,
                     &prepared.summary,
                 )?;
-                commit(&ctx, prepared, confirmation)
+                let lock = self.env.lock()?;
+                let writer = recover(&self.env, &lock)?;
+                let again = prepare(&ctx, &params)?;
+                if again.binding != prepared.binding || again.effects != prepared.effects {
+                    return Err(if confirmation.is_some() {
+                        Code::ConfirmationStale
+                            .err("the plan changed after it was confirmed; preview again")
+                    } else {
+                        Code::PlanChanged.err("the plan changed while waiting; preview again")
+                    });
+                }
+                commit(&ctx, Tx { lock, writer }, again, confirmation)
             }
         }
     }
+}
+
+/// Recover unfinished writer and Git transactions under the lock, before anything is
+/// re-planned. A package without state yet has nothing to recover.
+fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
+    let paths = env.paths();
+    let writer = if paths.writer_state().exists() {
+        Writer::new(paths).recover(lock)?
+    } else {
+        RecoveryReport {
+            journal: None,
+            action: Recovery::None,
+        }
+    };
+    if let Recovery::Blocked { .. } = writer.action {
+        return Err(Code::JournalPending
+            .err("an interrupted write left files in an unknown state; resolve them first"));
+    }
+    if paths.git_state().exists() {
+        Staging::new(paths, Git::default()).recover(lock)?;
+    }
+    Ok(writer)
 }
 
 fn permitted(op: &Operation, caller: &Caller) -> bool {
@@ -187,7 +273,8 @@ pub fn envelope(result: Result<Value>) -> Value {
     }
 }
 
-/// A local confirmation can never arrive as a parameter, at any depth.
+/// A local confirmation can never arrive as a parameter, at any depth. The offending name is
+/// not echoed.
 fn refuse_confirmation_params(value: &Value) -> Result<()> {
     match value {
         Value::Object(map) => {
@@ -195,8 +282,7 @@ fn refuse_confirmation_params(value: &Value) -> Result<()> {
                 let key = key.to_ascii_lowercase();
                 if key.contains("confirm") || key.contains("approv") {
                     return Err(Code::InvalidParams
-                        .err("local confirmation cannot be passed as a parameter")
-                        .details(json!({"field": key})));
+                        .err("local confirmation cannot be passed as a parameter"));
                 }
                 refuse_confirmation_params(inner)?;
             }
@@ -211,12 +297,8 @@ fn refuse_confirmation_params(value: &Value) -> Result<()> {
 /// `additionalProperties: false`; strings (`minLength`, `enum`, `format: id | sha256`),
 /// integers (`minimum`, `maximum`), booleans, and arrays of strings
 /// (`minItems`, `uniqueItems`, item `format`). Adapted from the 0.7 `api::validate`.
+/// Errors name only schema fields, never a caller-supplied name or value.
 pub fn validate(schema: &Value, params: &Value) -> Result<()> {
-    let invalid = |key: &str| {
-        Code::InvalidParams
-            .err(format!("invalid value for {key}"))
-            .details(json!({"field": key}))
-    };
     let object = params
         .as_object()
         .ok_or_else(|| Code::InvalidParams.err("parameters must be an object"))?;
@@ -225,18 +307,20 @@ pub fn validate(schema: &Value, params: &Value) -> Result<()> {
         let key = required.as_str().expect("catalog schema");
         if !object.contains_key(key) {
             return Err(Code::InvalidParams
-                .err(format!("missing required field {key}"))
+                .err("a required field is missing")
                 .details(json!({"field": key})));
         }
     }
     for (key, value) in object {
-        let spec = properties.get(key).ok_or_else(|| {
-            Code::InvalidParams
-                .err(format!("unknown field {key}"))
-                .details(json!({"field": key}))
-        })?;
+        let Some((known, spec)) = properties.get_key_value(key.as_str()) else {
+            return Err(Code::InvalidParams
+                .err("unknown field")
+                .details(json!({"allowed": properties.keys().collect::<Vec<_>>()})));
+        };
         if !value_ok(spec, value) {
-            return Err(invalid(key));
+            return Err(Code::InvalidParams
+                .err("invalid value")
+                .details(json!({"field": known})));
         }
     }
     Ok(())

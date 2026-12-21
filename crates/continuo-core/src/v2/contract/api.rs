@@ -89,11 +89,16 @@ pub struct RepoFileSummary {
 /// `import.preview`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportPreview {
-    /// Pass back as `preview` to `import.commit`; changes whenever sources or the library change.
+    /// Pass back as `preview` to `import.commit`; changes whenever sources, the selection, the
+    /// library or `parent` change.
     pub digest: String,
     pub agent: String,
     pub root: PathBuf,
+    /// Staging `main` the change set applies to (`RepoChangeset::parent`).
+    pub parent: Option<String>,
     pub items: Vec<ImportPreviewItem>,
+    /// Effects of everything offered for import; batch 1 imports nothing with effects.
+    pub effects: Effects,
     pub skipped: Vec<Skipped>,
     /// Exactly the repository files the commit will write.
     pub changes: Vec<RepoFileSummary>,
@@ -124,7 +129,8 @@ pub struct FileSummary {
     pub change: Change,
     pub before: Option<String>,
     pub after: Option<String>,
-    /// Unified diff for text files; never contains secret values.
+    /// Unified diff for text files, passed through `redact`; files that match a credential
+    /// rule are blocked before a diff exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
 }
@@ -148,8 +154,10 @@ pub struct PlanPreview {
 /// `local.apply`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Apply {
-    pub receipt: String,
-    /// 0 when nothing changed.
+    /// Stored receipt; `None` when neither native bytes nor ownership changed (nothing was
+    /// written or recorded, so there is nothing to roll back).
+    pub receipt: Option<String>,
+    /// Native nodes written; 0 for an ownership-only receipt or no receipt.
     pub writes: usize,
     pub files: Vec<FileSummary>,
     /// What startup recovery did before applying, if a journal was pending.

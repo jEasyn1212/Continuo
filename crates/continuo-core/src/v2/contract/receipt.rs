@@ -1,15 +1,19 @@
 //! `Receipt` (core-model 6.2): what the writer actually did, kept in local state and never in Git.
 //! A receipt is written only after every node read back correctly; then the journal is cleared.
+//! Receipts also carry the ownership record (fragments per node). A change set that writes no
+//! native bytes but changes ownership (for example a new reader of an existing block) gets an
+//! ownership-only receipt with `writes: 0`; one that changes neither gets no receipt at all.
+use super::plan::Fragment;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
-    /// UUIDv4 chosen by the writer.
+    /// UUIDv4 chosen by the writer. Every returned receipt is stored and can be rolled back.
     pub id: String,
     /// `Changeset::digest()` of the input.
     pub changeset: String,
-    /// Nodes actually written. Re-applying the same change set yields 0.
+    /// Native nodes actually written. Re-applying the same change set yields no receipt.
     pub writes: usize,
     pub entries: Vec<ReceiptEntry>,
     /// For a rollback receipt, the receipt it reverted.
@@ -20,19 +24,21 @@ pub struct Receipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptEntry {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locator: Option<String>,
-    /// Ownership: expanded target IDs that read this resource.
-    #[serde(default)]
-    pub readers: Vec<String>,
     /// `NodeState::sha256()` before and after; `None` = absent.
     pub before: Option<String>,
     pub after: Option<String>,
-    /// Writer-internal backup reference holding the `before` bytes, when there were any.
+    /// Writer-internal reference to the stored `before` node, when it was written over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
+    /// Writer-internal reference to the stored `after` node: the baseline B8 compares hand
+    /// edits against and C4 restores fragments from. Present whenever `after` is a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
     /// False when the node already matched `after`.
     pub written: bool,
+    /// Ownership after this receipt: one record per managed region.
+    #[serde(default)]
+    pub fragments: Vec<Fragment>,
 }
 
 /// Outcome of startup recovery from an unfinished journal (A3).
@@ -62,13 +68,18 @@ pub struct OwnedState {
     pub regions: Vec<OwnedRegion>,
 }
 
+/// One fragment as recorded and as found now. Both digests use the fragment rule of
+/// `plan::Fragment::sha256`, so `recorded == current` means no hand edit inside the region.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedRegion {
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<String>,
-    /// Digest recorded in the receipt.
+    /// Fragment digest recorded in the receipt.
     pub recorded: Option<String>,
-    /// Current text of the managed region (block body or key value), `None` when missing.
+    /// Fragment digest now; `None` when the region is missing.
     pub current: Option<String>,
+    /// Current text of the region, for review. Never shown when it matches a credential rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }

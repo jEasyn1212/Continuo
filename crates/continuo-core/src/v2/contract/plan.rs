@@ -2,19 +2,27 @@
 //! The core turns a plan into a byte-level `Changeset` (`adapter::transforms::changeset`), and
 //! only the writer (A3) touches disk. Native paths here are absolute local paths; they stay on
 //! this machine and never enter the data repository.
-use super::{b64, digest_json, effects::Effects, sha256_hex};
+//!
+//! One physical file is written at most once per change set, but it may carry several
+//! `Fragment`s (marked blocks, structured keys), each with its own sources, readers and digest.
+use super::{b64, digest_json, effects::Effects, import::EntryKind, sha256_hex, target::Layer};
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     /// Expanded target ID this plan renders (`ResolvedTarget::id`).
     pub target: String,
     pub agent: String,
-    pub ops: Vec<FileOp>,
-    /// Effects of the rendered result; decides the apply tier.
-    #[serde(default)]
+    pub ops: Vec<PlanOp>,
+    /// Complete effect report of the rendered result. Required: a plan without it does not
+    /// decode. The host adds the effects it derives from the final byte diff
+    /// (`adapter::transforms::derive_effects`).
     pub effects: Effects,
     #[serde(default)]
     pub degradations: Vec<Degradation>,
@@ -34,23 +42,52 @@ impl Plan {
     }
 }
 
+/// One write intent and the library entries it renders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanOp {
+    pub op: FileOp,
+    /// Library entries rendered by this op, in render order. Empty for pure structure
+    /// (directories, links the adapter needs for itself).
+    #[serde(default)]
+    pub sources: Vec<FragmentSource>,
+}
+
+impl PlanOp {
+    pub fn new(op: FileOp, sources: Vec<FragmentSource>) -> Self {
+        Self { op, sources }
+    }
+}
+
+impl From<FileOp> for PlanOp {
+    fn from(op: FileOp) -> Self {
+        Self {
+            op,
+            sources: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FileOp {
-    /// Whole file owned by Continuo.
+    /// Whole file owned by Continuo. A new file gets 0644 (0755 when executable); an existing
+    /// file keeps its mode with the execute bits set or cleared. `private` removes group and
+    /// other bits (0600 / 0700), e.g. for files that must carry a plaintext credential.
     WholeFile {
         path: PathBuf,
         #[serde(with = "b64")]
         content: Vec<u8>,
         #[serde(default)]
         executable: bool,
+        #[serde(default)]
+        private: bool,
     },
     /// Directory owned by Continuo.
     Dir { path: PathBuf },
-    /// Symlink owned by Continuo (`target` is written as given).
+    /// Symlink owned by Continuo (`target` is written as given, UTF-8 only).
     Symlink { path: PathBuf, target: PathBuf },
     /// Managed region between two marker lines; bytes outside stay unchanged.
-    /// `body: None` removes the block and its markers.
+    /// `body: None` removes the block and its markers. The file keeps its mode.
     MarkedBlock {
         path: PathBuf,
         start: String,
@@ -87,7 +124,8 @@ impl FileOp {
         }
     }
 
-    /// Managed region inside the file, used for ownership: block start marker or key pointer.
+    /// Region inside the file for fragment ops (block start marker or key pointer); `None`
+    /// means the op owns the whole node and must be the only op on its path.
     pub fn locator(&self) -> Option<String> {
         match self {
             FileOp::MarkedBlock { start, .. } => Some(start.clone()),
@@ -141,15 +179,16 @@ pub struct Budget {
     pub estimated_tokens: u64,
 }
 
-/// One node on disk as the writer sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One node on disk as the writer sees it. Equality compares link targets by their raw bytes
+/// (`demo` and `demo/` differ), so a change of spelling is never mistaken for a no-op.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeState {
     File {
         #[serde(with = "b64")]
         content: Vec<u8>,
-        #[serde(default)]
-        executable: bool,
+        /// Permission bits (`mode & 0o7777`), written and read back exactly.
+        mode: u32,
     },
     Symlink {
         target: PathBuf,
@@ -157,25 +196,65 @@ pub enum NodeState {
     Dir,
 }
 
+impl PartialEq for NodeState {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                NodeState::File {
+                    content: a,
+                    mode: m,
+                },
+                NodeState::File {
+                    content: b,
+                    mode: n,
+                },
+            ) => m == n && a == b,
+            (NodeState::Symlink { target: a }, NodeState::Symlink { target: b }) => {
+                a.as_os_str().as_encoded_bytes() == b.as_os_str().as_encoded_bytes()
+            }
+            (NodeState::Dir, NodeState::Dir) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for NodeState {}
+
 impl NodeState {
+    /// Regular file with mode 0644.
     pub fn file(content: impl Into<Vec<u8>>) -> Self {
+        Self::file_mode(content, 0o644)
+    }
+
+    pub fn file_mode(content: impl Into<Vec<u8>>, mode: u32) -> Self {
         NodeState::File {
             content: content.into(),
-            executable: false,
+            mode: mode & 0o7777,
         }
     }
 
-    /// Digest covering kind, executable bit and bytes:
-    /// file `SHA256("F" || 00|01 || bytes)`, symlink `SHA256("L" || target)`, dir `SHA256("D")`.
+    /// Permission bits of a file; `None` for links and directories.
+    pub fn mode(&self) -> Option<u32> {
+        match self {
+            NodeState::File { mode, .. } => Some(*mode),
+            _ => None,
+        }
+    }
+
+    /// Any execute bit set on a file.
+    pub fn executable(&self) -> bool {
+        self.mode().is_some_and(|m| m & 0o111 != 0)
+    }
+
+    /// Digest covering kind, mode and raw bytes:
+    /// file `SHA256("F" || mode as 4 big-endian bytes || bytes)`,
+    /// symlink `SHA256("L" || raw target bytes)`, dir `SHA256("D")`.
     pub fn sha256(&self) -> String {
         match self {
-            NodeState::File {
-                content,
-                executable,
-            } => {
-                let mut bytes = Vec::with_capacity(content.len() + 2);
+            NodeState::File { content, mode } => {
+                let mut bytes = Vec::with_capacity(content.len() + 5);
                 bytes.push(b'F');
-                bytes.push(u8::from(*executable));
+                bytes.extend_from_slice(&mode.to_be_bytes());
                 bytes.extend_from_slice(content);
                 sha256_hex(&bytes)
             }
@@ -194,23 +273,51 @@ pub fn node_sha256(node: &Option<NodeState>) -> Option<String> {
     node.as_ref().map(NodeState::sha256)
 }
 
+/// A library entry rendered into a fragment, with the layer that pulled it in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragmentSource {
+    pub kind: EntryKind,
+    pub id: String,
+    pub layer: Layer,
+    /// `sha256_hex` of the entry as rendered (the `sha256` of the resolved item).
+    pub sha256: String,
+}
+
+/// One managed region of a native node: the ownership record B8 and C4 reclaim, freeze and
+/// revert by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fragment {
+    /// Block start marker or key pointer; `None` = the whole node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<FragmentSource>,
+    /// Expanded target IDs that read this fragment.
+    #[serde(default)]
+    pub readers: Vec<String>,
+    /// Digest of the fragment after the change; `None` when the fragment is removed.
+    /// Marked block: `sha256_hex` of the body as `marked::extract` returns it. Whole node:
+    /// `NodeState::sha256()`. Structured key: `sha256_hex` of the canonical JSON value (B3).
+    pub sha256: Option<String>,
+}
+
+/// Current ownership as recorded by the writer: fragments per native path.
+pub type Ownership = BTreeMap<PathBuf, Vec<Fragment>>;
+
 /// One node to bring from `before` to `after`. `None` means absent.
 /// `before` is what the plan was computed against; the writer re-verifies it under lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChange {
     pub path: PathBuf,
-    /// Managed region inside the node (block start marker or key pointer); `None` = whole node.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locator: Option<String>,
-    /// Expanded target IDs that read this resource (ownership record).
-    #[serde(default)]
-    pub readers: Vec<String>,
     pub before: Option<NodeState>,
     pub after: Option<NodeState>,
+    /// Ownership after the change, one entry per managed region of this node.
+    #[serde(default)]
+    pub fragments: Vec<Fragment>,
 }
 
 impl FileChange {
-    /// Unchanged nodes are never written (re-applying the same plan writes nothing).
+    /// Unchanged bytes, mode and link target: the native node is never written.
     pub fn is_noop(&self) -> bool {
         self.before == self.after
     }
@@ -220,19 +327,33 @@ impl FileChange {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changeset {
     pub changes: Vec<FileChange>,
+    /// Set by `Writer::rollback_plan`: the receipt this change set reverts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverts: Option<String>,
 }
 
 impl Changeset {
-    pub fn digest(&self) -> String {
+    /// Fails (instead of panicking) when a path cannot be encoded.
+    pub fn digest(&self) -> Result<String> {
         digest_json(self)
     }
 
-    /// Changes that actually write something.
+    /// Changes that write native bytes.
     pub fn effective(&self) -> impl Iterator<Item = &FileChange> {
         self.changes.iter().filter(|c| !c.is_noop())
     }
 
+    /// No native byte changes. Ownership may still differ (`ownership_changed`).
     pub fn is_noop(&self) -> bool {
         self.effective().next().is_none()
+    }
+
+    /// Recorded fragments differ from `current` for some path of this change set: the writer
+    /// persists an ownership-only receipt without touching native files.
+    pub fn ownership_changed(&self, current: &Ownership) -> bool {
+        self.changes.iter().any(|c| {
+            let recorded = current.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
+            recorded != c.fragments.as_slice()
+        })
     }
 }

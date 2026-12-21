@@ -2,6 +2,11 @@
 //! tier is computed from these reports, never guessed from file types. A plan with no effects is
 //! plain text. The "ask first" tier (hand edits, double edits) comes from drift and merge, not
 //! from effects, and is added by later packages (B8, C1, C4).
+//!
+//! Adapters must report effects completely (`Plan::effects` and `ImportItem::effects` are
+//! required fields). The host adds what it can derive from the final byte diff: deletions,
+//! mode and link changes, and reader changes (`adapter::transforms::derive_effects`). C4 later
+//! tiers per resource (`Effect::path`), so one risky item never blocks unrelated ones.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -25,8 +30,12 @@ pub enum EffectKind {
     Deletion,
     /// Layout switch, or a change to targets, set assignment, install mode, vars or companions.
     LayoutChange,
-    /// Persona-only content placed on a resource that more readers see (core-model 6.4).
+    /// Persona-only content placed on a resource that more readers see (core-model 6.4), a
+    /// fragment gaining readers, or file permissions widened.
     VisibilityExpansion,
+    /// Content leaves this machine for a remote that is new, changed or not verified private
+    /// (first push, `remote` change). Batch 1 accepts only local bare repositories.
+    RemoteChange,
     /// The effect could not be determined: read-only adapter, missing plugin, parse failure.
     Unknown,
 }

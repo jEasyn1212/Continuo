@@ -1,19 +1,41 @@
 //! Built-in transforms and the materializer (A0) that turns a `Plan` into the byte-level
 //! `Changeset` the writer consumes. Intent-level ops are resolved against the current bytes
-//! read through the target's `ReadOnlyView`, so a path outside the declared roots fails here,
-//! before anything reaches the writer.
+//! read through a view built from the instance's write scope, so a path outside that scope
+//! fails here, before anything reaches the writer.
+//!
+//! Each path is written once. Whole-node ops (file, directory, link, removal, bundle) must be
+//! alone on their path; fragment ops (marked blocks, structured keys) with distinct locators
+//! are folded in plan order, and each leaves one `Fragment` ownership record.
 //!
 //! Batch 1: `marked` (A2). `StructKey` and `PluginBundle` need B3's transforms.
 pub mod marked;
 
 use crate::{
     v2::contract::{
-        error::Code, not_implemented, Changeset, FileChange, FileOp, NodeKind, NodeState, Plan,
-        ReadOnlyView,
+        error::Code, not_implemented, sha256_hex, view, Changeset, EffectKind, Effects, FileChange,
+        FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan, PlanOp, ReadOnlyView,
     },
     Result,
 };
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
+
+/// Mode of a new or rewritten whole file: an existing file keeps its bits with the execute
+/// bits set (where readable) or cleared; `private` drops group and other bits.
+fn file_mode(current: Option<&NodeState>, executable: bool, private: bool) -> u32 {
+    let base = match current.and_then(NodeState::mode) {
+        Some(mode) => mode,
+        None => 0o644,
+    };
+    let mut mode = if executable {
+        base | ((base & 0o444) >> 2) | 0o100
+    } else {
+        base & !0o111
+    };
+    if private {
+        mode &= 0o700;
+    }
+    mode
+}
 
 /// What `op` leaves at its path, given the node currently there. `None` = absent.
 pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<NodeState>> {
@@ -21,30 +43,33 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
         FileOp::WholeFile {
             content,
             executable,
+            private,
             ..
         } => Some(NodeState::File {
             content: content.clone(),
-            executable: *executable,
+            mode: file_mode(current, *executable, *private),
         }),
         FileOp::Dir { .. } => Some(NodeState::Dir),
-        FileOp::Symlink { target, .. } => Some(NodeState::Symlink {
-            target: target.clone(),
-        }),
+        FileOp::Symlink { target, .. } => {
+            if target.to_str().is_none() || target.as_os_str().is_empty() {
+                return Err(Code::OutOfScope.err("link targets must be non-empty UTF-8"));
+            }
+            Some(NodeState::Symlink {
+                target: target.clone(),
+            })
+        }
         FileOp::Remove { .. } => None,
         FileOp::MarkedBlock {
             start, end, body, ..
         } => {
-            let (text, executable) =
+            let (text, mode) =
                 match current {
-                    None => (None, false),
-                    Some(NodeState::File {
-                        content,
-                        executable,
-                    }) => (
+                    None => (None, 0o644),
+                    Some(NodeState::File { content, mode }) => (
                         Some(std::str::from_utf8(content).map_err(|_| {
                             Code::Blocked.err("marked block target is not UTF-8 text")
                         })?),
-                        *executable,
+                        *mode,
                     ),
                     Some(_) => {
                         return Err(Code::Blocked.err("marked block target is not a regular file"))
@@ -56,7 +81,7 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
             let next = marked::splice(text, start, end, body.as_deref())?;
             Some(NodeState::File {
                 content: next.into_bytes(),
-                executable,
+                mode,
             })
         }
         FileOp::StructKey { .. } => {
@@ -65,6 +90,24 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
         FileOp::PluginBundle { .. } => {
             return Err(not_implemented("adapter::transforms plugin_bundle", "B3"))
         }
+    })
+}
+
+/// Fragment digest of `op` in the node it produced (rule of `plan::Fragment::sha256`).
+pub fn fragment_sha256(op: &FileOp, after: Option<&NodeState>) -> Result<Option<String>> {
+    Ok(match op {
+        FileOp::MarkedBlock { start, end, .. } => match after {
+            Some(NodeState::File { content, .. }) => {
+                let text = std::str::from_utf8(content)
+                    .map_err(|_| Code::Blocked.err("marked block target is not UTF-8 text"))?;
+                marked::extract(text, start, end)?.map(|body| sha256_hex(body.as_bytes()))
+            }
+            _ => None,
+        },
+        FileOp::StructKey { .. } => {
+            return Err(not_implemented("adapter::transforms struct_key", "B3"))
+        }
+        _ => after.map(NodeState::sha256),
     })
 }
 
@@ -82,35 +125,161 @@ pub fn current_node(view: &dyn ReadOnlyView, path: &Path) -> Result<Option<NodeS
             content: view
                 .read(path)?
                 .ok_or_else(|| Code::ExternalChange.err("file vanished while reading"))?,
-            executable: stat.executable,
+            mode: stat.mode,
         },
     }))
 }
 
-/// Materialize every op of `plan` against current bytes. One op per path in batch 1; merging
-/// several readers' ops on one physical resource is B3's planner.
-pub fn changeset(plan: &Plan, view: &dyn ReadOnlyView) -> Result<Changeset> {
+fn check_path(path: &Path, write: &[PathScope]) -> Result<()> {
+    if path.to_str().is_none() {
+        return Err(Code::OutOfScope.err("native paths must be UTF-8"));
+    }
+    if !view::allowed(write, path) {
+        return Err(Code::OutOfScope.err("the plan writes outside the adapter's write scope"));
+    }
+    Ok(())
+}
+
+/// Materialize every op of `plan` against current bytes, inside `write` (the instance's write
+/// scope). `view` must be built from the same scopes. Merging several *targets'* ops on one
+/// physical resource is B3's planner; here every fragment has the single reader `plan.target`.
+pub fn changeset(plan: &Plan, write: &[PathScope], view: &dyn ReadOnlyView) -> Result<Changeset> {
     if plan.blocked() {
         return Err(Code::Blocked.err("the plan contains a blocked item; nothing will be written"));
     }
-    let mut seen = BTreeSet::new();
-    let mut changes = Vec::with_capacity(plan.ops.len());
-    for op in &plan.ops {
-        let path = op.path();
-        if !seen.insert(path.to_path_buf()) {
-            return Err(Code::Blocked.err(
-                "several operations target one path; shared resource planning is not available yet",
-            ));
+    let mut order: Vec<&Path> = Vec::new();
+    let mut groups: Vec<Vec<&PlanOp>> = Vec::new();
+    for planned in &plan.ops {
+        let path = planned.op.path();
+        check_path(path, write)?;
+        match order.iter().position(|p| *p == path) {
+            Some(i) => groups[i].push(planned),
+            None => {
+                order.push(path);
+                groups.push(vec![planned]);
+            }
+        }
+    }
+    let mut changes = Vec::with_capacity(order.len());
+    for (path, ops) in order.into_iter().zip(groups) {
+        if ops.len() > 1 {
+            let mut locators: Vec<Option<String>> = ops.iter().map(|p| p.op.locator()).collect();
+            if locators.iter().any(Option::is_none) {
+                return Err(Code::Blocked
+                    .err("a whole-node operation shares its path with another operation"));
+            }
+            locators.sort();
+            locators.dedup();
+            if locators.len() != ops.len() {
+                return Err(Code::Blocked.err("two operations manage the same region of a file"));
+            }
         }
         let before = current_node(view, path)?;
-        let after = materialize(op, before.as_ref())?;
+        let mut after = before.clone();
+        for planned in &ops {
+            after = materialize(&planned.op, after.as_ref())?;
+        }
+        let mut fragments = Vec::with_capacity(ops.len());
+        for planned in &ops {
+            fragments.push(Fragment {
+                locator: planned.op.locator(),
+                sources: planned.sources.clone(),
+                readers: vec![plan.target.clone()],
+                sha256: fragment_sha256(&planned.op, after.as_ref())?,
+            });
+        }
         changes.push(FileChange {
             path: path.to_path_buf(),
-            locator: op.locator(),
-            readers: vec![plan.target.clone()],
             before,
             after,
+            fragments,
         });
     }
-    Ok(Changeset { changes })
+    Ok(Changeset {
+        changes,
+        reverts: None,
+    })
+}
+
+/// Effects the host derives from the final diff, independent of what the adapter reported:
+/// deletions, new or changed links, execute bits and executable content, widened permissions,
+/// and fragments gaining readers compared with the recorded `owned` state.
+pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
+    let mut effects = Effects::none();
+    for c in &changes.changes {
+        let at = c.path.to_str().map(str::to_owned);
+        if !c.is_noop() {
+            match (&c.before, &c.after) {
+                (Some(_), None) => {
+                    effects.push(EffectKind::Deletion, at.clone(), "removes a native node")
+                }
+                (_, Some(NodeState::Symlink { .. })) => effects.push(
+                    EffectKind::ExternalReference,
+                    at.clone(),
+                    "creates or changes a link",
+                ),
+                (_, Some(after @ NodeState::File { mode, .. })) => {
+                    let before_mode = c.before.as_ref().and_then(NodeState::mode);
+                    if after.executable() {
+                        if !c.before.as_ref().is_some_and(NodeState::executable) {
+                            effects.push(
+                                EffectKind::ExecutableBit,
+                                at.clone(),
+                                "sets an execute bit",
+                            );
+                        }
+                        effects.push(
+                            EffectKind::ExecutableContent,
+                            at.clone(),
+                            "writes executable content",
+                        );
+                    }
+                    if let Some(before_mode) = before_mode {
+                        if mode & 0o077 & !before_mode != 0 {
+                            effects.push(
+                                EffectKind::VisibilityExpansion,
+                                at.clone(),
+                                "widens file permissions",
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if matches!(
+                (&c.before, &c.after),
+                (
+                    Some(NodeState::Dir),
+                    Some(NodeState::File { .. } | NodeState::Symlink { .. })
+                ) | (
+                    Some(NodeState::File { .. } | NodeState::Symlink { .. }),
+                    Some(NodeState::Dir)
+                )
+            ) {
+                effects.push(
+                    EffectKind::Unknown,
+                    at.clone(),
+                    "changes the kind of a native node",
+                );
+            }
+        }
+        let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
+        for fragment in &c.fragments {
+            let Some(previous) = recorded.iter().find(|r| r.locator == fragment.locator) else {
+                continue;
+            };
+            if fragment
+                .readers
+                .iter()
+                .any(|r| !previous.readers.contains(r))
+            {
+                effects.push(
+                    EffectKind::VisibilityExpansion,
+                    at.clone(),
+                    "a managed region gains readers",
+                );
+            }
+        }
+    }
+    effects
 }

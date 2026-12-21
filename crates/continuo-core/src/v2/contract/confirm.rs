@@ -9,8 +9,9 @@ use super::{
     caller::{Caller, Decision},
     catalog::Confirm,
     digest_json,
-    effects::{Effects, Tier},
+    effects::{Effect, Effects, Tier},
     error::Code,
+    redact::redact,
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -49,12 +50,12 @@ impl ConfirmationBinding {
         }
     }
 
-    pub fn digest(&self) -> String {
+    pub fn digest(&self) -> Result<String> {
         digest_json(self)
     }
 }
 
-/// What a confirmer is shown.
+/// What a confirmer is shown. Summary lines and effect details pass through `redact` first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmationRequest {
     pub method: String,
@@ -92,18 +93,27 @@ pub fn authorize(
 ) -> Result<Option<Confirmation>> {
     let tier = effects.tier();
     if tier == Tier::Pause {
-        return Err(Code::Blocked
-            .err("the effect of this change could not be determined; it stays paused")
-            .details(json!({"effects": effects})));
+        return Err(
+            Code::Blocked.err("the effect of this change could not be determined; it stays paused")
+        );
     }
     if confirm != Confirm::Always && tier == Tier::Auto {
         return Ok(None);
     }
     let request = ConfirmationRequest {
         method: binding.method.clone(),
-        binding: binding.digest(),
-        summary: summary.to_vec(),
-        effects: effects.clone(),
+        binding: binding.digest()?,
+        summary: summary.iter().map(|line| redact(line)).collect(),
+        effects: Effects(
+            effects
+                .0
+                .iter()
+                .map(|e| Effect {
+                    detail: redact(&e.detail),
+                    ..e.clone()
+                })
+                .collect(),
+        ),
     };
     let Some(confirmer) = caller.confirmer() else {
         return Err(Code::NeedsLocalConfirmation

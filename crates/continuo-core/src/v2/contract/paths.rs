@@ -1,10 +1,16 @@
 //! Local directory layout (format v1 section 8), 0.7 directory refusal and the one local
-//! transaction lock. Constructors here never touch the file system; only `TxLock::acquire` does.
+//! transaction lock.
+//!
+//! Construction never touches the file system. Before any I/O, `PathGuard::verify` checks the
+//! physical path: no 0.7 data directory reached through an alias (symlinked parent, same
+//! directory identity), and no user-owned symbolic link below the home directory. Reads, the
+//! lock, the writer's state and Git all go through the same guard.
 use super::error::Code;
 use crate::Result;
 use fs2::FileExt;
 use std::{
     fs,
+    io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
 
@@ -31,7 +37,7 @@ impl LocalPaths {
         &self.config
     }
 
-    /// Never pushed. Format v1 section 4.
+    /// Never pushed. Format v1 section 4. Written only once the selected layout exists.
     pub fn local_toml(&self) -> PathBuf {
         self.config.join("local.toml")
     }
@@ -46,12 +52,18 @@ impl LocalPaths {
         self.config.join("state")
     }
 
-    /// Writer journals, backups and receipts (A3 only).
+    /// Trusted repository identity recorded by `repo.init` / `repo.join` before `local.toml`
+    /// can name a layout: worktree, `repo_id`, device (A6).
+    pub fn repo_state(&self) -> PathBuf {
+        self.state().join("repo.toml")
+    }
+
+    /// Writer journals, backups, baselines and receipts (A3 only).
     pub fn writer_state(&self) -> PathBuf {
         self.state().join("writer")
     }
 
-    /// Trusted remote commit and other Git bookkeeping (A5 only).
+    /// Trusted remote commit, Git journal and other Git bookkeeping (A5 only).
     pub fn git_state(&self) -> PathBuf {
         self.state().join("git")
     }
@@ -96,7 +108,8 @@ fn lexical(path: &Path) -> Option<PathBuf> {
 }
 
 /// 0.7 data directories v2 must never open, write or reuse: `~/.continuo` and the directory
-/// named by `CONTINUO_DATA_DIR`. Checks are lexical and never stat these directories.
+/// named by `CONTINUO_DATA_DIR`. A relative or `~/` value is expanded against every base it
+/// could mean (the process directory and the home directory), and all of them are refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyDirs {
     dirs: Vec<PathBuf>,
@@ -104,30 +117,43 @@ pub struct LegacyDirs {
 
 impl LegacyDirs {
     pub fn new(home: &Path, data_dir: Option<&Path>) -> Self {
-        let mut dirs: Vec<PathBuf> = [
-            Some(home.join(".continuo")),
-            data_dir.map(Path::to_path_buf),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|d| lexical(&d))
-        .collect();
+        Self::with_cwd(home, data_dir, None)
+    }
+
+    /// `cwd` is the base 0.7 would have used for a relative `CONTINUO_DATA_DIR`.
+    pub fn with_cwd(home: &Path, data_dir: Option<&Path>, cwd: Option<&Path>) -> Self {
+        let mut candidates = vec![home.join(".continuo")];
+        if let Some(data) = data_dir.filter(|d| !d.as_os_str().is_empty()) {
+            if data.is_absolute() {
+                candidates.push(data.to_path_buf());
+            } else if let Ok(rest) = data.strip_prefix("~") {
+                candidates.push(home.join(rest));
+            } else {
+                candidates.push(home.join(data));
+                if let Some(cwd) = cwd {
+                    candidates.push(cwd.join(data));
+                }
+            }
+        }
+        let mut dirs: Vec<PathBuf> = candidates.iter().filter_map(|d| lexical(d)).collect();
+        dirs.sort();
         dirs.dedup();
         Self { dirs }
     }
 
-    /// Reads the `CONTINUO_DATA_DIR` variable only to refuse that directory; v2 never chooses a
-    /// path from it.
+    /// Reads `CONTINUO_DATA_DIR` only to refuse that directory; v2 never chooses a path from it.
     pub fn from_env(home: &Path) -> Self {
         let data_dir = std::env::var_os("CONTINUO_DATA_DIR").map(PathBuf::from);
-        Self::new(home, data_dir.as_deref())
+        let cwd = std::env::current_dir().ok();
+        Self::with_cwd(home, data_dir.as_deref(), cwd.as_deref())
     }
 
     pub fn dirs(&self) -> &[PathBuf] {
         &self.dirs
     }
 
-    /// Refuse a path that is, contains, or lies inside a legacy directory, or is relative.
+    /// Lexical refusal, no I/O: a relative path, or one that is, contains or lies inside a
+    /// legacy directory.
     pub fn refuse(&self, path: &Path) -> Result<()> {
         let Some(path) = lexical(path) else {
             return Err(Code::OutOfScope.err("v2 paths must be absolute"));
@@ -137,40 +163,237 @@ impl LegacyDirs {
             .iter()
             .any(|d| path.starts_with(d) || d.starts_with(&path))
         {
-            return Err(Code::LegacyPathRefused
-                .err("v2 never opens or writes the 0.7 data directory; choose another location"));
+            return Err(legacy_refused());
+        }
+        Ok(())
+    }
+}
+
+fn legacy_refused() -> crate::Error {
+    Code::LegacyPathRefused
+        .err("v2 never opens or writes the 0.7 data directory; choose another location")
+}
+
+/// Physical identity of a directory.
+#[cfg(unix)]
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn identity(_: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+#[cfg(unix)]
+fn owned_by_root(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == 0
+}
+
+#[cfg(not(unix))]
+fn owned_by_root(_: &fs::Metadata) -> bool {
+    false
+}
+
+/// The one gate for every v2 local path: configuration, state, staging, worktree and
+/// caller-supplied repository paths. `refuse` is lexical; `verify` and `create_dir_all` do I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathGuard {
+    home: PathBuf,
+    legacy: LegacyDirs,
+}
+
+impl PathGuard {
+    /// No I/O. `home` must be absolute and normalized.
+    pub fn new(home: PathBuf, legacy: LegacyDirs) -> Result<Self> {
+        if lexical(&home).as_deref() != Some(home.as_path())
+            || home.components().any(|c| c == Component::ParentDir)
+        {
+            return Err(Code::OutOfScope.err("home must be an absolute normalized path"));
+        }
+        Ok(Self { home, legacy })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn legacy(&self) -> &LegacyDirs {
+        &self.legacy
+    }
+
+    /// Lexical check only, no I/O.
+    pub fn refuse(&self, path: &Path) -> Result<()> {
+        self.legacy.refuse(path)
+    }
+
+    /// Physical check of an existing or planned path, read-only:
+    /// * lexical refusal first;
+    /// * an existing component that is a symbolic link is allowed only at or above the home
+    ///   directory or when owned by root (system links such as macOS `/var` and `/tmp`); any
+    ///   other link is refused (`out_of_scope`) until a later package can approve one;
+    /// * no existing component may be a 0.7 directory by identity, and the physical path must
+    ///   neither lie inside nor contain one (`legacy_path_refused`).
+    pub fn verify(&self, path: &Path) -> Result<()> {
+        self.refuse(path)?;
+        let path =
+            lexical(path).ok_or_else(|| Code::OutOfScope.err("v2 paths must be absolute"))?;
+        let mut legacy = Vec::new();
+        for dir in self.legacy.dirs() {
+            if let Ok(meta) = fs::metadata(dir) {
+                legacy.push((fs::canonicalize(dir)?, identity(&meta)));
+            }
+        }
+        let mut existing = PathBuf::new();
+        let mut missing = PathBuf::new();
+        let mut prefix = PathBuf::new();
+        for c in path.components() {
+            prefix.push(c);
+            if !missing.as_os_str().is_empty() {
+                missing.push(c);
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&prefix) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    missing.push(c);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if meta.file_type().is_symlink()
+                && !self.home.starts_with(&prefix)
+                && !owned_by_root(&meta)
+            {
+                return Err(Code::OutOfScope.err(
+                    "a directory on the way is a symbolic link; v2 does not follow unapproved links",
+                ));
+            }
+            if let Ok(target) = fs::metadata(&prefix) {
+                if legacy.iter().any(|(_, id)| *id == identity(&target)) {
+                    return Err(legacy_refused());
+                }
+            }
+            existing = prefix.clone();
+        }
+        if !legacy.is_empty() && !existing.as_os_str().is_empty() {
+            let physical = fs::canonicalize(&existing)?.join(&missing);
+            if legacy
+                .iter()
+                .any(|(real, _)| physical.starts_with(real) || real.starts_with(&physical))
+            {
+                return Err(legacy_refused());
+            }
+        }
+        Ok(())
+    }
+
+    /// `verify`, then create each missing directory with mode 0700, one level at a time,
+    /// refusing a component that turns out to be a link or not a directory.
+    pub fn create_dir_all(&self, path: &Path) -> Result<()> {
+        self.verify(path)?;
+        let path =
+            lexical(path).ok_or_else(|| Code::OutOfScope.err("v2 paths must be absolute"))?;
+        let mut prefix = PathBuf::new();
+        for c in path.components() {
+            prefix.push(c);
+            match fs::symlink_metadata(&prefix) {
+                // Links that exist were accepted by `verify` (at or above home, or system).
+                Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => continue,
+                Ok(_) => return Err(Code::OutOfScope.err("a path component is not a directory")),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&prefix) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            let meta = fs::symlink_metadata(&prefix)?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(Code::OutOfScope.err("a new directory was replaced while creating it"));
+            }
         }
         Ok(())
     }
 }
 
 /// Held for the duration of one mutating operation. The writer and Git publishing take
-/// `&TxLock` to prove the caller holds it; the service acquires it once per call and never
-/// re-acquires it while held. Released on drop.
+/// `&TxLock` to prove the caller holds it and must refuse a lock taken for other `LocalPaths`;
+/// the service acquires it once per call and never re-acquires it while held. Released on drop.
 #[derive(Debug)]
 pub struct TxLock {
     file: fs::File,
+    guard: PathGuard,
+    paths: LocalPaths,
 }
 
 impl TxLock {
-    /// Creates `state/` (0700) if needed, then takes the lock without waiting.
-    pub fn acquire(paths: &LocalPaths) -> Result<Self> {
+    /// Verifies the configuration root through `guard`, creates `state/` (0700) when missing,
+    /// repairs its mode only when it differs, opens the lock file without following a link
+    /// (created 0600) and takes the lock without waiting.
+    pub fn acquire(guard: &PathGuard, paths: &LocalPaths) -> Result<Self> {
         let state = paths.state();
-        fs::create_dir_all(&state)?;
+        guard.create_dir_all(&state)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+            let meta = fs::symlink_metadata(&state)?;
+            if meta.permissions().mode() & 0o7777 != 0o700 {
+                fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+            }
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(paths.lock_file())?;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(paths.lock_file()).map_err(|e| {
+            if is_loop(&e) {
+                Code::OutOfScope.err("the lock file is a symbolic link")
+            } else {
+                crate::Error::from(e)
+            }
+        })?;
         file.try_lock_exclusive()
             .map_err(|_| Code::Busy.err("another Continuo operation holds the local lock"))?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            guard: guard.clone(),
+            paths: paths.clone(),
+        })
     }
+
+    /// The guard the lock was taken under; packages use it for 0.7 refusal.
+    pub fn guard(&self) -> &PathGuard {
+        &self.guard
+    }
+
+    /// Local root the lock protects. A writer or staging repository built from other paths
+    /// must refuse the lock (`internal_error`).
+    pub fn paths(&self) -> &LocalPaths {
+        &self.paths
+    }
+}
+
+#[cfg(unix)]
+fn is_loop(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_loop(_: &std::io::Error) -> bool {
+    false
 }
 
 impl Drop for TxLock {

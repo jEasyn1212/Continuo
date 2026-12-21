@@ -7,7 +7,15 @@
 //! * `owner` is the package whose code answers the operation; batch-1 handlers are registered by
 //!   A6, later ones by the integrator. Unregistered operations return `not_implemented`.
 //! * Schemas use a small JSON Schema subset (see `service::validate`) and always forbid extra
-//!   properties. No parameter may carry a confirmation (names containing `confirm` or `approv`).
+//!   properties. The closed schemas and the interface-built `Caller` are what keep a request
+//!   from approving itself; as an extra guard no parameter name may contain `confirm` or
+//!   `approv`.
+//! * `Always` operations are refused up front for callers that cannot confirm, with only the
+//!   method in the error. The App gets the binding to show from the matching read-only preview
+//!   (`local.plan`, `local.takeover_preview`, …) and calls again with `ApprovedBinding` after a
+//!   local click.
+//! * `admin` covers anything about this machine beyond the library: native agent files,
+//!   devices and recipients, adapter trust and local settings, including listing them.
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
@@ -170,7 +178,7 @@ fn build() -> Vec<Operation> {
             none()),
         // Repository
         op("repo.init", "A6", WA, Risk,
-            "Create an empty library, the staging repository and local.toml; commits the initial tree",
+            "Create an empty library and the staging repository and record the trusted repository; local.toml follows the first layout. Batch 1 accepts only a local bare repository as remote",
             schema(&[("repo", string()), ("device", id()), ("remote", string())], &["repo", "device"])),
         op("repo.join", "C1", WNA, Risk,
             "Restore from a private repository: clone without checkout, verify, then build the active worktree",
@@ -219,9 +227,15 @@ fn build() -> Vec<Operation> {
         op("local.reclaim", "B8", WA, Risk,
             "Resolve a native hand edit: reclaim into the library, restore the library version, or unmanage",
             schema(&[("target", string()), ("path", string()), ("action", one_of(&["reclaim", "restore", "unmanage"]))], &["target", "path", "action"])),
-        op("local.takeover", "C5", WA, Risk,
-            "Take over all three agents from earlier tools in one plan, or roll the whole batch back",
-            schema(&[("plan", sha256()), ("revert", json!({"type": "boolean"}))], &[])),
+        op("local.takeover_preview", "C5", RA, Never,
+            "Preview taking over all three agents from earlier tools: managed fragments, links, entries and the binding to confirm",
+            none()),
+        op("local.takeover", "C5", WA, Always,
+            "Take over exactly the previewed batch; always confirmed on this machine, even for plain text",
+            schema(&[("plan", sha256())], &["plan"])),
+        op("local.takeover_revert", "C5", WA, Always,
+            "Roll one takeover batch back to the recorded earlier state",
+            schema(&[("batch", string())], &["batch"])),
         // Import
         op("import.preview", "A4", RA, Never,
             "Preview importing one agent root: sources, target repository paths and content digests",
@@ -239,7 +253,7 @@ fn build() -> Vec<Operation> {
         op("layout.select", "B2", WA, Risk,
             "Switch this machine to a layout from an exact preview",
             schema(&[("layout", id()), ("plan", sha256())], &["layout", "plan"])),
-        op("layout.save_from_local", "M2", W, Risk,
+        op("layout.save_from_local", "M2", WA, Risk,
             "Save this machine's differences as a new layout",
             schema(&[("layout", id())], &["layout"])),
         // Sync
@@ -281,7 +295,7 @@ fn build() -> Vec<Operation> {
         op("secret.grant", "C3", WA, Always,
             "Release a secret to one target, program and destination fingerprint",
             schema(&[("id", id()), ("target", string())], &["id", "target"])),
-        op("device.list", "C2", R, Never,
+        op("device.list", "C2", RA, Never,
             "List devices and recipients",
             none()),
         op("device.request", "M2", WNA, Risk,
@@ -303,7 +317,7 @@ fn build() -> Vec<Operation> {
             "Map a merge driver ID to a trusted local program and hash",
             schema(&[("id", id())], &["id"])),
         // Adapters
-        op("adapter.list", "B3", R, Never,
+        op("adapter.list", "B3", RA, Never,
             "List built-in, installed and repository-carried adapters with trust state",
             none()),
         op("adapter.install", "M3", WA, Always,

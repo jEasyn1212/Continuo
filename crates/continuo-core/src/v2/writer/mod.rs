@@ -1,16 +1,22 @@
 //! A3 · unified transactional writer (`docs/m1-interfaces.md` § A3).
 //!
 //! The only code in v2 that writes native files. Order (AGENTS.md, matches `native.rs`):
-//! lock held by caller (`&TxLock`) and re-verify every `before` → back up and persist a
-//! write-ahead journal with before and after bytes → per node: same-directory temp file, fsync,
-//! rename, read back → receipt → clear the journal. Unchanged nodes are not written; a second
-//! apply of the same change set reports `writes: 0`. Recovery only touches nodes whose bytes
-//! match a journaled state; anything else is kept and reported (`external_change`).
+//! lock held by caller (`&TxLock`, refused when taken for other `LocalPaths`) and re-verify
+//! every `before` → back up and persist a write-ahead journal with before and after nodes →
+//! per node: same-directory temp file with the exact mode, fsync, rename, read back → baselines
+//! and receipt → clear the journal. Unchanged nodes are not written. A change set that changes
+//! neither bytes nor ownership produces no receipt and no state write at all; one that only
+//! changes ownership produces an ownership-only receipt (`writes: 0`). Recovery only touches
+//! nodes whose bytes match a journaled state; anything else is kept and reported.
+//! Rollback is a reviewed write: `rollback_plan` (read-only) builds the inverse change set,
+//! the service authorizes it and `apply` writes it with `reverts` set.
 //! Extract the applicable logic from `native.rs` and `mcp/install.rs` by copying, never by
 //! editing or calling those 0.7 modules. State lives only under `LocalPaths::writer_state()`.
 //! Stub: every operation returns `not_implemented` before touching the file system.
 use crate::{
-    v2::contract::{not_implemented, Changeset, LocalPaths, Receipt, RecoveryReport, TxLock},
+    v2::contract::{
+        not_implemented, Changeset, LocalPaths, Ownership, Receipt, RecoveryReport, TxLock,
+    },
     Result,
 };
 use std::path::PathBuf;
@@ -30,25 +36,28 @@ impl Writer {
         }
     }
 
-    /// State directory (journals, backups, receipts).
+    /// State directory (journals, backups, baselines, receipts).
     pub fn dir(&self) -> &std::path::Path {
         &self.dir
     }
 
-    /// Apply a change set. Errors: `journal_pending` (run `recover` first),
-    /// `external_change` (a `before` no longer matches; nothing written), `out_of_scope`
-    /// (symlinked parent, hard link or special file on the way), `io_error`.
-    pub fn apply(&self, lock: &TxLock, changes: &Changeset) -> Result<Receipt> {
+    /// Apply a change set (or a rollback plan, when `changes.reverts` is set). Returns the
+    /// stored receipt, or `None` when neither bytes nor ownership changed. Errors:
+    /// `journal_pending` (run `recover` first), `external_change` (a `before` no longer
+    /// matches; nothing written), `out_of_scope` (symlinked parent, hard link, special file,
+    /// legacy path), `internal_error` (lock from other `LocalPaths`), `io_error`.
+    pub fn apply(&self, lock: &TxLock, changes: &Changeset) -> Result<Option<Receipt>> {
         let _ = (lock, changes);
         Err(not_implemented("writer::Writer::apply", OWNER))
     }
 
-    /// Restore every node of receipt `id` to its `before` state when it still matches `after`;
-    /// otherwise `external_change` and nothing is touched. Returns the rollback's own receipt
-    /// (`reverts = Some(id)`).
-    pub fn rollback(&self, lock: &TxLock, id: &str) -> Result<Receipt> {
-        let _ = (lock, id);
-        Err(not_implemented("writer::Writer::rollback", OWNER))
+    /// Read-only inverse of receipt `id`: for every node it wrote, `before` = its recorded
+    /// `after`, `after` = the backed-up `before`, fragments = the ownership recorded for that
+    /// path before receipt `id` (empty when none). `reverts = Some(id)`. The current bytes are
+    /// checked again by `apply` under the lock.
+    pub fn rollback_plan(&self, id: &str) -> Result<Changeset> {
+        let _ = id;
+        Err(not_implemented("writer::Writer::rollback_plan", OWNER))
     }
 
     /// Finish or revert an interrupted transaction from its journal.
@@ -66,5 +75,10 @@ impl Writer {
     /// All stored receipts, oldest first.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
         Err(not_implemented("writer::Writer::receipts", OWNER))
+    }
+
+    /// Current ownership: for each path, the fragments of the newest receipt that lists it.
+    pub fn ownership(&self) -> Result<Ownership> {
+        Err(not_implemented("writer::Writer::ownership", OWNER))
     }
 }

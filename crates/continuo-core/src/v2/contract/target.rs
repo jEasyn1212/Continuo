@@ -1,8 +1,11 @@
 //! `ResolvedTarget` (core-model 6.2): one expanded layout target with its common set, persona set
 //! and optional project supplement already resolved, in render order. Produced by the layout
 //! module (A1 `layout::single` in batch 1, B2 later) and consumed by `Adapter::render` and import.
-//! Secret values never appear here; MCP fields carry `SecretHandle`s only.
+//! Secret values never appear here; MCP fields carry `SecretHandle`s only. Host-resolved local
+//! paths (`ResolvedOnDemand::path`, `ResolvedSkill::source`) give a pure `render` everything it
+//! needs without reading.
 use super::digest_json;
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -42,7 +45,7 @@ pub struct ResolvedTarget {
 impl ResolvedTarget {
     /// Digest of every resolved input. Used as the `target_version` of a confirmation binding
     /// and to detect that a preview went stale.
-    pub fn digest(&self) -> String {
+    pub fn digest(&self) -> Result<String> {
         digest_json(self)
     }
 }
@@ -79,6 +82,9 @@ pub struct ResolvedNote {
 pub struct ResolvedOnDemand {
     pub id: String,
     pub layer: Layer,
+    /// Absolute path of the note file the host resolved on this machine: the active worktree
+    /// copy, or the approved held copy while the entry is frozen. Rendered indexes point here.
+    pub path: PathBuf,
     /// Effective trigger: the reference's `when`, or the note's `description`.
     pub when: String,
     pub title: String,
@@ -96,6 +102,24 @@ pub struct ResolvedSkill {
     pub install: SkillInstall,
     /// Logical entry digest (format v1 section 7 `previous` encoding).
     pub sha256: String,
+    /// Absolute directory the host resolved for this machine: the active worktree copy, or the
+    /// approved held copy while frozen. Symlink installs point here; copy installs are copied
+    /// from here by the core (B3), never from bytes the adapter carries.
+    pub source: PathBuf,
+    /// The package's files as the host read them under `source`: no contents, only what an
+    /// adapter needs to plan and to report effects (scripts, executable bits).
+    #[serde(default)]
+    pub files: Vec<SkillFile>,
+}
+
+/// One file of a resolved skill package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFile {
+    /// Path relative to `ResolvedSkill::source`, `/`-separated.
+    pub path: String,
+    pub sha256: String,
+    pub executable: bool,
+    pub len: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

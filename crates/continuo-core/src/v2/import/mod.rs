@@ -3,8 +3,9 @@
 //! Scans the chosen root through the adapter and the host's `ReadOnlyView`, shows sources,
 //! repository targets and content digests, and on commit hands over only a `RepoChangeset`
 //! (for A5). Native files are never written. The preview digest covers the source bytes, the
-//! library state and the selection, so any change after the preview makes `commit` fail with
-//! `plan_changed`. Stub: both functions return `not_implemented`.
+//! library state, the selection and `parent`, so any change after the preview makes `commit`
+//! fail with `plan_changed`. Items carry their effects; batch 1 imports none that have any.
+//! Stub: both functions return `not_implemented`.
 use crate::{
     v2::{
         contract::{
@@ -23,8 +24,10 @@ pub struct ImportRequest<'a> {
     pub library: &'a Library,
     pub adapter: &'a dyn Adapter,
     pub instance: &'a Instance,
-    /// Built by the host from `adapter.read_scope(instance)`.
+    /// Built by the host from `adapter.scope(instance).read` (and its field rules).
     pub view: &'a dyn ReadOnlyView,
+    /// Staging `main` at preview time; becomes `RepoChangeset::parent`.
+    pub parent: Option<&'a str>,
     /// User home, to store the root as a portable `~/…` path in the generated layout.
     pub home: &'a Path,
     /// Layout to create when the library has none yet (batch 1: one target per layout).
