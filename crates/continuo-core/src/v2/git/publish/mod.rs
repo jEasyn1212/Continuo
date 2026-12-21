@@ -627,6 +627,37 @@ impl Staging {
         Ok(read_blobs(&self.git, &self.dir, &[entry.oid.as_str()], MAX_BLOB)?.remove(&entry.oid))
     }
 
+    /// Parents of `commit`, in order (empty for a root commit).
+    pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let line = trim(self.run(&["rev-list", "--parents", "-n", "1", &commit], None)?)?;
+        Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
+    }
+
+    /// Paths whose entry differs between `from` and `to` (bytes, mode or presence).
+    pub fn changed(&self, from: &str, to: &str) -> Result<BTreeSet<String>> {
+        self.require()?;
+        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        let out = self.run(
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--name-only",
+                &from,
+                &to,
+            ],
+            None,
+        )?;
+        Ok(out
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect())
+    }
+
     /// Regular files of `commit` as (path, executable).
     pub fn files(&self, commit: &str) -> Result<BTreeMap<String, bool>> {
         self.require()?;
@@ -1084,6 +1115,16 @@ impl Staging {
         self.at("push:scanned");
         if self.head()?.as_deref() != Some(head.as_str()) {
             return Err(moved());
+        }
+        // The remote must still be the one checked before the scan (and the one the caller
+        // approved); the push itself is pinned to that URL either way.
+        if self.remote_url()?.as_deref() != Some(url.as_str()) {
+            return Err(
+                Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
+            );
+        }
+        if let Some(path) = local_remote(&url) {
+            lock.guard().verify(path)?;
         }
         let refspec = format!("{head}:{MAIN}");
         let args = ["push", "--porcelain", "--no-verify", "--", &url, &refspec];

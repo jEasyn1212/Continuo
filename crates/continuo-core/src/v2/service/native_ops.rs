@@ -155,8 +155,10 @@ fn check_readable(changes: &Changeset) -> Result<()> {
 }
 
 /// A note whose text is still in the file outside the managed block is read twice by the
-/// agent until takeover (C5) replaces the original with the block.
+/// agent until takeover (C5) replaces the original with the block. Only text outside the block
+/// counts: the markers and the block's own copy never do.
 fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> {
+    use transforms::marked::{splice, END, START};
     let mut steps = Vec::new();
     for c in &changes.changes {
         let Some(NodeState::File { content, .. }) = &c.after else {
@@ -165,9 +167,12 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
         let Ok(text) = std::str::from_utf8(content) else {
             continue;
         };
+        let Ok(outside) = splice(Some(text), START, END, None) else {
+            continue;
+        };
         for note in &target.always {
             let body = note.body.trim();
-            if !body.is_empty() && text.matches(body).count() > 1 {
+            if !body.is_empty() && outside.contains(body) {
                 steps.push(format!(
                     "原文仍在，接管前会出现重复: the original text of note {} is still in {} outside the managed block, so the agent reads it twice until takeover (C5)",
                     note.id,

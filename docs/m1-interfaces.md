@@ -168,7 +168,7 @@ A6 没有改契约类型；下面是服务层和 CLI 的约定，D1 接手时以
 | 路径参数 | 绝对路径或 `~/…`；含 `..` → `out_of_scope`，相对路径 → `invalid_params`；读写前一律 `check_path` + `verify_path`，原生节点再过 `verify_node` |
 | 效果 | 导入：A4 的 `commit` 已把非空效果转成 `blocked`，服务层不重复。应用：`local.apply` 的 `prepare` 把补算后的非空效果转成 `blocked`（`details.effects` 只列 `kind`、`path`、`entry`），发生在确认之前，交互终端答 y 也过不去。回滚：按真实效果走 `authorize`，删掉 apply 新建的文件要本机确认 |
 | `repo.init` 的远端 | 只接受已存在的本地 bare 仓（绝对路径或 `file://`）：网络地址 → `blocked`，不存在或不是 bare → `not_found`，含空白等 `set_remote` 会拒绝的形状 → `invalid_params`，都在确认之前。有远端时效果报 `RemoteChange`，非交互调用方只得到 `needs_local_confirmation`（带 `binding`）。确认后写 `state/remote.toml`（`repo_id`、`url`、远端目录的物理路径） |
-| `sync.run` | 先要求 `main` 是可信库（`repo_id`）、活跃树检出在 `main`、建了布局的导入已写 `local.toml`，否则 `repo_mismatch` / `blocked`。没有远端 → `remote: null, pushed: false`；有远端 → 必须是 `state/remote.toml` 批准的 URL 且仍指向同一目录，否则 `blocked`；然后 `Staging::push_exact(锁内确定的 head, 批准的 URL)`，`pushed` 取 `Pushed.updated` |
+| `sync.run` | 先要求 `main` 是可信库（`repo_id`）、活跃树检出在 `main`、建了布局的导入已写 `local.toml`、没有未完成的导入记录（`state/import/pending.toml`），否则 `repo_mismatch` / `blocked`。没有远端 → `remote: null, pushed: false`；有远端 → 必须是 `state/remote.toml` 批准的 URL 且仍指向同一目录，否则 `blocked`；然后 `Staging::push_exact(锁内确定的 head, 批准的 URL)`，`pushed` 取 `Pushed.updated` |
 | 锁与写入器 | 服务层的 `TxLock` 和 `Writer`、`Staging` 都从 `ServiceEnv::paths()` 构造，是同一套 `LocalPaths` |
 | CLI | `crates/continuo-cli/src/bin/continuo-v2.rs` + `src/v2/mod.rs`：`init / scan / import (--preview | --digest SHA) / plan / apply / rollback / sync / describe / version`。stdout 只有一行 envelope JSON（无参数也是：`usage`，退出 2；`--help` 输出文字、退出 0）；失败非零退出（用法错误 2，其余 1）。stderr 打印的也是脱敏后的 envelope：错误码和消息，`journal_pending` 再列日志 ID、未解决的路径（home 写成 `~`）和下一步；计划的 `manual_steps` 以 `note:` 行打印。stdin 是终端时用 `Caller::cli_interactive`，在终端显示脱敏摘要、效果和 binding 后问 `Confirm? [y/N]`；否则 `Caller::cli_batch`。没有任何参数或开关能代替确认 |
 | 依赖 | `continuo-cli` 加了 unix 开发依赖 `libc`（core 早已直接依赖、许可已登记），只给 `v2_smoke.rs` 开伪终端、真跑一次交互确认；运行时依赖没变 |
@@ -185,13 +185,13 @@ Codex 对 `m1-batch1`（5223f3d）的交叉审查共 20 项，全部在本版处
 | 04 | 格式解析错误不再引用输入：未知字段只报 `unknown field; expected …`，`Local::check` 的消息不带值。`service::envelope` 把整个信封（键和值）过 `redact`，CLI 两条流都从脱敏后的信封打印；确认请求的效果 `path`、`entry` 也脱敏；Git 诊断尾部再过一遍凭据筛查 | S `credential_shaped_values_never_reach_an_envelope_or_a_prompt`；K `managed_blocks_errors_and_usage_through_the_cli`（两条流） |
 | 05 | `scan::Host` 由宿主提供本机根（HOME、配置根、活跃树，及各自物理路径）；提交前和推送前的规则都拒绝正文里出现这些根（边界判定：前后不是路径字符，`file:///` 也算），`~/` 写法不受影响 | `rules.rs` 单测 `this_machines_own_directories_are_caught`；G `this_machines_roots_never_enter_a_commit_or_a_push`；S `this_machines_home_never_enters_a_commit_or_the_remote` |
 | 06 | `scan::outgoing_with` 对每个外发提交（按树去重）导出整棵树做 `format_v1::validate`，失败 → `scan_rejected`，规则 `invalid_format_v1`，带提交号 | G `every_outgoing_commit_passes_the_format_check_not_only_the_head` |
-| 07 | `Staging::push_exact(lock, head, remote)`：扫描和推送都用同一个对象 ID（refspec `<oid>:refs/heads/main`），扫描前后 `main` 必须仍是它、远端 URL 必须仍是批准的那个，否则 `plan_changed`，什么也不发；只给实际发出的提交记账。`sync.run` 传锁内确定的 head | G `publishing_sends_exactly_the_commit_that_was_scanned`（测试同步点 `with_hook("push:scanned")`） |
+| 07 | `Staging::push_exact(lock, head, remote)`：扫描和推送都用同一个对象 ID（refspec `<oid>:refs/heads/main`），扫描前后 `main` 必须仍是它；配置的远端 URL 在扫描前必须是调用方批准的那个、扫描后必须仍是扫描前读到的那个（并再过一次路径核验），否则 `plan_changed`，什么也不发；推送参数固定为该 URL 和该对象 ID；只给实际发出的提交记账。`sync.run` 传锁内确定的 head 和批准的 URL | G `publishing_sends_exactly_the_commit_that_was_scanned`、`a_remote_changed_while_publishing_receives_nothing`（复核 R2；测试同步点 `with_hook("push:scanned")`） |
 | 08 | `state/remote.toml` 记批准的远端（`repo_id`、URL、物理路径），只在 `repo.init` 确认后写。`sync.run` 发现配置的 URL 不同、指向的目录变了（含换成链接）或没有批准记录 → `blocked`（链接本身可能先被路径核验以 `out_of_scope` 拒绝） | S `a_changed_remote_is_not_pushed_to` |
 | 09 | `Host.repo_id`：提交候选树和每个外发提交的 `continuo.toml` 都必须是可信 `repo_id`，否则 `repo_mismatch`（带提交号）；导入预备、同步、计划都先核对 `main` 的 `repo_id`；`repo.init` 保存记录前比对生成值和检出值 | G `a_commit_of_another_library_is_never_published`；S `staging_that_holds_another_library_is_refused_everywhere` |
 | 10 | `Staging` 的读操作先用服务的 `PathGuard`（`with_guard`）、加锁操作用锁的 guard 核验 staging 和 `state/git`；建状态目录走 `guard.create_dir_all` 并确认不是链接再 chmod；恢复只清理经核验的真实目录；推送前核验本地远端路径 | G `git_state_reached_through_a_link_is_refused_and_left_alone`（链到别处、链到 0.7 目录：拒绝，文件和权限不变） |
 | 11 | 物化后任一要写的文件超过读视图上限（`ScopedView::DEFAULT_LIMIT`，含等号可读）→ `too_large`，零写入 | S `a_rendered_file_this_machine_cannot_read_back_is_never_written`（上限下连续应用和回滚、上限上一字节拒绝）；C `the_read_limit_is_inclusive` |
 | 12 | `ImportRequest.layouts`：服务层从审核过的父提交读已有布局 ID；只在父树里没有选中布局时生成它。工作树里的未跟踪文件不算 | I `layouts_are_judged_by_the_parent_tree`；S `untracked_layout_files_do_not_suppress_the_first_layout` |
-| 13 | 提交前查检出冲突（本地改动或未跟踪文件落在要写的路径 → `external_change`，不提交）；首份 `local.toml` 在候选树和隔离导出树上校验，不看活跃树邻接文件；检出或写本机记录失败时错误带 `{stage, commit, next}`。导入中断（`main` 前进而活跃树没跟上，或建了布局没写 `local.toml`）由状态推出：`sync.run` 和 `import --preview` 暂停（`blocked`），重跑同一条 `import --digest` 补完检出和本机记录 | S `an_import_finishes_before_anything_is_published`、`local_edits_in_files_an_import_writes_stop_it_before_the_commit`；K 闭环在导入前放 `.DS_Store` |
+| 13 | 提交前查检出冲突（本地改动或未跟踪文件落在要写的路径 → `external_change`，不提交）；首份 `local.toml` 在候选树和隔离导出树上校验，不看活跃树邻接文件；检出或写本机记录失败时错误带 `{stage, commit, next}`。**续做（复核 R1 后）**：`import.commit` 在 `main` 移动之前写 `state/import/pending.toml`（`repo_id`、审核时的 parent、预览摘要、agent、根、选择范围、要写进 `local.toml` 的布局、提交号，以及每个要写的文件的摘要和执行位），检出、批准落点、写 `local.toml` 都完成后才删。只有记录存在、且 `main` 正是它描述的提交（唯一父提交是记录的 parent，与 parent 不同的路径都是导入写的，每个写的文件字节和执行位都一致；有提交号时还要相等），才能续做；续做请求的 agent、根、选择范围和摘要必须与记录完全一致，否则 `blocked`，`details` 给出原请求（根写成 `~/…`）。没有记录而活跃树落后 `main` 或缺 `local.toml`，或记录存在但 `main` 不是它的提交，一律 `blocked`：不检出、不批准、不写 `local.toml`、不推送。布局目标不是记录里的根时也 `blocked`，不写 `local.toml`。记录存在时 `sync.run` 和 `import --preview` 一直暂停。提交失败且 `main` 未动时删除记录 | S `an_interrupted_import_is_finished_by_the_request_that_started_it`（实跑 A）、`another_root_or_digest_never_finishes_an_interrupted_import`（实跑 B）、`a_commit_no_import_made_is_never_finished_or_published`（实跑 C）、`a_recorded_import_is_matched_by_its_commit_content`、`an_untracked_neighbour_does_not_break_an_import_or_get_published`、`local_edits_in_files_an_import_writes_stop_it_before_the_commit`；K 闭环在导入前放 `.DS_Store` |
 | 14 | `repo.init` 的预备阶段和 `set_remote` 共用 `check_remote_url`，含空格等形状在确认前就 `invalid_params`，不留半成品。已建半成品的续做归 C1（见 §6） | S `init_refuses_a_remote_it_could_not_set_before_anything_exists` |
 | 15 | 见 0.12 `local.toml` 一行 | S `paused_unknown_and_unsupported_local_choices_stop_the_plan` |
 | 16 | `rollback --receipt X --target T`：回执的所有片段读者都必须是 T，否则 `not_found`，原生和回执都不动 | S `a_named_receipt_must_belong_to_the_named_target` |
@@ -200,12 +200,12 @@ Codex 对 `m1-batch1`（5223f3d）的交叉审查共 20 项，全部在本版处
 | 19 | `ScopedView` 的字段规则同时按请求路径和每一步解析后的真实路径匹配（规则路径也换算到根的真实路径），链接和目录链接到达同一结构化文件时规则相同（B3 之前一律 `not_implemented`） | C `field_rules_follow_links_to_their_target` |
 | 20 | 无参数和其他用法错误一样输出一行 JSON（`usage`，退出 2），`--help` 仍是文字 | K `managed_blocks_errors_and_usage_through_the_cli` |
 
-另按协调人对 A6 自报问题的结论：导入原文在块外重复留给 C5，但 `local.plan` 已在 `manual_steps` 里提示「原文仍在，接管前会出现重复」（CLI 同时打到 stderr）；C5 的要求写进 §6。
+另按协调人对 A6 自报问题的结论：导入原文在块外重复留给 C5，但 `local.plan` 已在 `manual_steps` 里提示「原文仍在，接管前会出现重复」（CLI 同时打到 stderr）；C5 的要求写进 §6。提示只比较受管块之外的文字（`marked::splice` 去掉块和标记行后再找笔记正文），块内副本和标记行里的同名词不算（复核 R3，S `the_duplicate_hint_only_counts_text_outside_the_managed_block`）。
 
 **和报告做法不同的地方（理由）**
 
 - **04「错误详情用白名单」**：没有逐个错误点建白名单，改成在 `service::envelope` 对整个信封统一过凭据筛查，再让格式解析器不引用输入。理由：白名单要求每个现有和将来的错误点都照做，漏一个就回显；信封出口只有一个，所有入口（CLI、MCP、Web、App）都经过它。白名单留给 D1 审入口时按需补充。
-- **13「记录可恢复的阶段」**：没有另存阶段文件。中断状态完全能从 Git 和本机状态推出（`main` 与活跃树 HEAD 不一致，或布局已提交而 `local.toml` 不存在），多一份记录反而可能和真实状态不一致。错误里带 `stage` 和 `commit` 告知当时停在哪一步。
+- **13「记录可恢复的阶段」**：2afb9e3 曾只靠状态推断中断，复核（R1）证明这不足以认定是哪次审核产生的提交，现已改为持久化导入记录（见上表第 13 项）。仍然不另存「阶段」：要补哪一步（检出、批准落点、`local.toml`）照旧由实际状态决定，记录只负责证明提交来自哪次审核、该由哪条请求续做。
 - **11「受限的流式比对」**：选了提前拒绝（`too_large`、零写入），不做流式比对。流式比对要改读视图和变换的接口，属于审查 17 的分块读（§6，B9 前）。
 - **10「限定在已验证的目录句柄下清理」**：先按路径核验（链接、0.7 身份）再按路径清理，都在 `TxLock` 内；没改成 `openat`/`unlinkat` 句柄清理。剩余窗口要求有人在持锁期间改写 `~/.config/continuo/state`，记入 §9，句柄化清理记入 §6（C1）。
 
@@ -571,6 +571,7 @@ sequenceDiagram
 | A6 发现 | 导入的块外原文在 apply 后既留在块外又进了受管块，agent 会读到两遍，因为第一批没有接管 | C5：接管必须把导入时的块外原文替换成受管块（原文只留一份，在块内），agent 不能读两遍；接管前 `local.plan` 的 `manual_steps` 已提示「原文仍在，接管前会出现重复」 |
 | A6 发现、审查 14 | `repo.init` 在 staging 建好、`repo.toml` 写入之前中断，再次 init 得到 `already_exists`，要手工删 staging。可预知的拒绝已挪到确认之前（审查 14）；进程崩溃留下的半成品仍要在核验身份（staging 的 `repo_id` 与活跃树一致、远端与批准一致）后续做 | C1（与 `repo.join` 的恢复一起） |
 | A6 发现 | CLI 的交互确认只看 stdin 是不是终端，伪终端也能答 y：只认控制终端、要求前台进程组，或把高风险确认都交给 App | D1 |
+| 复核 R1 | 导入记录与 `main` 不符、或活跃树落后 `main` 而无记录时，提供核验后的恢复或放弃操作（第一批只暂停，不自动处理） | C1（与拉取后的工作树推进一起） |
 | 审查 08 | 第一批的远端批准只在 `repo.init` 时发生；换远端只能 `blocked`。正式远端的重新批准（绑定仓库身份而不只是路径）、远端地址与已推提交分开记账 | C1 |
 | 审查 10 | `state/git` 的清理改成在已打开的目录句柄下 `openat`/`unlinkat`，彻底消除核验到删除之间的窗口 | C1（扩展 Git 状态时一起） |
 | 本轮发现 | 写入器日志用 JSON 数组存前后字节，几 MB 的原生文件在 debug 构建里一次 apply 要十几秒（release 快得多，但日志体积约为文件的 3–4 倍）。应改成二进制侧文件或分块 | B9 之前（写入器维护方） |
@@ -598,7 +599,7 @@ sequenceDiagram
 10. **效果闸门分在两处**：原计划是 A6 在导入和应用的 `prepare` 里都转 `blocked`。A4 已在 `import::commit` 里转，A6 不再重复，只管应用；回滚不套闸门，按真实效果授权，这样 apply 新建的文件也能回滚（要本机确认）。
 11. **`sync.run` 不单独报 `RemoteChange`**：远端只能在 `repo.init` 时设，那时已经本机确认。C1 接正式远端时，按「远端变更即失效」重新批准。
 12. **CLI 的导入分两步**：`import --preview` 看审核，`import --digest <预览摘要>` 才提交，提交始终绑定看过的那份预览。
-13. **审查修订新增两份本机状态**（0.13）：`state/remote.toml`（批准的远端）和 `state/targets.toml`（批准的落点）。都不是缓存，要保留并复验；C1 和 C4 分别接手。
+13. **审查修订新增三份本机状态**（0.13）：`state/remote.toml`（批准的远端）、`state/targets.toml`（批准的落点）和 `state/import/pending.toml`（提交了但未完成的导入）。都不是缓存，要保留并复验；C1 和 C4 分别接手前两份，第三份随导入（B7）一起维护。
 14. **审查修订改了 A4 和 A5 的接口**：`ImportRequest` 加 `layouts`；`Staging` 加 `with_host`、`with_guard`、`commit_with_local`、`push_exact`、`show`、`files`、`worktree_head`、`unreviewed`、`conflicts`、`validate_local`，`scan` 加 `Host`、`precommit_with`、`outgoing_with`。旧的 `precommit`、`outgoing`、`commit`、`push` 保留，等价于不带宿主信息。
 15. **推送前的头格式错误也报 `scan_rejected`**（规则 `invalid_format_v1`），不再是单独的 `invalid_format_v1` 错误，和历史中间提交的报法一致。
 
@@ -617,6 +618,7 @@ sequenceDiagram
 - **App 构造 `Caller::app` 的时机**：是否只在真用户点击后构造、`ApprovedBinding` 是否只来自本机点击，要在 D1 接入时审。
 - **参数名过滤**是辅助规则，以后的参数名不能含 `confirm` / `approv`。
 - **导入后 apply 内容重复**：接管前块外原文仍在（§6，C5）；工作树手改不再被渲染（0.13 第 01 项）。
+- **停在无法续做的导入上没有自动出路**：导入记录与 `main` 对不上（`main` 被别的写入者推过了它的提交），或活跃树落后 `main` 又没有记录时，导入、同步、应用都暂停，第一批只能手工处理（把 `main` 指回记录的提交，或核对后删记录）。界面化的恢复和放弃归 C1（§6）。
 - **批准落点和批准远端是临时规则**：`state/targets.toml` 只认建布局的那次导入读的根；`state/remote.toml` 按 URL 和物理路径比对，同一路径下整个目录被换成另一个仓库发现不了（C1 按仓库身份绑定）。
 - **`state/git` 清理仍按路径**：核验后按路径删除，都在锁内；持锁期间有人改写状态目录仍有窗口（§6，C1）。
 - **CLI 的交互确认只看 stdin 是不是终端**：能拿到伪终端的程序（包括在终端里跑的 agent 会话）也能答 y。第一批 CLI 只能做到这一步；D1 审入口时再收紧，例如只认控制终端、要求前台进程组，或把高风险确认都交给 App。

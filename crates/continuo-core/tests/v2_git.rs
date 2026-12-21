@@ -1874,3 +1874,46 @@ fn git_state_reached_through_a_link_is_refused_and_left_alone() {
     let guarded = Staging::new(&device.paths, Git::default()).with_guard(device.guard.clone());
     assert!(guarded.head().is_err());
 }
+
+/// Recheck R2: the remote is checked again after the scan; a remote changed while publishing
+/// is `plan_changed` and neither the approved nor the new remote receives anything.
+#[test]
+fn a_remote_changed_while_publishing_receives_nothing() {
+    fn swap(dir: &Path, step: &str) {
+        if step == "push:scanned" {
+            // staging = <tmp>/home/.config/continuo/staging
+            let tmp = dir.ancestors().nth(4).unwrap();
+            let other = tmp.join("other.git");
+            raw(
+                dir,
+                &["config", "remote.origin.url", other.to_str().unwrap()],
+            );
+        }
+    }
+    let device = Device::new();
+    let head = device.init();
+    let remote = bare(device.tmp.path(), "remote.git");
+    let other = bare(device.tmp.path(), "other.git");
+    device
+        .staging
+        .set_remote(&device.lock(), remote.to_str().unwrap())
+        .unwrap();
+    let racing = Staging::new(&device.paths, Git::default()).with_hook(swap);
+    let err = racing
+        .push_exact(&device.lock(), &head, Some(remote.to_str().unwrap()))
+        .unwrap_err();
+    assert_eq!(err.code, "plan_changed", "{err}");
+    assert_eq!(remote_main(&remote), None);
+    assert_eq!(remote_main(&other), None);
+    // Without a caller-approved URL the same rule holds: the URL read before the scan.
+    device
+        .staging
+        .set_remote(&device.lock(), remote.to_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        racing.push(&device.lock()).unwrap_err().code,
+        "plan_changed"
+    );
+    assert_eq!(remote_main(&remote), None);
+    assert_eq!(remote_main(&other), None);
+}

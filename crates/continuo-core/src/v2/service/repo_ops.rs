@@ -1,8 +1,8 @@
 //! `repo.init` and `sync.run` (A6).
 use super::{
     state::{
-        active, checked, expand_path, remote_dir, reviewed_head, staging, trusted_staging,
-        RemoteState, RepoState, DEFAULT_LAYOUT,
+        active, checked, expand_path, pending_import, remote_dir, reviewed_head, staging,
+        trusted_staging, Pending, RemoteState, RepoState, DEFAULT_LAYOUT,
     },
     Ctx, Prepared, Tx,
 };
@@ -195,6 +195,16 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
     // checked out at it, and an import that created a layout has recorded it.
     let head = reviewed_head(ctx.env, &active.state)?;
     let staging = trusted_staging(ctx.env, &active.state);
+    // An import that committed but has not finished (its record is still there) keeps sync
+    // paused, whatever the worktree and local.toml look like.
+    if !matches!(
+        pending_import(ctx.env, &active.state, &staging, &head)?,
+        Pending::None
+    ) {
+        return Err(Code::Blocked
+            .err("an import was committed but not finished on this machine; finish it with the same import command first")
+            .details(json!({"commit": head})));
+    }
     if active.local.is_none()
         && staging
             .files(&head)?

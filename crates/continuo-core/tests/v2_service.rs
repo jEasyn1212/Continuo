@@ -690,37 +690,200 @@ fn untracked_layout_files_do_not_suppress_the_first_layout() {
 }
 
 #[test]
-fn an_import_finishes_before_anything_is_published() {
+fn an_untracked_neighbour_does_not_break_an_import_or_get_published() {
     let lab = Lab::new(ORIGINAL);
     lab.init_with_remote();
-    // An untracked neighbour at the worktree root does not break the import.
     fs::write(lab.library().join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
     lab.import();
     assert!(lab.config().join("local.toml").is_file());
+    assert!(!lab.config().join("state/import/pending.toml").exists());
     assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
     let pushed = git(&lab.remote, &["ls-tree", "-r", "--name-only", "main"]);
     assert!(!pushed.contains(".DS_Store"), "{pushed}");
+}
 
-    // A commit that reached `main` while the worktree did not follow (an import interrupted
-    // between commit and checkout): sync and preview pause, the same import finishes it.
-    let before = remote_main(&lab.remote);
-    let late = raw_commit(&lab.staging(), "notes/late.md", b"# Late\n");
-    let e = lab.fail("sync.run", json!({}), "blocked");
-    assert_eq!(e.details.unwrap()["commit"], late.as_str());
-    assert_eq!(remote_main(&lab.remote), before);
+const PENDING: &str = "state/import/pending.toml";
+
+/// A real interruption after the commit: the approved-root record cannot be written (a
+/// directory stands where `state/targets.toml` goes), so the import stops at stage `local`
+/// with `main` and the worktree at the new commit and no `local.toml`. Returns the preview
+/// digest and the commit; the obstacle is gone afterwards.
+fn interrupted_import(lab: &Lab) -> (String, String) {
+    lab.init_with_remote();
+    let obstacle = lab.config().join("state/targets.toml");
+    fs::create_dir_all(&obstacle).unwrap();
+    let preview = lab.ok(
+        "import.preview",
+        json!({"agent": "claude-code", "root": "~/.claude"}),
+    );
+    let digest = preview["digest"].as_str().unwrap().to_owned();
+    let e = lab.fail(
+        "import.commit",
+        json!({"agent": "claude-code", "root": "~/.claude", "preview": digest}),
+        "out_of_scope",
+    );
+    let details = e.details.unwrap();
+    assert_eq!(details["stage"], "local");
+    let commit = details["commit"].as_str().unwrap().to_owned();
+    assert_eq!(lab.head(), commit);
+    assert!(!lab.config().join("local.toml").exists());
+    assert!(lab.config().join(PENDING).is_file());
+    fs::remove_dir(&obstacle).unwrap();
+    (digest, commit)
+}
+
+/// Recheck R1, run A: the request that started the import finishes it; until then sync and
+/// new previews are paused.
+#[test]
+fn an_interrupted_import_is_finished_by_the_request_that_started_it() {
+    let lab = Lab::new(ORIGINAL);
+    let (digest, commit) = interrupted_import(&lab);
+    lab.fail("sync.run", json!({}), "blocked");
+    assert_eq!(remote_main(&lab.remote), None);
+    let e = lab.fail(
+        "import.preview",
+        json!({"agent": "claude-code", "root": "~/.claude"}),
+        "blocked",
+    );
+    let details = e.details.unwrap();
+    assert_eq!(details["root"], "~/.claude");
+    assert_eq!(details["digest"], digest.as_str());
+    let finished = lab.ok(
+        "import.commit",
+        json!({"agent": "claude-code", "root": "~/.claude", "preview": digest}),
+    );
+    assert_eq!(finished["commit"], commit.as_str());
+    assert!(lab.config().join("local.toml").is_file());
+    assert!(lab.config().join("state/targets.toml").is_file());
+    assert!(!lab.config().join(PENDING).exists());
+    lab.ok("local.plan", json!({}));
+    assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
+    assert_eq!(remote_main(&lab.remote), Some(commit));
+}
+
+/// Recheck R1, run B: another root, a wrong digest or another selection never finishes an
+/// interrupted import. Nothing is checked out, approved, recorded or pushed, sync stays
+/// paused, and the original request still finishes it afterwards.
+#[test]
+fn another_root_or_digest_never_finishes_an_interrupted_import() {
+    let lab = Lab::new(ORIGINAL);
+    let (digest, commit) = interrupted_import(&lab);
+    let second = lab.home.join(".second");
+    fs::create_dir_all(&second).unwrap();
+    fs::write(second.join("CLAUDE.md"), b"# Second\n\nDifferent rules.\n").unwrap();
+    let record = fs::read(lab.config().join(PENDING)).unwrap();
+    let zeros = "0".repeat(64);
+    for params in [
+        json!({"agent": "claude-code", "root": "~/.second", "preview": zeros}),
+        json!({"agent": "claude-code", "root": "~/.second", "preview": digest}),
+        json!({"agent": "claude-code", "root": "~/.claude", "preview": zeros}),
+        json!({"agent": "claude-code", "root": "~/.claude", "preview": digest, "select": ["other"]}),
+    ] {
+        let e = lab.fail("import.commit", params.clone(), "blocked");
+        let details = e.details.unwrap();
+        assert_eq!(details["root"], "~/.claude", "{params}");
+        assert_eq!(details["digest"], digest.as_str(), "{params}");
+        assert_eq!(lab.head(), commit, "{params}");
+        assert_eq!(lab.worktree_head(), commit, "{params}");
+        assert!(!lab.config().join("local.toml").exists(), "{params}");
+        assert!(
+            !lab.config().join("state/targets.toml").exists(),
+            "{params}"
+        );
+        assert_eq!(fs::read(lab.config().join(PENDING)).unwrap(), record);
+        assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
+        assert_eq!(
+            fs::read(second.join("CLAUDE.md")).unwrap(),
+            b"# Second\n\nDifferent rules.\n"
+        );
+        lab.fail("sync.run", json!({}), "blocked");
+        assert_eq!(remote_main(&lab.remote), None, "{params}");
+    }
+    lab.fail("local.plan", json!({}), "not_found");
+    // The original request still finishes it.
+    lab.ok(
+        "import.commit",
+        json!({"agent": "claude-code", "root": "~/.claude", "preview": digest}),
+    );
+    assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
+}
+
+/// Recheck R1, run C: a later commit that no import on this machine made (the worktree is
+/// behind `main`, nothing is pending) is never finished, applied or pushed, even by the
+/// original import request.
+#[test]
+fn a_commit_no_import_made_is_never_finished_or_published() {
+    let lab = Lab::new(ORIGINAL);
+    lab.init_with_remote();
+    let preview = lab.ok(
+        "import.preview",
+        json!({"agent": "claude-code", "root": "~/.claude"}),
+    );
+    let request =
+        json!({"agent": "claude-code", "root": "~/.claude", "preview": preview["digest"]});
+    lab.ok("import.commit", request.clone());
+    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    let worktree = lab.worktree_head();
+    let native = fs::read(lab.claude_md()).unwrap();
+    let local = fs::read(lab.config().join("local.toml")).unwrap();
+    let unrelated = raw_commit(
+        &lab.staging(),
+        NOTE,
+        b"# Paper rules\n\nWrite the test first.\nUnreviewed words.\n",
+    );
+    lab.fail("sync.run", json!({}), "blocked");
+    lab.fail("local.plan", json!({}), "blocked");
+    lab.fail("local.apply", json!({}), "blocked");
     lab.fail(
         "import.preview",
         json!({"agent": "claude-code", "root": "~/.claude"}),
         "blocked",
     );
-    let finished = lab.ok(
-        "import.commit",
-        json!({"agent": "claude-code", "root": "~/.claude", "preview": "0".repeat(64)}),
+    let e = lab.fail("import.commit", request, "blocked");
+    assert_eq!(e.details.unwrap()["commit"], unrelated.as_str());
+    assert_eq!(lab.worktree_head(), worktree);
+    assert_eq!(lab.head(), unrelated);
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), native);
+    assert_eq!(fs::read(lab.config().join("local.toml")).unwrap(), local);
+    assert_eq!(remote_main(&lab.remote), None);
+}
+
+/// A record proves only the commit it describes: once `main` moved past it nothing is
+/// finished; a record that lost its commit line (an interruption right after `main` moved) is
+/// still matched by content.
+#[test]
+fn a_recorded_import_is_matched_by_its_commit_content() {
+    let lab = Lab::new(ORIGINAL);
+    let (digest, commit) = interrupted_import(&lab);
+    let request = json!({"agent": "claude-code", "root": "~/.claude", "preview": digest});
+    let path = lab.config().join(PENDING);
+    let record = fs::read_to_string(&path).unwrap();
+    assert!(
+        record.contains(&format!("commit = \"{commit}\"")),
+        "{record}"
     );
-    assert_eq!(finished["commit"], late.as_str());
-    assert_eq!(lab.worktree_head(), late);
-    assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
-    assert_eq!(remote_main(&lab.remote), Some(late));
+    fs::write(
+        &path,
+        record
+            .lines()
+            .filter(|l| !l.starts_with("commit = "))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    // A later commit on top: not the import's commit, so nothing is finished.
+    let later = raw_commit(&lab.staging(), "notes/later.md", b"# Later\n");
+    let e = lab.fail("import.commit", request.clone(), "blocked");
+    assert_eq!(e.details.unwrap()["commit"], later.as_str());
+    assert!(!lab.config().join("local.toml").exists());
+    lab.fail("sync.run", json!({}), "blocked");
+    assert_eq!(remote_main(&lab.remote), None);
+    // Back at the import's commit, its content matches the record and the same request
+    // finishes it.
+    git(&lab.staging(), &["update-ref", "refs/heads/main", &commit]);
+    assert_eq!(lab.ok("import.commit", request)["commit"], commit.as_str());
+    assert!(lab.config().join("local.toml").is_file());
+    assert!(!path.exists());
 }
 
 #[test]
@@ -860,4 +1023,31 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     }
     assert_eq!(fs::read(lab.claude_md()).unwrap(), b"edited by hand\n");
     assert!(lab.config().join("state/writer/journal.json").exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recheck R3 · the duplicate hint counts only text outside the managed block
+
+#[test]
+fn the_duplicate_hint_only_counts_text_outside_the_managed_block() {
+    use continuo_core::v2::adapter::transforms::marked::START;
+    let lab = Lab::new(b"note\n");
+    lab.init();
+    lab.import();
+    let hint = |plan: &Value| {
+        plan["manual_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("原文仍在"))
+    };
+    assert!(hint(&lab.ok("local.plan", json!({}))));
+    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    // Only the managed block is left; its marker line also contains the word `note`.
+    let written = fs::read_to_string(lab.claude_md()).unwrap();
+    let block = &written[written.find(START).unwrap()..];
+    fs::write(lab.claude_md(), block).unwrap();
+    assert!(!hint(&lab.ok("local.plan", json!({}))));
+    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 0);
+    assert_eq!(fs::read_to_string(lab.claude_md()).unwrap(), block);
 }

@@ -8,7 +8,7 @@ use super::ServiceEnv;
 use crate::{
     format_v1,
     v2::{
-        contract::{error::Code, is_id, Effects},
+        contract::{error::Code, is_id, sha256_hex, Effects, RepoChangeset},
         git::{control::Git, publish::Staging, scan::Host},
         library::Library,
     },
@@ -327,6 +327,212 @@ impl Landings {
             self.targets.push(landing);
         }
     }
+}
+
+/// `state/import/pending.toml`: the import this machine is committing. Written before `main`
+/// moves and removed only after the worktree, the approved root and `local.toml` are in place.
+/// It is the only evidence that a commit in `main` came from a reviewed import: an interrupted
+/// import is finished only by the request that started it (same agent, root, selection and
+/// preview digest) and only while `main` is exactly the commit that import made.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PendingImport {
+    pub repo_id: String,
+    /// `main` the preview was reviewed against.
+    pub parent: String,
+    /// Preview digest the caller confirmed.
+    pub preview: String,
+    pub agent: String,
+    /// Configuration root the import read.
+    pub root: PathBuf,
+    #[serde(default)]
+    pub select: Option<Vec<String>>,
+    /// Layout to record in `local.toml`; `None` when one was already selected.
+    #[serde(default)]
+    pub layout: Option<String>,
+    /// The commit, once `main` points at it.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// Every file the change set writes, with the bytes and mode it writes.
+    #[serde(default)]
+    pub files: Vec<PendingFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PendingFile {
+    pub path: String,
+    /// `None` when the change set deletes the file.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub executable: bool,
+}
+
+/// What `state/import/pending.toml` says about the current `main`.
+pub(super) enum Pending {
+    /// No record, or a record whose commit never happened (`main` is still its parent).
+    None,
+    /// `main` is exactly the commit the recorded import made.
+    Resumable(PendingImport),
+    /// A record exists but `main` is not its commit: nothing can be finished.
+    Foreign,
+}
+
+fn pending_file(env: &ServiceEnv) -> PathBuf {
+    env.paths().import_state().join("pending.toml")
+}
+
+fn list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|i| quoted(i)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+impl PendingImport {
+    /// The record of an import about to commit `changes` (no I/O).
+    pub fn new(
+        state: &RepoState,
+        changes: &RepoChangeset,
+        preview: &str,
+        agent: &str,
+        root: &Path,
+        select: Option<&[String]>,
+        layout: Option<&str>,
+    ) -> Self {
+        Self {
+            repo_id: state.repo_id.clone(),
+            parent: changes.parent.clone().unwrap_or_default(),
+            preview: preview.to_owned(),
+            agent: agent.to_owned(),
+            root: root.to_path_buf(),
+            select: select.map(<[String]>::to_vec),
+            layout: layout.map(str::to_owned),
+            commit: None,
+            files: changes
+                .changes
+                .iter()
+                .map(|c| PendingFile {
+                    path: c.path.clone(),
+                    sha256: c.after.as_ref().map(|b| sha256_hex(&b.content)),
+                    executable: c.after.as_ref().is_some_and(|b| b.executable),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn load(env: &ServiceEnv, state: &RepoState) -> Result<Option<Self>> {
+        let Some(text) = read_state(env, &pending_file(env))? else {
+            return Ok(None);
+        };
+        let record: Self = toml::from_str(&text)
+            .map_err(|_| Code::InvalidFormat.err("state/import/pending.toml is unreadable"))?;
+        if record.repo_id != state.repo_id {
+            return Err(Code::RepoMismatch.err(
+                "state/import/pending.toml belongs to a different library than the one this machine trusts",
+            ));
+        }
+        Ok(Some(record))
+    }
+
+    pub fn save(&self, env: &ServiceEnv) -> Result<()> {
+        let mut text = format!(
+            "repo_id = {}\nparent = {}\npreview = {}\nagent = {}\nroot = {}\n",
+            quoted(&self.repo_id),
+            quoted(&self.parent),
+            quoted(&self.preview),
+            quoted(&self.agent),
+            quoted(utf8(&self.root)?)
+        );
+        if let Some(select) = &self.select {
+            text.push_str(&format!("select = {}\n", list(select)));
+        }
+        if let Some(layout) = &self.layout {
+            text.push_str(&format!("layout = {}\n", quoted(layout)));
+        }
+        if let Some(commit) = &self.commit {
+            text.push_str(&format!("commit = {}\n", quoted(commit)));
+        }
+        for f in &self.files {
+            text.push_str(&format!("\n[[files]]\npath = {}\n", quoted(&f.path)));
+            if let Some(sha) = &f.sha256 {
+                text.push_str(&format!("sha256 = {}\n", quoted(sha)));
+            }
+            text.push_str(&format!("executable = {}\n", f.executable));
+        }
+        write_private(env, &pending_file(env), &text)
+    }
+
+    /// Remove the record (the import is complete or never committed).
+    pub fn clear(env: &ServiceEnv) -> Result<()> {
+        let path = pending_file(env);
+        env.check_path(&path)?;
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_file() => {
+                return Err(Code::OutOfScope.err("a local state file is not a regular file"))
+            }
+            Ok(_) => {}
+        }
+        env.guard().verify_node(&path)?;
+        fs::remove_file(&path)?;
+        if let Some(dir) = path.parent() {
+            fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Is `main` exactly the commit this import made? Its only parent is the reviewed parent,
+    /// every path that differs from the parent is one the import wrote, and every path the
+    /// import wrote holds the bytes and mode it wrote.
+    fn made(&self, staging: &Staging, main: &str) -> Result<bool> {
+        if self.commit.as_deref().is_some_and(|c| c != main) {
+            return Ok(false);
+        }
+        if staging.parents(main)? != [self.parent.clone()] {
+            return Ok(false);
+        }
+        let written: BTreeMap<&str, &PendingFile> =
+            self.files.iter().map(|f| (f.path.as_str(), f)).collect();
+        if !staging
+            .changed(&self.parent, main)?
+            .iter()
+            .all(|p| written.contains_key(p.as_str()))
+        {
+            return Ok(false);
+        }
+        let modes = staging.files(main)?;
+        for f in &self.files {
+            let bytes = staging.show(main, &f.path)?;
+            if bytes.as_deref().map(sha256_hex) != f.sha256 {
+                return Ok(false);
+            }
+            if f.sha256.is_some() && modes.get(&f.path) != Some(&f.executable) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The pending import, judged against `main` = `head`.
+pub(super) fn pending_import(
+    env: &ServiceEnv,
+    state: &RepoState,
+    staging: &Staging,
+    head: &str,
+) -> Result<Pending> {
+    let Some(record) = PendingImport::load(env, state)? else {
+        return Ok(Pending::None);
+    };
+    if record.parent == head && record.commit.as_deref().is_none_or(|c| c == head) {
+        return Ok(Pending::None);
+    }
+    Ok(if record.made(staging, head)? {
+        Pending::Resumable(record)
+    } else {
+        Pending::Foreign
+    })
 }
 
 /// What the batch-1 handlers use from `local.toml`.

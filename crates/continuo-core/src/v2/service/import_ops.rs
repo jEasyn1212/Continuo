@@ -2,8 +2,9 @@
 use super::{
     repo_ops::{downcast, text},
     state::{
-        active, check_commit_identity, checked, expand_path, local_toml, trusted_staging,
-        write_private, Active, Landing, Landings, RepoState, DEFAULT_LAYOUT,
+        active, check_commit_identity, checked, expand_path, local_toml, pending_import,
+        trusted_staging, write_private, Active, Landing, Landings, Pending, PendingImport,
+        RepoState, DEFAULT_LAYOUT,
     },
     Ctx, Prepared, Tx,
 };
@@ -25,7 +26,7 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn strings(params: &Value, key: &str) -> Vec<String> {
     params
@@ -97,9 +98,12 @@ struct Source {
     select: Option<Vec<String>>,
     /// Layout IDs in the reviewed parent tree (never the worktree's untracked files).
     layouts: Vec<String>,
-    /// An earlier import committed `parent` but did not finish on this machine: the worktree
-    /// is not at it, or the layout it created has no `local.toml` yet.
-    unfinished: bool,
+    /// What the pending-import record says about `parent` (= `main`).
+    pending: Pending,
+    /// The worktree is not at `main`, or `main` has the selected layout but `local.toml` is
+    /// missing. Only a matching pending record may finish such a state; otherwise it stays
+    /// paused.
+    inconsistent: bool,
 }
 
 impl Source {
@@ -119,7 +123,8 @@ impl Source {
             .map_or(DEFAULT_LAYOUT.to_owned(), |l| l.layout.clone());
         let select = params.get("select").map(|_| strings(params, "select"));
         let mut layouts = Vec::new();
-        let mut unfinished = false;
+        let mut pending = Pending::None;
+        let mut inconsistent = false;
         if let Some(head) = &parent {
             check_commit_identity(&staging, head, &active.state)?;
             layouts = staging
@@ -130,8 +135,9 @@ impl Source {
                 .map(str::to_owned)
                 .collect();
             let at = staging.worktree_head(&active.state.repo)?;
-            unfinished = at.as_deref() != Some(head.as_str())
+            inconsistent = at.as_deref() != Some(head.as_str())
                 || (active.local.is_none() && layouts.contains(&layout));
+            pending = pending_import(ctx.env, &active.state, &staging, head)?;
         }
         Ok(Self {
             active,
@@ -142,14 +148,27 @@ impl Source {
             layout,
             select,
             layouts,
-            unfinished,
+            pending,
+            inconsistent,
         })
     }
 
-    fn unfinished_error(&self) -> Error {
-        Code::Blocked
-            .err("an earlier import was committed but not finished on this machine; run the same import command with --digest again to finish it")
-            .details(json!({"commit": self.parent}))
+    /// Why nothing new can be imported now, if anything stops it.
+    fn paused(&self, home: &Path) -> Option<Error> {
+        match &self.pending {
+            Pending::Resumable(record) => Some(interrupted(record, home)),
+            Pending::Foreign => Some(
+                Code::Blocked
+                    .err("an interrupted import is recorded, but the library's latest commit is not the one it made; nothing can be finished automatically")
+                    .details(json!({"commit": self.parent})),
+            ),
+            Pending::None if self.inconsistent => Some(
+                Code::Blocked
+                    .err("the library's latest commit was not finished by an import on this machine; nothing is imported or published until it is consistent again")
+                    .details(json!({"commit": self.parent})),
+            ),
+            Pending::None => None,
+        }
     }
 
     fn request<'a>(&'a self, ctx: &'a Ctx) -> ImportRequest<'a> {
@@ -167,10 +186,31 @@ impl Source {
     }
 }
 
+/// `~/…` for paths under home, so a message never needs the absolute local path.
+fn portable(home: &Path, path: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// The interrupted import and how to finish it: the exact request that started it.
+fn interrupted(record: &PendingImport, home: &Path) -> Error {
+    Code::Blocked
+        .err("an import was committed but not finished on this machine; finish it by running that import again with the same agent, root, selection and digest (see details), then preview anew")
+        .details(json!({
+            "commit": record.commit,
+            "agent": record.agent,
+            "root": portable(home, &record.root),
+            "select": record.select,
+            "digest": record.preview,
+        }))
+}
+
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let source = Source::open(ctx, params)?;
-    if source.unfinished {
-        return Err(source.unfinished_error());
+    if let Some(error) = source.paused(ctx.env.home()) {
+        return Err(error);
     }
     Ok(serde_json::to_value(import::preview(
         &source.request(ctx),
@@ -182,24 +222,33 @@ struct ImportPlan {
     changes: Option<RepoChangeset>,
     head: String,
     state: RepoState,
-    /// Layout to record in `local.toml` once it exists; `None` when one is already selected.
-    layout: Option<String>,
-    /// Configuration root the import read: the only root its new layout may approve.
-    root: PathBuf,
+    /// The pending-import record: written before `main` moves (new import) or the one being
+    /// finished. Its `layout` is recorded in `local.toml`, its `root` is the only root the
+    /// layout may approve.
+    record: PendingImport,
 }
 
 pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let source = Source::open(ctx, params)?;
-    let layout = source.active.local.is_none().then(|| source.layout.clone());
-    if source.unfinished {
+    let expected = text(params, "preview").unwrap_or_default();
+    let agent = text(params, "agent").unwrap_or_default();
+    if let Pending::Resumable(record) = &source.pending {
+        // Only the request that started the interrupted import may finish it.
+        let same = record.agent == agent
+            && record.root == source.instance.home
+            && record.select == source.select
+            && record.preview == expected;
+        if !same {
+            return Err(interrupted(record, ctx.env.home()));
+        }
         let head = source.parent.clone().unwrap_or_default();
         return Ok(Prepared {
             binding: ConfirmationBinding::new(
                 "import.commit",
-                Vec::new(),
+                record.files.iter().map(|f| f.path.clone()).collect(),
                 head.clone(),
-                "finish",
-                digest_json(&("finish", &head, &layout))?,
+                expected,
+                digest_json(&("finish", &head, &record.root, &record.layout))?,
             ),
             effects: Effects::none(),
             summary: vec![format!("finish the import committed as {head}")],
@@ -207,12 +256,14 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 changes: None,
                 head,
                 state: source.active.state.clone(),
-                layout,
-                root: source.instance.home.clone(),
+                record: record.clone(),
             }),
         });
     }
-    let expected = text(params, "preview").unwrap_or_default();
+    if let Some(error) = source.paused(ctx.env.home()) {
+        return Err(error);
+    }
+    let layout = source.active.local.is_none().then(|| source.layout.clone());
     // A4 refuses a changed preview (`plan_changed`) and any effect (`blocked`), so what is
     // committed is plain text and needs no confirmation in batch 1.
     let changes = import::commit(&source.request(ctx), expected)?;
@@ -243,9 +294,16 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         summary,
         state: Box::new(ImportPlan {
             head: changes.parent.clone().unwrap_or_default(),
+            record: PendingImport::new(
+                &source.active.state,
+                &changes,
+                expected,
+                agent,
+                &source.instance.home,
+                source.select.as_deref(),
+                layout.as_deref(),
+            ),
             changes: Some(changes),
-            layout,
-            root: source.instance.home.clone(),
             state: source.active.state,
         }),
     })
@@ -268,8 +326,10 @@ fn at_stage(mut error: Error, stage: &str, commit: &str) -> Error {
     error
 }
 
-/// Approve the root the new layout's target resolves to (when it is the root the import read),
-/// then record the layout in `local.toml`. Validated on the isolated commit tree first.
+/// Approve the root the new layout's target resolves to, then record the layout in
+/// `local.toml`. Validated on the isolated commit tree first. The target must resolve to the
+/// root the import read; otherwise nothing is approved, `local.toml` is not written and the
+/// machine stays paused.
 fn finish_local(
     ctx: &Ctx,
     tx: &Tx,
@@ -282,16 +342,19 @@ fn finish_local(
     staging.validate_local(&tx.lock, commit, &text)?;
     let library = Library::open(&plan.state.repo)?;
     let target = single::resolve(&library, layout, ctx.env.home(), &Default::default())?;
-    if target.home == plan.root {
-        let mut landings = Landings::load(ctx.env, &plan.state)?;
-        landings.approve(Landing {
-            layout: target.layout,
-            id: target.id,
-            agent: target.agent,
-            home: target.home,
-        });
-        landings.save(ctx.env)?;
+    if target.home != plan.record.root {
+        return Err(Code::Blocked.err(
+            "the layout's target is not the configuration root this import read; local.toml is not written",
+        ));
     }
+    let mut landings = Landings::load(ctx.env, &plan.state)?;
+    landings.approve(Landing {
+        layout: target.layout,
+        id: target.id,
+        agent: target.agent,
+        home: target.home,
+    });
+    landings.save(ctx.env)?;
     write_private(ctx.env, &ctx.env.paths().local_toml(), &text)
 }
 
@@ -301,28 +364,44 @@ pub(super) fn commit_commit(
     prepared: Prepared,
     _: Option<Confirmation>,
 ) -> Result<Value> {
-    let plan: ImportPlan = downcast(prepared)?;
+    let mut plan: ImportPlan = downcast(prepared)?;
     let staging = trusted_staging(ctx.env, &plan.state);
+    let layout = plan.record.layout.clone();
     let commit = match &plan.changes {
         Some(changes) => {
             // The first local.toml is validated with the candidate tree before the commit.
-            let creates = plan
-                .layout
+            let creates = layout
                 .as_ref()
                 .map(|l| format!("layouts/{l}.toml"))
                 .filter(|path| changes.paths().any(|p| p == path));
-            let local = match (&plan.layout, creates) {
+            let local = match (&layout, creates) {
                 (Some(layout), Some(_)) => Some(local_toml(&plan.state, layout)?),
                 _ => None,
             };
-            staging.commit_with_local(&tx.lock, changes, local.as_deref())?
+            // The record exists before `main` can move, so an interrupted import is always
+            // recognisable, and only by the request that started it.
+            plan.record.save(ctx.env)?;
+            let commit = match staging.commit_with_local(&tx.lock, changes, local.as_deref()) {
+                Ok(commit) => commit,
+                Err(e) => {
+                    if staging.head()?.as_deref() == Some(plan.head.as_str()) {
+                        PendingImport::clear(ctx.env)?;
+                    }
+                    return Err(e);
+                }
+            };
+            plan.record.commit = Some(commit.clone());
+            plan.record
+                .save(ctx.env)
+                .map_err(|e| at_stage(e, "record", &commit))?;
+            commit
         }
         None => plan.head.clone(),
     };
     staging
         .checkout(&tx.lock, &plan.state.repo, &commit)
         .map_err(|e| at_stage(e, "checkout", &commit))?;
-    if let Some(layout) = &plan.layout {
+    if let Some(layout) = &layout {
         if staging
             .files(&commit)?
             .contains_key(&format!("layouts/{layout}.toml"))
@@ -331,12 +410,9 @@ pub(super) fn commit_commit(
                 .map_err(|e| at_stage(e, "local", &commit))?;
         }
     }
+    PendingImport::clear(ctx.env).map_err(|e| at_stage(e, "record", &commit))?;
     Ok(serde_json::to_value(ImportCommit {
         commit,
-        paths: plan
-            .changes
-            .iter()
-            .flat_map(|c| c.paths().map(str::to_owned))
-            .collect(),
+        paths: plan.record.files.iter().map(|f| f.path.clone()).collect(),
     })?)
 }
