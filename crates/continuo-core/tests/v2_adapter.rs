@@ -361,16 +361,15 @@ fn manifest_rejects_unknown_keys_transforms_and_behaviours() {
     }
     let blocked = [
         edit("api = 1", "api = 2"),
-        format!("{MINIMAL}\n[skills]\nwrites = [\"~/.lamp/skills\"]\n"),
-        format!("{MINIMAL}\n[mcp]\nfile = \"config.toml\"\n"),
-        format!("{MINIMAL}\n[[variants]]\nversion = \"<1\"\n"),
+        format!("{MINIMAL}\n[portable]\nkeys = [\"x\"]\n"),
         edit("[detect]\n", "[detect]\nbinary = \"lamp\"\n"),
         edit(
             "[detect]\n",
             "[detect]\nversion = [\"lamp\", \"--version\"]\n",
         ),
         edit("[detect]\n", "[detect]\nhome_env = \"LAMP_HOME\"\n"),
-        edit("marked_block", "toml_string_key"),
+        edit("marked_block", "plugin_bundle"),
+        edit("marked_block", "mdc_rule"),
     ];
     for text in &blocked {
         let e = manifest::load(text).unwrap_err();

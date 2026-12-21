@@ -7,8 +7,10 @@
 //! alone on their path; fragment ops (marked blocks, structured keys) with distinct locators
 //! are folded in plan order, and each leaves one `Fragment` ownership record.
 //!
-//! Batch 1: `marked` (A2). `StructKey` and `PluginBundle` need B3's transforms.
+//! Batch 1: `marked` (A2). Batch 2: `structured` and `mcp` (B3). `PluginBundle` is M3.
 pub mod marked;
+pub mod mcp;
+pub mod structured;
 
 use crate::{
     v2::contract::{
@@ -84,11 +86,34 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                 mode,
             })
         }
-        FileOp::StructKey { .. } => {
-            return Err(not_implemented("adapter::transforms struct_key", "B3"))
+        FileOp::StructKey {
+            format,
+            pointer,
+            value,
+            ..
+        } => {
+            let (text, mode) = match current {
+                None => (None, 0o644),
+                Some(NodeState::File { content, mode }) => (
+                    Some(std::str::from_utf8(content).map_err(|_| {
+                        Code::Blocked.err("structured key target is not UTF-8 text")
+                    })?),
+                    *mode,
+                ),
+                Some(_) => {
+                    return Err(Code::Blocked.err("structured key target is not a regular file"))
+                }
+            };
+            let Some(next) = structured::apply(*format, text, pointer, value.as_ref())? else {
+                return Ok(None);
+            };
+            Some(NodeState::File {
+                content: next.into_bytes(),
+                mode,
+            })
         }
         FileOp::PluginBundle { .. } => {
-            return Err(not_implemented("adapter::transforms plugin_bundle", "B3"))
+            return Err(not_implemented("adapter::transforms plugin_bundle", "M3"))
         }
     })
 }
@@ -104,9 +129,19 @@ pub fn fragment_sha256(op: &FileOp, after: Option<&NodeState>) -> Result<Option<
             }
             _ => None,
         },
-        FileOp::StructKey { .. } => {
-            return Err(not_implemented("adapter::transforms struct_key", "B3"))
-        }
+        FileOp::StructKey {
+            format, pointer, ..
+        } => match after {
+            Some(NodeState::File { content, .. }) => {
+                let text = std::str::from_utf8(content)
+                    .map_err(|_| Code::Blocked.err("structured key target is not UTF-8 text"))?;
+                match structured::extract(*format, text, pointer)? {
+                    Some(val) => Some(structured::canonical_digest(&val)?),
+                    None => None,
+                }
+            }
+            _ => None,
+        },
         _ => after.map(NodeState::sha256),
     })
 }
