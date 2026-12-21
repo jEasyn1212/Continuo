@@ -1,0 +1,449 @@
+//! Resolve one target from an approved library. No writes or adapter calls.
+//! Project mode checks inherited references but returns only project additions.
+use crate::{
+    format_v1::{is_id, Set, SkillMetadata},
+    v2::{
+        contract::{
+            redact, Budget, Code, EntryKind, FragmentSource, Layer, LoadMode, ResolvedMcp,
+            ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget, SkillFile,
+        },
+        library::Reviewed,
+    },
+    Result,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug)]
+pub struct Origin {
+    pub set: String,
+    pub source: FragmentSource,
+    pub required_by: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Composition {
+    pub target: ResolvedTarget,
+    /// Includes repeated references and dependencies, even when emitted only once.
+    pub origins: Vec<Origin>,
+    /// Project-relative globs to preserve or degrade to hints during rendering.
+    pub on_demand_paths: BTreeMap<String, Vec<String>>,
+    pub budget: Budget,
+}
+
+impl Composition {
+    pub fn sources<'a>(&'a self, kind: EntryKind, id: &'a str) -> impl Iterator<Item = &'a Origin> {
+        self.origins
+            .iter()
+            .filter(move |o| o.source.kind == kind && o.source.id == id)
+    }
+}
+
+/// Count Unicode scalar values, excluding note headers and manual bodies.
+/// The adapter can revise this estimate after choosing the native representation.
+pub fn budget(target: &ResolvedTarget) -> Budget {
+    let resident_chars = target
+        .always
+        .iter()
+        .map(|n| n.body.chars().count() as u64)
+        .sum::<u64>();
+    let index_chars = target
+        .on_demand
+        .iter()
+        .map(|n| format!("{}: {}\n", n.title, n.when).chars().count() as u64)
+        .sum::<u64>();
+    Budget {
+        resident_chars,
+        index_chars,
+        estimated_tokens: (resident_chars + index_chars).div_ceil(4),
+    }
+}
+
+/// B2 supplies an empty target with binding, persona and install mode resolved.
+/// With a project set, pass the project destination; inherited items are not emitted.
+pub fn resolve(
+    view: &Reviewed<'_>,
+    mut target: ResolvedTarget,
+    project: Option<&str>,
+    vars: &BTreeMap<String, String>,
+) -> Result<Composition> {
+    if !view.library().root().is_absolute() || !is_id(&target.agent) {
+        return Err(Code::InvalidFormat.err("invalid composition root or agent"));
+    }
+    if !target.always.is_empty()
+        || !target.on_demand.is_empty()
+        || !target.manual.is_empty()
+        || !target.skills.is_empty()
+        || !target.mcp.is_empty()
+    {
+        return Err(Code::Blocked.err("expected an empty target binding"));
+    }
+    let common = view.library().common();
+    if target.persona.as_deref() == Some(common) {
+        return Err(Code::InvalidFormat.err("common set cannot be a persona"));
+    }
+    let persona = target.persona.clone();
+    let mut state = State::default();
+    let mut on_demand_paths = BTreeMap::new();
+    for (layer, name) in [
+        (Layer::Common, Some(common)),
+        (Layer::Persona, persona.as_deref()),
+        (Layer::Project, project),
+    ] {
+        let Some(set_id) = name else {
+            continue;
+        };
+        if !is_id(set_id) {
+            return Err(Code::InvalidFormat.err("invalid set ID"));
+        }
+        let set: Set = view.parse(&format!("sets/{set_id}.toml"))?;
+        let scope = Scope {
+            layer,
+            set: set_id,
+            emit: project.is_none() || layer == Layer::Project,
+        };
+        for (id, mode, trigger) in set
+            .always
+            .iter()
+            .map(|id| (id, LoadMode::Always, None))
+            .chain(
+                set.on_demand
+                    .iter()
+                    .map(|d| (&d.note, LoadMode::OnDemand, d.when.clone())),
+            )
+            .chain(set.manual.iter().map(|id| (id, LoadMode::Manual, None)))
+        {
+            let (meta, body, sha256) = view.note(id)?;
+            let when = if mode == LoadMode::OnDemand {
+                Some(
+                    trigger
+                        .or(meta.description)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| Code::InvalidFormat.err("missing trigger"))?,
+                )
+            } else {
+                None
+            };
+            state
+                .origins
+                .push(scope.origin(EntryKind::Note, id, &sha256, None));
+            let reference = (mode, when.clone(), sha256.clone());
+            if let Some(old) = state.notes.get(id) {
+                if old != &reference {
+                    return Err(Code::Blocked.err("conflicting note mode or trigger"));
+                }
+                continue;
+            }
+            state.notes.insert(id.clone(), reference);
+            if !scope.emit {
+                continue;
+            }
+            if mode == LoadMode::OnDemand && !meta.paths.is_empty() {
+                on_demand_paths.insert(id.clone(), meta.paths);
+            }
+            let title = meta.title.unwrap_or_else(|| id.clone());
+            match mode {
+                LoadMode::Always => target.always.push(ResolvedNote {
+                    id: id.clone(),
+                    layer,
+                    title,
+                    body,
+                    sha256,
+                }),
+                LoadMode::Manual => target.manual.push(id.clone()),
+                LoadMode::OnDemand => target.on_demand.push(ResolvedOnDemand {
+                    id: id.clone(),
+                    layer,
+                    title,
+                    body,
+                    sha256,
+                    when: when.unwrap_or_default(),
+                    path: view.library().root().join(format!("notes/{id}.md")),
+                }),
+            }
+        }
+        for id in set.skills {
+            state.skill(view, &scope, &mut target, id)?;
+        }
+        for id in set.mcp {
+            state.connection(view, &scope, &mut target, &id, vars)?;
+        }
+    }
+    view.recheck()?;
+    Ok(Composition {
+        budget: budget(&target),
+        target,
+        origins: state.origins,
+        on_demand_paths,
+    })
+}
+
+struct Scope<'a> {
+    layer: Layer,
+    set: &'a str,
+    emit: bool,
+}
+impl Scope<'_> {
+    fn origin(
+        &self,
+        kind: EntryKind,
+        id: &str,
+        sha256: &str,
+        required_by: Option<String>,
+    ) -> Origin {
+        Origin {
+            set: self.set.into(),
+            source: FragmentSource {
+                kind,
+                id: id.into(),
+                layer: self.layer,
+                sha256: sha256.into(),
+            },
+            required_by,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    origins: Vec<Origin>,
+    notes: BTreeMap<String, (LoadMode, Option<String>, String)>,
+    // One approved tree, agent and install mode per resolution. An ID has
+    // exactly one variant here. Distinct IDs may still collide by native name.
+    installed: BTreeMap<String, String>,
+    names: BTreeMap<String, Vec<SkillFile>>,
+    connections: BTreeMap<String, Value>,
+    accounts: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl State {
+    fn skill(
+        &mut self,
+        view: &Reviewed<'_>,
+        scope: &Scope<'_>,
+        target: &mut ResolvedTarget,
+        id: String,
+    ) -> Result<()> {
+        enum Visit {
+            Enter(String, Option<String>),
+            Emit(String, String, String),
+        }
+        let mut stack = vec![Visit::Enter(id, None)];
+        let mut visiting = BTreeSet::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Visit::Enter(id, parent) => {
+                    if let Some(sha) = self.installed.get(&id) {
+                        self.origins
+                            .push(scope.origin(EntryKind::Skill, &id, sha, parent));
+                        continue;
+                    }
+                    if !visiting.insert(id.clone()) {
+                        return Err(Code::Blocked.err("cyclic skill dependency"));
+                    }
+                    let path = format!("skills.d/{id}.toml");
+                    let meta: SkillMetadata = if view.contains(&path) {
+                        view.parse(&path)?
+                    } else {
+                        SkillMetadata::default()
+                    };
+                    if meta.exclude.contains(&target.agent) {
+                        if parent.is_some() {
+                            return Err(Code::Blocked.err("required skill excluded for target"));
+                        }
+                        visiting.remove(&id);
+                        continue;
+                    }
+                    let variant = meta.variants.get(&target.agent);
+                    let root = if view.contains(&format!("vendor/{id}/lock.toml")) {
+                        format!(
+                            "vendor/{id}/{}",
+                            variant.map(String::as_str).unwrap_or("default")
+                        )
+                    } else if let Some(dir) = variant {
+                        format!("skills/{id}/{dir}")
+                    } else {
+                        format!("skills/{id}")
+                    };
+                    let sha = view.previous(EntryKind::Skill, &id)?;
+                    self.origins
+                        .push(scope.origin(EntryKind::Skill, &id, &sha, parent));
+                    stack.push(Visit::Emit(id.clone(), root, sha));
+                    for dep in meta.requires.into_iter().rev() {
+                        stack.push(Visit::Enter(dep, Some(id.clone())));
+                    }
+                }
+                Visit::Emit(id, root, sha256) => {
+                    visiting.remove(&id);
+                    let files = view.skill_files(&root)?;
+                    let name = view.skill_name(&root)?;
+                    if self.names.get(&name).is_some_and(|other| other != &files) {
+                        return Err(Code::Blocked.err("same skill name has different content"));
+                    }
+                    self.names.insert(name, files.clone());
+                    self.installed.insert(id.clone(), sha256.clone());
+                    if scope.emit {
+                        target.skills.push(ResolvedSkill {
+                            id,
+                            layer: scope.layer,
+                            source: view.library().root().join(&root),
+                            root,
+                            install: target.install,
+                            sha256,
+                            files,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn connection(
+        &mut self,
+        view: &Reviewed<'_>,
+        scope: &Scope<'_>,
+        target: &mut ResolvedTarget,
+        id: &str,
+        vars: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let path = format!("mcp/{id}.toml");
+        let mut fields: Value = view.parse(&path)?;
+        if fields
+            .pointer("/targets/exclude")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(&target.agent)))
+        {
+            return Ok(());
+        }
+        let object = fields
+            .as_object_mut()
+            .ok_or_else(|| Code::InvalidFormat.err("invalid connection"))?;
+        object.remove("targets");
+        object.remove("description");
+        if let Some(x) = object.get_mut("x").and_then(Value::as_object_mut) {
+            x.retain(|agent, _| agent == &target.agent);
+        }
+        let transport = object
+            .remove("transport")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .ok_or_else(|| Code::InvalidFormat.err("missing transport"))?;
+        for key in ["cwd", "command", "args", "env", "headers", "url"] {
+            if let Some(v) = object.get_mut(key) {
+                expand(v, vars)?;
+            }
+        }
+        let (service, accounts) = account_key(&transport, &fields)?;
+        if self
+            .accounts
+            .insert(service, accounts.clone())
+            .is_some_and(|old| old != accounts)
+        {
+            return Err(Code::Blocked.err("different credentials for the same service"));
+        }
+        let sha256 = view.previous(EntryKind::Mcp, id)?;
+        self.origins
+            .push(scope.origin(EntryKind::Mcp, id, &sha256, None));
+        if let Some(old) = self.connections.insert(id.into(), fields.clone()) {
+            if old != fields {
+                return Err(Code::Blocked.err("conflicting connection settings"));
+            }
+        } else if scope.emit {
+            target.mcp.push(ResolvedMcp {
+                id: id.into(),
+                layer: scope.layer,
+                transport,
+                fields,
+                sha256,
+            });
+        }
+        Ok(())
+    }
+}
+
+// Only expand pre-resolved, non-sensitive layout variables. Never evaluate
+// shell syntax, environment or secret references.
+fn expand(v: &mut Value, vars: &BTreeMap<String, String>) -> Result<()> {
+    match v {
+        Value::Array(values) => {
+            for item in values {
+                expand(item, vars)?;
+            }
+        }
+        Value::Object(fields) => {
+            for item in fields.values_mut() {
+                expand(item, vars)?;
+            }
+        }
+        Value::String(s) => {
+            let mut text = String::new();
+            let mut rest = s.as_str();
+            while let Some((prefix, tail)) = rest.split_once("${var:") {
+                let (name, suffix) = tail
+                    .split_once('}')
+                    .ok_or_else(|| Code::Blocked.err("invalid variable"))?;
+                let value = vars
+                    .get(name)
+                    .filter(|v| !v.is_empty() && !v.contains("${") && !v.contains(['\r', '\n']))
+                    .ok_or_else(|| Code::Blocked.err("missing or unresolved variable"))?;
+                text.push_str(prefix);
+                text.push_str(value);
+                rest = suffix;
+            }
+            text.push_str(rest);
+            if redact::suspect(text.as_bytes()).is_some() {
+                return Err(Code::Blocked.err("credential-like variable"));
+            }
+            *s = text;
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn account_key(transport: &str, fields: &Value) -> Result<(String, Vec<(String, String)>)> {
+    let mut accounts = Vec::new();
+    let mut collect = |key: String, value: &str| {
+        for part in value.split("${secret:").skip(1) {
+            if let Some((id, _)) = part.split_once('}') {
+                accounts.push((key.clone(), id.to_owned()));
+            }
+        }
+    };
+    let endpoint = if transport == "http" {
+        let invalid = || Code::Blocked.err("invalid service address");
+        let mut url =
+            url::Url::parse(fields["url"].as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        for (key, value) in url.query_pairs() {
+            collect(format!("query/{key}"), &value);
+        }
+        url.set_query(None);
+        url.to_string()
+    } else {
+        format!(
+            "stdio/{}/{}/{}",
+            fields["command"], fields["args"], fields["cwd"]
+        )
+    };
+    for key in ["headers", "env"] {
+        if let Some(values) = fields[key].as_object() {
+            for (name, value) in values {
+                let name = if key == "headers" {
+                    name.to_ascii_lowercase()
+                } else {
+                    name.clone()
+                };
+                collect(format!("{key}/{name}"), value.as_str().unwrap_or_default());
+            }
+        }
+    }
+    accounts.sort();
+    Ok((endpoint, accounts))
+}

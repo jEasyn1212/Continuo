@@ -1,16 +1,19 @@
-//! A1 · minimal library read and write over a format-1 tree (`docs/m1-interfaces.md` § A1).
+//! Library read and change planning over a format-1 tree (`docs/m1-interfaces.md` § A1).
 //!
 //! Reads come from a checked-out tree (the active worktree); writes are returned as
 //! `RepoFileChange`s for A5 to commit, never written into the active worktree directly.
 //! `materialize` writes a change set into a plain directory for tests and fresh trees.
 //! Reuse `crate::format_v1` for parsing and validation (A1 owns `format_v1/` in batch 1).
 use crate::{
-    format_v1::{self, Set},
-    v2::contract::{is_id, Code, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange},
+    format_v1::{self, Set, SkillMetadata, SnapshotFile, SnapshotVerifier},
+    v2::contract::{
+        is_id, redact, Code, EntryKind, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange,
+        SkillFile,
+    },
     Result,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -108,6 +111,30 @@ impl Library {
         Ok(change(path, before, set.canonical_toml()?))
     }
 
+    pub fn skill_metadata(&self, id: &str) -> Result<Option<SkillMetadata>> {
+        check_id(id)?;
+        let path = format!("skills.d/{id}.toml");
+        read_text(&self.root, &path)?
+            .map(|text| {
+                let meta: SkillMetadata = format_v1::parse(&path, &text)?;
+                meta.check_fields(&path)?;
+                Ok(meta)
+            })
+            .transpose()
+    }
+
+    /// Like put_set, this may be batched with creation of the referenced files.
+    pub fn put_skill_metadata(&self, id: &str, meta: &SkillMetadata) -> Result<RepoFileChange> {
+        check_id(id)?;
+        let path = format!("skills.d/{id}.toml");
+        meta.check_fields(&path)?;
+        if meta.requires.iter().any(|name| name == id) {
+            return Err(Code::InvalidFormat.err("skill requires itself"));
+        }
+        let before = entry(&self.root, &path)?;
+        Ok(change(path, before, meta.canonical_toml()?))
+    }
+
     /// Whole-tree format-1 validation (`format_v1::validate`).
     pub fn validate(&self) -> Result<()> {
         self.check_identity()?;
@@ -149,6 +176,10 @@ fn change(path: String, before: Option<RepoEntry>, text: impl Into<String>) -> R
 
 /// Current entry of a library file (bytes and executable bit), `None` when absent.
 fn entry(root: &Path, path: &str) -> Result<Option<RepoEntry>> {
+    Ok(read_blob(root, path)?.map(|blob| blob.entry()))
+}
+
+fn read_blob(root: &Path, path: &str) -> Result<Option<RepoBlob>> {
     let Some(file) = checked_file(root, path)? else {
         return Ok(None);
     };
@@ -163,7 +194,10 @@ fn entry(root: &Path, path: &str) -> Result<Option<RepoEntry>> {
     };
     #[cfg(not(unix))]
     let executable = false;
-    Ok(Some(RepoEntry::of(&fs::read(file)?, executable)))
+    Ok(Some(RepoBlob {
+        content: fs::read(file)?,
+        executable,
+    }))
 }
 
 // Both readers and materialize must refuse symlinks, including a dangling link
@@ -243,4 +277,530 @@ pub fn materialize(root: &Path, changes: &RepoChangeset) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Pinned to a host-provided approved inventory. Never derive this inventory
+/// from the active checkout. Recheck bytes again at use time.
+pub struct Reviewed<'a> {
+    library: &'a Library,
+    entries: &'a BTreeMap<String, RepoEntry>,
+    vendor: BTreeMap<String, SnapshotFile>,
+}
+
+impl Library {
+    pub fn reviewed<'a>(
+        &'a self,
+        entries: &'a BTreeMap<String, RepoEntry>,
+    ) -> Result<Reviewed<'a>> {
+        self.reviewed_with(entries, format_v1::SNAPSHOTS)
+    }
+
+    pub fn reviewed_with<'a>(
+        &'a self,
+        entries: &'a BTreeMap<String, RepoEntry>,
+        verifier: &dyn SnapshotVerifier,
+    ) -> Result<Reviewed<'a>> {
+        let mut reviewed = Reviewed {
+            library: self,
+            entries,
+            vendor: BTreeMap::new(),
+        };
+        reviewed.recheck()?;
+        self.check_identity()?;
+        let verified = format_v1::inspect(&self.root, None, verifier).map_err(|mut e| {
+            e.message = redact::redact(&e.message);
+            e
+        })?;
+        if !verified.paths.iter().eq(entries.keys()) {
+            return Err(Code::Blocked.err("library inventory differs from approved version"));
+        }
+        reviewed.vendor = verified.vendor;
+        Ok(reviewed)
+    }
+}
+
+impl Reviewed<'_> {
+    pub fn library(&self) -> &Library {
+        self.library
+    }
+
+    pub fn recheck(&self) -> Result<()> {
+        if !format_v1::inventory(&self.library.root)?
+            .iter()
+            .eq(self.entries.keys())
+        {
+            return Err(Code::ExternalChange.err("library inventory changed"));
+        }
+        self.check_bytes()
+    }
+
+    fn check_bytes(&self) -> Result<()> {
+        for (path, expected) in self.entries {
+            if entry(&self.library.root, path)?.as_ref() != Some(expected) {
+                return Err(Code::ExternalChange.err("library differs from approved version"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    fn read(&self, path: &str) -> Result<RepoBlob> {
+        let expected = self
+            .entries
+            .get(path)
+            .ok_or_else(|| Code::NotFound.err("missing library file"))?;
+        let changed = || Code::ExternalChange.err("library file changed");
+        let blob = read_blob(&self.library.root, path)?.ok_or_else(changed)?;
+        if blob.entry() != *expected {
+            return Err(changed());
+        }
+        Ok(blob)
+    }
+
+    fn text(&self, path: &str) -> Result<String> {
+        let bytes = self.read(path)?.content;
+        if redact::suspect(&bytes).is_some() {
+            return Err(Code::Blocked.err("credential-like content in library"));
+        }
+        String::from_utf8(bytes).map_err(|_| Code::InvalidFormat.err("invalid text"))
+    }
+
+    pub fn parse<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        format_v1::parse(path, &self.text(path)?)
+    }
+
+    pub fn note(&self, id: &str) -> Result<(format_v1::Note, String, String)> {
+        check_id(id)?;
+        let path = format!("notes/{id}.md");
+        if self.contains(&format!("{path}.age")) {
+            return Err(Code::Blocked.err("encrypted note requires an approved decrypted copy"));
+        }
+        let text = self.text(&path)?;
+        let (meta, body) = format_v1::split_note(&path, id, &text)?;
+        Ok((meta, body.to_owned(), self.entries[&path].sha256.clone()))
+    }
+
+    /// Local-only secrets have a virtual record; never read a keychain value.
+    pub fn previous_secret(&self, id: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        check_id(id)?;
+        if id == "recovery-key" {
+            return Err(Code::InvalidFormat.err("reserved secret ID"));
+        }
+        let path = format!("secrets/{id}.age");
+        let digest = if let Some(entry) = self.entries.get(&path) {
+            decode_digest(&entry.sha256)?
+        } else {
+            let manifest: toml::Table = self.parse("secrets/manifest.toml")?;
+            if !manifest
+                .get("local_only")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.iter().any(|n| n.as_str() == Some(id)))
+            {
+                return Err(Code::NotFound.err("missing secret"));
+            }
+            Sha256::digest(b"local_only").into()
+        };
+        Ok(logical_digest(BTreeMap::from([(
+            path.as_str(),
+            (false, digest),
+        )])))
+    }
+
+    /// Physical membership for rename/delete. Stored parts and locks move together.
+    fn paths(&self, kind: EntryKind, id: &str) -> Vec<&str> {
+        let stem = format!("{}/{id}", kind.dir());
+        let single = format!("{stem}.toml");
+        let note = format!("{stem}.md");
+        let encrypted = format!("{note}.age");
+        let package = format!("{stem}/");
+        let vendor = format!("vendor/{id}/");
+        let archive = format!("{stem}.tar.age");
+        let metadata = format!("skills.d/{id}.toml");
+        self.entries
+            .keys()
+            .map(String::as_str)
+            .filter(|&path| match kind {
+                EntryKind::Note => path == note || path == encrypted,
+                EntryKind::Skill => {
+                    path.starts_with(&package)
+                        || path.starts_with(&vendor)
+                        || path == archive
+                        || path == metadata
+                }
+                _ => path == single,
+            })
+            .collect()
+    }
+
+    /// Include the lock and skills.d, but never storage parts.
+    pub fn previous(&self, kind: EntryKind, id: &str) -> Result<String> {
+        check_id(id)?;
+        let mut records = BTreeMap::new();
+        for path in self.paths(kind, id) {
+            if path.starts_with("vendor/") && path != format!("vendor/{id}/lock.toml") {
+                continue;
+            }
+            let file = &self.entries[path];
+            records.insert(path, (file.executable, decode_digest(&file.sha256)?));
+        }
+        if kind == EntryKind::Skill {
+            let prefix = format!("vendor/{id}/");
+            for (path, file) in &self.vendor {
+                if path.starts_with(&prefix) {
+                    records.insert(path, (file.executable, file.sha256));
+                }
+            }
+        }
+        if records.is_empty() {
+            return Err(Code::NotFound.err("missing library entry"));
+        }
+        Ok(logical_digest(records))
+    }
+
+    pub fn skill_files(&self, root: &str) -> Result<Vec<SkillFile>> {
+        let prefix = format!("{root}/");
+        let mut files = Vec::new();
+        if root.starts_with("vendor/") {
+            for (path, file) in &self.vendor {
+                if let Some(relative) = path.strip_prefix(&prefix) {
+                    let Some(entry) = self.entries.get(path) else {
+                        return Err(Code::Blocked
+                            .err("chunked skill requires a verified reconstructed copy"));
+                    };
+                    if decode_digest(&entry.sha256)? != file.sha256
+                        || entry.executable != file.executable
+                    {
+                        return Err(Code::Blocked.err("snapshot differs from verified copy"));
+                    }
+                    files.push(SkillFile {
+                        path: relative.into(),
+                        len: file.len,
+                        sha256: entry.sha256.clone(),
+                        executable: file.executable,
+                    });
+                }
+            }
+        } else {
+            for (path, entry) in self.entries {
+                if let Some(relative) = path.strip_prefix(&prefix) {
+                    let len = self.read(path)?.content.len() as u64;
+                    files.push(SkillFile {
+                        path: relative.into(),
+                        len,
+                        sha256: entry.sha256.clone(),
+                        executable: entry.executable,
+                    });
+                }
+            }
+        }
+        if !files.iter().any(|f| f.path == "SKILL.md") {
+            return Err(Code::Blocked.err("missing applicable skill variant"));
+        }
+        Ok(files)
+    }
+
+    pub fn skill_name(&self, root: &str) -> Result<String> {
+        let text = self.text(&format!("{root}/SKILL.md"))?;
+        let mut lines = text.lines();
+        let malformed = || Code::InvalidFormat.err("invalid SKILL.md frontmatter");
+        if lines.next() != Some("---") {
+            return Err(malformed());
+        }
+        let mut header = String::new();
+        for line in lines {
+            if line == "---" {
+                let fields: serde_yaml::Mapping =
+                    serde_yaml::from_str(&header).map_err(|_| malformed())?;
+                let field = |key: &str| {
+                    fields
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(malformed)
+                };
+                field("description")?;
+                return Ok(field("name")?.to_owned());
+            }
+            header.push_str(line);
+            header.push('\n');
+        }
+        Err(malformed())
+    }
+}
+
+fn decode_digest(hex: &str) -> Result<[u8; 32]> {
+    if !crate::v2::contract::is_sha256(hex) {
+        return Err(Code::InvalidFormat.err("invalid digest"));
+    }
+    let mut out = [0; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| Code::InvalidFormat.err("invalid digest"))?;
+    }
+    Ok(out)
+}
+
+/// Format v1 §7. Keys are repository-relative logical paths in UTF-8 order.
+pub fn logical_digest(records: BTreeMap<&str, (bool, [u8; 32])>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (path, (executable, digest)) in records {
+        hash.update(path.as_bytes());
+        hash.update([0, u8::from(executable)]);
+        hash.update(digest);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+impl Reviewed<'_> {
+    /// Return a single plan for A5. The service supplies the approved parent,
+    /// authorizes the resulting effects and re-plans under the transaction lock.
+    pub fn rename_id(
+        &self,
+        parent: &str,
+        kind: EntryKind,
+        id: &str,
+        new_id: &str,
+    ) -> Result<RepoChangeset> {
+        check_id(new_id)?;
+        if !self.paths(kind, new_id).is_empty()
+            || self.contains(&format!("deleted/{}/{new_id}.toml", kind.dir()))
+        {
+            return Err(Code::AlreadyExists.err("destination ID already used or deleted"));
+        }
+        self.edit(parent, kind, id, Some(new_id))
+    }
+
+    pub fn delete(
+        &self,
+        parent: &str,
+        kind: EntryKind,
+        id: &str,
+        expected: &str,
+    ) -> Result<RepoChangeset> {
+        if self.previous(kind, id)? != expected {
+            return Err(Code::PlanChanged.err("entry changed since preview"));
+        }
+        self.edit(parent, kind, id, None)
+    }
+
+    fn move_file(&self, kind: EntryKind, id: &str, path: &str, to: &str) -> Result<RepoFileChange> {
+        let (root, tail) = path
+            .split_once('/')
+            .ok_or_else(|| Code::InvalidFormat.err("invalid entry path"))?;
+        let suffix = tail
+            .strip_prefix(id)
+            .ok_or_else(|| Code::InvalidFormat.err("wrong entry ID"))?;
+        let mut blob = self.read(path)?;
+        if kind == EntryKind::Note {
+            let text = self.text(path)?;
+            let (mut header, body) = format_v1::split_note(path, id, &text)?;
+            if header.name.is_some() {
+                header.name = Some(to.into());
+                let yaml = serde_yaml::to_string(&header)
+                    .map_err(|_| Code::InvalidFormat.err("invalid note header"))?;
+                blob = RepoBlob::text(format!("---\n{yaml}---\n{body}"));
+            }
+        } else if root == "vendor" && suffix == "/lock.toml" {
+            let mut lock: toml::Table = self.parse(path)?;
+            let snapshots = lock
+                .get_mut("snapshot")
+                .and_then(|v| v.as_array_mut())
+                .ok_or_else(|| Code::InvalidFormat.err("invalid lock"))?;
+            for item in snapshots {
+                let variant = item
+                    .get("variant")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| is_id(s))
+                    .ok_or_else(|| Code::InvalidFormat.err("invalid snapshot"))?;
+                let new_root = format!("vendor/{to}/{variant}");
+                item["id"] = to.into();
+                item["root"] = new_root.into();
+            }
+            blob = RepoBlob::text(encode_table(&lock)?);
+        }
+        Ok(RepoFileChange {
+            path: format!("{root}/{to}{suffix}"),
+            before: None,
+            after: Some(blob),
+        })
+    }
+
+    fn edit(
+        &self,
+        parent: &str,
+        kind: EntryKind,
+        id: &str,
+        new: Option<&str>,
+    ) -> Result<RepoChangeset> {
+        let previous = self.previous(kind, id)?;
+        self.recheck()?;
+        let dir = kind.dir();
+        let owned: BTreeSet<_> = self.paths(kind, id).into_iter().collect();
+        let mut changes = Vec::new();
+        for path in &owned {
+            if *path == format!("notes/{id}.md.age") || *path == format!("skills/{id}.tar.age") {
+                return Err(Code::Blocked.err("ciphertext edits require the secrets transaction"));
+            }
+            changes.push(RepoFileChange {
+                path: path.to_string(),
+                before: Some(self.entries[*path].clone()),
+                after: None,
+            });
+            if let Some(to) = new {
+                changes.push(self.move_file(kind, id, path, to)?);
+            }
+        }
+        for path in self.entries.keys() {
+            if owned.contains(&path.as_str()) {
+                continue;
+            }
+            let edited = if path.starts_with("sets/")
+                && matches!(kind, EntryKind::Note | EntryKind::Skill | EntryKind::Mcp)
+            {
+                let mut set: Set = self.parse(path)?;
+                let initial = set.clone();
+                match kind {
+                    EntryKind::Note => {
+                        rewrite_ids(&mut set.always, id, new);
+                        rewrite_ids(&mut set.manual, id, new);
+                        set.on_demand.retain_mut(|d| rewrite(&mut d.note, id, new));
+                    }
+                    EntryKind::Skill => rewrite_ids(&mut set.skills, id, new),
+                    EntryKind::Mcp => rewrite_ids(&mut set.mcp, id, new),
+                    _ => continue,
+                }
+                (set != initial).then(|| set.canonical_toml()).transpose()?
+            } else if kind == EntryKind::Skill && path.starts_with("skills.d/") {
+                let mut meta: SkillMetadata = self.parse(path)?;
+                if meta.requires.iter().any(|r| r == id) {
+                    if new.is_none() {
+                        return Err(Code::Blocked.err("skill still required by another skill"));
+                    }
+                    rewrite_ids(&mut meta.requires, id, new);
+                    Some(meta.canonical_toml()?)
+                } else {
+                    None
+                }
+            } else if kind == EntryKind::Set
+                && path == "continuo.toml"
+                && id == self.library.common()
+            {
+                let to = new.ok_or_else(|| Code::Blocked.err("cannot remove common set"))?;
+                let mut header: toml::Table = self.parse(path)?;
+                header.insert("common".into(), to.into());
+                Some(encode_table(&header)?)
+            } else if kind == EntryKind::Set && path.starts_with("layouts/") {
+                rewrite_layout(self.parse(path)?, id, new)?
+            } else if kind == EntryKind::Skill && path.starts_with("mcp/") {
+                let mut mcp: toml::Table = self.parse(path)?;
+                let mut changed = false;
+                for (key, value) in &mut mcp {
+                    if matches!(key.as_str(), "command" | "cwd" | "args" | "env" | "x") {
+                        changed |= rewrite_skill_dir(value, id, new)?;
+                    }
+                }
+                changed.then(|| encode_table(&mcp)).transpose()?
+            } else {
+                None
+            };
+            if let Some(text) = edited {
+                changes.push(change(path.clone(), Some(self.entries[path].clone()), text));
+            }
+        }
+        changes.push(change(
+            format!("deleted/{dir}/{id}.toml"),
+            None,
+            format!("id = \"{id}\"\nprevious = \"{previous}\"\n"),
+        ));
+        let action = if new.is_some() { "rename" } else { "delete" };
+        Ok(RepoChangeset {
+            message: format!("library: {action} {dir}/{id}"),
+            parent: Some(parent.to_owned()),
+            changes,
+        })
+    }
+}
+
+fn rewrite_layout(mut layout: toml::Table, id: &str, new: Option<&str>) -> Result<Option<String>> {
+    let mut changed = false;
+    let mut update = |value: &mut toml::Value| -> Result<()> {
+        if value.as_str() == Some(id) {
+            *value = new
+                .ok_or_else(|| Code::Blocked.err("persona still selected by layout"))?
+                .into();
+            changed = true;
+        }
+        Ok(())
+    };
+    for target in layout
+        .get_mut("targets")
+        .and_then(|v| v.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(value) = target.get_mut("set") {
+            update(value)?;
+        }
+        if let Some(profiles) = target
+            .get_mut("native_profiles")
+            .and_then(|v| v.as_table_mut())
+        {
+            for (_, value) in profiles {
+                update(value)?;
+            }
+        }
+    }
+    changed.then(|| encode_table(&layout)).transpose()
+}
+
+fn encode_table(table: &toml::Table) -> Result<String> {
+    toml_edit::ser::to_string(table).map_err(|_| Code::InvalidFormat.err("invalid structured file"))
+}
+
+fn rewrite(value: &mut String, id: &str, new: Option<&str>) -> bool {
+    if value != id {
+        return true;
+    }
+    if let Some(to) = new {
+        *value = to.to_owned();
+        true
+    } else {
+        false
+    }
+}
+
+fn rewrite_ids(values: &mut Vec<String>, id: &str, new: Option<&str>) {
+    values.retain_mut(|v| rewrite(v, id, new));
+}
+
+fn rewrite_skill_dir(value: &mut toml::Value, id: &str, new: Option<&str>) -> Result<bool> {
+    let mut changed = false;
+    match value {
+        toml::Value::String(s) => {
+            let token = format!("${{skill_dir:{id}}}");
+            if s.contains(&token) {
+                let to =
+                    new.ok_or_else(|| Code::Blocked.err("skill still used by a connection"))?;
+                *s = s.replace(&token, &format!("${{skill_dir:{to}}}"));
+                changed = true;
+            }
+        }
+        toml::Value::Array(a) => {
+            for v in a {
+                changed |= rewrite_skill_dir(v, id, new)?;
+            }
+        }
+        toml::Value::Table(t) => {
+            for (_, v) in t {
+                changed |= rewrite_skill_dir(v, id, new)?;
+            }
+        }
+        _ => (),
+    }
+    Ok(changed)
 }

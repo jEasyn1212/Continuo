@@ -1,9 +1,17 @@
-//! A1 · single-target layout (`docs/m1-interfaces.md` § A1).
+//! Layouts. A1 wrote the single-target part (`docs/m1-interfaces.md` § A1); B2 added the
+//! full layout and the machine's own choices next to it.
 //!
-//! Generates a layout with one `[[targets]]` binding and expands it with the common set into one
-//! `ResolvedTarget` for A2 (render), A4 (import) and A6 (plan/apply). Anything beyond batch 1 is
-//! refused, not guessed: a missing entry, a wrong repository, several targets, `native_profiles`,
-//! a persona set, skills, MCP or encrypted notes → `blocked` or `invalid_format_v1`.
+//! * `generate` and `resolve` (A1, unchanged): one `[[targets]]` binding plus the common set,
+//!   refusing everything beyond batch 1. `service/` still calls them until D1 switches over.
+//! * [`local`]: what `local.toml` chooses (layout, variables, disabled targets, persona and
+//!   install overrides) and the comment-preserving edit that selects another layout.
+//! * [`expand`]: every binding of the selected layout into its landings, with the three cases a
+//!   machine meets: priorities, missing variables, a layout that was deleted.
+//! * [`switch`]: preview of switching layouts (added, kept, removed) and the rule that a
+//!   resource is only cleaned up when its last reader leaves.
+//!
+//! The submodules live below `single/` because `layout/mod.rs` belongs to the integrator; they
+//! can move up one level when it is convenient.
 use crate::{
     format_v1::{self, Install},
     v2::{
@@ -18,6 +26,20 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+};
+
+pub mod expand;
+pub mod local;
+pub mod switch;
+
+pub use expand::{
+    expand, expand_layout, increment, list, Expansion, Landing, LayoutState, LayoutSummary, Notice,
+    Role, Rules, Status,
+};
+pub use local::{select_in_local, Selection};
+pub use switch::{
+    can_release, preview_switch, retire, select, Fate, Kept, Paused, Retire, SwitchPreview,
+    TargetRef,
 };
 
 /// The one binding of a generated layout.
@@ -140,12 +162,12 @@ pub fn resolve(
     })
 }
 
-fn variable(name: &str) -> bool {
+pub(crate) fn variable(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-fn var_name(token: &str) -> Option<&str> {
+pub(crate) fn var_name(token: &str) -> Option<&str> {
     token
         .strip_prefix("${var:")?
         .strip_suffix('}')
@@ -166,17 +188,39 @@ fn check_portable(path: &str, allow_home: bool) -> Result<()> {
     Ok(())
 }
 
+/// Why a path could not be expanded. A variable without a value is not an error of the
+/// layout: the target is "to set up" on this machine and nothing is written for it.
+pub(crate) enum Fail {
+    Missing(String),
+    Other(crate::Error),
+}
+
 fn expand_home(
     path: &str,
     home: &Path,
     defaults: BTreeMap<String, String>,
     overrides: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
-    check_portable(path, true)?;
+    expand_path(path, home, &defaults, overrides, true).map_err(|fail| match fail {
+        Fail::Missing(_) => Code::Blocked.err("missing layout variable"),
+        Fail::Other(err) => err,
+    })
+}
+
+/// `absolute` is false only when a variable's own value is read: that value may be plain text.
+pub(crate) fn expand_path(
+    path: &str,
+    home: &Path,
+    defaults: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+    absolute: bool,
+) -> std::result::Result<PathBuf, Fail> {
+    let other = Fail::Other;
+    check_portable(path, true).map_err(other)?;
     if defaults.iter().any(|(name, value)| {
         !variable(name) || value.starts_with('/') || value.contains("${secret:")
     }) {
-        return Err(Code::InvalidFormat.err("invalid layout variables"));
+        return Err(other(Code::InvalidFormat.err("invalid layout variables")));
     }
     // Each frame is one variable being expanded. Only references still on the
     // stack form a cycle. The same value can be reused in other components.
@@ -189,13 +233,13 @@ fn expand_home(
         };
         if let Some(name) = var_name(part) {
             if stack.iter().any(|(key, _)| *key == Some(name)) {
-                return Err(Code::Blocked.err("cyclic layout variables"));
+                return Err(other(Code::Blocked.err("cyclic layout variables")));
             }
             let value = overrides
                 .get(name)
                 .or_else(|| defaults.get(name))
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| Code::Blocked.err("missing layout variable"))?;
+                .ok_or_else(|| Fail::Missing(name.to_owned()))?;
             stack.push((Some(name), value.split('/')));
             continue;
         }
@@ -203,18 +247,22 @@ fn expand_home(
         match part {
             "~" | "${home}" if first => resolved.push(home),
             "" if first => resolved.push("/"), // absolute local override
-            "" | "." | ".." => return Err(Code::OutOfScope.err("invalid path component")),
+            "" | "." | ".." => return Err(other(Code::OutOfScope.err("invalid path component"))),
             _ if part.contains("${") || part.contains(['\\', '\0', '\n', '\r', ':']) => {
-                return Err(Code::OutOfScope.err("invalid target home"))
+                return Err(other(Code::OutOfScope.err("invalid target home")))
             }
             _ => resolved.push(part),
         }
         if resolved.as_os_str().len() > 65_536 {
-            return Err(Code::TooLarge.err("expanded configuration path is too long"));
+            return Err(other(
+                Code::TooLarge.err("expanded configuration path is too long"),
+            ));
         }
     }
-    if !resolved.is_absolute() {
-        return Err(Code::OutOfScope.err("target home must expand to an absolute path"));
+    if absolute && !resolved.is_absolute() {
+        return Err(other(
+            Code::OutOfScope.err("target home must expand to an absolute path"),
+        ));
     }
     Ok(resolved)
 }
