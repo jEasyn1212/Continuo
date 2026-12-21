@@ -1,7 +1,9 @@
-//! Cross-file checks for the sample's unchunked snapshots, secrets and MCP.
+//! Cross-file checks for skill packages, snapshots, secrets and MCP.
 use super::{id, invalid, Map, Names, Result, SkillMetadata, Tree};
+use super::{SnapshotFile, SnapshotVerifier};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,78 +52,102 @@ fn check_binaries(tree: &Tree, root: &str, approved: &Map<String>) -> Result<()>
     Ok(())
 }
 
-fn check_vendor(tree: &Tree, skills: &mut Names) -> Result<()> {
-    let mut remaining: Names = tree
-        .paths
-        .iter()
-        .filter(|p| p.starts_with("vendor/"))
-        .cloned()
-        .collect();
-    for lock in tree.paths.iter().filter(|p| {
-        p.starts_with("vendor/") && p.ends_with("/lock.toml") && p.matches('/').count() == 2
-    }) {
-        let skill = lock.split('/').nth(1).unwrap_or_default();
-        let snapshots = tree.toml::<Lock>(lock)?.snapshot;
-        if !id(skill) || snapshots.is_empty() || !skills.insert(skill.to_owned()) {
-            return Err(invalid(lock, "invalid, empty or duplicate vendor skill"));
+/// M0 implementation. Unknown lock fields (including chunks) fail closed.
+pub struct UnchunkedSnapshots;
+
+impl SnapshotVerifier for UnchunkedSnapshots {
+    fn verify(&self, root: &Path, paths: &Names) -> Result<Map<SnapshotFile>> {
+        let tree = &Tree {
+            root,
+            paths: paths.clone(),
+        };
+        let mut files = Map::new();
+        let mut remaining: Names = tree
+            .paths
+            .iter()
+            .filter(|p| p.starts_with("vendor/"))
+            .cloned()
+            .collect();
+        for lock in tree.paths.iter().filter(|p| {
+            p.starts_with("vendor/") && p.ends_with("/lock.toml") && p.matches('/').count() == 2
+        }) {
+            let skill = lock.split('/').nth(1).unwrap_or_default();
+            let snapshots = tree.toml::<Lock>(lock)?.snapshot;
+            if !id(skill) || snapshots.is_empty() {
+                return Err(invalid(lock, "invalid, empty or duplicate vendor skill"));
+            }
+            remaining.remove(lock);
+            for s in snapshots {
+                if s.id != skill
+                    || !id(&s.variant)
+                    || !matches!(s.commit.len(), 40 | 64)
+                    || !s
+                        .commit
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    || !git_remote(&s.repo)
+                    || (s.subdir != "." && !relative(&s.subdir))
+                    || s.license.trim().is_empty()
+                    || s.root != format!("vendor/{}/{}", s.id, s.variant)
+                {
+                    return Err(invalid(lock, "invalid snapshot"));
+                }
+                let prefix = format!("{}/", s.root);
+                if !remaining.contains(&format!("{prefix}SKILL.md")) {
+                    return Err(invalid(
+                        lock,
+                        format!("duplicate or missing {prefix}SKILL.md"),
+                    ));
+                }
+                check_binaries(tree, &s.root, &s.binary_sha256)?;
+                let mut hash = Sha256::new();
+                for path in tree.paths.iter().filter(|p| p.starts_with(&prefix)) {
+                    remaining.remove(path);
+                    #[cfg(unix)]
+                    let executable = {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::metadata(tree.root.join(path))?
+                            .permissions()
+                            .mode()
+                            & 0o111
+                            != 0
+                    };
+                    #[cfg(not(unix))]
+                    let executable = false;
+                    hash.update(&path.as_bytes()[prefix.len()..]);
+                    hash.update([0, u8::from(executable)]);
+                    let bytes = tree.read(path)?;
+                    let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                    hash.update(sha256);
+                    files.insert(
+                        path.clone(),
+                        SnapshotFile {
+                            sha256,
+                            executable,
+                            len: bytes.len() as u64,
+                        },
+                    );
+                }
+                if format!("{:x}", hash.finalize()) != s.sha256 {
+                    return Err(invalid(
+                        lock,
+                        format!("{} snapshot digest mismatch", s.root),
+                    ));
+                }
+            }
         }
-        remaining.remove(lock);
-        for s in snapshots {
-            if s.id != skill
-                || !id(&s.variant)
-                || !matches!(s.commit.len(), 40 | 64)
-                || !s
-                    .commit
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                || !git_remote(&s.repo)
-                || s.subdir.is_empty()
-                || s.license.trim().is_empty()
-                || s.root != format!("vendor/{}/{}", s.id, s.variant)
-            {
-                return Err(invalid(lock, format!("invalid snapshot {}", s.id)));
-            }
-            let prefix = format!("{}/", s.root);
-            if !remaining.contains(&format!("{prefix}SKILL.md")) {
-                return Err(invalid(
-                    lock,
-                    format!("duplicate or missing {prefix}SKILL.md"),
-                ));
-            }
-            check_binaries(tree, &s.root, &s.binary_sha256)?;
-            let mut hash = Sha256::new();
-            for path in tree.paths.iter().filter(|p| p.starts_with(&prefix)) {
-                remaining.remove(path);
-                #[cfg(unix)]
-                let executable = {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::metadata(tree.root.join(path))?
-                        .permissions()
-                        .mode()
-                        & 0o111
-                        != 0
-                };
-                #[cfg(not(unix))]
-                let executable = false;
-                hash.update(&path.as_bytes()[prefix.len()..]);
-                hash.update([0, u8::from(executable)]);
-                hash.update(Sha256::digest(tree.read(path)?));
-            }
-            if format!("{:x}", hash.finalize()) != s.sha256 {
-                return Err(invalid(
-                    lock,
-                    format!("{} snapshot digest mismatch", s.root),
-                ));
-            }
+        if let Some(path) = remaining.first() {
+            return Err(invalid(
+                path,
+                "missing matching vendor/<id>/lock.toml entry",
+            ));
         }
+        Ok(files)
     }
-    if let Some(path) = remaining.first() {
-        return Err(invalid(
-            path,
-            "missing matching vendor/<id>/lock.toml entry",
-        ));
-    }
-    Ok(())
+}
+
+fn relative(path: &str) -> bool {
+    !path.contains([':', '\\', '\0']) && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
 }
 
 #[derive(Deserialize)]
@@ -277,6 +303,55 @@ fn valid_query(url: &url::Url, secrets: &Names) -> bool {
 }
 
 fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
+    if mcp.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "description"
+                | "transport"
+                | "url"
+                | "headers"
+                | "command"
+                | "args"
+                | "env"
+                | "cwd"
+                | "targets"
+                | "x"
+        )
+    }) {
+        return Err(invalid(path, "unknown MCP field"));
+    }
+    if let Some(targets) = mcp.get("targets") {
+        let fields = targets
+            .as_table()
+            .ok_or_else(|| invalid(path, "invalid targets"))?;
+        if fields.keys().any(|k| k != "exclude")
+            || fields.get("exclude").is_some_and(|v| {
+                v.as_array()
+                    .is_none_or(|a| a.iter().any(|v| !v.as_str().is_some_and(id)))
+            })
+        {
+            return Err(invalid(path, "invalid targets.exclude"));
+        }
+    }
+    if mcp.get("x").is_some_and(|v| {
+        v.as_table()
+            .is_none_or(|t| t.iter().any(|(k, v)| !id(k) || !v.is_table()))
+    }) {
+        return Err(invalid(path, "invalid MCP extension namespace"));
+    }
+    if mcp.get("args").is_some_and(|v| {
+        v.as_array().is_none_or(|a| {
+            a.iter()
+                .any(|v| v.as_str().is_none_or(|s| s.contains("${secret:")))
+        })
+    }) || ["command", "cwd"].iter().any(|k| {
+        mcp.get(*k).is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s.contains("${secret:") || s.contains(['\r', '\n']))
+        })
+    }) {
+        return Err(invalid(path, "invalid command, args or cwd"));
+    }
     let url = mcp
         .get("url")
         .and_then(|s| s.as_str())
@@ -315,10 +390,18 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
         let Some(values) = mcp.get(field) else {
             continue;
         };
+        let mut headers = Names::new();
         for (key, value) in values.as_table().ok_or_else(|| invalid(path, field))? {
             let raw = value
                 .as_str()
                 .ok_or_else(|| invalid(path, "expected string value"))?;
+            if field == "headers"
+                && (raw.contains(['\r', '\n'])
+                    || key.contains(['\r', '\n'])
+                    || !headers.insert(key.to_ascii_lowercase()))
+            {
+                return Err(invalid(path, "duplicate or invalid header"));
+            }
             let value = raw.strip_prefix("Bearer ").unwrap_or(raw);
             if sensitive(key)
                 && !value
@@ -326,14 +409,19 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
                     .and_then(|v| v.strip_suffix('}'))
                     .is_some_and(id)
             {
-                return Err(invalid(path, format!("{key} requires a secret reference")));
+                let hint = if key.eq_ignore_ascii_case("Authorization") {
+                    "Authorization"
+                } else {
+                    "sensitive field"
+                };
+                return Err(invalid(path, format!("{hint} requires a secret reference")));
             }
             for part in raw.split("${secret:").skip(1) {
                 let (name, _) = part
                     .split_once('}')
                     .ok_or_else(|| invalid(path, "unclosed secret reference"))?;
                 if !secrets.contains(name) {
-                    return Err(invalid(path, format!("unknown secret {name}")));
+                    return Err(invalid(path, "unknown secret reference"));
                 }
             }
         }
@@ -341,7 +429,12 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check(tree: &Tree, skills: &mut Names, connections: &Names) -> Result<()> {
+pub(super) fn check(
+    tree: &Tree,
+    skills: &mut Names,
+    connections: &Names,
+    verifier: &dyn SnapshotVerifier,
+) -> Result<(Map<SnapshotFile>, Names)> {
     let needs_attrs = tree.paths.contains(".gitattributes")
         || tree
             .paths
@@ -353,7 +446,46 @@ pub(super) fn check(tree: &Tree, skills: &mut Names, connections: &Names) -> Res
             "expected fixed format 1 attributes",
         ));
     }
-    check_vendor(tree, skills)?;
+    let paths: Names = tree
+        .paths
+        .iter()
+        .filter(|p| p.starts_with("vendor/"))
+        .cloned()
+        .collect();
+    let vendor = verifier.verify(tree.root, &paths)?;
+    let mut third_party = Names::new();
+    for path in &paths {
+        let mut parts = path.split('/');
+        let Some(name) = parts.nth(1).filter(|n| id(n)) else {
+            return Err(invalid(path, "invalid vendor skill"));
+        };
+        if !tree.paths.contains(&format!("vendor/{name}/lock.toml")) {
+            return Err(invalid(path, "missing vendor lock"));
+        }
+        if third_party.insert(name.to_owned()) && !skills.insert(name.to_owned()) {
+            return Err(invalid(path, "duplicate vendor skill"));
+        }
+    }
+    let mut verified = Names::new();
+    for path in vendor.keys() {
+        let mut parts = path.splitn(4, '/');
+        let (Some("vendor"), Some(name), Some(variant), Some(file)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid("vendor", "invalid logical file"));
+        };
+        if !third_party.contains(name)
+            || !id(variant)
+            || !relative(file)
+            || !vendor.contains_key(&format!("vendor/{name}/{variant}/SKILL.md"))
+        {
+            return Err(invalid("vendor", "invalid verified snapshot"));
+        }
+        verified.insert(name.to_owned());
+    }
+    if verified != third_party {
+        return Err(invalid("vendor", "missing verified snapshot"));
+    }
     for skill in skills.iter() {
         let root = format!("skills/{skill}");
         if tree.paths.contains(&format!("{root}/SKILL.md"))
@@ -378,6 +510,22 @@ pub(super) fn check(tree: &Tree, skills: &mut Names, connections: &Names) -> Res
                 format!("missing skill or invalid requires for {name}"),
             ));
         }
+        meta.check_fields(path)?;
+        for variant in meta.variants.values() {
+            if third_party.contains(name) {
+                if !id(variant)
+                    || !vendor.contains_key(&format!("vendor/{name}/{variant}/SKILL.md"))
+                {
+                    return Err(invalid(path, "missing locked variant"));
+                }
+            } else if !tree.paths.contains(&format!("skills/{name}.tar.age"))
+                && !tree
+                    .paths
+                    .contains(&format!("skills/{name}/{variant}/SKILL.md"))
+            {
+                return Err(invalid(path, "missing variant SKILL.md"));
+            }
+        }
         check_binaries(tree, &format!("skills/{name}"), &meta.binary_sha256)?;
     }
     let names = secrets(tree)?;
@@ -385,5 +533,25 @@ pub(super) fn check(tree: &Tree, skills: &mut Names, connections: &Names) -> Res
         let path = format!("mcp/{name}.toml");
         check_mcp(&path, tree.toml(&path)?, &names)?;
     }
-    Ok(())
+    Ok((vendor, names))
+}
+
+impl SkillMetadata {
+    pub(crate) fn check_fields(&self, path: &str) -> Result<()> {
+        if self
+            .requires
+            .iter()
+            .chain(&self.exclude)
+            .chain(self.variants.keys())
+            .any(|v| !id(v))
+            || self.variants.values().any(|v| !relative(v))
+            || self
+                .binary_sha256
+                .iter()
+                .any(|(p, d)| !relative(p) || !hex_digest(d))
+        {
+            return Err(invalid(path, "invalid skill metadata"));
+        }
+        Ok(())
+    }
 }
