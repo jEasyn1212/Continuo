@@ -1,0 +1,351 @@
+//! B3 · adapter host: manifest registry, hash-pinned trust, missing-plugin / unknown-version
+//! read-only enforcement, and pre-adapter field filtering + secret handle substitution for both
+//! `import` and `render`.
+pub mod filter;
+pub mod filter_view;
+
+pub use filter::{SecretBytes, SecretLedger, SecretRecord};
+pub use filter_view::{HostView, MemNode};
+
+use crate::{
+    v2::{
+        adapter::{
+            first_party,
+            manifest::{self, DeclarativeAdapter},
+        },
+        contract::{
+            error::Code, redact, sha256_hex, view, Adapter, Degradation, EffectKind, Effects,
+            ImportSet, Instance, InstanceScope, Plan, ResolvedMcp, ResolvedTarget, Support,
+        },
+    },
+    Result,
+};
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+/// Result of resolving an adapter for an agent ID.
+#[derive(Debug, Clone)]
+pub enum AdapterStatus {
+    Available(DeclarativeAdapter),
+    Missing { agent: String, reason: String },
+}
+
+/// Output of `AdapterHost::import`: the adapter's `ImportSet` enriched with host-recorded
+/// stripped keys and handles, plus the host's `SecretLedger` (never passed to the adapter).
+#[derive(Debug, Clone)]
+pub struct HostImportResult {
+    pub import: ImportSet,
+    pub secrets: SecretLedger,
+}
+
+/// Output of `AdapterHost::render`: the validated `Plan`, effective `InstanceScope`, and any
+/// handles substituted by the host before calling the adapter.
+#[derive(Debug, Clone)]
+pub struct HostRenderResult {
+    pub plan: Plan,
+    pub scope: InstanceScope,
+    pub instance: Instance,
+    pub secrets: SecretLedger,
+}
+
+/// Adapter host holding built-in first-party adapters and locally trusted manifests pinned by
+/// SHA-256 hash. Synced repository `adapters/` copies are never trusted automatically.
+#[derive(Debug, Clone)]
+pub struct AdapterHost {
+    user_home: PathBuf,
+    /// Locally registered (built-in override or third-party) trusted declarative adapters.
+    trusted: BTreeMap<String, DeclarativeAdapter>,
+}
+
+impl AdapterHost {
+    /// Create a host with only the compiled-in first-party manifests enabled.
+    pub fn new(user_home: impl Into<PathBuf>) -> Self {
+        Self {
+            user_home: user_home.into(),
+            trusted: BTreeMap::new(),
+        }
+    }
+
+    pub fn user_home(&self) -> &PathBuf {
+        &self.user_home
+    }
+
+    /// Register a locally-confirmed manifest after verifying its SHA-256 digest matches
+    /// `expected_pin` (`"sha256:<64-hex>"` as recorded in `local.toml`'s `[trusted_adapters]`).
+    /// Never accepts an unpinned or hash-mismatched manifest.
+    pub fn register_trusted(&mut self, manifest_text: &str, expected_pin: &str) -> Result<String> {
+        let expected_hex = expected_pin.strip_prefix("sha256:").ok_or_else(|| {
+            Code::Blocked.err("trusted adapter pin must be formatted as `sha256:<hex>`")
+        })?;
+        let actual_hex = sha256_hex(manifest_text.as_bytes());
+        if actual_hex != expected_hex {
+            return Err(Code::Blocked.err(
+                "adapter manifest hash does not match the locally trusted pin; re-confirm to use",
+            ));
+        }
+        let adapter = manifest::load(manifest_text)?.with_user_home(self.user_home.clone());
+        let id = adapter.info().id.clone();
+        self.trusted.insert(id.clone(), adapter);
+        Ok(id)
+    }
+
+    /// Register an in-memory manifest directly (convenience for first-party tests / custom
+    /// registries where trust has already been established).
+    pub fn register_verified(&mut self, manifest_text: &str) -> Result<String> {
+        let pin = format!("sha256:{}", sha256_hex(manifest_text.as_bytes()));
+        self.register_trusted(manifest_text, &pin)
+    }
+
+    /// Resolve an adapter by agent ID: locally trusted overrides first, then compiled-in
+    /// first-party manifests, otherwise `AdapterStatus::Missing`.
+    pub fn resolve(&self, agent: &str) -> AdapterStatus {
+        if let Some(adapter) = self.trusted.get(agent) {
+            return AdapterStatus::Available(adapter.clone());
+        }
+        if let Some(text) = first_party::manifest(agent) {
+            match manifest::load(text) {
+                Ok(adapter) => {
+                    return AdapterStatus::Available(
+                        adapter.with_user_home(self.user_home.clone()),
+                    );
+                }
+                Err(e) => {
+                    return AdapterStatus::Missing {
+                        agent: agent.to_string(),
+                        reason: format!("built-in manifest failed validation: {}", e.message),
+                    };
+                }
+            }
+        }
+        AdapterStatus::Missing {
+            agent: agent.to_string(),
+            reason: format!("no trusted adapter plugin installed for `{agent}`"),
+        }
+    }
+
+    /// Validate `targets.x.<agent>` against the trusted manifest for `agent`.
+    /// Missing plugin → `Code::Blocked`.
+    pub fn validate_target_extension(
+        &self,
+        agent: &str,
+        raw: &Map<String, Value>,
+    ) -> Result<Map<String, Value>> {
+        match self.resolve(agent) {
+            AdapterStatus::Available(adapter) => adapter.validate_target_extension(raw),
+            AdapterStatus::Missing { reason, .. } => Err(Code::Blocked.err(reason)),
+        }
+    }
+
+    /// Validate `mcp.x.<agent>` against the trusted manifest for `agent`.
+    /// Missing plugin → `Code::Blocked`.
+    pub fn validate_mcp_extension(
+        &self,
+        agent: &str,
+        raw: &Map<String, Value>,
+    ) -> Result<Map<String, Value>> {
+        match self.resolve(agent) {
+            AdapterStatus::Available(adapter) => adapter.validate_mcp_extension(raw),
+            AdapterStatus::Missing { reason, .. } => Err(Code::Blocked.err(reason)),
+        }
+    }
+
+    /// Prepare an instance according to plugin availability and version support: missing plugin
+    /// or unknown/unsupported version forces `read_only = true`.
+    pub fn prepare_instance(&self, instance: &Instance) -> Instance {
+        let mut prepared = instance.clone();
+        match self.resolve(&instance.agent) {
+            AdapterStatus::Available(adapter) => {
+                if adapter.is_version_read_only(instance.version.as_deref()) {
+                    prepared.read_only = true;
+                }
+            }
+            AdapterStatus::Missing { .. } => {
+                prepared.read_only = true;
+            }
+        }
+        prepared
+    }
+
+    /// Compute the effective `InstanceScope` for `instance` (empty write scope when plugin is
+    /// missing or version is unknown/unsupported).
+    pub fn scope(&self, instance: &Instance) -> Result<InstanceScope> {
+        let prepared = self.prepare_instance(instance);
+        match self.resolve(&prepared.agent) {
+            AdapterStatus::Available(adapter) => adapter.scope(&prepared),
+            AdapterStatus::Missing { .. } => Ok(InstanceScope::default()),
+        }
+    }
+
+    /// Open a host-filtered `HostView` on disk for `instance`'s read scope and field rules.
+    #[cfg(unix)]
+    pub fn open_read_view(&self, instance: &Instance) -> Result<HostView> {
+        let scope = self.scope(instance)?;
+        HostView::open(&scope.read, &scope.fields)
+    }
+
+    /// Run `adapter.import` through a host-filtered `HostView`, attaching stripped unportable
+    /// field names and asserting that no captured raw secret leaked into the resulting
+    /// `ImportSet`.
+    pub fn import(&self, instance: &Instance, view: &HostView) -> Result<HostImportResult> {
+        let adapter = match self.resolve(&instance.agent) {
+            AdapterStatus::Available(a) => a,
+            AdapterStatus::Missing { reason, .. } => return Err(Code::Blocked.err(reason)),
+        };
+        let prepared = self.prepare_instance(instance);
+        let mut import_set = adapter.import(&prepared, view)?;
+        let ledger = view.ledger();
+        let stripped = view.stripped_keys();
+
+        // Attach host-stripped non-portable keys onto matching ImportItems.
+        for item in &mut import_set.items {
+            if let Some(by_ptr) = stripped.get(&item.source.path) {
+                if let Some(locator) = &item.source.locator {
+                    if let Some(keys) = by_ptr.get(locator) {
+                        for k in keys {
+                            if !item.untranslatable.contains(k) {
+                                item.untranslatable.push(k.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Defense-in-depth: guarantee no captured secret value leaked into the ImportSet.
+        let encoded = serde_json::to_vec(&import_set)
+            .map_err(|_| Code::Internal.err("failed to serialize import result for screening"))?;
+        if ledger.leaks_into(&encoded) {
+            return Err(Code::Blocked
+                .err("host safety check caught a secret value in adapter import output"));
+        }
+
+        Ok(HostImportResult {
+            import: import_set,
+            secrets: ledger,
+        })
+    }
+
+    /// Filter fields and substitute raw secret values with handles on a `ResolvedTarget` BEFORE
+    /// passing it to `adapter.render`.
+    pub fn sanitize_target(
+        &self,
+        adapter: &DeclarativeAdapter,
+        target: &ResolvedTarget,
+    ) -> Result<(ResolvedTarget, SecretLedger)> {
+        let mut sanitized = target.clone();
+        // 1. Validate & normalize `targets.x.<agent>` against manifest schema.
+        sanitized.extension = adapter.validate_target_extension(&target.extension)?;
+
+        // 2. Plaintext notes must never carry raw credentials.
+        for note in &sanitized.always {
+            if redact::suspect(note.body.as_bytes()).is_some() {
+                return Err(Code::Blocked.err(
+                    "a resident note looks like it contains a raw credential; refused before rendering",
+                ));
+            }
+        }
+        for od in &sanitized.on_demand {
+            if redact::suspect(od.body.as_bytes()).is_some()
+                || redact::suspect(od.when.as_bytes()).is_some()
+            {
+                return Err(Code::Blocked.err(
+                    "an on-demand note looks like it contains a raw credential; refused before rendering",
+                ));
+            }
+        }
+
+        // 3. Filter MCP fields by manifest schema and replace any raw secrets with handles.
+        let allowed_x: BTreeSet<String> = adapter
+            .mcp_extension_schema()
+            .field_names()
+            .into_iter()
+            .collect();
+        let mut ledger = SecretLedger::new();
+        let mut clean_mcp: Vec<ResolvedMcp> = Vec::with_capacity(sanitized.mcp.len());
+        for mcp in &sanitized.mcp {
+            let fields =
+                filter::sanitize_mcp_fields(&mcp.id, &mcp.fields, &allowed_x, &mut ledger)?;
+            clean_mcp.push(ResolvedMcp {
+                fields,
+                ..mcp.clone()
+            });
+        }
+        sanitized.mcp = clean_mcp;
+
+        // Defense-in-depth: verify no captured raw secret survives in the sanitized target.
+        let encoded = serde_json::to_vec(&sanitized)
+            .map_err(|_| Code::Internal.err("failed to serialize sanitized target"))?;
+        if ledger.leaks_into(&encoded) || redact::suspect(&encoded).is_some() {
+            return Err(Code::Blocked
+                .err("target still matches a credential rule after host sanitization; refused"));
+        }
+
+        Ok((sanitized, ledger))
+    }
+
+    /// Run `adapter.render` safely through the host:
+    /// - Missing plugin → blocked read-only `Plan` with `EffectKind::Unknown` (zero writes)
+    /// - Unknown/unsupported version → read-only instance, empty write scope, blocked `Plan`
+    /// - Filters fields and replaces secrets with handles BEFORE calling `adapter.render`
+    /// - Checks every returned `PlanOp` falls inside `scope.write` (when not blocked)
+    /// - Verifies no raw secret leaked into the returned `Plan`.
+    pub fn render(&self, instance: &Instance, target: &ResolvedTarget) -> Result<HostRenderResult> {
+        let prepared = self.prepare_instance(instance);
+        let adapter = match self.resolve(&target.agent) {
+            AdapterStatus::Available(a) => a,
+            AdapterStatus::Missing { reason, .. } => {
+                let mut effects = Effects::none();
+                effects.push(EffectKind::Unknown, None, reason.clone());
+                return Ok(HostRenderResult {
+                    plan: Plan {
+                        target: target.id.clone(),
+                        agent: target.agent.clone(),
+                        ops: Vec::new(),
+                        effects,
+                        degradations: vec![Degradation {
+                            item: target.id.clone(),
+                            support: Support::Blocked,
+                            reason,
+                        }],
+                        budget: Default::default(),
+                        manual_steps: Vec::new(),
+                    },
+                    scope: InstanceScope::default(),
+                    instance: prepared,
+                    secrets: SecretLedger::new(),
+                });
+            }
+        };
+
+        let (sanitized, ledger) = self.sanitize_target(&adapter, target)?;
+        let scope = adapter.scope(&prepared)?;
+        let plan = adapter.render(&prepared, &sanitized)?;
+
+        if !plan.blocked() {
+            for op in &plan.ops {
+                if !view::allowed(&scope.write, op.op.path()) {
+                    return Err(Code::OutOfScope
+                        .err("adapter produced an operation outside its declared write scope"));
+                }
+            }
+        }
+
+        let encoded = serde_json::to_vec(&plan)
+            .map_err(|_| Code::Internal.err("failed to serialize rendered plan"))?;
+        if ledger.leaks_into(&encoded) {
+            return Err(
+                Code::Blocked.err("host safety check caught a secret value in rendered plan")
+            );
+        }
+
+        Ok(HostRenderResult {
+            plan,
+            scope,
+            instance: prepared,
+            secrets: ledger,
+        })
+    }
+}

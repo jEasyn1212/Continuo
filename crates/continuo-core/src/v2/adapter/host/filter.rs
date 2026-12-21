@@ -1,0 +1,573 @@
+//! B3 · host-side field filtering and secret handle substitution for structured native files
+//! and `ResolvedTarget` inputs.
+//!
+//! Guarantees:
+//! - Only fields declared in `FieldRule::portable` are exposed to an adapter; unknown fields
+//!   (e.g. `oauthAccount`, `projects`, `hooks`, unportable per-server flags) stay in the native
+//!   file and are never handed to the adapter.
+//! - Secret values in `FieldRule::secret` pointers (headers, env vars, URL embedded creds and
+//!   sensitive query params) AND any remaining value matching `redact::suspect` are replaced with
+//!   opaque `${secret:<handle>}` placeholders before the adapter sees a single byte.
+//! - Raw secret bytes are never included in `Debug`, `Serialize`, errors, or logs.
+use crate::{
+    v2::{
+        adapter::transforms::structured,
+        contract::{error::Code, redact, sha256_hex, FieldRule, SecretHandle},
+    },
+    Result,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::{Path, PathBuf},
+};
+
+/// Non-printable wrapper for captured raw secret bytes (held only in memory on the host for
+/// C2/C3 interactive encryption or grant checks; never formatted or serialized).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretBytes([redacted])")
+    }
+}
+
+/// Safe metadata about one substituted secret handle (never carries the secret value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRecord {
+    pub handle: SecretHandle,
+    pub path: PathBuf,
+    pub pointer: String,
+    pub key_hint: String,
+    pub value_sha256: String,
+}
+
+/// Host-side table mapping issued `SecretHandle`s to safe metadata and (host-internal) raw bytes.
+#[derive(Debug, Default, Clone)]
+pub struct SecretLedger {
+    records: Vec<SecretRecord>,
+    /// Keyed by handle string; never serialized.
+    raw: BTreeMap<String, SecretBytes>,
+    next_id: u64,
+}
+
+impl SecretLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn records(&self) -> &[SecretRecord] {
+        &self.records
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Look up the captured raw secret bytes for a handle (host-internal; never pass to adapters
+    /// or responses).
+    pub fn raw_value(&self, handle: &SecretHandle) -> Option<&SecretBytes> {
+        self.raw.get(&handle.0)
+    }
+
+    /// True if `haystack` contains any raw secret value captured in this ledger.
+    pub fn leaks_into(&self, haystack: &[u8]) -> bool {
+        self.raw
+            .values()
+            .any(|s| !s.0.is_empty() && haystack.windows(s.0.len()).any(|w| w == s.0.as_slice()))
+    }
+
+    /// Issue a new opaque handle for `raw_value` and record its provenance.
+    pub(crate) fn issue(
+        &mut self,
+        path: &Path,
+        pointer: &str,
+        key_hint: &str,
+        raw_value: &str,
+    ) -> SecretHandle {
+        self.next_id += 1;
+        let id = format!("host-secret-{}", self.next_id);
+        let handle = SecretHandle(id.clone());
+        let sha = sha256_hex(raw_value.as_bytes());
+        self.records.push(SecretRecord {
+            handle: handle.clone(),
+            path: path.to_path_buf(),
+            pointer: pointer.to_string(),
+            key_hint: key_hint.to_string(),
+            value_sha256: sha,
+        });
+        self.raw
+            .insert(id, SecretBytes(raw_value.as_bytes().to_vec()));
+        handle
+    }
+
+    /// Merge another ledger's records into this one.
+    pub fn extend(&mut self, other: SecretLedger) {
+        self.records.extend(other.records);
+        self.raw.extend(other.raw);
+    }
+}
+
+/// Output of filtering one structured native file against its `FieldRule`.
+#[derive(Debug, Clone)]
+pub struct FilteredFile {
+    pub bytes: Vec<u8>,
+    /// Unknown/unportable keys stripped inside matched container objects, keyed by parent pointer
+    /// (e.g. `"/mcpServers/archive"` -> `["custom_flag"]`).
+    pub stripped_keys: BTreeMap<String, Vec<String>>,
+}
+
+/// Parse `raw_bytes` according to `rule.format`, project ONLY `rule.portable` pointers,
+/// substitute secret values at `rule.secret` pointers (plus any remaining suspected credentials)
+/// with `${secret:<handle>}`, and serialize back to `rule.format`.
+pub fn filter_structured_file(
+    rule: &FieldRule,
+    raw_bytes: &[u8],
+    ledger: &mut SecretLedger,
+) -> Result<FilteredFile> {
+    let text = std::str::from_utf8(raw_bytes)
+        .map_err(|_| Code::Blocked.err("structured native file is not UTF-8 text"))?;
+    let doc = structured::parse_document(rule.format, Some(text))?;
+
+    let portable_patterns: Vec<Vec<String>> = rule
+        .portable
+        .iter()
+        .map(|p| structured::parse_pointer(p))
+        .collect::<Result<Vec<_>>>()?;
+    let secret_patterns: Vec<Vec<String>> = rule
+        .secret
+        .iter()
+        .map(|p| structured::parse_pointer(p))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut stripped_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut projected = Value::Object(Map::new());
+    project_value(
+        &doc,
+        &[],
+        &portable_patterns,
+        &mut projected,
+        &mut stripped_keys,
+    );
+
+    // Substitute secrets declared by `rule.secret`.
+    substitute_by_patterns(&mut projected, &[], &secret_patterns, &rule.path, ledger);
+
+    // Defense-in-depth sweep: no suspected credential may survive anywhere in the filtered output.
+    sweep_suspected(&mut projected, &[], &rule.path, ledger);
+
+    let bytes = structured::serialize_document(rule.format, &projected)?;
+    if redact::suspect(&bytes).is_some() || ledger.leaks_into(&bytes) {
+        return Err(Code::Blocked
+            .err("filtered structured file still matches a credential rule; refused to expose"));
+    }
+
+    Ok(FilteredFile {
+        bytes,
+        stripped_keys,
+    })
+}
+
+/// Pattern matching for JSON pointer segments with `*` wildcard.
+fn matches_exact(pattern: &[String], path: &[String]) -> bool {
+    pattern.len() == path.len()
+        && pattern
+            .iter()
+            .zip(path)
+            .all(|(p, seg)| p == "*" || p == seg)
+}
+
+/// True when `path` is a strict prefix of `pattern` (we need to descend into `path`).
+fn is_prefix_of(path: &[String], pattern: &[String]) -> bool {
+    path.len() < pattern.len()
+        && pattern
+            .iter()
+            .zip(path)
+            .all(|(p, seg)| p == "*" || p == seg)
+}
+
+/// True when `pattern` is a prefix of `path` (the whole subtree at `pattern` is portable).
+fn pattern_covers(pattern: &[String], path: &[String]) -> bool {
+    pattern.len() <= path.len()
+        && pattern
+            .iter()
+            .zip(path)
+            .all(|(p, seg)| p == "*" || p == seg)
+}
+
+fn project_value(
+    node: &Value,
+    path: &[String],
+    patterns: &[Vec<String>],
+    out_root: &mut Value,
+    stripped: &mut BTreeMap<String, Vec<String>>,
+) {
+    if !path.is_empty() && patterns.iter().any(|pat| matches_exact(pat, path)) {
+        insert_path(out_root, path, node.clone());
+        return;
+    }
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    let mut kept_any = false;
+    let mut skipped_here = Vec::new();
+    for (k, v) in obj {
+        let mut child = path.to_vec();
+        child.push(k.clone());
+        let allowed = patterns
+            .iter()
+            .any(|pat| matches_exact(pat, &child) || is_prefix_of(&child, pat));
+        if allowed {
+            kept_any = true;
+            project_value(v, &child, patterns, out_root, stripped);
+        } else {
+            skipped_here.push(k.clone());
+        }
+    }
+    // Only record stripped keys for matched sub-objects (depth >= 2, e.g. `/mcpServers/archive`),
+    // never top-level unrelated app keys like `oauthAccount` or `projects`.
+    if kept_any && path.len() >= 2 && !skipped_here.is_empty() {
+        let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+        stripped.insert(ptr, skipped_here);
+    }
+}
+
+fn insert_path(root: &mut Value, segments: &[String], value: Value) {
+    let mut cur = root;
+    for seg in &segments[..segments.len() - 1] {
+        let obj = cur.as_object_mut().expect("root is object");
+        cur = obj
+            .entry(seg.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+    }
+    let leaf = segments.last().expect("non-empty path");
+    if let Some(obj) = cur.as_object_mut() {
+        obj.insert(leaf.clone(), value);
+    }
+}
+
+/// True when `s` is already an opaque symbolic reference (`${secret:...}`, `${env:...}`,
+/// `${var:...}`, `${VAR}`), not a raw secret literal.
+pub fn is_symbolic_ref(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Strip common auth scheme prefixes before checking symbolic ref.
+    let body = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("Basic "))
+        .or_else(|| trimmed.strip_prefix("Token "))
+        .unwrap_or(trimmed);
+    is_single_ref(body)
+}
+
+fn is_single_ref(s: &str) -> bool {
+    let Some(inner) = s.strip_prefix("${").and_then(|r| r.strip_suffix('}')) else {
+        return false;
+    };
+    if inner.is_empty() || inner.contains('}') {
+        return false;
+    }
+    if let Some(rest) = inner
+        .strip_prefix("secret:")
+        .or_else(|| inner.strip_prefix("env:"))
+        .or_else(|| inner.strip_prefix("var:"))
+    {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    }
+    inner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_sensitive_key_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "authorization",
+        "token",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "pass",
+        "auth",
+        "credential",
+        "cookie",
+        "private",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn substitute_by_patterns(
+    node: &mut Value,
+    path: &[String],
+    patterns: &[Vec<String>],
+    file_path: &Path,
+    ledger: &mut SecretLedger,
+) {
+    let matched = !path.is_empty()
+        && patterns
+            .iter()
+            .any(|pat| matches_exact(pat, path) || pattern_covers(pat, path));
+
+    if matched {
+        if let Value::String(s) = node {
+            let key_name = path.last().map(String::as_str).unwrap_or("");
+            let parent_name = if path.len() >= 2 {
+                path[path.len() - 2].as_str()
+            } else {
+                ""
+            };
+            let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+            if key_name == "url" {
+                *s = sanitize_url_string(s, file_path, &ptr, ledger);
+                return;
+            }
+            let sensitive_container = parent_name.eq_ignore_ascii_case("headers")
+                || parent_name.eq_ignore_ascii_case("http_headers")
+                || parent_name.eq_ignore_ascii_case("env");
+            if (!sensitive_container
+                || is_sensitive_key_name(key_name)
+                || redact::suspect(s.as_bytes()).is_some())
+                && !is_symbolic_ref(s)
+            {
+                *s = substitute_string_value(s, file_path, &ptr, key_name, ledger);
+            }
+            return;
+        }
+    }
+
+    match node {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let mut child = path.to_vec();
+                child.push(k.clone());
+                substitute_by_patterns(v, &child, patterns, file_path, ledger);
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let mut child = path.to_vec();
+                child.push(idx.to_string());
+                substitute_by_patterns(item, &child, patterns, file_path, ledger);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replace a raw credential string with `${secret:<handle>}`, keeping auth scheme prefixes such
+/// as `Bearer ` intact so transport formatting stays recognizable.
+pub fn substitute_string_value(
+    value: &str,
+    file_path: &Path,
+    pointer: &str,
+    key_hint: &str,
+    ledger: &mut SecretLedger,
+) -> String {
+    for scheme in ["Bearer ", "Basic ", "Token "] {
+        if let Some(secret_part) = value.strip_prefix(scheme) {
+            if !secret_part.is_empty() && !is_single_ref(secret_part) {
+                let handle = ledger.issue(file_path, pointer, key_hint, secret_part);
+                return format!("{scheme}${{secret:{}}}", handle.0);
+            }
+            return value.to_string();
+        }
+    }
+    let handle = ledger.issue(file_path, pointer, key_hint, value);
+    format!("${{secret:{}}}", handle.0)
+}
+
+/// Sanitize a URL string: strip embedded userinfo credentials and replace values of sensitive
+/// query parameters (`token`, `key`, `secret`, `password`, `auth`) with `${secret:<handle>}`.
+/// Preserves non-sensitive query parameters (e.g. `locale=zh`).
+pub fn sanitize_url_string(
+    raw: &str,
+    file_path: &Path,
+    pointer: &str,
+    ledger: &mut SecretLedger,
+) -> String {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        if redact::suspect(raw.as_bytes()).is_some() && !is_symbolic_ref(raw) {
+            return substitute_string_value(raw, file_path, pointer, "url", ledger);
+        }
+        return raw.to_string();
+    };
+
+    let mut changed = false;
+    let mut rebuilt = parsed.clone();
+
+    if let Some(pass) = parsed.password() {
+        let _ = ledger.issue(file_path, pointer, "url_password", pass);
+        let _ = rebuilt.set_password(None);
+        changed = true;
+    }
+    if !parsed.username().is_empty() {
+        let _ = ledger.issue(file_path, pointer, "url_username", parsed.username());
+        let _ = rebuilt.set_username("");
+        changed = true;
+    }
+
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut new_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        if (is_sensitive_key_name(&k) || redact::suspect(v.as_bytes()).is_some())
+            && !is_symbolic_ref(&v)
+        {
+            let q_ptr = format!("{pointer}?{k}");
+            let handle = ledger.issue(file_path, &q_ptr, &k, &v);
+            new_pairs.push((k, format!("${{secret:{}}}", handle.0)));
+            changed = true;
+        } else {
+            new_pairs.push((k, v));
+        }
+    }
+
+    if !changed {
+        return raw.to_string();
+    }
+
+    rebuilt.set_query(None);
+    let mut base = rebuilt.to_string();
+    if !new_pairs.is_empty() {
+        let query_str: Vec<String> = new_pairs
+            .into_iter()
+            .map(|(k, v)| {
+                if v.starts_with("${secret:") && v.ends_with('}') {
+                    format!("{k}={v}")
+                } else {
+                    let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair(&k, &v)
+                        .finish();
+                    encoded
+                }
+            })
+            .collect();
+        base.push('?');
+        base.push_str(&query_str.join("&"));
+    }
+    base
+}
+
+/// Defense-in-depth recursive sweep replacing any remaining `redact::suspect` matches with
+/// `${secret:<handle>}`.
+pub fn sweep_suspected(
+    node: &mut Value,
+    path: &[String],
+    file_path: &Path,
+    ledger: &mut SecretLedger,
+) {
+    match node {
+        Value::String(s) => {
+            let matches = redact::suspects(s.as_bytes());
+            if matches.is_empty() {
+                return;
+            }
+            let ptr = structured::encode_pointer(path.iter().map(String::as_str));
+            let key_hint = path.last().map(String::as_str).unwrap_or("value");
+            let mut out = String::with_capacity(s.len());
+            let mut last = 0;
+            for m in matches {
+                out.push_str(&s[last..m.start]);
+                let raw_secret = &s[m.start..m.end];
+                let handle = ledger.issue(file_path, &ptr, key_hint, raw_secret);
+                out.push_str(&format!("${{secret:{}}}", handle.0));
+                last = m.end;
+            }
+            out.push_str(&s[last..]);
+            *s = out;
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let mut child = path.to_vec();
+                child.push(k.clone());
+                sweep_suspected(v, &child, file_path, ledger);
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                let mut child = path.to_vec();
+                child.push(idx.to_string());
+                sweep_suspected(item, &child, file_path, ledger);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sanitize a `ResolvedMcp`'s `fields` JSON object before handing it to `Adapter::render`:
+/// - Drops any top-level key not in the portable MCP field set (`transport`, `url`, `headers`,
+///   `command`, `args`, `env`, `cwd`, `x`)
+/// - Validates and filters `x` against `allowed_x_keys`
+/// - Replaces any raw credential values in `url`, `headers`, `env`, or anywhere else with
+///   `${secret:<handle>}`.
+pub fn sanitize_mcp_fields(
+    mcp_id: &str,
+    fields: &Value,
+    allowed_x_keys: &BTreeSet<String>,
+    ledger: &mut SecretLedger,
+) -> Result<Value> {
+    let Some(obj) = fields.as_object() else {
+        return Err(Code::InvalidParams.err("MCP fields must be a JSON object"));
+    };
+    const PORTABLE_MCP_TOP: &[&str] = &[
+        "transport",
+        "url",
+        "headers",
+        "command",
+        "args",
+        "env",
+        "cwd",
+        "x",
+    ];
+    let virtual_path = PathBuf::from(format!("mcp/{mcp_id}.toml"));
+    let mut out = Map::new();
+    for (k, v) in obj {
+        if !PORTABLE_MCP_TOP.contains(&k.as_str()) {
+            continue;
+        }
+        if k == "x" {
+            if let Some(x_obj) = v.as_object() {
+                let mut kept_x = Map::new();
+                for (xk, xv) in x_obj {
+                    if allowed_x_keys.contains(xk) {
+                        kept_x.insert(xk.clone(), xv.clone());
+                    }
+                }
+                if !kept_x.is_empty() {
+                    out.insert("x".into(), Value::Object(kept_x));
+                }
+            }
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+
+    let mut sanitized = Value::Object(out);
+    // Apply secret substitution to url, headers/*, env/* and a full defense-in-depth sweep.
+    let patterns = vec![
+        vec!["url".to_string()],
+        vec!["headers".to_string(), "*".to_string()],
+        vec!["env".to_string(), "*".to_string()],
+    ];
+    substitute_by_patterns(&mut sanitized, &[], &patterns, &virtual_path, ledger);
+    sweep_suspected(&mut sanitized, &[], &virtual_path, ledger);
+    Ok(sanitized)
+}
