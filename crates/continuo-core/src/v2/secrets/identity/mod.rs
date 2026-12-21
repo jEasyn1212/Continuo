@@ -1,0 +1,248 @@
+//! Device identities are isolated from the repository. Keychain interaction
+//! is disabled before opening the default keychain. A locked keychain is an
+//! error, never permission to silently create a replacement file identity.
+use super::{blocked, envelope::identity, invalid, MAX};
+use crate::{
+    v2::contract::{PathGuard, TxLock},
+    Result,
+};
+use age::{secrecy::ExposeSecret, x25519::Identity};
+use std::{
+    fs::{File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    path::Path,
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    Keychain,
+    File,
+}
+impl Backend {
+    pub fn reference(self) -> &'static str {
+        match self {
+            Self::Keychain => "keychain:continuo-device",
+            Self::File => "~/.config/continuo/keys/device.key",
+        }
+    }
+}
+pub(super) fn read(
+    guard: &PathGuard,
+    path: &Path,
+    private: bool,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    guard.verify(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(blocked()),
+        Ok(f) => f,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX as u64 {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1
+            || (private
+                && (meta.mode() & 0o7777 != 0o600 || meta.uid() != unsafe { libc::geteuid() }))
+        {
+            return Err(blocked());
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX {
+        return Err(invalid());
+    }
+    Ok(Some(bytes))
+}
+
+// Bookkeeping and key material must never be copied into native writer receipts.
+pub(super) fn save(lock: &TxLock, path: &Path, data: &[u8], replace: bool) -> Result<()> {
+    let dir = path.parent().ok_or_else(invalid)?;
+    lock.guard().create_dir_all(dir)?;
+    lock.guard().verify(path)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    lock.guard().verify(path)?;
+    if replace {
+        temp.persist(path)
+    } else {
+        temp.persist_noclobber(path)
+    }
+    .map_err(|_| blocked())?;
+    File::open(dir)?.sync_all()?;
+    if read(lock.guard(), path, true)?
+        .as_deref()
+        .map(Vec::as_slice)
+        != Some(data)
+    {
+        return Err(blocked());
+    }
+    Ok(())
+}
+
+pub(super) fn load(
+    lock: &TxLock,
+    backend: Backend,
+    account: &str,
+    create: bool,
+) -> Result<Identity> {
+    match backend {
+        Backend::File => {
+            let path = lock.paths().config_dir().join("keys/device.key");
+            if let Some(bytes) = read(lock.guard(), &path, true)? {
+                return identity(&bytes);
+            }
+            if !create {
+                return Err(blocked());
+            }
+            let key = Identity::generate();
+            save(
+                lock,
+                &path,
+                key.to_string().expose_secret().as_bytes(),
+                false,
+            )?;
+            Ok(key)
+        }
+        Backend::Keychain => keychain(account, create),
+    }
+}
+// The only Keychain operations used here are read and insert-if-absent.
+// Tests substitute a private in-memory implementation of this interface.
+trait Store {
+    fn find(&self, account: &str) -> Result<Option<Identity>>;
+    fn insert(&self, account: &str, key: &Identity) -> Result<()>;
+}
+fn access(store: &dyn Store, account: &str, create: bool) -> Result<Identity> {
+    if let Some(key) = store.find(account)? {
+        return Ok(key);
+    }
+    if !create {
+        return Err(blocked());
+    }
+    let key = Identity::generate();
+    store.insert(account, &key)?;
+    let check = store.find(account)?.ok_or_else(blocked)?;
+    if check.to_public().to_string() != key.to_public().to_string() {
+        return Err(blocked());
+    }
+    Ok(check)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain(_account: &str, _create: bool) -> Result<Identity> {
+    Err(blocked())
+}
+
+#[cfg(target_os = "macos")]
+impl Store for security_framework::os::macos::keychain::SecKeychain {
+    fn find(&self, account: &str) -> Result<Option<Identity>> {
+        match self.find_generic_password("continuo-device", account) {
+            Ok((password, _)) => identity(&password).map(Some),
+            Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
+            Err(_) => Err(blocked()),
+        }
+    }
+    fn insert(&self, account: &str, key: &Identity) -> Result<()> {
+        self.add_generic_password(
+            "continuo-device",
+            account,
+            key.to_string().expose_secret().as_bytes(),
+        )
+        .map_err(|_| blocked())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain(account: &str, create: bool) -> Result<Identity> {
+    use security_framework::os::macos::keychain::SecKeychain;
+    use std::sync::Mutex;
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let _held = SERIAL.lock().map_err(|_| blocked())?;
+    let _quiet = if SecKeychain::user_interaction_allowed().map_err(|_| blocked())? {
+        Some(SecKeychain::disable_user_interaction().map_err(|_| blocked())?)
+    } else {
+        None
+    };
+    let kc = SecKeychain::default().map_err(|_| blocked())?;
+    access(&kc, account, create)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+    };
+    #[derive(Default)]
+    struct MemoryKeychain {
+        data: RefCell<BTreeMap<String, Zeroizing<Vec<u8>>>>,
+        locked: Cell<bool>,
+    }
+    impl Store for MemoryKeychain {
+        fn find(&self, account: &str) -> Result<Option<Identity>> {
+            if self.locked.get() {
+                return Err(blocked());
+            }
+            self.data
+                .borrow()
+                .get(account)
+                .map(|b| identity(b))
+                .transpose()
+        }
+        fn insert(&self, account: &str, key: &Identity) -> Result<()> {
+            assert!(self
+                .data
+                .borrow_mut()
+                .insert(
+                    account.into(),
+                    Zeroizing::new(key.to_string().expose_secret().as_bytes().to_vec())
+                )
+                .is_none());
+            Ok(())
+        }
+    }
+    #[test]
+    fn independent_keychains_and_locked_or_missing_items_do_not_regenerate() {
+        let a = MemoryKeychain::default();
+        let b = MemoryKeychain::default();
+        let public = access(&a, "one", true).unwrap().to_public().to_string();
+        assert!(access(&b, "one", false).is_err());
+        assert_ne!(
+            access(&b, "one", true).unwrap().to_public().to_string(),
+            public
+        );
+        assert_ne!(
+            access(&a, "two", true).unwrap().to_public().to_string(),
+            public
+        );
+        a.locked.set(true);
+        assert!(access(&a, "one", true).is_err());
+        a.locked.set(false);
+        assert_eq!(
+            access(&a, "one", false).unwrap().to_public().to_string(),
+            public
+        );
+    }
+}

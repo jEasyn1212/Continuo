@@ -1,0 +1,857 @@
+//! Local-only host, local bare origin, throwaway identities, no OS keychain.
+#![cfg(unix)]
+use age::{
+    secrecy::{ExposeSecret, SecretString},
+    x25519::Identity,
+};
+use continuo_core::{
+    v2::{
+        contract::{
+            authorize, sha256_hex, ApprovedBinding, Caller, Confirm, Confirmation,
+            ConfirmationBinding, ConfirmationRequest, Decision, Effects, LegacyDirs,
+            LocalConfirmer, Policy, RepoBlob, RepoChangeset, RepoFileChange, TxLock,
+        },
+        git::{
+            control::Git,
+            publish::{Drafts, Staging},
+        },
+        library::Library,
+        secrets::{
+            encrypt::{self, Skill},
+            envelope::{LocalInput, Secret},
+            publish::{handler, review_join, with_local_input, Vault},
+        },
+        service::{Service, ServiceEnv},
+    },
+    Result,
+};
+use serde_json::{json, Value};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+use tempfile::TempDir;
+
+#[path = "../../continuo-cli/src/v2/encrypt.rs"]
+mod cli;
+const NOTE: &str = "---\ndescription: test head\n---\nPrivate paper note\n";
+const SKILL: &str = "---\nname: paper\ndescription: fold a sheet\n---\nfold\n";
+const VALUE: &str = "mock-paper-secret-for-c2";
+const LIST: &str = "secrets/recipients.toml";
+const WRAP: &str = "secrets/recovery-key.age";
+const MANIFEST: &str = "secrets/manifest.toml";
+
+#[derive(Default)]
+struct Input {
+    phrase: RefCell<Option<SecretString>>,
+    wrong: bool,
+    at_create: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+impl LocalInput for Input {
+    fn retype(&self, shown: &SecretString) -> Result<SecretString> {
+        assert_eq!(shown.expose_secret().split('-').count(), 6);
+        if let Some(hook) = self.at_create.take() {
+            hook();
+        }
+        self.phrase.replace(Some(shown.clone()));
+        if self.wrong {
+            return Ok("mismatch".to_owned().into());
+        }
+        Ok(shown.clone())
+    }
+    fn passphrase(&self) -> Result<SecretString> {
+        Ok(self.phrase.borrow().clone().unwrap())
+    }
+    fn value(&self, _: &str) -> Result<Secret> {
+        Ok(Secret::new(VALUE.as_bytes().to_vec()))
+    }
+}
+struct Yes;
+impl LocalConfirmer for Yes {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        assert!(!format!("{r:?}").contains(VALUE));
+        Decision::Approve
+    }
+}
+fn approve(binding: &ConfirmationBinding) -> Confirmation {
+    let caller = Caller::app(
+        Policy::FULL,
+        Box::new(ApprovedBinding::new(binding.digest().unwrap())),
+    );
+    authorize(Confirm::Always, &caller, binding, &Effects::none(), &[])
+        .unwrap()
+        .unwrap()
+}
+fn private(p: &Path, bytes: impl AsRef<[u8]>) {
+    fs::write(p, bytes).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn git(path: &Path, args: &[&str]) -> String {
+    String::from_utf8(Git::default().run(path, args, None).unwrap())
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+struct Device {
+    _tmp: TempDir,
+    service: Service,
+    s: Staging,
+    active: PathBuf,
+    remote: PathBuf,
+    input: Rc<Input>,
+}
+impl Device {
+    fn env(&self) -> &ServiceEnv {
+        self.service.env()
+    }
+    fn lock(&self) -> TxLock {
+        self.env().lock().unwrap()
+    }
+    fn head(&self) -> String {
+        self.s.head().unwrap().unwrap()
+    }
+    fn key(&self) -> PathBuf {
+        self.env().paths().config_dir().join("keys/device.key")
+    }
+    fn bytes(&self, path: &str) -> Vec<u8> {
+        self.s.show(&self.head(), path).unwrap().unwrap()
+    }
+    fn text(&self, path: &str) -> String {
+        String::from_utf8(self.bytes(path)).unwrap()
+    }
+    fn vault(&self) -> Vault<'_> {
+        Vault::open(self.env()).unwrap()
+    }
+    fn run(&self, method: &str, params: Value) -> Result<Value> {
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+        self.as_caller(&caller, method, params)
+    }
+    fn as_caller(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
+        let answer = with_local_input(self.input.clone(), || {
+            self.service
+                .call_with(caller, method, params, handler(method).unwrap())
+        });
+        let shown = format!("{answer:?}");
+        assert!(!shown.contains(VALUE));
+        if let Some(phrase) = self.input.phrase.borrow().as_ref() {
+            assert!(!shown.contains(phrase.expose_secret()));
+        }
+        answer
+    }
+    fn create(&self) {
+        self.run("recovery.create", json!({})).unwrap();
+    }
+    fn new(device: &str, join: Option<&Path>, input: Rc<Input>) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let lock = env.lock().unwrap();
+        let s = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
+        let active = home.join("library");
+        s.init(&lock).unwrap();
+        let remote = join
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join("bare.git"));
+        let id = if let Some(path) = join {
+            let plan = s.preview_remote(&lock, path.to_str().unwrap()).unwrap();
+            s.approve_remote(&lock, &plan, &approve(plan.binding()))
+                .unwrap();
+            let incoming = s
+                .fetch_incoming(&lock, &Drafts::new(), &|r| review_join(&s, r))
+                .unwrap();
+            s.integrate(
+                &lock,
+                &incoming,
+                &Drafts::new(),
+                &BTreeMap::new(),
+                None,
+                &|r| review_join(&s, r),
+            )
+            .unwrap();
+            s.finish_join(
+                &lock,
+                &active,
+                &incoming,
+                &approve(&incoming.join_binding(&active).unwrap()),
+            )
+            .unwrap();
+            plan.repo_id().to_owned()
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut changes = Library::init_changeset(&id, "common").unwrap();
+            changes.changes.push(RepoFileChange {
+                path: "notes/paper.md".into(),
+                before: None,
+                after: Some(RepoBlob::text(NOTE)),
+            });
+            let oid = s.commit(&lock, &changes).unwrap();
+            fs::create_dir(&remote).unwrap();
+            git(
+                &remote,
+                &["init", "--bare", "--template=", "--initial-branch=main"],
+            );
+            s.set_remote(&lock, remote.to_str().unwrap()).unwrap();
+            s.push(&lock).unwrap();
+            s.checkout(&lock, &active, &oid).unwrap();
+            id
+        };
+        private(
+            &env.paths().repo_state(),
+            format!(
+                "repo = {:?}\nrepo_id = '{id}'\ndevice = '{device}'\n",
+                active.to_str().unwrap()
+            ),
+        );
+        private(
+            &env.paths().local_toml(),
+            "key = '~/.config/continuo/keys/device.key'\n",
+        );
+        drop(lock);
+        Self {
+            _tmp: tmp,
+            service: Service::new(env),
+            s,
+            active,
+            remote,
+            input,
+        }
+    }
+    fn source() -> Self {
+        Self::new("first", None, Rc::new(Input::default()))
+    }
+    fn pull(&self) -> Result<String> {
+        let lock = self.lock();
+        let vault = self.vault();
+        let incoming = self
+            .s
+            .fetch_incoming(&lock, &Drafts::new(), &|r| vault.check(&lock, r))?;
+        self.s.integrate(
+            &lock,
+            &incoming,
+            &Drafts::new(),
+            &BTreeMap::new(),
+            None,
+            &|r| vault.check(&lock, r),
+        )
+    }
+    fn plaintext(&self, path: &str) -> Vec<u8> {
+        let key: Identity = fs::read_to_string(self.key()).unwrap().parse().unwrap();
+        let bytes = self.bytes(path);
+        let decrypt = age::Decryptor::new(&bytes[..]).unwrap();
+        assert!(!decrypt.is_scrypt());
+        let mut reader = decrypt
+            .decrypt(std::iter::once(&key as &dyn age::Identity))
+            .unwrap();
+        let mut data = vec![];
+        reader.read_to_end(&mut data).unwrap();
+        data
+    }
+}
+
+#[test]
+fn service_encrypts_every_byte_and_fresh_home_recovers_all_three_kinds() {
+    let a = Device::source();
+    a.create();
+    let wrapped = a.bytes(WRAP);
+    assert!(age::Decryptor::new(&wrapped[..]).unwrap().is_scrypt());
+    assert!(!a.text(MANIFEST).contains("recovery-key"));
+    let original = a.head();
+    let (method, params) = cli::parse(&["notes/paper.md".into()]).unwrap();
+    let result = a.run(method, params).unwrap();
+    assert_eq!(result["notice"], encrypt::HISTORY_WARNING);
+    assert_eq!(a.s.parents(&a.head()).unwrap(), [original.clone()]);
+    let delta = a.s.changed(&original, &a.head()).unwrap();
+    for path in ["notes/paper.md", "notes/paper.md.age", MANIFEST] {
+        assert!(delta.contains(path));
+    }
+    assert_eq!(a.plaintext("notes/paper.md.age"), NOTE.as_bytes());
+    assert!(a.s.show(&a.head(), "notes/paper.md").unwrap().is_none());
+    assert_eq!(
+        fs::read_to_string(a.active.join("notes/paper.md")).unwrap(),
+        NOTE
+    );
+    let folder = a.active.join("skills/paper");
+    fs::create_dir_all(folder.join("bin")).unwrap();
+    fs::write(folder.join("SKILL.md"), SKILL).unwrap();
+    let script = folder.join("bin/run");
+    fs::write(&script, b"sample script").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let first = a
+        .run("library.encrypt", json!({"kind":"skill","id":"paper"}))
+        .unwrap();
+    assert_eq!(first["notice"], encrypt::preview(true));
+    assert!(git(
+        &a.remote,
+        &["log", "--format=%H", "main", "--", "skills/paper"]
+    )
+    .is_empty());
+    let prev = a.head();
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    assert_eq!(a.head(), prev);
+    assert!(!a.s.files(&prev).unwrap().contains_key("secrets/paper.age"));
+    let state = fs::read_to_string(a.env().paths().state().join("secrets/device.json")).unwrap();
+    assert!(!state.contains(VALUE));
+    a.run("secret.publish", json!({})).unwrap();
+    let b = Device::new("second", Some(&a.remote), a.input.clone());
+    assert!(!b.key().exists());
+    let before = b.head();
+    b.create();
+    assert_eq!(b.bytes(WRAP), wrapped);
+    assert!(b.text(LIST).contains("generation = 2"));
+    for p in [
+        "notes/paper.md.age",
+        "skills/paper.tar.age",
+        "secrets/paper.age",
+    ] {
+        assert_ne!(b.bytes(p), b.s.show(&before, p).unwrap().unwrap());
+        assert_eq!(b.plaintext(p), a.plaintext(p));
+        assert!(b.text(MANIFEST).contains(&sha256_hex(&b.bytes(p))));
+    }
+    assert_eq!(b.plaintext("secrets/paper.age"), VALUE.as_bytes());
+    assert_eq!(b.plaintext("notes/paper.md.age"), NOTE.as_bytes());
+    let dest = b.env().home().join("paper-copy");
+    let vault = b.vault();
+    let proof = approve(&vault.copy_binding("paper", &dest).unwrap());
+    let restored = vault
+        .install_copy(&b.lock(), "paper", &dest, &proof)
+        .unwrap();
+    for dir in [&dest, &restored] {
+        assert_eq!(fs::symlink_metadata(dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), SKILL);
+        assert_eq!(fs::read(dir.join("bin/run")).unwrap(), b"sample script");
+        assert_eq!(
+            fs::symlink_metadata(dir.join("bin/run")).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(dir.join("SKILL.md")).unwrap().mode() & 0o777,
+            0o600
+        );
+    }
+    fs::write(dest.join("SKILL.md"), "my edits").unwrap();
+    assert!(vault
+        .install_copy(&b.lock(), "paper", &dest, &proof)
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(dest.join("SKILL.md")).unwrap(),
+        "my edits"
+    );
+    assert_eq!(
+        fs::read_to_string(restored.join("SKILL.md")).unwrap(),
+        SKILL
+    );
+    for p in b.s.files(&b.head()).unwrap().keys() {
+        let bytes = b.bytes(p);
+        let string = String::from_utf8_lossy(&bytes);
+        assert!(
+            !string.contains(VALUE)
+                && !string.contains(a.env().home().to_str().unwrap())
+                && !string.contains(b.env().home().to_str().unwrap())
+        );
+        assert!(!string.contains("AGE-SECRET-KEY-"));
+    }
+}
+
+fn raw_tar(paths: &[(&str, u8)]) -> Vec<u8> {
+    let mut out = vec![];
+    for (path, kind) in paths {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::new(*kind));
+        h.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+        h.set_cksum();
+        out.extend_from_slice(h.as_bytes());
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+#[test]
+fn tar_rejects_absolute_traversal_drive_and_duplicate_aliases() {
+    let good = raw_tar(&[("SKILL.md", b'0')]);
+    encrypt::unpack(&good).unwrap();
+    for name in [
+        "/abs",
+        "C:/file",
+        "../file",
+        "a/../file",
+        "a//b",
+        "a/./b",
+        "a/",
+        "a\\b",
+        ".git/config",
+        "SKILL.md",
+        "skill.md",
+        "SKILL.md/sub",
+        "bad\0alias",
+    ] {
+        assert!(
+            encrypt::unpack(&raw_tar(&[("SKILL.md", b'0'), (name, b'0')])).is_err(),
+            "{name}"
+        );
+    }
+}
+#[test]
+fn tar_rejects_links_special_files_extensions_and_corruption() {
+    for kind in b"1234567xgKLSD" {
+        assert!(encrypt::unpack(&raw_tar(&[("SKILL.md", b'0'), ("unsafe", *kind)])).is_err());
+    }
+    let skill = Skill::from([("SKILL.md".into(), RepoBlob::text(SKILL))]);
+    let bytes = encrypt::pack(&skill).unwrap();
+    assert_eq!(encrypt::unpack(&bytes).unwrap(), skill);
+    assert!(encrypt::unpack(&bytes[..bytes.len() - 512]).is_err());
+    for i in [0, 511, 900, bytes.len() - 1] {
+        let mut bad = bytes.clone();
+        bad[i] ^= 1;
+        assert!(encrypt::unpack(&bad).is_err());
+    }
+}
+#[test]
+fn interactive_secret_input_and_passphrase_reentry_precede_all_writes_to_git() {
+    let wrong = Rc::new(Input {
+        wrong: true,
+        ..Default::default()
+    });
+    let a = Device::new("paper", None, wrong);
+    let before = a.head();
+    for caller in [
+        Caller::mcp(Policy::FULL),
+        Caller::cli_batch(Policy::FULL),
+        Caller::background(Policy::FULL),
+        Caller::web(Policy::FULL),
+    ] {
+        for (m, p) in [
+            ("recovery.create", json!({})),
+            ("secret.set", json!({"id":"foo"})),
+            ("library.encrypt", json!({"kind":"note","id":"paper"})),
+        ] {
+            assert_eq!(
+                a.as_caller(&caller, m, p).unwrap_err().code,
+                "needs_local_confirmation"
+            );
+        }
+    }
+    assert!(!a.key().exists());
+    assert!(a
+        .run("secret.set", json!({"id":"foo","value":VALUE}))
+        .is_err());
+    assert!(a.run("recovery.create", json!({})).is_err());
+    assert_eq!(a.head(), before);
+    assert!(!a.s.files(&before).unwrap().contains_key(WRAP));
+    assert_eq!(fs::metadata(a.key()).unwrap().mode() & 0o777, 0o600);
+}
+#[test]
+fn refuses_hand_edits_and_skill_symlinks_without_writing() {
+    let a = Device::source();
+    let before = a.head();
+    fs::write(a.active.join("notes/paper.md"), "hand edit").unwrap();
+    assert_eq!(
+        a.run("library.encrypt", json!({"kind":"note","id":"paper"}))
+            .unwrap_err()
+            .code,
+        "external_change"
+    );
+    assert_eq!(
+        fs::read_to_string(a.active.join("notes/paper.md")).unwrap(),
+        "hand edit"
+    );
+    let package = a.active.join("skills/paper");
+    fs::create_dir_all(&package).unwrap();
+    symlink(a.active.join("notes/paper.md"), package.join("SKILL.md")).unwrap();
+    assert!(a
+        .run("library.encrypt", json!({"kind":"skill","id":"paper"}))
+        .is_err());
+    assert_eq!(a.head(), before);
+    assert!(!a.key().exists());
+}
+#[test]
+fn file_store_never_adopts_a_link_a_permissive_key_or_a_lost_identity() {
+    let a = Device::source();
+    a.create();
+    let original = fs::read(a.key()).unwrap();
+    let outside = a.env().home().join("elsewhere");
+    fs::rename(a.key(), &outside).unwrap();
+    let set = || a.run("secret.set", json!({"id":"paper"}));
+    assert!(set().is_err());
+    assert!(!a.key().exists());
+    symlink(&outside, a.key()).unwrap();
+    assert!(set().is_err());
+    fs::remove_file(a.key()).unwrap();
+    fs::hard_link(&outside, a.key()).unwrap();
+    assert!(set().is_err());
+    fs::remove_file(a.key()).unwrap();
+    private(&a.key(), &original);
+    fs::set_permissions(a.key(), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(set().is_err());
+    assert_eq!(fs::read(&outside).unwrap(), original);
+}
+
+fn edit(s: &Staging, lock: &TxLock, entries: &[(&str, Vec<u8>)]) -> String {
+    let head = s.head().unwrap().unwrap();
+    let changes = entries
+        .iter()
+        .map(|(p, b)| RepoFileChange {
+            path: p.to_string(),
+            before: s.show(&head, p).unwrap().map(|b| {
+                RepoBlob {
+                    content: b,
+                    executable: false,
+                }
+                .entry()
+            }),
+            after: Some(RepoBlob {
+                content: b.clone(),
+                executable: false,
+            }),
+        })
+        .collect();
+    s.commit(
+        lock,
+        &RepoChangeset {
+            parent: Some(head),
+            message: "edit: reviewed fixture".into(),
+            changes,
+        },
+    )
+    .unwrap()
+}
+fn raw_push(a: &Device, oid: &str) {
+    git(
+        a.s.dir(),
+        &[
+            "push",
+            "--no-follow-tags",
+            a.remote.to_str().unwrap(),
+            &format!("{oid}:refs/heads/main"),
+        ],
+    );
+}
+#[test]
+fn pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_conflict() {
+    let a = Device::source();
+    a.create();
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    a.run("secret.publish", json!({})).unwrap();
+    let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    let request = b.run("device.request", json!({})).unwrap();
+    a.pull().unwrap();
+    let req = "secrets/pending/second.toml";
+    assert!(a.text(req).contains("request_id"));
+    let preview = a.as_caller(
+        &Caller::mcp(Policy::FULL),
+        "device.approve",
+        json!({"device":"second"}),
+    );
+    assert_eq!(preview.unwrap_err().code, "needs_local_confirmation");
+    struct CheckCode(String);
+    impl LocalConfirmer for CheckCode {
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            if r.summary.iter().any(|line| line.contains(&self.0)) {
+                Decision::Approve
+            } else {
+                Decision::Decline
+            }
+        }
+    }
+    let approve_device = |code: &str| {
+        a.as_caller(
+            &Caller::app(Policy::FULL, Box::new(CheckCode(code.into()))),
+            "device.approve",
+            json!({"device":"second"}),
+        )
+    };
+    assert!(approve_device("wrong-code").is_err());
+    approve_device(request["pairing_code"].as_str().unwrap()).unwrap();
+    assert!(a.s.show(&a.head(), req).unwrap().is_none());
+    assert!(a.run("device.approve", json!({"device":"second"})).is_err());
+    assert_eq!(b.pull().unwrap_err().code, "blocked");
+    assert!(b
+        .run("device.confirm_recipient", json!({"generation":1}))
+        .is_err());
+    b.run("device.confirm_recipient", json!({"generation":2}))
+        .unwrap();
+    b.pull().unwrap();
+    assert_eq!(b.plaintext("secrets/paper.age"), VALUE.as_bytes());
+    b.run("secret.set", json!({"id":"offline"})).unwrap();
+    let local = edit(
+        &b.s,
+        &b.lock(),
+        &[("notes/paper.md", b"local note".to_vec())],
+    );
+    a.run("device.revoke", json!({"device":"second"})).unwrap();
+    let remote = edit(
+        &a.s,
+        &a.lock(),
+        &[("notes/paper.md", b"remote note".to_vec())],
+    );
+    a.s.push(&a.lock()).unwrap();
+    assert_eq!(b.pull().unwrap_err().code, "blocked");
+    let status = b.run("secret.list", json!({})).unwrap();
+    assert_eq!(status["paused"], true);
+    assert_eq!(status["drafts"], json!(["offline"]));
+    assert!(b.run("secret.publish", json!({})).is_err());
+    assert!(b
+        .run("device.confirm_recipient", json!({"generation":3}))
+        .is_err());
+    assert_eq!(b.head(), local);
+    assert_eq!(git(&a.remote, &["rev-parse", "main"]), remote);
+    assert!(git(&a.remote, &["log", "main", "--", "secrets/offline.age"]).is_empty());
+    let key: Identity = fs::read_to_string(b.key()).unwrap().parse().unwrap();
+    let ciphertext = a.bytes("secrets/paper.age");
+    assert!(age::Decryptor::new(&ciphertext[..])
+        .unwrap()
+        .decrypt(std::iter::once(&key as &dyn age::Identity))
+        .is_err());
+}
+#[test]
+fn same_generation_different_recipient_set_cannot_be_approved_or_publish_a_draft() {
+    let a = Device::source();
+    a.create();
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    let old = a.head();
+    let b = Device::new("other", Some(&a.remote), Rc::new(Input::default()));
+    let mut list: toml::Table = toml::from_str(&b.text(LIST)).unwrap();
+    list.insert(
+        "recovery".into(),
+        toml::Value::String(Identity::generate().to_public().to_string()),
+    );
+    let oid = edit(
+        &b.s,
+        &b.lock(),
+        &[(LIST, toml_edit::ser::to_string(&list).unwrap().into_bytes())],
+    );
+    raw_push(&b, &oid);
+    assert!(a.run("secret.publish", json!({})).is_err());
+    assert!(a
+        .run("device.confirm_recipient", json!({"generation":1}))
+        .is_err());
+    assert_eq!(a.head(), old);
+    assert_eq!(
+        a.run("secret.list", json!({})).unwrap()["drafts"],
+        json!(["paper"])
+    );
+    assert!(!a.s.files(&old).unwrap().contains_key("secrets/paper.age"));
+}
+#[test]
+fn concurrent_publication_abandons_only_the_unpublished_child_and_keeps_drafts() {
+    let a = Device::source();
+    a.create();
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    let head = a.head();
+    let b = Device::new("other", Some(&a.remote), Rc::new(Input::default()));
+    let winner = edit(
+        &b.s,
+        &b.lock(),
+        &[("notes/paper.md", b"concurrent".to_vec())],
+    );
+    let other = winner.clone();
+    a.input
+        .at_create
+        .replace(Some(Box::new(move || raw_push(&b, &other))));
+    assert_eq!(
+        a.run("recovery.create", json!({})).unwrap_err().code,
+        "push_rejected"
+    );
+    assert_eq!(a.head(), head);
+    assert_eq!(git(&a.remote, &["rev-parse", "main"]), winner);
+    assert_eq!(
+        a.run("secret.list", json!({})).unwrap()["drafts"],
+        json!(["paper"])
+    );
+    a.pull().unwrap();
+    a.run("secret.publish", json!({})).unwrap();
+    assert_eq!(a.s.parents(&a.head()).unwrap(), [winner]);
+    assert_eq!(a.plaintext("secrets/paper.age"), VALUE.as_bytes());
+}
+#[test]
+fn wrong_recovery_passphrase_cannot_admit_a_new_device() {
+    let a = Device::source();
+    a.create();
+    let input = Rc::new(Input::default());
+    input.phrase.replace(Some("wrong".to_owned().into()));
+    let b = Device::new("other", Some(&a.remote), input);
+    assert!(b.run("recovery.create", json!({})).is_err());
+    assert_eq!(a.head(), b.head());
+    assert_eq!(git(&a.remote, &["rev-parse", "main"]), a.head());
+}
+
+fn encrypted_package() -> Device {
+    let a = Device::source();
+    a.create();
+    let dir = a.active.join("skills/paper");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), SKILL).unwrap();
+    a.run("library.encrypt", json!({"id":"paper","kind":"skill"}))
+        .unwrap();
+    a
+}
+#[test]
+fn interrupted_publication_preserves_the_original_and_blocks_install_until_reconciled() {
+    let a = encrypted_package();
+    let before = a.head();
+    let remote = a.remote.clone();
+    let offline = remote.with_extension("away");
+    let other = offline.clone();
+    a.input
+        .at_create
+        .replace(Some(Box::new(move || fs::rename(remote, other).unwrap())));
+    assert!(a.run("recovery.create", json!({})).is_err());
+    assert_ne!(a.head(), before);
+    let destination = a.env().home().join("interrupted");
+    let vault = a.vault();
+    let proof = approve(&vault.copy_binding("paper", &destination).unwrap());
+    assert!(vault
+        .install_copy(&a.lock(), "paper", &destination, &proof)
+        .is_err());
+    assert!(!destination.exists());
+    assert!(a.run("secret.set", json!({"id":"paper"})).is_err());
+    assert_eq!(
+        fs::read_to_string(a.active.join("skills/paper/SKILL.md")).unwrap(),
+        SKILL
+    );
+    fs::rename(offline, &a.remote).unwrap();
+    a.vault().reconcile(&a.lock()).unwrap();
+    assert_eq!(a.head(), before);
+    assert_eq!(git(&a.remote, &["rev-parse", "main"]), before);
+    assert!(a
+        .vault()
+        .install_copy(&a.lock(), "paper", &destination, &proof)
+        .is_err());
+}
+#[test]
+fn authenticated_but_damaged_tar_or_modified_ciphertext_never_installs() {
+    use std::io::Write;
+    let a = encrypted_package();
+    let path = "skills/paper.tar.age";
+    let key: Identity = fs::read_to_string(a.key()).unwrap().parse().unwrap();
+    let mut out =
+        age::Encryptor::with_recipients(std::iter::once(&key.to_public() as &dyn age::Recipient))
+            .unwrap()
+            .wrap_output(vec![])
+            .unwrap();
+    out.write_all(&raw_tar(&[("SKILL.md", b'0'), ("../escape", b'0')]))
+        .unwrap();
+    let mut corrupt = out.finish().unwrap();
+    for i in 0..2 {
+        if i == 1 {
+            *corrupt.last_mut().unwrap() ^= 1;
+        }
+        let previous = sha256_hex(&a.bytes(path));
+        let manifest = a.text(MANIFEST).replace(&previous, &sha256_hex(&corrupt));
+        let oid = edit(
+            &a.s,
+            &a.lock(),
+            &[(path, corrupt.clone()), (MANIFEST, manifest.into_bytes())],
+        );
+        raw_push(&a, &oid);
+        let dest = a.env().home().join("test-install");
+        let vault = a.vault();
+        let proof = approve(&vault.copy_binding("paper", &dest).unwrap());
+        assert!(vault
+            .install_copy(&a.lock(), "paper", &dest, &proof)
+            .is_err());
+        assert!(!dest.exists());
+        assert!(!a.env().home().join("escape").exists());
+        assert_eq!(
+            fs::read_to_string(a.active.join("skills/paper/SKILL.md")).unwrap(),
+            SKILL
+        );
+    }
+}
+#[test]
+fn after_local_review_the_exact_source_is_rechecked_before_any_publication() {
+    struct Edit(PathBuf);
+    impl LocalConfirmer for Edit {
+        fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+            fs::write(&self.0, "new draft").unwrap();
+            Decision::Approve
+        }
+    }
+    let a = Device::source();
+    let head = a.head();
+    let original = a.active.join("notes/untracked.md");
+    fs::write(&original, "original").unwrap();
+    let err = a
+        .as_caller(
+            &Caller::app(Policy::FULL, Box::new(Edit(original.clone()))),
+            "library.encrypt",
+            json!({"id":"untracked","kind":"note"}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "confirmation_stale");
+    assert_eq!(fs::read_to_string(original).unwrap(), "new draft");
+    assert_eq!(a.head(), head);
+    assert!(!a.key().exists());
+}
+#[test]
+fn active_local_secret_drafts_never_authorize_plain_git_push_and_forget_records_a_tombstone() {
+    let a = Device::source();
+    a.create();
+    let old = a.head();
+    let external = edit(
+        &a.s,
+        &a.lock(),
+        &[(
+            "secrets/pending/other.toml",
+            format!(
+                "request_id = '{}'\npublic_key = '{}'\n",
+                uuid::Uuid::new_v4(),
+                Identity::generate().to_public()
+            )
+            .into_bytes(),
+        )],
+    );
+    {
+        let lock = a.lock();
+        let v = a.vault();
+        assert!(a
+            .s
+            .push_checked(&lock, &external, None, &|r| v.check(&lock, r))
+            .is_err());
+        assert!(a
+            .s
+            .fetch_incoming(&lock, &Drafts::new(), &|r| v.check(&lock, r))
+            .is_err());
+    }
+    assert_eq!(git(&a.remote, &["rev-parse", "main"]), old);
+    git(
+        a.s.dir(),
+        &["update-ref", "refs/heads/main", &old, &external],
+    );
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    a.run("secret.publish", json!({})).unwrap();
+    a.run("secret.forget", json!({"id":"paper"})).unwrap();
+    assert!(a.s.show(&a.head(), "secrets/paper.age").unwrap().is_none());
+    assert!(a.text("deleted/secrets/paper.toml").contains("previous"));
+}
+#[test]
+fn first_run_fallback_binds_the_store_and_replaces_only_the_placeholder() {
+    use continuo_core::v2::secrets::identity::Backend;
+    let a = Device::source();
+    let local = a.env().paths().local_toml();
+    private(
+        &local,
+        "key = 'keychain:continuo'\n# hand-written layout choice\n",
+    );
+    let mut vault = a.vault();
+    let wrong = approve(&vault.setup_binding(Backend::Keychain).unwrap());
+    assert!(vault.setup(&a.lock(), Backend::File, &wrong).is_err());
+    assert!(!a.key().exists());
+    let proof = approve(&vault.setup_binding(Backend::File).unwrap());
+    let public = vault.setup(&a.lock(), Backend::File, &proof).unwrap();
+    let config = fs::read_to_string(&local).unwrap();
+    assert!(
+        config.contains(Backend::File.reference())
+            && config.contains("# hand-written layout choice")
+    );
+    assert!(!config.contains("AGE-SECRET-KEY-"));
+    assert!(a.vault().setup_binding(Backend::Keychain).is_err());
+    fs::remove_file(local).unwrap();
+    a.create();
+    assert!(a.text(LIST).contains(&public));
+}

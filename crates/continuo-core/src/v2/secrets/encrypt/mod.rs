@@ -1,0 +1,137 @@
+//! Strict ustar subset. Never ask a tar library to extract into a filesystem.
+use super::{invalid, MAX};
+use crate::{v2::contract::RepoBlob, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+};
+use tar::{Archive, Builder, Header};
+
+pub type Skill = BTreeMap<String, RepoBlob>;
+
+fn names<'a>(paths: impl Iterator<Item = &'a String>) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for path in paths {
+        let mut prefix = String::new();
+        for component in path.split('/') {
+            if component.is_empty()
+                || component == "."
+                || component == ".."
+                || component.eq_ignore_ascii_case(".git")
+                || component.contains(['\\', ':'])
+                || component.chars().any(char::is_control)
+                || component.ends_with(['.', ' '])
+            {
+                return Err(invalid());
+            }
+            if !prefix.is_empty() {
+                if seen.contains(&prefix) {
+                    return Err(invalid());
+                }
+                dirs.insert(prefix.clone());
+                prefix.push('/');
+            }
+            prefix.push_str(&component.to_lowercase());
+        }
+        if dirs.contains(&prefix) || !seen.insert(prefix) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub fn pack(files: &Skill) -> Result<Vec<u8>> {
+    names(files.keys())?;
+    if !files.contains_key("SKILL.md") || files.len() > 10_000 {
+        return Err(invalid());
+    }
+    let mut builder = Builder::new(Vec::new());
+    for (path, blob) in files {
+        if builder.get_ref().len().saturating_add(blob.content.len()) + 1536 > MAX {
+            return Err(invalid());
+        }
+        let mut h = Header::new_ustar();
+        h.set_path(path).map_err(|_| invalid())?;
+        h.set_size(blob.content.len() as u64);
+        h.set_mode(if blob.executable { 0o755 } else { 0o644 });
+        h.set_cksum();
+        builder
+            .append(&h, blob.content.as_slice())
+            .map_err(|_| invalid())?;
+    }
+    builder.into_inner().map_err(|_| invalid())
+}
+
+pub fn unpack(data: &[u8]) -> Result<Skill> {
+    if data.len() > MAX || data.len() % 512 != 0 {
+        return Err(invalid());
+    }
+    let mut archive = Archive::new(data);
+    let mut result = Skill::new();
+    let mut end = 0;
+    for entry in archive.entries().map_err(|_| invalid())?.raw(true) {
+        let mut e = entry.map_err(|_| invalid())?;
+        let h = e.header();
+        let mode = h.mode().map_err(|_| invalid())?;
+        if !h.entry_type().is_file()
+            || h.link_name_bytes().is_some()
+            || mode & !0o777 != 0
+            || e.raw_header_position() != end as u64
+            || e.size() > MAX as u64
+            || result.len() >= 10_000
+        {
+            return Err(invalid());
+        }
+        // Reject a second name hidden behind a NUL in either ustar field.
+        let raw = h.as_bytes();
+        for field in [&raw[..100], &raw[345..500]] {
+            if let Some(n) = field.iter().position(|&b| b == 0) {
+                if field[n..].iter().any(|&b| b != 0) {
+                    return Err(invalid());
+                }
+            }
+        }
+        let path = String::from_utf8(h.path_bytes().into_owned()).map_err(|_| invalid())?;
+        let size = e.size() as usize;
+        let stop = end + 512 + size;
+        end = stop.next_multiple_of(512);
+        if end > data.len() || data[stop..end].iter().any(|&b| b != 0) {
+            return Err(invalid());
+        }
+        let mut content = Vec::new();
+        e.read_to_end(&mut content).map_err(|_| invalid())?;
+        if content.len() != size
+            || result
+                .insert(
+                    path,
+                    RepoBlob {
+                        content,
+                        executable: mode & 0o111 != 0,
+                    },
+                )
+                .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    if data.len() < end + 1024
+        || data[end..].iter().any(|&b| b != 0)
+        || !result.contains_key("SKILL.md")
+    {
+        return Err(invalid());
+    }
+    names(result.keys())?;
+    Ok(result)
+}
+
+mod source;
+pub(super) use source::{source, verify};
+pub const HISTORY_WARNING: &str = "历史里的明文仍然看得到";
+pub fn preview(first: bool) -> &'static str {
+    if first {
+        "首次提交前请选择是否加密。选择加密只提交密文，明文不会进入 Git。"
+    } else {
+        HISTORY_WARNING
+    }
+}
