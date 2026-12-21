@@ -81,7 +81,7 @@ MCP 使用标准 newline-delimited JSON-RPC stdio，支持协议版本 `2025-11-
 
 sync.run/preview 可传新的 canonical UUID run_id 和 timeout_ms（100..90000，默认 30000）。sync.inspect 查看状态，sync.job {run_id} 查询作业，sync.cancel {run_id} 取消当前操作。新重试用新 UUID；publication unknown 时重新校验远端再去重。MCP 每进程最多四个并行有界检查/同步 worker，同数据目录同步由文件锁串行，取消走可响应的主循环。
 
-sync.configure 可用 expected_config_revision；sync.set_enabled 必须匹配配置版本。entity.restore {id,expected_revision,source_revision} 从精确单一删除 head 恢复该实体的明确历史活版本；产生新版本，不能擦除 tombstone、跳过并发冲突或恢复运行时秘密。详见 [同步与恢复](sync.md)。
+sync.configure 可用 expected_config_revision；sync.set_enabled 必须匹配配置版本。entity.restore {id,expected_revision,source_revision} 从精确单一删除 head 恢复该实体的明确历史活版本；产生新版本，不能擦除 tombstone、跳过并发冲突或恢复运行时秘密。详见 [同步与恢复（0.7，已归档）](archive/0.7/sync.md)。
 
 ## 受管配置源码阶段
 
