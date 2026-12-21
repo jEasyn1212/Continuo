@@ -182,7 +182,7 @@ fn id(name: &str) -> bool {
         })
 }
 
-fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T> {
+pub(crate) fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T> {
     toml::from_str(text).map_err(|err| {
         // Avoid quoting input lines, especially native secrets pasted into an MCP.
         let line = err
@@ -271,15 +271,17 @@ impl<'a> Tree<'a> {
     }
 }
 
-fn note_metadata(path: &str, name: &str, text: &str) -> Result<Note> {
-    let mut lines = text.lines();
-    if lines.next() != Some("---") {
-        return Ok(Note::default());
-    }
-    let mut yaml = String::new();
+/// Keep the original body slice, including CRLFs and any final newline.
+pub(crate) fn split_note<'a>(path: &str, name: &str, text: &'a str) -> Result<(Note, &'a str)> {
+    let mut lines = text.split_inclusive('\n');
+    let delimiter = |line: &str| matches!(line, "---\n" | "---\r\n" | "---");
+    let Some(open) = lines.next().filter(|line| delimiter(line)) else {
+        return Ok((Note::default(), text));
+    };
+    let mut offset = open.len();
     for line in lines {
-        if line == "---" {
-            let note: Note = serde_yaml::from_str(&yaml)
+        if delimiter(line) {
+            let note: Note = serde_yaml::from_str(&text[open.len()..offset])
                 .map_err(|_| invalid(path, "invalid note frontmatter"))?;
             if note.name.as_deref().is_some_and(|n| n != name) {
                 return Err(invalid(path, "frontmatter name must match note ID"));
@@ -293,10 +295,9 @@ fn note_metadata(path: &str, name: &str, text: &str) -> Result<Note> {
             {
                 return Err(invalid(path, "empty title, description or paths entry"));
             }
-            return Ok(note);
+            return Ok((note, &text[offset + line.len()..]));
         }
-        yaml.push_str(line);
-        yaml.push('\n');
+        offset += line.len();
     }
     Err(invalid(path, "unclosed frontmatter"))
 }
@@ -349,7 +350,9 @@ impl Set {
 }
 
 fn portable(path: &str) -> bool {
-    (path.starts_with("~/") || path.starts_with("${var:") && path.contains('}'))
+    (path.starts_with("~/")
+        || path.starts_with("${home}/")
+        || path.starts_with("${var:") && path.contains('}'))
         && !path.contains("${secret:")
         && !path.contains('\\')
         && !path.split('/').any(|s| s == "..")
@@ -473,31 +476,42 @@ impl Local {
     }
 }
 
-/// Read a caller-supplied fixture and return expanded target IDs by layout.
-/// Local settings are supplied separately and their paths are never opened.
-pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let tree = Tree::open(root)?;
+pub(crate) fn parse_header(text: &str) -> Result<Header> {
     #[derive(Deserialize)]
     struct Version {
         format: i64,
     }
-    let text = tree.text("continuo.toml")?;
-    let Version { format } = parse("continuo.toml", &text)?;
+    let Version { format } = parse("continuo.toml", text)?;
     if format != 1 {
         return Err(invalid(
             "continuo.toml",
             format!("unsupported format {format}, this reader supports format 1 only"),
         ));
     }
-    let header: Header = parse("continuo.toml", &text)?;
-    let repo_id = uuid::Uuid::parse_str(&header.repo_id);
-    if !repo_id.is_ok_and(|v| {
+    let header: Header = parse("continuo.toml", text)?;
+    check_header(&header.repo_id, &header.common)?;
+    Ok(header)
+}
+
+pub(crate) fn check_header(repo_id: &str, common: &str) -> Result<()> {
+    if !id(common) {
+        return Err(invalid("continuo.toml", "invalid common set ID"));
+    }
+    if !uuid::Uuid::parse_str(repo_id).is_ok_and(|v| {
         v.get_version() == Some(uuid::Version::Random)
             && v.get_variant() == uuid::Variant::RFC4122
-            && v.to_string() == header.repo_id
+            && v.to_string() == repo_id
     }) {
         return Err(invalid("continuo.toml", "expected a UUIDv4 repo_id"));
     }
+    Ok(())
+}
+
+/// Read a caller-supplied fixture and return expanded target IDs by layout.
+/// Local settings are supplied separately and their paths are never opened.
+pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let tree = Tree::open(root)?;
+    let header = parse_header(&tree.text("continuo.toml")?)?;
     let mut notes = Map::new();
     let mut sets = Names::new();
     let mut layouts = Names::new();
@@ -512,7 +526,7 @@ pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTr
                 let meta = if file.ends_with(".age") {
                     None
                 } else {
-                    Some(note_metadata(path, name, &tree.text(path)?)?)
+                    Some(split_note(path, name, &tree.text(path)?)?.0)
                 };
                 if notes.insert(name.to_owned(), meta).is_some() {
                     return Err(invalid(path, "duplicate note"));
