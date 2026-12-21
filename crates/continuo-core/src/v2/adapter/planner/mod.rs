@@ -214,7 +214,7 @@ pub enum PlanConflict {
 }
 
 /// Successful merged multi-target plan ready for confirmation and `Writer::apply`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MergedPlan {
     pub changeset: Changeset,
     pub effects: Effects,
@@ -222,6 +222,16 @@ pub struct MergedPlan {
     pub manual_steps: Vec<String>,
     /// Physical path -> every active target and external known reader that reads it.
     pub known_readers: BTreeMap<PathBuf, Vec<String>>,
+}
+
+// The writer's before/after nodes may contain credentials, even as a byte array.
+impl std::fmt::Debug for MergedPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergedPlan")
+            .field("files", &self.changeset.changes.len())
+            .field("effects", &self.effects)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Inspection output returned by `inspect`: either a clean `MergedPlan` or structured conflicts.
@@ -243,11 +253,11 @@ struct ResolvedOp {
 /// Merge multiple targets' plans into one physical-path `Changeset` with full conflict checking
 /// and visibility-expansion effect reporting. Fails with `Code::Blocked` if any conflict or
 /// blocked degradation exists.
-pub fn plan(
+pub fn plan<'a>(
     targets: &[TargetPlan],
     known_readers: &[KnownReader],
     resolver: &PhysicalPaths,
-    target_view: &dyn ReadOnlyView,
+    target_view: impl Into<super::host::MaterializeView<'a>>,
     skill_sources: Option<&dyn ReadOnlyView>,
     owned: &Ownership,
 ) -> Result<MergedPlan> {
@@ -269,14 +279,15 @@ pub fn plan(
 
 /// Like `plan`, but returns conflicts structurally in `MergeOutcome` instead of failing with
 /// `Code::Blocked`, so preview UIs can present every conflict at once.
-pub fn inspect(
+pub fn inspect<'a>(
     targets: &[TargetPlan],
     known_readers: &[KnownReader],
     resolver: &PhysicalPaths,
-    target_view: &dyn ReadOnlyView,
+    target_view: impl Into<super::host::MaterializeView<'a>>,
     skill_sources: Option<&dyn ReadOnlyView>,
     owned: &Ownership,
 ) -> Result<MergeOutcome> {
+    let target_view = target_view.into();
     let mut conflicts: Vec<PlanConflict> = Vec::new();
     let mut all_degradations: Vec<Degradation> = Vec::new();
     let mut all_manual_steps: Vec<String> = Vec::new();
@@ -298,16 +309,75 @@ pub fn inspect(
         effects.extend(tp.plan.effects.clone());
     }
 
-    // 2. Scope-check every op, expand copy skills, and resolve to physical paths.
-    let mut resolved_ops: Vec<ResolvedOp> = Vec::new();
-    let mut symlink_roots: Vec<(PathBuf, String)> = Vec::new();
-
+    // 2. Resolve link leaves first, including links requested by later targets. Resolving
+    //    a copy's children first could canonicalize an installed link into its source tree.
+    let mut links: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     for tp in targets {
         for planned in &tp.plan.ops {
-            let op_path = planned.op.path();
-            check_op_path(op_path, &tp.write_scope)?;
+            check_op_path(planned.op.path(), &tp.write_scope)?;
+            if let FileOp::Symlink { path, .. } = &planned.op {
+                links
+                    .entry(resolver.resolve(path)?)
+                    .or_default()
+                    .insert(tp.target_id.clone());
+            }
+        }
+    }
 
-            // Check whether this op is a `SkillInstall::Copy` placeholder `Dir` to expand.
+    let link_names: BTreeSet<_> = links.keys().filter_map(|p| p.file_name()).collect();
+    let mut incompatible: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for tp in targets {
+        for planned in &tp.plan.ops {
+            if matches!(planned.op, FileOp::Remove { .. }) {
+                continue;
+            }
+            let path = planned.op.path();
+            // Check parents from the outside in, so even an explicit child op cannot cause
+            // us to follow a link before discovering a conflict at its parent.
+            for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                let leaf = ancestor == path;
+                if leaf && !matches!(planned.op, FileOp::Dir { .. } | FileOp::WholeFile { .. }) {
+                    break;
+                }
+                let copy = leaf && matches!(planned.op, FileOp::Dir { .. });
+                if !copy
+                    && !ancestor
+                        .file_name()
+                        .is_some_and(|name| link_names.contains(name))
+                {
+                    continue;
+                }
+                let physical = resolver.resolve(ancestor)?;
+                let authors = links.get(&physical);
+                if authors.is_some() || (copy && target_view.is_link(&physical)?) {
+                    let group = incompatible.entry(physical).or_default();
+                    group.extend(authors.into_iter().flatten().cloned());
+                    group.insert(tp.target_id.clone());
+                    break;
+                }
+            }
+        }
+    }
+    for (path, targets) in incompatible {
+        conflicts.push(PlanConflict::InstallMode {
+            path,
+            targets: targets.into_iter().collect(),
+            detail: "a symlink and a copy cannot share the same install path".into(),
+        });
+    }
+    if !conflicts.is_empty() {
+        return Ok(MergeOutcome {
+            merged: None,
+            conflicts,
+        });
+    }
+
+    // 3. Only expand verified copies once the installation modes agree. Keep every child
+    //    relative to the resolved root, never canonicalize a path inside the package.
+    let mut resolved_ops: Vec<ResolvedOp> = Vec::new();
+    for tp in targets {
+        for planned in &tp.plan.ops {
+            let physical = resolver.resolve(planned.op.path())?;
             if let FileOp::Dir { path } = &planned.op {
                 if let Some(copy_skill) = find_copy_skill(&planned.sources, &tp.skills) {
                     let expanded = expand_copy_skill(
@@ -319,12 +389,28 @@ pub fn inspect(
                         &mut effects,
                     )?;
                     for exp in expanded {
-                        let physical = resolver.resolve(exp.op.path())?;
-                        let rewritten = with_path(exp.op, physical.clone());
+                        let rel = exp.op.path().strip_prefix(path).map_err(|_| {
+                            Code::OutOfScope.err("copy is outside the install path")
+                        })?;
+                        let dest = if rel.as_os_str().is_empty() {
+                            physical.clone()
+                        } else {
+                            physical.join(rel)
+                        };
+                        if matches!(exp.op, FileOp::Dir { .. }) && target_view.is_link(&dest)? {
+                            return Ok(MergeOutcome {
+                                merged: None,
+                                conflicts: vec![PlanConflict::InstallMode {
+                                    path: dest,
+                                    targets: vec![tp.target_id.clone()],
+                                    detail: "a copy cannot be installed through a symlink".into(),
+                                }],
+                            });
+                        }
                         resolved_ops.push(ResolvedOp {
                             target_id: tp.target_id.clone(),
-                            physical_path: physical,
-                            op: rewritten,
+                            op: with_path(exp.op, dest.clone()),
+                            physical_path: dest,
                             sources: exp.sources,
                         });
                     }
@@ -332,39 +418,12 @@ pub fn inspect(
                 }
             }
 
-            let physical = resolver.resolve(op_path)?;
-            if matches!(planned.op, FileOp::Symlink { .. }) {
-                symlink_roots.push((physical.clone(), tp.target_id.clone()));
-            }
             let rewritten = with_path(planned.op.clone(), physical.clone());
             resolved_ops.push(ResolvedOp {
                 target_id: tp.target_id.clone(),
                 physical_path: physical,
                 op: rewritten,
                 sources: planned.sources.clone(),
-            });
-        }
-    }
-
-    // 3. Detect ancestor-symlink vs descendant-copy install-mode conflicts (e.g. target A wants
-    //    Symlink at `.../skills/folio`, target B wants WholeFile at `.../skills/folio/SKILL.md`).
-    for (link_path, link_target) in &symlink_roots {
-        let mut conflicting_targets: BTreeSet<String> = BTreeSet::new();
-        for rop in &resolved_ops {
-            if rop.physical_path != *link_path
-                && rop.physical_path.starts_with(link_path)
-                && !matches!(rop.op, FileOp::Remove { .. })
-            {
-                conflicting_targets.insert(link_target.clone());
-                conflicting_targets.insert(rop.target_id.clone());
-            }
-        }
-        if !conflicting_targets.is_empty() {
-            conflicts.push(PlanConflict::InstallMode {
-                path: link_path.clone(),
-                targets: conflicting_targets.into_iter().collect(),
-                detail: "one target installs this skill as a symlink while another installs a copy"
-                    .into(),
             });
         }
     }
@@ -430,15 +489,15 @@ pub fn inspect(
                 });
                 continue;
             }
-            let before = transforms::current_node(target_view, &path)?;
+            let op = FileOp::Remove { path: path.clone() };
+            let before = target_view.current(&op)?;
             let readers: Vec<String> = removes
                 .iter()
                 .map(|r| r.target_id.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let op = FileOp::Remove { path: path.clone() };
-            let after = transforms::materialize(&op, before.as_ref())?;
+            let after = target_view.apply(&op, before.as_ref())?;
             merged_ops_for_check.push(PlanOp::from(op));
             changes.push(FileChange {
                 path: path.clone(),
@@ -538,8 +597,8 @@ pub fn inspect(
                 &mut effects,
             );
 
-            let before = transforms::current_node(target_view, &path)?;
-            let after = transforms::materialize(&first.op, before.as_ref())?;
+            let before = target_view.current(&first.op)?;
+            let after = target_view.apply(&first.op, before.as_ref())?;
             let sha = transforms::fragment_sha256(&first.op, after.as_ref())?;
             merged_ops_for_check.push(PlanOp::new(first.op.clone(), merged_sources.clone()));
             changes.push(FileChange {
@@ -608,10 +667,10 @@ pub fn inspect(
                 continue;
             }
 
-            let before = transforms::current_node(target_view, &path)?;
+            let before = target_view.current(&folded_ops[0].0)?;
             let mut after = before.clone();
             for (op, _, _) in &folded_ops {
-                after = transforms::materialize(op, after.as_ref())?;
+                after = target_view.apply(op, after.as_ref())?;
             }
             let mut fragments = Vec::with_capacity(folded_ops.len());
             for (op, sources, authors) in folded_ops {
@@ -911,3 +970,6 @@ fn dedup_effects(effects: &mut Effects) {
     }
     effects.0 = seen;
 }
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -9,15 +9,15 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, transforms},
+        adapter::{self, host::HostView, transforms},
         contract::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
             digest_json,
             error::Code,
             node_sha256,
             redact::redact,
-            Changeset, Confirmation, ConfirmationBinding, Effects, NodeState, Ownership, Receipt,
-            Recovery, ResolvedTarget, ScopedView,
+            Changeset, Confirmation, ConfirmationBinding, Effects, Fragment, NodeState, Ownership,
+            Receipt, Recovery, ResolvedTarget, ScopedView,
         },
         layout::single,
         writer::Writer,
@@ -205,8 +205,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     for s in &scope.write {
         check_scope(env, s)?;
     }
-    let view = ScopedView::new(&scope.write)?;
-    let changes = transforms::changeset(&plan, &scope.write, &view)?;
+    let view = HostView::open(&scope.write, &scope.fields)?;
+    let changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     check_nodes(ctx, &changes)?;
     check_readable(&changes)?;
     let owned = writer(ctx).ownership()?;
@@ -234,7 +234,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         degradations: plan.degradations,
         budget: plan.budget,
         manual_steps,
-        files: summaries(&changes),
+        files: summaries(&changes, &owned),
     };
     Ok(NativePlan {
         preview,
@@ -365,7 +365,7 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
     let effects = transforms::derive_effects(&changes, &owned);
-    let files = summaries(&changes);
+    let files = summaries(&changes, &owned);
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "local.rollback",
@@ -402,13 +402,48 @@ pub(super) fn rollback_commit(
     })?)
 }
 
-fn summaries(changes: &Changeset) -> Vec<FileSummary> {
+// Structured files can contain account data and credentials anywhere, including on the
+// same line as a managed key. Compare ownership records only, including the *old* records
+// when rolling back the first write (there may be no fragments left afterwards).
+fn managed_keys(before: &[Fragment], after: &[Fragment]) -> Option<String> {
+    let keys: BTreeSet<_> = before
+        .iter()
+        .chain(after)
+        .filter_map(|f| f.locator.as_deref())
+        .filter(|p| p.starts_with('/'))
+        .collect();
+    let mut lines = String::new();
+    for key in keys {
+        let digest = |fragments: &[Fragment]| {
+            fragments
+                .iter()
+                .find(|f| f.locator.as_deref() == Some(key))
+                .and_then(|f| f.sha256.clone())
+        };
+        let (old, new) = (digest(before), digest(after));
+        if old != new {
+            let mark = match (old, new) {
+                (None, _) => '+',
+                (_, None) => '-',
+                _ => '~',
+            };
+            lines.push_str(&format!("{mark} {}\n", redact(key)));
+        }
+    }
+    (!lines.is_empty()).then_some(lines)
+}
+
+fn summaries(changes: &Changeset, owned: &Ownership) -> Vec<FileSummary> {
     changes
         .changes
         .iter()
         .map(|c| FileSummary {
             path: c.path.clone(),
-            locator: c.fragments.first().and_then(|f| f.locator.clone()),
+            locator: c
+                .fragments
+                .first()
+                .and_then(|f| f.locator.as_deref())
+                .map(redact),
             change: match (&c.before, &c.after) {
                 _ if c.is_noop() => Change::Unchanged,
                 (None, _) => Change::Create,
@@ -420,7 +455,16 @@ fn summaries(changes: &Changeset) -> Vec<FileSummary> {
             diff: if c.is_noop() {
                 None
             } else {
-                diff(c.before.as_ref(), c.after.as_ref(), &c.path)
+                let previous = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
+                if previous
+                    .iter()
+                    .chain(&c.fragments)
+                    .any(|f| f.locator.as_deref().is_some_and(|p| p.starts_with('/')))
+                {
+                    managed_keys(previous, &c.fragments)
+                } else {
+                    diff(c.before.as_ref(), c.after.as_ref(), &c.path)
+                }
             },
         })
         .collect()
@@ -534,4 +578,59 @@ fn position(before: &[Line]) -> (usize, usize) {
         Line::Del(_) => (o + 1, n),
         Line::Add(_) => (o, n + 1),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::contract::FileChange;
+
+    #[test]
+    fn structured_summary_and_first_rollback_only_show_changed_keys() {
+        let path = std::path::PathBuf::from("config.json");
+        let old = NodeState::file(br#"{"oauthAccount":"account-canary","mcpServers":{"sibling":"Bearer imaginary-value-1234567890"}}"#);
+        let new = NodeState::file(br#"{"oauthAccount":"account-canary","mcpServers":{"sibling":"Bearer imaginary-value-1234567890","new":"private-field"}}"#);
+        let fragment = Fragment {
+            locator: Some("/mcpServers/new".into()),
+            sha256: Some("new".into()),
+            readers: vec![],
+            sources: vec![],
+        };
+        let mut changes = Changeset {
+            changes: vec![FileChange {
+                path: path.clone(),
+                before: Some(old),
+                after: Some(new),
+                fragments: vec![fragment.clone()],
+            }],
+            reverts: None,
+        };
+        let mut owned = Ownership::new();
+        for sign in ["+", "~", "-"] {
+            let files = summaries(&changes, &owned);
+            assert_eq!(
+                files[0].diff.as_deref().unwrap().trim(),
+                format!("{sign} /mcpServers/new")
+            );
+            let output = serde_json::to_string(&files).unwrap();
+            for marker in [
+                "account-canary",
+                "oauthAccount",
+                "sibling",
+                "imaginary-value",
+                "private-field",
+            ] {
+                assert!(!output.contains(marker));
+            }
+            owned.insert(path.clone(), changes.changes[0].fragments.clone());
+            if sign == "+" {
+                changes.changes[0].fragments[0].sha256 = Some("changed".into());
+            } else {
+                let c = &mut changes.changes[0];
+                std::mem::swap(&mut c.before, &mut c.after);
+                c.fragments.clear();
+                changes.reverts = Some("initial".into());
+            }
+        }
+    }
 }

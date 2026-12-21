@@ -3,9 +3,12 @@
 //! `import` and `render`.
 pub mod filter;
 pub mod filter_view;
+mod json_splice;
+mod materialize;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
+pub use materialize::MaterializeView;
 
 use crate::{
     v2::{
@@ -349,3 +352,6 @@ impl AdapterHost {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

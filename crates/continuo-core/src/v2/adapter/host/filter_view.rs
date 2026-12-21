@@ -160,7 +160,7 @@ impl HostView {
         self.state.lock().unwrap().stripped.clone()
     }
 
-    fn find_rule(&self, requested: &Path, real: &Path) -> Option<&FieldRule> {
+    pub(super) fn find_rule(&self, requested: &Path, real: &Path) -> Option<&FieldRule> {
         let req_norm = normal(requested).ok();
         for (i, rule) in self.rules.iter().enumerate() {
             if req_norm.as_deref() == Some(rule.path.as_path()) || rule.path == real {
@@ -183,20 +183,20 @@ impl HostView {
         }
         Ok(filtered.bytes)
     }
+
+    pub(super) fn read_raw(&self, path: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
+        match &self.backend {
+            #[cfg(unix)]
+            Backend::Disk(fs) => fs.read_raw(path),
+            Backend::Memory(mem) => mem.read_raw(path),
+        }
+    }
 }
 
 impl ReadOnlyView for HostView {
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
-        let (real, raw) = match &self.backend {
-            #[cfg(unix)]
-            Backend::Disk(fs) => match fs.read_raw(path)? {
-                Some(pair) => pair,
-                None => return Ok(None),
-            },
-            Backend::Memory(mem) => match mem.read_raw(path)? {
-                Some(pair) => pair,
-                None => return Ok(None),
-            },
+        let Some((real, raw)) = self.read_raw(path)? else {
+            return Ok(None);
         };
 
         if let Some(rule) = self.find_rule(path, &real) {

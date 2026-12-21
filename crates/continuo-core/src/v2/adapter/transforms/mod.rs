@@ -178,7 +178,12 @@ fn check_path(path: &Path, write: &[PathScope]) -> Result<()> {
 /// Materialize every op of `plan` against current bytes, inside `write` (the instance's write
 /// scope). `view` must be built from the same scopes. Merging several *targets'* ops on one
 /// physical resource is B3's planner; here every fragment has the single reader `plan.target`.
-pub fn changeset(plan: &Plan, write: &[PathScope], view: &dyn ReadOnlyView) -> Result<Changeset> {
+pub fn changeset<'a>(
+    plan: &Plan,
+    write: &[PathScope],
+    view: impl Into<super::host::MaterializeView<'a>>,
+) -> Result<Changeset> {
+    let view = view.into();
     if plan.blocked() {
         return Err(Code::Blocked.err("the plan contains a blocked item; nothing will be written"));
     }
@@ -209,10 +214,10 @@ pub fn changeset(plan: &Plan, write: &[PathScope], view: &dyn ReadOnlyView) -> R
                 return Err(Code::Blocked.err("two operations manage the same region of a file"));
             }
         }
-        let before = current_node(view, path)?;
+        let before = view.current(&ops[0].op)?;
         let mut after = before.clone();
         for planned in &ops {
-            after = materialize(&planned.op, after.as_ref())?;
+            after = view.apply(&planned.op, after.as_ref())?;
         }
         let mut fragments = Vec::with_capacity(ops.len());
         for planned in &ops {
