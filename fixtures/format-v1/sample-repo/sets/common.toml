@@ -1,0 +1,11 @@
+title = "共用"
+always = [
+  "labels",
+]
+on_demand = [
+  { note = "palette" },
+]
+skills = [
+  "swatches",
+  "folio",
+]

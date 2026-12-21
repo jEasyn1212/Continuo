@@ -1,0 +1,588 @@
+//! Offline checks for an isolated format-1 tree. No Store, environment lookup,
+//! adapter execution, decryption or writes. This isn't the sync admission check.
+mod assets;
+mod lists;
+
+use crate::{Error, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+type Names = BTreeSet<String>;
+type Map<T> = BTreeMap<String, T>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Header {
+    pub format: u32,
+    pub repo_id: String,
+    pub common: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Note {
+    pub name: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub paths: Vec<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Set {
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub always: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_demand: Vec<Demand>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manual: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Demand {
+    pub note: String,
+    pub when: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillMetadata {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub variants: Map<String>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub binary_sha256: Map<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Install {
+    Symlink,
+    Copy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub vars: Map<String>,
+    pub skills: Option<Installation>,
+    pub targets: Vec<Target>,
+    #[serde(default)]
+    pub linked_skills: Vec<LinkedSkill>,
+    #[serde(default)]
+    pub companions: Vec<Companion>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedSkill {
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Companion {
+    pub id: String,
+    pub path: String,
+    pub remote: String,
+    #[serde(default)]
+    pub merge_drivers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Installation {
+    pub install: Option<Install>,
+    pub per_agent: Option<Map<Install>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub id: String,
+    pub agent: String,
+    pub home: String,
+    pub set: Option<String>,
+    pub native_profile: Option<String>,
+    pub native_profiles: Option<Map<String>>,
+    #[serde(default)]
+    pub x: Map<toml::Table>,
+    pub install: Option<Install>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Local {
+    pub repo: String,
+    pub device: String,
+    pub layout: String,
+    pub key: String,
+    pub auto_apply: Option<String>,
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub set_override: Map<String>,
+    #[serde(default)]
+    pub skills: LocalSkills,
+    #[serde(default)]
+    pub vars: Map<String>,
+    pub merge_drivers: Option<toml::Table>,
+    pub projects: Option<Vec<toml::Table>>,
+    pub trusted_adapters: Option<Map<String>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LocalSkills {
+    pub per_target: Map<Install>,
+}
+
+fn invalid(path: &str, reason: impl std::fmt::Display) -> Error {
+    Error::new("invalid_format_v1", format!("{path}: {reason}"))
+}
+
+fn id(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.split('-').all(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+}
+
+fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T> {
+    toml::from_str(text).map_err(|err| {
+        // Avoid quoting input lines, especially native secrets pasted into an MCP.
+        let line = err
+            .span()
+            .map(|s| {
+                text.as_bytes()[..s.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1
+            })
+            .unwrap_or(1);
+        let detail = err.message();
+        let hint = if detail.starts_with("missing field") || detail.starts_with("unknown field") {
+            detail
+        } else {
+            "invalid TOML or field type"
+        };
+        invalid(path, format!("line {line}: {hint}"))
+    })
+}
+
+struct Tree<'a> {
+    root: &'a Path,
+    paths: Names,
+}
+
+impl<'a> Tree<'a> {
+    fn open(root: &'a Path) -> Result<Self> {
+        if root.symlink_metadata()?.is_symlink() {
+            return Err(invalid("sample root", "unexpected symlink"));
+        }
+        let mut tree = Self {
+            root,
+            paths: Names::new(),
+        };
+        let mut dirs = vec![String::new()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(root.join(&dir))? {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| invalid(&dir, "non-UTF-8 name"))?;
+                let path = format!("{dir}{name}");
+                if path == ".git" {
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                if !dir.is_empty()
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        ".git" | ".gitattributes" | ".gitignore" | ".gitmodules" | ".lfsconfig"
+                    )
+                {
+                    return Err(invalid(&path, "nested Git metadata is forbidden"));
+                }
+                if name.contains('\\') || kind.is_symlink() {
+                    return Err(invalid(&path, "invalid path or symlink"));
+                }
+                if kind.is_dir() {
+                    dirs.push(format!("{path}/"));
+                } else if kind.is_file() {
+                    tree.paths.insert(path);
+                } else {
+                    return Err(invalid(&path, "expected regular file"));
+                }
+            }
+        }
+        Ok(tree)
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        if !self.paths.contains(path) {
+            return Err(invalid(path, "missing file"));
+        }
+        fs::read(self.root.join(path)).map_err(|e| invalid(path, e))
+    }
+
+    fn text(&self, path: &str) -> Result<String> {
+        String::from_utf8(self.read(path)?).map_err(|_| invalid(path, "expected UTF-8"))
+    }
+
+    fn toml<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        parse(path, &self.text(path)?)
+    }
+}
+
+fn note_metadata(path: &str, name: &str, text: &str) -> Result<Note> {
+    let mut lines = text.lines();
+    if lines.next() != Some("---") {
+        return Ok(Note::default());
+    }
+    let mut yaml = String::new();
+    for line in lines {
+        if line == "---" {
+            let note: Note = serde_yaml::from_str(&yaml)
+                .map_err(|_| invalid(path, "invalid note frontmatter"))?;
+            if note.name.as_deref().is_some_and(|n| n != name) {
+                return Err(invalid(path, "frontmatter name must match note ID"));
+            }
+            if note.title.as_deref().is_some_and(|t| t.trim().is_empty())
+                || note
+                    .description
+                    .as_deref()
+                    .is_some_and(|t| t.trim().is_empty())
+                || note.paths.iter().any(|p| p.trim().is_empty())
+            {
+                return Err(invalid(path, "empty title, description or paths entry"));
+            }
+            return Ok(note);
+        }
+        yaml.push_str(line);
+        yaml.push('\n');
+    }
+    Err(invalid(path, "unclosed frontmatter"))
+}
+
+impl Set {
+    fn check(
+        &self,
+        path: &str,
+        notes: &Map<Option<Note>>,
+        skills: &Names,
+        connections: &Names,
+    ) -> Result<()> {
+        if self.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            return Err(invalid(path, "empty title"));
+        }
+        for name in self
+            .always
+            .iter()
+            .chain(&self.manual)
+            .chain(self.on_demand.iter().map(|d| &d.note))
+        {
+            if !notes.contains_key(name) {
+                return Err(invalid(path, format!("missing note {name}")));
+            }
+        }
+        for demand in &self.on_demand {
+            let meta = notes[&demand.note].as_ref();
+            let when = demand.when.as_ref().or_else(|| meta?.description.as_ref());
+            if when.is_none_or(|w| w.trim().is_empty()) {
+                let reason = if meta.is_none() {
+                    "encrypted note requires explicit when"
+                } else {
+                    "requires when or description"
+                };
+                return Err(invalid(path, format!("{} {reason}", demand.note)));
+            }
+        }
+        for (kind, refs, available) in [
+            ("skill", &self.skills, skills),
+            ("MCP", &self.mcp, connections),
+        ] {
+            for name in refs {
+                if !available.contains(name) {
+                    return Err(invalid(path, format!("missing {kind} {name}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn portable(path: &str) -> bool {
+    (path.starts_with("~/") || path.starts_with("${var:") && path.contains('}'))
+        && !path.contains("${secret:")
+        && !path.contains('\\')
+        && !path.split('/').any(|s| s == "..")
+}
+
+impl Layout {
+    fn expand(&self, path: &str, sets: &Names) -> Result<Names> {
+        let mut expanded = Names::new();
+        if self.linked_skills.iter().any(|s| !portable(&s.path))
+            || self
+                .companions
+                .iter()
+                .any(|c| !id(&c.id) || !portable(&c.path) || c.merge_drivers.iter().any(|d| !id(d)))
+        {
+            return Err(invalid(path, "invalid linked skill or companion"));
+        }
+        if self
+            .companions
+            .iter()
+            .any(|c| !assets::git_remote(&c.remote))
+        {
+            return Err(invalid(
+                path,
+                "invalid companion remote or embedded credentials",
+            ));
+        }
+        if self.targets.is_empty() {
+            return Err(invalid(path, "empty targets"));
+        }
+        if self
+            .vars
+            .values()
+            .any(|v| v.starts_with('/') || v.contains("${secret:"))
+        {
+            return Err(invalid(path, "invalid layout vars"));
+        }
+        for target in &self.targets {
+            if !id(&target.id) || !expanded.insert(target.id.clone()) {
+                return Err(invalid(
+                    path,
+                    format!("invalid or duplicate target {}", target.id),
+                ));
+            }
+            if !id(&target.agent)
+                || !portable(&target.home)
+                || target.native_profile.as_deref().is_some_and(|p| !id(p))
+            {
+                return Err(invalid(
+                    path,
+                    format!("{}: invalid agent, home or native_profile", target.id),
+                ));
+            }
+            if target.x.keys().any(|key| key != &target.agent) {
+                return Err(invalid(path, "targets.x namespace must match agent"));
+            }
+            if let Some(profiles) = &target.native_profiles {
+                if profiles.is_empty() || target.set.is_some() || target.native_profile.is_some() {
+                    return Err(invalid(
+                        path,
+                        "native_profiles must be nonempty and exclusive",
+                    ));
+                }
+                for profile in profiles.keys() {
+                    if !id(profile) {
+                        return Err(invalid(path, "invalid native_profiles key"));
+                    }
+                    expanded.insert(format!("{}/{profile}", target.id));
+                }
+            }
+            for set in target
+                .set
+                .iter()
+                .chain(target.native_profiles.iter().flat_map(|p| p.values()))
+            {
+                if !sets.contains(set) {
+                    return Err(invalid(path, format!("missing persona set {set}")));
+                }
+            }
+        }
+        Ok(expanded)
+    }
+}
+
+impl Local {
+    fn check(&self, targets: &Map<Names>, sets: &Names) -> Result<()> {
+        let path = "local.toml";
+        let selected = targets
+            .get(&self.layout)
+            .ok_or_else(|| invalid(path, format!("missing layout {}", self.layout)))?;
+        if !id(&self.device) || self.repo.is_empty() || self.key.is_empty() {
+            return Err(invalid(path, "invalid device, repo or key"));
+        }
+        if !matches!(self.auto_apply.as_deref(), None | Some("text" | "off")) {
+            return Err(invalid(path, "auto_apply must be text or off"));
+        }
+        for name in self
+            .disabled
+            .iter()
+            .chain(self.set_override.keys())
+            .chain(self.skills.per_target.keys())
+        {
+            if !selected.contains(name) {
+                return Err(invalid(path, format!("unknown target {name}")));
+            }
+        }
+        for (target, name) in &self.set_override {
+            if selected
+                .iter()
+                .any(|other| other.starts_with(&format!("{target}/")))
+            {
+                return Err(invalid(
+                    path,
+                    "set_override cannot replace a shared profile root",
+                ));
+            }
+            if !sets.contains(name) {
+                return Err(invalid(path, format!("missing persona set {name}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Read a caller-supplied fixture and return expanded target IDs by layout.
+/// Local settings are supplied separately and their paths are never opened.
+pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let tree = Tree::open(root)?;
+    #[derive(Deserialize)]
+    struct Version {
+        format: i64,
+    }
+    let text = tree.text("continuo.toml")?;
+    let Version { format } = parse("continuo.toml", &text)?;
+    if format != 1 {
+        return Err(invalid(
+            "continuo.toml",
+            format!("unsupported format {format}, this reader supports format 1 only"),
+        ));
+    }
+    let header: Header = parse("continuo.toml", &text)?;
+    let repo_id = uuid::Uuid::parse_str(&header.repo_id);
+    if !repo_id.is_ok_and(|v| {
+        v.get_version() == Some(uuid::Version::Random)
+            && v.get_variant() == uuid::Variant::RFC4122
+            && v.to_string() == header.repo_id
+    }) {
+        return Err(invalid("continuo.toml", "expected a UUIDv4 repo_id"));
+    }
+    let mut notes = Map::new();
+    let mut sets = Names::new();
+    let mut layouts = Names::new();
+    let mut connections = Names::new();
+    let mut skills = Names::new();
+    for path in &tree.paths {
+        let (dir, file) = path.split_once('/').unwrap_or(("", path));
+        let name = file.split('.').next().unwrap_or_default();
+        match dir {
+            "" if matches!(file, "continuo.toml" | ".gitattributes" | "README.md") => (),
+            "notes" if id(name) && matches!(file.strip_prefix(name), Some(".md" | ".md.age")) => {
+                let meta = if file.ends_with(".age") {
+                    None
+                } else {
+                    Some(note_metadata(path, name, &tree.text(path)?)?)
+                };
+                if notes.insert(name.to_owned(), meta).is_some() {
+                    return Err(invalid(path, "duplicate note"));
+                }
+            }
+            "skills" if file.contains('/') => {
+                let skill = file.split('/').next().unwrap_or_default();
+                if tree.paths.contains(&format!("skills/{skill}.tar.age")) {
+                    return Err(invalid(path, "duplicate skill"));
+                }
+                if !id(skill) || !tree.paths.contains(&format!("skills/{skill}/SKILL.md")) {
+                    return Err(invalid(path, "invalid skill or missing SKILL.md"));
+                }
+                skills.insert(skill.to_owned());
+            }
+            "skills" if id(name) && file.strip_prefix(name) == Some(".tar.age") => {
+                skills.insert(name.to_owned());
+            }
+            "sets" | "layouts" | "mcp" if id(name) && file.strip_prefix(name) == Some(".toml") => {
+                match dir {
+                    "sets" => &mut sets,
+                    "layouts" => &mut layouts,
+                    _ => &mut connections,
+                }
+                .insert(name.to_owned());
+            }
+            "adapters" if file.strip_suffix(".toml").is_some_and(id) => {
+                // The body belongs to the adapter API, not the data format.
+                #[derive(Deserialize)]
+                struct Envelope {
+                    id: String,
+                    name: String,
+                    api: u32,
+                }
+                let adapter: Envelope = tree.toml(path)?;
+                if adapter.id != name || adapter.name.trim().is_empty() || adapter.api == 0 {
+                    return Err(invalid(path, "invalid adapter id, name or api"));
+                }
+            }
+            "deleted" => {
+                let Some((kind, leaf)) = file.split_once('/') else {
+                    return Err(invalid(path, "invalid deletion path"));
+                };
+                if !matches!(
+                    kind,
+                    "notes" | "skills" | "mcp" | "sets" | "layouts" | "secrets" | "adapters"
+                ) || !leaf.strip_suffix(".toml").is_some_and(id)
+                {
+                    return Err(invalid(path, "invalid deletion path"));
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Deletion {
+                    id: String,
+                    previous: String,
+                }
+                let marker: Deletion = tree.toml(path)?;
+                if leaf != format!("{}.toml", marker.id) || !assets::hex_digest(&marker.previous) {
+                    return Err(invalid(path, "expected matching id and previous SHA-256"));
+                }
+            }
+            "skills.d" if file.strip_suffix(".toml").is_some_and(id) => (),
+            "secrets" | "vendor" => (),
+            _ => return Err(invalid(path, "unexpected repository path")),
+        }
+    }
+    assets::check(&tree, &mut skills, &connections)?;
+    for name in &sets {
+        let path = format!("sets/{name}.toml");
+        tree.toml::<Set>(&path)?
+            .check(&path, &notes, &skills, &connections)?;
+    }
+    if !sets.remove(&header.common) {
+        return Err(invalid(
+            "continuo.toml",
+            format!("missing common set {}", header.common),
+        ));
+    }
+    let mut targets = Map::new();
+    for name in layouts {
+        let path = format!("layouts/{name}.toml");
+        targets.insert(name, tree.toml::<Layout>(&path)?.expand(&path, &sets)?);
+    }
+    if let Some(text) = local {
+        parse::<Local>("local.toml", text)?.check(&targets, &sets)?;
+    }
+    Ok(targets)
+}

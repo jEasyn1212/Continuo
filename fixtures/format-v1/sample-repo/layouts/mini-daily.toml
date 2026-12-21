@@ -1,0 +1,40 @@
+title = "纸馆日常"
+description = "编目和剪贴分开，共用色卡"
+
+[vars]
+studio = "~/paper-lab"
+
+[skills]
+install = "symlink"
+per_agent = { hermes = "copy" }
+
+[[targets]]
+id = "claude-work"
+agent = "claude-code"
+home = "${var:studio}/cc-desk"
+set = "work"
+
+[[targets]]
+id = "claude-personal"
+agent = "claude-code"
+home = "${var:studio}/cc-trip"
+set = "personal"
+
+[[targets]]
+id = "codex"
+agent = "codex"
+home = "${var:studio}/cx"
+native_profiles = { work = "work", personal = "personal" }
+
+[[targets]]
+id = "hermes-work"
+agent = "hermes"
+home = "${var:studio}/hm"
+set = "work"
+
+[[targets]]
+id = "hermes-personal"
+agent = "hermes"
+home = "${var:studio}/hm"
+native_profile = "postcards"
+set = "personal"

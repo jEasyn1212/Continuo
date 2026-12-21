@@ -1,0 +1,6 @@
+*.md merge=continuo
+*.toml merge=continuo
+skills/** -text
+vendor/** -text -merge
+*.age binary
+*.part-[0-9]* binary

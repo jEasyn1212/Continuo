@@ -1,0 +1,10 @@
+title = "工作"
+always = [
+  "catalog",
+]
+on_demand = [
+  { note = "captions", when = "给馆内展签补图注时" },
+]
+mcp = [
+  "archive",
+]

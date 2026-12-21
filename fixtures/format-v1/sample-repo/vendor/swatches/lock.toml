@@ -1,0 +1,9 @@
+[[snapshot]]
+id = "swatches"
+variant = "default"
+repo = "https://press.paper.invalid/color-kit.git"
+commit = "4fd7dc1342c2fe9f3b086068ae89b02a7b722ec4"
+subdir = "guides/swatches"
+root = "vendor/swatches/default"
+sha256 = "e2ceb778acde8448a83e278e6fa455219568c785638ba5ce8dab993861123b08"
+license = "UNKNOWN"

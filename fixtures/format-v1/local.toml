@@ -1,0 +1,16 @@
+# 仅作示例。放在 sample-repo 之外，不会自动加载。
+repo = "~/paper-library"
+device = "paper-desk"
+layout = "mini-daily"
+key = "keychain:paper-demo"
+disabled = []
+auto_apply = "text"
+
+[vars]
+studio = "~/paper-demo"
+
+[set_override]
+# "claude-personal" = "work"
+
+[skills]
+per_target = { hermes-personal = "symlink" }

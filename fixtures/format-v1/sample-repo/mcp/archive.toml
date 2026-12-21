@@ -1,0 +1,12 @@
+description = "纸馆馆藏目录（虚构）"
+transport = "http"
+url = "https://catalog.paper.invalid/mcp"
+
+[headers]
+Authorization = "Bearer ${secret:archive-pass}"
+
+[targets]
+exclude = ["claude-code"]
+
+[x.codex]
+startup_timeout_sec = 30

@@ -1,0 +1,8 @@
+title = "旅途轻装"
+
+[[targets]]
+id = "codex"
+agent = "codex"
+home = "~/paper-travel/cx"
+native_profiles = { personal = "personal" }
+install = "copy"

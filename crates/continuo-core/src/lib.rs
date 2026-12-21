@@ -5,6 +5,7 @@ pub mod composition;
 pub mod crypto;
 pub mod deployment;
 pub mod filesystem;
+pub mod format_v1;
 pub mod identity;
 pub mod identity_scope;
 pub mod markdown;
