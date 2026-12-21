@@ -1116,7 +1116,7 @@ fn invalid_tombstones_do_not_advance_the_trusted_baseline() {
         marker.as_bytes(),
         "100644",
     );
-    assert_eq!(a.fetch().unwrap_err().code, "invalid_format_v1");
+    assert_eq!(a.fetch().unwrap_err().code, "scan_rejected");
     git(
         &a.remote(),
         &["update-ref", "refs/heads/main", &original],

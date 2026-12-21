@@ -1,6 +1,7 @@
 //! C2. Device-only drafts, serial encrypted publication and local copy install.
 pub mod encrypt;
 pub mod envelope;
+pub mod grants;
 pub mod identity;
 pub mod publish;
 
