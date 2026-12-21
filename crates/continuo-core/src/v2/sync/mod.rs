@@ -92,6 +92,7 @@ pub(crate) enum Request {
     },
     Undo {
         record: String,
+        repository: bool,
     },
 }
 
@@ -234,8 +235,21 @@ impl Engine<'_> {
         self.prepare(
             Request::Undo {
                 record: record.to_owned(),
+                repository: false,
             },
             Confirm::IfHighRisk,
+        )
+    }
+
+    /// Explicit repository undo, always confirmed, with the inverse bound to staging main.
+    pub fn prepare_revert(&self, record: &str) -> Result<Prepared> {
+        self.recover()?;
+        self.prepare(
+            Request::Undo {
+                record: record.to_owned(),
+                repository: true,
+            },
+            Confirm::Always,
         )
     }
 
@@ -337,7 +351,7 @@ impl Engine<'_> {
     /// The offline summary was seen; the next round applies the final result in one go.
     pub fn acknowledge_summary(&self) -> Result<()> {
         let mut status = Status::load(self.lock.paths())?;
-        status.summary = None;
+        status.acknowledged = status.summary.take();
         status.save(self.lock)
     }
 

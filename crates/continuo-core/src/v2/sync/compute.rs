@@ -57,6 +57,7 @@ type Entries = BTreeMap<EntryKey, Versioned>;
 
 /// Result of a computation, ready to execute.
 pub(super) struct Planned {
+    pub inverse: Option<crate::v2::contract::RepoChangeset>,
     pub method: &'static str,
     pub loaded: Option<NodeState>,
     pub ledger: Ledger,
@@ -819,6 +820,7 @@ impl Engine<'_> {
         let mut offline = None;
         let mut pins_removed = BTreeSet::new();
         let mut undo_pins = Vec::new();
+        let mut inverse = None;
         let mut undo_of: Option<String> = None;
         let method;
         match request {
@@ -922,7 +924,14 @@ impl Engine<'_> {
                         commit: c.clone(),
                         ..s.clone()
                     }),
-                    (None, Some(at)) => Summary::check(status.last_remote_check, *at, logical, c),
+                    (None, Some(at)) => Summary::check(status.last_remote_check, *at, logical, c)
+                        .filter(|candidate| {
+                            !status.acknowledged.as_ref().is_some_and(|seen| {
+                                candidate.offline < crate::v2::effective::status::OFFLINE_SECS
+                                    && seen.commit == candidate.commit
+                                    && seen.entries == candidate.entries
+                            })
+                        }),
                     (None, None) => None,
                 };
                 if offline.is_some() {
@@ -1012,7 +1021,7 @@ impl Engine<'_> {
                     changed.insert(k.clone(), (va, vd, target));
                 }
             }
-            Request::Undo { record } => {
+            Request::Undo { record, repository } => {
                 method = "sync.undo_apply";
                 let r = l
                     .record(record)
@@ -1024,6 +1033,15 @@ impl Engine<'_> {
                 }
                 if r.undo.is_some() {
                     return Err(Code::AlreadyExists.err("this apply was already undone"));
+                }
+                if *repository {
+                    if status.source.is_some()
+                        || !self.staging.source_drafts(self.worktree)?.is_empty()
+                    {
+                        return Err(Code::Blocked
+                            .err("review source edits and conflicts before a repository revert"));
+                    }
+                    inverse = Some(self.staging.inverse(r, super::merge::merge3)?);
                 }
                 undo_of = Some(r.id.clone());
                 for ch in &r.changes {
@@ -1373,7 +1391,7 @@ impl Engine<'_> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let operations = digest_json(&(rendered.native.digest()?, &versions, &w))?;
+        let operations = digest_json(&(rendered.native.digest()?, &versions, &w, &inverse))?;
         let before = digest_json(&(
             node.as_ref().map(NodeState::sha256),
             &head,
@@ -1392,6 +1410,18 @@ impl Engine<'_> {
             ConfirmationBinding::new(method, scope, before, target_version, operations.clone());
         let plan = digest_json(&(&commit, rendered.native.digest()?, &w, &versions))?;
         let mut summary = Vec::new();
+        if let Some(changes) = &inverse {
+            effects.push(
+                EffectKind::RepositoryRevert,
+                None,
+                "还原仓库会创建新提交，下次同步会发布",
+            );
+            summary.push(format!(
+                "在 {} 上还原以下源文件，其余改动保留",
+                changes.parent.as_deref().unwrap_or_default()
+            ));
+            summary.extend(changes.paths().map(str::to_owned));
+        }
         for c in &moved {
             let state = match (&c.from, &c.to) {
                 (None, Some(_)) => "install",
@@ -1412,6 +1442,7 @@ impl Engine<'_> {
         }
         let _ = sha256_hex;
         Ok(Planned {
+            inverse,
             method,
             loaded: node,
             ledger: next,

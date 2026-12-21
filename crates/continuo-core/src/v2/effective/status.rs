@@ -72,12 +72,30 @@ pub struct Failure {
     pub count: u32,
 }
 
+/// Source conflicts stop the entire batch before the effective round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceStop {
+    pub local: String,
+    pub remote: String,
+    pub stamp: String,
+    pub conflicts: BTreeSet<String>,
+    pub drafts: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceStop>,
+    /// A checked fetch can precede a source stop. Only a completed round
+    /// advances last_remote_check, the offline-summary baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_remote_check: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged: Option<Summary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
     #[serde(default)]
@@ -95,6 +113,12 @@ pub const MAX_FAILURES: u32 = 2;
 
 impl Status {
     pub fn load(paths: &LocalPaths) -> Result<Status> {
+        match fs::symlink_metadata(dir(paths)) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(Code::Blocked.err("invalid sync status directory")),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Status::default()),
+            Err(e) => return Err(e.into()),
+        }
         let path = file(paths);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() && meta.len() <= 4 * 1024 * 1024 => {}

@@ -332,11 +332,11 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     assert_eq!(listed["held"], json!([]), "{listed}");
     assert_eq!(listed["records"][0]["id"], record.as_str(), "{listed}");
 
-    // A revert commit in the repository is not available yet.
+    // A repository revert always requires an interactive local confirmation.
     lab.fail(
         "sync.undo_apply",
         json!({"record": record, "revert_repository": true}),
-        "blocked",
+        "needs_local_confirmation",
     );
     // local.rollback finds the round's receipt and undoes it through C4 (the record is live).
     let (result, _) = lab.confirmed("local.rollback", json!({}));

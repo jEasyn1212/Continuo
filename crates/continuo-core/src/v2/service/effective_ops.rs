@@ -1,5 +1,5 @@
 //! C4 operations (D1): `sync.held`, `sync.decide`, `sync.undo_apply`, and the round `sync.run`
-//! runs after it publishes.
+//! runs on the validated staging tip.
 //!
 //! Every call builds one `sync::Engine` over this machine's trusted state: the staging
 //! repository, the writer, the built-in adapter host, the active worktree, `auto_apply` from
@@ -61,7 +61,7 @@ impl Hooks for ServiceHooks<'_> {
     }
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -106,7 +106,7 @@ pub(super) fn with_engine<T>(
 }
 
 /// The service's lock during the second `prepare`, a short one of its own otherwise.
-fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Result<T> {
+pub(super) fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Result<T> {
     match ctx.lock {
         Some(lock) => f(lock),
         None => {
@@ -119,14 +119,15 @@ fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Result<T> {
     }
 }
 
-/// One round over `commit` (what `sync.run` does after it publishes). Machines without a
-/// selected layout have nothing to apply.
-pub(super) fn round(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Option<Value>> {
-    if active(env)?.local.is_none() {
-        return Ok(None);
-    }
-    let report = with_engine(env, lock, |e| e.round(commit, None))?;
-    Ok(Some(serde_json::to_value(report)?))
+/// Even without selected landings, a round can safely advance a clean checkout.
+pub(super) fn round(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    commit: &str,
+    fetched_at: Option<u64>,
+) -> Result<Value> {
+    let report = with_engine(env, lock, |e| e.round(commit, fetched_at))?;
+    Ok(serde_json::to_value(report)?)
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
@@ -284,20 +285,31 @@ pub(super) fn decide_commit(
 struct Undo(sync::Prepared);
 
 pub(super) fn undo_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    if params.get("revert_repository").and_then(Value::as_bool) == Some(true) {
-        return Err(Code::Blocked
-            .err("undoing in the repository (a revert commit) is not available yet; undo on this machine only")
-            .details(json!({"revert_repository": true})));
+    let repository = params["revert_repository"] == true;
+    if repository {
+        if !ctx.caller.can_confirm() {
+            return Err(
+                Code::NeedsLocalConfirmation.err("confirm the repository revert on this machine")
+            );
+        }
+        super::repo_ops::sync_prepare(ctx, &Value::Null)?;
     }
-    let record = text(params, "record").unwrap_or_default().to_owned();
-    undo_record(ctx, &record)
+    prepare_undo(ctx, text(params, "record").unwrap_or_default(), repository)
 }
 
-/// `sync.undo_apply` of one record; also where `local.rollback` sends a C4 round's receipt.
+/// local.rollback always remains local.
 pub(super) fn undo_record(ctx: &Ctx, record: &str) -> Result<Prepared> {
+    prepare_undo(ctx, record, false)
+}
+
+fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
-            let p = e.prepare_undo(record)?;
+            let p = if repository {
+                e.prepare_revert(record)?
+            } else {
+                e.prepare_undo(record)?
+            };
             Ok(Prepared {
                 binding: p.confirmation_binding().clone(),
                 effects: p.effects.clone(),
@@ -354,4 +366,112 @@ pub(super) fn record_of_receipt(env: &ServiceEnv, changeset: &str) -> Result<Opt
 /// The live ledger, for interfaces that check what C4 holds (local.apply, local.plan).
 pub(super) fn ledger(env: &ServiceEnv) -> Result<Ledger> {
     Ok(Ledger::load(env.paths(), &Writer::new(env.paths()))?.ledger)
+}
+
+enum Release {
+    Pin(EntryKey),
+    Summary,
+    Notices,
+    Disclosure,
+}
+
+pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    locked(ctx, |lock| {
+        with_engine(ctx.env, lock, |e| {
+            let status = e.status()?;
+            let (release, scope, before, description) = if ctx.op.method == "sync.unpin" {
+                let key = entry_key(text(params, "item").unwrap_or_default())?;
+                let pin = e
+                    .pins()?
+                    .into_iter()
+                    .find(|p| p.key == key)
+                    .ok_or_else(|| Code::NotFound.err("this entry is not pinned"))?;
+                let name = key.to_string();
+                (
+                    Release::Pin(key),
+                    name.clone(),
+                    digest_json(&(
+                        &pin,
+                        e.staging.head()?,
+                        e.held()?.into_iter().find(|h| h.key == pin.key),
+                    ))?,
+                    format!("解除 {name} 的钉住，下一轮重新按风险分级"),
+                )
+            } else {
+                let kind = text(params, "kind").unwrap_or("notices");
+                let (release, before, line) = match kind {
+                    "summary" => {
+                        let s = status
+                            .summary
+                            .ok_or_else(|| Code::NotFound.err("no summary is pending"))?;
+                        (
+                            Release::Summary,
+                            digest_json(&s)?,
+                            format!(
+                                "提交 {} 影响 {} 项，确认读过摘要后下一轮重新分级。涉及 {}",
+                                s.commit,
+                                s.entries.len(),
+                                s.entries.join("、")
+                            ),
+                        )
+                    }
+                    "disclosure" => (
+                        Release::Disclosure,
+                        digest_json(&status.disclosed)?,
+                        crate::v2::effects::AUTO_APPLY_DISCLOSURE.join(" "),
+                    ),
+                    _ => (
+                        Release::Notices,
+                        digest_json(&status.notices)?,
+                        format!(
+                            "标记 {} 条自动应用通知为已读。涉及 {}",
+                            status.notices.len(),
+                            status
+                                .notices
+                                .iter()
+                                .flat_map(|notice| notice.entries.iter().map(String::as_str))
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .into_iter()
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        ),
+                    ),
+                };
+                (release, kind.to_owned(), before, line)
+            };
+            let binding = ConfirmationBinding::new(
+                ctx.op.method,
+                vec![scope.clone()],
+                before.clone(),
+                &scope,
+                digest_json(&(&scope, &before))?,
+            );
+            check_plan(params, &binding)?;
+            Ok(Prepared {
+                binding,
+                effects: Effects::none(),
+                summary: vec![description],
+                state: Box::new(release),
+            })
+        })
+    })
+}
+
+pub(super) fn release_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    p: Prepared,
+    _: Option<Confirmation>,
+) -> Result<Value> {
+    let scope = p.binding.target_version.clone();
+    let release = downcast(p)?;
+    with_engine(ctx.env, &tx.lock, |e| {
+        match release {
+            Release::Pin(key) => e.unpin(&key)?,
+            Release::Summary => e.acknowledge_summary()?,
+            Release::Notices => e.clear_notices()?,
+            Release::Disclosure => e.acknowledge_disclosure()?,
+        }
+        Ok(json!({"method":ctx.op.method,"scope":scope}))
+    })
 }

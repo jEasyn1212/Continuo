@@ -501,3 +501,303 @@ fn local_only_never_uses_a_file_or_publishes_a_partial_batch_and_discard_omits_t
         }
     }
 }
+
+const PAPER: &str = "notes/claude-code-instructions.md";
+const RULES: &str = "# Paper\n\nStart with a pencil.\n";
+const UPDATED: &str = "# Paper\n\nStart with ink.\n";
+const SERVER: &str = "mcp/desk.toml";
+
+impl Device {
+    fn timed(&self) -> Result<Value> {
+        self.svc
+            .call(&Caller::background(Policy::FULL), "sync.run", json!({}))
+    }
+
+    fn instructions(&self) -> String {
+        fs::read_to_string(self.home.join(".claude/CLAUDE.md")).unwrap()
+    }
+
+    fn reviewed(&self, path: &str, body: &str) -> String {
+        let head = raw(self.s.dir(), path, body.as_bytes(), "100644");
+        self.s
+            .checkout(&self.svc.env().lock().unwrap(), &self.root(), &head)
+            .unwrap();
+        head
+    }
+
+    fn sync_pair() -> (Device, Device) {
+        let a = Device::new();
+        a.publish();
+        fs::create_dir(a.home.join(".claude")).unwrap();
+        fs::write(a.home.join(".claude/CLAUDE.md"), RULES).unwrap();
+        let mut params = json!({"agent":"claude-code","root":"~/.claude"});
+        params["preview"] = a.call("import.preview", params.clone()).unwrap()["digest"].clone();
+        a.call("import.commit", params).unwrap();
+        a.call("local.apply", json!({})).unwrap();
+        a.timed().unwrap();
+        let b = Device::new();
+        b.call(
+            "repo.join",
+            json!({"device":"bravo","repo":"~/library","remote":a.remote()}),
+        )
+        .unwrap();
+        fs::create_dir(b.home.join(".claude")).unwrap();
+        fs::write(b.svc.env().paths().local_toml(),
+            "repo = \"~/library\"\ndevice = \"bravo\"\nlayout = \"default\"\nkey = \"keychain:continuo\"\nauto_apply = \"text\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            b.svc.env().paths().local_toml(),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        b.call("local.apply", json!({})).unwrap();
+        assert!(b.instructions().contains("pencil"));
+        (a, b)
+    }
+}
+
+#[test]
+fn scheduled_receive_undo_pin_notices_and_rollback_refusal() {
+    let (a, b) = Device::sync_pair();
+    let base = b.head();
+    let next = a.reviewed(PAPER, UPDATED);
+    let check = a.call("sync.check", json!({})).unwrap();
+    assert_eq!(check["unpushed"], 1);
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), base);
+    assert_eq!(a.timed().unwrap()["pushed"], true);
+    let got = b.timed().unwrap();
+    assert!(got["fetched_at"].is_u64(), "{got}");
+    assert!(b.instructions().contains("ink"), "{got}");
+    assert_eq!(got["pushed"], false);
+    let status = b.call("sync.status", json!({})).unwrap();
+    assert_eq!(status["last_remote_check"], got["fetched_at"]);
+    assert_eq!(status["notices"][0]["record"], got["apply"]["record"]);
+    b.deny("sync.acknowledge", json!({"kind":"notices"}));
+    b.call("sync.acknowledge", json!({"kind":"notices"}))
+        .unwrap();
+    assert_eq!(
+        b.call("sync.status", json!({})).unwrap()["notices"],
+        json!([])
+    );
+    b.call("sync.undo_apply", json!({"record":got["apply"]["record"]}))
+        .unwrap();
+    assert!(b.instructions().contains("pencil"));
+    b.timed().unwrap();
+    assert!(b.instructions().contains("pencil"));
+    let key = b.call("sync.held", json!({})).unwrap()["pins"][0]["item"].clone();
+    b.deny("sync.unpin", json!({"item":key}));
+    b.call("sync.unpin", json!({"item":key})).unwrap();
+    b.timed().unwrap();
+    assert!(b.instructions().contains("ink"));
+    git(
+        &a.remote(),
+        &["update-ref", "refs/heads/main", &base, &next],
+        None,
+    );
+    assert_eq!(b.timed().unwrap_err().code, "push_rejected");
+    let tree = git(&a.remote(), &["rev-parse", "main^{tree}"], None);
+    let root = git(
+        &a.remote(),
+        &["commit-tree", &tree, "-m", "init: replacement"],
+        None,
+    );
+    git(
+        &a.remote(),
+        &["update-ref", "refs/heads/main", &root, &base],
+        None,
+    );
+    assert_eq!(b.timed().unwrap_err().code, "push_rejected");
+    assert_eq!(b.head(), next);
+    assert!(b.instructions().contains("ink"));
+}
+
+#[test]
+fn source_resolution_stops_the_batch_rechecks_remote_and_reclassifies_mcp() {
+    let (a, b) = Device::sync_pair();
+    let left = b.reviewed(PAPER, "# Paper\n\nUse chalk.\n");
+    a.reviewed(PAPER, UPDATED);
+    let server = "transport = \"stdio\"\ncommand = \"paper-desk\"\nargs = []\n";
+    a.reviewed(SERVER, server);
+    let set = "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\n";
+    let right = a.reviewed("sets/common.toml", set);
+    a.timed().unwrap();
+    let stop = b.timed().unwrap_err();
+    assert_eq!(stop.code, "blocked", "{stop:?}");
+    assert_eq!(b.head(), left);
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), right);
+    assert!(b.instructions().contains("pencil"));
+    let status = b.call("sync.status", json!({})).unwrap();
+    assert_eq!(
+        status["conflicts"],
+        json!(["notes/claude-code-instructions"])
+    );
+    assert_eq!(status["unpushed"], 1);
+    let params = json!({"entry":status["conflicts"][0],"choice":"remote"});
+    b.deny("sync.resolve", params.clone());
+    let updated = a.reviewed(SERVER, &server.replace("paper-desk", "paper-tool"));
+    a.timed().unwrap();
+    assert_eq!(
+        b.call("sync.resolve", params.clone()).unwrap_err().code,
+        "plan_changed"
+    );
+    assert_eq!(b.head(), left);
+    assert_eq!(b.timed().unwrap_err().code, "blocked");
+    let merged = b.call("sync.resolve", params).unwrap();
+    assert_eq!(merged["pushed"], true, "{merged}");
+    assert_eq!(b.s.parents(&b.head()).unwrap(), [left, updated]);
+    assert!(b.instructions().contains("ink"), "{merged}");
+    let frozen = b.call("sync.held", json!({})).unwrap();
+    let item = frozen["held"][0]["item"].clone();
+    assert_eq!(item, "claude-code:mcp:desk", "{frozen}");
+    assert!(!b.home.join(".claude.json").exists());
+    let decision = json!({"item":item,"decision":"accept"});
+    b.deny("sync.decide", decision.clone());
+    b.call("sync.decide", decision).unwrap();
+    assert!(fs::read_to_string(b.home.join(".claude.json"))
+        .unwrap()
+        .contains("paper-tool"));
+    a.timed().unwrap();
+    assert_eq!(a.head(), b.head());
+    a.reviewed(SERVER, &server.replace("paper-desk", "another-tool"));
+    a.timed().unwrap();
+    let got = b.timed().unwrap();
+    assert_eq!(got["apply"]["held"][0]["key"]["id"], "desk", "{got}");
+    assert!(fs::read_to_string(b.home.join(".claude.json"))
+        .unwrap()
+        .contains("paper-tool"));
+}
+
+#[test]
+fn drafts_hold_the_whole_batch_and_a_failed_check_never_publishes() {
+    let (a, b) = Device::sync_pair();
+    let original = b.head();
+    a.reviewed(PAPER, UPDATED);
+    a.timed().unwrap();
+    fs::write(b.root().join(PAPER), "unsaved local source").unwrap();
+    let error = b.timed().unwrap_err();
+    assert_eq!(
+        error.details.unwrap()["drafts"],
+        json!(["notes/claude-code-instructions"])
+    );
+    assert_eq!(b.head(), original);
+    assert_eq!(
+        fs::read_to_string(b.root().join(PAPER)).unwrap(),
+        "unsaved local source"
+    );
+    fs::write(b.root().join(PAPER), RULES).unwrap();
+    b.timed().unwrap();
+    assert!(b.instructions().contains("ink"));
+    raw(b.s.dir(), "unexpected.txt", b"unreviewed", "100644");
+    assert_eq!(
+        b.call("sync.check", json!({})).unwrap_err().code,
+        "scan_rejected"
+    );
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), a.head());
+}
+
+#[test]
+fn confirmed_repository_undo_adds_one_child_and_retains_a_later_edit() {
+    let (a, b) = Device::sync_pair();
+    a.reviewed(PAPER, UPDATED);
+    a.timed().unwrap();
+    let got = b.timed().unwrap();
+    let record = &got["apply"]["record"];
+    let latest = a.reviewed(PAPER, "# Paper\n\nStart with ink.\n\nA later paragraph.\n");
+    a.timed().unwrap();
+    b.timed().unwrap();
+    let undo = json!({"record":record,"revert_repository":true});
+    b.deny("sync.undo_apply", undo.clone());
+    assert_eq!(b.head(), latest);
+    let undone = b.call("sync.undo_apply", undo).unwrap();
+    let reverted = b.head();
+    assert_eq!(undone["commit"], reverted);
+    assert_eq!(b.s.parents(&reverted).unwrap(), [latest]);
+    assert!(b.instructions().contains("pencil"));
+    assert!(b.instructions().contains("A later paragraph"));
+    assert_eq!(
+        b.s.show(&reverted, PAPER).unwrap().unwrap(),
+        b"# Paper\n\nStart with a pencil.\n\nA later paragraph.\n"
+    );
+    assert_eq!(b.timed().unwrap()["pushed"], true);
+    a.timed().unwrap();
+    assert_eq!(a.head(), reverted);
+    assert!(a.instructions().contains("A later paragraph"));
+}
+
+#[test]
+fn offline_fetch_waits_for_summary_and_merged_text_still_needs_effect_review() {
+    use continuo_core::v2::effective::status::Status;
+    let (a, b) = Device::sync_pair();
+    let mut state = Status::load(b.svc.env().paths()).unwrap();
+    state.last_remote_check = Some(1);
+    state.save(&b.svc.env().lock().unwrap()).unwrap();
+    let updated = a.reviewed(PAPER, UPDATED);
+    a.timed().unwrap();
+    let got = b.timed().unwrap();
+    assert_eq!(got["apply"]["summary"]["commit"], updated, "{got}");
+    assert!(b.instructions().contains("pencil"));
+    b.deny("sync.acknowledge", json!({"kind":"summary"}));
+    b.call("sync.acknowledge", json!({"kind":"summary"}))
+        .unwrap();
+    b.call("sync.acknowledge", json!({"kind":"disclosure"}))
+        .unwrap();
+    let resumed = b.timed().unwrap();
+    assert!(resumed["apply"]["disclosure"].is_null());
+    assert!(b.instructions().contains("ink"));
+    a.reviewed(PAPER, "# Paper\n\nFrom A.\n");
+    b.reviewed(PAPER, "# Paper\n\nFrom B.\n");
+    a.timed().unwrap();
+    assert_eq!(b.timed().unwrap_err().code, "blocked");
+    let resolve = json!({"entry":"notes/claude-code-instructions","choice":"merged",
+        "content":"# Paper\n\nFrom both. Run !\u{0060}make check\u{0060} now.\n"});
+    let mut unsafe_note = resolve.clone();
+    unsafe_note["content"] = json!(format!("local root {}\n", b.home.display()));
+    let old = b.head();
+    let rejected = b.call("sync.resolve", unsafe_note).unwrap_err();
+    assert_eq!(rejected.code, "scan_rejected");
+    assert!(!format!("{rejected:?}").contains(b.home.to_str().unwrap()));
+    assert_eq!(b.head(), old);
+    let got = b.call("sync.resolve", resolve).unwrap();
+    assert_eq!(
+        got["apply"]["held"][0]["key"]["id"], "claude-code-instructions",
+        "{got}"
+    );
+    assert!(b.instructions().contains("ink"));
+    assert!(!b.instructions().contains("make check"));
+}
+
+#[test]
+fn local_choice_and_other_conflicts_are_atomic_and_external_secrets_never_enter_a_check_response() {
+    let (a, b) = Device::sync_pair();
+    let second = "notes/second.md";
+    a.reviewed(second, "remote second\n");
+    a.reviewed(PAPER, UPDATED);
+    b.reviewed(second, "local second\n");
+    let left = b.reviewed(PAPER, "local paper\n");
+    a.timed().unwrap();
+    assert_eq!(b.timed().unwrap_err().code, "blocked");
+    let mut params = json!({"entry":"notes/claude-code-instructions","choice":"local"});
+    assert_eq!(
+        b.call("sync.resolve", params.clone()).unwrap_err().code,
+        "blocked"
+    );
+    assert_eq!(b.head(), left);
+    params["others"] = json!({"notes/second":"remote"});
+    b.call("sync.resolve", params).unwrap();
+    assert_eq!(
+        fs::read_to_string(b.root().join(second)).unwrap(),
+        "remote second\n"
+    );
+    assert_eq!(
+        fs::read_to_string(b.root().join(PAPER)).unwrap(),
+        "local paper\n"
+    );
+    let head = b.head();
+    fs::write(b.root().join(PAPER), format!("Bearer {PRIVATE}-123\n")).unwrap();
+    assert_eq!(
+        b.call("sync.check", json!({})).unwrap_err().code,
+        "scan_rejected"
+    );
+    assert_eq!(b.head(), head);
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), head);
+}

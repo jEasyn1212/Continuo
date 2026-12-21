@@ -1,7 +1,7 @@
 //! `repo.init` and `sync.run` (A6).
 use super::{
     state::{
-        active, checked, expand_path, pending_import, remote_dir, reviewed_head, staging,
+        active, check_commit_identity, checked, expand_path, pending_import, remote_dir, staging,
         trusted_staging, Pending, RemoteState, RepoState, DEFAULT_LAYOUT,
     },
     Ctx, Prepared, Tx,
@@ -14,14 +14,16 @@ use crate::{
             error::Code,
             Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
-        git::publish::check_remote_url,
+        effective::status::{SourceStop, Status},
+        git::publish::{check_remote_url, Incoming, Side},
         library::Library,
         secrets::grants::{Publication, PublicationState},
+        secrets::publish::Vault,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{collections::BTreeMap, fs, io::ErrorKind, path::PathBuf};
 
 /// ID of the common set of a new library.
 const COMMON: &str = "common";
@@ -243,12 +245,24 @@ pub(super) fn approved_remote(ctx: &Ctx, state: &RepoState, url: &str) -> Result
     Ok(approved)
 }
 
-pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
+fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
     let active = active(ctx.env)?;
-    // Only a consistent machine publishes: `main` holds the trusted library, the worktree is
-    // checked out at it, and an import that created a layout has recorded it.
-    let head = reviewed_head(ctx.env, &active.state)?;
     let staging = trusted_staging(ctx.env, &active.state);
+    let head = staging
+        .head()?
+        .ok_or_else(|| Code::NotFound.err("no staging history"))?;
+    check_commit_identity(&staging, &head, &active.state)?;
+    let live = staging
+        .worktree_head(&active.state.repo)?
+        .ok_or_else(|| Code::Blocked.err("missing active checkout"))?;
+    check_commit_identity(&staging, &live, &active.state)?;
+    // A frozen checkout is allowed to lag. An arbitrary replacement of main
+    // is not proof of review: only C1 integration/repair or a trusted tip is.
+    if live != head && !staging.reviewed(&head) && !staging.is_trusted_tip(&head)? {
+        return Err(Code::Blocked
+            .err("review the unrecognized staging tip before syncing")
+            .details(json!({"commit":head,"next":"sync.repair"})));
+    }
     // An import that committed but has not finished (its record is still there) keeps sync
     // paused, whatever the worktree and local.toml look like.
     if !matches!(
@@ -262,6 +276,7 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
     // A joined device can hold a published default layout without having
     // selected one locally. Only an unpublished layout can be an A4 half-import.
     if active.local.is_none()
+        && !staging.reviewed(&head)
         && !staging.is_trusted_tip(&head)?
         && staging
             .files(&head)?
@@ -272,12 +287,32 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
             .details(json!({"commit": head})));
     }
     let remote = staging.remote()?;
+    if let Some(url) = &remote {
+        approved_remote(ctx, &active.state, url)?;
+    } else if staging.has_remote_record()? {
+        return Err(Code::Blocked.err("approved remote is missing"));
+    }
+    Ok(SyncPlan {
+        head,
+        remote,
+        state: active.state,
+    })
+}
+
+pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
+    let SyncPlan {
+        head,
+        remote,
+        state,
+    } = sync_plan(ctx)?;
     let remote_id = match &remote {
-        Some(url) => digest_json(&(url, approved_remote(ctx, &active.state, url)?.path))?,
+        Some(url) => digest_json(&(url, approved_remote(ctx, &state, url)?.path))?,
         None => String::new(),
     };
     let summary = vec![match &remote {
-        Some(url) => format!("check outgoing history and fast-forward {url} to {head}"),
+        Some(url) => {
+            format!("fetch and verify {url}, reconcile with {head}, then fast-forward only")
+        }
         None => "no remote is configured; nothing is pushed".to_owned(),
     }];
     Ok(Prepared {
@@ -293,7 +328,7 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
         state: Box::new(SyncPlan {
             head,
             remote,
-            state: active.state,
+            state,
         }),
     })
 }
@@ -305,14 +340,106 @@ pub(super) fn sync_commit(
     _: Option<Confirmation>,
 ) -> Result<Value> {
     let plan: SyncPlan = downcast(prepared)?;
-    let result = if let Some(url) = &plan.remote {
+    let s = trusted_staging(ctx.env, &plan.state);
+    let Some(url) = &plan.remote else {
+        s.check_sync(&plan.head, None, None)?;
+        return finish(ctx, tx, plan, None, false);
+    };
+    let drafts = s.source_drafts(&plan.state.repo)?;
+    let vault = Vault::open(ctx.env)?;
+    let incoming = s.receive(&tx.lock, url, &plan.head, &drafts, &|r| {
+        vault.check(&tx.lock, r)
+    })?;
+    if let Some(i) = &incoming {
+        if !i.conflicts().is_empty() || !i.overlapping_drafts().is_empty() {
+            let stop = SourceStop {
+                local: plan.head,
+                remote: i.remote().into(),
+                stamp: i.stamp()?,
+                conflicts: i.conflicts().clone(),
+                drafts: i.overlapping_drafts().clone(),
+            };
+            let mut status = Status::load(ctx.env.paths())?;
+            status.fetched_at = Some(super::effective_ops::now());
+            status.source = Some(stop);
+            status.save(&tx.lock)?;
+            return Err(Code::Blocked.err("review source conflicts before applying or publishing")
+                .details(json!({"source":status.source,"conflicts":i.conflicts(),"drafts":i.overlapping_drafts(),
+                    "next":if i.overlapping_drafts().is_empty() {"sync.resolve"} else {"review local drafts and run sync again"}})));
+        }
+    }
+    integrate(ctx, tx, plan, incoming, BTreeMap::new(), None)
+}
+
+fn integrate(
+    ctx: &Ctx,
+    tx: Tx,
+    mut plan: SyncPlan,
+    incoming: Option<Incoming>,
+    choices: BTreeMap<String, Side>,
+    proof: Option<Confirmation>,
+) -> Result<Value> {
+    let mut received = false;
+    if let Some(i) = incoming {
+        let s = trusted_staging(ctx.env, &plan.state);
+        let vault = Vault::open(ctx.env)?;
+        plan.head = s.integrate(
+            &tx.lock,
+            &i,
+            &s.source_drafts(&plan.state.repo)?,
+            &choices,
+            proof.as_ref(),
+            &|r| vault.check(&tx.lock, r),
+        )?;
+        received = plan.head == i.remote();
+    }
+    let at = super::effective_ops::now();
+    let mut status = Status::load(ctx.env.paths())?;
+    status.source = None;
+    status.fetched_at = Some(at);
+    status.save(&tx.lock)?;
+    finish(ctx, tx, plan, Some(at), received)
+}
+
+fn finish(
+    ctx: &Ctx,
+    tx: Tx,
+    plan: SyncPlan,
+    fetched_at: Option<u64>,
+    up_to_date: bool,
+) -> Result<Value> {
+    let mut value = json!({"fetched_at":fetched_at});
+    // C5 writeback detection precedes C4. This round never accepts a frozen
+    // change, even when the user has just confirmed a source merge.
+    match super::takeover_ops::writeback(ctx.env, &tx.lock) {
+        Ok(Some(report)) => value["takeover"] = report,
+        Ok(None) => {}
+        Err(e) => value["takeover"] = json!({"error":e}),
+    }
+    value["apply"] = match super::effective_ops::round(ctx.env, &tx.lock, &plan.head, fetched_at) {
+        Ok(report) => report,
+        Err(e) => json!({"error":e}),
+    };
+    let result = if up_to_date {
+        SyncRun {
+            head: plan.head.clone(),
+            remote: Some(plan.head),
+            pushed: false,
+        }
+    } else if let Some(url) = &plan.remote {
+        let vault = Vault::open(ctx.env)?;
         // Exactly the commit and remote decided under this lock; a moved `main` or a changed
         // remote is `plan_changed` and nothing is sent.
         // C3: the destination is captured before the push. A transport failure is not proof
         // that nothing arrived; it is reconciled against the same approved remote, never
         // retried to find out.
         let publication = Publication::capture(ctx.env).ok();
-        match trusted_staging(ctx.env, &plan.state).push_exact(&tx.lock, &plan.head, Some(url)) {
+        match trusted_staging(ctx.env, &plan.state).push_checked(
+            &tx.lock,
+            &plan.head,
+            Some(url),
+            &|r| vault.check(&tx.lock, r),
+        ) {
             Ok(pushed) => SyncRun {
                 head: plan.head,
                 remote: Some(pushed.remote),
@@ -352,20 +479,153 @@ pub(super) fn sync_commit(
             pushed: false,
         }
     };
-    // C4: the published `main` is applied on this machine by tiers. Only plain text moves;
-    // everything else is frozen for `sync.held`. A failed round never undoes the push.
-    let mut value = serde_json::to_value(&result)?;
-    // C5: an earlier tool that wrote its markers back since the takeover pauses the affected
-    // landings before the round runs (the round then leaves them alone).
-    match super::takeover_ops::writeback(ctx.env, &tx.lock) {
-        Ok(Some(report)) => value["takeover"] = report,
-        Ok(None) => {}
-        Err(e) => value["takeover"] = json!({ "error": e }),
-    }
-    match super::effective_ops::round(ctx.env, &tx.lock, &result.head) {
-        Ok(Some(report)) => value["apply"] = report,
-        Ok(None) => {}
-        Err(e) => value["apply"] = json!({ "error": e }),
-    }
+    value["head"] = json!(result.head);
+    value["remote"] = json!(result.remote);
+    value["pushed"] = json!(result.pushed);
     Ok(value)
+}
+
+pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
+    let active = active(ctx.env)?;
+    let s = trusted_staging(ctx.env, &active.state);
+    let head = s
+        .head()?
+        .ok_or_else(|| Code::NotFound.err("no library commit"))?;
+    check_commit_identity(&s, &head, &active.state)?;
+    let (unpushed, oldest) = s.backlog(&head)?;
+    let status = Status::load(ctx.env.paths())?;
+    let ledger = super::effective_ops::ledger(ctx.env)?;
+    let remote = s.anchor()?;
+    let source = status
+        .source
+        .filter(|c| c.local == head && remote.as_ref() == Some(&c.remote));
+    Ok(json!({
+        "head": head,
+        "checkout": s.worktree_head(&active.state.repo)?,
+        "remote": remote,
+        "unpushed": unpushed,
+        "oldest": oldest,
+        "backlog_seconds": oldest.map(|at| super::effective_ops::now().saturating_sub(at)),
+        "fetched_at": status.fetched_at,
+        "last_remote_check": status.last_remote_check,
+        "applied": ledger.applied,
+        "held": ledger.held.iter().map(|h| h.key.to_string()).collect::<Vec<_>>(),
+        "pins": ledger.pins.iter().map(|p| p.key.to_string()).collect::<Vec<_>>(),
+        "external_changes": s.external_count(&active.state.repo)?,
+        "conflicts": source.as_ref().map(|s| s.conflicts.clone()).unwrap_or_default(),
+        "source": source,
+        "summary": status.summary,
+        "notices": status.notices,
+        "paused": status.paused,
+        "failure": status.failure,
+    }))
+}
+
+pub(super) fn check(ctx: &Ctx, _: &Value) -> Result<Value> {
+    let active = active(ctx.env)?;
+    let s = trusted_staging(ctx.env, &active.state);
+    let head = s
+        .head()?
+        .ok_or_else(|| Code::NotFound.err("no library commit"))?;
+    check_commit_identity(&s, &head, &active.state)?;
+    let drafts = s.check_sync(
+        &head,
+        active.local.as_ref().map(|l| l.text.as_str()),
+        Some(&active.state.repo),
+    )?;
+    let (unpushed, _) = s.backlog(&head)?;
+    if s.head()?.as_ref() != Some(&head) {
+        return Err(Code::PlanChanged.err("staging changed during check"));
+    }
+    Ok(
+        json!({"head":head,"precommit":true,"prepush":true,"unpushed":unpushed,
+        "external_changes":drafts}),
+    )
+}
+
+struct Resolution(SyncPlan, Incoming, BTreeMap<String, Side>);
+
+pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    super::effective_ops::locked(ctx, |lock| {
+        let plan = sync_plan(ctx)?;
+        let url = plan
+            .remote
+            .as_deref()
+            .ok_or_else(|| Code::NotFound.err("configure a remote first"))?;
+        let s = trusted_staging(ctx.env, &plan.state);
+        let stop = Status::load(ctx.env.paths())?
+            .source
+            .ok_or_else(|| Code::NotFound.err("no source conflicts"))?;
+        let mut incoming =
+            s.stopped(lock, url, &s.source_drafts(&plan.state.repo)?, &stop.stamp)?;
+        let entry = text(params, "entry").unwrap_or_default();
+        let choice = text(params, "choice").unwrap_or_default();
+        let mut choices = BTreeMap::new();
+        if let Some(others) = params["others"].as_object() {
+            for (key, value) in others {
+                choices.insert(
+                    key.clone(),
+                    if value == "local" {
+                        Side::Local
+                    } else {
+                        Side::Remote
+                    },
+                );
+            }
+        }
+        if !incoming.conflicts().contains(entry) || choices.contains_key(entry) {
+            return Err(Code::InvalidParams.err("select a single listed conflict per decision"));
+        }
+        match (choice, text(params, "content")) {
+            ("merged", Some(content)) => s.merge_note(&mut incoming, entry, content)?,
+            ("local" | "remote", None) => {}
+            _ => return Err(Code::InvalidParams.err("only a merged note takes content")),
+        }
+        choices.insert(
+            entry.into(),
+            if choice == "local" {
+                Side::Local
+            } else {
+                Side::Remote
+            },
+        );
+        let binding = incoming.resolution_binding(&choices)?;
+        let mut summary = vec![format!(
+            "合并本机 {} 和远端 {}，复核生效规则后推送",
+            plan.head,
+            incoming.remote()
+        )];
+        if let Some(content) = text(params, "content") {
+            summary.push(format!(
+                "合并笔记的 SHA-256 为 {}",
+                crate::v2::contract::sha256_hex(content.as_bytes())
+            ));
+        }
+        for (key, decision) in &choices {
+            let side = if key == entry && choice == "merged" {
+                "合并后的笔记"
+            } else if *decision == Side::Local {
+                "本机"
+            } else {
+                "远端"
+            };
+            summary.push(format!("{key} 采用{side}版本"));
+        }
+        Ok(Prepared {
+            binding,
+            effects: Effects::none(),
+            summary,
+            state: Box::new(Resolution(plan, incoming, choices)),
+        })
+    })
+}
+
+pub(super) fn resolve_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    p: Prepared,
+    proof: Option<Confirmation>,
+) -> Result<Value> {
+    let Resolution(plan, incoming, choices) = downcast(p)?;
+    integrate(ctx, tx, plan, Some(incoming), choices, proof)
 }

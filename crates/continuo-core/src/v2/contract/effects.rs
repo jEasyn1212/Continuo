@@ -36,6 +36,8 @@ pub enum EffectKind {
     /// Content leaves this machine for a remote that is new, changed or not verified private
     /// (first push, `remote` change). Batch 1 accepts only local bare repositories.
     RemoteChange,
+    /// An explicit local undo also changes the shared source history.
+    RepositoryRevert,
     /// The effect could not be determined: read-only adapter, missing plugin, parse failure.
     Unknown,
 }

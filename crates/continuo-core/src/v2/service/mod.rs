@@ -367,6 +367,15 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     if paths.git_state().exists() {
         Staging::new(paths, Git::default()).recover(lock)?;
     }
+    // Finish a C4 switch before preparing any new Git, import or native
+    // transaction, including the compare-and-swap of a repository undo.
+    if paths.writer_state().exists()
+        && Writer::new(paths)
+            .switch_pending()?
+            .is_some_and(|s| s.kind.starts_with("sync."))
+    {
+        effective_ops::with_engine(env, lock, |e| e.recover())?;
+    }
     Ok(writer)
 }
 

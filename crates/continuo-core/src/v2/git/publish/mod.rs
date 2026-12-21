@@ -913,7 +913,13 @@ impl Staging {
     fn dirty(&self, worktree: &Path) -> Result<BTreeSet<String>> {
         let out = self.git.run(
             worktree,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ],
             None,
         )?;
         let mut paths = BTreeSet::new();
@@ -1135,25 +1141,14 @@ impl Staging {
         self.push_checked(lock, expected, remote, &pause_on_recipient_change)
     }
 
-    /// C2 supplies the host-side check. It receives only digests, generations and OIDs.
-    pub fn push_checked(
+    fn publication_plan(
         &self,
         lock: &TxLock,
+        url: &str,
         expected: &str,
-        remote: Option<&str>,
         check: &RecipientCheck<'_>,
-    ) -> Result<Pushed> {
-        self.check_lock(lock)?;
-        self.require()?;
-        let url = self
-            .remote_url()?
-            .ok_or_else(|| Code::NotFound.err("no remote is configured"))?;
-        if remote.is_some_and(|r| r != url) {
-            return Err(
-                Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
-            );
-        }
-        let (approval, trusted) = self.approved(lock, &url)?;
+    ) -> Result<(Destination, Option<String>, String)> {
+        let (approval, trusted) = self.approved(lock, url)?;
         let head = self.resolve(expected)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         if self.head()?.as_deref() != Some(head.as_str()) {
@@ -1176,6 +1171,29 @@ impl Staging {
         }
         self.check_publication(&head, trusted.as_deref(), check)?;
         self.validate_deletions(trusted.as_deref(), &head)?;
+        Ok((approval, trusted, head))
+    }
+
+    /// C2 supplies the host-side check. It receives only digests, generations and OIDs.
+    pub fn push_checked(
+        &self,
+        lock: &TxLock,
+        expected: &str,
+        remote: Option<&str>,
+        check: &RecipientCheck<'_>,
+    ) -> Result<Pushed> {
+        self.check_lock(lock)?;
+        self.require()?;
+        let url = self
+            .remote_url()?
+            .ok_or_else(|| Code::NotFound.err("no remote is configured"))?;
+        if remote.is_some_and(|r| r != url) {
+            return Err(
+                Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
+            );
+        }
+        let (approval, trusted, head) = self.publication_plan(lock, &url, expected, check)?;
+        let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         self.at("push:scanned");
         if self.head()?.as_deref() != Some(head.as_str()) {
             return Err(moved());

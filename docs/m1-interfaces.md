@@ -550,12 +550,12 @@ sequenceDiagram
 |---|---|---|
 | 审查 14 | `LocalConfirmer` 增本机专用输入回调（密钥值、口令不走 JSON）；`secret.grant` 唯一放行候选；宿主重算密钥、落点、程序与参数或远端、字段（含查询参数名）的指纹，绑定名单摘要及代数，变更重批，回滚不复活 | C2、C3 接线前 |
 | 审查 15 | 批量来源、稳定候选 ID、逐项选择、总预览摘要 | B7 接线前 |
-| 审查 15 | 本机覆盖、恢复排除项、暂停自动应用、撤回后解除钉住、历史入口；区分 `main`、实际检出、生效状态；`sync.resolve` 的冲突标识绑定两个父提交和草稿版本 | 部分落实（C4 接线，§12.7）：`sync.held` 列出冻结项、钉住项、应用记录和摘要，生效清单分开记 `applied`、`checkout`；`auto_apply = "off"` 可暂停自动应用。还没做：解除钉住和确认摘要（引擎有 `unpin`、`acknowledge_*`）没有注册成服务操作；`sync.resolve` 仍归 C1 |
+| 审查 15 | 本机覆盖、恢复排除项、暂停自动应用、撤回后解除钉住、历史入口；区分 `main`、实际检出、生效状态；`sync.resolve` 的冲突标识绑定两个父提交和草稿版本 | 部分落实（C4 接线，§12.7）：`sync.held` 列出冻结项、钉住项、应用记录和摘要，生效清单分开记 `applied`、`checkout`；`auto_apply = "off"` 可暂停自动应用。已补 `sync.unpin`、`sync.acknowledge`、`sync.resolve`（§12.7）。冲突预览绑定双方父提交、共同基线、草稿版本和远端身份 |
 | 审查 16 | `StructKey.value = Some(null)` 往返变 `None`（写空值变删键）：改成显式 Set/Remove，或拒绝 null | 已落实：B3 拒绝 null（§11.6）；D1 保留 `Option` 形态，不改契约（§12） |
 | 审查 17 | Git 和调用上下文的取消通道 | 已落实（D1，§12.3）：`Caller` 带 `Cancel`，Git 子进程轮询后整组终止，`commit` 不可取消 |
 | 审查 17 | 经审核的大文件（≤ 50 MB 分块）分块读和流式扫描，普通调用保留 8 MiB 上限 | B9、A5 后续（vendor 快照接入前） |
 | 审查 18 | 计数已改为按当前目录动态计算，并用 `call_with` 测了真实 `Mutate` 路径；四个入口（App、Web、CLI、MCP）实测一致性 | 已落实（D1，§12.5）：`v2_d1`、`v2_mcp`、`v2_smoke`、`web/server.test.mjs` |
-| 审查 19 | 远端计划要等真实 fetch 后才知道：隔离收取、校验合并、实际生效分阶段，得到真实差异后仍由 Service 逐资源授权；后台只记冻结候选，不代批 | C4 一侧已落实：`sync.run` 推送后对本机 `main` 跑一轮 C4，按条目冻结，`sync.decide` 本机逐项确认，`--background` 调用者只记冻结候选。C1 一侧未接：`sync.run` 还不收取远端（`fetch_incoming`/`integrate` 没进服务），轮次的 `fetched_at` 为空，离线摘要不会触发 |
+| 审查 19 | 远端计划要等真实 fetch 后才知道：隔离收取、校验合并、实际生效分阶段，得到真实差异后仍由 Service 逐资源授权；后台只记冻结候选，不代批 | 已落实（§12.7）。隔离收取、校验和合并之后，带真实 `fetched_at` 进入 C4。双改先整批停止。后台仅自动应用普通文字，其他变更等待本机确认 |
 | 审查 5 | 跨写入器和 Git 的同一事务阶段（旧检出、链接、冻结副本、基线、所有权、旧入口），全部核验落回执后才清日志；失效放行只还原引用 | C4、C5 接线前 |
 | 审查 11 | 正式远端按 `docs/sync.md` 校验私有性，无法核实时本机交互确认，批准绑定具体仓库和远端，变更即失效 | C1 接线前 |
 | A1 建议 | 初始化时在本机（`repo_state()`）留存 `repo_id`，每次 `Library::open` 后用 `Library::repo_id()` 比对，不同返回 `repo_mismatch` | A6（已落实，`m1-batch1`，见 0.12） |
@@ -567,7 +567,7 @@ sequenceDiagram
 | A5 后续 | 隔离引用 `refs/continuo/quarantine/`：污染的未推历史隔离后从可信远端基线重建 | C2 |
 | A5 后续 | 推送结果未知（超时、断线）时先查远端再决定是否记为已推 | C3 |
 | A4 提醒 | `SkipReason` 补「已受管」（`Managed`）和「库里已有相同内容」（`Existing`）两类；A4 暂用 `Unsupported` 加 `detail` 顶替 | 已落实（D1）：契约加 `managed`、`existing`，A4 与 B7 的 `Omitted` 都改用它 |
-| A6 发现 | `local.plan` / `local.apply` 从活跃工作树读笔记，没提交的手改也会被渲染 | 已改（审查 01，见 0.13）：只渲染与审核提交一致的字节。`state/targets.toml` 已由生效清单取代（§12.7）；「工作树 = `main`」这条临时规则仍在，等 C1 收取接进 `sync.run` 后由 C4 推进工作树时再撤 |
+| A6 发现 | `local.plan` / `local.apply` 从活跃工作树读笔记，没提交的手改也会被渲染 | 已改（审查 01，见 0.13）：只渲染与审核提交一致的字节。`state/targets.toml` 已由生效清单取代（§12.7）；同步允许工作树落后于经过校验的 `main`，C4 从隔离导出渲染并决定工作树能否前进。直接从工作树读的手动导入和应用仍须验证当前检出 |
 | A6 发现 | 导入的块外原文在 apply 后既留在块外又进了受管块，agent 会读到两遍，因为第一批没有接管 | C5：接管必须把导入时的块外原文替换成受管块（原文只留一份，在块内），agent 不能读两遍；接管前 `local.plan` 的 `manual_steps` 已提示「原文仍在，接管前会出现重复」 |
 | A6 发现、审查 14 | `repo.init` 在 staging 建好、`repo.toml` 写入之前中断，再次 init 得到 `already_exists`，要手工删 staging。可预知的拒绝已挪到确认之前（审查 14）；进程崩溃留下的半成品仍要在核验身份（staging 的 `repo_id` 与活跃树一致、远端与批准一致）后续做 | C1（与 `repo.join` 的恢复一起） |
 | A6 发现 | CLI 的交互确认只看 stdin 是不是终端，伪终端也能答 y：只认控制终端、要求前台进程组，或把高风险确认都交给 App | 已落实（D1，§12.4）：stdin 必须是本会话的控制终端且在前台，提示和回答只走 `/dev/tty` |
@@ -584,9 +584,9 @@ sequenceDiagram
 | C2/C3 复核 N2 | `publish/transaction.rs` 的 `complete()`：`Cleanup::finish` 报错时在 `pending.take()` 之前返回，`reconcile` 每次重报同样的错，所有敏感操作一直停在「sensitive operation paused」，而密文其实已发布。改成把 `finish` 的错误当作「未清理」，照常结束事务并返回 `external_change` 附原因 | 已落实（`m1-c23-fixes` a0f07c2，合入 `m1-batch2`）：核实已发布后清理失败或原文件被手改，结束事务并返回 `external_change`、`published: true`，清理报错另附 `cleanup_error`；用例 `cleanup_failure_after_confirmed_push_reports_once_and_unpauses` |
 | C2/C3 复核 N3 | `cwd` 绑定时按库根解析，写进原生配置却保留相对路径（实测 `"cwd":"skills/tool"`），运行时相对 agent 进程目录解析，审核看到的和实际运行目录不一致。改成写入解析后的绝对 `cwd`（原生配置只在本机），或拒绝相对 `cwd` | 已落实（同上）：确认页和原生配置使用同一个绝对工作目录，相对路径从库根解析，省略时用库根，同步库保留原始配置；用例 `relative_stdio_cwd_is_absolute_in_confirmation_and_native_config_only` |
 | C2/C3 复核 N4 | 带密钥的 HTTP 原先只接受 HTTPS，本机回环 `http://127.0.0.1` 的 MCP 也不能放行。负责人已定：除 HTTPS 外只放开字面 `127.0.0.1` 和 `::1`，不含 `localhost` 等名字 | 已落实（同上）：HTTP 只接受字面 `127.0.0.1` 和 `[::1]`（可带端口），域名含 `localhost` 一律要求 HTTPS，两种协议都拒绝 URL 里的用户名、密码和非标准数字 IP 写法，换地址仍须本机重新确认；用例 `plain_http_accepts_only_literal_loopback_hosts`、`literal_loopback_http_requires_approval_for_each_address`、`refuse_non_loopback_http_for_header_and_query_references` |
-| C4 接线 | `sync.undo_apply` 的 `revert_repository = true`（在仓库里提交一个 revert） | 未做：现在返回 `blocked`，只能撤回本机。要 C1 的发布事务配合，C1/C4 联调时做 |
-| C4 接线 | `out/held/` 下冻结副本的回收：解冻、接受或撤回之后，旧副本不再被读取，但仍留在磁盘上 | 未做：按生效清单里仍被引用的副本做标记清除，要放在锁内、核验路径后删除。C4 维护方，M1 收尾前 |
-| C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 已落实：`Writer::rollback_plan_except` 和 `grants::rollback_plan_except` 跳过清单节点。原生回滚一律不动 `out/held/` 下的副本：副本按内容寻址，可能被后来的落点共用，删掉文件还会留下空目录，下次核验会当成被改动（回收见上面 `out/held/` 那一行）。`local.rollback` 从下一张写清单的回执的备份里取出这次 apply 写下的清单，核对摘要，把它改过的落点退回 apply 之前的样子，套到当前清单上；冻结项、钉住项、记录和 `applied` 属于后来的轮次，原样保留，之后仍先问本机。原生文件照旧按回执逐字节核对，被轮次改过就返回 `external_change`。清单没被改写时走原来的完整逆操作。用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round` |
+| C4 接线 | `sync.undo_apply` 的 `revert_repository = true`（在仓库里提交一个 revert） | 已支持在最新本机头生成独立还原提交，下一轮正常发布。需要本机确认。无法单独还原的引用、增删、密文、包成员变化和重叠修改停下，需单独审查源编辑 |
+| C4 接线 | `out/held/` 下冻结副本的回收：解冻、接受或撤回之后，旧副本不再被读取，但仍留在磁盘上 | 已落实。完成切换后在锁内保留落点和 MCP 绑定的副本。仅清理路径和内容符合写入回执的整份旧副本，手改和未知内容保留 |
+| C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 已落实：`Writer::rollback_plan_except` 和 `grants::rollback_plan_except` 跳过清单节点。原生回滚一律不动 `out/held/` 下的副本：副本按内容寻址，可能被后来的落点共用，删掉文件还会留下空目录，下次核验会当成被改动（回收由上面 `out/held/` 那一行负责：只要落点不再引用，副本就按回执核验后清掉）。`local.rollback` 从下一张写清单的回执的备份里取出这次 apply 写下的清单，核对摘要，把它改过的落点退回 apply 之前的样子，套到当前清单上；冻结项、钉住项、记录和 `applied` 属于后来的轮次，原样保留，之后仍先问本机。原生文件照旧按回执逐字节核对，被轮次改过就返回 `external_change`。清单没被改写时走原来的完整逆操作。用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round` |
 | C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 已落实：`ServiceEnv::new` 和 `with_paths` 先把 HOME 规范成物理路径（`contract::paths::physical_path`：最深的已存在前缀做规范化，不存在的尾部原样保留），写入器、规划器、C4、C5 用同一种写法记录和比对；旧目录防护另加上物理写法（`LegacyDirs::with_physical`）。服务报出的路径因此都是物理路径。`v2_c4_wiring` 改回经符号链接的临时 HOME；`v2_smoke`、`v2_service`、`v2_contract` 按物理路径比对，冒烟用例检查同步库里两种写法都不出现 |
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
 | C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，限时 2 秒。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
@@ -904,7 +904,7 @@ App、Web、CLI、MCP 全部只走 `Service::call` 和同一份目录（`contrac
 | B8 | 注册 `local.status`、`local.reclaim`；reclaim 加 locator、强制 Always；规划前调 `exclude_unmanaged` | `service/drift_ops.rs`。`local.reclaim` 的确认方式改为 `Always`，新增可选 `locator`；一个文件里有多个受管片段时，不带 locator 会拒绝并列出可选值。`native_ops::native_plan` 在渲染后调 `Drift::exclude_unmanaged`（第二次 prepare 用服务持有的锁，第一次 prepare 自己短暂取锁） |
 | B8 | A3 提供安全的基线读取接口 | 暂不做：B8 现在通过 `Drift` 读收据，够用。等 C4 需要跨重启读基线时，再由 A3 维护方提供 |
 | B9 | §10 更新 | 已在 e429fd1 完成 |
-| C1 | join、init 续做、远端重批、修复操作、服务记录 | 已落实（Codex，`m1-d1-sync-wiring` a7a385e，合入 `m1-batch2` 9f65645）：`repo.join` 分两次本机确认（远端计划，再确认实际检出目标），中断后重调会复核已持久化的远端和检出；`repo.init` 用原参数重调即可续做；`repo.remote` 用 C1 的计划重新批准实际仓库；`sync.repair`（`review_main`、`resume_import`、`abandon`）和 `sync.rebuild`（先把旧头留在本机隔离引用，再从可信远端基线重建）。`sync.status`、`sync.check`、`sync.resolve` 仍返回 `not_implemented`；`sync.run` 还不收取远端（§6 审查 19） |
+| C1 | join、init 续做、远端重批、修复操作、服务记录 | 已落实（Codex，`m1-d1-sync-wiring` a7a385e，合入 `m1-batch2` 9f65645）：`repo.join` 分两次本机确认（远端计划，再确认实际检出目标），中断后重调会复核已持久化的远端和检出；`repo.init` 用原参数重调即可续做；`repo.remote` 用 C1 的计划重新批准实际仓库；`sync.repair`（`review_main`、`resume_import`、`abandon`）和 `sync.rebuild`（先把旧头留在本机隔离引用，再从可信远端基线重建）。同步服务接线见 §12.7 |
 | C2 | `Vault::publish_import` | 已落实（同上）：B7 在锁内回调，已审仓库内容、整文件密文、MCP 密文和清单只产生一个子提交，沿用串行发布和结果复核 |
 | C2 | 注册 `publish::handler` 和 `encrypt::parse`；`LocalConfirmer` 加本机安全输入；三项改 WNA；首次加密的清理回执不能拿来普通回滚 | handlers 末尾转给 `secrets::publish::handler`。清理回执走的是同一个写入器，`local.rollback` 不指定回执时会选中它，把明文放回活动树：现在凡是改动库内路径的回执，指定时拒绝、不指定时跳过（`native_ops::touches_library`，用例 `the_first_encryption_cleanup_is_never_an_ordinary_rollback`）。CLI 的 `encrypt` 子命令走 C2 的 `encrypt::parse`。`LocalInput` 挪进 `contract::caller`，只能通过 `LocalConfirmer::local_input()` 取得，`Service::call` 每次调用时用 `with_local_input` 装入。`library.encrypt`、`recovery.create`、`secret.forget` 改为 WNA；`device.*` 的归属由 M2 改为 C2 |
 | C3 | 注册 `secret.grant`、导出 compose、注入可信宿主和安全输入、用 `grants::rollback_plan` 回滚、接 Publication 复检 | C4 接线时补齐：`secret.grant` 已注册，`handlers::with_grant_host` 对 `secret.grant`、`local.rollback`、`sync.run`、`sync.decide`、`sync.undo_apply` 注入 `grants::Host`，`programs`、`variables` 来自本机 `programs.toml`（§12.7）。以下是 D1 当时的处理，留作记录：`secret.grant` 暂不注册：复核 N1 发现间接加载的库内代码不受放行绑定，按 §6 的收口条件要等 C4 冻结活动树里的可执行变化（或保守绑定）之后再接，`grants::handler()` 留在 C3 包里，收口后在注册表加一行即可。现在任何调用者（含能确认的 CLI 和 App）都得到 `not_implemented`。`handlers::with_grant_host` 只对 `local.rollback` 注入 `grants::Host`：内置适配器，加上已批准布局里每个落点探测到的版本；`variables` 和 `programs` 暂时为空，因为本机还没有变量名和可信程序配置，对应密钥保持「待配置」。`local.rollback` 改走 `grants::rollback_plan`。`sync.run` 推送前调用 `Publication::capture`；推送报 `git_failed` 时，用同一把锁调用 `reconcile`：`Published` 记为已推，`NotPublished` 或 `Unknown` 保留原错误码并附上 `publication` 和 `next`，不重试推送。C3 的 resolve 原先对 MCP 的 `x` 再按 agent 取一层，compose 已经展平，这一层会把选项清空，已删除 |
@@ -960,7 +960,7 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
 - App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。对话框和确认界面归 D2。
-- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。仍返回 `not_implemented` 的有：`sync.status`、`sync.check`、`sync.resolve`（C1），`library.*` 读写（B1），以及 M2/M3 的 `adapter.*`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
+- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。仍返回 `not_implemented` 的有 `library.*` 读写（B1），以及 M2/M3 的 `adapter.*`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
 
 ### 12.7 C4 接线（生效清单进服务）
 
@@ -973,8 +973,13 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 |---|---|---|
 | `sync.held` | 读 | 冻结项（已批准版本 → 最新候选、原因、效果）、撤回后的钉住项、应用记录（最新在前）、离线摘要和提示。每个冻结项带 `item`（`目标:槽位:ID`），可以直接交给 `sync.decide` |
 | `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed` |
-| `sync.undo_apply` | 变更，按风险确认 | 本机撤回一条应用记录，撤回的条目被钉住。`revert_repository = true` 返回 `blocked`（§6） |
-| `sync.run` | 变更 | 推送后对本机 `main` 跑一轮 C4，结果放在 `apply` 字段。轮次出错时只记 `apply.error`，不影响已推送的结果。`--background` 的调用者只会让条目冻结，不会代批 |
+| `sync.undo_apply` | 变更，按风险确认 | 默认仅撤回本机并钉住。显式 `revert_repository = true` 还会生成还原提交，需本机确认（§6）。写入器先记录撤回和提交号，切换完成前按原父提交更新 `main`，中断时由切换日志续做 |
+| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空 |
+| `sync.status` | 读 | 区分 `head`、`checkout`、`applied` 和上次可信 `remote`。报告未推数量、最早时间、最近成功收取、待审外改数、双改和冻结 |
+| `sync.check` | 读，管理权限 | 离线检查未发布历史及带工作树外改的候选快照。不会暂存、提交或更新远端 |
+| `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级 |
+| `sync.unpin` | 变更，`Always` | `item` 来自 `sync.held.pins`。解除后留给下轮重新分级 |
+| `sync.acknowledge` | 变更，`Always` | `kind` 取 `notices`（默认，事后通知）、`summary`（离线或大批量摘要）、`disclosure`（首次告知）。确认摘要后下轮仍按风险分级 |
 
 - **生效清单取代 `targets.toml`**：落点批准就是清单里的落点身份（agent、根、原生配置、目标形状）。`import.commit` 在写 `local.toml` 之前记一个只有身份的落点。`local.plan` 和 `local.apply` 遇到没有批准或身份变了的落点，会加一条 `layout_change` 效果，必须本机确认，不再直接 `blocked`。`local.apply` 在同一个写入事务里把每个条目记成当前 `main` 的提交，并更新 `applied`、`checkout`。
 - **`batch_one_gate` 删除**：计划里的高风险效果（动态命令、删除、布局变化等）改走正常的按风险确认，`unknown` 仍暂停。目标有冻结项或钉住项时，`local.apply` 返回 `blocked`，`next` 指向 `sync.held` 和 `sync.decide`，不允许绕过冻结。`auto_apply = "text"` 不再算不支持的本机选择。
@@ -989,7 +994,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
   ```
 
   命令名不能带 `/`，路径必须是绝对路径，变量名只能用字母、数字和下划线，未知表一律拒绝。格式错误返回 `invalid_format_v1`，而且在弹出任何确认之前就返回。
-- **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--plan SHA256]`、`continuo undo --record ID`，以及 `sync --background`（后台调用者，从不确认）。
+- **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--plan SHA256]`、`continuo undo --record ID [--revert-repository]`、`continuo sync status`、`continuo sync check`、`continuo sync resolve --entry 类别/ID --choice local|remote`、`continuo unpin --item 目标:槽位:ID`、`continuo acknowledge [--kind notices|summary|disclosure]`，以及 `sync --background`（后台调用者，从不确认）。
 - **验证**：
   - `crates/continuo-core/tests/v2_c4_wiring.rs`：apply 在同一事务里记落点，没有新变化的轮次不改清单，回滚时清单一起回退；动态命令被轮次冻结，`local.apply` 被挡住，`sync.decide` 只有能本机确认的调用者才能接受，`local.rollback` 把这轮转成撤回并留下钉住项，再回滚一次就回到 `local.apply` 之前的字节，清单只退回 apply 记的落点，钉住项和记录保留；`${skill_dir:}` 连接在 apply 时绑定到已核实副本，下一轮不再冻结；`revoke` 和过期的 `plan`；`programs.toml` 的格式检查。整个文件用经符号链接的临时 HOME。
   - `v2_smoke::secret_grant_and_held_through_the_binary`：真实二进制下，批处理得到 `needs_local_confirmation`，控制终端能走到 C3，`programs.toml` 格式错误时直接返回 `invalid_format_v1`，不弹确认；另测 `held`、`undo`。
@@ -1016,7 +1021,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
   MCP、Web、后台和批处理 CLI 只会得到 `needs_local_confirmation`。CLI 走 `continuo call local.takeover_preview` 等命令。
 - **恢复**：服务的锁内恢复（`service::recover`）在跑写入器恢复之前先看 `state/takeover/state.json`。有未完成的接管或退回日志时，交给 `Takeover::recover`：它自己调写入器恢复和 C4 的切换恢复，再处理旧入口。没有这类日志时不调用它，所以写入器原有的恢复报告不会丢。
-- **写回检测**：`sync.run`（推送之后、C4 轮次之前）和 `local.status` 在有活跃接管批次时调 `detect_writeback`，结果放在 `takeover` 字段。检测到旧标记会报警，并暂停受影响的落点（C4 的 `Status.paused`）。
+- **写回检测**：`sync.run`（C4 轮次之前）和 `local.status` 在有活跃接管批次时调 `detect_writeback`，结果放在 `takeover` 字段。检测到旧标记会报警，并暂停受影响的落点（C4 的 `Status.paused`）。
 - **其他改动**：
   - `LocalPaths::takeover_state()` 返回 `state/takeover`，`store::root` 改用它。
   - 第一方注册表在 D1 已经内置 `codex`，`v2_c5` 不再另外 `register_verified`。C5 测试里的 `ResolvedOnDemand` 补上 D1 加的 `paths`。
