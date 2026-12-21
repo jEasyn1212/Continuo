@@ -195,11 +195,18 @@ pub(crate) fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T> {
                     + 1
             })
             .unwrap_or(1);
+        // Only schema names are repeated: `missing field `x`` names a field of the schema, but
+        // the name in `unknown field `…`` comes from the input and is never echoed.
         let detail = err.message();
-        let hint = if detail.starts_with("missing field") || detail.starts_with("unknown field") {
-            detail
+        let hint = if detail.starts_with("missing field") {
+            detail.to_owned()
+        } else if detail.starts_with("unknown field") {
+            match detail.split_once(", expected ") {
+                Some((_, allowed)) => format!("unknown field; expected {allowed}"),
+                None => "unknown field".to_owned(),
+            }
         } else {
-            "invalid TOML or field type"
+            "invalid TOML or field type".to_owned()
         };
         invalid(path, format!("line {line}: {hint}"))
     })
@@ -441,7 +448,7 @@ impl Local {
         let path = "local.toml";
         let selected = targets
             .get(&self.layout)
-            .ok_or_else(|| invalid(path, format!("missing layout {}", self.layout)))?;
+            .ok_or_else(|| invalid(path, "missing layout (the selected layout does not exist)"))?;
         if !id(&self.device) || self.repo.is_empty() || self.key.is_empty() {
             return Err(invalid(path, "invalid device, repo or key"));
         }
@@ -455,7 +462,7 @@ impl Local {
             .chain(self.skills.per_target.keys())
         {
             if !selected.contains(name) {
-                return Err(invalid(path, format!("unknown target {name}")));
+                return Err(invalid(path, "unknown target (not in the selected layout)"));
             }
         }
         for (target, name) in &self.set_override {
@@ -469,7 +476,10 @@ impl Local {
                 ));
             }
             if !sets.contains(name) {
-                return Err(invalid(path, format!("missing persona set {name}")));
+                return Err(invalid(
+                    path,
+                    "missing persona set (an override names none)",
+                ));
             }
         }
         Ok(())

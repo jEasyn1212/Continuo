@@ -211,6 +211,17 @@ impl Service {
         match handler {
             Handler::Read(read) => read(&ctx, &params),
             Handler::Mutate { prepare, commit } => {
+                // An interrupted transaction is finished (or reported) before anything is
+                // planned, so no plan is ever judged against half-written bytes. Nothing is
+                // created on a machine without local state.
+                let early = if self.env.paths().writer_state().exists()
+                    || self.env.paths().git_state().exists()
+                {
+                    let lock = self.env.lock()?;
+                    Some(recover(&self.env, &lock)?)
+                } else {
+                    None
+                };
                 let prepared = prepare(&ctx, &params)?;
                 let confirmation: Option<Confirmation> = authorize(
                     op.confirm,
@@ -220,7 +231,12 @@ impl Service {
                     &prepared.summary,
                 )?;
                 let lock = self.env.lock()?;
-                let writer = recover(&self.env, &lock)?;
+                let mut writer = recover(&self.env, &lock)?;
+                if writer.action == Recovery::None {
+                    if let Some(early) = early.filter(|r| r.action != Recovery::None) {
+                        writer = early;
+                    }
+                }
                 let again = prepare(&ctx, &params)?;
                 if again.binding != prepared.binding || again.effects != prepared.effects {
                     return Err(if confirmation.is_some() {
@@ -248,9 +264,25 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             action: Recovery::None,
         }
     };
-    if let Recovery::Blocked { .. } = writer.action {
+    if let Recovery::Blocked { paths: blocked } = &writer.action {
+        let home = env.home();
+        let shown: Vec<String> = blocked
+            .iter()
+            .map(|p| match p.strip_prefix(home) {
+                Ok(rest) => format!("~/{}", rest.display()),
+                Err(_) => p.display().to_string(),
+            })
+            .collect();
         return Err(Code::JournalPending
-            .err("an interrupted write left files in an unknown state; resolve them first"));
+            .err("an interrupted write left files in an unknown state; resolve them first")
+            .details(json!({
+                "journal": writer.journal,
+                "paths": shown,
+                "next": "each listed file holds bytes that match neither the state before nor \
+                         after the interrupted write. Put back the bytes you want (the backup \
+                         under the writer state keeps the earlier version), then run the \
+                         command again; nothing else is changed until then",
+            })));
     }
     if paths.git_state().exists() {
         Staging::new(paths, Git::default()).recover(lock)?;
@@ -265,15 +297,33 @@ fn permitted(op: &Operation, caller: &Caller) -> bool {
         && (!op.access.admin || policy.admin)
 }
 
-/// Wrap a result for any interface.
+/// Wrap a result for any interface. Every string in it, keys included, passes the host
+/// credential screen: whatever a parser, Git or a handler put into a message or detail, a
+/// credential-shaped value never reaches an interface, a log or a terminal.
 pub fn envelope(result: Result<Value>) -> Value {
-    match result {
+    let body = match result {
         Ok(data) => {
             json!({"api_version": super::contract::api::API_VERSION, "ok": true, "data": data})
         }
         Err(error) => {
             json!({"api_version": super::contract::api::API_VERSION, "ok": false, "error": error})
         }
+    };
+    sanitize(body)
+}
+
+/// `value` with every string (and object key) passed through `redact`.
+pub fn sanitize(value: Value) -> Value {
+    use super::contract::redact::redact;
+    match value {
+        Value::String(text) => Value::String(redact(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(sanitize).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, inner)| (redact(&key), sanitize(inner)))
+                .collect(),
+        ),
+        other => other,
     }
 }
 

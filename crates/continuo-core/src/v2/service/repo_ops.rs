@@ -1,22 +1,25 @@
 //! `repo.init` and `sync.run` (A6).
 use super::{
-    state::{checked, expand_path, staging, RepoState},
+    state::{
+        active, checked, expand_path, remote_dir, reviewed_head, staging, trusted_staging,
+        RemoteState, RepoState, DEFAULT_LAYOUT,
+    },
     Ctx, Prepared, Tx,
 };
 use crate::{
-    format_v1,
     v2::{
         contract::{
             api::{Init, SyncRun},
             digest_json,
             error::Code,
-            sha256_hex, Confirmation, ConfirmationBinding, EffectKind, Effects,
+            Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
+        git::publish::check_remote_url,
         library::Library,
     },
     Result,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{fs, io::ErrorKind, path::PathBuf};
 
 /// ID of the common set of a new library.
@@ -90,7 +93,10 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         repo.display()
     )];
     if let Some(url) = &remote {
+        // The same checks `set_remote` runs after the confirmation, so nothing that would be
+        // refused later reaches the prompt or leaves a half-built library behind.
         local_bare(ctx, url)?;
+        check_remote_url(url)?;
         effects.push(
             EffectKind::RemoteChange,
             Some(url.clone()),
@@ -129,10 +135,22 @@ pub(super) fn init_commit(
     let repo_id = uuid::Uuid::new_v4().to_string();
     let commit = staging.commit(&tx.lock, &Library::init_changeset(&repo_id, COMMON)?)?;
     staging.checkout(&tx.lock, &plan.repo, &commit)?;
+    let library = Library::open(&plan.repo)?;
+    library.validate()?;
+    if library.repo_id() != repo_id {
+        return Err(Code::RepoMismatch.err("the checked-out library is not the one just created"));
+    }
     if let Some(url) = &plan.remote {
         staging.set_remote(&tx.lock, url)?;
+        let path = remote_dir(ctx.env, url)?
+            .ok_or_else(|| Code::NotFound.err("the remote is not an existing bare repository"))?;
+        RemoteState {
+            repo_id: repo_id.clone(),
+            url: url.clone(),
+            path,
+        }
+        .save(ctx.env)?;
     }
-    Library::open(&plan.repo)?.validate()?;
     RepoState {
         repo: plan.repo.clone(),
         repo_id: repo_id.clone(),
@@ -149,20 +167,48 @@ pub(super) fn init_commit(
 
 struct SyncPlan {
     head: String,
-    remote: bool,
+    remote: Option<String>,
+    state: RepoState,
+}
+
+/// The configured remote must be the one approved at `init` for this library and still
+/// resolve to the same directory; anything else is `blocked` (batch 1 approves remotes only
+/// at `init`; C1 adds re-approval).
+fn approved_remote(ctx: &Ctx, state: &RepoState, url: &str) -> Result<RemoteState> {
+    let changed = || {
+        Code::Blocked
+            .err("the configured remote is not the one approved on this machine; nothing is pushed")
+    };
+    let approved = RemoteState::load(ctx.env)?.ok_or_else(changed)?;
+    if approved.repo_id != state.repo_id
+        || approved.url != url
+        || remote_dir(ctx.env, url)?.as_ref() != Some(&approved.path)
+    {
+        return Err(changed());
+    }
+    Ok(approved)
 }
 
 pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
-    super::state::active(ctx.env)?;
-    let staging = staging(ctx.env);
-    let head = staging
-        .head()?
-        .ok_or_else(|| Code::NotFound.err("the library has no commit yet"))?;
+    let active = active(ctx.env)?;
+    // Only a consistent machine publishes: `main` holds the trusted library, the worktree is
+    // checked out at it, and an import that created a layout has recorded it.
+    let head = reviewed_head(ctx.env, &active.state)?;
+    let staging = trusted_staging(ctx.env, &active.state);
+    if active.local.is_none()
+        && staging
+            .files(&head)?
+            .contains_key(&format!("layouts/{DEFAULT_LAYOUT}.toml"))
+    {
+        return Err(Code::Blocked
+            .err("an earlier import was committed but not finished on this machine; run the same import command again to finish it")
+            .details(json!({"commit": head})));
+    }
     let remote = staging.remote()?;
-    let remote_id = remote
-        .as_deref()
-        .map(|url| sha256_hex(url.as_bytes()))
-        .unwrap_or_default();
+    let remote_id = match &remote {
+        Some(url) => digest_json(&approved_remote(ctx, &active.state, url)?.path)?,
+        None => String::new(),
+    };
     let summary = vec![match &remote {
         Some(url) => format!("check outgoing history and fast-forward {url} to {head}"),
         None => "no remote is configured; nothing is pushed".to_owned(),
@@ -179,7 +225,8 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
         summary,
         state: Box::new(SyncPlan {
             head,
-            remote: remote.is_some(),
+            remote,
+            state: active.state,
         }),
     })
 }
@@ -191,8 +238,11 @@ pub(super) fn sync_commit(
     _: Option<Confirmation>,
 ) -> Result<Value> {
     let plan: SyncPlan = downcast(prepared)?;
-    let result = if plan.remote {
-        let pushed = staging(ctx.env).push(&tx.lock)?;
+    let result = if let Some(url) = &plan.remote {
+        // Exactly the commit and remote decided under this lock; a moved `main` or a changed
+        // remote is `plan_changed` and nothing is sent.
+        let pushed =
+            trusted_staging(ctx.env, &plan.state).push_exact(&tx.lock, &plan.head, Some(url))?;
         SyncRun {
             head: plan.head,
             remote: Some(pushed.remote),
@@ -206,17 +256,4 @@ pub(super) fn sync_commit(
         }
     };
     Ok(serde_json::to_value(result)?)
-}
-
-/// Used by `import.commit`: write the first `local.toml` once the selected layout exists in the
-/// checked-out library, after validating it against the tree.
-pub(super) fn write_local(ctx: &Ctx, state: &RepoState, layout: &str) -> Result<bool> {
-    let path = state.repo.join("layouts").join(format!("{layout}.toml"));
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let text = super::state::local_toml(state, layout)?;
-    format_v1::validate(&state.repo, Some(&text))?;
-    super::state::write_private(ctx.env, &ctx.env.paths().local_toml(), &text)?;
-    Ok(true)
 }

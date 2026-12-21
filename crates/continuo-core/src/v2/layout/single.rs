@@ -8,8 +8,8 @@ use crate::{
     format_v1::{self, Install},
     v2::{
         contract::{
-            sha256_hex, Code, Layer, RepoBlob, RepoFileChange, ResolvedNote, ResolvedTarget,
-            SkillInstall,
+            redact, sha256_hex, Code, Layer, RepoBlob, RepoFileChange, ResolvedNote,
+            ResolvedTarget, SkillInstall,
         },
         library::{check_id, Library},
     },
@@ -104,6 +104,13 @@ pub fn resolve(
         let text = library
             .note(id)?
             .ok_or_else(|| Code::InvalidFormat.err(format!("missing note {id}")))?;
+        // Host credential screen before anything reaches an adapter: batch 1 has no secret
+        // handles, so a note that looks like it carries a credential is not rendered at all.
+        if let Some(found) = redact::suspect(text.as_bytes()) {
+            return Err(Code::Blocked
+                .err("a note looks like it contains a credential; it is not rendered")
+                .details(serde_json::json!({"note": id, "rule": found.rule})));
+        }
         let (meta, body) = format_v1::split_note(&format!("notes/{id}.md"), id, &text)?;
         always.push(ResolvedNote {
             id: id.clone(),

@@ -252,7 +252,7 @@ impl Git {
 }
 
 /// `git_failed` for a non-zero exit. Names the subcommand and exit code; the stderr tail is
-/// kept for diagnosis with URL credentials removed.
+/// kept for diagnosis with URL credentials and anything credential-shaped removed.
 pub(crate) fn failure(args: &[&str], out: &Output) -> Error {
     let command = subcommand(args);
     let code = out.status.code();
@@ -266,7 +266,11 @@ pub(crate) fn failure(args: &[&str], out: &Output) -> Error {
             "git {command} failed{}",
             code.map(|c| format!(" (exit {c})")).unwrap_or_default()
         ))
-        .details(json!({"command": command, "exit": code, "stderr": redact(&tail)}))
+        .details(json!({
+            "command": command,
+            "exit": code,
+            "stderr": crate::v2::contract::redact::redact(&redact(&tail)),
+        }))
 }
 
 /// First argument that is not an option, e.g. `push`.

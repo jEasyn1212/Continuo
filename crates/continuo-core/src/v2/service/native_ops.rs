@@ -4,7 +4,7 @@
 use super::{
     import_ops::instance_at,
     repo_ops::{downcast, text},
-    state::{active, batch_one_gate, checked},
+    state::{active, batch_one_gate, checked, reviewed_head, trusted_staging, Landing, Landings},
     Ctx, Prepared, Tx,
 };
 use crate::{
@@ -17,14 +17,14 @@ use crate::{
             node_sha256,
             redact::redact,
             Changeset, Confirmation, ConfirmationBinding, Effects, NodeState, Ownership, Receipt,
-            Recovery,
+            Recovery, ResolvedTarget, ScopedView,
         },
         layout::single,
         writer::Writer,
     },
     Result,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 /// The plan of the selected layout's only target, as `local.plan` shows it and `local.apply`
@@ -58,17 +58,130 @@ fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
     Ok(())
 }
 
-fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
+/// Library files the plan reads must be exactly the reviewed commit's (bytes and executable
+/// bit); a hand edit, an untracked file or a missing file in the active worktree is `blocked`.
+fn require_reviewed(
+    ctx: &Ctx,
+    state: &super::state::RepoState,
+    head: &str,
+    paths: Vec<String>,
+) -> Result<()> {
+    let differ = trusted_staging(ctx.env, state).unreviewed(&state.repo, head, &paths)?;
+    if differ.is_empty() {
+        return Ok(());
+    }
+    Err(Code::Blocked
+        .err("the active worktree has changes that were never reviewed; nothing is rendered")
+        .details(json!({"paths": differ})))
+}
+
+/// The selected layout's only target, from reviewed library bytes only, and checked against
+/// this machine's choices: paused targets, unsupported local overrides and approved roots.
+fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<ResolvedTarget> {
     let env = ctx.env;
     let active = active(env)?;
     let local = active.local.as_ref().ok_or_else(|| {
         Code::NotFound.err("no layout is selected on this machine yet; import first")
     })?;
-    let target = single::resolve(&active.library, &local.layout, env.home(), &local.vars)?;
+    if local.unsupported {
+        return Err(Code::Blocked
+            .err("local.toml uses a setting this release cannot honour yet; nothing is rendered"));
+    }
+    let head = reviewed_head(env, &active.state)?;
+    let library = &active.library;
+    require_reviewed(
+        ctx,
+        &active.state,
+        &head,
+        vec![
+            "continuo.toml".into(),
+            format!("layouts/{}.toml", local.layout),
+            format!("sets/{}.toml", library.common()),
+        ],
+    )?;
+    // The common set is reviewed now, so its references name the notes to check before any
+    // note is read for rendering.
+    let common = library
+        .set(library.common())?
+        .ok_or_else(|| Code::InvalidFormat.err("missing common set"))?;
+    let notes = common
+        .always
+        .iter()
+        .flat_map(|id| [format!("notes/{id}.md"), format!("notes/{id}.md.age")])
+        .collect();
+    require_reviewed(ctx, &active.state, &head, notes)?;
+    let target = single::resolve(library, &local.layout, env.home(), &local.vars)?;
     if text(params, "target").is_some_and(|t| t != target.id) {
         return Err(Code::NotFound.err("the selected layout has no such target"));
     }
+    if local.disabled.iter().any(|d| *d != target.id) {
+        return Err(
+            Code::InvalidFormat.err("local.toml: unknown target (not in the selected layout)")
+        );
+    }
+    if local.disabled.contains(&target.id) {
+        return Err(Code::Blocked.err(
+            "this target is paused on this machine (local.toml disabled); nothing is written",
+        ));
+    }
     checked(env, &target.home)?;
+    let landing = Landing {
+        layout: target.layout.clone(),
+        id: target.id.clone(),
+        agent: target.agent.clone(),
+        home: target.home.clone(),
+    };
+    if !Landings::load(env, &active.state)?.approves(&landing) {
+        return Err(Code::Blocked.err(
+            "the target's configuration root was never approved on this machine; import from it first",
+        ));
+    }
+    Ok(target)
+}
+
+/// Every file the plan would write must still be readable by the next plan (the same limit as
+/// every read view), or a second apply could never prove it has nothing to do.
+fn check_readable(changes: &Changeset) -> Result<()> {
+    for c in &changes.changes {
+        if let Some(NodeState::File { content, .. }) = &c.after {
+            if content.len() as u64 > ScopedView::DEFAULT_LIMIT {
+                return Err(Code::TooLarge
+                    .err("the rendered file would be larger than this machine reads back; nothing was written")
+                    .details(json!({"limit": ScopedView::DEFAULT_LIMIT, "size": content.len()})));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A note whose text is still in the file outside the managed block is read twice by the
+/// agent until takeover (C5) replaces the original with the block.
+fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> {
+    let mut steps = Vec::new();
+    for c in &changes.changes {
+        let Some(NodeState::File { content, .. }) = &c.after else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(content) else {
+            continue;
+        };
+        for note in &target.always {
+            let body = note.body.trim();
+            if !body.is_empty() && text.matches(body).count() > 1 {
+                steps.push(format!(
+                    "原文仍在，接管前会出现重复: the original text of note {} is still in {} outside the managed block, so the agent reads it twice until takeover (C5)",
+                    note.id,
+                    c.path.display()
+                ));
+            }
+        }
+    }
+    steps
+}
+
+fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
+    let env = ctx.env;
+    let target = reviewed_target(ctx, params)?;
     let adapter = adapter::builtin(&target.agent)?;
     let instance = instance_at(ctx, adapter.as_ref(), &target.home)?;
     let plan = adapter.render(&instance, &target)?;
@@ -87,12 +200,19 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     for s in &scope.write {
         checked(env, &s.root)?;
     }
-    let view = crate::v2::contract::ScopedView::new(&scope.write)?;
+    let view = ScopedView::new(&scope.write)?;
     let changes = transforms::changeset(&plan, &scope.write, &view)?;
     check_nodes(ctx, &changes)?;
+    check_readable(&changes)?;
     let owned = writer(ctx).ownership()?;
+    // A managed region edited by hand, removed by hand, or present without a record on this
+    // machine is never overwritten.
+    transforms::check_owned(&plan, &changes, &owned)?;
     let mut effects = plan.effects.clone();
     effects.extend(transforms::derive_effects(&changes, &owned));
+    effects.extend(transforms::fragment_effects(&changes, &owned));
+    let mut manual_steps = plan.manual_steps;
+    manual_steps.extend(duplicate_steps(&target, &changes));
     let binding = ConfirmationBinding::new(
         "local.apply",
         vec![target.id.clone()],
@@ -108,7 +228,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         effects,
         degradations: plan.degradations,
         budget: plan.budget,
-        manual_steps: plan.manual_steps,
+        manual_steps,
         files: summaries(&changes),
     };
     Ok(NativePlan {
@@ -208,9 +328,28 @@ fn latest_rollbackable(receipts: &[Receipt], target: Option<&str>) -> Result<Str
 pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     active(ctx.env)?;
     let writer = writer(ctx);
+    let target = text(params, "target");
     let id = match text(params, "receipt") {
-        Some(id) => id.to_owned(),
-        None => latest_rollbackable(&writer.receipts()?, text(params, "target"))?,
+        // A named receipt must belong wholly to the named target.
+        Some(id) => {
+            if let Some(t) = target {
+                let receipts = writer.receipts()?;
+                let owned = receipts.iter().find(|r| r.id == id).is_some_and(|r| {
+                    let mut readers = r
+                        .entries
+                        .iter()
+                        .flat_map(|e| &e.fragments)
+                        .flat_map(|f| &f.readers)
+                        .peekable();
+                    readers.peek().is_some() && readers.all(|reader| reader == t)
+                });
+                if !owned {
+                    return Err(Code::NotFound.err("that receipt does not belong to that target"));
+                }
+            }
+            id.to_owned()
+        }
+        None => latest_rollbackable(&writer.receipts()?, target)?,
     };
     let changes = writer.rollback_plan(&id)?;
     check_nodes(ctx, &changes)?;

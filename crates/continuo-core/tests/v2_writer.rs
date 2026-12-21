@@ -867,3 +867,124 @@ fn native_files_next_to_the_legacy_directory_are_fine_but_aliases_into_it_are_no
         b"0.7 sentinel"
     );
 }
+
+/// Review item 18: a real process exit (no destructor runs) at each publication step of a
+/// single-file apply. A temporary file that was only created, or only partly written, holds
+/// known bytes and is cleared; after the rename the transaction completes. Each restart
+/// recovers once, the lock is free again, and no temporary file is left next to the target.
+#[test]
+fn real_process_exit_at_each_write_step_recovers_without_a_manual_step() {
+    const CHILD: &str = "CONTINUO_A3_EXIT_CHILD";
+    const STEP: &str = "CONTINUO_A3_EXIT_STEP";
+    if let (Some(path), Some(step)) = (std::env::var_os(CHILD), std::env::var(STEP).ok()) {
+        let home = PathBuf::from(path);
+        let paths = LocalPaths::for_home(&home);
+        let lock = TxLock::acquire(&guard(&home), &paths).unwrap();
+        // `fn` pointers cannot capture; the step travels through the environment.
+        let writer = Writer::new(&paths).with_fault(|phase, step| {
+            let wanted = std::env::var(STEP).unwrap();
+            if format!("{phase}.{step}") == wanted {
+                std::process::exit(42);
+            }
+            false
+        });
+        let batch = batch_of(vec![change(home.join("sample"), file("old"), file("new"))]);
+        writer.apply(&lock, &batch).unwrap();
+        panic!("expected a process exit at {step}");
+    }
+
+    // SAFETY: umask only sets the process file-creation mask.
+    unsafe { libc::umask(0o022) };
+    for (step, completes) in [
+        ("node.temp", false),
+        ("node.write", false),
+        ("node.fsync", false),
+        ("node.rename", true),
+        ("apply.readback", true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("sample"), b"old").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("real_process_exit_at_each_write_step_recovers_without_a_manual_step")
+            .env("HOME", home.path())
+            .env(CHILD, home.path())
+            .env(STEP, step)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42), "{step}");
+        let paths = LocalPaths::for_home(home.path());
+        let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
+        let writer = Writer::new(&paths);
+        let report = writer.recover(&lock).unwrap();
+        if completes {
+            assert!(
+                matches!(report.action, Recovery::Completed { .. }),
+                "{step}: {report:?}"
+            );
+            assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"new");
+            assert_eq!(writer.receipts().unwrap().len(), 1, "{step}");
+        } else {
+            assert_eq!(report.action, Recovery::RolledBack, "{step}");
+            assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+            assert!(writer.receipts().unwrap().is_empty(), "{step}");
+        }
+        assert_eq!(
+            writer.recover(&lock).unwrap().action,
+            Recovery::None,
+            "{step}"
+        );
+        let names: Vec<_> = fs::read_dir(home.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{step}: {names:?}");
+    }
+}
+
+/// A temporary file with bytes that are not a prefix of the journaled content is unknown and
+/// still blocks recovery (the partial-temp rule only accepts what this transaction wrote).
+#[test]
+fn a_foreign_temporary_file_still_blocks_recovery() {
+    const CHILD: &str = "CONTINUO_A3_FOREIGN_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let home = PathBuf::from(path);
+        let paths = LocalPaths::for_home(&home);
+        let lock = TxLock::acquire(&guard(&home), &paths).unwrap();
+        let writer = Writer::new(&paths).with_fault(|phase, step| {
+            if (phase, step) == ("node", "temp") {
+                std::process::exit(42);
+            }
+            false
+        });
+        let batch = batch_of(vec![change(home.join("sample"), file("old"), file("new"))]);
+        writer.apply(&lock, &batch).unwrap();
+        panic!("expected process interruption");
+    }
+    unsafe { libc::umask(0o022) };
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("sample"), b"old").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("a_foreign_temporary_file_still_blocks_recovery")
+        .env("HOME", home.path())
+        .env(CHILD, home.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let temp = fs::read_dir(home.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().ends_with(".tmp"))
+        .expect("the temporary file the child created");
+    fs::write(&temp, b"someone else").unwrap();
+    let paths = LocalPaths::for_home(home.path());
+    let lock = TxLock::acquire(&guard(home.path()), &paths).unwrap();
+    let writer = Writer::new(&paths);
+    assert!(matches!(
+        writer.recover(&lock).unwrap().action,
+        Recovery::Blocked { .. }
+    ));
+    assert_eq!(fs::read(&temp).unwrap(), b"someone else");
+    assert_eq!(fs::read(home.path().join("sample")).unwrap(), b"old");
+}

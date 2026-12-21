@@ -246,6 +246,20 @@ impl Lab {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
+    /// A library change that arrived reviewed (as a later sync would land it): committed in the
+    /// worktree, then staging `main` moved to it.
+    fn reviewed_edit(&self, path: &str, bytes: &[u8]) {
+        let library = self.library();
+        fs::write(library.join(path), bytes).unwrap();
+        git_ok(&library, &["add", "--", path]);
+        git_ok(&library, &["commit", "--quiet", "-m", "edit: reviewed"]);
+        let head = git_ok(&library, &["rev-parse", "HEAD"]);
+        git_ok(
+            &self.config().join("staging"),
+            &["update-ref", "refs/heads/main", &head],
+        );
+    }
+
     /// Nothing the CLI printed carries the fake credential, and the 0.7 data is untouched.
     fn assert_clean(&self, legacy: &[(PathBuf, Option<Vec<u8>>, u32)]) {
         assert!(!self.printed.borrow().contains(&fake_token()));
@@ -374,7 +388,9 @@ fn batch_one_closed_loop_through_the_cli() {
     );
 
     // Step 2. The confirmed import becomes readable library files and one reviewed commit;
-    // native bytes stay the same and nothing has left the machine.
+    // native bytes stay the same and nothing has left the machine. An untracked neighbour in
+    // the worktree root does not break it (review item 13).
+    fs::write(lab.library().join(".DS_Store"), b"\0\0\0\x01Bud1").unwrap();
     let init_commit = lab.staging_head();
     let imported = lab.ok(&commit);
     let import_commit = imported["commit"].as_str().unwrap().to_owned();
@@ -594,9 +610,19 @@ fn effects_block_apply_even_when_the_terminal_would_confirm() {
         .unwrap()
         .to_owned();
     lab.ok(&[&args[..], &["--digest", &digest]].concat());
-    // A hand edit in the active worktree adds a dynamic command to the rendered block.
+    // A hand edit in the active worktree is never rendered (review item 01) ...
     let note = lab.library().join("notes/claude-code-instructions.md");
     fs::write(&note, [ORIGINAL, b"Run !`make check` first.\n"].concat()).unwrap();
+    let error = lab.fail(&["plan"], "blocked");
+    assert_eq!(
+        error["details"]["paths"],
+        serde_json::json!(["notes/claude-code-instructions.md"])
+    );
+    // ... but a reviewed change that adds a dynamic command is an effect of the plan.
+    lab.reviewed_edit(
+        "notes/claude-code-instructions.md",
+        &[ORIGINAL, b"Run !`make check` first.\n"].concat(),
+    );
     let plan = lab.ok(&["plan"]);
     assert_eq!(plan["tier"], "confirm");
     assert_eq!(plan["effects"][0]["kind"], "dynamic_command");
@@ -609,5 +635,63 @@ fn effects_block_apply_even_when_the_terminal_would_confirm() {
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
     assert!(!lab.config().join("state/writer").exists());
     lab.fail(&["rollback"], "not_found");
+    lab.assert_clean(&legacy);
+}
+
+#[test]
+fn managed_blocks_errors_and_usage_through_the_cli() {
+    let lab = Lab::new(ORIGINAL);
+    let legacy = snapshot(&lab.home.join(".continuo"));
+    // Review item 20: no arguments is a usage error like any other; --help is text.
+    let (code, usage) = lab.run(&[]);
+    assert_eq!(code, 2);
+    assert_eq!(usage["error"]["code"], "usage");
+    let help = lab
+        .command(&["--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8(help.stdout)
+        .unwrap()
+        .starts_with("continuo-v2 init"));
+
+    lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);
+    let args = ["import", "--agent", "claude-code", "--root", "~/.claude"];
+    let digest = lab.ok(&[&args[..], &["--preview"]].concat())["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lab.ok(&[&args[..], &["--digest", &digest]].concat());
+    let plan = lab.ok(&["plan"]);
+    assert!(plan["manual_steps"][0]
+        .as_str()
+        .unwrap()
+        .contains("原文仍在，接管前会出现重复"));
+    assert!(lab.printed.borrow().contains("原文仍在"));
+    assert_eq!(lab.ok(&["apply"])["writes"], 1);
+    let written = fs::read_to_string(lab.claude_md()).unwrap();
+
+    // Review item 02: edits outside the block are kept, an edit inside stops the apply.
+    let outside = format!("Local preface\r\n{written}trailing words");
+    fs::write(lab.claude_md(), &outside).unwrap();
+    assert_eq!(lab.ok(&["apply"])["writes"], 0);
+    assert_eq!(fs::read_to_string(lab.claude_md()).unwrap(), outside);
+    let marker = "<!-- continuo:note claude-code-instructions -->\n";
+    let inside = outside.replacen(marker, &format!("{marker}My own line.\n"), 1);
+    fs::write(lab.claude_md(), &inside).unwrap();
+    lab.fail(&["apply"], "external_change");
+    assert_eq!(fs::read_to_string(lab.claude_md()).unwrap(), inside);
+    fs::write(lab.claude_md(), &outside).unwrap();
+
+    // Review item 04: an unknown local.toml key shaped like a credential is echoed on
+    // neither stream.
+    let local = lab.config().join("local.toml");
+    let text = fs::read_to_string(&local).unwrap();
+    fs::write(&local, format!("{text}{} = 1\n", fake_token())).unwrap();
+    let error = lab.fail(&["plan"], "invalid_format_v1");
+    assert!(error["message"].as_str().unwrap().contains("unknown field"));
+    fs::write(&local, &text).unwrap();
+    assert_eq!(lab.ok(&["apply"])["writes"], 0);
     lab.assert_clean(&legacy);
 }

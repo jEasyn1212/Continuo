@@ -233,10 +233,11 @@ fn caller() -> Caller {
 /// Run one invocation and return the process exit code.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
-        return if args.is_empty() { 2 } else { 0 };
+        return 0;
     }
+    // No arguments is a usage error like any other: one JSON line, exit 2.
     let (result, code) = match parse(&args) {
         Err(e) => (Err(e), 2),
         Ok(command) => {
@@ -245,11 +246,44 @@ pub fn main() -> i32 {
             (result, code)
         }
     };
-    if let Err(e) = &result {
-        eprintln!("continuo-v2: {}: {}", e.code, e.message);
+    // Both streams print the sanitized envelope, never the raw error.
+    let envelope = envelope(result);
+    if let Some(error) = envelope.get("error") {
+        diagnose(error);
     }
-    println!("{}", envelope(result));
+    // Things the person has to do by hand (for example a duplicate the takeover removes).
+    for step in envelope["data"]["manual_steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        eprintln!("continuo-v2: note: {}", step.as_str().unwrap_or_default());
+    }
+    println!("{envelope}");
     code
+}
+
+/// One stderr line per error, plus what to do next when the service says so (an interrupted
+/// write: which paths, which journal, and the next step).
+fn diagnose(error: &Value) {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(
+        err,
+        "continuo-v2: {}: {}",
+        text(&error["code"]),
+        text(&error["message"])
+    );
+    let details = &error["details"];
+    if let Some(journal) = details["journal"].as_str() {
+        let _ = writeln!(err, "  journal {journal}");
+    }
+    for path in details["paths"].as_array().into_iter().flatten() {
+        let _ = writeln!(err, "  unresolved {}", text(path));
+    }
+    if let Some(next) = details["next"].as_str() {
+        let _ = writeln!(err, "  next: {next}");
+    }
 }
 
 #[cfg(test)]

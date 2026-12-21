@@ -42,6 +42,39 @@ pub struct Finding {
 /// `Finding::path` used for a commit message.
 const MESSAGE: &str = "(commit message)";
 
+/// What the host knows about this machine and library, added to the fixed rules (A6).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Host {
+    /// This machine's own directories (home, configuration root, active worktree), each in its
+    /// lexical and physical form. A file or message naming one is `absolute_path`.
+    pub roots: Vec<String>,
+    /// `repo_id` this machine trusts. Every outgoing commit must carry it in `continuo.toml`
+    /// (`repo_mismatch` otherwise).
+    pub repo_id: Option<String>,
+}
+
+impl Host {
+    /// `roots` as given plus their physical forms, without duplicates, the root directory or
+    /// relative paths.
+    pub fn with_roots(roots: &[&Path], repo_id: Option<&str>) -> Self {
+        let mut out: Vec<String> = Vec::new();
+        for root in roots {
+            let physical = fs::canonicalize(root).ok();
+            for path in std::iter::once(root.to_path_buf()).chain(physical) {
+                let Some(text) = path.to_str() else { continue };
+                let text = text.trim_end_matches('/');
+                if path.is_absolute() && !text.is_empty() && !out.iter().any(|r| r == text) {
+                    out.push(text.to_owned());
+                }
+            }
+        }
+        Self {
+            roots: out,
+            repo_id: repo_id.map(str::to_owned),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Findings(BTreeSet<(Option<String>, String, String)>);
 
@@ -114,6 +147,7 @@ fn file_rules(
     bytes: &[u8],
     commit: Option<&str>,
     read: &dyn Fn(&str) -> Option<Vec<u8>>,
+    host: &Host,
 ) {
     if let Some(rule) = rules::shape(path) {
         findings.add(path, rule, commit);
@@ -125,7 +159,7 @@ fn file_rules(
     if executable && !rules::may_execute(path) {
         findings.add(path, rules::EXECUTABLE, commit);
     }
-    let verdict = rules::content(path, bytes);
+    let verdict = rules::content(path, bytes, &host.roots);
     for rule in verdict.rules {
         findings.add(path, rule, commit);
     }
@@ -134,8 +168,8 @@ fn file_rules(
     }
 }
 
-fn message_rules(findings: &mut Findings, message: &str, commit: Option<&str>) {
-    for rule in rules::text_rules(message, true) {
+fn message_rules(findings: &mut Findings, message: &str, commit: Option<&str>, host: &Host) {
+    for rule in rules::text_rules(message, true, &host.roots) {
         findings.add(MESSAGE, rule, commit);
     }
 }
@@ -178,6 +212,17 @@ fn copy_base(base: &Path, into: &Path, findings: &mut Findings) -> Result<()> {
 /// base for `format_v1::validate`, whose error is returned as is (`invalid_format_v1`).
 /// Err `scan_rejected` with `details.findings`.
 pub fn precommit(changes: &RepoChangeset, base: Option<&Path>) -> Result<()> {
+    precommit_with(changes, base, &Host::default(), None)
+}
+
+/// `precommit` with this machine's roots, and `local`, the `local.toml` the commit must
+/// satisfy (validated against the resulting tree in isolation, never the active worktree).
+pub fn precommit_with(
+    changes: &RepoChangeset,
+    base: Option<&Path>,
+    host: &Host,
+    local: Option<&str>,
+) -> Result<()> {
     let mut by_path = BTreeMap::new();
     for change in &changes.changes {
         if by_path.insert(change.path.as_str(), change).is_some() {
@@ -194,7 +239,7 @@ pub fn precommit(changes: &RepoChangeset, base: Option<&Path>) -> Result<()> {
     if changes.message.trim().is_empty() || changes.message.contains('\0') {
         return Err(Code::Internal.err("change set needs a commit message"));
     }
-    message_rules(&mut findings, &changes.message, None);
+    message_rules(&mut findings, &changes.message, None, host);
     for change in &changes.changes {
         match &change.after {
             Some(blob) => file_rules(
@@ -204,6 +249,7 @@ pub fn precommit(changes: &RepoChangeset, base: Option<&Path>) -> Result<()> {
                 &blob.content,
                 None,
                 &read,
+                host,
             ),
             None => {
                 if let Some(rule) = rules::shape(&change.path) {
@@ -238,7 +284,23 @@ pub fn precommit(changes: &RepoChangeset, base: Option<&Path>) -> Result<()> {
             },
         }
     }
-    format_v1::validate(scratch.path(), None)?;
+    format_v1::validate(scratch.path(), local)?;
+    if let Some(expected) = &host.repo_id {
+        repo_id_of(scratch.path(), expected, None)?;
+    }
+    Ok(())
+}
+
+/// The `continuo.toml` of an exported tree must carry `expected`.
+fn repo_id_of(tree: &Path, expected: &str, commit: Option<&str>) -> Result<()> {
+    let text = fs::read_to_string(tree.join("continuo.toml"))
+        .map_err(|_| Code::InvalidFormat.err("continuo.toml: missing file"))?;
+    let header = format_v1::parse_header(&text)?;
+    if header.repo_id != expected {
+        return Err(Code::RepoMismatch
+            .err("a commit holds a different library than the one this machine trusts")
+            .details(json!({ "commit": commit })));
+    }
     Ok(())
 }
 
@@ -330,6 +392,20 @@ fn commit_object(git: &Git, repo: &Path, commit: &str) -> Result<(Vec<String>, S
 /// `format_v1::validate`. `remote` is the last commit known to be on the remote, `None` before
 /// the first push (the whole history is outgoing).
 pub fn outgoing(git: &Git, repo: &Path, remote: Option<&str>, head: &str) -> Result<()> {
+    outgoing_with(git, repo, remote, head, &Host::default())
+}
+
+/// `outgoing` with this machine's roots and trusted `repo_id`. Every outgoing commit's whole
+/// tree, not only the head's, must pass `format_v1::validate` (a path that needs a related
+/// record, such as a vendor snapshot file, is judged against the same commit) and carry the
+/// trusted `repo_id`.
+pub fn outgoing_with(
+    git: &Git,
+    repo: &Path,
+    remote: Option<&str>,
+    head: &str,
+    host: &Host,
+) -> Result<()> {
     let head = revision(head)?;
     let exclude = remote.map(revision).transpose()?.map(|r| format!("^{r}"));
     let mut args = vec!["rev-list", "--topo-order", "--reverse", head];
@@ -347,7 +423,7 @@ pub fn outgoing(git: &Git, repo: &Path, remote: Option<&str>, head: &str) -> Res
     let mut queue: Vec<(String, Entry)> = Vec::new();
     for commit in &commits {
         let (parents, message) = commit_object(git, repo, commit)?;
-        message_rules(&mut findings, &message, Some(commit));
+        message_rules(&mut findings, &message, Some(commit), host);
         for entry in introduced(git, repo, commit, &parents)? {
             match entry.mode.as_str() {
                 "120000" => findings.add(&entry.path, rules::SYMLINK, Some(commit)),
@@ -384,11 +460,32 @@ pub fn outgoing(git: &Git, repo: &Path, remote: Option<&str>, head: &str) -> Res
             bytes,
             Some(commit),
             &read,
+            host,
         );
     }
     findings.check("push")?;
+    // Whole-tree rules for every outgoing commit, the head last. Trees already seen are not
+    // exported twice.
+    let mut trees = BTreeSet::new();
+    let mut order: Vec<&str> = commits.iter().map(String::as_str).collect();
+    if !order.contains(&head) {
+        order.push(head);
+    }
+    for commit in order {
+        let tree = git.run(repo, &["rev-parse", &format!("{commit}^{{tree}}")], None)?;
+        if !trees.insert(tree) {
+            continue;
+        }
+        whole_tree(git, repo, commit, host)?;
+    }
+    Ok(())
+}
+
+/// Export one commit's tree and run the whole-tree rules on it: no special entries,
+/// `format_v1::validate`, and the trusted `repo_id`.
+fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host) -> Result<()> {
     let scratch = tempfile::tempdir()?;
-    let skipped = export_tree(git, repo, head, scratch.path(), rules::MAX_FILE)?;
+    let skipped = export_tree(git, repo, commit, scratch.path(), rules::MAX_FILE)?;
     let mut findings = Findings::default();
     for entry in skipped {
         let rule = match entry.mode.as_str() {
@@ -396,9 +493,25 @@ pub fn outgoing(git: &Git, repo: &Path, remote: Option<&str>, head: &str) -> Res
             "160000" => rules::SUBMODULE,
             _ => rules::shape(&entry.path).unwrap_or(rules::UNKNOWN),
         };
-        findings.add(&entry.path, rule, Some(head));
+        findings.add(&entry.path, rule, Some(commit));
     }
     findings.check("push")?;
-    format_v1::validate(scratch.path(), None)?;
+    if let Err(e) = format_v1::validate(scratch.path(), None) {
+        // Name the commit and the repository path only; the reason is a fixed string.
+        let path = e
+            .message
+            .split_once(": ")
+            .map_or("(tree)", |(path, _)| path)
+            .to_owned();
+        let mut findings = Findings::default();
+        findings.add(&path, FORMAT, Some(commit));
+        return findings.check("push");
+    }
+    if let Some(expected) = &host.repo_id {
+        repo_id_of(scratch.path(), expected, Some(commit))?;
+    }
     Ok(())
 }
+
+/// Rule name of a commit whose whole tree fails format-1 validation.
+const FORMAT: &str = "invalid_format_v1";

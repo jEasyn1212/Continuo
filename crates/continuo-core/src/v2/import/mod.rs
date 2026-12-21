@@ -9,9 +9,9 @@ use crate::{
     v2::{
         contract::{
             api::{ImportPreview, ImportPreviewItem, RepoFileSummary},
-            digest_json, is_id, sha256_hex, Adapter, Code, Column, Effects, EntryKind, ImportClass,
-            ImportContent, ImportItem, Instance, PathScope, ReadOnlyView, RepoChangeset,
-            RepoFileChange, ScopedView, SkipReason, Skipped, Stat,
+            digest_json, is_id, sha256_hex, Adapter, Code, Column, Effect, EffectKind, Effects,
+            EntryKind, ImportClass, ImportContent, ImportItem, Instance, NodeKind, PathScope,
+            ReadOnlyView, RepoChangeset, RepoFileChange, ScopedView, SkipReason, Skipped, Stat,
         },
         layout::single::{self, TargetSpec},
         library::Library,
@@ -38,6 +38,11 @@ pub struct ImportRequest<'a> {
     pub layout: &'a str,
     /// Limit to these proposed IDs; `None` means everything importable.
     pub select: Option<&'a [String]>,
+    /// Layout IDs in the reviewed `parent` tree, as the host read them from the staging
+    /// repository (A6). The selected layout is generated unless it is among them; an
+    /// untracked file in the active worktree never counts. `None` falls back to the library
+    /// directory (tests without Git).
+    pub layouts: Option<&'a [String]>,
 }
 
 /// Build the review: items, skipped things and the exact repository change set.
@@ -60,19 +65,24 @@ pub fn commit(request: &ImportRequest, expected: &str) -> Result<RepoChangeset> 
 }
 
 // A file may yield no item (e.g. whitespace only). Bind those bytes too, without
-// reopening the path or reading anything the adapter didn't ask the host for.
+// reopening the path or reading anything the adapter didn't ask the host for. The node kind
+// and permission bits are bound with the bytes: a chmod after the preview changes the digest.
 struct ReviewView<'a> {
     inner: &'a dyn ReadOnlyView,
-    reads: RefCell<Vec<(PathBuf, String)>>,
+    reads: RefCell<Vec<(PathBuf, String, Option<NodeKind>, u32)>>,
 }
 
 impl ReadOnlyView for ReviewView<'_> {
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         let bytes = self.inner.read(path)?;
         if let Some(content) = &bytes {
-            self.reads
-                .borrow_mut()
-                .push((path.to_owned(), sha256_hex(content)));
+            let stat = self.inner.stat(path)?;
+            self.reads.borrow_mut().push((
+                path.to_owned(),
+                sha256_hex(content),
+                stat.as_ref().map(|s| s.kind),
+                stat.map_or(0, |s| s.mode),
+            ));
         }
         Ok(bytes)
     }
@@ -99,6 +109,14 @@ fn review(request: &ImportRequest) -> Result<(ImportPreview, RepoChangeset)> {
         reads: RefCell::default(),
     };
     let found = request.adapter.import(request.instance, &view)?;
+    // Batch 1 imports no executable source: the execute bit is an effect of its own.
+    let executable: Vec<PathBuf> = view
+        .reads
+        .borrow()
+        .iter()
+        .filter(|(_, _, kind, mode)| *kind == Some(NodeKind::File) && mode & 0o111 != 0)
+        .map(|(path, ..)| path.clone())
+        .collect();
     let mut preview = ImportPreview {
         digest: String::new(),
         agent: found.agent,
@@ -111,7 +129,15 @@ fn review(request: &ImportRequest) -> Result<(ImportPreview, RepoChangeset)> {
     };
     let mut notes = Vec::new();
     let mut sources = Vec::new();
-    for item in found.items {
+    for mut item in found.items {
+        if executable.contains(&item.source.path) {
+            item.effects.0.push(Effect {
+                kind: EffectKind::ExecutableBit,
+                path: Some(item.source.path.display().to_string()),
+                entry: Some(item.id.clone()),
+                detail: "the source file is executable".into(),
+            });
+        }
         sources.push(item.source.clone());
         preview.effects.extend(item.effects.clone());
         let skip = match item.class {
@@ -153,6 +179,7 @@ fn review(request: &ImportRequest) -> Result<(ImportPreview, RepoChangeset)> {
         request.home,
         request.layout,
         request.select,
+        request.layouts,
         view.reads.into_inner(),
         sources,
         &preview,
@@ -227,7 +254,11 @@ fn changeset(
             changes.push(note);
         }
         changes.push(library.put_set(library.common(), &common)?);
-        if !has_layout(library)? {
+        let has_layout = match request.layouts {
+            Some(layouts) => layouts.iter().any(|l| l == request.layout),
+            None => has_layout(library)?,
+        };
+        if !has_layout {
             changes.push(single::generate(
                 request.layout,
                 &TargetSpec {

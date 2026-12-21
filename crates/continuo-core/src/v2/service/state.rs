@@ -9,7 +9,7 @@ use crate::{
     format_v1,
     v2::{
         contract::{error::Code, is_id, Effects},
-        git::{control::Git, publish::Staging},
+        git::{control::Git, publish::Staging, scan::Host},
         library::Library,
     },
     Result,
@@ -59,9 +59,65 @@ pub(super) fn checked(env: &ServiceEnv, path: &Path) -> Result<()> {
     env.verify_path(path)
 }
 
-/// Staging repository of this machine.
+/// Staging repository of this machine. Reads verify its directories through the service's
+/// guard; commits and pushes refuse this machine's own roots (HOME, the configuration root).
 pub(super) fn staging(env: &ServiceEnv) -> Staging {
+    let roots = [env.home(), env.paths().config_dir()];
     Staging::new(env.paths(), Git::default())
+        .with_guard(env.guard().clone())
+        .with_host(Host::with_roots(&roots, None))
+}
+
+/// `staging` bound to the trusted library: the active worktree is a local root too, and every
+/// commit it creates or pushes must carry the recorded `repo_id`.
+pub(super) fn trusted_staging(env: &ServiceEnv, state: &RepoState) -> Staging {
+    let roots = [env.home(), env.paths().config_dir(), state.repo.as_path()];
+    Staging::new(env.paths(), Git::default())
+        .with_guard(env.guard().clone())
+        .with_host(Host::with_roots(&roots, Some(&state.repo_id)))
+}
+
+/// `repo_id` of `continuo.toml` in `commit`; `repo_mismatch` unless it is the trusted one.
+pub(super) fn check_commit_identity(
+    staging: &Staging,
+    commit: &str,
+    state: &RepoState,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Head {
+        repo_id: String,
+    }
+    let text = staging
+        .show(commit, "continuo.toml")?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| Code::InvalidFormat.err("the library commit has no continuo.toml"))?;
+    let head: Head = toml::from_str(&text)
+        .map_err(|_| Code::InvalidFormat.err("continuo.toml is unreadable"))?;
+    if head.repo_id != state.repo_id {
+        return Err(Code::RepoMismatch
+            .err(
+                "the staging repository holds a different library than the one this machine trusts",
+            )
+            .details(json!({"commit": commit})));
+    }
+    Ok(())
+}
+
+/// The commit `main` points at, after checking it is the trusted library and that the active
+/// worktree is checked out at it (an import that stopped between commit and checkout, or a
+/// worktree moved by hand, is `blocked` until it is consistent again).
+pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<String> {
+    let staging = trusted_staging(env, state);
+    let head = staging
+        .head()?
+        .ok_or_else(|| Code::NotFound.err("the library has no commit yet"))?;
+    check_commit_identity(&staging, &head, state)?;
+    if staging.worktree_head(&state.repo)?.as_deref() != Some(head.as_str()) {
+        return Err(Code::Blocked
+            .err("the active worktree is not at the library's latest commit; run the import again to finish it")
+            .details(json!({"commit": head})));
+    }
+    Ok(head)
 }
 
 /// Read a small local state file without following a link at the leaf. `None` when absent.
@@ -160,11 +216,130 @@ impl RepoState {
     }
 }
 
+/// `state/remote.toml`: the remote this machine approved for the trusted library, at `init`.
+/// `sync.run` pushes only while the configured remote is still this URL and resolves to the
+/// same directory; anything else is `blocked` until it is approved again.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoteState {
+    pub repo_id: String,
+    pub url: String,
+    /// Canonical path of the local bare repository the URL named when it was approved.
+    pub path: PathBuf,
+}
+
+fn remote_file(env: &ServiceEnv) -> PathBuf {
+    env.paths().state().join("remote.toml")
+}
+
+impl RemoteState {
+    pub fn load(env: &ServiceEnv) -> Result<Option<Self>> {
+        let Some(text) = read_state(env, &remote_file(env))? else {
+            return Ok(None);
+        };
+        toml::from_str(&text)
+            .map(Some)
+            .map_err(|_| Code::InvalidFormat.err("state/remote.toml is unreadable"))
+    }
+
+    pub fn save(&self, env: &ServiceEnv) -> Result<()> {
+        let text = format!(
+            "repo_id = {}\nurl = {}\npath = {}\n",
+            quoted(&self.repo_id),
+            quoted(&self.url),
+            quoted(utf8(&self.path)?)
+        );
+        write_private(env, &remote_file(env), &text)
+    }
+}
+
+/// Canonical directory a local remote URL names, `None` when it does not exist.
+pub(super) fn remote_dir(env: &ServiceEnv, url: &str) -> Result<Option<PathBuf>> {
+    let Some(path) = crate::v2::git::publish::local_remote_path(url) else {
+        return Ok(None);
+    };
+    checked(env, &path)?;
+    Ok(fs::canonicalize(&path).ok())
+}
+
+/// `state/targets.toml`: configuration roots this machine approved for a layout target. The
+/// import that creates a layout approves the root it read; a plan whose target resolves
+/// anywhere else is `blocked` (C4 replaces this with the effective ledger).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Landings {
+    pub repo_id: String,
+    #[serde(default)]
+    pub targets: Vec<Landing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Landing {
+    pub layout: String,
+    pub id: String,
+    pub agent: String,
+    pub home: PathBuf,
+}
+
+fn landings_file(env: &ServiceEnv) -> PathBuf {
+    env.paths().state().join("targets.toml")
+}
+
+impl Landings {
+    pub fn load(env: &ServiceEnv, state: &RepoState) -> Result<Self> {
+        let Some(text) = read_state(env, &landings_file(env))? else {
+            return Ok(Self {
+                repo_id: state.repo_id.clone(),
+                targets: Vec::new(),
+            });
+        };
+        let landings: Self = toml::from_str(&text)
+            .map_err(|_| Code::InvalidFormat.err("state/targets.toml is unreadable"))?;
+        if landings.repo_id != state.repo_id {
+            return Err(Code::RepoMismatch
+                .err("state/targets.toml belongs to a different library than the one this machine trusts"));
+        }
+        Ok(landings)
+    }
+
+    pub fn approves(&self, landing: &Landing) -> bool {
+        self.targets.contains(landing)
+    }
+
+    pub fn save(&self, env: &ServiceEnv) -> Result<()> {
+        let mut text = format!("repo_id = {}\n", quoted(&self.repo_id));
+        for t in &self.targets {
+            text.push_str(&format!(
+                "\n[[targets]]\nlayout = {}\nid = {}\nagent = {}\nhome = {}\n",
+                quoted(&t.layout),
+                quoted(&t.id),
+                quoted(&t.agent),
+                quoted(utf8(&t.home)?)
+            ));
+        }
+        write_private(env, &landings_file(env), &text)
+    }
+
+    /// Approve `landing` (idempotent).
+    pub fn approve(&mut self, landing: Landing) {
+        if !self.approves(&landing) {
+            self.targets.push(landing);
+        }
+    }
+}
+
 /// What the batch-1 handlers use from `local.toml`.
 #[derive(Debug, Clone)]
 pub(super) struct LocalChoice {
     pub layout: String,
     pub vars: BTreeMap<String, String>,
+    /// Targets paused on this machine.
+    pub disabled: Vec<String>,
+    /// A local override this release cannot honour yet (`set_override`, per-target skills,
+    /// merge drivers, projects, trusted adapters, `auto_apply = "text"`). Planning stops on it
+    /// instead of ignoring it.
+    pub unsupported: bool,
 }
 
 /// Text of the first `local.toml`, written after the first layout was committed.
@@ -206,9 +381,17 @@ pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
                     "local.toml names another repository or device than this machine trusts",
                 ));
             }
+            let unsupported = !local.set_override.is_empty()
+                || !local.skills.per_target.is_empty()
+                || local.merge_drivers.is_some()
+                || local.projects.is_some()
+                || local.trusted_adapters.is_some()
+                || local.auto_apply.as_deref() == Some("text");
             Some(LocalChoice {
                 layout: local.layout,
                 vars: local.vars,
+                disabled: local.disabled,
+                unsupported,
             })
         }
     };

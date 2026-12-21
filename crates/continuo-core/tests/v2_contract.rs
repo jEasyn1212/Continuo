@@ -11,11 +11,12 @@ use continuo_core::v2::{
         catalog::{BATCH_ONE, OWNERS},
         digest_json, is_sha256, operation, redact, sha256_hex, Access, ApprovedBinding, Caller,
         Changeset, Code, Confirm, ConfirmationBinding, ConfirmationRequest, Decision, Effect,
-        EffectKind, Effects, EntryKind, FileChange, FileOp, Fragment, FragmentSource,
+        EffectKind, Effects, EntryKind, FieldRule, FileChange, FileOp, Fragment, FragmentSource,
         ImportContent, ImportItem, ImportSet, Layer, LegacyDirs, LocalConfirmer, LocalPaths,
         MemoryView, NodeKind, NodeState, Ownership, PathGuard, PathScope, Plan, PlanOp, Policy,
         ReadOnlyView, Receipt, ReceiptEntry, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange,
-        ResolvedNote, ResolvedTarget, ScopedView, SkillInstall, SourceRef, Tier, TxLock,
+        ResolvedNote, ResolvedTarget, ScopedView, SkillInstall, SourceRef, StructFormat, Tier,
+        TxLock,
     },
     service::{envelope, validate, Ctx, Handler, HandlerKind, Prepared, Service, ServiceEnv, Tx},
 };
@@ -1634,4 +1635,66 @@ fn legacy_aliases_are_refused_before_any_io() {
         "the 0.7 directory gained entries"
     );
     assert_eq!(fs::read_dir(&home.data_dir).unwrap().count(), 1);
+}
+
+/// Review item 11: what a plan writes must be readable by the next plan. The read limit is
+/// inclusive, so a rendered file of exactly `DEFAULT_LIMIT` bytes reads back and one more byte
+/// does not (the service refuses to write the latter, `v2_service`).
+#[cfg(unix)]
+#[test]
+fn the_read_limit_is_inclusive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let limit = ScopedView::DEFAULT_LIMIT as usize;
+    fs::write(root.join("at"), vec![b'x'; limit]).unwrap();
+    fs::write(root.join("over"), vec![b'x'; limit + 1]).unwrap();
+    let view = ScopedView::new(&[PathScope::new(&root).tree("")]).unwrap();
+    assert_eq!(view.read(&root.join("at")).unwrap().unwrap().len(), limit);
+    assert_eq!(view.read(&root.join("over")).unwrap_err().code, "too_large");
+}
+
+/// Review item 19: a field rule binds to the file it names, whichever path reaches it. A link
+/// to the structured file, or a directory link on the way, meets the same rule (field
+/// filtering is B3's; until then the read is `not_implemented`).
+#[cfg(unix)]
+#[test]
+fn field_rules_follow_links_to_their_target() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("settings.json"), b"{\"env\": {}}").unwrap();
+    fs::write(root.join("notes.md"), b"# Notes\n").unwrap();
+    symlink("settings.json", root.join("alias.json")).unwrap();
+    symlink(".", root.join("here")).unwrap();
+    let rule = FieldRule {
+        path: root.join("settings.json"),
+        format: StructFormat::Json,
+        portable: vec!["/env".into()],
+        secret: Vec::new(),
+    };
+    let view = ScopedView::new(&[PathScope::new(&root).tree("")])
+        .unwrap()
+        .with_fields(&[rule]);
+    for path in [
+        "settings.json",
+        "alias.json",
+        "here/settings.json",
+        "here/alias.json",
+    ] {
+        assert_eq!(
+            view.read(&root.join(path)).unwrap_err().code,
+            "not_implemented",
+            "{path}"
+        );
+    }
+    assert_eq!(
+        view.read(&root.join("notes.md")).unwrap().unwrap(),
+        b"# Notes\n"
+    );
+    assert_eq!(
+        view.read(&root.join("here/notes.md")).unwrap().unwrap(),
+        b"# Notes\n"
+    );
 }

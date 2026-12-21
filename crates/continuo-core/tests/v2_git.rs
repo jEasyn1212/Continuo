@@ -1615,3 +1615,262 @@ fn recover_clears_scratch_files_and_keeps_the_trusted_remote_record() {
     let fresh = Device::new();
     fresh.staging.recover(&fresh.lock()).unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Batch-1 review regressions (items 05, 06, 07, 09, 10)
+
+fn repo_id(device: &Device) -> String {
+    let text = String::from_utf8(
+        device
+            .staging
+            .show(&device.head(), "continuo.toml")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("repo_id = \""))
+        .unwrap()
+        .trim_end_matches('"')
+        .to_owned()
+}
+
+/// Review item 05: the host hands this machine's own roots (and their physical forms) to the
+/// commit and push checks; a note that names the real HOME never becomes a commit or leaves.
+#[test]
+fn this_machines_roots_never_enter_a_commit_or_a_push() {
+    let device = Device::new();
+    let first = device.init();
+    let home = device.tmp.path().join("home");
+    let hosted = Staging::new(&device.paths, Git::default())
+        .with_host(scan::Host::with_roots(&[&home], None));
+    let text = format!("# Meeting\n\nSee {}/Documents/meeting.md\n", home.display());
+    let changes = RepoChangeset {
+        parent: Some(first.clone()),
+        ..changeset(
+            "add: notes/meeting",
+            vec![new_file("notes/meeting.md", text.as_bytes())],
+        )
+    };
+    let err = hosted.commit(&device.lock(), &changes).unwrap_err();
+    assert_eq!(findings(&err)[0].rule, "absolute_path");
+    assert!(!shown(&err).contains(home.to_str().unwrap()));
+    assert_eq!(device.head(), first);
+
+    // The physical form (macOS /private/var/…) is caught in history as well.
+    let physical = fs::canonicalize(&home).unwrap();
+    let text = format!(
+        "# Meeting\n\nSee {}/Documents/meeting.md\n",
+        physical.display()
+    );
+    let polluted = raw_commit(
+        device.dir(),
+        &[("notes/meeting.md", "100644", text.as_bytes())],
+        "edit: notes/meeting",
+    );
+    let remote = bare(device.tmp.path(), "remote.git");
+    hosted
+        .set_remote(&device.lock(), remote.to_str().unwrap())
+        .unwrap();
+    let err = hosted.push(&device.lock()).unwrap_err();
+    let found = findings(&err);
+    assert_eq!(found[0].rule, "absolute_path");
+    assert_eq!(found[0].commit.as_deref(), Some(polluted.as_str()));
+    assert_eq!(remote_main(&remote), None, "nothing was sent");
+}
+
+/// Review item 06: an ancestor that holds a path format v1 does not allow (a plain file under
+/// `vendor/` without a lock) is refused even when the head is clean again.
+#[test]
+fn every_outgoing_commit_passes_the_format_check_not_only_the_head() {
+    let device = Device::new();
+    let first = device.init();
+    let remote = bare(device.tmp.path(), "remote.git");
+    device
+        .staging
+        .set_remote(&device.lock(), remote.to_str().unwrap())
+        .unwrap();
+    device.push().unwrap();
+    let stray = raw_commit(
+        device.dir(),
+        &[("vendor/unrelated.txt", "100644", b"plain text\n")],
+        "add: vendor/unrelated",
+    );
+    device
+        .commit(&changeset(
+            "delete: vendor/unrelated",
+            vec![delete("vendor/unrelated.txt", b"plain text\n")],
+        ))
+        .unwrap();
+    let err = device.push().unwrap_err();
+    let found = findings(&err);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.rule == "invalid_format_v1" && f.commit.as_deref() == Some(stray.as_str())),
+        "{found:?}"
+    );
+    assert_eq!(remote_main(&remote).as_deref(), Some(first.as_str()));
+}
+
+/// Review item 07: the scan and the push use one object ID; `main` moving in between is
+/// `plan_changed` and nothing is sent.
+#[test]
+fn publishing_sends_exactly_the_commit_that_was_scanned() {
+    fn advance(dir: &Path, step: &str) {
+        if step == "push:scanned" {
+            raw_commit(
+                dir,
+                &[("notes/late.md", "100644", b"# Late\n")],
+                "edit: notes/late",
+            );
+        }
+    }
+    let device = Device::new();
+    let head = device.init();
+    let remote = bare(device.tmp.path(), "remote.git");
+    device
+        .staging
+        .set_remote(&device.lock(), remote.to_str().unwrap())
+        .unwrap();
+    let racing = Staging::new(&device.paths, Git::default()).with_hook(advance);
+    let err = racing.push_exact(&device.lock(), &head, None).unwrap_err();
+    assert_eq!(err.code, "plan_changed", "{err}");
+    assert_eq!(remote_main(&remote), None, "nothing was sent");
+    assert_ne!(device.head(), head);
+    // The commit that was decided on is stale now; the new head goes out only when asked.
+    assert_eq!(
+        device
+            .staging
+            .push_exact(&device.lock(), &head, None)
+            .unwrap_err()
+            .code,
+        "plan_changed"
+    );
+    let other = bare(device.tmp.path(), "other.git");
+    let err = device
+        .staging
+        .push_exact(
+            &device.lock(),
+            &device.head(),
+            Some(other.to_str().unwrap()),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.code, "plan_changed",
+        "a changed remote is not pushed to"
+    );
+    let pushed = device.push().unwrap();
+    assert_eq!(remote_main(&remote), Some(pushed.remote));
+}
+
+/// Review item 09: every outgoing commit must carry the trusted `repo_id`, an intermediate one
+/// included; the head of another library is refused at commit time too.
+#[test]
+fn a_commit_of_another_library_is_never_published() {
+    let device = Device::new();
+    let first = device.init();
+    let id = repo_id(&device);
+    let remote = bare(device.tmp.path(), "remote.git");
+    device
+        .staging
+        .set_remote(&device.lock(), remote.to_str().unwrap())
+        .unwrap();
+    let header = String::from_utf8(
+        device
+            .staging
+            .show(&first, "continuo.toml")
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let swapped = header.replace(&id, &uuid::Uuid::new_v4().to_string());
+    let other = raw_commit(
+        device.dir(),
+        &[("continuo.toml", "100644", swapped.as_bytes())],
+        "edit: continuo",
+    );
+    raw_commit(
+        device.dir(),
+        &[("continuo.toml", "100644", header.as_bytes())],
+        "edit: continuo",
+    );
+    let trusted = Staging::new(&device.paths, Git::default())
+        .with_host(scan::Host::with_roots(&[], Some(&id)));
+    let err = trusted.push(&device.lock()).unwrap_err();
+    assert_eq!(err.code, "repo_mismatch", "{err}");
+    assert_eq!(err.details.unwrap()["commit"], other.as_str());
+    assert_eq!(remote_main(&remote), None, "nothing was sent");
+    // A change set that swaps the identity is refused before anything is committed.
+    let head = device.head();
+    let changes = RepoChangeset {
+        parent: Some(head.clone()),
+        ..changeset(
+            "edit: continuo",
+            vec![edit("continuo.toml", header.as_bytes(), swapped.as_bytes())],
+        )
+    };
+    assert_eq!(
+        trusted.commit(&device.lock(), &changes).unwrap_err().code,
+        "repo_mismatch"
+    );
+    assert_eq!(device.head(), head);
+}
+
+/// Review item 10: the Git state directory is verified physically before recovery cleans it
+/// and before anything writes there. A link to elsewhere or to the 0.7 directory is refused
+/// and neither the files nor the modes behind it change.
+#[cfg(unix)]
+#[test]
+fn git_state_reached_through_a_link_is_refused_and_left_alone() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let device = Device::new();
+    let head = device.init();
+    let home = device.tmp.path().join("home");
+    let state = device.paths.git_state();
+    let elsewhere = home.join("elsewhere");
+    fs::create_dir_all(elsewhere.join("tree-abc")).unwrap();
+    fs::write(elsewhere.join("tree-abc/x.md"), b"x").unwrap();
+    fs::write(elsewhere.join("index-abc"), b"keep").unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &state).unwrap();
+    let lock = device.lock();
+    assert!(device.staging.recover(&lock).is_err());
+    let changes = RepoChangeset {
+        parent: Some(head.clone()),
+        ..changeset("add: notes/a", vec![new_file("notes/a.md", b"# A\n")])
+    };
+    assert!(device.staging.commit(&lock, &changes).is_err());
+    drop(lock);
+    assert_eq!(device.head(), head);
+    assert_eq!(fs::read(elsewhere.join("index-abc")).unwrap(), b"keep");
+    assert_eq!(fs::read(elsewhere.join("tree-abc/x.md")).unwrap(), b"x");
+    assert_eq!(
+        fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // The same through a link to the 0.7 data directory.
+    let legacy = home.join(".continuo");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("sentinel"), b"0.7 data\n").unwrap();
+    fs::write(legacy.join("index-0"), b"0.7 index\n").unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(&state).unwrap();
+    symlink(&legacy, &state).unwrap();
+    let err = device.staging.recover(&device.lock()).unwrap_err();
+    assert!(
+        matches!(err.code.as_str(), "legacy_path_refused" | "out_of_scope"),
+        "{err}"
+    );
+    assert_eq!(fs::read(legacy.join("sentinel")).unwrap(), b"0.7 data\n");
+    assert_eq!(fs::read(legacy.join("index-0")).unwrap(), b"0.7 index\n");
+    assert_eq!(
+        fs::metadata(&legacy).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    // Reads without the lock check the directories through the service's guard.
+    let guarded = Staging::new(&device.paths, Git::default()).with_guard(device.guard.clone());
+    assert!(guarded.head().is_err());
+}

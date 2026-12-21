@@ -309,7 +309,12 @@ impl Writer {
                 let tmp = temp_path(&j, i);
                 match nodes::read(&tmp) {
                     Ok(None) => {}
-                    Ok(node) if same(&node, &c.before) || same(&node, &c.after) => {
+                    Ok(node)
+                        if same(&node, &c.before)
+                            || same(&node, &c.after)
+                            || partial(&node, &c.before)
+                            || partial(&node, &c.after) =>
+                    {
                         temps.push((tmp, node))
                     }
                     Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
@@ -388,6 +393,22 @@ impl Writer {
             .into_iter()
             .map(|(_, name)| self.stored(&name))
             .collect()
+    }
+}
+
+/// A temporary file this transaction was still filling when the process ended: created
+/// private (at most 0600) or already at the final mode, holding a prefix of the journaled
+/// bytes. Its bytes are known, so recovery may remove it; anything else stays and blocks.
+fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
+    match (temp, journaled) {
+        (
+            Some(NodeState::File { content, mode }),
+            Some(NodeState::File {
+                content: full,
+                mode: target,
+            }),
+        ) => full.starts_with(content) && (mode == target || mode & !0o600 == 0),
+        _ => false,
     }
 }
 

@@ -283,3 +283,89 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     }
     effects
 }
+
+/// Every managed region the plan writes must still be what this machine last wrote there,
+/// judged per path and locator against the newest recorded fragment:
+///
+/// * recorded with a digest: the current region must have that digest; a hand edit or a lost
+///   region is `external_change` (nothing is overwritten, B8 offers reclaim);
+/// * no record, or recorded as removed: the region must be absent; a region this machine has no
+///   record of (an old block, another device's block) is `blocked` until C5 can take it over.
+///
+/// Bytes outside the regions are never judged here; the writer keeps them as they are.
+pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Result<()> {
+    for planned in &plan.ops {
+        let path = planned.op.path();
+        let Some(change) = changes.changes.iter().find(|c| c.path == path) else {
+            continue;
+        };
+        let locator = planned.op.locator();
+        let current = fragment_sha256(&planned.op, change.before.as_ref())?;
+        let recorded = owned
+            .get(path)
+            .and_then(|fragments| fragments.iter().find(|f| f.locator == locator))
+            .and_then(|f| f.sha256.clone());
+        let at = || serde_json::json!({ "path": path, "locator": locator });
+        match (recorded, current) {
+            (Some(recorded), Some(current)) if recorded == current => {}
+            (Some(_), Some(_)) => {
+                return Err(Code::ExternalChange
+                    .err("a managed region was edited by hand since Continuo wrote it; nothing was written")
+                    .details(at()))
+            }
+            (Some(_), None) => {
+                return Err(Code::ExternalChange
+                    .err("a managed region was removed by hand since Continuo wrote it; nothing was written")
+                    .details(at()))
+            }
+            (None, Some(_)) => {
+                return Err(Code::Blocked
+                    .err("the file already has a managed region this machine has no record of; taking it over is not supported yet")
+                    .details(at()))
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Deletions the host derives from recorded ownership, for an apply (a rollback restores
+/// recorded bytes and is judged by `derive_effects` alone): a managed region that disappears
+/// or becomes empty, and an entry that a remaining region stops rendering (the last use
+/// through a reference).
+pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
+    let mut effects = Effects::none();
+    for c in &changes.changes {
+        let at = c.path.to_str().map(str::to_owned);
+        let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
+        for previous in recorded.iter().filter(|f| f.sha256.is_some()) {
+            let next = c
+                .fragments
+                .iter()
+                .find(|f| f.locator == previous.locator && f.sha256.is_some());
+            let Some(next) = next else {
+                effects.push(
+                    EffectKind::Deletion,
+                    at.clone(),
+                    "removes a managed region and everything it rendered",
+                );
+                continue;
+            };
+            for source in &previous.sources {
+                let kept = next
+                    .sources
+                    .iter()
+                    .any(|s| s.kind == source.kind && s.id == source.id);
+                if !kept {
+                    effects.0.push(crate::v2::contract::Effect {
+                        kind: EffectKind::Deletion,
+                        path: at.clone(),
+                        entry: Some(source.id.clone()),
+                        detail: "stops rendering an entry in this region".into(),
+                    });
+                }
+            }
+        }
+    }
+    effects
+}

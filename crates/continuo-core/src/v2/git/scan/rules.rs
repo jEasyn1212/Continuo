@@ -83,8 +83,9 @@ pub(super) struct Verdict {
     pub binary: bool,
 }
 
-/// Check one file's bytes. Ciphertext must look like age and is not keyword-scanned.
-pub(super) fn content(path: &str, bytes: &[u8]) -> Verdict {
+/// Check one file's bytes. Ciphertext must look like age and is not keyword-scanned. `local`
+/// lists this machine's own directories (see `Host::roots`), refused like the fixed roots.
+pub(super) fn content(path: &str, bytes: &[u8], local: &[String]) -> Verdict {
     let mut verdict = Verdict::default();
     if bytes.len() as u64 > MAX_FILE {
         verdict.rules.push(TOO_LARGE);
@@ -102,16 +103,18 @@ pub(super) fn content(path: &str, bytes: &[u8]) -> Verdict {
         verdict.rules.push(ATTRIBUTES);
     }
     match std::str::from_utf8(bytes) {
-        Ok(text) if !text.contains('\0') => verdict
-            .rules
-            .extend(text_rules(text, !path.starts_with("vendor/"))),
+        Ok(text) if !text.contains('\0') => {
+            verdict
+                .rules
+                .extend(text_rules(text, !path.starts_with("vendor/"), local))
+        }
         _ => verdict.binary = true,
     }
     verdict
 }
 
 /// Rules for free text (file content or a commit message).
-pub(super) fn text_rules(text: &str, entropy: bool) -> Vec<&'static str> {
+pub(super) fn text_rules(text: &str, entropy: bool, local: &[String]) -> Vec<&'static str> {
     let mut rules = Vec::new();
     if private_key(text)
         || text.contains("AGE-SECRET-KEY-1")
@@ -124,10 +127,24 @@ pub(super) fn text_rules(text: &str, entropy: bool) -> Vec<&'static str> {
     {
         rules.push(SECRET);
     }
-    if absolute_path(text) {
+    if absolute_path(text) || local_root(text, local) {
         rules.push(ABSOLUTE);
     }
     rules
+}
+
+/// One of this machine's own directories (home, configuration root, active worktree, each also
+/// in its physical form), followed by a path separator or the end of a word: such a path only
+/// exists here. `~/…` stays portable.
+fn local_root(text: &str, local: &[String]) -> bool {
+    local.iter().any(|root| {
+        text.match_indices(root.as_str()).any(|(i, _)| {
+            let before = i.checked_sub(1).map(|j| text.as_bytes()[j]);
+            let after = text.as_bytes().get(i + root.len());
+            !before.is_some_and(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+                && !after.is_some_and(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+        })
+    })
 }
 
 fn word_byte(b: u8) -> bool {
@@ -359,7 +376,7 @@ mod tests {
     use super::*;
 
     fn secret(text: &str) -> bool {
-        text_rules(text, true).contains(&SECRET)
+        text_rules(text, true, &[]).contains(&SECRET)
     }
 
     #[test]
@@ -380,7 +397,7 @@ mod tests {
             "ssh://git@github.com/org/repo.git and git@github.com:org/repo.git\n",
             "?page=2&sort=desc&keyword=continuo\n",
         ] {
-            assert_eq!(text_rules(text, true), Vec::<&str>::new(), "{text}");
+            assert_eq!(text_rules(text, true, &[]), Vec::<&str>::new(), "{text}");
         }
     }
 
@@ -421,9 +438,35 @@ mod tests {
             "C:\\Users\\carol\\AppData",
             "tmp at /var/folders/tk/abc/T/x",
         ] {
-            assert!(text_rules(text, true).contains(&ABSOLUTE), "{text}");
+            assert!(text_rules(text, true, &[]).contains(&ABSOLUTE), "{text}");
         }
         assert!(!absolute_path("~/notes and /usr/bin/env and /tmp/x"));
+    }
+
+    #[test]
+    fn this_machines_own_directories_are_caught() {
+        let local = [
+            "/tmp/lab-x1/home".to_owned(),
+            "/private/tmp/lab-x1/home".to_owned(),
+        ];
+        for text in [
+            "see /tmp/lab-x1/home/Documents/meeting.md",
+            "path = \"/private/tmp/lab-x1/home\"",
+            "file:///tmp/lab-x1/home/a",
+        ] {
+            assert!(text_rules(text, true, &local).contains(&ABSOLUTE), "{text}");
+        }
+        for text in [
+            "~/Documents/meeting.md",
+            "/tmp/lab-x1/homework.md",
+            "/tmp/lab-x1/home2/a",
+            "https://example.invalid/tmp/lab-x1/home/x",
+        ] {
+            assert!(
+                !text_rules(text, true, &local).contains(&ABSOLUTE),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -479,23 +522,27 @@ mod tests {
 
     #[test]
     fn binaries_ciphertext_attributes_and_size() {
-        assert!(content("skills/folio/tool", b"\x7fELF\0\0").binary);
-        assert!(content("skills/folio/tool", &[0xff, 0xfe, 0x41]).binary);
+        assert!(content("skills/folio/tool", b"\x7fELF\0\0", &[]).binary);
+        assert!(content("skills/folio/tool", &[0xff, 0xfe, 0x41], &[]).binary);
         assert_eq!(
-            content("secrets/x.age", b"plain text pretending").rules,
+            content("secrets/x.age", b"plain text pretending", &[]).rules,
             vec![CIPHERTEXT]
         );
         assert_eq!(
-            content("secrets/x.age", b"age-encryption.org/v1\n\0\x01").rules,
+            content("secrets/x.age", b"age-encryption.org/v1\n\0\x01", &[]).rules,
             Vec::<&str>::new()
         );
         assert_eq!(
-            content(".gitattributes", crate::format_v1::GITATTRIBUTES.as_bytes()),
+            content(
+                ".gitattributes",
+                crate::format_v1::GITATTRIBUTES.as_bytes(),
+                &[]
+            ),
             Verdict::default()
         );
         let crlf = crate::format_v1::GITATTRIBUTES.replace('\n', "\r\n");
         assert_eq!(
-            content(".gitattributes", crlf.as_bytes()).rules,
+            content(".gitattributes", crlf.as_bytes(), &[]).rules,
             vec![ATTRIBUTES]
         );
         assert!(may_execute("skills/folio/run.sh"));

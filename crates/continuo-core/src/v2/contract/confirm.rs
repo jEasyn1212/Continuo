@@ -109,8 +109,10 @@ pub fn authorize(
                 .0
                 .iter()
                 .map(|e| Effect {
+                    kind: e.kind,
+                    path: e.path.as_deref().map(redact),
+                    entry: e.entry.as_deref().map(redact),
                     detail: redact(&e.detail),
-                    ..e.clone()
                 })
                 .collect(),
         ),

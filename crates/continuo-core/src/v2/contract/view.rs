@@ -387,6 +387,9 @@ mod unix {
     pub struct ScopedView {
         roots: Vec<Root>,
         fields: Vec<FieldRule>,
+        /// Physical location of each field rule's file (through the root it lies under), so a
+        /// rule applies however the file is reached.
+        fields_real: Vec<PathBuf>,
         limit: u64,
     }
 
@@ -418,6 +421,7 @@ mod unix {
             Ok(Self {
                 roots,
                 fields: Vec::new(),
+                fields_real: Vec::new(),
                 limit: Self::DEFAULT_LIMIT,
             })
         }
@@ -425,6 +429,16 @@ mod unix {
         /// Files with field rules are only served after host-side field filtering.
         pub fn with_fields(mut self, rules: &[FieldRule]) -> Self {
             self.fields = rules.to_vec();
+            self.fields_real = rules
+                .iter()
+                .filter_map(|rule| {
+                    let path = normal(&rule.path).ok()?;
+                    self.roots.iter().find_map(|root| {
+                        let rest = path.strip_prefix(&root.scope.root).ok()?;
+                        Some(root.real.join(rest))
+                    })
+                })
+                .collect();
             self
         }
 
@@ -535,8 +549,12 @@ mod unix {
             ))
         }
 
+        /// A file with field rules is never served before B3's host-side filtering, whether it is
+        /// asked for by its own path, reached through a link, or found at its physical place.
         fn filtered(&self, path: &Path) -> Result<()> {
-            if self.fields.iter().any(|f| f.path == path) {
+            if self.fields.iter().any(|f| f.path == path)
+                || self.fields_real.iter().any(|f| f == path)
+            {
                 return Err(crate::v2::contract::not_implemented(
                     "host field filtering of structured native files",
                     "B3",
@@ -552,12 +570,14 @@ mod unix {
             let mut hops = 0;
             let mut path = path.to_path_buf();
             loop {
+                self.filtered(&normal(&path)?)?;
                 let Some(node) = self.node(&path, false, &mut hops)? else {
                     return Ok(None);
                 };
                 let Node::Entry { dir, leaf, real } = node else {
                     return Err(Code::InvalidParams.err("not a regular file"));
                 };
+                self.filtered(&real)?;
                 match open_at(&dir, &leaf, libc::O_RDONLY | libc::O_NONBLOCK) {
                     Ok(file) => {
                         let meta = file.metadata()?;

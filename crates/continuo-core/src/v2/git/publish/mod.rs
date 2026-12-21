@@ -21,7 +21,7 @@
 //! value. The last commit known to be on the remote is `state/git/remote.json`.
 use crate::{
     v2::{
-        contract::{sha256_hex, Code, LocalPaths, RepoChangeset, RepoEntry, TxLock},
+        contract::{sha256_hex, Code, LocalPaths, PathGuard, RepoChangeset, RepoEntry, TxLock},
         git::{
             control::{export_tree, failure, ls_tree, read_blobs, safe_relative, Entry, Git},
             scan,
@@ -42,13 +42,18 @@ use std::{
 /// Largest blob read back from the staging repository (matches the scan limit).
 const MAX_BLOB: u64 = 50 * 1024 * 1024;
 const MAIN: &str = "refs/heads/main";
-const REFSPEC: &str = "refs/heads/main:refs/heads/main";
 
 #[derive(Debug, Clone)]
 pub struct Staging {
     dir: PathBuf,
     state: PathBuf,
     git: Git,
+    /// This machine's roots and trusted `repo_id` for the commit and push checks (A6).
+    host: scan::Host,
+    /// Physical check of the staging and state directories for calls without a lock.
+    guard: Option<PathGuard>,
+    /// Test synchronization point, called with the staging directory and a step name.
+    hook: Option<fn(&Path, &str)>,
 }
 
 /// Result of a push attempt that did not fail.
@@ -171,6 +176,18 @@ fn local_remote(url: &str) -> Option<&Path> {
     }
 }
 
+/// The remote `set_remote` accepts, checked without a repository: the same rules before and
+/// after a confirmation, so a remote refused later never reaches a confirmation prompt.
+pub fn check_remote_url(url: &str) -> Result<()> {
+    check_remote(url)?;
+    check_local_bare(url)
+}
+
+/// Physical path of a local remote, `None` for network remotes.
+pub fn local_remote_path(url: &str) -> Option<PathBuf> {
+    local_remote(url).map(Path::to_path_buf)
+}
+
 /// Batch 1 only sends to a local bare repository; anything else waits for C1's privacy check.
 fn check_local_bare(url: &str) -> Result<()> {
     let blocked = || {
@@ -194,7 +211,47 @@ impl Staging {
             dir: paths.staging(),
             state: paths.git_state(),
             git,
+            host: scan::Host::default(),
+            guard: None,
+            hook: None,
         }
+    }
+
+    /// Commit and push checks also refuse this machine's roots and any commit that holds
+    /// another `repo_id` (A6).
+    pub fn with_host(mut self, host: scan::Host) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Calls without a lock verify the staging and state directories through `guard` too
+    /// (calls with a lock use the lock's guard).
+    pub fn with_guard(mut self, guard: PathGuard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// Test synchronization point (`push:scanned`). No environment or request toggles.
+    #[doc(hidden)]
+    pub fn with_hook(mut self, hook: fn(&Path, &str)) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
+    fn at(&self, step: &str) {
+        if let Some(hook) = self.hook {
+            hook(&self.dir, step);
+        }
+    }
+
+    /// Physical check of the staging repository and its state directory: no unapproved link on
+    /// the way, no 0.7 directory by name or identity.
+    fn verify_dirs(&self, guard: Option<&PathGuard>) -> Result<()> {
+        if let Some(guard) = guard.or(self.guard.as_ref()) {
+            guard.verify(&self.dir)?;
+            guard.verify(&self.state)?;
+        }
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -208,15 +265,17 @@ impl Staging {
             && self.dir.join("refs").is_dir()
     }
 
-    /// The lock must have been taken for the same `LocalPaths` as this repository.
+    /// The lock must have been taken for the same `LocalPaths` as this repository; the
+    /// directories are verified through the lock's guard.
     fn check_lock(&self, lock: &TxLock) -> Result<()> {
         if lock.paths().staging() != self.dir || lock.paths().git_state() != self.state {
             return Err(Code::Internal.err("the transaction lock belongs to other local paths"));
         }
-        Ok(())
+        self.verify_dirs(Some(lock.guard()))
     }
 
     fn require(&self) -> Result<()> {
+        self.verify_dirs(None)?;
         if self.exists() {
             Ok(())
         } else {
@@ -224,8 +283,14 @@ impl Staging {
         }
     }
 
-    fn state_dir(&self) -> Result<&Path> {
-        fs::create_dir_all(&self.state)?;
+    /// Create the state directory through the lock's guard (0700, one level at a time, no
+    /// link on the way) and only then repair its mode.
+    fn state_dir(&self, lock: &TxLock) -> Result<&Path> {
+        lock.guard().create_dir_all(&self.state)?;
+        let meta = fs::symlink_metadata(&self.state)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(Code::OutOfScope.err("the Git state directory is not a directory"));
+        }
         private(&self.state, 0o700)?;
         Ok(&self.state)
     }
@@ -325,6 +390,17 @@ impl Staging {
     /// resulting tree → `invalid_format_v1`. Nothing is written to the object store before the
     /// checks pass. A change set that leaves the tree as it is returns the current `main`.
     pub fn commit(&self, lock: &TxLock, changes: &RepoChangeset) -> Result<String> {
+        self.commit_with_local(lock, changes, None)
+    }
+
+    /// `commit`, where the resulting tree must also accept `local` as this machine's
+    /// `local.toml` (checked in isolation before any object is written).
+    pub fn commit_with_local(
+        &self,
+        lock: &TxLock,
+        changes: &RepoChangeset,
+        local: Option<&str>,
+    ) -> Result<String> {
         self.check_lock(lock)?;
         self.require()?;
         let head = self.head()?;
@@ -334,7 +410,7 @@ impl Staging {
         if changes.changes.is_empty() {
             return head.ok_or_else(|| Code::Internal.err("the first commit needs files"));
         }
-        let state = self.state_dir()?;
+        let state = self.state_dir(lock)?;
         let base = tempfile::Builder::new().prefix("tree-").tempdir_in(state)?;
         let (tree, special) = match &head {
             Some(head) => {
@@ -382,7 +458,12 @@ impl Staging {
             })
             .collect();
         scan::rejected(leftovers, "commit")?;
-        scan::precommit(changes, head.as_ref().map(|_| base.path()))?;
+        scan::precommit_with(
+            changes,
+            head.as_ref().map(|_| base.path()),
+            &self.host,
+            local,
+        )?;
         drop(base);
 
         let index = state.join(format!("index-{}", uuid::Uuid::new_v4()));
@@ -530,6 +611,123 @@ impl Staging {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Bytes of `path` in `commit`, `None` when the commit has no regular file there.
+    pub fn show(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let Some(entry) = ls_tree(&self.git, &self.dir, &commit)?
+            .into_iter()
+            .find(|e| e.path == path && e.regular())
+        else {
+            return Ok(None);
+        };
+        Ok(read_blobs(&self.git, &self.dir, &[entry.oid.as_str()], MAX_BLOB)?.remove(&entry.oid))
+    }
+
+    /// Regular files of `commit` as (path, executable).
+    pub fn files(&self, commit: &str) -> Result<BTreeMap<String, bool>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        Ok(ls_tree(&self.git, &self.dir, &commit)?
+            .into_iter()
+            .filter(|e| e.regular())
+            .map(|e| (e.path.clone(), e.mode == "100755"))
+            .collect())
+    }
+
+    /// Commit checked out in `worktree`, `None` when it is not a worktree of this repository.
+    pub fn worktree_head(&self, worktree: &Path) -> Result<Option<String>> {
+        self.require()?;
+        if !self.owns(worktree)? {
+            return Ok(None);
+        }
+        Ok(Some(trim(self.git.run(
+            worktree,
+            &["rev-parse", "--verify", "HEAD"],
+            None,
+        )?)?))
+    }
+
+    /// Of `paths`, those whose file in `worktree` differs from `commit` in bytes or executable
+    /// bit, or exists on one side only. Bytes are hashed without filters.
+    pub fn unreviewed(
+        &self,
+        worktree: &Path,
+        commit: &str,
+        paths: &[String],
+    ) -> Result<Vec<String>> {
+        let files = self.files(commit)?;
+        let entries: BTreeMap<String, Entry> = ls_tree(&self.git, &self.dir, commit)?
+            .into_iter()
+            .filter(|e| e.regular())
+            .map(|e| (e.path.clone(), e))
+            .collect();
+        let mut differ = Vec::new();
+        for path in paths {
+            if !safe_relative(path) {
+                differ.push(path.clone());
+                continue;
+            }
+            let local = worktree.join(path);
+            let meta = match fs::symlink_metadata(&local) {
+                Ok(meta) => Some(meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let same = match (meta, entries.get(path)) {
+                (None, None) => true,
+                (Some(meta), Some(entry)) if meta.is_file() => {
+                    #[cfg(unix)]
+                    let executable = {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.permissions().mode() & 0o111 != 0
+                    };
+                    #[cfg(not(unix))]
+                    let executable = false;
+                    let oid = trim(self.git.run(
+                        worktree,
+                        &["hash-object", "--no-filters", "--", path],
+                        None,
+                    )?)?;
+                    oid == entry.oid && Some(&executable) == files.get(path)
+                }
+                _ => false,
+            };
+            if !same {
+                differ.push(path.clone());
+            }
+        }
+        Ok(differ)
+    }
+
+    /// Of `paths`, those with local edits or untracked files in `worktree`: a checkout that
+    /// writes them would be refused (`external_change`).
+    pub fn conflicts(&self, worktree: &Path, paths: &[String]) -> Result<Vec<String>> {
+        self.require()?;
+        if !self.owns(worktree)? {
+            return Ok(Vec::new());
+        }
+        let dirty = self.dirty(worktree)?;
+        Ok(paths
+            .iter()
+            .filter(|p| dirty.contains(*p))
+            .cloned()
+            .collect())
+    }
+
+    /// `local` must be a valid `local.toml` for the tree of `commit`, checked on an isolated
+    /// export (never the active worktree, whose untracked neighbours do not count).
+    pub fn validate_local(&self, lock: &TxLock, commit: &str, local: &str) -> Result<()> {
+        self.check_lock(lock)?;
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let state = self.state_dir(lock)?;
+        let base = tempfile::Builder::new().prefix("tree-").tempdir_in(state)?;
+        export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
+        crate::format_v1::validate(base.path(), Some(local))?;
         Ok(())
     }
 
@@ -745,8 +943,7 @@ impl Staging {
     pub fn set_remote(&self, lock: &TxLock, url: &str) -> Result<()> {
         self.check_lock(lock)?;
         self.require()?;
-        check_remote(url)?;
-        check_local_bare(url)?;
+        check_remote_url(url)?;
         if let Some(path) = local_remote(url) {
             lock.guard().verify(path)?;
         }
@@ -766,11 +963,14 @@ impl Staging {
     /// mutating operation, so nothing else can be using them.
     pub fn recover(&self, lock: &TxLock) -> Result<()> {
         self.check_lock(lock)?;
-        let entries = match fs::read_dir(&self.state) {
-            Ok(entries) => entries,
+        // Only a real directory that passed the guard is cleaned; nothing is followed.
+        match fs::symlink_metadata(&self.state) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Err(Code::OutOfScope.err("the Git state directory is not a directory")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
-        };
+        }
+        let entries = fs::read_dir(&self.state)?;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -819,8 +1019,8 @@ impl Staging {
         Ok(out.status.success().then_some(trusted.commit))
     }
 
-    fn record_trusted(&self, url: &str, commit: &str) -> Result<()> {
-        let state = self.state_dir()?;
+    fn record_trusted(&self, lock: &TxLock, url: &str, commit: &str) -> Result<()> {
+        let state = self.state_dir(lock)?;
         let body = serde_json::to_vec_pretty(&Trusted {
             remote: sha256_hex(url.as_bytes()),
             commit: commit.to_owned(),
@@ -844,20 +1044,56 @@ impl Staging {
     pub fn push(&self, lock: &TxLock) -> Result<Pushed> {
         self.check_lock(lock)?;
         self.require()?;
-        let url = self
-            .remote_url()?
-            .ok_or_else(|| Code::NotFound.err("no remote is configured"))?;
-        check_remote(&url)?;
-        check_local_bare(&url)?;
         let head = self
             .head()?
             .ok_or_else(|| Code::NotFound.err("main has no commit to push"))?;
+        self.push_exact(lock, &head, None)
+    }
+
+    /// Push exactly `expected`, the `main` the caller decided on under its lock: the scan and
+    /// the push use that object ID, never the movable branch, and `main` must still be it
+    /// before and after the scan (`plan_changed` otherwise, nothing sent). With `remote`, the
+    /// configured URL must still be that one. Only the commit that was sent is recorded.
+    pub fn push_exact(
+        &self,
+        lock: &TxLock,
+        expected: &str,
+        remote: Option<&str>,
+    ) -> Result<Pushed> {
+        self.check_lock(lock)?;
+        self.require()?;
+        let url = self
+            .remote_url()?
+            .ok_or_else(|| Code::NotFound.err("no remote is configured"))?;
+        if remote.is_some_and(|r| r != url) {
+            return Err(
+                Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
+            );
+        }
+        check_remote_url(&url)?;
+        if let Some(path) = local_remote(&url) {
+            lock.guard().verify(path)?;
+        }
+        let head = self.resolve(expected)?;
+        let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
+        if self.head()?.as_deref() != Some(head.as_str()) {
+            return Err(moved());
+        }
         let trusted = self.trusted(&url)?;
-        scan::outgoing(&self.git, &self.dir, trusted.as_deref(), &head)?;
-        let args = ["push", "--porcelain", "--no-verify", "--", &url, REFSPEC];
+        scan::outgoing_with(&self.git, &self.dir, trusted.as_deref(), &head, &self.host)?;
+        self.at("push:scanned");
+        if self.head()?.as_deref() != Some(head.as_str()) {
+            return Err(moved());
+        }
+        let refspec = format!("{head}:{MAIN}");
+        let args = ["push", "--porcelain", "--no-verify", "--", &url, &refspec];
         let out = self.git.output(&self.dir, &args, None, &[])?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().find(|l| l.split('\t').nth(1) == Some(REFSPEC));
+        let line = text.lines().find(|l| {
+            l.split('\t')
+                .nth(1)
+                .is_some_and(|spec| spec.ends_with(&format!(":{MAIN}")))
+        });
         let updated = match line.and_then(|l| l.chars().next()) {
             Some('=') => false,
             Some(' ' | '*') => true,
@@ -875,7 +1111,7 @@ impl Staging {
         if !out.status.success() {
             return Err(failure(&args, &out));
         }
-        self.record_trusted(&url, &head)?;
+        self.record_trusted(lock, &url, &head)?;
         Ok(Pushed {
             remote: head,
             updated,

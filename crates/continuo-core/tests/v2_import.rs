@@ -79,6 +79,7 @@ impl Fixture {
             home: self.home.path(),
             layout: "daily",
             select: None,
+            layouts: None,
         }
     }
 
@@ -330,4 +331,56 @@ fn credentials_and_cross_root_links_are_skipped_without_disclosure() {
     let other = f.home.path().join("unselected");
     request.home = &other;
     assert!(Code::Blocked.is(&preview(&request).unwrap_err()));
+}
+
+/// Review item 17: the source's node kind and mode are bound with its bytes. A chmod after the
+/// preview changes the digest (`plan_changed`), and an executable source is an effect that
+/// keeps the item out of the batch (any effect is refused at commit).
+#[test]
+fn an_executable_source_is_an_effect_and_a_chmod_invalidates_the_review() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("# Rules\n\nPlain text.\n");
+    fs::set_permissions(f.file(), fs::Permissions::from_mode(0o644)).unwrap();
+    let plain = preview(&f.request()).unwrap();
+    assert!(plain.effects.is_empty());
+    fs::set_permissions(f.file(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(Code::PlanChanged.is(&commit(&f.request(), &plain.digest).unwrap_err()));
+    let executable = preview(&f.request()).unwrap();
+    assert_ne!(executable.digest, plain.digest);
+    assert_eq!(executable.effects.0[0].kind, EffectKind::ExecutableBit);
+    assert!(matches!(
+        executable.items[0].column,
+        Column::Attention { .. }
+    ));
+    assert!(Code::Blocked.is(&commit(&f.request(), &executable.digest).unwrap_err()));
+}
+
+/// Review item 12: existing layouts come from the reviewed parent tree the host passes in,
+/// never from untracked files in the worktree; the selected layout is generated unless the
+/// parent already has that one.
+#[test]
+fn layouts_are_judged_by_the_parent_tree() {
+    let f = Fixture::new("# Rules\n\nPlain text.\n");
+    let layouts = f.library.root().join("layouts");
+    fs::create_dir_all(&layouts).unwrap();
+    fs::write(
+        layouts.join("spare.toml"),
+        "[[targets]]\nid = \"spare\"\nagent = \"claude-code\"\nhome = \"~/spare\"\n",
+    )
+    .unwrap();
+    let paths = |known: &[String]| -> Vec<String> {
+        let request = ImportRequest {
+            layouts: Some(known),
+            ..f.request()
+        };
+        preview(&request)
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| c.path)
+            .collect()
+    };
+    assert!(paths(&[]).contains(&"layouts/daily.toml".to_owned()));
+    assert!(paths(&["spare".into()]).contains(&"layouts/daily.toml".to_owned()));
+    assert!(!paths(&["daily".into()]).contains(&"layouts/daily.toml".to_owned()));
 }
