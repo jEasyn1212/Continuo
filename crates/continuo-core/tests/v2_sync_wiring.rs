@@ -542,12 +542,13 @@ impl Device {
         )
         .unwrap();
         fs::create_dir(b.home.join(".claude")).unwrap();
-        fs::write(b.svc.env().paths().local_toml(),
-            "repo = \"~/library\"\ndevice = \"bravo\"\nlayout = \"default\"\nkey = \"keychain:continuo\"\nauto_apply = \"text\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            b.svc.env().paths().local_toml(),
-            fs::Permissions::from_mode(0o600),
+        // The joined device picks the published layout through the service (review A L1).
+        let switch = b
+            .call("layout.preview_switch", json!({"layout":"default"}))
+            .unwrap();
+        b.call(
+            "layout.select",
+            json!({"layout":"default","plan":switch["digest"]}),
         )
         .unwrap();
         b.call("local.apply", json!({})).unwrap();
@@ -880,4 +881,188 @@ fn a_reclaim_on_one_device_auto_applies_on_the_other() {
     assert_eq!(b.head(), a.head());
     b.quiet();
     a.quiet();
+}
+
+impl Device {
+    /// Fictional native configurations of all three M1 agents under this HOME; Codex's version
+    /// comes from a fixed local launcher, Hermes's from its VERSION file.
+    fn three_natives(&self, texts: [&str; 3]) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join("codex"),
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(self.home.join(".hermes/hermes-agent")).unwrap();
+        fs::write(self.home.join(".hermes/hermes-agent/VERSION"), "0.22.5\n").unwrap();
+        for (path, text) in NATIVES.iter().zip(texts) {
+            let file = self.home.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+    }
+
+    fn natives(&self) -> Vec<String> {
+        NATIVES
+            .iter()
+            .map(|p| fs::read_to_string(self.home.join(p)).unwrap())
+            .collect()
+    }
+
+    fn takeover_ready(&self) {
+        let before = self.natives();
+        let preview = self.call("local.takeover_preview", json!({})).unwrap();
+        assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+        assert_eq!(preview["blockers"], json!([]));
+        let ids: Vec<&str> = preview["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, AGENTS);
+        assert_eq!(self.natives(), before, "a takeover preview writes nothing");
+    }
+
+    fn follows_default(&self) {
+        let list = self.call("layout.list", json!({})).unwrap();
+        let layouts = list["layouts"].as_array().unwrap();
+        assert_eq!(layouts.len(), 1, "{list}");
+        assert_eq!(layouts[0]["id"], "default");
+        assert_eq!(layouts[0]["selected"], true, "{list}");
+        for (target, id) in layouts[0]["targets"].as_array().unwrap().iter().zip(AGENTS) {
+            assert_eq!(target["id"], id, "{list}");
+            assert_eq!(target["status"]["state"], "ready", "{list}");
+        }
+    }
+}
+
+const AGENTS: [&str; 3] = ["claude-code", "codex", "hermes"];
+const NATIVES: [&str; 3] = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".hermes/SOUL.md"];
+
+/// Review B M1 (and review A L1): three agents end to end through the service only, with no
+/// hand-written library or local file: import, select a layout, apply, preview the takeover.
+/// The batch import writes the layout targets of the roots the person ticked (and this
+/// machine's `local.toml`) in the same confirmed publish; a device that joins later picks that
+/// layout from the repository and applies it.
+#[test]
+fn three_agents_import_select_apply_and_preview_takeover_through_the_service() {
+    let a = Device::new();
+    a.publish();
+    a.three_natives([
+        "# Paper rules\n\nWrite the test first.\n",
+        "# Codex rules\n\nSmall diffs.\n",
+        "# Soul\n\nCalm and brief.\n",
+    ]);
+    let mut params = json!({"sources":[
+        {"agent":"claude-code","root":"~/.claude"},
+        {"agent":"codex","root":"~/.codex"},
+        {"agent":"hermes","root":"~/.hermes"}
+    ]});
+    let found = a.call("import.batch_preview", params.clone()).unwrap();
+    // Nothing chosen yet: nothing is written, not even the layout.
+    assert_eq!(found["changes"], json!([]), "{found}");
+    assert_eq!(found["layout"]["targets"], json!([]), "{found}");
+    let mut choices = json!({});
+    for row in found["items"].as_array().unwrap() {
+        let agent = row["sources"][0]["agent"].as_str().unwrap();
+        choices[row["key"].as_str().unwrap()] =
+            json!({"id":agent,"set":"common","encrypt":false,"secrets":{}});
+    }
+    assert_eq!(choices.as_object().unwrap().len(), 3, "{found}");
+    params["choices"] = choices;
+    let preview = a.call("import.batch_preview", params.clone()).unwrap();
+    assert_eq!(
+        preview["layout"],
+        json!({"layout":"default","targets":AGENTS,"selects":true})
+    );
+    assert!(
+        preview["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"] == "layouts/default.toml"),
+        "{preview}"
+    );
+    params["preview"] = preview["digest"].clone();
+    a.deny("import.batch_commit", params.clone());
+    assert!(!a.svc.env().paths().local_toml().exists());
+    let done = a.call("import.batch_commit", params).unwrap();
+    assert_eq!(done["published"], true, "{done}");
+    assert_eq!(done["layout"]["selected"], true, "{done}");
+    let head = a.head();
+    assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), head);
+    let layout =
+        String::from_utf8(a.s.show(&head, "layouts/default.toml").unwrap().unwrap()).unwrap();
+    for home in ["\"~/.claude\"", "\"~/.codex\"", "\"~/.hermes\""] {
+        assert!(layout.contains(home), "{layout}");
+    }
+    assert!(!layout.contains(a.home.to_str().unwrap()), "{layout}");
+    // Selected by the import itself, and every landing is ready on this machine.
+    a.follows_default();
+    // The import read these roots, so planning them is no layout change.
+    for target in AGENTS {
+        let plan = a.call("local.plan", json!({"target":target})).unwrap();
+        assert_eq!(plan["tier"], "auto", "{target}: {plan}");
+    }
+    a.takeover_ready();
+    assert_eq!(a.timed().unwrap()["pushed"], false);
+
+    // A device that joins picks the layout from the repository (it follows none yet).
+    let b = Device::new();
+    b.call(
+        "repo.join",
+        json!({"device":"bravo","repo":"~/library","remote":a.remote()}),
+    )
+    .unwrap();
+    b.three_natives([
+        "# Bravo rules\n\nAsk first.\n",
+        "# Bravo codex\n\nOne thing at a time.\n",
+        "# Bravo soul\n\nQuiet.\n",
+    ]);
+    assert!(!b.svc.env().paths().local_toml().exists());
+    let list = b.call("layout.list", json!({})).unwrap();
+    assert_eq!(list["layouts"][0]["selected"], false, "{list}");
+    let switch = b
+        .call("layout.preview_switch", json!({"layout":"default"}))
+        .unwrap();
+    assert_eq!(switch["from"], Value::Null, "{switch}");
+    assert_eq!(switch["added"].as_array().unwrap().len(), 3, "{switch}");
+    let select = json!({"layout":"default","plan":switch["digest"]});
+    b.deny("layout.select", select.clone());
+    assert_eq!(
+        b.call(
+            "layout.select",
+            json!({"layout":"default","plan":"0".repeat(64)})
+        )
+        .unwrap_err()
+        .code,
+        "plan_changed"
+    );
+    b.call("layout.select", select).unwrap();
+    b.follows_default();
+    // Applying to a landing this machine never approved is a layout change: confirmed here.
+    let before = b.natives();
+    for target in AGENTS {
+        let apply = json!({"target":target});
+        b.deny("local.apply", apply.clone());
+        let applied = b.call("local.apply", apply).unwrap();
+        assert_eq!(applied["writes"], 1, "{target}: {applied}");
+    }
+    for (now, (old, note)) in b.natives().iter().zip(before.iter().zip([
+        "Write the test first.",
+        "Small diffs.",
+        "Calm and brief.",
+    ])) {
+        assert!(now.starts_with(old.as_str()), "{now}");
+        assert!(
+            now.contains("<!-- continuo:start -->") && now.contains(note),
+            "{now}"
+        );
+    }
+    b.takeover_ready();
+    assert_eq!(b.timed().unwrap()["apply"]["held"], json!([]));
 }

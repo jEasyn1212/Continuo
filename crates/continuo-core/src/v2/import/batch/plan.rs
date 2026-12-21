@@ -254,6 +254,9 @@ impl Batch<'_> {
         for (name, set) in sets {
             changes.changes.push(library.put_set(&name, &set)?);
         }
+        if let Some(layout) = self.layout.filter(|_| !changes.changes.is_empty()) {
+            changes.changes.push(layout.clone());
+        }
         if !incomplete.is_empty() {
             // No partial batch, even if another item would fit.
             changes.changes.clear();

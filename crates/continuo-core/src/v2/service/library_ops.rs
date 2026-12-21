@@ -2,7 +2,7 @@
 //! Every read comes from the approved library (`targets::Approved`), never the worktree alone.
 use super::{
     repo_ops::{downcast, text},
-    state::write_private,
+    state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
     Ctx, Prepared, Tx,
 };
@@ -11,7 +11,7 @@ use crate::{
         contract::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
-        layout::single::{self, select_in_local},
+        layout::single::{self, select_in_local, Selection},
         writer::Writer,
     },
     Result,
@@ -79,13 +79,22 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     Ok(json!({"layouts": layouts}))
 }
 
+/// This machine's choices, or none on a machine that follows no layout yet (a device that
+/// just joined, or a batch import that stopped before `local.toml`): review A L1 / B M1.
+fn current(approved: &Approved) -> Result<Selection> {
+    match &approved.active.local {
+        Some(_) => Ok(approved.local()?.selection.clone()),
+        None => Ok(Selection::none()),
+    }
+}
+
 fn preview(ctx: &Ctx, approved: &Approved, to: &str) -> Result<single::SwitchPreview> {
     let view = approved.view()?;
     let ownership = Writer::new(ctx.env.paths()).ownership()?;
     single::preview_switch(
         &view,
         ctx.env.home(),
-        &approved.local()?.selection,
+        &current(approved)?,
         to,
         &ownership,
         &targets::rules(),
@@ -102,56 +111,71 @@ pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
 struct SelectPlan {
     layout: String,
     text: String,
+    /// Set when this machine followed no layout: the first `local.toml`, checked against the
+    /// approved commit before it is written.
+    first: Option<(RepoState, String)>,
 }
 
-/// Switch this machine to another layout from the exact preview the person saw. Only
-/// `local.toml` changes here (comments and order kept); native files change on the next
-/// `local.apply` per target, and a retired target keeps its files until rollback or C5.
+/// Switch this machine to another layout from the exact preview the person saw, or pick the
+/// first one on a machine that follows none yet (a joined device). Only `local.toml` changes
+/// here (comments and order kept); native files change on the next `local.apply` per target,
+/// and a retired target keeps its files until rollback or C5.
 pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let approved = Approved::load(ctx.env)?;
     let to = text(params, "layout").ok_or_else(|| Code::InvalidParams.err("layout is required"))?;
     let expected =
         text(params, "plan").ok_or_else(|| Code::InvalidParams.err("plan is required"))?;
-    let local = approved.local()?;
+    let local = match &approved.active.local {
+        Some(_) => Some(approved.local()?),
+        None => None,
+    };
     let preview = preview(ctx, &approved, to)?;
     if preview.digest != expected {
         return Err(Code::PlanChanged.err("the layout preview is stale; preview the switch again"));
     }
-    let text = select_in_local(&local.text, to)?;
+    let (text, change, first) = match local {
+        Some(local) => (
+            select_in_local(&local.text, to)?,
+            format!("follow layout {to} instead of {}", local.layout),
+            None,
+        ),
+        None => (
+            local_toml(&approved.active.state, to)?,
+            format!("follow layout {to} on this machine (it followed none)"),
+            Some((approved.active.state.clone(), approved.head.clone())),
+        ),
+    };
     let mut effects = Effects::none();
     // Switching layouts changes what every target of this machine renders: always confirmed.
-    effects.push(
-        EffectKind::LayoutChange,
-        None,
-        format!("follow layout {to} instead of {}", local.layout),
-    );
+    effects.push(EffectKind::LayoutChange, None, change.clone());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "layout.select",
             vec![to.to_owned()],
-            digest_json(&(&approved.head, &local.text))?,
+            digest_json(&(&approved.head, local.map(|l| &l.text)))?,
             to,
             preview.digest.clone(),
         ),
         effects,
-        summary: vec![
-            format!("switch this machine from layout {} to {to}", local.layout),
-            format!("preview {}", preview.digest),
-        ],
+        summary: vec![change, format!("preview {}", preview.digest)],
         state: Box::new(SelectPlan {
             layout: to.to_owned(),
             text,
+            first,
         }),
     })
 }
 
 pub(super) fn select_commit(
     ctx: &Ctx,
-    _: Tx,
+    tx: Tx,
     prepared: Prepared,
     _: Option<Confirmation>,
 ) -> Result<Value> {
     let plan: SelectPlan = downcast(prepared)?;
+    if let Some((state, head)) = &plan.first {
+        trusted_staging(ctx.env, state).validate_local(&tx.lock, head, &plan.text)?;
+    }
     write_private(ctx.env, &ctx.env.paths().local_toml(), &plan.text)?;
     Ok(
         json!({"layout": plan.layout, "next": "preview and apply each target with local.plan and local.apply"}),

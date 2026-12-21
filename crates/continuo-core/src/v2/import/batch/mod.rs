@@ -50,6 +50,10 @@ pub struct Batch<'a> {
     pub vendors: &'a BTreeMap<String, Vec<Checkout>>,
     pub capacity: u64,
     pub guard: &'a PathGuard,
+    /// A library change the host adds to the same commit when anything is imported: the
+    /// layout targets of the imported roots (review B M1). It is part of the previewed
+    /// changes and of the binding the person confirms.
+    pub layout: Option<&'a RepoFileChange>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

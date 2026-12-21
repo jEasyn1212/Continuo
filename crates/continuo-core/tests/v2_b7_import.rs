@@ -122,6 +122,7 @@ impl Museum {
             vendors: &self.vendors,
             ownership: &self.owned,
             capacity: u64::MAX,
+            layout: None,
         }
     }
     fn write(&self, name: &str, content: &str) {

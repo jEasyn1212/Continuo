@@ -591,6 +591,16 @@ sequenceDiagram
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
 | C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，限时 2 秒。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
+| 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的「已落实」只覆盖了别的程序接到 stdin 上的伪终端 | 未改：等负责人定确认方式（高风险确认限定 App 原生对话框，或要求只有人能提供的因素） |
+| 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | C5，M1 退出前 |
+| 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | C5，M1 退出前 |
+| 第二批审查 B L3 | 第三方技能不能经服务导入：`batch_ops` 的 `vendors` 固定为空，`discover` 把外部技能标成不可选，`vendor.update` 未实现。没有降级，但退出条件 ① 的「第三方快照」在服务层不可达 | B9、D1，M1 退出评审单列 |
+| 第二批审查 B L4 | `reclaim` 确认框和 `local.plan` 的效果带出整个目标的全部效果，并按落点重复 | 已落实（§12.9，随 M4） |
+| 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | C1；合并审查 A 修复时核对是否已一并覆盖 |
+| 第二批审查 B L6 | Claude Code 不探测版本（清单 `>=1.0,<3.0`，没开 `require_version`），未知版本照样写；Hermes、Codex 已按「未知版本只读」 | B3/C5：补探测，或在 M1 写明例外 |
+| 第二批审查 B L7 | 接管后有外部改动时，`local.takeover_revert` 在预览阶段就返回 `external_change`，不记「退回未完成」，也没有引导；写入中途遇外改只靠 `v2_c5` 的故障钩子测 | C5 |
+| 第二批审查 B L8 | `MergeDriver::resolve`（`effective/exec.rs`）在命令不含 `${skill_dir:}` 时只核对程序本身（如 `/bin/sh`），不核对脚本参数 | C1、C4 |
+| 第二批审查 B L9 | 桌面端还带着 0.7 的视图（`ExecutionHosts`、`SessionWorkspace`、`TaskWorkspace`、`VirtualWorkspace` 等），与「不做 harness」冲突 | D2a 之前清掉 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -1032,3 +1042,32 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - `v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`：三家都有可核实的版本（Codex 来自假的固定启动器，Hermes 来自 `VERSION`），预览就绪；批处理和 MCP 只得到 `needs_local_confirmation`，错的 `plan` 返回 `plan_changed`；一次确认接管三家，导入的原文只在受管块里出现一次；接管回执不能当普通回执回滚，`local.rollback` 指向 `local.takeover_revert`；退回恢复原字节，备份保留，第二次退回被拒。
   - `v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`：接管后旧工具写回标记，`local.status` 报警并暂停 Codex 落点，`sync.run` 报 `paused_targets`，退回返回 `external_change`，文件不动。
 - **版本探测**：宿主对 Hermes 和 Codex 都做只读探测（`version_probe::hermes`、`version_probe::codex`，§6）。探不到或版本不受支持的落点照旧只读。
+
+### 12.9 第二批交叉审查 B 修订（75863ce → 本版）
+
+审查 B 列出合 main 前必须改的 M1–M6。本版改了 M1、M2、M4、M5、M6，每项都按报告里的复现写成了用例；M3 等负责人定确认方式，没动（§6）。L1–L9 记在 §6，其中 L4 随 M4 一起改了。
+
+- **M1 三家布局走得通**：
+  - `import.batch_commit` 在同一个已确认的发布提交里，给本机所跟随的布局（还没选过就是 `default`）补上勾选的每个根对应的 `[[targets]]`。根要在 HOME 下，写成 `~/…`；同一 agent、根和原生配置已经绑定过就跳过；ID 用 agent 名，重名时加 `-2`、`-3`；原有文本、注释和顺序都保留（`layout::single::add_targets`）。
+  - 布局改动作为 `Batch.layout` 并入同一个变更集，所以出现在预览的 `changes` 里，也在确认绑定之内。`import.batch_preview` 另外返回 `layout: {layout, targets, selects}`，确认摘要里也列出新增目标。
+  - 本机还没有 `local.toml` 时，发布并检出后写入第一份 `local.toml`（先对该提交做 `validate_local`），并把新增目标的落点身份记进生效清单（与单源导入的 `approve_root` 相同）：导入读过的根，应用上去不算布局变更。发布之后这一步失败时，返回的错误带 `published: true`，并提示用 `layout.select` 收尾。
+  - `layout.preview_switch` 和 `layout.select` 在本机还没选布局时也能用（审查 A L1：新加入的设备能从仓库里的布局中选一组）：起点是空选择，`select` 写第一份 `local.toml`，提交前对已批准的提交做 `validate_local`。这一步照旧带 `layout_change` 效果，只能本机确认；之后对没批准过的落点 `local.apply` 也要本机确认。
+  - 用例：`v2_sync_wiring::three_agents_import_select_apply_and_preview_takeover_through_the_service`，全程只走服务，不手写库文件或 `local.toml`。A 批量导入三家，布局和 `local.toml` 同批写入；三个目标的 `local.plan` 为 `auto`；接管预览就绪且不写盘。B 加入后从仓库选布局（批处理调用者只得到 `needs_local_confirmation`，错的摘要返回 `plan_changed`），三家各应用一次，接管预览就绪。`sync_pair` 里 B 也不再手写 `local.toml`，改走 `layout.select`。
+- **M2 reclaim 之后能直接同步**：
+  - `Staging::commit_confirmed`：父提交本身已识别（活动检出、已审核提交或可信远端提交）时，reclaim 的提交和 `refs/continuo/reviewed` 在同一个 `update-ref --stdin` 事务里推进。父提交没被识别时照旧只推进 `main`，reclaim 不替没审过的历史背书。
+  - `local.reclaim` 提交后在同一事务里跑一轮 C4，生效清单、所有权记录和活动工作树随之推进；返回值里的 `apply` 就是这轮的报告。
+  - C4 的 B8 判断（`hand_edits`）：如果一个区域的原生字节已经等于候选落点的渲染结果，算收敛，不算手改。`transforms::check_owned` 对「有记录、当前内容已等于本次要写的内容」的区域放行，只更新所有权。没有记录的区域照旧 `blocked`，留给 C5。
+  - CLI 增加 `continuo sync repair --action …` 和 `continuo sync rebuild [--path …]`。
+  - 用例：`a_reclaimed_hand_edit_syncs_without_repair_or_holds`（单机 reclaim 后零冻结、区域干净；`sync` 直接推送，零冻结，也不需要 repair）和 `a_reclaim_on_one_device_auto_applies_on_the_other`（审查 A 的另一条路径：A 收回后推送，B 自动应用成普通文字）。
+- **M4 重复应用零写入**：
+  - `transforms::moving_effects` 只保留会动的节点（要写的，或所有权记录要变的）路径上、路径之内或之上的效果；什么都不动时没有效果。`Effects::dedup` 去掉按落点重复的条目。
+  - 全部 unchanged 的计划档位是 `auto`，批处理和 MCP 调用者直接零写入，不要确认。reclaim 的效果只保留被收回条目自己的（L4）。
+  - 用例：`v2_c4_wiring::applying_what_is_already_live_needs_no_confirmation_and_writes_nothing`；`three_agents_are_taken_over_and_reverted_through_the_service` 在接管后逐个目标用批处理调用者应用，均为零写入。
+- **M5 间接加载按白名单判断**：
+  - 只有同时满足以下条件的 stdio 连接才算直接：程序是固定的绝对路径（或 `${skill_dir:ID}/…` 的已核实副本），不是解释器或包装器（名单含 `env`、各类脚本语言、包管理器启动器、`exec`/`xargs`/`nohup`/`timeout`/`sudo`/`ssh`/`docker` 等）；没有 `cwd`；环境里没有以 `PATH`、`OPTIONS`、`PRELOAD`、`LIB`、`OPT` 结尾的键，没有 `DYLD_*`、`LD_*` 或已知加载键；参数和环境值里没有库路径（相对路径、`~`、`..`、带扩展名的裸文件名）。
+  - 其余一律按间接加载处理，库内代码一变就连同凭据冻结。
+  - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
+- **M6 SKILL.md 头部**：
+  - 解析前去掉 BOM，`\r\n` 和 `\r` 归一成 `\n`。
+  - 以 `---` 开头但读不出完整头部的，按权限变更处理（高风险）。
+  - 用例：`crlf_and_bom_frontmatter_changes_are_permission_changes`、`unreadable_frontmatter_is_a_permission_change`。

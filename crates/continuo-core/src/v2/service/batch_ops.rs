@@ -1,32 +1,58 @@
 //! B7's source bytes and private inputs stay in the host. The service carries
 //! only a selection and digest across the local confirmation boundary.
 use super::{
-    import_ops::{check_scope, instances_at},
+    import_ops::{approve_root, check_scope, instances_at},
     repo_ops::{approved_remote, downcast, text},
-    state::{active, check_commit_identity, checked, expand_path, trusted_staging, PendingImport},
+    state::{
+        active, check_commit_identity, checked, expand_path, local_toml, trusted_staging,
+        write_private, PendingImport, DEFAULT_LAYOUT,
+    },
     Ctx, Prepared, Tx,
 };
 use crate::{
     v2::{
         adapter::{self, host::AdapterHost},
-        contract::{digest_json, Code, Confirmation, TxLock},
+        contract::{digest_json, Code, Confirmation, RepoBlob, RepoFileChange, TxLock},
         import::batch::{Batch, Preview, Selection, Source},
+        layout::single::{self, ImportedRoot},
         secrets::publish::Vault,
         writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 fn invalid() -> crate::Error {
     Code::InvalidParams.err("invalid batch selection or source")
 }
 
+/// Review B M1: the layout this machine follows (or `default` on a machine that follows none)
+/// gains a target for every imported root it does not bind yet, in the same commit; a machine
+/// without `local.toml` then follows that layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Landings {
+    layout: String,
+    /// Target IDs this batch adds to the layout.
+    added: Vec<String>,
+    /// No `local.toml` yet: the batch selects `layout` on this machine.
+    selects: bool,
+}
+
+/// `~/…` for a root under home; a root elsewhere has no portable target.
+fn portable(home: &Path, root: &Path) -> Option<String> {
+    let rest = root.strip_prefix(home).ok()?;
+    let rest = rest.to_str()?;
+    (!rest.is_empty()).then(|| format!("~/{rest}"))
+}
+
 fn with_batch<T>(
     ctx: &Ctx,
     params: &Value,
-    f: impl FnOnce(&Batch<'_>, &Selection, &str, &str) -> Result<T>,
+    f: impl FnOnce(&Batch<'_>, &Selection, &str, &str, &Landings) -> Result<T>,
 ) -> Result<T> {
     let env = ctx.env;
     let active = active(env)?;
@@ -52,6 +78,7 @@ fn with_batch<T>(
     let entries = s.approved_entries(&live)?;
     let view = active.library.reviewed(&entries)?;
     let mut sources = vec![];
+    let mut roots = vec![];
     let mut selected = BTreeSet::new();
     for source in params["sources"].as_array().ok_or_else(invalid)? {
         let root = expand_path(env, text(source, "root").ok_or_else(invalid)?)?;
@@ -65,8 +92,15 @@ fn with_batch<T>(
             .ok_or_else(|| {
                 Code::NotFound.err("no matching native instance at the selected root")
             })?;
-        if !selected.insert((agent, root, profile)) {
+        if !selected.insert((agent, root.clone(), profile)) {
             return Err(invalid());
+        }
+        if let Some(home) = portable(env.home(), &root) {
+            roots.push(ImportedRoot {
+                agent: agent.to_owned(),
+                home,
+                native_profile: profile.map(str::to_owned),
+            });
         }
         for scope in adapter.scope(&instance)?.read {
             check_scope(env, &scope)?;
@@ -85,6 +119,31 @@ fn with_batch<T>(
         approved_remote(ctx, record, url)?;
     }
     let context = digest_json(&(Vault::open(env)?.import_context()?, &live))?;
+    let layout = active
+        .local
+        .as_ref()
+        .map_or(DEFAULT_LAYOUT.to_owned(), |l| l.layout.clone());
+    let path = format!("layouts/{layout}.toml");
+    let existing = s
+        .show(&head, &path)?
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| invalid()))
+        .transpose()?;
+    let (layout_change, added) = match single::add_targets(&layout, existing.as_deref(), &roots)? {
+        Some((text, added)) => (
+            Some(RepoFileChange {
+                before: s.approved_entries(&head)?.get(&path).cloned(),
+                path,
+                after: Some(RepoBlob::text(text)),
+            }),
+            added,
+        ),
+        None => (None, Vec::new()),
+    };
+    let landings = Landings {
+        layout,
+        added,
+        selects: active.local.is_none(),
+    };
     let host = AdapterHost::new(env.home());
     let ownership = Writer::new(env.paths()).ownership()?;
     let batch = Batch {
@@ -98,21 +157,38 @@ fn with_batch<T>(
         vendors: &BTreeMap::new(),
         capacity: u64::MAX,
         guard: env.guard(),
+        layout: layout_change.as_ref(),
     };
-    f(&batch, &choices, &context, &live)
+    f(&batch, &choices, &context, &live, &landings)
 }
 
-fn inspect(ctx: &Ctx, params: &Value) -> Result<Preview> {
-    with_batch(ctx, params, |batch, choices, binding, _| {
-        batch.preview_for(choices, binding)
+fn inspect(ctx: &Ctx, params: &Value) -> Result<(Preview, Landings)> {
+    with_batch(ctx, params, |batch, choices, binding, _, landings| {
+        Ok((batch.preview_for(choices, binding)?, landings.clone()))
     })
 }
+
+fn landing_view(p: &Preview, l: &Landings) -> Value {
+    let writes = p
+        .changes
+        .iter()
+        .any(|c| c.path == format!("layouts/{}.toml", l.layout));
+    json!({
+        "layout": l.layout,
+        "targets": if writes { l.added.clone() } else { Vec::new() },
+        "selects": writes && l.selects,
+    })
+}
+
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
-    Ok(serde_json::to_value(inspect(ctx, params)?)?)
+    let (p, landings) = inspect(ctx, params)?;
+    let mut out = serde_json::to_value(&p)?;
+    out["layout"] = landing_view(&p, &landings);
+    Ok(out)
 }
 
 pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let p = inspect(ctx, params)?;
+    let (p, landings) = inspect(ctx, params)?;
     if text(params, "preview") != Some(p.digest.as_str()) {
         return Err(Code::PlanChanged.err("batch changed, preview the selection again"));
     }
@@ -152,6 +228,21 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         summary.extend(row.warnings.iter().cloned());
     }
+    let layout = landing_view(&p, &landings);
+    if let Some(targets) = layout["targets"].as_array().filter(|t| !t.is_empty()) {
+        let ids: Vec<&str> = targets.iter().filter_map(Value::as_str).collect();
+        summary.push(format!(
+            "布局 {} 新增目标：{}（按勾选的根生成，接入这些目标不算布局变更）",
+            landings.layout,
+            ids.join("、")
+        ));
+        if landings.selects {
+            summary.push(format!(
+                "本机开始使用布局 {}（写入 local.toml）",
+                landings.layout
+            ));
+        }
+    }
     Ok(Prepared {
         binding: p.binding,
         effects: p.effects,
@@ -169,7 +260,7 @@ pub(super) fn commit(
     let params: Value = downcast(prepared)?;
     let proof =
         proof.ok_or_else(|| Code::NeedsLocalConfirmation.err("review this batch locally"))?;
-    with_batch(ctx, &params, |batch, choices, context, live| {
+    with_batch(ctx, &params, |batch, choices, context, live, landings| {
         let mut commit = None;
         let outcome = batch.store_for(
             &tx.lock,
@@ -181,11 +272,52 @@ pub(super) fn commit(
                 Ok(())
             },
         )?;
+        let mut layout = Value::Null;
         if let Some(oid) = &commit {
             finish(ctx, &tx.lock, live, oid)?;
+            layout = land(ctx, &tx, landings, oid).map_err(|e| {
+                let mut details = e.details.clone().unwrap_or_else(|| json!({}));
+                details["published"] = json!(true);
+                details["commit"] = json!(oid);
+                details["next"] =
+                    json!("the batch is published; select the layout with layout.select to finish");
+                e.details(details)
+            })?;
         }
-        Ok(json!({"commit":commit,"published":outcome.published,"incomplete":outcome.incomplete}))
+        Ok(
+            json!({"commit":commit,"published":outcome.published,"incomplete":outcome.incomplete,"layout":layout}),
+        )
     })
+}
+
+/// After the batch commit is checked out: select the layout on a machine that followed none,
+/// then record each added target's landing identity (the import read those roots, so applying
+/// to them is not a layout change; every entry still moves only through apply or a sync round).
+fn land(ctx: &Ctx, tx: &Tx, landings: &Landings, oid: &str) -> Result<Value> {
+    let record = super::state::RepoState::load(ctx.env)?.ok_or_else(invalid)?;
+    let s = trusted_staging(ctx.env, &record);
+    if !s
+        .files(oid)?
+        .contains_key(&format!("layouts/{}.toml", landings.layout))
+    {
+        return Ok(Value::Null);
+    }
+    let selection = match active(ctx.env)?.local {
+        Some(local) => local.selection,
+        None if landings.selects => {
+            let text = local_toml(&record, &landings.layout)?;
+            s.validate_local(&tx.lock, oid, &text)?;
+            write_private(ctx.env, &ctx.env.paths().local_toml(), &text)?;
+            single::Selection::from_local(&crate::format_v1::parse("local.toml", &text)?)?
+        }
+        None => return Ok(Value::Null),
+    };
+    if selection.layout.as_deref() == Some(landings.layout.as_str()) {
+        for id in &landings.added {
+            approve_root(ctx, tx, &selection, oid, id)?;
+        }
+    }
+    Ok(json!({"layout": landings.layout, "targets": landings.added, "selected": landings.selects}))
 }
 
 fn finish(ctx: &Ctx, lock: &TxLock, live: &str, oid: &str) -> Result<()> {

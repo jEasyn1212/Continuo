@@ -409,7 +409,7 @@ fn finish_local(
 /// Record `id`'s landing identity in the effective ledger unless the ledger already holds that
 /// target. A landing that does not resolve here (agent not found) is left unapproved; applying
 /// it then needs a local confirmation.
-fn approve_root(
+pub(super) fn approve_root(
     ctx: &Ctx,
     tx: &Tx,
     selection: &single::Selection,
