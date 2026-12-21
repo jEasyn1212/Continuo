@@ -149,9 +149,15 @@ fn access(store: &dyn Store, account: &str, create: bool) -> Result<Identity> {
     Ok(check)
 }
 
+fn unavailable_keychain() -> crate::Error {
+    crate::v2::contract::Code::Blocked
+        .err("此环境无法访问登录钥匙串。首次配置请在本机执行 continuo device setup --backend file，再重试。")
+        .details(serde_json::json!({"reason":"keychain_unavailable","next":"device.setup","backend":"file"}))
+}
+
 #[cfg(not(target_os = "macos"))]
 fn keychain(_: &TxLock, _account: &str, _create: bool) -> Result<Identity> {
-    Err(blocked())
+    Err(unavailable_keychain())
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -268,8 +274,7 @@ fn quiet_keychain<T>(
     // The login keychain is process-global, independent of HOME. Never open
     // it for a test, a redirected HOME or a service scoped to another user.
     if !login_home(lock.guard().home()) {
-        return Err(crate::v2::contract::Code::NeedsLocalConfirmation
-            .err("隔离环境不能访问登录钥匙串。请在本机选择独立的文件密钥库。"));
+        return Err(unavailable_keychain());
     }
     static SERIAL: Mutex<()> = Mutex::new(());
     let _held = SERIAL.lock().map_err(|_| blocked())?;

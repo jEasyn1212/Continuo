@@ -1074,7 +1074,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 ### 12.10 审查 B 复核 f89f66c 的 N1–N4
 
-复核发现四项，本版都改了，每项都有用例。M3 仍等负责人定确认方式（§6）。
+复核发现四项，本版都改了，每项都有用例。M3 仍等负责人定确认方式（§6）。同一版合入了 Codex 的审查 A 复核修复 `m1-review-a-followup`（92b8061）。冲突只在 `drift_ops::reclaim_prepare`，两边都保留：先读生效清单，供 N2 拒绝收回等待中的条目；对 `reclaim` 动作，再按审查 A 复核 N1 要求本机是收件人名单成员（`require_member`）。
 
 - **N2 冻结只挡被冻结的条目**（中）：
   - 「冻结」指 C4 有意把活动工作树留在本机批准过的提交，没有跟到 `main`：有条目等本机决定、被本机撤销，或者某个目标渲染不了。判断条件是三条同时成立：工作树的 HEAD 等于生效清单的 `checkout`；`main` 等于生效清单的 `applied`；两者不同（`state::HeldBack`）。

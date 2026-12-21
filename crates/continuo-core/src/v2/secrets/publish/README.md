@@ -10,11 +10,11 @@
 
 ## 本机存储和同步
 
-首次选密钥库可走 `Vault::open(env)`、`setup_binding(backend)`、本机 `Confirm::Always` 授权，再持锁调用 `setup`。若做成单独入口，建议登记本机管理操作 `device.setup`。已有设备不允许自动换库。默认使用 macOS Keychain，先禁用交互，锁定或不可访问时暂停。明确选 `identity::Backend::File` 后，文件为当前配置根下的 `keys/device.key`，权限 0600。首次生成设备钥匙时会通过 A3 将 A6 的 `keychain:continuo` 占位符换成实际引用，保留其他配置。尚无布局时不创建残缺的 local.toml。A6 以后首次写入 local.toml 时可沿用已选后端的 `reference()`。
+首次选择密钥库可在本机执行 `continuo device setup --backend file` 或 `--backend keychain`。服务操作 `device.setup` 要求在本机交互确认。已有设备不允许自动换库。默认使用 macOS Keychain，先禁用交互，锁定或不可访问时暂停。明确选 `identity::Backend::File` 后，文件为当前配置根下的 `keys/device.key`，权限 0600。首次生成设备钥匙时会通过 A3 将 A6 的 `keychain:continuo` 占位符换成实际引用，保留其他配置。尚无布局时不创建残缺的 local.toml。A6 以后首次写入 local.toml 时可沿用已选后端的 `reference()`。
 
 首次加入库，C1 接收和整合时可传 `&|r| publish::review_join(&staging, r)`。这个回调只准许校验隔离的初始树，不会批准名单。仍须通过 C1 的远端确认和首次检出审批。平常同步在事务锁下打开 `Vault`，将 `&|r| vault.check(&lock, r)` 传给 C1 的 `fetch_incoming`、`integrate` 和普通 `push_checked`。暂停后重新打开 Vault，`device.list` 的 `review` 显示待审名单。核对批准设备和指纹后本机调用 `device.confirm_recipient`，再重新拉取。相同代数但名单不同、名单倒退或本机已被移除时禁止确认。遇到普通内容冲突，先处理名单，再回到 C1 的逐项冲突处理。
 
-`secret.set` 离线只保存设备密钥加密的草稿。发布要求远端与隔离区 main 一致。生成一个子提交，整树扫描后立刻推送。普通同步不能夹带未发布的敏感历史。竞推后保留草稿，复核远端，丢弃确定未发出的本机子提交。推送结果未知时停止安装和其他修改。C3 在启动恢复或重试前调用 `Vault::reconcile(&lock)`，它复核远端、父提交和实际变更的每个文件。无法判定时继续暂停。扫描发现污染历史走 C1 已实现的隔离引用、`rebuild_binding` 和 `rebuild`，不能重放旧名单的密文。
+`secret.set` 离线只保存设备密钥加密的草稿。通常发布要求远端与隔离区 main 一致。新设备有未推送的普通提交时，`recovery.create` 或 `device.request` 会仅在已核验的远端基线上发布入名单所需的变更，本机 main 和活跃树均保留。配对时先在可信设备上核对并批准，再在申请设备核对新名单。入名单后执行 `sync.run`，原提交按正常规则合并推送，内容冲突仍需本机处理。生成一个子提交，整树扫描后立刻推送。普通同步不能夹带未发布的敏感历史。竞推后保留草稿，复核远端，丢弃确定未发出的本机子提交。推送结果未知时停止安装和其他修改。C3 在启动恢复或重试前调用 `Vault::reconcile(&lock)`，它复核远端、父提交和实际变更的每个文件。无法判定时继续暂停。扫描发现污染历史走 C1 已实现的隔离引用、`rebuild_binding` 和 `rebuild`，不能重放旧名单的密文。
 
 设备私钥和受保护的状态文件不进原生写入器的明文备份。前者通过选定的密钥库保存，后者在锁下私有临时文件写入、同步、原子替换并回读。Git 写入全走 C1 的 Staging，原生副本和本机配置写入全走 A3。清单记录代数和落盘摘要，无法独立证明实际收件人。名单未签名，仍须现场核对指纹。
 

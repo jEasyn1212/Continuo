@@ -50,6 +50,10 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: sync_ops::remote_prepare,
             commit: sync_ops::remote_commit,
         },
+        "sync.remove_path_backup" => Handler::Mutate {
+            prepare: sync_ops::backup_prepare,
+            commit: sync_ops::backup_commit,
+        },
         "sync.repair" => Handler::Mutate {
             prepare: sync_ops::repair_prepare,
             commit: sync_ops::repair_commit,

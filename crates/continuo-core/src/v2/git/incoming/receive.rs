@@ -190,6 +190,55 @@ impl Staging {
         }))
     }
 
+    // Keep intermediate sensitive edits visible, even if later undone.
+    // --full-history also reports merges that simply took the remote's
+    // whole sensitive tree. Accept only exact inheritance from the trusted
+    // history at that merge, never a local choice of ciphertext.
+    pub(crate) fn sensitive_history(&self, remote: Option<&str>, local: &str) -> Result<bool> {
+        let range = remote.map_or_else(|| local.to_owned(), |base| format!("{base}..{local}"));
+        let commits = trim(self.run(
+            &[
+                "rev-list",
+                "--full-history",
+                &range,
+                "--",
+                "secrets/",
+                "*.age",
+            ],
+            None,
+        )?)?;
+        for oid in commits.lines() {
+            let Some(remote) = remote else {
+                return Ok(true);
+            };
+            let parents = self.parents(oid)?;
+            if parents.len() != 2 {
+                return Ok(true);
+            }
+            let base = self.common_base(oid, remote)?;
+            if !parents.contains(&base)
+                || !self
+                    .run(
+                        &[
+                            "diff-tree",
+                            "-r",
+                            "--name-only",
+                            &base,
+                            oid,
+                            "--",
+                            "secrets/",
+                            "*.age",
+                        ],
+                        None,
+                    )?
+                    .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn recipients(
         &self,
         local: Option<&str>,
@@ -197,26 +246,10 @@ impl Staging {
         publishing: bool,
         check: &RecipientCheck<'_>,
     ) -> Result<()> {
-        let mut sensitive_outgoing = false;
-        if let Some(local) = local.filter(|_| publishing) {
-            // Include intermediate edits reverted by a later commit. A clean tip
-            // cannot make an old-generation ciphertext safe to publish.
-            let range = remote.map_or_else(|| local.to_owned(), |base| format!("{base}..{local}"));
-            sensitive_outgoing = !self
-                .run(
-                    &[
-                        "rev-list",
-                        "-1",
-                        "--full-history",
-                        &range,
-                        "--",
-                        "secrets/",
-                        "*.age",
-                    ],
-                    None,
-                )?
-                .is_empty();
-        }
+        let sensitive_outgoing = match local {
+            Some(head) if publishing => self.sensitive_history(remote, head)?,
+            _ => false,
+        };
         check(&RecipientReview {
             publishing,
             local,
@@ -607,7 +640,7 @@ impl Staging {
         if trusted.is_none() && self.advertised(url)?.is_none() {
             // No incoming commit to validate the local side against. Run the
             // full publication checks before C4 considers it for activation.
-            self.publication_plan(lock, url, expected, check)?;
+            self.publication_plan(lock, url, expected, expected, check)?;
             return Ok(None);
         }
         let incoming = self.fetch_incoming(lock, drafts, check)?;

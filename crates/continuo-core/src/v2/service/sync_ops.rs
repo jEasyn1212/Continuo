@@ -21,7 +21,7 @@ use crate::{
                 local_remote_path, Drafts, PathRepair, RemotePlan, Repair, RepairPlan, Staging,
             },
         },
-        secrets::publish::review_join,
+        secrets::publish::{enrollment_steps, review_join, ENROLL},
     },
     Result,
 };
@@ -138,7 +138,7 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
         None,
         "建立首次活跃检出，不写入原生配置",
     );
-    let summary = vec![
+    let mut summary = vec![
         format!(
             "库 {}，远端 {url}，提交 {}",
             record.repo_id,
@@ -151,6 +151,10 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
             files.values().filter(|e| **e).count()
         ),
     ];
+    let enrollment = files.contains_key("secrets/recipients.toml");
+    if enrollment {
+        summary.push(ENROLL.into());
+    }
     drop(lock);
     let proof = match authorize(Confirm::Always, ctx.caller, &binding, &effects, &summary) {
         // The App's first click is bound only to the remote. Present the
@@ -174,12 +178,17 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
         s.finish_join(&lock, &record.repo, &incoming, &proof)?;
         save_remote(ctx, &record.repo_id, url)?;
         record.save(ctx.env)?;
-        Ok(serde_json::to_value(Init {
+        let mut result = serde_json::to_value(Init {
             repo_id: record.repo_id,
             repo: record.repo,
             staging: s.dir().to_owned(),
             commit,
-        })?)
+        })?;
+        if enrollment {
+            result["enrollment"] = enrollment_steps();
+            result["next"] = result["enrollment"]["next"].clone();
+        }
+        Ok(result)
     })
 }
 
@@ -218,6 +227,37 @@ pub(super) fn remote_commit(
     Ok(json!({"repo_id":record.repo_id,"remote":url}))
 }
 
+pub(super) fn backup_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let record = state(ctx)?;
+    let s = trusted_staging(ctx.env, &record);
+    let oid = text(params, "commit").unwrap_or_default();
+    let (backup, binding) = locked(ctx, |lock| s.backup_removal(lock, &record.repo, oid))?;
+    let mut effects = Effects::none();
+    effects.push(EffectKind::Deletion, None, "删除本机路径修复备份");
+    Ok(Prepared {
+        binding,
+        effects,
+        summary: vec![format!(
+            "删除旧工作树 {}（提交 {oid}），保留隔离引用、活跃工作树及远端历史",
+            backup.display()
+        )],
+        state: Box::new(oid.to_owned()),
+    })
+}
+
+pub(super) fn backup_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    p: Prepared,
+    proof: Option<Confirmation>,
+) -> Result<Value> {
+    let oid: String = downcast(p)?;
+    let record = state(ctx)?;
+    let s = trusted_staging(ctx.env, &record);
+    s.remove_path_backup(&tx.lock, &record.repo, &oid, &proof.ok_or_else(missing)?)?;
+    Ok(json!({"removed":oid}))
+}
+
 pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let record = state(ctx)?;
     let s = trusted_staging(ctx.env, &record);
@@ -238,7 +278,7 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         summary.extend(
             plan.names
                 .iter()
-                .map(|(a, b)| format!("{} → {}", a.escape_debug(), b.escape_debug())),
+                .map(|(a, b)| format!("NFD → NFC　{} → {}", a.escape_debug(), b.escape_debug())),
         );
         return Ok(Prepared {
             binding: plan.binding.clone(),

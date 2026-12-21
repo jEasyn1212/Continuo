@@ -194,6 +194,9 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     };
     let action = action(params)?;
     let ledger = effective_ops::ledger(ctx.env)?;
+    if matches!(action, Action::Reclaim) {
+        crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
+    }
     let preview = inputs.with(ctx, lock, |drift| {
         let review = addressed(ctx, drift, params)?;
         refuse_waiting(&ledger, &review)?;

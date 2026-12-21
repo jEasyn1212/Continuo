@@ -4,12 +4,11 @@ use age::secrecy::SecretString;
 use continuo_core::{
     v2::{
         contract::{
-            authorize, ApprovedBinding, Caller, Confirm, ConfirmationRequest, Decision, Effects,
-            LegacyDirs, LocalConfirmer, LocalInput, Policy, Secret,
+            ApprovedBinding, Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer,
+            LocalInput, Policy, Secret,
         },
         git::{control::Git, publish::Staging},
         library::Library,
-        secrets::{identity::Backend, publish::Vault},
         service::{Service, ServiceEnv},
     },
     Result,
@@ -22,6 +21,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+thread_local! {
+    static PASSPHRASE: std::cell::RefCell<Option<SecretString>> = const { std::cell::RefCell::new(None) };
+}
 struct Yes;
 impl LocalConfirmer for Yes {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
@@ -34,10 +36,11 @@ impl LocalConfirmer for Yes {
 }
 impl LocalInput for Yes {
     fn retype(&self, p: &SecretString) -> Result<SecretString> {
+        PASSPHRASE.set(Some(p.clone()));
         Ok(p.clone())
     }
     fn passphrase(&self) -> Result<SecretString> {
-        unreachable!()
+        Ok(PASSPHRASE.take().unwrap())
     }
     fn value(&self, _: &str) -> Result<Secret> {
         Ok(Secret::new(PRIVATE.as_bytes().to_vec()))
@@ -333,15 +336,7 @@ fn private_batch(d: &Device) -> Value {
 }
 
 fn setup_device(d: &Device) {
-    let mut vault = Vault::open(d.svc.env()).unwrap();
-    let binding = vault.setup_binding(Backend::File).unwrap();
-    let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
-    let proof = authorize(Confirm::Always, &caller, &binding, &Effects::none(), &[])
-        .unwrap()
-        .unwrap();
-    vault
-        .setup(&d.svc.env().lock().unwrap(), Backend::File, &proof)
-        .unwrap();
+    d.call("device.setup", json!({"backend":"file"})).unwrap();
     d.call("recovery.create", json!({})).unwrap();
 }
 
@@ -1079,7 +1074,8 @@ fn redirected_home_never_opens_the_login_keychain() {
     let a = Device::new();
     a.publish();
     let e = a.call("recovery.create", json!({})).unwrap_err();
-    assert_eq!(e.code, "needs_local_confirmation", "{e:?}");
+    assert_eq!(e.code, "blocked", "{e:?}");
+    assert_eq!(e.details.unwrap()["next"], "device.setup");
     assert!(!a
         .svc
         .env()
@@ -1087,6 +1083,185 @@ fn redirected_home_never_opens_the_login_keychain() {
         .config_dir()
         .join("keys/device.key")
         .exists());
+}
+
+#[test]
+fn file_device_setup_is_local_only_and_cannot_replace_an_existing_identity() {
+    use std::os::unix::fs::PermissionsExt;
+    let a = Device::new();
+    a.publish();
+    let file = a.svc.env().paths().config_dir().join("keys/device.key");
+    let before = a.head();
+    let args = json!({"backend":"file"});
+    a.deny("device.setup", args.clone());
+    assert!(!file.exists());
+    let result = a.call("device.setup", args.clone()).unwrap();
+    assert!(!result.to_string().contains("AGE-SECRET-KEY"));
+    assert!(!result.to_string().contains(a.home.to_str().unwrap()));
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved = fs::read(&file).unwrap();
+    assert!(a.call("device.setup", args).is_err());
+    assert_eq!(fs::read(&file).unwrap(), saved);
+    assert_eq!(a.head(), before);
+}
+
+fn needs_enrollment(e: continuo_core::Error) {
+    assert_eq!(e.code, "blocked", "{e:?}");
+    assert!(
+        e.message.contains("恢复口令") && e.message.contains("可信设备"),
+        "{e:?}"
+    );
+    let details = e.details.unwrap();
+    assert_eq!(details["reason"], "not_recipient");
+    assert_eq!(details["next"], "recovery.create");
+    assert_eq!(details["alternative"], "device.request");
+}
+
+#[test]
+fn nonmember_gets_join_guidance_and_cannot_commit_reclaim_or_resolution() {
+    let (a, b) = Device::sync_pair();
+    setup_device(&a);
+    let c = Device::new();
+    let join = c
+        .call(
+            "repo.join",
+            json!({"device":"charlie","repo":"~/library","remote":a.remote()}),
+        )
+        .unwrap();
+    assert_eq!(join["next"], "recovery.create");
+    assert_eq!(join["enrollment"]["alternative"], "device.request");
+    b.timed().unwrap();
+    let before = b.head();
+    let edit = b.instructions().replace("pencil", "chalk");
+    fs::write(b.home.join(".claude/CLAUDE.md"), &edit).unwrap();
+    needs_enrollment(
+        b.call(
+            "local.reclaim",
+            json!({"target":"claude-code","path":"~/.claude/CLAUDE.md","action":"reclaim"}),
+        )
+        .unwrap_err(),
+    );
+    needs_enrollment(
+        b.call(
+            "sync.resolve",
+            json!({"entry":"notes/claude-code-instructions","choice":"merged","content":UPDATED}),
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(b.head(), before);
+    assert_eq!(b.instructions(), edit);
+}
+
+#[test]
+fn nonmember_existing_commit_survives_recovery_and_syncs_after_approval() {
+    let (a, b) = Device::sync_pair();
+    setup_device(&a);
+    a.call("secret.set", json!({"id":"paper-token"})).unwrap();
+    a.call("secret.publish", json!({})).unwrap();
+    b.timed().unwrap();
+    // Simulate an older release which had already resolved a note
+    // conflict and checked out the two-parent result before push failed.
+    let left = b.reviewed(PAPER, UPDATED);
+    let remote = raw(&a.remote(), PAPER, b"# Paper\n\nUse chalk.\n", "100644");
+    needs_enrollment(b.timed().unwrap_err());
+    let tree = git(b.s.dir(), &["rev-parse", "main^{tree}"], None);
+    let local = git(
+        b.s.dir(),
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &left,
+            "-p",
+            &remote,
+            "-m",
+            "merge: notes",
+        ],
+        None,
+    );
+    git(
+        b.s.dir(),
+        &["update-ref", "refs/heads/main", &local, &left],
+        None,
+    );
+    b.s.checkout(&b.svc.env().lock().unwrap(), &b.root(), &local)
+        .unwrap();
+    for _ in 0..2 {
+        needs_enrollment(b.timed().unwrap_err());
+        assert_eq!(b.head(), local);
+        assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), remote);
+    }
+    b.call("device.setup", json!({"backend":"file"})).unwrap();
+    let result = b.call("recovery.create", json!({})).unwrap();
+    assert_eq!(result["retained"], local);
+    assert_eq!(b.head(), local);
+    assert_eq!(git(&a.remote(), &["rev-parse", "main^"], None), remote);
+    assert!(git(&a.remote(), &["show", &format!("main:{PAPER}")], None).contains("chalk"));
+    assert_eq!(b.timed().unwrap()["pushed"], true);
+    assert_eq!(
+        b.s.parents(&b.head()).unwrap(),
+        [local, result["commit"].as_str().unwrap().to_string()]
+    );
+    assert!(git(&a.remote(), &["show", &format!("main:{PAPER}")], None).contains("ink"));
+    assert_eq!(b.call("sync.status", json!({})).unwrap()["unpushed"], 0);
+}
+
+#[test]
+fn nonmember_existing_commit_can_pair_even_with_a_source_conflict() {
+    let (a, b) = Device::sync_pair();
+    setup_device(&a);
+    b.timed().unwrap();
+    let local = b.reviewed(PAPER, UPDATED);
+    a.timed().unwrap();
+    a.reviewed(PAPER, "# Paper\n\nUse chalk.\n");
+    a.timed().unwrap();
+    needs_enrollment(b.timed().unwrap_err());
+    b.call("device.setup", json!({"backend":"file"})).unwrap();
+    let request = b.call("device.request", json!({})).unwrap();
+    assert_eq!(request["retained"], local);
+    assert!(git(&a.remote(), &["show", &format!("main:{PAPER}")], None).contains("chalk"));
+    // Simulate a lost response. Recreate the pending intent for this
+    // exact child and prove sync can settle it without touching local main.
+    let child = request["commit"].as_str().unwrap();
+    let state_path = b.svc.env().paths().state().join("secrets/device.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let path = "secrets/pending/bravo.toml";
+    let data = b.s.show(child, path).unwrap().unwrap();
+    let url = Git::default()
+        .run(b.s.dir(), &["config", "--get", "remote.origin.url"], None)
+        .unwrap();
+    state["pending"] = json!({
+        "parent":b.s.parents(child).unwrap()[0],"enrollment":child,
+        "remote":continuo_core::v2::contract::sha256_hex(&url),
+        "public":null,"clear_drafts":false,
+        "after":{(path):continuo_core::v2::contract::RepoEntry::of(&data,false)}
+    });
+    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    needs_enrollment(b.timed().unwrap_err());
+    assert_eq!(b.head(), local);
+    assert_eq!(b.call("device.list", json!({})).unwrap()["paused"], false);
+    a.timed().unwrap();
+    let approved = a.call("device.approve", json!({"device":"bravo"})).unwrap();
+    let confirm = b.timed().unwrap_err();
+    assert_eq!(confirm.details.unwrap()["next"], "device.confirm_recipient");
+    let generation = json!({"generation":approved["generation"]});
+    b.deny("device.confirm_recipient", generation.clone());
+    b.call("device.confirm_recipient", generation).unwrap();
+    assert_eq!(
+        b.timed().unwrap_err().details.unwrap()["next"],
+        "sync.resolve"
+    );
+    assert_eq!(b.head(), local);
+    let resolve =
+        json!({"entry":"notes/claude-code-instructions","choice":"merged","content":UPDATED});
+    let result = b.call("sync.resolve", resolve).unwrap();
+    assert_eq!(result["pushed"], true);
+    assert_eq!(b.s.parents(&b.head()).unwrap()[0], local);
+    assert_eq!(b.head(), git(&a.remote(), &["rev-parse", "main"], None));
+    assert!(git(&a.remote(), &["show", &format!("main:{PAPER}")], None).contains("ink"));
 }
 
 #[derive(Clone, Default)]
@@ -1130,6 +1305,14 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
     fs::set_permissions(&native, fs::Permissions::from_mode(0o644)).unwrap();
     let review = Review::default();
     let caller = Caller::app(Policy::FULL, Box::new(review.clone()));
+    let cfg = a.svc.env().paths().local_toml();
+    let old = fs::read_to_string(&cfg).unwrap();
+    let mut modified: toml::Table = toml::from_str(&old).unwrap();
+    modified.insert("device".into(), toml::Value::String("unknown".into()));
+    fs::write(&cfg, toml_edit::ser::to_string(&modified).unwrap()).unwrap();
+    let wrong = a.call("secret.grant", grant.clone()).unwrap_err();
+    assert_eq!(wrong.details.unwrap()["reason"], "device_or_library");
+    fs::write(&cfg, old).unwrap();
     let missing = a
         .call(
             "secret.grant",
@@ -1385,7 +1568,10 @@ fn noncanonical_legacy_checkout_recovers_without_overwriting_local_edits() {
         );
         assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), bad);
         fs::write(a.root().join(DECOMPOSED), &prior).unwrap();
-        let result = a.call("sync.repair", repair).unwrap();
+        let review = Review::default();
+        let caller = Caller::app(Policy::FULL, Box::new(review.clone()));
+        let result = a.svc.call(&caller, "sync.repair", repair).unwrap();
+        assert!(review.0.lock().unwrap().join(" ").contains("NFD → NFC"));
         assert_eq!(result["active_changed"], true);
         assert_eq!(a.s.worktree_head(&a.root()).unwrap().unwrap(), a.head());
         let backup = Path::new(result["backup"].as_str().unwrap());
@@ -1395,6 +1581,43 @@ fn noncanonical_legacy_checkout_recovers_without_overwriting_local_edits() {
             if twin { "composed\n" } else { "decomposed\n" }
         );
         a.timed().unwrap();
+        let status = a.call("sync.status", json!({})).unwrap();
+        assert_eq!(status["path_backups"][0]["commit"], bad, "{status}");
+        assert_eq!(
+            status["path_backups"][0]["remove"],
+            "sync.remove_path_backup"
+        );
+        let args = json!({"commit":bad});
+        a.deny("sync.remove_path_backup", args.clone());
+        assert!(a
+            .call("sync.remove_path_backup", json!({"commit":"../library"}))
+            .is_err());
+        fs::write(backup.join(DECOMPOSED), "new edit").unwrap();
+        assert_eq!(
+            a.call("sync.remove_path_backup", args.clone())
+                .unwrap_err()
+                .code,
+            "external_change"
+        );
+        assert_eq!(fs::read(backup.join(DECOMPOSED)).unwrap(), b"new edit");
+        fs::write(backup.join(DECOMPOSED), &prior).unwrap();
+        fs::create_dir(backup.join("extra")).unwrap();
+        assert!(a.call("sync.remove_path_backup", args.clone()).is_err());
+        fs::remove_dir(backup.join("extra")).unwrap();
+        a.call("sync.remove_path_backup", args).unwrap();
+        assert!(!backup.exists());
+        assert_eq!(
+            git(
+                a.s.dir(),
+                &["rev-parse", &format!("refs/continuo/quarantine/{bad}")],
+                None
+            ),
+            bad
+        );
+        assert_eq!(
+            a.call("sync.status", json!({})).unwrap()["path_backups"],
+            json!([])
+        );
         assert!(git(&a.root(), &["status", "--porcelain"], None).is_empty());
     }
 }
