@@ -1,0 +1,12 @@
+[
+  {
+    "id": "tone",
+    "title": "Tone",
+    "body": "Answer in the reader's language.\nAvoid filler.\n"
+  },
+  {
+    "id": "glossary",
+    "title": "glossary",
+    "body": "\n## Glossary\n\n- lantern: a fictional build tool"
+  }
+]
