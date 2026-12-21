@@ -20,11 +20,14 @@
 pub mod adapter;
 pub mod contract;
 pub mod drift;
+pub mod effective;
+pub mod effects;
 pub mod git;
 pub mod import;
 pub mod layout;
 pub mod library;
 pub mod secrets;
 pub mod service;
+pub mod sync;
 pub mod vendor;
 pub mod writer;
