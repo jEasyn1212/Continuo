@@ -167,12 +167,17 @@ impl AdapterHost {
         guard: &PathGuard,
     ) -> Result<Vec<Instance>> {
         let mut found = adapter.detect(env, view)?;
-        if !found.is_empty() && adapter.info().id == "hermes" {
-            let version = version_probe::hermes(guard);
-            for instance in &mut found {
-                instance.version = version.clone();
-                *instance = self.prepare_instance(instance);
-            }
+        if found.is_empty() {
+            return Ok(found);
+        }
+        let version = match adapter.info().id.as_str() {
+            "hermes" => version_probe::hermes(guard),
+            "codex" => version_probe::codex(guard),
+            _ => return Ok(found),
+        };
+        for instance in &mut found {
+            instance.version = version.clone();
+            *instance = self.prepare_instance(instance);
         }
         Ok(found)
     }

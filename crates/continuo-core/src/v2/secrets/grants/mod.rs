@@ -47,8 +47,8 @@ mod private;
 mod program;
 mod publication;
 mod resolve;
-pub use ledger::rollback_plan;
 use ledger::Ledger;
+pub use ledger::{rollback_plan, rollback_plan_except};
 pub use publication::{Publication, PublicationState};
 use resolve::{Batch, Route};
 

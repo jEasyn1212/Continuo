@@ -52,8 +52,11 @@ pub enum HandlerKind {
 
 const INPUT_LIMIT: usize = 1024 * 1024;
 
-/// Paths the service works with. Construction never touches the file system and refuses
-/// configuration roots that are, contain, or lie inside a 0.7 data directory.
+/// Paths the service works with. Construction refuses configuration roots that are, contain,
+/// or lie inside a 0.7 data directory, and only reads the file system to resolve HOME to its
+/// physical path: a home reached through a symbolic link (macOS `/var` → `/private/var`, an
+/// automounted home) has one spelling everywhere, so `local.apply`, drift, C4 and C5 record and
+/// compare the same native paths (the planner merges by physical path).
 #[derive(Debug, Clone)]
 pub struct ServiceEnv {
     home: PathBuf,
@@ -64,6 +67,7 @@ pub struct ServiceEnv {
 impl ServiceEnv {
     /// Default layout: `<home>/.config/continuo`.
     pub fn new(home: PathBuf, legacy: LegacyDirs) -> Result<Self> {
+        let home = super::contract::paths::physical_path(&home);
         let paths = LocalPaths::for_home(&home);
         Self::with_paths(home, paths, legacy)
     }
@@ -72,7 +76,9 @@ impl ServiceEnv {
         if !home.is_absolute() {
             return Err(Code::OutOfScope.err("home must be absolute"));
         }
-        let guard = PathGuard::new(home.clone(), legacy)?;
+        let home = super::contract::paths::physical_path(&home);
+        // Both spellings of every 0.7 directory are refused lexically.
+        let guard = PathGuard::new(home.clone(), legacy.with_physical())?;
         guard.refuse(paths.config_dir())?;
         Ok(Self { home, paths, guard })
     }

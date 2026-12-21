@@ -124,8 +124,17 @@ impl Ledger {
 /// from backup. Only restore a changed server from its reviewed handle-only
 /// plan. If the former source isn't available for verification, freeze.
 pub fn rollback_plan(env: &ServiceEnv, id: &str) -> Result<Changeset> {
+    rollback_plan_except(env, id, &|_| false)
+}
+
+/// [`rollback_plan`] without the nodes `skip` names (see `Writer::rollback_plan_except`).
+pub fn rollback_plan_except(
+    env: &ServiceEnv,
+    id: &str,
+    skip: &dyn Fn(&std::path::Path) -> bool,
+) -> Result<Changeset> {
     let writer = Writer::new(env.paths());
-    let mut plan = writer.rollback_plan(id)?;
+    let mut plan = writer.rollback_plan_except(id, skip)?;
     let ledger = path(env);
     if !plan.changes.iter().any(|c| c.path == ledger) {
         return Ok(plan);

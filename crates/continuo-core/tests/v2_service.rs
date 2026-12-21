@@ -1018,11 +1018,13 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     lab.init();
     lab.import();
     {
-        let paths = LocalPaths::for_home(&lab.home);
-        let guard = PathGuard::new(lab.home.clone(), LegacyDirs::new(&lab.home, None)).unwrap();
+        // As the service writes it: under HOME in its physical form.
+        let home = lab.home.canonicalize().unwrap();
+        let paths = LocalPaths::for_home(&home);
+        let guard = PathGuard::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
         let lock = TxLock::acquire(&guard, &paths).unwrap();
         let change = FileChange {
-            path: lab.claude_md(),
+            path: home.join(".claude/CLAUDE.md"),
             fragments: Vec::new(),
             before: Some(NodeState::file(std::str::from_utf8(ORIGINAL).unwrap())),
             after: Some(NodeState::file("rewritten\n")),

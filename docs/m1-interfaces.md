@@ -586,11 +586,11 @@ sequenceDiagram
 | C2/C3 复核 N4 | 带密钥的 HTTP 原先只接受 HTTPS，本机回环 `http://127.0.0.1` 的 MCP 也不能放行。负责人已定：除 HTTPS 外只放开字面 `127.0.0.1` 和 `::1`，不含 `localhost` 等名字 | 已落实（同上）：HTTP 只接受字面 `127.0.0.1` 和 `[::1]`（可带端口），域名含 `localhost` 一律要求 HTTPS，两种协议都拒绝 URL 里的用户名、密码和非标准数字 IP 写法，换地址仍须本机重新确认；用例 `plain_http_accepts_only_literal_loopback_hosts`、`literal_loopback_http_requires_approval_for_each_address`、`refuse_non_loopback_http_for_header_and_query_references` |
 | C4 接线 | `sync.undo_apply` 的 `revert_repository = true`（在仓库里提交一个 revert） | 未做：现在返回 `blocked`，只能撤回本机。要 C1 的发布事务配合，C1/C4 联调时做 |
 | C4 接线 | `out/held/` 下冻结副本的回收：解冻、接受或撤回之后，旧副本不再被读取，但仍留在磁盘上 | 未做：按生效清单里仍被引用的副本做标记清除，要放在锁内、核验路径后删除。C4 维护方，M1 收尾前 |
-| C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 现在拒绝并返回 `external_change`，`next` 指向 `sync.undo_apply`（用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round`）。没有新变化的轮次不改清单，不受影响。要彻底解决，得让写入器和 C3 的 `rollback_plan` 跳过清单节点，再把这次 apply 改过的落点重新套到当前清单上。A3、C3 维护方 |
-| C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 真实 HOME 一般是物理路径，不受影响。测试用物理路径（`v2_c4_wiring`）。要修的话，`ServiceEnv` 或写入器统一规范化路径。A3、B3 维护方 |
-| C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 偏保守：下一轮 C4 可能把这些连接再冻结一次，等本机确认后补齐。C4 维护方 |
-| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 未做。要在宿主加一个只读的 Codex 安装探测，规则与 Hermes 一样：不查 PATH，不执行清单或数据仓给出的命令。B3、B5 维护方，C5 验收前 |
-| C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | Codex 探测补上后，在 `v2_c4_wiring` 补一条服务层的完整流程 |
+| C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 已落实：`Writer::rollback_plan_except` 和 `grants::rollback_plan_except` 跳过清单节点。原生回滚一律不动 `out/held/` 下的副本：副本按内容寻址，可能被后来的落点共用，删掉文件还会留下空目录，下次核验会当成被改动（回收见上面 `out/held/` 那一行）。`local.rollback` 从下一张写清单的回执的备份里取出这次 apply 写下的清单，核对摘要，把它改过的落点退回 apply 之前的样子，套到当前清单上；冻结项、钉住项、记录和 `applied` 属于后来的轮次，原样保留，之后仍先问本机。原生文件照旧按回执逐字节核对，被轮次改过就返回 `external_change`。清单没被改写时走原来的完整逆操作。用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round` |
+| C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 已落实：`ServiceEnv::new` 和 `with_paths` 先把 HOME 规范成物理路径（`contract::paths::physical_path`：最深的已存在前缀做规范化，不存在的尾部原样保留），写入器、规划器、C4、C5 用同一种写法记录和比对；旧目录防护另加上物理写法（`LegacyDirs::with_physical`）。服务报出的路径因此都是物理路径。`v2_c4_wiring` 改回经符号链接的临时 HOME；`v2_smoke`、`v2_service`、`v2_contract` 按物理路径比对，冒烟用例检查同步库里两种写法都不出现 |
+| C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
+| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，限时 2 秒。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
+| C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -991,7 +991,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
   命令名不能带 `/`，路径必须是绝对路径，变量名只能用字母、数字和下划线，未知表一律拒绝。格式错误返回 `invalid_format_v1`，而且在弹出任何确认之前就返回。
 - **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--plan SHA256]`、`continuo undo --record ID`，以及 `sync --background`（后台调用者，从不确认）。
 - **验证**：
-  - `crates/continuo-core/tests/v2_c4_wiring.rs`：apply 在同一事务里记落点，没有新变化的轮次不改清单，回滚时清单一起回退；动态命令被轮次冻结，`local.apply` 被挡住，`sync.decide` 只有能本机确认的调用者才能接受，`local.rollback` 把这轮转成撤回并留下钉住项；`revoke` 和过期的 `plan`；`programs.toml` 的格式检查。
+  - `crates/continuo-core/tests/v2_c4_wiring.rs`：apply 在同一事务里记落点，没有新变化的轮次不改清单，回滚时清单一起回退；动态命令被轮次冻结，`local.apply` 被挡住，`sync.decide` 只有能本机确认的调用者才能接受，`local.rollback` 把这轮转成撤回并留下钉住项，再回滚一次就回到 `local.apply` 之前的字节，清单只退回 apply 记的落点，钉住项和记录保留；`${skill_dir:}` 连接在 apply 时绑定到已核实副本，下一轮不再冻结；`revoke` 和过期的 `plan`；`programs.toml` 的格式检查。整个文件用经符号链接的临时 HOME。
   - `v2_smoke::secret_grant_and_held_through_the_binary`：真实二进制下，批处理得到 `needs_local_confirmation`，控制终端能走到 C3，`programs.toml` 格式错误时直接返回 `invalid_format_v1`，不弹确认；另测 `held`、`undo`。
   - `v2_smoke::effects_need_local_confirmation_and_apply_once_confirmed`：动态命令在批处理里得到 `needs_local_confirmation`，终端拒绝时不写入，确认后写入并记入清单，之后能回滚。
   - `v2_service`、`v2_d1`、`v2_contract` 改成新的预期：效果要确认而不是被挡；导入中断的障碍物改放在清单的位置；`sync.decide` 列入 `Always`；`secret.grant` 等已注册。
@@ -1023,5 +1023,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - C5 的两个 `Switch` 写 `record: None`。`local.rollback` 认出接管和退回的回执：指定这类回执时拒绝，并指向 `local.takeover_revert`；不指定回执时跳过它们。
 - **验证**：
   - `v2_c5`：接管、退回、中断恢复、写回检测的完整流程，7 项，直接驱动协调器。
-  - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没有，只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
-- **限制**：宿主只探测 Hermes 的版本（`version_probe::hermes`），没有 Codex 的探测。Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读，真实机器上的接管会停在 `adapter_read_only`（§6）。
+  - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没装（探不到版本），只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
+  - `v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`：三家都有可核实的版本（Codex 来自假的固定启动器，Hermes 来自 `VERSION`），预览就绪；批处理和 MCP 只得到 `needs_local_confirmation`，错的 `plan` 返回 `plan_changed`；一次确认接管三家，导入的原文只在受管块里出现一次；接管回执不能当普通回执回滚，`local.rollback` 指向 `local.takeover_revert`；退回恢复原字节，备份保留，第二次退回被拒。
+  - `v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`：接管后旧工具写回标记，`local.status` 报警并暂停 Codex 落点，`sync.run` 报 `paused_targets`，退回返回 `external_change`，文件不动。
+- **版本探测**：宿主对 Hermes 和 Codex 都做只读探测（`version_probe::hermes`、`version_probe::codex`，§6）。探不到或版本不受支持的落点照旧只读。

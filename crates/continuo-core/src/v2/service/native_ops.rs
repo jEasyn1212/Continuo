@@ -26,18 +26,22 @@ use crate::{
             error::Code,
             node_sha256,
             redact::redact,
-            Changeset, Confirmation, ConfirmationBinding, EffectKind, Fragment, NodeState,
-            Ownership, Receipt, Recovery, ResolvedTarget, ScopedView,
+            Changeset, Confirmation, ConfirmationBinding, EffectKind, FileChange, Fragment,
+            NodeState, Ownership, Receipt, Recovery, ResolvedTarget, ScopedView,
         },
         drift::Drift,
-        effective::{self, Ledger, RecordKind},
+        effective::{self, exec, held, Ledger, RecordKind},
+        effects as fx,
         secrets::grants,
         writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// The plan of the selected layout's only target, as `local.plan` shows it and `local.apply`
 /// recomputes it.
@@ -48,6 +52,11 @@ struct NativePlan {
     resolved: targets::Resolved,
     /// Commit the target was rendered from (`main`, which the worktree is checked out at).
     head: String,
+    /// For each connection, the skill copies its `${skill_dir:}` references run (recorded in
+    /// the landing, so the next C4 round sees the same version and does not freeze it again).
+    bound: BTreeMap<String, Vec<effective::Bound>>,
+    /// Held copies those references need that are not on this machine yet.
+    copies: Vec<FileChange>,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -124,7 +133,8 @@ fn recorded(
     ctx: &Ctx,
     resolved: &targets::Resolved,
     head: &str,
-) -> Result<Option<crate::v2::contract::FileChange>> {
+    bound: &BTreeMap<String, Vec<effective::Bound>>,
+) -> Result<Option<FileChange>> {
     let paths = ctx.env.paths();
     let loaded = Ledger::load(paths, &writer(ctx))?;
     let mut next = loaded.ledger.clone();
@@ -138,7 +148,7 @@ fn recorded(
             instance: resolved.instance.clone(),
             target: resolved.target.clone(),
             commits,
-            bound: Default::default(),
+            bound: bound.clone(),
         },
     );
     next.applied = Some(head.to_owned());
@@ -147,6 +157,65 @@ fn recorded(
         return Ok(None);
     }
     Ok(Some(next.change(paths, &loaded.node)?))
+}
+
+/// `${skill_dir:ID}` in a connection runs the approved held copy of skill `ID` from `head`,
+/// never the worktree (C4 `exec`, the same expansion as a round and a takeover). Returns the
+/// target to render, what each connection is bound to, and the copies still to write. A
+/// reference to a skill this target does not install is refused.
+#[allow(clippy::type_complexity)]
+fn bind_skill_dirs(
+    ctx: &Ctx,
+    target: &ResolvedTarget,
+    head: &str,
+) -> Result<(
+    ResolvedTarget,
+    BTreeMap<String, Vec<effective::Bound>>,
+    Vec<FileChange>,
+)> {
+    let mut rendered = target.clone();
+    let mut bound = BTreeMap::new();
+    let mut copies = BTreeMap::new();
+    if target
+        .mcp
+        .iter()
+        .all(|m| fx::skill_dir_ids(&m.fields).is_empty())
+    {
+        return Ok((rendered, bound, Vec::new()));
+    }
+    let state = active(ctx.env)?.state;
+    let staging = trusted_staging(ctx.env, &state);
+    let paths = ctx.env.paths();
+    for m in &mut rendered.mcp {
+        let mut list = Vec::new();
+        for id in fx::skill_dir_ids(&m.fields) {
+            let skill = target.skills.iter().find(|s| s.id == id).ok_or_else(|| {
+                Code::Blocked
+                    .err("a connection names a skill this target does not install; nothing is written")
+                    .details(json!({"mcp": m.id, "skill": id}))
+            })?;
+            list.push(effective::Bound {
+                skill: skill.clone(),
+                commit: head.to_owned(),
+            });
+        }
+        if list.is_empty() {
+            continue;
+        }
+        exec::expand(&mut m.fields, &mut |sid| {
+            let b = list
+                .iter()
+                .find(|b| b.skill.id == sid)
+                .ok_or_else(|| Code::Blocked.err("unbound ${skill_dir:}"))?;
+            let copy = held::skill(paths, &staging, &b.commit, &b.skill)?;
+            for c in copy.changes {
+                copies.insert(c.path.clone(), c);
+            }
+            Ok(copy.path)
+        })?;
+        bound.insert(m.id.clone(), list);
+    }
+    Ok((rendered, bound, copies.into_values().collect()))
 }
 
 /// B8: a fragment or copy the person unmanaged on this machine stays out of every plan until
@@ -231,9 +300,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let (resolved, head) = reviewed_target(ctx, params)?;
     let ledger = effective_ops::ledger(env)?;
     refuse_waiting(&ledger, &resolved.target.id)?;
+    let (shown, bound, copies) = bind_skill_dirs(ctx, &resolved.target, &head)?;
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
-    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &resolved.target)?;
+    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &shown)?;
     let mut plan = rendered.plan;
     exclude_unmanaged(ctx, &resolved, &mut plan)?;
     let target = resolved.target.clone();
@@ -299,6 +369,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         changes,
         resolved,
         head,
+        bound,
+        copies,
     })
 }
 
@@ -335,8 +407,10 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     // C4 tiers replace the batch-1 refusal: effects are confirmed on this machine (callers
     // that cannot confirm get `needs_local_confirmation`; `unknown` pauses).
+    // Held copies and the ledger are Continuo's bookkeeping, written in the same batch.
     let mut changes = planned.changes;
-    if let Some(ledger) = recorded(ctx, &planned.resolved, &planned.head)? {
+    changes.changes.extend(planned.copies);
+    if let Some(ledger) = recorded(ctx, &planned.resolved, &planned.head, &planned.bound)? {
         changes.changes.push(ledger);
     }
     Ok(Prepared {
@@ -363,19 +437,76 @@ pub(super) fn apply_commit(
 ) -> Result<Value> {
     let plan: WritePlan = downcast(prepared)?;
     let receipt = writer(ctx).apply(&tx.lock, &plan.changes)?;
-    // Native files only: the ledger node is bookkeeping.
-    let ledger = effective::ledger_path(ctx.env.paths());
+    // Native files only: the ledger node and held copies are bookkeeping.
+    let config = ctx.env.paths().config_dir();
     Ok(serde_json::to_value(Apply {
         writes: receipt.as_ref().map_or(0, |r| {
             r.entries
                 .iter()
-                .filter(|e| e.written && e.path != ledger)
+                .filter(|e| e.written && !e.path.starts_with(config))
                 .count()
         }),
         receipt: receipt.map(|r| r.id),
         files: plan.files,
         recovery: recovery(&tx),
     })?)
+}
+
+/// When receipt `id` recorded landings in the effective ledger and a later write rewrote the
+/// ledger since, the ledger as it is now with only those landings back at their state before
+/// `id` (`Some(None)` when that is already the case). Held entries, pins, records and the
+/// applied commit stay: they belong to the later rounds and keep asking first. `None` when the
+/// ledger is still the one `id` wrote, so the plain inverse restores it.
+fn rebased_ledger(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Option<Option<FileChange>>> {
+    let paths = ctx.env.paths();
+    let path = effective::ledger_path(paths);
+    let receipts = writer.receipts()?;
+    let Some(at) = receipts.iter().position(|r| r.id == id) else {
+        return Ok(None);
+    };
+    let Some(entry) = receipts[at]
+        .entries
+        .iter()
+        .find(|e| e.written && e.path == path)
+    else {
+        return Ok(None);
+    };
+    let loaded = Ledger::load(paths, writer)?;
+    if loaded.node.as_ref().map(NodeState::sha256) == entry.after {
+        return Ok(None);
+    }
+    // What `id` wrote is what the next ledger write backed up.
+    let next = receipts[at + 1..]
+        .iter()
+        .find(|r| r.entries.iter().any(|e| e.written && e.path == path))
+        .ok_or_else(|| Code::Internal.err("the effective ledger changed without a receipt"))?;
+    let wrote = writer.backed_up(&next.id, &path)?;
+    if wrote.as_ref().map(NodeState::sha256) != entry.after {
+        return Err(Code::ExternalChange.err(
+            "the effective ledger history does not match this apply; nothing was rolled back",
+        ));
+    }
+    let before = Ledger::parse(&writer.backed_up(id, &path)?)?;
+    let after = Ledger::parse(&wrote)?;
+    let mut rebased = loaded.ledger.clone();
+    let targets: BTreeSet<&String> = before
+        .landings
+        .keys()
+        .chain(after.landings.keys())
+        .collect();
+    for t in targets {
+        if before.landings.get(t) == after.landings.get(t) {
+            continue;
+        }
+        match before.landings.get(t) {
+            Some(landing) => rebased.landings.insert(t.clone(), landing.clone()),
+            None => rebased.landings.remove(t),
+        };
+    }
+    if rebased == loaded.ledger {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(rebased.change(paths, &loaded.node)?)))
 }
 
 /// Newest receipt that wrote native bytes, is not itself a rollback and was not rolled back;
@@ -520,25 +651,25 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             chosen.ok_or_else(|| Code::NotFound.err("nothing to roll back"))?
         }
     };
-    // The apply recorded its landing in the effective ledger. Once a later C4 round, decision
-    // or undo rewrote the ledger, that receipt can no longer be reverted byte for byte.
-    if let Some(r) = writer.receipt(&id)? {
-        let path = effective::ledger_path(ctx.env.paths());
-        if let Some(entry) = r.entries.iter().find(|e| e.written && e.path == path) {
-            let live = Ledger::load(ctx.env.paths(), &writer)?.node;
-            if live.as_ref().map(crate::v2::contract::NodeState::sha256) != entry.after {
-                return Err(Code::ExternalChange
-                    .err("sync rounds changed what is live on this machine since this apply; it can no longer be rolled back")
-                    .details(json!({
-                        "receipt": id,
-                        "next": "undo those rounds with sync.undo_apply, or apply the version you want again",
-                    })));
-            }
-        }
-    }
     // C3: a rollback never brings back an old native secret value; connections whose grant
-    // changed are rebuilt from the verified earlier source, or the rollback pauses.
-    let changes = grants::rollback_plan(ctx.env, &id)?;
+    // changed are rebuilt from the verified earlier source, or the rollback pauses. Held copies
+    // stay: they are content-addressed, may serve later landings, and a removed copy would
+    // leave its directory behind for the next verification to refuse.
+    let copies = held::root(ctx.env.paths());
+    let changes = match rebased_ledger(ctx, &writer, &id)? {
+        None => grants::rollback_plan_except(ctx.env, &id, &|p| p.starts_with(&copies))?,
+        // Later C4 rounds, decisions or undos rewrote the ledger since this apply: its node
+        // stays too, and only the landings this apply recorded go back to what they were
+        // before it.
+        Some(ledger) => {
+            let path = effective::ledger_path(ctx.env.paths());
+            let mut plan = grants::rollback_plan_except(ctx.env, &id, &|p| {
+                p == path || p.starts_with(&copies)
+            })?;
+            plan.changes.extend(ledger);
+            plan
+        }
+    };
     check_nodes(ctx, &changes)?;
     let owned = writer.ownership()?;
     if changes.is_noop() && !changes.ownership_changed(&owned) {
@@ -549,9 +680,9 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let effects = transforms::derive_effects(&changes, &owned);
     // The ledger node an apply recorded is reverted with it, but it is bookkeeping, not a file
     // of the agent's.
-    let ledger = effective::ledger_path(ctx.env.paths());
+    let config = ctx.env.paths().config_dir();
     let mut files = summaries(&changes, &owned);
-    files.retain(|f| f.path != ledger);
+    files.retain(|f| !f.path.starts_with(config));
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "local.rollback",
@@ -583,12 +714,12 @@ pub(super) fn rollback_commit(
     let receipt = writer(ctx)
         .apply(&tx.lock, &plan.changes)?
         .ok_or_else(|| Code::Internal.err("the rollback wrote nothing"))?;
-    let ledger = effective::ledger_path(ctx.env.paths());
+    let config = ctx.env.paths().config_dir();
     Ok(serde_json::to_value(Rollback {
         writes: receipt
             .entries
             .iter()
-            .filter(|e| e.written && e.path != ledger)
+            .filter(|e| e.written && !e.path.starts_with(config))
             .count(),
         receipt: receipt.id,
         reverted: plan.reverts.unwrap_or_default(),
@@ -777,7 +908,6 @@ fn position(before: &[Line]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v2::contract::FileChange;
 
     #[test]
     fn structured_summary_and_first_rollback_only_show_changed_keys() {

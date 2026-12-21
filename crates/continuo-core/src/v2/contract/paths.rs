@@ -157,6 +157,16 @@ impl LegacyDirs {
         &self.dirs
     }
 
+    /// The same directories under their physical spelling as well (a home reached through a
+    /// symbolic link), so the lexical refusal holds for either spelling. Read-only I/O.
+    pub fn with_physical(mut self) -> Self {
+        let physical: Vec<PathBuf> = self.dirs.iter().map(|d| physical_path(d)).collect();
+        self.dirs.extend(physical);
+        self.dirs.sort();
+        self.dirs.dedup();
+        self
+    }
+
     /// Lexical refusal, no I/O: a relative path, or one that is, contains or lies inside a
     /// legacy directory.
     pub fn refuse(&self, path: &Path) -> Result<()> {
@@ -172,6 +182,31 @@ impl LegacyDirs {
         }
         Ok(())
     }
+}
+
+/// `path` with every symbolic link in its deepest existing prefix resolved (macOS `/var` →
+/// `/private/var`, an automounted home); the part that does not exist yet is kept as written.
+/// Relative paths are returned unchanged. Read-only I/O.
+pub fn physical_path(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    while fs::symlink_metadata(&existing).is_err() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+    }
+    let mut out = fs::canonicalize(&existing).unwrap_or(existing);
+    for part in missing.into_iter().rev() {
+        out.push(part);
+    }
+    out
 }
 
 fn legacy_refused() -> crate::Error {

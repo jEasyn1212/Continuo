@@ -72,9 +72,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
 impl Lab {
     fn new() -> Self {
         let tmp = TempDir::new().unwrap();
-        // Physical paths: C4's planner resolves `/var` to `/private/var` on macOS, and
-        // ownership records are keyed by the path as written (see §6 of m1-interfaces).
-        let home = tmp.path().canonicalize().unwrap().join("home");
+        // Deliberately not canonical: on macOS the temporary directory is reached through
+        // the `/var` → `/private/var` link, so HOME goes through a symbolic link here and
+        // everything that records or compares native paths must agree on one form.
+        let home = tmp.path().join("home");
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), ORIGINAL).unwrap();
         fs::create_dir_all(home.join(".continuo")).unwrap();
@@ -153,6 +154,27 @@ impl Lab {
         let library = self.library();
         fs::write(library.join(path), bytes).unwrap();
         git(&library, &["add", "--", path]);
+        git(&library, &["commit", "--quiet", "-m", "edit: reviewed"]);
+        let head = git(&library, &["rev-parse", "HEAD"]);
+        git(
+            &self.config().join("staging"),
+            &["update-ref", "refs/heads/main", &head],
+        );
+        head
+    }
+
+    /// Several reviewed files in one commit (`true` marks an executable).
+    fn reviewed_files(&self, files: &[(&str, &[u8], bool)]) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let library = self.library();
+        for (path, bytes, executable) in files {
+            let file = library.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, bytes).unwrap();
+            let mode = if *executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            git(&library, &["add", "--", path]);
+        }
         git(&library, &["commit", "--quiet", "-m", "edit: reviewed"]);
         let head = git(&library, &["rev-parse", "HEAD"]);
         git(
@@ -324,15 +346,99 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     let listed = lab.ok("sync.held", json!({}));
     assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
     // The undone record is no longer live: the next rollback reaches the native apply, whose
-    // ledger node the rounds rewrote since. It is refused with a way forward, nothing moves.
+    // ledger node the rounds rewrote since. The file goes back to its original bytes, the
+    // landing to what import approved, and what the rounds recorded (the pin, the records)
+    // stays.
+    let records = lab.ledger()["records"].clone();
     let (result, _) = lab.confirmed("local.rollback", json!({}));
-    let e = result.unwrap_err();
-    assert_eq!(e.code, "external_change", "{e}");
-    assert!(e.details.unwrap()["next"]
-        .as_str()
-        .unwrap()
-        .contains("sync.undo_apply"));
-    assert_eq!(lab.claude_md(), before);
+    let rolled = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(rolled["writes"], 1, "{rolled}");
+    assert_eq!(lab.claude_md().as_bytes(), ORIGINAL);
+    let ledger = lab.ledger();
+    assert!(
+        ledger["landings"]["claude-code"]["commits"]
+            .as_object()
+            .is_none_or(|c| c.is_empty()),
+        "{ledger}"
+    );
+    assert_eq!(ledger["records"], records, "{ledger}");
+    let listed = lab.ok("sync.held", json!({}));
+    assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
+    // Status still trusts the ledger, and nothing is left to roll back.
+    lab.ok("local.status", json!({}));
+    let (result, _) = lab.confirmed("local.rollback", json!({}));
+    assert_eq!(result.unwrap_err().code, "not_found");
+    assert_eq!(lab.claude_md().as_bytes(), ORIGINAL);
+    lab.sentinel_intact();
+}
+
+const FOLD_SKILL: &[u8] =
+    b"---\nname: fold\ndescription: Folds paper along a line.\n---\n\nFold once.\n";
+const FOLD_RUN: &[u8] = b"#!/bin/sh\necho fold\n";
+const FOLD_MCP: &[u8] = b"transport = \"stdio\"\ncommand = \"${skill_dir:fold}/run.sh\"\n";
+
+/// A connection that runs a skill's script: `local.apply` binds it to the approved held copy
+/// (never the worktree) and records the binding in the landing, so the next round sees the
+/// same version and freezes nothing a second time.
+#[test]
+fn a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round() {
+    let lab = Lab::new();
+    lab.imported();
+    let set = fs::read_to_string(lab.library().join("sets/common.toml")).unwrap();
+    let set = format!("{set}skills = [\"fold\"]\nmcp = [\"fold\"]\n");
+    let head = lab.reviewed_files(&[
+        ("skills/fold/SKILL.md", FOLD_SKILL, false),
+        ("skills/fold/run.sh", FOLD_RUN, true),
+        ("mcp/fold.toml", FOLD_MCP, false),
+        ("sets/common.toml", set.as_bytes(), false),
+    ]);
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+
+    let ledger = lab.ledger();
+    let bound = &ledger["landings"]["claude-code"]["bound"]["fold"];
+    assert_eq!(bound[0]["skill"]["id"], "fold", "{ledger}");
+    assert_eq!(bound[0]["commit"], head.as_str(), "{ledger}");
+    // The native connection runs the verified held copy, not the worktree.
+    let native = fs::read_to_string(lab.home.join(".claude.json")).unwrap();
+    assert!(!native.contains("${skill_dir:"), "{native}");
+    assert!(native.contains("/out/held/"), "{native}");
+    assert!(!native.contains("/library/"), "{native}");
+
+    // The next round at the same commit moves nothing and freezes nothing.
+    let synced = lab.ok("sync.run", json!({}));
+    assert!(
+        synced["apply"]["held"]
+            .as_array()
+            .is_none_or(|h| h.is_empty()),
+        "{synced}"
+    );
+    let listed = lab.ok("sync.held", json!({}));
+    assert_eq!(listed["held"], json!([]), "{listed}");
+    assert_eq!(
+        lab.ledger()["landings"]["claude-code"]["bound"],
+        ledger["landings"]["claude-code"]["bound"]
+    );
+    // And a second apply has nothing to write.
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    let again = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(again["writes"], 0, "{again}");
+    assert_eq!(
+        fs::read_to_string(lab.home.join(".claude.json")).unwrap(),
+        native
+    );
+    // Rolling the apply back and applying again lands on the same bytes.
+    let (result, _) = lab.confirmed("local.rollback", json!({}));
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(
+        fs::read_to_string(lab.home.join(".claude.json")).unwrap(),
+        native
+    );
     lab.sentinel_intact();
 }
 
@@ -400,8 +506,8 @@ fn secret_grant_reads_trusted_programs_from_this_machine_only() {
 
 /// C5 through the service: the preview is one page that names what blocks it, a takeover and a
 /// revert are always confirmed on this machine, and nothing is written while it is blocked.
-/// (The full takeover and revert run in `v2_c5` against the engine; on a real machine the
-/// service cannot reach `ready` yet because the host has no Codex version probe, see §6.)
+/// Without a Codex installation the host can verify, Codex stays read-only and the whole batch
+/// stays in preview (the full flow is `three_agents_are_taken_over_and_reverted_...`).
 #[test]
 fn takeover_is_previewed_on_one_page_and_only_confirmed_locally() {
     let lab = Lab::new();
@@ -511,5 +617,188 @@ fn takeover_is_previewed_on_one_page_and_only_confirmed_locally() {
     assert!(status.get("takeover").is_none(), "{status}");
     assert_eq!(lab.claude_md().as_bytes(), ORIGINAL);
     assert!(!lab.config().join("state/takeover").exists());
+    lab.sentinel_intact();
+}
+
+const CODEX_ORIGINAL: &str = "# Codex rules\n\nSmall diffs.\n";
+const SOUL_ORIGINAL: &str = "# Soul\n\nBe calm.\n";
+
+/// Three agents on one machine with fictional configurations: a private fake `codex` launcher
+/// that prints the one Codex version the manifest writes to, a Hermes install stamp, the
+/// three imports, and a reviewed layout that lands on all three.
+fn three_agents(lab: &Lab) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = lab.home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("codex"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(lab.home.join(".hermes/hermes-agent")).unwrap();
+    fs::write(lab.home.join(".hermes/hermes-agent/VERSION"), b"0.22.5\n").unwrap();
+    lab.imported();
+    for (agent, dir, file, text) in [
+        ("codex", ".codex", "AGENTS.md", CODEX_ORIGINAL),
+        ("hermes", ".hermes", "SOUL.md", SOUL_ORIGINAL),
+    ] {
+        fs::create_dir_all(lab.home.join(dir)).unwrap();
+        fs::write(lab.home.join(dir).join(file), text).unwrap();
+        let root = format!("~/{dir}");
+        let preview = lab.ok("import.preview", json!({"agent": agent, "root": root}));
+        lab.ok(
+            "import.commit",
+            json!({"agent": agent, "root": root, "preview": preview["digest"]}),
+        );
+    }
+    let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
+    let more = format!(
+        "{layout}\n[[targets]]\nid = \"codex\"\nagent = \"codex\"\nhome = \"~/.codex\"\n\n[[targets]]\nid = \"hermes\"\nagent = \"hermes\"\nhome = \"~/.hermes\"\n"
+    );
+    lab.reviewed_edit("layouts/default.toml", more.as_bytes());
+}
+
+fn native(lab: &Lab) -> [String; 3] {
+    [
+        lab.claude_md(),
+        fs::read_to_string(lab.home.join(".codex/AGENTS.md")).unwrap(),
+        fs::read_to_string(lab.home.join(".hermes/SOUL.md")).unwrap(),
+    ]
+}
+
+/// C5 through the service, start to end: Codex's version comes from the host probe, so all
+/// three landings are writable; one confirmation takes all three over (the imported text is
+/// kept once, inside the block), takeover receipts are never ordinary rollbacks, and one
+/// confirmation reverts the whole batch to the exact earlier bytes.
+#[test]
+fn three_agents_are_taken_over_and_reverted_through_the_service() {
+    let lab = Lab::new();
+    three_agents(&lab);
+    let before = native(&lab);
+    assert_eq!(before[1], CODEX_ORIGINAL);
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+    assert_eq!(preview["blockers"], json!([]));
+    let plan = preview["plan"].as_str().unwrap().to_owned();
+    assert_eq!(plan.len(), 64);
+    let targets: Vec<&str> = preview["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets, ["claude-code", "codex", "hermes"]);
+    assert_eq!(native(&lab), before, "a preview writes nothing");
+
+    // Only this machine confirms, and only the previewed plan.
+    lab.fail(
+        "local.takeover",
+        json!({"plan": plan}),
+        "needs_local_confirmation",
+    );
+    let e = lab
+        .service
+        .call(
+            &Caller::mcp(Policy::FULL),
+            "local.takeover",
+            json!({"plan": plan}),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "needs_local_confirmation");
+    let (result, shown) = lab.confirmed("local.takeover", json!({"plan": "0".repeat(64)}));
+    assert_eq!(result.unwrap_err().code, "plan_changed");
+    assert!(shown.is_empty());
+    assert_eq!(native(&lab), before);
+
+    let (result, shown) = lab.confirmed("local.takeover", json!({"plan": plan}));
+    let report = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].method, "local.takeover");
+    assert_eq!(shown[0].binding, plan);
+    let batch = report["batch_id"].as_str().unwrap().to_owned();
+    let receipt = report["receipt_id"].as_str().unwrap().to_owned();
+    let taken = native(&lab);
+    for (file, original) in taken.iter().zip(&before) {
+        assert!(file.starts_with("<!-- continuo:start -->"), "{file}");
+        assert_ne!(file, original);
+    }
+    // The imported text is not read twice: it lives once, inside the block.
+    assert_eq!(
+        taken[0].matches("Write the test first.").count(),
+        1,
+        "{}",
+        taken[0]
+    );
+    assert_eq!(taken[1].matches("Small diffs.").count(), 1, "{}", taken[1]);
+    assert!(lab.config().join("state/takeover").is_dir());
+    let status = lab.ok("local.status", json!({}));
+    assert_eq!(status["takeover"]["alerts"], json!([]), "{status}");
+
+    // A takeover is reverted as a batch, never as one receipt.
+    lab.fail("local.rollback", json!({}), "not_found");
+    let e = lab.fail("local.rollback", json!({"receipt": receipt}), "not_found");
+    assert!(e.message.contains("local.takeover_revert"), "{e}");
+    assert_eq!(native(&lab), taken);
+
+    lab.fail(
+        "local.takeover_revert",
+        json!({"batch": batch}),
+        "needs_local_confirmation",
+    );
+    let (result, shown) = lab.confirmed("local.takeover_revert", json!({"batch": batch}));
+    let reverted = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].method, "local.takeover_revert");
+    assert_eq!(reverted["legacy_restored"], true);
+    assert_eq!(
+        native(&lab),
+        before,
+        "the revert restores the exact earlier bytes"
+    );
+    assert!(Path::new(reverted["backup_preserved"].as_str().unwrap()).is_file());
+    // The batch is no longer active.
+    let (result, _) = lab.confirmed("local.takeover_revert", json!({"batch": batch}));
+    assert_eq!(result.unwrap_err().code, "blocked");
+    lab.sentinel_intact();
+}
+
+/// An earlier tool that writes its block back after the takeover is reported on the status
+/// and sync paths and pauses that landing; the revert then refuses to overwrite the edit.
+#[test]
+fn legacy_write_back_after_a_takeover_is_reported_and_never_overwritten() {
+    use continuo_core::v2::takeover::{MY_HUB_END, MY_HUB_START};
+    let lab = Lab::new();
+    three_agents(&lab);
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    let (result, _) = lab.confirmed("local.takeover", json!({"plan": preview["plan"]}));
+    let batch = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details))["batch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let agents = lab.home.join(".codex/AGENTS.md");
+    let written = format!(
+        "{}\n{MY_HUB_START}\nold identity\n{MY_HUB_END}\n",
+        fs::read_to_string(&agents).unwrap()
+    );
+    fs::write(&agents, &written).unwrap();
+    let status = lab.ok("local.status", json!({}));
+    let report = &status["takeover"];
+    assert!(!report["alerts"].as_array().unwrap().is_empty(), "{status}");
+    assert!(
+        report["paused_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "codex"),
+        "{status}"
+    );
+    let synced = lab.ok("sync.run", json!({}));
+    assert!(synced["takeover"]["paused_targets"].is_array(), "{synced}");
+    let (result, shown) = lab.confirmed("local.takeover_revert", json!({"batch": batch}));
+    let e = result.unwrap_err();
+    assert_eq!(e.code, "external_change", "{e}");
+    assert!(shown.is_empty());
+    assert_eq!(fs::read_to_string(&agents).unwrap(), written);
     lab.sentinel_intact();
 }

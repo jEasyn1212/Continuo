@@ -542,7 +542,11 @@ fn legacy_directories_are_refused() {
         assert_eq!(e.code, "legacy_path_refused", "{}", config.display());
     }
     let env = ServiceEnv::new(h.to_path_buf(), legacy).unwrap();
-    assert_eq!(env.paths().config_dir(), h.join(".config/continuo"));
+    // HOME is kept in its physical form (the temporary directory may be reached through a link).
+    assert_eq!(
+        env.paths().config_dir(),
+        h.canonicalize().unwrap().join(".config/continuo")
+    );
     assert_eq!(
         env.check_path(&h.join(".continuo/../.continuo"))
             .unwrap_err()

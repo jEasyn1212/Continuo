@@ -360,7 +360,14 @@ impl Ledger {
             None if node.is_none() => {}
             _ => return Err(untrusted()),
         }
-        let ledger = match &node {
+        let ledger = Self::parse(&node)?;
+        Ok(Loaded { ledger, node })
+    }
+
+    /// The ledger a node holds (an empty one when there is none). Callers verify the node
+    /// first: [`Self::load`] against the newest receipt, a rollback against its own backup.
+    pub fn parse(node: &Option<NodeState>) -> Result<Ledger> {
+        Ok(match node {
             Some(NodeState::File { content, .. }) => {
                 let ledger: Ledger = serde_json::from_slice(content).map_err(|_| untrusted())?;
                 if ledger.format != FORMAT {
@@ -374,8 +381,7 @@ impl Ledger {
                 format: FORMAT,
                 ..Ledger::default()
             },
-        };
-        Ok(Loaded { ledger, node })
+        })
     }
 
     pub fn node(&self) -> Result<NodeState> {

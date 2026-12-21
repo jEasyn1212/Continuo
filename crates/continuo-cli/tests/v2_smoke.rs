@@ -296,6 +296,19 @@ impl Lab {
         self.home.join("library")
     }
 
+    /// How Continuo reports a path under HOME: in its physical form (the temporary directory
+    /// may be reached through a link, e.g. `/var` → `/private/var` on macOS).
+    fn shown(&self, path: &Path) -> String {
+        let rest = path.strip_prefix(&self.home).unwrap();
+        let real = self.home.canonicalize().unwrap();
+        let real = if rest.as_os_str().is_empty() {
+            real
+        } else {
+            real.join(rest)
+        };
+        real.to_str().unwrap().to_owned()
+    }
+
     fn config(&self) -> PathBuf {
         self.home.join(".config/continuo")
     }
@@ -376,7 +389,7 @@ fn batch_one_closed_loop_through_the_cli() {
     let created = &created["data"];
     let repo_id = created["repo_id"].as_str().unwrap();
     assert!(uuid::Uuid::parse_str(repo_id).is_ok());
-    assert_eq!(created["repo"], lab.library().to_str().unwrap());
+    assert_eq!(created["repo"], lab.shown(&lab.library()));
     assert!(lab.library().join("continuo.toml").is_file());
     assert!(!lab.config().join("local.toml").exists(), "no layout yet");
     let repo_state = fs::read_to_string(lab.config().join("state/repo.toml")).unwrap();
@@ -388,7 +401,7 @@ fn batch_one_closed_loop_through_the_cli() {
     assert_eq!(scan["instances"][0]["agent"], "claude-code");
     assert_eq!(
         scan["instances"][0]["home"],
-        lab.home.join(".claude").to_str().unwrap()
+        lab.shown(&lab.home.join(".claude"))
     );
 
     // Out-of-scope roots are refused before anything is read.
@@ -500,7 +513,7 @@ fn batch_one_closed_loop_through_the_cli() {
     let files = plan["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["change"], "modify");
-    assert_eq!(files[0]["path"], lab.claude_md().to_str().unwrap());
+    assert_eq!(files[0]["path"], lab.shown(&lab.claude_md()));
     let diff = files[0]["diff"].as_str().unwrap();
     assert!(diff.contains("+<!-- continuo:start -->"), "{diff}");
     assert!(diff.contains("+<!-- continuo:note claude-code-instructions -->"));
@@ -578,7 +591,9 @@ fn batch_one_closed_loop_through_the_cli() {
     for file in tree(&clone) {
         let bytes = fs::read(clone.join(&file)).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains(&fake_token()));
-        assert!(!String::from_utf8_lossy(&bytes).contains(lab.home.to_str().unwrap()));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(lab.home.to_str().unwrap()));
+        assert!(!text.contains(&lab.shown(&lab.home)));
     }
     lab.assert_clean(&legacy);
 }

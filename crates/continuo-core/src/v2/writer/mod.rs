@@ -214,6 +214,17 @@ impl Writer {
     /// applied (and can itself be rolled back) like any other change set; `apply` re-verifies
     /// the bytes under the lock.
     pub fn rollback_plan(&self, id: &str) -> Result<Changeset> {
+        self.rollback_plan_except(id, &|_| false)
+    }
+
+    /// [`Self::rollback_plan`] without the nodes `skip` names: they are neither checked nor
+    /// restored, and keep their bytes and ownership. For bookkeeping a later write rebuilt
+    /// (the effective ledger after a C4 round), which the caller rebases on its own.
+    pub fn rollback_plan_except(
+        &self,
+        id: &str,
+        skip: &dyn Fn(&Path) -> bool,
+    ) -> Result<Changeset> {
         self.check_pending()?;
         let receipt = self
             .receipt(id)?
@@ -224,6 +235,9 @@ impl Writer {
             reverts: Some(id.to_owned()),
         };
         for (index, entry) in receipt.entries.iter().enumerate().rev() {
+            if skip(&entry.path) {
+                continue;
+            }
             self.validate_shape(&entry.path)?;
             let fragments = earlier.get(&entry.path).cloned().unwrap_or_default();
             if !entry.written && fragments == entry.fragments {
@@ -246,6 +260,22 @@ impl Writer {
             });
         }
         Ok(changes)
+    }
+
+    /// The node receipt `id` backed up before it wrote `path` (`None` when it created the
+    /// node), re-verified against the receipt. `not_found` when the receipt did not write it.
+    pub fn backed_up(&self, id: &str, path: &Path) -> Result<Option<NodeState>> {
+        self.check_pending()?;
+        let receipt = self
+            .receipt(id)?
+            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+        let (index, entry) = receipt
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.written && e.path == path)
+            .ok_or_else(|| Code::NotFound.err("the receipt did not write this node"))?;
+        self.backup(id, index, entry)
     }
 
     /// Current ownership: for each path, the fragments of the newest receipt that lists it.
