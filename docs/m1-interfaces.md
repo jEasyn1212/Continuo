@@ -3,7 +3,7 @@
 > A0 的产出：第一批 A1、A2、A3、A5 并行开工、A4 随后、A6 接线所需的全部接口。读这份说明加 [plan-m1.md](plan-m1.md) 就能开工。
 > 代码真源在 `crates/continuo-core/src/v2/`，本文是它的导读；两者不一致时以代码签名为准，并告诉集成人修文档。
 > 缩写沿用计划：`K` = `crates/continuo-core/src`，`V` = `K/v2`，`C` = `crates/continuo-cli/src`。
-> 修订记录：570b7a6 是 A0 初版；本版按 Codex 交叉审查（19 项明细 + 9 项偏差结论）和 A1、A2、A3、A5 的反馈修订，第一批据此 rebase。
+> 修订记录：570b7a6 是 A0 初版；a3acd9f 按 Codex 交叉审查（19 项明细 + 9 项偏差结论）和 A1、A2、A3、A5 的反馈修订，第一批据此 rebase；集成分支 `jEasyn1212/m1-batch1` 合入 A1、A2、A3、A5 时又补了几处，见 0.11。
 
 ## 0. 本轮接口变更（570b7a6 → 本版）
 
@@ -137,6 +137,23 @@
 | A2 | `read_scope` → `scope()`（`InstanceScope`）；`detect_roots` → trait 方法 `detect_scope`；`Capabilities::get(scope, resource)`；`ImportItem.effects`；`Plan.ops` 用 `PlanOp::new(op, sources)`，`sources` 取自 `target.always`；`read_owned` 按片段摘要填 `OwnedRegion{recorded, current, text}`；测试里 `ScopedView::new(&[PathScope])`、`changeset(plan, &scope.write, view)` |
 | A3 | `NodeState::File{mode}` 精确写入和回读（不再统一 0600/0700）；`FileChange.fragments` 代替 `locator/readers`；回执加 `baseline`、`fragments`；`apply -> Option<Receipt>`，只改所有权时存 `writes: 0` 回执；`rollback` → `rollback_plan`；实现 `ownership()`；用 `lock.paths()` 校验、用 `lock.guard()` 核验路径，不再从环境变量读 HOME；`digest_json` 改 `?` |
 | A5 | `commit` 校验 `parent` 并以它为 `update-ref` 旧值；`before` 比对 `RepoEntry`（含执行位）；实现 `recover` 和 `remote`；`set_remote` 第一批只收本地 bare 仓；拒绝别的 `LocalPaths` 的锁 |
+
+### 0.11 集成时追加（`jEasyn1212/m1-batch1`）
+
+合 A1、A2、A3、A5 时补的接口和语义。都在集成分支上，第一批之后的包以这里为准。
+
+| 变更 | 旧（a3acd9f） | 新 |
+|---|---|---|
+| 新方法 | — | `PathGuard::verify_node(path)`：给写入器要替换的原生节点用（例如 `~/.claude.json`）。父目录链按 `verify` 核验，但父目录里**可以有** 0.7 目录作同级（home 下同时有 `.claude.json` 和 `.continuo`）；叶子本身可以是软链（被替换，不被跟随）；叶子不得是 0.7 目录、不得在里面、不得包含它（`legacy_path_refused`）。`verify` 不变，仍用于目录、远端路径和工作树 |
+| 写入器核验 | `lock.guard().verify(path)` | `lock.guard().verify_node(path)`；`recover` 里核验失败（父目录被换成链接等）的路径进 `Blocked { paths }`，日志保留，不报错退出 |
+| 写入器权限 | 按 `after.mode` 写 | 同左，另外 `mode & 0o7000 != 0`（setuid、setgid、sticky）→ `blocked`，一个字节都不写 |
+| 写入器状态 | — | 回执、日志、备份、基线文件都是 0600；`apply` 先存 `after` 基线再存回执（基线存失败 → 回执不存、日志保留，`recover` 补完） |
+| `rollback_plan` | 写过的节点：`before` = 记录的 `after`，`after` = 备份 | 写过的节点同左，但**生成计划时**当前字节已不是记录的 `after` → `external_change`；没写过的节点（只改了所有权）若片段和该回执之前一样就跳过，否则 `before = after =` 当前节点、`fragments` = 该回执之前的所有权，只回退所有权 |
+| A1 `entry()` | — | `Library` 内部按字节和 Unix 执行位读出 `RepoEntry`（50 MB 上限），`put_*` 和 `materialize` 都按它比对 `before` |
+| A2 `import` | —（`ScopedView::read` 对疑似凭据报 `blocked`，见 0.1） | 把这个 `blocked` 当跳过而不是失败：该文件跳过，`SkipReason::NotRead`、说明「looks like it contains a credential」，不带命中字节；其余照常导入 |
+| `Staging::push` | 有远端就推 | 推之前也查「本地 bare 仓」，绕过 `set_remote` 直接改 git config 设的网络地址同样 `blocked` |
+| `Staging::recover` | 「清理或完成」 | 只**清理**：删 `git_state()` 下的 `tree-*` 目录、`index-*` 和 `.remote-*` 文件；`remote.json`（可信远端提交）保留。`commit` 和 `push` 的 `update-ref`、记账本身是原子的，没有要「完成」的半步 |
+| `Staging::checkout` / `set_remote` | — | 工作树路径、本地远端路径先过 `lock.guard().verify` |
 
 ## 1. 所有包都要守的规矩
 
@@ -360,14 +377,14 @@ sequenceDiagram
 
 | 方法 | 约定 |
 |---|---|
-| `apply(&TxLock, &Changeset) -> Option<Receipt>` | 锁不是本 `LocalPaths` 的 → `internal_error`。有未完成日志 → `journal_pending`。逐节点复核当前 `NodeState == before`（含 mode），任何一个不符 → `external_change`，一个字节都不写。然后：备份 `before` → 写前日志落盘（含前后节点、fsync）→ 逐节点同目录临时文件（**按 `after.mode` 精确设置**）、fsync、rename、目录 fsync、回读核对 `sha256` → 存 `after` 基线和回执 → 删日志。路径先过 `lock.guard().verify`；不顺着父目录的软链写，拒绝硬链和特殊文件（`out_of_scope`） |
+| `apply(&TxLock, &Changeset) -> Option<Receipt>` | 锁不是本 `LocalPaths` 的 → `internal_error`。有未完成日志 → `journal_pending`。逐节点复核当前 `NodeState == before`（含 mode），任何一个不符 → `external_change`，一个字节都不写。然后：备份 `before` → 写前日志落盘（含前后节点、fsync）→ 逐节点同目录临时文件（**按 `after.mode` 精确设置**）、fsync、rename、目录 fsync、回读核对 `sha256` → 存 `after` 基线和回执 → 删日志。路径先过 `lock.guard().verify_node`（见 0.11）；不顺着父目录的软链写，拒绝硬链和特殊文件（`out_of_scope`）；`after.mode` 带 setuid、setgid 或 sticky 位 → `blocked` |
 | 零写入 | 字节和所有权都没变（`changes.is_noop() && !changes.ownership_changed(&self.ownership()?)`）→ 返回 `None`，不建日志、不备份、不存回执、不建目录 |
 | 只改所有权 | 字节不变但片段变了 → 不碰原生文件，只存一份 `writes: 0`、每条 `written: false` 的回执 |
-| `rollback_plan(id) -> Changeset` | 只读。回执 `id` 里每个写过的节点：`before` = 它记录的 `after`，`after` = 备份的 `before`，`fragments` = 该回执之前该路径的所有权；`reverts = Some(id)`。服务层授权后用 `apply` 写，当前字节不符时 `apply` 报 `external_change` |
+| `rollback_plan(id) -> Changeset` | 只读。回执 `id` 里每个写过的节点：当前字节必须仍是它记录的 `after`（否则 `external_change`），`before` = 当前节点，`after` = 备份的 `before`；没写过的节点只回退所有权（片段没变就跳过）；`fragments` 一律取该回执之前该路径的所有权；`reverts = Some(id)`。服务层授权后用 `apply` 写，锁内复核不符时 `apply` 报 `external_change` |
 | `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`，否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
 | `receipt(id)` / `receipts()` / `ownership()` | 读已存回执；`receipts()` 从旧到新；`ownership()` 每个路径取最新一份列出它的回执里的片段 |
 
-- 状态只写在 `LocalPaths::writer_state()` 下，目录 0700、状态文件 0600；序列化格式归 A3。原生文件的权限按 `NodeState.mode`，不要统一成 0600。保留期（50 次、30 天）第二批 C4 再加，第一批全留。
+- 状态只写在 `LocalPaths::writer_state()` 下，目录 0700、状态文件（回执、日志、备份、基线）0600；序列化格式归 A3。原生文件的权限按 `NodeState.mode`，不要统一成 0600。保留期（50 次、30 天）第二批 C4 再加，第一批全留。
 - 从 `native.rs`（日志顺序、`write_change`、恢复）和 `mcp/install.rs`（临时文件、fsync、rename、拒绝软链和硬链、回读）复制提取，不调用、不修改它们。
 - 故障注入：在 `writer/` 里自己加测试用钩子（例如 `#[doc(hidden)] pub fn with_fault(...)`），覆盖每一步。
 - **验收**（计划 A3 行）：每一步故障注入；第三种字节保留现场；二次零写。
@@ -389,8 +406,8 @@ sequenceDiagram
 | `publish` | `commit(&TxLock, &RepoChangeset) -> oid` | `main` 必须仍是 `changes.parent`，否则 `plan_changed`；逐个按 `RepoEntry`（字节和执行位）核对 `before`；跑 `precommit`；用隔离索引只暂存这些字节，模式只有 `100644` / `100755`；`commit-tree` 后 `update-ref main <new> <parent>`。绝不 `git add -A`。作者身份固定写进环境变量 |
 | `publish` | `checkout(&TxLock, worktree, oid)` | 把活跃工作树置为该提交的分离检出（不存在或空目录就建；已存在的必须是本仓的 linked worktree，否则 `already_exists`） |
 | `publish` | `set_remote(&TxLock, url)` | 地址不得带凭据。**第一批只接受本地 bare 仓**（绝对路径或 `file://`），其余 `blocked` |
-| `publish` | `push(&TxLock) -> Pushed` | 没有远端 → `not_found`。先 `outgoing`，再只快进推 `main`；远端已前进或竞推 → `push_rejected`，绝不 `--force`。成功后把可信远端提交记在 `git_state()` |
-| `publish` | `recover(&TxLock)` | 清理或完成中断的提交、检出、推送记账（临时索引、导出树、未完成的记录）；只碰和已知状态一致的东西 |
+| `publish` | `push(&TxLock) -> Pushed` | 没有远端 → `not_found`；远端不是本地 bare 仓 → `blocked`（第一批）。先 `outgoing`，再只快进推 `main`；远端已前进或竞推 → `push_rejected`，绝不 `--force`。成功后把可信远端提交记在 `git_state()` |
+| `publish` | `recover(&TxLock)` | 清理中断的提交、推送留下的临时文件：`git_state()` 下的 `tree-*`、`index-*`、`.remote-*`；`remote.json` 保留。`update-ref` 和记账本身原子，没有半步要补 |
 
 - 所有修改方法拒绝为别的 `LocalPaths` 拿的锁。
 - 白名单和整树规则可直接用 `format_v1::validate(root, None)`（只读），固定属性用 `format_v1::GITATTRIBUTES`。不要改 `format_v1/`（归 A1）。
