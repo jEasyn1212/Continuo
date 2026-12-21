@@ -5,6 +5,7 @@ use crate::v2::{
     git::control::{ls_tree, read_blobs},
 };
 use destination::Slot;
+use program::Program;
 
 // Read-only projections of the C1 anchor and C2 approval. Never deserialize
 // drafts, private keys or passphrases as part of plan preparation.
@@ -72,6 +73,7 @@ pub(super) struct Batch {
 }
 pub(super) struct Route {
     pub server: String,
+    program: Program,
     pub pointer: String,
     pub target: String,
     pub op: PlanOp,
@@ -171,12 +173,13 @@ impl Batch {
         let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         let head = staging.head()?.ok_or_else(pending)?;
         let url = staging.remote()?.ok_or_else(pending)?;
-        if head != anchor.commit
-            || anchor.remote != sha256_hex(url.as_bytes())
+        if anchor.remote != sha256_hex(url.as_bytes())
             || approval.remote != sha256_hex(format!("{url}\n").as_bytes())
-            || staging.worktree_head(&root)?.as_ref() != Some(&head)
         {
             return Err(pending());
+        }
+        if head != anchor.commit || staging.worktree_head(&root)?.as_ref() != Some(&head) {
+            return Err(Code::PlanChanged.err(WAIT));
         }
         let mut entries = BTreeMap::new();
         let git = Git::default();
@@ -196,7 +199,10 @@ impl Batch {
             }
         }
         let library = Library::open(&root)?;
-        let view = library.reviewed(&entries)?;
+        let paths = crate::format_v1::inventory(&root)?;
+        if paths.iter().any(|p| !entries.contains_key(p)) {
+            return Err(Code::PlanChanged.err(WAIT));
+        }
         let list: List = super::super::parse(&staging.show(&head, LIST)?.ok_or_else(pending)?)?;
         if entries.get(LIST).map(|e| &e.sha256) != Some(&approval.list)
             || list.generation != approval.generation
@@ -233,7 +239,7 @@ impl Batch {
             routes: vec![],
             staging,
             remote: anchor.remote,
-            inventory: BTreeMap::new(),
+            inventory: entries,
             head,
             generation: list.generation,
             backend: device.backend,
@@ -243,6 +249,7 @@ impl Batch {
             inputs: digest_json(&local)?,
             ciphers,
         };
+        let view = library.reviewed(&result.inventory)?;
         let selection = single::Selection::from_local(&cfg)?;
         let rules = single::Rules {
             options: Some(options),
@@ -334,7 +341,6 @@ impl Batch {
             }
         }
         view.recheck()?;
-        result.inventory = entries;
         result.recheck(env)?;
         Ok(result)
     }
@@ -382,6 +388,19 @@ impl Batch {
             return Err(pending());
         }
         let mut symbolic = m.clone();
+        let program = Program::bind(
+            env,
+            host,
+            &target.id,
+            &self.repo,
+            &self.inventory,
+            &mut symbolic,
+        )?;
+        let display = if m.transport == "stdio" {
+            format!("{} {}", symbolic.fields["command"], symbolic.fields["args"])
+        } else {
+            display
+        };
         let mut keys = vec![];
         for slot in &mut slots {
             if let Some(name) = host.variables.get(&(target.id.clone(), slot.id.clone())) {
@@ -413,7 +432,6 @@ impl Batch {
             .collect();
         let mut args = vec![
             "rev-list",
-            "-1",
             "--full-history",
             &self.head,
             "--",
@@ -423,7 +441,15 @@ impl Batch {
             LIST,
         ];
         args.extend(cipher_paths.iter().map(String::as_str));
-        let touch = Git::default().run(self.staging.dir(), &args, None)?;
+        let program_paths = program.history_paths();
+        args.extend(program_paths.iter().map(String::as_str));
+        // Hash the full set of relevant commits, independently of author
+        // dates and traversal order. A later revert adds to this set.
+        let history = Git::default().run(self.staging.dir(), &args, None)?;
+        let touch: BTreeSet<_> = std::str::from_utf8(&history)
+            .map_err(|_| pending())?
+            .lines()
+            .collect();
         let landing = digest_json(&(
             &target.id,
             &target.layout,
@@ -440,6 +466,7 @@ impl Batch {
         ))?;
         let fingerprint = digest_json(&(
             local_binding,
+            &program,
             landing,
             m,
             &final_entry.entry,
@@ -448,6 +475,7 @@ impl Batch {
             touch,
         ))?;
         Ok(Route {
+            program,
             target: target.id.clone(),
             server: m.id.clone(),
             pointer: pointer.clone(),
@@ -490,10 +518,22 @@ impl Batch {
     pub fn check_release(&self, env: &ServiceEnv) -> Result<()> {
         self.recheck(env)?;
         Library::open(&self.repo)?.reviewed(&self.inventory)?;
+        for route in &self.routes {
+            route.program.recheck(env)?;
+        }
         Ok(())
     }
-    pub fn materialize(&self, lock: &TxLock, route: &Route) -> Result<(FileChange, String)> {
-        let mut entry = route.entry.clone();
+    pub fn materialize(
+        &self,
+        lock: &TxLock,
+        route: &Route,
+        writes: &mut private::Writes,
+    ) -> Result<String> {
+        let mut op = private::Op(route.op.op.clone());
+        let FileOp::StructKey { value, .. } = &mut op.0 else {
+            return Err(pending());
+        };
+        let entry = value.insert(route.entry.clone());
         let mut expected = Vec::new();
         if route.slots.iter().any(|s| s.variable.is_none()) {
             let key = identity::load(lock, self.backend, &self.account, false)?;
@@ -512,21 +552,23 @@ impl Batch {
                 expected.push(sha256_hex(&secret));
                 slot.fill(
                     &route.codec,
-                    &mut entry,
+                    entry,
                     std::str::from_utf8(&secret).map_err(|_| pending())?,
                 )?;
             }
         }
-        if !mcp_codec::find_secret_handles(&entry).is_empty() {
+        if !mcp_codec::find_secret_handles(entry).is_empty() {
             return Err(pending());
         }
-        let mut op = route.op.op.clone();
-        let FileOp::StructKey { value, .. } = &mut op else {
-            return Err(pending());
-        };
-        *value = Some(entry);
-        let mut after = transforms::materialize(&op, route.before.as_ref())?;
-        let Some(NodeState::File { mode, content }) = &mut after else {
+        writes.0.changes.push(FileChange {
+            path: op.0.path().to_owned(),
+            before: route.before.clone(),
+            after: transforms::materialize(&op.0, route.before.as_ref())?,
+            fragments: vec![],
+        });
+        let change = writes.0.changes.last_mut().ok_or_else(pending)?;
+        let after = &mut change.after;
+        let Some(NodeState::File { mode, content }) = after else {
             return Err(pending());
         };
         *mode = 0o600;
@@ -553,7 +595,7 @@ impl Batch {
                 return Err(pending());
             }
         }
-        let digest = transforms::fragment_sha256(&op, after.as_ref())?;
+        let digest = transforms::fragment_sha256(&op.0, after.as_ref())?;
         let installed = digest_json(&digest)?;
         let mut fragments = route.owners.clone();
         fragments.retain(|f| f.locator.as_ref() != Some(&route.pointer));
@@ -563,14 +605,7 @@ impl Batch {
             readers: vec![route.target.clone()],
             sha256: digest,
         });
-        Ok((
-            FileChange {
-                path: op.path().to_owned(),
-                before: route.before.clone(),
-                after,
-                fragments,
-            },
-            installed,
-        ))
+        change.fragments = fragments;
+        Ok(installed)
     }
 }

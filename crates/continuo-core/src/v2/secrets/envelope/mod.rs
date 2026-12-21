@@ -58,9 +58,9 @@ fn open(data: &[u8], id: &dyn age::Identity, scrypt: bool) -> Result<Secret> {
         return Err(blocked());
     }
     let stream = dec.decrypt(std::iter::once(id)).map_err(|_| blocked())?;
-    let mut clear = Zeroizing::new(Vec::new());
+    let mut clear = Zeroizing::new(Vec::with_capacity(data.len().min(MAX) + 1));
     stream
-        .take(MAX as u64 + 1)
+        .take(data.len().min(MAX) as u64 + 1)
         .read_to_end(&mut clear)
         .map_err(|_| blocked())?;
     if clear.len() > MAX {
@@ -103,7 +103,12 @@ pub(super) fn create(input: &dyn LocalInput) -> Result<(String, Vec<u8>)> {
 }
 pub(super) fn recover(input: &dyn LocalInput, data: &[u8], expected: &str) -> Result<Identity> {
     let scrypt = age::scrypt::Identity::new(input.passphrase().map_err(|_| blocked())?);
-    let key = identity(&open(data, &scrypt, true)?)?;
+    check_wrapped(data)
+        .map_err(|_| crate::v2::contract::Code::Blocked.err("恢复私钥包装格式损坏"))?;
+    let key = identity(
+        &open(data, &scrypt, true)
+            .map_err(|_| crate::v2::contract::Code::Blocked.err("恢复口令或私钥包装验证失败"))?,
+    )?;
     if key.to_public().to_string() != expected {
         return Err(blocked());
     }

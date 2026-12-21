@@ -285,6 +285,7 @@ fn service_encrypts_every_byte_and_fresh_home_recovers_all_three_kinds() {
         .run("library.encrypt", json!({"kind":"skill","id":"paper"}))
         .unwrap();
     assert_eq!(first["notice"], encrypt::preview(true));
+    assert!(!folder.exists());
     assert!(git(
         &a.remote,
         &["log", "--format=%H", "main", "--", "skills/paper"]
@@ -314,6 +315,17 @@ fn service_encrypts_every_byte_and_fresh_home_recovers_all_three_kinds() {
     }
     assert_eq!(b.plaintext("secrets/paper.age"), VALUE.as_bytes());
     assert_eq!(b.plaintext("notes/paper.md.age"), NOTE.as_bytes());
+    assert!(a.pull().is_err());
+    a.run("device.confirm_recipient", json!({"generation":2}))
+        .unwrap();
+    a.pull().unwrap();
+    for path in [
+        "secrets/paper.age",
+        "notes/paper.md.age",
+        "skills/paper.tar.age",
+    ] {
+        assert_eq!(a.plaintext(path), b.plaintext(path));
+    }
     let dest = b.env().home().join("paper-copy");
     let vault = b.vault();
     let proof = approve(&vault.copy_binding("paper", &dest).unwrap());
@@ -417,7 +429,7 @@ fn interactive_secret_input_and_passphrase_reentry_precede_all_writes_to_git() {
         wrong: true,
         ..Default::default()
     });
-    let a = Device::new("paper", None, wrong);
+    let mut a = Device::new("paper", None, wrong);
     let before = a.head();
     for caller in [
         Caller::mcp(Policy::FULL),
@@ -440,10 +452,16 @@ fn interactive_secret_input_and_passphrase_reentry_precede_all_writes_to_git() {
     assert!(a
         .run("secret.set", json!({"id":"foo","value":VALUE}))
         .is_err());
-    assert!(a.run("recovery.create", json!({})).is_err());
+    assert_eq!(
+        a.run("recovery.create", json!({})).unwrap_err().code,
+        "blocked"
+    );
     assert_eq!(a.head(), before);
     assert!(!a.s.files(&before).unwrap().contains_key(WRAP));
     assert_eq!(fs::metadata(a.key()).unwrap().mode() & 0o777, 0o600);
+    a.input = Rc::new(Input::default());
+    a.create();
+    assert_ne!(a.head(), before);
 }
 #[test]
 fn refuses_hand_edits_and_skill_symlinks_without_writing() {
@@ -688,6 +706,14 @@ fn encrypted_package() -> Device {
     fs::write(dir.join("SKILL.md"), SKILL).unwrap();
     a.run("library.encrypt", json!({"id":"paper","kind":"skill"}))
         .unwrap();
+    assert!(!dir.exists());
+    // Keep an independently installed original for interruption / corruption tests.
+    let vault = a.vault();
+    let original = a.env().home().join("previous-copy");
+    let proof = approve(&vault.copy_binding("paper", &original).unwrap());
+    vault
+        .install_copy(&a.lock(), "paper", &original, &proof)
+        .unwrap();
     a
 }
 #[test]
@@ -711,7 +737,7 @@ fn interrupted_publication_preserves_the_original_and_blocks_install_until_recon
     assert!(!destination.exists());
     assert!(a.run("secret.set", json!({"id":"paper"})).is_err());
     assert_eq!(
-        fs::read_to_string(a.active.join("skills/paper/SKILL.md")).unwrap(),
+        fs::read_to_string(a.env().home().join("previous-copy/SKILL.md")).unwrap(),
         SKILL
     );
     fs::rename(offline, &a.remote).unwrap();
@@ -758,7 +784,7 @@ fn authenticated_but_damaged_tar_or_modified_ciphertext_never_installs() {
         assert!(!dest.exists());
         assert!(!a.env().home().join("escape").exists());
         assert_eq!(
-            fs::read_to_string(a.active.join("skills/paper/SKILL.md")).unwrap(),
+            fs::read_to_string(a.env().home().join("previous-copy/SKILL.md")).unwrap(),
             SKILL
         );
     }
@@ -854,4 +880,453 @@ fn first_run_fallback_binds_the_store_and_replaces_only_the_placeholder() {
     fs::remove_file(local).unwrap();
     a.create();
     assert!(a.text(LIST).contains(&public));
+}
+
+// Cross-review fixtures. All remotes and identities are temporary.
+#[derive(Clone, Default)]
+struct Record(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+impl LocalConfirmer for Record {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        self.0.lock().unwrap().extend(r.summary.clone());
+        Decision::Approve
+    }
+}
+impl Record {
+    fn caller(&self) -> Caller {
+        Caller::app(Policy::FULL, Box::new(self.clone()))
+    }
+    fn text(&self) -> String {
+        self.0.lock().unwrap().join("\n")
+    }
+}
+fn decrypts(key: &Identity, bytes: &[u8]) -> bool {
+    age::Decryptor::new(bytes)
+        .unwrap()
+        .decrypt(std::iter::once(key as &dyn age::Identity))
+        .is_ok()
+}
+
+#[test]
+fn review_sync_before_pairing_or_recovery_does_not_stick() {
+    let a = Device::source();
+    a.create();
+    let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    b.pull().unwrap();
+    assert_eq!(b.run("device.list", json!({})).unwrap()["paused"], false);
+    let req = b.run("device.request", json!({})).unwrap();
+    assert_eq!(req["pairing_code"].as_str().unwrap().len(), 39);
+    assert!(b
+        .run("device.confirm_recipient", json!({"generation":1}))
+        .is_err());
+    a.pull().unwrap();
+    a.run("device.approve", json!({"device":"second"})).unwrap();
+    assert!(b.pull().is_err());
+    let seen = Record::default();
+    b.as_caller(
+        &seen.caller(),
+        "device.confirm_recipient",
+        json!({"generation":2}),
+    )
+    .unwrap();
+    assert!(seen.text().contains("新增 second"));
+    b.pull().unwrap();
+    let c = Device::new("third", Some(&a.remote), a.input.clone());
+    c.pull().unwrap();
+    let seen = Record::default();
+    c.as_caller(&seen.caller(), "recovery.create", json!({}))
+        .unwrap();
+    assert!(seen.text().contains("4 个收件人"));
+    assert!(seen.text().contains("另一台可信设备"));
+    assert!(c.text(LIST).contains("third"));
+}
+
+#[test]
+fn review_legacy_nonmember_pause_is_cleared_after_fresh_fetch() {
+    let a = Device::source();
+    a.create();
+    let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    let state = b.env().paths().state().join("secrets/device.json");
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    private(&state, json!({"hold":b.head(),"drafts":{}}).to_string());
+    b.run("device.request", json!({})).unwrap();
+    assert_eq!(b.run("device.list", json!({})).unwrap()["paused"], false);
+}
+
+#[test]
+fn review_offline_third_device_never_encrypts_to_revoked_device() {
+    let a = Device::source();
+    a.create();
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    a.run("secret.publish", json!({})).unwrap();
+    let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    b.run("device.request", json!({})).unwrap();
+    a.pull().unwrap();
+    a.run("device.approve", json!({"device":"second"})).unwrap();
+    let c = Device::new("third", Some(&a.remote), Rc::new(Input::default()));
+    c.run("device.request", json!({})).unwrap();
+    a.pull().unwrap();
+    a.run("device.approve", json!({"device":"third"})).unwrap();
+    let gen = |d: &Device| -> u64 {
+        let t: toml::Table = toml::from_str(&d.text(LIST)).unwrap();
+        t["generation"].as_integer().unwrap() as u64
+    };
+    let _ = c.pull();
+    c.run("device.confirm_recipient", json!({"generation":gen(&a)}))
+        .unwrap();
+    c.pull().unwrap();
+    // C goes offline and edits a secret.
+    c.run("secret.set", json!({"id":"late"})).unwrap();
+    // A revokes B meanwhile.
+    a.run("device.revoke", json!({"device":"second"})).unwrap();
+    let g = gen(&a);
+    // C comes back: publication must pause until the new list is confirmed.
+    assert!(c.run("secret.publish", json!({})).is_err());
+    assert!(c.pull().is_err());
+    let seen = Record::default();
+    c.as_caller(
+        &seen.caller(),
+        "device.confirm_recipient",
+        json!({"generation":g}),
+    )
+    .unwrap();
+    assert!(seen.text().contains("移除 second"));
+    c.pull().unwrap();
+    c.run("secret.publish", json!({})).unwrap();
+    let bkey: Identity = fs::read_to_string(b.key()).unwrap().parse().unwrap();
+    let akey: Identity = fs::read_to_string(a.key()).unwrap().parse().unwrap();
+    let late = c.bytes("secrets/late.age");
+    assert!(
+        !decrypts(&bkey, &late),
+        "revoked device can read the new value"
+    );
+    assert!(decrypts(&akey, &late));
+    for p in c.s.files(&c.head()).unwrap().keys() {
+        if p.ends_with(".age") && p != WRAP {
+            assert!(
+                !decrypts(&bkey, &c.bytes(p)),
+                "{p} still readable by revoked device"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_forged_local_approval_blocks_confirmation_and_publication() {
+    let a = Device::source();
+    a.create();
+    let b = Device::new("other", Some(&a.remote), Rc::new(Input::default()));
+    // The extra device falsely attributes its own approval to this machine.
+    let mut list: toml::Table = toml::from_str(&b.text(LIST)).unwrap();
+    let evil = Identity::generate();
+    {
+        let devices = list["devices"].as_array_mut().unwrap();
+        devices.push(toml::Value::Table({
+            let mut t = toml::Table::new();
+            t.insert("id".into(), "first-laptop".into());
+            t.insert("public_key".into(), evil.to_public().to_string().into());
+            t.insert(
+                "joined_at".into(),
+                toml::Value::String("2026-12-21T00:00:00Z".into()),
+            );
+            t.insert("approved_by".into(), "first".into());
+            t
+        }));
+    }
+    list.insert("generation".into(), toml::Value::Integer(2));
+    let oid = edit(
+        &b.s,
+        &b.lock(),
+        &[(LIST, toml_edit::ser::to_string(&list).unwrap().into_bytes())],
+    );
+    raw_push(&b, &oid);
+    assert!(a.pull().is_err());
+    let seen = Record::default();
+    let error = a
+        .as_caller(
+            &seen.caller(),
+            "device.confirm_recipient",
+            json!({"generation":2}),
+        )
+        .unwrap_err();
+    assert!(error.message.contains("签发记录"));
+    assert!(seen.text().is_empty());
+    assert!(a.run("secret.set", json!({"id":"paper"})).is_err());
+    assert!(a.run("secret.publish", json!({})).is_err());
+    assert_eq!(git(&a.remote, &["rev-parse", "main"]), oid);
+    assert!(a.s.show(&a.head(), "secrets/paper.age").unwrap().is_none());
+}
+
+#[test]
+fn review_one_bad_ciphertext_blocks_whole_recovery() {
+    let a = Device::source();
+    a.create();
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    a.run("secret.publish", json!({})).unwrap();
+    let (m, p) = cli::parse(&["notes/paper.md".into()]).unwrap();
+    a.run(m, p).unwrap();
+    // A stray secret encrypted only to an unknown key, manifest updated consistently
+    // (e.g. a device that published with a key nobody else holds).
+    let stray = {
+        use std::io::Write;
+        let k = Identity::generate();
+        let mut w =
+            age::Encryptor::with_recipients(std::iter::once(&k.to_public() as &dyn age::Recipient))
+                .unwrap()
+                .wrap_output(vec![])
+                .unwrap();
+        w.write_all(b"x").unwrap();
+        w.finish().unwrap()
+    };
+    let t: toml::Table = toml::from_str(&a.text(LIST)).unwrap();
+    let g = t["generation"].as_integer().unwrap();
+    let mut mt: toml::Table = toml::from_str(&a.text(MANIFEST)).unwrap();
+    {
+        let files = mt.get_mut("files").unwrap().as_array_mut().unwrap();
+        let mut it = toml::Table::new();
+        it.insert("path".into(), "secrets/stray.age".into());
+        it.insert("generation".into(), toml::Value::Integer(g));
+        it.insert("sha256".into(), sha256_hex(&stray).into());
+        files.push(toml::Value::Table(it));
+    }
+    let manifest = toml_edit::ser::to_string(&mt).unwrap();
+    let oid = edit(
+        &a.s,
+        &a.lock(),
+        &[
+            ("secrets/stray.age", stray),
+            (MANIFEST, manifest.into_bytes()),
+        ],
+    );
+    raw_push(&a, &oid);
+    let b = Device::new("second", Some(&a.remote), a.input.clone());
+    let before = b.head();
+    let r = b.run("recovery.create", json!({}));
+    assert_eq!(b.head(), before);
+    assert!(r.unwrap_err().message.contains("secrets/stray.age"));
+}
+
+#[test]
+fn review_wrong_passphrase_then_correct_and_damaged_wrap() {
+    let a = Device::source();
+    a.create();
+    let input = Rc::new(Input::default());
+    input.phrase.replace(Some("wrong-words".to_owned().into()));
+    let b = Device::new("second", Some(&a.remote), input.clone());
+    let r = b.run("recovery.create", json!({}));
+    assert!(r.unwrap_err().message.contains("口令"));
+    input.phrase.replace(a.input.phrase.borrow().clone());
+    let r = b.run("recovery.create", json!({}));
+    assert!(r.is_ok());
+    // Damaged wrap: flip one byte / truncate.
+    let c0 = Device::source();
+    c0.create();
+    for mode in ["flip", "truncate"] {
+        let mut w = c0.bytes(WRAP);
+        if mode == "flip" {
+            let n = w.len() - 3;
+            w[n] ^= 1;
+        } else {
+            w.truncate(w.len() - 10);
+        }
+        let oid = edit(&c0.s, &c0.lock(), &[(WRAP, w)]);
+        raw_push(&c0, &oid);
+        let d = Device::new("fresh", Some(&c0.remote), c0.input.clone());
+        let before = d.head();
+        let r = d.run("recovery.create", json!({}));
+        assert!(r.is_err());
+        assert_eq!(d.head(), before);
+        assert_eq!(git(&c0.remote, &["rev-parse", "main"]), oid);
+        // restore for next round
+        let good = c0.s.show(&format!("{oid}~1"), WRAP).unwrap().unwrap();
+        let oid2 = edit(&c0.s, &c0.lock(), &[(WRAP, good)]);
+        raw_push(&c0, &oid2);
+    }
+}
+
+#[test]
+fn review_unmanifested_ciphertext_stops_before_revocation() {
+    let a = Device::source();
+    a.create();
+    let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    b.run("device.request", json!({})).unwrap();
+    a.pull().unwrap();
+    a.run("device.approve", json!({"device":"second"})).unwrap();
+    let _ = b.pull();
+    let t: toml::Table = toml::from_str(&a.text(LIST)).unwrap();
+    b.run(
+        "device.confirm_recipient",
+        json!({"generation": t["generation"].as_integer().unwrap()}),
+    )
+    .unwrap();
+    b.pull().unwrap();
+    let bkey: Identity = fs::read_to_string(b.key()).unwrap().parse().unwrap();
+    // Another tool/device commits a ciphertext without a manifest entry.
+    let extra = {
+        use std::io::Write;
+        let akey: Identity = fs::read_to_string(a.key()).unwrap().parse().unwrap();
+        let rs = [akey.to_public(), bkey.to_public()];
+        let mut w = age::Encryptor::with_recipients(rs.iter().map(|r| r as &dyn age::Recipient))
+            .unwrap()
+            .wrap_output(vec![])
+            .unwrap();
+        w.write_all(b"extra").unwrap();
+        w.finish().unwrap()
+    };
+    // Bypass Staging validation: a plain git client with push access.
+    let work = b.env().home().join("plain");
+    git(
+        b.env().home(),
+        &[
+            "clone",
+            "-q",
+            b.remote.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    fs::write(work.join("notes/extra.md.age"), &extra).unwrap();
+    git(&work, &["add", "notes/extra.md.age"]);
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=x",
+            "-c",
+            "user.email=x@x",
+            "commit",
+            "-qm",
+            "extra",
+        ],
+    );
+    git(&work, &["push", "-q", "origin", "HEAD:main"]);
+    assert_eq!(a.pull().unwrap_err().code, "scan_rejected");
+    assert!(a.run("device.revoke", json!({"device":"second"})).is_err());
+    assert!(a.s.show(&a.head(), "notes/extra.md.age").unwrap().is_none());
+}
+
+#[test]
+fn review_first_encrypt_removes_untracked_plaintext_from_active_tree() {
+    let a = Device::source();
+    a.create();
+    let path = a.active.join("notes/fresh.md");
+    fs::write(&path, NOTE).unwrap();
+    let seen = Record::default();
+    let result = a
+        .as_caller(
+            &seen.caller(),
+            "library.encrypt",
+            json!({"kind":"note","id":"fresh"}),
+        )
+        .unwrap();
+    assert!(seen.text().contains("删除本机明文 notes/fresh.md"));
+    assert!(result["notice"].as_str().unwrap().contains("删除"));
+    assert!(!path.exists());
+    assert!(!git(
+        &a.active,
+        &["status", "--porcelain", "--untracked-files=all"]
+    )
+    .contains("notes/fresh.md"));
+    assert!(git(
+        &a.remote,
+        &["log", "--format=%H", "main", "--", "notes/fresh.md"]
+    )
+    .is_empty());
+    assert_eq!(a.plaintext("notes/fresh.md.age"), NOTE.as_bytes());
+}
+
+#[test]
+fn publication_requires_network_and_admin_before_confirmation() {
+    let a = Device::source();
+    let policy = Policy {
+        write: true,
+        network: false,
+        admin: true,
+    };
+    struct Never;
+    impl LocalConfirmer for Never {
+        fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+            panic!("must check permissions before confirmation")
+        }
+    }
+    let caller = Caller::app(policy, Box::new(Never));
+    for (m, p) in [
+        ("library.encrypt", json!({"kind":"note","id":"paper"})),
+        ("secret.forget", json!({"id":"paper"})),
+        ("recovery.create", json!({})),
+    ] {
+        assert_eq!(
+            a.as_caller(&caller, m, p).unwrap_err().code,
+            "permission_denied"
+        );
+    }
+}
+
+#[test]
+fn confirmation_highlights_changed_device_and_recovery_keys_before_approval() {
+    let a = Device::source();
+    a.create();
+    let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    b.run("device.request", json!({})).unwrap();
+    a.pull().unwrap();
+    a.run("device.approve", json!({"device":"second"})).unwrap();
+    assert!(b.pull().is_err());
+    b.run("device.confirm_recipient", json!({"generation":2}))
+        .unwrap();
+    b.pull().unwrap();
+    let mut list: toml::Table = toml::from_str(&a.text(LIST)).unwrap();
+    list["generation"] = 3i64.into();
+    list["recovery"] = Identity::generate().to_public().to_string().into();
+    for d in list["devices"].as_array_mut().unwrap() {
+        if d["id"].as_str() == Some("first") {
+            d["public_key"] = Identity::generate().to_public().to_string().into();
+        }
+    }
+    let oid = edit(
+        &a.s,
+        &a.lock(),
+        &[(LIST, toml_edit::ser::to_string(&list).unwrap().into_bytes())],
+    );
+    raw_push(&a, &oid);
+    assert!(b.pull().is_err());
+    struct Decline(Record);
+    impl LocalConfirmer for Decline {
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            self.0.confirm(r);
+            Decision::Decline
+        }
+    }
+    let seen = Record::default();
+    let caller = Caller::app(Policy::FULL, Box::new(Decline(seen.clone())));
+    assert!(b
+        .as_caller(&caller, "device.confirm_recipient", json!({"generation":3}))
+        .is_err());
+    assert!(seen.text().contains("换钥 first"));
+    assert!(seen.text().contains("恢复公钥变更"));
+    assert_eq!(b.run("device.list", json!({})).unwrap()["paused"], true);
+}
+
+#[test]
+fn stale_draft_identifies_only_the_conflicting_id_and_keeps_both_drafts() {
+    let a = Device::source();
+    a.create();
+    let b = Device::new("second", Some(&a.remote), a.input.clone());
+    b.create();
+    assert!(a.pull().is_err());
+    a.run("device.confirm_recipient", json!({"generation":2}))
+        .unwrap();
+    a.pull().unwrap();
+    for id in ["paper", "spare"] {
+        a.run("secret.set", json!({"id":id})).unwrap();
+    }
+    b.run("secret.set", json!({"id":"paper"})).unwrap();
+    b.run("secret.publish", json!({})).unwrap();
+    a.pull().unwrap();
+    let before = a.head();
+    let error = a.run("secret.publish", json!({})).unwrap_err();
+    assert!(error.message.contains("paper"));
+    assert!(!error.message.contains("spare"));
+    assert_eq!(
+        a.run("secret.list", json!({})).unwrap()["drafts"],
+        json!(["paper", "spare"])
+    );
+    assert_eq!(a.head(), before);
 }

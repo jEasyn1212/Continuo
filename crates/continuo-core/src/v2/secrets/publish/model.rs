@@ -72,8 +72,8 @@ impl Pending {
         {
             return Err(invalid());
         }
-        let hash = digest_json(&(repo_id, self.request_id, &self.public_key))?.to_uppercase();
-        Ok(format!("{}-{}", &hash[..4], &hash[4..8]))
+        let hash = digest_json(&(repo_id, self.request_id, &self.public_key))?;
+        Ok(review::grouped(&hash))
     }
 }
 
@@ -115,4 +115,26 @@ pub(super) fn utc() -> Result<String> {
 #[cfg(not(unix))]
 pub(super) fn utc() -> Result<String> {
     Err(blocked())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pairing_code_binds_repo_request_and_key_with_128_bits() {
+        let mut pending = Pending {
+            request_id: uuid::Uuid::new_v4(),
+            public_key: Identity::generate().to_public().to_string(),
+        };
+        let code = pending.code("first").unwrap();
+        assert_eq!(code.split('-').count(), 8);
+        assert_eq!(code.replace('-', "").len(), 32);
+        assert_ne!(pending.code("second").unwrap(), code);
+        let original = pending.request_id;
+        pending.request_id = uuid::Uuid::new_v4();
+        assert_ne!(pending.code("first").unwrap(), code);
+        pending.request_id = original;
+        pending.public_key = Identity::generate().to_public().to_string();
+        assert_ne!(pending.code("first").unwrap(), code);
+    }
 }

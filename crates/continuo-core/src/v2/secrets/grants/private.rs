@@ -1,0 +1,46 @@
+//! Wipe host-owned temporaries on every exit, including validation errors.
+//! A3 owns its own journal, backups and baselines.
+use super::*;
+use zeroize::Zeroize;
+
+fn wipe(node: &mut Option<NodeState>) {
+    if let Some(NodeState::File { content, .. }) = node {
+        content.zeroize();
+    }
+}
+fn wipe_json(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe_json),
+        Value::Object(map) => map.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+impl Drop for Route {
+    fn drop(&mut self) {
+        wipe(&mut self.before);
+    }
+}
+
+pub(super) struct Op(pub FileOp);
+impl Drop for Op {
+    fn drop(&mut self) {
+        if let FileOp::StructKey {
+            value: Some(value), ..
+        } = &mut self.0
+        {
+            wipe_json(value);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Writes(pub Changeset);
+impl Drop for Writes {
+    fn drop(&mut self) {
+        for change in &mut self.0.changes {
+            wipe(&mut change.before);
+            wipe(&mut change.after);
+        }
+    }
+}
