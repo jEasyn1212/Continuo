@@ -302,7 +302,16 @@ impl Vault<'_> {
         if let Err(e) = pushed {
             // No automatic retry. If the outcome cannot be determined, the
             // durable intent keeps install and all other publications paused.
-            let _ = self.reconcile(lock);
+            if let Err(reconciled) = self.reconcile(lock) {
+                // A lost push response can still lead to a verified publication.
+                if reconciled
+                    .details
+                    .as_ref()
+                    .is_some_and(|d| d["published"] == true)
+                {
+                    return Err(reconciled);
+                }
+            }
             return Err(e);
         }
         self.complete(lock, &oid)?;
@@ -332,21 +341,26 @@ impl Vault<'_> {
         }
         Ok(())
     }
+    fn finish_cleanup(&self, lock: &TxLock, intent: &encrypt::Cleanup) -> Result<bool> {
+        let root = &self.repo.repo;
+        let Some(active) = self.s.worktree_head(root)? else {
+            return Ok(false);
+        };
+        if encrypt::Cleanup::checkout(root, &active)? != intent.checkout {
+            return Ok(false);
+        }
+        intent.finish(lock, root)
+    }
+
     fn complete(&mut self, lock: &TxLock, oid: &str) -> Result<()> {
         self.verify_child(oid)?;
-        let cleaned = match self.state.pending.as_ref().and_then(|p| p.cleanup.as_ref()) {
-            Some(intent) => {
-                let root = &self.repo.repo;
-                let active = self.s.worktree_head(root)?;
-                let checkout = active
-                    .as_deref()
-                    .map(|id| encrypt::Cleanup::checkout(root, id))
-                    .transpose()?;
-                checkout.as_ref() == Some(&intent.checkout) && intent.finish(lock, root)?
-            }
-            None => true,
-        };
         let pending = self.state.pending.take().ok_or_else(blocked)?;
+        // Publication is proven. Persist its outcome even when the local
+        // original cannot be removed, so replay won't retry a failed cleanup.
+        let cleaned = pending
+            .cleanup
+            .as_ref()
+            .map_or(Ok(true), |intent| self.finish_cleanup(lock, intent));
         if let Some(key) = pending.public {
             self.remember(oid, &key, pending.approved_id.as_deref())?;
         }
@@ -354,10 +368,27 @@ impl Vault<'_> {
             self.state.drafts.clear();
         }
         self.save(lock)?;
-        if !cleaned {
-            return Err(Code::ExternalChange.err("密文已发布，原文件已变化，保留本机明文待核对"));
+        match cleaned {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Code::ExternalChange
+                .err("密文已发布，原文件已变化，保留本机明文待核对")
+                .details(json!({"published":true}))),
+            // Lower-level diagnostics may include native paths or file names.
+            Err(e) => {
+                let reason = match e.code.as_str() {
+                    "blocked" | "out_of_scope" | "legacy_path_refused" => "本机文件保护检查未通过",
+                    "invalid_format_v1" => "文件名或文件类型不符合要求",
+                    "io_error" => "本机文件读写失败",
+                    _ => "本机明文清理失败",
+                };
+                Err(Code::ExternalChange
+                    .err(format!(
+                        "密文已发布，{reason}（{}），请核对本机明文",
+                        e.code
+                    ))
+                    .details(json!({"published":true,"cleanup_error":e.code})))
+            }
         }
-        Ok(())
     }
 
     /// C3 can repeat this after a dropped push response. Only the precise

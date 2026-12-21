@@ -38,6 +38,7 @@ impl Program {
         target: &str,
         repo: &Path,
         entries: &BTreeMap<String, RepoEntry>,
+        supports_cwd: bool,
         m: &mut ResolvedMcp,
     ) -> Result<Self> {
         let mut program = Self::default();
@@ -50,6 +51,11 @@ impl Program {
             .and_then(Value::as_str)
             .map(|p| repo.join(p))
             .unwrap_or_else(|| repo.to_owned());
+        // Pin the same directory used below in the host-only native entry.
+        // Relative paths would otherwise depend on the agent's launch directory.
+        if supports_cwd {
+            m.fields["cwd"] = Value::String(cwd.to_str().ok_or_else(pending)?.into());
+        }
         let command = m.fields["command"].as_str().ok_or_else(pending)?;
         let mapped = host.programs.get(&(target.to_owned(), command.to_owned()));
         let path = if command.contains('/') {
