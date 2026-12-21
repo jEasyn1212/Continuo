@@ -1,6 +1,6 @@
 import http from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { connectCore } from "./mcp-client.mjs";
@@ -15,8 +15,9 @@ const types = {
   ".png": "image/png",
   ".ico": "image/x-icon",
 };
+const API_VERSION = "2";
 function failure(code, message) {
-  return { api_version: "1", ok: false, error: { code, message } };
+  return { api_version: API_VERSION, ok: false, error: { code, message } };
 }
 function json(response, status, value) {
   response.writeHead(status, {
@@ -40,6 +41,15 @@ async function body(request) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+/**
+ * Local Web for Continuo v2. Listens on 127.0.0.1 only and spawns `continuo mcp --client web`,
+ * so every request is one `Service::call` from a Web caller that can never confirm.
+ * - A one-time launch token (printed in the URL fragment, never sent in a log or a
+ *   response) is exchanged once for a session token at POST /api/session.
+ * - Every request must carry the exact Host, and a matching Origin when a browser sends one.
+ * - No CORS: preflights and cross-origin requests are refused, and no Access-Control header is
+ *   ever sent.
+ */
 export async function startWebServer(options = {}) {
   const assets = await realpath(
     options.assets ?? path.join(root, "apps/desktop/dist"),
@@ -49,9 +59,17 @@ export async function startWebServer(options = {}) {
     binary: options.binary ?? path.join(root, "target/debug/continuo"),
     ...options,
   });
-  let token = randomBytes(32).toString("hex");
-  let expectedToken = Buffer.from(`Bearer ${token}`);
+  const launch = randomBytes(32).toString("hex");
+  const launchBytes = Buffer.from(launch);
+  let launched = false;
+  let expectedToken = null;
   let authority;
+  const permissions = {
+    writes: !!options.writes,
+    network: !!options.network,
+    admin: !!options.admin,
+    sync: !!options.network,
+  };
   const server = http.createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -74,6 +92,14 @@ export async function startWebServer(options = {}) {
           failure("origin_denied", "Use the local URL printed by Continuo"),
         );
       }
+      if (request.method === "OPTIONS") {
+        request.resume();
+        return json(
+          response,
+          405,
+          failure("invalid_request", "Cross-origin requests are not allowed"),
+        );
+      }
       const url = new URL(request.url, `http://${authority}`);
       if (url.pathname.startsWith("/api/")) {
         if (request.headers["x-continuo-client"] !== "web-v1") {
@@ -84,27 +110,36 @@ export async function startWebServer(options = {}) {
             failure("client_required", "Open the local Continuo Web interface"),
           );
         }
-        if (url.pathname === "/api/bootstrap" && request.method === "GET") {
-          await core.health();
-          const state = await core.control("status");
-          if (!state.ok) return json(response, 503, state);
+        if (url.pathname === "/api/session" && request.method === "POST") {
+          const input = await jsonInput(request, response);
+          if (input === undefined) return;
+          if (
+            launched ||
+            !input ||
+            Object.keys(input).some((k) => k !== "launch") ||
+            !matchesToken(input.launch, launchBytes)
+          )
+            return json(
+              response,
+              403,
+              failure(
+                "launch_refused",
+                "This launch link was already used or is not valid. Restart Continuo Web for a new one.",
+              ),
+            );
+          launched = true;
+          const token = randomBytes(32).toString("hex");
+          expectedToken = Buffer.from(`Bearer ${token}`);
           return json(response, 200, {
-            api_version: "1",
+            api_version: API_VERSION,
             ok: true,
-            data: {
-              token,
-              mode: "web",
-              server: core.info.serverInfo,
-              tools: core.tools,
-              execution: state.data.execution,
-              compatible: state.data.compatible,
-              version: state.data.version,
-              control_writable: state.data.control_writable,
-              permissions: state.data.permissions,
-            },
+            data: { token },
           });
         }
-        if (!matchesToken(request.headers.authorization, expectedToken)) {
+        if (
+          !expectedToken ||
+          !matchesToken(request.headers.authorization, expectedToken)
+        ) {
           request.resume();
           return json(
             response,
@@ -112,10 +147,20 @@ export async function startWebServer(options = {}) {
             failure("web_unauthorized", "Reconnect to the local Web service"),
           );
         }
-        if (
-          !["/api/call", "/api/connection"].includes(url.pathname) ||
-          request.method !== "POST"
-        ) {
+        if (url.pathname === "/api/info" && request.method === "GET") {
+          await core.health();
+          return json(response, 200, {
+            api_version: API_VERSION,
+            ok: true,
+            data: {
+              mode: "web",
+              server: core.info.serverInfo,
+              tools: core.tools,
+              permissions,
+            },
+          });
+        }
+        if (url.pathname !== "/api/call" || request.method !== "POST") {
           request.resume();
           return json(
             response,
@@ -123,76 +168,34 @@ export async function startWebServer(options = {}) {
             failure("invalid_request", "Use POST /api/call"),
           );
         }
-        if (
-          request.headers["content-type"]?.split(";")[0] !== "application/json"
-        ) {
-          request.resume();
-          return json(
-            response,
-            415,
-            failure("invalid_request", "JSON input is required"),
-          );
-        }
-        if (Number(request.headers["content-length"] ?? 0) > limit) {
-          request.resume();
-          return json(
-            response,
-            413,
-            failure("input_too_large", "Input exceeds 1 MiB"),
-          );
-        }
-        let input;
-        try {
-          input = await body(request);
-        } catch (error) {
-          return json(
-            response,
-            error.message === "input_too_large" ? 413 : 400,
-            failure("invalid_request", "Invalid or oversized JSON input"),
-          );
-        }
-        if (url.pathname === "/api/connection") {
-          if (
-            !input ||
-            typeof input.action !== "string" ||
-            !input.params ||
-            typeof input.params !== "object" ||
-            Array.isArray(input.params) ||
-            Object.keys(input).some((k) => !["action", "params"].includes(k))
-          )
-            return json(
-              response,
-              400,
-              failure("invalid_request", "Expected {action, params}"),
-            );
-          const result = await core.control(input.action, input.params);
-          if (result.ok && ["select", "reconnect"].includes(input.action)) {
-            token = randomBytes(32).toString("hex");
-            expectedToken = Buffer.from(`Bearer ${token}`);
-          }
-          return json(response, 200, result);
-        }
+        const input = await jsonInput(request, response);
+        if (input === undefined) return;
         if (
           !input ||
           typeof input.method !== "string" ||
-          !/^[a-z]+\.[a-z_]+$/.test(input.method) ||
+          !/^[a-z0-9]+\.[a-z0-9_]+$/.test(input.method) ||
           !input.params ||
           typeof input.params !== "object" ||
           Array.isArray(input.params) ||
-          Object.keys(input).some(
-            (key) => !["method", "params", "epoch"].includes(key),
-          )
+          Object.keys(input).some((key) => !["method", "params"].includes(key))
         )
           return json(
             response,
             400,
             failure("invalid_request", "Expected {method, params}"),
           );
-        return json(
-          response,
-          200,
-          await core.call(input.method, input.params, input.epoch),
+        // A browser that goes away cancels its call; nothing is committed after that.
+        const abort = new AbortController();
+        response.on("close", () => {
+          if (!response.writableFinished) abort.abort();
+        });
+        const result = await core.call(
+          input.method,
+          input.params,
+          abort.signal,
         );
+        if (result === undefined) return response.destroy();
+        return json(response, 200, result);
       }
       if (!["GET", "HEAD"].includes(request.method)) {
         request.resume();
@@ -256,6 +259,8 @@ export async function startWebServer(options = {}) {
   authority = `127.0.0.1:${server.address().port}`;
   return {
     url: `http://${authority}`,
+    /** Open once; the fragment never reaches the server or its logs. */
+    launchUrl: `http://${authority}/#launch=${launch}`,
     async close() {
       server.closeAllConnections();
       await Promise.all([
@@ -266,12 +271,36 @@ export async function startWebServer(options = {}) {
   };
 }
 
+/** The JSON body, or `undefined` after answering an invalid one. */
+async function jsonInput(request, response) {
+  if (request.headers["content-type"]?.split(";")[0] !== "application/json") {
+    request.resume();
+    json(response, 415, failure("invalid_request", "JSON input is required"));
+    return undefined;
+  }
+  if (Number(request.headers["content-length"] ?? 0) > limit) {
+    request.resume();
+    json(response, 413, failure("input_too_large", "Input exceeds 1 MiB"));
+    return undefined;
+  }
+  try {
+    return await body(request);
+  } catch (error) {
+    json(
+      response,
+      error.message === "input_too_large" ? 413 : 400,
+      failure("invalid_request", "Invalid or oversized JSON input"),
+    );
+    return undefined;
+  }
+}
+
 async function main() {
   const options = {};
   const args = process.argv.slice(2);
   if (args.includes("--help")) {
     console.log(
-      "Continuo local Web\nnode web/server.mjs [--data-dir PATH] [--binary PATH] [--assets PATH] [--port 1421]\n  [--allow-writes] [--allow-admin] [--allow-sync] [--allow-mcp-probes] [--allow-managed-processes]\nDefault: read-only, loopback only. Build the CLI and renderer first.",
+      "Continuo local Web\nnode web/server.mjs [--binary PATH] [--assets PATH] [--port 1421]\n  [--allow-writes] [--allow-network] [--allow-admin]\nDefault: read-only, loopback only. Changes that need confirmation are confirmed in the\nContinuo App or an interactive terminal, never in the browser. Build the CLI and renderer first.",
     );
     return;
   }
@@ -279,13 +308,11 @@ async function main() {
     const flag = args.shift();
     const bools = {
       "--allow-writes": "writes",
-      "--allow-sync": "sync",
+      "--allow-network": "network",
       "--allow-admin": "admin",
-      "--allow-mcp-probes": "probes",
-      "--allow-managed-processes": "processes",
     };
     const values = {
-      "--data-dir": "dataDir",
+      "--home": "home",
       "--binary": "binary",
       "--assets": "assets",
       "--port": "port",
@@ -294,6 +321,12 @@ async function main() {
     else if (values[flag] && args[0] && !args[0].startsWith("--"))
       options[values[flag]] = args.shift();
     else throw new Error("Unknown or incomplete option; use --help");
+  }
+  if (options.home !== undefined) {
+    // An isolated HOME (demos, tests): the core reads and writes nothing outside it.
+    options.home = path.resolve(options.home);
+    await mkdir(options.home, { recursive: true, mode: 0o700 });
+    options.env = { ...process.env, HOME: options.home };
   }
   if (options.port !== undefined) {
     options.port = Number(options.port);
@@ -306,7 +339,7 @@ async function main() {
   }
   const instance = await startWebServer(options);
   console.log(
-    `Continuo Web: ${instance.url}\nLocal only. Writes: ${!!options.writes}; admin: ${!!options.admin}; sync: ${!!options.sync}.\nKeep this process running. Ctrl+C to stop.`,
+    `Continuo Web (open once): ${instance.launchUrl}\nLocal only. Writes: ${!!options.writes}; network: ${!!options.network}; admin: ${!!options.admin}.\nKeep this process running. Ctrl+C to stop.`,
   );
   let closing = false;
   const stop = async () => {
@@ -324,7 +357,7 @@ if (
 )
   main().catch(() => {
     console.error(
-      "Web startup failed. Build the CLI/UI, check the chosen data directory, options and port. Use --help.",
+      "Web startup failed. Build the CLI/UI, check the options and port. Use --help.",
     );
     process.exitCode = 1;
   });

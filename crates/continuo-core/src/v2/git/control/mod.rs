@@ -211,6 +211,14 @@ impl Git {
         let mut stderr = Pipe::new(process.child.stderr.take().map(Into::into), false)?;
         let deadline = Instant::now() + self.timeout;
         loop {
+            // A cancelled call (D1, review 17) stops here; dropping `process` ends the whole
+            // process group, like a timeout. `commit` runs uncancellable, so this never cuts a
+            // transaction in half.
+            if crate::v2::contract::cancel::cancelled() {
+                return Err(Code::Cancelled
+                    .err(format!("git {} was cancelled", subcommand(args)))
+                    .details(json!({"command": subcommand(args)})));
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(Code::GitFailed

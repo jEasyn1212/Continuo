@@ -1,32 +1,23 @@
 import { spawn } from "node:child_process";
 
-// Transport only: every operation goes through the same MCP/service authorization.
-export async function connectCore({
-  binary,
-  dataDir,
-  writes,
-  sync,
-  admin,
-  probes,
-  processes,
-}) {
-  if ((sync || admin) && !writes)
-    throw new Error("--allow-sync and --allow-admin require --allow-writes");
-  if (probes && (!writes || !admin))
-    throw new Error(
-      "--allow-mcp-probes requires --allow-writes and --allow-admin",
-    );
-  if (processes && (!writes || !admin))
-    throw new Error(
-      "--allow-managed-processes requires --allow-writes and --allow-admin",
-    );
-  const args = dataDir ? ["--data-dir", dataDir, "bridge"] : ["bridge"];
+const API_VERSION = "2";
+const TIMEOUT = 120_000;
+
+/**
+ * Transport only: spawns `continuo mcp --client web`, so every operation goes through the
+ * same `Service::call` and authorization as MCP, as a Web caller that can never confirm.
+ * A call whose browser request went away, or that timed out, is cancelled with
+ * `notifications/cancelled`; the core stops it before anything is committed.
+ */
+export async function connectCore({ binary, writes, network, admin, env }) {
+  const args = ["mcp", "--client", "web"];
   if (writes) args.push("--allow-writes");
-  if (sync) args.push("--allow-sync");
+  if (network) args.push("--allow-network");
   if (admin) args.push("--allow-admin");
-  if (probes) args.push("--allow-mcp-probes");
-  if (processes) args.push("--allow-managed-processes");
-  const child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(binary, args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    ...(env ? { env } : {}),
+  });
   let nextId = 0,
     buffer = "",
     dead = false;
@@ -37,9 +28,7 @@ export async function connectCore({
     for (const { reject, timer } of pending.values()) {
       clearTimeout(timer);
       reject(
-        new Error(
-          "Local core stopped or timed out. Refresh before retrying a mutation.",
-        ),
+        new Error("Local core stopped. Refresh before retrying a mutation."),
       );
     }
     pending.clear();
@@ -71,73 +60,76 @@ export async function connectCore({
       else request.resolve(message.result);
     }
   });
-  function request(method, params = {}) {
+  function write(message) {
+    child.stdin.write(JSON.stringify(message) + "\n");
+  }
+  /** Resolves with the result, or with `undefined` once the request was cancelled. */
+  function request(method, params = {}, signal) {
     if (dead) return Promise.reject(new Error("Local core is unavailable"));
     if (pending.size >= 64)
       return Promise.reject(new Error("Local core is busy"));
     const id = ++nextId;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(fail, 120_000);
+      const cancel = () => {
+        if (!pending.has(id)) return;
+        clearTimeout(pending.get(id).timer);
+        pending.delete(id);
+        if (!dead)
+          write({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: id, reason: "client went away" },
+          });
+        resolve(undefined);
+      };
+      const timer = setTimeout(cancel, TIMEOUT);
       pending.set(id, { resolve, reject, timer });
-      child.stdin.write(
-        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
-      );
+      if (signal) {
+        if (signal.aborted) return cancel();
+        signal.addEventListener("abort", cancel, { once: true });
+      }
+      write({ jsonrpc: "2.0", id, method, params });
     });
   }
   try {
     const info = await request("initialize", {
       protocolVersion: "2025-11-25",
       capabilities: {},
-      clientInfo: { name: "continuo-local-web", version: "1" },
+      clientInfo: { name: "continuo-local-web", version: "2" },
     });
-    child.stdin.write(
-      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) +
-        "\n",
-    );
-    let { tools } = await request("tools/list");
-    let enabled = new Set(tools.map((tool) => tool.name));
-    const client = {
+    write({ jsonrpc: "2.0", method: "notifications/initialized" });
+    const { tools } = await request("tools/list");
+    const enabled = new Set(tools.map((tool) => tool.name));
+    return {
       info,
       tools,
       health: () => request("ping"),
-      async control(action, params = {}) {
-        const result = await request("tools/call", {
-          name: "continuo_connection_control",
-          arguments: { action, params },
-        });
-        const envelope = result.structuredContent;
-        if (!envelope || typeof envelope.ok !== "boolean")
-          throw new Error("Invalid connection control response");
-        if (envelope.ok && ["select", "reconnect"].includes(action)) {
-          const catalog = await request("tools/list");
-          tools = catalog.tools;
-          enabled = new Set(tools.map((t) => t.name));
-          client.tools = tools;
-        }
-        return envelope;
-      },
-      async call(method, params, epoch) {
+      /** The envelope of one operation, or `undefined` when it was cancelled. */
+      async call(method, params, signal) {
         const name = `continuo_${method.replaceAll(".", "_")}`;
         if (!enabled.has(name))
           return {
-            api_version: "1",
+            api_version: API_VERSION,
             ok: false,
             error: {
               code: "permission_denied",
               message: "Operation is not enabled for this Web instance",
             },
           };
-        const result = await request("tools/call", {
-          name,
-          arguments: params,
-          ...(epoch ? { _meta: { execution_epoch: epoch } } : {}),
-        });
+        const result = await request(
+          "tools/call",
+          { name, arguments: params },
+          signal,
+        );
+        if (result === undefined) return undefined;
+        const envelope = result.structuredContent;
         if (
-          !result.structuredContent ||
-          typeof result.structuredContent.ok !== "boolean"
+          !envelope ||
+          envelope.api_version !== API_VERSION ||
+          typeof envelope.ok !== "boolean"
         )
           throw new Error("Core returned an invalid response");
-        return result.structuredContent;
+        return envelope;
       },
       async close() {
         fail();
@@ -154,7 +146,6 @@ export async function connectCore({
         });
       },
     };
-    return client;
   } catch (error) {
     fail();
     throw error;

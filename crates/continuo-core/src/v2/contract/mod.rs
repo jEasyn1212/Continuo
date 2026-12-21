@@ -21,6 +21,7 @@ pub mod view;
 pub use adapter::{
     Adapter, AdapterInfo, Capabilities, Capability, HostEnv, Instance, InstanceScope, Resource,
 };
+pub use age::secrecy::{ExposeSecret, SecretString};
 pub use caller::{
     ApprovedBinding, Caller, Decision, LocalConfirmer, LocalInput, Origin, Policy, Secret,
 };

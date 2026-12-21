@@ -132,19 +132,12 @@ pub struct Candidate {
     pub selectable: bool,
 }
 
-/// Kept local to B7 until D1 extends contract::SkipReason.
-#[derive(Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Omitted {
-    Managed,
-    Existing,
-    Native(SkipReason),
-}
-
 #[derive(Debug, Serialize)]
 pub struct Skip {
     pub path: PathBuf,
-    pub reason: Omitted,
+    /// D1 extended `contract::SkipReason` with `managed` and `existing`, replacing B7's local
+    /// `Omitted` and A4's `unsupported` plus detail.
+    pub reason: SkipReason,
 }
 
 #[derive(Debug, Serialize)]

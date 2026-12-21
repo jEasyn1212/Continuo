@@ -1,37 +1,52 @@
-//! `continuo-v2`: the batch-1 command line (A6). Every command is one catalog operation sent
-//! through `Service::call`; the response envelope is printed as one JSON line on stdout and any
-//! error exits non-zero. Diagnostics go to stderr and carry only fixed messages and codes.
+//! `continuo`: the formal command line (A6's `continuo-v2`, merged into the formal command by
+//! D1). Every command is one catalog operation sent through `Service::call`; the response
+//! envelope is printed as one JSON line on stdout and any error exits non-zero. Diagnostics go
+//! to stderr and carry only fixed messages and codes. `continuo mcp` serves the same
+//! operations over MCP (`mcp.rs`).
 //!
-//! With a terminal on stdin the caller is `Caller::cli_interactive` and a high-risk plan is
-//! confirmed at the terminal; otherwise it is `Caller::cli_batch`, which can never confirm and
-//! only receives `needs_local_confirmation` with the binding to review. No flag or parameter
-//! can stand in for that confirmation.
+//! On a controlling terminal in the foreground (`terminal.rs`) the caller is
+//! `Caller::cli_interactive` and a plan that needs confirmation is confirmed there, with
+//! secret values and passphrases typed with echo off. Otherwise it is `Caller::cli_batch`,
+//! which can never confirm and only receives `needs_local_confirmation` with the binding to
+//! review. No flag or parameter can stand in for that confirmation.
+pub mod encrypt;
+pub mod mcp;
+mod terminal;
+
 use continuo_core::{
     v2::{
-        contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
+        contract::{Caller, LegacyDirs, Policy},
         service::{envelope, Service, ServiceEnv},
     },
     Error, Result,
 };
 use serde_json::{json, Map, Value};
 use std::{
-    io::{BufRead, IsTerminal, Write},
+    io::{Read, Write},
     path::PathBuf,
 };
 
 const USAGE: &str = "\
-continuo-v2 init --repo PATH --device ID [--remote PATH]
-continuo-v2 scan [--root PATH]...
-continuo-v2 import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
-continuo-v2 plan [--target ID]
-continuo-v2 apply [--target ID] [--plan SHA256]
-continuo-v2 rollback [--target ID] [--receipt ID]
-continuo-v2 sync
-continuo-v2 describe | version
+continuo init --repo PATH --device ID [--remote PATH]
+continuo scan [--root PATH]...
+continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
+continuo plan [--target ID]
+continuo apply [--target ID] [--plan SHA256]
+continuo rollback [--target ID] [--receipt ID]
+continuo status
+continuo reclaim --target ID --path PATH --action reclaim|restore|unmanage [--locator TEXT]
+continuo compose [--target ID]
+continuo layout list | preview --layout ID | select --layout ID --plan SHA256
+continuo encrypt notes/ID.md | skills/ID
+continuo sync
+continuo describe | version
+continuo call METHOD [--input FILE|-]
+continuo mcp [--allow-writes] [--allow-network] [--allow-admin] [--client mcp|web]
 
 Output is one JSON envelope per call. Any error exits non-zero (2 for usage errors).
-With a terminal on stdin, high-risk plans are confirmed at the prompt; without one,
-they return needs_local_confirmation and nothing is changed.";
+On a controlling terminal in the foreground, changes that need your confirmation are
+confirmed at the prompt; otherwise they return needs_local_confirmation and nothing is
+changed. MCP is read-only unless each capability is allowed; it can never confirm.";
 
 /// One parsed command: the catalog method and its parameters.
 #[derive(Debug, PartialEq)]
@@ -164,9 +179,59 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[],
             )?,
         ),
+        "status" => ("local.status", flags(rest, none, &[])?),
+        "reclaim" => {
+            let parsed = flags(
+                rest,
+                &[
+                    ("--target", "target", false),
+                    ("--path", "path", false),
+                    ("--locator", "locator", false),
+                    ("--action", "action", false),
+                ],
+                &[],
+            )?;
+            require(&parsed.0, &["target", "path", "action"])?;
+            ("local.reclaim", parsed)
+        }
+        "compose" => (
+            "compose.preview",
+            flags(rest, &[("--target", "target", false)], &[])?,
+        ),
+        "layout" => {
+            let (sub, rest) = rest
+                .split_first()
+                .ok_or_else(|| usage("layout needs list, preview or select"))?;
+            match sub.as_str() {
+                "list" => ("layout.list", flags(rest, none, &[])?),
+                "preview" => {
+                    let parsed = flags(rest, &[("--layout", "layout", false)], &[])?;
+                    require(&parsed.0, &["layout"])?;
+                    ("layout.preview_switch", parsed)
+                }
+                "select" => {
+                    let parsed = flags(
+                        rest,
+                        &[("--layout", "layout", false), ("--plan", "plan", false)],
+                        &[],
+                    )?;
+                    require(&parsed.0, &["layout", "plan"])?;
+                    ("layout.select", parsed)
+                }
+                _ => return Err(usage("layout needs list, preview or select")),
+            }
+        }
+        "encrypt" => {
+            let (method, params) = encrypt::parse(rest)?;
+            let Value::Object(params) = params else {
+                return Err(usage("invalid encrypt arguments"));
+            };
+            (method, (params, Vec::new()))
+        }
         "sync" => ("sync.run", flags(rest, none, &[])?),
         "describe" => ("system.describe", flags(rest, none, &[])?),
         "version" => ("system.version", flags(rest, none, &[])?),
+        "call" => return call_command(rest),
         _ => return Err(usage("unknown command; see --help")),
     };
     debug_assert!(switches.is_empty());
@@ -176,63 +241,83 @@ pub fn parse(args: &[String]) -> Result<Command> {
     })
 }
 
-/// Confirms at the terminal on stdin. Shows the redacted summary, effects and binding.
-struct Terminal;
-
-impl LocalConfirmer for Terminal {
-    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
-        let mut err = std::io::stderr().lock();
-        let _ = writeln!(
-            err,
-            "continuo-v2: {} needs your confirmation",
-            request.method
-        );
-        for line in &request.summary {
-            let _ = writeln!(err, "  {line}");
+/// `call METHOD [--input FILE|-]`: any catalog operation with a JSON object as input. The
+/// method must be in the catalog; reading `-` uses stdin, which then is not a terminal, so the
+/// call can never confirm.
+fn call_command(args: &[String]) -> Result<Command> {
+    let (name, rest) = args
+        .split_first()
+        .ok_or_else(|| usage("call needs a method; see describe"))?;
+    let method = continuo_core::v2::contract::operation(name)
+        .map(|o| o.method)
+        .ok_or_else(|| Error::new("unknown_method", "unknown method"))?;
+    let (params, _) = flags(rest, &[("--input", "input", false)], &[])?;
+    let params = match params.get("input").and_then(Value::as_str) {
+        None => json!({}),
+        Some(source) => {
+            let mut bytes = Vec::new();
+            let limit = INPUT_LIMIT as u64 + 1;
+            if source == "-" {
+                std::io::stdin()
+                    .lock()
+                    .take(limit)
+                    .read_to_end(&mut bytes)?;
+            } else {
+                std::fs::File::open(source)
+                    .map_err(|_| usage("cannot read the input file"))?
+                    .take(limit)
+                    .read_to_end(&mut bytes)?;
+            }
+            if bytes.len() > INPUT_LIMIT {
+                return Err(Error::new("input_too_large", "input exceeds 1 MiB"));
+            }
+            serde_json::from_slice(&bytes)
+                .map_err(|_| usage("the input must be one JSON object"))?
         }
-        for effect in &request.effects.0 {
-            let kind = serde_json::to_value(effect.kind).unwrap_or_default();
-            let _ = writeln!(
-                err,
-                "  effect {}: {}",
-                kind.as_str().unwrap_or("?"),
-                effect.detail
-            );
-        }
-        let _ = writeln!(err, "  binding {}", request.binding);
-        let _ = write!(err, "Confirm? [y/N] ");
-        let _ = err.flush();
-        let mut answer = String::new();
-        if std::io::stdin().lock().read_line(&mut answer).is_err() {
-            return Decision::Decline;
-        }
-        match answer.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => Decision::Approve,
-            _ => Decision::Decline,
-        }
+    };
+    if !params.is_object() {
+        return Err(usage("the input must be one JSON object"));
     }
+    Ok(Command { method, params })
 }
 
-fn service() -> Result<Service> {
+const INPUT_LIMIT: usize = 1024 * 1024;
+
+fn service_env() -> Result<ServiceEnv> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
         .ok_or_else(|| Error::new("out_of_scope", "HOME must be an absolute path"))?;
     let legacy = LegacyDirs::from_env(&home);
-    Ok(Service::new(ServiceEnv::new(home, legacy)?))
+    ServiceEnv::new(home, legacy)
 }
 
 fn caller() -> Caller {
-    if std::io::stdin().is_terminal() {
-        Caller::cli_interactive(Policy::FULL, Box::new(Terminal))
-    } else {
-        Caller::cli_batch(Policy::FULL)
+    match terminal::Terminal::open() {
+        Some(tty) => Caller::cli_interactive(Policy::FULL, Box::new(tty)),
+        None => Caller::cli_batch(Policy::FULL),
     }
 }
 
 /// Run one invocation and return the process exit code.
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("mcp") {
+        // stdout belongs to JSON-RPC; a startup failure is reported on stderr only.
+        let started = mcp::options(&args[1..])
+            .and_then(|options| service_env().and_then(|env| mcp::serve(env, options)));
+        return match started {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("continuo mcp: {}: {}", e.code, e.message);
+                if e.code == "usage" {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return 0;
@@ -241,7 +326,8 @@ pub fn main() -> i32 {
     let (result, code) = match parse(&args) {
         Err(e) => (Err(e), 2),
         Ok(command) => {
-            let result = service().and_then(|s| s.call(&caller(), command.method, command.params));
+            let result = service_env()
+                .and_then(|env| Service::new(env).call(&caller(), command.method, command.params));
             let code = i32::from(result.is_err());
             (result, code)
         }
@@ -257,7 +343,7 @@ pub fn main() -> i32 {
         .into_iter()
         .flatten()
     {
-        eprintln!("continuo-v2: note: {}", step.as_str().unwrap_or_default());
+        eprintln!("continuo: note: {}", step.as_str().unwrap_or_default());
     }
     println!("{envelope}");
     code
@@ -270,7 +356,7 @@ fn diagnose(error: &Value) {
     let mut err = std::io::stderr().lock();
     let _ = writeln!(
         err,
-        "continuo-v2: {}: {}",
+        "continuo: {}: {}",
         text(&error["code"]),
         text(&error["message"])
     );
@@ -309,6 +395,31 @@ mod tests {
         assert_eq!(c.method, "import.commit");
         assert_eq!(c.params["preview"], "abc");
         assert_eq!(parse(&args("sync")).unwrap().method, "sync.run");
+        assert_eq!(parse(&args("status")).unwrap().method, "local.status");
+        let c = parse(&args(
+            "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m",
+        ))
+        .unwrap();
+        assert_eq!(c.method, "local.reclaim");
+        assert_eq!(c.params["locator"], "m");
+        assert_eq!(
+            parse(&args("layout select --layout work --plan abc"))
+                .unwrap()
+                .method,
+            "layout.select"
+        );
+        assert_eq!(
+            parse(&args("encrypt notes/paper.md")).unwrap().params,
+            json!({"kind": "note", "id": "paper"})
+        );
+        assert_eq!(
+            parse(&args("call local.status")).unwrap().method,
+            "local.status"
+        );
+        assert_eq!(
+            parse(&args("call no.such")).unwrap_err().code,
+            "unknown_method"
+        );
         for bad in [
             "import --agent x --root /r",
             "import --agent x --root /r --preview --digest a",
@@ -317,6 +428,11 @@ mod tests {
             "apply --target a --target b",
             "sync --force",
             "push",
+            "reclaim --target t --path p",
+            "layout",
+            "layout select --layout work",
+            "call",
+            "call local.status --approve yes",
         ] {
             assert_eq!(parse(&args(bad)).unwrap_err().code, "usage", "{bad}");
         }

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
+import { access, mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 if (process.platform !== "darwin") {
   console.error(
@@ -15,13 +15,18 @@ if (process.platform !== "darwin") {
   );
   try {
     await access(binary);
-    const data = fileURLToPath(new URL("../../.local-demo", import.meta.url));
+    // v2 keeps all state under HOME, so the demo runs with its own HOME: no real agent
+    // configuration or library is read or written.
+    const home = fileURLToPath(
+      new URL("../../.local-demo/home", import.meta.url),
+    );
+    await mkdir(home, { recursive: true, mode: 0o700 });
     console.log(
-      "Opening Continuo App with the isolated project demo vault, shared with demo:web.",
+      "Opening Continuo App with the isolated demo HOME, shared with demo:web.",
     );
     const child = spawn(binary, [], {
       stdio: "inherit",
-      env: { ...process.env, CONTINUO_DATA_DIR: data },
+      env: { ...process.env, HOME: home },
     });
     child.on("error", () => {
       console.error(

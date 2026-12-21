@@ -1,5 +1,6 @@
-//! A6 · the batch-1 closed loop through `continuo-v2` and `Service::call`
-//! (`docs/plan-m1.md`, "A6 通过脚本的断言顺序").
+//! A6 · the batch-1 closed loop through the formal `continuo` command and `Service::call`
+//! (`docs/plan-m1.md`, "A6 通过脚本的断言顺序"; the beta `continuo-v2` was merged into
+//! `continuo` by D1, which also requires the confirming terminal to be the controlling one).
 //!
 //! Every run uses a temporary HOME with a fictional Claude Code configuration, a temporary
 //! bare repository as remote and 0.7 sentinels that must stay untouched. Fake credentials are
@@ -13,10 +14,20 @@ use std::{
     collections::BTreeSet,
     ffi::CStr,
     fs,
-    io::Write,
-    os::unix::{fs::PermissionsExt, io::FromRawFd},
+    io::{Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        io::{AsRawFd, FromRawFd},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -159,7 +170,7 @@ impl Lab {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_continuo-v2"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_continuo"));
         cmd.env_clear()
             .env("HOME", &self.home)
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -192,18 +203,74 @@ impl Lab {
         self.finish(out)
     }
 
-    /// With a terminal on stdin, answering the confirmation prompt with `answer`.
+    /// On a pseudo-terminal that is the child's controlling terminal (new session, in the
+    /// foreground), answering the confirmation prompt with `answer`. What the CLI wrote to the
+    /// terminal counts as printed.
     fn run_tty(&self, args: &[&str], answer: &str) -> (i32, Value) {
+        let (code, envelope, terminal) = self.on_tty(args, answer, true);
+        self.printed.borrow_mut().push_str(&terminal);
+        (code, envelope)
+    }
+
+    /// A terminal on stdin that is not the controlling terminal of the CLI: a batch caller.
+    fn run_foreign_tty(&self, args: &[&str], answer: &str) -> (i32, Value, String) {
+        self.on_tty(args, answer, false)
+    }
+
+    fn on_tty(&self, args: &[&str], answer: &str, controlling: bool) -> (i32, Value, String) {
         let (mut controller, terminal) = pty();
-        let child = self
-            .command(args)
-            .stdin(Stdio::from(terminal))
-            .spawn()
-            .unwrap();
+        let mut command = self.command(args);
+        command.stdin(Stdio::from(terminal));
+        if controlling {
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        // SAFETY: fcntl only changes the descriptor's flags.
+        unsafe {
+            let fd = controller.as_raw_fd();
+            libc::fcntl(
+                fd,
+                libc::F_SETFL,
+                libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+            );
+        }
+        let child = command.spawn().unwrap();
+        drop(command);
         controller.write_all(answer.as_bytes()).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let mut reader = controller.try_clone().unwrap();
+        let finished = done.clone();
+        let echo = thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => seen.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if finished.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&seen).into_owned()
+        });
         let out = child.wait_with_output().unwrap();
+        done.store(true, Ordering::SeqCst);
+        let terminal = echo.join().unwrap();
         drop(controller);
-        self.finish(out)
+        let (code, envelope) = self.finish(out);
+        (code, envelope, terminal)
     }
 
     fn ok(&self, args: &[&str]) -> Value {
@@ -290,6 +357,13 @@ fn batch_one_closed_loop_through_the_cli() {
     let binding = error["details"]["binding"].as_str().unwrap();
     assert_eq!(binding.len(), 64);
     assert_eq!(error["details"]["effects"][0]["kind"], "remote_change");
+    assert!(!lab.home.join(".config").exists());
+    // D1: a terminal on stdin that is not this process's controlling terminal cannot answer;
+    // the call stays a batch call and nothing is prompted on that terminal.
+    let (code, foreign, shown) = lab.run_foreign_tty(&init, "y\n");
+    assert_eq!(foreign["error"]["code"], "needs_local_confirmation");
+    assert_ne!(code, 0);
+    assert!(!shown.contains("Confirm?"), "{shown}");
     assert!(!lab.home.join(".config").exists());
     let (code, declined) = lab.run_tty(&init, "n\n");
     assert_eq!(declined["error"]["code"], "confirmation_declined");
@@ -654,7 +728,7 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
     assert_eq!(help.status.code(), Some(0));
     assert!(String::from_utf8(help.stdout)
         .unwrap()
-        .starts_with("continuo-v2 init"));
+        .starts_with("continuo init"));
 
     lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);
     let args = ["import", "--agent", "claude-code", "--root", "~/.claude"];

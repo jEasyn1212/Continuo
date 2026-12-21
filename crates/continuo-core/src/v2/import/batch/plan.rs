@@ -138,7 +138,7 @@ impl Batch<'_> {
                 if self.identical(&row, &content)? {
                     skipped.extend(row.sources.into_iter().map(|loc| Skip {
                         path: loc.source.path,
-                        reason: Omitted::Existing,
+                        reason: SkipReason::Existing,
                     }));
                     continue;
                 }

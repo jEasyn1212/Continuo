@@ -209,21 +209,8 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 name = "continuo-cli"
 version = "0.7.0"
 dependencies = [
- "continuo-client",
  "continuo-core",
  "libc",
- "serde_json",
- "tempfile",
- "uuid",
-]
-
-[[package]]
-name = "continuo-client"
-version = "0.7.0"
-dependencies = [
- "continuo-core",
- "fs2",
- "serde",
  "serde_json",
  "tempfile",
  "uuid",

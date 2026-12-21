@@ -12,7 +12,7 @@
     "web": "node web/server.mjs",
     "test:web": "node --test web/server.test.mjs",
     "app:build": "tauri build --bundles app && node sign-app.mjs",
-    "demo:web": "node web/server.mjs --data-dir ../../.local-demo --allow-writes --allow-admin",
+    "demo:web": "node web/server.mjs --home ../../.local-demo/home --allow-writes --allow-admin",
     "demo:app": "node demo-app.mjs",
     "test:ui": "vitest run"
   },

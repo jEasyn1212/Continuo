@@ -551,10 +551,10 @@ sequenceDiagram
 | 审查 14 | `LocalConfirmer` 增本机专用输入回调（密钥值、口令不走 JSON）；`secret.grant` 唯一放行候选；宿主重算密钥、落点、程序与参数或远端、字段（含查询参数名）的指纹，绑定名单摘要及代数，变更重批，回滚不复活 | C2、C3 接线前 |
 | 审查 15 | 批量来源、稳定候选 ID、逐项选择、总预览摘要 | B7 接线前 |
 | 审查 15 | 本机覆盖、恢复排除项、暂停自动应用、撤回后解除钉住、历史入口；区分 `main`、实际检出、生效状态；`sync.resolve` 的冲突标识绑定两个父提交和草稿版本 | D1、C4 接线前 |
-| 审查 16 | `StructKey.value = Some(null)` 往返变 `None`（写空值变删键）：改成显式 Set/Remove，或拒绝 null | B3 接线前 |
-| 审查 17 | Git 和调用上下文的取消通道 | D1 接线前 |
+| 审查 16 | `StructKey.value = Some(null)` 往返变 `None`（写空值变删键）：改成显式 Set/Remove，或拒绝 null | 已落实：B3 拒绝 null（§11.6）；D1 保留 `Option` 形态，不改契约（§12） |
+| 审查 17 | Git 和调用上下文的取消通道 | 已落实（D1，§12.3）：`Caller` 带 `Cancel`，Git 子进程轮询后整组终止，`commit` 不可取消 |
 | 审查 17 | 经审核的大文件（≤ 50 MB 分块）分块读和流式扫描，普通调用保留 8 MiB 上限 | B9、A5 后续（vendor 快照接入前） |
-| 审查 18 | 计数已改为按当前目录动态计算，并用 `call_with` 测了真实 `Mutate` 路径；四个入口（App、Web、CLI、MCP）实测一致性 | D1 接线前 |
+| 审查 18 | 计数已改为按当前目录动态计算，并用 `call_with` 测了真实 `Mutate` 路径；四个入口（App、Web、CLI、MCP）实测一致性 | 已落实（D1，§12.5）：`v2_d1`、`v2_mcp`、`v2_smoke`、`web/server.test.mjs` |
 | 审查 19 | 远端计划要等真实 fetch 后才知道：隔离收取、校验合并、实际生效分阶段，得到真实差异后仍由 Service 逐资源授权；后台只记冻结候选，不代批 | C1、C4 接线前 |
 | 审查 5 | 跨写入器和 Git 的同一事务阶段（旧检出、链接、冻结副本、基线、所有权、旧入口），全部核验落回执后才清日志；失效放行只还原引用 | C4、C5 接线前 |
 | 审查 11 | 正式远端按 `docs/sync.md` 校验私有性，无法核实时本机交互确认，批准绑定具体仓库和远端，变更即失效 | C1 接线前 |
@@ -566,11 +566,11 @@ sequenceDiagram
 | A5 后续 | 推送前核对收件人名单代数（`secrets/manifest.toml`），在 `Staging::push` 的 `outgoing` 之后加检查点 | C1（与 C2、C3 对齐） |
 | A5 后续 | 隔离引用 `refs/continuo/quarantine/`：污染的未推历史隔离后从可信远端基线重建 | C2 |
 | A5 后续 | 推送结果未知（超时、断线）时先查远端再决定是否记为已推 | C3 |
-| A4 提醒 | `SkipReason` 补「已受管」（`Managed`）和「库里已有相同内容」（`Existing`）两类；A4 暂用 `Unsupported` 加 `detail` 顶替 | B7 接线前必须补齐（改契约经集成人 D1） |
+| A4 提醒 | `SkipReason` 补「已受管」（`Managed`）和「库里已有相同内容」（`Existing`）两类；A4 暂用 `Unsupported` 加 `detail` 顶替 | 已落实（D1）：契约加 `managed`、`existing`，A4 与 B7 的 `Omitted` 都改用它 |
 | A6 发现 | `local.plan` / `local.apply` 从活跃工作树读笔记，没提交的手改也会被渲染 | 已改（审查 01，见 0.13）：只渲染与审核提交一致的字节。C4 用生效清单取代 `state/targets.toml` 和「工作树 = `main`」这两条临时规则 |
 | A6 发现 | 导入的块外原文在 apply 后既留在块外又进了受管块，agent 会读到两遍，因为第一批没有接管 | C5：接管必须把导入时的块外原文替换成受管块（原文只留一份，在块内），agent 不能读两遍；接管前 `local.plan` 的 `manual_steps` 已提示「原文仍在，接管前会出现重复」 |
 | A6 发现、审查 14 | `repo.init` 在 staging 建好、`repo.toml` 写入之前中断，再次 init 得到 `already_exists`，要手工删 staging。可预知的拒绝已挪到确认之前（审查 14）；进程崩溃留下的半成品仍要在核验身份（staging 的 `repo_id` 与活跃树一致、远端与批准一致）后续做 | C1（与 `repo.join` 的恢复一起） |
-| A6 发现 | CLI 的交互确认只看 stdin 是不是终端，伪终端也能答 y：只认控制终端、要求前台进程组，或把高风险确认都交给 App | D1 |
+| A6 发现 | CLI 的交互确认只看 stdin 是不是终端，伪终端也能答 y：只认控制终端、要求前台进程组，或把高风险确认都交给 App | 已落实（D1，§12.4）：stdin 必须是本会话的控制终端且在前台，提示和回答只走 `/dev/tty` |
 | 复核 R1 | 导入记录与 `main` 不符、或活跃树落后 `main` 而无记录时，提供核验后的恢复或放弃操作（第一批只暂停，不自动处理） | C1（与拉取后的工作树推进一起） |
 | 审查 08 | 第一批的远端批准只在 `repo.init` 时发生；换远端只能 `blocked`。正式远端的重新批准（绑定仓库身份而不只是路径）、远端地址与已推提交分开记账 | C1 |
 | 审查 10 | `state/git` 的清理改成在已打开的目录句柄下 `openat`/`unlinkat`，彻底消除核验到删除之间的窗口 | C1（扩展 Git 状态时一起） |
@@ -855,3 +855,91 @@ scope  = "shared"
 2. **`V/contract/plan.rs`（审查第 16 项）**：B3 已在 `transforms::structured` 拒绝 `StructKey.value = Some(Value::Null)`（`invalid_params`），消除空值变删键的歧义；若希望类型层彻底杜绝，可在集成阶段把 `Option<Value>` 升级为显式 `enum StructMutation { Set(Value), Remove }`。
 3. **`V/adapter/first_party/mod.rs`**：B4、B5、B6 交付后由集成人在 `BUILTIN` 登记 `codex`、`hermes` 清单。
 4. **`V/service/handlers.rs`**：后续接入 `adapter.list` / `adapter.install` / `adapter.trust` 及多落点 `local.plan` / `local.apply` 时，直接路由到 `AdapterHost` + `planner::plan`。
+
+## 12. D1 四入口本机服务（集成分支 `jEasyn1212/m1-batch2`）
+
+App、Web、CLI、MCP 全部只走 `Service::call` 和同一份目录（`contract::catalog`）。入口之间只有两处不同：一是策略（write、network、admin 三位），二是能否本机确认。
+
+### 12.1 入口
+
+| 入口 | 调用者 | 能否确认 | 位置 |
+|---|---|---|---|
+| CLI（`continuo`） | 控制终端在前台时为 `Caller::cli_interactive`，否则为 `Caller::cli_batch` | 只有前者能确认 | `crates/continuo-cli/src/v2/{mod.rs,terminal.rs}` |
+| MCP（`continuo mcp`） | `Caller::mcp(policy)` | 不能 | `crates/continuo-cli/src/v2/mcp.rs` |
+| Web（`node web/server.mjs`） | 启动 `continuo mcp --client web`，调用者为 `Caller::web(policy)` | 不能 | `apps/desktop/web/{server.mjs,mcp-client.mjs}` |
+| App（Tauri） | `Caller::app`：先用 `Present` 取得待确认请求，本窗口点确认后再用 `ApprovedBinding` | 能，只批准展示过的那个摘要 | `apps/desktop/src-tauri/src/main.rs` |
+
+- 内测入口 `continuo-v2` 并入正式命令 `continuo`。新增 `status`、`reclaim`、`compose`、`layout list|preview|select`、`encrypt`（C2 子模块）和 `call METHOD [--input FILE|-]` 几个子命令。
+- 0.7 的 `--data-dir`、`bridge`、`connection` 和进程监管入口已删除，SSH 管理路径（`continuo-client` crate、`/api/connection`、Tauri 的 `connection_control`）也一并删除。`api.ts` 里的 `connectionControl` 只保留签名，调用会明确报「已移除」，留给 D2a 撤下旧视图。
+- MCP 默认只读，`--allow-writes`、`--allow-network`、`--allow-admin` 三项各自独立开启。stdout 只输出逐行 JSON-RPC，诊断写 stderr。超过 1 MiB 的帧不整帧缓存，直接以 `-32700` 拒绝，会话继续。每个 `tools/call` 在工作线程里跑，同时最多 8 个。
+- Web 只监听 `127.0.0.1`。启动时生成一次性启动令牌，放在打印出的 URL 片段 `#launch=` 里，片段不会发给服务器，也不进日志。`POST /api/session` 用它换一次会话令牌，第二次换取返回 403 `launch_refused`。所有请求都要求 Host 完全一致；浏览器带了 Origin 时，Origin 也必须一致。`OPTIONS` 返回 405，任何响应都不带 `Access-Control-*`。旧的 `/api/bootstrap` 已删除，未登录访问返回 401。浏览器断开或超时，会向核心发 `notifications/cancelled`。
+- 演示（`demo:web`、`demo:app`）改为使用隔离的 `HOME`（`.local-demo/home`）；`server.mjs` 新增 `--home`。
+
+### 12.2 接线待办怎么处理的
+
+| 来源 | 待办 | 处理 |
+|---|---|---|
+| B1/B2 | 注册 compose 和三个 `layout.*` | `compose.preview`、`layout.list`、`layout.preview_switch` 是读操作。`layout.select` 是 Mutate，绑定预览摘要，带 `LayoutChange` 效果，因此总要本机确认；它只改 `local.toml`（保留注释和顺序，0600），原生文件等下一次 `local.apply` 再写（`service/library_ops.rs`） |
+| B1/B2 | native_ops 去掉 `local.unsupported`，改用 Selection/Expansion | 新增 `service/targets.rs`：`Approved::load` 固定到 `main` 的清单（`Staging::approved_entries`），并把编辑、删除和未跟踪的库文件一起按路径报 `blocked`。然后打开 B1 的 `Reviewed`，用 B2 的 `expand` 展开本机选择，再逐落点解析。`unsupported` 只剩 `merge_drivers`、`projects`、`trusted_adapters` 和 `auto_apply = "text"` 四项 |
+| B1 | `Reviewed` 加路径访问、`ResolvedOnDemand` 加 `paths`、声明 `pub mod compose` | `Reviewed::approved_paths()`（`paths` 已被私有函数占用），`ResolvedOnDemand.paths`（`serde(default)`），`v2::compose` 公开。C3 和四个测试原先用 `#[path]` 私编 compose，现在都改用公共模块 |
+| B3/B4/B6 | `ScopedView::with_fields` 改 HostView；import_ops 的 HostView、materializer、只比受管键 | 渲染改走 `AdapterHost::render`（HostView、字段过滤、物化、密钥句柄都在宿主内）。`import_ops` 的 `check_scope` 只检查实际打开的文件和子树：Codex 读 `~/.agents/skills` 时作用域根是 HOME，按根检查会误判包含 `~/.continuo` |
+| B6 | 布局保留 `Option<SkillInstall>`，构造 `ResolvedTarget` 前调 `skill_install` | `Landing.requested_install` 记录显式选择链，`targets::resolve` 调 `AdapterHost::skill_install(&instance, requested)` |
+| B3 | `StructKey` 改 Set/Remove | 不改契约：B3 已经拒绝 `Some(null)`（§11.6），`None` 只表示删键，不存在歧义 |
+| B5 | 注册 Codex；`AGENTS.override.md` 遮蔽时暂停 | 第一方注册表加入 `codex`。清单新增声明式字段 `instructions.shadowed_by`；`AdapterHost::shadowed` 返回存在且非空（或不是普通文件）的遮蔽文件，`targets::resolve` 遇到就报 `blocked` 并列出 `shadowed_by`。存储层和接口层没有任何 agent 专用分支 |
+| B8 | 注册 `local.status`、`local.reclaim`；reclaim 加 locator、强制 Always；规划前调 `exclude_unmanaged` | `service/drift_ops.rs`。`local.reclaim` 的确认方式改为 `Always`，新增可选 `locator`；一个文件里有多个受管片段时，不带 locator 会拒绝并列出可选值。`native_ops::native_plan` 在渲染后调 `Drift::exclude_unmanaged`（第二次 prepare 用服务持有的锁，第一次 prepare 自己短暂取锁） |
+| B8 | A3 提供安全的基线读取接口 | 暂不做：B8 现在通过 `Drift` 读收据，够用。等 C4 需要跨重启读基线时，再由 A3 维护方提供 |
+| B9 | §10 更新 | 已在 e429fd1 完成 |
+| C1 | join、init 续做、远端重批、修复操作、服务记录 | 本轮没接：`repo.join`、`sync.status`、`sync.resolve` 等仍返回 `not_implemented`。这些流程需要多次确认（远端计划 → 加入绑定），还要和 C4 的生效清单配合，留给 C1/C4 联调包，见 12.6 |
+| C2 | 注册 `publish::handler` 和 `encrypt::parse`；`LocalConfirmer` 加本机安全输入；三项改 WNA | handlers 末尾转给 `secrets::publish::handler`。CLI 的 `encrypt` 子命令走 C2 的 `encrypt::parse`。`LocalInput` 挪进 `contract::caller`，只能通过 `LocalConfirmer::local_input()` 取得，`Service::call` 每次调用时用 `with_local_input` 装入。`library.encrypt`、`recovery.create`、`secret.forget` 改为 WNA；`device.*` 的归属由 M2 改为 C2 |
+| C3 | 注册 `secret.grant`、导出 compose、注入可信宿主和安全输入、用 `grants::rollback_plan` 回滚、接 Publication 复检 | `secret.grant => grants::handler()`。`handlers::with_grant_host` 只对 `secret.grant` 和 `local.rollback` 注入 `grants::Host`：内置适配器，加上已批准布局里每个落点探测到的版本；`variables` 暂时为空，因为本机还没有变量名配置，对应密钥保持「待配置」。`local.rollback` 改走 `grants::rollback_plan`。`sync.run` 推送前调用 `Publication::capture`；推送报 `git_failed` 时，用同一把锁调用 `reconcile`：`Published` 记为已推，`NotPublished` 或 `Unknown` 保留原错误码并附上 `publication` 和 `next`，不重试推送。C3 的 resolve 原先对 MCP 的 `x` 再按 agent 取一层，compose 已经展平，这一层会把选项清空，已删除 |
+| B7 | SkipReason、Codex 注册、Batch 服务接线、PrivateInputs 和仓库变更走同一个 C2 发布事务 | 契约加 `SkipReason::{Managed, Existing}`；A4 的「已受管」「内容相同」和 B7 的 `Omitted` 都改用它们。B7 测试里重复注册 Codex 的代码已删除。Batch 服务接线（`Batch::preview/store` 加同一事务发布）本轮没做：C2 还没有 `publish_import`，按 B7 的要求，在它提供之前不发布非空 `PrivateInputs`。A4 的单来源 `import.preview/commit` 照常可用 |
+| §6 | 终端确认加固、取消通道（审查 17）、四入口一致性（审查 18）、B7 的 SkipReason 契约 | 见 12.3–12.5 和 §6 表 |
+
+### 12.3 取消
+
+- `contract::cancel::Cancel` 由入口持有，通过 `Caller::with_cancel` 带进来。`Service::call` 在开始时、取锁前、commit 前各检查一次；读操作和 prepare 运行期间，它是线程当前令牌。
+- `git::control` 的等待循环每 50 ms 检查一次当前令牌，已取消就返回 `cancelled`，并终止整个 Git 进程组。
+- `commit` 用 `cancel::uncancellable` 包住：事务开始后只会做完，或者交给恢复处理，不会中途截断。
+- MCP 收到 `notifications/cancelled` 时取消对应请求，被取消的请求不再回复。
+
+### 12.4 终端确认
+
+满足以下全部条件，CLI 才是交互调用者，并且每次读回答前都会重新检查：
+
+- stdin 是终端；
+- `/dev/tty` 能打开；
+- `tcgetsid(0) == getsid(0)`，即 stdin 就是本会话的控制终端；
+- `tcgetpgrp == getpgrp`，即本进程组在前台。
+
+macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 判断。提示和回答只走控制终端，不经过 stdout 或 stderr。口令和密钥值关闭回显读取，存放在 zeroize 缓冲里。别的程序接到 stdin 上的伪终端只能算批处理（`v2_smoke` 用 `setsid` + `TIOCSCTTY` 做真控制终端，另测了非控制终端的情况）。
+
+### 12.5 验证
+
+- `crates/continuo-core/tests/v2_d1.rs`：
+  - 同一策略下五种调用者看到同一份目录；
+  - 对每个操作，Web、MCP、后台、批处理 CLI 带确认类参数时都返回 `invalid_params`，`Always` 操作都返回 `needs_local_confirmation`；
+  - 预先取消的调用不留痕迹；
+  - 布局、组合、状态都来自已批准的库；
+  - 手改必须本机确认后才能 `restore`；
+  - C2/C3 的处理器已注册。
+- `crates/continuo-cli/tests/v2_mcp.rs`：
+  - 握手和只读默认；
+  - 全部权限打开时仍不能代批；
+  - 1 MiB 帧和坏 JSON 不会中断会话；
+  - 把 staging 的 `refs/heads/main` 换成 FIFO 让 Git 阻塞，取消后进程组被终止、该请求不回复，其他请求照常回复。不取消时同一调用会一直挂住，已手工核对。
+- `crates/continuo-cli/tests/v2_smoke.rs`：第一批闭环改走正式命令，确认在真实的控制终端里进行。
+- `apps/desktop/web/server.test.mjs`：
+  - 仅回环、无 CORS；
+  - 启动令牌只能用一次；
+  - Host 和 Origin 必须一致；
+  - 默认只读；
+  - 全部权限打开时仍不能代批；
+  - 输入上限。
+- 0.7 CLI 的三个测试（`interfaces`、`processes`、`sync_control`）和两个 0.7 UI 端到端测试（`ExecutionHosts.test.tsx`、`TaskWorkspace.test.tsx`）测的是已删除的 0.7 入口，随入口一起删除。需要的 MCP 断言已迁移到 `v2_mcp`。
+
+### 12.6 和以前不同的地方、留下的事
+
+- 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
+- `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
+- App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。对话框和确认界面归 D2。
+- 未接：C1 的 join、续做、修复、换远端（需要多次确认的流程和服务记录）；B7 的批量导入服务（等 C2 的 `publish_import`）；C4 的生效清单。这些操作仍返回 `not_implemented`，不会被静默降级。

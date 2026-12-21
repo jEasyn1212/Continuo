@@ -48,11 +48,8 @@ impl Museum {
         let guard = PathGuard::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
         let paths = LocalPaths::for_home(&home);
         let lock = TxLock::acquire(&guard, &paths).unwrap();
-        let mut host = AdapterHost::new(&home);
-        host.register_verified(include_str!(
-            "../src/v2/adapter/first_party/codex/manifest.toml"
-        ))
-        .unwrap();
+        // Codex is a compiled-in first-party adapter since D1.
+        let host = AdapterHost::new(&home);
         let mut init = Library::init_changeset(REPO, "common").unwrap();
         init.changes.push(RepoFileChange {
             path: "notes/rules.md".into(),
@@ -181,8 +178,8 @@ fn seven_landings_old_blocks_and_profiles_do_not_collapse_by_name() {
     let view = m.checked();
     let b = m.batch(&view);
     let all = b.preview(&Selection::new()).unwrap();
-    assert!(all.skipped.iter().any(|s| s.reason == Omitted::Managed));
-    assert!(all.skipped.iter().any(|s| s.reason == Omitted::Existing));
+    assert!(all.skipped.iter().any(|s| s.reason == SkipReason::Managed));
+    assert!(all.skipped.iter().any(|s| s.reason == SkipReason::Existing));
     let shared = all
         .items
         .iter()
@@ -534,8 +531,7 @@ fn codex_old_refs_and_untrusted_imports_are_never_copied_as_packages() {
     assert!(all
         .skipped
         .iter()
-        .any(|s| s.path.ends_with("other/private.md")
-            && s.reason == Omitted::Native(SkipReason::OutOfScope)));
+        .any(|s| s.path.ends_with("other/private.md") && s.reason == SkipReason::OutOfScope));
     let mut choices = Selection::new();
     assert_eq!(all.items.len(), 2);
     for r in &all.items {
@@ -673,7 +669,7 @@ fn ownership_tracks_the_installed_link_even_after_the_package_changed() {
     assert!(all
         .skipped
         .iter()
-        .any(|s| s.path == path && s.reason == Omitted::Managed));
+        .any(|s| s.path == path && s.reason == SkipReason::Managed));
     assert!(!m.commit(&b, &Selection::new(), &all).published);
     assert_eq!(m.staging.head().unwrap(), Some(m.parent.clone()));
     assert_eq!(

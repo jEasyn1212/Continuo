@@ -142,7 +142,7 @@ fn review(request: &ImportRequest) -> Result<(ImportPreview, RepoChangeset)> {
         sources.push(item.source.clone());
         preview.effects.extend(item.effects.clone());
         let skip = match item.class {
-            ImportClass::Managed => Some((SkipReason::Unsupported, "already managed by Continuo")),
+            ImportClass::Managed => Some((SkipReason::Managed, "already managed by Continuo")),
             ImportClass::OtherTool => Some((SkipReason::OtherTool, "managed by another tool")),
             ImportClass::External => None,
         };
@@ -219,7 +219,7 @@ fn review_note(
         if existing.sha256 == row.sha256 {
             preview.skipped.push(Skipped {
                 path: row.source.path,
-                reason: SkipReason::Unsupported,
+                reason: SkipReason::Existing,
                 detail: "identical note already present".into(),
             });
         } else {

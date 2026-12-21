@@ -9,14 +9,14 @@ name = "continuo"
 path = "src/main.rs"
 
 [dependencies]
-continuo-client = { path = "../continuo-client" }
 continuo-core = { path = "../continuo-core" }
 serde_json.workspace = true
+
+# Controlling-terminal checks and echo-off input for local confirmation (D1); the smoke
+# tests drive a pseudo-terminal with it too.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
 uuid.workspace = true
-
-# `tests/v2_smoke.rs` drives the interactive confirmation through a pseudo-terminal.
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"

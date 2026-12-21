@@ -16,6 +16,7 @@ use crate::{
         },
         git::publish::check_remote_url,
         library::Library,
+        secrets::grants::{Publication, PublicationState},
     },
     Result,
 };
@@ -251,12 +252,42 @@ pub(super) fn sync_commit(
     let result = if let Some(url) = &plan.remote {
         // Exactly the commit and remote decided under this lock; a moved `main` or a changed
         // remote is `plan_changed` and nothing is sent.
-        let pushed =
-            trusted_staging(ctx.env, &plan.state).push_exact(&tx.lock, &plan.head, Some(url))?;
-        SyncRun {
-            head: plan.head,
-            remote: Some(pushed.remote),
-            pushed: pushed.updated,
+        // C3: the destination is captured before the push. A transport failure is not proof
+        // that nothing arrived; it is reconciled against the same approved remote, never
+        // retried to find out.
+        let publication = Publication::capture(ctx.env).ok();
+        match trusted_staging(ctx.env, &plan.state).push_exact(&tx.lock, &plan.head, Some(url)) {
+            Ok(pushed) => SyncRun {
+                head: plan.head,
+                remote: Some(pushed.remote),
+                pushed: pushed.updated,
+            },
+            Err(e) if e.code == Code::GitFailed.as_str() => {
+                let state = publication.map(|p| p.reconcile(ctx.env, &tx.lock));
+                if state == Some(PublicationState::Published) {
+                    SyncRun {
+                        remote: Some(plan.head.clone()),
+                        head: plan.head,
+                        pushed: true,
+                    }
+                } else {
+                    let (state, next) = match state {
+                        Some(PublicationState::NotPublished) => (
+                            "not_published",
+                            "nothing reached the remote; run sync again to plan anew",
+                        ),
+                        _ => (
+                            "unknown",
+                            "the push may have arrived; nothing is retried until the remote is checked again",
+                        ),
+                    };
+                    let mut details = e.details.clone().unwrap_or_else(|| json!({}));
+                    details["publication"] = json!(state);
+                    details["next"] = json!(next);
+                    return Err(e.details(details));
+                }
+            }
+            Err(e) => return Err(e),
         }
     } else {
         SyncRun {

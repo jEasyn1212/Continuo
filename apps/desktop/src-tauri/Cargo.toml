@@ -8,7 +8,6 @@ rust-version = "1.87"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-continuo-client = { path = "../../../crates/continuo-client" }
 tauri = { version = "~2.11", features = [] }
 continuo-core = { path = "../../../crates/continuo-core" }
 serde_json = "1"

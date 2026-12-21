@@ -172,7 +172,7 @@ impl Batch<'_> {
                 }
                 inventory.skipped.push(Skip {
                     path: skip.path,
-                    reason: Omitted::Native(skip.reason),
+                    reason: skip.reason,
                 });
             }
             for mut item in imported.import.items {
@@ -200,9 +200,9 @@ impl Batch<'_> {
                     inventory.skipped.push(Skip {
                         path: path.clone(),
                         reason: if item.class == ImportClass::OtherTool {
-                            Omitted::Native(SkipReason::OtherTool)
+                            SkipReason::OtherTool
                         } else {
-                            Omitted::Managed
+                            SkipReason::Managed
                         },
                     });
                     continue;
@@ -414,7 +414,7 @@ impl Inventory {
             if !view::allowed(batch.trusted, &path) {
                 self.skipped.push(Skip {
                     path,
-                    reason: Omitted::Native(SkipReason::OutOfScope),
+                    reason: SkipReason::OutOfScope,
                 });
                 continue;
             }
@@ -422,7 +422,7 @@ impl Inventory {
             let Some(bytes) = view.read(&real)? else {
                 self.skipped.push(Skip {
                     path,
-                    reason: Omitted::Native(SkipReason::NotRead),
+                    reason: SkipReason::NotRead,
                 });
                 continue;
             };
