@@ -11,8 +11,13 @@
 //!   `cfg(any(test, feature = "test-owner-auth"))`, and nothing else in the product reads an
 //!   environment variable, configuration key or argument that reaches the verification.
 //!
+//! * The double passes one scripted verification at a time; it has no process-wide "pass"
+//!   that would hide how an operation is graded, and every row of the operation × grade table
+//!   (`tests/grades`) is checked by a real call somewhere (recheck F3).
+//!
 //! `cargo check --release -p continuo-core --features test-owner-auth` failing is the manual
 //! counterpart (tests do not run Cargo).
+mod grades;
 use std::{fs, path::PathBuf};
 
 const FEATURE: &str = "test-owner-auth";
@@ -131,9 +136,65 @@ fn the_double_is_gated_and_release_builds_refuse_it() {
     )));
     // ... and the double, including its environment variable, sits inside it.
     let gate = owner.find(&format!("{GATE}\npub mod testing {{")).unwrap();
-    let env = owner.find("CONTINUO_TEST_OWNER_AUTH").unwrap();
+    let env = owner
+        .find("std::env::var(\"CONTINUO_TEST_OWNER_AUTH\")")
+        .unwrap();
     assert!(env > gate);
     assert_eq!(owner.matches("std::env::").count(), 1);
+    // Nothing passes for a whole process or thread: no default to flip, only a queue.
+    let testing = &owner[gate..];
+    for forbidden in ["set_default", "Atomic", "static DEFAULT"] {
+        assert!(!testing.contains(forbidden), "the double has {forbidden}");
+    }
+}
+
+#[test]
+fn every_grade_row_is_checked_by_a_real_call() {
+    let mut checked = std::collections::BTreeSet::new();
+    let dir = root().join("crates/continuo-core/tests");
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        // This file names the call too, in the loop below.
+        if path.extension().is_none_or(|e| e != "rs") || path.ends_with("v2_owner_guard.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        for call in text.split("grades::check(").skip(1) {
+            let literal = call.trim_start().strip_prefix('"').unwrap();
+            checked.insert(literal[..literal.find('"').unwrap()].to_owned());
+        }
+    }
+    let rows: std::collections::BTreeSet<String> =
+        grades::TABLE.iter().map(|r| r.case.to_owned()).collect();
+    assert_eq!(checked, rows);
+    for required in [
+        "secret.grant",
+        "local.takeover_revert",
+        "sync.decide accept script",
+        "sync.decide defer",
+        "sync.decide revoke",
+        "secret.set",
+        "secret.publish",
+        "secret.forget",
+        "device.setup",
+        "device.request",
+        "device.approve",
+        "device.confirm_recipient",
+        "device.revoke",
+        "recovery.create",
+        "library.encrypt",
+        "local.reclaim restore mcp",
+        "local.reclaim unmanage",
+        "repo.init remote",
+        "repo.join",
+    ] {
+        assert!(rows.contains(required), "{required}");
+    }
+    let join = grades::TABLE
+        .iter()
+        .find(|r| r.case == "repo.join")
+        .unwrap();
+    assert_eq!(join.asks.len(), 2, "repo.join is confirmed in two steps");
 }
 
 #[test]

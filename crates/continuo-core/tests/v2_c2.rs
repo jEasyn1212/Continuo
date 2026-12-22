@@ -1,5 +1,6 @@
 //! Local-only host, local bare origin, throwaway identities, no OS keychain.
 #![cfg(unix)]
+mod grades;
 use age::{
     secrecy::{ExposeSecret, SecretString},
     x25519::Identity,
@@ -74,9 +75,8 @@ impl LocalInput for Input {
 struct Yes;
 impl LocalConfirmer for Yes {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-        owner_passes();
         assert!(!format!("{r:?}").contains(VALUE));
-        Decision::Approve
+        continuo_core::v2::contract::owner::testing::approve(r)
     }
 }
 fn approve(binding: &ConfirmationBinding) -> Confirmation {
@@ -279,9 +279,10 @@ fn service_encrypts_every_byte_and_fresh_home_recovers_all_three_kinds() {
     let script = folder.join("bin/run");
     fs::write(&script, b"sample script").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let first = a
-        .run("library.encrypt", json!({"kind":"skill","id":"paper"}))
-        .unwrap();
+    let first = grades::check("library.encrypt", || {
+        a.run("library.encrypt", json!({"kind":"skill","id":"paper"}))
+    })
+    .unwrap();
     assert_eq!(first["notice"], encrypt::preview(true));
     assert!(!folder.exists());
     assert!(git(
@@ -567,9 +568,8 @@ fn pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_
     struct CheckCode(String);
     impl LocalConfirmer for CheckCode {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-            owner_passes();
             if r.summary.iter().any(|line| line.contains(&self.0)) {
-                Decision::Approve
+                continuo_core::v2::contract::owner::testing::approve(r)
             } else {
                 Decision::Decline
             }
@@ -600,7 +600,10 @@ fn pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_
         &b.lock(),
         &[("notes/paper.md", b"local note".to_vec())],
     );
-    a.run("device.revoke", json!({"device":"second"})).unwrap();
+    grades::check("device.revoke", || {
+        a.run("device.revoke", json!({"device":"second"}))
+    })
+    .unwrap();
     let remote = edit(
         &a.s,
         &a.lock(),
@@ -792,10 +795,9 @@ fn authenticated_but_damaged_tar_or_modified_ciphertext_never_installs() {
 fn after_local_review_the_exact_source_is_rechecked_before_any_publication() {
     struct Edit(PathBuf);
     impl LocalConfirmer for Edit {
-        fn confirm(&self, _: &ConfirmationRequest) -> Decision {
-            owner_passes();
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
             fs::write(&self.0, "new draft").unwrap();
-            Decision::Approve
+            continuo_core::v2::contract::owner::testing::approve(r)
         }
     }
     let a = Device::source();
@@ -851,7 +853,10 @@ fn active_local_secret_drafts_never_authorize_plain_git_push_and_forget_records_
     );
     a.run("secret.set", json!({"id":"paper"})).unwrap();
     a.run("secret.publish", json!({})).unwrap();
-    a.run("secret.forget", json!({"id":"paper"})).unwrap();
+    grades::check("secret.forget", || {
+        a.run("secret.forget", json!({"id":"paper"}))
+    })
+    .unwrap();
     assert!(a.s.show(&a.head(), "secrets/paper.age").unwrap().is_none());
     assert!(a.text("deleted/secrets/paper.toml").contains("previous"));
 }
@@ -887,9 +892,8 @@ fn first_run_fallback_binds_the_store_and_replaces_only_the_placeholder() {
 struct Record(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 impl LocalConfirmer for Record {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-        owner_passes();
         self.0.lock().unwrap().extend(r.summary.clone());
-        Decision::Approve
+        continuo_core::v2::contract::owner::testing::approve(r)
     }
 }
 impl Record {
@@ -1305,7 +1309,6 @@ fn publication_requires_network_and_admin_before_confirmation() {
     struct Never;
     impl LocalConfirmer for Never {
         fn confirm(&self, _: &ConfirmationRequest) -> Decision {
-            owner_passes();
             panic!("must check permissions before confirmation")
         }
     }
@@ -1352,8 +1355,8 @@ fn confirmation_highlights_changed_device_and_recovery_keys_before_approval() {
     struct Decline(Record);
     impl LocalConfirmer for Decline {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-            owner_passes();
-            self.0.confirm(r);
+            // Records what it was shown without approving (no verification is scripted).
+            self.0 .0.lock().unwrap().extend(r.summary.clone());
             Decision::Decline
         }
     }
@@ -1394,15 +1397,12 @@ fn stale_draft_identifies_only_the_conflicting_id_and_keeps_both_drafts() {
     assert_eq!(a.head(), before);
 }
 
-/// Review B M3: these tests are about other things, so the simulated device owner passes the
-/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
-fn owner_passes() {
-    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
-    set_default(Outcome::Pass);
-}
-
-/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
-fn approved(binding: impl Into<String>) -> ApprovedBinding {
-    owner_passes();
-    ApprovedBinding::new(binding)
+/// `ApprovedBinding` for this one digest. When it approves a request that needs the device
+/// owner, the simulated owner passes the macOS verification for that one request
+/// (`owner::testing::approve`); Presence requests script nothing (`tests/v2_owner.rs` covers
+/// refusals, `tests/grades` the grade of each operation).
+fn approved(
+    binding: impl Into<String>,
+) -> continuo_core::v2::contract::owner::testing::OwnerPresent<ApprovedBinding> {
+    continuo_core::v2::contract::owner::testing::OwnerPresent(ApprovedBinding::new(binding))
 }

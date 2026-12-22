@@ -276,5 +276,6 @@ fn version(_: &Ctx, _: &Value) -> Result<Value> {
         version: env!("CARGO_PKG_VERSION").into(),
         api_version: API_VERSION.into(),
         format: 1,
+        owner_auth: crate::v2::contract::owner::mode().into(),
     })?)
 }

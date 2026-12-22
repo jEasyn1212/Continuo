@@ -1253,15 +1253,12 @@ fn repository_undo_recovers_the_bound_child_after_native_write() {
     assert_eq!(b.head(), reverted);
 }
 
-/// Review B M3: these tests are about other things, so the simulated device owner passes the
-/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
-fn owner_passes() {
-    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
-    set_default(Outcome::Pass);
-}
-
-/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
-fn approved(binding: impl Into<String>) -> ApprovedBinding {
-    owner_passes();
-    ApprovedBinding::new(binding)
+/// `ApprovedBinding` for this one digest. When it approves a request that needs the device
+/// owner, the simulated owner passes the macOS verification for that one request
+/// (`owner::testing::approve`); Presence requests script nothing (`tests/v2_owner.rs` covers
+/// refusals, `tests/grades` the grade of each operation).
+fn approved(
+    binding: impl Into<String>,
+) -> continuo_core::v2::contract::owner::testing::OwnerPresent<ApprovedBinding> {
+    continuo_core::v2::contract::owner::testing::OwnerPresent(ApprovedBinding::new(binding))
 }

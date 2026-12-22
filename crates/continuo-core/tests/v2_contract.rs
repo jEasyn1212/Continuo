@@ -9,14 +9,14 @@ use continuo_core::v2::{
         api::{Describe, Version},
         authorize, catalog,
         catalog::{BATCH_ONE, OWNERS},
-        digest_json, is_sha256, operation, redact, sha256_hex, Access, ApprovedBinding, Caller,
-        Changeset, Code, Confirm, ConfirmationBinding, ConfirmationRequest, Decision, Effect,
-        EffectKind, Effects, EntryKind, FieldRule, FileChange, FileOp, Fragment, FragmentSource,
-        ImportContent, ImportItem, ImportSet, Layer, LegacyDirs, LocalConfirmer, LocalPaths,
-        MemoryView, NodeKind, NodeState, Ownership, PathGuard, PathScope, Plan, PlanOp, Policy,
-        ReadOnlyView, Receipt, ReceiptEntry, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange,
-        ResolvedNote, ResolvedTarget, ScopedView, SkillInstall, SourceRef, StructFormat, Tier,
-        TxLock,
+        digest_json, is_sha256, operation, redact, sha256_hex, Access, ApprovedBinding, Assurance,
+        Caller, Changeset, Code, Confirm, ConfirmationBinding, ConfirmationRequest, Decision,
+        Effect, EffectKind, Effects, EntryKind, FieldRule, FileChange, FileOp, Fragment,
+        FragmentSource, ImportContent, ImportItem, ImportSet, Layer, LegacyDirs, LocalConfirmer,
+        LocalPaths, MemoryView, NodeKind, NodeState, Ownership, PathGuard, PathScope, Plan, PlanOp,
+        Policy, ReadOnlyView, Receipt, ReceiptEntry, RepoBlob, RepoChangeset, RepoEntry,
+        RepoFileChange, ResolvedNote, ResolvedTarget, ScopedView, SkillInstall, SourceRef,
+        StructFormat, Tier, TxLock,
     },
     service::{envelope, validate, Ctx, Handler, HandlerKind, Prepared, Service, ServiceEnv, Tx},
 };
@@ -32,10 +32,12 @@ use tempfile::TempDir;
 /// A confirmer that records how often it was asked and answers fixed.
 struct Counting(Decision, AtomicUsize);
 impl LocalConfirmer for Counting {
-    fn confirm(&self, _: &ConfirmationRequest) -> Decision {
-        owner_passes();
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
         self.1.fetch_add(1, Ordering::SeqCst);
-        self.0
+        match self.0 {
+            Decision::Approve => continuo_core::v2::contract::owner::testing::approve(r),
+            other => other,
+        }
     }
 }
 
@@ -450,7 +452,6 @@ fn authorize_binds_confirmation_to_the_exact_plan() {
     struct Shared(std::sync::Arc<Counting>);
     impl LocalConfirmer for Shared {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-            owner_passes();
             self.0.confirm(r)
         }
     }
@@ -574,6 +575,8 @@ fn interfaces_get_identical_results() {
         let parsed: Version = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(parsed.api_version, "2");
         assert_eq!(parsed.format, 1);
+        // This test build carries the device-owner test double and says so (recheck F6).
+        assert_eq!(parsed.owner_auth, "test-double");
         versions.insert(v.to_string());
     }
     assert_eq!(versions.len(), 1);
@@ -886,7 +889,6 @@ fn suspected_credentials_never_leave_the_host() {
     struct Capture(std::sync::Mutex<Vec<ConfirmationRequest>>);
     impl LocalConfirmer for Capture {
         fn confirm(&self, request: &ConfirmationRequest) -> Decision {
-            owner_passes();
             self.0.lock().unwrap().push(request.clone());
             Decision::Decline
         }
@@ -895,7 +897,6 @@ fn suspected_credentials_never_leave_the_host() {
     struct Shared(std::sync::Arc<Capture>);
     impl LocalConfirmer for Shared {
         fn confirm(&self, request: &ConfirmationRequest) -> Decision {
-            owner_passes();
             self.0.confirm(request)
         }
     }
@@ -1237,6 +1238,12 @@ fn host_derives_effects_from_the_final_diff() {
                 after: file(0o644),
                 fragments: vec![fragment(&["claude-desk", "claude-work"])],
             },
+            FileChange {
+                path: "/h/shared".into(),
+                before: Some(NodeState::file_mode(b"x".to_vec(), 0o640)),
+                after: Some(NodeState::file_mode(b"y".to_vec(), 0o644)),
+                fragments: vec![],
+            },
         ],
         reverts: None,
     };
@@ -1253,12 +1260,30 @@ fn host_derives_effects_from_the_final_diff() {
         (EffectKind::ExecutableContent, "/h/run.sh"),
         (EffectKind::VisibilityExpansion, "/h/token"),
         (EffectKind::VisibilityExpansion, "/h/CLAUDE.md"),
+        (EffectKind::VisibilityExpansion, "/h/shared"),
+        // Review B M3 recheck F4: opening a file only its owner could read (where credentials
+        // live) needs the device owner; widening an already shared file only needs presence.
+        (EffectKind::SecretDestination, "/h/token"),
     ] {
         assert!(
             kinds.contains(&(expected.0, expected.1.to_string())),
             "{expected:?} in {kinds:?}"
         );
     }
+    let graded = |path: &str| {
+        let only = Changeset {
+            changes: set
+                .changes
+                .iter()
+                .filter(|c| c.path == Path::new(path))
+                .cloned()
+                .collect(),
+            reverts: None,
+        };
+        transforms::derive_effects(&only, &Ownership::new()).assurance()
+    };
+    assert_eq!(graded("/h/token"), Assurance::Owner);
+    assert_eq!(graded("/h/shared"), Assurance::Presence);
     // Ownership-only change: bytes equal, readers differ.
     assert!(set.changes[3].is_noop());
     assert!(set.ownership_changed(&owned));
@@ -1385,9 +1410,8 @@ fn mutations_are_prepared_again_under_the_lock() {
     assert_eq!(e.code, "plan_changed");
     struct Always;
     impl LocalConfirmer for Always {
-        fn confirm(&self, _: &ConfirmationRequest) -> Decision {
-            owner_passes();
-            Decision::Approve
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            continuo_core::v2::contract::owner::testing::approve(r)
         }
     }
     let e = service
@@ -1724,15 +1748,12 @@ fn field_rules_follow_links_to_their_target() {
     );
 }
 
-/// Review B M3: these tests are about other things, so the simulated device owner passes the
-/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
-fn owner_passes() {
-    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
-    set_default(Outcome::Pass);
-}
-
-/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
-fn approved(binding: impl Into<String>) -> ApprovedBinding {
-    owner_passes();
-    ApprovedBinding::new(binding)
+/// `ApprovedBinding` for this one digest. When it approves a request that needs the device
+/// owner, the simulated owner passes the macOS verification for that one request
+/// (`owner::testing::approve`); Presence requests script nothing (`tests/v2_owner.rs` covers
+/// refusals, `tests/grades` the grade of each operation).
+fn approved(
+    binding: impl Into<String>,
+) -> continuo_core::v2::contract::owner::testing::OwnerPresent<ApprovedBinding> {
+    continuo_core::v2::contract::owner::testing::OwnerPresent(ApprovedBinding::new(binding))
 }

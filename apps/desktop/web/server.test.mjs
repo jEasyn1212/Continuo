@@ -193,6 +193,9 @@ test("the launch token is exchanged exactly once and every call needs the sessio
   assert.equal(version.status, 200);
   assert.equal(version.body.api_version, "2");
   assert.equal(version.body.ok, true);
+  // Review B M3 recheck F6: the Web server runs an ordinary build, never one whose macOS
+  // device-owner verification is the test double (build it with cargo build, not cargo test).
+  assert.ok(["macos", "unavailable"].includes(version.body.data.owner_auth));
   // The SSH connection route is gone.
   const connection = await fetch(`${server.url}/api/connection`, {
     method: "POST",

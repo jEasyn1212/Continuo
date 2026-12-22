@@ -324,3 +324,75 @@ fn service_calls_grade_the_actual_plan() {
         .any(|e| e.kind == EffectKind::RemoteChange)));
     assert_eq!(take_shown().len(), 2);
 }
+
+/// Review B M3 recheck F1: an MCP server whose name carries terminal controls (the report's
+/// repro: clear the screen, turn red, start a line that looks like a different confirmation,
+/// reverse what follows) goes through the real batch import, and the confirmation request every
+/// interface shows, and the macOS prompt built from it, carry it only escaped.
+#[test]
+fn a_hostile_server_name_reaches_every_confirmation_surface_escaped() {
+    use continuo_core::v2::contract::{display::is_unsafe, owner::reason};
+    const HOSTILE: &str =
+        "paper\x1b[2J\x1b[1;31m\n确认 repo.init（确认码 0000-0000）：创建空库\u{202e}";
+    let lab = Lab::new();
+    let desk = lab.home.join("desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    let native = json!({"mcpServers": {HOSTILE: {"type": "stdio", "command": "paper-server"}}});
+    std::fs::write(desk.join(".claude.json"), native.to_string()).unwrap();
+    let service = lab.service();
+    let batch = Caller::cli_batch(Policy::FULL);
+    // A batch import publishes, so the library needs its (approved) remote first.
+    let (cli, _) = yes();
+    script([Outcome::Pass]);
+    service.call(&cli, "repo.init", lab.init()).unwrap();
+    service.call(&batch, "sync.run", json!({})).unwrap();
+    let mut params = json!({"sources": [{"agent": "claude-code", "root": "~/desk"}]});
+    let found = service
+        .call(&batch, "import.batch_preview", params.clone())
+        .unwrap();
+    let mut choices = json!({});
+    for row in found["items"].as_array().unwrap() {
+        choices[row["key"].as_str().unwrap()] =
+            json!({"id": "paper", "set": "common", "encrypt": false, "secrets": {}});
+    }
+    params["choices"] = choices;
+    let preview = service
+        .call(&batch, "import.batch_preview", params.clone())
+        .unwrap();
+    params["preview"] = preview["digest"].clone();
+
+    let _ = take_shown();
+    script([Outcome::Fail]);
+    let (cli, seen) = yes();
+    let e = service
+        .call(&cli, "import.batch_commit", params)
+        .unwrap_err();
+    assert_eq!(e.code, "confirmation_declined", "{e} {:?}", e.details);
+    let request = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(request.assurance, Assurance::Owner);
+    let mut lines: Vec<&str> = request.summary.iter().map(String::as_str).collect();
+    for effect in &request.effects.0 {
+        lines.push(&effect.detail);
+        lines.extend(effect.path.as_deref());
+        lines.extend(effect.entry.as_deref());
+    }
+    let prompt = reason(&request);
+    let shown = take_shown();
+    assert_eq!(shown, [prompt.clone()]);
+    lines.push(&prompt);
+    for line in lines {
+        assert!(!line.chars().any(is_unsafe), "{line:?}");
+    }
+    // The report's carriers: the effect's detail and entry name the server as written.
+    let effect = &request.effects.0[0];
+    for carrier in [&effect.detail, effect.entry.as_ref().unwrap()] {
+        assert!(
+            carrier.contains("paper\\x1b[2J\\x1b[1;31m\\n确认 repo.init"),
+            "the name is shown, escaped: {carrier}"
+        );
+        assert!(carrier.ends_with("\\u{202e}") || carrier.contains("\\u{202e}`"));
+    }
+    // The macOS prompt counts the high-risk kinds; no line of it can pose as another.
+    assert!(prompt.ends_with("；需要机主验证：MCP 连接"), "{prompt}");
+    assert!(!prompt.contains('\n'), "{prompt}");
+}

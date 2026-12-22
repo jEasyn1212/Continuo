@@ -601,6 +601,12 @@ sequenceDiagram
 | 第二批审查 B L7 | 接管后有外部改动时，`local.takeover_revert` 在预览阶段就返回 `external_change`，不记「退回未完成」，也没有引导；写入中途遇外改只靠 `v2_c5` 的故障钩子测 | C5 |
 | 第二批审查 B L8 | `MergeDriver::resolve`（`effective/exec.rs`）在命令不含 `${skill_dir:}` 时只核对程序本身（如 `/bin/sh`），不核对脚本参数 | C1、C4 |
 | 第二批审查 B L9 | 桌面端还带着 0.7 的视图（`ExecutionHosts`、`SessionWorkspace`、`TaskWorkspace`、`VirtualWorkspace` 等），与「不做 harness」冲突 | D2a 之前清掉 |
+| 审查 B 复核 M3 F1–F4、F6、F7 第一点 | 确认文本原样输出 agent 可写的名字（F1）；`Proof` 自发自收（F2）；分级只靠全局放行的替身测（F3）；放宽私有文件权限只算 Presence（F4）；带替身的二进制认不出来（F6）；系统框看不到为什么要机主（F7 第一点） | 已落实（§12.12） |
+| 审查 B 复核 M3 F7 第二点 | `local.reclaim --action restore` 只还原一个条目，效果清单却列整个目标的可执行和 MCP 效果。多问不是绕过，但会让人对系统框麻木 | C4/D1：只列受影响条目的效果，M1 退出前 |
+| 审查 B 复核 M3 F7 第三点 | 系统验证框没有频率限制，自开伪终端的 agent 可以反复弹框 | D1：本机状态记连续取消或失败次数，超过阈值（如 3 次）在一段时间内（如 5 分钟）直接 `needs_local_confirmation`，不弹框。计数属于本机状态，不是缓存，M1 退出前 |
+| 审查 B 复核 M3 F5 | `sync.decide revoke`、`defer` 和 `sync.repair review_main` 这类低风险确认仍可由自开伪终端回 `y`（§9 的取舍）。`revoke` 等于「不再提供这个候选」，agent 能用它压住合法更新（可用性问题，不是越权） | C4：`revoke` 的摘要写明「这个候选不会再提供，要用户重新发起才能恢复」，并给出恢复入口，M1 退出前 |
+| 审查 B 复核 M3 说明 | `repo.join` 分两道确认：第一道批准远端（`RemoteChange`，要机主），第二道核对首次检出（`LayoutChange`，Presence）。第二道被拒、过期或中断时，第一道的远端批准会保留，下次 `repo.join` 用同一个远端从第二道继续，不再问远端；换远端会被拒绝 | 记录在案，不改。C1 若要「第二道失败就撤销远端批准」另议 |
+| 审查 B 复核 M3 F6 | CI 对发布产物加一条检查：`strings` 里不能出现 `CONTINUO_TEST_OWNER_AUTH` | 打包方，签名构建验收前 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -647,8 +653,9 @@ sequenceDiagram
 - **批准落点和批准远端是临时规则**：`state/targets.toml` 只认建布局的那次导入读的根；`state/remote.toml` 按 URL 和物理路径比对，同一路径下整个目录被换成另一个仓库发现不了（C1 按仓库身份绑定）。
 - **`state/git` 清理仍按路径**：核验后按路径删除，都在锁内；持锁期间有人改写状态目录仍有窗口（§6，C1）。
 - **终端的 y 只证明有个终端**：D1 已只认本会话的控制终端且在前台（§12.4），但自开伪终端的脚本（包括在终端里跑的 agent 会话）仍能回低风险确认（改文字、切布局、删除、还原）的 y。高风险确认不问 y，改由 macOS 验证机主（§12.11）。
-- **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码和摘要第一行，人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
-- **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。
+- **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码、摘要第一行和高风险效果的种类计数（§12.12），人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
+- **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。它能认出来：`system.version` 的 `owner_auth` 是 `test-double`（普通构建是 `macos`，非 macOS 是 `unavailable`），CLI 第一次确认前在 stderr 打一行警告（§12.12）。
+- **确认文本是转义过的**（§12.12）：名字里的控制字符、换行、方向和不可见字符都显示成 `\x1b`、`\n`、`\u{202e}` 这样的转义，过长截断。看起来怪的名字就是名字本身怪，不要当成 Continuo 自己的提示。预览和列表这类读接口（如 `sync.held`、接管预览）的 JSON 仍是原文，网页按文本显示，不是确认面。
 
 ## 10. B1 格式与组合
 
@@ -1110,8 +1117,8 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **验证在核心里做**（`V/contract/owner.rs`）：
   - `authorize` 在界面的确认者批准之后，`assurance == Owner` 时调 `owner::verify`。界面看不到这一步，也就跳不过它。
   - 用 LocalAuthentication 的 `deviceOwnerAuthentication` 策略：有 Touch ID 用指纹，没有就要登录密码。
-  - 每次新建 `LAContext`，不设复用窗口。系统框文字是「确认 <操作>（确认码 XXXX-XXXX）：<摘要第一行>」。120 秒没人答就 `invalidate`，按取消处理。
-  - 通过之后，在本进程里用一次性随机数兑现到这一个绑定摘要。结果不出模块，不能给改过的计划用，也不能给第二次调用用。
+  - 每次新建 `LAContext`，不设复用窗口。系统框文字是「确认 <操作>（确认码 XXXX-XXXX）：<摘要第一行>」，§12.12 起后面再接高风险效果的种类计数。120 秒没人答就 `invalidate`，按取消处理。
+  - 一次验证只确认一次调用：`authorize` 每次都为它正在判定的这个请求（这个绑定摘要）重新验证，结果只是这个绑定的 `Confirmation`；`Confirmation` 不能复制，由 `Service::call` 交给这一次的 `commit` 消耗。没有留下可以给改过的计划或第二次调用再用的东西，计划在加锁重新准备时变了就是 `confirmation_stale`。（b67916f 里的 `Proof::issue/redeem` 随机数在同一个函数里自发自收，没有安全作用，§12.12 已删。）
   - 失败、取消、超时、不可用（非 macOS、没设登录密码、没有图形会话）都返回 `confirmation_declined`，详情是 `{assurance: "owner", reason: failed|cancelled|unavailable, code, why}`。
 - **CLI**（`C/v2/terminal.rs`）：高风险时打印摘要、效果和确认码，说明接下来 macOS 会要 Touch ID 或登录密码，不再问 y。低风险照旧问 `Confirm? [y/N]`，也显示确认码。
 - **App**（`apps/desktop/src-tauri/src/main.rs`）：
@@ -1130,8 +1137,27 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **用例**：
   - `v2_owner`：分档、通过、失败、取消、不可用、改计划后重放、自动化不触发系统框，以及经 `Service::call` 的 `repo.init`。
   - `v2_owner_guard`。
-  - `owner.rs` 单测：一次性兑现、系统框文字、LAError 映射。
+  - `owner.rs` 单测：系统框文字、LAError 映射。
   - `v2_smoke::a_script_owned_terminal_confirms_text_but_never_high_risk`：审查 B 的原反例。脚本自开伪终端回 y，高风险拿不到确认；低风险的 `reclaim --action restore` 仍然可以。
   - Tauri `the_webview_binding_alone_never_confirms` 和 `a_high_risk_confirmation_needs_the_dialog_and_then_macos`。
-  - 原有用例里会批准高风险计划的确认者都加了 `owner_passes()`，让替身通过。
+  - 原有用例里会批准高风险计划的确认者都加了 `owner_passes()`，让替身通过。§12.12 改成只为批准的那一个 Owner 请求放行一次。
 - **剩余风险**：见 §9（能远程操控桌面又知道登录密码的人、合成点击、非 macOS、测试构建带替身）。
+
+### 12.12 审查 B 复核 M3（b67916f）的 F1–F4、F6、F7 第一点
+
+复核报告结论是 M3 能合、F1 必修。本轮改了 F1、F2、F3、F4、F6 和 F7 第一点；F5、F7 另两点和 `repo.join` 的说明记在 §6。
+
+- **F1 确认文本转义**（新 `V/contract/display.rs`）：
+  - `display_safe` 把 C0/C1 控制字符（含 ESC、`\r`、`\n`、`\t`）、方向控制（U+202A–202E、U+2066–2069、U+061C）、零宽和不可见字符（U+200B–200F、U+2028–2029、U+2060–206F、U+FEFF、软连字符、Hangul 填充符、Tag 字符等）换成可见转义：`\n`、`\r`、`\t`、`\x1b`、`\u{202e}`。单行超过 400 个字符截断，末尾加 `…`，不会切开转义。函数是幂等的。
+  - `authorize` 构造 `ConfirmationRequest` 时，`summary` 每行和每个效果的 `detail`、`path`、`entry` 都先脱敏再过 `display_safe`。`needs_local_confirmation` 的详情也用这份请求；`repo.join` 第二道过期时自己拼的详情同样过滤。
+  - 三个出口只用这份请求：CLI `terminal.rs`（提示抽成 `prompt()`）、Tauri `dialog_text`、`owner::reason`。
+  - 用例：`display.rs` 单测；`v2_owner::a_hostile_server_name_reaches_every_confirmation_surface_escaped` 把报告里的恶意 MCP 名写进临时 HOME 的 `.claude.json`，走真实的 `import.batch_preview` 和 `import.batch_commit`，检查请求的每一行和系统框文字都不含原始控制字符，名字以转义形式出现；CLI `terminal::tests::a_hostile_name_reaches_the_terminal_only_escaped` 和 Tauri `a_hostile_server_name_reaches_the_dialog_only_escaped` 用 `authorize` 造出的请求检查终端文字、对话框标题和正文、系统框文字，没有哪一行以「确认 repo.init」开头。
+- **F2**：删掉 `Proof::issue/redeem` 和进程内的随机数表。一次性的真实来源写进 `owner.rs` 模块注释和 §12.11：每次 `authorize` 重新验证这一个请求；`Confirmation` 不再 `Clone`，被这一次 `commit` 消耗。
+- **F3 操作 × 档位表**（`tests/grades/mod.rs`）：
+  - 表里每行是一个操作（同一操作多种情况分行），列出这次调用依次问到的每道确认和它的档位：`repo.init`（带远端）、`repo.join` 两道（Owner、Presence）、`device.setup`、`recovery.create`、`device.request`、`device.approve`、`device.confirm_recipient`、`device.revoke`、`secret.set`、`secret.publish`、`secret.forget`、`secret.grant`、`library.encrypt`、`import.batch_commit`（MCP）、`local.takeover`、`local.takeover_revert`、`sync.decide` 接受脚本（Owner）、暂缓和撤回（Presence）、`local.reclaim` 还原 MCP（Owner）、还原文字和 `unmanage`（Presence）、`layout.select`（Presence）。和复核报告实测的档位一致。
+  - `grades::check` 包住测试里一次真实的 `Service::call`，核对确认的顺序和档位，并核对 macOS 系统框恰好每道 Owner 一次、写着那个操作。所在用例：`v2_sync_wiring`、`v2_c2`、`v2_c4_wiring`（新增 `resolving_a_hand_edited_connection_is_graded_by_what_it_does`；撤回用例先暂缓再撤回）、`v2_d1`。`v2_owner_guard::every_grade_row_is_checked_by_a_real_call` 要求表里每行都有调用。
+  - 替身去掉了全局的 `set_default`。测试的确认者批准时调 `owner::testing::approve`（或用 `OwnerPresent` 包一层），只给这一个 Owner 请求排一次「通过」；Presence 请求什么都不排。档位低了，调用会因替身「不可用」失败；档位高了，表会多出一次系统框。`v2_owner_guard` 检查替身里没有 `set_default`、原子量这类全局开关。派生的 CLI 测试进程仍只读 `CONTINUO_TEST_OWNER_AUTH`。
+- **F4**：`derive_effects` 在放宽权限时，如果原文件只有属主能读（组和他人位全为 0，如 0600），除 `visibility_expansion` 外再报一条 `secret_destination`（Owner）：agent 的令牌和认证就放在这种文件里。其余放宽（如 0640 → 0644）仍只是 `visibility_expansion`（Presence）。用例 `v2_contract::host_derives_effects_from_the_final_diff`。
+- **F6**：`system.version` 多一个 `owner_auth`：带替身的构建是 `test-double`，普通构建在 macOS 上是 `macos`，其他系统是 `unavailable`（`owner::mode()`）。CLI 第一次确认前，带替身的构建在 stderr 打一行 `continuo: warning: test build; ...`。`v2_contract` 检查测试构建报 `test-double`；`v2_smoke` 检查 stderr 警告只打一次、`call system.version` 报 `test-double`；`web/server.test.mjs` 要求网页服务用的二进制（`cargo build -p continuo-cli`）不是 `test-double`。
+- **F7 第一点**：系统框文字在摘要第一行后面接高风险效果的种类计数，按种类固定顺序，一个就只写名字，例如「确认 local.takeover（确认码 3F9A-1C2E）：三家整批接管…；需要机主验证：可执行内容 5、MCP 连接 4、接管」。名字来自新的 `EffectKind::label()`。
+- **和说明的差异**：F4 没有新增效果种类，复用 `secret_destination`（「谁能读到凭据」本来就归它），线上格式不变。表里的 `secret.*` 覆盖 `set`、`publish`、`forget`、`grant`；`device.*` 覆盖 `setup`、`request`、`approve`、`confirm_recipient`、`revoke`。

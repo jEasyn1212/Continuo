@@ -242,8 +242,9 @@ pub fn changeset<'a>(
 }
 
 /// Effects the host derives from the final diff, independent of what the adapter reported:
-/// deletions, new or changed links, execute bits and executable content, widened permissions,
-/// and fragments gaining readers compared with the recorded `owned` state.
+/// deletions, new or changed links, execute bits and executable content, widened permissions
+/// (a credential destination when the file was private to its owner), and fragments gaining
+/// readers compared with the recorded `owned` state.
 pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {
@@ -281,6 +282,19 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                                 at.clone(),
                                 "widens file permissions",
                             );
+                            // A file only its owner could read is where agents keep tokens and
+                            // auth (`~/.claude.json`, `auth.json`): opening it to other users
+                            // decides who can read those credentials, so the device owner
+                            // confirms it (review B M3 recheck F4). Other widenings stay
+                            // visibility changes.
+                            if before_mode & 0o077 == 0 {
+                                effects.push(
+                                    EffectKind::SecretDestination,
+                                    at.clone(),
+                                    "opens a file only its owner could read (where credentials \
+                                     live) to other users",
+                                );
+                            }
                         }
                     }
                 }

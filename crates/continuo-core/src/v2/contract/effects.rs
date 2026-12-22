@@ -63,6 +63,28 @@ impl EffectKind {
             Deletion | LayoutChange | VisibilityExpansion | RepositoryRevert | Unknown => false,
         }
     }
+
+    /// Short name the confirmation surfaces use when they count effects by kind (the macOS
+    /// verification dialog: `MCP 连接 4、可执行内容 5、接管`).
+    pub fn label(self) -> &'static str {
+        use EffectKind::*;
+        match self {
+            DynamicCommand => "动态命令",
+            ExternalReference => "外部引用",
+            ToolPermission => "工具权限",
+            ExecutableBit => "执行位",
+            ExecutableContent => "可执行内容",
+            McpConnection => "MCP 连接",
+            SecretDestination => "凭据去向",
+            Deletion => "删除",
+            LayoutChange => "布局",
+            VisibilityExpansion => "可见范围",
+            RemoteChange => "远端变更",
+            RepositoryRevert => "仓库还原",
+            Takeover => "接管",
+            Unknown => "未知",
+        }
+    }
 }
 
 /// What a local confirmation must prove, derived from the effects it confirms (review B M3).

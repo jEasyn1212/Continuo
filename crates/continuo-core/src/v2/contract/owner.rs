@@ -9,26 +9,30 @@
 //! policy, Touch ID when the Mac has it and the login password otherwise. Neither the CLI nor
 //! the App can leave it out, because they never see this step.
 //!
-//! * The system dialog shows the operation, the binding's short code and the first summary
-//!   line; the CLI and the App show the same code next to the full summary.
-//! * A verification is good for one binding digest, once: every request gets a fresh
-//!   `LAContext` with no reuse window, and the result is redeemed in `authorize` against that
-//!   digest and a one-time nonce. It never leaves this module, so it cannot be replayed for a
-//!   changed plan or a second call.
+//! * The system dialog shows the operation, the binding's short code, the first summary line
+//!   and how many effects of each high-risk kind the plan has; the CLI and the App show the
+//!   same code next to the full summary. All of it is display-safe (`contract::display`).
+//! * One verification confirms one call: `authorize` runs it with a fresh `LAContext` (no
+//!   reuse window) for the request it is deciding, and its only result is the `Confirmation`
+//!   for that binding, which is not `Clone` and which `Service::call` hands to that call's
+//!   commit. Nothing is stored that a changed plan or a second call could reuse; the next
+//!   confirmation verifies again. A plan that changes after the verification is refused as
+//!   stale when it is prepared again under the lock.
 //! * Failure, cancellation, a timeout and unavailability (not macOS, no login password, no
 //!   graphical session) are refusals, with the reason in the error.
 //! * Nothing turns it off: no environment variable, configuration key or argument. The test
 //!   double below exists only under `cfg(test)` or the `test-owner-auth` feature, which only
-//!   `[dev-dependencies]` enable and which a release build refuses to compile.
+//!   `[dev-dependencies]` enable and which a release build refuses to compile. A build that
+//!   has it says so ([`mode`], `system.version`).
 //!
 //! Remaining risk: whoever controls this Mac's desktop and knows the login password (or has a
 //! registered finger) can pass the verification. It proves the device owner, not intent.
 //!
 //! [`Assurance::Owner`]: super::effects::Assurance::Owner
-use super::{confirm::ConfirmationRequest, error::Code};
+use super::{confirm::ConfirmationRequest, display, error::Code};
 use crate::{Error, Result};
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Mutex};
+use std::collections::BTreeMap;
 
 #[cfg(all(feature = "test-owner-auth", not(debug_assertions)))]
 compile_error!(
@@ -38,6 +42,18 @@ compile_error!(
 
 /// Longest summary excerpt in the system dialog.
 const EXCERPT: usize = 120;
+
+/// How this build verifies the device owner: `test-double` (a test build with the stand-in),
+/// `macos`, or `unavailable` (not macOS: high-risk changes cannot be confirmed).
+pub fn mode() -> &'static str {
+    if cfg!(any(test, feature = "test-owner-auth")) {
+        "test-double"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unavailable"
+    }
+}
 
 /// How the system verification ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +65,11 @@ enum Outcome {
     Unavailable(&'static str),
 }
 
-/// Ask macOS to verify the device owner for `request`, then redeem the result for its binding.
+/// Ask macOS to verify the device owner for `request`. `Ok` only when it did, for this call.
 pub(super) fn verify(request: &ConfirmationRequest) -> Result<()> {
     let code = request.code();
     match evaluate(&reason(request)) {
-        Outcome::Verified => Proof::issue(&request.binding).redeem(&request.binding),
+        Outcome::Verified => Ok(()),
         Outcome::Failed => Err(refused(
             &code,
             "failed",
@@ -76,24 +92,35 @@ pub(super) fn verify(request: &ConfirmationRequest) -> Result<()> {
     }
 }
 
-/// What the macOS dialog says Continuo is trying to do: the operation, the short code and the
-/// first summary line (already redacted by `authorize`).
+/// What the macOS dialog says Continuo is trying to do: the operation, the short code, the
+/// first summary line and the high-risk effects by kind, e.g. `确认 local.takeover（确认码
+/// 3F9A-1C2E）：三家整批接管…；需要机主验证：可执行内容 5、MCP 连接 4、接管`. Built only from
+/// the request `authorize` made, whose lines are already display-safe.
 pub fn reason(request: &ConfirmationRequest) -> String {
-    let head = format!("确认 {}（确认码 {}）", request.method, request.code());
-    match request.summary.first().map(|line| excerpt(line)) {
-        Some(line) if !line.is_empty() => format!("{head}：{line}"),
-        _ => head,
+    let mut text = format!("确认 {}（确认码 {}）", request.method, request.code());
+    if let Some(line) = request.summary.first() {
+        let line = display::bounded(line.trim(), EXCERPT);
+        if !line.is_empty() {
+            text.push('：');
+            text.push_str(&line);
+        }
     }
-}
-
-fn excerpt(line: &str) -> String {
-    let line = line.trim();
-    if line.chars().count() <= EXCERPT {
-        return line.to_owned();
+    let mut kinds = BTreeMap::new();
+    for effect in request.effects.0.iter().filter(|e| e.kind.needs_owner()) {
+        *kinds.entry(effect.kind).or_insert(0usize) += 1;
     }
-    let mut out: String = line.chars().take(EXCERPT - 1).collect();
-    out.push('…');
-    out
+    if !kinds.is_empty() {
+        let counts: Vec<String> = kinds
+            .into_iter()
+            .map(|(kind, n)| match n {
+                1 => kind.label().to_owned(),
+                n => format!("{} {n}", kind.label()),
+            })
+            .collect();
+        text.push_str("；需要机主验证：");
+        text.push_str(&counts.join("、"));
+    }
+    text
 }
 
 fn refused(code: &str, reason: &str, why: Option<&str>, message: &str) -> Error {
@@ -105,41 +132,6 @@ fn refused(code: &str, reason: &str, why: Option<&str>, message: &str) -> Error 
         "next": "confirm again on this Mac and pass the macOS verification (Touch ID or login password); \
                  MCP, Web, background and batch callers can never do this step",
     }))
-}
-
-/// Nonces of verifications already redeemed in this process.
-static REDEEMED: Mutex<BTreeSet<u128>> = Mutex::new(BTreeSet::new());
-
-/// One successful verification: for one binding, redeemable once. Only `verify` issues and
-/// redeems it.
-struct Proof {
-    binding: String,
-    nonce: u128,
-}
-
-impl Proof {
-    fn issue(binding: &str) -> Self {
-        Self {
-            binding: binding.to_owned(),
-            nonce: rand::random(),
-        }
-    }
-
-    fn redeem(self, binding: &str) -> Result<()> {
-        if self.binding != binding {
-            return Err(Code::ConfirmationStale
-                .err("the macOS verification was for a different change; confirm again"));
-        }
-        let mut used = REDEEMED
-            .lock()
-            .map_err(|_| Code::Internal.err("the verification record is unavailable"))?;
-        if !used.insert(self.nonce) {
-            return Err(
-                Code::ConfirmationDeclined.err("a macOS verification counts once; confirm again")
-            );
-        }
-        Ok(())
-    }
 }
 
 #[cfg(not(any(test, feature = "test-owner-auth")))]
@@ -228,14 +220,18 @@ fn system(_: &str) -> Outcome {
 
 /// Test double for the macOS verification. It exists only in `cfg(test)` builds and with the
 /// `test-owner-auth` feature (`[dev-dependencies]` only; a release build does not compile with
-/// it). Unless a test scripts an outcome, it answers like a Mac that cannot show the dialog.
+/// it). Outcomes are scripted per thread and used up one verification at a time; nothing
+/// passes for a whole process. Unscripted, it answers like a Mac that cannot show the dialog,
+/// except that a spawned test binary reads `CONTINUO_TEST_OWNER_AUTH` (it has no other
+/// channel).
 #[cfg(any(test, feature = "test-owner-auth"))]
 pub mod testing {
-    use std::{
-        cell::RefCell,
-        collections::VecDeque,
-        sync::atomic::{AtomicU8, Ordering},
+    use crate::v2::contract::{
+        caller::{Decision, LocalConfirmer, LocalInput},
+        confirm::ConfirmationRequest,
+        effects::Assurance,
     };
+    use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
     /// What the simulated person does in the system dialog.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,14 +242,46 @@ pub mod testing {
         Unavailable,
     }
 
-    /// Process default when nothing is scripted on the thread: unset, then read once from the
-    /// test-only `CONTINUO_TEST_OWNER_AUTH` (a spawned test binary has no other channel).
-    static DEFAULT: AtomicU8 = AtomicU8::new(UNSET);
-    const UNSET: u8 = u8::MAX;
-
     thread_local! {
         static SCRIPT: RefCell<VecDeque<Outcome>> = const { RefCell::new(VecDeque::new()) };
         static SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static APPROVED: RefCell<Vec<(String, Assurance)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A test confirmer approves `request`: it is logged ([`take_approved`]) and, only when the
+    /// request needs the device owner, the simulated owner passes the macOS verification that
+    /// `authorize` runs right after, for this one request. Presence requests script nothing,
+    /// so a grade that is wrong shows up as a missing or an extra verification.
+    pub fn approve(request: &ConfirmationRequest) -> Decision {
+        APPROVED.with(|a| {
+            a.borrow_mut()
+                .push((request.method.clone(), request.assurance))
+        });
+        if request.assurance == Assurance::Owner {
+            script([Outcome::Pass]);
+        }
+        Decision::Approve
+    }
+
+    /// The requests test confirmers approved on this thread, oldest first; clears the list.
+    pub fn take_approved() -> Vec<(String, Assurance)> {
+        APPROVED.with(|a| std::mem::take(&mut *a.borrow_mut()))
+    }
+
+    /// Wraps a test confirmer: whenever it approves, [`approve`] runs for that request.
+    pub struct OwnerPresent<C>(pub C);
+
+    impl<C: LocalConfirmer> LocalConfirmer for OwnerPresent<C> {
+        fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+            match self.0.confirm(request) {
+                Decision::Approve => approve(request),
+                other => other,
+            }
+        }
+
+        fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+            self.0.local_input()
+        }
     }
 
     /// The next verifications on this thread end like this, in order.
@@ -261,47 +289,25 @@ pub mod testing {
         SCRIPT.with(|s| s.borrow_mut().extend(outcomes));
     }
 
-    /// Verifications in this process that nothing scripted end like this.
-    pub fn set_default(outcome: Outcome) {
-        DEFAULT.store(outcome as u8, Ordering::SeqCst);
-    }
-
     /// What the system dialog would have shown on this thread, oldest first; clears the list.
     pub fn take_shown() -> Vec<String> {
         SHOWN.with(|s| std::mem::take(&mut *s.borrow_mut()))
     }
 
-    fn decode(value: u8) -> Option<Outcome> {
-        [
-            Outcome::Pass,
-            Outcome::Fail,
-            Outcome::Cancel,
-            Outcome::Unavailable,
-        ]
-        .into_iter()
-        .find(|o| *o as u8 == value)
-    }
-
-    fn default() -> Outcome {
-        let value = DEFAULT.load(Ordering::SeqCst);
-        if let Some(outcome) = decode(value) {
-            return outcome;
-        }
-        let outcome = match std::env::var("CONTINUO_TEST_OWNER_AUTH").as_deref() {
+    fn unscripted() -> Outcome {
+        match std::env::var("CONTINUO_TEST_OWNER_AUTH").as_deref() {
             Ok("pass") => Outcome::Pass,
             Ok("fail") => Outcome::Fail,
             Ok("cancel") => Outcome::Cancel,
             _ => Outcome::Unavailable,
-        };
-        let _ = DEFAULT.compare_exchange(UNSET, outcome as u8, Ordering::SeqCst, Ordering::SeqCst);
-        outcome
+        }
     }
 
     pub(super) fn evaluate(reason: &str) -> super::Outcome {
         SHOWN.with(|s| s.borrow_mut().push(reason.to_owned()));
         let outcome = SCRIPT
             .with(|s| s.borrow_mut().pop_front())
-            .unwrap_or_else(default);
+            .unwrap_or_else(unscripted);
         match outcome {
             Outcome::Pass => super::Outcome::Verified,
             Outcome::Fail => super::Outcome::Failed,
@@ -314,48 +320,44 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v2::contract::{effects::EffectKind, Effects};
 
     #[test]
-    fn a_proof_is_for_one_binding_and_counts_once() {
-        let stale = Proof::issue("a").redeem("b").unwrap_err();
-        assert_eq!(stale.code, "confirmation_stale");
-        let nonce = rand::random();
-        Proof {
-            binding: "a".into(),
-            nonce,
+    fn the_dialog_names_the_operation_code_first_line_and_high_risk_kinds() {
+        let mut effects = Effects::none();
+        for _ in 0..5 {
+            effects.push(EffectKind::ExecutableContent, None, "script");
         }
-        .redeem("a")
-        .unwrap();
-        let replay = Proof {
-            binding: "a".into(),
-            nonce,
+        for _ in 0..4 {
+            effects.push(EffectKind::McpConnection, None, "server");
         }
-        .redeem("a")
-        .unwrap_err();
-        assert_eq!(replay.code, "confirmation_declined");
-    }
-
-    #[test]
-    fn the_dialog_names_the_operation_code_and_first_summary_line() {
+        effects.push(EffectKind::Takeover, None, "takeover");
+        effects.push(EffectKind::LayoutChange, None, "layout");
         let request = ConfirmationRequest {
             method: "local.takeover".into(),
             binding: "3f9a1c2e".to_owned() + &"0".repeat(56),
             summary: vec!["接管 3 个 agent".into(), "second".into()],
-            effects: Default::default(),
+            effects,
             assurance: Default::default(),
         };
         assert_eq!(
             reason(&request),
-            "确认 local.takeover（确认码 3F9A-1C2E）：接管 3 个 agent"
+            "确认 local.takeover（确认码 3F9A-1C2E）：接管 3 个 agent；需要机主验证：可执行内容 5、MCP 连接 4、接管"
         );
         let long = ConfirmationRequest {
             summary: vec!["x".repeat(500)],
+            effects: Effects::none(),
             ..request
         };
         assert_eq!(
             reason(&long).chars().filter(|c| *c == 'x').count(),
             EXCERPT - 1
         );
+    }
+
+    #[test]
+    fn this_build_reports_the_test_double() {
+        assert_eq!(mode(), "test-double");
     }
 
     #[cfg(target_os = "macos")]

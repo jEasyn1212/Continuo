@@ -11,10 +11,16 @@
 //! terminal, the App's native dialog). Owner adds macOS device-owner verification for this one
 //! binding, run here after the interface approved, so no interface can leave it out
 //! (`contract::owner`).
+//!
+//! Every line a request shows (summary, effect details, paths and entries) is redacted and
+//! then made display-safe here (`contract::display`, recheck F1): names an agent can write
+//! never reach a terminal, the App's dialog or the macOS prompt as control, direction or
+//! invisible characters. Interfaces print only these lines.
 use super::{
     caller::{Caller, Decision},
     catalog::Confirm,
     digest_json,
+    display::display_safe,
     effects::{Assurance, Effect, Effects, Tier},
     error::Code,
     owner,
@@ -98,8 +104,10 @@ pub fn short_code(binding: &str) -> String {
     }
 }
 
-/// Proof that the person approved one binding. Only `authorize` can create it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Proof that the person approved one binding. Only `authorize` can create it, and it is not
+/// `Clone`: `Service::call` hands it to that one commit, which consumes it. Every confirmation
+/// is a new `authorize` call (and, for the device owner, a new macOS verification).
+#[derive(Debug, PartialEq, Eq)]
 pub struct Confirmation {
     binding: String,
 }
@@ -108,6 +116,11 @@ impl Confirmation {
     pub fn binding(&self) -> &str {
         &self.binding
     }
+}
+
+/// A line as a confirmation shows it: credentials redacted, then display-safe.
+fn shown(line: &str) -> String {
+    display_safe(&redact(line))
 }
 
 /// Decide whether the prepared plan may proceed for this caller.
@@ -139,16 +152,16 @@ pub fn authorize(
     let request = ConfirmationRequest {
         method: binding.method.clone(),
         binding: binding.digest()?,
-        summary: summary.iter().map(|line| redact(line)).collect(),
+        summary: summary.iter().map(|line| shown(line)).collect(),
         effects: Effects(
             effects
                 .0
                 .iter()
                 .map(|e| Effect {
                     kind: e.kind,
-                    path: e.path.as_deref().map(redact),
-                    entry: e.entry.as_deref().map(redact),
-                    detail: redact(&e.detail),
+                    path: e.path.as_deref().map(shown),
+                    entry: e.entry.as_deref().map(shown),
+                    detail: shown(&e.detail),
                 })
                 .collect(),
         ),

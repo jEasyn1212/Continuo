@@ -1,5 +1,6 @@
 //! Real local service and two isolated homes. No system identity or keychain.
 #![cfg(unix)]
+mod grades;
 use age::secrecy::SecretString;
 use continuo_core::{
     v2::{
@@ -27,9 +28,8 @@ thread_local! {
 struct Yes;
 impl LocalConfirmer for Yes {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-        owner_passes();
         assert!(!format!("{r:?}").contains(PRIVATE));
-        Decision::Approve
+        continuo_core::v2::contract::owner::testing::approve(r)
     }
     fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
         Some(Arc::new(Yes))
@@ -85,10 +85,12 @@ impl Device {
     }
     fn publish(&self) {
         bare(&self.remote());
-        self.call(
-            "repo.init",
-            json!({"device":"alpha","repo":"~/library","remote":self.remote()}),
-        )
+        grades::check("repo.init remote", || {
+            self.call(
+                "repo.init",
+                json!({"device":"alpha","repo":"~/library","remote":self.remote()}),
+            )
+        })
         .unwrap();
         self.call("sync.run", json!({})).unwrap();
         assert_eq!(
@@ -157,7 +159,6 @@ fn raw(dir: &Path, path: &str, bytes: &[u8], mode: &str) -> String {
 struct Capture(Arc<Mutex<String>>);
 impl LocalConfirmer for Capture {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-        owner_passes();
         *self.0.lock().unwrap() = r.binding.clone();
         Decision::Decline
     }
@@ -338,8 +339,11 @@ fn private_batch(d: &Device) -> Value {
 }
 
 fn setup_device(d: &Device) {
-    d.call("device.setup", json!({"backend":"file"})).unwrap();
-    d.call("recovery.create", json!({})).unwrap();
+    grades::check("device.setup", || {
+        d.call("device.setup", json!({"backend":"file"}))
+    })
+    .unwrap();
+    grades::check("recovery.create", || d.call("recovery.create", json!({}))).unwrap();
 }
 
 #[test]
@@ -363,7 +367,10 @@ fn batch_import_rechecks_three_native_sources_and_publishes_one_ciphertext_child
     assert_eq!(fs::read_to_string(&file).unwrap(), "external edit\n");
     assert_eq!(a.head(), parent);
     fs::write(&file, old).unwrap();
-    let result = a.call("import.batch_commit", params.clone()).unwrap();
+    let result = grades::check("import.batch_commit mcp", || {
+        a.call("import.batch_commit", params.clone())
+    })
+    .unwrap();
     assert_eq!(result["published"], true);
     let child = a.head();
     assert_eq!(a.s.parents(&child).unwrap(), [parent.clone()]);
@@ -456,7 +463,7 @@ fn joining_a_published_layout_never_grants_native_access_or_blocks_sync() {
     a.call("sync.run", json!({})).unwrap();
     let b = Device::new();
     let join = json!({"device":"bravo","repo":"~/library","remote":a.remote()});
-    b.call("repo.join", join.clone()).unwrap();
+    grades::check("repo.join", || b.call("repo.join", join.clone())).unwrap();
     assert!(b.root().join("layouts/default.toml").is_file());
     assert!(!b.svc.env().paths().local_toml().exists());
     assert!(!b.home.join("desk").exists());
@@ -1161,8 +1168,11 @@ fn nonmember_gets_join_guidance_and_cannot_commit_reclaim_or_resolution() {
 fn nonmember_existing_commit_survives_recovery_and_syncs_after_approval() {
     let (a, b) = Device::sync_pair();
     setup_device(&a);
-    a.call("secret.set", json!({"id":"paper-token"})).unwrap();
-    a.call("secret.publish", json!({})).unwrap();
+    grades::check("secret.set", || {
+        a.call("secret.set", json!({"id":"paper-token"}))
+    })
+    .unwrap();
+    grades::check("secret.publish", || a.call("secret.publish", json!({}))).unwrap();
     b.timed().unwrap();
     // Simulate an older release which had already resolved a note
     // conflict and checked out the two-parent result before push failed.
@@ -1222,7 +1232,7 @@ fn nonmember_existing_commit_can_pair_even_with_a_source_conflict() {
     a.timed().unwrap();
     needs_enrollment(b.timed().unwrap_err());
     b.call("device.setup", json!({"backend":"file"})).unwrap();
-    let request = b.call("device.request", json!({})).unwrap();
+    let request = grades::check("device.request", || b.call("device.request", json!({}))).unwrap();
     assert_eq!(request["retained"], local);
     assert!(git(&a.remote(), &["show", &format!("main:{PAPER}")], None).contains("chalk"));
     // Simulate a lost response. Recreate the pending intent for this
@@ -1246,12 +1256,18 @@ fn nonmember_existing_commit_can_pair_even_with_a_source_conflict() {
     assert_eq!(b.head(), local);
     assert_eq!(b.call("device.list", json!({})).unwrap()["paused"], false);
     a.timed().unwrap();
-    let approved = a.call("device.approve", json!({"device":"bravo"})).unwrap();
+    let approved = grades::check("device.approve", || {
+        a.call("device.approve", json!({"device":"bravo"}))
+    })
+    .unwrap();
     let confirm = b.timed().unwrap_err();
     assert_eq!(confirm.details.unwrap()["next"], "device.confirm_recipient");
     let generation = json!({"generation":approved["generation"]});
     b.deny("device.confirm_recipient", generation.clone());
-    b.call("device.confirm_recipient", generation).unwrap();
+    grades::check("device.confirm_recipient", || {
+        b.call("device.confirm_recipient", generation)
+    })
+    .unwrap();
     assert_eq!(
         b.timed().unwrap_err().details.unwrap()["next"],
         "sync.resolve"
@@ -1270,10 +1286,9 @@ fn nonmember_existing_commit_can_pair_even_with_a_source_conflict() {
 struct Review(Arc<Mutex<Vec<String>>>);
 impl LocalConfirmer for Review {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
-        owner_passes();
         assert!(!format!("{r:?}").contains(PRIVATE));
         *self.0.lock().unwrap() = r.summary.clone();
-        Decision::Approve
+        continuo_core::v2::contract::owner::testing::approve(r)
     }
 }
 #[test]
@@ -1327,7 +1342,10 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
     let saved = fs::read(&instructions).unwrap();
     let conflict = "<!-- continuo:start -->\nManual note without end marker.\n";
     fs::write(&instructions, conflict).unwrap();
-    let result = a.svc.call(&caller, "secret.grant", grant.clone()).unwrap();
+    let result = grades::check("secret.grant", || {
+        a.svc.call(&caller, "secret.grant", grant.clone())
+    })
+    .unwrap();
     assert_eq!(fs::read_to_string(&instructions).unwrap(), conflict);
     fs::write(&instructions, saved).unwrap();
     assert!(review.0.lock().unwrap().join(" ").contains("0644"));
@@ -1750,15 +1768,12 @@ fn undo_never_takes_back_a_reclaimed_hand_edit() {
     assert!(a.instructions().contains("brush"));
 }
 
-/// Review B M3: these tests are about other things, so the simulated device owner passes the
-/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
-fn owner_passes() {
-    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
-    set_default(Outcome::Pass);
-}
-
-/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
-fn approved(binding: impl Into<String>) -> ApprovedBinding {
-    owner_passes();
-    ApprovedBinding::new(binding)
+/// `ApprovedBinding` for this one digest. When it approves a request that needs the device
+/// owner, the simulated owner passes the macOS verification for that one request
+/// (`owner::testing::approve`); Presence requests script nothing (`tests/v2_owner.rs` covers
+/// refusals, `tests/grades` the grade of each operation).
+fn approved(
+    binding: impl Into<String>,
+) -> continuo_core::v2::contract::owner::testing::OwnerPresent<ApprovedBinding> {
+    continuo_core::v2::contract::owner::testing::OwnerPresent(ApprovedBinding::new(binding))
 }

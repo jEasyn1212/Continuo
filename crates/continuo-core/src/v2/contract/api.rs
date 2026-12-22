@@ -22,6 +22,11 @@ pub struct Version {
     pub api_version: String,
     /// Data repository format (`continuo.toml` `format`).
     pub format: u32,
+    /// How this build verifies the device owner for high-risk confirmations: `macos`,
+    /// `unavailable` (not macOS), or `test-double` for a test build that must never be shipped
+    /// (`contract::owner::mode`, review B M3 recheck F6).
+    #[serde(default)]
+    pub owner_auth: String,
 }
 
 /// One row of `system.describe`.

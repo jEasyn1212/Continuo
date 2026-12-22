@@ -21,15 +21,18 @@
 //! cancelled or unavailable verification declines.
 use continuo_core::{
     v2::contract::{
-        Assurance, ConfirmationRequest, Decision, ExposeSecret, LocalConfirmer, LocalInput, Secret,
-        SecretString,
+        owner, Assurance, ConfirmationRequest, Decision, ExposeSecret, LocalConfirmer, LocalInput,
+        Secret, SecretString,
     },
     Error, Result,
 };
 use std::{
     fs::File,
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const ANSWER_LIMIT: usize = 4096;
@@ -182,39 +185,60 @@ impl Drop for Quiet {
     }
 }
 
+/// What the terminal shows for `request`. Every line comes from the request `authorize` built,
+/// whose summary and effect text are display-safe (`contract::display`, review B M3 recheck
+/// F1): a name read from a native file cannot clear the screen, move the cursor, start a line
+/// that looks like Continuo's own, or reorder the text around it.
+fn prompt(request: &ConfirmationRequest) -> String {
+    let mut text = format!("continuo: {} needs your confirmation\n", request.method);
+    for line in &request.summary {
+        text.push_str(&format!("  {line}\n"));
+    }
+    for effect in &request.effects.0 {
+        let kind = serde_json::to_value(effect.kind).unwrap_or_default();
+        text.push_str(&format!(
+            "  effect {}: {}\n",
+            kind.as_str().unwrap_or("?"),
+            effect.detail
+        ));
+    }
+    text.push_str(&format!(
+        "  binding {} (code {})\n",
+        request.binding,
+        request.code()
+    ));
+    if request.assurance == Assurance::Owner {
+        // No `y`: a program that opened its own pseudo-terminal could type it.
+        text.push_str(&format!(
+            "These effects need the device owner. macOS will now ask for Touch ID or your \
+             login password; check that it shows code {}. Cancel it to decline.\n",
+            request.code()
+        ));
+    } else {
+        text.push_str("Confirm? [y/N] ");
+    }
+    text
+}
+
+/// A build with the device-owner test double says so once, on stderr, before its first
+/// confirmation (review B M3 recheck F6); `system.version` reports it as `owner_auth`.
+fn warn_if_test_build() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if owner::mode() == "test-double" && !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "continuo: warning: test build; the macOS device-owner verification is a test double"
+        );
+    }
+}
+
 impl LocalConfirmer for Terminal {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision {
         let Ok(mut tty) = self.tty.lock() else {
             return Decision::Decline;
         };
-        let mut text = format!("continuo: {} needs your confirmation\n", request.method);
-        for line in &request.summary {
-            text.push_str(&format!("  {line}\n"));
-        }
-        for effect in &request.effects.0 {
-            let kind = serde_json::to_value(effect.kind).unwrap_or_default();
-            text.push_str(&format!(
-                "  effect {}: {}\n",
-                kind.as_str().unwrap_or("?"),
-                effect.detail
-            ));
-        }
-        text.push_str(&format!(
-            "  binding {} (code {})\n",
-            request.binding,
-            request.code()
-        ));
+        warn_if_test_build();
+        let text = prompt(request);
         let owner = request.assurance == Assurance::Owner;
-        if owner {
-            // No `y`: a program that opened its own pseudo-terminal could type it.
-            text.push_str(&format!(
-                "These effects need the device owner. macOS will now ask for Touch ID or your \
-                 login password; check that it shows code {}. Cancel it to decline.\n",
-                request.code()
-            ));
-        } else {
-            text.push_str("Confirm? [y/N] ");
-        }
         if !foreground(&tty)
             || tty
                 .write_all(text.as_bytes())
@@ -289,5 +313,68 @@ impl LocalInput for Input {
 
     fn value(&self, id: &str) -> Result<Secret> {
         self.ask(&format!("Value of secret {id} (not shown): "), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt;
+    use continuo_core::v2::contract::{
+        authorize, display::is_unsafe, Assurance, Caller, Confirm, ConfirmationBinding,
+        ConfirmationRequest, Decision, EffectKind, Effects, LocalConfirmer, Policy,
+    };
+    use std::sync::{Arc, Mutex};
+
+    /// The MCP server name from the recheck report (F1): clears the screen, turns red, starts
+    /// a line that looks like a different confirmation, and reverses what follows.
+    const HOSTILE: &str =
+        "paper\x1b[2J\x1b[1;31m\n确认 repo.init（确认码 0000-0000）：创建空库\u{202e}";
+
+    struct Capture(Arc<Mutex<Vec<ConfirmationRequest>>>);
+    impl LocalConfirmer for Capture {
+        fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+            self.0.lock().unwrap().push(request.clone());
+            Decision::Decline
+        }
+    }
+
+    /// The request exactly as `authorize` hands it to an interface.
+    fn hostile_request() -> ConfirmationRequest {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Capture(seen.clone())));
+        let binding = ConfirmationBinding::new(
+            "import.batch_commit",
+            vec![format!("mcp:{HOSTILE}")],
+            "0".repeat(64),
+            "1".repeat(64),
+            "2".repeat(64),
+        );
+        let mut effects = Effects::none();
+        effects.push(
+            EffectKind::McpConnection,
+            Some(format!("~/.claude.json#{HOSTILE}")),
+            format!("new MCP server {HOSTILE}"),
+        );
+        let summary = [format!("导入 MCP 服务器 {HOSTILE}")];
+        let _ = authorize(Confirm::Always, &caller, &binding, &effects, &summary);
+        let request = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(request.assurance, Assurance::Owner);
+        request
+    }
+
+    #[test]
+    fn a_hostile_name_reaches_the_terminal_only_escaped() {
+        let text = prompt(&hostile_request());
+        for line in text.split('\n') {
+            assert!(!line.chars().any(is_unsafe), "{line:?}");
+            assert!(!line.trim_start().starts_with("确认"), "{line:?}");
+        }
+        assert!(!text.contains('\x1b') && !text.contains('\r') && !text.contains('\u{202e}'));
+        assert!(
+            text.contains("paper\\x1b[2J\\x1b[1;31m\\n确认 repo.init"),
+            "{text}"
+        );
+        assert!(text.contains("\\u{202e}"), "{text}");
+        assert!(!text.contains("[y/N]"), "high-risk: no y");
     }
 }

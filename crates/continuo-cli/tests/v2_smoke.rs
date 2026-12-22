@@ -917,7 +917,13 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
         ("cancel", "cancelled"),
     ] {
         lab.owner.set(owner);
+        let printed = lab.printed.borrow().len();
         let (code, refused, terminal) = lab.on_tty(&init, "y\ny\nyes\n", true);
+        // Recheck F6: this test build says on stderr that its verification is a double.
+        let warned = lab.printed.borrow()[printed..]
+            .matches("warning: test build")
+            .count();
+        assert_eq!(warned, 1, "{terminal}");
         assert_ne!(code, 0);
         assert_eq!(
             refused["error"]["code"], "confirmation_declined",
@@ -934,6 +940,8 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
         assert!(lab.remote_main().is_none());
     }
     lab.owner.set("");
+    let version = lab.ok(&["call", "system.version"]);
+    assert_eq!(version["owner_auth"], "test-double", "{version}");
 
     // Plain text: the same script-owned terminal confirms with `y`.
     lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);

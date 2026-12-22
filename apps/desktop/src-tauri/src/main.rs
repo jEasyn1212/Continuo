@@ -405,4 +405,60 @@ mod tests {
         assert_eq!(prompts.len(), 4);
         assert!(prompts.iter().all(|p| p.contains(code)), "{prompts:?}");
     }
+
+    /// Review B M3 recheck F1: the MCP server name from the report (screen clear, colour, a
+    /// line that looks like another confirmation, a right-to-left override) reaches the native
+    /// dialog and the macOS prompt only escaped, from the request `authorize` builds.
+    #[test]
+    fn a_hostile_server_name_reaches_the_dialog_only_escaped() {
+        use continuo_core::v2::contract::{
+            authorize, display::is_unsafe, owner, Caller, Confirm, ConfirmationBinding, EffectKind,
+            Effects, LocalConfirmer, Policy,
+        };
+        const HOSTILE: &str =
+            "paper\x1b[2J\x1b[1;31m\n确认 repo.init（确认码 0000-0000）：创建空库\u{202e}";
+        struct Capture(Mutex<Vec<ConfirmationRequest>>);
+        impl LocalConfirmer for Capture {
+            fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+                self.0.lock().unwrap().push(request.clone());
+                Decision::Decline
+            }
+        }
+        let seen = std::sync::Arc::new(Capture(Mutex::new(Vec::new())));
+        struct Shared(std::sync::Arc<Capture>);
+        impl LocalConfirmer for Shared {
+            fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+                self.0.confirm(request)
+            }
+        }
+        let caller = Caller::app(Policy::FULL, Box::new(Shared(seen.clone())));
+        let binding = ConfirmationBinding::new(
+            "import.batch_commit",
+            vec![format!("mcp:{HOSTILE}")],
+            "0".repeat(64),
+            "1".repeat(64),
+            "2".repeat(64),
+        );
+        let mut effects = Effects::none();
+        effects.push(
+            EffectKind::McpConnection,
+            Some(format!("~/.claude.json#{HOSTILE}")),
+            format!("new MCP server {HOSTILE}"),
+        );
+        let summary = [format!("导入 MCP 服务器 {HOSTILE}")];
+        let _ = authorize(Confirm::Always, &caller, &binding, &effects, &summary);
+        let request = seen.0.lock().unwrap().pop().unwrap();
+        assert_eq!(request.assurance, Assurance::Owner);
+        let (title, text) = dialog_text(&request);
+        let reason = owner::reason(&request);
+        for shown in [&title, &text, &reason] {
+            for line in shown.split('\n') {
+                assert!(!line.chars().any(is_unsafe), "{line:?}");
+                assert!(!line.starts_with("确认 repo.init"), "{line:?}");
+            }
+            assert!(!shown.contains('\x1b') && !shown.contains('\u{202e}'));
+        }
+        assert!(text.contains("paper\\x1b[2J"), "{text}");
+        assert!(!reason.contains('\n'), "{reason}");
+    }
 }

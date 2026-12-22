@@ -8,6 +8,7 @@
 //! sentinel that must stay untouched.
 #![cfg(unix)]
 
+mod grades;
 use continuo_core::{
     v2::{
         contract::{
@@ -36,9 +37,8 @@ struct Approve(Mutex<Vec<ConfirmationRequest>>);
 
 impl LocalConfirmer for Approve {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision {
-        owner_passes();
         self.0.lock().unwrap().push(request.clone());
-        Decision::Approve
+        continuo_core::v2::contract::owner::testing::approve(request)
     }
 }
 
@@ -200,7 +200,6 @@ struct Shared(std::sync::Arc<Approve>);
 
 impl LocalConfirmer for Shared {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision {
-        owner_passes();
         self.0.confirm(request)
     }
 }
@@ -322,7 +321,9 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     );
     assert_eq!(result.unwrap_err().code, "invalid_params");
     assert!(shown.is_empty());
-    let (result, shown) = lab.confirmed("sync.decide", json!({"item": item, "decision": "accept"}));
+    let (result, shown) = grades::check("sync.decide accept script", || {
+        lab.confirmed("sync.decide", json!({"item": item, "decision": "accept"}))
+    });
     let accepted = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].method, "sync.decide");
@@ -447,6 +448,83 @@ fn a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round() {
     lab.sentinel_intact();
 }
 
+/// Review B M3 recheck F3: a hand-edited connection is graded by what resolving it does.
+/// Restoring it writes the connection back, which needs macOS to verify the device owner;
+/// leaving it unmanaged changes no connection, so presence is enough.
+#[test]
+fn resolving_a_hand_edited_connection_is_graded_by_what_it_does() {
+    let lab = Lab::new();
+    lab.imported();
+    let set = fs::read_to_string(lab.library().join("sets/common.toml")).unwrap();
+    let set = format!("{set}mcp = [\"press\"]\n");
+    lab.reviewed_files(&[
+        ("mcp/press.toml", PRESS_MCP, false),
+        ("sets/common.toml", set.as_bytes(), false),
+    ]);
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let file = lab.home.join(".claude.json");
+    let live = fs::read_to_string(&file).unwrap();
+    let hand_edit = || {
+        let mut native: Value = serde_json::from_str(&live).unwrap();
+        native["mcpServers"]["press"]["command"] = json!("press-server-edited");
+        fs::write(&file, serde_json::to_string_pretty(&native).unwrap()).unwrap();
+    };
+    let review = |action: &str| {
+        let status = lab.ok("local.status", json!({}));
+        let region = status["targets"][0]["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["region"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(".claude.json")
+            })
+            .unwrap_or_else(|| panic!("{status}"))
+            .clone();
+        json!({
+            "target": "claude-code",
+            "path": "~/.claude.json",
+            "locator": region["region"]["locator"],
+            "action": action,
+        })
+    };
+
+    hand_edit();
+    let params = review("restore");
+    lab.fail("local.reclaim", params.clone(), "needs_local_confirmation");
+    let (result, shown) = grades::check("local.reclaim restore mcp", || {
+        lab.confirmed("local.reclaim", params)
+    });
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(shown[0]
+        .effects
+        .0
+        .iter()
+        .any(|e| e.kind == EffectKind::McpConnection));
+    let restored: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(restored["mcpServers"]["press"]["command"], "press-server");
+
+    hand_edit();
+    let params = review("unmanage");
+    let (result, shown) = grades::check("local.reclaim unmanage", || {
+        lab.confirmed("local.reclaim", params)
+    });
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(shown[0].effects.0.iter().all(|e| !e.kind.needs_owner()));
+    let kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        kept["mcpServers"]["press"]["command"],
+        "press-server-edited"
+    );
+    lab.sentinel_intact();
+}
+
+const PRESS_MCP: &[u8] = b"transport = \"stdio\"\ncommand = \"press-server\"\n";
+
 /// Review B M4: once a target with an executable script and an MCP connection is live, a plan
 /// whose files are all unchanged shows no effects and needs no confirmation, so batch and MCP
 /// callers can apply again and it writes nothing.
@@ -543,7 +621,17 @@ fn revoke_keeps_the_approved_version_and_a_stale_plan_is_refused() {
     );
     assert_eq!(result.unwrap_err().code, "plan_changed");
     assert!(shown.is_empty());
-    let (result, shown) = lab.confirmed("sync.decide", json!({"item": item, "decision": "revoke"}));
+    // Deferring leaves it frozen and changes nothing, so it only needs the person's presence.
+    let (result, shown) = grades::check("sync.decide defer", || {
+        lab.confirmed("sync.decide", json!({"item": item, "decision": "defer"}))
+    });
+    let deferred = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(deferred["decision"], "defer");
+    assert_eq!(shown.len(), 1);
+    assert_eq!(lab.claude_md(), before);
+    let (result, shown) = grades::check("sync.decide revoke", || {
+        lab.confirmed("sync.decide", json!({"item": item, "decision": "revoke"}))
+    });
     let revoked = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert_eq!(revoked["decision"], "revoke");
     assert_eq!(shown.len(), 1);
@@ -794,7 +882,9 @@ fn three_agents_are_taken_over_and_reverted_through_the_service() {
     assert!(shown.is_empty());
     assert_eq!(native(&lab), before);
 
-    let (result, shown) = lab.confirmed("local.takeover", json!({"plan": plan}));
+    let (result, shown) = grades::check("local.takeover", || {
+        lab.confirmed("local.takeover", json!({"plan": plan}))
+    });
     let report = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].method, "local.takeover");
@@ -850,7 +940,9 @@ fn three_agents_are_taken_over_and_reverted_through_the_service() {
         json!({"batch": batch}),
         "needs_local_confirmation",
     );
-    let (result, shown) = lab.confirmed("local.takeover_revert", json!({"batch": batch}));
+    let (result, shown) = grades::check("local.takeover_revert", || {
+        lab.confirmed("local.takeover_revert", json!({"batch": batch}))
+    });
     let reverted = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].method, "local.takeover_revert");
@@ -910,11 +1002,4 @@ fn legacy_write_back_after_a_takeover_is_reported_and_never_overwritten() {
     assert!(shown.is_empty());
     assert_eq!(fs::read_to_string(&agents).unwrap(), written);
     lab.sentinel_intact();
-}
-
-/// Review B M3: these tests are about other things, so the simulated device owner passes the
-/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
-fn owner_passes() {
-    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
-    set_default(Outcome::Pass);
 }

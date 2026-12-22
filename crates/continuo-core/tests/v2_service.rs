@@ -134,9 +134,8 @@ fn raw_commit(repo: &Path, path: &str, bytes: &[u8]) -> String {
 struct Approve;
 
 impl LocalConfirmer for Approve {
-    fn confirm(&self, _: &ConfirmationRequest) -> Decision {
-        owner_passes();
-        Decision::Approve
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        continuo_core::v2::contract::owner::testing::approve(r)
     }
 }
 
@@ -1082,11 +1081,4 @@ fn the_duplicate_hint_only_counts_text_outside_the_managed_block() {
     assert!(!hint(&lab.ok("local.plan", json!({}))));
     assert_eq!(lab.ok("local.apply", json!({}))["writes"], 0);
     assert_eq!(fs::read_to_string(lab.claude_md()).unwrap(), block);
-}
-
-/// Review B M3: these tests are about other things, so the simulated device owner passes the
-/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
-fn owner_passes() {
-    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
-    set_default(Outcome::Pass);
 }

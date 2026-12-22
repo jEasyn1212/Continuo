@@ -160,6 +160,12 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
         // The App's first click is bound only to the remote. Present the
         // next review without using that click to authorize the checkout.
         Err(e) if first && Code::ConfirmationStale.is(&e) => {
+            // Display-safe like every confirmation request (recheck F1): the remote URL and
+            // path are the caller's text.
+            let summary: Vec<String> = summary
+                .iter()
+                .map(|line| crate::v2::contract::display_safe(line))
+                .collect();
             let details = json!({
                 "method": "repo.join",
                 "binding": binding.digest()?,

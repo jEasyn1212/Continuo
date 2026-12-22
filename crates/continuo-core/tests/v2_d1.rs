@@ -5,6 +5,7 @@
 //! Every test uses a temporary HOME with a fictional Claude Code configuration and a 0.7
 //! sentinel that must stay untouched.
 #![cfg(unix)]
+mod grades;
 
 use continuo_core::{
     v2::{
@@ -25,8 +26,8 @@ const ORIGINAL: &[u8] = b"# Paper rules\n\nWrite the test first.\n";
 struct Approve;
 
 impl LocalConfirmer for Approve {
-    fn confirm(&self, _: &ConfirmationRequest) -> Decision {
-        Decision::Approve
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        continuo_core::v2::contract::owner::testing::approve(r)
     }
 }
 
@@ -277,12 +278,13 @@ fn layouts_composition_and_status_come_from_the_approved_library() {
         )
         .unwrap_err();
     assert_eq!(batch.code, "needs_local_confirmation");
-    let selected = lab
-        .confirmed(
+    let selected = grades::check("layout.select", || {
+        lab.confirmed(
             "layout.select",
             json!({"layout": "default", "plan": digest}),
         )
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(selected["layout"], "default");
     lab.sentinel_intact();
 }
@@ -308,8 +310,10 @@ fn a_hand_edit_is_resolved_only_with_local_confirmation() {
     let e = lab.batch("local.reclaim", params.clone()).unwrap_err();
     assert_eq!(e.code, "needs_local_confirmation");
     assert_eq!(fs::read_to_string(lab.claude_md()).unwrap(), edited);
-    lab.confirmed("local.reclaim", params)
-        .unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    grades::check("local.reclaim restore text", || {
+        lab.confirmed("local.reclaim", params)
+    })
+    .unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     let restored = fs::read_to_string(lab.claude_md()).unwrap();
     assert!(!restored.contains("Edited by hand."), "{restored}");
     lab.sentinel_intact();
