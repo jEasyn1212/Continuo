@@ -129,7 +129,7 @@ impl Museum {
         put(self.home.join(name), content)
     }
     fn approve(p: &Preview) -> Confirmation {
-        let caller = Caller::app(Policy::FULL, Box::new(ApprovedBinding::new(&p.digest)));
+        let caller = Caller::app(Policy::FULL, Box::new(approved(&p.digest)));
         authorize(Confirm::Always, &caller, &p.binding, &p.effects, &[])
             .unwrap()
             .unwrap()
@@ -703,4 +703,17 @@ fn malformed_legacy_block_stops_without_installing_unreviewed_commands() {
         ))
         .is_err());
     assert_eq!(m.staging.head().unwrap(), Some(m.parent.clone()));
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

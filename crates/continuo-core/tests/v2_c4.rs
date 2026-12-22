@@ -55,10 +55,7 @@ const RECOVERY_TEXT: &str =
     include_str!("../../../fixtures/format-v1/sample-repo/secrets/recovery-key.age");
 
 fn approve(binding: &ConfirmationBinding) -> Confirmation {
-    let caller = Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(binding.digest().unwrap())),
-    );
+    let caller = Caller::app(Policy::FULL, Box::new(approved(binding.digest().unwrap())));
     authorize(Confirm::Always, &caller, binding, &Effects::none(), &[])
         .unwrap()
         .unwrap()
@@ -504,10 +501,7 @@ impl<'a> Ctx<'a> {
     fn accept(&self, keys: &[EntryKey]) -> Report {
         let e = self.engine();
         let prepared = e.prepare_decide(keys).unwrap();
-        let caller = Caller::app(
-            Policy::FULL,
-            Box::new(ApprovedBinding::new(prepared.binding.clone())),
-        );
+        let caller = Caller::app(Policy::FULL, Box::new(approved(prepared.binding.clone())));
         let proof = e.authorize(&caller, &prepared).unwrap();
         e.commit(prepared, proof.as_ref()).unwrap()
     }
@@ -899,10 +893,7 @@ fn a_preview_goes_stale_when_c_arrives_and_hand_edits_ask_first() {
     ctx.round().unwrap();
     let e = ctx.engine();
     let prepared = e.prepare_decide(&[key(Slot::Skill, "paper")]).unwrap();
-    let caller = Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(prepared.binding.clone())),
-    );
+    let caller = Caller::app(Policy::FULL, Box::new(approved(prepared.binding.clone())));
     let proof = e.authorize(&caller, &prepared).unwrap();
     // C arrives while B is being previewed.
     a.publish(&[("skills/paper/run.sh", "#!/bin/sh\necho C\n", true)]);
@@ -1260,4 +1251,17 @@ fn repository_undo_recovers_the_bound_child_after_native_write() {
     );
     assert!(ctx.engine().recover().unwrap().is_none());
     assert_eq!(b.head(), reverted);
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

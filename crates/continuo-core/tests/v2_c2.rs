@@ -74,15 +74,13 @@ impl LocalInput for Input {
 struct Yes;
 impl LocalConfirmer for Yes {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        owner_passes();
         assert!(!format!("{r:?}").contains(VALUE));
         Decision::Approve
     }
 }
 fn approve(binding: &ConfirmationBinding) -> Confirmation {
-    let caller = Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(binding.digest().unwrap())),
-    );
+    let caller = Caller::app(Policy::FULL, Box::new(approved(binding.digest().unwrap())));
     authorize(Confirm::Always, &caller, binding, &Effects::none(), &[])
         .unwrap()
         .unwrap()
@@ -569,6 +567,7 @@ fn pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_
     struct CheckCode(String);
     impl LocalConfirmer for CheckCode {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            owner_passes();
             if r.summary.iter().any(|line| line.contains(&self.0)) {
                 Decision::Approve
             } else {
@@ -794,6 +793,7 @@ fn after_local_review_the_exact_source_is_rechecked_before_any_publication() {
     struct Edit(PathBuf);
     impl LocalConfirmer for Edit {
         fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+            owner_passes();
             fs::write(&self.0, "new draft").unwrap();
             Decision::Approve
         }
@@ -887,6 +887,7 @@ fn first_run_fallback_binds_the_store_and_replaces_only_the_placeholder() {
 struct Record(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 impl LocalConfirmer for Record {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        owner_passes();
         self.0.lock().unwrap().extend(r.summary.clone());
         Decision::Approve
     }
@@ -1304,6 +1305,7 @@ fn publication_requires_network_and_admin_before_confirmation() {
     struct Never;
     impl LocalConfirmer for Never {
         fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+            owner_passes();
             panic!("must check permissions before confirmation")
         }
     }
@@ -1350,6 +1352,7 @@ fn confirmation_highlights_changed_device_and_recovery_keys_before_approval() {
     struct Decline(Record);
     impl LocalConfirmer for Decline {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            owner_passes();
             self.0.confirm(r);
             Decision::Decline
         }
@@ -1389,4 +1392,17 @@ fn stale_draft_identifies_only_the_conflicting_id_and_keeps_both_drafts() {
         json!(["paper", "spare"])
     );
     assert_eq!(a.head(), before);
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

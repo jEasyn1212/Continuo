@@ -10,7 +10,7 @@
 
 use serde_json::Value;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     ffi::CStr,
     fs,
@@ -138,6 +138,9 @@ struct Lab {
     remote: PathBuf,
     /// Everything the CLI printed, on both streams.
     printed: RefCell<String>,
+    /// How the simulated device owner answers the macOS verification (review B M3), through the
+    /// test double compiled into this test build only. Empty: like a Mac that cannot verify.
+    owner: Cell<&'static str>,
 }
 
 impl Lab {
@@ -166,6 +169,7 @@ impl Lab {
             home,
             remote,
             printed: RefCell::default(),
+            owner: Cell::new(""),
         }
     }
 
@@ -181,6 +185,9 @@ impl Lab {
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !self.owner.get().is_empty() {
+            cmd.env("CONTINUO_TEST_OWNER_AUTH", self.owner.get());
+        }
         cmd
     }
 
@@ -356,7 +363,8 @@ fn batch_one_closed_loop_through_the_cli() {
     let remote = lab.remote.to_str().unwrap();
 
     // Step 1. A remote is a high-risk effect: a batch caller cannot confirm it and nothing is
-    // created; a declined prompt changes nothing either; a confirmed one creates the library.
+    // created; a refused macOS verification changes nothing either; a verified one creates the
+    // library. There is no `y` for it (review B M3).
     let init = [
         "init",
         "--repo",
@@ -370,6 +378,13 @@ fn batch_one_closed_loop_through_the_cli() {
     let binding = error["details"]["binding"].as_str().unwrap();
     assert_eq!(binding.len(), 64);
     assert_eq!(error["details"]["effects"][0]["kind"], "remote_change");
+    assert_eq!(error["details"]["assurance"], "owner");
+    let short = error["details"]["code"].as_str().unwrap().to_owned();
+    let expected = format!("{}-{}", &binding[..4], &binding[4..8]).to_uppercase();
+    assert_eq!(
+        short, expected,
+        "the short code is the binding's first eight hex digits"
+    );
     assert!(!lab.home.join(".config").exists());
     // D1: a terminal on stdin that is not this process's controlling terminal cannot answer;
     // the call stays a batch call and nothing is prompted on that terminal.
@@ -378,14 +393,19 @@ fn batch_one_closed_loop_through_the_cli() {
     assert_ne!(code, 0);
     assert!(!shown.contains("Confirm?"), "{shown}");
     assert!(!lab.home.join(".config").exists());
-    let (code, declined) = lab.run_tty(&init, "n\n");
+    lab.owner.set("cancel");
+    let (code, declined) = lab.run_tty(&init, "y\n");
     assert_eq!(declined["error"]["code"], "confirmation_declined");
+    assert_eq!(declined["error"]["details"]["reason"], "cancelled");
     assert_ne!(code, 0);
     assert!(!lab.home.join(".config").exists());
-    let (code, created) = lab.run_tty(&init, "y\n");
+    lab.owner.set("pass");
+    let (code, created) = lab.run_tty(&init, "");
     assert_eq!(created["ok"], true, "{created}");
     assert_eq!(code, 0);
-    assert!(lab.printed.borrow().contains("Confirm? [y/N]"));
+    lab.owner.set("");
+    assert!(!lab.printed.borrow().contains("Confirm? [y/N]"));
+    assert!(lab.printed.borrow().contains(&format!("code {short}")));
     let created = &created["data"];
     let repo_id = created["repo_id"].as_str().unwrap();
     assert!(uuid::Uuid::parse_str(repo_id).is_ok());
@@ -722,14 +742,20 @@ fn effects_need_local_confirmation_and_apply_once_confirmed() {
     assert_eq!(error["details"]["effects"][0]["kind"], "dynamic_command");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
     lab.fail(&["rollback"], "not_found");
-    let (code, declined) = lab.run_tty(&["apply", "--plan", binding], "n\n");
+    // A dynamic command runs code: the terminal's `y` is not asked for, and macOS must verify
+    // the device owner (review B M3).
+    lab.owner.set("fail");
+    let (code, declined) = lab.run_tty(&["apply", "--plan", binding], "y\n");
     assert_eq!(
         declined["error"]["code"], "confirmation_declined",
         "{declined}"
     );
+    assert_eq!(declined["error"]["details"]["reason"], "failed");
     assert_ne!(code, 0);
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
-    let (code, confirmed, terminal) = lab.on_tty(&["apply", "--plan", binding], "y\n", true);
+    lab.owner.set("pass");
+    let (code, confirmed, terminal) = lab.on_tty(&["apply", "--plan", binding], "", true);
+    assert!(!terminal.contains("Confirm? [y/N]"), "{terminal}");
     assert_eq!(confirmed["ok"], true, "{confirmed}");
     assert_eq!(code, 0);
     assert!(terminal.contains("dynamic_command"), "{terminal}");
@@ -863,5 +889,82 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
     assert!(error["message"].as_str().unwrap().contains("unknown field"));
     fs::write(&local, &text).unwrap();
     assert_eq!(lab.ok(&["apply"])["writes"], 0);
+    lab.assert_clean(&legacy);
+}
+
+/// Review B M3, the original counterexample: a script that opens its own pseudo-terminal, leads
+/// the session and makes it the controlling terminal (`pty.fork`; here `setsid` + `TIOCSCTTY`)
+/// passes every terminal check and can type `y`. That `y` still confirms plain text (restoring
+/// a hand-edited block), but a high-risk plan never asks for it: without macOS verifying the
+/// device owner nothing is confirmed, and failing that verification declines as well.
+#[test]
+fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
+    let lab = Lab::new(ORIGINAL);
+    let legacy = snapshot(&lab.home.join(".continuo"));
+    let remote = lab.remote.to_str().unwrap();
+    let init = [
+        "init",
+        "--repo",
+        "~/library",
+        "--device",
+        "paper-desk",
+        "--remote",
+        remote,
+    ];
+    for (owner, reason) in [
+        ("", "unavailable"),
+        ("fail", "failed"),
+        ("cancel", "cancelled"),
+    ] {
+        lab.owner.set(owner);
+        let (code, refused, terminal) = lab.on_tty(&init, "y\ny\nyes\n", true);
+        assert_ne!(code, 0);
+        assert_eq!(
+            refused["error"]["code"], "confirmation_declined",
+            "{refused}"
+        );
+        assert_eq!(refused["error"]["details"]["assurance"], "owner");
+        assert_eq!(refused["error"]["details"]["reason"], reason);
+        assert!(!terminal.contains("Confirm? [y/N]"), "{terminal}");
+        assert!(
+            terminal.contains("Touch ID or your login password"),
+            "{terminal}"
+        );
+        assert!(!lab.home.join(".config").exists());
+        assert!(lab.remote_main().is_none());
+    }
+    lab.owner.set("");
+
+    // Plain text: the same script-owned terminal confirms with `y`.
+    lab.ok(&["init", "--repo", "~/library", "--device", "paper-desk"]);
+    let args = ["import", "--agent", "claude-code", "--root", "~/.claude"];
+    let digest = lab.ok(&[&args[..], &["--preview"]].concat())["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lab.ok(&[&args[..], &["--digest", &digest]].concat());
+    assert_eq!(lab.ok(&["apply"])["writes"], 1);
+    let written = fs::read_to_string(lab.claude_md()).unwrap();
+    let marker = "<!-- continuo:note claude-code-instructions -->\n";
+    let edited = written.replacen(marker, &format!("{marker}Edited by hand.\n"), 1);
+    assert_ne!(edited, written);
+    fs::write(lab.claude_md(), &edited).unwrap();
+    let reclaim = [
+        "reclaim",
+        "--target",
+        "claude-code",
+        "--path",
+        "~/.claude/CLAUDE.md",
+        "--action",
+        "restore",
+    ];
+    lab.fail(&reclaim, "needs_local_confirmation");
+    let (code, restored, terminal) = lab.on_tty(&reclaim, "y\n", true);
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert_eq!(code, 0);
+    assert!(terminal.contains("Confirm? [y/N]"), "{terminal}");
+    assert!(!terminal.contains("Touch ID"), "{terminal}");
+    let now = fs::read_to_string(lab.claude_md()).unwrap();
+    assert!(!now.contains("Edited by hand."), "{now}");
     lab.assert_clean(&legacy);
 }

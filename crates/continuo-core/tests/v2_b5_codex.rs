@@ -338,10 +338,7 @@ fn binding(plan: &MergedPlan, targets: &[ResolvedTarget]) -> ConfirmationBinding
 
 fn approve(plan: &MergedPlan, targets: &[ResolvedTarget]) {
     let b = binding(plan, targets);
-    let local = Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(b.digest().unwrap())),
-    );
+    let local = Caller::app(Policy::FULL, Box::new(approved(b.digest().unwrap())));
     authorize(Confirm::IfHighRisk, &local, &b, &plan.effects, &[]).unwrap();
 }
 
@@ -580,10 +577,7 @@ fn http_round_trip_requires_actual_readers_preserves_siblings_and_rejects_stale_
         );
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), CONFIG);
-    let local = Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(b.digest().unwrap())),
-    );
+    let local = Caller::app(Policy::FULL, Box::new(approved(b.digest().unwrap())));
     let mut changed = targets.clone();
     changed[1].mcp[0].fields["url"] = json!("https://other.paper.invalid/mcp");
     let revised = p.plan(&changed).unwrap();
@@ -883,4 +877,17 @@ fn codex_mcp_options_do_not_leak_to_other_agents() {
     assert_eq!(archive.id, "archive");
     assert!(archive.fields.get("x").is_none());
     assert!(!archive.fields.to_string().contains("startup_timeout_sec"));
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

@@ -82,6 +82,7 @@ fn clean(s: &str) {
 struct Yes;
 impl LocalConfirmer for Yes {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        owner_passes();
         clean(&format!("{r:?}"));
         Decision::Approve
     }
@@ -668,6 +669,7 @@ fn hand_edit_while_prompt_open_and_public_permissions_block_release() {
     struct Edit(PathBuf);
     impl LocalConfirmer for Edit {
         fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+            owner_passes();
             private(&self.0, r#"{"profile":"edited"}"#);
             Decision::Approve
         }
@@ -725,6 +727,7 @@ fn relative_stdio_cwd_is_absolute_in_confirmation_and_native_config_only() {
     struct Check(PathBuf);
     impl LocalConfirmer for Check {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            owner_passes();
             clean(&format!("{r:?}"));
             let cwd = format!("工作目录 {}", self.0.display());
             assert!(r.summary.iter().any(|line| line.contains(&cwd)));
@@ -898,4 +901,11 @@ fn refuse_non_loopback_http_for_header_and_query_references() {
             .is_err());
         assert!(!a.file().exists());
     }
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
 }

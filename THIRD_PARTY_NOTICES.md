@@ -30,3 +30,15 @@ CC Switch's MIT license and Copyright (c) 2025 Jason Young are retained in `LICE
 - [zeroize](https://github.com/RustCrypto/utils/tree/master/zeroize) (Apache-2.0 OR MIT) clears sensitive buffers.
 
 These are linked dependencies. Retain their upstream license texts when distributing the application. Cargo.lock records the resolved versions and checksums.
+
+## Device-owner verification (macOS)
+
+High-risk confirmations ask macOS LocalAuthentication to verify the device owner (Touch ID or the login password), and the App shows its own confirmation dialog with AppKit's `NSAlert` (review B M3). These bindings are linked on macOS only:
+
+- [objc2 0.6.5](https://github.com/madsmtm/objc2) (MIT) and its `objc2-encode` 4.1.0 (MIT): Objective-C runtime bindings.
+- [block2 0.6.2](https://github.com/madsmtm/objc2) (MIT): Objective-C blocks, for the LocalAuthentication reply.
+- [objc2-foundation 0.3.2](https://github.com/madsmtm/objc2) (MIT): `NSString` and `NSError`.
+- [objc2-local-authentication 0.3.2](https://github.com/madsmtm/objc2) (Zlib OR Apache-2.0 OR MIT): `LAContext` and `deviceOwnerAuthentication`.
+- [objc2-app-kit 0.3.2](https://github.com/madsmtm/objc2) (Zlib OR Apache-2.0 OR MIT), desktop App only: `NSAlert`. It and `objc2`/`objc2-foundation` were already in Tauri's dependency tree.
+
+No source is copied. Retain their upstream license texts when distributing the application.

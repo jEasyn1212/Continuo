@@ -160,7 +160,7 @@ impl Fixture {
 fn approve(p: &Preview) -> Confirmation {
     let caller = Caller::app(
         Policy::FULL,
-        Box::new(ApprovedBinding::new(p.binding.digest().unwrap())),
+        Box::new(approved(p.binding.digest().unwrap())),
     );
     authorize(Confirm::Always, &caller, &p.binding, &p.effects, &p.summary)
         .unwrap()
@@ -719,4 +719,17 @@ fn stale_source(f: Fixture) {
         .is_err());
     assert_eq!(f.staging.head().unwrap(), Some(next));
     assert!(f.native().contains(EDIT));
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use crate::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

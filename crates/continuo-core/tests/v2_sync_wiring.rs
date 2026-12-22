@@ -27,6 +27,7 @@ thread_local! {
 struct Yes;
 impl LocalConfirmer for Yes {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        owner_passes();
         assert!(!format!("{r:?}").contains(PRIVATE));
         Decision::Approve
     }
@@ -156,6 +157,7 @@ fn raw(dir: &Path, path: &str, bytes: &[u8], mode: &str) -> String {
 struct Capture(Arc<Mutex<String>>);
 impl LocalConfirmer for Capture {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        owner_passes();
         *self.0.lock().unwrap() = r.binding.clone();
         Decision::Decline
     }
@@ -179,7 +181,7 @@ fn join_resumes_between_local_reviews_and_rechecks_checkout_identity() {
     assert!(b.s.head().unwrap().is_none());
     let approve = Caller::app(
         Policy::FULL,
-        Box::new(ApprovedBinding::new(shown.lock().unwrap().clone())),
+        Box::new(approved(shown.lock().unwrap().clone())),
     );
     let next = b
         .svc
@@ -190,7 +192,7 @@ fn join_resumes_between_local_reviews_and_rechecks_checkout_identity() {
         .as_str()
         .unwrap()
         .to_owned();
-    let checkout = Caller::app(Policy::FULL, Box::new(ApprovedBinding::new(digest)));
+    let checkout = Caller::app(Policy::FULL, Box::new(approved(digest)));
     let mut changed = params.clone();
     changed["device"] = json!("different");
     assert_eq!(
@@ -1268,6 +1270,7 @@ fn nonmember_existing_commit_can_pair_even_with_a_source_conflict() {
 struct Review(Arc<Mutex<Vec<String>>>);
 impl LocalConfirmer for Review {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        owner_passes();
         assert!(!format!("{r:?}").contains(PRIVATE));
         *self.0.lock().unwrap() = r.summary.clone();
         Decision::Approve
@@ -1745,4 +1748,17 @@ fn undo_never_takes_back_a_reclaimed_hand_edit() {
     b.call("sync.undo_apply", json!({"record":record})).unwrap();
     assert!(b.instructions().contains("pencil"));
     assert!(a.instructions().contains("brush"));
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

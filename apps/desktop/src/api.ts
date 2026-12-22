@@ -115,6 +115,10 @@ export interface ConfirmationRequest {
   binding: string;
   summary: string[];
   effects: { kind: string; path?: string; entry?: string; detail: string }[];
+  /** `owner`: after confirming, macOS verifies the device owner (Touch ID or login password). */
+  assurance?: "presence" | "owner";
+  /** Short code of the binding, shown again by the native dialog and the macOS prompt. */
+  code?: string;
 }
 /** Thrown when the service needs the person to confirm on this machine. */
 export class NeedsLocalConfirmation extends Error {
@@ -269,6 +273,14 @@ const messages: Record<string, string> = {
   not_found: "要找的内容不存在，请刷新。",
 };
 
+/** Why macOS did not verify the device owner (review B M3); nothing was changed. */
+const ownerRefusals: Record<string, string> = {
+  failed: "macOS 没有验证通过（Touch ID 或登录密码），没有任何改动。",
+  cancelled: "macOS 验证已取消或超时，没有任何改动。",
+  unavailable:
+    "这台机器无法进行 macOS 系统验证（需要 macOS 并设置登录密码），没有任何改动。",
+};
+
 function unwrap<T>(method: string, result: Envelope<T>): T {
   if (result.ok) return result.data;
   const error = result.error;
@@ -278,7 +290,16 @@ function unwrap<T>(method: string, result: Envelope<T>): T {
       binding: String(error.details.binding ?? ""),
       summary: (error.details.summary as string[]) ?? [],
       effects: (error.details.effects as ConfirmationRequest["effects"]) ?? [],
+      assurance: error.details.assurance === "owner" ? "owner" : "presence",
+      code:
+        typeof error.details.code === "string" ? error.details.code : undefined,
     });
+  const owner = error?.details?.assurance === "owner";
+  if (error?.code === "confirmation_declined" && owner)
+    throw new Error(
+      ownerRefusals[String(error.details?.reason ?? "")] ??
+        ownerRefusals.failed,
+    );
   throw new Error(
     messages[error?.code ?? ""] ?? error?.message ?? "操作未完成，请重试。",
   );
@@ -293,8 +314,10 @@ export async function call<T>(
 }
 
 /**
- * App only: run `method` again after the person pressed confirm on `request` in this
- * window. The service approves exactly that binding; a changed plan is refused as stale.
+ * App only: ask the App to confirm the preview this window showed. The webview cannot
+ * approve anything itself: Rust shows its own native dialog with the request core computes,
+ * and when `request.assurance` is `owner`, macOS then verifies the device owner for that one
+ * binding. A plan that changed since the preview is refused as stale.
  */
 export async function confirmLocally<T>(
   method: string,

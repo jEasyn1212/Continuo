@@ -33,6 +33,7 @@ use tempfile::TempDir;
 struct Counting(Decision, AtomicUsize);
 impl LocalConfirmer for Counting {
     fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+        owner_passes();
         self.1.fetch_add(1, Ordering::SeqCst);
         self.0
     }
@@ -40,13 +41,10 @@ impl LocalConfirmer for Counting {
 
 fn callers(policy: Policy) -> Vec<(&'static str, Caller)> {
     vec![
-        (
-            "app",
-            Caller::app(policy, Box::new(ApprovedBinding::new("unused"))),
-        ),
+        ("app", Caller::app(policy, Box::new(approved("unused")))),
         (
             "cli_interactive",
-            Caller::cli_interactive(policy, Box::new(ApprovedBinding::new("unused"))),
+            Caller::cli_interactive(policy, Box::new(approved("unused"))),
         ),
         ("cli_batch", Caller::cli_batch(policy)),
         ("web", Caller::web(policy)),
@@ -393,10 +391,7 @@ fn authorize_binds_confirmation_to_the_exact_plan() {
     let e = authorize(Confirm::Always, &mcp, &b, &text, &summary).unwrap_err();
     assert_eq!(e.code, "needs_local_confirmation");
     // Undetermined effects cannot be confirmed by anyone.
-    let app = Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(b.digest().unwrap())),
-    );
+    let app = Caller::app(Policy::FULL, Box::new(approved(b.digest().unwrap())));
     let e = authorize(Confirm::IfHighRisk, &app, &b, &unknown, &summary).unwrap_err();
     assert_eq!(e.code, "blocked");
     // An approval of exactly this binding passes and is bound to it.
@@ -455,6 +450,7 @@ fn authorize_binds_confirmation_to_the_exact_plan() {
     struct Shared(std::sync::Arc<Counting>);
     impl LocalConfirmer for Shared {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            owner_passes();
             self.0.confirm(r)
         }
     }
@@ -632,7 +628,7 @@ fn interfaces_get_identical_results() {
 fn schema_validation_rejects_malformed_input() {
     let home = Home::new();
     let service = home.service();
-    let caller = Caller::app(Policy::FULL, Box::new(ApprovedBinding::new("x")));
+    let caller = Caller::app(Policy::FULL, Box::new(approved("x")));
     for (method, params) in [
         ("import.preview", json!({"agent": "claude-code"})),
         (
@@ -890,6 +886,7 @@ fn suspected_credentials_never_leave_the_host() {
     struct Capture(std::sync::Mutex<Vec<ConfirmationRequest>>);
     impl LocalConfirmer for Capture {
         fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+            owner_passes();
             self.0.lock().unwrap().push(request.clone());
             Decision::Decline
         }
@@ -898,6 +895,7 @@ fn suspected_credentials_never_leave_the_host() {
     struct Shared(std::sync::Arc<Capture>);
     impl LocalConfirmer for Shared {
         fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+            owner_passes();
             self.0.confirm(request)
         }
     }
@@ -1347,7 +1345,7 @@ fn mutations_are_prepared_again_under_the_lock() {
         .digest()
         .unwrap();
     // Approved binding, same plan under the lock: commit runs with the proof.
-    let app = Caller::app(Policy::FULL, Box::new(ApprovedBinding::new(digest.clone())));
+    let app = Caller::app(Policy::FULL, Box::new(approved(digest.clone())));
     let mutate = || Handler::Mutate {
         prepare: stable_prepare,
         commit: locked_commit,
@@ -1388,6 +1386,7 @@ fn mutations_are_prepared_again_under_the_lock() {
     struct Always;
     impl LocalConfirmer for Always {
         fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+            owner_passes();
             Decision::Approve
         }
     }
@@ -1723,4 +1722,17 @@ fn field_rules_follow_links_to_their_target() {
         view.read(&root.join("here/notes.md")).unwrap().unwrap(),
         b"# Notes\n"
     );
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

@@ -10,6 +10,7 @@ pub mod confirm;
 pub mod effects;
 pub mod error;
 pub mod import;
+pub mod owner;
 pub mod paths;
 pub mod plan;
 pub mod receipt;
@@ -28,7 +29,7 @@ pub use caller::{
 pub use cancel::Cancel;
 pub use catalog::{catalog, operation, Access, Confirm, Operation};
 pub use confirm::{authorize, Confirmation, ConfirmationBinding, ConfirmationRequest};
-pub use effects::{Effect, EffectKind, Effects, Tier};
+pub use effects::{Assurance, Effect, EffectKind, Effects, Tier};
 pub use error::{not_implemented, Code};
 pub use import::{
     Column, EntryKind, ImportClass, ImportContent, ImportItem, ImportSet, LoadMode, SecretHandle,

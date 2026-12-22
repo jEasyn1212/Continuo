@@ -20,3 +20,6 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 uuid.workspace = true
+# The macOS device-owner verification test double (review B M3); tests only, and the binary the
+# integration tests spawn reads `CONTINUO_TEST_OWNER_AUTH` only through it.
+continuo-core = { path = "../continuo-core", features = ["test-owner-auth"] }

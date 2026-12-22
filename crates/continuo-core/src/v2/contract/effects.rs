@@ -38,8 +38,44 @@ pub enum EffectKind {
     RemoteChange,
     /// An explicit local undo also changes the shared source history.
     RepositoryRevert,
+    /// Hands agents' native configuration over to Continuo, or gives it back (C5 takeover and
+    /// revert): every managed file, ownership record and legacy entry changes hands at once.
+    Takeover,
     /// The effect could not be determined: read-only adapter, missing plugin, parse failure.
     Unknown,
+}
+
+impl EffectKind {
+    /// Whether confirming this effect needs macOS to verify the device owner (review B M3):
+    /// anything that runs code or reads beyond the text (scripts, executable bits, dynamic
+    /// commands, imports, permission fields), opens or changes a connection, decides where a
+    /// credential or encrypted content goes (grants, recipients, device trust and pairing,
+    /// recovery, whole-file encryption), moves content to another remote, or takes agents over.
+    /// Text, layout switches, deletions, wider visibility and repository reverts only need the
+    /// person's presence.
+    pub fn needs_owner(self) -> bool {
+        use EffectKind::*;
+        match self {
+            DynamicCommand | ExternalReference | ToolPermission | ExecutableBit
+            | ExecutableContent | McpConnection | SecretDestination | RemoteChange | Takeover => {
+                true
+            }
+            Deletion | LayoutChange | VisibilityExpansion | RepositoryRevert | Unknown => false,
+        }
+    }
+}
+
+/// What a local confirmation must prove, derived from the effects it confirms (review B M3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Assurance {
+    /// The person answers at this machine: `y` at the controlling terminal, or the App's own
+    /// native dialog.
+    #[default]
+    Presence,
+    /// After that, macOS verifies the device owner (Touch ID, or the login password) for this
+    /// one binding (`contract::owner`).
+    Owner,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +139,16 @@ impl Effects {
             }
         }
         Self(out)
+    }
+
+    /// `Owner` as soon as one effect needs it, else `Presence`. Decided from the effects
+    /// alone, never from the operation's name.
+    pub fn assurance(&self) -> Assurance {
+        if self.0.iter().any(|e| e.kind.needs_owner()) {
+            Assurance::Owner
+        } else {
+            Assurance::Presence
+        }
     }
 
     /// Every reported effect except `Unknown` is high risk; `Unknown` pauses.

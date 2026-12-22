@@ -95,10 +95,7 @@ fn vendor_snapshot_sha(files: &[(&str, bool, &[u8])]) -> String {
 }
 
 fn app_confirm(binding: &ConfirmationBinding) -> Caller {
-    Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(binding.digest().unwrap())),
-    )
+    Caller::app(Policy::FULL, Box::new(approved(binding.digest().unwrap())))
 }
 
 fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<NodeState>> {
@@ -2089,4 +2086,17 @@ fn counterexamples_unreviewed_hand_edit_secret_redaction_local_path_commit_and_c
         );
         assert!(!takeover.state().unwrap().writer_switched);
     }
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

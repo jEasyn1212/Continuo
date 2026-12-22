@@ -1,0 +1,200 @@
+//! Review B M3, "no back door": the macOS device-owner verification has a test double, and
+//! this checks that no shipped build can contain it or switch the verification off.
+//!
+//! * `test-owner-auth` is defined by `continuo-core` alone, enabled by nothing by default, and
+//!   requested only from `[dev-dependencies]`, so `cargo build` and the App bundle never
+//!   resolve it (Cargo's feature resolver 2 does not unify dev-dependency features into
+//!   ordinary builds).
+//! * A release build with it does not compile (`compile_error!` keyed on `debug_assertions`,
+//!   and no profile turns debug assertions on for release).
+//! * The double and its `CONTINUO_TEST_OWNER_AUTH` exist only behind
+//!   `cfg(any(test, feature = "test-owner-auth"))`, and nothing else in the product reads an
+//!   environment variable, configuration key or argument that reaches the verification.
+//!
+//! `cargo check --release -p continuo-core --features test-owner-auth` failing is the manual
+//! counterpart (tests do not run Cargo).
+use std::{fs, path::PathBuf};
+
+const FEATURE: &str = "test-owner-auth";
+const GATE: &str = r#"#[cfg(any(test, feature = "test-owner-auth"))]"#;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn manifest(path: &str) -> toml::Table {
+    let text = fs::read_to_string(root().join(path)).unwrap();
+    toml::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+/// Every place in a dependency table that requests `FEATURE`.
+fn requests(deps: Option<&toml::Value>) -> Vec<String> {
+    let Some(deps) = deps.and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    deps.iter()
+        .filter(|(_, spec)| {
+            spec.get("features")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|f| f.iter().any(|v| v.as_str() == Some(FEATURE)))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+#[test]
+fn only_dev_dependencies_enable_the_test_double() {
+    let manifests = [
+        "Cargo.toml",
+        "crates/continuo-core/Cargo.toml",
+        "crates/continuo-cli/Cargo.toml",
+        "apps/desktop/src-tauri/Cargo.toml",
+    ];
+    let workspace = manifest("Cargo.toml");
+    assert_eq!(workspace["workspace"]["resolver"].as_str(), Some("2"));
+    for path in manifests {
+        let m = manifest(path);
+        let mut normal = requests(m.get("dependencies"));
+        normal.extend(requests(m.get("build-dependencies")));
+        normal.extend(requests(
+            m.get("workspace").and_then(|w| w.get("dependencies")),
+        ));
+        if let Some(targets) = m.get("target").and_then(toml::Value::as_table) {
+            for spec in targets.values() {
+                normal.extend(requests(spec.get("dependencies")));
+                normal.extend(requests(spec.get("build-dependencies")));
+            }
+        }
+        assert!(normal.is_empty(), "{path}: {normal:?} enable {FEATURE}");
+        // No other feature of any package turns it on, and nothing is on by default.
+        if let Some(features) = m.get("features").and_then(toml::Value::as_table) {
+            for (name, enables) in features {
+                let enables: Vec<&str> = enables
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .collect();
+                assert!(
+                    !enables.iter().any(|e| e.contains(FEATURE)),
+                    "{path}: feature {name} enables {FEATURE}"
+                );
+                if name == FEATURE {
+                    assert_eq!(path, "crates/continuo-core/Cargo.toml");
+                    assert!(enables.is_empty(), "{FEATURE} pulls in nothing");
+                }
+            }
+            if path == "crates/continuo-core/Cargo.toml" {
+                assert!(!features.contains_key("default"), "no default features");
+            }
+        }
+        // Release profiles keep debug assertions off, which the release guard relies on.
+        if let Some(profiles) = m.get("profile").and_then(toml::Value::as_table) {
+            for (name, profile) in profiles {
+                assert_ne!(
+                    profile
+                        .get("debug-assertions")
+                        .and_then(toml::Value::as_bool),
+                    Some(true),
+                    "{path}: profile {name} enables debug assertions"
+                );
+            }
+        }
+    }
+    // The dev-dependencies that do request it.
+    for path in [
+        "crates/continuo-core/Cargo.toml",
+        "crates/continuo-cli/Cargo.toml",
+        "apps/desktop/src-tauri/Cargo.toml",
+    ] {
+        let dev = requests(manifest(path).get("dev-dependencies"));
+        assert_eq!(dev, ["continuo-core"], "{path}");
+    }
+}
+
+#[test]
+fn the_double_is_gated_and_release_builds_refuse_it() {
+    let owner =
+        fs::read_to_string(root().join("crates/continuo-core/src/v2/contract/owner.rs")).unwrap();
+    assert!(owner.contains(
+        "#[cfg(all(feature = \"test-owner-auth\", not(debug_assertions)))]\ncompile_error!("
+    ));
+    // The real verification is the only `evaluate` outside the gate ...
+    assert!(owner.contains(
+        "#[cfg(not(any(test, feature = \"test-owner-auth\")))]\nfn evaluate(reason: &str) -> Outcome {\n    system(reason)\n}"
+    ));
+    assert!(owner.contains(&format!(
+        "{GATE}\nfn evaluate(reason: &str) -> Outcome {{\n    testing::evaluate(reason)\n}}"
+    )));
+    // ... and the double, including its environment variable, sits inside it.
+    let gate = owner.find(&format!("{GATE}\npub mod testing {{")).unwrap();
+    let env = owner.find("CONTINUO_TEST_OWNER_AUTH").unwrap();
+    assert!(env > gate);
+    assert_eq!(owner.matches("std::env::").count(), 1);
+}
+
+#[test]
+fn nothing_else_can_reach_or_skip_the_verification() {
+    let mut sources = Vec::new();
+    for dir in [
+        "crates/continuo-core/src",
+        "crates/continuo-cli/src",
+        "apps/desktop/src-tauri/src",
+    ] {
+        collect(&root().join(dir), &mut sources);
+    }
+    let owner = root().join("crates/continuo-core/src/v2/contract/owner.rs");
+    let confirm = root().join("crates/continuo-core/src/v2/contract/confirm.rs");
+    assert!(sources.contains(&owner) && sources.contains(&confirm));
+    for file in sources.iter().filter(|f| **f != owner) {
+        let text = fs::read_to_string(file).unwrap();
+        // Unit-test modules (`tests.rs` behind `#[cfg(test)]`, or an inline `mod tests`) may
+        // script the double; product code may not name it at all.
+        let product = if file.ends_with("tests.rs") {
+            ""
+        } else {
+            text.split("#[cfg(test)]\nmod tests {").next().unwrap()
+        };
+        for forbidden in ["CONTINUO_TEST_OWNER_AUTH", FEATURE, "owner::testing"] {
+            assert!(
+                !product.contains(forbidden),
+                "{} names {forbidden}",
+                file.display()
+            );
+        }
+        assert!(
+            *file == confirm || !text.contains("owner::verify"),
+            "{} calls the verification",
+            file.display()
+        );
+    }
+    for file in sources.iter().filter(|f| f.ends_with("tests.rs")) {
+        let parent = file.parent().unwrap().join("mod.rs");
+        let declared = fs::read_to_string(&parent).unwrap_or_default();
+        assert!(
+            declared.contains("#[cfg(all(test, unix))]\nmod tests;")
+                || declared.contains("#[cfg(test)]\nmod tests;"),
+            "{} is not test-only",
+            file.display()
+        );
+    }
+    // `authorize` is the one caller, for every approval whose effects need the owner.
+    let text = fs::read_to_string(&confirm).unwrap();
+    assert!(text.contains(
+        "if request.assurance == Assurance::Owner {\n                owner::verify(&request)?;\n            }"
+    ));
+}
+
+fn collect(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path.canonicalize().unwrap());
+        }
+    }
+}

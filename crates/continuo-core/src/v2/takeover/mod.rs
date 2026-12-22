@@ -46,8 +46,8 @@ use crate::{
         adapter::{host::AdapterHost, planner::KnownReader, transforms},
         contract::{
             authorize, digest_json, node_sha256, redact::redact, Caller, Changeset, Code, Confirm,
-            Confirmation, ConfirmationBinding, Effect, Effects, LocalPaths, NodeState, PathGuard,
-            Recovery, TxLock,
+            Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, LocalPaths, NodeState,
+            PathGuard, Recovery, TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
@@ -892,7 +892,13 @@ impl Takeover<'_> {
         };
 
         let owned = self.writer.ownership()?;
-        let effects = redact_effects(&transforms::derive_effects(&rollback, &owned));
+        let mut effects = redact_effects(&transforms::derive_effects(&rollback, &owned));
+        // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
+        effects.push(
+            EffectKind::Takeover,
+            None,
+            format!("退回接管批次 `{batch_id}`，所有受管资源交还原工具"),
+        );
         let mut scope: Vec<String> = restore_paths
             .iter()
             .filter_map(|p| p.to_str().map(str::to_owned))

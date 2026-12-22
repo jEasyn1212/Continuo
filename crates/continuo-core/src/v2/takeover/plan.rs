@@ -1456,6 +1456,13 @@ impl Takeover<'_> {
         };
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        // The batch hands every agent's native configuration to Continuo at once (review B M3):
+        // whatever it renders, macOS verifies the device owner before it is confirmed.
+        effects.push(
+            EffectKind::Takeover,
+            None,
+            "接管本机 agent 的原生配置：受管资源、所有权记录与旧入口一起交给 Continuo",
+        );
         if effects.tier() == Tier::Pause {
             blockers.push(blocker(
                 BlockerKind::UnknownEffect,

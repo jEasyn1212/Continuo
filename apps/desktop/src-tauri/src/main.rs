@@ -2,16 +2,19 @@
 //!
 //! Every command is one `Service::call` from `Caller::app`. A change that needs local
 //! confirmation first answers `needs_local_confirmation` with the exact request (binding,
-//! summary, effects) for the App's own dialog; only after the person presses confirm in this
-//! window does `api_confirm` run it again with `ApprovedBinding`, which approves that one
-//! binding and refuses anything that changed since (`confirmation_stale`). The webview cannot
-//! reach any other path, and the 0.7 execution manager and SSH hosts are gone.
+//! summary, effects, assurance and confirmation code) so the webview can explain it. The
+//! webview can only ask: `api_confirm` runs the call again, and when core asks for the
+//! confirmation, Rust shows its own native dialog with the request core computed (never text
+//! from the webview). Only a press of "确认" in that dialog approves, and only for the binding
+//! the webview showed; anything that changed since is `confirmation_stale`. When the effects
+//! need the device owner (review B M3), core then asks macOS for Touch ID or the login
+//! password for that one binding (`continuo_core::v2::contract::owner`). The 0.7 execution
+//! manager and SSH hosts are gone.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use continuo_core::{
     v2::{
         contract::{
-            ApprovedBinding, Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer,
-            Policy,
+            Assurance, Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy,
         },
         service::{envelope, Service, ServiceEnv},
     },
@@ -35,8 +38,110 @@ impl LocalConfirmer for Present {
     }
 }
 
+/// A window drawn by the App itself, outside the webview.
+trait Dialog: Send + Sync {
+    /// Show `request`; true only when the person pressed confirm in it.
+    fn ask(&self, request: &ConfirmationRequest) -> bool;
+}
+
+/// `api_confirm`'s confirmer. The webview's binding only says which preview it showed; the
+/// person still has to confirm core's own request in the native dialog.
+struct Native {
+    expected: String,
+    dialog: Arc<dyn Dialog>,
+}
+
+impl LocalConfirmer for Native {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        if request.binding != self.expected {
+            return Decision::Stale;
+        }
+        if self.dialog.ask(request) {
+            Decision::Approve
+        } else {
+            Decision::Decline
+        }
+    }
+}
+
+/// Title and text of the native dialog, from core's request only.
+fn dialog_text(request: &ConfirmationRequest) -> (String, String) {
+    let title = format!("确认 {}？", request.method);
+    let mut text = String::new();
+    for line in &request.summary {
+        text.push_str(line);
+        text.push('\n');
+    }
+    for effect in &request.effects.0 {
+        let kind = serde_json::to_value(effect.kind).unwrap_or_default();
+        text.push_str(&format!(
+            "· {}：{}\n",
+            kind.as_str().unwrap_or("?"),
+            effect.detail
+        ));
+    }
+    text.push_str(&format!(
+        "\n确认码 {}（绑定摘要 {}）",
+        request.code(),
+        request.binding
+    ));
+    if request.assurance == Assurance::Owner {
+        text.push_str(
+            "\n\n点「确认」后 macOS 会要求 Touch ID 或登录密码；系统框里应显示同一个确认码，否则请取消。",
+        );
+    }
+    (title, text)
+}
+
+/// `NSAlert` on the main thread; the calling worker waits for the answer.
+#[cfg(target_os = "macos")]
+struct Alert(tauri::AppHandle);
+
+#[cfg(target_os = "macos")]
+impl Dialog for Alert {
+    fn ask(&self, request: &ConfirmationRequest) -> bool {
+        let (title, text) = dialog_text(request);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let shown = self.0.run_on_main_thread(move || {
+            let _ = tx.send(alert(&title, &text));
+        });
+        shown.is_ok() && rx.recv().unwrap_or(false)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn alert(title: &str, text: &str) -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSAlertStyle};
+    use objc2_foundation::NSString;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    // "取消" comes first, so Return cancels; confirming takes a click on "确认".
+    alert.addButtonWithTitle(&NSString::from_str("取消"));
+    alert.addButtonWithTitle(&NSString::from_str("确认"));
+    alert.runModal() == NSAlertSecondButtonReturn
+}
+
+/// Outside macOS the App has no native dialog yet, so it never confirms (the CLI can, for
+/// plans that only need presence).
+#[cfg(not(target_os = "macos"))]
+struct Alert;
+
+#[cfg(not(target_os = "macos"))]
+impl Dialog for Alert {
+    fn ask(&self, _: &ConfirmationRequest) -> bool {
+        false
+    }
+}
+
 struct App {
     env: ServiceEnv,
+    dialog: Arc<dyn Dialog>,
 }
 
 fn env() -> Result<ServiceEnv> {
@@ -63,13 +168,25 @@ fn present(env: ServiceEnv, method: &str, params: Value) -> Value {
             "binding": request.binding,
             "summary": request.summary,
             "effects": request.effects,
+            "assurance": request.assurance,
+            "code": request.code(),
         })))),
         (result, _) => envelope(result),
     }
 }
 
-fn confirmed(env: ServiceEnv, method: &str, params: Value, binding: String) -> Value {
-    let caller = Caller::app(Policy::FULL, Box::new(ApprovedBinding::new(binding)));
+fn confirmed(
+    env: ServiceEnv,
+    dialog: Arc<dyn Dialog>,
+    method: &str,
+    params: Value,
+    binding: String,
+) -> Value {
+    let native = Native {
+        expected: binding,
+        dialog,
+    };
+    let caller = Caller::app(Policy::FULL, Box::new(native));
     envelope(Service::new(env).call(&caller, method, params))
 }
 
@@ -94,7 +211,8 @@ async fn api_call(
     )
 }
 
-/// Only the App's own confirm button calls this, with the binding it showed.
+/// The webview asks to confirm the preview it showed (`binding`). Nothing is approved until the
+/// person confirms Rust's own dialog, and macOS verifies the owner when the effects need it.
 #[tauri::command]
 async fn api_confirm(
     app: tauri::State<'_, App>,
@@ -103,21 +221,188 @@ async fn api_confirm(
     binding: String,
 ) -> std::result::Result<Value, ()> {
     let env = app.env.clone();
-    Ok(
-        tauri::async_runtime::spawn_blocking(move || confirmed(env, &method, params, binding))
-            .await
-            .unwrap_or_else(|_| unavailable()),
-    )
+    let dialog = app.dialog.clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        confirmed(env, dialog, &method, params, binding)
+    })
+    .await
+    .unwrap_or_else(|_| unavailable()))
 }
 
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
             use tauri::Manager;
-            app.manage(App { env: env()? });
+            #[cfg(target_os = "macos")]
+            let dialog: Arc<dyn Dialog> = Arc::new(Alert(app.handle().clone()));
+            #[cfg(not(target_os = "macos"))]
+            let dialog: Arc<dyn Dialog> = Arc::new(Alert);
+            app.manage(App {
+                env: env()?,
+                dialog,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![api_call, api_confirm])
         .run(tauri::generate_context!())
         .expect("Continuo desktop failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    //! Review B M3: what the webview sends can never confirm by itself. These tests drive the
+    //! same functions as the two commands against a temporary HOME and bare repository, with a
+    //! scripted dialog and the core test double for the macOS verification.
+    use super::*;
+    use continuo_core::v2::contract::owner::testing::{script, take_shown, Outcome};
+    use std::{path::Path, process::Command, sync::atomic::AtomicUsize, sync::atomic::Ordering};
+
+    /// The person's answer in the native dialog, and how often it was shown.
+    struct Scripted(bool, AtomicUsize, Mutex<Vec<String>>);
+
+    impl Dialog for Scripted {
+        fn ask(&self, request: &ConfirmationRequest) -> bool {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.2.lock().unwrap().push(dialog_text(request).1);
+            self.0
+        }
+    }
+
+    struct Lab {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        params: Value,
+    }
+
+    impl Lab {
+        fn new() -> Self {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let remote = tmp.path().join("remote.git");
+            std::fs::create_dir_all(&remote).unwrap();
+            let ok = Command::new("git")
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "init",
+                    "--bare",
+                    "--quiet",
+                ])
+                .current_dir(&remote)
+                .env("GIT_ASKPASS", "/usr/bin/true")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &home)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            let params = json!({
+                "repo": "~/library",
+                "device": "paper-desk",
+                "remote": remote.to_str().unwrap(),
+            });
+            Self {
+                _tmp: tmp,
+                home,
+                params,
+            }
+        }
+
+        fn env(&self) -> ServiceEnv {
+            let legacy = LegacyDirs::from_env(&self.home);
+            ServiceEnv::new(self.home.clone(), legacy).unwrap()
+        }
+
+        /// What `api_call` answers: the request the webview would show.
+        fn preview(&self) -> Value {
+            let answer = present(self.env(), "repo.init", self.params.clone());
+            assert_eq!(answer["ok"], false, "{answer}");
+            assert_eq!(answer["error"]["code"], "needs_local_confirmation");
+            answer["error"]["details"].clone()
+        }
+
+        fn confirm(&self, dialog: &Arc<Scripted>, binding: &str) -> Value {
+            let dialog: Arc<dyn Dialog> = dialog.clone();
+            confirmed(
+                self.env(),
+                dialog,
+                "repo.init",
+                self.params.clone(),
+                binding.to_owned(),
+            )
+        }
+
+        fn created(&self) -> bool {
+            Path::new(&self.home).join(".config").exists()
+        }
+    }
+
+    fn dialog(answer: bool) -> Arc<Scripted> {
+        Arc::new(Scripted(
+            answer,
+            AtomicUsize::new(0),
+            Mutex::new(Vec::new()),
+        ))
+    }
+
+    #[test]
+    fn the_webview_binding_alone_never_confirms() {
+        let lab = Lab::new();
+        let details = lab.preview();
+        assert_eq!(details["assurance"], "owner", "{details}");
+        let binding = details["binding"].as_str().unwrap();
+        // The exact binding, with macOS ready to pass, but nobody pressed confirm.
+        let refused = dialog(false);
+        script([Outcome::Pass]);
+        let answer = lab.confirm(&refused, binding);
+        assert_eq!(answer["error"]["code"], "confirmation_declined", "{answer}");
+        assert_eq!(refused.1.load(Ordering::SeqCst), 1);
+        assert!(
+            take_shown().is_empty(),
+            "macOS is asked only after the dialog"
+        );
+        assert!(!lab.created());
+        // Another binding never reaches the dialog.
+        let pressed = dialog(true);
+        let answer = lab.confirm(&pressed, &"0".repeat(64));
+        assert_eq!(answer["error"]["code"], "confirmation_stale", "{answer}");
+        assert_eq!(pressed.1.load(Ordering::SeqCst), 0);
+        assert!(!lab.created());
+        let _ = take_shown();
+    }
+
+    #[test]
+    fn a_high_risk_confirmation_needs_the_dialog_and_then_macos() {
+        let lab = Lab::new();
+        let details = lab.preview();
+        let binding = details["binding"].as_str().unwrap();
+        let code = details["code"].as_str().unwrap();
+        let pressed = dialog(true);
+        for (outcome, reason) in [
+            (Outcome::Fail, "failed"),
+            (Outcome::Cancel, "cancelled"),
+            (Outcome::Unavailable, "unavailable"),
+        ] {
+            script([outcome]);
+            let answer = lab.confirm(&pressed, binding);
+            assert_eq!(answer["error"]["code"], "confirmation_declined", "{answer}");
+            assert_eq!(answer["error"]["details"]["reason"], reason, "{answer}");
+            assert!(!lab.created());
+        }
+        script([Outcome::Pass]);
+        let answer = lab.confirm(&pressed, binding);
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert!(lab.created());
+        // The native dialog and every macOS prompt showed core's own code.
+        let shown = pressed.2.lock().unwrap().clone();
+        assert_eq!(shown.len(), 4);
+        assert!(shown
+            .iter()
+            .all(|t| t.contains(code) && t.contains("Touch ID")));
+        let prompts = take_shown();
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts.iter().all(|p| p.contains(code)), "{prompts:?}");
+    }
 }

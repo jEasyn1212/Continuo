@@ -12,9 +12,16 @@
 //! Prompts and answers go through the controlling terminal only, never stdout (which carries
 //! exactly one JSON envelope) or a pipe. Secret values and passphrases are read with echo off
 //! and kept in zeroizing buffers. Anything else is a batch caller, which can never confirm.
+//!
+//! These checks prove a terminal, not a person: any program can open its own pseudo-terminal
+//! and lead its session (review B M3). So a `y` only confirms plans whose effects need presence
+//! (text, layout switches). When the effects need the device owner, the terminal shows the
+//! summary and the confirmation code and does not ask for `y`; macOS then verifies the owner
+//! with Touch ID or the login password (`continuo_core::v2::contract::owner`), and a failed,
+//! cancelled or unavailable verification declines.
 use continuo_core::{
     v2::contract::{
-        ConfirmationRequest, Decision, ExposeSecret, LocalConfirmer, LocalInput, Secret,
+        Assurance, ConfirmationRequest, Decision, ExposeSecret, LocalConfirmer, LocalInput, Secret,
         SecretString,
     },
     Error, Result,
@@ -192,13 +199,32 @@ impl LocalConfirmer for Terminal {
                 effect.detail
             ));
         }
-        text.push_str(&format!("  binding {}\nConfirm? [y/N] ", request.binding));
-        if tty
-            .write_all(text.as_bytes())
-            .and_then(|_| tty.flush())
-            .is_err()
+        text.push_str(&format!(
+            "  binding {} (code {})\n",
+            request.binding,
+            request.code()
+        ));
+        let owner = request.assurance == Assurance::Owner;
+        if owner {
+            // No `y`: a program that opened its own pseudo-terminal could type it.
+            text.push_str(&format!(
+                "These effects need the device owner. macOS will now ask for Touch ID or your \
+                 login password; check that it shows code {}. Cancel it to decline.\n",
+                request.code()
+            ));
+        } else {
+            text.push_str("Confirm? [y/N] ");
+        }
+        if !foreground(&tty)
+            || tty
+                .write_all(text.as_bytes())
+                .and_then(|_| tty.flush())
+                .is_err()
         {
             return Decision::Decline;
+        }
+        if owner {
+            return Decision::Approve;
         }
         match read_line(&mut tty, true) {
             Ok(answer) => match String::from_utf8_lossy(&answer)

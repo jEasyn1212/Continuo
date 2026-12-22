@@ -10,7 +10,10 @@
 
 use continuo_core::{
     v2::{
-        contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
+        contract::{
+            Assurance, Caller, ConfirmationRequest, Decision, EffectKind, LegacyDirs,
+            LocalConfirmer, Policy,
+        },
         service::{Service, ServiceEnv},
     },
     Error,
@@ -33,6 +36,7 @@ struct Approve(Mutex<Vec<ConfirmationRequest>>);
 
 impl LocalConfirmer for Approve {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        owner_passes();
         self.0.lock().unwrap().push(request.clone());
         Decision::Approve
     }
@@ -196,6 +200,7 @@ struct Shared(std::sync::Arc<Approve>);
 
 impl LocalConfirmer for Shared {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        owner_passes();
         self.0.confirm(request)
     }
 }
@@ -794,6 +799,13 @@ fn three_agents_are_taken_over_and_reverted_through_the_service() {
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].method, "local.takeover");
     assert_eq!(shown[0].binding, plan);
+    // Review B M3: taking agents over needs macOS to verify the device owner.
+    assert_eq!(shown[0].assurance, Assurance::Owner);
+    assert!(shown[0]
+        .effects
+        .0
+        .iter()
+        .any(|e| e.kind == EffectKind::Takeover));
     let batch = report["batch_id"].as_str().unwrap().to_owned();
     let receipt = report["receipt_id"].as_str().unwrap().to_owned();
     let taken = native(&lab);
@@ -842,6 +854,11 @@ fn three_agents_are_taken_over_and_reverted_through_the_service() {
     let reverted = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].method, "local.takeover_revert");
+    assert_eq!(
+        shown[0].assurance,
+        Assurance::Owner,
+        "giving agents back too"
+    );
     assert_eq!(reverted["legacy_restored"], true);
     assert_eq!(
         native(&lab),
@@ -893,4 +910,11 @@ fn legacy_write_back_after_a_takeover_is_reported_and_never_overwritten() {
     assert!(shown.is_empty());
     assert_eq!(fs::read_to_string(&agents).unwrap(), written);
     lab.sentinel_intact();
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
 }

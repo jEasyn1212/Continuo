@@ -1229,10 +1229,7 @@ fn planner_requires_confirmation_when_persona_item_expands_readers_and_merges_mc
     );
 
     // Interactive local confirmer bound to the exact plan succeeds.
-    let app = Caller::app(
-        Policy::FULL,
-        Box::new(ApprovedBinding::new(binding.digest().unwrap())),
-    );
+    let app = Caller::app(Policy::FULL, Box::new(approved(binding.digest().unwrap())));
     assert!(authorize(
         Confirm::IfHighRisk,
         &app,
@@ -1793,4 +1790,17 @@ fn detect_profiles_read_owned_struct_keys_and_planner_conflict_and_scope_guards(
         .items
         .iter()
         .any(|i| i.id == "archive" && i.kind == EntryKind::Mcp && !i.secrets.is_empty()));
+}
+
+/// Review B M3: these tests are about other things, so the simulated device owner passes the
+/// macOS verification whenever a confirmer here approves (`tests/v2_owner.rs` covers it).
+fn owner_passes() {
+    use continuo_core::v2::contract::owner::testing::{set_default, Outcome};
+    set_default(Outcome::Pass);
+}
+
+/// `ApprovedBinding` for this one digest, with the device owner passing (see `owner_passes`).
+fn approved(binding: impl Into<String>) -> ApprovedBinding {
+    owner_passes();
+    ApprovedBinding::new(binding)
 }

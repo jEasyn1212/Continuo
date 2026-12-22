@@ -5,12 +5,19 @@
 //! scope, and asks the caller's `LocalConfirmer` about exactly that digest. Any change in those
 //! inputs changes the digest, so an earlier approval becomes `confirmation_stale`. Callers
 //! without a confirmer get `needs_local_confirmation` with the digest and summary.
+//!
+//! Review B M3: what the confirmation must prove comes from its effects
+//! ([`Effects::assurance`]). Presence is the interface's own answer (`y` at the controlling
+//! terminal, the App's native dialog). Owner adds macOS device-owner verification for this one
+//! binding, run here after the interface approved, so no interface can leave it out
+//! (`contract::owner`).
 use super::{
     caller::{Caller, Decision},
     catalog::Confirm,
     digest_json,
-    effects::{Effect, Effects, Tier},
+    effects::{Assurance, Effect, Effects, Tier},
     error::Code,
+    owner,
     redact::redact,
 };
 use crate::Result;
@@ -64,6 +71,31 @@ pub struct ConfirmationRequest {
     /// Human-readable lines: affected targets and files, versions, counts.
     pub summary: Vec<String>,
     pub effects: Effects,
+    /// What the confirmation must prove, from `effects` alone.
+    #[serde(default)]
+    pub assurance: Assurance,
+}
+
+impl ConfirmationRequest {
+    /// Short form of the binding digest (`3F9A-1C2E`) that the CLI, the App's dialog and the
+    /// macOS verification all show, so the person can see they are about the same change.
+    pub fn code(&self) -> String {
+        short_code(&self.binding)
+    }
+}
+
+/// The first eight hex digits of a binding digest, upper case, in two groups.
+pub fn short_code(binding: &str) -> String {
+    let head: String = binding
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    match head.len() {
+        8 => format!("{}-{}", &head[..4], &head[4..]),
+        _ => head,
+    }
 }
 
 /// Proof that the person approved one binding. Only `authorize` can create it.
@@ -83,7 +115,11 @@ impl Confirmation {
 /// * undetermined effects → `blocked` (cannot be confirmed);
 /// * no high-risk effect and the operation is not `Confirm::Always` → `Ok(None)`;
 /// * otherwise the caller's confirmer must approve this exact binding, else
-///   `needs_local_confirmation`, `confirmation_declined` or `confirmation_stale`.
+///   `needs_local_confirmation`, `confirmation_declined` or `confirmation_stale`;
+/// * when the effects need the device owner, macOS must then verify them for this binding
+///   (`contract::owner`); failure, cancellation or unavailability is `confirmation_declined`
+///   with the reason. Callers without a confirmer never get that far, so MCP, Web, background
+///   and batch calls never bring up a system dialog.
 pub fn authorize(
     confirm: Confirm,
     caller: &Caller,
@@ -116,6 +152,7 @@ pub fn authorize(
                 })
                 .collect(),
         ),
+        assurance: effects.assurance(),
     };
     let Some(confirmer) = caller.confirmer() else {
         return Err(Code::NeedsLocalConfirmation
@@ -123,14 +160,21 @@ pub fn authorize(
             .details(json!({
                 "method": request.method,
                 "binding": request.binding,
+                "code": request.code(),
+                "assurance": request.assurance,
                 "summary": request.summary,
                 "effects": request.effects,
             })));
     };
     match confirmer.confirm(&request) {
-        Decision::Approve => Ok(Some(Confirmation {
-            binding: request.binding,
-        })),
+        Decision::Approve => {
+            if request.assurance == Assurance::Owner {
+                owner::verify(&request)?;
+            }
+            Ok(Some(Confirmation {
+                binding: request.binding,
+            }))
+        }
         Decision::Decline => Err(Code::ConfirmationDeclined.err("the change was not confirmed")),
         Decision::Stale => Err(Code::ConfirmationStale
             .err("the plan changed since it was confirmed; preview again")

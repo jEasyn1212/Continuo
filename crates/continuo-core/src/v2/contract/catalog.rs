@@ -12,8 +12,9 @@
 //!   `approv`.
 //! * `Always` operations are refused up front for callers that cannot confirm, with only the
 //!   method in the error. The App gets the binding to show from the matching read-only preview
-//!   (`local.plan`, `local.takeover_preview`, …) and calls again with `ApprovedBinding` after a
-//!   local click.
+//!   (`local.plan`, `local.takeover_preview`, …); when the webview asks to confirm it, Rust
+//!   shows its own native dialog with the request core computed, and high-risk effects also
+//!   need macOS to verify the device owner (`contract::owner`).
 //! * `admin` covers anything about this machine beyond the library: native agent files,
 //!   devices and recipients, adapter trust and local settings, including listing them.
 use serde::Serialize;

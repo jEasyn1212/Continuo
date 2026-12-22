@@ -68,8 +68,9 @@ pub enum Decision {
     Stale,
 }
 
-/// Interface-side confirmation: a TTY prompt in the CLI, a dialog or a pre-approved binding in
-/// the App. It sees the binding digest, summary and effects, never secret values.
+/// Interface-side confirmation: a TTY prompt in the CLI, the App's native dialog. It sees the
+/// binding digest, summary, effects and assurance, never secret values. For `Assurance::Owner`
+/// its approval is followed by macOS device-owner verification in `authorize`.
 pub trait LocalConfirmer: Send + Sync {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision;
 
@@ -80,8 +81,9 @@ pub trait LocalConfirmer: Send + Sync {
     }
 }
 
-/// Approves exactly one binding digest, e.g. the one the App showed when the person pressed
-/// "confirm". Anything else is `Stale`, so a changed plan always needs a new preview.
+/// Approves exactly one binding digest; anything else is `Stale`, so a changed plan always
+/// needs a new preview. The App no longer confirms with it alone (review B M3): its native
+/// dialog must be confirmed too, and high-risk effects still need macOS to verify the owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedBinding(String);
 
@@ -109,7 +111,7 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// The desktop App, with its own dialog or `ApprovedBinding`.
+    /// The desktop App, with its own native dialog.
     pub fn app(policy: Policy, confirmer: Box<dyn LocalConfirmer>) -> Self {
         Self {
             origin: Origin::App,

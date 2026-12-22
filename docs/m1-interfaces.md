@@ -570,7 +570,7 @@ sequenceDiagram
 | A6 发现 | `local.plan` / `local.apply` 从活跃工作树读笔记，没提交的手改也会被渲染 | 已改（审查 01，见 0.13）：只渲染与审核提交一致的字节。`state/targets.toml` 已由生效清单取代（§12.7）；同步允许工作树落后于经过校验的 `main`，C4 从隔离导出渲染并决定工作树能否前进。直接从工作树读的手动导入和应用仍须验证当前检出 |
 | A6 发现 | 导入的块外原文在 apply 后既留在块外又进了受管块，agent 会读到两遍，因为第一批没有接管 | C5：接管必须把导入时的块外原文替换成受管块（原文只留一份，在块内），agent 不能读两遍；接管前 `local.plan` 的 `manual_steps` 已提示「原文仍在，接管前会出现重复」 |
 | A6 发现、审查 14 | `repo.init` 在 staging 建好、`repo.toml` 写入之前中断，再次 init 得到 `already_exists`，要手工删 staging。可预知的拒绝已挪到确认之前（审查 14）；进程崩溃留下的半成品仍要在核验身份（staging 的 `repo_id` 与活跃树一致、远端与批准一致）后续做 | C1（与 `repo.join` 的恢复一起） |
-| A6 发现 | CLI 的交互确认只看 stdin 是不是终端，伪终端也能答 y：只认控制终端、要求前台进程组，或把高风险确认都交给 App | 已落实（D1，§12.4）：stdin 必须是本会话的控制终端且在前台，提示和回答只走 `/dev/tty` |
+| A6 发现 | CLI 的交互确认只看 stdin 是不是终端，伪终端也能答 y：只认控制终端、要求前台进程组，或把高风险确认都交给 App | 已落实，分两步：D1（§12.4）要求 stdin 是本会话的控制终端且在前台，提示和回答只走 `/dev/tty`，挡住接到 stdin 上的别的伪终端；自开伪终端的脚本仍能答 y，所以审查 B M3（§12.11）让高风险确认不再问 y，改由 macOS 验证机主 |
 | 复核 R1 | 导入记录与 `main` 不符、或活跃树落后 `main` 而无记录时，提供核验后的恢复或放弃操作（第一批只暂停，不自动处理） | C1（与拉取后的工作树推进一起） |
 | 审查 08 | 第一批的远端批准只在 `repo.init` 时发生；换远端只能 `blocked`。正式远端的重新批准（绑定仓库身份而不只是路径）、远端地址与已推提交分开记账 | C1 |
 | 审查 10 | `state/git` 的清理改成在已打开的目录句柄下 `openat`/`unlinkat`，彻底消除核验到删除之间的窗口 | C1（扩展 Git 状态时一起） |
@@ -591,7 +591,7 @@ sequenceDiagram
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
 | C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，限时 2 秒。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
-| 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的「已落实」只覆盖了别的程序接到 stdin 上的伪终端 | 未改：等负责人定确认方式（高风险确认限定 App 原生对话框，或要求只有人能提供的因素） |
+| 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
 | 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | C5，M1 退出前 |
 | 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | C5，M1 退出前 |
 | 第二批审查 B L3 | 第三方技能不能经服务导入：`batch_ops` 的 `vendors` 固定为空，`discover` 把外部技能标成不可选，`vendor.update` 未实现。没有降级，但退出条件 ① 的「第三方快照」在服务层不可达 | B9、D1，M1 退出评审单列 |
@@ -640,13 +640,15 @@ sequenceDiagram
 - **`@导入` 探测故意多报**（代码块里的 `@xxx`、`@someone` 也算），第一批带 `@` 的常驻笔记都 apply 不了，C4 分级后放开（A2）。
 - **追加块再删块不保证字节完全还原**：原文件末尾没有换行时，追加补的 `\n` 删块后仍在；回滚走备份，不受影响（A2）。
 - **checkout 的字节复验是事后发现**：staging 的 `info/attributes` 强制转换时，工作树先被写坏再报 `git_failed`（A5）。
-- **App 构造 `Caller::app` 的时机**：是否只在真用户点击后构造、`ApprovedBinding` 是否只来自本机点击，要在 D1 接入时审。
+- **App 的确认**：webview 只能发起，确认靠 Rust 弹的原生对话框，内容是核心算出的请求（§12.11）。能合成点击的程序（拿到辅助功能权限的程序、远程桌面）可以替人点「确认」，所以 App 的低风险确认和终端的 y 一样，只证明本机有人或有程序在答；高风险另要 macOS 验证机主。非 macOS 的 App 没有原生对话框，一律不确认。
 - **参数名过滤**是辅助规则，以后的参数名不能含 `confirm` / `approv`。
 - **导入后 apply 内容重复**：接管前块外原文仍在（§6，C5）；工作树手改不再被渲染（0.13 第 01 项）。
 - **停在无法续做的导入上没有自动出路**：导入记录与 `main` 对不上（`main` 被别的写入者推过了它的提交），或活跃树落后 `main` 又没有记录时，导入、同步、应用都暂停，第一批只能手工处理（把 `main` 指回记录的提交，或核对后删记录）。界面化的恢复和放弃归 C1（§6）。
 - **批准落点和批准远端是临时规则**：`state/targets.toml` 只认建布局的那次导入读的根；`state/remote.toml` 按 URL 和物理路径比对，同一路径下整个目录被换成另一个仓库发现不了（C1 按仓库身份绑定）。
 - **`state/git` 清理仍按路径**：核验后按路径删除，都在锁内；持锁期间有人改写状态目录仍有窗口（§6，C1）。
-- **CLI 的交互确认只看 stdin 是不是终端**：能拿到伪终端的程序（包括在终端里跑的 agent 会话）也能答 y。第一批 CLI 只能做到这一步；D1 审入口时再收紧，例如只认控制终端、要求前台进程组，或把高风险确认都交给 App。
+- **终端的 y 只证明有个终端**：D1 已只认本会话的控制终端且在前台（§12.4），但自开伪终端的脚本（包括在终端里跑的 agent 会话）仍能回低风险确认（改文字、切布局、删除、还原）的 y。高风险确认不问 y，改由 macOS 验证机主（§12.11）。
+- **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码和摘要第一行，人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
+- **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。
 
 ## 10. B1 格式与组合
 
@@ -1074,7 +1076,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 ### 12.10 审查 B 复核 f89f66c 的 N1–N4
 
-复核发现四项，本版都改了，每项都有用例。M3 仍等负责人定确认方式（§6）。同一版合入了 Codex 的审查 A 复核修复 `m1-review-a-followup`（92b8061）。冲突只在 `drift_ops::reclaim_prepare`，两边都保留：先读生效清单，供 N2 拒绝收回等待中的条目；对 `reclaim` 动作，再按审查 A 复核 N1 要求本机是收件人名单成员（`require_member`）。
+复核发现四项，本版都改了，每项都有用例。M3 当时仍等负责人定确认方式（§6），后来在 §12.11 落实。同一版合入了 Codex 的审查 A 复核修复 `m1-review-a-followup`（92b8061）。冲突只在 `drift_ops::reclaim_prepare`，两边都保留：先读生效清单，供 N2 拒绝收回等待中的条目；对 `reclaim` 动作，再按审查 A 复核 N1 要求本机是收件人名单成员（`require_member`）。
 
 - **N2 冻结只挡被冻结的条目**（中）：
   - 「冻结」指 C4 有意把活动工作树留在本机批准过的提交，没有跟到 `main`：有条目等本机决定、被本机撤销，或者某个目标渲染不了。判断条件是三条同时成立：工作树的 HEAD 等于生效清单的 `checkout`；`main` 等于生效清单的 `applied`；两者不同（`state::HeldBack`）。
@@ -1089,3 +1091,47 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 用例：`v2_sync_wiring::undo_never_takes_back_a_reclaimed_hand_edit`。A 收回后，这一轮的 `record` 为空，没有通知；B 收到同一提交，是普通自动应用，可以撤销；撤销后 A 的文字不变。
 - **N1 命令行一律按间接处理**（低）：`command` 里有空白、控制字符、引号或 shell 元字符（``;&|$`'"<>()*?[]{}!\``）时，不算固定程序。`${skill_dir:ID}` 前缀本身除外，它后面的路径照样检查。用例：`only_fixed_programs_without_loaders_are_direct` 新增 `/bin/sh -c '…'`、`/opt/bin/server --config …` 等反例。
 - **N4 未闭合头部只比较键**（低）：以 `---` 开头、没有闭合的 SKILL.md 头部记作 `Head::Unclosed`，只取顶层 `key:` 行（`name`、`description` 除外）和它们的缩进续行。两边都未闭合且键一样时，改正文不算权限变更。闭合与未闭合之间的切换，以及新增、改动、挪动键行，仍按权限变更处理。用例：`prose_under_an_unclosed_head_is_text_but_its_keys_are_not`。
+
+### 12.11 审查 B M3：高风险确认要 macOS 验证机主
+
+负责人定的方案：高风险确认走 macOS 系统验证（Touch ID 或登录密码）；低风险仍可在终端回 y，或在 App 的原生对话框里点确认。
+
+- **分档从效果推出**（`V/contract/effects.rs`）：
+  - 新增 `EffectKind::needs_owner` 和 `Effects::assurance() -> Assurance { Presence, Owner }`。
+  - 要验证机主（`Owner`）的效果：
+    - 动态命令、外部引用、工具权限字段、执行位和可执行内容（脚本）；
+    - MCP 连接变化，包括带密钥的连接改地址；
+    - 凭据去向：`secret.grant`、收件人、设备信任和配对、恢复密钥、整文件加密。C2 这些操作都报 `secret_destination`；
+    - 换远端（`remote_change`）；
+    - 接管和退回：新增 `takeover` 效果，C5 的接管预览和退回预览各报一条。
+  - 只要 `Presence` 的：改文字（没有效果）、切布局、删除、可见范围扩大、仓库还原。
+  - `sync.decide` 按所决定条目的真实效果分档。没有按命令名硬编码的地方。
+  - `ConfirmationRequest` 和 `needs_local_confirmation` 的详情新增 `assurance` 和 `code`。`code` 是确认码，取绑定摘要前 8 位十六进制，写成 `3F9A-1C2E`。
+- **验证在核心里做**（`V/contract/owner.rs`）：
+  - `authorize` 在界面的确认者批准之后，`assurance == Owner` 时调 `owner::verify`。界面看不到这一步，也就跳不过它。
+  - 用 LocalAuthentication 的 `deviceOwnerAuthentication` 策略：有 Touch ID 用指纹，没有就要登录密码。
+  - 每次新建 `LAContext`，不设复用窗口。系统框文字是「确认 <操作>（确认码 XXXX-XXXX）：<摘要第一行>」。120 秒没人答就 `invalidate`，按取消处理。
+  - 通过之后，在本进程里用一次性随机数兑现到这一个绑定摘要。结果不出模块，不能给改过的计划用，也不能给第二次调用用。
+  - 失败、取消、超时、不可用（非 macOS、没设登录密码、没有图形会话）都返回 `confirmation_declined`，详情是 `{assurance: "owner", reason: failed|cancelled|unavailable, code, why}`。
+- **CLI**（`C/v2/terminal.rs`）：高风险时打印摘要、效果和确认码，说明接下来 macOS 会要 Touch ID 或登录密码，不再问 y。低风险照旧问 `Confirm? [y/N]`，也显示确认码。
+- **App**（`apps/desktop/src-tauri/src/main.rs`）：
+  - `api_confirm` 不再凭 webview 传来的 binding 直接确认，webview 只能发起请求。它传的 binding 只用来判断看过的预览还是不是最新：不同就返回 `confirmation_stale`，不弹框。
+  - 核心要确认时，Rust 在主线程弹 `NSAlert`，内容是核心自己算出的摘要、效果、确认码和绑定摘要。第一个按钮是「取消」，回车就取消；要点「确认」才算。高风险接着走 macOS 验证。
+  - 非 macOS 的 App 没有原生对话框，一律不确认。
+- **自动化不会被卡住**：MCP、Web、后台、批处理调用者没有确认者，永远只拿到 `needs_local_confirmation`，不会触发任何系统框。
+- **没有后门**：
+  - 没有任何环境变量、配置项或参数能跳过验证。
+  - 测试替身 `owner::testing` 按线程脚本化通过、失败、取消、不可用，并记录系统框文字；派生的 CLI 测试进程读 `CONTINUO_TEST_OWNER_AUTH`。替身只在 `cfg(test)` 或 `test-owner-auth` feature 下存在。
+  - 这个 feature 只有三处 `[dev-dependencies]` 打开（core 自身、CLI、Tauri）。resolver 2 不会把它并进普通构建；release 构建带上它会 `compile_error!`。
+  - `v2_owner_guard` 检查这些清单、门控和唯一的调用点。另手动核过：`cargo check --release -p continuo-core --features test-owner-auth` 编译失败，不带 feature 时通过。
+- **新依赖**：只在 macOS 上编入，许可证是 MIT 或 Zlib/Apache-2.0/MIT，已登记在 `THIRD_PARTY_NOTICES.md`。
+  - core 新增 `objc2` 0.6.5、`objc2-foundation` 0.3.2、`objc2-local-authentication` 0.3.2、`block2` 0.6.2，另带入 `objc2-encode` 4.1.0。
+  - Tauri 新增 `objc2-app-kit` 0.3.2（`NSAlert`）。它和 `objc2`、`objc2-foundation` 原本就在 Tauri 的依赖树里。
+- **用例**：
+  - `v2_owner`：分档、通过、失败、取消、不可用、改计划后重放、自动化不触发系统框，以及经 `Service::call` 的 `repo.init`。
+  - `v2_owner_guard`。
+  - `owner.rs` 单测：一次性兑现、系统框文字、LAError 映射。
+  - `v2_smoke::a_script_owned_terminal_confirms_text_but_never_high_risk`：审查 B 的原反例。脚本自开伪终端回 y，高风险拿不到确认；低风险的 `reclaim --action restore` 仍然可以。
+  - Tauri `the_webview_binding_alone_never_confirms` 和 `a_high_risk_confirmation_needs_the_dialog_and_then_macos`。
+  - 原有用例里会批准高风险计划的确认者都加了 `owner_passes()`，让替身通过。
+- **剩余风险**：见 §9（能远程操控桌面又知道登录密码的人、合成点击、非 macOS、测试构建带替身）。
