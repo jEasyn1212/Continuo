@@ -341,11 +341,31 @@ pub(super) fn applied(
     head: &str,
     fetched_at: Option<u64>,
 ) -> Result<Value> {
+    let round = || super::effective_ops::round(ctx.env, lock, head, fetched_at);
+    let mut value = applied_by(ctx, lock, round)?;
+    value["fetched_at"] = json!(fetched_at);
+    Ok(value)
+}
+
+/// The round right after something else that a person confirmed here moved the library to
+/// `head`. Nobody asked for whatever else waits, so it goes by what holds for a scheduled sync:
+/// before the person has seen what automatic writing means the library moves on alone, and what
+/// would be written is left for the next sync.
+pub(super) fn followed(ctx: &Ctx, lock: &TxLock, head: &str) -> Result<Value> {
+    let mode = auto_apply(&active(ctx.env)?)?;
+    let status = Status::load(ctx.env.paths())?;
+    applied_by(ctx, lock, || match sync::disclosure(mode, &status) {
+        None => super::effective_ops::round(ctx.env, lock, head, None),
+        Some(_) => super::effective_ops::listed(ctx.env, lock, head),
+    })
+}
+
+fn applied_by(ctx: &Ctx, lock: &TxLock, round: impl FnOnce() -> Result<Value>) -> Result<Value> {
     let local = |e: crate::Error| match Code::GitFailed.is(&e) {
         true => Err(with(e, &json!({"reason": "local_git"}))),
         false => Ok(json!({"error":e})),
     };
-    let mut value = json!({"fetched_at":fetched_at});
+    let mut value = json!({});
     // C5 writeback detection precedes C4. This round never accepts a frozen
     // change, even when the user has just confirmed a source merge.
     match super::takeover_ops::writeback(ctx.env, lock) {
@@ -356,7 +376,7 @@ pub(super) fn applied(
     // The remote may have kept this round waiting; an agent that did not answer in time only
     // holds back its own targets.
     let settled = (ctx.env.probes()).settle(ctx.env.guard(), false, Code::PlanChanged);
-    let round = settled.and_then(|_| super::effective_ops::round(ctx.env, lock, head, fetched_at));
+    let round = settled.and_then(|_| round());
     value["apply"] = match round {
         Ok(report) => report,
         Err(e) => local(e)?,
@@ -506,6 +526,13 @@ fn repair_needed(
     Ok((!known).then_some("review_main"))
 }
 
+fn auto_apply(active: &Active) -> Result<AutoApply> {
+    match &active.local {
+        Some(local) => AutoApply::from_local_toml(&local.text),
+        None => Ok(AutoApply::Text),
+    }
+}
+
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let active = active(ctx.env)?;
     let s = trusted_staging(ctx.env, &active.state);
@@ -520,10 +547,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let source = super::effective_ops::current_stop(&s, &status)?;
     let url = s.remote()?;
     let (live, external) = s.external_paths(&active.state.repo)?;
-    let mode = match &active.local {
-        Some(local) => AutoApply::from_local_toml(&local.text)?,
-        None => AutoApply::Text,
-    };
+    let mode = auto_apply(&active)?;
     Ok(json!({
         "repo_id": active.state.repo_id,
         "remote_configured": url.is_some(),
