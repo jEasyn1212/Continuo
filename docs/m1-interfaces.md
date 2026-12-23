@@ -1729,7 +1729,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 恢复和收回只列要写的那一段实际触发的效果，不带同一落点里其他条目的。
 - 导入时还不知道哪些文字会选加密，所以导入预览从来不引用原文：只写「文字里引用了外部文件」或「SKILL.md 开头除了名字和说明，还有别的设置」。
 - 新增返回内容的操作要先问 `Confidential`。`library.read` 对加密条目只给元数据。
-- 守门测试 `v2_sealed::no_operation_returns_the_text_of_an_encrypted_entry` 遍历整个操作目录。目录里加了操作而没在 `reaching` 里登记，这条测试就不过。
+- 守门测试 `v2_sealed::no_operation_returns_the_text_of_an_encrypted_entry`（一组五条，按状态分开，可以同时跑）合起来遍历整个操作目录。目录里加了操作而没在 `reaching` 里登记，就会有一条不过。
 
 **文件权限（`Confidential::tighten`）**
 

@@ -1631,39 +1631,54 @@ fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
 /// never quotes an encrypted entry: `Device::by` and `record` check every result, error and
 /// confirmation. Three states make the operations get past their first check: nothing written
 /// yet; applied, with an automatic apply to undo and a hand edit; and changes to decide.
-#[test]
-fn no_operation_returns_the_text_of_an_encrypted_entry() {
-    let a = origin(SHARED);
-    let first = |m: &str| m.starts_with("local.") || m == "compose.preview";
-    sweep(&a, first).all(
-        &[
-            "compose.preview",
-            "local.plan",
-            "local.status",
-            "local.takeover_preview",
-        ],
-        &["local.apply", "local.takeover"],
-        &[
-            "local.plan",
-            "local.apply",
-            "local.takeover_preview",
-            "local.takeover",
-        ],
-    );
+///
+/// Nearly all of the time goes into the git processes each call starts, so every state is a
+/// test of its own, and the last one is two: `local.*`, and the rest of the catalog.
+mod no_operation_returns_the_text_of_an_encrypted_entry {
+    use super::*;
 
-    AGENTS.iter().for_each(|target| drop(a.apply(target)));
-    a.timed();
-    let version = |path, text: String| {
+    fn local(method: &str) -> bool {
+        method.starts_with("local.")
+    }
+
+    fn version(a: &Device, path: &str, text: String) {
         push(
             &a.remote(),
             &[(path, seal(&a.remote(), text.as_bytes()))],
             true,
         );
         a.timed();
-    };
-    // One note of the managed block, and one file of the installed package. The entries that
-    // were not edited keep arriving.
-    let edit = |i: usize| {
+    }
+
+    /// Every agent has its files, what arrived was applied by itself, and one more change was
+    /// accepted.
+    fn applied() -> Device {
+        let a = origin(SHARED);
+        AGENTS.iter().for_each(|target| drop(a.apply(target)));
+        a.timed();
+        version(
+            &a,
+            "notes/claude-code.md.age",
+            format!("{}Fold twice.\n", rules("claude-code", MARK)),
+        );
+        // Another reference is asked about, on the way in and on the way back.
+        version(
+            &a,
+            "notes/claude-code.md.age",
+            rules("claude-code", MARK).replace(REFERENCE, &format!("{REFERENCE}-two")),
+        );
+        for target in ["claude-code", "codex"] {
+            let item = format!("{target}:always:claude-code");
+            shown();
+            a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+            assert!(shown().contains(HIDDEN), "{item}");
+        }
+        a
+    }
+
+    /// One note of the managed block, and one file of the installed package. The entries that
+    /// were not edited keep arriving.
+    fn edit(a: &Device, i: usize) {
         let doc = format!("{}/SKILL.md", SKILLS[i]);
         for (path, from) in [(NATIVES[i], "Paper rules of codex"), (&doc, "Fold it")] {
             let text = a.text(path);
@@ -1671,56 +1686,93 @@ fn no_operation_returns_the_text_of_an_encrypted_entry() {
             let text = text.replace(from, &format!("Edited by the {MARK}."));
             fs::write(a.home.join(path), text).unwrap();
         }
-    };
-    version(
-        "notes/claude-code.md.age",
-        format!("{}Fold twice.\n", rules("claude-code", MARK)),
-    );
-    // Another reference is asked about, on the way in and on the way back.
-    version(
-        "notes/claude-code.md.age",
-        rules("claude-code", MARK).replace(REFERENCE, &format!("{REFERENCE}-two")),
-    );
-    for target in ["claude-code", "codex"] {
-        let item = format!("{target}:always:claude-code");
-        shown();
-        a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
-        assert!(shown().contains(HIDDEN), "{item}");
     }
-    let undo = ["sync.undo_apply"];
-    sweep(&a, |m| undo.contains(&m)).all(&[], &undo, &undo);
-    sweep(&a, |m| m == "local.rollback").all(&[], &["local.rollback"], &[]);
-    edit(1);
-    sweep(&a, |m| m.starts_with("local.")).all(
-        &[
-            "local.status",
-            "local.receipts",
-            "local.rollback_preview",
-            "local.reclaim_preview",
-        ],
-        &["local.reclaim"],
-        &[],
-    );
 
-    version(
-        "notes/codex.md.age",
-        format!("Codex by the {MARK}, see @{REFERENCE}.md.\n\n!`echo {MARK}`\n@~/{MARK}.md\n"),
-    );
-    edit(0);
-    assert!(a
-        .held("claude-code")
-        .contains(&"claude-code:always:codex".to_owned()));
-    sweep(&a, |_| true).all(
-        &[
-            "sync.held",
-            "library.list",
-            "library.read",
-            "library.preview",
-            "local.reclaim_preview",
-            "layout.preview_switch",
-        ],
-        &["sync.decide", "library.write", "local.reclaim"],
-        &["sync.decide", "local.reclaim_preview", "local.reclaim"],
-    );
-    a.private();
+    /// [`applied`] and edited by hand, with changes that wait for a decision.
+    fn waiting() -> Device {
+        let a = applied();
+        edit(&a, 1);
+        version(
+            &a,
+            "notes/codex.md.age",
+            format!("Codex by the {MARK}, see @{REFERENCE}.md.\n\n!`echo {MARK}`\n@~/{MARK}.md\n"),
+        );
+        edit(&a, 0);
+        assert!(a
+            .held("claude-code")
+            .contains(&"claude-code:always:codex".to_owned()));
+        a
+    }
+
+    #[test]
+    fn before_anything_is_written() {
+        let a = origin(SHARED);
+        sweep(&a, |m| local(m) || m == "compose.preview").all(
+            &[
+                "compose.preview",
+                "local.plan",
+                "local.status",
+                "local.takeover_preview",
+            ],
+            &["local.apply", "local.takeover"],
+            &[
+                "local.plan",
+                "local.apply",
+                "local.takeover_preview",
+                "local.takeover",
+            ],
+        );
+    }
+
+    #[test]
+    fn when_an_apply_is_taken_back() {
+        let a = applied();
+        let undo = ["sync.undo_apply"];
+        sweep(&a, |m| undo.contains(&m)).all(&[], &undo, &undo);
+        sweep(&a, |m| m == "local.rollback").all(&[], &["local.rollback"], &[]);
+    }
+
+    #[test]
+    fn after_a_hand_edit() {
+        let a = applied();
+        edit(&a, 1);
+        sweep(&a, local).all(
+            &[
+                "local.status",
+                "local.receipts",
+                "local.rollback_preview",
+                "local.reclaim_preview",
+            ],
+            &["local.reclaim"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn on_this_machine_while_changes_wait() {
+        let a = waiting();
+        sweep(&a, local).all(
+            &["local.reclaim_preview"],
+            &["local.reclaim"],
+            &["local.reclaim_preview", "local.reclaim"],
+        );
+        a.private();
+    }
+
+    #[test]
+    fn anywhere_else_while_changes_wait() {
+        let a = waiting();
+        sweep(&a, |m| !local(m)).all(
+            &[
+                "sync.held",
+                "library.list",
+                "library.read",
+                "library.preview",
+                "layout.preview_switch",
+            ],
+            &["sync.decide", "library.write"],
+            &["sync.decide"],
+        );
+        a.private();
+    }
 }
