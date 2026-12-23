@@ -177,6 +177,9 @@ pub enum Reason {
     Layout,
     /// A secret this connection references is not granted on this machine (C3, 待配置).
     NotGranted,
+    /// The agent did not say its version this time, so nothing is written for it. The next round
+    /// asks again.
+    NoAnswer,
     /// A reader of the active worktree cannot be redirected to the approved copy this round.
     Unisolated,
     /// Another target reads the same physical resource and holds it.
@@ -191,6 +194,7 @@ impl Reason {
             Reason::Effect {
                 kind: EffectKind::Unknown,
             }
+            | Reason::NoAnswer
             | Reason::Unisolated => Class::Pause,
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
             Reason::Effect { .. }

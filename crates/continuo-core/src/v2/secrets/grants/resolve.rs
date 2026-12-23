@@ -299,6 +299,12 @@ impl Batch {
                 version: host.versions.get(&resolved.id).cloned(),
                 read_only: false,
             };
+            // Where a secret goes depends on the version; one slow answer must not cost a release.
+            if host.adapters.silent(&instance) {
+                return Err(Code::ProbeFailed.err(
+                    "the agent of a connection did not say its version; nothing was decided",
+                ));
+            }
             let Some(codec) = adapter.mcp_codec(instance.version.as_deref()) else {
                 continue;
             };

@@ -63,7 +63,10 @@ fn reason(code: &str) -> crate::Error {
     Code::Blocked.err(WAIT).details(json!({"reason":code}))
 }
 fn diagnostic(e: crate::Error) -> crate::Error {
-    if Code::NeedsLocalConfirmation.is(&e) || e.message == WAIT && Code::Blocked.is(&e) {
+    if Code::NeedsLocalConfirmation.is(&e)
+        || Code::ProbeFailed.is(&e)
+        || e.message == WAIT && Code::Blocked.is(&e)
+    {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {
         reason("worktree_dirty")
@@ -115,6 +118,12 @@ pub enum Status {
     Granted,
 }
 
+/// Says nothing about any release: the library is moving, or an agent did not say its version.
+/// What is released stays on record.
+fn unsettled(e: &crate::Error) -> bool {
+    Code::PlanChanged.is(e) || Code::ProbeFailed.is(e)
+}
+
 /// Observe all live routes under the shared transaction lock. C4 calls
 /// this on every effective-version change, including removal and rollback.
 pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Result<Status> {
@@ -127,7 +136,7 @@ pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Resul
                 _ => Status::Pending,
             }
         }
-        Err(e) if Code::PlanChanged.is(&e) => return Ok(Status::Pending),
+        Err(e) if unsettled(&e) => return Ok(Status::Pending),
         Err(_) => {
             ledger.clear();
             Status::Pending
@@ -144,7 +153,7 @@ pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Resul
 pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, String), bool>>> {
     let batch = match Batch::read(env) {
         Ok(batch) => batch,
-        Err(e) if Code::PlanChanged.is(&e) => return Ok(Some(BTreeMap::new())),
+        Err(e) if unsettled(&e) => return Ok(Some(BTreeMap::new())),
         // `inspect` drops every grant in this state.
         Err(_) => return Ok(None),
     };

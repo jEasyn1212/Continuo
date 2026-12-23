@@ -21,6 +21,8 @@ export interface Instance {
   version?: string;
   /** Unknown or unsupported version: Continuo reads it but does not write to it. */
   read_only: boolean;
+  /** The agent did not say its version this time. Looking again is all it takes. */
+  no_answer?: boolean;
 }
 /** One landing (落点) of a layout, as `layout.list` describes it. */
 export interface Landing {

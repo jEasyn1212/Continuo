@@ -7,16 +7,34 @@ use crate::v2::{
 };
 use std::{path::Path, time::Duration};
 
-pub(super) fn hermes(guard: &PathGuard) -> Option<String> {
+/// What asking an agent for its version came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Version(String),
+    /// Nothing trusted to ask, or it answered with something that is not a version.
+    Unknown,
+    /// It is there and was asked, but did not answer: too slow, failed, or could not start.
+    /// Says nothing about its version, so nobody may take it for `Unknown`.
+    Silent(&'static str),
+}
+
+impl Answer {
+    fn known(version: Option<String>) -> Self {
+        version.map_or(Answer::Unknown, Answer::Version)
+    }
+}
+
+pub(super) fn hermes(guard: &PathGuard, patience: Duration) -> Answer {
     let home = guard.home();
-    guard
+    let installed = guard
         .verify(&home.join(".hermes/hermes-agent"))
         .ok()
-        .and_then(|_| metadata(home))
-        .or_else(|| {
-            guard.verify(&home.join(".local/bin/hermes")).ok()?;
-            probe_cli(home, Duration::from_secs(2))
-        })
+        .and_then(|_| metadata(home));
+    match installed {
+        Some(version) => Answer::Version(version),
+        None if guard.verify(&home.join(".local/bin/hermes")).is_err() => Answer::Unknown,
+        None => probe_cli(home, patience),
+    }
 }
 
 /// Where a per-user npm install of the Codex CLI keeps its package (prefix under HOME only).
@@ -26,21 +44,20 @@ const CODEX_PACKAGES: [&str; 2] = [
 ];
 
 /// Codex CLI, the same way as Hermes: the installed package's own metadata first, then the
-/// fixed local launcher `~/.local/bin/codex --version`, limited to two seconds. Nothing on
+/// fixed local launcher `~/.local/bin/codex --version`, given `patience` to answer. Nothing on
 /// PATH and nothing a manifest, the data repository or a profile names is ever run; an
 /// unknown version keeps every Codex landing read-only.
-pub(super) fn codex(guard: &PathGuard) -> Option<String> {
+pub(super) fn codex(guard: &PathGuard, patience: Duration) -> Answer {
     let home = guard.home();
-    CODEX_PACKAGES
-        .iter()
-        .find_map(|root| {
-            guard.verify(&home.join(root)).ok()?;
-            codex_package(home, root)
-        })
-        .or_else(|| {
-            guard.verify(&home.join(".local/bin/codex")).ok()?;
-            probe_codex_cli(home, Duration::from_secs(2))
-        })
+    let installed = CODEX_PACKAGES.iter().find_map(|root| {
+        guard.verify(&home.join(root)).ok()?;
+        codex_package(home, root)
+    });
+    match installed {
+        Some(version) => Answer::Version(version),
+        None if guard.verify(&home.join(".local/bin/codex")).is_err() => Answer::Unknown,
+        None => probe_codex_cli(home, patience),
+    }
 }
 
 fn codex_package(home: &Path, root: &str) -> Option<String> {
@@ -117,43 +134,122 @@ fn metadata(home: &Path) -> Option<String> {
     })
 }
 
-#[cfg(unix)]
-fn probe_cli(home: &Path, timeout: Duration) -> Option<String> {
-    let line = launcher_line(home, "hermes", "HERMES_HOME", timeout)?;
-    let line = line
-        .strip_prefix("Hermes Agent ")
-        .or_else(|| line.strip_prefix("Hermes "))
-        .or_else(|| line.strip_prefix("hermes "))
-        .unwrap_or(&line);
-    release(line.split_whitespace().next()?)
+fn probe_cli(home: &Path, patience: Duration) -> Answer {
+    launcher_version(home, "hermes", "HERMES_HOME", patience, |line| {
+        line.strip_prefix("Hermes Agent ")
+            .or_else(|| line.strip_prefix("Hermes "))
+            .or_else(|| line.strip_prefix("hermes "))
+            .unwrap_or(line)
+    })
 }
 
-#[cfg(unix)]
-fn probe_codex_cli(home: &Path, timeout: Duration) -> Option<String> {
-    let line = launcher_line(home, "codex", "CODEX_HOME", timeout)?;
-    let line = line
-        .strip_prefix("codex-cli ")
-        .or_else(|| line.strip_prefix("codex "))
-        .unwrap_or(&line);
-    release(line.split_whitespace().next()?)
+fn probe_codex_cli(home: &Path, patience: Duration) -> Answer {
+    launcher_version(home, "codex", "CODEX_HOME", patience, |line| {
+        line.strip_prefix("codex-cli ")
+            .or_else(|| line.strip_prefix("codex "))
+            .unwrap_or(line)
+    })
+}
+
+fn launcher_version(
+    home: &Path,
+    name: &str,
+    home_var: &str,
+    patience: Duration,
+    bare: fn(&str) -> &str,
+) -> Answer {
+    match launcher_line(home, name, home_var, patience) {
+        Ok(line) => {
+            Answer::known(line.and_then(|line| release(bare(&line).split_whitespace().next()?)))
+        }
+        Err(why) => Answer::Silent(why),
+    }
 }
 
 /// First line `~/.local/bin/<name> --version` prints, run with an empty environment and a
-/// throwaway HOME (and `<home_var>`), killed as a process group after `timeout`.
+/// throwaway HOME (and `<home_var>`), killed as a process group after `patience`. `None` when
+/// there is no launcher that may be run or it printed no line; `Err` when it did not answer.
 #[cfg(unix)]
-fn launcher_line(home: &Path, name: &str, home_var: &str, timeout: Duration) -> Option<String> {
+fn launcher_line(
+    home: &Path,
+    name: &str,
+    home_var: &str,
+    patience: Duration,
+) -> std::result::Result<Option<String>, &'static str> {
     use std::{
-        fs,
-        io::Read,
-        os::{
-            fd::AsRawFd,
-            unix::{fs::MetadataExt, process::CommandExt},
-        },
+        io::{ErrorKind, Read},
+        os::{fd::AsRawFd, unix::process::CommandExt},
         process::{Command, Stdio},
         time::Instant,
     };
-    // Accept only the fixed local launcher. Neither the executable nor the
-    // directories below HOME may be links or writable by other users.
+    const PAUSE: Duration = Duration::from_millis(10);
+    const FAILED: &str = "failed";
+    let Some(program) = launcher(home, name) else {
+        return Ok(None);
+    };
+    let temp = tempfile::tempdir().map_err(|_| FAILED)?;
+    let start = Instant::now();
+    let mut child = loop {
+        let started = Command::new(&program)
+            .arg("--version")
+            .env_clear()
+            .env("HOME", temp.path())
+            .env(home_var, temp.path())
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(temp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        match started {
+            Ok(child) => break child,
+            // Still being written, by an update for example: it runs once that is done.
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && start.elapsed() < patience => {
+                std::thread::sleep(PAUSE)
+            }
+            Err(_) => return Err(FAILED),
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Err(FAILED),
+            Ok(None) if start.elapsed() < patience => std::thread::sleep(PAUSE),
+            _ => {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timeout");
+            }
+        }
+    }
+    // Everything the launcher printed is in the pipe by now. Another process may still hold the
+    // other end, so the end of what there is to read is the end, whether or not it is closed.
+    let mut stdout = child.stdout.take().ok_or(FAILED)?;
+    if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(FAILED);
+    }
+    let mut text = Vec::new();
+    match stdout.by_ref().take(4097).read_to_end(&mut text) {
+        Err(e) if e.kind() != ErrorKind::WouldBlock => return Err(FAILED),
+        _ => {}
+    }
+    if text.len() > 4096 {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(text)
+        .ok()
+        .and_then(|text| Some(text.lines().next()?.trim().to_owned())))
+}
+
+/// The fixed local launcher, when it may be run: neither it nor the directories below HOME may
+/// be links or writable by other users.
+#[cfg(unix)]
+fn launcher(home: &Path, name: &str) -> Option<std::path::PathBuf> {
+    use std::{fs, os::unix::fs::MetadataExt};
     let uid = unsafe { libc::geteuid() };
     let home_meta = fs::symlink_metadata(home).ok()?;
     if !home_meta.is_dir() || home_meta.uid() != uid || home_meta.mode() & 0o022 != 0 {
@@ -174,57 +270,17 @@ fn launcher_line(home: &Path, name: &str, home_var: &str, timeout: Duration) -> 
             return None;
         }
     }
-    let temp = tempfile::tempdir().ok()?;
-    let mut child = Command::new(program)
-        .arg("--version")
-        .env_clear()
-        .env("HOME", temp.path())
-        .env(home_var, temp.path())
-        .env("PATH", "/usr/bin:/bin")
-        .current_dir(temp.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    // A descendant could still hold the pipe open after the launcher exits.
-    let stdout = child.stdout.take()?;
-    if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-        return None;
-    }
-    let mut text = String::new();
-    stdout.take(4097).read_to_string(&mut text).ok()?;
-    if text.len() > 4096 {
-        return None;
-    }
-    Some(text.lines().next()?.trim().to_owned())
+    Some(program)
 }
 
 #[cfg(not(unix))]
-fn probe_cli(_: &Path, _: Duration) -> Option<String> {
-    None
-}
-
-#[cfg(not(unix))]
-fn probe_codex_cli(_: &Path, _: Duration) -> Option<String> {
-    None
+fn launcher_line(
+    _: &Path,
+    _: &str,
+    _: &str,
+    _: Duration,
+) -> std::result::Result<Option<String>, &'static str> {
+    Ok(None)
 }
 
 #[cfg(all(test, unix))]
@@ -233,35 +289,96 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::{symlink, PermissionsExt},
+        path::PathBuf,
         time::Instant,
     };
+
+    /// Longer than any launcher here needs, however busy the machine is.
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn said(version: &str) -> Answer {
+        Answer::Version(version.to_owned())
+    }
+
+    fn launcher(home: &Path, name: &str, script: &str) -> PathBuf {
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = bin.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        mode(&program, 0o700);
+        program
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
 
     #[test]
     fn launcher_must_be_local_and_private_and_finish_before_timeout() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        let bin = home.join(".local/bin");
-        fs::create_dir_all(&bin).unwrap();
-        let program = bin.join("hermes");
-        let probe = || probe_cli(home, Duration::from_secs(2));
-        fs::write(
-            &program,
-            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'Hermes Agent v0.22.5'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(probe().is_none());
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(probe().as_deref(), Some("0.22.5"));
-        fs::write(&program, "#!/bin/sh\necho 'v0.22.5'\nexit 2\n").unwrap();
-        assert!(probe().is_none());
-        fs::write(&program, "#!/bin/sh\nsleep 15\n").unwrap();
+        let probe = || probe_cli(home, LONG);
+        assert_eq!(probe(), Answer::Unknown, "not installed");
+        let program = launcher(
+            home,
+            "hermes",
+            "[ \"$1\" = --version ] && echo 'Hermes Agent v0.22.5'",
+        );
+        mode(&program, 0o777);
+        assert_eq!(probe(), Answer::Unknown);
+        mode(&program, 0o700);
+        assert_eq!(probe(), said("0.22.5"));
+        launcher(home, "hermes", "echo 'one day'");
+        assert_eq!(probe(), Answer::Unknown, "an answer, but no version");
+        launcher(home, "hermes", "echo 'v0.22.5'\nexit 2");
+        assert_eq!(probe(), Answer::Silent("failed"));
+        launcher(home, "hermes", "sleep 600");
         let start = Instant::now();
-        assert!(probe_cli(home, Duration::from_millis(150)).is_none());
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            probe_cli(home, Duration::from_millis(150)),
+            Answer::Silent("timeout")
+        );
+        assert!(start.elapsed() < LONG);
         fs::rename(&program, home.join("elsewhere")).unwrap();
         symlink(home.join("elsewhere"), &program).unwrap();
-        assert!(probe().is_none());
+        assert_eq!(probe(), Answer::Unknown);
+    }
+
+    /// A process that outlives the launcher keeps the pipe open. What the launcher printed
+    /// counts all the same.
+    #[test]
+    fn a_pipe_somebody_else_still_holds_does_not_lose_the_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        launcher(tmp.path(), "codex", "sleep 30 &\necho 'codex-cli 0.177.4'");
+        let start = Instant::now();
+        assert_eq!(probe_codex_cli(tmp.path(), LONG), said("0.177.4"));
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "nobody waits for it"
+        );
+    }
+
+    /// A program cannot start while somebody has it open for writing (Linux: ETXTBSY), which an
+    /// update does, or another thread that forked at the wrong moment.
+    #[test]
+    fn a_launcher_that_is_being_written_is_asked_when_that_is_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = launcher(tmp.path(), "codex", "echo 'codex-cli 0.177.4'");
+        let open = fs::OpenOptions::new().append(true).open(&program).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            std::process::Command::new(&program)
+                .spawn()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(open);
+        });
+        assert_eq!(probe_codex_cli(tmp.path(), LONG), said("0.177.4"));
+        writer.join().unwrap();
     }
 
     #[test]
@@ -273,49 +390,34 @@ mod tests {
             crate::v2::contract::LegacyDirs::new(&home, None),
         )
         .unwrap();
-        assert_eq!(codex(&guard), None);
+        let probe = || codex(&guard, LONG);
+        assert_eq!(probe(), Answer::Unknown);
         // The fixed launcher, private and local; `codex-cli X.Y.Z` as Codex prints it.
-        let bin = home.join(".local/bin");
-        fs::create_dir_all(&bin).unwrap();
-        let program = bin.join("codex");
-        fs::write(
-            &program,
-            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(codex(&guard).as_deref(), Some("0.177.4"));
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(codex(&guard), None);
-        fs::write(&program, "#!/bin/sh\nsleep 15\n").unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        let start = Instant::now();
-        assert!(probe_codex_cli(&home, Duration::from_millis(150)).is_none());
-        assert!(start.elapsed() < Duration::from_secs(3));
+        let program = launcher(
+            &home,
+            "codex",
+            "[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'",
+        );
+        assert_eq!(probe(), said("0.177.4"));
+        mode(&program, 0o777);
+        assert_eq!(probe(), Answer::Unknown);
+        launcher(&home, "codex", "exit 1");
         // The package's own metadata wins, and only a package that says it is Codex counts.
         let package = home.join(".local/lib/node_modules/@openai/codex");
         fs::create_dir_all(&package).unwrap();
-        fs::write(
-            package.join("package.json"),
-            br#"{"name": "@openai/other", "version": "0.177.4"}"#,
-        )
-        .unwrap();
+        let says = |name: &str, version: &str| {
+            let text = format!("{{\"name\": \"{name}\", \"version\": \"{version}\"}}");
+            fs::write(package.join("package.json"), text).unwrap();
+        };
+        says("@openai/other", "0.177.4");
         assert_eq!(
-            codex(&guard),
-            None,
-            "the slow launcher is not trusted either"
+            probe(),
+            Answer::Silent("failed"),
+            "the failing launcher is asked instead"
         );
-        fs::write(
-            package.join("package.json"),
-            br#"{"name": "@openai/codex", "version": "0.177.4"}"#,
-        )
-        .unwrap();
-        assert_eq!(codex(&guard).as_deref(), Some("0.177.4"));
-        fs::write(
-            package.join("package.json"),
-            br#"{"name": "@openai/codex", "version": "0.177.4-rc.1"}"#,
-        )
-        .unwrap();
-        assert_eq!(codex(&guard), None);
+        says("@openai/codex", "0.177.4");
+        assert_eq!(probe(), said("0.177.4"));
+        says("@openai/codex", "0.177.4-rc.1");
+        assert_eq!(probe(), Answer::Silent("failed"));
     }
 }

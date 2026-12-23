@@ -39,7 +39,7 @@ struct Inputs {
 
 impl Inputs {
     fn load(ctx: &Ctx) -> Result<Self> {
-        let host = AdapterHost::new(ctx.env.home());
+        let host = ctx.env.adapters();
         let writer = Writer::new(ctx.env.paths());
         if let Some(live) = Live::load(ctx.env)? {
             return Ok(Self {
@@ -206,11 +206,17 @@ fn requested<T>(
     if matches!(action, Action::Reclaim) {
         crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
     }
-    inputs.with(ctx, lock, |drift| {
-        let review = addressed(ctx, drift, params)?;
-        refuse_waiting(&ledger, &review)?;
-        call(drift, &review, action)
-    })
+    inputs
+        .with(ctx, lock, |drift| {
+            let review = addressed(ctx, drift, params)?;
+            let mut pairs = inputs.pairs.iter();
+            if pairs.any(|(i, t)| t.id == review.region.target && inputs.host.silent(i)) {
+                return Err(ctx.env.probes().no_answer());
+            }
+            refuse_waiting(&ledger, &review)?;
+            call(drift, &review, action)
+        })
+        .map_err(|e| ctx.env.probes().or_silent(e))
 }
 
 /// `local.reclaim_preview`: what `local.reclaim` would do for the same request, with what the

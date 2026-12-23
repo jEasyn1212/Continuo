@@ -79,6 +79,8 @@ pub enum BlockerKind {
     MissingRequiredResource,
     AdapterUnavailable,
     AdapterReadOnly,
+    /// The agent did not say its version this time; previewing again is all it takes.
+    AgentSilent,
     RenderFailed,
     BlockedPlan,
     UnknownEffect,
@@ -683,6 +685,19 @@ impl Takeover<'_> {
                 }
             }
             let prepared_instance = self.host.prepare_instance(&landing.instance);
+            if self.host.silent(&landing.instance) {
+                blockers.push(blocker(
+                    BlockerKind::AgentSilent,
+                    Some(&tid),
+                    None,
+                    format!(
+                        "这次没有问到 `{}` 的版本，请稍后重新预览",
+                        landing.instance.agent
+                    ),
+                ));
+                target_previews.push(preview_entry);
+                continue;
+            }
             if prepared_instance.read_only {
                 blockers.push(blocker(
                     BlockerKind::AdapterReadOnly,

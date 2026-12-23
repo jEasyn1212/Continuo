@@ -1,0 +1,205 @@
+//! What a version probe that does not answer, or answers something new, does to an operation.
+//! The fake `codex` follows a script: its N-th start behaves as line N of `modes` says.
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+const FAKE: &str = r#"#!/bin/sh
+d=${0%/*}/fake
+n=$(($(cat "$d/count") + 1))
+echo $n > "$d/count"
+mode=$(sed -n "${n}p" "$d/modes")
+case "${mode:-$(cat "$d/default")}" in
+  slow) sleep 20 ;;
+  fail) exit 3 ;;
+  pipe) sleep 1 & ;;
+  new) echo 'codex-cli 9.9.9'; exit ;;
+esac
+echo 'codex-cli 0.177.4'
+"#;
+
+/// Reads the script back: how often it ran.
+fn starts(lab: &Lab) -> usize {
+    let count = fs::read_to_string(lab.home.join(".local/bin/fake/count")).unwrap();
+    count.trim().parse().unwrap()
+}
+
+/// From now on, start `at` (1 is the next one) behaves as `mode`, every other one as `default`.
+fn script(lab: &Lab, default: &str, at: usize, mode: &str) {
+    let dir = lab.home.join(".local/bin/fake");
+    fs::create_dir_all(&dir).unwrap();
+    let lines: String = (1..at).map(|_| format!("{default}\n")).collect();
+    fs::write(dir.join("count"), "0\n").unwrap();
+    fs::write(dir.join("default"), default).unwrap();
+    fs::write(dir.join("modes"), format!("{lines}{mode}\n")).unwrap();
+}
+
+fn faked(lab: &Lab) {
+    three_agents(lab);
+    let program = lab.home.join(".local/bin/codex");
+    script(lab, "ok", 1, "ok");
+    fs::write(&program, FAKE).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn agents_md(lab: &Lab) -> String {
+    fs::read_to_string(lab.home.join(".codex/AGENTS.md")).unwrap()
+}
+
+/// What the effective ledger has on record about the Codex landing.
+fn recorded(lab: &Lab) -> Value {
+    let home = lab.home.canonicalize().unwrap();
+    let path = home.join(".config/continuo/effective.json");
+    let ledger: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    ledger["landings"]["codex"]["instance"].clone()
+}
+
+fn accept(lab: &Lab, target: &str) -> (Result<Value, Error>, usize) {
+    let item = format!("{target}:always:claude-code-instructions");
+    let (result, asked) = lab.confirmed("sync.decide", json!({"item": item, "decision": "accept"}));
+    (result, asked.len())
+}
+
+fn details(e: &Error) -> &Value {
+    e.details.as_ref().unwrap()
+}
+
+/// Taken over, with a dynamic command that waits for a decision on every target.
+fn waiting() -> Lab {
+    let lab = Lab::new();
+    faked(&lab);
+    lab.take_over();
+    lab.note("Run !`make check` first.\n");
+    lab.ok("sync.run", json!({}));
+    lab
+}
+
+/// The defect: accepting a change for Claude Code asked Codex for its version four times, and
+/// one answer that did not come made the confirmed plan look like another one.
+#[test]
+fn an_accepted_change_rests_on_one_answer_and_a_check_before_writing() {
+    let lab = waiting();
+    let (claude, codex, on_record) = (lab.claude_md(), agents_md(&lab), recorded(&lab));
+    assert_eq!(on_record["version"], "0.177.4");
+    let untouched = || {
+        assert_eq!(lab.claude_md(), claude);
+        assert_eq!(agents_md(&lab), codex);
+        assert_eq!(recorded(&lab), on_record);
+    };
+
+    // It stops answering after the person confirmed. Whether the plan still holds is not known,
+    // so nothing is written, and it is not called a change.
+    script(&lab, "ok", 2, "fail");
+    let (result, asked) = accept(&lab, "claude-code");
+    let e = result.unwrap_err();
+    assert_eq!((e.code.as_str(), asked), ("probe_failed", 1), "{e}");
+    assert_eq!(details(&e)["agents"], json!({"codex": "failed"}));
+    untouched();
+
+    script(&lab, "ok", 2, "slow");
+    let e = accept(&lab, "claude-code").0.unwrap_err();
+    assert_eq!(e.code, "probe_failed", "{e}");
+    assert_eq!(details(&e)["agents"], json!({"codex": "timeout"}));
+    untouched();
+
+    // Really another version: the confirmation is void, also for a target that is not Codex.
+    script(&lab, "ok", 2, "new");
+    let (result, asked) = accept(&lab, "claude-code");
+    let e = result.unwrap_err();
+    assert_eq!((e.code.as_str(), asked), ("confirmation_stale", 1), "{e}");
+    assert_eq!(
+        details(&e)["versions"],
+        json!([{"agent": "codex", "before": "0.177.4", "now": "9.9.9"}])
+    );
+    untouched();
+
+    // It does not answer from the start: its own change cannot be accepted and nobody is asked.
+    script(&lab, "fail", 1, "fail");
+    let (result, asked) = accept(&lab, "codex");
+    let e = result.unwrap_err();
+    assert_eq!((e.code.as_str(), asked), ("probe_failed", 0), "{e}");
+    untouched();
+
+    // The other agent's change goes through, and what is known about Codex stays on record.
+    let (result, asked) = accept(&lab, "claude-code");
+    assert_eq!(result.unwrap()["applied"][0]["target"], "claude-code");
+    assert_eq!(asked, 1);
+    assert!(lab.claude_md().contains("make check"));
+    assert_eq!(agents_md(&lab), codex);
+    assert_eq!(recorded(&lab), on_record);
+
+    // A process that outlives the launcher holds its output open: the answer counts.
+    script(&lab, "pipe", 1, "pipe");
+    let (result, _) = accept(&lab, "codex");
+    assert_eq!(result.unwrap()["applied"][0]["target"], "codex");
+    assert!(agents_md(&lab).contains("make check"));
+    assert_eq!(starts(&lab), 2, "asked once, and once more before writing");
+}
+
+/// A round while Codex does not answer: the others move, Codex waits with the reason, and the
+/// next round that hears from it catches up by itself.
+#[test]
+fn a_round_without_an_answer_holds_that_agent_only_and_heals() {
+    let lab = Lab::new();
+    faked(&lab);
+    lab.take_over();
+    let (codex, on_record) = (agents_md(&lab), recorded(&lab));
+    lab.note("Plain words.\n");
+    script(&lab, "fail", 1, "fail");
+    let apply = lab.ok("sync.run", json!({}))["apply"].clone();
+    let held = apply["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{apply}");
+    assert_eq!(held[0]["key"]["target"], "codex");
+    assert_eq!(held[0]["class"], "pause");
+    assert_eq!(held[0]["reasons"], json!([{"reason": "no_answer"}]));
+    assert!(lab.claude_md().contains("Plain words."));
+    assert_eq!(agents_md(&lab), codex);
+    assert_eq!(recorded(&lab), on_record, "nothing is recorded as unknown");
+
+    // Accepting it now is not an answer to the question either.
+    let e = accept(&lab, "codex").0.unwrap_err();
+    assert_eq!(e.code, "probe_failed", "{e}");
+    let list = lab.ok("adapter.list", json!({}));
+    let of = |list: &Value| {
+        let mut all = list["adapters"].as_array().unwrap().iter();
+        all.find(|a| a["id"] == "codex").unwrap()["instances"][0].clone()
+    };
+    assert_eq!(of(&list)["support"], "no_answer");
+
+    script(&lab, "ok", 1, "ok");
+    let apply = lab.ok("sync.run", json!({}))["apply"].clone();
+    assert_eq!(apply["held"], json!([]), "{apply}");
+    assert!(agents_md(&lab).contains("Plain words."));
+    assert_eq!(
+        of(&lab.ok("adapter.list", json!({})))["support"],
+        "supported"
+    );
+}
+
+/// Preview and execution are two calls. The second one does not hear from Codex: that is said,
+/// instead of a plan that changed or an agent that cannot be written.
+#[test]
+fn a_takeover_says_when_an_agent_did_not_answer() {
+    let lab = Lab::new();
+    faked(&lab);
+    let before = native(&lab);
+    script(&lab, "fail", 1, "fail");
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], false);
+    assert_eq!(preview["blockers"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["blockers"][0]["kind"], "agent_silent");
+    script(&lab, "ok", 1, "ok");
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+
+    for (at, asked) in [(1, 0), (2, 1)] {
+        script(&lab, "ok", at, "fail");
+        let (result, shown) = lab.confirmed("local.takeover", json!({"plan": preview["plan"]}));
+        assert_eq!(result.unwrap_err().code, "probe_failed");
+        assert_eq!(shown.len(), asked);
+        assert_eq!(native(&lab), before, "nothing was written");
+    }
+    script(&lab, "ok", 1, "ok");
+    let (result, _) = lab.confirmed("local.takeover", json!({"plan": preview["plan"]}));
+    result.unwrap();
+    assert_ne!(native(&lab), before);
+}

@@ -10,6 +10,7 @@
 
 mod grades;
 mod local_ops;
+mod version_probe;
 use continuo_core::{
     v2::{
         contract::{

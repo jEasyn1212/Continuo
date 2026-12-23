@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::AdapterHost},
+        adapter,
         contract::{digest_json, Code, Confirmation, RepoBlob, RepoFileChange, TxLock},
         import::batch::{Batch, Destination, Preview, Selection, Source},
         layout::single::{self, ImportedRoot},
@@ -144,7 +144,7 @@ fn with_batch<T>(
         added,
         selects: active.local.is_none(),
     };
-    let host = AdapterHost::new(env.home());
+    let host = env.adapters();
     let ownership = Writer::new(env.paths()).ownership()?;
     let batch = Batch {
         host: &host,
@@ -190,7 +190,10 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
 pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let (p, landings) = inspect(ctx, params)?;
     if text(params, "preview") != Some(p.digest.as_str()) {
-        return Err(Code::PlanChanged.err("batch changed, preview the selection again"));
+        return Err(ctx
+            .env
+            .probes()
+            .or_silent(Code::PlanChanged.err("batch changed, preview the selection again")));
     }
     if p.choices.is_empty() {
         return Err(invalid());

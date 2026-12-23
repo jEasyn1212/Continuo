@@ -130,7 +130,11 @@ export function LocalConfirmation({ children }: { children: ReactNode }) {
           if (code === "confirmation_declined") {
             if (!(await ask({ kind: "refused", step, method, error })))
               return { status: "cancelled" };
-          } else if (code === "confirmation_stale" || code === "plan_changed") {
+          } else if (
+            ["confirmation_stale", "plan_changed", "probe_failed"].includes(
+              code,
+            )
+          ) {
             const again = await ask({ kind: "stale", step, method, error });
             if (!again || SEEN.some((key) => params[key]))
               return { status: "stale" };

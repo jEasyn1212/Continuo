@@ -240,7 +240,7 @@ pub(super) fn resolve(
         .into_iter()
         .find(|i| i.native_profile == target.native_profile)
         .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))?;
-    let host = AdapterHost::new(env.home());
+    let host = env.adapters();
     let shadowed = host.shadowed(&instance)?;
     if !shadowed.is_empty() {
         let shown: Vec<String> = shadowed

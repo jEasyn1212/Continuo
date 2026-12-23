@@ -133,7 +133,9 @@ export function FoundAgents({
                       <span className="tag warn">
                         {instance.version
                           ? "这个版本只能导入，不能写入"
-                          : "认不出版本，只能导入，不能写入"}
+                          : instance.no_answer
+                            ? "这次没有问到版本，重新查找一次就好"
+                            : "认不出版本，只能导入，不能写入"}
                       </span>
                     )}
                   </span>

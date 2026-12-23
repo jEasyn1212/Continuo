@@ -9,10 +9,7 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{
-            self,
-            host::{AdapterHost, HostView},
-        },
+        adapter::{self, host::HostView},
         contract::{
             api::{ImportCommit, Scan},
             digest_json,
@@ -109,7 +106,8 @@ pub(super) fn instances_at(
     let host = host(env, vec![root.clone()]);
     let scopes = adapter.detect_scope(&host)?;
     let detect = view(env, &scopes, &[])?;
-    Ok(AdapterHost::new(env.home())
+    Ok(env
+        .adapters()
         .detect(adapter, &host, &detect, env.guard())?
         .into_iter()
         .filter(|i| &i.home == root)
@@ -124,7 +122,14 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         roots.push(root);
     }
     let instances = detected(ctx.env, roots)?;
-    Ok(serde_json::to_value(Scan { instances })?)
+    let host = ctx.env.adapters();
+    let silent: Vec<bool> = instances.iter().map(|i| host.silent(i)).collect();
+    let mut out = serde_json::to_value(Scan { instances })?;
+    // Not the same as a version nobody can tell: looking again is all it takes.
+    for (n, _) in silent.iter().enumerate().filter(|(_, silent)| **silent) {
+        out["instances"][n]["no_answer"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// Every instance the built-in adapters detect at `roots`, or at their default roots when
@@ -147,7 +152,8 @@ pub(super) fn detected_by(
     let adapter = adapter::builtin(id)?;
     let scopes = adapter.detect_scope(&host)?;
     let detect = view(env, &scopes, &[])?;
-    AdapterHost::new(env.home()).detect(adapter.as_ref(), &host, &detect, env.guard())
+    env.adapters()
+        .detect(adapter.as_ref(), &host, &detect, env.guard())
 }
 
 /// Everything an import request borrows, owned in one place.
@@ -333,7 +339,8 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let layout = source.active.local.is_none().then(|| source.layout.clone());
     // A4 refuses a changed preview (`plan_changed`) and any effect (`blocked`), so what is
     // committed is plain text and needs no confirmation in batch 1.
-    let changes = import::commit(&source.request(ctx), expected)?;
+    let changes = import::commit(&source.request(ctx), expected)
+        .map_err(|e| ctx.env.probes().or_silent(e))?;
     let paths: Vec<String> = changes.paths().map(str::to_owned).collect();
     // The checkout must not meet local edits or untracked files at these paths; refuse before
     // anything is committed instead of after.

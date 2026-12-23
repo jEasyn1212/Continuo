@@ -903,6 +903,13 @@ impl Engine<'_> {
             }
             Request::Undo { .. } => (None, Vec::new()),
         };
+        // Targets whose agent did not say its version: they wait, and what is on record about
+        // them stays (an instance without a version would outlive the slow moment).
+        let silent: BTreeSet<String> = pairs
+            .iter()
+            .filter(|(i, _)| self.host.silent(i))
+            .map(|(_, t)| t.id.clone())
+            .collect();
         let mut unbound = BTreeSet::new();
         let desired = match &commit {
             Some(c) => self.desired(&pairs, c, &mut unbound)?,
@@ -976,6 +983,9 @@ impl Engine<'_> {
                         _ => {
                             tiers.add(k, Reason::Layout);
                         }
+                    }
+                    if silent.contains(&k.target) {
+                        tiers.add(k, Reason::NoAnswer);
                     }
                     if self.mode == AutoApply::Off {
                         tiers.add(k, Reason::Off);
@@ -1059,6 +1069,11 @@ impl Engine<'_> {
                     let h = l
                         .held(k)
                         .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                    if silent.contains(&k.target) || h.reasons.contains(&Reason::NoAnswer) {
+                        return Err(Code::ProbeFailed
+                            .err("the agent of this target did not say its version; sync again")
+                            .details(serde_json::json!({ "target": k.target })));
+                    }
                     if h.class == Class::Pause {
                         return Err(Code::Blocked.err(
                             "the effect of this change could not be determined; it stays paused",
@@ -1379,7 +1394,10 @@ impl Engine<'_> {
             next.landings.insert(
                 s.id.clone(),
                 Landing {
-                    instance: s.instance.clone(),
+                    instance: match l.landings.get(&s.id) {
+                        Some(known) if silent.contains(&s.id) => known.instance.clone(),
+                        _ => s.instance.clone(),
+                    },
                     target: s.logical.clone(),
                     commits: s.commits.clone(),
                     bound: s.bound.clone(),

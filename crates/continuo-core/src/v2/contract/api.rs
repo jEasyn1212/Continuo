@@ -64,7 +64,8 @@ pub struct Init {
     pub commit: String,
 }
 
-/// `local.scan`
+/// `local.scan`. An instance whose agent did not say its version this time also carries
+/// `no_answer: true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scan {
     pub instances: Vec<Instance>,

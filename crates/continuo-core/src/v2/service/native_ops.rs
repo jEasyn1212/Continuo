@@ -16,10 +16,7 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{
-            host::{AdapterHost, HostView},
-            planner, transforms,
-        },
+        adapter::{host::HostView, planner, transforms},
         contract::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
             digest_json,
@@ -290,7 +287,7 @@ fn exclude_unmanaged(
         }
     };
     let state = active(ctx.env)?.state;
-    let host = AdapterHost::new(ctx.env.home());
+    let host = ctx.env.adapters();
     let writer = writer(ctx);
     let staging = trusted_staging(ctx.env, &state);
     let pairs = [(resolved.instance.clone(), resolved.target.clone())];
@@ -412,12 +409,15 @@ fn materialize(
     let env = ctx.env;
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
-    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, shown)?;
+    let rendered = env.adapters().render(&resolved.instance, shown)?;
     let mut plan = rendered.plan;
     let mut skills = shown.skills.clone();
     exclude_unmanaged(ctx, resolved, &mut plan, &mut skills)?;
     expand_copies(&mut plan, &skills, &rendered.scope.write)?;
     if plan.blocked() {
+        if env.adapters().silent(&resolved.instance) {
+            return Err(env.probes().no_answer());
+        }
         let items: Vec<_> = plan
             .degradations
             .iter()
