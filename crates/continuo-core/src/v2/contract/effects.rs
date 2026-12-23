@@ -87,6 +87,23 @@ impl EffectKind {
     }
 }
 
+/// `MCP 连接 4、可执行内容 5、接管`: how many there are of each kind, the ones that need the
+/// device owner first.
+pub fn counts(kinds: impl Iterator<Item = EffectKind>) -> String {
+    let mut found = std::collections::BTreeMap::new();
+    for kind in kinds {
+        *found.entry((!kind.needs_owner(), kind)).or_insert(0usize) += 1;
+    }
+    let counts: Vec<String> = found
+        .into_iter()
+        .map(|((_, kind), n)| match n {
+            1 => kind.label().to_owned(),
+            n => format!("{} {n}", kind.label()),
+        })
+        .collect();
+    counts.join("、")
+}
+
 /// What a local confirmation must prove, derived from the effects it confirms (review B M3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

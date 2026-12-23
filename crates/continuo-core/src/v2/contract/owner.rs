@@ -29,10 +29,9 @@
 //! registered finger) can pass the verification. It proves the device owner, not intent.
 //!
 //! [`Assurance::Owner`]: super::effects::Assurance::Owner
-use super::{confirm::ConfirmationRequest, display, error::Code};
+use super::{confirm::ConfirmationRequest, display, effects::counts, error::Code};
 use crate::{Error, Result};
 use serde_json::json;
-use std::collections::BTreeMap;
 
 #[cfg(all(feature = "test-owner-auth", not(debug_assertions)))]
 compile_error!(
@@ -105,20 +104,11 @@ pub fn reason(request: &ConfirmationRequest) -> String {
             text.push_str(&line);
         }
     }
-    let mut kinds = BTreeMap::new();
-    for effect in request.effects.0.iter().filter(|e| e.kind.needs_owner()) {
-        *kinds.entry(effect.kind).or_insert(0usize) += 1;
-    }
+    let kinds = request.effects.0.iter().map(|e| e.kind);
+    let kinds = counts(kinds.filter(|kind| kind.needs_owner()));
     if !kinds.is_empty() {
-        let counts: Vec<String> = kinds
-            .into_iter()
-            .map(|(kind, n)| match n {
-                1 => kind.label().to_owned(),
-                n => format!("{} {n}", kind.label()),
-            })
-            .collect();
         text.push_str("；需要机主验证：");
-        text.push_str(&counts.join("、"));
+        text.push_str(&kinds);
     }
     text
 }

@@ -1591,7 +1591,8 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   "assurance": "owner",
   "summary": ["保存 MCP 连接「press」", "受影响的落点：claude-code"],
   "details": ["…长校验码、提交号、完整设置、被截短的长行…"],
-  "effects": [{"kind": "mcp_connection", "entry": "press", "path": "~/.claude.json", "detail": "新增 MCP 连接「press」"}]
+  "effects": [{"kind": "mcp_connection", "entry": "press", "path": "~/.claude.json", "detail": "新增 MCP 连接「press」"}],
+  "overview": null
 }
 ```
 
@@ -1600,7 +1601,8 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `title` | 操作的中文名，来自 `contract::catalog::title`，和 `apps/desktop/src/operations.ts` 用词一致（单测核对） |
 | `summary` | 要做什么、影响谁、来自哪里。不放长校验码；主目录下的路径写成 `~/…` |
 | `details` | 需要核对时才看的：摘要、提交号、指纹、收件人公钥、连接改动前后的完整设置，和正文里被截短的行的全文。路径写全 |
-| `effects` | 和以前一样按真实效果列出，`detail` 改成中文 |
+| `effects` | 和以前一样按真实效果列出，`detail` 改成中文。总是完整的 |
+| `overview` | 正文放不下时先显示的那一部分，放得下是 `null`，见下面「太长时」 |
 
 - **正文的样子**（`ConfirmationRequest::text()`）：先是 `summary`，空一行，再是「影响：」，每个效果一行 `· 种类：说明（条目，路径）`；说明里已经写过的条目和路径不重复。绑定摘要在详情的最后一行。
 - **三个出口**：
@@ -1613,6 +1615,12 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - 连接变了（保存、同步决定、接管）时，每一项设置逐条写「原来 → 现在」；命令、地址和带密钥的设置就算没变也写出来，因为密钥会交给新的命令或地址。改动前后的完整设置在详情里。
   - 放行密钥（`secret.grant`）时，写明去向（程序、参数、工作目录或地址）、放在哪里，和这个连接其余的每一项设置；完整设置在详情里。
   - 接受远端改动、接管、退回、导入，都按条目和落点说清会改哪些东西。
+- **太长时**（审查 N4，`contract::overview`）：`summary` 加效果超过 24 行（按对话框宽度折行后算）时，正文只放一部分，任何一处没放全都写明：
+  - 效果先写总数和每一类各多少，例如「共 903 项：可执行内容 3、MCP 连接 300、删除、布局 299」，要机主验证的类别在前。
+  - 再列具体的：要机主验证的排在前面，每一类先出一条，再出第二条。最后写「还有 890 项（其中高风险 590 项），全部见「详情」」。
+  - `summary` 列前几行，后面写「还有 N 行，全部见「详情」」。这时每行最多 120 个字符。
+  - 「详情」开头就是全部要做的事和全部影响，一条不少。终端先打详情再打正文，所以概览、确认码和问题总在屏幕最后。
+  - 字段是 `overview: {summary, summary_more, totals, effects: [{kind, text}], effects_more}`，没有就是 `null`。界面照样显示，不自己截。
 - **看不见的字符**（审查 N1）：`display_safe` 现在转义全部 `Cf`、`Zl`、`Zp` 类字符，加上不显示的变体选择符、盲文空格、对象替换符、韩文和高棉文填充符等。看得见的空格（不换行空格、全角空格）保留。
 - **权限放宽**（审查 N2）：放宽之后其他人（others）能读或能写，也报 `secret_destination`，要机主验证；只放宽给组、而且原来就不是只有属主能读的，仍是 `visibility_expansion`。
 

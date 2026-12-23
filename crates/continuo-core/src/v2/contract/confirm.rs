@@ -25,9 +25,10 @@ use super::{
     caller::{Caller, Decision},
     catalog::{self, Confirm},
     digest_json,
-    display::{bounded, DETAIL_LIMIT, LINE_LIMIT},
+    display::{bounded, cut, DETAIL_LIMIT, LINE_LIMIT},
     effects::{Assurance, Effect, Effects, Tier},
     error::Code,
+    overview::{self, Line, Overview},
     owner,
     redact::redact,
 };
@@ -114,20 +115,50 @@ impl ConfirmationRequest {
             "summary": self.summary,
             "details": self.details,
             "effects": self.effects,
+            "overview": self.overview(),
         })
     }
 
-    /// The request as text, the same in the terminal and in the App's dialog.
+    /// What to show first when the summary and the effects are too long to show whole.
+    pub fn overview(&self) -> Option<Overview> {
+        overview::overview(&self.summary, &self.effects)
+    }
+
+    /// The request as text, the same in the terminal and in the App's dialog. A long one starts
+    /// with its [`Overview`]; the details then begin with all of it.
     pub fn text(&self) -> Text {
-        let mut body = self.summary.clone();
-        if !self.effects.is_empty() {
+        let all: Vec<String> = self
+            .effects
+            .0
+            .iter()
+            .map(|e| overview::line(e).body())
+            .collect();
+        let (mut body, effects, mut details) = match self.overview() {
+            None => (self.summary.clone(), all, vec![]),
+            Some(short) => {
+                let mut whole = vec!["全部要做的事：".to_owned()];
+                whole.extend(self.summary.iter().cloned());
+                if !all.is_empty() {
+                    whole.extend([String::new(), "全部影响：".to_owned()]);
+                    whole.extend(all);
+                }
+                whole.push(String::new());
+                let mut body = short.summary;
+                body.extend(short.summary_more);
+                let mut effects: Vec<String> = short.totals.into_iter().collect();
+                effects.extend(short.effects.iter().map(Line::body));
+                effects.extend(short.effects_more);
+                (body, effects, whole)
+            }
+        };
+        if !effects.is_empty() {
             if !body.is_empty() {
                 body.push(String::new());
             }
             body.push("影响：".into());
-            body.extend(self.effects.0.iter().map(|e| format!("· {}", describe(e))));
+            body.extend(effects);
         }
-        let mut details = self.details.clone();
+        details.extend(self.details.iter().cloned());
         details.push(format!("绑定摘要 {}", self.binding));
         Text { body, details }
     }
@@ -138,22 +169,6 @@ impl ConfirmationRequest {
 pub struct Text {
     pub body: Vec<String>,
     pub details: Vec<String>,
-}
-
-/// One effect as a line: its kind, what it is, and the entry and path when the words do not
-/// name them already.
-fn describe(effect: &Effect) -> String {
-    let at: Vec<&str> = [&effect.entry, &effect.path]
-        .into_iter()
-        .flatten()
-        .map(String::as_str)
-        .filter(|at| !effect.detail.contains(at))
-        .collect();
-    let at = match at.is_empty() {
-        true => String::new(),
-        false => format!("（{}）", at.join("，")),
-    };
-    format!("{}：{}{at}", effect.kind.label(), effect.detail)
 }
 
 /// The first eight hex digits of a binding digest, upper case, in two groups.
@@ -189,8 +204,6 @@ impl Confirmation {
 struct Shown(Vec<String>);
 
 impl Shown {
-    const CUT: &'static str = "（太长，全文见详情）";
-
     fn line(&mut self, line: &str) -> String {
         let line = redact(line);
         let whole = bounded(&line, DETAIL_LIMIT);
@@ -200,7 +213,7 @@ impl Shown {
         if !self.0.contains(&whole) {
             self.0.push(whole);
         }
-        bounded(&line, LINE_LIMIT - Self::CUT.chars().count()) + Self::CUT
+        cut(&line, LINE_LIMIT)
     }
 }
 
@@ -373,5 +386,92 @@ mod tests {
         let huge = plan(Effects::none(), &[&"y".repeat(DETAIL_LIMIT * 2)], &[]);
         assert_eq!(huge.details[0].chars().count(), DETAIL_LIMIT);
         assert!(huge.details[0].ends_with('…'));
+    }
+
+    /// Hundreds of connections with one script and one removal at the very end: the body stays
+    /// short, says how much there is, shows one effect of every kind with the high-risk ones
+    /// first, and the details hold every line.
+    #[test]
+    fn a_long_plan_starts_with_totals_and_high_risk_and_keeps_all_of_it() {
+        let mut effects = Effects::none();
+        effects.push(EffectKind::LayoutChange, None, "布局「公司」多一个落点");
+        for n in 0..300 {
+            effects.push(
+                EffectKind::McpConnection,
+                None,
+                format!("新增 MCP 连接「m{n}」"),
+            );
+        }
+        effects.push(EffectKind::Deletion, None, "删除技能「old」");
+        effects.push(EffectKind::ExecutableContent, None, "写入脚本 last.sh");
+        let summary: Vec<String> = (0..300).map(|n| format!("导入 MCP 连接「m{n}」")).collect();
+        let lines: Vec<&str> = summary.iter().map(String::as_str).collect();
+        let r = plan(effects, &lines, &["提交 abc"]);
+        let text = r.text();
+        assert!(text.body.len() <= 31, "{:#?}", text.body);
+        let at = |line: &str| text.body.iter().position(|l| l == line);
+        let more = at("共 303 项：可执行内容、MCP 连接 300、删除、布局").unwrap();
+        assert_eq!(text.body[0], "导入 MCP 连接「m0」");
+        assert!(
+            text.body[more - 3].starts_with("还有 ") && text.body[more - 3].contains("「详情」")
+        );
+        // One of each high-risk kind before a second of any.
+        assert_eq!(text.body[more + 1], "· MCP 连接：新增 MCP 连接「m0」");
+        assert_eq!(text.body[more + 2], "· 可执行内容：写入脚本 last.sh");
+        assert_eq!(text.body[more + 3], "· MCP 连接：新增 MCP 连接「m1」");
+        let last = text.body.last().unwrap();
+        let listed = text.body.len() - more - 2;
+        let left = format!(
+            "还有 {} 项（其中高风险 {} 项），全部见「详情」",
+            303 - listed,
+            301 - listed
+        );
+        assert_eq!(last, &left);
+        for line in summary.iter().cloned().chain([
+            "· 删除：删除技能「old」".into(),
+            "· MCP 连接：新增 MCP 连接「m299」".into(),
+            "提交 abc".into(),
+            format!("绑定摘要 {}", r.binding),
+        ]) {
+            assert!(text.details.contains(&line), "{line}");
+        }
+        assert_eq!(
+            r.fields()["overview"]["effects"][1]["kind"],
+            "executable_content"
+        );
+        assert_eq!(r.effects.0.len(), 303, "the request itself is whole");
+    }
+
+    /// Lines somebody else can write cannot push the rest out of the dialog, or drop out of it
+    /// without a word.
+    #[test]
+    fn long_lines_do_not_fill_the_dialog() {
+        let mut effects = Effects::none();
+        for n in 0..40 {
+            effects.push(
+                EffectKind::VisibilityExpansion,
+                None,
+                format!("{n}{}", "长".repeat(390)),
+            );
+        }
+        effects.push(EffectKind::McpConnection, None, "x".repeat(5000));
+        let r = plan(effects, &[&"y ".repeat(190)], &[]);
+        let text = r.text();
+        let columns: usize = text
+            .body
+            .iter()
+            .map(|l| l.chars().count() * 2 / 72 + 1)
+            .sum();
+        assert!(columns <= 34, "{columns} {:#?}", text.body);
+        assert!(
+            text.body.iter().any(|l| l.starts_with("· MCP 连接：x")),
+            "{:#?}",
+            text.body
+        );
+        assert!(text.body.last().unwrap().contains("（没有高风险的）"));
+        assert!(text.details.iter().any(|l| l == &"x".repeat(5000)));
+        // What fits is shown as it is.
+        let short = plan(Effects::none(), &["一行"], &[]);
+        assert!(short.overview().is_none() && short.fields()["overview"].is_null());
     }
 }

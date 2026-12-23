@@ -44,6 +44,14 @@ export interface ConfirmationRequest {
   /** Digests, fingerprints and complete settings, for whoever wants to compare them. */
   details: string[];
   effects: { kind: string; path?: string; entry?: string; detail: string }[];
+  /** What to show first when the summary and the effects are too long; `null` when they fit. */
+  overview: {
+    summary: string[];
+    summary_more: string | null;
+    totals: string | null;
+    effects: { kind: string; text: string }[];
+    effects_more: string | null;
+  } | null;
   /** `owner`: after confirming, macOS verifies the device owner (Touch ID or login password). */
   assurance: "presence" | "owner";
   /** Short code of the binding, shown again by the native dialog and the macOS prompt. */
@@ -194,6 +202,7 @@ function unwrap<T>(method: Method, result: Envelope<T>): T {
     summary: (details.summary as string[]) ?? [],
     details: (details.details as string[]) ?? [],
     effects: (details.effects as ConfirmationRequest["effects"]) ?? [],
+    overview: (details.overview as ConfirmationRequest["overview"]) ?? null,
     assurance: details.assurance === "owner" ? "owner" : "presence",
     code: String(details.code ?? ""),
   });

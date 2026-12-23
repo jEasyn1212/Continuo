@@ -59,6 +59,17 @@ pub fn bounded(text: &str, limit: usize) -> String {
     out
 }
 
+/// `text`, display-safe, in at most `limit` characters; when that leaves something out, the end
+/// says so and where the whole line is.
+pub fn cut(text: &str, limit: usize) -> String {
+    const CUT: &str = "（太长，全文见详情）";
+    let whole = bounded(text, DETAIL_LIMIT);
+    if whole.chars().count() <= limit {
+        return whole;
+    }
+    bounded(text, limit.saturating_sub(CUT.chars().count())) + CUT
+}
+
 /// Whether `c` would act on the display instead of being shown: controls, every format
 /// character and line or paragraph separator of Unicode (`Cc`, `Cf`, `Zl`, `Zp`), and the
 /// characters outside those that still draw nothing (review B M3 recheck N1). Spaces that look

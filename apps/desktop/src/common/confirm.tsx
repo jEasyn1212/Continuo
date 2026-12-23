@@ -276,40 +276,43 @@ function Code({ request }: { request: ConfirmationRequest }) {
   return <code className="confirm-code">{request.code}</code>;
 }
 
-/** Core's own request, as text: summary, effects, details and code. */
+/**
+ * Core's own request, as text: summary, effects, details and code. A long one starts with core's
+ * overview (totals, high-risk effects first, how many are left); the details hold all of it.
+ */
 function Request({ request }: { request: ConfirmationRequest }) {
   if (!request.binding) return null;
+  const { overview } = request;
+  const effects = (overview?.effects ?? request.effects).map((effect) =>
+    "text" in effect ? { kind: effect.kind, detail: effect.text } : effect,
+  );
   return (
     <>
-      {request.summary.length > 0 && (
-        <ul className="confirm-summary" aria-label="要做的事">
-          {request.summary.map((line, index) => (
-            <li key={index}>{line}</li>
-          ))}
-        </ul>
-      )}
-      {request.effects.length > 0 && (
+      <Lines
+        lines={overview?.summary ?? request.summary}
+        more={overview?.summary_more}
+      />
+      {effects.length > 0 && (
         <section aria-label="影响">
           <h3>影响</h3>
-          <ul className="confirm-effects">
-            {request.effects.map((effect, index) => (
-              <li key={index}>
-                <span className="tag warn">
-                  {EFFECTS[effect.kind] ?? EFFECTS.unknown}
-                </span>
-                <span>
-                  {effect.detail}
-                  {(effect.path || effect.entry) && (
-                    <code>{effect.path ?? effect.entry}</code>
-                  )}
-                </span>
-              </li>
-            ))}
-          </ul>
+          {overview?.totals && <p>{overview.totals}</p>}
+          <EffectList effects={effects} />
+          {overview?.effects_more && (
+            <p className="muted">{overview.effects_more}</p>
+          )}
         </section>
       )}
       <details className="confirm-details">
         <summary>详情</summary>
+        {overview && (
+          <>
+            <Lines lines={request.summary} label="全部要做的事" />
+            <section aria-label="全部影响">
+              <h3>全部影响</h3>
+              <EffectList effects={request.effects} />
+            </section>
+          </>
+        )}
         <ul>
           {request.details.map((line, index) => (
             <li key={index}>{line}</li>
@@ -321,5 +324,45 @@ function Request({ request }: { request: ConfirmationRequest }) {
         确认码 <Code request={request} />
       </p>
     </>
+  );
+}
+
+function Lines({
+  lines,
+  more,
+  label = "要做的事",
+}: {
+  lines: string[];
+  more?: string | null;
+  label?: string;
+}) {
+  if (lines.length === 0) return null;
+  return (
+    <ul className="confirm-summary" aria-label={label}>
+      {lines.map((line, index) => (
+        <li key={index}>{line}</li>
+      ))}
+      {more && <li className="muted">{more}</li>}
+    </ul>
+  );
+}
+
+function EffectList({ effects }: { effects: ConfirmationRequest["effects"] }) {
+  return (
+    <ul className="confirm-effects">
+      {effects.map((effect, index) => (
+        <li key={index}>
+          <span className="tag warn">
+            {EFFECTS[effect.kind] ?? EFFECTS.unknown}
+          </span>
+          <span>
+            {effect.detail}
+            {(effect.path || effect.entry) && (
+              <code>{effect.path ?? effect.entry}</code>
+            )}
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }

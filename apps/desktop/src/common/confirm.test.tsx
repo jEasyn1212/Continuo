@@ -99,6 +99,44 @@ test("The person sees what core computed first, then the App confirms that very 
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+test("A long request starts with core's overview and keeps every line in the details", async () => {
+  const effects = Array.from({ length: 300 }, (_, n) => ({
+    kind: "mcp_connection",
+    entry: `m${n}`,
+    detail: `新增 MCP 连接「m${n}」`,
+  }));
+  invoke.mockResolvedValueOnce(
+    needs({
+      summary: effects.map((effect) => `导入 ${effect.entry}`),
+      effects,
+      overview: {
+        summary: ["导入 m0"],
+        summary_more: "还有 299 行，全部见「详情」",
+        totals: "共 300 项：MCP 连接 300",
+        effects: [{ kind: "mcp_connection", text: "新增 MCP 连接「m0」" }],
+        effects_more: "还有 299 项（其中高风险 299 项），全部见「详情」",
+      },
+    }),
+  );
+  await click("切换");
+  const folded = screen.getByRole("group");
+  expect(folded.textContent).toContain("导入 m299");
+  expect(folded.textContent).toContain("新增 MCP 连接「m299」");
+  const whole = folded.textContent!;
+  const first = screen.getByRole("dialog").textContent!.replace(whole, "");
+  for (const line of [
+    "导入 m0",
+    "还有 299 行，全部见「详情」",
+    "共 300 项：MCP 连接 300",
+    "新增 MCP 连接「m0」",
+    "其中高风险 299 项",
+    "3676-9D7F",
+  ])
+    expect(first).toContain(line);
+  expect(first).not.toContain("m1」");
+  await click("取消");
+});
+
 test("Closing the review confirms nothing", async () => {
   invoke.mockResolvedValueOnce(needs());
   await click("切换");
