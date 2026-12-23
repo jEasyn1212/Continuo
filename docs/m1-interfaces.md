@@ -1481,10 +1481,27 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 |---|---|
 | `held[].version` | 这一项现在的摘要，由已批准版本、候选和是否删除算出，提交决定时带回去。布局改动是整个落点一起接受的，这时摘要包含同一落点的所有布局项 |
 | `held[].changes` | `FileChange[]`，从这个落点现在生效的版本到最新候选。从组合里移除时，文件还在库里，但对这个落点是 `remove`。条目自己的文件没变时，列出引起变化的组合、布局或代码文件。历史里已经找不到旧版本时是 `null` |
-| `conflicts` | `[{entry, version, local, remote}]`，`local`、`remote` 是 `{deleted, files: [{path, text?, unavailable?}]}`，只列两边不同的文件，`text` 是脱敏后的全文。同一批冲突要一起决定，所以 `version` 都一样。没有冲突，或冲突之后库又变了，就是空数组 |
+| `conflicts` | `[{entry, version, local, remote, keep}]`，`local`、`remote` 是 `{deleted, files: [{path, text?, unavailable?}], sets: [{id, title}]}`，只列两边不同的文件，`text` 是脱敏后的全文，`sets` 是这一边现在还有哪些组合在用它，没有标题时 `title` 就是编号。`keep` 见下面「一边删、一边改」，两边都还有这一条时是 `null`。同一批冲突要一起决定，所以 `version` 都一样。没有冲突，或冲突之后库又变了，就是空数组 |
 | `records[].changes` | `FileChange[]`，这次应用改了什么。只有最新 20 条有，更早的和找不到版本的是 `null` |
 
 **`sync.decide`、`sync.resolve` 的 `version`**：传 `sync.held` 里对应项的 `version`。现在的内容不是它，就返回 `plan_changed`，在问人之前就拒绝，没有写入；这一项已经不在了也一样。`accept`、`defer`、`revoke` 都支持。不传时行为和以前相同。`sync.decide` 接受时的确认摘要会列出 `create|modify|remove 文件`，在终端里确认的人也能看出改了什么。
+
+**一边删、一边改**（P12）：删除一条时会在同一个提交里把它从各组合拿掉，所以选留下就把这些引用一起放回，选删除就从所有组合里去掉，包括改的那一边新加的。在哪台电脑上选，得到的内容都一样。
+
+```json
+"keep": {
+  "back": [{"id": "common", "title": "共用"}],
+  "gone": [{"id": "trip", "title": "出差"}],
+  "replaced": [{"id": "work", "title": "工作", "by": "shelving"}]
+}
+```
+
+- `back`：选留下会放回这些组合。装载方式、触发语和「只给某些 agent」按留下的那一边，位置挨着它原来的邻居。
+- `gone`：原来也在这些组合里，但对方把组合也删了。不会恢复那个组合，要用就自己加到别的组合。
+- `replaced`：对方其实是改名，组合里已经换成 `by`，不放回，免得同一段内容出现两次。留下的这一条还在库里，没有组合用它。
+- 对方在删除之前就单独把它从某个组合拿掉的，不放回，也不列。删过不止一次、从历史分不清的，按放回处理。
+- 三项都空，就是没有组合用过它。
+- `sync.resolve` 的确认框会写「放回这些组合：…」「从这些组合里去掉：…」等同样的内容。放回以后仍按原来的规则分级，脚本和连接照样要在本机同意才生效。
 
 页面用法：
 
