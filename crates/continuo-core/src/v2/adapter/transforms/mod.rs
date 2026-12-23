@@ -11,6 +11,7 @@
 pub mod marked;
 pub mod mcp;
 pub mod structured;
+pub mod swap;
 
 use crate::{
     v2::{
@@ -204,7 +205,7 @@ pub fn changeset<'a>(
             }
         }
     }
-    let mut changes = Vec::with_capacity(order.len());
+    let mut changes = Changeset::default();
     for (path, ops) in order.into_iter().zip(groups) {
         if ops.len() > 1 {
             let mut locators: Vec<Option<String>> = ops.iter().map(|p| p.op.locator()).collect();
@@ -218,7 +219,11 @@ pub fn changeset<'a>(
                 return Err(Code::Blocked.err("two operations manage the same region of a file"));
             }
         }
-        let before = view.current(&ops[0].op)?;
+        // Nothing is installed below a link a copy replaces, and the link is not followed.
+        let before = match changes.below_link(path) {
+            true => None,
+            false => view.current(&ops[0].op)?,
+        };
         let mut after = before.clone();
         for planned in &ops {
             after = view.apply(&planned.op, after.as_ref())?;
@@ -232,17 +237,14 @@ pub fn changeset<'a>(
                 sha256: fragment_sha256(&planned.op, after.as_ref())?,
             });
         }
-        changes.push(FileChange {
+        changes.changes.push(FileChange {
             path: path.to_path_buf(),
             before,
             after,
             fragments,
         });
     }
-    Ok(Changeset {
-        changes,
-        reverts: None,
-    })
+    Ok(changes)
 }
 
 /// Effects the host derives from the final diff, independent of what the adapter reported:
@@ -253,16 +255,28 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {
         let at = c.path.to_str().map(str::to_owned);
+        if swap::replaced_with(changes, &c.path) {
+            continue;
+        }
         if !c.is_noop() {
             match (&c.before, &c.after) {
                 (Some(_), None) => {
                     effects.push(EffectKind::Deletion, at.clone(), "removes a native node")
                 }
-                (_, Some(NodeState::Symlink { .. })) => effects.push(
-                    EffectKind::ExternalReference,
-                    at.clone(),
-                    "creates or changes a link",
-                ),
+                (before, Some(NodeState::Symlink { .. })) => {
+                    if before.as_ref().is_some_and(NodeState::is_dir) {
+                        effects.push(
+                            EffectKind::Deletion,
+                            at.clone(),
+                            "replaces a directory and everything in it",
+                        );
+                    }
+                    effects.push(
+                        EffectKind::ExternalReference,
+                        at.clone(),
+                        "creates or changes a link",
+                    )
+                }
                 (_, Some(after @ NodeState::File { mode, .. })) => {
                     let before_mode = c.before.as_ref().and_then(NodeState::mode);
                     if after.executable() {
@@ -304,16 +318,7 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 }
                 _ => {}
             }
-            if matches!(
-                (&c.before, &c.after),
-                (
-                    Some(NodeState::Dir),
-                    Some(NodeState::File { .. } | NodeState::Symlink { .. })
-                ) | (
-                    Some(NodeState::File { .. } | NodeState::Symlink { .. }),
-                    Some(NodeState::Dir)
-                )
-            ) {
+            if c.swaps_kind() && !c.checked_swap() {
                 effects.push(
                     EffectKind::Unknown,
                     at.clone(),
@@ -444,6 +449,9 @@ pub fn moving_effects(rendered: &Effects, changes: &Changeset, owned: &Ownership
 pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {
+        if swap::replaced_with(changes, &c.path) {
+            continue;
+        }
         let at = c.path.to_str().map(str::to_owned);
         let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
         for previous in recorded.iter().filter(|f| f.sha256.is_some()) {

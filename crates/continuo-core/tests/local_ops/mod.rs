@@ -836,3 +836,87 @@ fn a_client_with_library_access_only_sees_none_of_the_previews() {
         );
     }
 }
+
+/// Changing how a layout installs skills swaps a link and a directory in one apply, both ways,
+/// and each apply can be taken back to exactly what was there.
+#[test]
+fn an_apply_swaps_a_linked_skill_and_a_copy_both_ways() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new();
+    lab.with_code();
+    let edge = lab.home.join(".claude/skills/fold");
+    let apply = |back: bool| {
+        let plan = lab.look("local.plan", json!({}));
+        lab.shareable(&plan);
+        let kinds: Vec<&str> = plan["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert!(!kinds.contains(&"unknown"), "{plan}");
+        let (done, shown) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+        done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert!(shown[0].assurance == Assurance::Owner, "{shown:?}");
+        if back {
+            let again = lab.ok("local.apply", json!({}));
+            assert_eq!(again["writes"], 0, "{again}");
+        }
+        plan
+    };
+    let installed = || {
+        let mut all = tree(&lab.home.join(".claude"));
+        // Permissions, bytes and link targets; not when they were written.
+        all.values_mut().for_each(|n| (n.1, n.2) = (0, 0));
+        all
+    };
+    let is_link = || fs::symlink_metadata(&edge).unwrap().is_symlink();
+    let roll = || {
+        let preview = lab.look("local.rollback_preview", json!({}));
+        lab.shareable(&preview);
+        lab.does("local.rollback", json!({"plan": preview["binding"]}));
+    };
+    apply(true);
+    assert!(is_link());
+    let linked = installed();
+
+    lab.copies();
+    let plan = apply(true);
+    let row = |name: &str| {
+        let files = plan["files"].as_array().unwrap();
+        files
+            .iter()
+            .find(|f| f["path"].as_str().unwrap().ends_with(name))
+            .unwrap_or_else(|| panic!("{name}: {plan}"))
+            .clone()
+    };
+    assert_eq!(row("skills/fold")["change"], "modify");
+    assert_eq!(row("fold/run.sh")["change"], "create");
+    let copied = installed();
+    let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&edge), 0o700);
+    assert_eq!(fs::read(edge.join("run.sh")).unwrap(), FOLD_RUN);
+    roll();
+    assert_eq!(installed(), linked);
+    apply(true);
+    assert_eq!(installed(), copied);
+
+    // Back to a link: everything in the copy has to be what Continuo wrote.
+    let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
+    let layout = layout.replace("install = \"copy\"\n", "");
+    lab.reviewed_edit("layouts/default.toml", layout.as_bytes());
+    let mine = edge.join("mine.txt");
+    fs::write(&mine, "mine").unwrap();
+    let error = lab.fail("local.plan", json!({}), "external_change");
+    let named = error.details.unwrap()["paths"].to_string();
+    assert!(named.contains("skills/fold/mine.txt"), "{named}");
+    assert_eq!(fs::read(&mine).unwrap(), b"mine");
+    fs::remove_file(&mine).unwrap();
+    let plan = apply(true);
+    assert!(plan["effects"].to_string().contains("replaces a directory"));
+    assert!(is_link());
+    assert_eq!(installed(), linked);
+    roll();
+    assert_eq!(installed(), copied);
+    lab.sentinel_intact();
+}

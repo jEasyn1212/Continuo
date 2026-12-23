@@ -3,8 +3,8 @@
 //! Guard, write and link handling extracted from K/native.rs @ fb30d4a.
 //! Read-back check extracted from K/mcp/install.rs @ fb30d4a.
 use super::{changed, same, Code, NodeState, Result, Writer};
-use crate::v2::contract::plan::node_sha256;
 use std::{
+    collections::BTreeSet,
     ffi::{CStr, CString, OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
@@ -149,7 +149,9 @@ fn read_at(dir: &File, leaf: &CStr) -> Result<Option<NodeState>> {
     };
     let kind = meta.st_mode & libc::S_IFMT;
     if kind == libc::S_IFDIR {
-        return Ok(Some(NodeState::Dir));
+        return Ok(Some(NodeState::DirMode {
+            mode: meta.st_mode as u32 & 0o7777,
+        }));
     }
     if meta.st_nlink != 1 {
         return Err(unsafe_path());
@@ -201,6 +203,23 @@ pub(super) fn read(path: &Path) -> Result<Option<NodeState>> {
     read_at(&dir, &name(path.file_name().ok_or_else(unsafe_path)?)?)
 }
 
+/// Whether a node of `managed` above `path` is on disk as something other than a directory.
+/// `path` then names nothing of its own, and is never looked up through that node.
+pub(super) fn detached(managed: &BTreeSet<&Path>, path: &Path) -> bool {
+    path.ancestors().skip(1).any(|above| {
+        managed.contains(above) && fs::symlink_metadata(above).is_ok_and(|meta| !meta.is_dir())
+    })
+}
+
+/// [`read`] for one of the nodes `managed`: absent when [`detached`].
+pub(super) fn read_among(managed: &BTreeSet<&Path>, path: &Path) -> Result<Option<NodeState>> {
+    if detached(managed, path) {
+        validate(path)?;
+        return Ok(None);
+    }
+    read(path)
+}
+
 fn unlink(dir: &File, leaf: &CStr, is_dir: bool) -> io::Result<()> {
     let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
     // SAFETY: both inputs live through unlinkat; directory deletion is nonrecursive.
@@ -211,11 +230,12 @@ fn unlink(dir: &File, leaf: &CStr, is_dir: bool) -> io::Result<()> {
 struct Temp<'a> {
     dir: &'a File,
     name: &'a CStr,
+    is_dir: bool,
 }
 
 impl Drop for Temp<'_> {
     fn drop(&mut self) {
-        let _ = unlink(self.dir, self.name, false);
+        let _ = unlink(self.dir, self.name, self.is_dir);
     }
 }
 
@@ -242,6 +262,7 @@ impl Writer {
                 let staged = Temp {
                     dir: &dir,
                     name: &tmp,
+                    is_dir: false,
                 };
                 self.checkpoint(phase, "temp")?;
                 file.write_all(content)?;
@@ -259,12 +280,27 @@ impl Writer {
                 let staged = Temp {
                     dir: &dir,
                     name: &tmp,
+                    is_dir: false,
                 };
                 self.checkpoint(phase, "link")?;
                 Some(staged)
             }
+            Some(NodeState::DirMode { mode }) => {
+                mkdir(&dir, &tmp)?;
+                let staged = Temp {
+                    dir: &dir,
+                    name: &tmp,
+                    is_dir: true,
+                };
+                self.checkpoint(phase, "tempdir")?;
+                open_at(&dir, &tmp, libc::O_DIRECTORY)?
+                    .set_permissions(fs::Permissions::from_mode(*mode))?;
+                self.checkpoint(phase, "chmod")?;
+                Some(staged)
+            }
             _ => None,
         };
+        let was_dir = before.as_ref().is_some_and(NodeState::is_dir);
 
         // Do not publish (or clean up) a replaced temporary file.
         if staged.is_some() && !read_at(&dir, &tmp).is_ok_and(|node| same(&node, after)) {
@@ -276,6 +312,12 @@ impl Writer {
             return Err(changed());
         }
         if let Some(staged) = staged {
+            // rename cannot put a directory and another node in each other's place. The old one
+            // goes first (a directory only when it is empty); the journal has both.
+            if before.is_some() && was_dir != after.as_ref().is_some_and(NodeState::is_dir) {
+                unlink(&dir, &leaf, was_dir)?;
+                self.checkpoint(phase, "swap")?;
+            }
             // SAFETY: both names are single components of the same pinned directory.
             check(unsafe {
                 libc::renameat(
@@ -291,12 +333,12 @@ impl Writer {
             mkdir(&dir, &leaf)?;
             self.checkpoint(phase, "mkdir")?;
         } else {
-            unlink(&dir, &leaf, matches!(before, Some(NodeState::Dir)))?;
+            unlink(&dir, &leaf, was_dir)?;
             self.checkpoint(phase, "remove")?;
         }
         dir.sync_all()?;
         self.checkpoint(phase, "dirsync")?;
-        if node_sha256(&read(path)?) != node_sha256(after) {
+        if !same(&read(path)?, after) {
             return Err(changed());
         }
         self.checkpoint(phase, "readback")
