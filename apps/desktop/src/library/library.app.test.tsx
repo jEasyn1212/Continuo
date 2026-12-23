@@ -584,6 +584,52 @@ test("A connection that is not complete cannot be saved, and typing back changes
   expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
 });
 
+test("What the service refuses is marked on its field, in an open connection and in a new one", async () => {
+  connection();
+  const refuse = (field: string, why: string) => () =>
+    no(
+      "invalid_format_v1",
+      { path: "mcp/press.toml", field },
+      `mcp/press.toml: ${field}：${why}`,
+    );
+  answers["library.preview"] = refuse("url", "要写完整的地址");
+  await open();
+  await click(/^press/);
+  const marked = () =>
+    [...document.querySelectorAll('[aria-invalid="true"]')].map((e) =>
+      e.getAttribute("aria-label"),
+    );
+  await fill("地址", "https://new.invalid/mcp");
+  const said = await screen.findByText("要写完整的地址", {
+    selector: ".library-why",
+  });
+  const address = screen.getByLabelText("地址") as HTMLInputElement;
+  expect(address.getAttribute("aria-describedby")).toBe(said.id);
+  expect(address.value).toBe("https://new.invalid/mcp");
+  expect(text()).toContain("有一处填得不对，还不能保存");
+  answers["library.preview"] = refuse("headers.Authorization", "名字不能重复");
+  await fill("地址", "https://newer.invalid/mcp");
+  await screen.findByText("名字不能重复", { selector: ".library-why" });
+  expect(marked()).toEqual(["第 1 个请求头的名字", "Authorization用哪个密钥"]);
+  expect(text()).toContain("还没填好，现在不能保存");
+  await click("放弃修改");
+  await click("放弃修改", await screen.findByRole("alertdialog"));
+
+  answers["library.preview"] = refuse("args", "不能引用密钥");
+  await click("新建");
+  await fill("种类", "mcp");
+  await fill("编号（英文，用作文件名）", "shop");
+  await act(async () =>
+    fireEvent.click(screen.getByLabelText("在这台电脑上启动程序")),
+  );
+  await fill("启动命令（只写程序本身）", "npx");
+  await screen.findByText("不能引用密钥", { selector: ".library-why" });
+  expect(
+    (screen.getByRole("button", { name: "存进知识库" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+});
+
 test("A new secret is named here, typed elsewhere, and usable once published", async () => {
   connection();
   answers["secret.set"] = () => {

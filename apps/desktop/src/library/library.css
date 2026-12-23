@@ -294,3 +294,9 @@
 .library-bearer {
   flex-basis: 100%;
 }
+.library-connection [aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.library-pair > .library-why {
+  flex-basis: 100%;
+}

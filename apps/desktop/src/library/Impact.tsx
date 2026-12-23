@@ -10,6 +10,7 @@ import {
   UnresolvedList,
   visible,
 } from "../common";
+import { refused } from "./connection";
 import type { Impact } from "./reading";
 import type { Budget, FileChange, Preview, Reached } from "./types";
 import { CLASSES, item, reasonText, USES } from "./words";
@@ -236,6 +237,15 @@ export function SealedFiles({ preview }: { preview: Preview }) {
 
 /** The panel's body while the answer follows what is typed. */
 export function LiveImpact({ impact }: { impact: Impact }) {
+  const no = refused(impact.error);
+  if (no)
+    return (
+      <div className="notice error" role="alert">
+        <strong>有一处填得不对，还不能保存</strong>
+        <p>{oneLine(no.why)}</p>
+        <p className="muted">改好以后会自动重新算影响。</p>
+      </div>
+    );
   if (impact.error)
     return <ErrorNotice error={impact.error} retry={impact.again} />;
   return (

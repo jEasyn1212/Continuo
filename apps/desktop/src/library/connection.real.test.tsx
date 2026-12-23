@@ -76,6 +76,12 @@ test.runIf(ownerDouble())(
     await click("新建");
     await fill("种类", "mcp");
     await fill("编号（英文，用作文件名）", "shop");
+    await fill("地址", "https://shop.paper.invalid/${secret:archive-pass}");
+    await screen.findByText(
+      /要写完整的 http 或 https 地址/,
+      { selector: ".library-why" },
+      LONG,
+    );
     await fill("地址", "https://shop.paper.invalid/mcp");
     await click("存进知识库");
     await click("去确认");

@@ -17,11 +17,13 @@ import {
   destination,
   problems,
   redirected,
+  refused,
   toFile,
   toForm,
   type ConnectionFields,
   type Form,
   type Pair,
+  type Refused,
 } from "./connection";
 import type { Entry } from "./types";
 import { validId } from "./words";
@@ -42,11 +44,14 @@ export function ConnectionForm({
   entry,
   text,
   disabled,
+  error,
   onChange,
 }: {
   entry: Pick<Entry, "content" | "fields">;
   text: string;
   disabled: boolean;
+  /** Why the service refused this text, if it did. */
+  error: unknown;
   /** `problem`: what has to be put right before this text can be looked at. */
   onChange: (text: string, problem: string) => void;
 }) {
@@ -93,18 +98,23 @@ export function ConnectionForm({
   const http = form.transport === "http";
   const moved = redirected(origin.current.form, form);
   const wrong = problems(form);
+  const no = refused(error);
   const field = (name: keyof Form, label: string, placeholder = "") => (
-    <label className="library-field">
-      <span>{label}</span>
-      <input
-        value={form[name] as string}
-        disabled={disabled}
-        spellCheck={false}
-        autoCapitalize="off"
-        placeholder={placeholder}
-        onChange={(event) => set({ [name]: event.target.value })}
-      />
-    </label>
+    <div className="library-field">
+      <label className="library-field">
+        <span>{label}</span>
+        <input
+          {...mark(no, name)}
+          value={form[name] as string}
+          disabled={disabled}
+          spellCheck={false}
+          autoCapitalize="off"
+          placeholder={placeholder}
+          onChange={(event) => set({ [name]: event.target.value })}
+        />
+      </label>
+      <Why no={no} at={name} />
+    </div>
   );
   return (
     <div className="library-connection">
@@ -135,6 +145,8 @@ export function ConnectionForm({
           {field("url", "地址", "https://example.com/mcp")}
           <Pairs
             what="请求头"
+            field="headers"
+            no={no}
             list={form.headers}
             secrets={secrets}
             bearer
@@ -145,25 +157,31 @@ export function ConnectionForm({
       ) : (
         <>
           {field("command", "启动命令（只写程序本身）", "npx")}
-          <label className="library-field">
-            <span>参数（每行一个，不用加引号）</span>
-            <textarea
-              rows={Math.min(8, form.args.length + 1)}
-              value={form.args.join("\n")}
-              disabled={disabled}
-              spellCheck={false}
-              onChange={(event) =>
-                set({
-                  args: event.target.value
-                    ? event.target.value.split("\n")
-                    : [],
-                })
-              }
-            />
-          </label>
+          <div className="library-field">
+            <label className="library-field">
+              <span>参数（每行一个，不用加引号）</span>
+              <textarea
+                {...mark(no, "args")}
+                rows={Math.min(8, form.args.length + 1)}
+                value={form.args.join("\n")}
+                disabled={disabled}
+                spellCheck={false}
+                onChange={(event) =>
+                  set({
+                    args: event.target.value
+                      ? event.target.value.split("\n")
+                      : [],
+                  })
+                }
+              />
+            </label>
+            <Why no={no} at="args" />
+          </div>
           {field("cwd", "在哪个文件夹里启动（选填）")}
           <Pairs
             what="环境变量"
+            field="env"
+            no={no}
             list={form.env}
             secrets={secrets}
             disabled={disabled}
@@ -191,6 +209,7 @@ export function ConnectionForm({
         disabled={disabled}
         onChange={(exclude) => set({ exclude })}
       />
+      <Why no={no} at="targets.exclude" />
       {can("secret.set") !== "not_provided" && (
         <NewSecret
           drafts={secrets.drafts}
@@ -219,8 +238,23 @@ export function ConnectionForm({
   );
 }
 
+const WHY = "library-why";
+/** Marks what the service refused; the reason itself is next to it. */
+const mark = (no: Refused | null, at: string) =>
+  no?.field === at && { "aria-invalid": true, "aria-describedby": WHY };
+/** What the service said about one field, next to it. */
+function Why({ no, at }: { no: Refused | null; at: string }) {
+  return no?.field === at ? (
+    <span id={WHY} className="warn-text library-why">
+      {oneLine(no.why)}
+    </span>
+  ) : null;
+}
+
 function Pairs({
   what,
+  field,
+  no,
   list,
   secrets,
   bearer,
@@ -228,6 +262,9 @@ function Pairs({
   onChange,
 }: {
   what: string;
+  /** What the file calls the list. */
+  field: "headers" | "env";
+  no: Refused | null;
   list: Pair[];
   secrets: Secrets;
   /** `Bearer ` in front of a secret can be chosen. */
@@ -243,11 +280,13 @@ function Pairs({
       {list.map((pair, at) => {
         const name = pair.name.trim() || `第 ${at + 1} 个${what}`;
         const { secret } = pair;
+        const path = `${field}.${pair.name.trim()}`;
         return (
           <div key={at} className="library-pair">
             <input
               aria-label={`第 ${at + 1} 个${what}的名字`}
               placeholder={bearer ? "Authorization" : "API_TOKEN"}
+              {...mark(no, path)}
               value={pair.name}
               spellCheck={false}
               autoCapitalize="off"
@@ -277,6 +316,7 @@ function Pairs({
             {secret === null ? (
               <input
                 aria-label={`${name}的内容`}
+                {...mark(no, path)}
                 value={pair.value}
                 spellCheck={false}
                 autoCapitalize="off"
@@ -285,6 +325,7 @@ function Pairs({
             ) : (
               <select
                 aria-label={`${name}用哪个密钥`}
+                {...mark(no, path)}
                 value={secret}
                 onChange={(event) => change(at, { secret: event.target.value })}
               >
@@ -323,9 +364,11 @@ function Pairs({
                 密钥前面加 Bearer
               </label>
             )}
+            <Why no={no} at={path} />
           </div>
         );
       })}
+      <Why no={no} at={field} />
       <button
         type="button"
         onClick={() =>

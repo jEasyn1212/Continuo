@@ -1,3 +1,5 @@
+import { ServiceError } from "../common";
+
 /** `fields` of an MCP connection, as `library.read` returns them. */
 export interface ConnectionFields {
   description?: string;
@@ -106,6 +108,24 @@ export function toFile(form: Form, own = ""): string {
       : "") +
     (own && `\n${own.trim()}\n`)
   );
+}
+
+/** The field the service refused, and why in its words; it never repeats what was typed. */
+export interface Refused {
+  /** `url`, `headers.Authorization`, or `headers` when the name is not one to repeat. */
+  field: string;
+  why: string;
+}
+export function refused(error: unknown): Refused | null {
+  if (!(error instanceof ServiceError) || error.code !== "invalid_format_v1")
+    return null;
+  const { field, path } = error.details;
+  if (typeof field !== "string") return null;
+  const why = [`${path}: `, `${field}：`].reduce(
+    (text, start) => (text.startsWith(start) ? text.slice(start.length) : text),
+    error.message,
+  );
+  return { field, why };
 }
 
 /** Names whose value the library only takes as a secret, as format v1 decides it. */

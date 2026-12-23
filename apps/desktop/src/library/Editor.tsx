@@ -7,6 +7,7 @@ import {
   useLeave,
   visible,
 } from "../common";
+import { refused } from "./connection";
 import { ConnectionForm } from "./ConnectionForm";
 import { Receipt, Unfinished, useActing, type Done } from "./acting";
 import { LiveImpact, impactLine } from "./Impact";
@@ -155,6 +156,7 @@ export function Editor({
             entry={base}
             text={text}
             disabled={acting.busy}
+            error={impact.error}
             onChange={edit}
           />
         )
@@ -237,7 +239,7 @@ export function Editor({
                 ? "不能保存：这一条已经不在库里了"
                 : theirs
                   ? "先在上面选好留哪一份"
-                  : problem
+                  : problem || refused(impact.error)
                     ? "还没填好，现在不能保存"
                     : impact.error
                       ? "影响算不出来，现在不能保存"

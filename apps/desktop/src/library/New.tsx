@@ -84,69 +84,74 @@ export function NewEntry({
             );
         }}
       >
-        <div className="library-form">
-          <label className="library-field">
-            <span>种类</span>
-            <select
-              value={kind}
-              disabled={acting.busy}
-              onChange={(e) => setKind(e.target.value as Kind)}
-            >
-              <option value="note">文字：规矩、资料、模板</option>
-              <option value="skill">技能：一件事怎么做</option>
-              <option value="mcp">MCP 连接：让 agent 用外部工具</option>
-            </select>
-          </label>
-          {kind !== "mcp" && (
-            <label className="library-field">
-              <span>{kind === "note" ? "标题" : "什么时候用这个技能"}</span>
-              <input
-                value={title}
-                disabled={acting.busy}
-                onChange={(e) => setTitle(e.target.value)}
-              />
-            </label>
-          )}
-          <label className="library-field">
-            <span>编号（英文，用作文件名）</span>
-            <input
-              value={id}
-              disabled={acting.busy}
-              spellCheck={false}
-              autoCapitalize="off"
-              placeholder={
-                kind === "mcp" ? "例如 paper-catalog" : "例如 daily-rules"
-              }
-              onChange={(e) => setId(e.target.value.trim())}
-            />
-          </label>
-        </div>
-        {problem && <p className="warn-text">{problem}</p>}
-        {kind === "mcp" ? (
+        {(error) => (
           <>
-            <ConnectionForm
-              entry={BLANK}
-              text={file.text}
-              disabled={acting.busy}
-              onChange={(text, wrong) => setFile({ text, problem: wrong })}
-            />
-            <p className="muted">
-              新建一个连接要分两步，各确认一次：先存进知识库，再放进组合。只做第一步，不会有
-              agent 去连它。
-            </p>
+            <div className="library-form">
+              <label className="library-field">
+                <span>种类</span>
+                <select
+                  value={kind}
+                  disabled={acting.busy}
+                  onChange={(e) => setKind(e.target.value as Kind)}
+                >
+                  <option value="note">文字：规矩、资料、模板</option>
+                  <option value="skill">技能：一件事怎么做</option>
+                  <option value="mcp">MCP 连接：让 agent 用外部工具</option>
+                </select>
+              </label>
+              {kind !== "mcp" && (
+                <label className="library-field">
+                  <span>{kind === "note" ? "标题" : "什么时候用这个技能"}</span>
+                  <input
+                    value={title}
+                    disabled={acting.busy}
+                    onChange={(e) => setTitle(e.target.value)}
+                  />
+                </label>
+              )}
+              <label className="library-field">
+                <span>编号（英文，用作文件名）</span>
+                <input
+                  value={id}
+                  disabled={acting.busy}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  placeholder={
+                    kind === "mcp" ? "例如 paper-catalog" : "例如 daily-rules"
+                  }
+                  onChange={(e) => setId(e.target.value.trim())}
+                />
+              </label>
+            </div>
+            {problem && <p className="warn-text">{problem}</p>}
+            {kind === "mcp" ? (
+              <>
+                <ConnectionForm
+                  entry={BLANK}
+                  text={file.text}
+                  disabled={acting.busy}
+                  error={error}
+                  onChange={(text, wrong) => setFile({ text, problem: wrong })}
+                />
+                <p className="muted">
+                  新建一个连接要分两步，各确认一次：先存进知识库，再放进组合。只做第一步，不会有
+                  agent 去连它。
+                </p>
+              </>
+            ) : (
+              <MarkdownEditor
+                label="新条目的正文"
+                value={body}
+                disabled={acting.busy}
+                onChange={setBody}
+              />
+            )}
+            {!complete && !problem && (
+              <p className="muted">
+                都填好以后，这里会显示存进去的影响。删除过的编号不能再用。
+              </p>
+            )}
           </>
-        ) : (
-          <MarkdownEditor
-            label="新条目的正文"
-            value={body}
-            disabled={acting.busy}
-            onChange={setBody}
-          />
-        )}
-        {!complete && !problem && (
-          <p className="muted">
-            都填好以后，这里会显示存进去的影响。删除过的编号不能再用。
-          </p>
         )}
       </Proposal>
     </Panel>
