@@ -22,7 +22,6 @@ import {
 import { REVERT_PREVIEW, useOffered } from "./pending";
 import { patient } from "./patient";
 import type {
-  Alert,
   LegacyEntry,
   MachineStatus,
   Reverted,
@@ -33,13 +32,18 @@ import type {
 } from "./types";
 import { oneLine, place } from "./visible";
 
+/** What an old tool left: the start and end marker of one block are one thing. */
+const traceOf = (marker: string) =>
+  /^<!--\s*(.+?)(?::(?:start|end))?\s*-->$/.exec(marker)?.[1] ?? marker;
+
 /** An old tool wrote into a file Continuo took over: shown before everything else. */
 export function Alerts({ takeover }: { takeover: Partial<TakeoverStatus> }) {
-  // One row per file and marker, however often it was noticed.
-  const alerts = new Map<string, Alert>(
-    (takeover.alerts ?? []).map((a) => [`${a.path}\0${a.marker}`, a]),
-  );
-  if (!alerts.size) return null;
+  const offered = useOffered();
+  // One row per file, however often and by however many markers it was noticed.
+  const files = new Map<string, Set<string>>();
+  for (const { path, marker } of takeover.alerts ?? [])
+    files.set(path, (files.get(path) ?? new Set()).add(traceOf(marker)));
+  if (!files.size) return null;
   const paused = takeover.paused_targets ?? [];
   return (
     <section className="notice error" role="alert" aria-label="旧工具写回">
@@ -48,15 +52,16 @@ export function Alerts({ takeover }: { takeover: Partial<TakeoverStatus> }) {
         <p>为了不和它来回覆盖，已经暂停写入：{paused.join("、")}。</p>
       )}
       <ul className="machine-files">
-        {[...alerts.values()].map((alert) => (
-          <li key={`${alert.path}\0${alert.marker}`}>
-            <code>{place(alert.path)}</code>
-            <small>里面又出现了 {oneLine(alert.marker)}</small>
+        {[...files].map(([path, traces]) => (
+          <li key={path}>
+            <code>{place(path)}</code>
+            <small>又出现了 {[...traces].map(oneLine).join("、")}</small>
           </li>
         ))}
       </ul>
       <p>
-        先停掉写它的旧工具，再从文件里删掉它写的那一段，然后点「刷新」。也可以在下面整批退回接管前。
+        先停掉写它的旧工具，再从文件里删掉它写的那一段，然后点「刷新」。
+        {offered(REVERT_PREVIEW) === "ready" && "也可以在下面整批退回接管前。"}
       </p>
     </section>
   );

@@ -625,7 +625,7 @@ test("An unfinished revert says what happened and opens the way to finish it", a
   expect(screen.queryByRole("checkbox")).toBeNull();
 });
 
-test("An old tool writing again is said once per file and marker", async () => {
+test("An old tool writing again is said once per file", async () => {
   const alert = {
     batch_id: "batch-1",
     path: `${HOME}/.codex/AGENTS.md`,
@@ -634,12 +634,17 @@ test("An old tool writing again is said once per file and marker", async () => {
   };
   status.takeover = {
     ...ACTIVE,
-    alerts: [alert, { ...alert }, { ...alert }],
+    alerts: [
+      alert,
+      { ...alert, marker: "<!-- my-hub:identity:end -->" },
+      { ...alert },
+    ],
     paused_targets: ["codex"],
   };
   await open();
   const notice = await screen.findByRole("alert", { name: "旧工具写回" });
   expect(within(notice).getAllByRole("listitem")).toHaveLength(1);
+  expect(notice.textContent).toContain("又出现了 my-hub:identity先停掉");
   expect(notice.textContent).toContain("已经暂停写入：codex");
   expect(notice.textContent).toContain("先停掉写它的旧工具");
 });
