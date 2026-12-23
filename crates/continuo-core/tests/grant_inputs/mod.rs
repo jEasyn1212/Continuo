@@ -1,7 +1,7 @@
 //! What a confirmed operation takes from this machine's own files is read again under the lock:
 //! `programs.toml` and the agents' versions for a released secret, `local.toml` for everything
 //! else that writes connections. A file that changes while the person looks at the request never
-//! lets the old plan through (docs/m1-interfaces.md §12.27).
+//! lets the old plan through (docs/m1-interfaces.md §12.28).
 use super::*;
 
 const TOKEN: &str = "paper-token";
@@ -197,14 +197,11 @@ fn an_agent_that_changes_its_version_while_confirming_gets_no_secret() {
     let e = a.refused("secret.grant", grant.clone(), &[config], move || {
         fs::write(&path, &newer).unwrap()
     });
-    assert!(
-        ["blocked", "confirmation_stale"].contains(&e.code.as_str()),
-        "{e}"
-    );
+    assert_eq!(e.code, "confirmation_stale", "{e}");
     fs::write(&installed, version("0.177.4")).unwrap();
     a.call("secret.grant", grant).unwrap();
     let text = fs::read_to_string(a.home.join(config)).unwrap();
-    assert!(text.contains(PRIVATE), "{e}");
+    assert!(text.contains(PRIVATE));
 }
 
 /// The other operations that write connections compute them from `local.toml` in each pass: its

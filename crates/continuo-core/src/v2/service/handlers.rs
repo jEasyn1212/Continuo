@@ -13,7 +13,6 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::host::AdapterHost,
         contract::{
             api::{Describe, OperationView, Version, API_VERSION},
             sha256_hex, Confirmation,
@@ -224,7 +223,7 @@ pub(super) fn with_grant_host<T>(
 }
 
 fn grant_host(env: &ServiceEnv) -> Result<Rc<grants::Host>> {
-    let mut host = grants::Host::new(AdapterHost::new(env.home()));
+    let mut host = grants::Host::new(env.adapters());
     (host.programs, host.variables, host.mapping) = local_programs(env)?;
     host.versions = probed_versions(env).unwrap_or_default();
     Ok(Rc::new(host))

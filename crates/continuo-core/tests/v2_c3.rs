@@ -4,7 +4,7 @@
 use age::secrecy::SecretString;
 use continuo_core::{
     v2::{
-        adapter::host::AdapterHost,
+        adapter::host::{AdapterHost, Answer, Probes},
         contract::{
             sha256_hex, Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy,
             RepoBlob, RepoChangeset, RepoFileChange, TxLock,
@@ -811,6 +811,36 @@ fn separate_native_bearer_variable_does_not_write_a_literal() {
     assert_eq!(server["bearer_token_env_var"], "LOCAL_TOKEN");
     assert!(server.get("headers").is_none());
     clean(&native.to_string());
+}
+
+/// Where a secret goes depends on the agent's version. An agent that does not say it once must
+/// not cost the person what they released.
+#[test]
+fn an_agent_that_does_not_answer_leaves_every_release_on_record() {
+    let mut a = Rig::init(&http("original"));
+    let manifest = MANIFEST.replace("id = \"lab\"", "id = \"codex\"");
+    a.host.adapters.register_verified(&manifest).unwrap();
+    a.change(&[(LAYOUT, &layout("desk").replace("'lab'", "'codex'"))]);
+    a.grant();
+    assert_eq!(a.status(), Status::Granted);
+
+    let bin = a.env().home().join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("codex"), b"#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
+    let probes = Probes::for_operation(true);
+    let answer = probes.ask("codex", a.env().guard());
+    assert_eq!(answer, Some(Answer::Silent("failed")));
+    let hears = a.host.adapters.clone();
+    a.host.adapters = hears.clone().with_probes(probes);
+    assert_eq!(a.status(), Status::Pending, "not decided on a guess");
+    let e = a
+        .call(&interactive(), json!({"id":"paper","target":"desk"}))
+        .unwrap_err();
+    assert_eq!(e.code, "probe_failed", "{e}");
+
+    a.host.adapters = hears;
+    assert_eq!(a.status(), Status::Granted, "nothing to release again");
 }
 
 #[test]

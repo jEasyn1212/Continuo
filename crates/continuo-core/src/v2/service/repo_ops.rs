@@ -440,7 +440,12 @@ fn finish(
         Ok(None) => {}
         Err(e) => value["takeover"] = json!({"error":e}),
     }
-    value["apply"] = match super::effective_ops::round(ctx.env, &tx.lock, &plan.head, fetched_at) {
+    // The remote may have kept this round waiting; an agent that did not answer in time only
+    // holds back its own targets.
+    let settled = (ctx.env.probes()).settle(ctx.env.guard(), false, Code::PlanChanged);
+    let round = settled
+        .and_then(|_| super::effective_ops::round(ctx.env, &tx.lock, &plan.head, fetched_at));
+    value["apply"] = match round {
         Ok(report) => report,
         Err(e) => json!({"error":e}),
     };

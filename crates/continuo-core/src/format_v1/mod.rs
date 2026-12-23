@@ -245,17 +245,27 @@ pub(crate) fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T> {
         // Only schema names are repeated: `missing field `x`` names a field of the schema, but
         // the name in `unknown field `…`` comes from the input and is never echoed.
         let detail = err.message();
-        let hint = if detail.starts_with("missing field") {
-            detail.to_owned()
+        let missing = detail
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split('`').next());
+        let hint = if let Some(field) = missing {
+            format!("缺少字段 {field}")
         } else if detail.starts_with("unknown field") {
             match detail.split_once(", expected ") {
-                Some((_, allowed)) => format!("unknown field; expected {allowed}"),
-                None => "unknown field".to_owned(),
+                Some((_, allowed)) => {
+                    let names: Vec<&str> = allowed.split('`').skip(1).step_by(2).collect();
+                    format!("有不认识的字段，可以用的是 {}", names.join("、"))
+                }
+                None => "有不认识的字段".to_owned(),
             }
         } else {
-            "invalid TOML or field type".to_owned()
+            "不是有效的 TOML，或者字段的类型不对".to_owned()
         };
-        invalid(path, format!("line {line}: {hint}"))
+        let mut details = serde_json::json!({ "path": path, "line": line });
+        if let Some(field) = missing {
+            details["field"] = field.into();
+        }
+        invalid(path, format!("第 {line} 行{hint}")).details(details)
     })
 }
 
