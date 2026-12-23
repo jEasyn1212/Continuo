@@ -16,6 +16,7 @@ import { useKept } from "./reading";
 import { CopyText } from "./Reads";
 import type { Composition, Entry, Kind, Row } from "./types";
 import type { Done } from "./acting";
+import { Source } from "./Source";
 import { Uses } from "./Uses";
 import { KINDS, split } from "./words";
 
@@ -115,7 +116,7 @@ export function EntryView({
           <>
             <p className="muted">
               {row.vendor
-                ? "这是别人写的技能，库里存的是核对过的快照，所以只能看，不能改。"
+                ? "这是别人写的技能，库里存的是核对过的快照，所以只能看，不能改。要换新版本，用下面的「来源和更新」。"
                 : "网页没有开启保存和本机配置权限，这里只能看。重启 Continuo Web 并加上 --allow-writes --allow-admin 就能改。"}
             </p>
             <MarkdownView text={visible(content)} />
@@ -124,6 +125,9 @@ export function EntryView({
       </Panel>
       {!gone && entry?.files && entry.files.length > 1 && (
         <Files id={id} files={entry.files} when={when} />
+      )}
+      {!gone && entry?.pins && (
+        <Source id={id} title={row.title} pins={entry.pins} reread={reread} />
       )}
       {!gone && (
         <Uses

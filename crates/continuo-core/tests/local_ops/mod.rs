@@ -69,7 +69,7 @@ impl Lab {
         e
     }
 
-    fn note(&self, line: &str) {
+    pub(super) fn note(&self, line: &str) {
         let mut note = fs::read(self.library().join(NOTE)).unwrap();
         note.extend_from_slice(line.as_bytes());
         self.reviewed_edit(NOTE, &note);
@@ -97,7 +97,7 @@ impl Lab {
         );
     }
 
-    fn take_over(&self) -> String {
+    pub(super) fn take_over(&self) -> String {
         let preview = self.ok("local.takeover_preview", json!({}));
         self.does("local.takeover", json!({"plan": preview["plan"]}))["batch_id"]
             .as_str()

@@ -40,7 +40,7 @@ struct Inputs {
 
 impl Inputs {
     fn load(ctx: &Ctx) -> Result<Self> {
-        let host = AdapterHost::new(ctx.env.home());
+        let host = ctx.env.adapters();
         let writer = Writer::new(ctx.env.paths());
         if let Some(live) = Live::load(ctx.env)? {
             return Ok(Self {
@@ -245,6 +245,10 @@ fn requested<T>(
         crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
     }
     let mut review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
+    let mut pairs = inputs.pairs.iter();
+    if pairs.any(|(i, t)| t.id == review.region.target && inputs.host.silent(i)) {
+        return Err(ctx.env.probes().no_answer());
+    }
     let items = waiting(&ledger, &review);
     let approved = !items.is_empty() && action == Some(Action::Restore);
     if approved {
@@ -258,16 +262,18 @@ fn requested<T>(
                 "next": "undo the hand edit with action restore, then list the entry with sync.held and accept or revoke it with sync.decide",
             })));
     }
-    inputs.with(ctx, lock, |drift| {
-        call(
-            drift,
-            Requested {
-                review,
-                action,
-                approved,
-            },
-        )
-    })
+    inputs
+        .with(ctx, lock, |drift| {
+            call(
+                drift,
+                Requested {
+                    review,
+                    action,
+                    approved,
+                },
+            )
+        })
+        .map_err(|e| ctx.env.probes().or_silent(e))
 }
 
 fn required(action: Option<Action>) -> Result<Action> {

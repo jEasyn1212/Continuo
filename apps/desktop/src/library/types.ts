@@ -10,7 +10,8 @@ export interface Row {
   description?: string;
   /** Digest of the content; sent back as `expected`. */
   version: string;
-  sets: { id: string; use: Use; when?: string }[];
+  /** `only`: the agents a set keeps it for; absent when every agent gets it. */
+  sets: { id: string; use: Use; when?: string; only?: string[] }[];
   layouts: string[];
   encrypted: boolean;
   vendor: boolean;
@@ -31,6 +32,15 @@ export interface Entry extends Row {
   unavailable?: "encrypted" | "binary" | "too_large";
   fields?: Record<string, unknown>;
   files?: { path: string; sha256: string; executable: boolean; len: number }[];
+  /** Where each stored variant of a third-party skill comes from. */
+  pins?: Pin[];
+}
+export interface Pin {
+  variant: string;
+  repo: string;
+  commit: string;
+  subdir: string;
+  license: string;
 }
 
 export interface Effect {
@@ -84,6 +94,18 @@ export interface Preview {
   sets: { id: string; use: Use }[];
   layouts: string[];
   targets: Reached[];
+}
+
+/** `vendor.preview_update`: the same for the snapshot of a newer commit. */
+export interface Update extends Preview {
+  source: {
+    repo: string;
+    license: string;
+    from_commit: string;
+    commit: string;
+    /** Files that cannot be read as text, by path in the skill. */
+    binaries: string[];
+  };
 }
 
 /** `library.write`, `delete` and `rename_id`. `apply` is `null` when nothing was written. */

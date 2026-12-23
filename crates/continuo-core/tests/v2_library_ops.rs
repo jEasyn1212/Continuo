@@ -856,6 +856,49 @@ fn a_hand_edited_target_is_reported_and_left_alone() {
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
 }
 
+/// What a form needs to mark the field: which one, in words, and never what was typed there.
+#[test]
+fn a_refused_connection_names_the_field_and_not_its_value() {
+    let lab = Lab::live();
+    let head = lab.head();
+    let refused = |content: &str| {
+        let p = json!({"action": "write", "kind": "mcp", "id": "kite", "content": content});
+        let e = lab.fail("library.preview", p, "invalid_format_v1");
+        let shown = format!("{e} {:?}", e.details);
+        assert!(!shown.contains("quokka"), "{shown}");
+        let details = e.details.expect(&e.message);
+        assert_eq!(details["path"], "mcp/kite.toml");
+        (details, e.message)
+    };
+    let http = "transport = \"http\"\nurl = \"https://kite.paper.invalid/mcp\"\n";
+    let stdio = "transport = \"stdio\"\ncommand = \"kite\"\n";
+    for (content, field) in [
+        ("transport = \"quokka\"\n".to_owned(), "transport"),
+        ("transport = \"http\"\nurl = \"quokka\"\n".into(), "url"),
+        (format!("{http}command = \"quokka\"\n"), "command"),
+        ("transport = \"stdio\"\ncommand = \" \"\n".into(), "command"),
+        (format!("{stdio}args = [\"${{secret:quokka}}\"]\n"), "args"),
+        (
+            format!("{http}[headers]\nAuthorization = \"Bearer quokka\"\n"),
+            "headers.Authorization",
+        ),
+        (
+            format!("{stdio}[env]\nKITE_TOKEN = \"${{secret:quokka}}\"\n"),
+            "env.KITE_TOKEN",
+        ),
+        (format!("{stdio}[env]\n\"a quokka TOKEN\" = \"x\"\n"), "env"),
+    ] {
+        let (details, message) = refused(&content);
+        assert_eq!(details["field"], field, "{message}");
+        assert!(message.contains(field), "{message}");
+    }
+    let (details, _) = refused(&format!("{stdio}quokka = 1\n"));
+    assert_eq!(details["field"], Value::Null, "a name nobody knows");
+    let (details, _) = refused(&format!("{stdio}args = [quokka]\n"));
+    assert_eq!(details["line"], 3);
+    assert_eq!(lab.head(), head);
+}
+
 #[test]
 fn invalid_edits_are_refused_before_anything_is_written() {
     let lab = Lab::live();

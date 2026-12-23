@@ -203,7 +203,7 @@ test("Trying again asks core again instead of reusing the old binding", async ()
   expect((await outcome).status).toBe("done");
 });
 
-test.each(["confirmation_stale", "plan_changed"])(
+test.each(["confirmation_stale", "plan_changed", "probe_failed"])(
   "A preview that expired (%s) goes back to the page for a new one",
   async (code) => {
     invoke.mockResolvedValueOnce(needs()).mockResolvedValueOnce(no(code));

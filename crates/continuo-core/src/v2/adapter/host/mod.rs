@@ -5,11 +5,14 @@ pub mod filter;
 pub mod filter_view;
 mod json_splice;
 mod materialize;
+pub mod probes;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
+pub use probes::Probes;
+pub use version_probe::Answer;
 
 use crate::{
     v2::{
@@ -63,6 +66,7 @@ pub struct AdapterHost {
     user_home: PathBuf,
     /// Locally registered (built-in override or third-party) trusted declarative adapters.
     trusted: BTreeMap<String, DeclarativeAdapter>,
+    probes: Probes,
 }
 
 impl AdapterHost {
@@ -71,7 +75,21 @@ impl AdapterHost {
         Self {
             user_home: user_home.into(),
             trusted: BTreeMap::new(),
+            probes: Probes::default(),
         }
+    }
+
+    /// The same host inside one operation, which asks every agent for its version only once.
+    pub fn with_probes(mut self, probes: Probes) -> Self {
+        self.probes = probes;
+        self
+    }
+
+    /// Whether the version of `instance` is missing only because its agent did not answer in
+    /// this operation. That says nothing about the version: what is planned for such an
+    /// instance waits, and nothing about it is recorded.
+    pub fn silent(&self, instance: &Instance) -> bool {
+        instance.version.is_none() && self.probes.silent(&instance.agent)
     }
 
     pub fn user_home(&self) -> &PathBuf {
@@ -170,10 +188,10 @@ impl AdapterHost {
         if found.is_empty() {
             return Ok(found);
         }
-        let version = match adapter.info().id.as_str() {
-            "hermes" => version_probe::hermes(guard),
-            "codex" => version_probe::codex(guard),
-            _ => return Ok(found),
+        let version = match self.probes.ask(&adapter.info().id, guard) {
+            None => return Ok(found),
+            Some(Answer::Version(version)) => Some(version),
+            Some(Answer::Unknown | Answer::Silent(_)) => None,
         };
         for instance in &mut found {
             instance.version = version.clone();

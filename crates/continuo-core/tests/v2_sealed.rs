@@ -1203,6 +1203,26 @@ fn linked() -> (Device, Device) {
     (a, b)
 }
 const LINKED: &str = "claude-code:skill:paper";
+
+#[test]
+fn an_encryption_that_cannot_happen_has_no_preview() {
+    let d = Device::new();
+    d.publish();
+    d.ok(
+        "library.write",
+        json!({"kind":"note","id":"lamp","content":"Paper lamps.\n"}),
+    );
+    let refused = |kind: &str, id: &str| {
+        let p = json!({"action": "encrypt", "kind": kind, "id": id});
+        d.call("library.preview", p).unwrap_err()
+    };
+    let e = refused("note", "lamp");
+    assert_eq!(e.code, "blocked", "{e}");
+    let next = json!({"reason": "no_recipients", "next": "recovery.create"});
+    assert_eq!(e.details, Some(next));
+    assert_eq!(refused("note", "nowhere").code, "not_found");
+    assert_eq!(refused("layout", "default").code, "invalid_params");
+}
 /// The link still leads to the approved package, scripts included.
 fn still_linked(d: &Device) {
     assert!(d.home.join(SKILLS[0]).is_symlink());
@@ -1236,7 +1256,39 @@ fn copied(d: &Device) {
 #[test]
 fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let (a, b) = linked();
+    let before = (a.head(), a.held(""));
+    let encrypt = |kind: &str, id: &str| json!({"action": "encrypt", "kind": kind, "id": id});
+    let seen = a.ok("library.preview", encrypt("skill", "paper"));
+    let readers = json!(["claude-code", "codex", "hermes"]);
+    assert_eq!(seen["readers"], readers, "{seen}");
+    assert_eq!(seen["notice"], "历史里的明文仍然看得到");
+    assert_eq!(
+        (&seen["plan"], &seen["next_version"]),
+        (&json!(null), &json!(null))
+    );
+    assert_eq!(
+        (&seen["tier"], &seen["assurance"]),
+        (&json!("confirm"), &json!("owner"))
+    );
+    // The link is what changes, as the round after it finds.
+    let landing = &seen["targets"][0];
+    assert_eq!(landing["items"], json!([LINKED]), "{landing}");
+    assert_eq!(landing["class"], "confirm", "{landing}");
+    assert!(
+        landing["files"].to_string().contains(SKILLS[0]),
+        "{landing}"
+    );
+    let paths = seen["changes"].to_string();
+    assert!(paths.contains("skills/paper.tar.age") && paths.contains("skills/paper/SKILL.md"));
+    assert!(!seen.to_string().contains(PLAIN), "{seen}");
+    // Text inside an instruction file reads the same afterwards.
+    let seen = a.ok("library.preview", encrypt("note", "codex"));
+    assert_eq!(seen["readers"], readers, "{seen}");
+    let landings = seen["targets"].as_array().unwrap();
+    assert!(landings.iter().all(|t| t["items"] == json!([])), "{seen}");
+    assert_eq!((a.head(), a.held("")), before, "a preview changes nothing");
     a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
+    a.blocked("library.preview", encrypt("skill", "paper"));
     for d in [&a, &b] {
         d.timed();
         still_linked(d);
@@ -1343,6 +1395,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "library.preview" => {
             let mut all = entries(json!({"action":"write","content":"Replaced.\n"}));
             all.extend(entries(json!({"action":"delete"})));
+            all.extend(entries(json!({"action":"encrypt"})));
             all.extend(entries(json!({"action":"rename_id","new_id":"renamed"})));
             let mut set = dropped();
             set["action"] = json!("write");
