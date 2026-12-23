@@ -632,7 +632,7 @@ button.row[aria-current="true"] {
   align-items: baseline;
   gap: 9px;
 }
-.confirm-effects code {
+.confirm-effects > li > span > code {
   display: block;
   color: var(--muted);
 }

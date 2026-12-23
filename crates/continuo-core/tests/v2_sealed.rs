@@ -1338,6 +1338,7 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let readers = json!(["claude-code", "codex", "hermes"]);
     assert_eq!(seen["readers"], readers, "{seen}");
     assert_eq!(seen["notice"], "历史里的明文仍然看得到");
+    assert_eq!(seen["tightens"], json!([]), "a link is not followed");
     assert_eq!(
         (&seen["plan"], &seen["next_version"]),
         (&json!(null), &json!(null))
@@ -1382,6 +1383,204 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     a.timed();
     a.ok("sync.decide", json!({"item":LINKED,"decision":"accept"}));
     copied(&a);
+}
+
+/// What `library.encrypt` does at once to the files that already hold the entry.
+mod encrypting_an_entry_closes_the_files_that_hold_it {
+    use super::*;
+    use continuo_core::v2::{secrets::publish::Vault, writer::Writer};
+
+    const NOTE: &str = "codex";
+    fn encrypt() -> Value {
+        json!({"kind": "note", "id": NOTE})
+    }
+
+    /// Three agents read the note as plain text, in files everybody may read.
+    fn open() -> Device {
+        let a = Device::new();
+        a.publish();
+        a.natives(PLAIN);
+        a.enroll();
+        import(&a, false);
+        fs::remove_dir_all(a.home.join(SKILLS[0])).unwrap();
+        AGENTS.iter().for_each(|target| drop(a.apply(target)));
+        a.timed();
+        assert_eq!(modes(&a), [0o644; 3]);
+        a
+    }
+    fn modes(a: &Device) -> [u32; 3] {
+        NATIVES.map(|file| a.mode(file))
+    }
+    fn paths(a: &Device) -> Vec<Value> {
+        NATIVES.map(|file| json!(a.home.join(file))).to_vec()
+    }
+    fn all(a: &Device) -> [String; 3] {
+        NATIVES.map(|file| a.text(file))
+    }
+    fn receipts(a: &Device) -> Value {
+        a.ok("local.receipts", json!({}))["receipts"].clone()
+    }
+
+    #[test]
+    fn once_it_is_published_and_no_rollback_opens_them_again() {
+        let a = open();
+        // One more version, applied by hand for one agent and by a round for the others.
+        let second = "Second paper lamp.\n";
+        a.edit(&[("notes/codex.md", Some(second))]);
+        a.apply(AGENTS[0]);
+        let round = a.timed();
+        let texts = all(&a);
+        assert!(texts.iter().all(|t| t.contains(second)), "{texts:?}");
+        assert_eq!(modes(&a), [0o644; 3]);
+        let undo = receipts(&a);
+
+        let mut look = encrypt();
+        look["action"] = json!("encrypt");
+        let seen = a.ok("library.preview", look);
+        let row = |path: Value| json!({"path": path, "from": "0644"});
+        let rows: Vec<Value> = paths(&a).into_iter().map(row).collect();
+        assert_eq!(seen["tightens"], json!(rows), "{seen}");
+        assert_eq!(modes(&a), [0o644; 3], "a preview changes nothing");
+
+        shown();
+        let done = a.ok("library.encrypt", encrypt());
+        let asked = shown();
+        for file in NATIVES {
+            let line = format!("推送成功后把 ~/{file} 的权限从 0644 收紧为 0600，只有你能读");
+            assert!(asked.contains(&line), "{asked}");
+        }
+        assert!(asked.contains("assurance: Owner"), "{asked}");
+        assert_eq!(done["tightened"], json!(paths(&a)), "{done}");
+        assert_eq!(done["not_tightened"], json!([]), "{done}");
+        assert_eq!((modes(&a), all(&a)), ([0o600; 3], texts));
+
+        // Nothing of it is a hand edit, and nothing writes the files again.
+        a.timed();
+        assert!(a.clean(&AGENTS)["readable_by_others"].is_null());
+        assert_eq!(a.held(""), [""; 0]);
+        assert_eq!(modes(&a), [0o600; 3]);
+
+        // Each file has a receipt and a backup nobody else reads. None of them is offered.
+        assert_eq!(receipts(&a), undo);
+        let writer = Writer::new(a.svc.env().paths());
+        let closed: Vec<_> = (writer.receipts().unwrap().into_iter())
+            .filter(|r| r.tightens)
+            .collect();
+        assert_eq!(closed.len(), 3);
+        for receipt in &closed {
+            assert_eq!((receipt.writes, receipt.entries.len()), (1, 1));
+            assert!(receipt.entries[0].backup.is_some());
+            let e = a.call("local.rollback", json!({"receipt": receipt.id}));
+            assert_eq!(e.unwrap_err().code, "not_found");
+        }
+        for file in fs::read_dir(writer.dir()).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{:?} is {mode:o}", file.file_name());
+        }
+
+        // The writes before it still go back, to text that is encrypted by now.
+        a.ok("local.rollback", json!({"target": AGENTS[0]}));
+        let record = round["apply"]["record"].as_str().unwrap();
+        a.ok("sync.undo_apply", json!({"record": record}));
+        let texts = all(&a);
+        assert!(!texts.iter().any(|t| t.contains(second)), "{texts:?}");
+        assert!(texts.iter().all(|t| t.contains(&rules("codex", PLAIN))));
+        assert_eq!(modes(&a), [0o600; 3]);
+        let status = a.ok("local.status", json!({}));
+        assert!(status["readable_by_others"].is_null(), "{status}");
+        for word in ["\"edited\"", "\"conflict\""] {
+            assert!(!status.to_string().contains(word), "{status}");
+        }
+    }
+
+    /// The person confirms; meanwhile each file becomes something else.
+    struct Meanwhile(PathBuf);
+    impl LocalConfirmer for Meanwhile {
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            let file = |i: usize| self.0.join(NATIVES[i]);
+            let text = fs::read_to_string(file(0)).unwrap();
+            fs::write(file(0), format!("{text}Mine.\n")).unwrap();
+            fs::rename(file(1), self.0.join("elsewhere.md")).unwrap();
+            std::os::unix::fs::symlink(self.0.join("elsewhere.md"), file(1)).unwrap();
+            let locked = fs::Permissions::from_mode(0o500);
+            fs::set_permissions(file(2).parent().unwrap(), locked).unwrap();
+            Yes.confirm(r)
+        }
+        fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+            Yes.local_input()
+        }
+    }
+
+    #[test]
+    fn except_those_that_changed_after_the_confirmation() {
+        let a = open();
+        let meanwhile = Box::new(Meanwhile(a.home.clone()));
+        let caller = Caller::cli_interactive(Policy::FULL, meanwhile);
+        let done = a.by(&caller, "library.encrypt", encrypt());
+        a.chmod(".hermes", 0o755);
+        let done = done.unwrap();
+        assert_eq!(done["tightened"], json!([]), "{done}");
+        let rows = paths(&a).into_iter().zip(["edited", "edited", "denied"]);
+        let rows: Vec<Value> = rows
+            .map(|(path, reason)| json!({"path": path, "reason": reason}))
+            .collect();
+        assert_eq!(done["not_tightened"], json!(rows), "{done}");
+        // The entry is encrypted all the same, and the files are as they were found.
+        let remote = git(&a.remote(), &["ls-tree", "-r", "--name-only", "main"], None);
+        assert!(remote.contains("notes/codex.md.age") && !remote.contains("notes/codex.md\n"));
+        assert!(a.text(NATIVES[0]).ends_with("Mine.\n"));
+        assert_eq!((a.mode(NATIVES[0]), a.mode(NATIVES[2])), (0o644, 0o644));
+        assert!(a.home.join(NATIVES[1]).is_symlink());
+        assert_eq!(a.mode("elsewhere.md"), 0o644);
+        // Nothing is left half done: the next apply closes what it may write.
+        a.timed();
+        a.apply(AGENTS[2]);
+        assert_eq!(a.mode(NATIVES[2]), 0o600);
+    }
+
+    #[test]
+    fn but_not_before_the_push_is_known_to_have_arrived() {
+        let a = open();
+        let hook = |name: &str, script: String| {
+            let file = a.remote().join("hooks").join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, script).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+            file
+        };
+        // Refused.
+        let refuse = hook("pre-receive", "#!/bin/sh\nexit 1\n".into());
+        let e = a.call("library.encrypt", encrypt()).unwrap_err();
+        assert!(e.details.is_none_or(|d| d["tightened"].is_null()));
+        assert_eq!(modes(&a), [0o644; 3]);
+        fs::remove_file(refuse).unwrap();
+
+        // Received, but nobody could tell: the connection breaks before the answer, and the
+        // remote is gone when it is asked again.
+        let (here, away) = (a.remote(), a.remote().with_extension("away"));
+        let lose = format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nmv '{}' '{}'\nkill -9 $PPID\n",
+            here.display(),
+            away.display()
+        );
+        let lose = hook("reference-transaction", lose);
+        let e = a.call("library.encrypt", encrypt()).unwrap_err();
+        assert!(e.details.is_none_or(|d| d["tightened"].is_null()));
+        assert_eq!(modes(&a), [0o644; 3]);
+        fs::rename(away, here).unwrap();
+        fs::remove_file(lose).unwrap();
+        // One of them is edited before the answer is known.
+        let mine = format!("{}Mine.\n", a.text(NATIVES[0]));
+        fs::write(a.home.join(NATIVES[0]), &mine).unwrap();
+        let env = a.svc.env();
+        Vault::open(env)
+            .unwrap()
+            .reconcile(&env.lock().unwrap())
+            .unwrap();
+        assert_eq!(modes(&a), [0o644, 0o600, 0o600]);
+        assert_eq!(a.text(NATIVES[0]), mine);
+    }
 }
 
 /// Every operation in the catalog, called with parameters that reach an encrypted entry. An
@@ -1568,7 +1767,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         }
         "repo.remote" => vec![json!({"remote":d.home.join("other.git")})],
         "secret.set" | "secret.forget" => vec![json!({"id":"lamp"})],
-        "secret.grant" => vec![json!({"id":"lamp","target":"claude-code"})],
+        "secret.grant" | "secret.revoke" => vec![json!({"id":"lamp","target":"claude-code"})],
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],

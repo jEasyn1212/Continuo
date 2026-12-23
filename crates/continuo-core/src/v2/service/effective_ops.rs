@@ -120,7 +120,7 @@ impl Hooks for ServiceHooks<'_> {
     }
 
     fn judged(&self, place: &Landing) -> bool {
-        targets::tellable(self.env, place)
+        targets::judged(self.env, place)
     }
 
     fn stopped(&self, instance: &Instance) -> Option<Stopped> {
@@ -139,8 +139,8 @@ impl Hooks for ServiceHooks<'_> {
         self.takeover.fixed_copies()
     }
 
-    fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
-        sync::grants::granted(self.env, lock, target, secret)
+    fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool> {
+        sync::grants::granted(self.env, lock, target, entry, secret)
     }
 
     fn drivers(&self) -> Result<Vec<exec::MergeDriver>> {
@@ -621,6 +621,7 @@ pub(super) struct UndoPreview {
     pub effects: Effects,
     pub native: Changeset,
     pub packages: Vec<KeptPackage>,
+    pub manual_steps: Vec<String>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -636,6 +637,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         effects: p.effects.clone(),
                         native: p.native().clone(),
                         packages: p.kept_packages().to_vec(),
+                        manual_steps: p.manual_steps().to_vec(),
                     })
                 })
                 .collect())

@@ -263,6 +263,21 @@ fn owned_by_root(_: &fs::Metadata) -> bool {
     false
 }
 
+/// `node` is a symbolic link nobody approved: not one at or above `home`, and not the system's.
+fn unapproved(home: &Path, node: &Path, meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() && !home.starts_with(node) && !owned_by_root(meta)
+}
+
+/// The first unapproved symbolic link on the way to `path`, or `path` itself: what is behind it
+/// is not looked at ([`PathGuard::verify`]).
+pub fn link_on_the_way(home: &Path, path: &Path) -> Option<PathBuf> {
+    let mut nodes: Vec<&Path> = path.ancestors().collect();
+    nodes.reverse();
+    let link =
+        |node: &&Path| fs::symlink_metadata(node).is_ok_and(|meta| unapproved(home, node, &meta));
+    nodes.into_iter().find(link).map(Path::to_path_buf)
+}
+
 /// The one gate for every v2 local path: configuration, state, staging, worktree and
 /// caller-supplied repository paths. `refuse` is lexical; `verify` and `create_dir_all` do I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,10 +391,7 @@ impl PathGuard {
                 }
                 Err(e) => return Err(e.into()),
             };
-            if meta.file_type().is_symlink()
-                && !self.home.starts_with(&prefix)
-                && !owned_by_root(&meta)
-            {
+            if unapproved(&self.home, &prefix, &meta) {
                 return Err(Code::OutOfScope.err(
                     "a directory on the way is a symbolic link; v2 does not follow unapproved links",
                 ));

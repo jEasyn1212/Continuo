@@ -7,7 +7,7 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import { statSync } from "node:fs";
+import { chmodSync, statSync } from "node:fs";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -45,9 +45,19 @@ test.runIf(ownerDouble())(
     await screen.findByRole("list", { name: "在用它的落点" }, LONG);
     await says("历史里的明文仍然看得到");
     await says(/写给 agent 的内容不变/);
+    const files = await screen.findByRole("list", {
+      name: "会改成只有你能读的文件",
+    });
+    expect(files.textContent).toContain(LIVE);
+    expect(mode()).toBe(0o644);
     await click("看确认内容，然后加密");
     await click("去确认");
     await says("「claude-code-instructions」已经加密，并推送到私有仓");
+    const closed = await screen.findByRole("list", {
+      name: "已经改成只有你能读的文件",
+    });
+    expect(closed.textContent).toContain(LIVE);
+    expect(mode()).toBe(0o600);
     expect(() =>
       lab.read("library/notes/claude-code-instructions.md.age"),
     ).toThrow();
@@ -59,8 +69,10 @@ test.runIf(ownerDouble())(
       "age-encryption",
     );
     expect(lab.read(LIVE)).toContain("Write the test first.");
-    expect(mode()).toBe(0o644);
+    expect(mode()).toBe(0o600);
 
+    // Another program opened it again: the next write closes it.
+    chmodSync(path.join(lab.home, LIVE), 0o644);
     await click("本机应用");
     await says(/这台电脑上的其他账户也能读/);
     await click("写入到这个 agent");
