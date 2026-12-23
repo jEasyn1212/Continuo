@@ -26,6 +26,8 @@ pub(super) struct Attempt {
     pub(super) approved_id: Option<String>,
     #[serde(default)]
     cleanup: Option<encrypt::Cleanup>,
+    #[serde(default, skip_serializing_if = "encrypt::Tighten::is_empty")]
+    tighten: encrypt::Tighten,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     local_imports: BTreeMap<String, Vec<u8>>,
     /// A round found out how it stands, and only the person can decide what happens now.
@@ -347,6 +349,9 @@ impl Vault<'_> {
         }
         let oid = self.submit(lock, p, edits, approval)?;
         result["commit"] = json!(oid);
+        if p.method == "library.encrypt" {
+            self.tightened.report(&mut result);
+        }
         if p.head != p.target {
             result["retained"] = json!(p.head);
             result["next"] = json!("sync.run");
@@ -439,6 +444,7 @@ impl Vault<'_> {
             after,
             clear_drafts: operation.is_some_and(|p| p.method == "secret.publish"),
             cleanup: operation.and_then(|p| p.cleanup.clone()),
+            tighten: operation.map(|p| p.tighten.clone()).unwrap_or_default(),
             approved_id: operation
                 .filter(|p| p.method == "device.approve")
                 .map(|p| p.id.clone()),
@@ -589,6 +595,7 @@ impl Vault<'_> {
             .cleanup
             .as_ref()
             .map_or(Ok(true), |intent| self.finish_cleanup(lock, intent));
+        self.tightened = pending.tighten.finish(lock);
         if let Some(key) = pending.public {
             self.remember(oid, &key, pending.approved_id.as_deref())?;
         }
@@ -596,11 +603,16 @@ impl Vault<'_> {
             self.state.drafts.clear();
         }
         self.save(lock)?;
+        // Only an encryption has something to clean.
+        let published = |mut details: Value| {
+            self.tightened.report(&mut details);
+            details
+        };
         match cleaned {
             Ok(true) => Ok(()),
             Ok(false) => Err(Code::ExternalChange
                 .err("密文已发布，原文件已变化，保留本机明文待核对")
-                .details(json!({"published":true}))),
+                .details(published(json!({"published":true})))),
             // Lower-level diagnostics may include native paths or file names.
             Err(e) => {
                 let reason = match e.code.as_str() {
@@ -614,7 +626,7 @@ impl Vault<'_> {
                         "密文已发布，{reason}（{}），请核对本机明文",
                         e.code
                     ))
-                    .details(json!({"published":true,"cleanup_error":e.code})))
+                    .details(published(json!({"published":true,"cleanup_error":e.code}))))
             }
         }
     }

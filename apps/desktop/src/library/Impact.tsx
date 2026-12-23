@@ -7,6 +7,7 @@ import {
   Fold,
   oneLine,
   PathText,
+  Said,
   UnresolvedList,
   useItemName,
   visible,
@@ -247,7 +248,9 @@ export function LiveImpact({ impact }: { impact: Impact }) {
     return (
       <div className="notice error" role="alert">
         <strong>有一处填得不对，还不能保存</strong>
-        <p>{oneLine(no.why)}</p>
+        <p>
+          <Said text={no.why} />
+        </p>
         <p className="muted">改好以后会自动重新算影响。</p>
       </div>
     );

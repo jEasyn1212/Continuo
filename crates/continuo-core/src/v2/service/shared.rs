@@ -256,6 +256,7 @@ pub(super) fn settle(
     let mut out = Changeset {
         changes: Vec::new(),
         reverts: changes.reverts.clone(),
+        links: changes.links,
     };
     let mut kept = Vec::new();
     let mut refused: Vec<Kept> = Vec::new();
@@ -407,6 +408,7 @@ pub(super) fn settle(
             view.materializer(),
             &uses.write,
             &uses.fields,
+            ctx.env.home(),
             |reader, path, f| {
                 leave
                     .get(&(path.to_path_buf(), f.locator.clone()))
@@ -424,6 +426,7 @@ pub(super) fn settle(
                 .cloned()
                 .collect(),
             reverts: None,
+            links: Vec::new(),
         };
         effects = transforms::fragment_effects(&gone, owned);
         out.changes.extend(restored);

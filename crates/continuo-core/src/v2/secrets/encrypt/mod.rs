@@ -129,7 +129,9 @@ pub fn unpack(data: &[u8]) -> Result<Skill> {
 mod cleanup;
 pub(super) use cleanup::Cleanup;
 mod source;
+mod tighten;
 pub(super) use source::{source, verify};
+pub(crate) use tighten::{Tighten, Tightened};
 pub const HISTORY_WARNING: &str = "历史里的明文仍然看得到";
 pub fn preview(first: bool) -> &'static str {
     if first {

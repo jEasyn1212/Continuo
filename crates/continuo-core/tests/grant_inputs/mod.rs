@@ -45,7 +45,7 @@ impl Device {
         .unwrap();
     }
 
-    fn put(&self, path: &str, text: &str, mode: u32) -> PathBuf {
+    pub(super) fn put(&self, path: &str, text: &str, mode: u32) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = self.home.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -54,7 +54,7 @@ impl Device {
         path
     }
 
-    fn programs(&self) -> PathBuf {
+    pub(super) fn programs(&self) -> PathBuf {
         self.svc.env().paths().config_dir().join("programs.toml")
     }
 

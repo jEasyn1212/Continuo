@@ -96,6 +96,8 @@ pub struct Vault<'a> {
     original: Option<Vec<u8>>,
     state: State,
     config: Option<Vec<u8>>,
+    /// What the publication this call finished did to native files.
+    tightened: encrypt::Tightened,
 }
 
 pub(crate) const ENROLL: &str = "本机尚未加入收件人名单。请用恢复口令执行 recovery.create，或执行 device.request 后在可信设备上核对配对码并批准。本地修改会保留，加入后请再次同步。";
@@ -191,6 +193,7 @@ impl<'a> Vault<'a> {
             original,
             state,
             config,
+            tightened: encrypt::Tightened::default(),
         })
     }
     /// For first run without a layout. Never fall back to a different
@@ -279,6 +282,7 @@ impl<'a> Vault<'a> {
                     &Changeset {
                         changes: vec![change],
                         reverts: None,
+                        links: Vec::new(),
                     },
                 )?;
             }

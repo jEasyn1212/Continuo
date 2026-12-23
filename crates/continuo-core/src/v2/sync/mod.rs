@@ -29,7 +29,7 @@ mod native;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{between, fresh_effects, item_effects};
+pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
 pub(crate) use native::{graded, joined};
 
 use crate::{
@@ -72,7 +72,8 @@ pub trait Hooks {
     /// composition (D1). Worktree-backed sources point into the active worktree.
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>>;
     /// Landings left out of `landings(commit)` because an encrypted entry they use cannot be
-    /// opened on this machine, with why. They keep what this machine approved and stay paused;
+    /// opened on this machine, or because their skills are behind a link that is not followed,
+    /// with why. They keep what this machine approved and stay paused;
     /// they are never taken for a landing the library removed.
     fn unopened(&self, _commit: &str) -> Result<BTreeMap<String, String>> {
         Ok(BTreeMap::new())
@@ -94,8 +95,9 @@ pub trait Hooks {
     fn stopped(&self, _instance: &Instance) -> Option<Stopped> {
         None
     }
-    /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
-    fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;
+    /// C3 grant status of `secret` for the connection `entry` of `target`
+    /// (`secrets::grants::inspect`); `false` = 待配置.
+    fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool>;
     /// `[merge_drivers]` of `local.toml`.
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
@@ -177,7 +179,8 @@ pub struct Report {
     pub record: Option<String>,
     pub applied: Vec<EntryKey>,
     pub held: Vec<HeldView>,
-    /// What this left in the agents' files for the person to take out.
+    /// What this left to the person: something in an agent's file to take out, a secret to
+    /// release again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub manual_steps: Vec<String>,
     /// Landings this round left alone because the person gave them back.
@@ -239,6 +242,11 @@ impl Prepared {
     /// Skills nothing uses after this that stay as a whole.
     pub(crate) fn kept_packages(&self) -> &[KeptPackage] {
         &self.planned.packages
+    }
+
+    /// Left to the person after this: see `Report::manual_steps`.
+    pub(crate) fn manual_steps(&self) -> &[String] {
+        &self.planned.manual_steps
     }
 }
 
@@ -312,7 +320,12 @@ impl Engine<'_> {
             };
             let scope = self.host.scope(&landing.instance)?;
             let view = HostView::open(&scope.write, &scope.fields)?;
-            for path in owned.keys().filter(|p| view::allowed(&scope.write, p)) {
+            // Nobody looks through a link that took the place of the directory it wrote.
+            let left = self.host.left_skills(&landing.instance)?;
+            let its_place = |p: &&PathBuf| {
+                view::allowed(&scope.write, p) && !left.as_ref().is_some_and(|l| p.starts_with(l))
+            };
+            for path in owned.keys().filter(its_place) {
                 let Some(f) = swap::whole(&owned, path).filter(its) else {
                     continue;
                 };
@@ -543,6 +556,7 @@ impl Engine<'_> {
             &crate::v2::contract::Changeset {
                 changes: vec![change],
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
         Ok(())

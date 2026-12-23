@@ -131,6 +131,14 @@ impl takeover::Hooks for ServiceHooks<'_> {
                 reason: u.error.message,
             },
         }));
+        // Nor one whose skills directory cannot be written.
+        out.extend(landed.unplaced.into_iter().map(|u| TakeoverLanding {
+            readiness: LandingReadiness::Blocked {
+                reason: targets::unplaced(&u.error).unwrap_or(u.error.message),
+            },
+            instance: u.instance,
+            target: u.target,
+        }));
         // A folder alone is not an agent: its landing is not one to take over.
         let mut failed = landed.failed;
         for agent in self.required_agents() {

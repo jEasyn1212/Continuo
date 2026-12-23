@@ -83,6 +83,10 @@ const TRIP = {
 
 /** What the service remembers. */
 let world: {
+  /** What a scan finds; without it, `AGENTS`. */
+  agents?: Json[];
+  /** Roots the preview refuses, and why. */
+  refuses?: Record<string, { path: string; reason: string }>;
   library: boolean;
   commit: number;
   checkout: number;
@@ -141,7 +145,7 @@ const service: Record<string, (params: Json) => Answer> = {
       })),
     }),
   "system.version": () => ok({ version: "0.7.0" }),
-  "local.scan": () => ok({ instances: AGENTS }),
+  "local.scan": () => ok({ instances: world.agents ?? AGENTS }),
   "sync.status": () =>
     world.library
       ? ok({
@@ -254,7 +258,9 @@ const service: Record<string, (params: Json) => Answer> = {
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
     ok({ head: head(), entries: world.held?.entries ?? [] }),
-  "import.batch_preview": ({ choices, sources, vendors }) => {
+  "import.batch_preview": ({ choices, sources: asked, vendors }) => {
+    const why = (s: Json) => world.refuses?.[String(s.root)];
+    const sources = (asked as Json[]).filter((s) => !why(s));
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
     const views = ((vendors ?? []) as Json[]).map((grant) => ({
       id: grant.id,
@@ -298,7 +304,10 @@ const service: Record<string, (params: Json) => Answer> = {
       effects: [],
       changes: picked.map((c) => ({ path: `notes/${c.id}.md` })),
       incomplete: [],
-      sources: (sources as Json[]).map((s) => ({
+      refused: (asked as Json[]).flatMap((s, source) =>
+        why(s) ? [{ native_profile: null, ...s, source, ...why(s) }] : [],
+      ),
+      sources: sources.map((s) => ({
         native_profile: null,
         persona: null,
         shared: false,
@@ -321,7 +330,7 @@ const service: Record<string, (params: Json) => Answer> = {
         filled: [],
         selects: picked.length > 0,
         conflicts: world.bound
-          ? (sources as Json[])
+          ? sources
               .filter((s) => s.persona && s.persona !== world.bound)
               .map((s) => ({
                 kind: "other_set",
@@ -606,6 +615,7 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
   expect(changes("secret.grant")[0].params).toEqual({
     id: "import-1",
     target: "claude-code",
+    entry: "gallery",
   });
   await click("完成，打开知识库");
   await screen.findByRole("heading", { level: 1, name: "知识库" });
@@ -725,7 +735,7 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
   expect(screen.getByLabelText("rules 的来源").textContent).toContain("~/copy");
   expect(now()).toContain("历史里仍然有明文");
   expect(now()).toContain("账号、会话、记忆这类内容，从来不读");
-  expect(now()).toContain("需提供来源锁");
+  expect(now()).toContain("这是第三方技能，要先补上它的来源");
   expect(
     screen.getByRole<HTMLInputElement>("checkbox", { name: /^odd/ }).disabled,
   ).toBe(true);
@@ -818,10 +828,9 @@ test("Each item says why it goes where, can be changed, and shows where it lands
 
   // What a configuration is used for is asked, and never overrides the layout.
   await act(async () =>
-    fireEvent.change(
-      await screen.findByLabelText(`Codex ${HOME}/.codex 的用途`),
-      { target: { value: "personal" } },
-    ),
+    fireEvent.change(await screen.findByLabelText("Codex ~/.codex 的用途"), {
+      target: { value: "personal" },
+    }),
   );
   await screen.findByText("已勾选 4 项");
   await click("核对要导入的内容");
@@ -832,7 +841,7 @@ test("Each item says why it goes where, can be changed, and shows where it lands
     "布局里是只给工作用，这次选的是只给个人用",
   );
   expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
-  await click(`${HOME}/.codex 照现在的布局`);
+  await click("~/.codex 照现在的布局");
 
   await button("导入这 4 项");
   const list = within(screen.getByLabelText("将要导入"));
@@ -850,6 +859,160 @@ test("Each item says why it goes where, can be changed, and shows where it lands
     "key-desk": { id: "desk", set: "work" },
   });
   expect((sources as Json[])[1].persona).toBe("work");
+});
+
+test("What may not be in use is listed with the reason, and only read once ticked", async () => {
+  const claude = (name: string, aside?: string) => ({
+    agent: "claude-code",
+    home: `${HOME}/${name}`,
+    read_only: false,
+    ...(aside && { aside }),
+  });
+  const table: [string, string | undefined, string][] = [
+    [".claude", undefined, ""],
+    [".claude-personal", undefined, ""],
+    [".claude-personal copy", "backup", "名字像备份或副本，默认不勾"],
+    [".claude-20261223", "dated", "名字带日期，像备份，默认不勾"],
+    [".claude-mem", "other_tool", "名字像别的工具的文件夹，默认不勾"],
+    [".claude-quiet", "unclear", "看不出是不是在用，默认不勾"],
+  ];
+  world.agents = [
+    ...table.map(([name, aside]) => claude(name, aside)),
+    {
+      ...{ agent: "codex", home: `${HOME}/.codex`, read_only: false },
+      ...{ native_profile: "work-old", aside: "backup" },
+    },
+  ];
+  await connected();
+  const rows = [
+    ...screen
+      .getByRole("region", { name: "这台电脑上的 agent" })
+      .querySelectorAll("li"),
+  ];
+  const box = (at: number) =>
+    rows[at].querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  for (const [at, [, aside, why]] of table.entries()) {
+    expect(box(at).checked).toBe(!aside);
+    expect(box(at).disabled).toBe(false);
+    if (why) expect(rows[at].textContent).toContain(why);
+    else expect(rows[at].textContent).not.toContain("默认不勾");
+  }
+  expect(box(6).checked).toBe(false);
+  const roots = () =>
+    (
+      sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+        .sources as Json[]
+    ).map((s) => s.root);
+  await waitFor(() =>
+    expect(roots()).toEqual([`${HOME}/.claude`, `${HOME}/.claude-personal`]),
+  );
+  await act(async () => fireEvent.click(box(5)));
+  await waitFor(() => expect(roots()).toContain(`${HOME}/.claude-quiet`));
+});
+
+test("Configurations of one agent: old copies wait to be ticked, a shared skills directory is said", async () => {
+  const claude = (name: string, more: Json = {}) => ({
+    agent: "claude-code",
+    home: `${HOME}/${name}`,
+    read_only: false,
+    ...more,
+  });
+  const [own, personal] = [`${HOME}/.claude`, `${HOME}/.claude-personal`];
+  world.agents = [
+    claude(".claude", { skills_with: [personal] }),
+    claude(".claude-personal", { skills_home: own, skills_with: [own] }),
+    claude(".claude-backup", { aside: "backup" }),
+    claude(".claude-odd", {
+      refused: { path: "~/.claude-odd/skills", reason: "它指向的目录不存在" },
+    }),
+    ...AGENTS.slice(1),
+  ];
+  await connected();
+  await screen.findByText("已勾选 2 项");
+  const rows = () => [
+    ...screen
+      .getByRole("region", { name: "这台电脑上的 agent" })
+      .querySelectorAll("li"),
+  ];
+  const box = (at: number) =>
+    rows()[at].querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  const roots = () =>
+    (
+      sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+        .sources as Json[]
+    ).map((s) => s.root);
+  expect([0, 1, 2, 3, 4].map((at) => box(at).checked)).toEqual([
+    true,
+    true,
+    false,
+    false,
+    true,
+  ]);
+  expect(roots()).toEqual([own, personal, `${HOME}/.codex`]);
+  expect(rows()[2].textContent).toContain("名字像备份或副本，默认不勾");
+
+  // Known before anything is chosen, on both rows, each of which is about its own path; and one
+  // of them alone is not enough.
+  for (const [at, mine, other] of [
+    [0, "~/.claude", "~/.claude-personal"],
+    [1, "~/.claude-personal", "~/.claude"],
+  ] as const) {
+    const label = rows()[at].querySelector("label")!;
+    expect(label.querySelector(".path")!.textContent).toBe(mine);
+    expect(label.querySelectorAll(".path")).toHaveLength(1);
+    expect(rows()[at].querySelector(".ob-more")!.textContent).toBe(
+      `和 ${other} 共用技能目录：给其中一份的技能，另一份也会读到。`,
+    );
+  }
+  expect(rows()[4].textContent).not.toContain("共用技能目录");
+  const alone = "只勾这一份时先不写进 agent";
+  expect(rows()[1].textContent).not.toContain(alone);
+  await act(async () => fireEvent.click(box(0)));
+  expect(rows()[1].textContent).toContain(alone);
+  expect(rows()[0].textContent).not.toContain(alone);
+  await act(async () => fireEvent.click(box(0)));
+
+  // Not to be ticked, and why.
+  expect(box(3).disabled).toBe(true);
+  expect(rows()[3].textContent).toContain("这份导入不了，其他的照常");
+  expect(rows()[3].textContent).toContain("它指向的目录不存在");
+
+  // An old copy is read once the person says so.
+  await act(async () => fireEvent.click(box(2)));
+  await waitFor(() => expect(roots()).toContain(`${HOME}/.claude-backup`));
+});
+
+test("A configuration refused on reading stops nothing, and the answers stay with their rows", async () => {
+  const root = `${HOME}/.claude`;
+  world.refuses = {
+    [root]: { path: "~/.claude/skills", reason: "它指向的不是目录" },
+  };
+  await connected();
+  await screen.findByText("已勾选 2 项");
+  const [claude, codex] = screen
+    .getByRole("region", { name: "这台电脑上的 agent" })
+    .querySelectorAll("li");
+  expect(claude.textContent).toContain("这份导入不了，其他的照常");
+  expect(claude.textContent).toContain("它指向的不是目录");
+  expect(claude.querySelector("select")).toBeNull();
+  expect(codex.textContent).not.toContain("导入不了");
+  // The first answer is about the second row.
+  const use = within(codex as HTMLElement).getByRole<HTMLSelectElement>(
+    "combobox",
+    { name: /^Codex .* 的用途$/ },
+  );
+  await act(async () =>
+    fireEvent.change(use, { target: { value: "personal" } }),
+  );
+  await waitFor(() =>
+    expect(
+      sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+        .sources,
+    ).toEqual([
+      { agent: "claude-code", root },
+      { agent: "codex", root: `${HOME}/.codex`, persona: "personal" },
+    ]),
+  );
 });
 
 test("A third-party skill is read only when asked, says what is missing, and is then chosen", async () => {
@@ -1312,7 +1475,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   expect(others).toHaveLength(1);
   // Both read one place here, so one answer is for both.
   expect(
-    await screen.findAllByText(/读的是同一个文件，会一起放行/),
+    await screen.findAllByText(/也读得到这个文件，其中用这条连接的会一起放行/),
   ).toHaveLength(2);
   next(
     "api_confirm secret.grant",
