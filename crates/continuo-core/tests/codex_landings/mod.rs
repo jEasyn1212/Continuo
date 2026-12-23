@@ -12,6 +12,7 @@ mod install;
 mod loads;
 mod returns;
 mod rollback;
+mod standing;
 
 const HOUSE: &str = "Write the test first.\nLabel every folder.\n";
 const DESK: &str = "Use the blue swatches.\nTrim before noon.\n";

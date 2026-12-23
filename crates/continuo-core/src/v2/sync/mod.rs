@@ -26,11 +26,12 @@ pub mod grants;
 pub mod launchd;
 mod merge;
 mod native;
+mod order;
 pub mod readers;
 mod together;
 
 pub(crate) use compute::{between, fresh_effects, item_effects};
-pub(crate) use native::{graded, joined};
+pub(crate) use native::{graded, joined, standing};
 
 use crate::{
     v2::{

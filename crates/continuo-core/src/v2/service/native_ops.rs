@@ -44,7 +44,7 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{between, fresh_effects, graded, Engine},
+        sync::{between, fresh_effects, graded, standing, Engine},
         writer::Writer,
     },
     Result,
@@ -647,6 +647,12 @@ pub(super) fn impact(
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
     let served = shown.skills.iter().map(|s| s.source.clone()).collect();
     let mut effects = Engine::derived(&m.changes, &m.owned, &adapter, &served, moving);
+    for s in standing(&m.changes, &m.owned) {
+        for key in moving.iter().filter(|k| s.has(k)) {
+            let effects = effects.entry(key.clone()).or_default();
+            effects.extend(s.shown(&m.confidential));
+        }
+    }
     for e in effects.values_mut() {
         m.confidential.screen(e);
     }

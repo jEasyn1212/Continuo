@@ -364,7 +364,9 @@ function HeldCard({
             ? "接受后会从本机删掉这一项。"
             : item.base === null
               ? "接受后会在本机新增这一项。"
-              : "接受后会换成新版本。"}
+              : onlyOrder(item)
+                ? "接受后，同一个文件里的几篇文字换成新的先后，内容不变。"
+                : "接受后会换成新版本。"}
         </strong>
       </p>
       <div>
@@ -441,6 +443,11 @@ function HeldCard({
     </article>
   );
 }
+
+/** The text stays, but it and the others of its file change places: only the layout differs. */
+const onlyOrder = ({ reasons, changes }: Held) =>
+  reasons.some((r) => r.reason === "order") &&
+  !!changes?.every((file) => !file.path.startsWith("notes/"));
 
 /** File by file, what a decision or an apply changes. */
 export function Changes({

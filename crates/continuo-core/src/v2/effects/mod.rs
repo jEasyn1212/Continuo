@@ -193,6 +193,8 @@ pub enum Reason {
     Unisolated,
     /// Another target reads the same physical resource and holds it.
     Shared,
+    /// The notes of a file would change places, and something in one of them would start to act.
+    Order,
     /// An offline or large-batch summary is waiting to be seen (sync.md 「长时间离线后的汇总」).
     Summary,
 }
@@ -211,6 +213,7 @@ impl Reason {
             | Reason::Layout
             | Reason::NotGranted
             | Reason::Shared
+            | Reason::Order
             | Reason::Summary => Class::Confirm,
         }
     }
@@ -260,23 +263,50 @@ fn live_effects(
     followed: bool,
 ) -> Effects {
     let found = prose::found(old, new, followed).into_iter();
-    let effects = found.map(|(kind, why, lines)| {
-        let does = match kind {
-            EffectKind::DynamicCommand => "可能会运行命令",
-            _ => "可能会读入别的文件",
-        };
-        let what = match why {
-            Why::New if lines.contains('\n') => format!("新增或改动的这几行{does}"),
-            Why::New => format!("新增或改动的这一行{does}"),
-            Why::Moved => format!("有一处没改，但前后的写法变了，现在{does}"),
-            Why::LeftOpen => "从这一行起没有收尾，排在后面的文字会换一种读法".to_owned(),
-        };
-        Effect {
-            kind,
-            path: path.clone(),
-            entry: Some(entry.to_owned()),
-            detail: format!("{place}{what}：{}", quoted(&lines)),
-        }
+    Effects(
+        found
+            .map(|found| Effect {
+                path: path.clone(),
+                ..live_effect(Some(entry), place, found)
+            })
+            .collect(),
+    )
+    .dedup()
+}
+
+fn live_effect(entry: Option<&str>, place: &str, found: prose::Found) -> Effect {
+    let does = match found.kind {
+        EffectKind::DynamicCommand => "可能会运行命令",
+        _ => "可能会读入别的文件",
+    };
+    let what = match found.why {
+        Why::New if found.lines.contains('\n') => format!("新增或改动的这几行{does}"),
+        Why::New => format!("新增或改动的这一行{does}"),
+        Why::Moved => format!("有一处没改，但前后的写法变了，现在{does}"),
+        Why::LeftOpen => "从这一行起没有收尾，排在后面的文字会换一种读法".to_owned(),
+    };
+    Effect {
+        kind: found.kind,
+        path: None,
+        entry: entry.map(str::to_owned),
+        detail: format!("{place}{what}：{}", quoted(&found.lines)),
+    }
+}
+
+/// Effects of the whole text of a file changing, with notes from the library in it: what stands
+/// before a note decides how it is read, whoever wrote that and whether the note changed or not.
+/// `whose` names the note each line of the new text is from; a line without one is the file's.
+pub(crate) fn file_effects(
+    file: &str,
+    (old, new): (&str, &str),
+    whose: impl FnOnce(&[&str]) -> Vec<Option<String>>,
+) -> Effects {
+    let new = prose::unix(new);
+    let whose = whose(&new.lines().collect::<Vec<_>>());
+    let found = prose::found(Some(old), &new, false).into_iter();
+    let effects = found.map(|found| match whose.get(found.at).cloned().flatten() {
+        Some(id) => live_effect(Some(&id), &format!("文字「{id}」里"), found),
+        None => live_effect(None, &format!("文字「{file}」里"), found),
     });
     Effects(effects.collect()).dedup()
 }

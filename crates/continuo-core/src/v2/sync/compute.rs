@@ -4,6 +4,7 @@
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
 use super::{
+    order::{self, Orders},
     readers::{self, Reads},
     together::{layout, Together},
     Absent, Engine, Request,
@@ -30,9 +31,9 @@ use crate::{
         drift::{Drift, Status as DriftStatus},
         effective::{
             self, exec, held, status::Status, status::Summary, Bound, Change, Held, Item, Landing,
-            Ledger, Loaded, Pin, Record, RecordKind,
+            Ledger, Loaded, Pin, Record, RecordKind, Turned,
         },
-        effects::{self as fx, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
+        effects::{self as fx, same_lines, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
         git::publish::Staging,
         secrets::sealed::{self, Confidential, Reach},
     },
@@ -1291,6 +1292,9 @@ impl Engine<'_> {
         let mut inverse = None;
         let mut undo_of: Option<String> = None;
         let mut returning: Vec<Landing> = Vec::new();
+        // Landings whose notes get the order an undone record found.
+        let mut earlier: BTreeMap<String, Turned> = BTreeMap::new();
+        let mut orders = Orders::default();
         let method;
         match request {
             Request::Round {
@@ -1519,6 +1523,7 @@ impl Engine<'_> {
                 }
                 undo_of = Some(r.id.clone());
                 returning = r.left.clone();
+                earlier = r.order.clone();
                 for ch in &r.changes {
                     let current = approved.get(&ch.key);
                     let to = ch.to.as_ref().map(|item| Versioned {
@@ -1544,9 +1549,12 @@ impl Engine<'_> {
                     let vr = reverted.as_ref().map(Versioned::version).transpose()?;
                     let ce = self.content_effects(&ch.key, current, reverted.as_ref())?;
                     content.insert(ch.key.clone(), ce);
+                    // With the text as it was, the order is what is undone.
+                    let turned = earlier.get(&ch.key.target).filter(|_| vc == vr);
+                    let undone = turned.map_or_else(|| vc.clone(), |t| t.candidate.clone());
                     undo_pins.push(Pin {
                         key: ch.key.clone(),
-                        undone: vc.clone(),
+                        undone,
                         record: String::new(),
                         at: self.now,
                     });
@@ -1562,6 +1570,25 @@ impl Engine<'_> {
             (None, _) => false,
         };
         let mut advance = want && !matches!(request, Request::Undo { .. });
+        // The orders a decision accepts, with the ones they replace. Any other stays out of it.
+        let mut turned: BTreeMap<String, Turned> = BTreeMap::new();
+        let mut stay = BTreeSet::new();
+        if let Request::Decide { .. } = request {
+            for (tid, landing) in &l.landings {
+                let chosen = |h: &&Held| &h.key.target == tid && changed.contains_key(&h.key);
+                let mut chosen = l.held.iter().filter(chosen);
+                let order = |h: &&Held| h.reasons.contains(&Reason::Order);
+                if let Some(h) = chosen.clone().find(order) {
+                    let of = Turned {
+                        before: order::notes(&landing.target),
+                        candidate: h.candidate.clone(),
+                    };
+                    turned.insert(tid.clone(), of);
+                } else if !chosen.any(layout) {
+                    stay.insert(tid.clone());
+                }
+            }
+        }
         let held_by_tiers = |tiers: &Tiers, k: &EntryKey| -> bool {
             matches!(request, Request::Round { .. }) && tiers.held(k)
         };
@@ -1594,7 +1621,9 @@ impl Engine<'_> {
                     .filter(|(k, _)| !held_by_tiers(&tiers, k))
                     .map(|(k, (_, _, t))| (k.clone(), t.clone()))
                     .collect();
-                let next = self.next_targets(&l, &pairs, &returning, &approved, &moving);
+                let stays = |t: &str| stay.contains(t) || orders.0.contains_key(t);
+                let next =
+                    self.next_targets(&l, &pairs, &returning, &approved, &moving, stays, &earlier);
                 let mut copies = BTreeMap::new();
                 let mut unservable = BTreeSet::new();
                 let served = self.serve(next, &at_w, &mut copies, &mut unservable)?;
@@ -1690,6 +1719,19 @@ impl Engine<'_> {
                             added |= tiers.add(k, Reason::Effect { kind: e.kind });
                         }
                     }
+                    if !added {
+                        let next: Vec<_> =
+                            served.iter().map(|s| (s.id.as_str(), &s.logical)).collect();
+                        added = orders.hold(
+                            &super::standing(&rendered.native, &owned),
+                            &l,
+                            &next,
+                            &moving_keys,
+                            &confidential,
+                            &mut tiers,
+                            &mut content,
+                        );
+                    }
                     if added && rounds < 16 {
                         continue;
                     }
@@ -1761,12 +1803,44 @@ impl Engine<'_> {
             break (served, rendered, moving, derived, copies, w);
         };
         let _ = copies;
+        for wait in std::mem::take(&mut orders.0).into_values() {
+            let d = desired.get(&wait.key);
+            let version = d.map(Versioned::version).transpose()?;
+            let candidate = Some(wait.candidate(version.as_deref())?);
+            let k = wait.key;
+            match l.pin(&k) {
+                Some(pin) if pin.undone == candidate => continue,
+                Some(_) => {
+                    tiers.add(&k, Reason::Pinned);
+                }
+                None => {}
+            }
+            tiers.add(&k, Reason::Order);
+            for e in &wait.effects.0 {
+                tiers.add(&k, Reason::Effect { kind: e.kind });
+            }
+            let said = content.entry(k.clone()).or_default();
+            said.extend(wait.effects);
+            let base = approved.get(&k).map(Versioned::version).transpose()?;
+            changed.insert(k, (base, candidate, d.cloned()));
+        }
 
         // Effects of what moves (shown for a decide or an undo).
         let (mut said, mut rest) = (Effects::none(), Effects::none());
         for k in moving.keys() {
             said.extend(content.get(k).cloned().unwrap_or_default());
             rest.extend(derived.get(k).cloned().unwrap_or_default());
+        }
+        for s in super::standing(&rendered.native, &owned) {
+            let mut more = s.shown(&confidential);
+            let new = |e: &Effect| {
+                !said
+                    .0
+                    .iter()
+                    .any(|k| k.entry == e.entry && same_lines(k, e))
+            };
+            more.0.retain(new);
+            said.extend(more);
         }
         let mut effects = super::joined(said, rest);
         confidential.screen(&mut effects);
@@ -1913,6 +1987,7 @@ impl Engine<'_> {
                     .collect(),
                 undo: undo_of.clone(),
                 left,
+                order: turned.clone(),
             });
         }
         next.prune(self.now);
@@ -1973,10 +2048,21 @@ impl Engine<'_> {
                 ));
             }
         }
+        for t in turned.keys() {
+            let landing = next.landings.get(t);
+            let ids = landing.map_or_else(Vec::new, |l| order::notes(&l.target));
+            let ids: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
+            summary.push(format!("落点 {t} 里文字的先后改成：{}", ids.join("、")));
+        }
         for c in &moved {
             let state = match (&c.from, &c.to) {
                 (None, Some(_)) => "新装",
                 (Some(_), None) => "移除",
+                (Some(from), Some(to))
+                    if turned.contains_key(&c.key.target) && from.version()? == to.version()? =>
+                {
+                    "换个位置，内容不变："
+                }
                 _ => "更新",
             };
             summary.push(format!("{state}{}", c.key.words()));
@@ -2043,6 +2129,8 @@ impl Engine<'_> {
         returning: &[Landing],
         approved: &Entries,
         moving: &BTreeMap<EntryKey, Option<Versioned>>,
+        stays: impl Fn(&str) -> bool,
+        earlier: &BTreeMap<String, Turned>,
     ) -> Vec<(String, Next)> {
         let mut ids: BTreeSet<String> = l.landings.keys().cloned().collect();
         ids.extend(moving.keys().map(|k| k.target.clone()));
@@ -2089,10 +2177,16 @@ impl Engine<'_> {
             }
             let mut order = Vec::new();
             if let Some((_, t)) = desired {
-                order.push(t.clone());
+                order.push(match landing.filter(|_| stays(&tid)) {
+                    Some(a) => order::kept(&a.target, t),
+                    None => t.clone(),
+                });
             }
             if let Some(a) = landing {
-                order.push(a.target.clone());
+                order.push(match earlier.get(&tid) {
+                    Some(turned) => order::arranged(&a.target, &turned.before),
+                    None => a.target.clone(),
+                });
             }
             out.push((
                 tid,

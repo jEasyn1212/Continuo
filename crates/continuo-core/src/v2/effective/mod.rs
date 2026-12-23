@@ -334,6 +334,18 @@ pub struct Record {
     /// entries: an undo finds here where their entries go back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Landings that got their notes in another order: an undo puts the old one back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub order: BTreeMap<String, Turned>,
+}
+
+/// A new order of the notes of a landing that was accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turned {
+    /// Its notes in the order before.
+    pub before: Vec<(Slot, String)>,
+    /// What was accepted, as [`Held::candidate`].
+    pub candidate: Option<String>,
 }
 
 /// Records and backups are kept for at least the 50 newest and at least 30 days.

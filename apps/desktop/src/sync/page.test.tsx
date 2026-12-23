@@ -451,6 +451,34 @@ test("A held change shows the difference with hidden characters spelled out", as
   expect(panel()).toContain("新版本已经写到本机");
 });
 
+test("Texts that only change places are not told as a new version", async () => {
+  const detail =
+    "文字「plans」里有一处没改，但前后的写法变了，现在可能会读入别的文件：@~/x.md";
+  const reasons = [
+    { reason: "effect", kind: "external_reference" },
+    { reason: "order" },
+  ];
+  const held = {
+    ...HELD,
+    item: "claude-code:always:plans",
+    version: "v1",
+    reasons,
+    effects: [{ kind: "external_reference", entry: "plans", detail }],
+  };
+  const set = {
+    path: "sets/common.toml",
+    change: "modify",
+    diff: '-always = ["house", "plans"]\n+always = ["plans", "house"]\n',
+  };
+  answers["sync.held"] = lists({ held: [{ ...held, changes: [set] }] });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain("几篇文字换成新的先后，内容不变");
+  expect(panel()).toContain("几篇文字换了先后，这样排会让其中某一行开始起作用");
+  expect(panel()).toContain("@~/x.md");
+  expect(panel()).not.toContain("换成新版本");
+});
+
 test.each([
   ["暂缓", "defer", "先放着"],
   ["不要这个候选", "revoke", "恢复跟随"],

@@ -1697,6 +1697,7 @@ impl Takeover<'_> {
                 .collect(),
             undo: None,
             left: Vec::new(),
+            order: BTreeMap::new(),
         });
         next_ledger.prune(self.now);
 
