@@ -600,7 +600,7 @@ sequenceDiagram
 | 第二批审查 B L6 | Claude Code 不探测版本（清单 `>=1.0,<3.0`，没开 `require_version`），未知版本照样写；Hermes、Codex 已按「未知版本只读」 | B3/C5：补探测，或在 M1 写明例外 |
 | 第二批审查 B L7 | 接管后有外部改动时，`local.takeover_revert` 在预览阶段就返回 `external_change`，不记「退回未完成」，也没有引导；写入中途遇外改只靠 `v2_c5` 的故障钩子测 | C5 |
 | 第二批审查 B L8 | `MergeDriver::resolve`（`effective/exec.rs`）在命令不含 `${skill_dir:}` 时只核对程序本身（如 `/bin/sh`），不核对脚本参数 | C1、C4 |
-| 第二批审查 B L9 | 桌面端还带着 0.7 的视图（`ExecutionHosts`、`SessionWorkspace`、`TaskWorkspace`、`VirtualWorkspace` 等），与「不做 harness」冲突 | D2a 之前清掉 |
+| 第二批审查 B L9 | 桌面端还带着 0.7 的视图（`ExecutionHosts`、`SessionWorkspace`、`TaskWorkspace`、`VirtualWorkspace` 等），与「不做 harness」冲突 | 已落实（D2a，§12.13）：旧视图和只为它们服务的代码（含 `api.ts` 的 `connectionControl`）全部删除 |
 | 审查 B 复核 M3 F1–F4、F6、F7 第一点 | 确认文本原样输出 agent 可写的名字（F1）；`Proof` 自发自收（F2）；分级只靠全局放行的替身测（F3）；放宽私有文件权限只算 Presence（F4）；带替身的二进制认不出来（F6）；系统框看不到为什么要机主（F7 第一点） | 已落实（§12.12） |
 | 审查 B 复核 M3 F7 第二点 | `local.reclaim --action restore` 只还原一个条目，效果清单却列整个目标的可执行和 MCP 效果。多问不是绕过，但会让人对系统框麻木 | C4/D1：只列受影响条目的效果，M1 退出前 |
 | 审查 B 复核 M3 F7 第三点 | 系统验证框没有频率限制，自开伪终端的 agent 可以反复弹框 | D1：本机状态记连续取消或失败次数，超过阈值（如 3 次）在一段时间内（如 5 分钟）直接 `needs_local_confirmation`，不弹框。计数属于本机状态，不是缓存，M1 退出前 |
@@ -978,7 +978,7 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
-- App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。对话框和确认界面归 D2。
+- App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。确认界面已由 D2a 落实（§12.13），安全输入对话框仍是待办。
 - 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。仍返回 `not_implemented` 的有 `library.*` 读写（B1），以及 M2/M3 的 `adapter.*`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
 
 ### 12.7 C4 接线（生效清单进服务）
@@ -1161,3 +1161,101 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **F6**：`system.version` 多一个 `owner_auth`：带替身的构建是 `test-double`，普通构建在 macOS 上是 `macos`，其他系统是 `unavailable`（`owner::mode()`）。CLI 第一次确认前，带替身的构建在 stderr 打一行 `continuo: warning: test build; ...`。`v2_contract` 检查测试构建报 `test-double`；`v2_smoke` 检查 stderr 警告只打一次、`call system.version` 报 `test-double`；`web/server.test.mjs` 要求网页服务用的二进制（`cargo build -p continuo-cli`）不是 `test-double`。
 - **F7 第一点**：系统框文字在摘要第一行后面接高风险效果的种类计数，按种类固定顺序，一个就只写名字，例如「确认 local.takeover（确认码 3F9A-1C2E）：三家整批接管…；需要机主验证：可执行内容 5、MCP 连接 4、接管」。名字来自新的 `EffectKind::label()`。
 - **和说明的差异**：F4 没有新增效果种类，复用 `secret_destination`（「谁能读到凭据」本来就归它），线上格式不变。表里的 `secret.*` 覆盖 `set`、`publish`、`forget`、`grant`；`device.*` 覆盖 `setup`、`request`、`approve`、`confirm_recipient`、`revoke`。
+
+### 12.13 D2a：三页外壳和公共层（D2b–D2e 只看这一节就能开工）
+
+0.7 的旧视图已全部删除（§6 审查 B L9）。`docs/interface-design.md` 讲的还是旧界面，和本节冲突时以本节为准。§12.6 说的「确认界面归 D2」已在这里落实；App 的安全输入框仍没有，见「还没有的」。
+
+**目录归属**（都在 `apps/desktop/src/`）
+
+| 目录 | 谁改 | 现在有什么 |
+|---|---|---|
+| `library/` | D2b | `LibraryPage`：`compose.preview` 按组合列条目、用到它的落点、字数预算 |
+| `machine/` | D2c | `MachinePage`：各落点状态，异常排前；`Layouts.tsx`：预览并切换布局，也是确认流程的参考写法 |
+| `sync/` | D2d | `SyncPage`：四种状态和各项计数 |
+| `onboarding/` | D2e | `ImportEntry`、`RestoreEntry`：真实扫描结果和可复制的终端命令 |
+| `App.tsx`、`main.tsx`、`Navigation.tsx`、`api.ts`、`operations.ts`、`common/`、`style.css` | 冻结 | 要改先问协调者 |
+
+- 每个目录只保留 `index.tsx` 的导出名（`LibraryPage`、`MachinePage`、`SyncPage`、`Onboarding`），里面怎么拆随意。
+- 页面只从 `"../common"` 引入。不直接引 `@tauri-apps/api`，不自己写 `fetch`。
+- 页面专用的样式放自己目录的 `.css`，类名加页面前缀，只用 `style.css` 顶部的颜色变量，深色模式才会跟着变。先看 `style.css` 里有没有现成的：`rows`、`split`、`facts`、`tag`、`notice`、`inset`、`actions`、`muted`、`not-yet`。
+- 测试放在被测文件旁边，`npm run test:ui` 收 `src/**/*.test.{ts,tsx}`。
+
+**导航**
+
+- 主导航只有「知识库、本机应用、同步」（`Navigation.tsx` 的 `PAGES`），不能加第四页。页内分区用 `Tabs`。
+- 外壳启动时读 `sync.status`：返回 `not_found` 就是没有库，只显示「从这台电脑导入」「从私有仓恢复」；其他错误照样进三页，由页面显示错误。
+- `useShell()` 给出 `sync`、`syncError`、`refresh()`（重读状态、agent 和布局）、`refreshing`、`openPage(page)`、`openEntry(entry)`。后两个会先问没保存的草稿。
+- 入口组件收 `EntryProps`：`onBack()` 返回，`onDone()` 表示库已建好、去知识库。库在入口中途建好时入口不会自己消失，由入口决定何时 `onDone()`。
+- 换页后焦点落到新页的 `h1`，所以每页都要用 `Page`（或自己放一个 `<h1 tabIndex={-1}>`）。
+
+**读数据**
+
+```tsx
+const { can } = useConnection();
+const plan = useLoad(
+  can("local.plan") === "ready" ? `${target}@${sync?.head}` : null,
+  () => call<Plan>("local.plan", { target }),
+);
+// plan.data / plan.error / plan.loading / plan.reload()
+```
+
+- `call(method, params)` 只用来读。`method` 只能是 `operations.ts` 里的名字，写错编译不过；`operations.test.ts` 拿真实 CLI 的目录和它双向比对，还检查页面用到的操作服务都已实现。请把操作名直接写成字符串字面量，这样检查才扫得到。
+- `useLoad(key, load)`：`key` 要包含决定内容的一切（条目、落点、`sync.head`）。`key` 一变旧内容立刻消失，晚到的旧回答不会覆盖新的；`null` 表示不读。
+- 按钮触发的读取用 `useLatest()`：`const isCurrent = latest.begin()`，等结果回来先看 `isCurrent()`。
+- `can(method)` 返回 `ready`、`off`（网页没开这个权限）或 `not_provided`（服务还没实现）。不是 `ready` 就不要放按钮，写明原因或用 `NotYet`。
+- 错误一律 `<ErrorNotice error={e} retry={…} />`：中文说明加下一步，服务原文和错误码折叠在「排查信息」里。要文字用 `describeError(e)`。不要显示 `error.message`。
+
+**做改动和本机确认**
+
+```tsx
+const run = useLocalAction();
+const outcome = await run("layout.select", { layout, plan: preview.digest });
+```
+
+所有改动都走 `run`，不要用 `call`。它负责整个确认过程：弹窗显示核心给出的摘要、效果和确认码；App 里再由 Rust 弹原生对话框，高风险的还要 macOS 验证机主；连续几道确认（`repo.join`）会逐道问。页面只处理结果：
+
+| `outcome.status` | 意思 | 页面要做的 |
+|---|---|---|
+| `done` | 已完成，结果在 `data` | `refresh()` |
+| `cancelled` | 关掉了，或原生对话框、macOS 验证没通过；已经提示过 | 保持原样 |
+| `stale` | 确认前内容变了；已经提示过 | 重新读预览，让人再看一遍 |
+| `elsewhere` | 要到 App 或终端里做；命令已经给出 | 保持原样 |
+| `failed` | 其他失败 | `<ErrorNotice error={outcome.error} />`，再 `refresh()` |
+
+- `cancelled`、`stale`、`elsewhere` 都没有做任何改动。`failed` 不一定：例如同步可能已经存进本机、只是推送被拒；`connection_lost` 则是结果未知。所以失败后要重读状态，不要自己写「没有改动」。
+- 浏览器永远不能确认，只显示同一份摘要和确认码，引导到 App 或终端。终端命令由 `terminalCommand(method, params)` 生成，参数里有控制字符或不可见字符时不给命令。
+- 参数里不能放密钥或口令：命令会显示在屏幕上。
+- `plan`、`preview` 参数里的摘要过期时，`run` 不会自己重试，一定交回页面。
+
+**草稿**
+
+- 编辑器里写 `useDraft(dirty, "「护栏」")`。换页、开入口、关浏览器标签时会自动拦下来问，并说出是哪一份。
+- 同一页里换条目要自己问：`const leave = useLeave(); if (await leave()) setSelected(id);`。
+- 存好后把 `dirty` 变回 `false`。
+
+**四种状态**（不能互相代替）
+
+`<SaveStates states={saveStates(sync, local)} />` 分别显示「已存到本机」「已推到 Git」「原生文件已写」「需在 agent 中重新加载」。`local` 是 `local.status` 的结果，没有权限时不传，改按同步记录判断。最后一项永远是「看不到」：服务没有 agent 是否已加载的信号，不要在界面上声称已生效。
+
+**agent 和落点**
+
+`useAgents()` 给出 `agents`、`instances`、`layouts`、`layout`（本机在用的布局）、`loading`、`layoutsError`、`scanError`、`reload()`，都来自 `local.scan` 和 `layout.list`。显示用 `<AgentLabel agent landing />`，不认识的 agent 用通用图标，功能一样。不要写死 agent 名字或数量。
+
+**其他公共组件**
+
+`Page`、`Panel`、`Reload`、`NotYet`、`Empty`、`Tabs`、`HelpTip`、`Icon`；`Modal`（原生 `<dialog>`，把安全的按钮标上 `data-autofocus`）；`CopyLine`（可复制的一行命令）；`DiffView`（显示服务给的统一 diff）；`MarkdownView`、`MarkdownEditor`（不渲染 HTML，不加载远程图片）。
+
+**还没有的**
+
+- App 的安全输入框（`LocalInput`）仍是待办。`secret.set`、`recovery.create` 等要输入密钥或口令的操作，在 App 里会得到 `elsewhere`，引导到终端。
+- `library.list`、`library.read`、`library.write`、`library.delete`、`library.rename_id` 在服务里还是 `not_implemented`（B1），D2b 要等它接上才能做编辑。没被布局用到的条目现在也列不出来。
+- `adapter.list` 还没实现，服务也不给 agent 和落点的显示名。界面把 ID 拼成名字（`claude-code` → Claude Code）。
+- 确认摘要、效果说明是核心原文，现在多为英文。界面不翻译，免得和原生对话框里的不一致。
+- `repo.join` 第二道确认不带 `code` 和 `assurance`。界面取绑定摘要的前 8 位当确认码，按「不需要验证机主」显示（第二道本来就是 Presence，§12.12）。
+- 没有浏览目录的操作，所以旧的目录选择器删了。选目录要等服务提供，或让人输入路径。
+- 直接关掉 App 窗口时，草稿提示（`beforeunload`）不一定出现，没有在真实 App 里验证过；要可靠拦住得改 `src-tauri/`。
+
+**测试**
+
+`App.test.tsx` 用真实 Web 桥接、真实 CLI 和临时 HOME 跑：没有库、三页、浏览器不能确认、只读网页、用过的启动地址。`common/` 里的测试覆盖草稿保护、陈旧请求、App 确认的取消、过期、验证失败和不可用（只替换 Tauri 的 `invoke`）、错误文案覆盖全部错误码、四种状态。先跑 `cargo build -p continuo-cli --locked`；跑过 `cargo test` 后要重新构建，否则网页测试会发现二进制带替身。

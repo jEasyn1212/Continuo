@@ -1,0 +1,67 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, expect, test } from "vitest";
+import { ServiceError } from "../api";
+import { describeError, ErrorNotice, ERRORS } from "./errors";
+afterEach(cleanup);
+
+const read = (file: string) =>
+  readFileSync(path.resolve(import.meta.dirname, "../../../..", file), "utf8");
+
+test("Every code of the service and of the local Web has Chinese words and a next step", () => {
+  const core = [
+    ...read("crates/continuo-core/src/v2/contract/error.rs").matchAll(
+      /Code::\w+ => "([a-z0-9_]+)"/g,
+    ),
+  ].map((m) => m[1]);
+  const web = [
+    ...`${read("apps/desktop/web/server.mjs")}${read("apps/desktop/web/mcp-client.mjs")}`.matchAll(
+      /"([a-z]+_[a-z_]+)"/g,
+    ),
+  ].map((m) => m[1]);
+  expect(core).toHaveLength(26);
+  expect(web.length).toBeGreaterThan(3);
+  for (const code of [...core, ...web]) {
+    expect(Object.keys(ERRORS)).toContain(code);
+    const { title, next } = describeError(new ServiceError(code, "raw words"));
+    for (const text of [title, next]) {
+      expect(text).toMatch(/[一-鿿]/);
+      expect(text).not.toContain("raw words");
+      expect(text).not.toContain(code);
+    }
+  }
+});
+
+test("The service's own words are folded away, and an unknown code still reads well", () => {
+  render(
+    <ErrorNotice
+      error={
+        new ServiceError("odd_code", "library is not clean", {
+          paths: ["notes/a.md", "notes/b.md"],
+        })
+      }
+    />,
+  );
+  const notice = screen.getByRole("alert");
+  expect(notice.querySelector("strong")!.textContent).toBe("这一步没有完成");
+  const folded = notice.querySelector("details")!;
+  expect(folded.open).toBe(false);
+  expect(folded.textContent).toContain("library is not clean (odd_code)");
+  expect(folded.textContent).toContain("notes/b.md");
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
+test("Why macOS did not verify the owner is told apart", () => {
+  const titles = ["failed", "cancelled", "unavailable"].map(
+    (reason) =>
+      describeError(
+        new ServiceError("confirmation_declined", "", {
+          assurance: "owner",
+          reason,
+        }),
+      ).title,
+  );
+  expect(new Set(titles).size).toBe(3);
+  for (const title of titles) expect(title).toContain("没有做任何改动");
+});

@@ -1,0 +1,143 @@
+/** `sync.status`. Times are seconds since 1970. */
+export interface SyncStatus {
+  head: string;
+  checkout: string | null;
+  applied: string | null;
+  remote: string | null;
+  unpushed: number;
+  oldest: number | null;
+  fetched_at: number | null;
+  external_changes: number;
+  held: string[];
+  pins: string[];
+  conflicts: string[];
+  notices: { record: string; at: number; entries: string[] }[];
+  summary: { offline: number; entries: string[]; at: number } | null;
+  paused: string | null;
+  failure: { count: number } | null;
+}
+export type RegionStatus =
+  | "clean"
+  | "update"
+  | "edited"
+  | "conflict"
+  | "converged"
+  | "deleted"
+  | "pending_review"
+  | "blocked";
+/** `local.status`: the managed fragments of each landing. Digests only, never contents. */
+export interface LocalStatus {
+  targets: {
+    target: string;
+    agent: string;
+    regions: {
+      region: { target: string; path: string; locator: string | null };
+      status: RegionStatus;
+      actions: ("reclaim" | "restore" | "unmanage")[];
+      other_targets: string[];
+    }[];
+  }[];
+  unavailable: { target: string; error: { code: string; message: string } }[];
+  held_back?: { items: string[] };
+  takeover?: unknown;
+}
+
+export interface SaveState {
+  /** `done` is only for what was read back; `unknown` when nobody can tell. */
+  tone: "done" | "todo" | "warn" | "unknown";
+  text: string;
+}
+export interface SaveStateSet {
+  /** 已存到本机 */
+  saved: SaveState;
+  /** 已推到 Git */
+  pushed: SaveState;
+  /** 原生文件已写 */
+  written: SaveState;
+  /** 需在 agent 中重新加载 */
+  reload: SaveState;
+}
+
+/**
+ * The four states, each from its own source and never one from another. Without `local`
+ * (`local.status` needs more permission) the native files are judged by what the last sync
+ * round applied.
+ */
+export function saveStates(
+  sync: SyncStatus,
+  local?: LocalStatus,
+): SaveStateSet {
+  const written = native(sync, local);
+  return {
+    saved: sync.external_changes
+      ? {
+          tone: "warn",
+          text: `库文件夹里有 ${sync.external_changes} 处改动还没存进库`,
+        }
+      : { tone: "done", text: "已存到本机" },
+    pushed: !sync.unpushed
+      ? { tone: "done", text: "已推到 Git" }
+      : {
+          tone: "todo",
+          text: sync.remote
+            ? `还有 ${sync.unpushed} 次提交没推`
+            : `还没推送过，本机有 ${sync.unpushed} 次提交`,
+        },
+    written,
+    reload:
+      written.tone === "unknown"
+        ? { tone: "unknown", text: "还没有写入，不用重新加载" }
+        : {
+            tone: "unknown",
+            text: "看不到 agent 是否已加载。写入后请在 agent 里开新会话",
+          },
+  };
+}
+
+function native(sync: SyncStatus, local?: LocalStatus): SaveState {
+  if (!local) {
+    if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
+    return sync.applied === sync.head && !sync.held.length
+      ? { tone: "done", text: "原生文件已写" }
+      : { tone: "todo", text: "库里有更新还没写入" };
+  }
+  const regions = local.targets.flatMap((t) => t.regions.map((r) => r.status));
+  const count = (...wanted: RegionStatus[]) =>
+    regions.filter((status) => wanted.includes(status)).length;
+  const trouble =
+    count("edited", "conflict", "deleted", "blocked") +
+    local.unavailable.length;
+  if (trouble) return { tone: "warn", text: `有 ${trouble} 处要先处理` };
+  const waiting = count("update", "pending_review") || sync.held.length;
+  if (waiting) return { tone: "todo", text: `有 ${waiting} 处更新还没写入` };
+  const never = local.targets.filter((t) => !t.regions.length).length;
+  if (never === local.targets.length)
+    return { tone: "unknown", text: "还没有写入过" };
+  if (never) return { tone: "todo", text: `还有 ${never} 个落点没写入` };
+  return { tone: "done", text: "原生文件已写" };
+}
+
+const ROWS: [keyof SaveStateSet, string][] = [
+  ["saved", "本机知识库"],
+  ["pushed", "Git 私有仓"],
+  ["written", "agent 的原生文件"],
+  ["reload", "agent 里重新加载"],
+];
+const MARKS = { done: "✓", todo: "↓", warn: "!", unknown: "–" };
+
+/** The four states side by side. One being done never stands in for another. */
+export function SaveStates({ states }: { states: SaveStateSet }) {
+  return (
+    <dl className="save-states" aria-label="改动到了哪一步">
+      {ROWS.map(([key, name]) => (
+        <div key={key} className={`save-${states[key].tone}`}>
+          <dt>{name}</dt>
+          <dd>
+            <span aria-hidden="true">{MARKS[states[key].tone]}</span>
+            {states[key].text}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}

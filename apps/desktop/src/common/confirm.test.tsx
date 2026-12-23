@@ -1,0 +1,200 @@
+// The App's side of a local confirmation. Only the Tauri bridge is replaced; answers have the
+// shape `src-tauri/src/main.rs` and core give. The browser's side runs against the real
+// service in `App.test.tsx`.
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import {
+  LocalConfirmation,
+  useLocalAction,
+  type LocalOutcome,
+} from "./confirm";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
+
+const BINDING = "36769d7f" + "0".repeat(56);
+const ok = (data: unknown) => ({ api_version: "2", ok: true, data });
+const no = (code: string, details: object = {}) => ({
+  api_version: "2",
+  ok: false,
+  error: { code, message: "words of the service", details },
+});
+const needs = (more: object = {}) =>
+  no("needs_local_confirmation", {
+    method: "layout.select",
+    binding: BINDING,
+    code: "3676-9D7F",
+    assurance: "presence",
+    summary: ["follow layout travel instead of default"],
+    effects: [
+      { kind: "layout_change", detail: "travel" },
+      { kind: "brand_new_kind", detail: "something", path: "notes/a.md" },
+    ],
+    ...more,
+  });
+
+let outcome: Promise<LocalOutcome<unknown>>;
+let params: Record<string, unknown>;
+function Page() {
+  const run = useLocalAction();
+  return (
+    <button onClick={() => (outcome = run("layout.select", params))}>
+      切换
+    </button>
+  );
+}
+const click = (name: string) =>
+  act(async () => fireEvent.click(screen.getByRole("button", { name })));
+const commands = () => invoke.mock.calls.map(([command]) => command);
+
+beforeEach(() => {
+  invoke.mockReset();
+  params = { layout: "travel", plan: "c0" };
+  render(
+    <LocalConfirmation>
+      <Page />
+    </LocalConfirmation>,
+  );
+});
+afterEach(cleanup);
+
+test("The person sees what core computed first, then the App confirms that very binding", async () => {
+  let answer!: (value: unknown) => void;
+  invoke
+    .mockResolvedValueOnce(needs({ assurance: "owner" }))
+    .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  await click("切换");
+  const text = screen.getByRole("dialog").textContent!;
+  expect(text).toContain("follow layout travel instead of default");
+  expect(text).toContain("布局");
+  expect(text).toContain("未知影响");
+  expect(text).toContain("notes/a.md");
+  expect(text).toContain("3676-9D7F");
+  expect(text).toContain("Touch ID");
+  expect(document.activeElement?.textContent).toBe("取消");
+  expect(commands()).toEqual(["api_call"]);
+
+  await click("去确认");
+  expect(invoke).toHaveBeenLastCalledWith("api_confirm", {
+    method: "layout.select",
+    params,
+    binding: BINDING,
+  });
+  expect(screen.getByRole("dialog").textContent).toContain("系统对话框");
+  expect(screen.getByRole("dialog").querySelector("button")).toBeNull();
+  await act(async () => answer(ok({ layout: "travel" })));
+  expect(await outcome).toEqual({ status: "done", data: { layout: "travel" } });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("Closing the review confirms nothing", async () => {
+  invoke.mockResolvedValueOnce(needs());
+  await click("切换");
+  await click("取消");
+  expect(await outcome).toEqual({ status: "cancelled" });
+  expect(commands()).toEqual(["api_call"]);
+});
+
+test.each([
+  [{}, "没有确认，没有做任何改动"],
+  [{ assurance: "owner", reason: "failed" }, "macOS 没有验证通过"],
+  [{ assurance: "owner", reason: "cancelled" }, "macOS 验证被取消或超时"],
+  [{ assurance: "owner", reason: "unavailable" }, "现在不能做系统验证"],
+])(
+  "A refusal %j is told apart and leaves things alone",
+  async (details, text) => {
+    invoke
+      .mockResolvedValueOnce(needs())
+      .mockResolvedValueOnce(no("confirmation_declined", details));
+    await click("切换");
+    await click("去确认");
+    expect(screen.getByRole("alertdialog").textContent).toContain(text);
+    await click("关闭");
+    expect(await outcome).toEqual({ status: "cancelled" });
+  },
+);
+
+test("Trying again asks core again instead of reusing the old binding", async () => {
+  invoke
+    .mockResolvedValueOnce(needs())
+    .mockResolvedValueOnce(no("confirmation_declined"))
+    .mockResolvedValueOnce(
+      needs({ binding: "b".repeat(64), code: "BBBB-BBBB" }),
+    )
+    .mockResolvedValueOnce(ok(null));
+  await click("切换");
+  await click("去确认");
+  await click("再试一次");
+  expect(screen.getByRole("dialog").textContent).toContain("BBBB-BBBB");
+  await click("去确认");
+  expect(invoke.mock.lastCall![1].binding).toBe("b".repeat(64));
+  expect((await outcome).status).toBe("done");
+});
+
+test.each(["confirmation_stale", "plan_changed"])(
+  "A preview that expired (%s) goes back to the page for a new one",
+  async (code) => {
+    invoke.mockResolvedValueOnce(needs()).mockResolvedValueOnce(no(code));
+    await click("切换");
+    await click("去确认");
+    expect(screen.getByRole("alertdialog").textContent).toContain(
+      "没有做任何改动",
+    );
+    await click("重新预览");
+    expect(await outcome).toEqual({ status: "stale" });
+    expect(commands()).toEqual(["api_call", "api_confirm"]);
+  },
+);
+
+test("Two confirmations in a row are both shown", async () => {
+  // The second step of `repo.join` has no code of its own.
+  invoke
+    .mockResolvedValueOnce(needs())
+    .mockResolvedValueOnce(
+      needs({ binding: "abcd1234" + "0".repeat(56), code: undefined }),
+    )
+    .mockResolvedValueOnce(ok(null));
+  await click("切换");
+  await click("去确认");
+  expect(screen.getByRole("dialog").textContent).toContain("ABCD-1234");
+  expect(screen.getByRole("dialog").getAttribute("aria-label")).toContain(
+    "第 2 步",
+  );
+  await click("去确认");
+  expect((await outcome).status).toBe("done");
+});
+
+test("What needs a typed secret is sent to the terminal", async () => {
+  invoke.mockResolvedValueOnce(
+    no("needs_local_confirmation", { method: "layout.select" }),
+  );
+  await click("切换");
+  const text = screen.getByRole("dialog").textContent!;
+  expect(text).toContain("要在终端里做");
+  expect(text).toContain("continuo layout select --layout travel --plan c0");
+  await click("知道了");
+  expect(await outcome).toEqual({ status: "elsewhere" });
+});
+
+test("Other failures belong to the page, and a second change cannot start meanwhile", async () => {
+  invoke.mockResolvedValueOnce(needs()).mockResolvedValueOnce(no("busy"));
+  await click("切换");
+  const first = outcome;
+  await click("切换");
+  expect(await outcome).toMatchObject({
+    status: "failed",
+    error: { code: "busy" },
+  });
+  await click("去确认");
+  expect(await first).toMatchObject({
+    status: "failed",
+    error: { code: "busy" },
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});

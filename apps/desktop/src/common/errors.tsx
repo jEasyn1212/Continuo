@@ -1,0 +1,199 @@
+import { desktopAvailable, ServiceError } from "../api";
+import { OPERATIONS } from "../operations";
+
+export interface ErrorText {
+  /** What happened, in one plain sentence. */
+  title: string;
+  /** What to do next. */
+  next: string;
+  /** The service's own words and code, folded away for troubleshooting. */
+  detail?: string;
+}
+
+const RELOAD = "刷新后再试。";
+/** Every code the service or a local entry point can answer (checked by `errors.test.tsx`). */
+export const ERRORS: Record<string, [title: string, next: string]> = {
+  not_connected: [
+    "还没有连上本机服务",
+    "在终端启动 Continuo Web，再打开它显示的一次性地址。用过的地址不能再用。",
+  ],
+  connection_lost: [
+    "和本机服务的连接断了",
+    "确认终端里的服务还在运行。刷新页面，先看改动有没有生效，再决定要不要重做。",
+  ],
+  service_unavailable: ["本机服务没有响应", "重新打开 Continuo 再试。"],
+  web_unauthorized: [
+    "这个网页会话已经失效",
+    "回到终端重启 Continuo Web，打开新的一次性地址。",
+  ],
+  launch_refused: [
+    "这个一次性地址不能再用",
+    "回到终端重启 Continuo Web，打开新的地址。",
+  ],
+  web_unavailable: [
+    "本机服务已经停止",
+    "重启 Continuo Web，刷新后先看改动有没有生效。",
+  ],
+  origin_denied: ["这个地址不能使用", "请打开终端里显示的本机地址。"],
+  client_required: ["这个地址不能使用", "请打开终端里显示的本机地址。"],
+  invalid_request: ["请求没有被接受", RELOAD],
+  not_supported: ["这台机器的系统还不支持这一步", "请在 Mac 上操作。"],
+  usage: ["命令写法不对", "请对照命令说明检查。"],
+
+  unknown_method: [
+    "当前版本没有这个功能",
+    "界面和本机服务的版本可能不一致，更新后再试。",
+  ],
+  not_implemented: ["这个功能尚未提供", "等后续版本，现在不用处理。"],
+  invalid_params: ["填写的内容不符合要求", "检查后再试。"],
+  input_too_large: ["内容太大了", "一次最多 1 MiB，请拆小后再试。"],
+  permission_denied: ["这个入口没有开启需要的权限", ""],
+  needs_local_confirmation: [
+    "这一步要在本机确认",
+    desktopAvailable
+      ? "请到终端里做这一步。"
+      : "请到 Continuo App 或终端里做这一步，浏览器不能代为确认。",
+  ],
+  confirmation_stale: [
+    "内容在你确认之前又变了，没有做任何改动",
+    "重新预览，核对后再确认。",
+  ],
+  confirmation_declined: ["没有确认，没有做任何改动", "需要时可以重新来一次。"],
+  blocked: [
+    "这一步现在不能做，没有做任何改动",
+    "通常是有改动在等你决定，或者有内容还没整理好。先看下面的原因。",
+  ],
+  plan_changed: [
+    "内容和刚才预览的不一样了，没有做任何改动",
+    "重新预览，核对后再继续。",
+  ],
+  external_change: [
+    "文件被其他程序改过，Continuo 没有覆盖它",
+    "先看清楚那份改动要不要留，再重新预览。",
+  ],
+  journal_pending: [
+    "上一次写入中断了，有文件要先处理",
+    "按下面列出的文件逐个核对，处理完再试。",
+  ],
+  busy: ["另一个 Continuo 操作正在进行", "等它结束后再试。"],
+  not_found: ["没有找到要看的内容", "它可能已被删除或改名，刷新后再看。"],
+  already_exists: [
+    "已经存在，没有重复创建",
+    "换一个名字或位置，或者直接使用现有的。",
+  ],
+  invalid_format_v1: ["库里有文件的格式不对", "按下面提示的位置修正后再试。"],
+  repo_mismatch: [
+    "这不是原来那个知识库",
+    "Continuo 已经停下。确认仓库没有被换掉或移动过。",
+  ],
+  out_of_scope: [
+    "这个位置不在允许的范围内",
+    "请选择主目录下的位置，不要经过指向别处的链接。",
+  ],
+  too_large: ["文件超过大小上限", "请拆小或排除这个文件。"],
+  legacy_path_refused: [
+    "这个位置放着旧版 Continuo 的数据，不能使用",
+    "请换一个位置，旧数据不会被改动。",
+  ],
+  scan_rejected: [
+    "检查发现不该进仓库的内容，已经拦下",
+    "按下面列出的文件处理，常见的是密钥、本机路径或没审过的程序。",
+  ],
+  push_rejected: ["私有仓没有接受这次推送", "先同步一次，取回对方的改动。"],
+  git_failed: ["Git 操作没有成功", "检查网络和仓库的访问权限，再试一次。"],
+  io_error: ["读写文件失败", "检查磁盘空间和文件权限，再试一次。"],
+  internal_error: [
+    "Continuo 内部出错了",
+    "没有把握时先不要重试，留下排查信息。",
+  ],
+  cancelled: ["已取消，没有提交改动", "需要时可以重新来一次。"],
+};
+
+/** Why macOS did not verify the device owner; nothing was changed. */
+const OWNER: Record<string, [title: string, next: string]> = {
+  failed: [
+    "macOS 没有验证通过，没有做任何改动",
+    "用 Touch ID 或这台 Mac 的登录密码再试一次。",
+  ],
+  cancelled: [
+    "macOS 验证被取消或超时，没有做任何改动",
+    "需要时可以重新来一次。",
+  ],
+  unavailable: [
+    "这台机器现在不能做系统验证，没有做任何改动",
+    "需要 macOS，设置了登录密码，并且在本机登录了桌面。",
+  ],
+};
+
+export function describeError(error: unknown): ErrorText {
+  if (!(error instanceof ServiceError))
+    return {
+      title: "界面出错了",
+      next: "刷新后再试。",
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  const { code, message, details, method } = error;
+  if (code === "confirmation_declined" && details.assurance === "owner") {
+    const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
+    return { title, next };
+  }
+  const [title, next] = ERRORS[code] ?? ["这一步没有完成", RELOAD];
+  if (code === "not_implemented")
+    return {
+      title: method ? `「${OPERATIONS[method]}」尚未提供` : title,
+      next,
+    };
+  if (code === "permission_denied")
+    return {
+      title,
+      next: desktopAvailable
+        ? "请更新 Continuo App。"
+        : "网页默认只能读知识库。需要更多时，重启 Continuo Web 并加上 --allow-admin（读写本机配置）、--allow-writes（保存）或 --allow-network（联网）。",
+    };
+  return { title, next, detail: detailOf(code, message, details) };
+}
+
+function detailOf(
+  code: string,
+  message: string,
+  details: Record<string, unknown>,
+): string {
+  const facts = Object.entries(details)
+    .filter(([key]) => !["owner", "what", "binding"].includes(key))
+    .map(([key, value]) =>
+      Array.isArray(value) && value.every((v) => typeof v !== "object")
+        ? `${key}:\n${value.map((v) => `  ${v}`).join("\n")}`
+        : `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`,
+    );
+  return [`${message} (${code})`, ...facts].join("\n");
+}
+
+/** The one way to show a failed call. `retry` adds a button that really does something. */
+export function ErrorNotice({
+  error,
+  retry,
+  retryLabel = "重试",
+}: {
+  error: unknown;
+  retry?: () => void;
+  retryLabel?: string;
+}) {
+  const { title, next, detail } = describeError(error);
+  return (
+    <div className="notice error" role="alert">
+      <strong>{title}</strong>
+      {next && <p>{next}</p>}
+      {detail && (
+        <details>
+          <summary>排查信息</summary>
+          <pre>{detail}</pre>
+        </details>
+      )}
+      {retry && (
+        <button type="button" onClick={retry}>
+          {retryLabel}
+        </button>
+      )}
+    </div>
+  );
+}

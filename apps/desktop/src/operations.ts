@@ -1,0 +1,128 @@
+/**
+ * Every operation of the service catalog, with the name people see. This is the only list of
+ * method names in the interface: `call` accepts nothing else, and `operations.test.ts` compares
+ * it with what the real service describes, in both directions.
+ */
+export const OPERATIONS = {
+  "system.describe": "读取可用操作",
+  "system.version": "读取版本",
+  "repo.init": "建立知识库",
+  "repo.join": "从私有仓恢复",
+  "repo.remote": "更换私有仓",
+  "library.list": "列出全部条目",
+  "library.read": "读取条目",
+  "library.write": "保存条目",
+  "library.delete": "删除条目",
+  "library.rename_id": "修改条目名",
+  "library.encrypt": "整份加密",
+  "compose.preview": "查看组合结果",
+  "vendor.update": "更新第三方技能",
+  "local.scan": "查找本机 agent",
+  "local.status": "查看本机状态",
+  "local.plan": "预览写入",
+  "local.apply": "应用到本机",
+  "local.rollback": "回滚",
+  "local.reclaim": "处理本机改动",
+  "local.takeover_preview": "预览接管",
+  "local.takeover": "接管",
+  "local.takeover_revert": "退回接管前",
+  "import.preview": "预览导入",
+  "import.commit": "导入",
+  "import.batch_preview": "预览批量导入",
+  "import.batch_commit": "批量导入",
+  "layout.list": "列出布局",
+  "layout.preview_switch": "预览切换布局",
+  "layout.select": "切换布局",
+  "layout.save_from_local": "另存为布局",
+  "sync.remove_path_backup": "删除修复备份",
+  "sync.repair": "修复同步",
+  "sync.rebuild": "从私有仓重建",
+  "sync.status": "查看同步状态",
+  "sync.check": "同步前检查",
+  "sync.run": "同步",
+  "sync.held": "列出等确认的改动",
+  "sync.decide": "决定一项改动",
+  "sync.undo_apply": "撤回自动应用",
+  "sync.unpin": "恢复跟随",
+  "sync.acknowledge": "标为已看",
+  "sync.resolve": "解决冲突",
+  "secret.list": "列出密钥",
+  "secret.set": "填写密钥",
+  "secret.forget": "移除密钥",
+  "secret.publish": "发布密钥",
+  "secret.grant": "放行密钥",
+  "device.list": "列出设备",
+  "device.setup": "设置本机钥匙",
+  "device.request": "申请加入",
+  "device.approve": "批准设备",
+  "device.confirm_recipient": "确认设备名单",
+  "device.revoke": "撤销设备",
+  "recovery.create": "创建恢复口令",
+  "merge_driver.register": "登记合并程序",
+  "adapter.list": "列出适配器",
+  "adapter.install": "安装适配器",
+  "adapter.trust": "信任适配器",
+  "migrate07.preview": "预览旧库迁移",
+  "migrate07.commit": "迁移旧库",
+} as const;
+
+export type Method = keyof typeof OPERATIONS;
+
+/** CLI commands whose flags are the parameter names (`continuo --help`). */
+const COMMANDS: Partial<Record<Method, [words: string, ...flags: string[]]>> = {
+  "repo.init": ["init", "repo", "device", "remote"],
+  "repo.join": ["join", "repo", "device", "remote"],
+  "local.apply": ["apply", "target", "plan"],
+  "local.rollback": ["rollback", "target", "receipt"],
+  "local.reclaim": ["reclaim", "target", "path", "locator", "action"],
+  "layout.select": ["layout select", "layout", "plan"],
+  "sync.run": ["sync"],
+  "sync.resolve": ["sync resolve", "entry", "choice"],
+  "sync.repair": ["sync repair", "action"],
+  "sync.remove_path_backup": ["sync remove-path-backup", "commit"],
+  "sync.unpin": ["unpin", "item"],
+  "sync.acknowledge": ["acknowledge", "kind"],
+  "sync.decide": ["decide", "item", "decision", "plan"],
+  "sync.undo_apply": ["undo", "record"],
+  "device.setup": ["device setup", "backend"],
+};
+
+/** One value as a single word for zsh or bash. */
+export const shellQuote = (value: string) =>
+  /^[\w@%+=:,./-]+$/.test(value)
+    ? value
+    : `'${value.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The same operation as a line to paste into zsh or bash, where it can be confirmed; `null`
+ * when a value holds control or invisible characters, which nobody should paste.
+ */
+export function terminalCommand(
+  method: Method,
+  params: Record<string, unknown>,
+): string | null {
+  const values = JSON.stringify(params, (_, value) =>
+    typeof value === "string" && /[\p{Cc}\p{Cf}]/u.test(value) ? null : value,
+  );
+  if (values !== JSON.stringify(params)) return null;
+  const [words, ...flags] = COMMANDS[method] ?? [];
+  const entries = Object.entries(params);
+  if (
+    words &&
+    entries.every(
+      ([key, value]) =>
+        flags.includes(key) &&
+        typeof value === "string" &&
+        !value.startsWith("--"),
+    )
+  )
+    return ["continuo", words]
+      .concat(
+        entries.map(([key, value]) => `--${key} ${shellQuote(String(value))}`),
+      )
+      .join(" ");
+  // A file, not `-`: stdin has to stay the terminal, or the CLI cannot ask.
+  return entries.length
+    ? `continuo call ${method} --input <(printf %s ${shellQuote(JSON.stringify(params))})`
+    : `continuo call ${method}`;
+}

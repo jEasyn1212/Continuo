@@ -1,0 +1,26 @@
+import { createContext, useContext } from "react";
+import type { SyncStatus } from "./saveStates";
+
+export type PageId = "library" | "machine" | "sync";
+export type EntryId = "import" | "restore";
+
+export interface Shell {
+  /**
+   * `sync.status` as last read. `null` while the library cannot be read (`syncError` says why);
+   * a page is only shown once a library exists.
+   */
+  sync: SyncStatus | null;
+  syncError: unknown;
+  /** Read it again after a change; also reloads the agents and layouts. */
+  refresh: () => void;
+  refreshing: boolean;
+  /** Both ask about unsaved drafts first. */
+  openPage: (page: PageId) => void;
+  openEntry: (entry: EntryId) => void;
+}
+export const ShellContext = createContext<Shell | null>(null);
+export function useShell(): Shell {
+  const shell = useContext(ShellContext);
+  if (!shell) throw new Error("Shell is missing");
+  return shell;
+}

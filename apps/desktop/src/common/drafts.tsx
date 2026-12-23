@@ -1,0 +1,113 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Modal } from "./Modal";
+
+interface Drafts {
+  set: (id: string, label: string | null) => void;
+  leave: () => Promise<boolean>;
+}
+const DraftContext = createContext<Drafts | null>(null);
+
+function useDrafts() {
+  const drafts = useContext(DraftContext);
+  if (!drafts) throw new Error("DraftGuard is missing");
+  return drafts;
+}
+
+/** Holds every unsaved draft on screen and asks before one is left behind. Part of the shell. */
+export function DraftGuard({ children }: { children: ReactNode }) {
+  const drafts = useRef(new Map<string, string>());
+  const [asking, setAsking] = useState<string[] | null>(null);
+  const answer = useRef<((leave: boolean) => void) | null>(null);
+
+  useEffect(() => {
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (!drafts.current.size) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", beforeUnload);
+      answer.current?.(false);
+    };
+  }, []);
+
+  const value = useMemo<Drafts>(
+    () => ({
+      set(id, label) {
+        if (label === null) drafts.current.delete(id);
+        else drafts.current.set(id, label);
+      },
+      leave() {
+        if (!drafts.current.size) return Promise.resolve(true);
+        if (answer.current) return Promise.resolve(false);
+        setAsking([...drafts.current.values()]);
+        return new Promise((resolve) => (answer.current = resolve));
+      },
+    }),
+    [],
+  );
+  function finish(leave: boolean) {
+    setAsking(null);
+    answer.current?.(leave);
+    answer.current = null;
+  }
+  return (
+    <DraftContext.Provider value={value}>
+      {children}
+      {asking && (
+        <Modal
+          title="放弃没保存的修改？"
+          role="alertdialog"
+          onCancel={() => finish(false)}
+          actions={
+            <>
+              <button
+                type="button"
+                data-autofocus
+                onClick={() => finish(false)}
+              >
+                继续编辑
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={() => finish(true)}
+              >
+                放弃修改
+              </button>
+            </>
+          }
+        >
+          <p>离开后，{asking.join("、")}里没保存的内容会丢失。</p>
+        </Modal>
+      )}
+    </DraftContext.Provider>
+  );
+}
+
+/** Register an editor's unsaved state. `label` names it in the question, e.g. 「护栏」. */
+export function useDraft(dirty: boolean, label: string) {
+  const { set } = useDrafts();
+  const id = useId();
+  useEffect(() => {
+    set(id, dirty ? label : null);
+    return () => set(id, null);
+  }, [set, id, dirty, label]);
+}
+
+/** Call before showing something else in place of an editor: `if (await leave()) select(id)`. */
+export function useLeave(): () => Promise<boolean> {
+  const { leave } = useDrafts();
+  return useCallback(() => leave(), [leave]);
+}
