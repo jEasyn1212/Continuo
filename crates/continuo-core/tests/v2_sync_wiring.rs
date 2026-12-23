@@ -16,6 +16,7 @@ use continuo_core::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -614,6 +615,87 @@ fn scheduled_receive_undo_pin_notices_and_rollback_refusal() {
     assert_eq!(b.timed().unwrap_err().code, "push_rejected");
     assert_eq!(b.head(), next);
     assert!(b.instructions().contains("ink"));
+}
+
+/// A round is listed and previewed as the apply record it is, also when undoing it needs a copy
+/// of the earlier skill this machine never kept: the preview reads it from the approved commit
+/// instead of writing one, and hands over the binding `local.rollback` then runs.
+#[test]
+fn a_round_is_previewed_without_writing_the_copy_its_undo_needs() {
+    fn tree(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                tree(&path, out);
+                out.insert(path, Vec::new());
+            } else if meta.is_symlink() {
+                let to = fs::read_link(&path).unwrap();
+                out.insert(path, to.into_os_string().into_encoded_bytes());
+            } else {
+                out.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    let (a, b) = Device::sync_pair();
+    let first = "---\nname: fold\ndescription: Folds paper.\n---\n\nFold once.\n";
+    let second = format!("{first}Then unfold.\n");
+    a.reviewed("skills/fold/SKILL.md", first);
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nskills = [\"fold\"]\n",
+    );
+    a.timed().unwrap();
+    b.timed().unwrap();
+    let link = b.home.join(".claude/skills/fold");
+    for held in b.call("sync.held", json!({})).unwrap()["held"]
+        .as_array()
+        .unwrap()
+    {
+        b.call(
+            "sync.decide",
+            json!({"item": held["item"], "decision": "accept"}),
+        )
+        .unwrap();
+    }
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), first);
+    a.reviewed("skills/fold/SKILL.md", &second);
+    a.timed().unwrap();
+    let got = b.timed().unwrap();
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), second);
+
+    let listed = b.call("local.receipts", json!({})).unwrap();
+    let row = &listed["receipts"][0];
+    assert_eq!(row["kind"], "round", "{listed}");
+    assert_eq!(row["latest"], true, "{listed}");
+    assert_eq!(row["record"], got["apply"]["record"], "{listed}");
+    let mut before = BTreeMap::new();
+    tree(&b.home, &mut before);
+    assert!(!before.keys().any(|p| p.ends_with("out/held/skills-fold")));
+    let preview = b.call("local.rollback_preview", json!({})).unwrap();
+    let mut after = BTreeMap::new();
+    tree(&b.home, &mut after);
+    assert_eq!(after, before, "a preview writes nothing");
+    assert_eq!(preview["receipt"], row["id"]);
+    assert_eq!(preview["record"], row["record"]);
+    let file = preview["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with("/skills/fold"))
+        .unwrap_or_else(|| panic!("{preview}"));
+    assert_eq!(file["change"], "modify", "{preview}");
+    let e = b
+        .call("local.rollback", json!({"plan": "0".repeat(64)}))
+        .unwrap_err();
+    assert_eq!(e.code, "plan_changed");
+    let undone = b
+        .call("local.rollback", json!({"plan": preview["binding"]}))
+        .unwrap();
+    assert_eq!(undone["method"], "sync.undo_apply", "{undone}");
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), first);
+    let left = b.call("local.receipts", json!({})).unwrap();
+    assert!(!left.to_string().contains(row["id"].as_str().unwrap()));
 }
 
 #[test]
@@ -1709,8 +1791,21 @@ fn a_held_back_worktree_freezes_only_the_waiting_entries() {
         "{plan}"
     );
     assert_eq!(b.call("local.apply", json!({})).unwrap()["writes"], 0);
-    let refused = b.call("layout.list", json!({})).unwrap_err();
+    // Reading the layouts keeps working, from the version this machine approved; whatever
+    // would write from them does not.
+    let layouts = b.call("layout.list", json!({})).unwrap();
+    assert_eq!(layouts["layouts"][0]["id"], "default", "{layouts}");
+    assert_eq!(
+        layouts["held_back"]["items"],
+        json!(["claude-code:mcp:desk"]),
+        "{layouts}"
+    );
+    let refused = b
+        .call("layout.preview_switch", json!({"layout": "default"}))
+        .unwrap_err();
     assert_eq!(refused.code, "blocked");
+    let select = json!({"layout": "default", "plan": "0".repeat(64)});
+    assert_eq!(b.call("layout.select", select).unwrap_err().code, "blocked");
     assert!(!refused.message.contains("import"), "{refused}");
     let details = refused.details.unwrap();
     assert_eq!(details["items"], json!(["claude-code:mcp:desk"]));
@@ -1736,7 +1831,8 @@ fn a_held_back_worktree_freezes_only_the_waiting_entries() {
     assert_eq!(b.s.worktree_head(&b.root()).unwrap(), Some(commit));
     assert!(b.instructions().contains("brush"));
     b.quiet();
-    b.call("layout.list", json!({})).unwrap();
+    let layouts = b.call("layout.list", json!({})).unwrap();
+    assert!(layouts.get("held_back").is_none(), "{layouts}");
 }
 
 /// Review B N3: the round a reclaim runs moves the reclaimed entry without recording it as an

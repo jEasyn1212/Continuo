@@ -78,6 +78,8 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: native_ops::apply_prepare,
             commit: native_ops::apply_commit,
         },
+        "local.receipts" => Handler::Read(native_ops::receipts),
+        "local.rollback_preview" => Handler::Read(native_ops::rollback_preview),
         "local.rollback" => Handler::Mutate {
             prepare: native_ops::rollback_prepare,
             commit: native_ops::rollback_commit,
@@ -113,6 +115,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             commit: library_ops::select_commit,
         },
         "local.status" => Handler::Read(drift_ops::status),
+        "local.reclaim_preview" => Handler::Read(drift_ops::reclaim_preview),
         "local.reclaim" => Handler::Mutate {
             prepare: drift_ops::reclaim_prepare,
             commit: drift_ops::reclaim_commit,
@@ -122,6 +125,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: takeover_ops::takeover_prepare,
             commit: takeover_ops::takeover_commit,
         },
+        "local.takeover_revert_preview" => Handler::Read(takeover_ops::revert_preview),
         "local.takeover_revert" => Handler::Mutate {
             prepare: takeover_ops::revert_prepare,
             commit: takeover_ops::revert_commit,
@@ -135,8 +139,8 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
 
 /// Run `call` with the trusted adapter host C3 resolves secret destinations with: the built-in
 /// adapters and the version probed for every target of the approved layout on this machine.
-/// Operations that read grants get it: `secret.grant`, `local.rollback`
-/// (`grants::rollback_plan`) and every C4 round (`sync.run`, `sync.decide`, `sync.undo_apply`
+/// Operations that read grants get it: `secret.grant`, `local.rollback` and the reads that show
+/// what it would do (`grants::rollback_plan`) and every C4 round (`sync.run`, `sync.decide`, `sync.undo_apply`
 /// ask `grants::inspect` before a connection with a credential moves). The host never comes
 /// from request parameters or the synced repository.
 ///
@@ -152,6 +156,8 @@ pub(super) fn with_grant_host<T>(
     if !matches!(
         method,
         "secret.grant"
+            | "local.receipts"
+            | "local.rollback_preview"
             | "local.rollback"
             | "sync.run"
             | "sync.resolve"

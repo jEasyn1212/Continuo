@@ -152,15 +152,22 @@ fn the_double_is_gated_and_release_builds_refuse_it() {
 fn every_grade_row_is_checked_by_a_real_call() {
     let mut checked = std::collections::BTreeSet::new();
     let dir = root().join("crates/continuo-core/tests");
-    for entry in fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
+    let list = |dir: PathBuf| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    // Test files, and the modules some of them keep in a directory of their own.
+    let files = list(dir).flat_map(|path| match path.is_dir() {
+        true => list(path).collect(),
+        false => vec![path],
+    });
+    for path in files {
         // This file names the call too, in the loop below.
         if path.extension().is_none_or(|e| e != "rs") || path.ends_with("v2_owner_guard.rs") {
             continue;
         }
         let text = fs::read_to_string(&path).unwrap();
         for call in text.split("grades::check(").skip(1) {
-            let literal = call.trim_start().strip_prefix('"').unwrap();
+            let Some(literal) = call.trim_start().strip_prefix('"') else {
+                panic!("{}: name the row literally", path.display());
+            };
             checked.insert(literal[..literal.find('"').unwrap()].to_owned());
         }
     }
@@ -170,6 +177,10 @@ fn every_grade_row_is_checked_by_a_real_call() {
     for required in [
         "secret.grant",
         "local.takeover_revert",
+        "local.takeover_revert keep",
+        "local.apply mcp and script",
+        "local.rollback script",
+        "local.rollback remove",
         "sync.decide accept script",
         "sync.decide defer",
         "sync.decide revoke",

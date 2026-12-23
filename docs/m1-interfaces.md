@@ -598,7 +598,7 @@ sequenceDiagram
 | 第二批审查 B L4 | `reclaim` 确认框和 `local.plan` 的效果带出整个目标的全部效果，并按落点重复 | 已落实（§12.9，随 M4） |
 | 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | C1（审查 A 的 L5 是 `sync.resolve` 的 `others` 校验，已在 `m1-review-a-fixes` 修，和这一条无关） |
 | 第二批审查 B L6 | Claude Code 不探测版本（清单 `>=1.0,<3.0`，没开 `require_version`），未知版本照样写；Hermes、Codex 已按「未知版本只读」 | B3/C5：补探测，或在 M1 写明例外 |
-| 第二批审查 B L7 | 接管后有外部改动时，`local.takeover_revert` 在预览阶段就返回 `external_change`，不记「退回未完成」，也没有引导；写入中途遇外改只靠 `v2_c5` 的故障钩子测 | C5 |
+| 第二批审查 B L7 | 接管后有外部改动时，`local.takeover_revert` 在预览阶段就返回 `external_change`，不记「退回未完成」，也没有引导；写入中途遇外改只靠 `v2_c5` 的故障钩子测 | 已落实（§12.14）：`local.takeover_revert_preview` 分类列出，`keep` 可以保留不一致的文件，「退回未完成」可以重试。写入中途遇外改仍只用故障钩子测 |
 | 第二批审查 B L8 | `MergeDriver::resolve`（`effective/exec.rs`）在命令不含 `${skill_dir:}` 时只核对程序本身（如 `/bin/sh`），不核对脚本参数 | C1、C4 |
 | 第二批审查 B L9 | 桌面端还带着 0.7 的视图（`ExecutionHosts`、`SessionWorkspace`、`TaskWorkspace`、`VirtualWorkspace` 等），与「不做 harness」冲突 | 已落实（D2a，§12.13）：旧视图和只为它们服务的代码（含 `api.ts` 的 `connectionControl`）全部删除 |
 | 审查 B 复核 M3 F1–F4、F6、F7 第一点 | 确认文本原样输出 agent 可写的名字（F1）；`Proof` 自发自收（F2）；分级只靠全局放行的替身测（F3）；放宽私有文件权限只算 Presence（F4）；带替身的二进制认不出来（F6）；系统框看不到为什么要机主（F7 第一点） | 已落实（§12.12） |
@@ -621,7 +621,7 @@ sequenceDiagram
 1. **`first_party/claude-code/` 做成数据目录**（清单 + 样例），由 `first_party/mod.rs` 编进来。Rust 模块名不能带连字符，这样 A2 也不用碰 `mod.rs`。
 2. **A0 动了一点 `format_v1/`**：加了 `pub fn is_id` 和 `pub const GITATTRIBUTES`（原来是函数里的局部常量，行为不变）。A1 和 A5 都要用它们，提前放出来，A5 就不必改 A1 的目录。
 3. **`Plan → Changeset` 的物化由 A0 做**（`V/adapter/transforms/mod.rs`），并负责片段记录和效果补算。A2 只写 `marked.rs`，A3 只认节点，两包不互相依赖。
-4. **目录是 51 个操作**：终稿约 45 个，加了 `system.describe`、`system.version`、`repo.init`、`repo.join`（CLI 的 `init / join`）、计划接口表里的 `library.encrypt`，以及接管拆出的 `local.takeover_preview`、`local.takeover_revert`。
+4. **目录是 51 个操作**：终稿约 45 个，加了 `system.describe`、`system.version`、`repo.init`、`repo.join`（CLI 的 `init / join`）、计划接口表里的 `library.encrypt`，以及接管拆出的 `local.takeover_preview`、`local.takeover_revert`。后来又加了同步修复、`sync.held` 等，以及 §12.14 的四个预览；准确数字看 `system.describe`。
 5. **工作区清单没改**：第一批不需要新依赖，`src/bin/continuo-v2.rs` 会被 Cargo 自动识别。`redact` 规则手写，没有引入正则库。
 6. **A0 退出项 ⑧ 只做到接口层**：密钥只以 `SecretHandle` 出现、参数里不能带密钥值和确认、`secret.set` 必须本机确认；「换地址后未重批不流向新地址」的实际校验是 C3。
 7. **A4 的签名改成 `ImportRequest` 结构**：生成首个布局需要用户主目录和布局 ID，原计划的接口没有；本轮又加了 `parent`。
@@ -1036,11 +1036,11 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   |---|---|---|
   | `local.takeover_preview` | 读 | 单页预览：落点、资源、链接、所有权、旧入口、合并驱动、手动步骤，以及要确认的 `plan`；被挡住时列出 `blockers` |
   | `local.takeover` | 变更，`Always` | prepare 重新预览，要求 `ready`，并要求 `plan` 等于预览的绑定摘要，否则返回 `plan_changed`。确认后 commit 调 `execute`，C5 在锁内再核一遍证明 |
-  | `local.takeover_revert` | 变更，`Always` | prepare 调 `preview_revert(batch)`。接管后有外部改动时返回 `external_change` 并列出路径，什么都不覆盖。确认后 commit 调 `revert` |
+  | `local.takeover_revert` | 变更，`Always` | prepare 调 `preview_revert(batch, keep)`。接管后有外部改动时返回 `external_change` 并列出路径，什么都不覆盖；`keep`、`plan` 和重试见 §12.14。确认后 commit 调 `revert` |
 
   MCP、Web、后台和批处理 CLI 只会得到 `needs_local_confirmation`。CLI 走 `continuo call local.takeover_preview` 等命令。
 - **恢复**：服务的锁内恢复（`service::recover`）在跑写入器恢复之前先看 `state/takeover/state.json`。有未完成的接管或退回日志时，交给 `Takeover::recover`：它自己调写入器恢复和 C4 的切换恢复，再处理旧入口。没有这类日志时不调用它，所以写入器原有的恢复报告不会丢。
-- **写回检测**：`sync.run`（C4 轮次之前）和 `local.status` 在有活跃接管批次时调 `detect_writeback`，结果放在 `takeover` 字段。检测到旧标记会报警，并暂停受影响的落点（C4 的 `Status.paused`）。
+- **写回检测**：`sync.run`（C4 轮次之前）在有活跃接管批次时调 `detect_writeback` 并记录，结果放在 `takeover` 字段；`local.status` 只看不记（§12.14）。检测到旧标记会报警，并把受影响的落点列入 `paused_targets`，同时写 C4 的 `Status.paused`。
 - **其他改动**：
   - `LocalPaths::takeover_state()` 返回 `state/takeover`，`store::root` 改用它。
   - 第一方注册表在 D1 已经内置 `codex`，`v2_c5` 不再另外 `register_verified`。C5 测试里的 `ResolvedOnDemand` 补上 D1 加的 `paths`。
@@ -1090,8 +1090,8 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - `local.status`、`local.reclaim`：冻结时按生效清单的落点判断（`Ledger::rendered`：来源按上轮实际服务的路径，`${skill_dir}` 展开到已核实的副本），和 C4 判断手改用的是同一份。工作树照旧按它被留住的那个提交核对，有未审的改动仍然 `blocked`。`local.status` 另外返回 `held_back.items`，列出等待决定的条目。`local.reclaim` 收回提交以 `main` 为父，再跑一轮 C4，工作树仍留在原处。
   - 被冻结或被撤销的条目本身不能 reclaim，提示先 `sync.held` / `sync.decide`（冻结与否都这样）。
   - `local.plan`、`local.apply`：冻结时按该目标在生效清单里的落点渲染。等待中的条目保持批准版本，和 C4 一致，所以有等待条目的目标也能出计划。`manual_steps` 说明当前渲染的是本机批准的版本。应用不改生效清单，也不移动 `checkout`。生效清单里还没有的落点（新目标，或布局改了），返回和下一条相同的提示。
-  - 其余要求工作树在 `main` 的操作（`layout.*`、`compose`、`import.*`、接管等）：冻结时 `reviewed_head` 返回 `blocked`，提示「有改动等本机决定，先决定」，附 `items` 和 `next: sync.held / sync.decide`，不再提示「再导入一次」。冻结时，C3 的 `grants::Host` 取各落点探测到的版本，改从生效清单的落点读。
-  - 用例：`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。B 批准一个间接加载的连接后，A 改库内代码并改一条笔记。B 的工作树被留住，连接等待决定，笔记新文字已生效。此时 `local.status` 全部干净并列出等待项；`local.plan` 全部 unchanged，`local.apply` 零写入；`layout.list` 给出先决定的提示。手改笔记后 reclaim 成功，工作树仍留在原处；`sync.decide` 之后工作树跟到 reclaim 的提交，收回的文字还在。
+  - 其余要求工作树在 `main` 的操作（`layout.preview_switch`、`layout.select`、`compose`、`import.*`、接管等；`layout.list` 后来改成照常可读，§12.14）：冻结时 `reviewed_head` 返回 `blocked`，提示「有改动等本机决定，先决定」，附 `items` 和 `next: sync.held / sync.decide`，不再提示「再导入一次」。冻结时，C3 的 `grants::Host` 取各落点探测到的版本，改从生效清单的落点读。
+  - 用例：`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。B 批准一个间接加载的连接后，A 改库内代码并改一条笔记。B 的工作树被留住，连接等待决定，笔记新文字已生效。此时 `local.status` 全部干净并列出等待项；`local.plan` 全部 unchanged，`local.apply` 零写入；`layout.preview_switch` 给出先决定的提示，`layout.list` 照常可读。手改笔记后 reclaim 成功，工作树仍留在原处；`sync.decide` 之后工作树跟到 reclaim 的提交，收回的文字还在。
 - **N3 撤销不收回 reclaim 的文字**（低）：
   - C4 的 `hand_edits` 额外返回一组条目：它们在原生文件里的所有区域，要么已收敛到候选渲染，要么本来就干净。也就是说，文字是人自己写进去的，这一轮什么都没写。
   - 这些条目照常在生效清单里前进，但不进这一轮的应用记录。只有这些条目移动时，这一轮没有记录，也没有通知，`sync.undo_apply` 和 `local.rollback` 都不会把它们退回去。同一来源在别的目标或别的设备上照常记录，照常可以撤销。
@@ -1154,7 +1154,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 用例：`display.rs` 单测；`v2_owner::a_hostile_server_name_reaches_every_confirmation_surface_escaped` 把报告里的恶意 MCP 名写进临时 HOME 的 `.claude.json`，走真实的 `import.batch_preview` 和 `import.batch_commit`，检查请求的每一行和系统框文字都不含原始控制字符，名字以转义形式出现；CLI `terminal::tests::a_hostile_name_reaches_the_terminal_only_escaped` 和 Tauri `a_hostile_server_name_reaches_the_dialog_only_escaped` 用 `authorize` 造出的请求检查终端文字、对话框标题和正文、系统框文字，没有哪一行以「确认 repo.init」开头。
 - **F2**：删掉 `Proof::issue/redeem` 和进程内的随机数表。一次性的真实来源写进 `owner.rs` 模块注释和 §12.11：每次 `authorize` 重新验证这一个请求；`Confirmation` 不再 `Clone`，被这一次 `commit` 消耗。
 - **F3 操作 × 档位表**（`tests/grades/mod.rs`）：
-  - 表里每行是一个操作（同一操作多种情况分行），列出这次调用依次问到的每道确认和它的档位：`repo.init`（带远端）、`repo.join` 两道（Owner、Presence）、`device.setup`、`recovery.create`、`device.request`、`device.approve`、`device.confirm_recipient`、`device.revoke`、`secret.set`、`secret.publish`、`secret.forget`、`secret.grant`、`library.encrypt`、`import.batch_commit`（MCP）、`local.takeover`、`local.takeover_revert`、`sync.decide` 接受脚本（Owner）、暂缓和撤回（Presence）、`local.reclaim` 还原 MCP（Owner）、还原文字和 `unmanage`（Presence）、`layout.select`（Presence）。和复核报告实测的档位一致。
+  - 表里每行是一个操作（同一操作多种情况分行），列出这次调用依次问到的每道确认和它的档位：`repo.init`（带远端）、`repo.join` 两道（Owner、Presence）、`device.setup`、`recovery.create`、`device.request`、`device.approve`、`device.confirm_recipient`、`device.revoke`、`secret.set`、`secret.publish`、`secret.forget`、`secret.grant`、`library.encrypt`、`import.batch_commit`（MCP）、`local.takeover`、`local.takeover_revert`（带不带 `keep` 都是 Owner）、`local.apply`（含脚本和 MCP 是 Owner，纯文字不问）、`local.rollback`（写回脚本是 Owner，只删除是 Presence，纯文字不问）、`sync.decide` 接受脚本（Owner）、暂缓和撤回（Presence）、`local.reclaim` 还原 MCP（Owner）、还原文字和 `unmanage`（Presence）、`layout.select`（Presence）。和复核报告实测的档位一致。
   - `grades::check` 包住测试里一次真实的 `Service::call`，核对确认的顺序和档位，并核对 macOS 系统框恰好每道 Owner 一次、写着那个操作。所在用例：`v2_sync_wiring`、`v2_c2`、`v2_c4_wiring`（新增 `resolving_a_hand_edited_connection_is_graded_by_what_it_does`；撤回用例先暂缓再撤回）、`v2_d1`。`v2_owner_guard::every_grade_row_is_checked_by_a_real_call` 要求表里每行都有调用。
   - 替身去掉了全局的 `set_default`。测试的确认者批准时调 `owner::testing::approve`（或用 `OwnerPresent` 包一层），只给这一个 Owner 请求排一次「通过」；Presence 请求什么都不排。档位低了，调用会因替身「不可用」失败；档位高了，表会多出一次系统框。`v2_owner_guard` 检查替身里没有 `set_default`、原子量这类全局开关。派生的 CLI 测试进程仍只读 `CONTINUO_TEST_OWNER_AUTH`。
 - **F4**：`derive_effects` 在放宽权限时，如果原文件只有属主能读（组和他人位全为 0，如 0600），除 `visibility_expansion` 外再报一条 `secret_destination`（Owner）：agent 的令牌和认证就放在这种文件里。其余放宽（如 0640 → 0644）仍只是 `visibility_expansion`（Presence）。用例 `v2_contract::host_derives_effects_from_the_final_diff`。
@@ -1259,3 +1259,96 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 **测试**
 
 `App.test.tsx` 用真实 Web 桥接、真实 CLI 和临时 HOME 跑：没有库、三页、浏览器不能确认、只读网页、用过的启动地址。`common/` 里的测试覆盖草稿保护、陈旧请求、App 确认的取消、过期、验证失败和不可用（只替换 Tauri 的 `invoke`）、错误文案覆盖全部错误码、四种状态。先跑 `cargo build -p continuo-cli --locked`；跑过 `cargo test` 后要重新构建，否则网页测试会发现二进制带替身。
+
+### 12.14 本机应用页的后端：回滚预览、手改差异、整批退回
+
+页面 worker 只看这一节就能接。新增四个只读操作，都要管理读权限（RA）：MCP 默认的只读权限看不到，也调不到。它们不留下任何写入（用例逐字节比对整个 HOME；接管预览用的隔离导出在 Continuo 自己的目录里，用完即删），不恢复中断的事务；有没做完的事务时返回 `journal_pending`，任意一次改动或 `sync.run` 会先恢复它。
+
+**共同约定**
+
+- **先预览，再执行**：预览返回的摘要原样作为 `plan` 传回，内容、落点、参数有任何变化都返回 `plan_changed`，什么都不写。`plan` 都是可选的，不传就按执行时的真实状态确认，和以前一样。确认规则没有放宽：效果和档位由真实计划决定，`plan`、`keep` 不影响档位。
+- **`FileSummary`**：`{path, locator?, change: create|modify|remove|unchanged, before, after, diff?, truncated?}`。`before`、`after` 是摘要。
+- **`diff`**：文字文件是统一 diff；JSON、TOML、YAML 只列变了的键名，一行一个，`+` 新增、`-` 删除、`~` 改动，例如 `~ /mcpServers/press`，不带任何值。链接、目录、二进制没有 `diff`，看 `change`。
+- 所有 diff 出自同一处（`v2::diff::Differ::show`）：两边先遮掉凭据再逐行比较；主目录写成 `~`，其他本机路径写成 `[local path]`；两边只差被遮掉的内容时，diff 只写一行 `\ Only screened content … differs`。
+- **大小上限**：单个文件 64 KiB，一次返回合计 512 KiB，按行截断。`truncated: true` 表示截断了，或太大没有生成 diff。
+
+**回滚**
+
+| 操作 | 参数 | 返回 |
+|---|---|---|
+| `local.receipts` | `target?` | `{receipts: [{id, kind, targets, files: [{path, change}], latest, at?, record?, batch?}]}`，新的在前 |
+| `local.rollback_preview` | `target?`、`receipt?` | `{receipt, binding, effects, files, record?}` |
+| `local.rollback` | 另加 `plan?` | 不变 |
+
+- 只列**现在**还能退的：文件之后又变过（手改，或被后来的应用覆盖）、已经退过、轮次里的条目后来手改过，都不列。所以人把手改还原以后，那一行会重新出现。
+- `kind`：`apply` 是一次 `local.apply` 或处理手改时的写入；`round` 是一次同步应用，`record` 是它的应用记录，回滚它等于 `sync.undo_apply`；`takeover` 是接管批次，另有 `batch`，**不能**用 `local.rollback` 退，要用 `local.takeover_revert {batch}`。
+- `latest: true` 的那条就是不传 `receipt` 时 `local.rollback` 会选的。最多一条，接管批次永远不是。
+- `at` 是 1970 年起的秒数，只用来显示。`apply` 取回执文件的写入时间，拷贝过状态目录就不准。
+- 预览返回 `external_change`：文件在那之后被改过，不会覆盖。`not_found`：没有可退的。
+
+**手改**
+
+| 操作 | 参数 | 返回 |
+|---|---|---|
+| `local.reclaim_preview` | `target`、`path`、`locator?`、`action` | `{binding, effects, other_targets, native: [FileSummary], source: [{path, diff, truncated?}], edit: {diff, truncated?}}` |
+| `local.reclaim` | 另加 `plan?` | 不变 |
+
+- `edit` 是这一处从 Continuo 上次写入到现在的变化，只含受管部分，块外的文字不出现。没有留存上次内容时（链接、目录）`diff` 是 `null`。
+- `native` 是原生文件会怎么变：`restore` 有 diff；`reclaim` 和 `unmanage` 不改文件，`change` 是 `unchanged`。
+- `source` 是知识库文件会怎么变，`path` 是仓内路径；只有 `reclaim` 有。`other_targets` 是用到同一份来源的其他落点，收回后它们按同步规则更新。
+- 不同 `action` 的 `binding` 不同，不能混用。这个动作现在做不了时返回 `blocked`，和 `local.reclaim` 一样。
+
+**接管和整批退回**
+
+`local.status.takeover`：这台机器接管过（包括失败或已退回的）就返回，否则没有这个字段。
+
+```ts
+{
+  alerts: { batch_id, path, targets, marker, observed_digest, detected_at }[],
+  paused_targets: string[],
+  active: { batch_id, layout, targets, created_at, backup_path } | null,
+  revert_incomplete: { batch_id, reason, paths, recorded_at } | null,
+}
+```
+
+| 操作 | 参数 | 返回 |
+|---|---|---|
+| `local.takeover_preview` | 无 | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root` |
+| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, legacy_entries_to_restore}` |
+| `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths` |
+
+- 批次里每个文件按现在的内容分三类：
+  - `restore_paths`：还是接管后的样子，或者接管后只由 Continuo 自己写过（同步轮次、`local.apply` 改写的，按回执逐次对得上），这次恢复；接管后 Continuo 新装的文件也在这里，会撤掉；
+  - `already_restored`：已经是接管前的样子，不再写；
+  - `external_conflicts`：两者都不是，**不会覆盖**。
+- 有不一致的文件时 `ready` 是 `false`，`plan` 为空，执行返回 `external_change` 和 `paths`。两种办法：把文件改回接管前或接管后的内容；或者把它的路径放进 `keep`，保留现状，其余照常恢复。
+- `keep` 只收 `external_conflicts` 里列出的路径（可以写 `~/…`），多一个都返回 `invalid_params`，`details.allowed` 是可选的那些。`keep` 计入摘要：带 `keep` 重新预览一次，拿到新的 `plan` 再执行。
+- `kept` 除了 `keep` 里的文件，还包括因为里面有东西而删不掉的目录。
+- `external_conflicts` 也会列出：内容变了的合并驱动程序或配置；接管建的目录里后来多出的文件；接管后 Continuo 写过、之后又被别人改过或已经放手的文件。
+- **`退回未完成`**（`revert_incomplete` 不为空）可以重试，用的是同样两个操作和同一个 `batch`。没退完之前，新的接管会被挡住。成功后标记、报警和暂停一起清掉。
+- 中途失败会把这一次写的全部复原，返回 `external_change` 或 `io`，`details.rolled_back: true`；原来有标记的，标记保留。只有连复原也遇到外部改动时，才会新记一次 `退回未完成`。永久备份从不删除。
+- 整批退回一直是高风险，要 macOS 验证机主，有没有 `keep` 都一样。
+
+**旧工具写回的报警**
+
+- 一条报警对应「批次 + 路径 + 标记」，只记一次，`detected_at` 和 `observed_digest` 是第一次发现时的。标记没了，报警和它引起的暂停随之解除。以前版本重复追加的记录，下次同步时合并。
+- `local.status` 只看不记；写进 `state.json` 的只有 `sync.run`。以前每读一次状态就追加一批，已改。
+- `paused_targets` 只是提示：C4 轮次和 `local.apply` 目前都不读它。应用不会覆盖被旧工具改过的受管内容，靠的是「手改阻断」，不是这个名单。
+
+**冻结时的布局**
+
+有改动等本机决定、工作树停在旧提交时（§12.10 N2），`layout.list` 照常返回，内容是本机批准的那个版本，另有 `held_back: {items, next}`。`layout.preview_switch` 和 `layout.select` 照旧返回 `blocked`。
+
+**限制**
+
+- 接管失败、写入器日志又停在 `blocked`（写到一半时文件被改成了第三种内容）时，服务先返回 `journal_pending`，还走不到 `keep`。把那个文件改回接管前或接管后的内容，写入器恢复后再重试。
+- 退回后，被 `keep` 的文件不再归 Continuo 管。以后再接管或应用到同一处，照常先预览。
+- 接管后推送过的导入提交不撤回，知识库内容不变。
+- 写文件时顺带建的上级目录（如原来没有的 `~/.claude/skills`）没有记录，退回后留下空目录。
+- 回滚的档位照旧只看字节级的真实效果（§9 第 10 条）：还原脚本、链接要机主验证，删除要本人确认；把一个连接改回**上一个批准过的值**目前不单独确认。
+
+**副本安装的技能**
+
+`local.apply` 单独应用一个落点时，副本安装的技能以前只建了空目录，文件没有写进去（同步轮次和接管没有这个问题）。现在逐文件写入，并和轮次、接管一样，把来源记成 `out/held` 里批准的副本，之后的轮次能正常更新它。旧版本留下的空目录，再应用一次就补齐。
+
+**用例**：`v2_c4_wiring` 的 `local_ops`（服务层）、`v2_sync_wiring::a_round_is_previewed_without_writing_the_copy_its_undo_needs`（两台设备的轮次）、`v2_c5` 的 `c5_revert`（故障、进程被杀、重试）、`v2::diff` 单测、`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。

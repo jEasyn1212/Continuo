@@ -18,17 +18,17 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
-            transforms,
+            planner, transforms,
         },
         contract::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
             digest_json,
             error::Code,
-            node_sha256,
-            redact::redact,
-            Changeset, Confirmation, ConfirmationBinding, EffectKind, FileChange, Fragment,
-            NodeState, Ownership, Receipt, Recovery, ResolvedTarget, ScopedView,
+            node_sha256, Changeset, Confirmation, ConfirmationBinding, EffectKind, FileChange,
+            NodeState, Ownership, PathScope, Receipt, Recovery, ResolvedSkill, ResolvedTarget,
+            ScopedView, SkillInstall,
         },
+        diff::Differ,
         drift::Drift,
         effective::{self, exec, held, Ledger, RecordKind},
         effects as fx,
@@ -55,7 +55,7 @@ struct NativePlan {
     /// For each connection, the skill copies its `${skill_dir:}` references run (recorded in
     /// the landing, so the next C4 round sees the same version and does not freeze it again).
     bound: BTreeMap<String, Vec<effective::Bound>>,
-    /// Held copies those references need that are not on this machine yet.
+    /// Held copies those references and copy installs need that are not on this machine yet.
     copies: Vec<FileChange>,
     /// Rendered from the effective landing while C4 holds the worktree back: the ledger
     /// already records it, and the checkout must stay where the round left it.
@@ -275,6 +275,7 @@ fn exclude_unmanaged(
     ctx: &Ctx,
     resolved: &targets::Resolved,
     plan: &mut crate::v2::contract::Plan,
+    skills: &mut [ResolvedSkill],
 ) -> Result<()> {
     let own;
     let lock = match ctx.lock {
@@ -296,8 +297,53 @@ fn exclude_unmanaged(
         targets: &pairs,
         lock,
     };
-    let mut copies = resolved.target.skills.clone();
-    drift.exclude_unmanaged(plan, &mut copies)
+    drift.exclude_unmanaged(plan, skills)
+}
+
+/// The landing records a copy-installed skill at its approved held copy, as a round and a
+/// takeover do: the worktree moves on, and the installed files are compared with this version.
+fn hold_copies(
+    ctx: &Ctx,
+    target: &mut ResolvedTarget,
+    head: &str,
+    copies: &mut Vec<FileChange>,
+) -> Result<()> {
+    if target
+        .skills
+        .iter()
+        .all(|s| s.install != SkillInstall::Copy)
+    {
+        return Ok(());
+    }
+    let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
+    for skill in &mut target.skills {
+        if skill.install != SkillInstall::Copy {
+            continue;
+        }
+        let copy = held::skill(ctx.env.paths(), &staging, head, skill)?;
+        for c in copy.changes {
+            if copies.iter().all(|held| held.path != c.path) {
+                copies.push(c);
+            }
+        }
+        skill.source = copy.path;
+    }
+    Ok(())
+}
+
+/// A copy install renders to its directory: add the approved files, read from where the
+/// target's skills are approved and checked against their recorded digests.
+fn expand_copies(
+    plan: &mut crate::v2::contract::Plan,
+    skills: &[ResolvedSkill],
+    scope: &[PathScope],
+) -> Result<()> {
+    let roots: Vec<PathScope> = skills
+        .iter()
+        .filter(|s| s.install == SkillInstall::Copy)
+        .map(|s| PathScope::new(&s.source).tree(""))
+        .collect();
+    planner::expand_copies(plan, skills, scope, Some(&ScopedView::new(&roots)?))
 }
 
 /// Every file the plan would write must still be readable by the next plan (the same limit as
@@ -348,7 +394,7 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
     let source = reviewed_target(ctx, params)?;
-    let (resolved, head) = (source.resolved, source.head);
+    let (mut resolved, head) = (source.resolved, source.head);
     let ledger = effective_ops::ledger(env)?;
     let held_back = source.live.is_some();
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
@@ -358,13 +404,19 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     }
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),
-        None => bind_skill_dirs(ctx, &resolved.target, &head)?,
+        None => {
+            let (shown, bound, mut copies) = bind_skill_dirs(ctx, &resolved.target, &head)?;
+            hold_copies(ctx, &mut resolved.target, &head, &mut copies)?;
+            (shown, bound, copies)
+        }
     };
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
     let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &shown)?;
     let mut plan = rendered.plan;
-    exclude_unmanaged(ctx, &resolved, &mut plan)?;
+    let mut skills = shown.skills.clone();
+    exclude_unmanaged(ctx, &resolved, &mut plan, &mut skills)?;
+    expand_copies(&mut plan, &skills, &rendered.scope.write)?;
     let target = resolved.target.clone();
     if plan.blocked() {
         let items: Vec<_> = plan
@@ -429,7 +481,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         degradations: plan.degradations,
         budget: plan.budget,
         manual_steps,
-        files: summaries(&changes, &owned),
+        files: Differ::new(ctx.env.home()).files(&changes, &owned),
     };
     Ok(NativePlan {
         preview,
@@ -659,95 +711,118 @@ fn undo_round(ctx: &Ctx, record: &str) -> Result<Prepared> {
     effective_ops::undo_record(ctx, record)
 }
 
-pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+/// What `local.rollback` undoes for a request.
+enum Chosen {
+    /// An ordinary receipt, restored byte for byte.
+    Receipt(String),
+    /// A C4 round, undone as its apply record.
+    Round { receipt: String, record: String },
+}
+
+impl Chosen {
+    fn receipt(&self) -> &str {
+        match self {
+            Self::Receipt(id) | Self::Round { receipt: id, .. } => id,
+        }
+    }
+}
+
+/// An apply record that `local.rollback` may still undo for `target`.
+fn live_record(ledger: &Ledger, record: &str, target: Option<&str>) -> bool {
+    ledger.record(record).is_some_and(|rec| {
+        rec.kind != RecordKind::Undo
+            && rec.undo.is_none()
+            && target.is_none_or(|t| rec.changes.iter().any(|c| c.key.target == t))
+    })
+}
+
+fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
     let repo = active(ctx.env)?.state.repo;
     let config = ctx.env.paths().config_dir().to_path_buf();
-    let writer = writer(ctx);
     let target = text(params, "target");
-    let id = match text(params, "receipt") {
-        // A named receipt must belong wholly to the named target.
-        Some(id) => {
-            let receipts = writer.receipts()?;
-            if let Some(r) = receipts.iter().find(|r| r.id == id) {
-                if touches_library(r, &repo) {
-                    return Err(Code::NotFound.err(
-                        "that receipt belongs to the library, not to an agent's native files",
-                    ));
-                }
-                if internal(r, &config) {
-                    return Err(Code::NotFound
-                        .err("that receipt is Continuo's own bookkeeping, not an agent's files"));
-                }
-                match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
-                    Some(SwitchOwner::Round(record)) => return undo_round(ctx, &record),
-                    Some(SwitchOwner::Takeover) => {
-                        return Err(Code::NotFound.err(
-                            "that receipt is a takeover; revert the whole batch with local.takeover_revert",
-                        ))
-                    }
-                    None => {}
-                }
-            }
-            if let Some(t) = target {
-                let owned = receipts.iter().find(|r| r.id == id).is_some_and(|r| {
-                    let mut readers = r
-                        .entries
-                        .iter()
-                        .flat_map(|e| &e.fragments)
-                        .flat_map(|f| &f.readers)
-                        .peekable();
-                    readers.peek().is_some() && readers.all(|reader| reader == t)
-                });
-                if !owned {
-                    return Err(Code::NotFound.err("that receipt does not belong to that target"));
-                }
-            }
-            id.to_owned()
-        }
-        None => {
-            let receipts = writer.receipts()?;
-            let ledger = effective_ops::ledger(ctx.env)?;
-            let mut chosen = None;
-            for r in candidates(&receipts, &repo, &config) {
-                match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
-                    // A takeover is reverted as a whole batch, never one receipt at a time.
-                    Some(SwitchOwner::Takeover) => {}
-                    // The newest live C4 record for this target is undone as a record.
-                    Some(SwitchOwner::Round(record)) => {
-                        let live = ledger.record(&record).is_some_and(|rec| {
-                            rec.kind != RecordKind::Undo
-                                && rec.undo.is_none()
-                                && target
-                                    .is_none_or(|t| rec.changes.iter().any(|c| c.key.target == t))
+    let receipts = writer.receipts()?;
+    let Some(id) = text(params, "receipt") else {
+        let ledger = effective_ops::ledger(ctx.env)?;
+        for r in candidates(&receipts, &repo, &config) {
+            match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
+                // A takeover is reverted as a whole batch, never one receipt at a time.
+                Some(SwitchOwner::Takeover) => {}
+                // The newest live C4 record for this target is undone as a record.
+                Some(SwitchOwner::Round(record)) => {
+                    if live_record(&ledger, &record, target) {
+                        return Ok(Chosen::Round {
+                            receipt: r.id.clone(),
+                            record,
                         });
-                        if live {
-                            return undo_round(ctx, &record);
-                        }
                     }
-                    None => {
-                        if target.is_none_or(|t| reads(r, t)) {
-                            chosen = Some(r.id.clone());
-                            break;
-                        }
+                }
+                None => {
+                    if target.is_none_or(|t| reads(r, t)) {
+                        return Ok(Chosen::Receipt(r.id.clone()));
                     }
                 }
             }
-            chosen.ok_or_else(|| Code::NotFound.err("nothing to roll back"))?
         }
+        return Err(Code::NotFound.err("nothing to roll back"));
     };
+    // A named receipt must belong wholly to the named target.
+    let named = receipts.iter().find(|r| r.id == id);
+    if let Some(r) = named {
+        if touches_library(r, &repo) {
+            return Err(Code::NotFound
+                .err("that receipt belongs to the library, not to an agent's native files"));
+        }
+        if internal(r, &config) {
+            return Err(Code::NotFound
+                .err("that receipt is Continuo's own bookkeeping, not an agent's files"));
+        }
+        match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
+            Some(SwitchOwner::Round(record)) => {
+                return Ok(Chosen::Round {
+                    receipt: id.to_owned(),
+                    record,
+                })
+            }
+            Some(SwitchOwner::Takeover) => {
+                return Err(Code::NotFound.err(
+                    "that receipt is a takeover; revert the whole batch with local.takeover_revert",
+                ))
+            }
+            None => {}
+        }
+    }
+    if let Some(t) = target {
+        let owned = named.is_some_and(|r| {
+            let mut readers = r
+                .entries
+                .iter()
+                .flat_map(|e| &e.fragments)
+                .flat_map(|f| &f.readers)
+                .peekable();
+            readers.peek().is_some() && readers.all(|reader| reader == t)
+        });
+        if !owned {
+            return Err(Code::NotFound.err("that receipt does not belong to that target"));
+        }
+    }
+    Ok(Chosen::Receipt(id.to_owned()))
+}
+
+/// The inverse of an ordinary receipt as it can be applied now, with the recorded ownership.
+fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Changeset, Ownership)> {
     // C3: a rollback never brings back an old native secret value; connections whose grant
     // changed are rebuilt from the verified earlier source, or the rollback pauses. Held copies
     // stay: they are content-addressed, may serve later landings, and a removed copy would
     // leave its directory behind for the next verification to refuse.
     let copies = held::root(ctx.env.paths());
-    let changes = match rebased_ledger(ctx, &writer, &id)? {
-        None => grants::rollback_plan_except(ctx.env, &id, &|p| p.starts_with(&copies))?,
+    let changes = match rebased_ledger(ctx, writer, id)? {
+        None => grants::rollback_plan_except(ctx.env, id, &|p| p.starts_with(&copies))?,
         // Later C4 rounds, decisions or undos rewrote the ledger since this apply: its node
         // stays too, and only the landings this apply recorded go back to what they were
         // before it.
         Some(ledger) => {
             let path = effective::ledger_path(ctx.env.paths());
-            let mut plan = grants::rollback_plan_except(ctx.env, &id, &|p| {
+            let mut plan = grants::rollback_plan_except(ctx.env, id, &|p| {
                 p == path || p.starts_with(&copies)
             })?;
             plan.changes.extend(ledger);
@@ -759,20 +834,30 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if changes.is_noop() && !changes.ownership_changed(&owned) {
         return Err(Code::NotFound.err("nothing to roll back"));
     }
+    Ok((changes, owned))
+}
+
+/// Files of the agents only: the ledger node an apply recorded is reverted with it, but it is
+/// bookkeeping.
+fn native_files(ctx: &Ctx, changes: &Changeset, owned: &Ownership) -> Vec<FileSummary> {
+    let config = ctx.env.paths().config_dir();
+    let mut files = Differ::new(ctx.env.home()).files(changes, owned);
+    files.retain(|f| !f.path.starts_with(config));
+    files
+}
+
+fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
+    let (changes, owned) = inverse(ctx, writer, id)?;
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
     let effects = transforms::derive_effects(&changes, &owned);
-    // The ledger node an apply recorded is reverted with it, but it is bookkeeping, not a file
-    // of the agent's.
-    let config = ctx.env.paths().config_dir();
-    let mut files = summaries(&changes, &owned);
-    files.retain(|f| !f.path.starts_with(config));
+    let files = native_files(ctx, &changes, &owned);
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "local.rollback",
-            vec![id.clone()],
+            vec![id.to_owned()],
             before_digest(&changes, &owned)?,
-            id.clone(),
+            id,
             changes.digest()?,
         ),
         effects,
@@ -780,9 +865,168 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         state: Box::new(WritePlan {
             changes,
             files,
-            reverts: Some(id),
+            reverts: Some(id.to_owned()),
         }),
     })
+}
+
+pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let writer = writer(ctx);
+    let prepared = match choose(ctx, &writer, params)? {
+        Chosen::Round { record, .. } => undo_round(ctx, &record)?,
+        Chosen::Receipt(id) => receipt_rollback(ctx, &writer, &id)?,
+    };
+    let binding = prepared.binding.digest()?;
+    if text(params, "plan").is_some_and(|p| p != binding) {
+        return Err(
+            Code::PlanChanged.err("the rollback changed since it was previewed; preview again")
+        );
+    }
+    Ok(prepared)
+}
+
+/// `local.rollback_preview`: what `local.rollback` would do for the same request. Nothing is
+/// written; an unfinished transaction is reported, not recovered.
+pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let writer = writer(ctx);
+    let chosen = choose(ctx, &writer, params)?;
+    let (binding, effects, files) = match &chosen {
+        Chosen::Round { record, .. } => {
+            if record.is_empty() {
+                undo_round(ctx, record)?;
+            }
+            let owned = writer.ownership()?;
+            effective_ops::undo_previews(ctx, std::slice::from_ref(record))?
+                .pop()
+                .ok_or_else(|| Code::Internal.err("one undo preview"))?
+                .map(|u| (u.binding, u.effects, native_files(ctx, &u.native, &owned)))?
+        }
+        Chosen::Receipt(id) => {
+            let prepared = receipt_rollback(ctx, &writer, id)?;
+            let binding = prepared.binding.digest()?;
+            let effects = prepared.effects.clone();
+            let plan: WritePlan = downcast(prepared)?;
+            (binding, effects, plan.files)
+        }
+    };
+    let mut out = json!({
+        "receipt": chosen.receipt(),
+        "binding": binding,
+        "effects": effects,
+        "files": files,
+    });
+    if let Chosen::Round { record, .. } = &chosen {
+        out["record"] = json!(record);
+    }
+    Ok(out)
+}
+
+/// `local.receipts`: what can still be rolled back on this machine, newest first. An apply
+/// whose files changed since, a round already undone and a takeover already reverted are not
+/// listed. `latest` marks what `local.rollback` picks when no receipt is named.
+pub(super) fn receipts(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let writer = writer(ctx);
+    writer.settled()?;
+    let repo = active(ctx.env)?.state.repo;
+    let config = ctx.env.paths().config_dir().to_path_buf();
+    let target = text(params, "target");
+    let all = writer.receipts()?;
+    let switches = writer.switch_receipts()?;
+    let ledger = effective_ops::ledger(ctx.env)?;
+    let batches = crate::v2::takeover::store::load_state(ctx.env.paths())?.batches;
+    let latest = match choose(ctx, &writer, &json!({ "target": target })) {
+        Ok(chosen) => Some(chosen.receipt().to_owned()),
+        Err(e) if Code::NotFound.is(&e) => None,
+        Err(e) => return Err(e),
+    };
+    let mut rows = Vec::new();
+    let mut rounds = Vec::new();
+    let live: BTreeSet<&str> = candidates(&all, &repo, &config)
+        .map(|r| r.id.as_str())
+        .collect();
+    for r in all.iter().rev() {
+        // A takeover's own record says whether it is live: an attempt to give it back that
+        // failed and was undone leaves a receipt that reverts it.
+        let batch = batches
+            .iter()
+            .find(|b| b.receipt_id.as_ref() == Some(&r.id) && b.revertible());
+        if batch.is_none() && !live.contains(r.id.as_str()) {
+            continue;
+        }
+        let mut targets: BTreeSet<String> = r
+            .entries
+            .iter()
+            .flat_map(|e| &e.fragments)
+            .flat_map(|f| f.readers.iter().cloned())
+            .collect();
+        let mut row = json!({
+            "id": r.id,
+            "files": r.entries.iter()
+                .filter(|e| e.written && !e.path.starts_with(&config))
+                .map(|e| json!({
+                    "path": e.path,
+                    "change": Change::between(e.before.is_some(), e.after.is_some(), false),
+                }))
+                .collect::<Vec<_>>(),
+            "latest": latest.as_deref() == Some(r.id.as_str()),
+        });
+        match effective_ops::switch_owner(&switches, &r.changeset) {
+            Some(SwitchOwner::Takeover) => {
+                // Only the batch as a whole can be given back (`local.takeover_revert`).
+                let Some(batch) = batch else {
+                    continue;
+                };
+                targets = batch.targets.iter().cloned().collect();
+                row["kind"] = json!("takeover");
+                row["batch"] = json!(batch.batch_id);
+                row["at"] = json!(batch.created_at);
+            }
+            Some(SwitchOwner::Round(record)) => {
+                let Some(found) = ledger
+                    .record(&record)
+                    .filter(|_| live_record(&ledger, &record, target))
+                else {
+                    continue;
+                };
+                targets = found.changes.iter().map(|c| c.key.target.clone()).collect();
+                row["kind"] = json!("round");
+                row["at"] = json!(found.at);
+                row["record"] = json!(record);
+                rounds.push((rows.len(), record));
+            }
+            None => {
+                // Cheap test first: a later write to the same file rules this one out.
+                let intact = r
+                    .entries
+                    .iter()
+                    .filter(|e| e.written && !e.path.starts_with(&config))
+                    .all(|e| writer.node_digest(&e.path).is_ok_and(|now| now == e.after));
+                if !intact || inverse(ctx, &writer, &r.id).is_err() {
+                    continue;
+                }
+                row["kind"] = json!("apply");
+                if let Some(at) = writer.stored_at(&r.id)? {
+                    row["at"] = json!(at);
+                }
+            }
+        }
+        if target.is_some_and(|t| !targets.contains(t)) {
+            continue;
+        }
+        row["targets"] = json!(targets);
+        rows.push(Some(row));
+    }
+    // A round whose entries were edited by hand since cannot be undone now.
+    let records: Vec<String> = rounds.iter().map(|(_, record)| record.clone()).collect();
+    if !records.is_empty() {
+        let previews = effective_ops::undo_previews(ctx, &records)?;
+        for ((at, _), preview) in rounds.iter().zip(previews) {
+            if preview.is_err() {
+                rows[*at] = None;
+            }
+        }
+    }
+    Ok(json!({"receipts": rows.into_iter().flatten().collect::<Vec<_>>()}))
 }
 
 pub(super) fn rollback_commit(
@@ -811,236 +1055,9 @@ pub(super) fn rollback_commit(
     })?)
 }
 
-// Structured files can contain account data and credentials anywhere, including on the
-// same line as a managed key. Compare ownership records only, including the *old* records
-// when rolling back the first write (there may be no fragments left afterwards).
-fn managed_keys(before: &[Fragment], after: &[Fragment]) -> Option<String> {
-    let keys: BTreeSet<_> = before
-        .iter()
-        .chain(after)
-        .filter_map(|f| f.locator.as_deref())
-        .filter(|p| p.starts_with('/'))
-        .collect();
-    let mut lines = String::new();
-    for key in keys {
-        let digest = |fragments: &[Fragment]| {
-            fragments
-                .iter()
-                .find(|f| f.locator.as_deref() == Some(key))
-                .and_then(|f| f.sha256.clone())
-        };
-        let (old, new) = (digest(before), digest(after));
-        if old != new {
-            let mark = match (old, new) {
-                (None, _) => '+',
-                (_, None) => '-',
-                _ => '~',
-            };
-            lines.push_str(&format!("{mark} {}\n", redact(key)));
-        }
-    }
-    (!lines.is_empty()).then_some(lines)
-}
-
-fn summaries(changes: &Changeset, owned: &Ownership) -> Vec<FileSummary> {
-    changes
-        .changes
-        .iter()
-        .map(|c| FileSummary {
-            path: c.path.clone(),
-            locator: c
-                .fragments
-                .first()
-                .and_then(|f| f.locator.as_deref())
-                .map(redact),
-            change: match (&c.before, &c.after) {
-                _ if c.is_noop() => Change::Unchanged,
-                (None, _) => Change::Create,
-                (_, None) => Change::Remove,
-                _ => Change::Modify,
-            },
-            before: node_sha256(&c.before),
-            after: node_sha256(&c.after),
-            diff: if c.is_noop() {
-                None
-            } else {
-                let previous = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
-                if previous
-                    .iter()
-                    .chain(&c.fragments)
-                    .any(|f| f.locator.as_deref().is_some_and(|p| p.starts_with('/')))
-                {
-                    managed_keys(previous, &c.fragments)
-                } else {
-                    diff(c.before.as_ref(), c.after.as_ref(), &c.path)
-                }
-            },
-        })
-        .collect()
-}
-
-/// Text of a file node; `Some("")` for an absent node; `None` when the node is not text.
-fn text_of(node: Option<&NodeState>) -> Option<&str> {
-    match node {
-        None => Some(""),
-        Some(NodeState::File { content, .. }) => std::str::from_utf8(content).ok(),
-        Some(_) => None,
-    }
-}
-
-/// Largest edit table the line diff builds (lines before × lines after).
-const DIFF_CELLS: usize = 4_000_000;
-const CONTEXT: usize = 3;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Line {
-    Same(usize, usize),
-    Del(usize),
-    Add(usize),
-}
-
-/// Unified diff of two text nodes, passed through `redact`. `None` for non-text or very large
-/// inputs.
-fn diff(
-    before: Option<&NodeState>,
-    after: Option<&NodeState>,
-    path: &std::path::Path,
-) -> Option<String> {
-    let (old, new) = (text_of(before)?, text_of(after)?);
-    let a: Vec<&str> = old.split_inclusive('\n').collect();
-    let b: Vec<&str> = new.split_inclusive('\n').collect();
-    if (a.len() + 1).saturating_mul(b.len() + 1) > DIFF_CELLS {
-        return None;
-    }
-    // Longest common subsequence from the end, then walk forward.
-    let width = b.len() + 1;
-    let mut lcs = vec![0u32; (a.len() + 1) * width];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            lcs[i * width + j] = if a[i] == b[j] {
-                lcs[(i + 1) * width + j + 1] + 1
-            } else {
-                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
-            };
-        }
-    }
-    let (mut i, mut j) = (0, 0);
-    let mut lines = Vec::new();
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            lines.push(Line::Same(i, j));
-            i += 1;
-            j += 1;
-        } else if j < b.len()
-            && (i == a.len() || lcs[i * width + j + 1] >= lcs[(i + 1) * width + j])
-        {
-            lines.push(Line::Add(j));
-            j += 1;
-        } else {
-            lines.push(Line::Del(i));
-            i += 1;
-        }
-    }
-    let name = path.display();
-    let mut out = format!("--- a{name}\n+++ b{name}\n");
-    let changed: Vec<usize> = (0..lines.len())
-        .filter(|&k| !matches!(lines[k], Line::Same(..)))
-        .collect();
-    let mut k = 0;
-    while k < changed.len() {
-        let start = changed[k].saturating_sub(CONTEXT);
-        let mut end = changed[k];
-        while k < changed.len() && changed[k] <= end + 2 * CONTEXT + 1 {
-            end = changed[k];
-            k += 1;
-        }
-        let end = (end + CONTEXT + 1).min(lines.len());
-        let hunk = &lines[start..end];
-        let (old_start, new_start) = position(&lines[..start]);
-        let old_len = hunk.iter().filter(|l| !matches!(l, Line::Add(_))).count();
-        let new_len = hunk.iter().filter(|l| !matches!(l, Line::Del(_))).count();
-        out.push_str(&format!(
-            "@@ -{},{old_len} +{},{new_len} @@\n",
-            old_start + usize::from(old_len > 0),
-            new_start + usize::from(new_len > 0)
-        ));
-        for line in hunk {
-            let (mark, body) = match *line {
-                Line::Same(x, _) => (' ', a[x]),
-                Line::Del(x) => ('-', a[x]),
-                Line::Add(y) => ('+', b[y]),
-            };
-            out.push(mark);
-            out.push_str(body);
-            if !body.ends_with('\n') {
-                out.push_str("\n\\ No newline at end of file\n");
-            }
-        }
-    }
-    Some(redact(&out))
-}
-
-/// Lines of the old and new text before a hunk.
-fn position(before: &[Line]) -> (usize, usize) {
-    before.iter().fold((0, 0), |(o, n), l| match l {
-        Line::Same(..) => (o + 1, n + 1),
-        Line::Del(_) => (o + 1, n),
-        Line::Add(_) => (o, n + 1),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn structured_summary_and_first_rollback_only_show_changed_keys() {
-        let path = std::path::PathBuf::from("config.json");
-        let old = NodeState::file(br#"{"oauthAccount":"account-canary","mcpServers":{"sibling":"Bearer imaginary-value-1234567890"}}"#);
-        let new = NodeState::file(br#"{"oauthAccount":"account-canary","mcpServers":{"sibling":"Bearer imaginary-value-1234567890","new":"private-field"}}"#);
-        let fragment = Fragment {
-            locator: Some("/mcpServers/new".into()),
-            sha256: Some("new".into()),
-            readers: vec![],
-            sources: vec![],
-        };
-        let mut changes = Changeset {
-            changes: vec![FileChange {
-                path: path.clone(),
-                before: Some(old),
-                after: Some(new),
-                fragments: vec![fragment.clone()],
-            }],
-            reverts: None,
-        };
-        let mut owned = Ownership::new();
-        for sign in ["+", "~", "-"] {
-            let files = summaries(&changes, &owned);
-            assert_eq!(
-                files[0].diff.as_deref().unwrap().trim(),
-                format!("{sign} /mcpServers/new")
-            );
-            let output = serde_json::to_string(&files).unwrap();
-            for marker in [
-                "account-canary",
-                "oauthAccount",
-                "sibling",
-                "imaginary-value",
-                "private-field",
-            ] {
-                assert!(!output.contains(marker));
-            }
-            owned.insert(path.clone(), changes.changes[0].fragments.clone());
-            if sign == "+" {
-                changes.changes[0].fragments[0].sha256 = Some("changed".into());
-            } else {
-                let c = &mut changes.changes[0];
-                std::mem::swap(&mut c.before, &mut c.after);
-                c.fragments.clear();
-                changes.reverts = Some("initial".into());
-            }
-        }
-    }
 
     #[test]
     fn the_first_encryption_cleanup_is_never_an_ordinary_rollback() {

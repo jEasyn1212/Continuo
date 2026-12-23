@@ -1,0 +1,614 @@
+//! Diffs shown to a person before they confirm (`FileSummary.diff` and the previews next to
+//! it). One place decides what may leave the service:
+//!
+//! * credentials are screened (`redact`) on each side before the lines are compared, and once
+//!   more on the result, so a value split over lines or shown as context never gets through;
+//! * the user's home is written as `~`; any other path that exists on one machine only is
+//!   replaced;
+//! * a structured file (JSON, TOML, YAML) can hold account data on any line, so only the
+//!   names of the keys that change are listed, never a value;
+//! * output is bounded per file and per response, and whatever was left out is flagged.
+//!
+//! Every diff leaves through one function, `Differ::show`, together with the library entries it
+//! was rendered from. A rule about whose text may be shown at all belongs there.
+use super::{
+    adapter::transforms::{
+        marked,
+        structured::{get_pointer, parse_document},
+    },
+    contract::{
+        api::{Change, FileSummary},
+        node_sha256,
+        redact::redact,
+        Changeset, Fragment, FragmentSource, NodeState, Ownership, StructFormat,
+    },
+    git::scan::mask_local_paths,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+/// Longest diff text of one file.
+pub const FILE_LIMIT: usize = 64 * 1024;
+/// Longest diff text of one response.
+pub const RESPONSE_LIMIT: usize = 512 * 1024;
+/// Largest edit table the line diff builds (lines before × lines after).
+const CELLS: usize = 4_000_000;
+const CONTEXT: usize = 3;
+
+/// A diff, or why there is none: `truncated` when it was cut or left out for its size.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Shown {
+    pub diff: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Renders the diffs of one response.
+pub struct Differ {
+    homes: Vec<String>,
+    left: Cell<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Same(usize, usize),
+    Del(usize),
+    Add(usize),
+}
+
+fn structured(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "json" | "toml" | "yaml" | "yml"))
+}
+
+/// Text of a file node; `Some("")` for an absent node; `None` when the node is not text.
+fn text_of(node: Option<&NodeState>) -> Option<&str> {
+    match node {
+        None => Some(""),
+        Some(NodeState::File { content, .. }) => std::str::from_utf8(content).ok(),
+        Some(_) => None,
+    }
+}
+
+impl Differ {
+    pub fn new(home: &Path) -> Self {
+        // Native paths may be recorded through a link (`/var` and `/private/var` on macOS).
+        let mut homes: Vec<String> = [Some(home.to_path_buf()), home.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+            .filter(|p| p.parent().is_some())
+            .map(|p| p.display().to_string())
+            .collect();
+        homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
+        homes.dedup();
+        Self {
+            homes,
+            left: Cell::new(RESPONSE_LIMIT),
+        }
+    }
+
+    /// `text` as it may be shown: no credential, no path of this machine.
+    pub fn screen(&self, text: &str) -> String {
+        let mut text = redact(text);
+        for home in &self.homes {
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(home.as_str()) {
+                let after = &rest[at + home.len()..];
+                out.push_str(&rest[..at]);
+                // `/home/me` is not a prefix of `/home/mel`.
+                let whole = after
+                    .bytes()
+                    .next()
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || b"._-".contains(&b)));
+                out.push_str(if whole { "~" } else { home });
+                rest = after;
+            }
+            out.push_str(rest);
+            text = out;
+        }
+        mask_local_paths(&text)
+    }
+
+    /// The only way a diff leaves this module. `from` names the library entries either side was
+    /// rendered from (empty for text no entry is recorded for); `render` returns screened text,
+    /// or `None` when the inputs are too large to compare. The text is charged to the response
+    /// and cut at a line when it is too long.
+    fn show<'s>(
+        &self,
+        from: impl IntoIterator<Item = &'s FragmentSource>,
+        render: impl FnOnce() -> Option<String>,
+    ) -> Shown {
+        // Nothing withholds an entry today. A check of `from` goes here and nowhere else.
+        let _ = from;
+        let Some(mut text) = render() else {
+            return Shown {
+                diff: None,
+                truncated: true,
+            };
+        };
+        let limit = FILE_LIMIT.min(self.left.get());
+        let truncated = text.len() > limit;
+        if truncated {
+            let mut end = limit;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(text[..end].rfind('\n').map_or(0, |at| at + 1));
+        }
+        self.left.set(self.left.get() - text.len());
+        Shown {
+            diff: (!text.is_empty()).then_some(text),
+            truncated,
+        }
+    }
+
+    /// Unified diff of two texts under one name.
+    pub fn text<'s>(
+        &self,
+        from: impl IntoIterator<Item = &'s FragmentSource>,
+        before: &str,
+        after: &str,
+        name: &str,
+    ) -> Shown {
+        self.show(from, || {
+            if before == after {
+                return Some(String::new());
+            }
+            let name = self.screen(name);
+            let name = name.trim_start_matches('/');
+            let (old, new) = (self.screen(before), self.screen(after));
+            let header = format!("--- a/{name}\n+++ b/{name}\n");
+            if old == new {
+                return Some(
+                    header
+                        + "\\ Only screened content (a credential or a path of this machine) differs\n",
+                );
+            }
+            unified(&old, &new).map(|body| redact(&(header + &body)))
+        })
+    }
+
+    /// Names of the keys whose values differ, as JSON pointers under `at`.
+    pub fn values<'s>(
+        &self,
+        from: impl IntoIterator<Item = &'s FragmentSource>,
+        before: &Value,
+        after: &Value,
+        at: &str,
+    ) -> Shown {
+        self.show(from, || {
+            let mut lines = String::new();
+            changed_keys(before, after, at, &mut lines);
+            Some(self.screen(&lines))
+        })
+    }
+
+    // Structured files can contain account data and credentials anywhere, including on the
+    // same line as a managed key. Compare ownership records only, including the *old* records
+    // when rolling back the first write (there may be no fragments left afterwards).
+    fn managed_keys(&self, before: &[Fragment], after: &[Fragment]) -> Shown {
+        self.show(sources(before, after), || {
+            let keys: BTreeSet<_> = before
+                .iter()
+                .chain(after)
+                .filter_map(|f| f.locator.as_deref())
+                .filter(|p| p.starts_with('/'))
+                .collect();
+            let mut lines = String::new();
+            for key in keys {
+                let digest = |fragments: &[Fragment]| {
+                    fragments
+                        .iter()
+                        .find(|f| f.locator.as_deref() == Some(key))
+                        .and_then(|f| f.sha256.clone())
+                };
+                let (old, new) = (digest(before), digest(after));
+                if old != new {
+                    let mark = match (old, new) {
+                        (None, _) => '+',
+                        (_, None) => '-',
+                        _ => '~',
+                    };
+                    lines.push_str(&format!("{mark} {key}\n"));
+                }
+            }
+            Some(self.screen(&lines))
+        })
+    }
+
+    /// Every node of `changes`; `owned` is the ownership recorded before them.
+    pub fn files(&self, changes: &Changeset, owned: &Ownership) -> Vec<FileSummary> {
+        changes
+            .changes
+            .iter()
+            .map(|c| {
+                let shown = if c.is_noop() {
+                    Shown::default()
+                } else {
+                    let previous = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
+                    let keyed = previous
+                        .iter()
+                        .chain(&c.fragments)
+                        .any(|f| f.locator.as_deref().is_some_and(|p| p.starts_with('/')));
+                    if keyed || structured(&c.path) {
+                        self.managed_keys(previous, &c.fragments)
+                    } else if let (Some(old), Some(new)) =
+                        (text_of(c.before.as_ref()), text_of(c.after.as_ref()))
+                    {
+                        let from = sources(previous, &c.fragments);
+                        self.text(from, old, new, &c.path.display().to_string())
+                    } else {
+                        Shown::default()
+                    }
+                };
+                FileSummary {
+                    path: c.path.clone(),
+                    locator: c
+                        .fragments
+                        .first()
+                        .and_then(|f| f.locator.as_deref())
+                        .map(redact),
+                    change: Change::between(c.before.is_some(), c.after.is_some(), c.is_noop()),
+                    before: node_sha256(&c.before),
+                    after: node_sha256(&c.after),
+                    diff: shown.diff,
+                    truncated: shown.truncated,
+                }
+            })
+            .collect()
+    }
+
+    /// One managed fragment of a native file before and after a hand edit: the marked block's
+    /// text, the keys that differ under a pointer, or the whole file. Nothing else in the file
+    /// is shown. A link, a directory and content that does not parse have no diff.
+    pub fn fragment(
+        &self,
+        from: &[FragmentSource],
+        path: &Path,
+        locator: Option<&str>,
+        before: Option<&NodeState>,
+        after: Option<&NodeState>,
+    ) -> Shown {
+        let (Some(old), Some(new)) = (text_of(before), text_of(after)) else {
+            return Shown::default();
+        };
+        let name = path.display().to_string();
+        match locator {
+            Some(at) if at.starts_with('/') => {
+                let value = |text| {
+                    let doc = document(&name, text)?;
+                    Some(get_pointer(&doc, at).ok()?.cloned().unwrap_or(Value::Null))
+                };
+                match (value(old), value(new)) {
+                    (Some(old), Some(new)) => self.values(from, &old, &new, at),
+                    _ => Shown::default(),
+                }
+            }
+            Some(start) => {
+                let block = |text| marked::extract(text, start, marked::END).ok();
+                match (block(old), block(new)) {
+                    (Some(old), Some(new)) => self.text(
+                        from,
+                        &old.unwrap_or_default(),
+                        &new.unwrap_or_default(),
+                        &name,
+                    ),
+                    _ => Shown::default(),
+                }
+            }
+            None if structured(path) => match (document(&name, old), document(&name, new)) {
+                (Some(old), Some(new)) => self.values(from, &old, &new, ""),
+                _ => Shown::default(),
+            },
+            None => self.text(from, old, new, &name),
+        }
+    }
+
+    /// One library file before and after a source change, by its repository path.
+    pub fn source(
+        &self,
+        from: &[FragmentSource],
+        path: &str,
+        before: &[u8],
+        after: &[u8],
+    ) -> SourceDiff {
+        let shown = match (std::str::from_utf8(before), std::str::from_utf8(after)) {
+            (Ok(old), Ok(new)) if structured(Path::new(path)) => {
+                match (document(path, old), document(path, new)) {
+                    (Some(old), Some(new)) => self.values(from, &old, &new, ""),
+                    _ => Shown::default(),
+                }
+            }
+            (Ok(old), Ok(new)) => self.text(from, old, new, path),
+            _ => Shown::default(),
+        };
+        SourceDiff {
+            path: PathBuf::from(path),
+            shown,
+        }
+    }
+}
+
+fn sources<'s>(
+    before: &'s [Fragment],
+    after: &'s [Fragment],
+) -> impl Iterator<Item = &'s FragmentSource> {
+    before.iter().chain(after).flat_map(|f| &f.sources)
+}
+
+/// A library file a reclaim would commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceDiff {
+    /// Repository path.
+    pub path: PathBuf,
+    #[serde(flatten)]
+    pub shown: Shown,
+}
+
+fn document(path: &str, text: &str) -> Option<Value> {
+    let format = match Path::new(path).extension()?.to_str()? {
+        "json" => StructFormat::Json,
+        "toml" => StructFormat::Toml,
+        _ => StructFormat::Yaml,
+    };
+    parse_document(format, Some(text)).ok()
+}
+
+fn changed_keys(before: &Value, after: &Value, at: &str, out: &mut String) {
+    if before == after {
+        return;
+    }
+    let (Value::Object(old), Value::Object(new)) = (before, after) else {
+        let mark = match (before.is_null(), after.is_null()) {
+            (true, _) => '+',
+            (_, true) => '-',
+            _ => '~',
+        };
+        out.push_str(&format!(
+            "{mark} {}\n",
+            if at.is_empty() { "/" } else { at }
+        ));
+        return;
+    };
+    let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    for key in keys {
+        let name = key.replace('~', "~0").replace('/', "~1");
+        changed_keys(
+            old.get(key).unwrap_or(&Value::Null),
+            new.get(key).unwrap_or(&Value::Null),
+            &format!("{at}/{name}"),
+            out,
+        );
+    }
+}
+
+/// Hunks of a unified diff, without the file header. `None` for very large inputs.
+fn unified(old: &str, new: &str) -> Option<String> {
+    let a: Vec<&str> = old.split_inclusive('\n').collect();
+    let b: Vec<&str> = new.split_inclusive('\n').collect();
+    if (a.len() + 1).saturating_mul(b.len() + 1) > CELLS {
+        return None;
+    }
+    // Longest common subsequence from the end, then walk forward.
+    let width = b.len() + 1;
+    let mut lcs = vec![0u32; (a.len() + 1) * width];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i * width + j] = if a[i] == b[j] {
+                lcs[(i + 1) * width + j + 1] + 1
+            } else {
+                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut lines = Vec::new();
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            lines.push(Line::Same(i, j));
+            i += 1;
+            j += 1;
+        } else if j < b.len()
+            && (i == a.len() || lcs[i * width + j + 1] >= lcs[(i + 1) * width + j])
+        {
+            lines.push(Line::Add(j));
+            j += 1;
+        } else {
+            lines.push(Line::Del(i));
+            i += 1;
+        }
+    }
+    let mut out = String::new();
+    let changed: Vec<usize> = (0..lines.len())
+        .filter(|&k| !matches!(lines[k], Line::Same(..)))
+        .collect();
+    let mut k = 0;
+    while k < changed.len() {
+        let start = changed[k].saturating_sub(CONTEXT);
+        let mut end = changed[k];
+        while k < changed.len() && changed[k] <= end + 2 * CONTEXT + 1 {
+            end = changed[k];
+            k += 1;
+        }
+        let end = (end + CONTEXT + 1).min(lines.len());
+        let hunk = &lines[start..end];
+        let (old_start, new_start) = position(&lines[..start]);
+        let old_len = hunk.iter().filter(|l| !matches!(l, Line::Add(_))).count();
+        let new_len = hunk.iter().filter(|l| !matches!(l, Line::Del(_))).count();
+        out.push_str(&format!(
+            "@@ -{},{old_len} +{},{new_len} @@\n",
+            old_start + usize::from(old_len > 0),
+            new_start + usize::from(new_len > 0)
+        ));
+        for line in hunk {
+            let (mark, body) = match *line {
+                Line::Same(x, _) => (' ', a[x]),
+                Line::Del(x) => ('-', a[x]),
+                Line::Add(y) => ('+', b[y]),
+            };
+            out.push(mark);
+            out.push_str(body);
+            if !body.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Lines of the old and new text before a hunk.
+fn position(before: &[Line]) -> (usize, usize) {
+    before.iter().fold((0, 0), |(o, n), l| match l {
+        Line::Same(..) => (o + 1, n + 1),
+        Line::Del(_) => (o + 1, n),
+        Line::Add(_) => (o, n + 1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::contract::FileChange;
+
+    fn change(path: &str, before: &str, after: &str) -> Changeset {
+        Changeset {
+            changes: vec![FileChange {
+                path: path.into(),
+                before: Some(NodeState::file(before.as_bytes())),
+                after: Some(NodeState::file(after.as_bytes())),
+                fragments: vec![],
+            }],
+            reverts: None,
+        }
+    }
+
+    #[test]
+    fn structured_summary_and_first_rollback_only_show_changed_keys() {
+        let path = PathBuf::from("config.json");
+        let old = NodeState::file(br#"{"oauthAccount":"account-canary","mcpServers":{"sibling":"Bearer imaginary-value-1234567890"}}"#);
+        let new = NodeState::file(br#"{"oauthAccount":"account-canary","mcpServers":{"sibling":"Bearer imaginary-value-1234567890","new":"private-field"}}"#);
+        let fragment = Fragment {
+            locator: Some("/mcpServers/new".into()),
+            sha256: Some("new".into()),
+            readers: vec![],
+            sources: vec![],
+        };
+        let mut changes = Changeset {
+            changes: vec![FileChange {
+                path: path.clone(),
+                before: Some(old),
+                after: Some(new),
+                fragments: vec![fragment.clone()],
+            }],
+            reverts: None,
+        };
+        let mut owned = Ownership::new();
+        let differ = Differ::new(Path::new("/lab/home"));
+        for sign in ["+", "~", "-"] {
+            let files = differ.files(&changes, &owned);
+            assert_eq!(
+                files[0].diff.as_deref().unwrap().trim(),
+                format!("{sign} /mcpServers/new")
+            );
+            let output = serde_json::to_string(&files).unwrap();
+            for marker in [
+                "account-canary",
+                "oauthAccount",
+                "sibling",
+                "imaginary-value",
+                "private-field",
+            ] {
+                assert!(!output.contains(marker));
+            }
+            owned.insert(path.clone(), changes.changes[0].fragments.clone());
+            if sign == "+" {
+                changes.changes[0].fragments[0].sha256 = Some("changed".into());
+            } else {
+                let c = &mut changes.changes[0];
+                std::mem::swap(&mut c.before, &mut c.after);
+                c.fragments.clear();
+                changes.reverts = Some("initial".into());
+            }
+        }
+        // A structured file without any managed key says that it changes, never how.
+        changes.changes[0].fragments.clear();
+        let files = differ.files(&changes, &Ownership::new());
+        assert_eq!((&files[0].diff, files[0].truncated), (&None, false));
+        assert_eq!(files[0].change, Change::Modify);
+    }
+
+    /// Fake credentials are assembled at run time so no scanner flags this source file.
+    #[test]
+    fn neither_side_shows_a_credential_or_a_path_of_this_machine() {
+        let key = ["sk-", "proj-Ab12Cd34Ef56Gh78Ij90Kl12"].concat();
+        let pem = [
+            "-----BEGIN RSA ",
+            "PRIVATE KEY-----\nMIIcanary\n-----END RSA ",
+            "PRIVATE KEY-----\n",
+        ]
+        .concat();
+        let before = format!("keep\ntoken {key}\n{pem}see /lab/home/notes and /lab/homestead\n");
+        let after = format!("keep\ntoken {key}x\n{pem}see /Users/someone/notes, twice\n");
+        let differ = Differ::new(Path::new("/lab/home"));
+        let shown = differ.text([], &before, &after, "/lab/home/CLAUDE.md");
+        let diff = shown.diff.unwrap();
+        for hidden in [&key[..], "MIIcanary", "/lab/home/", "/Users/", "someone"] {
+            assert!(!diff.contains(hidden), "{hidden}: {diff}");
+        }
+        assert!(diff.starts_with("--- a/~/CLAUDE.md\n"), "{diff}");
+        assert!(diff.contains("-see ~/notes and /lab/homestead"), "{diff}");
+        assert!(diff.contains("+see [local path], twice"), "{diff}");
+        // Only the credential changed: say so instead of an empty diff.
+        let diff = differ
+            .text([], &key, &format!("{key}x"), "a.md")
+            .diff
+            .unwrap();
+        assert!(diff.contains("Only screened content"), "{diff}");
+        assert!(!diff.contains(&key), "{diff}");
+    }
+
+    #[test]
+    fn long_diffs_are_cut_at_a_line_and_flagged() {
+        let differ = Differ::new(Path::new("/lab/home"));
+        let long = "a line of ordinary text\n".repeat(FILE_LIMIT / 10);
+        let files = differ.files(&change("/lab/home/a.md", "", &long), &Ownership::new());
+        let diff = files[0].diff.as_deref().unwrap();
+        assert!(files[0].truncated && diff.len() <= FILE_LIMIT && diff.ends_with('\n'));
+        // The response as a whole is bounded too; later files say what is missing.
+        let mut total = diff.len();
+        for _ in 0..20 {
+            let shown = differ.text([], "", &long, "b.md");
+            assert!(shown.truncated);
+            total += shown.diff.map_or(0, |d| d.len());
+        }
+        assert!(total <= RESPONSE_LIMIT);
+        // Too many lines to compare at all.
+        let differ = Differ::new(Path::new("/lab/home"));
+        let shown = differ.text([], &"x\n".repeat(3000), &"y\n".repeat(3000), "c.md");
+        assert_eq!((shown.diff, shown.truncated), (None, true));
+        // A short diff carries no flag.
+        assert!(!differ.text([], "a\n", "b\n", "d.md").truncated);
+    }
+
+    #[test]
+    fn a_library_connection_only_shows_key_names() {
+        let differ = Differ::new(Path::new("/lab/home"));
+        let source = differ.source(
+            &[],
+            "mcp/press.toml",
+            b"command = \"press-canary\"\n[env]\nA = \"one-canary\"\n",
+            b"command = \"other-canary\"\n[env]\nB = \"two-canary\"\n",
+        );
+        assert_eq!(
+            source.shown.diff.as_deref(),
+            Some("~ /command\n- /env/A\n+ /env/B\n")
+        );
+    }
+}

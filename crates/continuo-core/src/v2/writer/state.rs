@@ -162,6 +162,17 @@ impl Writer {
         Ok(())
     }
 
+    pub(super) fn stored_baseline(&self, entry: &ReceiptEntry) -> Result<Option<NodeState>> {
+        let Some(name) = &entry.baseline else {
+            return Ok(None);
+        };
+        let node: Option<NodeState> = self.load(name)?;
+        if node_sha256(&node) != entry.after {
+            return Err(corrupt());
+        }
+        Ok(node)
+    }
+
     pub(super) fn backup(
         &self,
         id: &str,

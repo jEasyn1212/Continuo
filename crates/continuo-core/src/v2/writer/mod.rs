@@ -278,6 +278,43 @@ impl Writer {
         self.backup(id, index, entry)
     }
 
+    /// Refused while a native transaction or an apply round is unfinished: a read cannot
+    /// recover it, and would judge half-written files.
+    pub fn settled(&self) -> Result<()> {
+        self.check_pending()?;
+        if self.switch_pending()?.is_some() {
+            return Err(Code::JournalPending.err("an earlier apply round is still pending"));
+        }
+        Ok(())
+    }
+
+    /// When receipt `id` was stored, in seconds since the epoch, for display only.
+    pub fn stored_at(&self, id: &str) -> Result<Option<u64>> {
+        for (_, name) in self.receipt_files()? {
+            if name.ends_with(&format!("-{id}.json")) {
+                let written = std::fs::symlink_metadata(self.dir.join(&name))?.modified();
+                return Ok(written
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The node receipt `id` left at `path`, as stored when it was written: what a later hand
+    /// edit is compared with. `None` when the receipt kept no copy (a link, a directory or a
+    /// removed file).
+    pub fn baseline(&self, id: &str, path: &Path) -> Result<Option<NodeState>> {
+        let Some(receipt) = self.receipt(id)? else {
+            return Ok(None);
+        };
+        match receipt.entries.iter().find(|e| e.path == path) {
+            Some(entry) => self.stored_baseline(entry),
+            None => Ok(None),
+        }
+    }
+
     /// Current ownership: for each path, the fragments of the newest receipt that lists it.
     pub fn ownership(&self) -> Result<Ownership> {
         self.ownership_until(None)

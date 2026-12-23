@@ -9,6 +9,7 @@
 #![cfg(unix)]
 
 mod grades;
+mod local_ops;
 use continuo_core::{
     v2::{
         contract::{

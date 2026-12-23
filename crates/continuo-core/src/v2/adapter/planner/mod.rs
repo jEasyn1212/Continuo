@@ -847,6 +847,38 @@ fn find_copy_skill<'a>(
         .find(|s| s.id == skill_src.id && s.install == SkillInstall::Copy)
 }
 
+/// Replace the directory each copy-installed skill of one target renders to by the directory
+/// and its approved files, for a caller that plans a single target without [`inspect`].
+pub fn expand_copies(
+    plan: &mut Plan,
+    skills: &[ResolvedSkill],
+    write_scope: &[PathScope],
+    skill_sources: Option<&dyn ReadOnlyView>,
+) -> Result<()> {
+    let mut ops = Vec::with_capacity(plan.ops.len());
+    for planned in std::mem::take(&mut plan.ops) {
+        let copy = match &planned.op {
+            FileOp::Dir { path } => {
+                find_copy_skill(&planned.sources, skills).map(|skill| (path, skill))
+            }
+            _ => None,
+        };
+        match copy {
+            Some((path, skill)) => ops.extend(expand_copy_skill(
+                path,
+                skill,
+                &planned.sources,
+                write_scope,
+                skill_sources,
+                &mut plan.effects,
+            )?),
+            None => ops.push(planned),
+        }
+    }
+    plan.ops = ops;
+    Ok(())
+}
+
 fn expand_copy_skill(
     dest_root: &Path,
     skill: &ResolvedSkill,

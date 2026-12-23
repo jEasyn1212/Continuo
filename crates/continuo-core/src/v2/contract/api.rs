@@ -125,6 +125,18 @@ pub enum Change {
     Unchanged,
 }
 
+impl Change {
+    /// From whether the node exists before and after, and whether nothing changes.
+    pub fn between(before: bool, after: bool, noop: bool) -> Self {
+        match (before, after) {
+            _ if noop => Self::Unchanged,
+            (false, _) => Self::Create,
+            (_, false) => Self::Remove,
+            _ => Self::Modify,
+        }
+    }
+}
+
 /// One native node in a plan or apply result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSummary {
@@ -134,10 +146,13 @@ pub struct FileSummary {
     pub change: Change,
     pub before: Option<String>,
     pub after: Option<String>,
-    /// Unified diff for text files, passed through `redact`; files that match a credential
-    /// rule are blocked before a diff exists.
+    /// Unified diff for text files; changed key names only for structured files. Screened and
+    /// bounded by `v2::diff`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    /// `diff` was cut, or left out, because of its size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// `local.plan`
