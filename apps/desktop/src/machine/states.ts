@@ -113,6 +113,12 @@ const GIVEN_BACK: State = {
   about:
     "你退回了这里的接管，所以 Continuo 先不自动写它，知识库照常同步。要恢复，可以重新应用，或者重新接管。",
 };
+const LOST: State = {
+  rank: 1,
+  mark: "⚠",
+  text: "接管记录不见了",
+  about: "分不清这个落点你有没有退回过，所以先不写它。在下面的「接管」里处理。",
+};
 const ABSENT: State = {
   rank: 5,
   mark: "⚠",
@@ -162,6 +168,7 @@ export function stateOf(
   const unavailable = status.unavailable.find((u) => u.target === id);
   if (unavailable)
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
+  if (status.takeover?.lost) return LOST;
   if (givenBack(status, id)) return GIVEN_BACK;
   if (notStarted(status, id)) return NEVER;
   const regions = regionsOf(status, id);

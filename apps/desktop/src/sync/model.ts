@@ -1,4 +1,5 @@
 import {
+  type Beside,
   call,
   patient,
   ServiceError,
@@ -39,6 +40,8 @@ export interface ApplyRecord {
   entries: string[];
   /** For an undo the record it undid, otherwise the undo that undid this one. */
   undo?: string | null;
+  /** The takeover that wrote it: given back as a whole, never undone by itself. */
+  batch?: string;
   changes?: FileChange[];
 }
 export interface Pin {
@@ -71,6 +74,8 @@ export type Status = SyncStatus & {
   source?: { stamp?: unknown; drafts?: string[] } | null;
   repair?: { action: RepairAction } | null;
   external_paths?: string[];
+  /** Landings that share a file and want different things in it, from an earlier version. */
+  disagreeing?: Beside[];
 };
 export interface RunReport {
   /** `null`: no remote is configured. */

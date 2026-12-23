@@ -1,6 +1,7 @@
 /** What the `local.*` operations answer, as far as this page reads it. */
 import type {
   Degradation,
+  EditedCopy,
   Effect,
   FileSummary,
   KeptPackage,
@@ -100,6 +101,10 @@ export interface TakeoverStatus {
   } | null;
   /** Given back with a takeover and not written since. */
   given_back: { target: string; batch_id: string; at: number }[];
+  /** The record is gone, and with it which landings were given back: none is written. */
+  lost: boolean;
+  /** Links into a copy a revert made, whose content somebody edited: no library has that. */
+  edited_copies: EditedCopy[];
   revert_incomplete: {
     batch_id: string;
     reason: string;
@@ -137,6 +142,8 @@ export interface RevertPreview {
   gives_back?: string[];
   /** Links into the library's checkout that are put back leading to a copy of their own. */
   fixed_links?: string[];
+  /** Such copies somebody edited since: each link needs a choice. */
+  edited_copies?: EditedCopy[];
   /** Only a person runs these; Continuo never stopped them. */
   legacy_entries_manual: LegacyEntry[];
 }

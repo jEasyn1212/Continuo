@@ -1,5 +1,6 @@
 import {
   AgentLogo,
+  besideStep,
   call,
   Degradations,
   Effects,
@@ -20,6 +21,7 @@ import {
   isMove,
   isSameText,
   KeptPackages,
+  type Beside,
   type HeldEntry,
   type Landing,
 } from "../common";
@@ -248,7 +250,11 @@ function WritePlan({
   if (loading) return <p role="status">正在预览…</p>;
   if (error) {
     const blocked = error instanceof ServiceError && error.code === "blocked";
-    const waits = blocked && Array.isArray(error.details.items);
+    const beside = blocked ? (error.details.beside as Beside[]) : undefined;
+    // Held back by its own entries, or by what another landing has at the same place.
+    const step = beside?.length ? besideStep(beside) : null;
+    const waits =
+      !!beside?.length || (blocked && Array.isArray(error.details.items));
     return (
       <>
         {back && <h3>重新应用</h3>}
@@ -259,11 +265,27 @@ function WritePlan({
             {back ? "重新接管" : "下面的「接管」"}会替换它，并且先备份。
           </p>
         )}
-        {waits && (
-          <button type="button" onClick={() => openPage("sync", "waiting")}>
-            去同步页决定
-          </button>
-        )}
+        {waits &&
+          (beside?.length && !step ? (
+            <button type="button" onClick={() => openPage("library")}>
+              去知识库
+            </button>
+          ) : step && step !== "waiting" ? (
+            <button
+              type="button"
+              onClick={() =>
+                step === "records"
+                  ? openPage("sync", "records")
+                  : openPage("sync")
+              }
+            >
+              去同步页
+            </button>
+          ) : (
+            <button type="button" onClick={() => openPage("sync", "waiting")}>
+              去同步页决定
+            </button>
+          ))}
       </>
     );
   }

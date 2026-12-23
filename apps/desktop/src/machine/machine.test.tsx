@@ -199,7 +199,7 @@ test("Taking over is one page: why not yet, then the whole plan", async () => {
   expect(preview.textContent).toContain("还不能接管");
   expect(preview.textContent).toContain("缺少必需的 agent 落点：codex");
   const skipped = within(preview).getByRole("list", { name: "跳过的 agent" });
-  expect(skipped.textContent).toContain("这台电脑上没装 Hermes，跳过");
+  expect(skipped.textContent).toContain("没找到 Hermes，这次跳过");
   expect(skipped.textContent).not.toContain("Codex");
   expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   // Old tools are named with how to stop them, and never said to be stopped.

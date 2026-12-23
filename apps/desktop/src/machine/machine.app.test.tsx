@@ -761,6 +761,9 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
           after_sha256: "2",
           legacy_blocks_replaced: [{ tool: "my-hub" }],
           imported_duplicates_removed: 1,
+          imported_duplicates: [
+            { note: "rules", text: "Tabs, not spaces.", places: 1 },
+          ],
           diff: "@@ -1 +1 @@\n-old block\n+new block",
         },
       ],
@@ -800,7 +803,10 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
   const shown = (await region_("接管计划")).textContent!;
   for (const part of [
     "+new block",
-    "会替换掉：my-hub 写的一段、1 段已经导入知识库的原文",
+    "会替换掉：my-hub 写的一段、1 处已经导入知识库的原文",
+    "会删掉 1 处重复的原文",
+    "1 处，笔记「rules」",
+    "Tabs, not spaces.",
     "原来指向 /old/x，以后指向 /new/x",
     "先备份到 ~/.config/continuo/backups",
     "以后不要再运行它",
@@ -878,7 +884,7 @@ test("A machine that was taken over can be taken over once more, for a later imp
     {
       agent: "hermes",
       targets: ["hermes"],
-      detail: "这台电脑上没装 Hermes，跳过；装好并运行过以后，再接管一次",
+      detail: "没找到 Hermes，这次跳过；它在这台电脑上能用以后，再接管一次",
     },
   ];
   Object.assign(settled.data, { skipped });
@@ -985,6 +991,86 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
     keep: changed,
     plan: "with-2",
   });
+});
+
+test("A fixed copy somebody edited is said, and a revert asks which content to keep", async () => {
+  const link = `${HOME}/.claude/skills/x`;
+  const file = `${HOME}/.config/continuo/held/link-1/SKILL.md`;
+  const edited = { link, copy: `${HOME}/.config/continuo/held/link-1` };
+  status.takeover = {
+    ...ACTIVE,
+    edited_copies: [{ ...edited, files: [file] }],
+  };
+  answers["local.takeover_revert_preview"] = ({ copies }) => {
+    const choice = (copies as Record<string, string> | undefined)?.[link];
+    return ok({
+      ...revert([]),
+      ready: !!choice,
+      plan: `with-${choice}`,
+      edited_copies: [{ ...edited, files: [file], choice }],
+    });
+  };
+  answers["local.takeover_revert"] = () => needs("local.takeover_revert");
+  confirmed = () =>
+    ok({
+      restored_paths: ["x"],
+      kept_paths: [],
+      legacy_restored: true,
+      backup_preserved: `${HOME}/.config/continuo/backups/t1`,
+    });
+  await open();
+  const said = await screen.findByRole("group", { name: "被改过的固定副本" });
+  expect(said.textContent).toContain("改动没有进知识库");
+  expect(said.textContent).toContain("link-1/SKILL.md");
+  await click("预览整批退回");
+  const preview = await region_("整批退回预览");
+  await within(preview).findByRole("radio", { name: "留着现在的内容" });
+  // Neither is chosen for the person, and without a choice there is nothing to confirm.
+  for (const radio of within(preview).getAllByRole("radio"))
+    expect((radio as HTMLInputElement).checked).toBe(false);
+  expect(preview.textContent).toContain("上面每一处都有了决定");
+  expect(screen.queryByRole("button", { name: "整批退回接管前" })).toBeNull();
+  await pick("radio", /换回原来的内容/);
+  await click("整批退回接管前");
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText(/已整批退回/);
+  expect(calls("local.takeover_revert")[0].params).toEqual({
+    batch: "batch-1",
+    copies: { [link]: "original" },
+    plan: "with-original",
+  });
+});
+
+test("A takeover record that is gone is said at each landing and at the takeover", async () => {
+  status.takeover = { ...ACTIVE, active: null, lost: true };
+  await open();
+  const takeover = await region_("接管");
+  expect(takeover.textContent).toContain("接管记录不见了，先不写任何落点");
+  expect(takeover.textContent).toContain("takeover/state.json");
+  expect(text()).toContain("分不清这个落点你有没有退回过");
+});
+
+test("A write held back by a landing that shares the file leads to where that is settled", async () => {
+  const one = (why: string) => ({
+    target: "codex/home",
+    path: "~/.claude/skills/x/SKILL.md",
+    items: ["codex/home:skill:x"],
+    why,
+  });
+  for (const [why, says, goes] of [
+    ["waiting", "「x」有改动在等你决定", "去同步页决定"],
+    ["kept", "「恢复跟随」", "去同步页"],
+    ["behind", "还没跟上知识库", "去同步页"],
+    ["layout", "布局给 codex/home 的内容和这里不一样", "去知识库"],
+  ]) {
+    answers["local.plan"] = () =>
+      no("blocked", { beside: [one(why)], items: [one(why).items[0]] });
+    await open();
+    await screen.findByRole("button", { name: goes });
+    expect(text()).toContain("别的落点也在用同一个文件");
+    expect(text()).toContain(says);
+    cleanup();
+  }
 });
 
 test("An unfinished revert says what happened and opens the way to finish it", async () => {
