@@ -51,6 +51,19 @@ pub const TABLE: &[Row] = &[
     row("import.batch_commit mcp", &[("import.batch_commit", Owner)]),
     row("local.takeover", &[("local.takeover", Owner)]),
     row("local.takeover_revert", &[("local.takeover_revert", Owner)]),
+    // `plan` and `keep` choose what is confirmed, never how.
+    row(
+        "local.takeover_revert keep",
+        &[("local.takeover_revert", Owner)],
+    ),
+    // Writing a layout and taking it back are graded by what they do to the native files.
+    row("local.apply text", &[]),
+    row("local.apply mcp and script", &[("local.apply", Owner)]),
+    row("local.rollback text", &[]),
+    // Taking a first apply away only removes code and connections; giving an earlier script
+    // back writes one.
+    row("local.rollback remove", &[("local.rollback", Presence)]),
+    row("local.rollback script", &[("local.rollback", Owner)]),
     // Incoming changes held for review: accepting code needs the owner, holding it does not.
     row("sync.decide accept script", &[("sync.decide", Owner)]),
     row("sync.decide defer", &[("sync.decide", Presence)]),

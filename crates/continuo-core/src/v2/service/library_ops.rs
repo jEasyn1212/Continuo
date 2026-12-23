@@ -77,7 +77,9 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
 
 /// Every layout of the approved library and what it would do on this machine.
 pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
-    let approved = Approved::load(ctx.env)?;
+    // A decision this machine still owes does not hide its layouts (review B N2): they are
+    // listed from the version it approved. Switching stays refused until it is made.
+    let (approved, held_back) = Approved::readable(ctx.env)?;
     let view = approved.view()?;
     let layouts = single::list(
         &view,
@@ -85,7 +87,14 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
         &approved.selection(),
         &targets::rules(),
     )?;
-    Ok(json!({"layouts": layouts}))
+    let mut out = json!({"layouts": layouts});
+    if let Some(back) = held_back {
+        out["held_back"] = json!({
+            "items": back.ledger.waiting(None),
+            "next": "layouts are listed as this machine approved them; switching needs these decided first with sync.held and sync.decide",
+        });
+    }
+    Ok(out)
 }
 
 /// This machine's choices, or none on a machine that follows no layout yet (a device that

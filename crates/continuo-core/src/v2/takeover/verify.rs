@@ -14,6 +14,7 @@ use crate::{
     Result,
 };
 use std::{
+    collections::BTreeSet,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -171,6 +172,24 @@ impl RestoreCheck {
     }
 }
 
+/// What [`verify_full_restore`] does not expect to be back.
+pub struct Except<'a> {
+    /// Files, directories and drivers the person left as they are.
+    pub left: &'a BTreeSet<PathBuf>,
+    /// `false` checks the batch's files and drivers only.
+    pub whole: bool,
+}
+
+impl Except<'static> {
+    pub fn nothing() -> Self {
+        static NONE: BTreeSet<PathBuf> = BTreeSet::new();
+        Self {
+            left: &NONE,
+            whole: true,
+        }
+    }
+}
+
 pub fn verify_full_restore(
     guard: &PathGuard,
     paths: &LocalPaths,
@@ -178,8 +197,11 @@ pub fn verify_full_restore(
     staging: &Staging,
     worktree: &Path,
     backup: &TakeoverBackup,
+    except: &Except,
 ) -> Result<RestoreCheck> {
+    let expected = |path: &PathBuf| !except.left.contains(path);
     let mut mismatches = verify_nodes_restored(guard, &backup.nodes)?;
+    mismatches.retain(expected);
     let mut reasons = Vec::new();
     if !mismatches.is_empty() {
         reasons
@@ -187,31 +209,34 @@ pub fn verify_full_restore(
     }
     let active = |o: &Ownership| -> Ownership {
         o.iter()
-            .filter(|(_, frags)| !frags.is_empty())
+            .filter(|(path, frags)| !frags.is_empty() && expected(path))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     };
-    let current_owned = writer.ownership()?;
-    if active(&current_owned) != active(&backup.ownership_before) {
-        reasons.push("recorded ownership did not return to pre-takeover state".into());
-    }
-    let current_head = staging.worktree_head(worktree)?;
-    if current_head != backup.worktree_commit_before {
-        reasons.push("active worktree HEAD did not return to pre-takeover commit".into());
-    }
-    match Ledger::load(paths, writer) {
-        Ok(loaded) => {
-            if node_sha256(&loaded.node) != backup.ledger_before {
-                reasons.push("effective ledger did not return to pre-takeover state".into());
+    if except.whole {
+        let current_owned = writer.ownership()?;
+        if active(&current_owned) != active(&backup.ownership_before) {
+            reasons.push("recorded ownership did not return to pre-takeover state".into());
+        }
+        let current_head = staging.worktree_head(worktree)?;
+        if current_head != backup.worktree_commit_before {
+            reasons.push("active worktree HEAD did not return to pre-takeover commit".into());
+        }
+        match Ledger::load(paths, writer) {
+            Ok(loaded) => {
+                if node_sha256(&loaded.node) != backup.ledger_before {
+                    reasons.push("effective ledger did not return to pre-takeover state".into());
+                    mismatches.push(Ledger::path(paths));
+                }
+            }
+            Err(_) => {
+                reasons.push("effective ledger failed trust verification after rollback".into());
                 mismatches.push(Ledger::path(paths));
             }
         }
-        Err(_) => {
-            reasons.push("effective ledger failed trust verification after rollback".into());
-            mismatches.push(Ledger::path(paths));
-        }
     }
-    let driver_bad = verify_drivers(guard, &backup.drivers)?;
+    let mut driver_bad = verify_drivers(guard, &backup.drivers)?;
+    driver_bad.retain(expected);
     if !driver_bad.is_empty() {
         reasons.push("merge driver digests changed unexpectedly".into());
         mismatches.extend(driver_bad);

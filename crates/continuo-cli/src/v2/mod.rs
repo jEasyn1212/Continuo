@@ -34,9 +34,10 @@ continuo scan [--root PATH]...
 continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
 continuo plan [--target ID]
 continuo apply [--target ID] [--plan SHA256]
-continuo rollback [--target ID] [--receipt ID]
+continuo rollback [--target ID] [--receipt ID] [--plan SHA256]
 continuo status
 continuo reclaim --target ID --path PATH --action reclaim|restore|unmanage [--locator TEXT]
+                 [--plan SHA256]
 continuo compose [--target ID]
 continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo encrypt notes/ID.md | skills/ID
@@ -195,6 +196,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[
                     ("--target", "target", false),
                     ("--receipt", "receipt", false),
+                    ("--plan", "plan", false),
                 ],
                 &[],
             )?,
@@ -208,6 +210,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     ("--path", "path", false),
                     ("--locator", "locator", false),
                     ("--action", "action", false),
+                    ("--plan", "plan", false),
                 ],
                 &[],
             )?;
@@ -574,11 +577,18 @@ mod tests {
         );
         assert_eq!(parse(&args("status")).unwrap().method, "local.status");
         let c = parse(&args(
-            "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m",
+            "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m --plan abc",
         ))
         .unwrap();
         assert_eq!(c.method, "local.reclaim");
         assert_eq!(c.params["locator"], "m");
+        assert_eq!(c.params["plan"], "abc");
+        assert_eq!(
+            parse(&args("rollback --receipt r1 --plan abc"))
+                .unwrap()
+                .params,
+            json!({"receipt": "r1", "plan": "abc"})
+        );
         assert_eq!(
             parse(&args("layout select --layout work --plan abc"))
                 .unwrap()

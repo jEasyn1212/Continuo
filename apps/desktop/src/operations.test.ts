@@ -70,8 +70,20 @@ test("A pasted line reaches the CLI with the same values", () => {
   expect(terminalCommand("layout.select", { layout: "a b", plan: "c0" })).toBe(
     "continuo layout select --layout 'a b' --plan c0",
   );
+  const plan = "0".repeat(64);
+  expect(terminalCommand("local.rollback", { receipt: "r1", plan })).toBe(
+    `continuo rollback --receipt r1 --plan ${plan}`,
+  );
   // Both forms are understood: without a library the operation itself answers.
   for (const line of [
+    terminalCommand("local.rollback", { receipt: "r1", plan }),
+    terminalCommand("local.reclaim", {
+      target: "t",
+      path: "~/.claude/CLAUDE.md",
+      action: "restore",
+      plan,
+    }),
+    terminalCommand("local.takeover_revert", { batch: "b", keep: ["~/a b"] }),
     terminalCommand("layout.select", { layout: "x", plan: "0".repeat(64) }),
     terminalCommand("local.takeover_revert", { note: nasty }),
   ]) {

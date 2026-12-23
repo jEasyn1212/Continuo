@@ -12,6 +12,7 @@
 //! packages), `invalid_ciphertext` (`.age` without an age header) and `gitattributes` (anything
 //! but `format_v1::GITATTRIBUTES`). Commit messages are checked for secrets and local paths too.
 mod rules;
+pub(crate) use rules::mask_local_paths;
 
 use crate::{
     format_v1::{self, SkillMetadata},

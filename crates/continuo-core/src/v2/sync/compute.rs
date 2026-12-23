@@ -646,6 +646,7 @@ impl Engine<'_> {
         ledger: &Ledger,
         moving: &BTreeSet<EntryKey>,
         confidential: &Confidential,
+        pending: Option<&BTreeMap<PathBuf, FileChange>>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
             native: Changeset::default(),
@@ -717,18 +718,28 @@ impl Engine<'_> {
             return Ok(out);
         }
         let view = HostView::open(&scopes, &fields)?;
-        let held_root = held::root(self.lock.paths());
-        let sources = if held_root.is_dir() {
-            Some(ScopedView::new(&[PathScope::new(&held_root).tree("")])?)
-        } else {
-            None
+        let sources: Option<Box<dyn ReadOnlyView>> = match pending {
+            Some(copies) => {
+                let skills: Vec<_> = plans.iter().flat_map(|p| p.skills.clone()).collect();
+                let copies: Vec<_> = copies.values().cloned().collect();
+                Some(Box::new(held::sources(&skills, &copies)?))
+            }
+            None => {
+                let root = held::root(self.lock.paths());
+                if root.is_dir() {
+                    let scope = PathScope::new(&root).tree("");
+                    Some(Box::new(ScopedView::new(&[scope])?))
+                } else {
+                    None
+                }
+            }
         };
         let outcome = planner::inspect(
             &plans,
             &self.hooks.known_readers(),
             &PhysicalPaths::from_fs(),
             view.materializer(),
-            sources.as_ref().map(|s| s as &dyn ReadOnlyView),
+            sources.as_deref(),
             owned,
         )?;
         out.conflicts = outcome.conflicts;
@@ -903,7 +914,9 @@ impl Engine<'_> {
         Ok(true)
     }
 
-    pub(super) fn compute(&self, request: &Request) -> Result<Planned> {
+    /// `write: false` is for reads: held copies a plan needs and this machine does not have are
+    /// not created, only read from memory (an encrypted package must not reach the disk here).
+    pub(super) fn compute(&self, request: &Request, write: bool) -> Result<Planned> {
         let paths = self.lock.paths();
         let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
@@ -1303,7 +1316,9 @@ impl Engine<'_> {
                 if added {
                     continue;
                 }
-                self.write_copies(copies.values().cloned().collect())?;
+                if write {
+                    self.write_copies(copies.values().cloned().collect())?;
+                }
                 let moving_keys: BTreeSet<EntryKey> = moving.keys().cloned().collect();
                 let rendered = self.render(
                     &served,
@@ -1313,6 +1328,7 @@ impl Engine<'_> {
                     &l,
                     &moving_keys,
                     &confidential,
+                    (!write).then_some(&copies),
                 )?;
                 let derived = self.derived(&rendered, &owned, &moving_keys);
                 if let Request::Round { .. } = request {

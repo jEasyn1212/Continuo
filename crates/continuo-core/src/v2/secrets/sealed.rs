@@ -258,6 +258,13 @@ impl Confidential {
         self.holds(source.kind, &source.id)
     }
 
+    /// Whether text rendered from `from` must not be shown: an encrypted entry is among them,
+    /// or nothing says where it comes from while this library has encrypted entries.
+    pub fn withholds<'s>(&self, from: impl IntoIterator<Item = &'s FragmentSource>) -> bool {
+        let mut from = from.into_iter().peekable();
+        self.any() && (from.peek().is_none() || from.any(|s| self.hides(s)))
+    }
+
     /// Whether the text of `change` must not be shown: some of it comes from an encrypted
     /// entry, or its origin is unknown (text outside the managed regions, a region without a
     /// recorded source) while this library has encrypted entries. `recorded` is what this

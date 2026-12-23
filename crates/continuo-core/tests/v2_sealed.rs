@@ -819,7 +819,10 @@ fn rollback_and_takeover_give_back_the_original_files() {
     a.timed();
     a.clean(&AGENTS);
     a.private();
-    a.ok("local.takeover_revert", json!({"batch":done["batch_id"]}));
+    let batch = json!({"batch":done["batch_id"]});
+    let preview = a.ok("local.takeover_revert_preview", batch.clone());
+    assert_eq!(preview["ready"], true, "{preview}");
+    a.ok("local.takeover_revert", batch);
     (0..3).for_each(original);
 }
 
@@ -1211,8 +1214,9 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "library.write" => entries(json!({"content":"Replaced.\n","expected":zero})),
         "library.delete" => entries(json!({"expected":zero})),
         "library.rename_id" => entries(json!({"new_id":"renamed"})),
-        "compose.preview" | "local.plan" | "local.apply" | "local.rollback" => targets(),
-        "local.reclaim" => ["reclaim", "restore", "unmanage"]
+        "compose.preview" | "local.plan" | "local.apply" | "local.rollback" | "local.receipts"
+        | "local.rollback_preview" => targets(),
+        "local.reclaim" | "local.reclaim_preview" => ["reclaim", "restore", "unmanage"]
             .iter()
             .flat_map(|action| {
                 [0, 1].into_iter().flat_map(move |i| {
@@ -1227,7 +1231,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
             // Empty while something blocks the batch.
             vec![json!({"plan": if plan == "" { json!(zero) } else { plan }})]
         }
-        "local.takeover_revert" => vec![json!({"batch":"none"})],
+        "local.takeover_revert" | "local.takeover_revert_preview" => vec![json!({"batch":"none"})],
         "import.preview" => vec![import],
         "import.commit" => {
             let mut p = import;

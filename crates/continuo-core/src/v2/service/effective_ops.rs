@@ -16,14 +16,14 @@ use crate::{
     v2::{
         adapter::host::AdapterHost,
         contract::{
-            digest_json, error::Code, Confirmation, ConfirmationBinding, Effects, Instance,
-            ResolvedTarget, TxLock,
+            digest_json, error::Code, Changeset, Confirmation, ConfirmationBinding, Effects,
+            Instance, ResolvedTarget, TxLock,
         },
         effective::{exec, Ledger, Record},
         effects::{AutoApply, EntryKey, Slot},
         layout::single::Selection,
         sync::{self, Engine, Hooks},
-        writer::Writer,
+        writer::{SwitchReceipt, Writer},
     },
     Result,
 };
@@ -39,13 +39,22 @@ struct ServiceHooks<'a> {
     local: Option<String>,
     /// Per commit already resolved, the landings an encrypted entry stopped and why.
     unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Landings already resolved, by commit. Kept only while nothing is written (several undo
+    /// previews in one call resolve the same commit).
+    resolved: Option<RefCell<Resolved>>,
 }
+
+type Resolved = BTreeMap<String, Vec<(Instance, ResolvedTarget)>>;
 
 impl Hooks for ServiceHooks<'_> {
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {
-        match &self.selection {
+        let known = self.resolved.as_ref();
+        if let Some(pairs) = known.and_then(|r| r.borrow().get(commit).cloned()) {
+            return Ok(pairs);
+        }
+        let pairs = match &self.selection {
             // No layout selected yet: nothing lands on this machine.
-            None => Ok(Vec::new()),
+            None => Vec::new(),
             Some(selection) => {
                 let landed =
                     targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
@@ -57,9 +66,13 @@ impl Hooks for ServiceHooks<'_> {
                         .map(|u| (u.target.id, u.error.message))
                         .collect(),
                 );
-                Ok(landed.ready)
+                landed.ready
             }
+        };
+        if let Some(known) = known {
+            known.borrow_mut().insert(commit.to_owned(), pairs.clone());
         }
+        Ok(pairs)
     }
 
     fn unopened(&self, commit: &str) -> Result<BTreeMap<String, String>> {
@@ -98,6 +111,15 @@ pub(super) fn with_engine<T>(
     lock: &TxLock,
     f: impl FnOnce(&Engine<'_>) -> Result<T>,
 ) -> Result<T> {
+    engine(env, lock, None, f)
+}
+
+fn engine<T>(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    resolved: Option<RefCell<Resolved>>,
+    f: impl FnOnce(&Engine<'_>) -> Result<T>,
+) -> Result<T> {
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
@@ -117,6 +139,7 @@ pub(super) fn with_engine<T>(
         selection,
         local,
         unopened: RefCell::default(),
+        resolved,
     };
     let engine = Engine {
         lock,
@@ -346,6 +369,32 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
     })
 }
 
+/// What undoing one apply record on this machine would do.
+pub(super) struct UndoPreview {
+    pub binding: String,
+    pub effects: Effects,
+    pub native: Changeset,
+}
+
+/// Previews of `undo_record`, one result per record, without recovering or writing anything.
+pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<UndoPreview>>> {
+    locked(ctx, |lock| {
+        engine(ctx.env, lock, Some(RefCell::default()), |e| {
+            Ok(records
+                .iter()
+                .map(|record| {
+                    let p = e.preview_undo(record)?;
+                    Ok(UndoPreview {
+                        binding: p.binding.clone(),
+                        effects: p.effects.clone(),
+                        native: p.native().clone(),
+                    })
+                })
+                .collect())
+        })
+    })
+}
+
 /// Whether `prepared` is a C4 undo (`local.rollback` routes both kinds through one commit).
 pub(super) fn is_undo(prepared: &Prepared) -> bool {
     prepared.state.is::<Undo>()
@@ -374,19 +423,21 @@ pub(super) enum SwitchOwner {
 /// The switch that wrote exactly that change set. `None` for receipts no switch wrote (an
 /// ordinary `local.apply`, a reclaim, an encryption cleanup).
 pub(super) fn record_of_receipt(env: &ServiceEnv, changeset: &str) -> Result<Option<SwitchOwner>> {
-    let writer = Writer::new(env.paths());
-    Ok(writer
-        .switch_receipts()?
-        .into_iter()
+    let switches = Writer::new(env.paths()).switch_receipts()?;
+    Ok(switch_owner(&switches, changeset))
+}
+
+/// [`record_of_receipt`] among switch receipts already loaded (oldest first).
+pub(super) fn switch_owner(switches: &[SwitchReceipt], changeset: &str) -> Option<SwitchOwner> {
+    let found = switches
+        .iter()
         .rev()
-        .find(|r| r.switch.changeset == changeset)
-        .map(|r| {
-            if r.switch.kind.starts_with("local.takeover") {
-                SwitchOwner::Takeover
-            } else {
-                SwitchOwner::Round(r.switch.record.unwrap_or_default())
-            }
-        }))
+        .find(|r| r.switch.changeset == changeset)?;
+    Some(if found.switch.kind.starts_with("local.takeover") {
+        SwitchOwner::Takeover
+    } else {
+        SwitchOwner::Round(found.switch.record.clone().unwrap_or_default())
+    })
 }
 
 /// The live ledger, for interfaces that check what C4 holds (local.apply, local.plan).

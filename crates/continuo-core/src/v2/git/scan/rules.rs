@@ -347,18 +347,51 @@ const LOCAL_ROOTS: [&str; 6] = [
     "/Volumes/",
 ];
 
-fn absolute_path(text: &str) -> bool {
-    let named = |rest: &str| {
-        rest.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-    };
-    let unix = LOCAL_ROOTS.iter().any(|root| {
-        text.match_indices(root).any(|(i, _)| {
-            let before = i.checked_sub(1).map(|j| text.as_bytes()[j]);
-            !before.is_some_and(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
-                && named(&text[i + root.len()..])
+/// The start of a name below a local root.
+fn named(rest: &str) -> bool {
+    rest.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+/// Whether the local root found at `at` starts a path (not the middle of a URL or a name).
+fn unix_path(text: &str, at: usize, root: &str) -> bool {
+    let before = at.checked_sub(1).map(|j| text.as_bytes()[j]);
+    !before.is_some_and(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+        && named(&text[at + root.len()..])
+}
+
+/// `text` with every path under a local root replaced, for diffs shown to a person.
+pub(crate) fn mask_local_paths(text: &str) -> String {
+    let mut found: Vec<(usize, usize)> = LOCAL_ROOTS
+        .iter()
+        .flat_map(|root| {
+            text.match_indices(root)
+                .filter(|(at, _)| unix_path(text, *at, root))
+                .map(|(at, _)| (at, at + root.len()))
         })
+        .collect();
+    found.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (at, tail) in found {
+        if at < from {
+            continue;
+        }
+        out.push_str(&text[from..at]);
+        out.push_str("[local path]");
+        from = text[tail..]
+            .find(|c: char| c.is_whitespace() || "\\\"'`<>()[]{},;|".contains(c))
+            .map_or(text.len(), |n| tail + n);
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+fn absolute_path(text: &str) -> bool {
+    let unix = LOCAL_ROOTS.iter().any(|root| {
+        text.match_indices(root)
+            .any(|(i, _)| unix_path(text, i, root))
     });
     let windows = [":\\Users\\", ":/Users/"].iter().any(|root| {
         text.match_indices(root).any(|(i, _)| {

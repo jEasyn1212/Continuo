@@ -80,6 +80,22 @@ impl Approved {
         })
     }
 
+    /// [`Self::load`] for a read of the library alone: while C4 holds the active worktree back,
+    /// the version it is held at, with why. Nothing may be written from that.
+    pub fn readable(env: &ServiceEnv) -> Result<(Self, Option<HeldBack>)> {
+        let active = active(env)?;
+        let Some(back) = held_back(env, &active.state)? else {
+            return Ok((Self::load(env)?, None));
+        };
+        let entries = checked_out(env, &active, &back.checkout)?;
+        let approved = Self {
+            active,
+            head: back.checkout.clone(),
+            entries,
+        };
+        Ok((approved, Some(back)))
+    }
+
     /// B1's view of the approved inventory; refuses an untracked or edited file. Encrypted
     /// entries stay closed: this is the view for operations that return library text.
     pub fn view(&self) -> Result<Reviewed<'_>> {

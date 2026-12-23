@@ -1,4 +1,4 @@
-//! `local.status` and `local.reclaim` (B8 drift, wired by D1).
+//! `local.status`, `local.reclaim_preview` and `local.reclaim` (B8 drift, wired by D1).
 //!
 //! Drift compares, per managed fragment, the receipt's base, the current native bytes and
 //! what the approved library renders now. Only digests and provenance leave the service.
@@ -6,7 +6,7 @@
 //! authorizes it; the person confirms the exact binding on this machine, and `commit` rebuilds
 //! the operation under the lock and refuses when it changed.
 use super::{
-    effective_ops,
+    effective_ops, native_ops,
     repo_ops::{downcast, text},
     state::{expand_path, trusted_staging, Active},
     targets::{self, Approved, Live},
@@ -16,6 +16,7 @@ use crate::{
     v2::{
         adapter::host::AdapterHost,
         contract::{error::Code, Confirmation, Instance, ResolvedTarget, TxLock},
+        diff::Differ,
         drift::{Action, Drift, Review},
         effective::Ledger,
         secrets::sealed::Confidential,
@@ -122,8 +123,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
         });
     }
-    // C5: legacy write-back since a takeover is reported (and pauses its landings) here too.
-    if let Some(report) = super::takeover_ops::writeback(ctx.env, &lock)? {
+    // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records
+    // write-back; this only looks.
+    if let Some(report) = super::takeover_ops::status(ctx.env, &lock)? {
         out["takeover"] = report;
     }
     Ok(out)
@@ -193,7 +195,12 @@ fn refuse_waiting(ledger: &Ledger, review: &Review) -> Result<()> {
         })))
 }
 
-pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+/// Run `call` on the one review the request addresses, once this machine may act on it.
+fn requested<T>(
+    ctx: &Ctx,
+    params: &Value,
+    call: impl FnOnce(&Drift<'_>, &Review, Action) -> Result<T>,
+) -> Result<T> {
     let inputs = Inputs::load(ctx)?;
     let own;
     let lock = match ctx.lock {
@@ -208,11 +215,41 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if matches!(action, Action::Reclaim) {
         crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
     }
-    let preview = inputs.with(ctx, lock, |drift| {
+    inputs.with(ctx, lock, |drift| {
         let review = addressed(ctx, drift, params)?;
         refuse_waiting(&ledger, &review)?;
-        drift.prepare(&review, action)
+        call(drift, &review, action)
+    })
+}
+
+/// `local.reclaim_preview`: what `local.reclaim` would do for the same request, with what the
+/// person's edit was. Nothing is written.
+pub(super) fn reclaim_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
+    Writer::new(ctx.env.paths()).settled()?;
+    let differ = Differ::new(ctx.env.home(), native_ops::confidential(ctx)?);
+    let shows = requested(ctx, params, |drift, review, action| {
+        drift.show(review, action, &differ)
     })?;
+    Ok(json!({
+        "binding": shows.preview.binding.digest()?,
+        "effects": shows.preview.effects,
+        "other_targets": shows.preview.review.other_targets,
+        "native": shows.native,
+        "source": shows.source,
+        "edit": shows.edit,
+    }))
+}
+
+pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let preview = requested(ctx, params, |drift, review, action| {
+        drift.prepare(review, action)
+    })?;
+    let binding = preview.binding.digest()?;
+    if text(params, "plan").is_some_and(|p| p != binding) {
+        return Err(
+            Code::PlanChanged.err("the hand edit changed since it was previewed; preview again")
+        );
+    }
     Ok(Prepared {
         binding: preview.binding,
         effects: preview.effects,

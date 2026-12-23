@@ -8,7 +8,7 @@
 //! NEVER touches Hermes `memories/`, and NEVER leaks raw secrets in any output.
 use super::{
     legacy::{strip_legacy_and_imported, LegacyBlock, LegacyEntry},
-    store::{load_state, BackedNode, DriverSnapshot, TakeoverState},
+    store::{load_state, root, BackedNode, DriverSnapshot, TakeoverState},
     verify::{read_node, snapshot_drivers},
     Takeover,
 };
@@ -26,6 +26,7 @@ use crate::{
             FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope, ReadOnlyView,
             ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
+        diff::Differ,
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
@@ -140,6 +141,12 @@ pub struct ResourcePreview {
     pub legacy_blocks_replaced: Vec<LegacyBlock>,
     pub imported_duplicates_removed: usize,
     pub fragments: Vec<Fragment>,
+    /// Screened diff (`v2::diff`): a structured file lists the keys that change; `None` for a
+    /// link, a directory and binary content.
+    #[serde(default)]
+    pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// One existing or newly managed symlink recorded in the preview with its original target.
@@ -184,6 +191,9 @@ pub struct TakeoverPreview {
     pub manual_steps: Vec<String>,
     pub reload_required: Vec<String>,
     pub unverified_native_capabilities: Vec<UnverifiedCapability>,
+    /// Where the permanent backup of every batch is kept.
+    #[serde(default)]
+    pub backup_root: PathBuf,
 }
 
 /// Internal computed plan ready for execution under `TxLock`. Never serialized or debug-dumped
@@ -325,7 +335,7 @@ impl Takeover<'_> {
                 None,
                 inc.paths.first().cloned(),
                 format!(
-                    "上一次退回未完成（{}），两边自动写入均保持暂停，请先人工核对现场",
+                    "上一次退回未完成（{}），两边自动写入均保持暂停，请先用 local.takeover_revert 完成退回",
                     inc.batch_id
                 ),
             ));
@@ -1589,8 +1599,10 @@ impl Takeover<'_> {
         let mut ownership_preview = Vec::new();
         let mut backed_nodes = Vec::with_capacity(native_changeset.changes.len());
         let mut original_links = BTreeMap::new();
+        let diffs =
+            Differ::new(self.host.user_home(), confidential).files(&native_changeset, &real_owned);
 
-        for c in &native_changeset.changes {
+        for (c, shown) in native_changeset.changes.iter().zip(diffs) {
             let targets: Vec<String> = c
                 .fragments
                 .iter()
@@ -1644,6 +1656,8 @@ impl Takeover<'_> {
                 legacy_blocks_replaced: legacy_blocks_by_path.remove(&c.path).unwrap_or_default(),
                 imported_duplicates_removed: deduped_by_path.remove(&c.path).unwrap_or(0),
                 fragments: c.fragments.clone(),
+                diff: shown.diff,
+                truncated: shown.truncated,
             });
         }
 
@@ -1760,6 +1774,7 @@ impl Takeover<'_> {
             manual_steps,
             reload_required,
             unverified_native_capabilities: unverified,
+            backup_root: root(self.paths),
         };
 
         Ok(Computed {
@@ -1815,6 +1830,7 @@ impl Takeover<'_> {
             manual_steps,
             reload_required,
             unverified_native_capabilities,
+            backup_root: root(self.paths),
         };
         Computed {
             preview,
