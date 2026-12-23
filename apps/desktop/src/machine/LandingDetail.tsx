@@ -6,23 +6,23 @@ import {
   ErrorNotice,
   Files,
   Fold,
-  Listed,
-  oneLine,
-  Panel,
-  PathText,
-  patient,
-  ServiceError,
-  useConnection,
-  useLoad,
-  useShell,
-  useTitle,
-  useItemName,
-  useNames,
+  type HeldEntry,
   isMove,
   isSameText,
   KeptPackages,
-  type HeldEntry,
   type Landing,
+  Listed,
+  Panel,
+  PathText,
+  patient,
+  Said,
+  ServiceError,
+  useConnection,
+  useItemName,
+  useLoad,
+  useNames,
+  useShell,
+  useTitle,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -82,7 +82,9 @@ export function LandingDetail({
         <Outcome change={change} />
         {state.about && <p>{state.about}</p>}
         {landing.status.state === "blocked" && (
-          <p className="muted">{oneLine(landing.status.reason)}</p>
+          <p className="muted">
+            <Said text={landing.status.reason} />
+          </p>
         )}
         {unavailable && state === UNREADABLE && (
           <ErrorNotice

@@ -941,7 +941,7 @@ test("What cannot be seen now is only let go of, a folder with all that is in it
   const [folder, config] = [".hermes/skills/fold", ".hermes/config.yaml"];
   const unmanage = { actions: ["unmanage"] };
   const key = region(config, "blocked", unmanage);
-  const link = `${HOME}/${folder} 现在是一个链接，不顺着它看。把链接移走`;
+  const link = `${HOME}/${folder} 现在是一个链接，指到别的地方。记录先留着；确定不要了，就对落点 claude-code 的 ${HOME}/${folder} 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动`;
   status.left = [
     behind({
       // Also while the agent cannot be judged.
@@ -976,12 +976,13 @@ test("What cannot be seen now is only let go of, a folder with all that is in it
   const panel = await region_(LEFT);
   const list = within(panel).getByRole("list", { name: "现在看不到的" });
   expect([...list.children].map((li) => li.textContent)).toEqual([
-    "~/.hermes/skills/fold连同里面的 1 处不再管理这一处",
+    "~/.hermes/skills/fold连同里面的 1 处这里现在是一个链接，指到别的地方。把原来的文件夹放回来就能继续清理；不要了就点「不再管理这一处」。不再管理这一处",
     "~/.hermes/skills/folded",
     "/mcp_servers/press · ~/.hermes/config.yaml不再管理这一处",
   ]);
-  // Why, and what to do about it, in the words of the service; nothing was edited or removed.
-  expect(panel.textContent).toContain("现在是一个链接，不顺着它看");
+  // Said once, next to its button, and not in the words for a terminal.
+  expect(panel.textContent).not.toContain("还要你自己做");
+  expect(panel.textContent).not.toMatch(/命令行|local\.|unmanage/);
   expect(panel.textContent).not.toMatch(/手改过|本机改了什么|已移除|删除/);
   expect(calls("local.reclaim_preview")).toHaveLength(0);
 
@@ -1634,7 +1635,9 @@ test("What a file needs by hand first is said with the landing", async () => {
     },
   ];
   await open();
-  expect((await region_("要先手工改")).textContent).toContain(step);
+  expect((await region_("要先手工改")).textContent).toContain(
+    step.replace(HOME, "~"),
+  );
   await screen.findByText(/先照上面写的手工改这个文件/);
   expect(text()).not.toContain("请到那个落点决定");
 });

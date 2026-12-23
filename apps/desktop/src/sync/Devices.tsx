@@ -1,13 +1,15 @@
 import { useState, type FormEvent } from "react";
 import {
   ErrorNotice,
+  type Loaded,
+  oneLine,
   Panel,
+  secretName,
   useAgents,
   useConnection,
   useNames,
   useTitle,
   visible,
-  type Loaded,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import { type DeviceList, type Recipients, type SecretList } from "./model";
@@ -237,6 +239,8 @@ function Members({
 }) {
   const change = useChange(reread);
   const [asking, setAsking] = useState<string | null>(null);
+  const nameOf = useNames();
+  const named = (id: string) => secretName(id, secrets?.uses, nameOf);
   const recipients: Recipients | null = list.recipients;
   if (!recipients)
     return (
@@ -301,7 +305,7 @@ function Members({
                 <p>
                   撤销之后，新的密钥不再给它；它已经拿到过的收不回来，要去各个网站换新的：
                   {secrets
-                    ? secrets.published.map(visible).join("、") ||
+                    ? secrets.published.map(named).join("；") ||
                       "目前没有发布过密钥"
                     : "密钥列表还没读出来"}
                   。
@@ -556,10 +560,11 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
     ...new Set([...list.published, ...list.local_only, ...list.drafts]),
   ].sort();
   const targets = layout?.targets ?? [];
+  const named = (id: string) => secretName(id, list.uses, nameOf);
   const set = (id: string) =>
     change.change(
       () => change.run("secret.set", { id }),
-      `${visible(id)} 填好了，只在这台电脑上。点「发布」才会加密后存进私有仓。`,
+      `${named(id)} 填好了，只在这台电脑上。点「发布」才会加密后存进私有仓。`,
     );
   /** The landings that have the connection, as the answer names them. */
   const users = (use: { target: string }, targets?: string[]) =>
@@ -573,7 +578,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
           ...(use.entry && { entry: use.entry }),
         }),
       (done) =>
-        `${visible(use.id)} 可以在这台电脑上给 ${users(use, done?.targets)}${use.entry ? ` 的 ${nameOf("mcp", use.entry)} ` : " "}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`,
+        `${named(use.id)} 可以在这台电脑上给 ${users(use, done?.targets)}${use.entry ? ` 的 ${nameOf("mcp", use.entry)} ` : " "}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`,
     );
   const revoke = (use: Use) =>
     void change.change(
@@ -635,7 +640,8 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
           return (
             <li key={id}>
               <span>
-                <strong>{visible(id)}</strong>
+                <strong>{named(id)}</strong>
+                {named(id) !== oneLine(id) && <small>编号 {oneLine(id)}</small>}
                 <small>
                   {list.drafts.includes(id)
                     ? "填好了，还没发布"
@@ -728,7 +734,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                         onClick={() =>
                           void change.change(
                             () => change.run("secret.forget", { id }),
-                            `移除了 ${visible(id)}。`,
+                            `移除了 ${named(id)}。`,
                           )
                         }
                       >

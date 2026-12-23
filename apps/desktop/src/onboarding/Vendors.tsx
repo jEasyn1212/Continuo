@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { agentName } from "../common";
+import { agentName, PathText, Said } from "../common";
 import { agentNames } from "./labels";
 import type { Update } from "./progress";
 import type { Item, VendorGrant, VendorView } from "./types";
@@ -119,16 +119,19 @@ function Vendor({
         {places.map(({ agent, path }) => (
           <li key={`${agent} ${path}`}>
             <small>
-              {agentName(agent)} 链到
-              <code> {path}</code>
+              {agentName(agent)} 链到 <PathText path={path} />
             </small>
           </li>
         ))}
       </ul>
-      {view?.problem && <p className="warn-text">{view.problem}</p>}
+      {view?.problem && (
+        <p className="warn-text">
+          <Said text={view.problem} />
+        </p>
+      )}
       {view?.warnings.map((warning) => (
         <p key={warning} className="warn-text">
-          {warning}
+          <Said text={warning} />
         </p>
       ))}
       {noCheckout && (

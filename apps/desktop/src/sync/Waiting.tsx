@@ -3,19 +3,20 @@ import {
   DiffView,
   Empty,
   ErrorNotice,
-  LandingLabel,
-  Panel,
-  PathText,
-  useAgents,
-  useShell,
-  useTitle,
-  useItemName,
-  useNames,
   isMove,
   isSameText,
   KeptPackages,
-  visible,
+  LandingLabel,
   type LocalOutcome,
+  Panel,
+  PathText,
+  Said,
+  useAgents,
+  useItemName,
+  useNames,
+  useShell,
+  useTitle,
+  visible,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
@@ -706,9 +707,11 @@ function HeldCard({
           <ul className="sync-lines">
             {item.effects.map((effect, index) => (
               <li key={index}>
-                {visible(effect.detail)}
+                <Said text={effect.detail} />
                 {(effect.path || effect.entry) && (
-                  <PathText path={effect.path ?? effect.entry ?? ""} />
+                  <div>
+                    <PathText path={effect.path ?? effect.entry ?? ""} />
+                  </div>
                 )}
               </li>
             ))}

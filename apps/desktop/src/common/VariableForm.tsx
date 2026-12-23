@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { call } from "../api";
+import { call, ServiceError } from "../api";
 import { useNames, useTitle } from "./agents";
 import { Effects, Files, type Effect, type FileSummary } from "./changes";
-import { ErrorNotice } from "./errors";
+import { describeError, ErrorNotice } from "./errors";
 import { PathText } from "./PathText";
 import { patient } from "./patient";
 import { useLoad } from "./requests";
@@ -206,7 +206,12 @@ function VariableImpact({ preview }: { preview: Preview }) {
           <h4>{name(row)} 以后会改这些文件</h4>
           {row.error ? (
             <p className="warn-text">
-              现在算不出会怎么写：{oneLine(row.error.message)}
+              现在算不出会怎么写：
+              {
+                describeError(
+                  new ServiceError(row.error.code, row.error.message),
+                ).title
+              }
             </p>
           ) : (
             <Files files={row.files} empty="不会改动任何文件。" />

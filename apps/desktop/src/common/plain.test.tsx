@@ -1,0 +1,84 @@
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, expect, test } from "vitest";
+import { Effects, plain, plainText, Said, secretName } from "./index";
+
+afterEach(cleanup);
+
+/** As core writes them, for whoever reads a terminal. */
+const CORE = [
+  "里面的 a.md 被手改过，先用 local.reclaim 决定怎么处理",
+  "停止手动运行 `link-skills`（含 `--force`）。技能软链和副本接管后由 Continuo 统一维护。",
+  "停止手动运行 `link-rules`（含 `--force`）。若旧工具曾在 Hermes `memories/USER.md` 留下旧块，请自行手动清理（Continuo 对 Hermes 自动记忆零读零写）。",
+  "停止运行 `sync-all`（它会强制执行 `link-skills --force` 与 `link-rules --force`，覆盖已接管的软链和规则块）。",
+  "上一次退回未完成（x），两边自动写入均保持暂停，请先用 local.takeover_revert 完成退回",
+  "/Users/me/.codex/config.toml 被手改过，要先恢复成批准过的样子，才能接受这个落点的移除（命令行是 local.reclaim 的 restore，再 sync.decide）",
+  "a 已不在这个落点的组合里，但被手改过，这次不动。要移除就选「恢复成知识库的样子」，要自己留着就选「不再管理这一处」（命令行是 local.reclaim 的 restore 和 unmanage）",
+  "这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）",
+  "/Users/me/x 现在是一个链接，记录先留着；确定不要了，就对落点 codex 的 /Users/me/x 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动",
+  "处理好以后，对落点 codex 再写入一次（命令行是 local.apply），能移除的会列出来等你确认",
+  "/Users/me/.codex/config.toml 里有放行过的密钥（连接「a」），但它的权限是 0644，别的账户也能读；这个文件这次不写。先把权限改成 0600（终端里 chmod 600 /Users/me/.codex/config.toml），再看这些连接要不要重新放行",
+  "把密钥 [import-82c575ae11223344] 交给 MCP 连接「fold」",
+];
+
+test("no operation, parameter or flag of the command line is said on a page", () => {
+  for (const said of CORE) {
+    const text = plainText(said);
+    expect(text).toMatch(/[\u4e00-\u9fff]/);
+    expect(text).not.toMatch(
+      /(?:local|sync|secret)\.[a-z_]+|命令行|--\w+|chmod|unmanage|import-|\/Users\//,
+    );
+  }
+  expect(plainText(CORE.at(-1)!)).toBe("把导入的密钥交给 MCP 连接「fold」");
+});
+
+test("a sentence for people stays as it is", () => {
+  const said = "目录还在，里面有你自己的文件，删掉它们以后再点「刷新」";
+  expect(plain(said)).toEqual({ text: said });
+  // A command an agent runs keeps its marks.
+  expect(plain("会执行 !`date`").text).toBe("会执行 !`date`");
+});
+
+test("English for a developer waits in a fold", () => {
+  expect(plain("some internal reason")).toEqual({
+    text: "这里有一处用不了，原因在「详细」里",
+    raw: "some internal reason",
+  });
+  expect(plain("读不出这个文件: unexpected end of input")).toEqual({
+    text: "读不出这个文件",
+    raw: "unexpected end of input",
+  });
+  render(<Said text="读不出这个文件: unexpected end of input" />);
+  expect(screen.getByText("详细").closest("details")?.open).toBe(false);
+});
+
+test("a secret an import named is known by the connections that use it", () => {
+  const id = "import-82c575ae11223344";
+  const use = (...entries: string[]) => entries.map((entry) => ({ id, entry }));
+  const nameOf = (_: "mcp", entry: string) => entry;
+  expect(secretName("github-token", use("fold"), nameOf)).toBe("github-token");
+  expect(secretName(id, undefined, nameOf)).toBe("导入的密钥");
+  expect(secretName(id, use("fold", "fold"), nameOf)).toBe(
+    "导入的密钥 · 用在 fold",
+  );
+  expect(secretName(id, use("a", "b"), nameOf)).toBe("导入的密钥 · 用在 a、b");
+  expect(secretName(id, use("a", "b", "c"), nameOf)).toBe(
+    "导入的密钥 · 用在 a、b 等 3 条连接",
+  );
+});
+
+test("the path of an effect starts its own line", () => {
+  render(
+    <Effects
+      effects={[
+        {
+          kind: "outbound_network",
+          detail: "连到网上的服务",
+          path: "/Users/me/.codex/config.toml",
+        } as never,
+      ]}
+    />,
+  );
+  expect(
+    screen.getByText("~/.codex/config.toml").closest("small"),
+  ).not.toBeNull();
+});

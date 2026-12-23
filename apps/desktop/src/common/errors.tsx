@@ -1,7 +1,7 @@
 import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS } from "../operations";
 import { useTitle } from "./agents";
-import { oneLine } from "./visible";
+import { plainText } from "./plain";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -286,7 +286,7 @@ export function describeError(
   if (IN_FILE.includes(String(details.reason)))
     return {
       title: "这个文件要先手工改一处，没有写入",
-      next: `${oneLine(message)}。`,
+      next: `${plainText(message)}。`,
       detail: detailOf(code, message, details),
     };
   if (details.reason === "native_changed")

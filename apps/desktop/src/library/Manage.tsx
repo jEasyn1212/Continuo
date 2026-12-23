@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   ErrorNotice,
+  Fold,
   LandingLabel,
   oneLine,
   Panel,
@@ -276,12 +277,6 @@ function Encrypt({
       )}
       {preview && (
         <>
-          {preview.notice && (
-            <p className="warn-text">
-              <strong>{oneLine(preview.notice)}</strong>
-              ：加密只管以后的提交，以前提交过的版本还在 Git 历史里。
-            </p>
-          )}
           {readers.length > 0 ? (
             <Readers list={readers} />
           ) : (
@@ -317,25 +312,38 @@ function Encrypt({
           <UnresolvedList items={preview.unresolved} />
         </>
       )}
-      <ul className="bullets">
-        {readers.length > 0 && (
-          <li>
-            写给 agent 的文件必须是明文，agent 才读得懂。备份里也可能留着明文。
-          </li>
-        )}
-        {row.layouts.length > 0 && (
-          <li>
-            用布局
-            {row.layouts.map((l) => `「${nameOf("layout", l)}」`).join("、")}
-            的其他电脑，要先在设备名单里，才能继续收到它的更新。
-          </li>
-        )}
-        <li>
-          加密后这里只显示编号，不显示标题和正文，也不能在这里改、改编号、删除，或者改回明文。
-        </li>
-        <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
-        <li>要连上私有仓，加密后的文件会马上推送上去。</li>
-      </ul>
+      <section>
+        <p>加密前要知道：</p>
+        <ul className="bullets" aria-label="加密前要知道">
+          {preview?.notice && (
+            <li className="warn-text">
+              <strong>{oneLine(preview.notice)}</strong>
+              ：加密只管以后的提交，以前提交过的版本还在 Git 历史里。
+            </li>
+          )}
+          <li>加密后不能在这里改、删除，或者改回明文。</li>
+          <li>其他电脑要先在设备名单里，才能继续收到它的更新。</li>
+          <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
+        </ul>
+        <Fold title="更多">
+          <ul className="bullets">
+            <li>加密后这里只显示编号，不显示标题和正文，编号也不能改。</li>
+            {row.layouts.length > 0 && (
+              <li>
+                用到它的布局：
+                {row.layouts.map((l) => nameOf("layout", l)).join("、")}。
+              </li>
+            )}
+            {readers.length > 0 && (
+              <li>
+                写给 agent 的文件必须是明文，agent
+                才读得懂。备份里也可能留着明文。
+              </li>
+            )}
+            <li>要连上私有仓，加密后的文件会马上推送上去。</li>
+          </ul>
+        </Fold>
+      </section>
       {may !== "ready" && (
         <p className="muted">
           {may === "off"

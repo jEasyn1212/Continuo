@@ -1272,6 +1272,8 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 **四处页面共用的显示**（`common/`，不要在页面里再写一份）
 
 - 路径一律 `<PathText path />`：主目录写成 `~`，太长时省掉中间，悬停或点一下看全。确认框里仍是完整路径。
+- 后端返回的句子一律走 `<Said text />`（`common/plain.tsx`）：给命令行用的操作名、参数名和英文原因换成页面自己的话，路径按上一条写，原文需要时收进「详细」。`Listed` 已经带上。后端加了新的给命令行用的句子，就在那里的表加一条。确认框和「排查信息」照旧显示原文。
+- 导入时自动起名的密钥（`import-…`）用 `secretName()` 按用到它的连接来称呼，编号放小字。
 - `<Files />` 列文件和差异，`<Effects />` 列影响（中文名在 `effects.ts`，不认识的写「未知影响」），`<Degradations />`、`<Listed />`、`<Bullets />`、`<Fold />` 列其他内容。`<Said />` 只把「中文: english」的前半句放在外面。
 - 原生文件、路径、名字里的字先过 `visible()`、`oneLine()`，看不见的字符会写出来。
 - `<TakeoverPlan />` 是完整的接管计划，首次使用向导和本机应用页用同一个；接管按钮由页面自己放。

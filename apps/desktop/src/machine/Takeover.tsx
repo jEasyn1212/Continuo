@@ -6,20 +6,21 @@ import {
   Files,
   Fold,
   Listed,
-  NotYet,
   nothingToTake,
+  NotYet,
   OldLinks,
   oneLine,
   Panel,
   PathText,
   patient,
+  Said,
+  type TakenOver,
   TakeoverPlan,
+  type TakeoverPreview,
   useConnection,
   useLinkChoice,
   useLoad,
   useTitle,
-  type TakenOver,
-  type TakeoverPreview,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { Outcome, time, WritesOff } from "./parts";
@@ -135,7 +136,9 @@ export function Takeover({
           <Paths paths={incomplete.paths} />
           {incomplete.reason && (
             <Fold title="当时的原因">
-              <p>{oneLine(incomplete.reason)}</p>
+              <p>
+                <Said text={incomplete.reason} />
+              </p>
             </Fold>
           )}
         </div>

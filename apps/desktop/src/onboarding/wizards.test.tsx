@@ -723,7 +723,7 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
   expect(screen.getByLabelText("rules 的来源").textContent).toContain("~/copy");
   expect(now()).toContain("历史里仍然有明文");
   expect(now()).toContain("账号、会话、记忆这类内容，从来不读");
-  expect(now()).toContain("需提供来源锁");
+  expect(now()).toContain("这是第三方技能，要先补上它的来源");
   expect(
     screen.getByRole<HTMLInputElement>("checkbox", { name: /^odd/ }).disabled,
   ).toBe(true);
