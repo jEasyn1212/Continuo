@@ -33,7 +33,12 @@ export function SyncPage() {
   const status: Status | null = sync;
   const { layout } = useAgents();
   const { can } = useConnection();
-  const [tab, setTab] = useState<TabId>(part ?? "overview");
+  const [tab, setTab] = useState<TabId>("overview");
+  const [openedFor, setOpenedFor] = useState<typeof part>();
+  if (part !== openedFor) {
+    setOpenedFor(part);
+    setTab(part?.id === "waiting" ? "waiting" : "overview");
+  }
   const local = useLoad(
     layout && can("local.status") === "ready"
       ? `${layout.id}@${sync?.head}`

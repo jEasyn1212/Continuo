@@ -1205,7 +1205,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 - 主导航只有「知识库、本机应用、同步」（`Navigation.tsx` 的 `PAGES`），不能加第四页。页内分区用 `Tabs`。
 - 外壳启动时读 `sync.status`：返回 `not_found` 就是没有库，只显示「从这台电脑导入」「从私有仓恢复」；其他错误照样进三页，由页面显示错误。
-- `useShell()` 给出 `sync`、`syncError`、`refresh()`（重读状态、agent 和布局）、`refreshing`、`openPage(page)`、`openEntry(entry)`。后两个会先问没保存的草稿。
+- `useShell()` 给出 `sync`、`syncError`、`refresh()`（重读状态、agent 和布局）、`refreshing`、`openPage(page, part?)`、`openEntry(entry)`。后两个会先问没保存的草稿。
 - 入口组件收 `EntryProps`：`onBack()` 返回，`onDone()` 表示库已建好、去知识库。库在入口中途建好时入口不会自己消失，由入口决定何时 `onDone()`。
 - 换页后焦点落到新页的 `h1`，所以每页都要用 `Page`（或自己放一个 `<h1 tabIndex={-1}>`）。
 
@@ -2180,5 +2180,11 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 |---|---|
 | 窗口事件 `continuo:checked` | 真的跑过一轮之后发出，不带数据。收到后重新读 `sync.status` 和下面这个命令 |
 | Tauri 命令 `last_check` | 最近一轮的结果：`null`（打开后还没跑过）或 `{at, error}`。`at` 是 1970 年起的秒数；`error` 是 `null` 或 `{code, message, details}`，内容和 `sync.run` 的错误一样，已经过滤 |
+
+**还没看过说明时**（`remote_configured` 是 `true`，`disclosure` 不是 `null`）
+
+- 外壳在三页顶上都显示「自动同步还没开始，要先看一下说明」，「看说明」调 `openPage("sync", "disclosure")`，到同步页概览并把焦点放到那段说明。只有 App 显示，网页版本来就不自己跑。
+- `useShell().part` 现在是 `{id}`，每次打开都是新对象，人已经在同步页上时再点也有反应。页面里给目标元素写 `data-part="<id>"` 和 `tabIndex={-1}`，外壳会把焦点放过去；没有就放到标题上。
+- 同步页的「立即同步」照旧能用。向导里会同步的地方（连上私有仓、`CatchUp`）用 `ReadFirst` 包着：就地显示同一段说明，点了「知道了」才出现按钮，不离开向导。网页版只显示说明，不拦。
 
 后台失败不弹框，也不写进本机状态，关掉 App 就没有了；库里等人处理的事（冲突、冻结、汇总、通知）照旧在 `sync.status` 里。

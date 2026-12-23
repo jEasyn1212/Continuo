@@ -114,6 +114,7 @@ const CONFIRMED = new Set([
   "local.takeover",
   "secret.grant",
   "recovery.create",
+  "sync.acknowledge",
 ]);
 const head = () => digest(world.commit);
 
@@ -179,6 +180,10 @@ const service: Record<string, (params: Json) => Answer> = {
     if (world.approved) world.pushed = true;
     world.checkout = world.commit;
     return ok({ remote: world.pushed ? head() : null });
+  },
+  "sync.acknowledge": () => {
+    world.facts = { ...world.facts, disclosure: null };
+    return ok({});
   },
   "device.list": () =>
     ok({
@@ -551,6 +556,37 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
   await screen.findByRole("heading", { level: 1, name: "知识库" });
   await reopen();
   await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
+test("What is applied without asking is read before the first sync", async () => {
+  const text = "撤回只能恢复配置";
+  const facts = { repo_id: "one", disclosure: [text] };
+  Object.assign(world, { library: true, facts });
+  render(<App />);
+  await click("从这台电脑导入");
+  await step("连上私有仓");
+  expect(now()).toContain(text);
+  expect(screen.queryByRole("button", { name: "核对并连接" })).toBeNull();
+  await type("私有仓地址", REMOTE);
+  await click("知道了");
+  await confirm();
+  expect(changes("sync.acknowledge")[0].params).toEqual({ kind: "disclosure" });
+  await click("核对并连接");
+  await confirm();
+  await step("挑选并导入内容");
+  expect(sent.filter((s) => s.method === "sync.run")).toHaveLength(1);
+
+  // The same for the copy of this machine that lags behind.
+  cleanup();
+  Object.assign(world, { layouts: true, selected: true, commit: 2, facts });
+  render(<App />);
+  await step("接管这台电脑上的 agent");
+  await screen.findByText(text);
+  expect(screen.queryByRole("button", { name: "同步" })).toBeNull();
+  await click("知道了");
+  await confirm();
+  await click("同步");
+  await waitFor(() => expect(world.checkout).toBe(2));
 });
 
 test("Closing in the middle leads back to the same step, and nothing is done twice", async () => {

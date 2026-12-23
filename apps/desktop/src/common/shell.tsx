@@ -3,7 +3,7 @@ import type { SyncStatus } from "./saveStates";
 
 export type PageId = "library" | "machine" | "sync";
 /** Where on a page to start; only the sync page has more than one place. */
-export type Part = "waiting";
+export type Part = "waiting" | "disclosure";
 /** `import_more`: a later batch into a library that is in use. */
 export type EntryId = "import" | "import_more" | "restore";
 
@@ -20,8 +20,8 @@ export interface Shell {
   /** Both ask about unsaved drafts first. */
   openPage: (page: PageId, part?: Part) => void;
   openEntry: (entry: EntryId) => void;
-  /** What the page now shown was opened for. */
-  part?: Part;
+  /** What the page now shown was opened for; another object each time it is opened. */
+  part?: { id: Part };
 }
 export const ShellContext = createContext<Shell | null>(null);
 export function useShell(): Shell {

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useLocalAction, useShell } from "../common";
 import type { Progress, Update } from "./progress";
-import { Ended, Field, Needs, Recheck, useChange } from "./steps";
+import { Ended, Field, Needs, ReadFirst, Recheck, useChange } from "./steps";
 import type { LibraryFacts, SyncRun } from "./types";
 import { remoteProblem } from "./validate";
 
@@ -70,25 +70,27 @@ export function ConnectRemote({
             还没有核对过仓库地址，所以没有东西可推。请先点「核对并连接」。
           </p>
         )}
-        <div className="actions">
-          <Recheck />
-          <button
-            type="button"
-            disabled={change.busy}
-            className={approved ? "primary" : undefined}
-            onClick={() => void push()}
-          >
-            地址已核对过，直接推送
-          </button>
-          <button
-            type="button"
-            className={approved ? undefined : "primary"}
-            disabled={!!problem || change.busy}
-            onClick={() => void connect()}
-          >
-            核对并连接
-          </button>
-        </div>
+        <ReadFirst>
+          <div className="actions">
+            <Recheck />
+            <button
+              type="button"
+              disabled={change.busy}
+              className={approved ? "primary" : undefined}
+              onClick={() => void push()}
+            >
+              地址已核对过，直接推送
+            </button>
+            <button
+              type="button"
+              className={approved ? undefined : "primary"}
+              disabled={!!problem || change.busy}
+              onClick={() => void connect()}
+            >
+              核对并连接
+            </button>
+          </div>
+        </ReadFirst>
       </div>
     </Needs>
   );

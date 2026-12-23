@@ -69,9 +69,7 @@ export type RepairAction =
 export type Status = SyncStatus & {
   path_backups?: { commit: string; name: string; remove: string }[];
   source?: { stamp?: unknown; drafts?: string[] } | null;
-  remote_configured?: boolean;
   repair?: { action: RepairAction } | null;
-  disclosure?: string[] | null;
   external_paths?: string[];
 };
 export interface RunReport {

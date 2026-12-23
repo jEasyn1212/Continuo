@@ -775,6 +775,47 @@ test("Summary, notices and disclosure stay until they are acknowledged", async (
   expect(panel()).not.toContain("你还没看过");
 });
 
+test("Every page says that syncing by itself waits for the text, and leads to it", async () => {
+  const lines = { disclosure: ["会话可能继续用旧内容"] };
+  const note = () => screen.queryByText(/自动同步还没开始/);
+  // Without a remote there is nothing to start.
+  answers["sync.status"] = status({ ...lines, remote_configured: false });
+  await open();
+  expect(note()).toBeNull();
+  cleanup();
+
+  answers["sync.status"] = status({ ...lines, remote_configured: true });
+  await open();
+  const nav = screen.getByRole("navigation");
+  for (const page of ["知识库", "本机应用"]) {
+    await click(page, within(nav));
+    expect(note()).toBeTruthy();
+    await click("看说明");
+    await screen.findByRole("heading", { level: 1, name: "同步" });
+    expect(document.activeElement!.textContent).toContain(lines.disclosure[0]);
+  }
+  // On this very page too, from another tab, more than once.
+  for (const _ of [1, 2]) {
+    await tab(/^记录/);
+    await click("看说明");
+    expect(panel()).toContain(lines.disclosure[0]);
+    expect(document.activeElement!.textContent).toContain(lines.disclosure[0]);
+  }
+  expect(made("sync.run")).toHaveLength(0);
+
+  answers["sync.acknowledge"] = (_: Params, command: string) => {
+    if (command === "api_confirm")
+      answers["sync.status"] = status({
+        disclosure: null,
+        remote_configured: true,
+      });
+    return new Ask({});
+  };
+  await click("知道了");
+  await click("去确认");
+  expect(note()).toBeNull();
+});
+
 test("A pinned entry follows again after confirming", async () => {
   answers["sync.held"] = lists({
     pins: [{ item: HELD.item, record: "", at: 1_797_000_000, undone: "" }],

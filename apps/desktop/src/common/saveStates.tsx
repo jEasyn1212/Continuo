@@ -15,6 +15,9 @@ export interface SyncStatus {
   summary: { offline: number; entries: string[]; at: number } | null;
   paused: string | null;
   failure: { count: number } | null;
+  remote_configured?: boolean;
+  /** What is applied without asking, until the person has acknowledged it once. */
+  disclosure?: string[] | null;
 }
 export type RegionStatus =
   | "clean"
