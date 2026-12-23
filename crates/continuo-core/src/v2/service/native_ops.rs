@@ -10,6 +10,7 @@
 use super::{
     effective_ops::{self, SwitchOwner},
     import_ops::check_scope,
+    leaving::{self, Applying},
     repo_ops::{downcast, text},
     state::{active, trusted_staging},
     targets, Ctx, Prepared, Tx,
@@ -18,7 +19,11 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
-            planner, transforms,
+            planner::{
+                self,
+                retire::{retire, Retired},
+            },
+            transforms,
         },
         contract::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
@@ -32,6 +37,7 @@ use crate::{
         drift::Drift,
         effective::{self, exec, held, Ledger, RecordKind},
         effects as fx,
+        layout::single,
         secrets::{
             grants,
             sealed::{Confidential, Reach},
@@ -65,6 +71,8 @@ struct NativePlan {
     held_back: bool,
     /// Files whose permissions this apply tightens because they hold encrypted content.
     tightened: Vec<String>,
+    /// Landings the layout no longer has whose place this target takes.
+    replaced: BTreeSet<String>,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -114,6 +122,7 @@ fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
     Ok(Source {
         resolved,
         head: approved.head.clone(),
+        expansion: Some(expansion),
         live: None,
     })
 }
@@ -122,6 +131,8 @@ fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
 struct Source {
     resolved: targets::Resolved,
     head: String,
+    /// The layout this machine follows, unless C4 holds the active worktree back.
+    expansion: Option<single::Expansion>,
     /// While C4 holds the active worktree back: the landing rendered as the last round rendered
     /// it, and what its connections are bound to (review B N2).
     live: Option<(ResolvedTarget, BTreeMap<String, Vec<effective::Bound>>)>,
@@ -161,6 +172,7 @@ fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
             target: landing.target.clone(),
         },
         head: live.back.head.clone(),
+        expansion: None,
         live: Some((shown, landing.bound.clone())),
     })
 }
@@ -214,6 +226,7 @@ fn recorded(
     resolved: &targets::Resolved,
     head: &str,
     bound: &BTreeMap<String, Vec<effective::Bound>>,
+    replaced: &BTreeSet<String>,
 ) -> Result<Option<FileChange>> {
     let paths = ctx.env.paths();
     let loaded = Ledger::load(paths, &writer(ctx))?;
@@ -222,6 +235,24 @@ fn recorded(
         .keys()
         .map(|(slot, id)| (effective::slot_key(*slot, id), head.to_owned()))
         .collect();
+    // A connection that leaves takes the record of its installed credential with it.
+    let stays = effective::items(&resolved.target);
+    for id in replaced.iter().chain([&resolved.target.id]) {
+        let before = next.landings.get(id);
+        for (slot, entry) in before
+            .map_or_else(BTreeMap::new, |l| effective::items(&l.target))
+            .into_keys()
+        {
+            if id != &resolved.target.id || !stays.contains_key(&(slot, entry.clone())) {
+                let key = fx::EntryKey::new(id, slot, &entry);
+                next.released.remove(&key.to_string());
+            }
+        }
+    }
+    // The landings whose place this target takes are gone, with everything they waited for.
+    next.landings.retain(|id, _| !replaced.contains(id));
+    next.held.retain(|h| !replaced.contains(&h.key.target));
+    next.pins.retain(|p| !replaced.contains(&p.key.target));
     next.landings.insert(
         resolved.target.id.clone(),
         effective::Landing {
@@ -404,6 +435,23 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
     steps
 }
 
+fn retired_steps(retired: &Retired) -> Vec<String> {
+    let edited = retired.edited.iter().map(|(path, locator)| {
+        let at = locator.as_deref().unwrap_or("whole node");
+        format!(
+            "{} ({at}) 已不在这个落点的组合里，但被手改过，这次不动。用 local.reclaim 决定：restore 移除，unmanage 留给自己管",
+            path.display()
+        )
+    });
+    let kept = retired.kept.iter().map(|path| {
+        format!(
+            "{} 里还有不是 Continuo 写的文件，目录会留下",
+            path.display()
+        )
+    });
+    edited.chain(kept).collect()
+}
+
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
     let source = reviewed_target(ctx, params)?;
@@ -431,6 +479,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // adapter sees anything, and refuses operations outside the declared write scope.
     let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &shown)?;
     let mut plan = rendered.plan;
+    // Everything the target renders, also what this machine keeps out of its hands.
+    let rendered_plan = plan.clone();
     let mut skills = shown.skills.clone();
     exclude_unmanaged(ctx, &resolved, &mut plan, &mut skills)?;
     let target = resolved.target.clone();
@@ -458,6 +508,15 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let view = HostView::open(&scope.write, &scope.fields)?;
     let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     let owned = writer(ctx).ownership()?;
+    let Applying { users, replaced } = leaving::applying(
+        ctx,
+        &ledger,
+        source.expansion.as_ref(),
+        &owned,
+        &target.id,
+        &rendered_plan,
+        &shown.skills,
+    )?;
     let blocking = transforms::swap::complete(&mut changes, &view.materializer(), &owned)?;
     if !blocking.is_empty() {
         return Err(Code::ExternalChange
@@ -470,6 +529,39 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
     crate::v2::secrets::grants::preserve(&ledger, &target.id, &plan, &mut changes, |_| false)?;
+    // What this target rendered before and no longer does goes with the same confirmation,
+    // unless another landing still uses it or the person edited it. So does what the landings
+    // it replaces had, and what it had at another root.
+    let retired = {
+        let (mut write, mut fields) = (scope.write.clone(), scope.fields.clone());
+        for id in replaced.iter().chain([&target.id]) {
+            let Some(old) = ledger.landings.get(id).map(|l| &l.instance) else {
+                continue;
+            };
+            if (&old.agent, &old.home) != (&resolved.instance.agent, &resolved.instance.home) {
+                let old = AdapterHost::new(env.home()).scope(old)?;
+                for s in &old.write {
+                    check_scope(env, s)?;
+                }
+                write.extend(old.write);
+                fields.extend(old.fields);
+            }
+        }
+        let view = HostView::open(&write, &fields)?;
+        retire(
+            &mut changes,
+            &owned,
+            &users,
+            view.materializer(),
+            &write,
+            &fields,
+            |reader, path, f| {
+                replaced.contains(reader)
+                    || reader == target.id && users.dropped(reader, path, &f.locator)
+            },
+        )?
+    };
+    check_nodes(ctx, &changes)?;
     let confidential = confidential(ctx)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
@@ -492,14 +584,23 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(tightened.iter().cloned());
     manual_steps.extend(duplicate_steps(&target, &changes));
+    manual_steps.extend(retired_steps(&retired));
     if held_back {
         manual_steps.push(
             "changes wait for a decision on this machine (sync.held, sync.decide), so this plan renders what this machine approved; library and layout changes made since apply after them".into(),
         );
     }
+    let mut scope: Vec<String> = vec![target.id.clone()];
+    scope.extend(replaced.iter().map(|id| format!("replaces:{id}")));
+    manual_steps.extend(replaced.iter().map(|id| {
+        format!(
+            "布局里不再有落点 {id}，它的文件由 {} 接手，多出来的一并移除",
+            target.id
+        )
+    }));
     let binding = ConfirmationBinding::new(
         "local.apply",
-        vec![target.id.clone()],
+        scope,
         before_digest(&changes, &owned)?,
         target.digest()?,
         changes.digest()?,
@@ -525,6 +626,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         bound,
         copies,
         held_back,
+        replaced,
     })
 }
 
@@ -578,7 +680,13 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let record = if planned.held_back {
         None
     } else {
-        recorded(ctx, &planned.resolved, &planned.head, &planned.bound)?
+        recorded(
+            ctx,
+            &planned.resolved,
+            &planned.head,
+            &planned.bound,
+            &planned.replaced,
+        )?
     };
     if let Some(ledger) = record {
         changes.changes.push(ledger);

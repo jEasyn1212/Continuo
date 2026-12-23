@@ -14,6 +14,8 @@
 //!   Continuo owns it (`owned`).
 //! - `SkillInstall::Copy` ops are expanded from approved `ResolvedSkill::source` copies after
 //!   verifying every file's length and SHA-256 against `ResolvedSkill::files`.
+pub mod retire;
+
 use crate::{
     v2::{
         adapter::transforms,

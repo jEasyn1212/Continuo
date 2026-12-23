@@ -1590,6 +1590,7 @@ impl Takeover<'_> {
                 .map(|c| c.path.clone())
                 .collect(),
             undo: None,
+            left: Vec::new(),
         });
         next_ledger.prune(self.now);
 

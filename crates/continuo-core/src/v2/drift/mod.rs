@@ -11,6 +11,7 @@ mod tests;
 use super::{
     adapter::{
         host::{AdapterHost, AdapterStatus, HostView},
+        planner::retire::removal,
         transforms,
     },
     contract::{api::FileSummary, *},
@@ -31,6 +32,8 @@ use std::{
 pub enum Status {
     Clean,
     Update,
+    /// The library no longer renders this here: the next confirmed apply takes it away.
+    Remove,
     Edited,
     Conflict,
     /// Both changes produced the same bytes. Only ownership may need updating.
@@ -353,9 +356,7 @@ impl Drift<'_> {
         let fragment = &receipt.entries[0].fragments[0];
         let op = skills::operation(&plan, target, region, self.lock.guard())?;
         let Some(op) = op else {
-            // An absent desired operation is never authority to delete a node.
-            row.status = compare(&row.base, &row.current, &None);
-            return Ok(());
+            return self.compare_retired(plan, &rendered.scope, receipt, snapshot);
         };
         if skills::pending(&op, target, self.lock.guard()) {
             row.status = Status::PendingReview;
@@ -437,6 +438,50 @@ impl Drift<'_> {
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
         snapshot.effects = plan.effects;
+        Ok(())
+    }
+
+    /// A recorded region the target no longer renders. Nothing here deletes it: the next apply
+    /// does, when it still is what Continuo wrote. A region edited by hand waits for the
+    /// person, who removes it (`Restore`: the library has nothing here) or keeps it as their
+    /// own (`Unmanage`).
+    fn compare_retired(
+        &self,
+        mut plan: Plan,
+        scope: &InstanceScope,
+        receipt: &Receipt,
+        snapshot: &mut Snapshot,
+    ) -> Result<()> {
+        let row = &mut snapshot.review;
+        let region = &row.region;
+        if row.current.is_none() || row.current == row.base {
+            row.status = Status::Remove;
+            return Ok(());
+        }
+        row.status = Status::Edited;
+        let fragment = &receipt.entries[0].fragments[0];
+        let op =
+            removal(&region.path, region.locator.as_deref(), &scope.fields).ok_or_else(stale)?;
+        plan.ops = vec![op.into()];
+        let view = HostView::open(&scope.write, &scope.fields)?;
+        let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
+        let mut change = changes.changes.pop().ok_or_else(stale)?;
+        change.fragments[0].readers.clone_from(&fragment.readers);
+        // Another landing that still renders it decides from its own side.
+        let mut others = fragment.readers.iter().filter(|id| *id != &region.target);
+        let alone = others.all(|id| {
+            self.target(id).is_ok_and(|(i, t)| {
+                self.host.render(i, t).is_ok_and(|r| {
+                    !r.plan.blocked()
+                        && skills::operation(&r.plan, t, region, self.lock.guard())
+                            .is_ok_and(|op| op.is_none())
+                })
+            })
+        });
+        if alone {
+            row.actions = vec![Action::Restore, Action::Unmanage];
+            snapshot.change = Some(change);
+        }
         Ok(())
     }
 

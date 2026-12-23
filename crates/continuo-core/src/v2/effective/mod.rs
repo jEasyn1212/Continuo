@@ -303,6 +303,10 @@ pub struct Record {
     /// For `Undo`, the record it undid; for others, the undo that undid them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<String>,
+    /// Landings that left this machine with it, without entries: the layout no longer names
+    /// them, so an undo finds here where their entries go back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Landing>,
 }
 
 /// Records and backups are kept for at least the 50 newest and at least 30 days.

@@ -46,8 +46,11 @@ use crate::{
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+/// Landings a layout has that are not rendered here → their root, when it is known.
+pub type Absent = BTreeMap<String, Option<PathBuf>>;
 
 /// What the integrator supplies.
 pub trait Hooks {
@@ -59,6 +62,12 @@ pub trait Hooks {
     /// they are never taken for a landing the library removed.
     fn unopened(&self, _commit: &str) -> Result<BTreeMap<String, String>> {
         Ok(BTreeMap::new())
+    }
+    /// Landings the layout of `commit` has that are not rendered on this machine (paused, agent
+    /// missing, shadowed, unopened), with their root when that is known. What they installed is
+    /// theirs: leaving them out is never a request to delete.
+    fn absent(&self, _commit: &str) -> Result<Absent> {
+        Ok(Absent::new())
     }
     /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;

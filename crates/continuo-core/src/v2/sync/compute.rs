@@ -3,18 +3,23 @@
 //! served from held copies where the worktree no longer has that version), attribute the
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
-use super::{readers, Engine, Request};
+use super::{readers, Absent, Engine, Request};
 use crate::{
     v2::{
         adapter::{
             host::HostView,
-            planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
+            planner::{
+                self,
+                retire::{retire, Users},
+                PhysicalPaths, PlanConflict, TargetPlan,
+            },
             transforms,
         },
         contract::{
-            digest_json, sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind,
-            Effects, EntryKind, FieldRule, FileChange, FileOp, Instance, NodeState, Ownership,
-            PathScope, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
+            digest_json, paths::physical_path, sha256_hex, Changeset, Code, ConfirmationBinding,
+            Effect, EffectKind, Effects, EntryKind, FieldRule, FileChange, FileOp, Instance,
+            NodeState, Ownership, PathScope, ReadOnlyView, ResolvedTarget, ScopedView,
+            SkillInstall,
         },
         drift::{Drift, Status as DriftStatus},
         effective::{
@@ -406,7 +411,10 @@ impl Engine<'_> {
             let mut converged: Option<Converged> = None;
             for review in drift.inspect(&t.id)? {
                 let reason = match review.status {
-                    DriftStatus::Clean | DriftStatus::Update | DriftStatus::Converged => continue,
+                    DriftStatus::Clean
+                    | DriftStatus::Update
+                    | DriftStatus::Remove
+                    | DriftStatus::Converged => continue,
                     DriftStatus::Edited | DriftStatus::Conflict => {
                         let converged = match &mut converged {
                             Some(c) => c,
@@ -637,6 +645,98 @@ impl Engine<'_> {
         Ok(out)
     }
 
+    /// What accepting `keys` accepts. A layout change is accepted for the whole landing at once,
+    /// and together with the landing on the other side of the same files: when one landing
+    /// gives up a region that another one is about to write (a new ID for the same root, or
+    /// for the same shared skills), it is rewritten in place, never removed and then installed
+    /// again.
+    fn whole_landings(
+        &self,
+        keys: &BTreeSet<EntryKey>,
+        l: &Ledger,
+        pairs: &[(Instance, ResolvedTarget)],
+        owned: &Ownership,
+        absent: &Absent,
+    ) -> Result<BTreeSet<EntryKey>> {
+        let moved = |h: &&Held| h.reasons.contains(&Reason::Layout);
+        let changing: BTreeSet<&str> = l
+            .held
+            .iter()
+            .filter(moved)
+            .map(|h| h.key.target.as_str())
+            .collect();
+        let mut group: BTreeSet<&str> = keys
+            .iter()
+            .filter(|k| l.held(k).is_some_and(|h| moved(&h)))
+            .map(|k| k.target.as_str())
+            .collect();
+        if group.is_empty() {
+            return Ok(keys.clone());
+        }
+        let mut users = Users::default();
+        for (i, t) in pairs {
+            if changing.contains(t.id.as_str()) {
+                let plan = self.host.render(i, t)?.plan;
+                users.add(&t.id, Some(&plan), &t.skills);
+            }
+        }
+        // (gives the region up, is about to write it)
+        let mut handed: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (path, fragments) in owned {
+            for f in fragments.iter().filter(|f| f.sha256.is_some()) {
+                let reads = |t: &str| f.readers.iter().any(|r| r == t);
+                let renders = |t: &str| users.renders(t, path, &f.locator);
+                for from in changing.iter().filter(|t| reads(t) && !renders(t)) {
+                    for to in changing.iter().filter(|t| !reads(t) && renders(t)) {
+                        handed.insert((from, to));
+                    }
+                }
+            }
+        }
+        loop {
+            let before = group.len();
+            for (from, to) in &handed {
+                if group.contains(from) || group.contains(to) {
+                    group.extend([from, to]);
+                }
+            }
+            if group.len() == before {
+                break;
+            }
+        }
+        // A landing of this layout that is not rendered here keeps its place.
+        for id in &group {
+            let Some(old) = l.landings.get(*id).map(|l| &l.instance.home) else {
+                continue;
+            };
+            if pairs.iter().any(|(i, t)| t.id == *id && &i.home == old) {
+                continue;
+            }
+            let same = |home: &&PathBuf| physical_path(home) == physical_path(old);
+            if let Some((by, _)) = absent
+                .iter()
+                .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
+            {
+                return Err(Code::Blocked
+                    .err("a landing of this layout uses the same directory and is not ready on this machine; the files stay as they are")
+                    .details(serde_json::json!({
+                        "target": id,
+                        "waits_for": by,
+                        "next": "enable that landing, or fix what stops it (layout.list says what), then decide again",
+                    })));
+            }
+        }
+        let mut out = keys.clone();
+        out.extend(
+            l.held
+                .iter()
+                .filter(moved)
+                .filter(|h| group.contains(h.key.target.as_str()))
+                .map(|h| h.key.clone()),
+        );
+        Ok(out)
+    }
+
     fn render(
         &self,
         served: &[Served],
@@ -646,6 +746,7 @@ impl Engine<'_> {
         ledger: &Ledger,
         moving: &BTreeSet<EntryKey>,
         confidential: &Confidential,
+        absent: &Absent,
         pending: Option<&BTreeMap<PathBuf, FileChange>>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
@@ -664,6 +765,7 @@ impl Engine<'_> {
             targets: approved,
             lock: self.lock,
         };
+        let mut users = Users::new(&self.writer.receipts()?);
         let mut plans = Vec::new();
         let mut scopes: Vec<PathScope> = Vec::new();
         let mut fields: Vec<FieldRule> = Vec::new();
@@ -672,6 +774,7 @@ impl Engine<'_> {
                 out.served.insert(skill.source.clone());
             }
             let r = self.host.render(&s.instance, &s.rendered)?;
+            users.add(&s.id, Some(&r.plan), &s.rendered.skills);
             if r.plan.blocked() {
                 out.blocked.insert(s.id.clone());
                 continue;
@@ -692,6 +795,13 @@ impl Engine<'_> {
                 .cloned()
                 .collect();
             out.adapter.insert(s.id.clone(), fresh);
+            // A landing without entries writes nothing; what it had is retired below, unless
+            // another landing takes it.
+            if effective::items(&s.logical).is_empty() {
+                scopes.extend(r.scope.write);
+                fields.extend(r.scope.fields);
+                continue;
+            }
             let mut plan = r.plan;
             let mut skills = s.rendered.skills.clone();
             drift.exclude_unmanaged(&mut plan, &mut skills)?;
@@ -727,6 +837,15 @@ impl Engine<'_> {
             }
             scopes.extend(r.scope.write.iter().cloned());
             fields.extend(r.scope.fields.iter().cloned());
+            // A landing that moved to another root gives up what it had at the old one.
+            let old = ledger.landings.get(&s.id).map(|l| &l.instance);
+            if let Some(old) =
+                old.filter(|old| (&old.agent, &old.home) != (&s.instance.agent, &s.instance.home))
+            {
+                let scope = self.host.scope(old)?;
+                scopes.extend(scope.write);
+                fields.extend(scope.fields);
+            }
             plans.push(TargetPlan {
                 target_id: s.id.clone(),
                 plan,
@@ -735,7 +854,7 @@ impl Engine<'_> {
                 skills,
             });
         }
-        if plans.is_empty() {
+        if scopes.is_empty() {
             return Ok(out);
         }
         let view = HostView::open(&scopes, &fields)?;
@@ -775,6 +894,24 @@ impl Engine<'_> {
                     |k| moving.contains(k),
                 )?;
             }
+            // What moves away takes its files, links and keys with it. Nothing else does: a
+            // region no moving entry explains waits for a plan a person confirms.
+            retire(
+                &mut out.native,
+                owned,
+                &users,
+                view.materializer(),
+                &scopes,
+                &fields,
+                |reader, path, f| {
+                    !absent.contains_key(reader)
+                        && users.dropped(reader, path, &f.locator)
+                        && !f.sources.is_empty()
+                        && f.sources.iter().all(|src| {
+                            !keys_for(reader, src.kind, &src.id, |k| moving.contains(k)).is_empty()
+                        })
+                },
+            )?;
             out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
         }
         Ok(out)
@@ -962,6 +1099,10 @@ impl Engine<'_> {
             Some(c) => self.hooks.unopened(c)?,
             None => BTreeMap::new(),
         };
+        let absent = match &commit {
+            Some(c) => self.hooks.absent(c)?,
+            None => Absent::new(),
+        };
         let confidential = Confidential::load(self.staging);
         let mut unbound = BTreeSet::new();
         let desired = match &commit {
@@ -993,6 +1134,7 @@ impl Engine<'_> {
         let mut undo_pins = Vec::new();
         let mut inverse = None;
         let mut undo_of: Option<String> = None;
+        let mut returning: Vec<Landing> = Vec::new();
         let method;
         match request {
             Request::Round {
@@ -1133,22 +1275,7 @@ impl Engine<'_> {
             }
             Request::Decide { keys } => {
                 method = "sync.decide";
-                let mut keys = keys.clone();
-                // A layout change is accepted for the whole landing at once.
-                for k in keys.clone() {
-                    if l.held(&k)
-                        .is_some_and(|h| h.reasons.contains(&Reason::Layout))
-                    {
-                        keys.extend(
-                            l.held
-                                .iter()
-                                .filter(|h| {
-                                    h.key.target == k.target && h.reasons.contains(&Reason::Layout)
-                                })
-                                .map(|h| h.key.clone()),
-                        );
-                    }
-                }
+                let keys = self.whole_landings(keys, &l, &pairs, &owned, &absent)?;
                 for k in &keys {
                     let h = l
                         .held(k)
@@ -1161,10 +1288,18 @@ impl Engine<'_> {
                     if let Some(why) = unopened.get(&k.target) {
                         return Err(Code::Blocked.err(why.clone()));
                     }
-                    if hand.contains_key(k) {
-                        return Err(Code::ExternalChange.err(
-                            "the native file was edited by hand; resolve that edit before accepting",
-                        ));
+                    match hand.get(k) {
+                        Some(Reason::Effect { .. }) => {
+                            return Err(Code::Blocked.err(
+                                "what this machine has for this entry cannot be judged now (agent missing or its version unknown); it stays as it is",
+                            ))
+                        }
+                        Some(_) => {
+                            return Err(Code::ExternalChange.err(
+                                "the native file was edited by hand; resolve that edit before accepting",
+                            ))
+                        }
+                        None => {}
                     }
                     let a = approved.get(k);
                     let d = desired.get(k);
@@ -1238,6 +1373,7 @@ impl Engine<'_> {
                     inverse = Some(self.staging.inverse(r, super::merge::merge3)?);
                 }
                 undo_of = Some(r.id.clone());
+                returning = r.left.clone();
                 for ch in &r.changes {
                     let current = approved.get(&ch.key);
                     let to = ch.to.as_ref().map(|item| Versioned {
@@ -1313,7 +1449,7 @@ impl Engine<'_> {
                     .filter(|(k, _)| !held_by_tiers(&tiers, k))
                     .map(|(k, (_, _, t))| (k.clone(), t.clone()))
                     .collect();
-                let next = self.next_targets(&l, &pairs, &approved, &moving);
+                let next = self.next_targets(&l, &pairs, &returning, &approved, &moving);
                 let mut copies = BTreeMap::new();
                 let mut unservable = BTreeSet::new();
                 let served = self.serve(next, &at_w, &mut copies, &mut unservable)?;
@@ -1349,6 +1485,7 @@ impl Engine<'_> {
                     &l,
                     &moving_keys,
                     &confidential,
+                    &absent,
                     (!write).then_some(&copies),
                 )?;
                 let derived = self.derived(&rendered, &owned, &moving_keys);
@@ -1472,21 +1609,22 @@ impl Engine<'_> {
         let mut next = l.clone();
         next.format = effective::FORMAT;
         let desired_ids: BTreeSet<&str> = pairs.iter().map(|(_, t)| t.id.as_str()).collect();
+        let mut left = Vec::new();
         for s in &served {
             let empty = effective::items(&s.logical).is_empty();
+            let landing = Landing {
+                instance: s.instance.clone(),
+                target: s.logical.clone(),
+                commits: s.commits.clone(),
+                bound: s.bound.clone(),
+            };
             if empty && (!desired_ids.contains(s.id.as_str()) || !l.landings.contains_key(&s.id)) {
-                next.landings.remove(&s.id);
+                if next.landings.remove(&s.id).is_some() {
+                    left.push(landing);
+                }
                 continue;
             }
-            next.landings.insert(
-                s.id.clone(),
-                Landing {
-                    instance: s.instance.clone(),
-                    target: s.logical.clone(),
-                    commits: s.commits.clone(),
-                    bound: s.bound.clone(),
-                },
-            );
+            next.landings.insert(s.id.clone(), landing);
         }
         // Connections that read the worktree follow it while they stay.
         if let Some(w) = &w {
@@ -1595,6 +1733,7 @@ impl Engine<'_> {
                     .map(|c| c.path.clone())
                     .collect(),
                 undo: undo_of.clone(),
+                left,
             });
         }
         next.prune(self.now);
@@ -1667,7 +1806,13 @@ impl Engine<'_> {
             .unwrap_or_default()
         {
             if record_id.is_some() {
-                summary.push(format!("writes {}", path.display()));
+                let gone = rendered
+                    .native
+                    .changes
+                    .iter()
+                    .any(|c| &c.path == path && c.after.is_none());
+                let verb = if gone { "removes" } else { "writes" };
+                summary.push(format!("{verb} {}", path.display()));
             }
         }
         summary.extend(rendered.tightened.iter().cloned());
@@ -1700,6 +1845,7 @@ impl Engine<'_> {
         &self,
         l: &Ledger,
         pairs: &[(Instance, ResolvedTarget)],
+        returning: &[Landing],
         approved: &Entries,
         moving: &BTreeMap<EntryKey, Option<Versioned>>,
     ) -> Vec<(String, Next)> {
@@ -1722,6 +1868,10 @@ impl Engine<'_> {
                 }
                 (Some(a), None) => (a.instance.clone(), a.target.clone()),
                 (None, Some((i, t))) if moves => (i.clone(), t.clone()),
+                (None, None) => match returning.iter().find(|r| r.target.id == tid) {
+                    Some(r) => (r.instance.clone(), r.target.clone()),
+                    None => continue,
+                },
                 _ => continue,
             };
             let mut items = BTreeMap::new();

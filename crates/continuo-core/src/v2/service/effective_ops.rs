@@ -22,7 +22,7 @@ use crate::{
         effective::{exec, Ledger, Record},
         effects::{AutoApply, EntryKey, Slot},
         layout::single::Selection,
-        sync::{self, Engine, Hooks},
+        sync::{self, Absent, Engine, Hooks},
         writer::{SwitchReceipt, Writer},
     },
     Result,
@@ -39,6 +39,8 @@ struct ServiceHooks<'a> {
     local: Option<String>,
     /// Per commit already resolved, the landings an encrypted entry stopped and why.
     unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Per commit already resolved, the landings its layout has that are not rendered here.
+    absent: RefCell<BTreeMap<String, Absent>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -66,6 +68,9 @@ impl Hooks for ServiceHooks<'_> {
                         .map(|u| (u.target.id, u.error.message))
                         .collect(),
                 );
+                self.absent
+                    .borrow_mut()
+                    .insert(commit.to_owned(), landed.absent);
                 landed.ready
             }
         };
@@ -81,6 +86,18 @@ impl Hooks for ServiceHooks<'_> {
         }
         Ok(self
             .unopened
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn absent(&self, commit: &str) -> Result<Absent> {
+        if !self.absent.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .absent
             .borrow()
             .get(commit)
             .cloned()
@@ -139,6 +156,7 @@ fn engine<T>(
         selection,
         local,
         unopened: RefCell::default(),
+        absent: RefCell::default(),
         resolved,
     };
     let engine = Engine {

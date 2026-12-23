@@ -10,6 +10,7 @@
 
 mod grades;
 mod local_ops;
+mod retire;
 use continuo_core::{
     v2::{
         contract::{

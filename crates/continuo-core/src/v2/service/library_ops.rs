@@ -1,6 +1,7 @@
 //! `compose.preview` (B1) and `layout.list / preview_switch / select` (B2), wired by D1.
 //! Every read comes from the approved library (`targets::Approved`), never the worktree alone.
 use super::{
+    leaving,
     repo_ops::{downcast, text},
     state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
@@ -109,13 +110,15 @@ fn current(approved: &Approved) -> Result<Selection> {
 fn preview(ctx: &Ctx, approved: &Approved, to: &str) -> Result<single::SwitchPreview> {
     let view = approved.view()?;
     let ownership = Writer::new(ctx.env.paths()).ownership()?;
-    single::preview_switch(
+    let selection = current(approved)?;
+    single::preview_switch_with(
         &view,
         ctx.env.home(),
-        &current(approved)?,
+        &selection,
         to,
         &ownership,
         &targets::rules(),
+        |gone| leaving::fates(ctx, approved, &selection.with_layout(to)?, &ownership, gone),
     )
 }
 
@@ -136,8 +139,10 @@ struct SelectPlan {
 
 /// Switch this machine to another layout from the exact preview the person saw, or pick the
 /// first one on a machine that follows none yet (a joined device). Only `local.toml` changes
-/// here (comments and order kept); native files change on the next `local.apply` per target,
-/// and a retired target keeps its files until rollback or C5.
+/// here (comments and order kept); native files change on the next `local.apply` per target.
+/// A target the new layout does not have keeps its files until the person accepts that it
+/// leaves with `sync.decide` (the next round lists it), or applies the target that takes its
+/// place.
 pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let approved = Approved::load(ctx.env)?;
     let to = text(params, "layout").ok_or_else(|| Code::InvalidParams.err("layout is required"))?;

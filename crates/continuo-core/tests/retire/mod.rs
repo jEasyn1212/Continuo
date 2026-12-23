@@ -1,0 +1,771 @@
+//! What a target no longer renders leaves the machine (docs/m1-interfaces.md §12.15): skills
+//! as links and as copies, a note on demand and an MCP connection, for all three agents. The
+//! preview lists it, one confirmation removes it, a rollback puts it back as it was, and
+//! nothing but a real removal ever deletes anything.
+use super::*;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::unix::fs::PermissionsExt,
+};
+
+const SKILL: &str = "---\nname: fold\ndescription: Folds paper along a line.\n---\n\nFold once.\n";
+const RUN: &str = "#!/bin/sh\necho fold\n";
+const DESK: &str = "# Desk\n\nKeep the desk clear.\n";
+const CRANE: &str = "transport = \"stdio\"\ncommand = \"paper-crane\"\nargs = [\"--quiet\"]\n";
+const AGENTS: [&str; 3] = ["claude-code", "codex", "hermes"];
+/// The person's own settings and connection, in the files connections are added to.
+const MINE: [(&str, &str); 3] = [
+    (
+        ".claude.json",
+        "{\n  \"theme\": \"paper\",\n  \"mcpServers\": {\n    \"mine\": { \"command\": \"my-own\" }\n  }\n}\n",
+    ),
+    (
+        ".codex/config.toml",
+        "# mine\nmodel = \"fictional\"\n\n[mcp_servers.mine] # keep\ncommand = \"my-own\"\n",
+    ),
+    (
+        ".hermes/config.yaml",
+        "# mine\nmodel: fictional\nmcp_servers:\n  mine: # keep\n    command: my-own\n",
+    ),
+];
+/// Where each agent reads skills.
+const ROOTS: [&str; 3] = [".claude/skills", ".agents/skills", ".hermes/skills"];
+
+type Files = BTreeMap<PathBuf, (u32, Vec<u8>)>;
+
+/// Files, links and folders the agents own: everything but Continuo's own directories.
+fn natives(lab: &Lab) -> Files {
+    fn walk(dir: &Path, out: &mut Files) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let bytes = if meta.is_symlink() {
+                let to = fs::read_link(&path).unwrap();
+                to.into_os_string().into_encoded_bytes()
+            } else if meta.is_dir() {
+                walk(&path, out);
+                Vec::new()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            out.insert(path, (meta.permissions().mode(), bytes));
+        }
+    }
+    let mut out = Files::new();
+    for dir in [".claude", ".codex", ".agents", ".hermes"] {
+        if lab.home.join(dir).exists() {
+            walk(&lab.home.join(dir), &mut out);
+        }
+    }
+    let json = lab.home.join(".claude.json");
+    let mode = fs::metadata(&json).unwrap().permissions().mode();
+    out.insert(json.clone(), (mode, fs::read(json).unwrap()));
+    out
+}
+
+/// `sets/common.toml` with these entries besides the imported instructions.
+fn uses(lab: &Lab, more: &str) {
+    let path = lab.library().join("sets/common.toml");
+    let set = fs::read_to_string(path).unwrap();
+    let end = ["skills = ", "mcp = "]
+        .iter()
+        .filter_map(|k| set.find(k))
+        .min();
+    let base = set[..end.unwrap_or(set.len())].trim_end();
+    lab.reviewed_edit("sets/common.toml", format!("{base}\n{more}").as_bytes());
+}
+const ALL: &str = "skills = [\"fold\"]\nmcp = [\"crane\"]\n\n[[on_demand]]\nnote = \"desk\"\nwhen = \"tidying up\"\n";
+
+fn does(lab: &Lab, method: &str, params: Value) -> Value {
+    let (result, _) = lab.confirmed(method, params);
+    result.unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details))
+}
+fn apply(lab: &Lab, target: &str) -> Value {
+    let plan = lab.ok("local.plan", json!({ "target": target }));
+    does(
+        lab,
+        "local.apply",
+        json!({"target": target, "plan": plan["binding"]}),
+    )
+}
+
+/// Three agents with instructions, a skill (a link for Claude Code and Codex, a copy for
+/// Hermes), a note on demand and a connection next to the person's own.
+fn furnished() -> Lab {
+    let lab = Lab::new();
+    three_agents(&lab);
+    for (path, text) in MINE {
+        fs::write(lab.home.join(path), text).unwrap();
+        fs::set_permissions(lab.home.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    lab.reviewed_files(&[
+        ("skills/fold/SKILL.md", SKILL.as_bytes(), false),
+        ("skills/fold/scripts/run.sh", RUN.as_bytes(), true),
+        ("notes/desk.md", DESK.as_bytes(), false),
+        ("mcp/crane.toml", CRANE.as_bytes(), false),
+    ]);
+    // Hermes is the last target of the layout.
+    let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
+    lab.reviewed_edit(
+        "layouts/default.toml",
+        format!("{layout}install = \"copy\"\n").as_bytes(),
+    );
+    uses(&lab, ALL);
+    for target in AGENTS {
+        apply(&lab, target);
+    }
+    lab
+}
+
+/// `path` (relative to HOME) → status, for one target.
+fn status(lab: &Lab, target: &str) -> BTreeMap<String, Value> {
+    let home = lab.home.canonicalize().unwrap();
+    let status = lab.ok("local.status", json!({}));
+    let rows = status["targets"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["target"] == target).unwrap();
+    row["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let path = Path::new(r["region"]["path"].as_str().unwrap());
+            let path = path.strip_prefix(&home).unwrap().display().to_string();
+            let at = r["region"]["locator"].as_str();
+            let at = at.filter(|l| l.starts_with('/')).unwrap_or("");
+            (format!("{path}{at}"), r.clone())
+        })
+        .collect()
+}
+fn with_status(lab: &Lab, target: &str, wanted: &str) -> BTreeSet<String> {
+    status(lab, target)
+        .into_iter()
+        .filter(|(_, r)| r["status"] == wanted)
+        .map(|(path, _)| path)
+        .collect()
+}
+fn set(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|p| (*p).to_owned()).collect()
+}
+/// Files of a preview or result with this change, relative to HOME.
+fn changed(lab: &Lab, out: &Value, change: &str) -> BTreeSet<String> {
+    let home = lab.home.canonicalize().unwrap();
+    out["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["change"] == change)
+        .map(|f| {
+            let path = Path::new(f["path"].as_str().unwrap());
+            path.strip_prefix(&home).unwrap().display().to_string()
+        })
+        .collect()
+}
+fn exists(lab: &Lab, path: &str) -> bool {
+    fs::symlink_metadata(lab.home.join(path)).is_ok()
+}
+
+/// The regions each agent has for the skill, the note on demand and the connection.
+fn installed(i: usize) -> BTreeSet<String> {
+    match i {
+        0 => set(&[
+            ".claude/skills/fold",
+            ".claude/skills/desk/SKILL.md",
+            ".claude.json/mcpServers/crane",
+        ]),
+        1 => set(&[
+            ".agents/skills/fold",
+            ".agents/skills/desk/SKILL.md",
+            ".codex/config.toml/mcp_servers/crane",
+        ]),
+        _ => set(&[
+            ".hermes/skills/fold",
+            ".hermes/skills/fold/SKILL.md",
+            ".hermes/skills/fold/scripts",
+            ".hermes/skills/fold/scripts/run.sh",
+            ".hermes/skills/desk/SKILL.md",
+            ".hermes/config.yaml/mcp_servers/crane",
+        ]),
+    }
+}
+
+#[test]
+fn what_leaves_the_library_leaves_every_agent_after_one_confirmation() {
+    let lab = furnished();
+    let full = natives(&lab);
+    for (i, target) in AGENTS.iter().enumerate() {
+        assert_eq!(with_status(&lab, target, "remove"), set(&[]));
+        let clean = with_status(&lab, target, "clean");
+        assert!(clean.is_superset(&installed(i)), "{target}: {clean:?}");
+    }
+
+    uses(&lab, "");
+    let mut receipts = Vec::new();
+    for (i, target) in AGENTS.iter().enumerate() {
+        assert_eq!(
+            with_status(&lab, target, "remove"),
+            installed(i),
+            "{target}"
+        );
+        let plan = lab.ok("local.plan", json!({ "target": target }));
+        assert_eq!(plan["tier"], "confirm", "{plan}");
+        let nodes: BTreeSet<_> = installed(i)
+            .into_iter()
+            .filter(|p| !p.ends_with("/crane"))
+            .collect();
+        assert!(changed(&lab, &plan, "remove").is_superset(&nodes), "{plan}");
+        let shared = changed(&lab, &plan, "modify");
+        assert!(shared.contains(MINE[i].0), "{plan}");
+        // Nobody but the person at this machine removes anything.
+        let params = json!({"target": target, "plan": plan["binding"]});
+        lab.fail("local.apply", params.clone(), "needs_local_confirmation");
+        let (result, shown) = lab.confirmed("local.apply", params);
+        let done = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert!(
+            shown[0].summary.iter().any(|l| l.starts_with("remove ")),
+            "{:?}",
+            shown[0].summary
+        );
+        assert!(shown[0]
+            .effects
+            .0
+            .iter()
+            .any(|e| e.kind == EffectKind::Deletion));
+        receipts.push(done["receipt"].as_str().unwrap().to_owned());
+
+        assert!(!exists(&lab, &format!("{}/fold", ROOTS[i])), "{target}");
+        // Nobody recorded who made the folder around the note, so it stays, empty.
+        let folder = lab.home.join(ROOTS[i]).join("desk");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0, "{target}");
+        let (path, text) = MINE[i];
+        assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+        assert_eq!(
+            status(&lab, target).len(),
+            1,
+            "only the instructions are left"
+        );
+        assert_eq!(with_status(&lab, target, "clean").len(), 1);
+        let again = lab.ok("local.apply", json!({ "target": target }));
+        assert_eq!(
+            (&again["writes"], &again["receipt"]),
+            (&json!(0), &Value::Null)
+        );
+    }
+    let round = lab.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["held"], json!([]), "{round}");
+    assert!(round["apply"]["error"].is_null(), "{round}");
+
+    // The receipt says what went away, and rolling back puts everything back as it was: bytes,
+    // modes and links.
+    for (i, (target, id)) in AGENTS.iter().zip(&receipts).enumerate().rev() {
+        let listed = lab.ok("local.receipts", json!({ "target": target }));
+        let row = &listed["receipts"][0];
+        assert_eq!(row["id"], id.as_str());
+        assert!(
+            changed(&lab, row, "remove").contains(&format!("{}/fold", ROOTS[i])),
+            "{row}"
+        );
+        let preview = lab.ok("local.rollback_preview", json!({ "receipt": id }));
+        assert!(
+            changed(&lab, &preview, "create").contains(&format!("{}/fold", ROOTS[i])),
+            "{preview}"
+        );
+        does(&lab, "local.rollback", json!({ "receipt": id }));
+    }
+    assert_eq!(natives(&lab), full);
+    lab.sentinel_intact();
+}
+
+fn held(lab: &Lab) -> Vec<String> {
+    lab.ok("sync.held", json!({}))["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["item"].as_str().unwrap().to_owned())
+        .collect()
+}
+fn round(lab: &Lab) -> Value {
+    let out = lab.ok("sync.run", json!({}));
+    assert!(out["apply"]["error"].is_null(), "{out}");
+    out
+}
+fn accept(lab: &Lab, item: &str) -> String {
+    let done = does(
+        lab,
+        "sync.decide",
+        json!({"item": item, "decision": "accept"}),
+    );
+    done["record"].as_str().unwrap().to_owned()
+}
+/// What an agent reads: files with their modes, through links too. Where a link leads changes
+/// while entries wait (from the library to a local copy), and folders made on the way to a
+/// file stay behind.
+fn files(all: &Files) -> Files {
+    fn read(path: &Path, out: &mut Files) {
+        let meta = fs::metadata(path).unwrap();
+        if meta.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                read(&entry.unwrap().path(), out);
+            }
+        } else {
+            let mode = meta.permissions().mode() & 0o100;
+            out.insert(path.to_path_buf(), (mode, fs::read(path).unwrap()));
+        }
+    }
+    let mut out = Files::new();
+    for path in all.keys().filter(|p| fs::symlink_metadata(p).is_ok()) {
+        read(path, &mut out);
+    }
+    out
+}
+
+/// Same files, same bytes, same execute bits; names what differs.
+fn same(now: &Files, then: &Files) {
+    let differs: Vec<String> = now
+        .keys()
+        .chain(then.keys())
+        .filter(|p| now.get(*p) != then.get(*p))
+        .map(|p| {
+            let show = |all: &Files| {
+                all.get(p)
+                    .map(|(mode, bytes)| (*mode, String::from_utf8_lossy(bytes).into_owned()))
+            };
+            format!("{}: {:?}, was {:?}", p.display(), show(now), show(then))
+        })
+        .collect();
+    assert!(differs.is_empty(), "{differs:#?}");
+}
+
+/// A removal that arrives with a sync is never carried out by itself: every entry waits as it
+/// was, accepting it takes its files, links and keys away, and undoing that brings them back.
+#[test]
+fn an_arriving_removal_waits_and_is_carried_out_and_undone_per_entry() {
+    let lab = furnished();
+    let full = files(&natives(&lab));
+    uses(&lab, "");
+    let arrived = round(&lab);
+    assert_eq!(arrived["apply"]["applied"], json!([]), "{arrived}");
+    let entries = ["mcp:crane", "on_demand:desk", "skill:fold"];
+    let wanted: BTreeSet<String> = AGENTS
+        .iter()
+        .flat_map(|a| entries.iter().map(move |e| format!("{a}:{e}")))
+        .collect();
+    assert_eq!(held(&lab).into_iter().collect::<BTreeSet<_>>(), wanted);
+    same(&files(&natives(&lab)), &full);
+    for target in AGENTS {
+        lab.fail("local.apply", json!({ "target": target }), "blocked");
+        let waiting = with_status(&lab, target, "remove");
+        assert!(
+            !waiting.is_empty(),
+            "{target}: the library no longer has them"
+        );
+    }
+
+    let mut records = Vec::new();
+    for item in &wanted {
+        let params = json!({"item": item, "decision": "accept"});
+        lab.fail("sync.decide", params, "needs_local_confirmation");
+        records.push(accept(&lab, item));
+    }
+    assert_eq!(held(&lab), Vec::<String>::new());
+    for (i, target) in AGENTS.iter().enumerate() {
+        assert!(!exists(&lab, &format!("{}/fold", ROOTS[i])), "{target}");
+        assert!(
+            !exists(&lab, &format!("{}/desk/SKILL.md", ROOTS[i])),
+            "{target}"
+        );
+        let (path, text) = MINE[i];
+        assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+        assert_eq!(with_status(&lab, target, "clean").len(), 1, "{target}");
+        let again = lab.ok("local.apply", json!({ "target": target }));
+        assert_eq!(again["writes"], 0, "{again}");
+    }
+    for record in records.iter().rev() {
+        does(&lab, "sync.undo_apply", json!({ "record": record }));
+    }
+    same(&files(&natives(&lab)), &full);
+    lab.sentinel_intact();
+}
+
+/// Two Codex homes read the same shared skills. What one of them stops using stays while the
+/// other one uses it, and goes with the last one. What the person changed by hand is not
+/// Continuo's to delete: it stays, says so, and leaves when the person decides that.
+#[test]
+fn what_another_landing_uses_or_the_person_edited_stays() {
+    let lab = furnished();
+    fs::create_dir_all(lab.home.join(".codex-two")).unwrap();
+    let layout = fs::read_to_string(lab.library().join("layouts/default.toml")).unwrap();
+    let two = "\n[[targets]]\nid = \"codex-two\"\nagent = \"codex\"\nhome = \"~/.codex-two\"\n";
+    lab.reviewed_edit("layouts/default.toml", format!("{layout}{two}").as_bytes());
+    apply(&lab, "codex-two");
+    let shared = lab.home.join(".agents/skills/fold");
+    let link = fs::read_link(&shared).unwrap();
+
+    // Applied to one home only: the other one still has what it was approved with.
+    uses(&lab, "mcp = [\"crane\"]\n");
+    let plan = lab.ok("local.plan", json!({"target": "codex"}));
+    assert!(
+        !changed(&lab, &plan, "remove").contains(".agents/skills/fold"),
+        "{plan}"
+    );
+    apply(&lab, "codex");
+    assert_eq!(fs::read_link(&shared).unwrap(), link);
+    assert!(exists(&lab, ".agents/skills/desk/SKILL.md"));
+    // The first home is done with it, the second one is asked about it.
+    assert!(!status(&lab, "codex").contains_key(".agents/skills/fold"));
+    assert!(with_status(&lab, "codex-two", "remove").contains(".agents/skills/fold"));
+    apply(&lab, "codex-two");
+    assert!(!exists(&lab, ".agents/skills/fold"));
+
+    // Hermes has a copy with a file and a connection the person changed.
+    let doc = lab.home.join(".hermes/skills/fold/SKILL.md");
+    fs::write(&doc, format!("{SKILL}My own line.\n")).unwrap();
+    let config = lab.home.join(".hermes/config.yaml");
+    let text = fs::read_to_string(&config).unwrap();
+    let mine = text.replace("paper-crane", "my-crane");
+    fs::write(&config, &mine).unwrap();
+    uses(&lab, "");
+    let edited = with_status(&lab, "hermes", "edited");
+    assert_eq!(
+        edited,
+        set(&[
+            ".hermes/config.yaml/mcp_servers/crane",
+            ".hermes/skills/fold/SKILL.md"
+        ])
+    );
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    let gone = changed(&lab, &plan, "remove");
+    assert!(
+        gone.contains(".hermes/skills/fold/scripts/run.sh"),
+        "{plan}"
+    );
+    assert!(!gone.contains(".hermes/skills/fold/SKILL.md"), "{plan}");
+    let steps = plan["manual_steps"].to_string();
+    assert!(
+        steps.contains("被手改过") && steps.contains("local.reclaim"),
+        "{steps}"
+    );
+    apply(&lab, "hermes");
+    assert!(fs::read_to_string(&doc)
+        .unwrap()
+        .ends_with("My own line.\n"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), mine);
+    assert!(!exists(&lab, ".hermes/skills/fold/scripts"));
+    assert_eq!(with_status(&lab, "hermes", "edited"), edited);
+    assert_eq!(
+        lab.ok("local.apply", json!({"target": "hermes"}))["writes"],
+        0
+    );
+
+    // The person decides: the copy goes, the connection stays as their own.
+    let reclaim = |path: &str, locator: Option<&str>, action: &str| {
+        let mut p = json!({"target": "hermes", "path": path, "action": action});
+        if let Some(at) = locator {
+            p["locator"] = json!(at);
+        }
+        lab.ok("local.reclaim_preview", p.clone());
+        does(&lab, "local.reclaim", p)
+    };
+    let refused = lab.fail(
+        "local.reclaim_preview",
+        json!({"target": "hermes", "path": "~/.hermes/skills/fold/SKILL.md", "action": "reclaim"}),
+        "blocked",
+    );
+    assert_eq!(refused.code, "blocked");
+    reclaim("~/.hermes/skills/fold/SKILL.md", None, "restore");
+    assert!(!doc.exists());
+    reclaim(
+        "~/.hermes/config.yaml",
+        Some("/mcp_servers/crane"),
+        "unmanage",
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), mine);
+    assert_eq!(with_status(&lab, "hermes", "edited"), set(&[]));
+    lab.sentinel_intact();
+}
+
+/// "Not in the plan" is not "removed": while an agent's version is unknown, or the library
+/// cannot be read, nothing goes, not even what a removal already asked for.
+#[test]
+fn nothing_goes_while_it_cannot_be_judged() {
+    let lab = furnished();
+    let full = natives(&lab);
+    uses(&lab, "");
+    // Codex and Hermes are there, but nobody can tell which version.
+    let versions = [
+        ".local/lib/node_modules/@openai/codex/package.json",
+        ".hermes/hermes-agent/VERSION",
+    ];
+    let kept = versions.map(|p| fs::read(lab.home.join(p)).unwrap());
+    for path in versions {
+        fs::remove_file(lab.home.join(path)).unwrap();
+    }
+    let gone = |all: &Files| -> Files {
+        files(all)
+            .into_iter()
+            .filter(|(p, _)| !p.ends_with(".hermes/hermes-agent/VERSION"))
+            .collect()
+    };
+    let full = gone(&full);
+    for target in ["codex", "hermes"] {
+        lab.fail("local.plan", json!({ "target": target }), "blocked");
+        lab.fail("local.apply", json!({ "target": target }), "blocked");
+        assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{target}");
+    }
+    round(&lab);
+    for item in held(&lab).iter().filter(|i| !i.starts_with("claude-code:")) {
+        let params = json!({"item": item, "decision": "accept"});
+        let (result, _) = lab.confirmed("sync.decide", params);
+        assert_eq!(result.unwrap_err().code, "blocked", "{item}");
+    }
+    same(&gone(&natives(&lab)), &full);
+    for (path, bytes) in versions.iter().zip(&kept) {
+        fs::write(lab.home.join(path), bytes).unwrap();
+    }
+
+    // The approved commit cannot be read: its note is damaged in the object store.
+    let staging = lab.config().join("staging");
+    let id = git(&staging, &["rev-parse", "main:sets/common.toml"]);
+    let common = git(&staging, &["rev-parse", "--git-common-dir"]);
+    let object = staging
+        .join(common)
+        .join("objects")
+        .join(&id[..2])
+        .join(&id[2..]);
+    let good = fs::read(&object).unwrap();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&object, b"damaged").unwrap();
+    for target in AGENTS {
+        assert!(lab
+            .batch("local.plan", json!({ "target": target }))
+            .is_err());
+        let (result, _) = lab.confirmed("local.apply", json!({ "target": target }));
+        result.unwrap_err();
+    }
+    let _ = lab.batch("sync.run", json!({}));
+    for item in ["claude-code:skill:fold", "hermes:mcp:crane"] {
+        let params = json!({"item": item, "decision": "accept"});
+        let (result, _) = lab.confirmed("sync.decide", params);
+        result.unwrap_err();
+    }
+    same(&gone(&natives(&lab)), &full);
+    // Readable again, the same removal is carried out.
+    fs::write(&object, good).unwrap();
+    // The first round sees the versions again, the next one judges with them.
+    round(&lab);
+    round(&lab);
+    accept(&lab, "hermes:skill:fold");
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    lab.sentinel_intact();
+}
+
+/// Another layout next to `default`, without what `default` calls Codex and Hermes.
+fn layouts(lab: &Lab, id: &str, targets: &str) {
+    let layout = format!("title = \"{id}\"\n{targets}");
+    lab.reviewed_files(&[(&format!("layouts/{id}.toml"), layout.as_bytes(), false)]);
+}
+fn target(id: &str, agent: &str, home: &str) -> String {
+    format!("\n[[targets]]\nid = \"{id}\"\nagent = \"{agent}\"\nhome = \"~/{home}\"\n")
+}
+/// What the person sees before switching: every region that will go, `path#locator`.
+fn switch(lab: &Lab, to: &str) -> (BTreeSet<String>, Value) {
+    let preview = lab.ok("layout.preview_switch", json!({ "layout": to }));
+    let home = lab.home.canonicalize().unwrap();
+    let gone = preview["retire"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["fate"] == "release")
+        .map(|r| {
+            let path = Path::new(r["path"].as_str().unwrap());
+            let at = r["locator"].as_str().unwrap_or("");
+            format!("{}#{at}", path.strip_prefix(&home).unwrap().display())
+        })
+        .collect();
+    let plan = preview["digest"].clone();
+    does(lab, "layout.select", json!({"layout": to, "plan": plan}));
+    (gone, preview)
+}
+/// Every region Continuo has on this machine now, `path#locator`, from its own records.
+fn regions(lab: &Lab) -> BTreeSet<String> {
+    let home = lab.home.canonicalize().unwrap();
+    let writer = continuo_core::v2::writer::Writer::new(
+        &continuo_core::v2::contract::LocalPaths::for_home(&home),
+    );
+    let mut out = BTreeSet::new();
+    for (path, fragments) in writer.ownership().unwrap() {
+        let Ok(path) = path.strip_prefix(&home) else {
+            continue;
+        };
+        for f in fragments.iter().filter(|f| f.sha256.is_some()) {
+            let at = f.locator.as_deref().unwrap_or("");
+            out.insert(format!("{}#{at}", path.display()));
+        }
+    }
+    out.retain(|r| !r.starts_with(".config/"));
+    out
+}
+/// Accept everything that waits, one decision per landing, as the sync page offers it.
+fn accept_all(lab: &Lab) -> Vec<String> {
+    let mut records = Vec::new();
+    while let Some(item) = held(lab).first() {
+        records.push(accept(lab, item));
+    }
+    records
+}
+
+/// Following a layout without Codex and Hermes: the preview lists what goes, nothing goes
+/// before the person accepts that these landings leave, and then exactly that goes. Going back
+/// brings the same content back.
+#[test]
+fn leaving_a_layout_removes_exactly_what_the_preview_listed() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    let full = files(&natives(&lab));
+    let before = regions(&lab);
+
+    let (listed, preview) = switch(&lab, "desk");
+    assert_eq!(preview["removed"], json!(["codex", "hermes"]), "{preview}");
+    assert!(
+        listed.contains(".codex/AGENTS.md#<!-- continuo:start -->"),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(".hermes/skills/fold/scripts/run.sh#"),
+        "{listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|r| r.starts_with(".claude")),
+        "{listed:?}"
+    );
+    same(&files(&natives(&lab)), &full);
+    let arrived = round(&lab);
+    assert_eq!(arrived["apply"]["applied"], json!([]), "{arrived}");
+    same(&files(&natives(&lab)), &full);
+    let waiting = held(&lab);
+    assert!(
+        waiting.iter().all(|i| !i.starts_with("claude-code:")),
+        "{waiting:?}"
+    );
+
+    let item = waiting.iter().find(|i| i.starts_with("codex:")).unwrap();
+    let (result, shown) = lab.confirmed("sync.decide", json!({"item": item, "decision": "accept"}));
+    let first = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(
+        shown[0].summary.iter().any(|l| l.starts_with("removes ")),
+        "{:?}",
+        shown[0].summary
+    );
+    // Codex left as a whole; Hermes still waits.
+    assert!(
+        held(&lab).iter().all(|i| i.starts_with("hermes:")),
+        "{:?}",
+        held(&lab)
+    );
+    let second = accept_all(&lab);
+    assert_eq!(second.len(), 1);
+    let gone: BTreeSet<String> = before.difference(&regions(&lab)).cloned().collect();
+    assert_eq!(gone, listed);
+    for i in [1, 2] {
+        assert!(!exists(&lab, &format!("{}/fold", ROOTS[i])));
+        let (path, text) = MINE[i];
+        assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+    }
+    // The text these files had was imported, so nothing but the managed block was in them.
+    for path in [".codex/AGENTS.md", ".hermes/SOUL.md"] {
+        let left = fs::read_to_string(lab.home.join(path)).unwrap_or_default();
+        assert!(!left.contains("continuo"), "{path}: {left}");
+    }
+    assert_eq!(round(&lab)["apply"]["held"], json!([]));
+
+    // Both undone: every file is back. Accepted again, and the other layout again: the same.
+    for record in [&second[0], first["record"].as_str().unwrap()] {
+        does(&lab, "sync.undo_apply", json!({ "record": record }));
+    }
+    same(&files(&natives(&lab)), &full);
+    let (listed, _) = switch(&lab, "default");
+    assert_eq!(listed, set(&[]));
+    round(&lab);
+    accept_all(&lab);
+    for target in AGENTS {
+        if lab.ok("sync.held", json!({}))["pins"] == json!([]) {
+            apply(&lab, target);
+        }
+    }
+    same(&files(&natives(&lab)), &full);
+    lab.sentinel_intact();
+}
+
+/// The same directories under other IDs: nothing is removed and installed again. Accepting one
+/// side accepts the other, what both have is rewritten in place, and only what the new landing
+/// does not have goes.
+#[test]
+fn a_new_id_for_the_same_root_takes_its_files_over() {
+    for by_apply in [false, true] {
+        let lab = furnished();
+        let two = target("one", "claude-code", ".claude")
+            + &target("two", "codex", ".codex")
+            + &target("three", "hermes", ".hermes")
+            + "install = \"copy\"\n";
+        layouts(&lab, "renamed", &two);
+        // The new layout brings one entry less.
+        round(&lab);
+        let full = files(&natives(&lab));
+        let before = regions(&lab);
+        let inode = |path: &str| {
+            use std::os::unix::fs::MetadataExt;
+            fs::symlink_metadata(lab.home.join(path)).unwrap().ino()
+        };
+        let link = inode(".claude/skills/fold");
+        let script = inode(".hermes/skills/fold/scripts/run.sh");
+
+        let (listed, preview) = switch(&lab, "renamed");
+        assert_eq!(
+            preview["removed"],
+            json!(["claude-code", "codex", "hermes"])
+        );
+        assert_eq!(
+            listed,
+            set(&[]),
+            "the new landings use all of it: {preview}"
+        );
+        if by_apply {
+            // Straight to the landings of the new layout, as the page suggests.
+            for id in ["one", "two", "three"] {
+                let plan = lab.ok("local.plan", json!({ "target": id }));
+                assert_eq!(changed(&lab, &plan, "remove"), set(&[]), "{plan}");
+                assert!(plan["manual_steps"].to_string().contains("接手"), "{plan}");
+                apply(&lab, id);
+            }
+            round(&lab);
+        } else {
+            round(&lab);
+            let records = accept_all(&lab);
+            assert_eq!(records.len(), 3, "one decision for both IDs of a root");
+        }
+        assert_eq!(held(&lab), Vec::<String>::new());
+        same(&files(&natives(&lab)), &full);
+        assert_eq!(regions(&lab), before);
+        assert_eq!(inode(".claude/skills/fold"), link, "never removed");
+        assert_eq!(
+            inode(".hermes/skills/fold/scripts/run.sh"),
+            script,
+            "never removed"
+        );
+        let ledger = lab.ledger();
+        let landings: Vec<&String> = ledger["landings"].as_object().unwrap().keys().collect();
+        assert_eq!(landings, ["one", "three", "two"], "{ledger}");
+        for id in ["one", "two", "three"] {
+            assert_eq!(lab.ok("local.apply", json!({ "target": id }))["writes"], 0);
+        }
+        // An entry less for the new landings goes from the new landings.
+        uses(&lab, "mcp = [\"crane\"]\n");
+        apply(&lab, "one");
+        assert!(!exists(&lab, ".claude/skills/fold"));
+        lab.sentinel_intact();
+    }
+}

@@ -310,6 +310,9 @@ pub(super) fn landings_at(
 pub(super) struct Landed {
     pub ready: Vec<(Instance, ResolvedTarget)>,
     pub unopened: Vec<Unopened>,
+    /// Every landing the layout has that is not in `ready`, with its root when that is known:
+    /// paused, agent missing, shadowed or unopened.
+    pub absent: BTreeMap<String, Option<PathBuf>>,
 }
 
 pub(super) struct Unopened {
@@ -338,6 +341,13 @@ pub(super) fn landed_at(
         .opened(Arc::new(Opener::new(env)));
     let expansion = single::expand(&view, env.home(), selection, &rules())?;
     let (resolved, failed) = resolve_all(env, &view, &expansion);
+    let absent = failed
+        .iter()
+        .map(|(id, _)| {
+            let target = expansion.get(id).and_then(|l| l.target.as_ref());
+            (id.clone(), target.map(|t| t.home.clone()))
+        })
+        .collect();
     let unopened = failed
         .into_iter()
         .filter(|(_, error)| sealed::refused(error))
@@ -363,7 +373,11 @@ pub(super) fn landed_at(
             (r.instance, target)
         })
         .collect();
-    Ok(Landed { ready, unopened })
+    Ok(Landed {
+        ready,
+        unopened,
+        absent,
+    })
 }
 
 /// Paths under the export, moved to the same place in the active worktree.
