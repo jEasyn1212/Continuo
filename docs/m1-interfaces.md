@@ -1721,10 +1721,13 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 3. 这个落点现在渲染的计划里没有它；
 4. 没有别的落点还在用。按实际文件和键判断，不看落点编号，所以两个 Codex 目录共用的技能根要等最后一个不用了才撤。
 
-配置文件只删 Continuo 写的那个键，其余字节不变。没有账本记录的一律不碰。
+配置文件只删 Continuo 写的那个键和它旁边的分隔符，其余字节不变：别的连接、单独成行的注释、空格和换行都留在原处。JSON、TOML 和 YAML 都是这样，包括 Hermes 写成一行的 YAML（`mcp_servers: { a: …, b: … }`）。没有账本记录的一律不碰。
+
+有些写法没法只删这一项，例如 YAML 里用了锚点、`? 键` 或转义过的键名。这时不重排文件，按「要手工删」处理：文件保持原样，账本记录留着，其余改动照常执行。`local.plan` 的 `manual_steps`、确认摘要，以及 `sync.decide`、`sync.undo_apply` 返回的 `manual_steps`（没有就不返回这个字段）写明哪个文件要删哪一项；`local.status` 里这一处是 `kept`。人删掉以后，下一次 `local.apply` 清掉记录。
 
 | 情况 | 结果 |
 |---|---|
+| 写法没法只删这一项 | 不动，提示手工删 |
 | 被手改过 | 不动。`local.status` 里是 `edited`，`local.plan` 的 `manual_steps` 说明。用 `local.reclaim` 决定：`restore` 移除，`unmanage` 留给自己管 |
 | 目录里有别人的文件 | 只撤 Continuo 写的文件，目录留下 |
 | 别的程序放宽了权限 | 不算手改，照样撤 |
@@ -1738,7 +1741,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 直接改完库再 `local.apply`：预览的 `files` 里列为 `remove`（配置文件是 `modify`），效果是 `deletion`，确认后和其他改动在同一个事务里写。`local.rollback` 放回，权限和软链也还原。
 - 写到一半失败，整个事务退回，条目继续等待，原因解决后可以再接受一次。
 
-**`local.status`** 多一个状态 `remove`：库里已经没有它，本机还有，等 `local.apply` 或 `sync.decide`。以前显示成 `update`。
+**`local.status`** 多一个状态 `remove`：库里已经没有它，本机还有，等 `local.apply` 或 `sync.decide`。以前显示成 `update`。还有一个状态 `kept`：库里已经没有它，但会留在本机，`actions` 是空的。
 
 **离开布局的落点**
 
@@ -1758,7 +1761,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 |---|---|
 | `release` | 接受以后会移除。以前的意思是「不再管理，文件留下」，页面文案要改 |
 | `drop_reader` | 还有别的落点在用，留下 |
-| `keep`（新增） | 不会移除：被手改过、目录里有别人的文件，或者现在判断不了 |
+| `keep`（新增） | 不会移除：被手改过、要手工删、目录里有别人的文件，或者现在判断不了 |
 
 `release` 列出的路径和键，与接受以后真正移除的逐项一致，用例直接比对。
 

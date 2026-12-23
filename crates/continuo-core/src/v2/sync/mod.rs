@@ -140,6 +140,9 @@ pub struct Report {
     pub record: Option<String>,
     pub applied: Vec<EntryKey>,
     pub held: Vec<HeldView>,
+    /// What this left in the agents' files for the person to take out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manual_steps: Vec<String>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,

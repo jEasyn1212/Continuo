@@ -74,6 +74,8 @@ pub(super) struct Planned {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub details: Vec<String>,
+    /// Left to the person after this: see `Report::manual_steps`.
+    pub manual_steps: Vec<String>,
     pub binding: ConfirmationBinding,
     pub plan: String,
     pub offline: Option<Summary>,
@@ -121,6 +123,8 @@ struct Rendered {
     served: BTreeSet<PathBuf>,
     /// Files whose permissions are tightened because they hold encrypted content.
     tightened: Vec<String>,
+    /// What stays in a native file although no entry uses it any more, and what to do.
+    stays: Vec<String>,
 }
 
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
@@ -464,6 +468,7 @@ impl Engine<'_> {
                     DriftStatus::Clean
                     | DriftStatus::Update
                     | DriftStatus::Remove
+                    | DriftStatus::Kept
                     | DriftStatus::Converged => continue,
                     DriftStatus::Edited | DriftStatus::Conflict => {
                         let converged = match &mut converged {
@@ -807,6 +812,7 @@ impl Engine<'_> {
             dropped: BTreeSet::new(),
             served: BTreeSet::new(),
             tightened: Vec::new(),
+            stays: Vec::new(),
         };
         let drift = Drift {
             host: self.host,
@@ -938,7 +944,7 @@ impl Engine<'_> {
             }
             // What moves away takes its files, links and keys with it. Nothing else does: a
             // region no moving entry explains waits for a plan a person confirms.
-            retire(
+            let retired = retire(
                 &mut out.native,
                 owned,
                 &users,
@@ -956,6 +962,7 @@ impl Engine<'_> {
                             }))
                 },
             )?;
+            out.stays = retired.stays();
             out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
         }
         Ok(out)
@@ -1898,6 +1905,7 @@ impl Engine<'_> {
             }
         }
         summary.extend(rendered.tightened.iter().cloned());
+        summary.extend(rendered.stays.iter().cloned());
         let _ = sha256_hex;
         Ok(Planned {
             inverse,
@@ -1911,6 +1919,7 @@ impl Engine<'_> {
             effects,
             summary,
             details,
+            manual_steps: rendered.stays,
             binding,
             plan,
             offline,

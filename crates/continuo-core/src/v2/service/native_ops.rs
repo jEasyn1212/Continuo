@@ -72,6 +72,8 @@ struct NativePlan {
     held_back: bool,
     /// Files whose permissions this apply tightens because they hold encrypted content.
     tightened: Vec<String>,
+    /// What stays in the agent's files although the target no longer has it.
+    stays: Vec<String>,
     /// Landings the layout no longer has whose place this target takes.
     replaced: BTreeSet<String>,
 }
@@ -454,7 +456,7 @@ fn retired_steps(retired: &Retired) -> Vec<String> {
             path.display()
         )
     });
-    edited.chain(kept).collect()
+    edited.chain(kept).chain(retired.stays()).collect()
 }
 
 /// The native side of one render: the adapter's plan, what it changes over the current bytes,
@@ -745,6 +747,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     };
     Ok(NativePlan {
         tightened,
+        stays: retired.stays(),
         preview,
         binding,
         changes,
@@ -800,6 +803,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     );
     let mut details = Vec::new();
     summary.extend(planned.tightened);
+    summary.extend(planned.stays);
     let live = effective_ops::ledger(ctx.env)?;
     let prior = live.landings.get(&planned.resolved.target.id);
     for m in &planned.resolved.target.mcp {

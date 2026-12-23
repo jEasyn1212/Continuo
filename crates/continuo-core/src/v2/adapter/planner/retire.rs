@@ -15,7 +15,7 @@ use crate::{
     v2::{
         adapter::transforms::{self, marked, swap},
         contract::{
-            view, Changeset, FieldRule, FileChange, FileOp, Fragment, NodeState, Ownership,
+            view, Changeset, Code, FieldRule, FileChange, FileOp, Fragment, NodeState, Ownership,
             PathScope, Plan, Receipt, ResolvedSkill, SkillInstall,
         },
         secrets::sealed,
@@ -185,6 +185,38 @@ pub struct Retired {
     pub edited: Vec<Region>,
     /// Folders left behind because they hold files Continuo did not write.
     pub kept: Vec<PathBuf>,
+    /// Keys the file does not let go without rewriting what is around them: the file stays as
+    /// it is, and the person takes them out.
+    pub by_hand: Vec<Region>,
+}
+
+impl Retired {
+    /// What stays although nothing uses it, and what the person can do about it.
+    pub fn stays(&self) -> Vec<String> {
+        self.by_hand
+            .iter()
+            .map(|(path, at)| {
+                let at = at.as_deref().unwrap_or_default();
+                format!(
+                    "{} 的写法没法只拿掉 {at} 而不改动旁边的内容，所以文件保持原样，这个连接还在。请打开文件手工删掉 {} 这一项",
+                    path.display(),
+                    key(at),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The name a structured locator ends with.
+fn key(pointer: &str) -> String {
+    let segments = transforms::structured::parse_pointer(pointer).unwrap_or_default();
+    segments.last().cloned().unwrap_or_default()
+}
+
+/// `error` came from taking the key `op` names out of a file that was just read: the way the
+/// file is written does not let go of that key alone.
+pub fn by_hand(op: &FileOp, error: &crate::Error) -> bool {
+    matches!(op, FileOp::StructKey { value: None, .. }) && Code::Blocked.is(error)
 }
 
 /// The operation that takes a region away; `None` when its file format is not declared.
@@ -301,15 +333,25 @@ pub fn retire<'a>(
                 change.fragments.push(f.clone());
                 continue;
             }
-            touched = true;
             if change.before.as_ref().is_some_and(NodeState::is_dir) {
+                touched = true;
                 dirs.push((path.clone(), gone(f)));
                 continue;
             }
             if current.is_some() {
-                change.after = view.apply(&op, change.after.as_ref())?;
-                out.removed.push((path.clone(), f.locator.clone()));
+                let region = (path.clone(), f.locator.clone());
+                match view.apply(&op, change.after.as_ref()) {
+                    Ok(after) => change.after = after,
+                    Err(e) if by_hand(&op, &e) => {
+                        out.by_hand.push(region);
+                        change.fragments.push(f.clone());
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+                out.removed.push(region);
             }
+            touched = true;
             change.fragments.push(gone(f));
         }
         // In the order the record has: what stays the same is not a change of ownership.

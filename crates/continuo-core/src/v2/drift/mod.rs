@@ -11,7 +11,7 @@ mod tests;
 use super::{
     adapter::{
         host::{AdapterHost, AdapterStatus, HostView},
-        planner::retire::removal,
+        planner::retire::{by_hand, removal},
         transforms,
     },
     contract::{api::FileSummary, *},
@@ -36,6 +36,8 @@ pub enum Status {
     Update,
     /// The library no longer renders this here: the next confirmed apply takes it away.
     Remove,
+    /// The library no longer renders this here, and it stays: the person takes it away.
+    Kept,
     Edited,
     Conflict,
     /// Both changes produced the same bytes. Only ownership may need updating.
@@ -488,18 +490,41 @@ impl Drift<'_> {
     ) -> Result<()> {
         let row = &mut snapshot.review;
         let region = &row.region;
-        if row.current.is_none() || row.current == row.base {
+        let intact = row.current.is_none() || row.current == row.base;
+        if row.current.is_none() || intact && region.locator.is_none() {
             row.status = Status::Remove;
             return Ok(());
         }
-        row.status = Status::Edited;
         let fragment = &receipt.entries[0].fragments[0];
         let op =
             removal(&region.path, region.locator.as_deref(), &scope.fields).ok_or_else(stale)?;
-        plan.ops = vec![op.into()];
+        plan.ops = vec![op.clone().into()];
         let view = HostView::open(&scope.write, &scope.fields)?;
-        let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
-        let mut change = changes.changes.pop().ok_or_else(stale)?;
+        // What this file does not let go of alone can still be left to the person.
+        let mut removes = true;
+        let mut change = match transforms::changeset(&plan, &scope.write, view.materializer()) {
+            Ok(mut changes) => changes.changes.pop().ok_or_else(stale)?,
+            Err(e) if by_hand(&op, &e) => {
+                removes = false;
+                let now = view.materializer().current(&op)?;
+                FileChange {
+                    path: region.path.clone(),
+                    before: now.clone(),
+                    after: now,
+                    fragments: vec![fragment.clone()],
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if intact {
+            row.status = if removes {
+                Status::Remove
+            } else {
+                Status::Kept
+            };
+            return Ok(());
+        }
+        row.status = Status::Edited;
         change.fragments[0].readers.clone_from(&fragment.readers);
         // Another landing that still renders it decides from its own side.
         let mut others = fragment.readers.iter().filter(|id| *id != &region.target);
@@ -513,7 +538,10 @@ impl Drift<'_> {
             })
         });
         if alone {
-            row.actions = vec![Action::Restore, Action::Unmanage];
+            if removes {
+                row.actions.push(Action::Restore);
+            }
+            row.actions.push(Action::Unmanage);
             snapshot.change = Some(change);
         }
         Ok(())

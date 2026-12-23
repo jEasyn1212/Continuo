@@ -204,6 +204,7 @@ pub(super) fn fates(
             } else if !remaining.is_empty() {
                 Fate::DropReader
             } else if retired.edited.contains(&region)
+                || retired.by_hand.contains(&region)
                 || retired.kept.contains(path)
                 || going.iter().any(|r| stuck.contains(r))
                 || !view::allowed(&write, path)

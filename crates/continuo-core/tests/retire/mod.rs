@@ -485,6 +485,126 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     lab.sentinel_intact();
 }
 
+/// Files the way a person arranges them: what is before the connection Continuo wrote, the
+/// connection, and what is after it.
+const ARRANGED: [(&str, &str, &str, &str); 3] = [
+    (
+        ".claude.json",
+        "{ \"theme\":\"pap\\u0065r\",\r\n\t\"mcpServers\" : {\"mine\":{ \"command\" :\"my-own\"} ,",
+        " \"crane\":{\"type\":\"stdio\",\"command\":\"paper-crane\", \"args\":[ \"--quiet\" ]},",
+        "\r\n\t \"z\":{\"command\":\"z\"} }  ,\"last\": [1,  2] }",
+    ),
+    (
+        ".codex/config.toml",
+        "# mine\nmodel   = \"fictional\" # as it is\n\n[mcp_servers.mine] # keep\ncommand = 'my-own'\n",
+        "\n[mcp_servers.crane]\ncommand   = 'paper-crane'\nargs = [ '--quiet' ]\n",
+        "\n# about paper\n[projects.paper] # x\ntrust_level = 'trusted'",
+    ),
+    (
+        ".hermes/config.yaml",
+        "# mine\nmodel:   fictional\nmcp_servers: { mine: { command: 'my-own' }",
+        ", crane: {command: paper-crane, args: [\"--quiet\"]}",
+        " } # belongs to me\ndisplay: {compact:   true}\n",
+    ),
+];
+
+/// Only the connection goes from a file the person arranged their own way: every other byte
+/// stays, for each of the three formats.
+#[test]
+fn a_connection_leaves_a_hand_arranged_file_as_it_was() {
+    let lab = furnished();
+    for (target, (path, before, crane, after)) in AGENTS.iter().zip(ARRANGED) {
+        fs::write(lab.home.join(path), format!("{before}{crane}{after}")).unwrap();
+        assert_eq!(with_status(&lab, target, "edited"), set(&[]), "{target}");
+    }
+    uses(&lab, "");
+    for (target, (path, before, _, after)) in AGENTS.iter().zip(ARRANGED) {
+        let plan = lab.ok("local.plan", json!({ "target": target }));
+        assert!(changed(&lab, &plan, "modify").contains(path), "{plan}");
+        apply(&lab, target);
+        let left = fs::read_to_string(lab.home.join(path)).unwrap();
+        assert_eq!(left, format!("{before}{after}"), "{target}");
+    }
+    lab.sentinel_intact();
+}
+
+/// A file written so that its connection cannot be taken out alone stays as it is, also when
+/// the removal is confirmed. The preview, the confirmation, the answer and the status say what
+/// the person takes out, and once they did nothing is left on record.
+#[test]
+fn a_connection_that_cannot_be_taken_out_alone_is_left_to_the_person() {
+    let lab = furnished();
+    let config = lab.home.join(".hermes/config.yaml");
+    let crane = "? crane : {command: paper-crane, args: [--quiet]}, ";
+    let text = format!("mcp_servers: {{{crane}mine: {{command:   'q'}}}} # mine\n");
+    fs::write(&config, &text).unwrap();
+    let region = ".hermes/config.yaml/mcp_servers/crane";
+    assert!(with_status(&lab, "hermes", "clean").contains(region));
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    let told = |lines: &Value| {
+        let lines = lines.as_array().unwrap();
+        lines.iter().any(|l| {
+            let l = l.as_str().unwrap();
+            l.contains(".hermes/config.yaml") && l.contains("手工删掉 crane")
+        })
+    };
+    let kept = || {
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(status(&lab, "hermes")[region]["status"], "kept");
+        assert_eq!(status(&lab, "hermes")[region]["actions"], json!([]));
+    };
+
+    // With the entry, through the decision of a sync.
+    uses(
+        &lab,
+        "skills = [\"fold\"]\n\n[[on_demand]]\nnote = \"desk\"\nwhen = \"tidying up\"\n",
+    );
+    round(&lab);
+    let params = json!({"item": "hermes:mcp:crane", "decision": "accept"});
+    let (result, shown) = lab.confirmed("sync.decide", params);
+    let done = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(told(&json!(shown[0].summary)), "{:?}", shown[0].summary);
+    assert!(told(&done["manual_steps"]), "{done}");
+    kept();
+    accept_all(&lab);
+
+    // With the rest of the target, through a plan.
+    uses(&lab, "");
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    assert!(told(&plan["manual_steps"]), "{plan}");
+    let modified = changed(&lab, &plan, "modify");
+    assert!(!modified.contains(".hermes/config.yaml"), "{plan}");
+    let params = json!({"target": "hermes", "plan": plan["binding"]});
+    let (result, shown) = lab.confirmed("local.apply", params);
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(told(&json!(shown[0].summary)), "{:?}", shown[0].summary);
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    kept();
+    let again = lab.ok("local.apply", json!({"target": "hermes"}));
+    assert_eq!(again["writes"], 0);
+
+    // And with the whole landing.
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    let rows = preview["retire"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["locator"] == "/mcp_servers/crane");
+    assert_eq!(row.unwrap()["fate"], "keep", "{preview}");
+
+    // The person takes it out. Nothing is left to say, and the record of it goes.
+    fs::write(&config, text.replace(crane, "")).unwrap();
+    assert_eq!(status(&lab, "hermes")[region]["status"], "remove");
+    apply(&lab, "hermes");
+    assert!(!status(&lab, "hermes").contains_key(region));
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "mcp_servers: {mine: {command:   'q'}} # mine\n"
+    );
+    lab.sentinel_intact();
+}
+
 /// "Not in the plan" is not "removed": while an agent's version is unknown, or the library
 /// cannot be read, nothing goes, not even what a removal already asked for.
 #[test]
