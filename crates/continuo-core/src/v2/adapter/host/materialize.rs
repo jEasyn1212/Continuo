@@ -47,6 +47,20 @@ impl MaterializeView<'_> {
             .is_some_and(|s| s.kind == NodeKind::Symlink))
     }
 
+    /// The node at `path` itself, a directory with its permissions.
+    pub(in crate::v2::adapter) fn node(&self, path: &Path) -> Result<Option<NodeState>> {
+        match self.view.stat(path)? {
+            Some(stat) if stat.kind == NodeKind::Dir => {
+                Ok(Some(NodeState::DirMode { mode: stat.mode }))
+            }
+            _ => transforms::current_node(self.view, path),
+        }
+    }
+
+    pub(in crate::v2::adapter) fn list(&self, dir: &Path) -> Result<Vec<String>> {
+        self.view.list(dir)
+    }
+
     pub(in crate::v2::adapter) fn current(&self, op: &FileOp) -> Result<Option<NodeState>> {
         let path = op.path();
         let (Some(host), FileOp::StructKey { format, .. }) = (self.native, op) else {

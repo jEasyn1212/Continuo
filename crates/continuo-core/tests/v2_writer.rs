@@ -24,6 +24,8 @@ use std::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod writer_swap;
+
 struct Home {
     _home: TempDir,
     root: PathBuf,

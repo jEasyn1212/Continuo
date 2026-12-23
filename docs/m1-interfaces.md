@@ -56,8 +56,8 @@
 | `Plan.effects` | `#[serde(default)]`，缺了算无效果 | **必填**，缺字段解码失败 |
 | `FileOp::WholeFile` | `{path, content, executable}` | 新增 `private: bool`（去掉组和其他人的权限位，0600 / 0700） |
 | `NodeState::File` | `{content, executable: bool}` | `{content, mode: u32}`；新增 `file_mode(content, mode)`、`mode()`、`executable()`；`file(content)` = 0644 |
-| `NodeState::sha256()` | `SHA256("F" ‖ 00/01 ‖ 字节)` | `SHA256("F" ‖ mode 的 4 字节大端 ‖ 字节)`；软链 `SHA256("L" ‖ 目标原始字节)`；目录 `SHA256("D")` |
-| `NodeState` 相等 | 派生（软链按 `PathBuf` 比较，`demo` == `demo/`） | 手写：文件比 mode 和字节，软链比**目标原始字节** |
+| `NodeState::sha256()` | `SHA256("F" ‖ 00/01 ‖ 字节)` | `SHA256("F" ‖ mode 的 4 字节大端 ‖ 字节)`；软链 `SHA256("L" ‖ 目标原始字节)`；目录 `SHA256("D")`，不含权限（`DirMode` 也一样，§12.15） |
+| `NodeState` 相等 | 派生（软链按 `PathBuf` 比较，`demo` == `demo/`） | 手写：文件比 mode 和字节，软链比**目标原始字节**；`Dir` 和任何 `DirMode` 相等，两个 `DirMode` 才比权限位 |
 | 新类型 | — | `FragmentSource { kind, id, layer, sha256 }`、`Fragment { locator, sources, readers, sha256 }`、`type Ownership = BTreeMap<PathBuf, Vec<Fragment>>` |
 | `FileChange` | `{path, locator, readers, before, after}` | `{path, before, after, fragments: Vec<Fragment>}`：每个物理文件仍只写一次，但可挂多条片段 |
 | `Changeset` | `{changes}` | 新增 `reverts: Option<String>`（回滚计划指向被回滚的回执）；新增 `ownership_changed(&Ownership)` |
@@ -76,7 +76,7 @@
 | 合并 | 同路径重复 → `blocked` | 整节点操作（文件、目录、链接、删除、插件包）必须独占路径；片段操作（标记块、结构化键）按计划顺序折叠，同一 `locator` 出现两次 → `blocked`；每个操作留一条 `Fragment`，`readers = [plan.target]`，`sources` 取自 `PlanOp.sources` |
 | 模式 | 只有执行位，其余权限由写入器自定 | 新文件 0644（可执行 0755）；已有文件保留原权限，只增减执行位；`private` 去掉组和其他人位。标记块保留原模式，新建时 0644 |
 | 新函数 | — | `materialize(op, current)` 公开；`fragment_sha256(op, after) -> Result<Option<String>>`；`current_node(view, path)` 读 `Stat.mode` |
-| 新函数 | — | `derive_effects(&Changeset, &Ownership) -> Effects`：宿主从最终差异补算删除（`Deletion`）、链接（`ExternalReference`）、执行位与可执行内容（`ExecutableBit`、`ExecutableContent`）、权限放宽或片段新增读者（`VisibilityExpansion`）、目录和文件互换（`Unknown`） |
+| 新函数 | — | `derive_effects(&Changeset, &Ownership) -> Effects`：宿主从最终差异补算删除（`Deletion`）、链接（`ExternalReference`）、执行位与可执行内容（`ExecutableBit`、`ExecutableContent`）、权限放宽或片段新增读者（`VisibilityExpansion`）、目录和文件互换（`Unknown`；登记过的技能目录和软链互换除外，§12.15） |
 
 ### 0.6 数据仓变更集（`V/contract/repo.rs`、`V/import/mod.rs`、`api.rs`，审查第 8 项）
 
@@ -435,7 +435,7 @@ sequenceDiagram
 | 零写入 | 字节和所有权都没变（`changes.is_noop() && !changes.ownership_changed(&self.ownership()?)`）→ 返回 `None`，不建日志、不备份、不存回执、不建目录 |
 | 只改所有权 | 字节不变但片段变了 → 不碰原生文件，只存一份 `writes: 0`、每条 `written: false` 的回执 |
 | `rollback_plan(id) -> Changeset` | 只读。回执 `id` 里每个写过的节点：当前字节必须仍是它记录的 `after`（否则 `external_change`），`before` = 当前节点，`after` = 备份的 `before`；没写过的节点只回退所有权（片段没变就跳过）；`fragments` 一律取该回执之前该路径的所有权；`reverts = Some(id)`。服务层授权后用 `apply` 写，锁内复核不符时 `apply` 报 `external_change` |
-| `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`，否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
+| `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`（目录和软链互换时还可以是「旧的已移走、新的还没放上」，§12.15），否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
 | `receipt(id)` / `receipts()` / `ownership()` | 读已存回执；`receipts()` 从旧到新；`ownership()` 每个路径取最新一份列出它的回执里的片段 |
 
 - 状态只写在 `LocalPaths::writer_state()` 下，目录 0700、状态文件（回执、日志、备份、基线）0600；序列化格式归 A3。原生文件的权限按 `NodeState.mode`，不要统一成 0600。保留期（50 次、30 天）第二批 C4 再加，第一批全留。
@@ -511,7 +511,7 @@ sequenceDiagram
 3. **适配器接口**：trait 加 `detect_scope`，`read_scope` 换成 `scope() -> InstanceScope{read, write, fields}`；`Capabilities::get(scope, resource)`；`ResolvedOnDemand.path`、`ResolvedSkill.source / files`。
 4. **片段**：`FileChange` / `ReceiptEntry` 挂多条 `Fragment{locator, sources, readers, sha256}`，回执带 `baseline`；`OwnedRegion` 的 `recorded`/`current` 都是片段摘要；`ownership_changed` 把只改读者和原生零写分开。
 5. **回滚与模式**：`rollback` 换成只读 `rollback_plan`，走授权和锁内复核的同一个 `apply`；`NodeState::File` 带完整 `mode`；`WholeFile.private`；写入器和 Git 各有 `recover`，服务层在锁内先恢复再重算。
-6. **效果**：`Plan.effects`、`ImportItem.effects` 必填；`derive_effects` 从最终差异补算删除、链接、执行位、权限和读者变化，目录与文件互换算 `Unknown`；A6 导入和应用都拦非空效果。
+6. **效果**：`Plan.effects`、`ImportItem.effects` 必填；`derive_effects` 从最终差异补算删除、链接、执行位、权限和读者变化，目录与文件互换算 `Unknown`（登记过的技能目录和软链互换除外，§12.15）；A6 导入和应用都拦非空效果。
 7. **编码**：`digest_json` 及所有 `digest()` 返回 `Result`；链接目标按原始字节比较和摘要（`demo` ≠ `demo/`）；物化拒绝非 UTF-8 路径和目标。
 8. **仓内前态与锁内复核**：`RepoChangeset.parent`、`RepoFileChange.before: RepoEntry{sha256, executable}`；`Staging::commit` 在 `parent` 上提交、`update-ref` 带旧值；服务层锁内恢复后重算，`binding`（范围、目标、操作、前态）或效果不同 → `confirmation_stale` / `plan_changed`。
 
@@ -640,7 +640,8 @@ sequenceDiagram
 
 - **契约仍可能要改**（例如 `ResolvedMcp` 字段、结构化键的 Set/Remove），按规矩走集成人。
 - **未持锁的外部写入者**：写入器在锁内复核 `before` 到 rename 之间，没拿锁的外部程序（agent 自己、编辑器）仍可能插进来写，只能事后由回读和漂移检测发现（A3）。
-- **目录和非目录互换、非 Unix 平台**：第一批直接阻断（`Unknown` 效果、`blocked`），不尝试处理（A3、`ScopedView`）。
+- **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.15）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
+- **非 Unix 平台**：直接阻断（A3、`ScopedView`）。
 - **软链配置**：`CLAUDE.md` 是软链（my-hub、my-core 常见布置）时导入跳过、物化 `blocked`；`~/.config/continuo` 被 dotfiles 链出去时 `PathGuard` 拒绝。认链接和接管归 C5。
 - **凭据规则既会漏也会误伤**：`redact` 和 A5 的扫描都按形状匹配，示例令牌、文档里的样例串会被拦；没覆盖到的格式会漏。用户手工 `git push` 不受这些保护。
 - **`@导入` 探测故意多报**（代码块里的 `@xxx`、`@someone` 也算），第一批带 `@` 的常驻笔记都 apply 不了，C4 分级后放开（A2）。
@@ -875,7 +876,7 @@ scope  = "shared"
 
 1. **物理路径归并**：通过 `PhysicalPaths::from_fs()`（解析父目录软链，不解引用叶子本身）或 `PhysicalPaths::from_aliases(...)`（单测用）把多落点路径归一化为物理路径，同一物理文件最多写一次。
 2. **片段归并**：同一物理文件的不同 `locator`（多个 `MarkedBlock` 或多个 `StructKey`）折叠进同一条 `FileChange`；相同 `locator` 内容一致时合并 `readers` 和 `sources`，内容不同报 `PlanConflict::Content`（`Code::Blocked`）。
-3. **装法冲突阻断**：同一物理技能目录上同时出现 `Symlink` 与 `Copy`（含同路径 `Symlink` vs `Dir`/`WholeFile` 以及祖先 `Symlink` vs 子路径 `WholeFile`）→ `PlanConflict::InstallMode`（`Code::Blocked`）。
+3. **装法冲突阻断**：同一物理技能目录上同时出现 `Symlink` 与 `Copy`（含同路径 `Symlink` vs `Dir`/`WholeFile` 以及祖先 `Symlink` vs 子路径 `WholeFile`）→ `PlanConflict::InstallMode`（`Code::Blocked`）。本机登记过、没被手改的链接可以换成副本，反过来也行（§12.15）。
 4. **Copy 技能展开**：对 `SkillInstall::Copy` 的占位 `Dir` 操作，从已批准 `skill_sources` 逐文件读取并核对 `len` 和 `sha256` 后展开为 `Dir` + `WholeFile`（保留执行位并检测 `SKILL.md` 超出 `name`/`description` 的 frontmatter → `EffectKind::ToolPermission`）。
 5. **读者扩大须确认**：若某片段含 `Layer::Persona` / `Layer::Project` 来源，且该物理路径存在作者落点之外的其他读者（同布局其他落点的 `read_paths` 或 `KnownReader`），自动补充 `EffectKind::VisibilityExpansion`（`Tier::Confirm`），由 `Service::call` 强制本机确认。
 6. **最后读者删除与手改保护**：仍有其他启用落点需要的共享资源不会被单个落点的 `Remove` 删掉；无所有权的 `Remove` 报 `PlanConflict::UnownedRemoval`；合并后统一运行 `transforms::check_owned`、`derive_effects` 与 `fragment_effects`。
@@ -1352,3 +1353,26 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 `local.apply` 单独应用一个落点时，副本安装的技能以前只建了空目录，文件没有写进去（同步轮次和接管没有这个问题）。现在逐文件写入，并和轮次、接管一样，把来源记成 `out/held` 里批准的副本，之后的轮次能正常更新它。旧版本留下的空目录，再应用一次就补齐。
 
 **用例**：`v2_c4_wiring` 的 `local_ops`（服务层）、`v2_sync_wiring::a_round_is_previewed_without_writing_the_copy_its_undo_needs`（两台设备的轮次）、`v2_c5` 的 `c5_revert`（故障、进程被杀、重试）、`v2::diff` 单测、`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。
+
+### 12.15 技能目录和软链互换
+
+技能先用软链装好，后来要换成副本（布局改了 `install`，或整文件加密后必须是权限 700 的副本），或者反过来，都是一次普通的写入。以前这里一律阻断，`sync.decide` 会一直报「a symlink and a copy cannot share the same install path」。`local.apply`、`sync.run`、`sync.decide`、`sync.undo_apply`、`local.rollback` 现在都能用，没有新参数。
+
+**什么时候换**（`adapter::transforms::swap`）
+
+- 链接换目录：路径上的链接必须是本机登记过的，目标没被改过。新目录权限 700，里面的文件从批准过的副本逐个写入。计划和写入都不会顺着旧链接去读写它指向的地方。
+- 目录换链接：目录里的每个文件、子目录和链接都必须是本机登记过的，字节和权限都没变。多出文件、内容变了、有特殊文件都不换，并说出是哪个：`local.plan`、`local.apply` 返回 `external_change`，`details.paths` 列出路径；同步轮次把这条留着等决定，`sync.decide` 返回 `blocked`，`details.conflicts` 里是 `unowned_removal` 和路径。
+- 其他互换（目录和普通文件、没登记过的目录或链接）照旧是 `Unknown`，阻断。
+
+**怎么写**：目录本身是一条变更，里面每个节点各是一条变更，全部在同一个写入器事务里，备份、日志、恢复都走原来的流程。`NodeState` 多了一种 `dir_mode`，带目录的权限位，只有核对过的互换才用它，这样整个目录能按原权限恢复；摘要不变，旧回执照常能用。
+
+- 目录换链接：先删里面的文件，再删子目录，备好临时链接后删掉空目录，最后把临时链接改名过去。
+- 链接换目录：备好权限正确的临时目录，删掉链接，改名过去，再写子目录和文件。
+- 「旧的已经拿走、新的还没放上」是日志认识的中间状态，`recover` 从这里退回原样。目录里这时多出别人的文件，恢复会停下来（`Blocked`），不删它。
+- 目录权限里没有属主的读、写、进入权，或带 setuid、setgid、sticky 位的，不换（`blocked`），因为恢复不回去。
+
+**显示和确认**：文件列表里，互换的那个路径是一行 `modify`、没有 `diff`，目录里的文件各占一行 `create` 或 `remove`。确认规则没变，按实际效果算：换成链接是 `external_reference`，外加一条 `deletion`（换掉一个目录和里面的东西），要机主验证；换成副本看写了什么，含脚本是 `executable_content`，要机主验证。同步轮次里，装法变了本来就是 `layout_change`，不会自动应用。
+
+**给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
+
+**用例**：`v2_writer` 的 `writer_swap`（两个方向，在每个写入步骤真实退出进程再恢复，恢复过程也逐步中断）、`v2_c4` 的 `c4_swap`（轮次、决定、撤销、中断）、`v2_c4_wiring` 的 `local_ops::an_apply_swaps_a_linked_skill_and_a_copy_both_ways`。

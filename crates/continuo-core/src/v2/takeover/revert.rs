@@ -675,10 +675,12 @@ impl Takeover<'_> {
         if let Recovery::Blocked { paths } = self.writer.recover(lock).map_err(unknown)?.action {
             return Err(paths);
         }
+        let managed = switch.nodes.iter().map(|n| n.path.as_path()).collect();
         let changed = |wanted: fn(&SwitchNode) -> &Option<String>| {
             let mut paths = Vec::new();
             for node in switch.nodes.iter().chain([&switch.ledger]) {
-                if self.writer.node_digest(&node.path).ok().as_ref() != Some(wanted(node)) {
+                let now = self.writer.digest_among(&managed, &node.path);
+                if now.ok().as_ref() != Some(wanted(node)) {
                     paths.push(node.path.clone());
                 }
             }
