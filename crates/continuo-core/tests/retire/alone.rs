@@ -493,6 +493,47 @@ fn a_landing_leaves_a_closed_directory() {
     }
 }
 
+/// Looking for agents finds the others, and says which place cannot be looked at.
+#[test]
+fn a_scan_names_what_it_cannot_look_at() {
+    let lab = furnished();
+    let agents = |scan: &Value| -> Vec<String> {
+        let all = scan["instances"].as_array().unwrap().iter();
+        all.map(|i| i["agent"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let scan = lab.ok("local.scan", json!({}));
+    assert_eq!(agents(&scan), AGENTS);
+    assert!(scan["unreachable"].is_null());
+    let here = lab.home.join(".hermes");
+    let away = lab.home.join("away");
+    let looks = |why: &str| {
+        let scan = lab.ok("local.scan", json!({}));
+        assert_eq!(agents(&scan), &AGENTS[..2]);
+        let rows = scan["unreachable"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (&rows[0]["agent"], &rows[0]["path"]),
+            (&json!("hermes"), &json!("~/.hermes"))
+        );
+        names(&rows[0], ["~/.hermes", why]);
+        let listed = lab.ok("adapter.list", json!({}));
+        assert!(listed.to_string().contains("claude-code"));
+    };
+    fs::rename(&here, &away).unwrap();
+    symlink(&away, &here).unwrap();
+    looks(LINK);
+    fs::remove_file(&here).unwrap();
+    fs::write(&here, "mine\n").unwrap();
+    looks(FILE);
+    fs::remove_file(&here).unwrap();
+    fs::rename(&away, &here).unwrap();
+    mode(&lab, ".hermes", 0);
+    looks(CLOSED);
+    mode(&lab, ".hermes", 0o755);
+    assert_eq!(agents(&lab.ok("local.scan", json!({}))), AGENTS);
+}
+
 /// The person asks for a write in such a place: it is refused for the same reason, and nobody's
 /// files move, not even those that could be written.
 #[test]

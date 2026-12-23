@@ -155,22 +155,17 @@ fn instance_view(host: &AdapterHost, instance: &Instance) -> Value {
 /// What one adapter finds at its default roots, and at the directories its own landings use:
 /// another agent's directory is not an installation of this one.
 fn instances(ctx: &Ctx, agent: &str, homes: &[(String, PathBuf)]) -> Result<Vec<Instance>> {
-    let mut found = import_ops::detected_by(ctx.env, agent, Vec::new())?;
-    let mut roots: Vec<PathBuf> = homes
+    let mut roots = ctx.env.adapters().roots(agent)?;
+    let mut own: Vec<PathBuf> = homes
         .iter()
         .filter(|(a, _)| a == agent)
         .map(|(_, home)| home.clone())
         .collect();
-    roots.sort();
-    roots.dedup();
-    if !roots.is_empty() {
-        for i in import_ops::detected_by(ctx.env, agent, roots)? {
-            if !found.contains(&i) {
-                found.push(i);
-            }
-        }
-    }
-    Ok(found)
+    own.sort();
+    own.dedup();
+    own.retain(|home| !roots.contains(home));
+    roots.extend(own);
+    Ok(import_ops::found_at(ctx.env, agent, roots)?.0)
 }
 
 pub(super) fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
