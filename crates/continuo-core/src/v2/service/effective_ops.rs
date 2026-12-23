@@ -52,6 +52,8 @@ struct ServiceHooks<'a> {
     local: Option<String>,
     /// Per commit already resolved, the landings an encrypted entry stopped and why.
     unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Those of them with a place that cannot be read or written.
+    unreachable: RefCell<BTreeMap<String, Vec<Unreachable>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
@@ -75,6 +77,10 @@ impl Hooks for ServiceHooks<'_> {
             Some(selection) => {
                 let landed =
                     targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+                let rows = landed.unplaced.iter().filter_map(targets::unreachable);
+                self.unreachable
+                    .borrow_mut()
+                    .insert(commit.to_owned(), rows.collect());
                 let unplaced = landed.unplaced.into_iter().map(|u| {
                     let why = targets::unplaced(&u.error).unwrap_or(u.error.message);
                     (u.target.id, why)
@@ -109,6 +115,14 @@ impl Hooks for ServiceHooks<'_> {
             .get(commit)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn unreachable(&self, commit: &str) -> Result<Vec<Unreachable>> {
+        if !self.unreachable.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        let known = self.unreachable.borrow();
+        Ok(known.get(commit).cloned().unwrap_or_default())
     }
 
     fn absent(&self, commit: &str) -> Result<Absent> {
@@ -197,6 +211,7 @@ fn engine<T>(
         selection,
         local,
         unopened: RefCell::default(),
+        unreachable: RefCell::default(),
         absent: RefCell::default(),
         resolved,
         takeover: load_state(env.paths())?,

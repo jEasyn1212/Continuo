@@ -276,6 +276,10 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
     if let Some(stopped) = targets::stopped(env, &place.instance) {
         return Some(env.adapters().refusal(&stopped));
     }
+    let host = env.adapters();
+    if let Some(o) = host.root_obstacle(&place.instance.home) {
+        return Some(host.barred(&place.target.id, &o));
+    }
     let why = "the agent of this target cannot be judged on this machine now; what it left stays";
     Some(Code::Blocked.err(why).details(json!({
         "target": place.target.id,

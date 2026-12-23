@@ -21,7 +21,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView},
+            host::{read_by, readers, AdapterHost, HostView},
             planner::{
                 self,
                 retire::{retire, Retired},
@@ -36,7 +36,7 @@ use crate::{
             receipt::tightened,
             Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
             Fragment, Instance, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
-            ResolvedTarget, ScopedView, SkillInstall,
+            ResolvedTarget, ScopedView, SkillInstall, TxLock,
         },
         diff::Differ,
         drift::{left, Drift},
@@ -938,6 +938,11 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         ..
     } = m;
     let target = resolved.target.clone();
+    let host = env.adapters();
+    let its = |(c, _): &(&FileChange, _)| !read_by(c, &owned).is_empty();
+    if let Some((_, o)) = host.unwritable(&changes).into_iter().find(its) {
+        return Err(host.barred(&target.id, &o));
+    }
     installs::check(
         ctx,
         &target.id,
@@ -1182,6 +1187,14 @@ fn recovery(tx: &Tx) -> Option<Recovery> {
     (tx.writer.action != Recovery::None).then(|| tx.writer.action.clone())
 }
 
+/// Write `changes`. When the system refuses one of the nodes, the error says which, and whose.
+fn write(ctx: &Ctx, lock: &TxLock, changes: &Changeset) -> Result<Option<Receipt>> {
+    let writer = writer(ctx);
+    let readers = readers(changes, &writer.ownership()?);
+    let placed = |e| ctx.env.adapters().placed(e, &readers);
+    writer.apply(lock, changes).map_err(placed)
+}
+
 pub(super) fn apply_commit(
     ctx: &Ctx,
     tx: Tx,
@@ -1189,7 +1202,7 @@ pub(super) fn apply_commit(
     _: Option<Confirmation>,
 ) -> Result<Value> {
     let plan: WritePlan = downcast(prepared)?;
-    let receipt = writer(ctx).apply(&tx.lock, &plan.changes)?;
+    let receipt = write(ctx, &tx.lock, &plan.changes)?;
     if let Some((target, at)) = &plan.resumes {
         resume(&tx.lock, target, at)?;
     }
@@ -1868,8 +1881,7 @@ pub(super) fn rollback_commit(
         return effective_ops::undo_commit(ctx, tx, prepared, confirmation);
     }
     let plan: WritePlan = downcast(prepared)?;
-    let receipt = writer(ctx)
-        .apply(&tx.lock, &plan.changes)?
+    let receipt = write(ctx, &tx.lock, &plan.changes)?
         .ok_or_else(|| Code::Internal.err("the rollback wrote nothing"))?;
     let config = ctx.env.paths().config_dir();
     Ok(serde_json::to_value(Rollback {

@@ -58,6 +58,13 @@ impl Inputs {
         let host = ctx.env.adapters();
         let writer = Writer::new(ctx.env.paths());
         if let Some(live) = Live::load(ctx.env)? {
+            let (mut pairs, mut unavailable) = (Vec::new(), Vec::new());
+            for (instance, target) in live.pairs {
+                match targets::still_there(ctx.env, &target.id, &instance) {
+                    Ok(()) => pairs.push((instance, target)),
+                    Err(e) => unavailable.push((target.id, e)),
+                }
+            }
             return Ok(Self {
                 held_back: Some((
                     live.back.ledger.waiting(None),
@@ -66,8 +73,8 @@ impl Inputs {
                 active: live.active,
                 host,
                 writer,
-                pairs: live.pairs,
-                unavailable: Vec::new(),
+                pairs,
+                unavailable,
             });
         }
         let approved = Approved::load(ctx.env)?;

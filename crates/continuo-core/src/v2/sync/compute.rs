@@ -5,13 +5,14 @@
 //! worktree may advance.
 use super::{
     readers::{self, Reads},
+    redacted,
     together::{layout, Together},
     Absent, Engine, Request,
 };
 use crate::{
     v2::{
         adapter::{
-            host::{HostView, Stopped},
+            host::{self, read_by, HostView, Obstacle, Stopped},
             planner::{
                 self,
                 retire::{retire, Users},
@@ -26,12 +27,12 @@ use crate::{
             paths::{link_on_the_way, physical_path},
             sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
             EntryKind, FieldRule, FileChange, FileOp, Fragment, Instance, LocalPaths, NodeState,
-            Ownership, PathScope, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
+            Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
         },
         drift::{left, Drift, Status as DriftStatus},
         effective::{
-            self, exec, held, status::Status, status::Summary, Bound, Change, Held, Item, Landing,
-            Ledger, Loaded, Pin, Record, RecordKind,
+            self, exec, held, status::Status, status::Summary, status::Unreachable, Bound, Change,
+            Held, Item, Landing, Ledger, Loaded, Pin, Record, RecordKind,
         },
         effects::{self as fx, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
         git::publish::Staging,
@@ -80,6 +81,9 @@ impl Versioned {
 
 type Entries = BTreeMap<EntryKey, Versioned>;
 
+/// What landings could not write, found while this call planned or wrote.
+pub(super) type Stuck = BTreeMap<String, Vec<Obstacle>>;
+
 /// Result of a computation, ready to execute.
 pub(super) struct Planned {
     pub inverse: Option<crate::v2::contract::RepoChangeset>,
@@ -108,6 +112,9 @@ pub(super) struct Planned {
     pub given_back: BTreeSet<String>,
     /// Landings left alone because nobody applied them or took them over here yet.
     pub not_started: BTreeSet<String>,
+    pub unreachable: Vec<Unreachable>,
+    /// Per node this writes, the landings that read it.
+    pub readers: host::Readers,
 }
 
 struct Next {
@@ -173,8 +180,11 @@ struct Rendered {
     left: Vec<grants::Left>,
     taken_back: BTreeMap<(PathBuf, String), Option<String>>,
     /// Where a landing's skills are behind a link it does not follow, and no other landing
-    /// writes: a link that was there may be read elsewhere now, and nobody re-points it.
+    /// writes: a link that was there may be read elsewhere now, and nobody re-points it. The
+    /// same for what is in a directory that cannot be read or written.
     out_of_reach: BTreeSet<PathBuf>,
+    /// Landings with such a directory, and what is in the way.
+    barred: BTreeMap<String, Obstacle>,
 }
 
 /// Only the person writes to a landing they gave back.
@@ -687,12 +697,14 @@ impl Engine<'_> {
     /// returned too: the person wrote them, so the round's apply record leaves them out and
     /// undoing the round never takes their text back (review B N3).
     ///
-    /// What a landing left `behind` where it was before says nothing about where it is now.
+    /// What a landing left `behind` where it was before says nothing about where it is now, nor
+    /// does a place that cannot be read.
     fn hand_edits(
         &self,
         approved: &[(Instance, ResolvedTarget)],
         candidate: &[(Instance, ResolvedTarget)],
         behind: &[left::Left],
+        owned: &Ownership,
         known: &dyn Fn(&EntryKey) -> bool,
     ) -> Result<HandEdits> {
         let mut out = HandEdits::default();
@@ -710,6 +722,7 @@ impl Engine<'_> {
         for (instance, t) in approved {
             let mut converged: Option<Converged> = None;
             let left_skills = self.host.left_skills(instance)?;
+            let hidden = self.host.obstacles(&t.id, instance, owned, &[])?;
             for review in drift.inspect(&t.id)? {
                 let region = (review.region.path.clone(), review.region.locator.clone());
                 let elsewhere =
@@ -718,6 +731,7 @@ impl Engine<'_> {
                     || left_skills
                         .as_ref()
                         .is_some_and(|d| region.0.starts_with(d))
+                    || hidden.iter().any(|o| o.hides(&region.0))
                 {
                     continue;
                 }
@@ -982,6 +996,9 @@ impl Engine<'_> {
                 .iter()
                 .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
             {
+                if let Some(o) = self.host.root_obstacle(old) {
+                    return Err(self.host.barred(id, &o));
+                }
                 let (message, next) = if by == id {
                     (
                         "this landing cannot be judged on this machine now; its files stay as they are",
@@ -1014,6 +1031,7 @@ impl Engine<'_> {
         confidential: &Confidential,
         absent: &Absent,
         pins: &BTreeSet<EntryKey>,
+        stuck: &Stuck,
         pending: Option<&BTreeMap<PathBuf, FileChange>>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
@@ -1029,6 +1047,7 @@ impl Engine<'_> {
             left: Vec::new(),
             taken_back: BTreeMap::new(),
             out_of_reach: BTreeSet::new(),
+            barred: BTreeMap::new(),
         };
         let drift = Drift {
             host: self.host,
@@ -1070,17 +1089,32 @@ impl Engine<'_> {
             let mut plan = r.plan;
             let mut skills = s.rendered.skills.clone();
             // What it installed there stays on record; but it neither writes that directory now,
-            // nor keeps the landings that do at its version.
-            if let Some(dir) = self.host.left_skills(&s.instance)? {
-                plan.ops.retain(|p| {
-                    let left = p.op.path().starts_with(&dir);
-                    if left {
-                        out.out_of_reach.insert(p.op.path().to_path_buf());
-                    }
-                    !left
-                });
-                skills.clear();
+            // nor keeps the landings that do at its version. The same where it cannot be read or
+            // written; what it has elsewhere still counts for whoever shares it.
+            let left = self.host.left_skills(&s.instance)?;
+            let mut hidden = (self.host).obstacles(&s.id, &s.instance, owned, &plan.ops)?;
+            hidden.extend(stuck.get(&s.id).into_iter().flatten().cloned());
+            plan.ops.retain(|p| {
+                let path = p.op.path();
+                let away = left.as_ref().is_some_and(|dir| path.starts_with(dir))
+                    || hidden.iter().any(|o| o.hides(path));
+                if away {
+                    out.out_of_reach.insert(path.to_path_buf());
+                }
+                !away
+            });
+            if left.is_some() {
                 left_skills.insert(s.id.as_str());
+            }
+            if left.is_some() || !hidden.is_empty() {
+                let installs = |p: &PlanOp, id: &str| {
+                    matches!(p.op, FileOp::Dir { .. })
+                        && (p.sources.iter()).any(|s| s.kind == EntryKind::Skill && s.id == id)
+                };
+                skills.retain(|k| plan.ops.iter().any(|p| installs(p, &k.id)));
+            }
+            if let Some(o) = hidden.into_iter().next() {
+                out.barred.insert(s.id.clone(), o);
             }
             drift.exclude_unmanaged(&mut plan, &mut skills)?;
             plan.ops.retain(|p| {
@@ -1138,7 +1172,7 @@ impl Engine<'_> {
         if scopes.is_empty() {
             return Ok(out);
         }
-        let view = HostView::open(&scopes, &fields)?;
+        let view = HostView::open_each(&scopes, &fields)?;
         let sources: Option<Box<dyn ReadOnlyView>> = match pending {
             Some(copies) => {
                 let skills: Vec<_> = plans.iter().flat_map(|p| p.skills.clone()).collect();
@@ -1456,7 +1490,9 @@ impl Engine<'_> {
 
     /// `write: false` is for reads: held copies a plan needs and this machine does not have are
     /// not created, only read from memory (an encrypted package must not reach the disk here).
-    pub(super) fn compute(&self, request: &Request, write: bool) -> Result<Planned> {
+    /// `stuck` is what an attempt of this call could not write.
+    pub(super) fn compute(&self, request: &Request, write: bool, stuck: Stuck) -> Result<Planned> {
+        let mut stuck = stuck;
         let paths = self.lock.paths();
         let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
@@ -1592,7 +1628,7 @@ impl Engine<'_> {
             detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &known)?;
+        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -1805,11 +1841,16 @@ impl Engine<'_> {
                         }
                     }
                     if h.class == Class::Pause {
+                        let mut details = which();
+                        let unknown = |e: &&Effect| e.kind == EffectKind::Unknown;
+                        if let Some(e) = redacted(&h.effects).0.iter().find(unknown) {
+                            details["reason"] = serde_json::json!(e.detail);
+                        }
                         return Err(Code::Blocked
                             .err(
                                 "the effect of this change could not be determined; it stays paused",
                             )
-                            .details(which()));
+                            .details(details));
                     }
                     if let Some(why) = unopened.get(&k.target) {
                         return Err(Code::Blocked.err(why.clone()).details(which()));
@@ -2052,9 +2093,47 @@ impl Engine<'_> {
                     &confidential,
                     &absent,
                     &pins,
+                    &stuck,
                     (!write).then_some(&copies),
                 )?;
                 forgotten.record(&mut rendered.native, &owned);
+                // A landing with a place that cannot be read or written now waits as a whole.
+                // Whoever has the same place does too, and nobody else.
+                let mut barred = rendered.barred.clone();
+                let mut unwritable = None;
+                let mut again = false;
+                for (change, o) in self.host.unwritable(&rendered.native) {
+                    for id in read_by(change, &owned) {
+                        let known = stuck.entry(id.clone()).or_default();
+                        if !known.contains(&o) {
+                            known.push(o.clone());
+                            again = true;
+                        }
+                        barred.entry(id.clone()).or_insert_with(|| o.clone());
+                        unwritable = Some((id, o.clone()));
+                    }
+                }
+                for k in &moving_keys {
+                    let Some(o) = barred.get(&k.target) else {
+                        continue;
+                    };
+                    let Request::Round { .. } = request else {
+                        return Err(self.host.barred(&k.target, o));
+                    };
+                    let kind = EffectKind::Unknown;
+                    if tiers.add(k, Reason::Effect { kind }) {
+                        let effects = content.entry(k.clone()).or_default();
+                        effects.push(kind, None, self.host.words(o));
+                        again = true;
+                    }
+                }
+                if again {
+                    continue;
+                }
+                // Not something a landing can go without, like a secret to take out of a file.
+                if let Some((id, o)) = unwritable {
+                    return Err(self.host.barred(&id, &o));
+                }
                 let derived = Self::derived(
                     &rendered.native,
                     &owned,
@@ -2108,8 +2187,25 @@ impl Engine<'_> {
                                 .err("the approved state cannot be planned; nothing was applied")
                                 .details(serde_json::json!({ "conflicts": rendered.conflicts })));
                         }
+                        // Whoever has the same place as a landing that waits, waits with it.
+                        let waits = targets.iter().find_map(|t| {
+                            let why = match rendered.barred.get(t) {
+                                Some(o) => self.host.words(o),
+                                None => unopened.get(t)?.clone(),
+                            };
+                            Some(format!("和 {t} 共用同一个位置，它现在停着：{why}"))
+                        });
                         for k in hit {
-                            added |= tiers.add(k, reason.clone());
+                            let Some(why) = &waits else {
+                                added |= tiers.add(k, reason.clone());
+                                continue;
+                            };
+                            let kind = EffectKind::Unknown;
+                            if tiers.add(k, Reason::Effect { kind }) {
+                                let effects = content.entry(k.clone()).or_default();
+                                effects.push(kind, None, why.clone());
+                                added = true;
+                            }
                         }
                     }
                     for (k, effects) in &derived {
@@ -2524,6 +2620,27 @@ impl Engine<'_> {
         summary.extend(rendered.tightened.iter().cloned());
         summary.extend(rendered.steps.iter().cloned());
         let _ = sha256_hex;
+        let readers = host::readers(&rendered.native, &owned);
+        let mut unreachable = match &commit {
+            Some(c) => self.hooks.unreachable(c)?,
+            None => Vec::new(),
+        };
+        // A file with another name is read as before; it is in the way of a change only.
+        let waits = |id: &str| {
+            let mut all = held_list.iter();
+            all.any(|h| h.key.target == id && h.class == Class::Pause)
+        };
+        let barred = rendered.barred.iter();
+        let barred = barred.filter(|(id, o)| !o.is_twice() || waits(id));
+        unreachable.extend(barred.map(|(id, o)| {
+            Unreachable {
+                target: id.clone(),
+                agent: (served.iter().find(|s| &s.id == id))
+                    .map_or_else(String::new, |s| s.instance.agent.clone()),
+                path: self.host.shown(&o.at),
+                reason: o.why.clone(),
+            }
+        }));
         Ok(Planned {
             inverse,
             method,
@@ -2550,6 +2667,8 @@ impl Engine<'_> {
             held: held_list,
             given_back,
             not_started,
+            unreachable,
+            readers,
         })
     }
 
