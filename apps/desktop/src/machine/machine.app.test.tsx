@@ -113,6 +113,7 @@ beforeEach(() => {
           },
         ],
       }),
+    "layout.vars": () => ok({ layout: "default", vars: [] }),
     "local.status": () => ok(status),
     "local.plan": () => ok(plan([])),
     "local.receipts": () => ok({ receipts: [] }),
@@ -515,7 +516,7 @@ test("A switch says what will go and what stays, then leads to deciding", async 
 test("A switch whose removals are not known yet says so, and is no failure", async () => {
   const preview = await select({ error: { code: "busy", message: "x" } });
   await click("切换到这个布局", preview);
-  await screen.findByText(/要移除的内容还没算出来/);
+  await screen.findByText(/会改哪些内容还没算出来/);
   expect(text()).toContain("已换成「旅途」");
   expect(screen.queryByRole("alert")).toBeNull();
   await click("去同步");
@@ -879,4 +880,164 @@ test("An old tool writing again is said once per file", async () => {
   expect(notice.textContent).toContain("又出现了 my-hub:identity先停掉");
   expect(notice.textContent).toContain("已经暂停写入：codex");
   expect(notice.textContent).toContain("先停掉写它的旧工具");
+});
+
+const variable = (name: string, more: object = {}) => ({
+  name,
+  default: null,
+  local: null,
+  value: null,
+  targets: ["claude-code"],
+  mcp: [],
+  ...more,
+});
+/** The answer for whatever is asked: each value as typed, and one landing it moves. */
+const varsPreview =
+  (more: object = {}) =>
+  (params: Params) =>
+    ok({
+      plan: "v0",
+      unchanged: false,
+      effects: [{ kind: "layout_change", detail: "words of the service" }],
+      vars: Object.entries(params.vars as Record<string, string | null>).map(
+        ([name, local]) => ({
+          name,
+          default: null,
+          before: { local: null, value: null },
+          after: { local, value: local },
+        }),
+      ),
+      targets: [
+        {
+          target: "claude-code",
+          title: null,
+          files: [file(".claude-new/CLAUDE.md", "@@ -0,0 +1 @@\n+new\n")],
+        },
+      ],
+      unresolved: [],
+      ...more,
+    });
+const type = (name: RegExp, value: string) =>
+  act(async () =>
+    fireEvent.change(screen.getByLabelText(name), { target: { value } }),
+  );
+
+test("A missing variable is filled in, previewed, confirmed, and nothing else moves yet", async () => {
+  landings = [landing("claude-code", { state: "pending", missing: ["desk"] })];
+  let list = [
+    variable("desk"),
+    variable("code", { default: "~/Code", value: `${HOME}/Code`, mcp: ["m"] }),
+    variable("spare", { local: "x", value: "x", targets: [] }),
+  ];
+  answers["layout.vars"] = () => ok({ layout: "default", vars: list });
+  answers["layout.preview_vars"] = varsPreview();
+  answers["layout.set_vars"] = () => needs("layout.set_vars");
+  await open();
+  const panel = await region_("布局变量");
+  expect(text()).toContain("请在下面的「布局变量」里填好");
+  expect(panel.textContent).toContain("还没有值，用到它的落点写不了");
+  expect(panel.textContent).toContain("现在是 ~/Code，用的是布局里的默认值");
+  expect(panel.textContent).toContain("MCP 连接 m");
+  expect(panel.textContent).toContain("现在没有落点用到它。清空就没有值了。");
+  const ask = within(panel).getByRole("button", { name: "预览影响" });
+  expect((ask as HTMLButtonElement).disabled).toBe(true);
+
+  await type(/^desk/, " ~/desk ");
+  await type(/^spare/, "");
+  await click("预览影响", panel);
+  const preview = await region_("变量预览");
+  await within(preview).findByText("改了以后");
+  expect(calls("layout.preview_vars")[0].params).toEqual({
+    vars: { desk: "~/desk", spare: null },
+  });
+  expect(preview.textContent).toContain("spare：没有值");
+  expect(preview.textContent).toContain("~/.claude-new/CLAUDE.md");
+
+  // Another value: what was previewed is no longer what would be set.
+  await type(/^desk/, "~/other");
+  expect(screen.queryByRole("button", { name: "设成这些值" })).toBeNull();
+  await click("预览影响", panel);
+  await click("设成这些值");
+  await click("取消", await screen.findByRole("dialog"));
+  expect(calls("layout.set_vars", "api_confirm")).toHaveLength(0);
+  expect(screen.getByLabelText<HTMLInputElement>(/^desk/).value).toBe(
+    "~/other",
+  );
+
+  confirmed = () => {
+    list = [variable("desk", { local: "~/other", value: `${HOME}/other` })];
+    return ok({
+      written: true,
+      apply: {
+        held: [
+          { base: "a", candidate: "b", new: false },
+          { base: "a", candidate: "b", new: true },
+          { base: null, candidate: "b", new: true },
+        ],
+      },
+    });
+  };
+  await click("设成这些值");
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText("变量已设好，agent 的文件还没有动");
+  expect(calls("layout.set_vars").at(-1)!.params).toEqual({
+    vars: { desk: "~/other", spare: null },
+    plan: "v0",
+  });
+  // Only what this change made wait.
+  expect(text()).toContain("有 1 项等你决定");
+  expect(text()).toContain("新的落点请在上面看过差异，再写入");
+  await screen.findByText("~/other");
+  await click("去决定");
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+});
+
+test("A landing that would stop is named; a value that cannot be used is refused", async () => {
+  answers["layout.vars"] = () =>
+    ok({ vars: [variable("desk", { local: "~/d", value: `${HOME}/d` })] });
+  answers["layout.preview_vars"] = varsPreview({
+    targets: [],
+    unresolved: [
+      {
+        target: "claude-code",
+        title: "Claude Code",
+        message: "words",
+        details: { status: { missing: ["desk"] } },
+        stops: true,
+      },
+    ],
+  });
+  await open();
+  const panel = await region_("布局变量");
+  await type(/^desk/, "");
+  await click("预览影响", panel);
+  await within(panel).findByText(
+    "Claude Code会停下，已有的文件先留着：缺变量「desk」",
+  );
+  expect(panel.textContent).not.toContain("没有落点受影响");
+
+  answers["layout.preview_vars"] = () =>
+    no("blocked", { variable: "desk", reason: "credential" });
+  await type(/^desk/, "looks-like-a-key");
+  await click("预览影响", panel);
+  await within(panel).findByRole("button", { name: "重新预览" });
+  expect(screen.queryByRole("button", { name: "设成这些值" })).toBeNull();
+
+  // Out of date in between: previewed again before it can be set.
+  answers["layout.preview_vars"] = varsPreview();
+  answers["layout.set_vars"] = () => no("plan_changed");
+  await type(/^desk/, "~/e");
+  await click("预览影响", panel);
+  const before = calls("layout.preview_vars").length;
+  await click("设成这些值");
+  await click("重新预览", await screen.findByRole("alertdialog"));
+  await waitFor(() =>
+    expect(calls("layout.preview_vars").length).toBeGreaterThan(before),
+  );
+  expect(text()).not.toContain("变量已设好");
+});
+
+test("A layout without variables shows no panel for them", async () => {
+  await open();
+  expect(screen.queryByRole("region", { name: "布局变量" })).toBeNull();
 });

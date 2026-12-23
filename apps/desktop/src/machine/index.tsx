@@ -19,6 +19,7 @@ import "./machine.css";
 import { READING, stateOf, UNREAD } from "./states";
 import { Alerts, Takeover } from "./Takeover";
 import type { MachineStatus } from "./types";
+import { Variables } from "./Variables";
 
 /** 本机应用: what each landing looks like now, and every change to the native files. */
 export function MachinePage() {
@@ -145,6 +146,7 @@ export function MachinePage() {
               </div>
             </div>
           )}
+          <Variables round={round} reread={reread} />
           {layouts.length > 0 ? (
             <Layouts round={round} reread={reread} />
           ) : (

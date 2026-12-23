@@ -139,7 +139,7 @@ export function stateOf(
       mark: "⚠",
       text: `要先设置 ${ready.missing.join("、")}`,
       about:
-        "布局用到了要在每台电脑上单独填的值。请在 ~/.config/continuo/local.toml 的 [vars] 里填好，再点「刷新」。填好之前不会写入。",
+        "布局用到了要在每台电脑上单独填的值。请在下面的「布局变量」里填好，填好之前不会写入。",
     };
   if (ready.state === "blocked") return REGIONS.blocked;
   if (!status) return otherwise;

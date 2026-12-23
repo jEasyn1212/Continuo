@@ -10,13 +10,12 @@ import {
   useAgents,
   useConnection,
   useLoad,
-  useShell,
   KeptPackages,
   type KeptPackage,
   type Landing,
 } from "../common";
 import { useChange } from "./change";
-import { keyOf, Outcome } from "./parts";
+import { keyOf, NextStep, Outcome, type Round } from "./parts";
 
 /** `layout.preview_switch`. `digest` is the `plan` that `layout.select` is bound to. */
 interface Switch {
@@ -38,12 +37,9 @@ const FATES: Record<Fate, string> = {
 };
 const ORDER = Object.keys(FATES);
 
-/** `layout.select`. `apply` lists what waits now; no file was written yet. */
+/** `layout.select`. */
 interface Selected {
-  apply?: {
-    held?: { base: string | null; candidate: string | null }[];
-    error?: { code: string; message: string };
-  };
+  apply?: Round;
 }
 
 /** What differs for a landing that stays (`Kept.changes`). */
@@ -204,8 +200,8 @@ export function Layouts({
                     (done) => {
                       setWanted(null);
                       return (
-                        <SelectedReceipt
-                          name={nameOf(preview.to)}
+                        <NextStep
+                          title={`已换成「${nameOf(preview.to)}」，agent 的文件还没有动`}
                           apply={done.apply}
                         />
                       );
@@ -232,49 +228,6 @@ function retiring(retire: Switch["retire"]): string {
   ]
     .filter(Boolean)
     .join("，");
-}
-
-/** The choice is made; what it changes in the agents is decided next, and nothing is yet. */
-function SelectedReceipt({
-  name,
-  apply,
-}: {
-  name: string;
-  apply: Selected["apply"];
-}) {
-  const { openPage } = useShell();
-  // A landing that was never written has nothing to protect: it is previewed and written whole.
-  const waiting = apply?.held?.filter((h) => h.base !== null) ?? [];
-  const going = waiting.filter((h) => h.candidate === null).length;
-  const fresh = (apply?.held?.length ?? 0) > waiting.length;
-  return (
-    <>
-      <strong>已换成「{name}」，agent 的文件还没有动</strong>
-      {apply?.error && (
-        <p>
-          要移除的内容还没算出来。同步一次就会列出来，在那之前什么都不会移除。
-        </p>
-      )}
-      {waiting.length > 0 && (
-        <p>
-          有 {waiting.length} 项等你决定
-          {going > 0 && `，其中 ${going} 项接受以后会从 agent 里移除`}。
-        </p>
-      )}
-      {fresh && <p>新的落点请在上面看过差异，再写入。</p>}
-      {(waiting.length > 0 || apply?.error) && (
-        <button
-          type="button"
-          className="primary"
-          onClick={() =>
-            waiting.length ? openPage("sync", "waiting") : openPage("sync")
-          }
-        >
-          {waiting.length ? "去决定" : "去同步"}
-        </button>
-      )}
-    </>
-  );
 }
 
 function Group({
