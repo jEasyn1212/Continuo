@@ -5,8 +5,8 @@
 use continuo_core::v2::{
     adapter::transforms::changeset,
     contract::{
-        node_sha256, Changeset, FileChange, FileOp, Fragment, LegacyDirs, LocalPaths, NodeState,
-        Ownership, PathGuard, PathScope, Plan, Receipt, Recovery, ScopedView, TxLock,
+        node_sha256, sha256_hex, Changeset, FileChange, FileOp, Fragment, LegacyDirs, LocalPaths,
+        NodeState, Ownership, PathGuard, PathScope, Plan, Receipt, Recovery, ScopedView, TxLock,
     },
     writer::Writer,
 };

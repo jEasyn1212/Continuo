@@ -25,6 +25,7 @@ mod nodes;
 #[cfg(not(unix))]
 #[path = "unsupported.rs"]
 mod nodes;
+mod places;
 mod state;
 mod switch;
 
@@ -37,6 +38,7 @@ use crate::{
     },
     Result,
 };
+use places::Places;
 use state::{make_receipt, receipt_name, temp_path, Journal};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -175,14 +177,17 @@ impl Writer {
         }
         let receipt = make_receipt(Uuid::new_v4().to_string(), changes, changes.reverts.clone())?;
         let seq = self.next_seq()?;
+        nodes::private_dir(&self.dir)?;
+        let places = Places::of(&self.dir, changes)?;
         let j = Journal {
             seq,
             receipt,
             changes: changes.clone(),
+            places: Some(places.clone()),
         };
         self.prepare(&j)?;
         for i in execution_order(changes) {
-            self.write_node(&j, i, None)?;
+            self.write_node(&j, i, None, &places)?;
         }
         verify(changes, false)?;
         self.checkpoint("apply", "readback")?;
@@ -204,6 +209,7 @@ impl Writer {
         j: &Journal,
         index: usize,
         undo: Option<&Option<NodeState>>,
+        places: &Places,
     ) -> Result<()> {
         let c = &j.changes.changes[index];
         let (phase, from, to) = match undo {
@@ -215,7 +221,7 @@ impl Writer {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| Code::Internal.err("invalid staging name"))?;
-        self.replace(phase, &c.path, from, to, name)
+        self.replace(phase, &c.path, from, to, name, Some(places))
     }
 
     /// Read-only inverse of receipt `id`. Every node it wrote must still be at the receipt's
@@ -346,6 +352,20 @@ impl Writer {
         Ok(owned)
     }
 
+    /// The directories of an unfinished transaction, and those that are not where they were.
+    fn places(&self, j: &Journal) -> (Places, Vec<PathBuf>) {
+        j.places
+            .as_ref()
+            .map(|p| p.resume(&self.dir))
+            .unwrap_or_default()
+    }
+
+    /// Directories an unfinished transaction wrote in that were moved or replaced since. What it
+    /// wrote may be wherever they went, so it can be neither finished nor taken back.
+    pub fn displaced(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.journal()?.map_or_else(Vec::new, |j| self.places(&j).1))
+    }
+
     /// Classify every node first. A single unknown state freezes the whole batch.
     pub fn recover(&self, lock: &TxLock) -> Result<RecoveryReport> {
         self.check_lock(lock)?;
@@ -355,13 +375,18 @@ impl Writer {
                 action: Recovery::None,
             });
         };
-        let mut paths = Vec::new();
+        // Files under a directory that is not the one written in say nothing about it.
+        let (places, displaced) = self.places(&j);
+        let mut paths = displaced.clone();
         let mut complete = true;
         // What is at each node that has to go back.
         let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();
         let mut temps = Vec::new();
         let managed = managed(&j.changes);
         for (i, c) in j.changes.changes.iter().enumerate() {
+            if displaced.iter().any(|dir| c.path.starts_with(dir)) {
+                continue;
+            }
             // A link that appeared on the way freezes the batch like any unknown state.
             match self.validate_path(lock, &managed, &c.path) {
                 Ok(()) => {}
@@ -432,7 +457,7 @@ impl Writer {
         }
         self.checkpoint("recover", "verified")?;
         for (tmp, node) in temps {
-            self.replace("cleanup", &tmp, &node, &None, "")?;
+            self.replace("cleanup", &tmp, &node, &None, "", Some(&places))?;
         }
         let action = if complete {
             self.verify_backups(&j)?;
@@ -442,7 +467,7 @@ impl Writer {
         } else {
             for i in execution_order(&j.changes).into_iter().rev() {
                 if let Some(current) = undo.get(&i) {
-                    self.write_node(&j, i, Some(current))?;
+                    self.write_node(&j, i, Some(current), &places)?;
                 }
             }
             Recovery::RolledBack

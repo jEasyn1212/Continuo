@@ -196,7 +196,7 @@ Codex 对 `m1-batch1`（5223f3d）的交叉审查共 20 项，全部在本版处
 | 15 | 见 0.12 `local.toml` 一行 | S `paused_unknown_and_unsupported_local_choices_stop_the_plan` |
 | 16 | `rollback --receipt X --target T`：回执的所有片段读者都必须是 T，否则 `not_found`，原生和回执都不动 | S `a_named_receipt_must_belong_to_the_named_target` |
 | 17 | A4 审核视图对每个读到的源记录节点类型和权限位，一并进摘要；执行位非零 → 该项加 `ExecutableBit` 效果，进「需处理」列，提交被拒 | I `an_executable_source_is_an_effect_and_a_chmod_invalidates_the_review` |
-| 18 | 写入器恢复把「本事务只建了或只写了一部分」的临时文件（内容是日志里前态或后态的前缀，权限是 0600 以内或目标权限）视为已知，清掉后继续回退；其他未知字节仍 `Blocked`。服务层对 Mutate 操作在首次 `prepare` 前就先恢复（本机还没有状态时什么也不建）；`Blocked` 映射成 `journal_pending`，`details` 带 `journal`、`paths`（home 写成 `~`）和 `next`，CLI 打印到 stderr | W `real_process_exit_at_each_write_step_recovers_without_a_manual_step`（真实子进程在 `node.temp`、`node.write`、`node.fsync`、`node.rename`、`apply.readback` 退出）、`a_foreign_temporary_file_still_blocks_recovery`；S `an_unresolvable_interrupted_write_says_where_and_what_next` |
+| 18 | 写入器恢复把「本事务只建了或只写了一部分」的临时文件（内容是日志里前态或后态的前缀，权限是 0600 以内或目标权限）视为已知，清掉后继续回退；其他未知字节仍 `Blocked`。服务层对 Mutate 操作在首次 `prepare` 前就先恢复（本机还没有状态时什么也不建）；`Blocked` 映射成 `journal_pending`，`details` 带 `journal`、`paths`（home 写成 `~`）、`moved`（写到一半时被挪走或换掉的目录，§12.17）和 `next`，CLI 打印到 stderr | W `real_process_exit_at_each_write_step_recovers_without_a_manual_step`（真实子进程在 `node.temp`、`node.write`、`node.fsync`、`node.rename`、`apply.readback` 退出）、`a_foreign_temporary_file_still_blocks_recovery`；S `an_unresolvable_interrupted_write_says_where_and_what_next` |
 | 19 | `ScopedView` 的字段规则同时按请求路径和每一步解析后的真实路径匹配（规则路径也换算到根的真实路径），链接和目录链接到达同一结构化文件时规则相同（B3 之前一律 `not_implemented`） | C `field_rules_follow_links_to_their_target` |
 | 20 | 无参数和其他用法错误一样输出一行 JSON（`usage`，退出 2），`--help` 仍是文字 | K `managed_blocks_errors_and_usage_through_the_cli` |
 
@@ -437,7 +437,7 @@ sequenceDiagram
 | 零写入 | 字节和所有权都没变（`changes.is_noop() && !changes.ownership_changed(&self.ownership()?)`）→ 返回 `None`，不建日志、不备份、不存回执、不建目录 |
 | 只改所有权 | 字节不变但片段变了 → 不碰原生文件，只存一份 `writes: 0`、每条 `written: false` 的回执 |
 | `rollback_plan(id) -> Changeset` | 只读。回执 `id` 里每个写过的节点：当前字节必须仍是它记录的 `after`（否则 `external_change`），`before` = 当前节点，`after` = 备份的 `before`；没写过的节点只回退所有权（片段没变就跳过）；`fragments` 一律取该回执之前该路径的所有权；`reverts = Some(id)`。服务层授权后用 `apply` 写，锁内复核不符时 `apply` 报 `external_change` |
-| `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`（目录和软链互换时还可以是「旧的已移走、新的还没放上」，§12.17），否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
+| `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`（目录和软链互换时还可以是「旧的已移走、新的还没放上」，§12.17），写入时的目录也必须还是原来那个（§12.17），否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
 | `receipt(id)` / `receipts()` / `ownership()` | 读已存回执；`receipts()` 从旧到新；`ownership()` 每个路径取最新一份列出它的回执里的片段 |
 
 - 状态只写在 `LocalPaths::writer_state()` 下，目录 0700、状态文件（回执、日志、备份、基线）0600；序列化格式归 A3。原生文件的权限按 `NodeState.mode`，不要统一成 0600。保留期（50 次、30 天）第二批 C4 再加，第一批全留。
@@ -643,6 +643,7 @@ sequenceDiagram
 
 - **契约仍可能要改**（例如 `ResolvedMcp` 字段、结构化键的 Set/Remove），按规矩走集成人。
 - **未持锁的外部写入者**：换掉或删除一个**已有**的节点时，写入器在锁内复核 `before` 到动手之间，没拿锁的外部程序（agent 自己、编辑器）仍可能插进来写，只能事后由回读和漂移检测发现（A3）。往空位上放新节点没有这个空档（§12.17）。
+- **写到一半时目录被挪走**：能发现，并停在 `journal_pending`（§12.17），但只有把原来的目录放回去才能继续。原来的目录已经删掉时没有自动的出路，之后的写入会一直停着；这种情况要不要给一个「放弃这次恢复」的操作，以后再定。
 - **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.17），接管时和库里一致的现有技能也可以（§12.18）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
 - **非 Unix 平台**：直接阻断（A3、`ScopedView`）。
 - **软链配置**：`CLAUDE.md` 是软链（my-hub、my-core 常见布置）时导入跳过、物化 `blocked`；`~/.config/continuo` 被 dotfiles 链出去时 `PathGuard` 拒绝。认链接和接管归 C5。
@@ -1591,6 +1592,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 链接换目录：备好权限正确的临时目录，删掉链接，改名过去，再写子目录和文件。
 - 「旧的已经拿走、新的还没放上」是日志认识的中间状态，`recover` 从这里退回原样。目录里这时多出别人的文件，恢复会停下来（`Blocked`），不删它。
 - 新节点放到一个空位上时，用「已存在就失败」的改名（macOS `RENAME_EXCL`，Linux `RENAME_NOREPLACE`），新建文件、链接、目录和恢复时都一样。空档里别人放了东西，写入报 `external_change`、`details.paths` 指出位置，那份东西不动；日志留着，`recover` 报 `Blocked`，把它挪走再试就退回原样。文件系统不支持这种改名时报 `blocked`。
+- 日志记下每条变更所在目录的设备号和文件号（`places`；本次要新建或移走的目录没有固定编号，记它上面最近的那个）。每个会改动文件的步骤前后都核对一次，恢复前再核对一次。目录被挪走或换掉后，写入器报 `external_change`；`recover` 报 `Blocked`，`paths` 只列这个目录，不说下面的文件已经退回，也不去动它们。`Writer::displaced()` 单独给出这些目录，服务层放在 `journal_pending` 的 `details.moved` 里。把原来的目录放回去再试，就接着恢复。旧版本留下的日志没有 `places`，照旧恢复。
 - 目录权限里没有属主的读、写、进入权，或带 setuid、setgid、sticky 位的，不换（`blocked`），因为恢复不回去。
 - 目录留着、只有权限不同时，原地改权限，里面的东西不动。接管后换成 700 副本的目录，整批退回时靠它恢复原来的权限。
 
@@ -1598,7 +1600,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 **给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
 
-**用例**：`v2_writer` 的 `writer_swap`（两个方向，在每个写入步骤真实退出进程再恢复，恢复过程也逐步中断）、`v2_c4` 的 `c4_swap`（轮次、决定、撤销、中断）、`v2_c4_wiring` 的 `local_ops::an_apply_swaps_a_linked_skill_and_a_copy_both_ways`。
+**用例**：`v2_writer` 的 `writer_swap`（两个方向，在每个写入步骤真实退出进程再恢复，恢复过程也逐步中断）和 `writer_races`（空位上突然多出东西、写到一半目录被挪走或换掉）、`v2_c4` 的 `c4_swap`（轮次、决定、撤销、中断）、`v2_c4_wiring` 的 `local_ops::an_apply_swaps_a_linked_skill_and_a_copy_both_ways`。
 
 ### 12.18 接管时已有的技能
 

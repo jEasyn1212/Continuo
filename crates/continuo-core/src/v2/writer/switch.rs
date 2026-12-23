@@ -157,6 +157,7 @@ impl Writer {
             &None,
             &Self::node_of(switch)?,
             &temp_name(),
+            None,
         )
     }
 
@@ -190,6 +191,7 @@ impl Writer {
                     &None,
                     &Self::node_of(&receipt)?,
                     &temp_name(),
+                    None,
                 )?;
                 receipt
             }
@@ -201,6 +203,7 @@ impl Writer {
             &Self::node_of(switch)?,
             &None,
             "",
+            None,
         )?;
         Ok(receipt)
     }

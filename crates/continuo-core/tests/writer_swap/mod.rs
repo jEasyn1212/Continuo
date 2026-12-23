@@ -81,8 +81,8 @@ pub(super) fn to_dir(root: &Path) -> Changeset {
     batch_of(changes)
 }
 
-type Way = (fn(&Path), fn(&Path) -> Changeset);
-const WAYS: [(&str, Way); 2] = [
+pub(super) type Way = (fn(&Path), fn(&Path) -> Changeset);
+pub(super) const WAYS: [(&str, Way); 2] = [
     ("to_link", (as_dir, to_link)),
     ("to_dir", (as_link, to_dir)),
 ];

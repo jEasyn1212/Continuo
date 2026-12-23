@@ -2,7 +2,11 @@
 //! staging, verification and rename so a replaced parent cannot redirect a write.
 //! Guard, write and link handling extracted from K/native.rs @ fb30d4a.
 //! Read-back check extracted from K/mcp/install.rs @ fb30d4a.
-use super::{changed, same, Code, NodeState, Result, Writer};
+use super::{
+    changed,
+    places::{DirId, Places},
+    same, Code, NodeState, Result, Writer,
+};
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, OsStr, OsString},
@@ -95,6 +99,23 @@ fn directory(path: &Path, create: bool) -> Result<Option<File>> {
         };
     }
     Ok(Some(dir))
+}
+
+fn id(dir: &File) -> io::Result<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir.metadata()?;
+    Ok(DirId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+/// The directory at `path`; `None` when nothing is there.
+pub(super) fn dir_id(path: &Path) -> Result<Option<DirId>> {
+    match directory(path, false)? {
+        Some(dir) => Ok(Some(id(&dir)?)),
+        None => Ok(None),
+    }
 }
 
 pub(super) fn names(path: &Path) -> Result<Vec<OsString>> {
@@ -271,6 +292,15 @@ fn rename_new(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
+/// The directory of `path` is not where it was when it was opened, or when this transaction
+/// began. What was written into it went along.
+fn displaced(path: &Path) -> crate::Error {
+    let dir = path.parent().unwrap_or(path);
+    Code::ExternalChange
+        .err("a directory was moved or replaced while it was being written in; the journal is kept")
+        .details(serde_json::json!({ "paths": [dir], "moved": [dir] }))
+}
+
 /// Why no node could be put at `path`, where nothing was.
 fn not_placed(path: &Path, error: io::Error) -> crate::Error {
     match error.raw_os_error() {
@@ -298,6 +328,7 @@ impl Drop for Temp<'_> {
 }
 
 impl Writer {
+    /// `places` is where the transaction writes; `None` for this writer's own files.
     pub(super) fn replace(
         &self,
         phase: &str,
@@ -305,6 +336,7 @@ impl Writer {
         before: &Option<NodeState>,
         after: &Option<NodeState>,
         temp: &str,
+        places: Option<&Places>,
     ) -> Result<()> {
         validate(path)?;
         let dir = directory(
@@ -314,6 +346,11 @@ impl Writer {
         .ok_or_else(changed)?;
         let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
         let tmp = name(OsStr::new(temp))?;
+        let opened = id(&dir)?;
+        let in_place = || match places {
+            Some(places) if !places.hold(path, opened) => Err(displaced(path)),
+            _ => Ok(()),
+        };
         if let (Some(NodeState::DirMode { .. }), Some(NodeState::DirMode { mode })) =
             (before, after)
         {
@@ -322,9 +359,11 @@ impl Writer {
                 return Err(changed());
             }
             let node = open_at(&dir, &leaf, libc::O_DIRECTORY)?;
+            in_place()?;
             node.set_permissions(fs::Permissions::from_mode(*mode))?;
             self.checkpoint(phase, "chmod")?;
             node.sync_all()?;
+            in_place()?;
             if !same(&read(path)?, after) {
                 return Err(changed());
             }
@@ -386,6 +425,7 @@ impl Writer {
             return Err(changed());
         }
         self.checkpoint(phase, "publish")?;
+        in_place()?;
         if let Some(staged) = staged {
             // rename cannot put a directory and another node in each other's place. The old one
             // goes first (a directory only when it is empty); the journal has both.
@@ -393,6 +433,7 @@ impl Writer {
             if swap {
                 unlink(&dir, &leaf, was_dir)?;
                 self.checkpoint(phase, "swap")?;
+                in_place()?;
             }
             if swap || before.is_none() {
                 rename_new(&dir, &tmp, &leaf).map_err(|e| not_placed(path, e))?;
@@ -410,6 +451,7 @@ impl Writer {
         }
         dir.sync_all()?;
         self.checkpoint(phase, "dirsync")?;
+        in_place()?;
         if !same(&read(path)?, after) {
             return Err(changed());
         }

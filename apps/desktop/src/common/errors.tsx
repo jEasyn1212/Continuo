@@ -147,6 +147,16 @@ export function describeError(error: unknown): ErrorText {
       title: "输入的时候内容变了，没有做任何改动",
       next: "刚才输入的没有保存；如果那时显示过新的恢复口令，它也作废了。请重新来一次。",
     };
+  if (
+    code === "journal_pending" &&
+    Array.isArray(details.moved) &&
+    details.moved.length
+  )
+    return {
+      title: "上一次写入中断了，写到一半的目录已经不在原处",
+      next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
+      detail: detailOf(code, message, details),
+    };
   const [title, next] = ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {

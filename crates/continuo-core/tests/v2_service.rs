@@ -1046,6 +1046,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
         let e = lab.fail(method, json!({}), "journal_pending");
         let details = e.details.unwrap();
         assert_eq!(details["paths"], json!(["~/.claude/CLAUDE.md"]));
+        assert_eq!(details["moved"], json!([]));
         assert!(details["journal"].is_string());
         assert!(details["next"]
             .as_str()
@@ -1054,6 +1055,22 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     }
     assert_eq!(fs::read(lab.claude_md()).unwrap(), b"edited by hand\n");
     assert!(lab.config().join("state/writer/journal.json").exists());
+
+    // The directory was replaced by one that looks as it did before the write.
+    let (dir, away) = (lab.home.join(".claude"), lab.home.join("away"));
+    fs::rename(&dir, &away).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(lab.claude_md(), ORIGINAL).unwrap();
+    let e = lab.fail("local.apply", json!({}), "journal_pending");
+    let details = e.details.unwrap();
+    assert_eq!(details["paths"], json!(["~/.claude"]));
+    assert_eq!(details["moved"], json!(["~/.claude"]));
+    let next = details["next"].as_str().unwrap();
+    assert!(next.contains("Move the original directory back"));
+    fs::remove_dir_all(&dir).unwrap();
+    fs::rename(&away, &dir).unwrap();
+    fs::write(lab.claude_md(), ORIGINAL).unwrap();
+    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
 }
 
 // ---------------------------------------------------------------------------------------------

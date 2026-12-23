@@ -1,6 +1,6 @@
 //! Local, immutable backups and receipts. The journal carries its own copies
 //! of both states, so a restart does not depend on a fresh render.
-use super::{changed, nodes, Code, NodeState, Receipt, Result, Writer};
+use super::{changed, nodes, places::Places, Code, NodeState, Receipt, Result, Writer};
 use crate::v2::contract::{digest_json, plan::node_sha256, Changeset, ReceiptEntry};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
@@ -35,6 +35,9 @@ pub(super) struct Journal {
     pub seq: u64,
     pub receipt: Receipt,
     pub changes: Changeset,
+    /// Where the nodes are. Journals of earlier versions do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub places: Option<Places>,
 }
 
 fn backup_name(id: &str, index: usize) -> String {
@@ -99,7 +102,14 @@ impl Writer {
 
     pub(super) fn save(&self, phase: &str, name: &str, data: &impl Serialize) -> Result<()> {
         let temp = format!(".continuo-{}.tmp", Uuid::new_v4());
-        self.replace(phase, &self.dir.join(name), &None, &encoded(data)?, &temp)
+        self.replace(
+            phase,
+            &self.dir.join(name),
+            &None,
+            &encoded(data)?,
+            &temp,
+            None,
+        )
     }
 
     pub(super) fn check_pending(&self) -> Result<()> {
@@ -124,7 +134,6 @@ impl Writer {
     }
 
     pub(super) fn prepare(&self, j: &Journal) -> Result<()> {
-        nodes::private_dir(&self.dir)?;
         for (entry, change) in j.receipt.entries.iter().zip(&j.changes.changes) {
             if let (Some(name), Some(before)) = (&entry.backup, &change.before) {
                 self.save("backup", name, before)?;
@@ -200,6 +209,7 @@ impl Writer {
             &encoded(j)?,
             &None,
             "",
+            None,
         )
     }
 
@@ -241,7 +251,8 @@ impl Writer {
             if complete {
                 nodes::sync_parent(&self.dir.join(&name))?;
             } else {
-                self.replace("withdraw", &self.dir.join(name), &encoded(&r)?, &None, "")?;
+                let path = self.dir.join(name);
+                self.replace("withdraw", &path, &encoded(&r)?, &None, "", None)?;
             }
         } else if complete {
             self.save_baselines(&j.receipt, &j.changes)?;
