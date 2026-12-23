@@ -10,12 +10,13 @@
 //!   cannot distinguish `Some(null)` from `None` across JSON round-trips, and TOML has no null.
 //!   Use `None` to remove a key.
 //! - Keys outside the pointer (unknown fields, sibling servers, comments in TOML, unrelated
-//!   top-level YAML sections) stay unchanged.
+//!   top-level YAML sections) stay unchanged. JSON keeps every byte outside the member.
 //! - Removing a key changes that member and the separator next to it, nothing else: siblings,
 //!   comments on lines of their own, spacing and line endings stay byte for byte. The result is
 //!   held against the file; where it is written so that this cannot be done, removing returns
 //!   `blocked` and the person does it.
 //! - Malformed input files return `blocked` without quoting file contents.
+use super::json_splice;
 use crate::{
     v2::contract::{error::Code, sha256_hex, StructFormat},
     Result,
@@ -263,6 +264,9 @@ pub fn apply(
     if format == StructFormat::Yaml {
         return taken(apply_yaml(current, &segments, &doc, value.is_none())?);
     }
+    if !raw.trim().is_empty() {
+        return json_splice::preserve(raw, &doc, &segments).map(Some);
+    }
     let out = serde_json::to_string_pretty(&doc).map_err(|_| malformed(format))? + "\n";
     Ok(Some(out))
 }
@@ -401,12 +405,43 @@ fn apply_toml(
         out.pop();
     }
     if raw.contains("\r\n") {
-        out = out.replace('\n', "\r\n");
+        out = line_breaks(raw, &out);
     }
     if value.is_none() && !toml_is_without(raw, &out, segments) {
         return Err(entangled());
     }
     Ok(out)
+}
+
+/// `toml_edit` writes `\n` only. Every line that was there gets its own line break back, a new
+/// one gets `\r\n`.
+fn line_breaks(raw: &str, out: &str) -> String {
+    let bare = |line: &str| line.trim_end_matches(['\r', '\n']).to_owned();
+    let was: Vec<&str> = raw.split_inclusive('\n').collect();
+    let mut next = 0;
+    let line = |line: &str| {
+        let text = bare(line);
+        let ahead = match text.is_empty() {
+            // A blank line may be new; it is not one from further down.
+            true => 1,
+            false => was.len(),
+        };
+        let found = was
+            .iter()
+            .skip(next)
+            .take(ahead)
+            .position(|w| bare(w) == text);
+        let end = found.map_or("\r\n", |at| {
+            next += at + 1;
+            &was[next - 1][text.len()..]
+        });
+        match (line.ends_with('\n'), end) {
+            (false, _) => text,
+            (true, "") => text + "\r\n",
+            (true, end) => text + end,
+        }
+    };
+    out.split_inclusive('\n').map(line).collect()
 }
 
 /// Whether `out` says what `raw` says without the member. A table that existed only through its

@@ -1,10 +1,8 @@
-//! Preserve native JSON spelling outside the managed pointer. The structured codec has
-//! already validated both documents. Use serde's token boundaries, including for escaped
-//! keys and nested values, and check the edit against the codec's expected document.
-use crate::{
-    v2::{adapter::transforms::structured, contract::Code},
-    Result,
-};
+//! Preserve native JSON spelling outside the managed pointer: re-serializing a whole account
+//! document loses escapes, order and formatting. The structured codec has already validated
+//! both documents. Use serde's token boundaries, including for escaped keys and nested values,
+//! and check the edit against the codec's expected document.
+use crate::{v2::contract::Code, Result};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::Value;
 
@@ -25,13 +23,10 @@ fn token<T: DeserializeOwned>(bytes: &[u8], start: usize) -> Result<(T, usize)> 
     Ok((value, start + stream.byte_offset()))
 }
 
-pub(super) fn preserve(old: &[u8], rendered: &[u8], pointer: &str) -> Result<Vec<u8>> {
-    if old.iter().all(u8::is_ascii_whitespace) {
-        return Ok(rendered.to_vec());
-    }
-    let expected: Value = serde_json::from_slice(rendered).map_err(|_| invalid())?;
-    let segments = structured::parse_pointer(pointer)?;
-    let mut desired = &expected;
+/// `old` with the member at `segments` as `expected` has it.
+pub(super) fn preserve(old: &str, expected: &Value, segments: &[String]) -> Result<String> {
+    let old = old.as_bytes();
+    let mut desired = expected;
     let mut start = skip_space(old, 0);
     let mut out = old.to_vec();
     for (depth, segment) in segments.iter().enumerate() {
@@ -94,8 +89,8 @@ pub(super) fn preserve(old: &[u8], rendered: &[u8], pointer: &str) -> Result<Vec
         }
         break;
     }
-    if serde_json::from_slice::<Value>(&out).map_err(|_| invalid())? != expected {
+    if serde_json::from_slice::<Value>(&out).map_err(|_| invalid())? != *expected {
         return Err(invalid());
     }
-    Ok(out)
+    String::from_utf8(out).map_err(|_| invalid())
 }

@@ -471,11 +471,15 @@ fn resolving_a_hand_edited_connection_is_graded_by_what_it_does() {
     result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     let file = lab.home.join(".claude.json");
     let live = fs::read_to_string(&file).unwrap();
-    let hand_edit = || {
-        let mut native: Value = serde_json::from_str(&live).unwrap();
-        native["mcpServers"]["press"]["command"] = json!("press-server-edited");
-        fs::write(&file, serde_json::to_string_pretty(&native).unwrap()).unwrap();
+    let mut press = serde_json::from_str::<Value>(&live).unwrap()["mcpServers"]["press"].take();
+    // The way another program spells it, with what is not Continuo's around the connection.
+    let spelled = |press: &Value| {
+        format!("{{\n    \"projects\": {{ \"b\": 1, \"a\": [1,2] }},\n\t\"mcpServers\": {{ \"press\": {press} }},\n    \"account\": \"paper\"\n}}\n")
     };
+    let live = spelled(&press);
+    press["command"] = json!("press-server-edited");
+    let edited = spelled(&press);
+    let hand_edit = || fs::write(&file, &edited).unwrap();
     let review = |action: &str| {
         let status = lab.ok("local.status", json!({}));
         let region = status["targets"][0]["regions"]
@@ -510,8 +514,8 @@ fn resolving_a_hand_edited_connection_is_graded_by_what_it_does() {
         .0
         .iter()
         .any(|e| e.kind == EffectKind::McpConnection));
-    let restored: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(restored["mcpServers"]["press"]["command"], "press-server");
+    // The connection is back, and every other byte is where it was.
+    assert_eq!(fs::read_to_string(&file).unwrap(), live);
 
     hand_edit();
     let params = review("unmanage");
@@ -524,11 +528,7 @@ fn resolving_a_hand_edited_connection_is_graded_by_what_it_does() {
     assert_eq!(effects.len(), 1, "{effects:?}");
     assert_eq!(effects[0].kind, EffectKind::LayoutChange);
     assert!(effects[0].detail.contains("现有的内容不动"), "{effects:?}");
-    let kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(
-        kept["mcpServers"]["press"]["command"],
-        "press-server-edited"
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
     lab.sentinel_intact();
 }
 

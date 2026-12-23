@@ -8,6 +8,7 @@
 //! are folded in plan order, and each leaves one `Fragment` ownership record.
 //!
 //! Batch 1: `marked` (A2). Batch 2: `structured` and `mcp` (B3). `PluginBundle` is M3.
+mod json_splice;
 pub mod marked;
 pub mod mcp;
 pub mod structured;
