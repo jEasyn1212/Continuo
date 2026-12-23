@@ -35,15 +35,8 @@ export async function click(name: string | RegExp, where?: HTMLElement) {
 export async function answer(name: "去确认" | "取消") {
   await click(name, await screen.findByRole("dialog", {}, LONG));
 }
-export const choose = async (
-  role: "radio" | "checkbox",
-  name: RegExp,
-  which?: number,
-) => {
-  const box =
-    which === undefined
-      ? await screen.findByRole(role, { name }, LONG)
-      : (await screen.findAllByRole(role, { name }, LONG))[which];
+export const choose = async (role: "radio" | "checkbox", name: RegExp) => {
+  const box = await screen.findByRole(role, { name }, LONG);
   await act(async () => fireEvent.click(box));
 };
 export const says = (text: string | RegExp) =>
