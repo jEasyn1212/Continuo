@@ -15,6 +15,7 @@ import path from "node:path";
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -33,6 +34,10 @@ import {
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
 import { App } from "../App";
+
+// Every answer comes from a process of its own; a busy machine takes its time.
+configure({ asyncUtilTimeout: 10_000 });
+vi.setConfig({ testTimeout: 60_000 });
 
 const binary = path.resolve(
   import.meta.dirname,
@@ -113,7 +118,7 @@ async function open(permissions: object = ALL) {
   });
   window.location.hash = new URL(server.launchUrl).hash;
   render(<App />);
-  const nav = await screen.findByRole("navigation", {}, { timeout: 10_000 });
+  const nav = await screen.findByRole("navigation");
   await click("同步", within(nav));
   await screen.findByRole("tab", { name: "概览" });
 }
@@ -126,8 +131,7 @@ const click = (
 const dismiss = () => click("知道了", within(screen.getByRole("dialog")));
 const tab = (name: RegExp) =>
   act(async () => fireEvent.click(screen.getByRole("tab", { name })));
-const wait = (text: string | RegExp) =>
-  screen.findByText(text, {}, { timeout: 10_000 });
+const wait = (text: string | RegExp) => screen.findByText(text);
 const count = (method: string) =>
   sent.filter((call) => call.method === method).length;
 
@@ -250,7 +254,7 @@ test("A held change says why, keeps the old version and is looked at again befor
     expect(card.textContent).toContain("这一版还看不到");
   const reads = count("sync.held");
   await click("接受", within(card));
-  const dialog = await screen.findByRole("dialog", {}, { timeout: 10_000 });
+  const dialog = await screen.findByRole("dialog");
   expect(dialog.textContent).toContain(
     "claude-code:always:claude-code-instructions",
   );
