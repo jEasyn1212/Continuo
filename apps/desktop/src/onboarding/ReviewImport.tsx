@@ -3,6 +3,7 @@ import {
   call,
   ErrorNotice,
   outcomeUnknown,
+  place,
   ServiceError,
   useAgents,
   useLocalAction,
@@ -70,14 +71,14 @@ export function ReviewImport({
     () => call<DeviceList>("device.list"),
   );
   // The first answer tells which of the saved choices still exist; the second is the plan.
-  const place = sync && `${sync.head}@${sync.remote}`;
+  const library = sync && `${sync.head}@${sync.remote}`;
   const plan = useFresh(
-    sources.length && place
+    sources.length && library
       ? JSON.stringify([
           sources,
           vendors,
           progress.picks,
-          place,
+          library,
           !!devices.data?.recipients,
         ])
       : null,
@@ -321,7 +322,7 @@ export function ReviewImport({
                   {agentNames([c.agent])}
                   {c.native_profile && ` · ${c.native_profile}`}
                 </strong>
-                <code> {c.home}</code>
+                <code> {place(c.home)}</code>
                 <p>
                   {c.kind === "shared_root"
                     ? `它的所有配置都会读这里，不能只给${useName(c.wanted ?? "")}用。`
@@ -329,7 +330,7 @@ export function ReviewImport({
                 </p>
                 <button
                   type="button"
-                  aria-label={`${c.home} ${c.kind === "shared_root" ? "改成不分用途" : "照现在的布局"}`}
+                  aria-label={`${place(c.home)} ${c.kind === "shared_root" ? "改成不分用途" : "照现在的布局"}`}
                   disabled={change.busy || plan.loading}
                   onClick={() => follow(c)}
                 >

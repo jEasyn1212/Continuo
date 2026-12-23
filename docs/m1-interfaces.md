@@ -494,13 +494,31 @@ sequenceDiagram
 | 操作 | 种类 | 做法 |
 |---|---|---|
 | `repo.init` | 修改 | `prepare`：`check_path(repo)`，`remote` 不是本地 bare 仓 → `blocked`，有远端时效果报 `RemoteChange`。`commit`：`Staging::init` → 新 UUIDv4 → `Library::init_changeset` → `Staging::commit` → `checkout(repo)` → 有 `remote` 就 `set_remote` → 写 `repo_state()`（仓路径和可信 `repo_id`）。**不写 `local.toml`**：首个布局由 `import.commit` 建好并通过校验后再写（格式 v1 第 4 节）。返回 `api::Init` |
-| `local.scan` | 读 | 对 `adapter::builtin_ids()` 逐个 `detect_scope(host)` → `ScopedView::new(&scopes)` → `detect(host, view)`。返回 `api::Scan`。不带 `roots` 时，除清单的默认根，还看 HOME 第一层里名字以 `detect.siblings.prefix` 开头的真实目录（不跟软链），里面有 `marks` 之一才列；只看名字和在不在，不打开。名字像备份或带日期的，实例带 `aside`：`backup` 或 `dated`，页面默认不勾。共用技能目录和不认的根见 §12.34，打不开的目录在 `unreachable` 里，见 §12.36 |
+| `local.scan` | 读 | 对 `adapter::builtin_ids()` 逐个 `detect_scope(host)` → `ScopedView::new(&scopes)` → `detect(host, view)`。返回 `api::Scan`。不带 `roots` 时，除清单的默认根，还看 HOME 第一层里名字以 `detect.siblings.prefix` 开头的真实目录（不跟软链），里面有 `marks` 之一才列；只看名字和在不在，不打开。没有把握在用的，实例带 `aside`，页面默认不勾，见下面「`local.scan` 默认勾哪些」。共用技能目录和不认的根见 §12.34，打不开的目录在 `unreachable` 里，见 §12.36 |
 | `import.preview` | 读 | 从 `repo_state()`/`local.toml` 找活跃工作树，`Library::open` 后核对 `repo_id`；`builtin(agent)`；按 `root` 找 `Instance`；`ScopedView::new(&scope(instance).read)`；`import::preview`（`parent = Staging::head()`） |
 | `import.commit` | 修改 | `prepare`：同上核对身份，`import::commit(request, preview)` 得变更集，绑定 `scope = 仓内路径`、`before = parent`、`target_version = preview`、`operations = RepoChangeset::digest()?`。`commit`：`Staging::commit` → `checkout`；首个布局成功后写 `local.toml`。返回 `api::ImportCommit` |
 | `local.plan` | 读 | `Library::open`（核对 `repo_id`）→ `layout::single::resolve` → `builtin(agent).render` → `scope(instance)` → `transforms::changeset(plan, &scope.write, ScopedView::new(&scope.write))` → `derive_effects(changes, Writer::ownership())` 并入 `plan.effects` → 按第 3 节约定算 `binding`（`method = "local.apply"`）。返回 `api::PlanPreview`（含脱敏的文本 diff） |
 | `local.apply` | 修改 | `prepare` 与 `local.plan` 同算法，参数 `plan` 给了却不等于 `binding` → `plan_changed`；`commit`：`Writer::apply(&tx.lock, changes)`。返回 `api::Apply`（`receipt: Option`） |
 | `local.rollback` | 修改 | `prepare`：取参数 `receipt`，或该落点最近一份 `writes > 0` 的回执 → `Writer::rollback_plan(id)` → `derive_effects`，按真实效果授权。`commit`：`Writer::apply(&tx.lock, plan)`。返回 `api::Rollback` |
 | `sync.run` | 修改 | `prepare`：`Staging::remote()` 为 `None` → 直接返回 `remote: None, pushed: false`。`commit`：`Staging::push(&tx.lock)`。返回 `api::SyncRun` |
+
+**`local.scan` 默认勾哪些**（`adapter::host::usage`）　只勾有把握在用的，其余照样列出，带 `aside` 写明原因，人可以自己勾。只看目录、profile 和文件的名字，以及在不在，不读内容。按下面的顺序，先中先算：
+
+| 顺序 | 条件 | `aside` | 页面 |
+|---|---|---|---|
+| 1 | 本机的落点已经在用这个配置 | 没有 | 勾 |
+| 2 | 标准位置：`~/.claude`、`~/.codex`、`~/.hermes` | 没有 | 勾 |
+| 3 | 名字里有 `bak`、`old`、`copy`、`orig`、`save`、`saved`、`archive`、`archived`、`tmp`、`temp`、`prev`、`previous`、`trash`、`conflicted`（整个词，后面可以跟数字），或含 `backup`、「备份」「副本」「拷贝」，或以空格加数字、`(1)`、`~` 结尾 | `backup` | 不勾，「名字像备份或副本」 |
+| 4 | 名字里有日期：`20261223`、`2026-12-23` 这类 | `dated` | 不勾，「名字带日期，像备份」 |
+| 5 | `.claude-` 后面有一个词在清单的 `others` 里：`mem`、`flow`、`server`、`router`、`proxy`、`squad`、`swarm`、`monitor`、`trace`、`mcp`、`worktrees`、`templates`、`plugins`、`cache`、`logs` | `other_tool` | 不勾，「名字像别的工具的文件夹」 |
+| 6 | 里面有 `.claude.json`（Claude Code 用这个目录启动时自己写的），或者有 `CLAUDE.md` 并且和 `~/.claude` 共用技能目录（§12.34） | 没有 | 勾 |
+| 7 | 其余，例如只有 `settings.json`、只有 `CLAUDE.md`、只有 `skills` | `unclear` | 不勾，「看不出是不是在用」 |
+
+- Codex 和 Hermes 只有标准位置一个根，`~/.codex-…`、`~/.hermes-…` 不列。它们的具名 profile 按第 1、3、4 条看名字，例如 `work-old.config.toml`、`profiles/work-bak`。Hermes 的 profile 目录里 `SOUL.md`、`config.yaml` 都没有，是 `unclear`。
+- 不列出的和以前一样：名字不以 `.claude-` 开头的（`.claude copy`、`.claude.bak`），软链，里面没有 `CLAUDE.md`、`settings.json`、`skills`、`.claude.json` 任何一个的，不是合法 ID 的 profile（`work copy.config.toml`）。
+- `-2` 这样的结尾不算副本，可能是第二个账号。
+
+**用例**：`v2_import_layout` 的 `only_what_is_surely_in_use_is_ticked_from_the_start`（每种名字一行）、`a_profile_that_is_a_copy_is_not_ticked_from_the_start`、`what_the_layout_here_already_has_is_not_doubted`，页面在 `wizards.test.tsx`，真实服务在 `web.test.tsx`。
 
 - **第一批的临时规则**：计划要求第一批遇到脚本、外部引用、未知效果直接阻断，所以补算后的非空 `Effects` 一律转成 `blocked`：导入由 A4 在 `import::commit` 里转，应用由 A6 在 `local.apply` 的 `prepare` 里转；回滚按真实效果授权（见 0.12）。C4 接入分级后撤掉这条。确认关口本身在 A0 已测。
 - **CLI**：`continuo-v2 init / scan / import [--preview] / plan / apply / rollback / sync`，全部经 `Service::call`；标准输入是终端用 `Caller::cli_interactive`（终端提示确认），否则 `Caller::cli_batch`；输出 `envelope` JSON；任何错误非零退出；协议和日志不出现密钥原文。
@@ -760,7 +778,9 @@ exclude            = ["auth.json", "sessions", "memories", ".env"]  # 自动加�
 home                = "~/.codex"      # 必填，必须以 ~/ 开头
 profiles_dir        = "profiles"      # 可选（Hermes）：扫描 <root>/profiles/<id>/ 作为具名 profile
 profile_file_suffix = ".config.toml"  # 可选（Codex）：扫描 <root>/<id>.config.toml 作为具名 profile
-siblings = { prefix = ".claude-", marks = ["CLAUDE.md", "skills"] }  # 可选（Claude Code）：默认扫描时，HOME 第一层里还有哪些目录是配置根
+# 可选（Claude Code）：默认扫描时，HOME 第一层里还有哪些目录是配置根。marks 有一个才列；
+# used 是 agent 用这个根启动时自己写的文件，有一个才算在用；others 是别的工具常用的名字（单个小写词）
+siblings = { prefix = ".claude-", marks = ["CLAUDE.md", ".claude.json"], used = [".claude.json"], others = ["mem"] }
 
 [profiles]                      # 可选（Hermes 等目录式 profile）
 dir = "profiles/{native_profile}"     # 必填含 {native_profile}；缺 profile 时 {profile_root} = {home}
