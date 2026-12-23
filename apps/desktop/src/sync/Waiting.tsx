@@ -566,7 +566,10 @@ function HeldPanel({
 /** What waits for the version of its agent: nothing to decide, so no buttons and no count. */
 function VersionPanel({ held: list }: { held?: HeldList }) {
   const { version } = byWaiting(list?.held);
-  if (!version.length && !list?.stopped?.length) return null;
+  const stopped = list?.stopped?.filter(
+    (s) => version.length > 0 || s.reason !== "asking",
+  );
+  if (!version.length && !stopped?.length) return null;
   return (
     <Panel
       title="因为版本，先不写"
@@ -576,7 +579,7 @@ function VersionPanel({ held: list }: { held?: HeldList }) {
         )
       }
     >
-      <AgentStops items={list?.stopped} />
+      <AgentStops items={stopped} />
       {version.map((item) => (
         <HeldCard key={item.item} item={item} others={[]} busy />
       ))}

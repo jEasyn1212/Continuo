@@ -2,7 +2,11 @@
 //! rest on what an agent said when it was first asked: a launcher that is slow once can neither
 //! make a confirmed plan look changed nor drop an agent from it. Whether the version is still
 //! the same is asked again before anything is written ([`Probes::settle`]).
-use super::version_probe::{self, Answer};
+pub(crate) use super::asks::Want;
+use super::{
+    asks::{self, ASKING},
+    version_probe::{self, Answer, Source},
+};
 use crate::{
     v2::{
         contract::{error::Code, PathGuard},
@@ -18,17 +22,16 @@ use std::{
     time::Duration,
 };
 
-/// How long an agent may take to say its version when somebody only looks.
-const LOOKING: Duration = Duration::from_secs(2);
-/// And when something is about to be written: a busy machine is no reason to stop.
-const WRITING: Duration = Duration::from_secs(8);
+/// How long an agent may take to say its version, whoever asks. Hermes from its source needs
+/// about three seconds on a busy machine.
+pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 
 type Heard = BTreeMap<String, Answer>;
 
 /// How agents are asked for their versions. The default asks every time and remembers nothing.
 #[derive(Debug, Clone)]
 pub struct Probes {
-    patience: Duration,
+    want: Want,
     /// Other directories in the place of the shared ones ([`Programs`]).
     shared: Option<Vec<PathBuf>>,
     heard: Option<Arc<Mutex<Heard>>>,
@@ -37,7 +40,7 @@ pub struct Probes {
 impl Default for Probes {
     fn default() -> Self {
         Self {
-            patience: LOOKING,
+            want: Want::Fresh,
             shared: None,
             heard: None,
         }
@@ -45,20 +48,17 @@ impl Default for Probes {
 }
 
 impl Probes {
-    /// For one operation: every agent is asked at most once.
-    pub fn for_operation(writes: bool) -> Self {
-        Self {
-            patience: if writes { WRITING } else { LOOKING },
-            heard: Some(Arc::default()),
-            ..Self::default()
-        }
+    /// For one operation that may write: every agent is asked, and at most once.
+    pub fn for_operation() -> Self {
+        Self::default().next_operation(Want::Fresh)
     }
 
     /// The same for one operation of the machine this one is about.
-    pub fn next_operation(&self, writes: bool) -> Self {
+    pub(crate) fn next_operation(&self, want: Want) -> Self {
         Self {
+            want,
             shared: self.shared.clone(),
-            ..Self::for_operation(writes)
+            heard: Some(Arc::default()),
         }
     }
 
@@ -84,12 +84,16 @@ impl Probes {
 
     fn run(&self, agent: &str, guard: &PathGuard) -> Option<Answer> {
         let programs = self.programs(guard.home());
-        match agent {
-            "claude-code" => Some(version_probe::claude(guard, &programs, self.patience)),
-            "hermes" => Some(version_probe::hermes(guard, &programs, self.patience)),
-            "codex" => Some(version_probe::codex(guard, &programs, self.patience)),
-            _ => None,
-        }
+        let source = match agent {
+            "claude-code" => version_probe::claude(guard, &programs),
+            "hermes" => version_probe::hermes(guard, &programs),
+            "codex" => version_probe::codex(guard, &programs),
+            _ => return None,
+        };
+        Some(match source {
+            Source::Said(answer) => answer,
+            Source::Ask(question) => asks::ask(question, PATIENCE, self.want),
+        })
     }
 
     /// `None` for an agent whose version is not asked for.
@@ -107,6 +111,13 @@ impl Probes {
     /// Whether `agent` was asked in this operation and did not answer.
     pub fn silent(&self, agent: &str) -> bool {
         self.silence().contains_key(agent)
+    }
+
+    /// The agents whose version a page has to wait for: it reads again a moment later.
+    pub fn asking(&self) -> Vec<String> {
+        let silence = self.silence().into_iter();
+        let asking = silence.filter(|(_, why)| *why == ASKING);
+        asking.map(|(agent, _)| agent).collect()
     }
 
     /// Every agent that did not answer in this operation, and why.

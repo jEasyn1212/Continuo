@@ -25,6 +25,8 @@ export interface Instance {
   read_only: boolean;
   /** The agent did not say its version this time. Looking again is all it takes. */
   no_answer?: boolean;
+  /** Its version is still being asked for; the next reading may have it. */
+  asking?: boolean;
 }
 /** One landing (落点) of a layout, as `layout.list` describes it. */
 export interface Landing {

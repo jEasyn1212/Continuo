@@ -421,6 +421,35 @@ test("An agent whose version is not known is named with what to do, and nothing 
   expect(calls("local.plan")).toHaveLength(0);
 });
 
+test("While an agent is asked for its version the page says so, and goes on by itself", async () => {
+  const landing = (more: object) => ({
+    target: "claude-code",
+    agent: "claude-code",
+    regions: [region("a.md", "clean")],
+    ...more,
+  });
+  status.targets = [
+    landing({
+      stopped: {
+        agent: "claude-code",
+        reason: "asking",
+        what: "正在问 Claude Code 的版本",
+        next: "问到以后这里会自己更新。",
+      },
+    }),
+  ];
+  Object.assign(status, { asking: ["claude-code"] });
+  await open();
+  await screen.findByText(/正在问 Claude Code 的版本…问到以后/);
+  expect(text()).not.toContain("先不写");
+  Object.assign(status, { asking: undefined });
+  status.targets = [landing({})];
+  await waitFor(() => expect(text()).not.toContain("正在问"), {
+    timeout: 5000,
+  });
+  expect(text()).toContain("一致");
+});
+
 test("A landing no round writes is not promised to go on once its version is known", async () => {
   const stopped = {
     agent: "claude-code",

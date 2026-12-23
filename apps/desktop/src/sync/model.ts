@@ -295,7 +295,9 @@ export function waitingCounts(
     const { decide, version } = byWaiting(held.held);
     return { decide: decide.length, version: version.length };
   }
-  const stopped = local?.targets.filter((t) => t.stopped) ?? [];
+  const stopped =
+    local?.targets.filter((t) => t.stopped && t.stopped.reason !== "asking") ??
+    [];
   const version = status.held.filter((item) =>
     stopped.some((t) => item.startsWith(`${t.target}:`)),
   ).length;

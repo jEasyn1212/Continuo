@@ -274,3 +274,98 @@ fn claude_code_is_written_in_the_versions_that_are_supported() {
         assert_eq!(lab.claude_md(), before, "{version}");
     }
 }
+
+/// A Hermes from its source, as slow as a busy machine makes it. A page shows everything else
+/// and says that it is still asking; what writes waits for the answer and asks for itself.
+#[test]
+fn a_slow_agent_keeps_no_page_waiting() {
+    const SAYS: &str = r#"#!/bin/sh
+d=${0%/*}
+echo x >> "$d/starts"
+until [ -e "$d/open" ]; do sleep 0.05; done
+cat <<'END'
+Hermes Agent v0.22.5+19732.ga428f53 (2026.9.24) Â· stable Â· local a428f5344f77
+Install directory: /paper/hermes-agent
+Install method: git
+Python: 3.14.9
+OpenAI SDK: 2.54.0
+Update available â run 'hermes update'
+END
+"#;
+    let lab = Lab::new();
+    three_agents(&lab);
+    lab.take_over();
+    let root = lab.home.join(".hermes/hermes-agent");
+    // Behind the program, as it is with an installation from the source.
+    fs::write(root.join("VERSION"), "0.22.4\n").unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/HEAD"), "a".repeat(40)).unwrap();
+    fs::write(root.join("hermes"), SAYS).unwrap();
+    let mode = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(root.join("hermes"), mode).unwrap();
+    fs::create_dir_all(lab.home.join(".local/bin")).unwrap();
+    let link = lab.home.join(".local/bin/hermes");
+    std::os::unix::fs::symlink(root.join("hermes"), link).unwrap();
+    let starts = || {
+        fs::read_to_string(root.join("starts"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+
+    let service = Service::new(lab.service.env().clone().for_page());
+    let page = |method: &str| {
+        let caller = Caller::web(Policy::FULL);
+        service.call(&caller, method, json!({})).unwrap()
+    };
+    let hermes = |list: &Value| {
+        let mut all = list["adapters"].as_array().unwrap().iter();
+        all.find(|a| a["id"] == "hermes").unwrap()["instances"][0].clone()
+    };
+    let status = page("local.status");
+    assert_eq!(status["asking"], json!(["hermes"]));
+    for row in status["targets"].as_array().unwrap() {
+        let waits = row["target"] == "hermes";
+        assert_eq!(row["stopped"]["reason"] == "asking", waits, "{row}");
+        assert_eq!(row["stopped"].is_null(), !waits, "{row}");
+    }
+    assert_eq!(hermes(&page("adapter.list"))["support"], "asking");
+    let scan = page("local.scan");
+    let mut found = scan["instances"].as_array().unwrap().iter();
+    assert!(found.any(|i| i["agent"] == "hermes" && i["asking"] == true));
+    // Nothing waits, so neither of these is about a version.
+    for method in ["sync.held", "sync.status"] {
+        assert!(page(method).get("asking").is_none(), "{method}");
+    }
+
+    fs::write(root.join("open"), "").unwrap();
+    let status = loop {
+        let status = page("local.status");
+        if status.get("asking").is_none() {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    for row in status["targets"].as_array().unwrap() {
+        assert!(row["stopped"].is_null(), "{row}");
+    }
+    let found = hermes(&page("adapter.list"));
+    assert_eq!(
+        (&found["version"], &found["support"]),
+        (&json!("0.22.5"), &json!("supported"))
+    );
+    // The same code still runs: neither a page nor a command line asks again.
+    assert_eq!(
+        hermes(&lab.ok("adapter.list", json!({})))["version"],
+        "0.22.5"
+    );
+    assert_eq!(starts(), 1, "asked once");
+
+    // What writes asks again, also while the answer is known.
+    lab.note("Plain words.\n");
+    let apply = lab.ok("sync.run", json!({}))["apply"].clone();
+    assert_eq!(apply["held"], json!([]), "{apply}");
+    let soul = fs::read_to_string(lab.home.join(".hermes/SOUL.md")).unwrap();
+    assert!(soul.contains("Plain words."));
+    assert!(starts() > 1);
+}

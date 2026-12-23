@@ -1500,7 +1500,7 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 ```
 
 - `name` 来自适配器清单。库里带的适配器 `source: "library"`、`trusted: false`，只列名字，不会运行。
-- `support`：`supported`、`unsupported`（能导入，不能写）、`unknown`（没读到版本号）、`no_answer`（装着，但这次没答上来，再读一次就好，见 §12.27）。
+- `support`：`supported`、`unsupported`（能导入，不能写）、`unknown`（没读到版本号）、`asking`（页面还在等它答，见 §12.27）、`no_answer`（装着，但这次没答上来，再读一次就好，见 §12.27）。
 - `landings` 是当前布局里的落点。同一个 agent 只有一个落点时，标题就是 agent 名；有几个时加上组合标题或 profile，如「Claude Code · 工作」；还分不清再加 ID。
 - 没有库时也能用，`layout` 为 `null`，`landings` 为空。
 
@@ -2474,14 +2474,22 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
   - **Hermes**：有程序就运行 `hermes --version`，条件一样，临时目录另设成 `HERMES_HOME`。它多半从源码装，`~/.hermes/hermes-agent` 里的版本文件和程序差一个小版本是常事，所以程序指进这个目录时也问程序，不看那些文件；程序的版本受支持就能写、能接管。
   - 一个程序都找不到，才看主目录下的安装目录（两个 npm 目录里的包，或 `~/.hermes/hermes-agent`）。换过安装方式以后旧包、旧目录可能还在，程序在就不看它们；程序没答上来也不拿它们顶上。以前 Codex 和 Hermes 是先看安装目录，留着的旧包会盖过正在用的程序。
   - Claude Code 的清单范围是 `>=1.0, <3.0`，1.x 和 2.x 都能写。
-- 原生安装的 `claude` 很久没用时，第一次启动可能要将近 2 秒，会赶上时限，按「没答上来」处理，下一次就好。
+- `0.22.5+19732.ga428f53` 这样带构建信息的，按 `0.22.5` 判断，后面是哪次构建不算另一个版本；`-rc.1` 这样的预发布仍然认不出。
 - 版本变了就停，即使重算出来的计划一样。绑定的内容没有改。
 - 从头就没答上来的 agent：它自己的改动不能接受、不能写入、不能接管（`probe_failed`，接管预览的阻断类型是 `agent_silent`），不会弹确认。别的 agent 照常。它在生效清单里的记录保持原样。
 - `sync.run`：它的改动冻结，类别是暂停，原因见下面「先不写入的三种原因」；下一轮就恢复。取回远端之后、应用之前会再核对一次版本。
 - 密钥放行：答不上来时算「待配置」，但已放行的记录不动。
 - 预览和执行是两次调用时，执行那次没问到就报 `probe_failed`，不报「计划变了」。
-- 时限：只读操作 2 秒，会写的操作 8 秒（本机锁等 10 秒）。
+- 时限：读和写都是 10 秒。源码装的 Hermes 在忙的电脑上要将近 3 秒，它答完版本还会看有没有更新，断网时可能更慢。时限到了才停掉它：答案那一行已经完整印出来的，照样算数；只印了半行的，算没答上来。
 - `local.scan` 的实例带 `no_answer: true`；`adapter.list` 的 `support` 是 `no_answer`。
+
+**页面不等，程序没变就不再问**（`adapter::host::asks`，`m1-probe-limit-2`）
+
+- 同一时间，一个程序只问一次，别的操作等同一个答案。会写的操作例外：它要在自己开始之后问到的，所以等前一次问完，再问一次。
+- 问到的版本记在内存里，不落盘。程序没变，只读操作就不再问。「没变」看的是程序文件本身；它启动的是 `~/.hermes/hermes-agent` 里的代码时，还看那里 Git 的当前提交、标签和几个版本文件。只有自己带着全部代码的可执行文件，和这种 Git 装的 Hermes 能记住。别的启动脚本、volta 和 asdf 的转发程序、不是 Git 目录的安装，看不出变没变，每次都问。没答上来的也不记。
+- 会写的操作从不用记住的答案，写入之前照旧现问。
+- App 和 Web（`ServiceEnv::for_page`）的 `local.scan`、`local.status`、`adapter.list`、`library.list`、`library.read`、`secret.list`、`sync.held` 只用来显示，不等答案，也就不会占着本机锁：还没问到的 agent 先标成正在问，别的照常。结果最外层的 `asking` 列出还在问的 agent，`stopped.reason` 是 `asking`，实例带 `asking: true`，`support` 是 `asking`。页面隔 1 秒再读，直到没有 `asking`；刚问到的答案（包括没答上来）10 秒内的下一次读都用它。`sync.status` 本来就不问版本。
+- 命令行和 MCP 等到有答案为止，不会看到 `asking`。同步一轮、写入和接管的结果里也没有它。
 
 探测本身还修了两处：启动器已经成功退出，但管道的另一端还被别的进程拿着时，已经读到的版本不再丢掉；启动器正在被写入（Linux 的 `ETXTBSY`，更新时会这样）时，在时限内等它写完。
 
@@ -2525,7 +2533,7 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 - 上面说的「再问一遍」只管一次 `Service::call` 之内。App 里「看预览」和「点确认」是两次调用，这之间版本变了怎么办，见上面的口径。
 - 有连接用到密钥的 agent 没答上来的那一轮，其他 agent 里用到密钥的连接改动也会先冻结为「待配置」，下一轮恢复。
 
-**用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本；`stopped` 是三家各三种原因、每个操作说法一致、一轮恢复）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 的单测。
+**用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本；`stopped` 是三家各三种原因、每个操作说法一致、一轮恢复）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 和 `asks` 的单测（3 秒、9 秒才答，一直不答，答了一半，源码装的整段输出，并发只问一次，提交变了才再问）、`v2_c4_wiring::version_probe::a_slow_agent_keeps_no_page_waiting`。
 
 ### 12.28 App 自己的后台检查（`checking.rs`）
 

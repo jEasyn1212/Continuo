@@ -7,7 +7,8 @@ import { visible } from "./visible";
  */
 export interface Stopped {
   agent: string;
-  reason: "no_answer" | "version_unknown" | "version_unsupported";
+  /** `asking`: nothing is wrong, the answer is still to come. */
+  reason: "asking" | "no_answer" | "version_unknown" | "version_unsupported";
   /** What is wrong, without a full stop. */
   what: string;
   /** What to do, in whole sentences. */
@@ -46,16 +47,22 @@ export function AgentStops({
   byHand?: boolean;
 }) {
   const each = new Map(items?.map((s) => [`${s.what}\0${s.next}`, s]));
-  return [...each].map(([key, { what, next }]) => (
-    <div key={key} className="notice warn">
-      <strong>{visible(what)}，所以先不写它</strong>
-      <p>
-        {visible(next)}
-        内容没有问题，不用在这里决定什么。
-        {byHand
-          ? "改好以后也不会自动写，要你自己应用或者接管。"
-          : "改好以后再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。"}
+  return [...each].map(([key, { reason, what, next }]) =>
+    reason === "asking" ? (
+      <p key={key} role="status" className="muted">
+        {visible(what)}…{visible(next)}
       </p>
-    </div>
-  ));
+    ) : (
+      <div key={key} className="notice warn">
+        <strong>{visible(what)}，所以先不写它</strong>
+        <p>
+          {visible(next)}
+          内容没有问题，不用在这里决定什么。
+          {byHand
+            ? "改好以后也不会自动写，要你自己应用或者接管。"
+            : "改好以后再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。"}
+        </p>
+      </div>
+    ),
+  );
 }

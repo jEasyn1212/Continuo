@@ -127,6 +127,13 @@ const STOPPED: State = {
   text: "因为版本，先不写",
   about: "",
 };
+/** The answer comes by itself; the words of the service stand below it. */
+const ASKING: State = {
+  rank: 14,
+  mark: "…",
+  text: "正在问版本",
+  about: "",
+};
 export const UNREADABLE: State = {
   rank: 2,
   mark: "⚠",
@@ -171,7 +178,8 @@ export function stateOf(
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
   if (givenBack(status, id)) return GIVEN_BACK;
   if (notStarted(status, id)) return NEVER;
-  if (stoppedOf(status, id)) return STOPPED;
+  const stopped = stoppedOf(status, id);
+  if (stopped) return stopped.reason === "asking" ? ASKING : STOPPED;
   const regions = regionsOf(status, id);
   const held = heldOf(status, id, waiting);
   const states = regions
