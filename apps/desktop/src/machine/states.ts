@@ -1,0 +1,151 @@
+import type { Landing, RegionStatus } from "../common";
+import type { MachineStatus, Region } from "./types";
+
+export interface State {
+  /** Smaller is more urgent; below 10 something is wrong. */
+  rank: number;
+  mark: string;
+  text: string;
+  /** One sentence for the detail: what it means and what to do. */
+  about: string;
+}
+const REGIONS: Record<RegionStatus, State> = {
+  conflict: {
+    rank: 1,
+    mark: "⚠",
+    text: "两边都改了",
+    about:
+      "同一处内容，知识库里有新版本，本机文件也被改过。先决定本机那份改动。",
+  },
+  blocked: {
+    rank: 2,
+    mark: "⚠",
+    text: "被挡住",
+    about: "Continuo 认不出这处内容现在的样子，所以不会写它。",
+  },
+  deleted: {
+    rank: 3,
+    mark: "⚠",
+    text: "文件被删了",
+    about: "Continuo 写过的内容在本机不见了。可以恢复，也可以不再管理。",
+  },
+  edited: {
+    rank: 10,
+    mark: "✎",
+    text: "本机改过",
+    about: "写入以后，有人或别的程序改了这里。先决定这份改动，再继续写入。",
+  },
+  pending_review: {
+    rank: 11,
+    mark: "❄",
+    text: "冻结中",
+    about: "有改动在等你决定。决定之前，这里保持上次批准的样子。",
+  },
+  update: {
+    rank: 12,
+    mark: "↓",
+    text: "有更新没写入",
+    about: "知识库里有新内容，还没写到这个 agent。",
+  },
+  converged: {
+    rank: 20,
+    mark: "✔",
+    text: "一致",
+    about: "本机文件和知识库一样。",
+  },
+  clean: {
+    rank: 20,
+    mark: "✔",
+    text: "一致",
+    about: "本机文件和知识库一样。",
+  },
+};
+const NEVER: State = {
+  rank: 13,
+  mark: "○",
+  text: "还没写入",
+  about: "这个 agent 还没有用上知识库里的内容。",
+};
+const DISABLED: State = {
+  rank: 21,
+  mark: "–",
+  text: "本机已停用",
+  about: "这台电脑选择了不写它。",
+};
+const PAUSED: State = {
+  rank: 0,
+  mark: "⚠",
+  text: "旧工具写回，已暂停",
+  about: "旧工具又改了这里的文件，Continuo 先停下，不和它来回覆盖。",
+};
+const ABSENT: State = {
+  rank: 5,
+  mark: "⚠",
+  text: "本机没找到",
+  about:
+    "布局写的目录里没有这个 agent 的配置。先在这台电脑上装好并运行一次，再点「刷新」。",
+};
+export const UNREADABLE: State = {
+  rank: 2,
+  mark: "⚠",
+  text: "读不出来",
+  about: "没能读出这个落点现在的状态。",
+};
+export const READING: State = {
+  rank: 14,
+  mark: "…",
+  text: "读取中",
+  about: "",
+};
+export const UNREAD: State = {
+  rank: 14,
+  mark: "–",
+  text: "没有读取",
+  about: "",
+};
+
+/** The worst state among a landing's managed places. */
+export function stateOf(
+  landing: Landing,
+  status: MachineStatus | undefined,
+  otherwise: State,
+): State {
+  const { status: ready, id } = landing;
+  if (ready.state === "disabled") return DISABLED;
+  if (ready.state === "pending")
+    return {
+      rank: 4,
+      mark: "⚠",
+      text: `要先设置 ${ready.missing.join("、")}`,
+      about:
+        "布局用到了要在每台电脑上单独填的值。请在 ~/.config/continuo/local.toml 的 [vars] 里填好，再点「刷新」。填好之前不会写入。",
+    };
+  if (ready.state === "blocked") return REGIONS.blocked;
+  if (!status) return otherwise;
+  if (status.takeover?.paused_targets?.includes(id)) return PAUSED;
+  const unavailable = status.unavailable.find((u) => u.target === id);
+  if (unavailable)
+    return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
+  const states = regionsOf(status, id).map((r) => REGIONS[r.status]);
+  if (heldOf(status, id).length) states.push(REGIONS.pending_review);
+  if (!states.length) return NEVER;
+  return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
+}
+
+export const regionsOf = (
+  status: MachineStatus | undefined,
+  target: string,
+): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
+
+/** Entries of a landing that wait for a decision (`target:slot:id`). */
+export const heldOf = (
+  status: MachineStatus | undefined,
+  target: string,
+): string[] =>
+  (status?.held_back?.items ?? []).filter((i) => i.startsWith(`${target}:`));
+
+/** Places that need a person before anything is written: changed by hand, deleted or unclear. */
+export const editsOf = (regions: Region[]) =>
+  regions.filter((r) =>
+    ["edited", "conflict", "deleted", "blocked"].includes(r.status),
+  );
