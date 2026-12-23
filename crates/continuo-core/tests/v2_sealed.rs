@@ -621,6 +621,8 @@ fn a_machine_without_recovery_only_misses_the_encrypted_landing() {
     a.private();
 
     let c = Device::joined(&a);
+    // Claude Code has run here, so a takeover does not pass it over as not installed.
+    c.write(".claude.json", "{}\n", 0o600);
     c.select();
     for m in ["local.plan", "local.apply"] {
         let e = c.blocked(m, json!({"target":"claude-code"}));
