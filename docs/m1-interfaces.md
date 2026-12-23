@@ -654,6 +654,7 @@ sequenceDiagram
 - **软链配置**：`CLAUDE.md` 是软链（my-hub、my-core 常见布置）时导入跳过、物化 `blocked`；`~/.config/continuo` 被 dotfiles 链出去时 `PathGuard` 拒绝。认链接和接管归 C5。
 - **凭据规则既会漏也会误伤**：`redact` 和 A5 的扫描都按形状匹配，示例令牌、文档里的样例串会被拦；没覆盖到的格式会漏。用户手工 `git push` 不受这些保护。
 - **`@导入` 探测故意多报**（代码块里的 `@xxx`、`@someone` 也算），第一批带 `@` 的常驻笔记都 apply 不了，C4 分级后放开（A2）。
+- **TOML 里混用两种换行时，改一项会带动旁边几行**：改到的那一行和它后面的空行从 `\n` 变成 `\r\n`；新内容和后面某一行相同时，中间的行也会变。父表写成 `["m".q]`，给它旁边加一张子表时，这个表头会改写成 `[m.q]`。含义都不变（§12.33）。
 - **追加块再删块不保证字节完全还原**：原文件末尾没有换行时，追加补的 `\n` 删块后仍在；回滚走备份，不受影响（A2）。
 - **checkout 的字节复验是事后发现**：staging 的 `info/attributes` 强制转换时，工作树先被写坏再报 `git_failed`（A5）。
 - **App 的确认**：webview 只能发起，确认靠 Rust 弹的原生对话框，内容是核心算出的请求（§12.11）。能合成点击的程序（拿到辅助功能权限的程序、远程桌面）可以替人点「确认」，所以 App 的低风险确认和终端的 y 一样，只证明本机有人或有程序在答；高风险另要 macOS 验证机主。非 macOS 的 App 没有原生对话框，一律不确认。
@@ -1533,11 +1534,22 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 都不读私钥，不会触发钥匙串。
 - 这一版之前发出、还没批准的申请没有本机记录，不显示 `pairing_code`，用当时 `device.request` 返回的码核对。
 
-**`secret.list`** 的 `uses`：`[{id, target, entry, status}]`，`entry` 是连接的 ID，只有标识没有值。
+**`secret.list`** 的 `uses`：`[{id, target, entry, status, with}]`，`entry` 是连接的 ID，只有标识没有值。`with` 是也读得到这一处的其他落点（几个 Codex 落点共用 `config.toml`），没有这条连接、只是读同一个文件的也算，没有就是空数组：密钥写进去以后，它们都读得到。其中用这条连接的，放行一个就是放行全部，`status` 一起变（§12.32）。
 
 - `granted`：已放行。
-- `pending`：还没放行，或连接还没被接受。
-- `unknown`：现在说不准。这个连接有改动在等决定，或者本机的库和已发布的不一致，例如还没推送。原生文件里可能还留着以前放行的值，所以不写成 `pending`。
+- `pending`：还没放行，或连接还没被接受。文件里没有密钥。
+- `lapsed`：以前的放行已经失效（程序换了、读者变多、权限被放宽……），但文件里还留着放行时写进去的密钥。两条出路：`secret.grant` 重新放行，或者 `secret.revoke` 现在就收回。
+- `unknown`：现在说不准。这个连接有改动在等决定，或者本机的库和已发布的不一致，例如还没推送。原生文件里可能还留着以前放行的值，所以不写成 `pending`。也可以用 `secret.revoke` 收回。
+
+**`secret.revoke`**（收回放行）：参数 `{id, target, entry?}`，`entry` 是连接的 ID。需要机主验证，和放行同一档。把文件里的密钥换回密钥的名字，并取消这一处的放行；只看本机写过什么，所以库在变、程序换了、设备还没设置好时也能用。返回 `{status: "待配置", receipt, targets}`，`targets` 是从此用不了这条连接的落点。它不能回滚，也不出现在 `local.receipts` 里：要再用就重新放行。
+
+| 错误 | 什么时候 |
+|---|---|
+| `not_found` | 没有这个落点、这条连接，或者本来就没放行、文件里也没有密钥 |
+| `blocked`，`reason: ambiguous_route` | 这个落点有几条连接用同一个密钥，没说是哪条。`details.entries` 列出它们的 ID，带上 `entry` 再调一次 |
+| `blocked`，`reason: native_changed` | 这一项被手改过，不动它。`details.path` 是哪个文件 |
+| `blocked`，`reason: duplicate_key`、`unusual_format` | YAML 里同一张表有重复的名字，或者写法认不出来（§12.33）。`details.path` 是哪个文件，`message` 可以直接显示 |
+| `blocked`，`reason: value_remains` | 换回名字以后，文件里别的地方还找得到这个密钥，所以没有写。`details` 有 `path` 和 `entry`，`message` 可以直接显示 |
 
 ### 12.16 本机应用页的后端：回滚预览、手改差异、整批退回
 
@@ -1557,7 +1569,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | 操作 | 参数 | 返回 |
 |---|---|---|
 | `local.receipts` | `target?` | `{receipts: [{id, kind, targets, files: [{path, change}], latest, at?, record?, batch?}]}`，新的在前 |
-| `local.rollback_preview` | `target?`、`receipt?` | `{receipt, binding, effects, files, kept, kept_packages, record?}` |
+| `local.rollback_preview` | `target?`、`receipt?` | `{receipt, binding, effects, files, kept, kept_packages, manual_steps, record?}` |
 | `local.rollback` | 另加 `plan?` | 不变 |
 
 - 只列**现在**还能退的：文件之后又变过（手改，或被后来的应用覆盖）、已经退过、轮次里的条目后来手改过，都不列。所以人把手改还原以后，那一行会重新出现。
@@ -1848,7 +1860,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 配置文件只删 Continuo 写的那个键和它旁边的分隔符，其余字节不变：别的连接、单独成行的注释、空格和换行都留在原处。JSON、TOML 和 YAML 都是这样，包括 Hermes 写成一行的 YAML（`mcp_servers: { a: …, b: … }`）。没有账本记录的一律不碰。
 
-TOML 和 YAML 每次删完都拿结果和原文比对：除了这一项和它的分隔符，还有别的字节变了，就算没法只删这一项。例如 YAML 里用了锚点、`? 键`、转义过的键名，键在三层以上又有手写的排版，或者 TOML 写成一行、文件里又混用两种换行。这时不重排文件，按「要手工删」处理：文件保持原样，账本记录留着，其余改动照常执行。`local.plan` 的 `manual_steps`、确认摘要，以及 `sync.decide`、`sync.undo_apply` 返回的 `manual_steps`（没有就不返回这个字段）写明哪个文件要删哪一项；`local.status` 里这一处是 `kept`。人删掉以后，下一次 `local.apply` 清掉记录。
+TOML 和 YAML 每次删完都拿结果和原文比对：除了这一项和它的分隔符，还有别的字节变了，就算没法只删这一项。例如 YAML 里用了锚点、`? 键`，同一张表里有重复的名字，键在三层以上又有手写的排版，或者 TOML 写成一行、文件里又混用两种换行。这时不重排文件，按「要手工删」处理：文件保持原样，账本记录留着，其余改动照常执行。`local.plan` 的 `manual_steps`、确认摘要，以及 `sync.decide`、`sync.undo_apply` 返回的 `manual_steps`（没有就不返回这个字段）写明哪个文件要删哪一项；`local.status` 里这一处是 `kept`。人删掉以后，下一次 `local.apply` 清掉记录。
 
 | 情况 | 结果 |
 |---|---|
@@ -2373,7 +2385,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 | 什么时候变 | 结果 |
 |---|---|
-| 确认期间 | `confirmation_stale`，什么都不写；重新发起，确认框里是现在的情况 |
+| 确认期间 | `confirmation_stale`，什么都不写；重新发起，确认框里是现在的情况。变了以后根本不能放行的（例如另一个读者的程序不一样了）也是这个码，原因在重新发起时说 |
 | 第二次核对以后、写入之前 | `plan_changed`，什么都不写。这一步核对两个本机文件、知识库和程序内容；agent 版本刚在同一把锁里问过，不再问 |
 | 平时 `programs.toml` 坏了或读不到 | 操作报错，已有的放行保留；修好以后照旧有效。agent 没答出版本时也一样保留（`probe_failed`） |
 
@@ -2393,3 +2405,53 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | `repo.join` | 自己的两次核对，不写 agent 的配置 | 无 | 无 |
 
 **用例**：`v2_sync_wiring` 的 `grant_inputs`（变量名、程序、版本、`local.toml` 在确认期间变化）；`v2_c3` 的 `what_changes_right_before_the_write_stops_the_release` 和 `the_host_is_read_again_under_every_lock`。
+
+### 12.32 几个落点读同一处的带密钥连接（`m1-grant-shared`）
+
+Codex 的几个 profile（`codex`、`codex/work`、`codex/personal`）共用一个 `~/.codex/config.toml`。里面有带密钥的连接时，以前整台电脑一处都放行不了：归属记录里读者有三个，放行只认一个，一处不成立又会放弃整批。
+
+**谁读得到**只有一份算法（`secrets/grants/keep.rs` 的 `Readers::of`）：配置范围里包含这个文件的每个落点，加上归属记录里的读者。放行、确认框、`secret.list`、保留和收回都用它。
+
+**一处**：同一个文件里的同一条连接算一处，不管几个落点读它。
+
+| 规则 | 说明 |
+|---|---|
+| 放行、收回都按一处算 | 放行其中一个落点，就是放行这一处；只确认一次，几个落点的状态一起变。回滚这次放行也一样，而且只动它涉及的那几处，别处的放行不受影响 |
+| 读者 | 用这条连接的落点、归属记录里的读者，加上配置里包含这个文件的其他落点（停用的、正在离开的、没有这条连接的也算）。布局里有、但本机还没应用过的落点不算 |
+| 确认内容 | 读者多于一个时，摘要多一行「这几个落点都读 …，放行后都能用：…」。读者名单进确认绑定（`scope` 里的 `reader:<落点>`），也记进放行记录 |
+| 读者变多 | 新落点应用、被接受或再次接管时，先把密钥收回，写回密钥名，重新放行一次以后大家才能用。新落点自己没有这条连接也一样：它读同一个文件。应用前就说明要对哪个落点的哪条连接重新放行：`local.plan` 和接管预览的 `manual_steps`，`sync.decide` 的确认摘要和返回的 `manual_steps`；确认的效果里多一条「收回放行过的密钥，文件里换回密钥的名字」 |
+| 读者变少 | 不用重新放行，记录跟着缩小；以后再加回来按「变多」处理 |
+| 收不回来 | 换回名字以后，文件里别的地方还有这个密钥，或者文件的写法不让人只改这一项：不写，返回 `blocked`，说明手工改哪里（`value_remains`、`duplicate_key`、`unusual_format`）。新落点在那以前加不进来 |
+| 撤除时要手工删 | 连接本身没能拿掉，密钥就还在文件里，`manual_steps` 写明 |
+| 权限被放宽 | 文件别的账户也能读，里面又有放行过的密钥：只有这一个文件不写，`manual_steps` 写明路径和怎么改，其他文件照常接管、应用。直接决定这个文件里某一条的 `sync.decide` 返回 `blocked`，`reason: native_mode` |
+| 回滚和撤销应用 | 只恢复别的内容。现在文件里没有的密钥，不会因为恢复以前的内容又回来：`local.rollback_preview` 和 `local.rollback` 返回的 `manual_steps` 写明要重新放行哪条（`local.rollback` 没有就不返回这个字段） |
+| 停用再启用 | 停用的落点仍读这个文件，不用重新放行 |
+| 要的内容不一样 | 地址、命令、变量名等任一项不同，只挡这一处 |
+| 判断不了 | 只挡这一处（落点整个判断不了时，挡它的每一处），其他照常放行。写进文件的密钥仍逐个核对：密文摘要、收件人名单、程序内容、只写那一项、写后能识别出每个密钥 |
+
+**接口变化**
+
+- `secret.list` 的 `uses[].with`、`status: lapsed`，和新操作 `secret.revoke`，见 §12.15。
+- `local.status` 的 `targets[]` 多一个 `manual_steps`：字符串数组，写明这个落点的哪个文件要先手工改（现在是「同一张表里有重复的名字」和「这一段的写法认不出来」），可以直接显示，没有就是空数组。
+- `secret.grant` 成功时多一个 `targets`：放行后都能用的落点。
+- `secret.grant` 返回 `blocked` 时，`details.reason` 除了原有的，还有：
+
+| `reason` | 其他字段 |
+|---|---|
+| `readers_differ` | `targets` 是共用这一处的落点；`differs` 是字符串数组，每项一个设置，例如「命令：codex 是 …，codex/work 是 …」，可以直接显示 |
+| `program_not_mapped` | `command` 是 `programs.toml` 里没有的命令名，`target` 是缺它的落点。每个落点各写一张表，例如 `[programs."codex/work"]` |
+| `native_changed` 等原有原因 | 共用的一处多一个 `targets`；是某个落点判断不了造成的，`target` 写明是哪个 |
+
+**放行记录**（`grants.json`，本机状态）：改成按「一处」记，每处有读者名单和已放行的密钥位置，都只有摘要。旧格式的记录不知道读者是谁，按没放行处理，升级后要重新放行一次；文件里已有的值不动，显示成 `lapsed`。布局文件的改动只算和这个落点有关的部分，所以减掉一个 profile 不影响其他落点。换到另一个布局、改组合（`sets/`）或改连接本身，仍要重新放行，和以前一样。
+
+**其他操作**：接管、应用、换布局、撤除、回滚、退回接管都按读者名单处理，共用的连接只写一次、删一次。查的时候发现再次接管会把已放行的密钥全部换回密钥名，和几个读者无关；现在和 `local.apply` 一样保留。
+
+**用例**：`v2_sync_wiring` 的 `grant_shared`：七个落点、一条 HTTP 和一条本地命令的连接，都带密钥，导入、接管和放行走真实服务。没有这条连接的新读者、失效以后的显示和收回、回滚一次放行，在 `grant_shared::taken_back`。
+
+### 12.33 写配置只改那一项
+
+放行、放行后再次写入、回滚、收回，以前会把整个 `~/.claude.json` 重新排版、按字母重排键。现在所有写入都走 `transforms::structured::apply`，JSON 也只替换那一项的字节；agent 自己重排过文件、内容没变时，不写。TOML 和 YAML 本来就只改那一项，补了一处：TOML 文件里混用两种换行时，每行保留自己的换行。YAML 的键名加了引号或用了转义，也认得出是同一个，原地改。没改的一种情况：键名写成 `? 名字`，改它的值时找不到原来的位置，仍会重写 `mcp_servers` 这一张表，内容不丢；删除时照旧拒绝（§12.21）。
+
+YAML 写之前和写之后都重新解析：同一张表里有两个同样的名字（不管怎么写，也不管是不是要改的那一条），就不写，返回 `blocked`、`reason: duplicate_key`，说明打开哪个文件、只留下哪一条；写完以后目标那一条不是新内容（例如表名本身写成 `? mcp_servers`），也不写，`reason: unusual_format`，说明把哪一段改成普通写法。放行、收回、撤除、应用和接管都走这个检查，一个文件不行不影响别的文件。收回以后还要在要写的内容里找一遍密钥，找得到就不写（`value_remains`）；写入器写完再读回来核对字节。
+
+**用例**：`v2_b5_structured` 的 `writing_a_connection_leaves_every_other_byte_alone`、`a_yaml_name_is_found_however_it_is_spelled`、`a_yaml_table_with_one_name_twice_is_not_written`，`v2_sync_wiring` 的 `a_release_and_its_rollback_change_nothing_but_the_connection`。

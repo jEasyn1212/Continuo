@@ -61,7 +61,10 @@ impl Program {
         let path = if command.contains('/') {
             cwd.join(command)
         } else {
-            mapped.cloned().ok_or_else(pending)?
+            // Every landing says for itself what the name stands for.
+            mapped
+                .cloned()
+                .ok_or_else(|| about(reason("program_not_mapped"), "command", json!(command)))?
         };
         if path.starts_with(repo) {
             if !program.bind_file(repo, &path, entries)?.executable {

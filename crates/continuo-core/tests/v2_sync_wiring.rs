@@ -2,6 +2,7 @@
 #![cfg(unix)]
 mod grades;
 mod grant_inputs;
+mod grant_shared;
 mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{
@@ -1520,7 +1521,7 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         "sync.decide",
         "{blocked:?}"
     );
-    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status}]);
+    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status,"with":[]}]);
     let secrets = || a.call("secret.list", json!({})).unwrap()["uses"].clone();
     assert_eq!(secrets(), uses("pending"));
     a.call("sync.decide", decision.clone()).unwrap();

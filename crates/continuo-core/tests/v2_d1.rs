@@ -214,6 +214,7 @@ fn d1_registers_the_batch_two_operations() {
     // freezes the connection and its credential until confirmed, so grants are registered.
     for method in [
         "secret.grant",
+        "secret.revoke",
         "sync.held",
         "sync.decide",
         "sync.undo_apply",

@@ -566,6 +566,7 @@ pub(super) struct UndoPreview {
     pub effects: Effects,
     pub native: Changeset,
     pub packages: Vec<KeptPackage>,
+    pub manual_steps: Vec<String>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -581,6 +582,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         effects: p.effects.clone(),
                         native: p.native().clone(),
                         packages: p.kept_packages().to_vec(),
+                        manual_steps: p.manual_steps().to_vec(),
                     })
                 })
                 .collect())

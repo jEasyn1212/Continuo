@@ -525,7 +525,12 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
             ..*ctx
         },
         params,
-    )?;
+    )
+    // A release that could be confirmed and cannot be made now is a changed one too.
+    .map_err(|e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
+        true => changed.err("what this release depends on changed after it was confirmed; nothing was written, preview it again"),
+        false => e,
+    })?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
         let message = if typed.is_some() {
             "the plan changed while something was being typed; what was typed is discarded"

@@ -22,15 +22,18 @@ use crate::{
         },
         contract::{
             digest_json, is_id, node_sha256, redact::redact, view, Changeset, Code,
-            ConfirmationBinding, Degradation, Effect, EffectKind, Effects, FieldRule, FileChange,
-            FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope, ReadOnlyView,
-            ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
+            ConfirmationBinding, Degradation, Effect, EffectKind, Effects, EntryKind, FieldRule,
+            FileChange, FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope,
+            ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
         diff::Differ,
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
-        secrets::sealed::{Confidential, Reach},
+        secrets::{
+            grants,
+            sealed::{Confidential, Reach},
+        },
     },
     Result,
 };
@@ -1561,9 +1564,47 @@ impl Takeover<'_> {
             changes,
             reverts: None,
         };
+        // What an earlier takeover wrote and was released since stays released.
+        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
+        let live = &loaded_ledger.ledger;
+        let mut there: BTreeMap<_, _> = (live.landings.iter())
+            .map(|(id, l)| (id, &l.instance))
+            .collect();
+        there.extend(logical_landings.iter().map(|(id, l)| (id, &l.instance)));
+        let keep = grants::Keep {
+            released: grants::Released {
+                live,
+                host: self.host,
+                paths: self.paths,
+            },
+            owned: &real_owned,
+            readers: grants::Readers::new(self.host, there),
+            read: &|path| read_node(self.guard, path),
+        };
+        let all: Vec<_> = target_plans.iter().map(|p| &p.plan).collect();
+        let mut kept = keep.run(&all, &mut native_changeset, &|_| false)?;
+        keep.settle(&mut native_changeset, &mut kept, &[])?;
+        kept.say_left();
+        for left in &kept.left {
+            if left.remains {
+                blockers.push(blocker(
+                    BlockerKind::HandEdit,
+                    None,
+                    Some(left.path.clone()),
+                    left.error.message.clone(),
+                ));
+            }
+            // What this file holds stays the approved version; everything else is taken over.
+            for (id, _, server) in left.holds.iter().filter(|h| h.1 == EntryKind::Mcp) {
+                if let Some(landing) = logical_landings.get_mut(id) {
+                    landing.keep_connection(server, live.landings.get(id));
+                }
+            }
+        }
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
         let mut manual_steps = manual_steps;
+        manual_steps.extend(kept.steps());
         manual_steps.extend(tightened.iter().cloned());
         confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
@@ -1634,7 +1675,6 @@ impl Takeover<'_> {
         }
 
         // Load and compute next C4 `effective::Ledger`.
-        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
         let mut next_ledger = loaded_ledger.ledger.clone();
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());
