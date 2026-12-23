@@ -75,6 +75,10 @@ fn about(mut e: crate::Error, key: &str, value: Value) -> crate::Error {
     }
     e.details(details)
 }
+/// Several connections of the landing take the secret, and nobody said which one is meant.
+fn ambiguous(entries: impl Serialize) -> crate::Error {
+    about(reason("ambiguous_route"), "entries", json!(entries))
+}
 /// `e` says why a secret cannot be released.
 pub(crate) fn refused(e: &crate::Error) -> bool {
     e.message == WAIT && Code::Blocked.is(e)
@@ -224,12 +228,18 @@ fn unsettled(e: &crate::Error) -> bool {
 
 /// Observe all live routes under the shared transaction lock. C4 calls
 /// this on every effective-version change, including removal and rollback.
-pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Result<Status> {
+pub fn inspect(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    target: &str,
+    entry: &str,
+    id: &str,
+) -> Result<Status> {
     let mut ledger = Ledger::load(env)?;
     let status = match Batch::read(env, host(env)?) {
         Ok(batch) => {
             ledger.retain(&batch)?;
-            match batch.unique(target, id) {
+            match batch.find(target, id, Some(entry)) {
                 Ok(i) if ledger.ready(&batch.routes[i])? => Status::Granted,
                 _ => Status::Pending,
             }
@@ -285,7 +295,7 @@ struct Grant {
     ledger: Ledger,
     batch: Batch,
     index: usize,
-    slot: usize,
+    slots: Vec<usize>,
 }
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if ctx.op.method != "secret.grant" {
@@ -296,15 +306,14 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
     let mut ledger = Ledger::load(ctx.env).map_err(|_| reason("grant_ledger"))?;
     ledger.retain(&batch)?;
-    let index = batch.unique(target, id)?;
+    let index = batch.find(target, id, params["entry"].as_str())?;
     let route = &batch.routes[index];
-    let slot = route
-        .asks
-        .slots
-        .iter()
-        .position(|s| s.id == id)
-        .ok_or_else(pending)?;
-    let selected = &route.asks.slots[slot];
+    // A connection may take the same secret in several places: they are shown and released
+    // together.
+    let all = &route.asks.slots;
+    let slots: Vec<usize> = (0..all.len()).filter(|n| all[*n].id == id).collect();
+    let selected = &all[*slots.first().ok_or_else(pending)?];
+    let places: Vec<String> = slots.iter().map(|n| all[*n].words()).collect();
     let config = route.path.display();
     let mode = match &selected.variable {
         Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
@@ -320,17 +329,13 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     ))?;
     let operations = digest_json(&(
         &route.fingerprint,
-        slot,
+        &slots,
         &route.asks.entry,
         &route.takers,
         &readers,
     ))?;
-    let mut scope = vec![
-        target.into(),
-        id.into(),
-        route.server.clone(),
-        selected.label(),
-    ];
+    let mut scope = vec![target.into(), id.into(), route.server.clone()];
+    scope.extend(slots.iter().map(|n| all[*n].label()));
     scope.extend(readers.iter().map(|id| format!("reader:{id}")));
     let binding = ConfirmationBinding::new("secret.grant", scope, before, &batch.head, operations);
     let mut effects = Effects::none();
@@ -350,13 +355,22 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             route.server
         ),
         format!("去向：{}", route.display),
-        format!("放在{}；{mode}", selected.words()),
+        format!("放在{}；{mode}", places.join("、")),
     ];
-    if readers.len() > 1 {
-        let readers: Vec<&str> = readers.into_iter().collect();
+    let users = route.recorded();
+    if users.len() > 1 {
         summary.push(format!(
-            "这几个落点都读 {config}，放行后都能用：{}",
-            readers.join("、")
+            "这几个落点都有这个连接，也都读 {config}，放行后都能用：{}",
+            users.join("、")
+        ));
+    }
+    let only: Vec<&str> = (readers.into_iter())
+        .filter(|id| !users.iter().any(|user| user == id))
+        .collect();
+    if !only.is_empty() {
+        summary.push(format!(
+            "这几个落点没有这个连接，但也读 {config}，同样读得到密钥：{}",
+            only.join("、")
         ));
     }
     // The connection is released as a whole: what else it sends or is given is said too.
@@ -389,7 +403,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             ledger,
             batch,
             index,
-            slot,
+            slots,
         }),
     })
 }
@@ -404,12 +418,15 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         mut ledger,
         mut batch,
         index,
-        slot,
+        slots,
     } = *prepared.state.downcast::<Grant>().map_err(|_| pending())?;
     let route = &batch.routes[index];
     batch.check_release(ctx.env, route).map_err(changed)?;
-    let targets = json!(route.readers());
-    ledger.approve(route, slot)?;
+    let targets = json!(route.recorded());
+    let entry = route.server.clone();
+    for slot in slots {
+        ledger.approve(route, slot)?;
+    }
     let mut change = private::Writes::default();
     let status = if ledger.ready(route)? {
         let installed = batch
@@ -448,7 +465,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
     let receipt = ledger
         .apply(ctx.env, &tx.lock, change)
         .map_err(|_| reason("write_failed"))?;
-    Ok(json!({"status":status,"receipt":receipt,"targets":targets}))
+    Ok(json!({"status":status,"receipt":receipt,"entry":entry,"targets":targets}))
 }
 
 /// A filtered adapter cannot attest to the bytes it never saw. The host

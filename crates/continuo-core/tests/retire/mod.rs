@@ -314,7 +314,10 @@ fn accept(lab: &Lab, item: &str) -> String {
 /// file stay behind.
 fn files(all: &Files) -> Files {
     fn read(path: &Path, out: &mut Files) {
-        let meta = fs::metadata(path).unwrap();
+        // A link that leads nowhere gives an agent nothing to read.
+        let Some(meta) = found(fs::metadata(path)) else {
+            return;
+        };
         if meta.is_dir() {
             for entry in fs::read_dir(path).unwrap() {
                 read(&entry.unwrap().path(), out);

@@ -354,6 +354,7 @@ pub(super) fn settle(
             view.materializer(),
             &uses.write,
             &uses.fields,
+            ctx.env.home(),
             |reader, path, f| {
                 leave
                     .get(&(path.to_path_buf(), f.locator.clone()))

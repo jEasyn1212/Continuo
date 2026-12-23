@@ -622,26 +622,30 @@ impl Batch {
         })
     }
 
-    pub fn unique(&self, target: &str, id: &str) -> Result<usize> {
-        let mut found = self
-            .routes
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.takers.contains_key(target))
-            .flat_map(|(i, r)| {
-                let slots = r.asks.slots.iter().filter(move |s| s.id == id);
-                slots.map(move |_| i)
-            });
-        let Some(i) = found.next() else {
-            let stopped = self
-                .stopped
-                .iter()
-                .find(|s| s.target == target && s.uses.iter().any(|(_, used)| used == id));
-            return Err(stopped.map_or_else(|| reason("no_route"), |s| s.error.clone()));
+    /// The connection of `target` that takes secret `id`: `entry`, or the only one there is.
+    pub fn find(&self, target: &str, id: &str, entry: Option<&str>) -> Result<usize> {
+        let asked = |server: &str| entry.is_none_or(|e| e == server);
+        let taken = |r: &Route| {
+            let mut slots = r.asks.slots.iter();
+            asked(&r.server) && r.takers.contains_key(target) && slots.any(|s| s.id == id)
         };
-        if found.next().is_some() {
-            return Err(reason("ambiguous_route"));
+        let found = self.routes.iter().position(taken);
+        // What cannot be judged now takes it too.
+        let mine = |s: &&Stopped| s.target == target;
+        let stopped = self.stopped.iter().filter(mine).flat_map(|s| {
+            let uses = s.uses.iter().filter(|(e, used)| used == id && asked(e));
+            uses.map(move |(server, _)| (server, &s.error))
+        });
+        let stopped: Vec<_> = stopped.collect();
+        let mut servers: BTreeSet<&String> = stopped.iter().map(|(server, _)| *server).collect();
+        servers.extend(self.routes.iter().filter(|r| taken(r)).map(|r| &r.server));
+        if servers.len() > 1 {
+            return Err(ambiguous(servers));
         }
+        let Some(i) = found else {
+            let why = stopped.first().map(|(_, e)| (*e).clone());
+            return Err(why.unwrap_or_else(|| reason("no_route")));
+        };
         let route = &self.routes[i];
         if route.takers[target].is_none() {
             let key = EntryKey::new(target, EntrySlot::Mcp, &route.server);

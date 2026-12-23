@@ -204,7 +204,8 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
             });
         }
     }
-    if slots.len() != mcp_codec::find_secret_handles(fields).len() {
+    // Every handle has to be in a place this function knows.
+    if slots.len() != mcp_codec::count_secret_handles(fields) {
         return Err(pending());
     }
     Ok((destination, slots))

@@ -1033,7 +1033,7 @@ impl SyncHooks for StubSyncHooks {
     fn landings(&self, _commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {
         Ok(self.pairs.clone())
     }
-    fn granted(&self, _lock: &TxLock, _target: &str, _secret: &str) -> Result<bool> {
+    fn granted(&self, _lock: &TxLock, _target: &str, _entry: &str, _secret: &str) -> Result<bool> {
         Ok(true)
     }
     fn known_readers(&self) -> Vec<KnownReader> {

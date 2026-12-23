@@ -318,12 +318,9 @@ impl Drift<'_> {
             // Another landing that still has the skill keeps it anyway.
             if self.alone(&f.readers, &r.region) {
                 let targets = f.readers.clone();
-                out.extend(package(
-                    &view.materializer(),
-                    &owned,
-                    &r.region.path,
-                    targets,
-                )?);
+                let kept = package(&view.materializer(), &owned, &r.region.path, targets);
+                // One that cannot be read says nothing about the others.
+                out.extend(kept.unwrap_or_default());
             }
         }
         for r in reviews.iter_mut().filter(|r| leaves(r)) {

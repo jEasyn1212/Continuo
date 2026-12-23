@@ -86,8 +86,9 @@ pub trait Hooks {
     fn judged(&self, _place: &Landing) -> bool {
         false
     }
-    /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
-    fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;
+    /// C3 grant status of `secret` for the connection `entry` of `target`
+    /// (`secrets::grants::inspect`); `false` = 待配置.
+    fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool>;
     /// `[merge_drivers]` of `local.toml`.
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())

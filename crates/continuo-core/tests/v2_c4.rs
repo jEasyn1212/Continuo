@@ -451,7 +451,7 @@ impl Hooks for Lib<'_> {
         Ok(out)
     }
 
-    fn granted(&self, _: &TxLock, _: &str, _: &str) -> Result<bool> {
+    fn granted(&self, _: &TxLock, _: &str, _: &str, _: &str) -> Result<bool> {
         Ok(self.granted)
     }
 

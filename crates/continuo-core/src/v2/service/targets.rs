@@ -26,7 +26,6 @@ use crate::{
         adapter::{self, host::AdapterHost},
         compose::{self, Composition},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
-        drift::left::missing,
         effective,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
@@ -281,17 +280,6 @@ pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
             host.render(i, &landing.target)
                 .is_ok_and(|r| !r.plan.blocked())
         })
-}
-
-/// Whether what a landing left at `place` can be told to be gone: like [`judged`], and also when
-/// the whole directory of the agent is gone since. Never while the agent does not answer.
-pub(super) fn tellable(env: &ServiceEnv, place: &effective::Landing) -> bool {
-    let Instance { agent, home, .. } = &place.instance;
-    let gone = || {
-        env.probes().ask(agent, env.guard());
-        missing(home, home) && !env.probes().silent(agent)
-    };
-    judged(env, place) || gone()
 }
 
 /// What the library and the layout give landing `id` at `instance` now, whether or not it may be
