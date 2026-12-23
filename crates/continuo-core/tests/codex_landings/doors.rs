@@ -253,7 +253,7 @@ const ELSEWHERE: [(&str, &[&str]); 4] = [
         ],
     ),
     (
-        "puts the files of the person back (`c5_revert`)",
+        "puts the files of the person back (`what_the_person_had_comes_back_judged`)",
         &["local.takeover_revert"],
     ),
     (
@@ -602,6 +602,61 @@ fn what_goes_brings_nothing_in() {
         apply(&lab, TARGET);
         assert!(!fold.exists());
     }
+}
+
+/// `local.takeover_revert` puts back what the person had, which the agent reads anew: it is
+/// judged by its content too, though no entry of the library is behind it.
+#[test]
+fn what_the_person_had_comes_back_judged() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = stocked("symlink");
+    library(&lab, true);
+    let dir = lab.home.join(DIR);
+    fs::create_dir_all(dir.join("skills/fold/scripts")).unwrap();
+    for (file, text) in [
+        ("CLAUDE.md", HOUSE_RUNS),
+        (
+            ".claude.json",
+            "{\"mcpServers\": {\"crane\": {\"command\": \"my-crane\"}}}\n",
+        ),
+        ("skills/fold/SKILL.md", SKILL),
+        ("skills/fold/scripts/run.sh", "#!/bin/sh\necho fold\n"),
+        ("skills/fold/data.txt", "fold\n"),
+    ] {
+        fs::write(dir.join(file), text).unwrap();
+    }
+    let script = dir.join("skills/fold/scripts/run.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+    let taken = done(lab.confirmed("local.takeover", json!({"plan": preview["plan"]})));
+    let batch = json!({"batch": taken["batch_id"]});
+    let back = || {
+        let preview = lab.ok("local.takeover_revert_preview", batch.clone());
+        let mut said = effects(&preview);
+        said.retain(|e| by_content(e.kind));
+        said
+    };
+    let details =
+        |said: &[Effect]| -> BTreeSet<String> { said.iter().map(|e| e.detail.clone()).collect() };
+    // The texts and the skill are as they were, now in a folder of the person again, and the
+    // connection was another.
+    let same = [
+        "改了 MCP 连接的命令、参数、环境变量、地址或认证",
+        "让文件变成可执行",
+        "写入可执行的内容",
+    ];
+    assert_eq!(details(&back()), BTreeSet::from(same.map(str::to_owned)));
+
+    // Once they left the machine, all of it is new again.
+    library(&lab, false);
+    accept(&lab);
+    let said = back();
+    assert_eq!(details(&said).len(), said.len(), "{said:#?}");
+    // Nothing says which note a line of the person belongs to.
+    let had = KINDS.iter().filter(|k| k.entry != "steps");
+    let had = had.map(|k| k.says.replace("文字「house」", "文字「CLAUDE.md」"));
+    assert_eq!(details(&said), had.collect());
 }
 
 /// The other side of it: the ways people write a `SKILL.md` go in by themselves, one after the

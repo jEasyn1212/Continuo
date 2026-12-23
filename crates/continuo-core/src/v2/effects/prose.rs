@@ -732,7 +732,7 @@ mod tests {
             let mut pieces: Vec<&str> = Vec::new();
             pieces.extend((0..6).filter_map(|_| PIECES.choose(&mut rng)));
             let at = rng.gen_range(0..=pieces.len());
-            let mut with = |words: &'static str| {
+            let with = |words: &'static str| {
                 let mut all = pieces.clone();
                 all.insert(at, words);
                 all.join("\n\n")

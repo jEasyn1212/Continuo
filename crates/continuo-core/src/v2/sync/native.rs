@@ -70,6 +70,16 @@ fn root(changes: &Changeset, owned: &Ownership, path: &Path) -> PathBuf {
     };
     let own = entries(path);
     let above = path.parent().unwrap_or(path);
+    if own.is_empty() {
+        // The person's own files, which come back with a revert: into the place Continuo had a
+        // package at, or next to the `SKILL.md` that comes with them.
+        let starts = |dir: &&Path| {
+            let doc = dir.join("SKILL.md");
+            !entries(dir).is_empty() || changes.changes.iter().any(|c| c.path == doc)
+        };
+        let start = above.ancestors().find(starts).unwrap_or(above);
+        return start.to_path_buf();
+    }
     above
         .ancestors()
         .take_while(|dir| !entries(dir).is_disjoint(&own))
