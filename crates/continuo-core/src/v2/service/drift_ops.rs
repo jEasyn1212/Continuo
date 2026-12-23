@@ -20,6 +20,7 @@ use crate::{
         drift::{Action, Drift, Review},
         effective::Ledger,
         secrets::sealed::Confidential,
+        takeover::store::load_state,
         writer::Writer,
     },
     Result,
@@ -107,6 +108,10 @@ impl Inputs {
 /// Per-target state of the selected layout: each managed fragment's status, candidates and the
 /// actions that would resolve it. Reads the receipts under the service's lock.
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
+    // A takeover that is not taken back completely is in the answer itself.
+    if load_state(ctx.env.paths())?.revert_incomplete.is_none() {
+        super::settled(ctx.env)?;
+    }
     let inputs = Inputs::load(ctx)?;
     let lock = ctx
         .lock

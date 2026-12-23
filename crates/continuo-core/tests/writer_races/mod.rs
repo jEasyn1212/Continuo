@@ -80,7 +80,10 @@ fn what_appears_between_the_halves_of_a_swap_stays() {
         let error = while_creating(&h, ("undo", "publish", 1), &fold)
             .recover(&h.lock)
             .unwrap_err();
-        assert_eq!(error.code, "external_change", "{name}");
+        assert_eq!(error.code, "journal_pending", "{name}");
+        let details = error.details.unwrap();
+        assert_eq!(details["paths"][0], fold.to_str().unwrap(), "{name}");
+        assert_eq!(details["stuck"][0]["code"], "external_change", "{name}");
         kept(&h, &fold, &old, &format!("{name} undone"));
     }
 }
@@ -90,12 +93,13 @@ fn what_appears_where_a_new_node_goes_stays() {
     let link = NodeState::Symlink {
         target: "missing".into(),
     };
-    // Directories are written first, everything else after the file of the batch.
-    for (name, node, hit) in [
-        ("file", NodeState::file("ours"), 2),
-        ("link", link, 2),
-        ("directory", NodeState::DirMode { mode: 0o700 }, 1),
-        ("plain directory", NodeState::Dir, 1),
+    // Directories are written first, everything else after the file of the batch. The staged node
+    // next to it shows that ours never took the place; a plain directory has none.
+    for (name, node, hit, staged) in [
+        ("file", NodeState::file("ours"), 2, true),
+        ("link", link, 2, true),
+        ("directory", NodeState::DirMode { mode: 0o700 }, 1, true),
+        ("plain directory", NodeState::Dir, 1, false),
     ] {
         let h = Home::new();
         let batch = h.batch(1);
@@ -107,8 +111,115 @@ fn what_appears_where_a_new_node_goes_stays() {
             .apply(&h.lock, &batch_of(changes))
             .unwrap_err();
         assert_eq!(error.code, "external_change", "{name}");
-        kept(&h, &path, &old, name);
+        if !staged {
+            kept(&h, &path, &old, name);
+            continue;
+        }
+        let report = h.writer.recover(&h.lock).unwrap();
+        assert_eq!(report.action, Recovery::RolledBack, "{name}");
+        assert_eq!(report.kept, [path.clone()], "{name}");
+        assert_eq!(fs::read(&path).unwrap(), THEIRS, "{name}");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(state(&h.root), old, "{name}");
     }
+}
+
+/// The third file of a batch of four is changed by somebody else, at one of the moments of its
+/// own write or before it: it stays, and everything else goes back. Once ours may have taken its
+/// place, the batch waits for that person instead.
+#[test]
+fn a_file_that_was_not_written_yet_does_not_keep_the_others_from_going_back() {
+    type Edit = fn(&Path);
+    let edits: [(&str, Edit); 3] = [
+        ("edited", |path| fs::write(path, THEIRS).unwrap()),
+        ("removed", |path| fs::remove_file(path).unwrap()),
+        ("replaced", |path| {
+            fs::remove_file(path).unwrap();
+            symlink("elsewhere", path).unwrap();
+        }),
+    ];
+    for (kind, after) in [("written", file("new")), ("deleted", None)] {
+        for (what, edit) in edits {
+            // The second one is in place; the third one is staged, about to be put there, there.
+            for (step, hit, certain) in [
+                ("dirsync", 2, true),
+                ("fsync", 3, true),
+                ("publish", 3, true),
+                ("dirsync", 3, false),
+            ] {
+                let case = format!("{kind} {what} {step} #{hit}");
+                // Nothing is staged for a deletion, and nobody can tell who did it.
+                if kind == "deleted" && (step == "fsync" || !certain || what == "removed") {
+                    continue;
+                }
+                let h = Home::new();
+                let mut batch = h.batch(4);
+                batch.changes[2].after = after.clone();
+                let path = batch.changes[2].path.clone();
+                let old = state(&h.root);
+                let there = path.clone();
+                let error =
+                    meanwhile(&h, ("node", step, hit), move || edit(&there)).apply(&h.lock, &batch);
+                // Right before it takes the place of what was there nobody looks any more.
+                if step == "publish" && error.is_ok() {
+                    continue;
+                }
+                error.unwrap_err();
+                let theirs = state(&h.root).remove(&path);
+                let report = h.writer.recover(&h.lock).unwrap();
+                if !certain {
+                    let paths = vec![path];
+                    assert_eq!(report.action, Recovery::Blocked { paths }, "{case}");
+                    assert!(h.journal().exists(), "{case}");
+                    continue;
+                }
+                assert_eq!(report.action, Recovery::RolledBack, "{case}");
+                assert_eq!(report.kept, [path.clone()], "{case}");
+                assert!(!h.journal().exists(), "{case}");
+                let mut now = state(&h.root);
+                assert_eq!(now.remove(&path), theirs, "{case}");
+                let mut old = old;
+                old.remove(&path);
+                assert_eq!(now, old, "{case}");
+            }
+        }
+    }
+}
+
+/// A new directory that somebody else put a file of the batch into stays with that file, and so
+/// does the one around it. A file nobody planned still stops the whole batch.
+#[test]
+fn a_new_directory_stays_with_somebody_elses_file() {
+    let h = Home::new();
+    let dir = h.root.join("package");
+    let lib = dir.join("lib");
+    let mut batch = h.batch(1);
+    let mode = Some(NodeState::DirMode { mode: 0o755 });
+    batch.changes.extend([
+        change(dir.clone(), None, mode.clone()),
+        change(lib.clone(), None, mode),
+        change(dir.join("a.md"), None, file("a")),
+        change(lib.join("b.md"), None, file("b")),
+    ]);
+    let old = state(&h.root);
+    let theirs = lib.join("b.md");
+    while_creating(&h, ("node", "dirsync", 4), &theirs)
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    let extra = dir.join("extra.md");
+    fs::write(&extra, THEIRS).unwrap();
+    let paths = vec![dir.clone()];
+    let blocked = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(blocked.action, Recovery::Blocked { paths });
+    assert!(dir.join("a.md").exists());
+    fs::remove_file(&extra).unwrap();
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(report.kept, [theirs.clone(), lib, dir.clone()]);
+    assert!(!dir.join("a.md").exists());
+    assert_eq!(fs::read(&theirs).unwrap(), THEIRS);
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(state(&h.root), old);
 }
 
 /// Another program moves `dir` out of the agent's files and leaves an empty one in its place.
@@ -205,7 +316,7 @@ fn a_directory_moved_away_while_going_back_is_reported() {
         let error = meanwhile(&h, ("undo", "publish", 1), move_away(&skills))
             .recover(&h.lock)
             .unwrap_err();
-        assert_eq!(error.code, "external_change", "{name}");
+        assert_eq!(error.code, "journal_pending", "{name}");
         unconfirmed(&h, &skills, name);
         bring_back(&skills);
         let report = h.writer.recover(&h.lock).unwrap();

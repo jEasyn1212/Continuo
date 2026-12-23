@@ -1176,6 +1176,104 @@ fn a_checkout_that_cannot_write_everything_leaves_the_worktree_as_it_was() {
     assert_eq!(fs::read(tree.join("notes/rules.md")).unwrap(), b"Two.\n");
 }
 
+/// Runs `act` in the worktree while Git writes `notes/rules.md`, after `notes/new.md`.
+#[cfg(unix)]
+fn while_checking_out(device: &Device, act: &str) {
+    fs::create_dir_all(device.dir().join("info")).unwrap();
+    fs::write(
+        device.dir().join("info/attributes"),
+        "notes/rules.md filter=other\n",
+    )
+    .unwrap();
+    let smudge = format!("sh -c '{act}; cat'");
+    raw(&device.dir(), &["config", "filter.other.smudge", &smudge]);
+}
+
+/// A checkout that cannot be finished goes back, except for what somebody else wrote meanwhile:
+/// that file is named, and the next checkout does not take the library for up to date.
+#[cfg(unix)]
+#[test]
+fn a_checkout_goes_back_around_a_file_somebody_else_wrote() {
+    use std::os::unix::fs::PermissionsExt;
+    let device = Device::new();
+    let tree = device.worktree();
+    let (first, second) = two_commits(&device);
+    while_checking_out(&device, "echo Mine. > notes/new.md");
+    let locked = tree.join("skills/fold");
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    let err = device.checkout(&second).unwrap_err();
+    mode(0o755);
+    assert_eq!(err.code, "git_failed", "{err}");
+    let theirs = tree.join("notes/new.md");
+    assert_eq!(err.details.unwrap()["kept"], serde_json::json!([theirs]));
+    assert_eq!(fs::read(&theirs).unwrap(), b"Mine.\n");
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), first);
+    assert_eq!(
+        raw_text(&tree, &["status", "--porcelain"]),
+        "?? notes/new.md"
+    );
+    assert_eq!(fs::read(tree.join("notes/rules.md")).unwrap(), b"One.\n");
+    assert_eq!(fs::read(tree.join("notes/old.md")).unwrap(), b"Old.\n");
+    let err = device.checkout(&second).unwrap_err();
+    assert_eq!(err.code, "external_change", "{err}");
+    let named = err.details.unwrap()["paths"].clone();
+    assert_eq!(named, serde_json::json!(["notes/new.md"]));
+    fs::remove_file(&theirs).unwrap();
+    while_checking_out(&device, ":");
+    device.checkout(&second).unwrap();
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(fs::read(&theirs).unwrap(), b"New.\n");
+}
+
+/// Neither forwards nor back: the error names what is in the way. `HEAD` says that the first
+/// commit is there again, which is not so: whoever ends the round looks at the files.
+#[cfg(unix)]
+#[test]
+fn a_checkout_that_cannot_go_back_either_is_not_taken_for_done() {
+    use std::os::unix::fs::PermissionsExt;
+    let device = Device::new();
+    let tree = device.worktree();
+    let (first, second) = two_commits(&device);
+    let notes = tree.join("notes");
+    while_checking_out(&device, "chmod 500 notes");
+    let err = device.checkout(&second).unwrap_err();
+    fs::set_permissions(&notes, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(err.code, "git_failed", "{err}");
+    assert_eq!(
+        err.details.unwrap()["paths"],
+        serde_json::json!(["notes/new.md", "notes/old.md", "notes/rules.md"])
+    );
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), first);
+    // Git had removed this one before it could write it. Ending the round knows that; to any
+    // other checkout a missing file is somebody's edit.
+    let rules = notes.join("rules.md");
+    assert!(!rules.exists());
+    while_checking_out(&device, ":");
+    let err = device.checkout(&second).unwrap_err();
+    assert_eq!(err.code, "external_change", "{err}");
+    let end = |at: &str, other: &str| {
+        let lock = device.lock();
+        device.staging.resume(&lock, &tree, at, Some(other))
+    };
+    fs::write(&rules, "Tw").unwrap();
+    end(&first, &second).unwrap();
+    assert_eq!(fs::read(&rules).unwrap(), b"One.\n");
+    // Somebody's own text is not from either commit. It is in the way of the second one, and
+    // stays when the first one is there anyway.
+    fs::write(&rules, "Mine.\n").unwrap();
+    let err = end(&second, &first).unwrap_err();
+    assert_eq!(err.code, "external_change", "{err}");
+    end(&first, &second).unwrap();
+    assert_eq!(fs::read(&rules).unwrap(), b"Mine.\n");
+    fs::write(&rules, "One.\n").unwrap();
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), first);
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+    assert!(!notes.join("new.md").exists());
+    device.checkout(&second).unwrap();
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+}
+
 /// The process ended while Git was writing: `HEAD` is still at the first commit, and some files
 /// are at the second one already.
 #[cfg(unix)]

@@ -420,9 +420,17 @@ impl Writer {
             std::mem::forget(staged);
             return Err(changed());
         }
+        // Somebody else changed the node meanwhile: the new one stays staged next to it, which
+        // tells recovery that it never took its place.
+        let theirs = |staged: Option<Temp<'_>>| {
+            if phase == "node" {
+                std::mem::forget(staged);
+            }
+        };
         // Re-check late, after potentially slow staging and immediately before publication.
         if !same(&read_at(&dir, &leaf)?, before) {
-            return Err(changed());
+            theirs(staged);
+            return Err(changed().details(serde_json::json!({ "paths": [path] })));
         }
         self.checkpoint(phase, "publish")?;
         in_place()?;
@@ -436,7 +444,12 @@ impl Writer {
                 in_place()?;
             }
             if swap || before.is_none() {
-                rename_new(&dir, &tmp, &leaf).map_err(|e| not_placed(path, e))?;
+                if let Err(e) = rename_new(&dir, &tmp, &leaf) {
+                    if e.raw_os_error() == Some(libc::EEXIST) {
+                        theirs(Some(staged));
+                    }
+                    return Err(not_placed(path, e));
+                }
             } else {
                 rename_over(&dir, &tmp, &leaf)?;
             }

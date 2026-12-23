@@ -228,6 +228,27 @@ export function describeError(error: unknown): ErrorText {
       next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
+  const paths = names(details.paths);
+  if (code === "journal_pending" && Array.isArray(details.stuck))
+    return {
+      title: "写到一半没有成功，有文件退不回去，别的都已退回",
+      next: `先让这些文件能写回去（没有写权限的改回来，锁定的解锁，写好后又被改过的决定留哪份）：${some(paths)}。然后到「同步」页同步一次，会先把它们退完。`,
+      detail: detailOf(code, message, details),
+    };
+  // What `local.status` answers while a write is still open.
+  if (method === "local.status" && code === "journal_pending")
+    return {
+      title: "上一次写入停在一半，这台电脑上的状态现在说不准",
+      next: `到「同步」页同步一次，会先把它做完或者退回去。${paths.length ? `还没退回的文件：${some(paths)}。` : ""}`,
+      detail: detailOf(code, message, details),
+    };
+  const kept = names(details.kept);
+  if (details.rolled_back === true && kept.length)
+    return {
+      title: "写到一半有文件被其他程序改了，写过的已经退回，那份改动留着没动",
+      next: `先看看 ${some(kept)} 里的改动要不要留，再重新预览。`,
+      detail: detailOf(code, message, details),
+    };
   // The write itself went wrong; the files are fine again.
   if (details.rolled_back === true)
     return {
@@ -274,6 +295,16 @@ export function describeError(error: unknown): ErrorText {
         : "网页默认只能读知识库。需要更多时，重启 Continuo Web 并加上 --allow-admin（读写本机配置）、--allow-writes（保存）或 --allow-network（联网）。",
     };
   return { title, next, detail: detailOf(code, message, details) };
+}
+
+function names(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(String) : [];
+}
+
+/** A few of them by name; all are in the detail. */
+function some(paths: string[]): string {
+  const more = paths.length > 3 ? ` 等 ${paths.length} 个` : "";
+  return paths.slice(0, 3).join("、") + more;
 }
 
 function detailOf(

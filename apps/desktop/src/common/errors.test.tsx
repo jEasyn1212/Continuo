@@ -69,6 +69,32 @@ test("A write that failed halfway says what became of the files", () => {
   expect(back.next).toBe(ERRORS.io_error[1]);
   expect(said("io_error", { finished: true }).title).toContain("已经写完");
   expect(said("io_error", {}).title).toBe(ERRORS.io_error[0]);
+
+  const kept = said("external_change", {
+    rolled_back: true,
+    kept: ["~/.claude/CLAUDE.md"],
+  });
+  expect(kept.title).toContain("那份改动留着没动");
+  expect(kept.next).toContain("~/.claude/CLAUDE.md");
+  const lib = [1, 2, 3, 4, 5].map((n) => `~/lib/${n}.md`);
+  const stuck = said("journal_pending", {
+    paths: lib,
+    stuck: lib.map((path) => ({ path, code: "io_error", reason: "denied" })),
+  });
+  expect(stuck.title).toContain("有文件退不回去");
+  expect(stuck.next).toContain("~/lib/3.md 等 5 个");
+  expect(stuck.next).toContain("「同步」页");
+  expect(stuck.detail).toContain("~/lib/5.md");
+});
+
+test("The state of this computer is not shown while a write is still open", () => {
+  const said = (paths: string[]) =>
+    describeError(
+      new ServiceError("journal_pending", "", { paths }, "local.status"),
+    );
+  expect(said(["~/a"]).title).toContain("停在一半");
+  expect(said(["~/a"]).next).toContain("还没退回的文件：~/a。");
+  expect(said([]).next).not.toContain("还没退回的文件");
 });
 
 test("Landings that want something else at one place are named with what they want", () => {

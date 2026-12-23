@@ -922,6 +922,12 @@ pub(super) fn apply_commit(
         receipt: receipt.map(|r| r.id),
         files: plan.files,
         recovery: recovery(&tx),
+        kept: tx
+            .writer
+            .kept
+            .iter()
+            .map(|path| super::below_home(ctx.env.home(), path))
+            .collect(),
     })?)
 }
 

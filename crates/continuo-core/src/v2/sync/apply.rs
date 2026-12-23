@@ -14,10 +14,10 @@
 //!   and nothing is overwritten.
 //!
 //! A plan whose switch rolled back twice in a row is not attempted again.
-use super::{compute::Planned, Engine, Report};
+use super::{compute::Planned, Engine, Path, Report};
 use crate::{
     v2::{
-        contract::{plan::node_sha256, Changeset, Code, NodeState, Recovery},
+        contract::{plan::node_sha256, Changeset, Code, NodeState, Receipt, Recovery},
         effective::{
             status::{Notice, Status},
             RecordKind,
@@ -31,6 +31,26 @@ fn paused(detail: &str) -> crate::Error {
     Code::ExternalChange
         .err("an interrupted apply could not be completed or rolled back; it is paused and nothing was overwritten")
         .details(serde_json::json!({ "detail": detail }))
+}
+
+/// [`paused`] because of `cause`: the files it names, or else the checkout at `library`, and why.
+/// Files of the library are relative to it.
+fn paused_by(detail: &str, library: Option<&Path>, cause: &crate::Error) -> crate::Error {
+    let base = library.unwrap_or(Path::new(""));
+    let named = cause.details.as_ref().and_then(|d| d["paths"].as_array());
+    let mut paths: Vec<_> = named
+        .into_iter()
+        .flatten()
+        .filter_map(|path| Some(base.join(path.as_str()?)))
+        .collect();
+    if paths.is_empty() {
+        paths.extend(library.map(Path::to_path_buf));
+    }
+    let stuck: Vec<_> = paths
+        .iter()
+        .map(|path| serde_json::json!({"path": path, "code": cause.code, "reason": cause.message}))
+        .collect();
+    paused(detail).details(serde_json::json!({ "detail": detail, "paths": paths, "stuck": stuck }))
 }
 
 impl Engine<'_> {
@@ -194,46 +214,38 @@ impl Engine<'_> {
         };
         let mut status = Status::load(self.lock.paths())?;
         let receipts = self.writer.receipts()?;
+        // Not when an earlier attempt returned the native half already and the worktree could not
+        // follow it.
+        let returned = |r: &Receipt| receipts.iter().any(|b| b.reverts.as_ref() == Some(&r.id));
         let done = receipts
             .iter()
             .skip(sw.receipts_before)
-            .find(|r| r.changeset == sw.changeset)
-            .cloned();
-        let head = self.staging.worktree_head(&sw.worktree)?;
+            .find(|r| r.changeset == sw.changeset && !returned(r));
         let ledger_now = self.writer.node_digest(&sw.ledger.path)?;
         if let Some(receipt) = done {
             if ledger_now != sw.ledger.after {
                 return Err(paused("the effective ledger changed after the apply"));
             }
-            if head != sw.to {
-                if let Some(to) = &sw.to {
-                    if self.staging.checkout(self.lock, &sw.worktree, to).is_err() {
-                        // The worktree cannot follow: return the native half.
-                        let rollback = self
-                            .writer
-                            .rollback_plan(&receipt.id)
-                            .map_err(|_| paused("native files changed after the apply"))?;
-                        self.writer
-                            .apply(self.lock, &rollback)
-                            .map_err(|_| paused("native files changed after the apply"))?;
-                        if head != sw.from {
-                            if let Some(from) = &sw.from {
-                                self.staging
-                                    .checkout(self.lock, &sw.worktree, from)
-                                    .map_err(|_| paused("the worktree cannot return"))?;
-                            }
-                        }
-                        self.writer.finish_switch(
-                            self.lock,
-                            &sw,
-                            SwitchOutcome::RolledBack,
-                            self.now,
-                        )?;
-                        status.failed(&sw.plan);
-                        status.save(self.lock)?;
-                        return Ok(Some(SwitchOutcome::RolledBack));
-                    }
+            let from = sw.from.as_deref();
+            let moved = |commit: &str, other: Option<&str>| {
+                self.staging.resume(self.lock, &sw.worktree, commit, other)
+            };
+            let followed = sw.to.as_deref().map(|to| moved(to, from));
+            if followed.is_some_and(|moved| moved.is_err()) {
+                // The worktree cannot follow: return the native half.
+                let edited = |e| paused_by("native files changed after the apply", None, &e);
+                let rollback = self.writer.rollback_plan(&receipt.id).map_err(edited)?;
+                self.writer.apply(self.lock, &rollback).map_err(edited)?;
+                if let Some(from) = from {
+                    moved(from, sw.to.as_deref()).map_err(|e| {
+                        paused_by("the worktree cannot return", Some(&sw.worktree), &e)
+                    })?;
                 }
+                self.writer
+                    .finish_switch(self.lock, &sw, SwitchOutcome::RolledBack, self.now)?;
+                status.failed(&sw.plan);
+                status.save(self.lock)?;
+                return Ok(Some(SwitchOutcome::RolledBack));
             }
             if sw.kind == "sync.undo_apply" {
                 let ledger =
@@ -256,21 +268,25 @@ impl Engine<'_> {
         }
         let managed = sw.nodes.iter().map(|n| n.path.as_path()).collect();
         for node in &sw.nodes {
-            if self.writer.digest_among(&managed, &node.path)? != node.before {
-                return Err(paused(
-                    "a native file is neither at its old nor its new bytes",
-                ));
+            // What somebody else made of a file before it was written stays; the entry it belongs
+            // to is reported as edited from now on.
+            let now = self.writer.digest_among(&managed, &node.path)?;
+            if now != node.before && now == node.after && !report.kept.contains(&node.path) {
+                let detail = "a native file is new although the apply has no receipt";
+                return Err(paused(detail)
+                    .details(serde_json::json!({ "detail": detail, "paths": [node.path] })));
             }
         }
         if ledger_now != sw.ledger.before {
             return Err(paused("the effective ledger is not at its old bytes"));
         }
-        if head != sw.from {
-            if let Some(from) = &sw.from {
-                self.staging
-                    .checkout(self.lock, &sw.worktree, from)
-                    .map_err(|_| paused("the worktree cannot return to the approved commit"))?;
-            }
+        if let Some(from) = &sw.from {
+            self.staging
+                .resume(self.lock, &sw.worktree, from, sw.to.as_deref())
+                .map_err(|e| {
+                    let detail = "the worktree cannot return to the approved commit";
+                    paused_by(detail, Some(&sw.worktree), &e)
+                })?;
         }
         self.writer
             .finish_switch(self.lock, &sw, SwitchOutcome::RolledBack, self.now)?;

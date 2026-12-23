@@ -8,8 +8,9 @@ use super::{
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const TRIO: [&str; 3] = ["codex", "codex/work", "codex/personal"];
@@ -183,17 +184,16 @@ fn a_checkout_that_cannot_follow() {
     assert!(text(&lab, ".claude-desk/CLAUDE.md").contains("Label every folder"));
 }
 
-/// Someone else writes into a file that is already in place, so it cannot go back: the answer
-/// says which file that is, and nothing else moves until it is dealt with.
-#[test]
-fn a_file_that_cannot_go_back_is_named() {
+/// The folded copy of `targets` has thirty more files, all at version one; version two waits.
+fn thirty(targets: &[&str]) -> Lab {
     let (lab, _) = folded();
-    install(&lab, &[(TARGET, "copy")]);
-    let parts: Vec<_> = (0..80)
-        .map(|n| format!("skills/fold/lib/{n:02}.md"))
-        .collect();
+    let copies: Vec<_> = targets.iter().map(|t| (*t, "copy")).collect();
+    install(&lab, &copies);
     let said = |text: &str| {
         versions(&lab, text);
+        let parts: Vec<_> = (0..30)
+            .map(|n| format!("skills/fold/lib/{n:02}.md"))
+            .collect();
         let files: Vec<_> = parts
             .iter()
             .map(|path| (path.as_str(), text.as_bytes(), false))
@@ -201,28 +201,51 @@ fn a_file_that_cannot_go_back_is_named() {
         lab.reviewed(&files);
     };
     said("one");
-    apply(&lab, TARGET);
+    for target in targets {
+        apply(&lab, target);
+    }
     said("two");
+    lab
+}
+
+/// Another program does `act` as soon as `call` has written `file`.
+fn once_written<T>(file: &Path, act: impl FnOnce() + Send, call: impl FnOnce() -> T) -> T {
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            while fs::read_to_string(file).unwrap_or_default() != "two" {
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            act();
+        });
+        let out = call();
+        done.store(true, Ordering::Relaxed);
+        out
+    })
+}
+
+/// Someone else writes into a file that is already in place, so it cannot go back: the answer
+/// says which file that is, and nothing else moves until it is dealt with.
+#[test]
+fn a_file_that_cannot_go_back_is_named() {
+    let lab = thirty(&[TARGET]);
     let was = tree(&lab);
     let file = lab.home.join(".claude-desk/skills/fold/SKILL.md");
     let scripts = lab.home.join(".claude-desk/skills/fold/scripts");
     let mode = |mode| fs::set_permissions(&scripts, fs::Permissions::from_mode(mode)).unwrap();
-    let later = lab.home.join(".claude-desk/skills/fold/lib/40.md");
+    let later = lab.home.join(".claude-desk/skills/fold/lib/15.md");
     let old = fs::read(&file).unwrap();
+    let params = json!({ "target": TARGET });
     mode(0o500);
-    let e = thread::scope(|s| {
-        s.spawn(|| {
-            let start = Instant::now();
-            // Half of the way there.
-            while fs::read_to_string(&later).unwrap() != "two" {
-                assert!(start.elapsed() < Duration::from_secs(120));
-                thread::sleep(Duration::from_millis(1));
-            }
-            fs::write(&file, "mine\n").unwrap();
-        });
-        let params = json!({ "target": TARGET });
-        lab.confirmed("local.apply", params).0.unwrap_err()
-    });
+    // Half of the way there.
+    let e = once_written(
+        &later,
+        || fs::write(&file, "mine\n").unwrap(),
+        || lab.confirmed("local.apply", params.clone()).0.unwrap_err(),
+    );
     mode(0o755);
     assert_eq!(e.code, "journal_pending", "{e} {:?}", e.details);
     let details = e.details.unwrap();
@@ -234,10 +257,140 @@ fn a_file_that_cannot_go_back_is_named() {
     assert!(details["rolled_back"].is_null());
     assert_eq!(fs::read(&file).unwrap(), b"mine\n");
     // Until then every change says the same.
-    let again = lab.confirmed("local.apply", json!({ "target": TARGET }));
+    let again = lab.confirmed("local.apply", params.clone());
     assert_eq!(again.0.unwrap_err().code, "journal_pending");
     fs::write(&file, &old).unwrap();
-    done(lab.confirmed("local.apply", json!({ "target": TARGET })));
+    done(lab.confirmed("local.apply", params));
     assert_ne!(tree(&lab), was);
     assert!(fs::read_to_string(&file).unwrap().contains("two"));
+}
+
+/// Someone else changes a file before its turn: it is theirs and stays, everything written before
+/// it goes back, and the answer names it. Nothing is left open.
+#[test]
+fn a_file_changed_before_its_turn_stays_and_the_rest_goes_back() {
+    let check = |lab: &Lab, copy: &str, call: &dyn Fn() -> Value| {
+        let copy = lab.home.join(copy);
+        let (first, late) = (copy.join("lib/00.md"), copy.join("lib/29.md"));
+        let mut was = tree(lab);
+        let e = once_written(&first, || fs::write(&late, "mine\n").unwrap(), call);
+        assert_eq!(e["code"], "external_change", "{e:#}");
+        assert_eq!(e["details"]["rolled_back"], true, "{e:#}");
+        let name = format!("~/{}", late.strip_prefix(&lab.home).unwrap().display());
+        assert_eq!(e["details"]["kept"], json!([name]), "{e:#}");
+        assert!(!e.to_string().contains(lab.home.to_str().unwrap()), "{e:#}");
+        let mut now = tree(lab);
+        assert_eq!(now.remove(&late).unwrap().1, b"mine\n");
+        was.remove(&late);
+        assert!(now == was);
+        lab.ok("local.status", json!({}));
+        fs::write(&late, "one").unwrap();
+    };
+    let lab = thirty(&[TARGET]);
+    let apply = || lab.confirmed("local.apply", json!({ "target": TARGET }));
+    check(&lab, ".claude-desk/skills/fold", &|| refused(apply()));
+    done(apply());
+
+    let lab = thirty(&TRIO);
+    round(&lab);
+    let accept = || decide(&lab, &fold("codex"), "accept");
+    check(&lab, ".agents/skills/fold", &|| refused(accept()));
+    done(accept());
+    assert_eq!(text(&lab, ".agents/skills/fold/lib/29.md"), "two");
+}
+
+/// Neither forwards nor back: every file that can go back does, the answer and `local.status`
+/// name the others, and the next round ends it as soon as they can be written again.
+#[test]
+fn files_that_cannot_go_back_are_named_until_they_can() {
+    let lab = thirty(&[TARGET]);
+    let copy = lab.home.join(".claude-desk/skills/fold");
+    let files = || {
+        let mut all = tree(&lab);
+        all.retain(|path, _| path.starts_with(&copy));
+        all
+    };
+    let was = files();
+    let mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(copy.join("lib"), mode).unwrap();
+    };
+    let e = once_written(
+        &copy.join("lib/15.md"),
+        || mode(0o500),
+        || refused(lab.confirmed("local.apply", json!({ "target": TARGET }))),
+    );
+    let named = |details: &Value| -> Vec<String> {
+        let paths = details["paths"].as_array().unwrap().iter();
+        paths.map(|p| p.as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(e["code"], "journal_pending", "{e:#}");
+    let stuck = named(&e["details"]);
+    assert!(stuck.len() > 15, "{stuck:?}");
+    for path in &stuck {
+        let file = lab.home.join(path.strip_prefix("~/").unwrap());
+        assert!(file.starts_with(copy.join("lib")), "{path}");
+        assert_eq!(fs::read(file).unwrap(), b"two", "{path}");
+    }
+    assert_eq!(e["details"]["stuck"][0]["code"], "io_error");
+    assert_eq!(e["details"]["cause"]["code"], "io_error");
+    assert!(e["details"]["rolled_back"].is_null());
+    let skill = fs::read_to_string(copy.join("SKILL.md")).unwrap();
+    assert!(skill.contains("one"), "the others are back");
+    let status = lab.fail("local.status", json!({}), "journal_pending");
+    let (mut open, mut stuck) = (named(&status.details.unwrap()), stuck);
+    open.sort();
+    stuck.sort();
+    assert_eq!(open, stuck);
+    lab.fail("sync.run", json!({}), "journal_pending");
+    mode(0o700);
+    // It is taken back before the round, for which the new version waits like any other.
+    round(&lab);
+    let changed: Vec<_> = files()
+        .into_iter()
+        .filter(|(p, n)| was.get(p) != Some(n))
+        .collect();
+    assert!(
+        changed.is_empty() && files().len() == was.len(),
+        "{changed:?}"
+    );
+    assert_eq!(lab.ok("local.status", json!({}))["held_back"], Value::Null);
+    done(decide(&lab, &fold(TARGET), "accept"));
+    assert_eq!(fs::read(copy.join("lib/29.md")).unwrap(), b"two");
+}
+
+/// The same for the library checkout: Git removed the old note and could not write either one.
+#[test]
+fn a_checkout_that_cannot_go_back_either() {
+    let lab = house();
+    apply(&lab, TARGET);
+    let was = tree(&lab);
+    let staging = lab.staging();
+    fs::create_dir_all(staging.join("info")).unwrap();
+    fs::write(
+        staging.join("info/attributes"),
+        "notes/house.md filter=other\n",
+    )
+    .unwrap();
+    let smudge = |command: &str| git(&staging, &["config", "filter.other.smudge", command]);
+    smudge("sh -c 'chmod 500 notes; cat'");
+    let body = note("House rules", "Label every folder.\n");
+    let (_, call) = lab.previewed(
+        "write",
+        json!({"kind": "note", "id": "house", "content": body}),
+    );
+    let e = lab.ok("library.write", call)["apply"]["error"].clone();
+    let file = lab.library().join("notes/house.md");
+    assert_eq!(e["code"], "journal_pending", "{e:#}");
+    assert_eq!(e["details"]["paths"], json!(["~/library/notes/house.md"]));
+    assert!(!file.exists());
+    lab.fail("local.status", json!({}), "journal_pending");
+    assert!(tree(&lab) == was, "the agents' files are back");
+    let notes = lab.library().join("notes");
+    fs::set_permissions(notes, fs::Permissions::from_mode(0o755)).unwrap();
+    smudge("cat");
+    round(&lab);
+    lab.ok("local.status", json!({}));
+    assert!(fs::read_to_string(&file).unwrap().contains("Label every"));
+    assert!(text(&lab, ".claude-desk/CLAUDE.md").contains("Label every folder"));
 }

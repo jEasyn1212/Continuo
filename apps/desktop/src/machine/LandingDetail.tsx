@@ -227,6 +227,18 @@ function AppliedReceipt({ done }: { done: Applied }) {
             : "本来就一致，没有写任何文件"}
       </strong>
       {done.recovery != null && <p>写入前，先处理好了上次中断的写入。</p>}
+      {!!done.kept?.length && (
+        <p>
+          这些文件那时被其他程序改过，留着没动：
+          {done.kept.map((path, i) => (
+            <span key={path}>
+              {i > 0 && "、"}
+              <PathText path={path} />
+            </span>
+          ))}
+          。
+        </p>
+      )}
       {done.writes > 0 && (
         <>
           <Files files={done.files.map(({ diff: _, ...file }) => file)} />

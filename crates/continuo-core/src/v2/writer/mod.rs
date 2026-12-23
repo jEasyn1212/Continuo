@@ -46,6 +46,9 @@ use std::{
 };
 use uuid::Uuid;
 
+/// What a simulated interruption says: unlike a write that failed, nothing runs after it.
+const INTERRUPTED: &str = "injected writer interruption";
+
 fn changed() -> crate::Error {
     Code::ExternalChange
         .err("a native node changed; preserve the current files and review the plan")
@@ -85,7 +88,7 @@ impl Writer {
 
     fn checkpoint(&self, phase: &str, step: &str) -> Result<()> {
         if self.fault.is_some_and(|inject| inject(phase, step)) {
-            return Err(Code::Io.err("injected writer interruption"));
+            return Err(Code::Io.err(INTERRUPTED));
         }
         Ok(())
     }
@@ -189,7 +192,7 @@ impl Writer {
         for i in execution_order(changes) {
             self.write_node(&j, i, None, &places)?;
         }
-        verify(changes, false)?;
+        verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
         self.finish(&j, true)?;
         Ok(Some(j.receipt))
@@ -376,13 +379,32 @@ impl Writer {
         Ok(self.journal()?.map_or_else(Vec::new, |j| self.places(&j).1))
     }
 
-    /// Classify every node first. A single unknown state freezes the whole batch.
+    /// The files an unfinished transaction has changed and not put back.
+    pub fn unfinished(&self) -> Result<Vec<PathBuf>> {
+        let Some(j) = self.journal()? else {
+            return Ok(Vec::new());
+        };
+        let managed = managed(&j.changes);
+        let back = |c: &&FileChange| {
+            nodes::read_among(&managed, &c.path).is_ok_and(|now| same(&now, &c.before))
+        };
+        Ok(j.changes
+            .effective()
+            .filter(|c| !back(c))
+            .map(|c| c.path.clone())
+            .collect())
+    }
+
+    /// Classify every node first. A single unknown state freezes the whole batch, unless it is in
+    /// a file this transaction has certainly not written: that one stays as it is and the others
+    /// go back. When some cannot, the rest still do, and the error (`journal_pending`) names them.
     pub fn recover(&self, lock: &TxLock) -> Result<RecoveryReport> {
         self.check_lock(lock)?;
         let Some(j) = self.journal()? else {
             return Ok(RecoveryReport {
                 journal: None,
                 action: Recovery::None,
+                kept: Vec::new(),
             });
         };
         // Files under a directory that is not the one written in say nothing about it.
@@ -391,6 +413,10 @@ impl Writer {
         let mut complete = true;
         // What is at each node that has to go back.
         let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();
+        // What somebody else made of a node, and the nodes not written yet: those at their old
+        // state, or with the new one still staged next to them.
+        let mut theirs: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();
+        let mut unwritten = BTreeSet::new();
         let mut temps = Vec::new();
         let managed = managed(&j.changes);
         for (i, c) in j.changes.changes.iter().enumerate() {
@@ -412,14 +438,24 @@ impl Writer {
                         undo.insert(i, current);
                     }
                 }
-                Ok(current) if same(&current, &c.before) => complete = false,
+                Ok(current) if same(&current, &c.before) => {
+                    complete = false;
+                    // A file below something else than its directory says nothing.
+                    if !nodes::detached(&managed, &c.path) {
+                        unwritten.insert(i);
+                    }
+                }
                 // Between the two halves of a swap: the old node is gone, the new one not there.
                 Ok(None) if c.swaps_kind() => {
                     complete = false;
                     undo.insert(i, None);
                 }
+                Ok(current) => {
+                    complete = false;
+                    theirs.insert(i, current);
+                }
                 Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
-                _ => {
+                Err(_) => {
                     paths.push(c.path.clone());
                     continue;
                 }
@@ -434,6 +470,9 @@ impl Writer {
                             || partial(&node, &c.before)
                             || partial(&node, &c.after) =>
                     {
+                        if same(&node, &c.after) {
+                            unwritten.insert(i);
+                        }
                         temps.push((tmp, node))
                     }
                     Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
@@ -441,19 +480,40 @@ impl Writer {
                 }
             }
         }
-        if !complete {
-            let mut removing = BTreeSet::new();
-            for &i in undo.keys() {
-                let c = &j.changes.changes[i];
-                if c.before.is_none() {
-                    removing.insert(c.path.as_path());
-                }
+        let order = execution_order(&j.changes);
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for (i, current) in &theirs {
+            let c = &j.changes.changes[*i];
+            if not_written(c, current, *i, &order, &undo, &unwritten) {
+                kept.push(c.path.clone());
+            } else {
+                paths.push(c.path.clone());
             }
+        }
+        if !complete {
+            let mut removing: BTreeSet<&Path> = undo
+                .keys()
+                .map(|&i| &j.changes.changes[i])
+                .filter(|c| c.before.is_none())
+                .map(|c| c.path.as_path())
+                .collect();
             removing.extend(temps.iter().map(|(path, _)| path.as_path()));
-            for (&i, current) in &undo {
-                let c = &j.changes.changes[i];
-                if is_dir(current) && !is_dir(&c.before) && !others(&c.path, &removing)?.is_empty()
-                {
+            // The deepest first: a directory that stays keeps the one it is in.
+            for i in order.iter().rev() {
+                let c = &j.changes.changes[*i];
+                if !undo.get(i).is_some_and(is_dir) || is_dir(&c.before) {
+                    continue;
+                }
+                let left = others(&c.path, &removing)?;
+                if left.is_empty() {
+                    continue;
+                }
+                // A new directory that somebody else's file is in stays with it.
+                if c.before.is_none() && left.iter().all(|path| kept.contains(path)) {
+                    undo.remove(i);
+                    removing.remove(c.path.as_path());
+                    kept.push(c.path.clone());
+                } else {
                     paths.push(c.path.clone());
                 }
             }
@@ -463,6 +523,7 @@ impl Writer {
             return Ok(RecoveryReport {
                 journal,
                 action: Recovery::Blocked { paths },
+                kept: Vec::new(),
             });
         }
         self.checkpoint("recover", "verified")?;
@@ -475,10 +536,26 @@ impl Writer {
                 receipt: j.receipt.id.clone(),
             }
         } else {
-            for i in execution_order(&j.changes).into_iter().rev() {
-                if let Some(current) = undo.get(&i) {
-                    self.write_node(&j, i, Some(current), &places)?;
+            // One that cannot go back does not keep the others from it.
+            let mut stuck = Vec::new();
+            for i in order.into_iter().rev() {
+                let Some(current) = undo.get(&i) else {
+                    continue;
+                };
+                match self.write_node(&j, i, Some(current), &places) {
+                    Err(e) if e.message == INTERRUPTED => return Err(e),
+                    Err(e) => {
+                        stuck.push((j.changes.changes[i].path.clone(), e));
+                        // What is at the paths below a moved directory is not what was written.
+                        if !self.places(&j).1.is_empty() {
+                            break;
+                        }
+                    }
+                    Ok(()) => {}
                 }
+            }
+            if !stuck.is_empty() {
+                return Err(not_back(&j.receipt.id, &stuck));
             }
             Recovery::RolledBack
         };
@@ -488,9 +565,13 @@ impl Writer {
                 nodes::sync_parent(&c.path)?;
             }
         }
-        verify(&j.changes, !complete)?;
+        verify(&j.changes, !complete, &kept)?;
         self.finish(&j, complete)?;
-        Ok(RecoveryReport { journal, action })
+        Ok(RecoveryReport {
+            journal,
+            action,
+            kept,
+        })
     }
 
     /// One stored receipt. An untrusted ID is never used as a path.
@@ -565,15 +646,55 @@ fn check_directory(c: &FileChange) -> Result<()> {
     }
 }
 
-fn verify(changes: &Changeset, before: bool) -> Result<()> {
+/// Every node but those in `kept` is at its old (`before`) or new state.
+fn verify(changes: &Changeset, before: bool, kept: &[PathBuf]) -> Result<()> {
     let managed = managed(changes);
     for c in &changes.changes {
         let expected = if before { &c.before } else { &c.after };
-        if !same(&nodes::read_among(&managed, &c.path)?, expected) {
-            return Err(changed());
+        if !kept.contains(&c.path) && !same(&nodes::read_among(&managed, &c.path)?, expected) {
+            return Err(changed().details(serde_json::json!({ "paths": [c.path] })));
         }
     }
     Ok(())
+}
+
+/// Whether node `i`, which holds `current` and neither of its two states, is one the transaction
+/// left alone. Nodes are written in `order`, so everything from an `unwritten` one on is; and what
+/// was to be removed is there. Any other node may have been written and changed since: it is not,
+/// nor is a directory or what one took the place of.
+fn not_written(
+    c: &FileChange,
+    current: &Option<NodeState>,
+    i: usize,
+    order: &[usize],
+    undo: &BTreeMap<usize, Option<NodeState>>,
+    unwritten: &BTreeSet<usize>,
+) -> bool {
+    let Some(at) = order.iter().position(|o| *o == i) else {
+        // It was not to be written at all.
+        return is_dir(current) == is_dir(&c.before);
+    };
+    let from = order
+        .iter()
+        .rposition(|o| undo.contains_key(o))
+        .map_or(0, |w| w + 1);
+    from <= at
+        && !c.swaps_kind()
+        && !is_dir(current)
+        && !is_dir(&c.before)
+        && (c.after.is_none() || order[from..=at].iter().any(|o| unwritten.contains(o)))
+}
+
+/// What could not be put back. The journal stays, so the next recovery tries again.
+fn not_back(journal: &str, stuck: &[(PathBuf, crate::Error)]) -> crate::Error {
+    let paths: Vec<_> = stuck.iter().map(|(path, _)| path).collect();
+    let why: Vec<_> = stuck
+        .iter()
+        .map(|(path, e)| serde_json::json!({"path": path, "code": e.code, "reason": e.message}))
+        .collect();
+    Code::JournalPending
+        .err("a write stopped halfway and some of its files could not be put back")
+        .details(serde_json::json!({ "journal": journal, "paths": paths, "stuck": why }))
 }
 
 /// What directory `path` holds besides the nodes in `removing`.

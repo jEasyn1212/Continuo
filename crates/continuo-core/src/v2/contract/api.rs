@@ -184,6 +184,9 @@ pub struct Apply {
     /// What startup recovery did before applying, if a journal was pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Recovery>,
+    /// What that recovery left as somebody else changed it, as `~/…`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 /// `local.rollback`

@@ -216,6 +216,13 @@ fn check_lock(paths: &LocalPaths, guard: &PathGuard, lock: &TxLock) -> Result<()
     Ok(())
 }
 
+/// The files an error of the writer says it is stuck on.
+fn named(err: &crate::Error) -> Vec<PathBuf> {
+    let paths = err.details.as_ref().and_then(|d| d["paths"].as_array());
+    let texts = paths.into_iter().flatten().filter_map(|p| p.as_str());
+    texts.map(PathBuf::from).collect()
+}
+
 fn redact_effects(effects: &Effects) -> Effects {
     Effects(
         effects
@@ -738,7 +745,7 @@ impl Takeover<'_> {
             Err(err) => {
                 return mark_incomplete(
                     format!("writer recovery failed: {}", err.message),
-                    Vec::new(),
+                    named(&err),
                 );
             }
         }
@@ -776,18 +783,16 @@ impl Takeover<'_> {
                 }
             }
             // Restore active worktree back to `from` commit if it had advanced.
-            let current_head = self.staging.worktree_head(&pending_sw.worktree)?;
-            if current_head != pending_sw.from {
-                if let Some(from) = &pending_sw.from {
-                    if let Err(err) = self.staging.checkout(lock, &pending_sw.worktree, from) {
-                        return mark_incomplete(
-                            format!(
-                                "worktree failed to return to pre-takeover commit: {}",
-                                err.message
-                            ),
-                            vec![pending_sw.worktree.clone()],
-                        );
-                    }
+            if let Some(from) = &pending_sw.from {
+                let to = pending_sw.to.as_deref();
+                if let Err(err) = self.staging.resume(lock, &pending_sw.worktree, from, to) {
+                    return mark_incomplete(
+                        format!(
+                            "worktree failed to return to pre-takeover commit: {}",
+                            err.message
+                        ),
+                        vec![pending_sw.worktree.clone()],
+                    );
                 }
             }
         }
@@ -918,13 +923,8 @@ impl Takeover<'_> {
                         // Native transaction succeeded before crash: finish checkout & verify,
                         // or roll back cleanly if checkout/verification fails.
                         let checkout_ok = if let Some(to) = &sw.to {
-                            if self.staging.worktree_head(&sw.worktree)?.as_deref()
-                                != Some(to.as_str())
-                            {
-                                self.staging.checkout(lock, &sw.worktree, to).is_ok()
-                            } else {
-                                true
-                            }
+                            let from = sw.from.as_deref();
+                            self.staging.resume(lock, &sw.worktree, to, from).is_ok()
                         } else {
                             true
                         };
