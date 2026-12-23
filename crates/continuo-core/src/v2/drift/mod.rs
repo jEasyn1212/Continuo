@@ -11,10 +11,13 @@ mod tests;
 use super::{
     adapter::{
         host::{AdapterHost, AdapterStatus, HostView},
-        planner::retire::{by_hand, removal},
-        transforms,
+        planner::retire::{by_hand, package, removal},
+        transforms::{self, swap::whole},
     },
-    contract::{api::FileSummary, *},
+    contract::{
+        api::{FileSummary, KeptPackage},
+        *,
+    },
     diff::{Differ, Shown, SourceDiff},
     effective::held::read_node,
     git::publish::Staging,
@@ -290,6 +293,58 @@ impl Drift<'_> {
         Ok(rows)
     }
 
+    /// Skills `target` no longer has whose folder will stay as a whole, because something in it
+    /// is not as Continuo wrote it. In `reviews` (one target's) the rest of these folders then
+    /// stays too.
+    pub fn kept_packages(&self, target: &str, reviews: &mut [Review]) -> Result<Vec<KeptPackage>> {
+        let leaves = |r: &Review| {
+            r.status == Status::Remove && r.region.locator.is_none() && r.current.is_some()
+        };
+        if !reviews.iter().any(leaves) {
+            return Ok(Vec::new());
+        }
+        let (instance, _) = self.target(target)?;
+        let scope = self.host.scope(instance)?;
+        let view = HostView::open(&scope.write, &scope.fields)?;
+        let owned = self.writer.ownership()?;
+        let mut out = Vec::new();
+        for r in reviews.iter().filter(|r| leaves(r)) {
+            let Some(f) = whole(&owned, &r.region.path) else {
+                continue;
+            };
+            // Another landing that still has the skill keeps it anyway.
+            if self.alone(&f.readers, &r.region) {
+                let targets = f.readers.clone();
+                out.extend(package(
+                    &view.materializer(),
+                    &owned,
+                    &r.region.path,
+                    targets,
+                )?);
+            }
+        }
+        for r in reviews.iter_mut().filter(|r| leaves(r)) {
+            if out.iter().any(|p| r.region.path.starts_with(&p.path)) {
+                r.status = Status::Kept;
+            }
+        }
+        Ok(out)
+    }
+
+    /// No other of `readers` renders this region any more.
+    fn alone(&self, readers: &[String], region: &Region) -> bool {
+        let mut others = readers.iter().filter(|id| *id != &region.target);
+        others.all(|id| {
+            self.target(id).is_ok_and(|(i, t)| {
+                self.host.render(i, t).is_ok_and(|r| {
+                    !r.plan.blocked()
+                        && skills::operation(&r.plan, t, region, self.lock.guard())
+                            .is_ok_and(|op| op.is_none())
+                })
+            })
+        })
+    }
+
     fn impacts(
         &self,
         region: &Region,
@@ -527,17 +582,7 @@ impl Drift<'_> {
         row.status = Status::Edited;
         change.fragments[0].readers.clone_from(&fragment.readers);
         // Another landing that still renders it decides from its own side.
-        let mut others = fragment.readers.iter().filter(|id| *id != &region.target);
-        let alone = others.all(|id| {
-            self.target(id).is_ok_and(|(i, t)| {
-                self.host.render(i, t).is_ok_and(|r| {
-                    !r.plan.blocked()
-                        && skills::operation(&r.plan, t, region, self.lock.guard())
-                            .is_ok_and(|op| op.is_none())
-                })
-            })
-        });
-        if alone {
+        if self.alone(&fragment.readers, region) {
             if removes {
                 row.actions.push(Action::Restore);
             }

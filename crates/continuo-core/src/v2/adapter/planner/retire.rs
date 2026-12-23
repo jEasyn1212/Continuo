@@ -6,7 +6,9 @@
 //! * the writer recorded the region for that target (anything else is not Continuo's);
 //! * every landing that may read it was rendered, and none of them renders it any more. A
 //!   landing that cannot be rendered now keeps what it was recorded as reading;
-//! * the bytes still are what was recorded. A region edited by hand stays for the person.
+//! * the bytes still are what was recorded. A region edited by hand stays for the person, and
+//!   the folder of a skill goes as a whole or not at all: one file in it that is not as
+//!   Continuo wrote it keeps all of it.
 //!
 //! The callers add when a region may go at all: with an entry that moves (a round, a
 //! decision), or with a plan the person confirms (`local.apply`).
@@ -15,10 +17,10 @@ use crate::{
     v2::{
         adapter::transforms::{self, marked, swap},
         contract::{
-            view, Changeset, Code, FieldRule, FileChange, FileOp, Fragment, NodeState, Ownership,
-            PathScope, Plan, Receipt, ResolvedSkill, SkillInstall,
+            api::{KeptPackage, KeptReason},
+            view, Changeset, Code, EntryKind, FieldRule, FileChange, FileOp, Fragment, NodeState,
+            Ownership, PathScope, Plan, Receipt, ResolvedSkill, SkillInstall,
         },
-        secrets::sealed,
     },
     Result,
 };
@@ -183,8 +185,12 @@ pub struct Retired {
     pub removed: Vec<Region>,
     /// No longer rendered, but not what Continuo wrote: left as they are, still recorded.
     pub edited: Vec<Region>,
-    /// Folders left behind because they hold files Continuo did not write.
-    pub kept: Vec<PathBuf>,
+    /// Skills that stay as a whole, because something in their folder is not as Continuo
+    /// wrote it.
+    pub kept: Vec<KeptPackage>,
+    /// Folders a skill in use no longer has, left behind because they hold files Continuo did
+    /// not write.
+    pub folders: Vec<PathBuf>,
     /// Keys the file does not let go without rewriting what is around them: the file stays as
     /// it is, and the person takes them out.
     pub by_hand: Vec<Region>,
@@ -193,18 +199,79 @@ pub struct Retired {
 impl Retired {
     /// What stays although nothing uses it, and what the person can do about it.
     pub fn stays(&self) -> Vec<String> {
-        self.by_hand
-            .iter()
-            .map(|(path, at)| {
-                let at = at.as_deref().unwrap_or_default();
-                format!(
-                    "{} 的写法没法只拿掉 {at} 而不改动旁边的内容，所以文件保持原样，这个连接还在。请打开文件手工删掉 {} 这一项",
-                    path.display(),
-                    key(at),
-                )
-            })
-            .collect()
+        let by_hand = self.by_hand.iter().map(|(path, at)| {
+            let at = at.as_deref().unwrap_or_default();
+            format!(
+                "{} 的写法没法只拿掉 {at} 而不改动旁边的内容，所以文件保持原样，这个连接还在。请打开文件手工删掉 {} 这一项",
+                path.display(),
+                key(at),
+            )
+        });
+        self.kept.iter().map(stays_whole).chain(by_hand).collect()
     }
+
+    /// `path` is in a skill's folder that stays as it is.
+    pub fn keeps(&self, path: &Path) -> bool {
+        self.kept.iter().any(|p| path.starts_with(&p.path))
+    }
+}
+
+fn stays_whole(package: &KeptPackage) -> String {
+    let named = |reason: KeptReason| {
+        let files = package.files.iter().filter(|f| f.reason == reason);
+        files
+            .map(|f| f.path.strip_prefix(&package.path).unwrap_or(&f.path))
+            .map(|f| f.display().to_string())
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let mut why = Vec::new();
+    let foreign = named(KeptReason::Foreign);
+    if !foreign.is_empty() {
+        why.push(format!(
+            "里面有不是 Continuo 写的 {foreign}，要一起移除就先把它们移走"
+        ));
+    }
+    let edited = named(KeptReason::Edited);
+    if !edited.is_empty() {
+        why.push(format!(
+            "里面的 {edited} 被手改过，先用 local.reclaim 决定怎么处理"
+        ));
+    }
+    format!(
+        "{} 整个留下，技能 {} 还在：{}",
+        package.path.display(),
+        package.entry,
+        why.join("；")
+    )
+}
+
+/// The skill's folder `path`, when something in it keeps it here. `path` is a directory
+/// Continuo made, and not one inside another.
+pub fn package(
+    view: &MaterializeView<'_>,
+    owned: &Ownership,
+    path: &Path,
+    targets: Vec<String>,
+) -> Result<Option<KeptPackage>> {
+    let inside = |p: &Path| p.parent().and_then(|p| swap::whole(owned, p)).is_some();
+    let Some(record) = swap::whole(owned, path).filter(|_| !inside(path)) else {
+        return Ok(None);
+    };
+    let Some(skill) = record.sources.iter().find(|s| s.kind == EntryKind::Skill) else {
+        return Ok(None);
+    };
+    match view.node(path)? {
+        Some(node) if node.is_dir() && swap::intact(owned, path, &node) => {}
+        _ => return Ok(None),
+    }
+    let files = swap::strangers(view, path, owned)?;
+    Ok((!files.is_empty()).then(|| KeptPackage {
+        path: path.to_path_buf(),
+        entry: skill.id.clone(),
+        targets,
+        files,
+    }))
 }
 
 /// The name a structured locator ends with.
@@ -264,6 +331,28 @@ pub fn retire<'a>(
         readers: f.readers.clone(),
         sha256: None,
     };
+    // Who stays on a region when some of its readers leave; `None` when none does.
+    let using = |path: &Path, f: &Fragment| -> Option<BTreeSet<String>> {
+        let (leaving, staying): (Vec<_>, Vec<_>) =
+            f.readers.iter().cloned().partition(|r| leaves(r, path, f));
+        if leaving.is_empty() {
+            return None;
+        }
+        let mut using = users.of(path, &f.locator);
+        using.extend(staying.into_iter().filter(|r| users.lands(r)));
+        Some(using)
+    };
+    for path in owned.keys().filter(|p| view::allowed(write, p)) {
+        let written = changes.changes.iter().any(|c| &c.path == path);
+        let Some(f) = swap::whole(owned, path).filter(|_| !written) else {
+            continue;
+        };
+        if using(path, f).is_some_and(|u| u.is_empty()) {
+            let targets = f.readers.iter().filter(|r| leaves(r, path, f));
+            let targets = targets.cloned().collect();
+            out.kept.extend(package(&view, owned, path, targets)?);
+        }
+    }
     for (path, recorded) in owned {
         let at = changes.changes.iter().position(|c| &c.path == path);
         if at.is_some_and(|i| {
@@ -287,14 +376,10 @@ pub fn retire<'a>(
             if change.fragments.iter().any(|c| c.locator == f.locator) {
                 continue;
             }
-            let (leaving, staying): (Vec<_>, Vec<_>) =
-                f.readers.iter().cloned().partition(|r| leaves(r, path, f));
-            if leaving.is_empty() {
+            let Some(using) = using(path, f) else {
                 change.fragments.push(f.clone());
                 continue;
-            }
-            let mut using = users.of(path, &f.locator);
-            using.extend(staying.into_iter().filter(|r| users.lands(r)));
+            };
             let op =
                 removal(path, f.locator.as_deref(), fields).filter(|_| view::allowed(write, path));
             let Some(op) = op else {
@@ -316,20 +401,18 @@ pub fn retire<'a>(
                 continue;
             }
             let current = transforms::fragment_sha256(&op, change.before.as_ref())?;
-            // A whole node is checked like one a swap replaces. Only wider permissions on it are
-            // no edit of the person's (`sealed`).
+            // A whole node is checked like one a swap replaces.
             let intact = match (&f.locator, &change.before) {
                 (_, None) => true,
-                (None, Some(node)) => {
-                    swap::owns(owned, path, node)
-                        || f.sha256
-                            .as_deref()
-                            .is_some_and(|sha| sealed::widened(node, sha))
-                }
+                (None, Some(node)) => swap::intact(owned, path, node),
                 (Some(_), Some(_)) => current.is_none() || current == f.sha256,
             };
             if !intact {
                 out.edited.push((path.clone(), f.locator.clone()));
+                change.fragments.push(f.clone());
+                continue;
+            }
+            if f.locator.is_none() && out.keeps(path) {
                 change.fragments.push(f.clone());
                 continue;
             }
@@ -383,7 +466,7 @@ pub fn retire<'a>(
             out.removed.push((path.clone(), None));
             None
         } else {
-            out.kept.push(path.clone());
+            out.folders.push(path.clone());
             before.clone()
         };
         changes.changes.push(FileChange {

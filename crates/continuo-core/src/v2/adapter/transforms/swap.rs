@@ -9,7 +9,11 @@
 use crate::{
     v2::{
         adapter::host::MaterializeView,
-        contract::{Changeset, FileChange, Fragment, NodeState, Ownership},
+        contract::{
+            api::{KeptFile, KeptReason},
+            Changeset, FileChange, Fragment, NodeState, Ownership,
+        },
+        secrets::sealed,
     },
     Result,
 };
@@ -25,6 +29,53 @@ pub fn owns(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
             .iter()
             .any(|f| f.locator.is_none() && f.sha256.as_ref() == Some(&node.sha256()))
     })
+}
+
+/// The whole node Continuo recorded at `path`, if it still has one there.
+pub fn whole<'a>(owned: &'a Ownership, path: &Path) -> Option<&'a Fragment> {
+    let recorded = owned.get(path)?;
+    recorded
+        .iter()
+        .find(|f| f.locator.is_none() && f.sha256.is_some())
+}
+
+/// [`owns`], also when another program gave other users permissions on it: that is no edit of
+/// the person's (`sealed`).
+pub fn intact(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
+    owns(owned, path, node)
+        || whole(owned, path)
+            .and_then(|f| f.sha256.as_deref())
+            .is_some_and(|sha| sealed::widened(node, sha))
+}
+
+/// What stands below `dir` that is not as Continuo wrote it. A folder it did not write is
+/// named without what it holds.
+pub fn strangers(
+    view: &MaterializeView<'_>,
+    dir: &Path,
+    owned: &Ownership,
+) -> Result<Vec<KeptFile>> {
+    let mut out = Vec::new();
+    for name in view.list(dir)? {
+        let path = dir.join(name);
+        // A special file, or one the view refuses to read, is not ours either.
+        match view.node(&path) {
+            Ok(Some(node)) if intact(owned, &path, &node) => {
+                if node.is_dir() {
+                    out.extend(strangers(view, &path, owned)?);
+                }
+            }
+            Ok(None) => {}
+            _ => {
+                let reason = match whole(owned, &path) {
+                    Some(_) => KeptReason::Edited,
+                    None => KeptReason::Foreign,
+                };
+                out.push(KeptFile { path, reason });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Complete every swap in `changes` that this machine may make, and return the nodes that stand

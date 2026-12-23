@@ -10,7 +10,8 @@ use crate::{
             planner::retire::{retire, Region, Users},
         },
         contract::{
-            paths::physical_path, view, Changeset, Code, Instance, Ownership, Plan, ResolvedSkill,
+            api::KeptPackage, paths::physical_path, view, Changeset, Code, Instance, Ownership,
+            Plan, ResolvedSkill,
         },
         effective::Ledger,
         layout::single::{self, Expansion, Fate, Retire, Selection},
@@ -102,6 +103,8 @@ pub(super) fn applying(
 /// What becomes of the files of landings that leave, and the changes that carry it out.
 pub(super) struct Fates {
     pub retire: Vec<Retire>,
+    /// Skills that stay as a whole.
+    pub kept: Vec<KeptPackage>,
     pub changes: Changeset,
 }
 
@@ -205,7 +208,8 @@ pub(super) fn fates(
                 Fate::DropReader
             } else if retired.edited.contains(&region)
                 || retired.by_hand.contains(&region)
-                || retired.kept.contains(path)
+                || retired.keeps(path)
+                || retired.folders.contains(path)
                 || going.iter().any(|r| stuck.contains(r))
                 || !view::allowed(&write, path)
             {
@@ -219,6 +223,7 @@ pub(super) fn fates(
     }
     Ok(Fates {
         retire: out,
+        kept: retired.kept,
         changes,
     })
 }

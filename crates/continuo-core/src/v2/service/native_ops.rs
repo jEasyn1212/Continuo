@@ -450,13 +450,13 @@ fn retired_steps(retired: &Retired) -> Vec<String> {
             path.display()
         )
     });
-    let kept = retired.kept.iter().map(|path| {
+    let folders = retired.folders.iter().map(|path| {
         format!(
             "{} 里还有不是 Continuo 写的文件，目录会留下",
             path.display()
         )
     });
-    edited.chain(kept).chain(retired.stays()).collect()
+    edited.chain(folders).chain(retired.stays()).collect()
 }
 
 /// The native side of one render: the adapter's plan, what it changes over the current bytes,
@@ -743,6 +743,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         degradations: plan.degradations,
         budget: plan.budget,
         manual_steps,
+        kept_packages: retired.kept.clone(),
         files: Differ::new(env.home(), confidential).files(&changes, &owned),
     };
     Ok(NativePlan {

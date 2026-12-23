@@ -436,11 +436,10 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     );
     let plan = lab.ok("local.plan", json!({"target": "hermes"}));
     let gone = changed(&lab, &plan, "remove");
-    assert!(
-        gone.contains(".hermes/skills/fold/scripts/run.sh"),
-        "{plan}"
-    );
-    assert!(!gone.contains(".hermes/skills/fold/SKILL.md"), "{plan}");
+    assert!(!gone.iter().any(|p| p.contains("fold")), "{plan}");
+    assert!(gone.contains(".hermes/skills/desk/SKILL.md"), "{plan}");
+    let fold = kept_whole(&lab, "fold", "hermes", &[("SKILL.md", "edited")]);
+    assert_eq!(plan["kept_packages"], json!([fold]), "{plan}");
     let steps = plan["manual_steps"].to_string();
     assert!(
         steps.contains("被手改过") && steps.contains("local.reclaim"),
@@ -451,14 +450,15 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
         .unwrap()
         .ends_with("My own line.\n"));
     assert_eq!(fs::read_to_string(&config).unwrap(), mine);
-    assert!(!exists(&lab, ".hermes/skills/fold/scripts"));
+    assert!(exists(&lab, ".hermes/skills/fold/scripts/run.sh"));
     assert_eq!(with_status(&lab, "hermes", "edited"), edited);
     assert_eq!(
         lab.ok("local.apply", json!({"target": "hermes"}))["writes"],
         0
     );
 
-    // The person decides: the copy goes, the connection stays as their own.
+    // The person decides: their file goes and the rest of the copy after it, the connection
+    // stays as their own.
     let reclaim = |path: &str, locator: Option<&str>, action: &str| {
         let mut p = json!({"target": "hermes", "path": path, "action": action});
         if let Some(at) = locator {
@@ -482,6 +482,139 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), mine);
     assert_eq!(with_status(&lab, "hermes", "edited"), set(&[]));
+    assert_eq!(with_status(&lab, "hermes", "kept"), set(&[]));
+    apply(&lab, "hermes");
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    lab.sentinel_intact();
+}
+
+/// What a preview says about the folder of `skill` that stays in Hermes as a whole.
+fn kept_whole(lab: &Lab, skill: &str, target: &str, files: &[(&str, &str)]) -> Value {
+    let root = lab.home.canonicalize().unwrap().join(ROOTS[2]).join(skill);
+    let files: Vec<Value> = files
+        .iter()
+        .map(|(file, reason)| json!({"path": root.join(file), "reason": reason}))
+        .collect();
+    json!({"path": root, "entry": skill, "targets": [target], "files": files})
+}
+
+/// The folder of a skill goes as a whole or not at all. With a file, a folder or a link of the
+/// person's in it, or a file they changed, every node stays as it is, whichever way the skill
+/// leaves, and everything that describes the removal names what keeps it. Once the person moved
+/// those files away the whole folder goes.
+#[test]
+fn a_skill_folder_with_something_of_the_person_in_it_stays_whole() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    let root = lab.home.join(".hermes/skills/fold");
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    fs::create_dir_all(root.join("scripts/drafts/old")).unwrap();
+    fs::write(root.join("scripts/drafts/old/a.md"), "mine\n").unwrap();
+    std::os::unix::fs::symlink("user.txt", root.join("latest")).unwrap();
+    let foreign = [
+        ("latest", "foreign"),
+        ("scripts/drafts", "foreign"),
+        ("user.txt", "foreign"),
+    ];
+    let fold = json!([kept_whole(&lab, "fold", "hermes", &foreign)]);
+    let packed = || -> Files {
+        let all = natives(&lab);
+        all.into_iter()
+            .filter(|(p, _)| p.starts_with(&root))
+            .collect()
+    };
+    let before = packed();
+    let nodes = set(&[
+        ".hermes/skills/fold",
+        ".hermes/skills/fold/SKILL.md",
+        ".hermes/skills/fold/scripts",
+        ".hermes/skills/fold/scripts/run.sh",
+    ]);
+    let kept = |target: &str| {
+        let status = lab.ok("local.status", json!({}));
+        let rows = status["targets"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["target"] == target).unwrap();
+        row["kept_packages"].clone()
+    };
+    let told = |lines: &Value| {
+        let lines = lines.as_array().unwrap();
+        lines.iter().any(|l| {
+            let l = l.as_str().unwrap();
+            ["整个留下", "latest", "scripts/drafts", "user.txt"]
+                .iter()
+                .all(|w| l.contains(w))
+        })
+    };
+    assert_eq!(kept("hermes"), json!([]), "in use, nothing is kept back");
+
+    // With the landing: every region of the folder stays in the preview, also what is as
+    // Continuo wrote it.
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    assert_eq!(preview["kept_packages"], fold, "{preview}");
+    let rows = preview["retire"].as_array().unwrap();
+    let inside: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["path"].as_str().unwrap().contains("/.hermes/skills/fold"))
+        .collect();
+    assert_eq!(inside.len(), nodes.len(), "{preview}");
+    assert!(inside.iter().all(|r| r["fate"] == "keep"), "{preview}");
+
+    // With the entry, through a plan.
+    uses(&lab, "mcp = [\"crane\"]\n");
+    assert_eq!(kept("hermes"), fold);
+    assert_eq!(kept("codex"), json!([]));
+    assert_eq!(with_status(&lab, "hermes", "kept"), nodes);
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    assert_eq!(plan["kept_packages"], fold, "{plan}");
+    assert!(told(&plan["manual_steps"]), "{plan}");
+    let gone = changed(&lab, &plan, "remove");
+    assert_eq!(gone, set(&[".hermes/skills/desk/SKILL.md"]), "{plan}");
+
+    // Through a sync: the entry says so while it waits, and so does the confirmation.
+    let arrived = round(&lab);
+    let of = |rows: &Value, id: &str| {
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().find(|h| h["item"] == *id);
+        row.unwrap()["kept_packages"].clone()
+    };
+    let listed = lab.ok("sync.held", json!({}));
+    assert_eq!(of(&listed["held"], "hermes:skill:fold"), fold);
+    assert_eq!(of(&listed["held"], "codex:skill:fold"), json!([]));
+    assert_eq!(of(&listed["held"], "hermes:on_demand:desk"), json!([]));
+    let answered: Vec<&Value> = arrived["apply"]["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["kept_packages"] == fold)
+        .collect();
+    assert_eq!(answered.len(), 1, "{arrived}");
+    let params = json!({"item": "hermes:skill:fold", "decision": "accept"});
+    let (result, shown) = lab.confirmed("sync.decide", params);
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(told(&json!(shown[0].summary)), "{:?}", shown[0].summary);
+    assert_eq!(packed(), before, "nothing in it moved");
+    assert_eq!(kept("hermes"), fold);
+
+    // Without them the whole folder goes.
+    accept_all(&lab);
+    uses(&lab, "");
+    for path in ["user.txt", "latest"] {
+        fs::remove_file(root.join(path)).unwrap();
+    }
+    let drafts = [("scripts/drafts", "foreign")];
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    let left = json!([kept_whole(&lab, "fold", "hermes", &drafts)]);
+    assert_eq!(plan["kept_packages"], left, "{plan}");
+    fs::rename(root.join("scripts/drafts"), lab.home.join("drafts")).unwrap();
+    assert_eq!(with_status(&lab, "hermes", "kept"), set(&[]));
+    apply(&lab, "hermes");
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    assert!(exists(&lab, "drafts/old/a.md"));
     lab.sentinel_intact();
 }
 
@@ -503,7 +636,7 @@ const ARRANGED: [(&str, &str, &str, &str); 3] = [
     (
         ".hermes/config.yaml",
         "# mine\nmodel:   fictional\nmcp_servers: { mine: { command: 'my-own' }",
-        ", crane: {command: paper-crane, args: [\"--quiet\"]}",
+        ", crane: {command: paper-crane, args: [\"--quiet\"], enabled: true}",
         " } # belongs to me\ndisplay: {compact:   true}\n",
     ),
 ];
@@ -535,11 +668,11 @@ fn a_connection_leaves_a_hand_arranged_file_as_it_was() {
 fn a_connection_that_cannot_be_taken_out_alone_is_left_to_the_person() {
     let lab = furnished();
     let config = lab.home.join(".hermes/config.yaml");
-    let crane = "? crane : {command: paper-crane, args: [--quiet]}, ";
+    let crane = "? crane : {command: paper-crane, args: [--quiet], enabled: true}, ";
     let text = format!("mcp_servers: {{{crane}mine: {{command:   'q'}}}} # mine\n");
     fs::write(&config, &text).unwrap();
     let region = ".hermes/config.yaml/mcp_servers/crane";
-    assert!(with_status(&lab, "hermes", "clean").contains(region));
+    assert_eq!(status(&lab, "hermes")[region]["status"], "clean");
     layouts(
         &lab,
         "desk",
