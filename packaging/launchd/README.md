@@ -1,8 +1,9 @@
 # Optional launchd job
 
 `dev.continuo.sync.plist.template` runs `continuo sync --background` at load and then every
-5 minutes. It is optional: the App already fetches when it starts and every 5 minutes, and
-it debounces local saves for about 30 seconds.
+5 minutes. It is optional: while it is open, the App already does the same when it starts and
+every 5 minutes, once the person has read what is applied without asking. Installing this job
+is the person's own decision, so the job does not wait for that.
 
 - The job is a background caller. It fetches, merges, and applies plain text automatically
   under `auto_apply = "text"`. Everything else stays frozen until someone confirms it in the

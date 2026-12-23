@@ -2129,3 +2129,23 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 有连接用到密钥的 agent 没答上来的那一轮，其他 agent 里用到密钥的连接改动也会先冻结为「待配置」，下一轮恢复。
 
 **用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 的单测。
+
+### 12.28 App 自己的后台检查（`checking.rs`）
+
+只有 App 有；网页版和 CLI 不自己跑，定时跑用 launchd 模板。规则见 `docs/sync.md`「本机设置和节奏」。没有新操作，也没有改 `sync.run`。
+
+**什么时候跑**
+
+- 节奏用核心已有的 `sync::cadence::Cadence`：打开时一次，每轮结束后 5 分钟再来一次，失败后逐次拉长到最多 60 分钟。同一时间只有一个线程在跑，不会叠起来。
+- 每次先读 `sync.status`，`remote_configured` 是 `true` 并且 `disclosure` 是 `null` 才跑。没有库、没连远端、说明没看过，都不跑，也不算失败，5 分钟后再看一次。
+- 跑的就是 `sync.run`，身份是 `Caller::background`：没有确认者，不等锁，联网最多 30 秒。`busy`、`syncing` 算「这次不合适」，不算失败。源冲突（`details.source`）照常 5 分钟再取。
+- 人在 App 里 `sync.acknowledge` 成功后立刻跑一轮；`sync.run` 成功后重新计 5 分钟，并清掉之前的失败。
+
+**界面怎么知道**
+
+| 名字 | 说明 |
+|---|---|
+| 窗口事件 `continuo:checked` | 真的跑过一轮之后发出，不带数据。收到后重新读 `sync.status` 和下面这个命令 |
+| Tauri 命令 `last_check` | 最近一轮的结果：`null`（打开后还没跑过）或 `{at, error}`。`at` 是 1970 年起的秒数；`error` 是 `null` 或 `{code, message, details}`，内容和 `sync.run` 的错误一样，已经过滤 |
+
+后台失败不弹框，也不写进本机状态，关掉 App 就没有了；库里等人处理的事（冲突、冻结、汇总、通知）照旧在 `sync.status` 里。
