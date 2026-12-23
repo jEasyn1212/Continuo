@@ -241,7 +241,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
     "⚠要先设置 desk",
-    "–已退回，先不自动写",
+    "–已退回接管",
     "?状态看不懂",
     "✎本机改过",
     "❄冻结中",
@@ -909,8 +909,12 @@ test("What was given back says so, and is applied or taken over again from there
 test("Reverting asks about each changed file; none is kept unless chosen", async () => {
   const changed = [`${HOME}/.claude/CLAUDE.md`, `${HOME}/.hermes/SOUL.md`];
   status.takeover = ACTIVE;
-  answers["local.takeover_revert_preview"] = ({ keep }) =>
-    ok(revert(changed, keep as string[]));
+  const link = `${HOME}/.claude/skills/x`;
+  answers["local.takeover_revert_preview"] = ({ keep }) => {
+    const plan = revert(changed, keep as string[]);
+    const restore_paths = [...plan.restore_paths, link];
+    return ok({ ...plan, restore_paths, fixed_links: [link] });
+  };
   answers["local.takeover_revert"] = () => needs("local.takeover_revert");
   confirmed = () =>
     ok({
@@ -932,6 +936,11 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   // Only what Continuo stopped is started again; the rest was never stopped.
   expect(preview.textContent).toContain("会重新启用：定时同步");
   expect(preview.textContent).toContain("me sync 要你自己运行");
+  // A link that will point at a fixed copy is not also listed as put back.
+  within(preview).getByRole("heading", {
+    name: "会改为指向一份固定副本的链接",
+  });
+  expect(preview.textContent!.split(".claude/skills/x")).toHaveLength(2);
   const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
   expect(go()).toBeNull();
 

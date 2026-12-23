@@ -342,6 +342,10 @@ function Revert({
   const byHand = data?.legacy_entries_manual ?? [];
   // Besides the chosen files: directories that something else has put files into.
   const stays = data?.kept.filter((path) => !kept.includes(path)) ?? [];
+  // A link that will point at a fixed copy is listed there, not as put back.
+  const restored =
+    data?.restore_paths.filter((path) => !data.fixed_links?.includes(path)) ??
+    [];
   return (
     <section className="plan" aria-label="整批退回预览">
       {seen.length > 0 && (
@@ -385,11 +389,15 @@ function Revert({
       )}
       {data && (
         <>
-          <h3>会恢复成接管前的文件</h3>
-          <Files
-            files={data.restore_paths.map((path) => ({ path }))}
-            empty="没有文件要恢复。"
-          />
+          {(restored.length > 0 || !data.fixed_links?.length) && (
+            <>
+              <h3>会恢复成接管前的文件</h3>
+              <Files
+                files={restored.map((path) => ({ path }))}
+                empty="没有文件要恢复。"
+              />
+            </>
+          )}
           {data.already_restored.length > 0 && (
             <Fold
               title={`${data.already_restored.length} 个已经是接管前的样子，不用再写`}

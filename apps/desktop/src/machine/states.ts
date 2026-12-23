@@ -109,7 +109,7 @@ const PAUSED: State = {
 const GIVEN_BACK: State = {
   rank: 8,
   mark: "–",
-  text: "已退回，先不自动写",
+  text: "已退回接管",
   about:
     "你退回了这里的接管，所以 Continuo 先不自动写它，知识库照常同步。要恢复，可以重新应用，或者重新接管。",
 };

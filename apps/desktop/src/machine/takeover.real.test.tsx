@@ -87,9 +87,7 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     expect(page()).not.toContain("会重新启用");
     // Nothing is written there by itself; from each landing there are two ways back.
     await screen.findByRole("button", { name: "预览重新接管" }, LONG);
-    expect(
-      await screen.findAllByText("已退回，先不自动写", {}, LONG),
-    ).toHaveLength(3);
+    expect(await screen.findAllByText("已退回接管", {}, LONG)).toHaveLength(3);
     await click(/^Hermes/);
     const hermes = await region("Hermes");
     await click("重新应用到这个 agent", hermes);
@@ -99,7 +97,7 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     await answer("去确认");
     await says(/^已写入 1 个文件/);
     await waitFor(
-      () => expect(screen.getAllByText("已退回，先不自动写")).toHaveLength(2),
+      () => expect(screen.getAllByText("已退回接管")).toHaveLength(2),
       LONG,
     );
     same(lab, { [CLAUDE]: original[CLAUDE], [CODEX]: original[CODEX] });
