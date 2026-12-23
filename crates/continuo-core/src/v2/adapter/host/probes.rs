@@ -85,6 +85,7 @@ impl Probes {
     fn run(&self, agent: &str, guard: &PathGuard) -> Option<Answer> {
         let programs = self.programs(guard.home());
         match agent {
+            "claude-code" => Some(version_probe::claude(guard, &programs, self.patience)),
             "hermes" => Some(version_probe::hermes(guard, &programs, self.patience)),
             "codex" => Some(version_probe::codex(guard, &programs, self.patience)),
             _ => None,
