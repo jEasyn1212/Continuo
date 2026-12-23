@@ -1,100 +1,128 @@
+import { useState } from "react";
 import {
   call,
   ErrorNotice,
-  NotYet,
   Page,
-  Panel,
   Reload,
-  SaveStates,
-  saveStates,
+  Tabs,
   useAgents,
   useConnection,
   useLoad,
   useShell,
   type LocalStatus,
-  type SyncStatus,
 } from "../common";
+import { Devices } from "./Devices";
+import {
+  patient,
+  readHeld,
+  type DeviceList,
+  type SecretList,
+  type Status,
+} from "./model";
+import { Overview, type TabId } from "./Overview";
+import { Records } from "./Records";
+import { Waiting } from "./Waiting";
+import "./sync.css";
 
-const time = (seconds: number | null) =>
-  seconds
-    ? new Date(seconds * 1000).toLocaleString("zh-CN", {
-        dateStyle: "medium",
-        timeStyle: "short",
-      })
-    : "还没有过";
-
-/** 同步. D2a shows the four states and the counts; running a sync and deciding are D2d. */
+/**
+ * 同步: what is where, running a sync, and everything that waits for the person. Each tab stays
+ * mounted, so a half-made choice or the result of the last step survives looking elsewhere.
+ */
 export function SyncPage() {
   const { sync, syncError, refresh, refreshing } = useShell();
+  const status: Status | null = sync;
   const { layout } = useAgents();
   const { can } = useConnection();
+  const [tab, setTab] = useState<TabId>("overview");
   const local = useLoad(
     layout && can("local.status") === "ready"
       ? `${layout.id}@${sync?.head}`
       : null,
-    () => call<LocalStatus>("local.status"),
+    () => patient(() => call<LocalStatus>("local.status")),
   );
+  const held = useLoad(can("sync.held") === "ready" ? "held" : null, readHeld);
+  const devices = useLoad(
+    can("device.list") === "ready" ? "devices" : null,
+    () => patient(() => call<DeviceList>("device.list")),
+  );
+  const secrets = useLoad("secrets", () =>
+    patient(() => call<SecretList>("secret.list")),
+  );
+  const reread = () => {
+    refresh();
+    for (const part of [local, held, devices, secrets]) part.reload();
+  };
+
+  const waiting = status
+    ? status.conflicts.length +
+      (held.data?.held.length ?? status.held.length) +
+      (status.summary ? 1 : 0)
+    : 0;
+  const keys =
+    (devices.data?.review ? 1 : 0) + (devices.data?.pending?.length ?? 0);
+  const count = (label: string, n: number) => (n ? `${label} (${n})` : label);
+  const shared = {
+    held: held.data,
+    error: held.error,
+    loading: held.loading,
+    reread,
+  };
+  const panels: [TabId, React.ReactNode][] = status
+    ? [
+        [
+          "overview",
+          <Overview
+            status={status}
+            local={local.data}
+            held={held.data}
+            devices={devices.data}
+            openTab={setTab}
+            reread={reread}
+          />,
+        ],
+        ["waiting", <Waiting status={status} {...shared} />],
+        ["records", <Records status={status} {...shared} />],
+        [
+          "devices",
+          <Devices devices={devices} secrets={secrets} reread={reread} />,
+        ],
+      ]
+    : [];
   return (
     <Page
       title="同步"
       help="改动先存在本机，再推到你自己的私有 Git 仓库，别的电脑从那里取。"
       actions={
         <Reload
-          loading={refreshing || local.loading}
-          onClick={() => {
-            refresh();
-            local.reload();
-          }}
+          loading={
+            refreshing || local.loading || held.loading || devices.loading
+          }
+          onClick={reread}
+        />
+      }
+      tabs={
+        <Tabs
+          label="同步的内容"
+          value={tab}
+          onChange={setTab}
+          items={[
+            { value: "overview", label: "概览" },
+            { value: "waiting", label: count("等你处理", waiting) },
+            {
+              value: "records",
+              label: count("记录", status?.notices.length ?? 0),
+            },
+            { value: "devices", label: count("设备与密钥", keys) },
+          ]}
         />
       }
     >
       {!!syncError && <ErrorNotice error={syncError} />}
-      {sync && (
-        <>
-          <SaveStates states={saveStates(sync, local.data)} />
-          <Panel title="现在的情况">
-            <Facts sync={sync} />
-            <NotYet>
-              立即同步、逐项决定等确认的改动、解决冲突、撤回自动应用，以及设备和密钥。
-            </NotYet>
-          </Panel>
-        </>
-      )}
-    </Page>
-  );
-}
-
-function Facts({ sync }: { sync: SyncStatus }) {
-  const facts: [string, string, boolean?][] = [
-    ["上次取回私有仓的改动", time(sync.fetched_at)],
-    [
-      "还没推送",
-      sync.unpushed
-        ? `${sync.unpushed} 次提交，最早是 ${time(sync.oldest)}`
-        : "没有",
-    ],
-    ["等你确认", `${sync.held.length} 项`, sync.held.length > 0],
-    ["两边都改了", `${sync.conflicts.length} 项`, sync.conflicts.length > 0],
-    ["本机撤回后保持不变", `${sync.pins.length} 项`],
-    ["自动应用后还没看", `${sync.notices.length} 次`],
-  ];
-  if (sync.summary)
-    facts.push([
-      "离线期间的改动",
-      `${sync.summary.entries.length} 项等你先看一遍`,
-      true,
-    ]);
-  if (sync.paused) facts.push(["自动应用", "已暂停", true]);
-  if (sync.failure)
-    facts.push(["最近的应用", `连续失败 ${sync.failure.count} 次`, true]);
-  return (
-    <dl className="facts">
-      {facts.map(([name, value, warn]) => (
-        <div key={name}>
-          <dt>{name}</dt>
-          <dd className={warn ? "warn-text" : undefined}>{value}</dd>
+      {panels.map(([id, content]) => (
+        <div key={id} className="sync-tab" role="tabpanel" hidden={id !== tab}>
+          {content}
         </div>
       ))}
-    </dl>
+    </Page>
   );
 }

@@ -152,8 +152,20 @@ test.each(["confirmation_stale", "plan_changed"])(
   },
 );
 
+test.each(["version", "expected"])(
+  "What the person looked at is also named by `%s`: a refusal before any dialog goes back too",
+  async (key) => {
+    params = { layout: "travel", [key]: "c0" };
+    invoke.mockResolvedValueOnce(no("plan_changed"));
+    await click("切换");
+    await click("重新预览");
+    expect(await outcome).toEqual({ status: "stale" });
+    expect(commands()).toEqual(["api_call"]);
+  },
+);
+
 test("Two confirmations in a row are both shown", async () => {
-  // The second step of `repo.join` has no code of its own.
+  // An answer without a code still gets one, from its binding.
   invoke
     .mockResolvedValueOnce(needs())
     .mockResolvedValueOnce(

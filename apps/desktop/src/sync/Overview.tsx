@@ -1,0 +1,842 @@
+import { useState, type FormEvent } from "react";
+import {
+  call,
+  ErrorNotice,
+  NotYet,
+  Panel,
+  SaveStates,
+  saveStates,
+  ServiceError,
+  useShell,
+  type LocalStatus,
+} from "../common";
+import { Can, Outcome, useChange, type Change } from "./change";
+import {
+  duration,
+  entryName,
+  findingsOf,
+  patient,
+  ruleText,
+  time,
+  visible,
+  type DeviceList,
+  type Finding,
+  type HeldList,
+  type RepairAction,
+  type RunReport,
+  type Status,
+} from "./model";
+import { runText } from "./runText";
+
+export type TabId = "overview" | "waiting" | "records" | "devices";
+
+export function Overview({
+  status,
+  local,
+  held,
+  devices,
+  openTab,
+  reread,
+}: {
+  status: Status;
+  local?: LocalStatus;
+  held?: HeldList;
+  devices?: DeviceList;
+  openTab: (tab: TabId) => void;
+  reread: () => void;
+}) {
+  const sync = useChange(reread);
+  const [report, setReport] = useState<RunReport | null>(null);
+  const failure = sync.result?.kind === "failed" ? sync.result.error : null;
+  // Only an answer of the service says there is no remote; not having pushed yet does not.
+  const noRemote =
+    status.remote_configured === false ||
+    (status.remote_configured === undefined &&
+      report !== null &&
+      report.remote === null);
+
+  const start = async () => {
+    setReport(null);
+    const outcome = await sync.change(async () => {
+      const outcome = await sync.run<RunReport>("sync.run");
+      return outcome.status === "failed"
+        ? { ...outcome, error: await located(outcome.error) }
+        : outcome;
+    }, runText);
+    if (outcome?.status === "done") setReport(outcome.data);
+  };
+  const check = () => {
+    setReport(null);
+    // Reads only, but it ends the same ways a sync does.
+    return sync.change(
+      () =>
+        call("sync.check").then(
+          (data) => ({ status: "done" as const, data }),
+          (error: unknown) => ({ status: "failed" as const, error }),
+        ),
+      "检查通过，没有不该进仓库的内容。",
+    );
+  };
+
+  return (
+    <>
+      <SaveStates states={saveStates(status, local)} />
+      <Todos
+        status={status}
+        held={held}
+        devices={devices}
+        openTab={openTab}
+        failure={failure}
+      />
+      <Panel title="备份到私有仓">
+        <Facts status={status} noRemote={noRemote} />
+        <Can method="sync.run" />
+        <div className="actions">
+          <Can method="sync.check" quiet>
+            <button
+              type="button"
+              disabled={sync.busy}
+              onClick={() => void check()}
+            >
+              只检查，不推送
+            </button>
+          </Can>
+          <Can method="sync.run" quiet>
+            <button
+              type="button"
+              className="primary"
+              disabled={sync.busy}
+              onClick={() => void start()}
+            >
+              {sync.busy ? "处理中…" : "立即同步"}
+            </button>
+          </Can>
+        </div>
+        <Outcome
+          of={sync}
+          explain={(error) => <Stopped error={error} openTab={openTab} />}
+        />
+        {report && <After report={report} openTab={openTab} />}
+        <Remote status={status} noRemote={noRemote} reread={reread} />
+      </Panel>
+      <Disclosure
+        lines={status.disclosure ?? report?.apply.disclosure}
+        settled={status.disclosure === null}
+        reread={() => {
+          setReport(null);
+          reread();
+        }}
+      />
+      <Repair
+        status={status}
+        failure={failure}
+        reread={() => {
+          sync.clear();
+          reread();
+        }}
+      />
+    </>
+  );
+}
+
+/**
+ * While merging, the service only says that something was refused, because names in a fetched
+ * history may themselves hold secrets. The check of this machine's own content names the files.
+ */
+async function located(error: unknown): Promise<unknown> {
+  if (
+    !(error instanceof ServiceError) ||
+    error.code !== "scan_rejected" ||
+    error.details.reason ||
+    findingsOf(error).length
+  )
+    return error;
+  try {
+    await patient(() => call("sync.check"));
+  } catch (found) {
+    return findingsOf(found).length ? found : error;
+  }
+  return new ServiceError(
+    error.code,
+    error.message,
+    { from: "remote" },
+    error.method,
+  );
+}
+
+/** What a finished round left to do: pushing and applying succeed or fail separately. */
+function After({
+  report: { apply, takeover },
+  openTab,
+}: {
+  report: RunReport;
+  openTab: (tab: TabId) => void;
+}) {
+  const { openPage } = useShell();
+  return (
+    <>
+      {apply.error && (
+        <>
+          <p className="warn-text">
+            写入本机的 agent 时停下了，这和有没有推到私有仓是两回事：
+          </p>
+          <ErrorNotice
+            error={
+              new ServiceError(
+                apply.error.code,
+                apply.error.message,
+                (apply.error.details ?? {}) as Record<string, unknown>,
+              )
+            }
+          />
+        </>
+      )}
+      {!!apply.held?.length && (
+        <Todo
+          text={`${apply.held.length} 项改动没有自动应用，等你确认`}
+          action="去看看"
+          onClick={() => openTab("waiting")}
+        />
+      )}
+      {(!!takeover?.alerts?.length || !!takeover?.error) && (
+        <Todo
+          text={
+            takeover.error
+              ? "没能检查旧的配置工具有没有又写回文件"
+              : "旧的配置工具又写回了文件，相关的落点已经暂停自动写入"
+          }
+          action="去本机应用"
+          onClick={() => openPage("machine")}
+        />
+      )}
+    </>
+  );
+}
+
+function Todo({
+  text,
+  action,
+  onClick,
+}: {
+  text: string;
+  action: string;
+  onClick: () => void;
+}) {
+  return (
+    <div className="sync-todo">
+      <span>{text}</span>
+      <button type="button" onClick={onClick}>
+        {action}
+      </button>
+    </div>
+  );
+}
+
+/** Everything that waits for the person, each with the place where it is handled. */
+function Todos({
+  status,
+  held,
+  devices,
+  openTab,
+  failure,
+}: {
+  status: Status;
+  held?: HeldList;
+  devices?: DeviceList;
+  openTab: (tab: TabId) => void;
+  failure: unknown;
+}) {
+  const { openPage } = useShell();
+  const waiting = held?.held.length ?? status.held.length;
+  const rows: [text: string, action: string, go: () => void][] = [];
+  if (status.conflicts.length)
+    rows.push([
+      `${status.conflicts.length} 项两边都改了，选完才能继续同步`,
+      "去选",
+      () => openTab("waiting"),
+    ]);
+  if (status.summary)
+    rows.push([
+      `离线了 ${duration(status.summary.offline)}，积下 ${status.summary.entries.length} 项改动要先看一遍`,
+      "去看汇总",
+      () => openTab("waiting"),
+    ]);
+  if (waiting)
+    rows.push([
+      `${waiting} 项改动等你确认，本机还在用原来的版本`,
+      "去确认",
+      () => openTab("waiting"),
+    ]);
+  if (devices?.review)
+    rows.push([
+      "能解开密钥的设备名单变了，核对之前密钥不会更新",
+      "去核对",
+      () => openTab("devices"),
+    ]);
+  if (devices?.pending?.length)
+    rows.push([
+      `${devices.pending.length} 台新设备申请加入`,
+      "去核对",
+      () => openTab("devices"),
+    ]);
+  if (status.notices.length)
+    rows.push([
+      `自动应用了 ${status.notices.length} 次改动，你还没看过`,
+      "去看记录",
+      () => openTab("records"),
+    ]);
+  if (status.failure && !failure)
+    rows.push([
+      `写入本机连续失败了 ${status.failure.count} 次`,
+      "去本机应用",
+      () => openPage("machine"),
+    ]);
+  if (!rows.length && !status.external_changes) return null;
+  return (
+    <Panel title="等你处理">
+      {rows.map(([text, action, go]) => (
+        <Todo key={text} text={text} action={action} onClick={go} />
+      ))}
+      {status.external_changes > 0 && (
+        <div>
+          <p>
+            知识库文件夹里有 {status.external_changes}{" "}
+            处改动不是从这里保存的，不会一起备份。
+          </p>
+          {status.external_paths ? (
+            <ul className="sync-paths">
+              {status.external_paths.map((path) => (
+                <li key={path}>
+                  <code>{visible(path)}</code>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted">是哪些文件，这一版还看不到。</p>
+          )}
+          <p className="muted">不想要的话，在原来的编辑器里改回去就行。</p>
+          <NotYet>在这里逐项看过，再把它们存进知识库。</NotYet>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+function Facts({ status, noRemote }: { status: Status; noRemote: boolean }) {
+  const backup = noRemote
+    ? "还没有备份：内容只在这台电脑上"
+    : status.remote === null
+      ? "还没有成功推送过"
+      : status.unpushed
+        ? "有一部分还没推上去"
+        : "已经推到私有仓";
+  const facts: [string, string, boolean?][] = [
+    ["备份", backup, noRemote || status.remote === null || !!status.unpushed],
+  ];
+  if (status.unpushed)
+    facts.push([
+      "最早没推送的改动",
+      status.oldest
+        ? `${time(status.oldest)}，已经积压 ${duration(Math.max(0, Date.now() / 1000 - status.oldest))}`
+        : "时间读不出来",
+    ]);
+  facts.push(["上次取回私有仓的改动", time(status.fetched_at)]);
+  if (status.paused) facts.push(["自动应用", "已暂停", true]);
+  return (
+    <dl className="facts">
+      {facts.map(([name, value, warn]) => (
+        <div key={name}>
+          <dt>{name}</dt>
+          <dd className={warn ? "warn-text" : undefined}>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function Remote({
+  status,
+  noRemote,
+  reread,
+}: {
+  status: Status;
+  noRemote: boolean;
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  const [remote, setRemote] = useState("");
+  const [open, setOpen] = useState(false);
+  const known = status.remote !== null || status.remote_configured === true;
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const outcome = await change.change(
+      () => change.run("repo.remote", { remote: remote.trim() }),
+      "私有仓设置好了。点「立即同步」，成功后才算有备份。",
+    );
+    if (outcome?.status === "done") {
+      setRemote("");
+      setOpen(false);
+    }
+  };
+  return (
+    <>
+      {noRemote || open ? (
+        <Can method="repo.remote">
+          <form className="inset" onSubmit={(event) => void submit(event)}>
+            <label>
+              私有仓地址
+              <input
+                value={remote}
+                placeholder="git@github.com:名字/仓库.git"
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(event) => setRemote(event.target.value)}
+              />
+            </label>
+            <p className="muted">
+              先在 GitHub
+              上建一个空的私有仓库。除了密钥，内容都是明文存放，所以一定要设成私有。
+              {known && "换掉地址后，别的电脑也要跟着换。"}
+            </p>
+            <div className="actions">
+              {open && !noRemote && (
+                <button type="button" onClick={() => setOpen(false)}>
+                  取消
+                </button>
+              )}
+              <button
+                className="primary"
+                disabled={!remote.trim() || change.busy}
+              >
+                核对这个地址
+              </button>
+            </div>
+          </form>
+        </Can>
+      ) : (
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => setOpen(true)}
+        >
+          {known ? "更换私有仓…" : "填写私有仓地址…"}
+        </button>
+      )}
+      <Outcome of={change} />
+    </>
+  );
+}
+
+function Disclosure({
+  lines,
+  settled,
+  reread,
+}: {
+  lines?: string[] | null;
+  settled: boolean;
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  if (!lines?.length || settled)
+    return change.result ? <Outcome of={change} /> : null;
+  return (
+    <Panel title="自动应用是怎么回事">
+      <ul className="sync-lines">
+        {lines.map((line) => (
+          <li key={line}>{line}</li>
+        ))}
+      </ul>
+      <Can method="sync.acknowledge">
+        <div className="actions">
+          <button
+            type="button"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () => change.run("sync.acknowledge", { kind: "disclosure" }),
+                "记下了，不会再提醒。",
+              )
+            }
+          >
+            知道了
+          </button>
+        </div>
+      </Can>
+      <Outcome of={change} />
+    </Panel>
+  );
+}
+
+/** Why a check or a sync stopped: which entry, and what to do about it. */
+function Stopped({
+  error,
+  openTab,
+}: {
+  error: unknown;
+  openTab: (tab: TabId) => void;
+}) {
+  const details = error instanceof ServiceError ? error.details : {};
+  const code = error instanceof ServiceError ? error.code : "";
+  const findings = findingsOf(error);
+  if (findings.length)
+    return (
+      <div className="notice error" role="alert">
+        <strong>有内容不该进仓库，已经拦下，没有推送</strong>
+        <Findings findings={findings} />
+        <p>处理完后，点「只检查，不推送」再看一次。</p>
+      </div>
+    );
+  if (code === "scan_rejected" && details.from === "remote")
+    return (
+      <div className="notice error" role="alert">
+        <strong>从私有仓取回来的内容没有通过检查，没有合进来</strong>
+        <p>
+          这台电脑上的内容没有问题，问题在别的电脑推上去的改动里。到最近推送过的那台电脑上打开这个页面，点「只检查，不推送」，看是哪个文件。
+        </p>
+      </div>
+    );
+  const drafts = Array.isArray(details.drafts)
+    ? (details.drafts as string[])
+    : [];
+  if (drafts.length)
+    return (
+      <div className="notice error" role="alert">
+        <strong>你在知识库文件夹里没存好的改动，和取回来的内容撞上了</strong>
+        <ul>
+          {drafts.map((draft) => (
+            <li key={draft}>
+              <EntryText entry={draft} />
+            </li>
+          ))}
+        </ul>
+        <p>先把你的改动另存一份，在原来的编辑器里改回去，同步完再改一次。</p>
+      </div>
+    );
+  if (Array.isArray(details.conflicts) && details.conflicts.length)
+    return (
+      <div className="notice error" role="alert">
+        <strong>
+          有 {details.conflicts.length} 项两边都改了，同步先停在这里
+        </strong>
+        <p>
+          这次取回的改动还没有合进来，也没有推送。逐项选好留哪一边就能继续。
+        </p>
+        <button type="button" onClick={() => openTab("waiting")}>
+          去选
+        </button>
+      </div>
+    );
+  if (
+    details.reason === "recipient_confirmation" ||
+    details.reason === "not_recipient"
+  )
+    return (
+      <div className="notice error" role="alert">
+        <strong>
+          {details.reason === "not_recipient"
+            ? "这台电脑还不能解开密钥，同步先停下"
+            : "能解开密钥的设备名单变了，要你先核对"}
+        </strong>
+        <p>
+          本机的改动都还在。
+          {details.reason === "not_recipient" ? "加入" : "核对"}
+          之后再同步一次就行。
+        </p>
+        <button type="button" onClick={() => openTab("devices")}>
+          去「设备与密钥」
+        </button>
+      </div>
+    );
+  return (
+    <>
+      <ErrorNotice error={error} />
+      {code === "push_rejected" && (
+        <p className="muted">
+          本机的改动都还在。再同步一次还是这样的话，可能是私有仓的历史被人改写或换掉了，先去
+          GitHub 上确认，不要强行推送。
+        </p>
+      )}
+      {code === "git_failed" && (
+        <p className="muted">没有推送上去，本机的改动都还在。</p>
+      )}
+    </>
+  );
+}
+
+/** The entry a file of the library belongs to: `skills/x/SKILL.md` → `skills/x`. */
+const entryOf = (path: string) => {
+  const [layer, name] = path.split("/");
+  return name ? `${layer}/${name.replace(/\.(md|toml)(\.age)?$/, "")}` : path;
+};
+function EntryText({ entry }: { entry: string }) {
+  const { name, layer } = entryName(entry);
+  return (
+    <>
+      {layer && <span className="muted">{layer} </span>}
+      <strong>{name}</strong>
+    </>
+  );
+}
+function Findings({ findings }: { findings: Finding[] }) {
+  return (
+    <ul className="sync-findings">
+      {findings.map(({ path, rule, commit }, index) => {
+        const [what, fix] = ruleText(rule);
+        const message = path === "(commit message)";
+        return (
+          <li key={index}>
+            <p>
+              {message ? (
+                <strong>一次提交的说明文字</strong>
+              ) : (
+                <EntryText entry={entryOf(path)} />
+              )}
+              ：{what}。
+            </p>
+            {!message && <code>{visible(path)}</code>}
+            <p>
+              {commit
+                ? "它已经存进还没推送的历史里，光改文件不够，要用下面的「从私有仓重建」。"
+                : fix}
+            </p>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+const REPAIRS: Record<
+  RepairAction,
+  { title: string; what: string; button: string; done: string }
+> = {
+  review_main: {
+    title: "有改动不是 Continuo 存的",
+    what: "本机的知识库里有提交来路不明，可能是你直接用 Git 改过。继续的话，会先检查这些内容，通过后当成正常改动收下。",
+    button: "检查并收下",
+    done: "收下了。再点一次「立即同步」。",
+  },
+  resume_import: {
+    title: "上次导入没有做完",
+    what: "内容已经存进知识库，但本机这边没有收尾，所以同步先停着。用同样的选项再导入一次，就会接着做完。导入时说对不上，就先点「核对那次导入」，它会退回到能接着做的状态。",
+    button: "核对那次导入",
+    done: "核对好了。现在用同样的选项再导入一次，就会接着做完。",
+  },
+  normalize_paths: {
+    title: "有文件名在别的系统上会对不上",
+    what: "文件名里的字有两种存法，换台电脑可能认不出来。继续的话，会把它们改成统一的存法，并在本机留一份备份；内容不变。",
+    button: "统一文件名",
+    done: "文件名改好了。再点一次「立即同步」。",
+  },
+  abandon: { title: "", what: "", button: "", done: "" },
+};
+
+/** Which repair the service asks for; from its status, or from why the last sync stopped. */
+function repairOf(status: Status, failure: unknown): RepairAction | null {
+  if (status.repair) return status.repair.action;
+  if (!(failure instanceof ServiceError)) return null;
+  const { code, details } = failure;
+  if (details.next === "sync.repair")
+    return details.action === "normalize_paths"
+      ? "normalize_paths"
+      : "review_main";
+  // An import that was committed and not finished names its commit and nothing else.
+  return code === "blocked" && Object.keys(details).join() === "commit"
+    ? "resume_import"
+    : null;
+}
+
+/** Shown only while the service reports something to repair. */
+function Repair({
+  status,
+  failure,
+  reread,
+}: {
+  status: Status;
+  failure: unknown;
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  const { openEntry } = useShell();
+  const action = repairOf(status, failure);
+  const stuck = findingsOf(failure).filter((finding) => finding.commit);
+  const backups = status.path_backups ?? [];
+  if (!action && !stuck.length && !backups.length)
+    return change.result ? <Outcome of={change} /> : null;
+  const repair = action && action !== "abandon" ? REPAIRS[action] : null;
+  return (
+    <Panel title="需要修复">
+      <Outcome of={change} />
+      {action && (
+        <Can method="sync.repair">
+          <div className="inset">
+            {repair && (
+              <>
+                <h3>{repair.title}</h3>
+                <p>{repair.what}</p>
+              </>
+            )}
+            {action !== "normalize_paths" && (
+              <p>
+                {repair ? "不想要这些内容，可以放弃" : "可以放弃这些内容"}
+                ：它们会移到本机的隔离区，不再使用也不推送；已经推到私有仓的内容不受影响。
+              </p>
+            )}
+            <div className="actions">
+              {action !== "normalize_paths" && (
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={change.busy}
+                  onClick={() =>
+                    void change.change(
+                      () => change.run("sync.repair", { action: "abandon" }),
+                      "已经放弃，那些内容留在本机的隔离区。",
+                    )
+                  }
+                >
+                  放弃这些内容
+                </button>
+              )}
+              {action === "resume_import" && (
+                <button type="button" onClick={() => openEntry("import")}>
+                  再导入一次
+                </button>
+              )}
+              {repair && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={change.busy}
+                  onClick={() =>
+                    void change.change(
+                      () => change.run("sync.repair", { action }),
+                      repair.done,
+                    )
+                  }
+                >
+                  {repair.button}
+                </button>
+              )}
+            </div>
+          </div>
+        </Can>
+      )}
+      {stuck.length > 0 && (
+        <Rebuild
+          // Other files, other choices.
+          key={stuck.map((finding) => finding.path).join("\n")}
+          status={status}
+          stuck={stuck}
+          change={change}
+        />
+      )}
+      {backups.length > 0 && (
+        <Can method="sync.remove_path_backup">
+          <h3>统一文件名时留下的备份</h3>
+          <p className="muted">确认内容都在之后就可以删掉，只删这份备份。</p>
+          <ul className="rows">
+            {backups.map((backup) => (
+              <li key={backup.commit}>
+                <span>
+                  <code>{visible(backup.name)}</code>
+                </span>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={change.busy}
+                  onClick={() =>
+                    void change.change(
+                      () =>
+                        change.run("sync.remove_path_backup", {
+                          commit: backup.commit,
+                        }),
+                      "备份删掉了。",
+                    )
+                  }
+                >
+                  删除备份
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Can>
+      )}
+    </Panel>
+  );
+}
+
+function Rebuild({
+  status,
+  stuck,
+  change,
+}: {
+  status: Status;
+  stuck: Finding[];
+  change: Change;
+}) {
+  const [text, setText] = useState("");
+  const paths = [
+    ...new Set(
+      text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
+    ),
+  ];
+  if (status.remote === null)
+    return (
+      <div className="inset">
+        <h3>没推送的历史里有不该进仓库的内容</h3>
+        <p>
+          还没有成功推送过，所以没有干净的版本可以用来重建，这一版还不能自动处理。内容都还在这台电脑上，也没有推送出去。
+        </p>
+      </div>
+    );
+  return (
+    <Can method="sync.rebuild">
+      <div className="inset">
+        <h3>从私有仓重建</h3>
+        <p>
+          本机的知识库会回到私有仓里最后一个干净的版本。还没推送的{" "}
+          {status.unpushed}{" "}
+          次提交会移到本机的隔离区，不会删除，也不会推送。之后再同步一次，没带回来的文件就会从知识库文件夹里消失。
+        </p>
+        <label>
+          要带回来的文件，每行一个
+          <textarea
+            rows={3}
+            spellCheck={false}
+            value={text}
+            placeholder="notes/例子.md"
+            onChange={(event) => setText(event.target.value)}
+          />
+        </label>
+        <p className="muted">
+          {paths.length
+            ? `会带回 ${paths.length} 个文件，其他没推送的改动都不带回来。`
+            : "不填就一个都不带回来。"}
+          带回的是最后一次保存进知识库的版本。这些文件出过问题，里面还有不该进的内容就不要带：
+          {[...new Set(stuck.map((finding) => visible(finding.path)))].join(
+            "、",
+          )}
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            className="danger"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () => change.run("sync.rebuild", paths.length ? { paths } : {}),
+                "重建好了。再点「立即同步」，知识库文件夹才会换成重建后的内容。",
+              )
+            }
+          >
+            从私有仓重建
+          </button>
+        </div>
+      </div>
+    </Can>
+  );
+}

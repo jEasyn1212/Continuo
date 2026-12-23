@@ -84,7 +84,8 @@ pub(super) fn identify(
     })
 }
 
-pub(super) fn digest(path: &str, bytes: &[u8]) -> String {
+/// `ResolvedMcp::sha256` of the connection file `path` with these bytes.
+pub(crate) fn digest(path: &str, bytes: &[u8]) -> String {
     logical_digest(BTreeMap::from([(
         path,
         (false, Sha256::digest(bytes).into()),

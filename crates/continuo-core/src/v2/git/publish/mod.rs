@@ -731,6 +731,58 @@ impl Staging {
             .collect())
     }
 
+    /// Regular files of `commit` with their blob IDs, for a comparison that reads only what
+    /// differs.
+    pub(crate) fn blob_ids(&self, commit: &str) -> Result<BTreeMap<String, String>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        Ok(ls_tree(&self.git, &self.dir, &commit)?
+            .into_iter()
+            .filter(|e| e.regular())
+            .map(|e| (e.path, e.oid))
+            .collect())
+    }
+
+    /// Every (path, blob ID) the regular files under `dir` had in `commit` or before it.
+    pub(crate) fn past_blobs(&self, commit: &str, dir: &str) -> Result<BTreeSet<(String, String)>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let args = [
+            "log",
+            "--full-history",
+            "-m",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--format=",
+            &commit,
+            "--",
+            dir,
+        ];
+        let out = self.run(&args, None)?;
+        let mut found = BTreeSet::new();
+        // `:<mode> <mode> <blob> <blob> <status>\t<path>`
+        for line in String::from_utf8_lossy(&out).lines() {
+            let Some((head, path)) = line.strip_prefix(':').and_then(|l| l.split_once('\t')) else {
+                continue;
+            };
+            let fields: Vec<&str> = head.split(' ').collect();
+            if let [old_mode, new_mode, old, new, _] = fields[..] {
+                for (mode, oid) in [(old_mode, old), (new_mode, new)] {
+                    if mode.starts_with("100") {
+                        found.insert((path.to_owned(), oid.to_owned()));
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Blobs by ID, in one read. One larger than `max` is left out.
+    pub(crate) fn blobs(&self, ids: &[&str], max: u64) -> Result<BTreeMap<String, Vec<u8>>> {
+        read_blobs(&self.git, &self.dir, ids, max)
+    }
+
     /// The approved inventory of `commit` for `Library::reviewed` (D1): every regular file's
     /// byte digest and executable bit, read from the commit's blobs, never from a worktree.
     /// A link or any other node kind makes the inventory unusable (`blocked`).
@@ -876,6 +928,18 @@ impl Staging {
         export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
         crate::format_v1::validate(base.path(), Some(local))?;
         Ok(())
+    }
+
+    /// The checks `commit` runs before anything is written, for a preview: content rules, the
+    /// resulting tree's format and, when given, that `local` still fits it. `base` holds the
+    /// parent's files (see `export`).
+    pub fn precheck(
+        &self,
+        changes: &RepoChangeset,
+        base: &Path,
+        local: Option<&str>,
+    ) -> Result<()> {
+        scan::precommit_with(changes, Some(base), &self.host, local)
     }
 
     /// `commit`'s tree exported into a private scratch directory under the Git state, never

@@ -147,6 +147,107 @@ fn touches(changed: &BTreeSet<String>, rel: &str) -> bool {
             .any(|p| p == rel || p.starts_with(&format!("{rel}/")))
 }
 
+/// Effects of a note's text changing: the dynamic commands and imports it adds, changes or
+/// removes, or the note going away.
+pub(crate) fn note_effects(id: &str, old: Option<&str>, new: Option<&str>) -> Effects {
+    let mut effects = Effects::none();
+    let mut push = |kind, detail: &str| {
+        effects.0.push(Effect {
+            kind,
+            path: None,
+            entry: Some(id.to_owned()),
+            detail: detail.into(),
+        })
+    };
+    if old.is_some() && new.is_none() {
+        push(EffectKind::Deletion, "removes a note");
+    } else {
+        let before = old.map(fx::note_tokens).unwrap_or_default();
+        let after = new.map(fx::note_tokens).unwrap_or_default();
+        let diff: Vec<&String> = before.symmetric_difference(&after).collect();
+        if diff.iter().any(|t| t.starts_with('!')) {
+            push(
+                EffectKind::DynamicCommand,
+                "adds, changes or removes a dynamic command",
+            );
+        }
+        if diff.iter().any(|t| t.starts_with('@')) {
+            push(
+                EffectKind::ExternalReference,
+                "adds, changes or removes an import",
+            );
+        }
+    }
+    effects
+}
+
+/// Effects of moving one entry of a landing from `a` to `d`, judged from content. `read` gives
+/// a repository file of either side. Shared by a round and by the impact of a library edit.
+pub(crate) fn item_effects(
+    slot: Slot,
+    id: &str,
+    a: Option<&Item>,
+    d: Option<&Item>,
+    read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
+) -> Result<Effects> {
+    let mut effects = Effects::none();
+    match slot {
+        Slot::Always | Slot::OnDemand => {
+            effects.extend(note_effects(
+                id,
+                a.and_then(Item::body),
+                d.and_then(Item::body),
+            ));
+        }
+        Slot::Skill => {
+            let skill = |v: Option<&Item>| match v {
+                Some(Item::Skill(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let (old, new) = (skill(a), skill(d));
+            if let (Some(o), Some(n)) = (&old, &new) {
+                let mut push = |kind, detail: &str| {
+                    effects.0.push(Effect {
+                        kind,
+                        path: None,
+                        entry: Some(id.to_owned()),
+                        detail: detail.into(),
+                    })
+                };
+                if o.root != n.root {
+                    push(EffectKind::ExternalReference, "the package root changed");
+                }
+                if o.install != n.install {
+                    push(EffectKind::LayoutChange, "the install mode changed");
+                }
+            }
+            effects.extend(fx::skill_effects(
+                id,
+                old.as_ref().map(|s| s.files.as_slice()),
+                new.as_ref().map(|s| s.files.as_slice()),
+                &mut |side, path| {
+                    let skill = match side {
+                        Side::Approved => &old,
+                        Side::Desired => &new,
+                    };
+                    match skill {
+                        Some(s) => read(side, &format!("{}/{path}", s.root.trim_end_matches('/'))),
+                        None => Ok(None),
+                    }
+                },
+            )?);
+        }
+        Slot::Mcp => {
+            let mcp = |v: Option<&Item>| match v {
+                Some(Item::Mcp(m)) => Some(m.clone()),
+                _ => None,
+            };
+            effects.extend(fx::mcp_effects(mcp(a).as_ref(), mcp(d).as_ref()));
+        }
+    }
+    Ok(effects)
+}
+
 impl Engine<'_> {
     fn approved(&self, l: &Ledger) -> Entries {
         let mut out = Entries::new();
@@ -237,109 +338,36 @@ impl Engine<'_> {
         a: Option<&Versioned>,
         d: Option<&Versioned>,
     ) -> Result<Effects> {
-        let mut effects = Effects::none();
-        let entry = Some(key.id.clone());
-        let push = |effects: &mut Effects, kind, detail: &str| {
-            effects.0.push(Effect {
-                kind,
-                path: None,
-                entry: entry.clone(),
-                detail: detail.into(),
-            })
-        };
-        match key.slot {
-            Slot::Always | Slot::OnDemand => {
-                let old = a.and_then(|v| v.item.body());
-                let new = d.and_then(|v| v.item.body());
-                if old.is_some() && new.is_none() {
-                    push(&mut effects, EffectKind::Deletion, "removes a note");
-                } else {
-                    let before = old.map(fx::note_tokens).unwrap_or_default();
-                    let after = new.map(fx::note_tokens).unwrap_or_default();
-                    let diff: Vec<&String> = before.symmetric_difference(&after).collect();
-                    if diff.iter().any(|t| t.starts_with('!')) {
-                        push(
-                            &mut effects,
-                            EffectKind::DynamicCommand,
-                            "adds, changes or removes a dynamic command",
-                        );
-                    }
-                    if diff.iter().any(|t| t.starts_with('@')) {
-                        push(
-                            &mut effects,
-                            EffectKind::ExternalReference,
-                            "adds, changes or removes an import",
-                        );
-                    }
-                }
-            }
-            Slot::Skill => {
-                let skill = |v: Option<&Versioned>| match v.map(|v| &v.item) {
-                    Some(Item::Skill(s)) => Some(s.clone()),
-                    _ => None,
+        let commit = |v: Option<&Versioned>| v.map(|v| v.commit.clone()).unwrap_or_default();
+        let (ac, dc) = (commit(a), commit(d));
+        let staging = self.staging;
+        let mut effects = item_effects(
+            key.slot,
+            &key.id,
+            a.map(|v| &v.item),
+            d.map(|v| &v.item),
+            &mut |side, path| {
+                let commit = match side {
+                    Side::Approved => &ac,
+                    Side::Desired => &dc,
                 };
-                let (old, new) = (skill(a), skill(d));
-                if let (Some(o), Some(n)) = (&old, &new) {
-                    if o.root != n.root {
-                        push(
-                            &mut effects,
-                            EffectKind::ExternalReference,
-                            "the package root changed",
-                        );
-                    }
-                    if o.install != n.install {
-                        push(
-                            &mut effects,
-                            EffectKind::LayoutChange,
-                            "the install mode changed",
-                        );
-                    }
-                }
-                let (ac, dc) = (
-                    a.map(|v| v.commit.clone()).unwrap_or_default(),
-                    d.map(|v| v.commit.clone()).unwrap_or_default(),
-                );
-                let staging = self.staging;
-                let mut read = |side: Side, path: &str| -> Result<Option<Vec<u8>>> {
-                    let (commit, skill) = match side {
-                        Side::Approved => (&ac, &old),
-                        Side::Desired => (&dc, &new),
-                    };
-                    let Some(skill) = skill else { return Ok(None) };
-                    staging.show(
-                        commit,
-                        &format!("{}/{}", skill.root.trim_end_matches('/'), path),
-                    )
-                };
-                effects.extend(fx::skill_effects(
-                    &key.id,
-                    old.as_ref().map(|s| s.files.as_slice()),
-                    new.as_ref().map(|s| s.files.as_slice()),
-                    &mut read,
-                )?);
-            }
-            Slot::Mcp => {
-                let mcp = |v: Option<&Versioned>| match v.map(|v| &v.item) {
-                    Some(Item::Mcp(m)) => Some(m.clone()),
-                    _ => None,
-                };
-                let (old, new) = (mcp(a), mcp(d));
-                effects.extend(fx::mcp_effects(old.as_ref(), new.as_ref()));
-                if let (Some(a), Some(d)) = (a, d) {
-                    let digests = |v: &Versioned| {
-                        v.bound
-                            .iter()
-                            .map(|b| Ok((b.skill.id.clone(), held::skill_digest(&b.skill.files)?)))
-                            .collect::<Result<Vec<_>>>()
-                    };
-                    if old == new && digests(a)? != digests(d)? {
-                        push(
-                            &mut effects,
-                            EffectKind::ExecutableContent,
-                            "the approved skill copy this connection runs changed",
-                        );
-                    }
-                }
+                staging.show(commit, path)
+            },
+        )?;
+        if let (Slot::Mcp, Some(a), Some(d)) = (key.slot, a, d) {
+            let digests = |v: &Versioned| {
+                v.bound
+                    .iter()
+                    .map(|b| Ok((b.skill.id.clone(), held::skill_digest(&b.skill.files)?)))
+                    .collect::<Result<Vec<_>>>()
+            };
+            if a.item == d.item && digests(a)? != digests(d)? {
+                effects.0.push(Effect {
+                    kind: EffectKind::ExecutableContent,
+                    path: None,
+                    entry: Some(key.id.clone()),
+                    detail: "the approved skill copy this connection runs changed".into(),
+                });
             }
         }
         Ok(effects)
@@ -1030,22 +1058,8 @@ impl Engine<'_> {
             }
             Request::Decide { keys } => {
                 method = "sync.decide";
-                let mut keys = keys.clone();
-                // A layout change is accepted for the whole landing at once.
-                for k in keys.clone() {
-                    if l.held(&k)
-                        .is_some_and(|h| h.reasons.contains(&Reason::Layout))
-                    {
-                        keys.extend(
-                            l.held
-                                .iter()
-                                .filter(|h| {
-                                    h.key.target == k.target && h.reasons.contains(&Reason::Layout)
-                                })
-                                .map(|h| h.key.clone()),
-                        );
-                    }
-                }
+                let keys: BTreeSet<EntryKey> =
+                    keys.iter().flat_map(|k| l.accepted_with(k)).collect();
                 for k in &keys {
                     let h = l
                         .held(k)

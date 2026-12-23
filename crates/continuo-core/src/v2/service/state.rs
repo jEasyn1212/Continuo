@@ -369,7 +369,7 @@ pub(super) enum Pending {
     Foreign,
 }
 
-fn pending_file(env: &ServiceEnv) -> PathBuf {
+pub(super) fn pending_file(env: &ServiceEnv) -> PathBuf {
     env.paths().import_state().join("pending.toml")
 }
 

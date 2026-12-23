@@ -57,6 +57,12 @@ const EFFECTS: Record<string, string> = {
   unknown: "未知影响",
 };
 
+/**
+ * Parameters that say which preview or version the person looked at. Sending the same one again
+ * can only fail again: the page has to read anew.
+ */
+const SEEN = ["plan", "preview", "version", "expected"];
+
 type View = { step: number } & (
   | { kind: "review"; request: ConfirmationRequest }
   | { kind: "waiting"; request: ConfirmationRequest }
@@ -117,8 +123,7 @@ export function LocalConfirmation({ children }: { children: ReactNode }) {
               return { status: "cancelled" };
           } else if (code === "confirmation_stale" || code === "plan_changed") {
             const again = await ask({ kind: "stale", step, method, error });
-            // The digest of the old preview is in the parameters: only the page can renew it.
-            if (!again || params.plan || params.preview)
+            if (!again || SEEN.some((key) => params[key]))
               return { status: "stale" };
           } else return { status: "failed", error };
           setView(null);

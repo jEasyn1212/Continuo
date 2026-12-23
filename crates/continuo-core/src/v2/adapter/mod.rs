@@ -20,6 +20,13 @@ pub fn builtin(agent: &str) -> Result<Box<dyn Adapter>> {
     Ok(Box::new(manifest::load(text)?))
 }
 
+/// Name, API and version support of a built-in adapter, from its manifest.
+pub fn builtin_manifest(agent: &str) -> Result<manifest::ManifestSummary> {
+    let text = first_party::manifest(agent)
+        .ok_or_else(|| Code::NotFound.err(format!("no built-in adapter for {agent}")))?;
+    manifest::validate(text)
+}
+
 /// IDs of the built-in adapters, in a stable order.
 pub fn builtin_ids() -> impl Iterator<Item = &'static str> {
     first_party::BUILTIN.iter().map(|(id, _)| *id)
