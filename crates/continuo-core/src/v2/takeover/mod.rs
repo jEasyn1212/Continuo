@@ -47,7 +47,11 @@ use revert::paused_by;
 
 use crate::{
     v2::{
-        adapter::{host::AdapterHost, planner::KnownReader, transforms},
+        adapter::{
+            host::AdapterHost,
+            planner::KnownReader,
+            transforms::{self, swap},
+        },
         contract::{
             authorize, digest_json, node_sha256, redact::redact, Caller, Changeset, Code, Confirm,
             Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange, LocalPaths,

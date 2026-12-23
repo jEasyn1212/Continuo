@@ -629,6 +629,150 @@ fn a_skill_folder_with_something_of_the_person_in_it_stays_whole() {
     lab.sentinel_intact();
 }
 
+/// What Finder leaves in a folder of `root` somebody opened.
+const FINDER: &str = ".DS_Store";
+fn opened_in_finder(root: &Path) {
+    for dir in [root.to_path_buf(), root.join("scripts")] {
+        fs::write(dir.join(FINDER), b"\0\0\0\x01Bud1").unwrap();
+    }
+}
+
+/// Opening a skill folder in Finder leaves a file there. It is nobody's work: the folder goes
+/// all the same, whichever way the skill leaves, that file goes with it, no preview, question or
+/// answer says a word about it, and a rollback brings it back. A link or a folder of that name
+/// is somebody's.
+#[test]
+fn what_finder_left_in_a_skill_folder_goes_with_it() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    let root = lab.home.join(".hermes/skills/fold");
+    let quiet = |what: &dyn std::fmt::Debug| {
+        let text = format!("{what:?}");
+        assert!(!text.contains(FINDER), "{text}");
+    };
+    let inside = |plan: &Value| -> BTreeSet<String> {
+        let gone = changed(&lab, plan, "remove").into_iter();
+        gone.filter(|p| p.contains("/skills/fold")).collect()
+    };
+    let nodes = set(&[
+        ".hermes/skills/fold",
+        ".hermes/skills/fold/SKILL.md",
+        ".hermes/skills/fold/scripts",
+        ".hermes/skills/fold/scripts/run.sh",
+    ]);
+    let clean = files(&natives(&lab));
+    opened_in_finder(&root);
+
+    // With the landing.
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    assert_eq!(preview["kept_packages"], json!([]), "{preview}");
+    quiet(&preview);
+    let rows = preview["retire"].as_array().unwrap().iter();
+    let fates: Vec<&Value> = rows
+        .filter(|r| r["path"].as_str().unwrap().contains("/.hermes/skills/fold"))
+        .map(|r| &r["fate"])
+        .collect();
+    assert_eq!(fates, vec!["release"; nodes.len()], "{preview}");
+
+    // With the entry, through a plan, and back.
+    let full = natives(&lab);
+    uses(&lab, "mcp = [\"crane\"]\n");
+    assert_eq!(with_status(&lab, "hermes", "kept"), set(&[]));
+    quiet(&lab.ok("local.status", json!({})));
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    assert_eq!(plan["kept_packages"], json!([]), "{plan}");
+    assert_eq!(inside(&plan), nodes, "{plan}");
+    quiet(&plan);
+    let params = json!({"target": "hermes", "plan": plan["binding"]});
+    let (done, shown) = lab.confirmed("local.apply", params);
+    let done = done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    quiet(&(&done, &shown[0].summary, &shown[0].effects));
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    let receipt = json!({"receipt": done["receipt"]});
+    quiet(&lab.ok("local.rollback_preview", receipt.clone()));
+    let (done, shown) = lab.confirmed("local.rollback", receipt);
+    quiet(&(done.unwrap(), &shown[0].summary, &shown[0].effects));
+    assert_eq!(natives(&lab), full);
+
+    // Through a sync, and back.
+    quiet(&round(&lab));
+    quiet(&lab.ok("sync.held", json!({})));
+    let params = json!({"item": "hermes:skill:fold", "decision": "accept"});
+    let (done, shown) = lab.confirmed("sync.decide", params);
+    let done = done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    quiet(&(&done, &shown[0].summary, &shown[0].effects));
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    let undo = json!({"record": done["record"]});
+    does(&lab, "sync.undo_apply", undo);
+    same(&files(&natives(&lab)), &clean);
+
+    // Next to something of the person's it stays with everything else, and only that is named.
+    opened_in_finder(&root);
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    let before = natives(&lab);
+    let kept = |file: &str| {
+        let plan = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+        let whole = kept_whole(&lab, "fold", "hermes", &[(file, "foreign")]);
+        assert_eq!(plan["kept_packages"], json!([whole]), "{plan}");
+    };
+    kept("user.txt");
+    fs::remove_file(root.join("user.txt")).unwrap();
+    // The name alone excuses nothing.
+    let named = root.join("scripts").join(FINDER);
+    fs::remove_file(&named).unwrap();
+    std::os::unix::fs::symlink("run.sh", &named).unwrap();
+    kept("scripts/.DS_Store");
+    fs::remove_file(&named).unwrap();
+    fs::create_dir(&named).unwrap();
+    kept("scripts/.DS_Store");
+    fs::remove_dir(&named).unwrap();
+    let plan = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    assert_eq!(plan["kept_packages"], json!([]), "{plan}");
+
+    // The landing leaves, with a file of the person's in the folder, and without.
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    opened_in_finder(&root);
+    switch(&lab, "desk");
+    round(&lab);
+    accept_all(&lab);
+    let now = natives(&lab);
+    for (path, node) in before.iter().filter(|(p, _)| p.starts_with(&root)) {
+        assert_eq!(now.get(path), Some(node), "{path:?}");
+    }
+    lab.sentinel_intact();
+}
+
+/// Going back to before the skill was installed takes the file along too; a file of the
+/// person's still stops it.
+#[test]
+fn what_finder_left_does_not_stop_the_rollback_of_an_install() {
+    let lab = furnished();
+    let root = lab.home.join(".hermes/skills/fold");
+    opened_in_finder(&root);
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    let listed = lab.ok("local.receipts", json!({"target": "hermes"}));
+    let receipt = json!({"receipt": listed["receipts"][0]["id"]});
+    let before = natives(&lab);
+    let (stopped, _) = lab.confirmed("local.rollback", receipt.clone());
+    let error = stopped.unwrap_err();
+    assert!(
+        continuo_core::v2::contract::Code::ExternalChange.is(&error),
+        "{error}"
+    );
+    assert_eq!(natives(&lab), before);
+    fs::remove_file(root.join("user.txt")).unwrap();
+    let preview = lab.ok("local.rollback_preview", receipt.clone());
+    assert!(!preview.to_string().contains(FINDER), "{preview}");
+    does(&lab, "local.rollback", receipt);
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    lab.sentinel_intact();
+}
+
 /// Files the way a person arranges them: what is before the connection Continuo wrote, the
 /// connection, and what is after it.
 const ARRANGED: [(&str, &str, &str, &str); 3] = [

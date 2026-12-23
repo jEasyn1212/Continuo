@@ -256,7 +256,7 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {
         let at = c.path.to_str().map(str::to_owned);
-        if swap::replaced_with(changes, &c.path) {
+        if swap::replaced_with(changes, &c.path) || swap::swept(c) {
             continue;
         }
         if !c.is_noop() {

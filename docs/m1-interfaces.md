@@ -1624,7 +1624,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 **什么时候换**（`adapter::transforms::swap`）
 
 - 链接换目录：路径上的链接必须是本机登记过的，目标没被改过。新目录权限 700，里面的文件从批准过的副本逐个写入。计划和写入都不会顺着旧链接去读写它指向的地方。
-- 目录换链接：目录里的每个文件、子目录和链接都必须是本机登记过的，字节和权限都没变。多出文件、内容变了、有特殊文件都不换，并说出是哪个：`local.plan`、`local.apply` 返回 `external_change`，`details.paths` 列出路径；同步轮次把这条留着等决定，`sync.decide` 返回 `blocked`，`details.conflicts` 里是 `unowned_removal` 和路径。
+- 目录换链接：目录里的每个文件、子目录和链接都必须是本机登记过的，字节和权限都没变。多出文件、内容变了、有特殊文件都不换（Finder 留下的 `.DS_Store` 除外，见 §12.21），并说出是哪个：`local.plan`、`local.apply` 返回 `external_change`，`details.paths` 列出路径；同步轮次把这条留着等决定，`sync.decide` 返回 `blocked`，`details.conflicts` 里是 `unowned_removal` 和路径。
 - 其他互换（目录和普通文件、没登记过的目录或链接）照旧是 `Unknown`，阻断。
 
 **怎么写**：目录本身是一条变更，里面每个节点各是一条变更，全部在同一个写入器事务里，备份、日志、恢复都走原来的流程。`NodeState` 多了一种 `dir_mode`，带目录的权限位，只有核对过的互换才用它，这样整个目录能按原权限恢复；摘要不变，旧回执照常能用。
@@ -1654,6 +1654,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | 整个目录是软链 | 换掉软链，它指向的目录不动 |
 
 - **一致**：文件一个不多、一个不少，字节和执行位都和库里这条技能的现在或历史上某个版本相同。导入不记来源位置，但原样存下每个文件，所以拿库的历史来认。导入之后在库里改过、改名导入的，也认得出来。空子目录和权限不影响判断，照样备份和恢复。
+- **Finder 留下的 `.DS_Store`**（§12.21）不算多出来的文件，也不在 `resources` 里。换成软链或移除目录时它一起删，退回时放回来；目录留着的（安装方式是副本），它也留在里面。
 - **不一致**：预览 `ready: false`，每个对不上的文件各是一条 `blockers`，`kind: "hand_edit"`，`path` 是那个文件，`detail` 说明属于哪条技能。多出来的、改过的、少了的、特殊文件、硬链接、超过 8 MiB 的，都算。什么都不写。
 - 目录没有属主写权限或带特殊权限位、目录名和技能 ID 只差大小写：同样停在预览，因为退回时恢复不成原样。
 
@@ -1672,7 +1673,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 软链指向读范围之外、名字也和库里的技能对不上的，认不出来，留在原处。
 - 扩展属性不备份，和其他写入一样。
 
-**用例**：`v2_c5` 的 `c5_skills`（各种形态一起接管再退回；每一种写入步骤被杀后恢复；三家的互换逐个被杀、逐个写入失败；九种不一致各在三个位置上点名），`v2_sync_wiring` 的 `takeover_skills`（只走服务：批量导入 → 接管 → 再次应用零写入 → 换成副本 → 退回后逐字节、逐权限一致；改名导入又在库里改过的），`v2_writer` 的 `writer_swap::a_directory_that_stays_only_changes_its_permissions`。
+**用例**：`v2_c5` 的 `c5_skills`（各种形态一起接管再退回；每一种写入步骤被杀后恢复；三家的互换逐个被杀、逐个写入失败；十一种不一致各在三个位置上点名；Finder 留下的文件不碍事），`v2_sync_wiring` 的 `takeover_skills`（只走服务：批量导入 → 接管 → 再次应用零写入 → 换成副本 → 退回后逐字节、逐权限一致；改名导入又在库里改过的），`v2_writer` 的 `writer_swap::a_directory_that_stays_only_changes_its_permissions`。
 
 ### 12.19 几个落点共用一处内容：预览和实际一致
 
@@ -1791,7 +1792,16 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
             {"path": "/…/.hermes/skills/fold/SKILL.md", "reason": "edited"}]}]
 ```
 
-`reason` 只有两种：`foreign`（不是 Continuo 写的）和 `edited`（Continuo 写的，后来被改过）。陌生的子目录只列它自己，不展开。Finder 建的 `.DS_Store` 也算陌生文件。
+`reason` 只有两种：`foreign`（不是 Continuo 写的）和 `edited`（Continuo 写的，后来被改过）。陌生的子目录只列它自己，不展开。
+
+**Finder 留下的 `.DS_Store`**（`adapter::transforms::swap::litter`）
+
+Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的内容，所以不算陌生文件，也不会让目录留下。
+
+- 只认普通文件，而且名字正好是 `.DS_Store`。同名的软链或文件夹照旧算陌生。
+- 目录里没有别的陌生或手改内容时，它随目录一起删，先备份，`local.rollback` 会放回来。有别的东西时整个目录不动，它也不动，`kept_packages` 只列别的那些。
+- 撤除、换布局、换装法（§12.17）、接管和退回接管（§12.18）、`local.rollback` 用同一个判断。
+- 预览、确认内容、`files`、`effects` 都不列它。它仍在写入计划里，确认绑定的也是带着它的计划：预览以后 Finder 又改了它，确认时返回 `plan_changed` 或 `confirmation_stale`，重新预览一次就行。
 
 | 在哪里 | 位置 | 别的变化 |
 |---|---|---|

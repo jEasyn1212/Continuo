@@ -1842,6 +1842,7 @@ impl Engine<'_> {
                 files: rendered
                     .native
                     .effective()
+                    .filter(|c| !transforms::swap::swept(c))
                     .map(|c| c.path.clone())
                     .collect(),
                 undo: undo_of.clone(),

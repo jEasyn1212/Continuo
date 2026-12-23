@@ -400,6 +400,19 @@ fn whatever_differs_from_the_library_is_named_and_stops_the_takeover() {
             }),
         ),
         (
+            "a link called like the file Finder leaves",
+            ".DS_Store",
+            Box::new(|p| relink(&p.with_file_name("SKILL.md"), p)),
+        ),
+        (
+            "a file in a folder called like that",
+            ".DS_Store/mine.md",
+            Box::new(|p| {
+                fs::create_dir(p.parent().unwrap()).unwrap();
+                fs::write(p, "mine").unwrap();
+            }),
+        ),
+        (
             "a closed directory",
             "references",
             Box::new(|p| chmod(p, 0o550)),
@@ -440,6 +453,62 @@ fn whatever_differs_from_the_library_is_named_and_stops_the_takeover() {
         }
     }
     lab.ready();
+}
+
+/// Finder was in every skill folder before the takeover, and in the copies after it: nothing
+/// stops, nothing is listed, and all of it comes back with the revert.
+#[test]
+fn what_finder_left_in_the_skill_folders_is_in_nobodys_way() {
+    let (lab, places) = Lab::with_skills();
+    let real = |p: &&PathBuf| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let finder = |dir: &Path| fs::write(dir.join(".DS_Store"), "Bud1").unwrap();
+    let folders: Vec<&PathBuf> = places
+        .links
+        .iter()
+        .chain(&places.copies)
+        .chain(&places.gone)
+        .filter(real)
+        .collect();
+    for dir in &folders {
+        finder(dir);
+        let inner = dir.join("references");
+        if inner.is_dir() {
+            finder(&inner);
+        }
+    }
+    let before = lab.machine();
+    let preview = lab.ready();
+    for r in &preview.resources {
+        assert!(!r.path.ends_with(".DS_Store"), "{:?}", r.path);
+    }
+    let said = format!("{:?} {:?}", preview.summary, preview.effects);
+    assert!(!said.contains(".DS_Store"), "{said}");
+
+    let batch = lab.take_over();
+    for path in &places.links {
+        assert!(fs::read_link(path).is_ok(), "{path:?}");
+    }
+    for path in &places.gone {
+        assert!(fs::symlink_metadata(path).is_err(), "{path:?} stayed");
+    }
+    // A folder that stays keeps it.
+    for path in places.copies.iter().filter(|p| folders.contains(p)) {
+        assert!(path.join(".DS_Store").is_file(), "{path:?}");
+    }
+    for path in &places.copies {
+        finder(path);
+    }
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert!(preview.ready, "{:?}", preview.external_conflicts);
+    // What is confirmed is the whole plan; what is shown leaves it out.
+    let said = format!(
+        "{:?} {:?} {:?}",
+        preview.summary, preview.effects, preview.restore_paths
+    );
+    assert!(!said.contains(".DS_Store"), "{said}");
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+    lab.closed(&batch);
 }
 
 /// After the takeover somebody puts a directory of their own where a link was: it is one

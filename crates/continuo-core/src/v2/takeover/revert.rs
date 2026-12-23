@@ -229,7 +229,9 @@ impl Takeover<'_> {
                 });
             }
         }
-        // A directory Continuo created goes away only when nothing stays in it.
+        // A directory Continuo created goes away only when nothing stays in it but what Finder
+        // left.
+        swap::sweep(&mut changes, |path| verify::read_node(self.guard, path))?;
         while let Some(at) = self.occupied(&changes)? {
             let path = changes[at].path.clone();
             let stays = changes[at].before.clone();
@@ -376,6 +378,7 @@ impl Takeover<'_> {
         let restore_paths: Vec<PathBuf> = plan
             .changes
             .effective()
+            .filter(|c| !swap::swept(c))
             .map(|c| c.path.clone())
             .filter(|p| *p != Ledger::path(self.paths))
             .collect();

@@ -23,7 +23,7 @@ use crate::{
                 self,
                 retire::{retire, Retired},
             },
-            transforms,
+            transforms::{self, swap},
         },
         contract::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
@@ -43,6 +43,7 @@ use crate::{
             sealed::{Confidential, Reach},
         },
         sync::{fresh_effects, Engine},
+        takeover::verify,
         writer::Writer,
     },
     Result,
@@ -539,7 +540,7 @@ fn materialize(
         &rendered_plan,
         &shown.skills,
     )?;
-    let blocking = transforms::swap::complete(&mut changes, &view.materializer(), &owned)?;
+    let blocking = swap::complete(&mut changes, &view.materializer(), &owned)?;
     if !blocking.is_empty() {
         return Err(Code::ExternalChange
             .err("a directory a link would replace holds files Continuo did not write or that changed since; nothing was written")
@@ -1115,7 +1116,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Changeset, Ownership
     // stay: they are content-addressed, may serve later landings, and a removed copy would
     // leave its directory behind for the next verification to refuse.
     let copies = held::root(ctx.env.paths());
-    let changes = match rebased_ledger(ctx, writer, id)? {
+    let mut changes = match rebased_ledger(ctx, writer, id)? {
         None => grants::rollback_plan_except(ctx.env, id, &|p| p.starts_with(&copies))?,
         // Later C4 rounds, decisions or undos rewrote the ledger since this apply: its node
         // stays too, and only the landings this apply recorded go back to what they were
@@ -1129,6 +1130,8 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Changeset, Ownership
             plan
         }
     };
+    let guard = ctx.env.guard();
+    swap::sweep(&mut changes.changes, |path| verify::read_node(guard, path))?;
     check_nodes(ctx, &changes)?;
     let owned = writer.ownership()?;
     if changes.is_noop() && !changes.ownership_changed(&owned) {

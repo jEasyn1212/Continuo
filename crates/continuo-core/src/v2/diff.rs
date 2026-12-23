@@ -19,6 +19,7 @@ use super::{
     adapter::transforms::{
         marked,
         structured::{get_pointer, parse_document},
+        swap::swept,
     },
     contract::{
         api::{Change, FileSummary},
@@ -290,48 +291,51 @@ impl Differ {
         out
     }
 
-    /// Every node of `changes`; `owned` is the ownership recorded before them.
+    /// Every node of `changes` worth a line; `owned` is the ownership recorded before them.
     pub fn files(&self, changes: &Changeset, owned: &Ownership) -> Vec<FileSummary> {
         changes
             .changes
             .iter()
-            .map(|c| {
-                let shown = if c.is_noop() {
-                    Shown::default()
-                } else {
-                    let previous = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
-                    let keyed = previous
-                        .iter()
-                        .chain(&c.fragments)
-                        .any(|f| f.locator.as_deref().is_some_and(|p| p.starts_with('/')));
-                    if keyed || structured(&c.path) {
-                        self.managed_keys(c, previous)
-                    } else if self.confidential.conceals(c, previous) {
-                        Shown::default()
-                    } else if let (Some(old), Some(new)) =
-                        (text_of(c.before.as_ref()), text_of(c.after.as_ref()))
-                    {
-                        let from = sources(previous, &c.fragments);
-                        self.text(from, old, new, &c.path.display().to_string())
-                    } else {
-                        Shown::default()
-                    }
-                };
-                FileSummary {
-                    path: c.path.clone(),
-                    locator: c
-                        .fragments
-                        .first()
-                        .and_then(|f| f.locator.as_deref())
-                        .map(redact),
-                    change: Change::between(c.before.is_some(), c.after.is_some(), c.is_noop()),
-                    before: node_sha256(&c.before),
-                    after: node_sha256(&c.after),
-                    diff: shown.diff,
-                    truncated: shown.truncated,
-                }
-            })
+            .filter(|c| !swept(c))
+            .map(|c| self.file(c, owned))
             .collect()
+    }
+
+    pub fn file(&self, c: &FileChange, owned: &Ownership) -> FileSummary {
+        let shown = if c.is_noop() {
+            Shown::default()
+        } else {
+            let previous = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
+            let keyed = previous
+                .iter()
+                .chain(&c.fragments)
+                .any(|f| f.locator.as_deref().is_some_and(|p| p.starts_with('/')));
+            if keyed || structured(&c.path) {
+                self.managed_keys(c, previous)
+            } else if self.confidential.conceals(c, previous) {
+                Shown::default()
+            } else if let (Some(old), Some(new)) =
+                (text_of(c.before.as_ref()), text_of(c.after.as_ref()))
+            {
+                let from = sources(previous, &c.fragments);
+                self.text(from, old, new, &c.path.display().to_string())
+            } else {
+                Shown::default()
+            }
+        };
+        FileSummary {
+            path: c.path.clone(),
+            locator: c
+                .fragments
+                .first()
+                .and_then(|f| f.locator.as_deref())
+                .map(redact),
+            change: Change::between(c.before.is_some(), c.after.is_some(), c.is_noop()),
+            before: node_sha256(&c.before),
+            after: node_sha256(&c.after),
+            diff: shown.diff,
+            truncated: shown.truncated,
+        }
     }
 
     /// One managed fragment of a native file before and after a hand edit: the marked block's

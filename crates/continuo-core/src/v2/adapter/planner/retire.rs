@@ -450,19 +450,25 @@ pub fn retire<'a>(
             None => {}
         }
     }
-    // A folder goes only when everything in it goes. Children first.
+    // A folder goes only when everything in it goes; what Finder left goes along. Children first.
     dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
     for (path, fragment) in dirs {
-        let empties = view.list(&path)?.iter().all(|name| {
-            let child = path.join(name);
-            changes
-                .changes
-                .iter()
-                .any(|c| c.path == child && c.before.is_some() && c.after.is_none())
-        });
+        let children = view.list(&path)?.into_iter().map(|name| path.join(name));
+        let litter = swap::only_litter(
+            children,
+            |child| swap::removes(&changes.changes, child),
+            |child| match view::allowed(write, child) {
+                true => view.node(child),
+                false => Ok(None),
+            },
+        );
         // With its permissions, so a rollback gives back the same folder.
         let before = view.node(&path)?;
-        let after = if empties {
+        let after = if let Some(litter) = litter {
+            for (path, node) in litter {
+                let readers = fragment.readers.clone();
+                changes.changes.push(swap::gone(path, node, readers));
+            }
             out.removed.push((path.clone(), None));
             None
         } else {

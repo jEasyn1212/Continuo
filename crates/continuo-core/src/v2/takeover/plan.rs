@@ -18,7 +18,7 @@ use crate::{
         adapter::{
             host::{AdapterStatus, HostView},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
-            transforms::{self, marked},
+            transforms::{self, marked, swap},
         },
         contract::{
             digest_json, is_id, node_sha256, redact::redact, sha256_hex, view, Changeset, Code,
@@ -1628,10 +1628,9 @@ impl Takeover<'_> {
         let mut ownership_preview = Vec::new();
         let mut backed_nodes = Vec::with_capacity(native_changeset.changes.len());
         let mut original_links = BTreeMap::new();
-        let diffs =
-            Differ::new(self.host.user_home(), confidential).files(&native_changeset, &real_owned);
+        let differ = Differ::new(self.host.user_home(), confidential);
 
-        for (c, shown) in native_changeset.changes.iter().zip(diffs) {
+        for c in &native_changeset.changes {
             let targets: Vec<String> = c
                 .fragments
                 .iter()
@@ -1675,6 +1674,10 @@ impl Takeover<'_> {
                 targets: targets.clone(),
             });
 
+            if swap::swept(c) {
+                continue;
+            }
+            let shown = differ.file(c, &real_owned);
             resources.push(ResourcePreview {
                 path: c.path.clone(),
                 targets,
