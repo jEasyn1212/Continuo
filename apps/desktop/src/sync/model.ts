@@ -92,6 +92,13 @@ export type Status = SyncStatus & {
   repair?: { action: RepairAction } | null;
   external_paths?: string[];
 };
+/** What became of an operation whose push had been interrupted. */
+export interface Settled {
+  title: string;
+  publication: "published" | "not_published";
+  /** Published, but what goes with it could not be done here; or why it was not taken. */
+  error?: { message: string };
+}
 export interface RunReport {
   /** `null`: no remote is configured. */
   remote: string | null;
@@ -101,6 +108,7 @@ export interface RunReport {
   unpushed?: number | null;
   /** `false`: pushed, but this machine could not write that down; the next round does. */
   recorded?: boolean;
+  settled?: Settled;
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];

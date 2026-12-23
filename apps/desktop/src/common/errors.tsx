@@ -245,6 +245,11 @@ export function describeError(
       next: `${mergedText(details)}本机的改动都还在。下次同步会先查私有仓，已经推上去的不会再推一遍。`,
       detail: detailOf(code, message, details),
     };
+  if (details.reason === "publication_unsettled")
+    return {
+      title: `上次的「${OPERATIONS[details.operation as keyof typeof OPERATIONS] ?? "敏感操作"}」推送时断了，还不知道有没有推上去`,
+      next: "没有做任何改动。联网后到「同步」页点「立即同步」，核对完再来。",
+    };
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };

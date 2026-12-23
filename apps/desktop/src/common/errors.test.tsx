@@ -160,3 +160,15 @@ test("Why macOS did not verify the owner is told apart", () => {
   expect(new Set(titles).size).toBe(3);
   for (const title of titles) expect(title).toContain("没有做任何改动");
 });
+
+test("An operation whose push was interrupted is named, with the one step that helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw words", {
+      reason: "publication_unsettled",
+      operation: "library.encrypt",
+      next: "sync.run",
+    }),
+  );
+  expect(title).toContain("「整份加密」");
+  expect(next).toContain("立即同步");
+});

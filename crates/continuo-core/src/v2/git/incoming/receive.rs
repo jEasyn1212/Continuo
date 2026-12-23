@@ -584,7 +584,7 @@ impl Incoming {
 }
 
 impl Staging {
-    fn reviewed_update(&self, old: &str, new: &str) -> Result<()> {
+    pub(crate) fn reviewed_update(&self, old: &str, new: &str) -> Result<()> {
         let txn = format!("update {MAIN} {new} {old}\nupdate {REVIEWED} {new}\n");
         self.run(&["update-ref", "--stdin"], Some(txn.as_bytes()))
             .map_err(|_| Code::PlanChanged.err("main changed during review"))?;

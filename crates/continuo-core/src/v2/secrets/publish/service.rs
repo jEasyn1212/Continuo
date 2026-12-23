@@ -217,9 +217,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     let v = Vault::open(ctx.env)?;
     let head = v.head()?;
-    if v.state.pending.is_some() {
-        return Err(blocked());
-    }
+    v.idle()?;
     let method = ctx.op.method;
     if !matches!(
         method,

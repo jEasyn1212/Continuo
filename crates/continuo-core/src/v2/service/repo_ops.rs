@@ -262,6 +262,7 @@ pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Res
         .head()?
         .ok_or_else(|| Code::NotFound.err("no staging history"))?;
     check_commit_identity(staging, &head, &active.state)?;
+    crate::v2::secrets::publish::settled(ctx.env, &head)?;
     let live = staging
         .worktree_head(&active.state.repo)?
         .ok_or_else(|| Code::Blocked.err("missing active checkout"))?;
@@ -304,6 +305,20 @@ pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Res
             .details(json!({"commit": head})));
     }
     Ok(head)
+}
+
+/// Before a round plans anything: find out what became of a publication that was interrupted
+/// (`Vault::settle`). `main` may hold its commit, which nothing else on this machine vouches for.
+pub(super) fn settle_publication(ctx: &Ctx, lock: &TxLock) -> Result<Option<Value>> {
+    let mut vault = Vault::open(ctx.env)?;
+    if vault.idle().is_ok() {
+        return Ok(None);
+    }
+    let active = active(ctx.env)?;
+    if let Some(url) = trusted_staging(ctx.env, &active.state).remote()? {
+        approved_remote(ctx, &active.state, &url)?;
+    }
+    vault.settle(lock)
 }
 
 pub(super) fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
@@ -486,6 +501,10 @@ fn repair_needed(
     head: &str,
     live: &str,
 ) -> Result<Option<&'static str>> {
+    // The next round settles it; a repair would get in its way.
+    if crate::v2::secrets::publish::settled(ctx.env, head).is_err() {
+        return Ok(None);
+    }
     match pending_import(ctx.env, &active.state, staging, head)? {
         Pending::Resumable(_) => return Ok(None),
         Pending::Foreign => {

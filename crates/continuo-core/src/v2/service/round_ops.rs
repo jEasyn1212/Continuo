@@ -14,7 +14,7 @@
 //! published by the next round, and a push that was not recorded is found on the remote.
 use super::{
     recover,
-    repo_ops::{applied, settled, sync_plan, SyncPlan},
+    repo_ops::{applied, settle_publication, settled, sync_plan, SyncPlan},
     state::{active, trusted_staging},
     unchanged::Unchanged,
     Ctx,
@@ -50,6 +50,19 @@ const FRESH: Duration = Duration::from_secs(3);
 const RECORD: Duration = Duration::from_secs(10);
 
 pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
+    // What became of an interrupted publication is told whatever else the round comes to.
+    let mut publication = Value::Null;
+    let mut result = round(ctx, &mut publication);
+    if !publication.is_null() {
+        match &mut result {
+            Ok(value) => value["settled"] = publication,
+            Err(e) => return Err(with(e.clone(), &json!({"settled": publication}))),
+        }
+    }
+    result
+}
+
+fn round(ctx: &Ctx, publication: &mut Value) -> Result<Value> {
     // Before anything is created on a machine without a library.
     active(ctx.env)?;
     let round = Arc::new(ctx.env.round()?);
@@ -61,6 +74,12 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
     let (s, approval) = {
         let lock = ctx.env.lock()?.with_round(round.clone());
         recover(ctx.env, &lock)?;
+        // An interrupted publication is settled first, in one piece like the publication itself:
+        // the one time a round uses the remote under the transaction lock.
+        let settled = within(&mut left, || {
+            cancel::uncancellable(|| settle_publication(ctx, &lock))
+        })?;
+        *publication = settled.unwrap_or_default();
         let plan = sync_plan(ctx)?;
         let s = trusted_staging(ctx.env, &plan.state);
         let Some(url) = &plan.remote else {
@@ -74,12 +93,6 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
                 Ok(value)
             });
         };
-        // An interrupted device request is settled first, in one piece like the request itself:
-        // the one time a round looks at the remote under the transaction lock.
-        let mut vault = Vault::open(ctx.env)?;
-        within(&mut left, || {
-            cancel::uncancellable(|| vault.resume_enrollment(&lock))
-        })?;
         let approval = s.approval(url)?;
         (s, approval)
     };

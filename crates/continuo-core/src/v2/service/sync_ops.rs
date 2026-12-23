@@ -275,9 +275,18 @@ pub(super) fn backup_commit(
     Ok(json!({"removed":oid}))
 }
 
+/// Neither repair may move `main` away from a publication that the next round has to settle.
+fn unsettled(ctx: &Ctx, s: &Staging) -> Result<()> {
+    match s.head()? {
+        Some(head) => crate::v2::secrets::publish::settled(ctx.env, &head),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let record = state(ctx)?;
     let s = trusted_staging(ctx.env, &record);
+    unsettled(ctx, &s)?;
     if text(params, "action") == Some("normalize_paths") {
         let plan = locked(ctx, |lock| {
             s.path_repair_plan(lock, &record.repo, &record.repo_id)
@@ -415,6 +424,7 @@ fn replacement(s: &Staging, lock: &TxLock, params: &Value) -> Result<RepoChanges
 
 pub(super) fn rebuild_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let s = trusted_staging(ctx.env, &state(ctx)?);
+    unsettled(ctx, &s)?;
     let (plan, binding) = locked(ctx, |lock| {
         let plan = replacement(&s, lock, params)?;
         let binding = s.rebuild_binding(lock, &plan)?;

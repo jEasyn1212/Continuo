@@ -32,9 +32,10 @@ import {
   type HeldList,
   type RepairAction,
   type RunReport,
+  type Settled,
   type Status,
 } from "./model";
-import { runText } from "./runText";
+import { runText, settledText } from "./runText";
 
 export type TabId = "overview" | "waiting" | "records" | "devices";
 
@@ -523,14 +524,23 @@ function Unattended({
   );
 }
 
-/** Why a check or a sync stopped: which entry, and what to do about it. */
-function Stopped({
-  error,
-  openTab,
-}: {
+interface Stop {
   error: unknown;
   openTab: (tab: TabId) => void;
-}) {
+}
+function Stopped(stop: Stop) {
+  const settled =
+    stop.error instanceof ServiceError && stop.error.details.settled;
+  return (
+    <>
+      {settled && <p>{settledText(settled as Settled)}</p>}
+      <Reason {...stop} />
+    </>
+  );
+}
+
+/** Why a check or a sync stopped: which entry, and what to do about it. */
+function Reason({ error, openTab }: Stop) {
   const details = error instanceof ServiceError ? error.details : {};
   const code = error instanceof ServiceError ? error.code : "";
   const findings = findingsOf(error);

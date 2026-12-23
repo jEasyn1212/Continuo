@@ -1,4 +1,12 @@
-import type { RunReport } from "./model";
+import type { RunReport, Settled } from "./model";
+
+/** An operation that was interrupted before, once the round has found out how it ended. */
+export function settledText({ title, publication, error }: Settled): string {
+  const why = error ? `：${error.message}` : "";
+  return publication === "published"
+    ? `上次中断的「${title}」已经推到私有仓${why || "，不用重做"}。`
+    : `上次中断的「${title}」没有推上去，已经退回到操作之前${why}。还需要的话，重做一次。`;
+}
 
 /**
  * What a finished round did: what it pushed, what is still only here and whether this machine
@@ -10,9 +18,10 @@ export function runText({
   sent,
   unpushed,
   recorded,
+  settled,
   apply,
 }: RunReport): string {
-  const said: string[] = [];
+  const said = settled ? [settledText(settled)] : [];
   if (remote === null)
     said.push("改动都在本机了，但还没有备份：还没有设置私有仓。");
   else {

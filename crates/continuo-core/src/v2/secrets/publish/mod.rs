@@ -338,6 +338,14 @@ impl<'a> Vault<'a> {
         Ok(())
     }
 
+    /// No publication is open whose outcome nobody knows.
+    pub(crate) fn idle(&self) -> Result<()> {
+        match &self.state.pending {
+            Some(open) => Err(open.unsettled()),
+            None => Ok(()),
+        }
+    }
+
     /// Check the last verified remote even when main is still on an
     /// older generation. Fetch remains available to a joining device.
     pub(crate) fn require_member(&self) -> Result<()> {
@@ -361,7 +369,8 @@ impl<'a> Vault<'a> {
     /// After local confirmation, reopen the Vault and fetch a new plan.
     pub fn check(&self, lock: &TxLock, r: &RecipientReview<'_>) -> Result<()> {
         self.current(lock)?;
-        if self.state.pending.is_some() || r.sensitive_outgoing {
+        self.idle()?;
+        if r.sensitive_outgoing {
             return Err(blocked());
         }
         let approved = &self.state.approved;
@@ -424,6 +433,18 @@ impl<'a> Vault<'a> {
             }
         }
         Err(blocked())
+    }
+}
+
+/// Refuse to build on `main` = `head` while it holds a publication whose outcome is not known.
+pub(crate) fn settled(env: &ServiceEnv, head: &str) -> Result<()> {
+    let Some(bytes) = identity::read(env.guard(), &state_path(env), true)? else {
+        return Ok(());
+    };
+    let state: State = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    match state.pending.filter(|open| open.holds(head)) {
+        Some(open) => Err(open.unsettled()),
+        None => Ok(()),
     }
 }
 
