@@ -701,13 +701,17 @@ const sealing =
           layouts: [],
           targets: [],
           unresolved: [],
-          notice: "历史里的明文仍然看得到",
+          notice: LEFT_PLAIN,
           readers: ["one"],
           ...more,
         })
       : no("invalid_params");
 
+const LEFT_PLAIN =
+  "历史里的明文仍然看得到，这台电脑和私有仓的 Git 历史里都有。备份里也还有";
 test("Encryption names who reads it and warns about history, then hides the text", async () => {
+  const key = { target: "one", slot: "skill", id: "fold" };
+  const round = { applied: [], held: [{ key, new: true }] };
   answers["library.preview"] = sealing();
   answers["library.encrypt"] = needs("library.encrypt");
   confirmed = () => {
@@ -715,7 +719,7 @@ test("Encryption names who reads it and warns about history, then hides the text
       r.id === "rules" ? { ...r, encrypted: true, title: "rules" } : r,
     );
     texts.rules = null;
-    return ok({ commit: "c" });
+    return ok({ commit: "c", notice: LEFT_PLAIN, apply: round });
   };
   await open();
   await click("加密", await manage());
@@ -725,7 +729,7 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(form.textContent).toContain("加密以后照样能读到");
   const know = within(form).getByRole("list", { name: "加密前要知道" });
   expect([...know.children].map((li) => li.textContent)).toEqual([
-    expect.stringContaining("历史里的明文仍然看得到"),
+    expect.stringContaining(LEFT_PLAIN),
     expect.stringContaining("不能在这里改、删除，或者改回明文"),
     expect.stringContaining("要先在设备名单里"),
     expect.stringContaining("设备钥匙和恢复口令都丢了"),
@@ -733,7 +737,6 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(
     within(form).getByText("更多").closest("details")!.textContent,
   ).toContain("用到它的布局：书桌");
-  expect(form.textContent).toContain("历史里的明文仍然看得到");
   expect(form.textContent).toContain("写给 agent 的内容不变");
   expect(calls("library.preview").at(-1)!.params).toEqual({
     action: "encrypt",
@@ -757,8 +760,13 @@ test("Encryption names who reads it and warns about history, then hides the text
   // Neither works on an encrypted entry, so neither is offered.
   for (const name of ["改编号", "删除", "加密"])
     expect(within(await manage()).queryByRole("button", { name })).toBeNull();
-  await click("去同步");
-  expect(openPage).toHaveBeenCalledWith("sync");
+  // The round ran with it: what is left is a decision, not another sync.
+  const receipt = (await toast("「规矩」已经加密，并推送到私有仓"))
+    .parentElement!;
+  expect(receipt.textContent).toContain(LEFT_PLAIN);
+  expect(receipt.textContent).toContain("的文件要换，先等你确认");
+  await click("去同步页确认", receipt);
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
 });
 
 test.each([
@@ -840,7 +848,17 @@ test("Encryption says which files are replaced, and that this waits for a decisi
       }),
     ],
   });
-  answers["library.encrypt"] = () => ok({ commit: "c" });
+  const key = { target: "one", slot: "skill", id: "fold" };
+  answers["library.encrypt"] = () =>
+    ok({
+      commit: "c",
+      apply: {
+        held: [
+          { key, new: true },
+          { key: { ...key, target: "two" }, new: false },
+        ],
+      },
+    });
   await open();
   await click("加密", await manage());
   const files = await screen.findByRole("list", { name: "要换的文件" });
@@ -848,7 +866,24 @@ test("Encryption says which files are replaced, and that this waits for a decisi
   expect((await manage()).textContent).toContain("先等你在同步页确认");
   expect((await manage()).textContent).not.toContain("内容不变");
   await click("看确认内容，然后加密", await manage());
-  await screen.findByText(/同步以后有 1 个落点的文件要换/);
+  // What waited before is not of this encryption.
+  const asked = await screen.findByText(/的文件要换，先等你确认/);
+  expect(asked.textContent).toContain("one");
+  expect(asked.textContent).not.toContain("two");
+});
+
+test("An encryption that could not reach the agents says so with its own words", async () => {
+  answers["library.preview"] = sealing();
+  const notice = "库工作目录里的原文这次没清掉（写不进去）";
+  answers["library.encrypt"] = () =>
+    ok({ notice, apply: { error: { code: "io_error", message: "raw" } } });
+  await open();
+  await click("加密", await manage());
+  await click("看确认内容，然后加密", await manage());
+  await screen.findByText(/写进 agent 那一步没有完成，下次同步会再试/);
+  expect(text()).toContain(notice);
+  await click("去同步");
+  expect(openPage).toHaveBeenCalledWith("sync");
 });
 
 test("Encryption of a text no landing reads says so, and one that cannot be told says that", async () => {

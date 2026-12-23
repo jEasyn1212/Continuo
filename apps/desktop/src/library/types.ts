@@ -111,6 +111,10 @@ export interface Preview {
 export interface Encrypted {
   tightened?: string[];
   not_tightened?: { path: string; reason: string }[];
+  /** Where the plain text still is, and what could not be cleared. */
+  notice?: string;
+  /** The round on this machine right after it. */
+  apply?: Written["apply"];
 }
 
 /** `vendor.preview_update`: the same for the snapshot of a newer commit. */

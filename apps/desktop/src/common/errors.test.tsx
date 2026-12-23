@@ -132,6 +132,19 @@ test("What stands in the way of a release or of taking it back is told in plain 
     expect(title).toContain("要先手工改");
     expect(next).toBe(`${own}。`);
   }
+  // It names the line, also where it stops a landing that would read the file from now on.
+  const where =
+    "连接「press」写在 /tmp/config.toml，被手工改过，第 7 行还有密钥";
+  for (const [code, reason] of [
+    ["blocked", "native_changed"],
+    ["external_change", undefined],
+  ] as const) {
+    const { title, next } = said(code, `${where}（命令行是 secret.revoke）`, {
+      ...{ reason, entry: "press", lines: [7] },
+    });
+    expect(title).toContain("press");
+    expect(next).toBe(`${where}。`);
+  }
   const edited = said("blocked", "native_changed", {
     ...{ reason: "native_changed", path: "/tmp/config.toml" },
   });

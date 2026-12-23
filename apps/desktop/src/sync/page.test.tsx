@@ -1425,14 +1425,27 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     paused: false,
     uses: [
       // Personal reads the file and does not have the connection.
-      use("press", "lapsed", { with: ["codex/personal"] }),
+      use("press", "lapsed", {
+        with: ["codex/personal"],
+        manual_steps: [
+          "连接「press」写在 /tmp/config.toml，以前的放行已经不算数，但密钥还在里面",
+        ],
+      }),
       use("mirror", "pending"),
       use("github", "granted"),
       use("mail", "unknown"),
+      use("post", "unknown", {
+        manual_steps: [
+          "连接「post」写在 /tmp/config.toml，被手工改过，第 7 行还有放行过的密钥。可以收回放行（命令行是 secret.revoke），只去掉密钥",
+        ],
+      }),
     ],
   };
   answers["secret.grant"] = new Ask({ targets: ["codex"] });
-  answers["secret.revoke"] = new Ask({ targets: ["codex"] });
+  answers["secret.revoke"] = new Ask({
+    targets: ["codex"],
+    notice: "Continuo 的备份里还有旧的密钥",
+  });
   await open();
   await tab(/^设备与密钥/);
   await click(
@@ -1444,7 +1457,8 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     within(row(name))
       .queryAllByRole("button")
       .map((b) => b.textContent);
-  expect(row("press").textContent).toContain("放行已失效，文件里还留着密钥");
+  expect(row("press").textContent).toContain("放行已失效");
+  expect(row("press").textContent).toContain("但密钥还在里面");
   expect(row("press").textContent).toMatch(/personal.* 也读得到这个文件/);
   expect(row("press").textContent).not.toContain("放行一次就都能用");
   expect(row("mirror").textContent).not.toContain("还留着");
@@ -1453,6 +1467,10 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   expect(buttons("mirror")).toEqual(["放行"]);
   expect(buttons("github")).toEqual(["收回"]);
   expect(buttons("mail")).toEqual(["收回"]);
+  // Edited by hand: where it stands, not that a change waits.
+  expect(row("post").textContent).toContain("第 7 行还有放行过的密钥");
+  expect(row("post").textContent).not.toMatch(/在等决定|secret\.revoke/);
+  expect(buttons("post")).toEqual(["收回"]);
 
   await click("现在就收回");
   await click("去确认");
@@ -1463,6 +1481,7 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     /配置文件里不再有它的密钥。[^、]*codex 用不了 press 了/i,
   );
   expect(panel()).toContain("要再用就重新放行");
+  expect(panel()).toContain("备份里还有旧的密钥。");
   await click("重新放行");
   await click("去确认");
   // One connection at a time, also where several use one secret.

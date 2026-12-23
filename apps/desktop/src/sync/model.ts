@@ -160,6 +160,8 @@ export interface SecretList {
     /** Other landings that read the same file, also those without this connection. The ones with
      * it have their own row, and are released and taken back together with this one. */
     with?: string[];
+    /** Where the value still stands and what to do; empty where a waiting change explains it. */
+    manual_steps?: string[];
   }[];
 }
 

@@ -7,6 +7,7 @@ import {
   useLocalAction,
   useShell,
   PathText,
+  Said,
   useTitle,
   type LocalOutcome,
   type Method,
@@ -89,8 +90,6 @@ export interface Done {
   note?: string;
   /** Of an encryption: what became of the files other accounts could read. */
   encrypted?: Encrypted;
-  /** This machine follows only after a sync. */
-  sync?: boolean;
   /** What the person had seen; names the landings. */
   preview?: Preview;
 }
@@ -137,7 +136,7 @@ function Permissions({ of }: { of: Encrypted }) {
  * After a change: where it is now and where it is not yet, each from what the service reported.
  */
 export function Receipt({
-  done: { what, written, note, encrypted, sync: behind, preview },
+  done: { what, written, note, encrypted, preview },
   onClose,
 }: {
   done: Done;
@@ -150,20 +149,46 @@ export function Receipt({
   );
   const landings = (list: string[]) =>
     [...new Set(list)].map((t) => names.get(t) ?? title(t)).join("、");
+  // What waited before is not of this encryption.
+  const sealed = encrypted?.apply?.held?.filter((h) => h.new) ?? [];
   if (!written)
     return (
       <div className="notice" role="status">
         <strong>{what}</strong>
-        {note && <p>{note}</p>}
+        {note && (
+          <p>
+            <Said text={note} />
+          </p>
+        )}
         {encrypted && <Permissions of={encrypted} />}
-        {behind && (
-          <button
-            type="button"
-            className="primary"
-            onClick={() => openPage("sync")}
-          >
-            去同步
-          </button>
+        {sealed.length > 0 && (
+          <>
+            <p>
+              {landings(sealed.map((h) => h.key.target))}
+              的文件要换，先等你确认。在那之前 agent 读的还是原来的。
+            </p>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => openPage("sync", "waiting")}
+            >
+              去同步页确认
+            </button>
+          </>
+        )}
+        {encrypted?.apply?.error && (
+          <>
+            <p>加密成功了，但写进 agent 那一步没有完成，下次同步会再试。</p>
+            <details>
+              <summary>排查信息</summary>
+              <pre>
+                {encrypted.apply.error.message} ({encrypted.apply.error.code})
+              </pre>
+            </details>
+            <button type="button" onClick={() => openPage("sync")}>
+              去同步
+            </button>
+          </>
         )}
         <button type="button" onClick={onClose}>
           知道了

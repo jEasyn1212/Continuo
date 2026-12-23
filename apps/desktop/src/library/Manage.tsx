@@ -6,6 +6,7 @@ import {
   oneLine,
   Panel,
   PathText,
+  Said,
   ServiceError,
   UnresolvedList,
   useAgents,
@@ -317,8 +318,7 @@ function Encrypt({
         <ul className="bullets" aria-label="加密前要知道">
           {preview?.notice && (
             <li className="warn-text">
-              <strong>{oneLine(preview.notice)}</strong>
-              ：加密只管以后的提交，以前提交过的版本还在 Git 历史里。
+              <Said text={preview.notice} />
             </li>
           )}
           <li>加密后不能在这里改、删除，或者改回明文。</li>
@@ -332,12 +332,6 @@ function Encrypt({
               <li>
                 用到它的布局：
                 {row.layouts.map((l) => nameOf("layout", l)).join("、")}。
-              </li>
-            )}
-            {readers.length > 0 && (
-              <li>
-                写给 agent 的文件必须是明文，agent
-                才读得懂。备份里也可能留着明文。
               </li>
             )}
             <li>要连上私有仓，加密后的文件会马上推送上去。</li>
@@ -372,16 +366,8 @@ function Encrypt({
               if (outcome.status === "done")
                 onDone({
                   what: `${name}已经加密，并推送到私有仓`,
-                  note:
-                    "以前的明文还留在 Git 历史里。" +
-                    (readers.length
-                      ? "还差一步：到同步页同步一次，这台电脑才会换成加密后的版本。"
-                      : "") +
-                    (changed
-                      ? `同步以后有 ${changed} 个落点的文件要换，先等你在那里确认。`
-                      : ""),
+                  note: outcome.data?.notice,
                   encrypted: outcome.data ?? undefined,
-                  sync: readers.length > 0,
                 });
             }}
           >

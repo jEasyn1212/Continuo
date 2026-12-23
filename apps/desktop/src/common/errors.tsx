@@ -323,6 +323,12 @@ export function describeError(
       next: `${plainText(message)}。`,
       detail: detailOf(code, message, details),
     };
+  if (Array.isArray(details.lines))
+    return {
+      title: `连接「${String(details.entry)}」在文件里可能还有放行过的密钥，没有写入`,
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "native_changed")
     return {
       title: "这条连接在文件里被手改过，没有动它",

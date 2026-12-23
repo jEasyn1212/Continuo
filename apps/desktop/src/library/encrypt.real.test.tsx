@@ -43,7 +43,7 @@ test.runIf(ownerDouble())(
     await click(/^claude-code-instructions/);
     await click("加密");
     await screen.findByRole("list", { name: "在用它的落点" }, LONG);
-    await says("历史里的明文仍然看得到");
+    await says(/^历史里的明文仍然看得到.*备份里也还有/);
     await says(/写给 agent 的内容不变/);
     const files = await screen.findByRole("list", {
       name: "会改成只有你能读的文件",
@@ -58,13 +58,10 @@ test.runIf(ownerDouble())(
     });
     expect(closed.textContent).toContain(LIVE);
     expect(mode()).toBe(0o600);
+    // The plain text left the library at once, without another sync.
     expect(() =>
-      lab.read("library/notes/claude-code-instructions.md.age"),
+      lab.read("library/notes/claude-code-instructions.md"),
     ).toThrow();
-
-    await click("去同步");
-    await click("立即同步");
-    await says(/私有仓里已经是最新的/);
     expect(lab.read("library/notes/claude-code-instructions.md.age")).toContain(
       "age-encryption",
     );
