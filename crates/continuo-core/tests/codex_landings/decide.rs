@@ -7,14 +7,14 @@ use super::{
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
 const CODEX: [&str; 3] = ["codex", "codex/personal", "codex/work"];
-const LEDGER: &str = ".config/continuo/effective.json";
+pub(super) const LEDGER: &str = ".config/continuo/effective.json";
 
-fn fold(target: &str) -> String {
+pub(super) fn fold(target: &str) -> String {
     format!("{target}:skill:fold")
 }
 
 /// `item` → `with` of everything that waits.
-fn waiting(lab: &Lab) -> BTreeMap<String, Vec<String>> {
+pub(super) fn waiting(lab: &Lab) -> BTreeMap<String, Vec<String>> {
     let held = lab.ok("sync.held", json!({}))["held"].clone();
     let held = held.as_array().unwrap().iter();
     held.map(|h| {
@@ -27,14 +27,14 @@ fn waiting(lab: &Lab) -> BTreeMap<String, Vec<String>> {
     .collect()
 }
 
-fn round(lab: &Lab) {
+pub(super) fn round(lab: &Lab) {
     let round = lab.ok("sync.run", json!({}));
     assert!(round["apply"]["error"].is_null(), "{round:#}");
 }
 
-type Decided = (Result<Value, Error>, Vec<ConfirmationRequest>);
+pub(super) type Decided = (Result<Value, Error>, Vec<ConfirmationRequest>);
 
-fn decide(lab: &Lab, item: &str, decision: &str) -> Decided {
+pub(super) fn decide(lab: &Lab, item: &str, decision: &str) -> Decided {
     lab.confirmed("sync.decide", json!({"item": item, "decision": decision}))
 }
 
@@ -304,10 +304,8 @@ fn a_write_that_fails_leaves_all_of_them_waiting() {
     let e = e.unwrap_err();
     mode(0o700);
     assert_eq!(e.code, "io_error", "{e} {:?}", e.details);
-    // The next call puts back what was written.
-    assert_eq!(waiting(&lab).len(), 3);
-    round(&lab);
     assert_eq!(kept(&lab, &edge), before);
+    assert_eq!(waiting(&lab).len(), 3);
     done(decide(&lab, &fold("codex"), "accept"));
     assert!(!is_link(&edge));
     assert_eq!(waiting(&lab), BTreeMap::new());

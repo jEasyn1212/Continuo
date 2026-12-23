@@ -1565,11 +1565,9 @@ fn a_copy_install_is_verified_keeps_modes_and_reports_executable_effects() {
         .merge(&inst, &target, Some(&source_view(&repo)))
         .unwrap();
     let kinds: Vec<EffectKind> = merged.effects.0.iter().map(|e| e.kind).collect();
-    for kind in [
-        EffectKind::ToolPermission,
-        EffectKind::ExecutableBit,
-        EffectKind::ExecutableContent,
-    ] {
+    // What its text brings is judged from what is there now, by the service
+    // (`codex_landings/doors.rs`).
+    for kind in [EffectKind::ExecutableBit, EffectKind::ExecutableContent] {
         assert!(kinds.contains(&kind), "{kind:?}");
     }
     assert_eq!(merged.effects.tier(), Tier::Confirm);

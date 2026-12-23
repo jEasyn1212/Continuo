@@ -297,6 +297,19 @@ export function describeError(
       next: `在 Continuo 配置目录的 programs.toml 里，给落点 ${String(details.target)} 写上这个命令对应的程序，再放行一次。`,
       detail: detailOf(code, message, details),
     };
+  // The write itself went wrong; the files are fine again.
+  if (details.rolled_back === true)
+    return {
+      title: "写到一半没有成功，已经全部退回原样",
+      next: ERRORS[code]?.[1] ?? RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  if (details.finished === true)
+    return {
+      title: "写入中途出过错，后来已经写完",
+      next: RELOAD,
+      detail: detailOf(code, message, details),
+    };
   const conflicts = details.conflicts as
     { kind: string; targets?: string[] }[] | undefined;
   const others = details.others as Other[] | undefined;
