@@ -1500,9 +1500,9 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 
 返回的字段和上面一样，不同的地方：
 
-- `notice`：`"历史里的明文仍然看得到"`。加密只管以后的提交，已经提交过的明文还在 Git 历史里，页面要原样写出来。
+- `notice`：写全加密以后还剩明文的地方，页面要原样写出来：Git 历史（这台电脑和私有仓）、Continuo 的备份、本机清单里正在用的和能撤回的版本、agent 自己的文件。库工作目录里的原文和本机清单里等你决定的那份，加密成功后当场清掉（见下面）。
 - `readers`：本机用到这个条目的落点 ID。加密后它们照样读得到，写进 agent 的仍是明文，只是文件只有本人能读。
-- `targets` 只列本机文件会变的落点。写在指令文件里的文字内容不变，`items` 为空；链接到库里的技能会换成一份私有副本，`class` 是 `confirm`。这些改动不在 `library.encrypt` 里发生，而是下一轮 `sync.run` 后进入 `apply.held`，用 `sync.decide` 接受。
+- `targets` 只列本机文件会变的落点。写在指令文件里的文字内容不变，`items` 为空；链接到库里的技能会换成一份私有副本，`class` 是 `confirm`。这些改动不在加密的这次确认里，`library.encrypt` 返回的 `apply.held` 列出它们，用 `sync.decide` 接受。
 - `tightens`：`[{path, from}]`，加密成功后会收紧权限的本机文件，`from` 是现在的权限，写成 `"0644"`；没有就是 `[]`。范围见下面。
 - 不给任何 diff：`changes[]` 和涉及这个条目的 `files[]` 都是 `unavailable: "encrypted"`。
 - `plan` 和 `next_version` 是 `null`。每次加密的密文都不同，没有可以预先绑定的摘要；`library.encrypt` 的参数仍是 `{kind, id}`，由它自己的确认绑定，`tier` 是 `confirm`、`assurance` 是 `owner`。
@@ -1515,6 +1515,7 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 - 每个文件单独写，走同一个写入器，有自己的备份、日志和回执。一个写不了不影响别的。
 - `library.encrypt` 的返回多两个字段：`tightened: [path]`；`not_tightened: [{path, reason}]`，`reason` 是 `edited`（确认以后内容或权限变了、被删掉或换成了别的）、`denied`（系统不让改）或 `failed`（其他）。没收紧的文件会出现在 `local.status` 的 `readable_by_others` 里，下次 `local.apply` 再收紧；被手改过的先按手改处理。
 - 推送失败或结果不明时不给这两个字段。已经发布、只是删本机原文没成功的错误（`details.published: true`），两个字段在 `details` 里。
+- 发布成功以后，在同一把锁里接着跑一轮本机应用（和 `sync.run` 的后半段是同一段代码，不取回、不推送），返回里的 `apply` 就是那一轮的结果。库工作目录当场前进到加密后的提交，原文文件随之删掉；以明文等待决定的那一份，也当场从本机清单（`effective.json`）里去掉。那一轮出错，或者工作目录没能前进时，加密照样算成功，`notice` 改成写明这次没清掉、原因是什么，下一次同步成功后才没有；出错时 `apply` 是 `{error}`。
 - 这种回执带 `tightens: true`，普通回滚不选它，指定它返回 `not_found`，`local.receipts` 不列。更早的写入照常可以回滚，见 §12.20 的「文件权限」。
 
 已经加密的条目、第三方快照返回 `blocked`；`note`、`skill` 以外的种类返回 `invalid_params`。这台电脑还不是批准过的成员设备时返回 `blocked`，`details` 是 `{"reason": "no_recipients", "next": "recovery.create"}`。

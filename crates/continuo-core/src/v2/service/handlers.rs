@@ -183,6 +183,10 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         "secret.grant" => grants::handler(),
         "secret.revoke" => grants::revoke::handler(),
         "secret.list" => Handler::Read(secret_list),
+        "library.encrypt" => Handler::Mutate {
+            prepare: publish::prepare,
+            commit: library_ops::encrypt_commit,
+        },
         other => return publish::handler(other),
     })
 }

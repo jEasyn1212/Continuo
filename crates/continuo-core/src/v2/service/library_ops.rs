@@ -15,6 +15,7 @@ use crate::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         layout::single::{self, select_in_local, Selection},
+        secrets::{encrypt, publish},
         writer::Writer,
     },
     Result,
@@ -249,4 +250,40 @@ pub(super) fn select_commit(
         ),
     };
     Ok(json!({"layout": plan.layout, "apply": apply, "next": next}))
+}
+
+/// `library.encrypt`, then one round on what it published: this machine's library moves on at
+/// once, so neither its worktree nor what waits for a decision holds the plain text any longer.
+/// The entry is encrypted and sent, whatever becomes of that.
+pub(super) fn encrypt_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    prepared: Prepared,
+    proof: Option<Confirmation>,
+) -> Result<Value> {
+    let lock = tx.lock;
+    let mut out = publish::commit(ctx, tx, prepared, proof)?;
+    let Some(commit) = out["commit"].as_str().map(str::to_owned) else {
+        return Ok(out);
+    };
+    let round = with_grant_host(ctx.env, "sync.run", || {
+        effective_ops::round(ctx.env, lock, &commit, None)
+    });
+    let why = match round.and_then(|round| round) {
+        Ok(report) => {
+            out["apply"] = report;
+            let ledger = effective_ops::ledger(ctx.env)?;
+            let moved = ledger.checkout.as_ref() == Some(&commit);
+            (!moved).then(|| "还有改动在等你决定".to_owned())
+        }
+        Err(e) => {
+            let why = e.message.clone();
+            out["apply"] = json!({ "error": e });
+            Some(why)
+        }
+    };
+    if let Some(why) = why.filter(|_| out["notice"] == encrypt::preview(false)) {
+        out["notice"] = json!(encrypt::left_behind(&why));
+    }
+    Ok(out)
 }

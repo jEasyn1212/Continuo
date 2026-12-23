@@ -1345,7 +1345,10 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let seen = a.ok("library.preview", encrypt("skill", "paper"));
     let readers = json!(["claude-code", "codex", "hermes"]);
     assert_eq!(seen["readers"], readers, "{seen}");
-    assert_eq!(seen["notice"], "历史里的明文仍然看得到");
+    let notice = seen["notice"].as_str().unwrap();
+    for place in ["历史里的明文仍然看得到", "备份", "库工作目录"] {
+        assert!(notice.contains(place), "{notice}");
+    }
     assert_eq!(seen["tightens"], json!([]), "a link is not followed");
     assert_eq!(
         (&seen["plan"], &seen["next_version"]),
@@ -1372,7 +1375,15 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let landings = seen["targets"].as_array().unwrap();
     assert!(landings.iter().all(|t| t["items"] == json!([])), "{seen}");
     assert_eq!((a.head(), a.held("")), before, "a preview changes nothing");
-    a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
+    let done = a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
+    // The link leads to the approved copy, so the library has nothing plain any more.
+    assert_eq!(done["apply"]["held"][0]["item"], LINKED, "{done}");
+    still_linked(&a);
+    assert_eq!(
+        done["notice"],
+        continuo_core::v2::secrets::encrypt::HISTORY_WARNING
+    );
+    assert!(!a.root().join("skills/paper/SKILL.md").exists());
     a.blocked("library.preview", encrypt("skill", "paper"));
     for d in [&a, &b] {
         d.timed();
@@ -1396,7 +1407,11 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
 /// What `library.encrypt` does at once to the files that already hold the entry.
 mod encrypting_an_entry_closes_the_files_that_hold_it {
     use super::*;
-    use continuo_core::v2::{secrets::publish::Vault, writer::Writer};
+    use continuo_core::v2::{
+        effective,
+        secrets::{encrypt, publish::Vault},
+        writer::Writer,
+    };
 
     const NOTE: &str = "codex";
     fn encrypt() -> Value {
@@ -1427,6 +1442,32 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     }
     fn receipts(a: &Device) -> Value {
         a.ok("local.receipts", json!({}))["receipts"].clone()
+    }
+    fn ledger(a: &Device) -> String {
+        fs::read_to_string(effective::Ledger::path(a.svc.env().paths())).unwrap()
+    }
+
+    /// A version that waits is on record as it is. Once the entry is encrypted it is not.
+    #[test]
+    fn and_what_waits_is_no_longer_on_record_as_plain_text() {
+        let a = open();
+        let word = "waiting-lantern";
+        let text = format!(
+            "{}Look at @~/desk/{word}.md first.\n",
+            rules("codex", PLAIN)
+        );
+        a.edit(&[("notes/codex.md", Some(&text))]);
+        a.timed();
+        assert_eq!(a.held("").len(), 3);
+        assert!(ledger(&a).contains(word));
+        let done = a.ok("library.encrypt", encrypt());
+        assert_eq!(done["notice"], encrypt::HISTORY_WARNING);
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert!(!ledger(&a).contains(word));
+        let now = ledger(&a);
+        a.timed();
+        assert_eq!(a.held("").len(), 3);
+        assert_eq!(ledger(&a), now, "the round after it has nothing to do");
     }
 
     #[test]
@@ -1461,6 +1502,11 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
         assert_eq!(done["tightened"], json!(paths(&a)), "{done}");
         assert_eq!(done["not_tightened"], json!([]), "{done}");
         assert_eq!((modes(&a), all(&a)), ([0o600; 3], texts));
+        // The library of this machine has moved on by now.
+        assert!(done["apply"]["error"].is_null(), "{done}");
+        assert_eq!(done["notice"], encrypt::HISTORY_WARNING);
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert!(a.root().join("notes/codex.md.age").exists());
 
         // Nothing of it is a hand edit, and nothing writes the files again.
         a.timed();
