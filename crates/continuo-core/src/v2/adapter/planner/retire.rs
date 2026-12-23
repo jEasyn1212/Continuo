@@ -197,6 +197,14 @@ pub struct Retired {
 }
 
 impl Retired {
+    pub fn extend(&mut self, more: Retired) {
+        self.removed.extend(more.removed);
+        self.edited.extend(more.edited);
+        self.kept.extend(more.kept);
+        self.folders.extend(more.folders);
+        self.by_hand.extend(more.by_hand);
+    }
+
     /// What stays although nothing uses it, and what the person can do about it.
     pub fn stays(&self) -> Vec<String> {
         let by_hand = self.by_hand.iter().map(|(path, at)| {
@@ -286,6 +294,17 @@ pub fn by_hand(op: &FileOp, error: &crate::Error) -> bool {
     matches!(op, FileOp::StructKey { value: None, .. }) && Code::Blocked.is(error)
 }
 
+/// The record of a region Continuo gives up.
+pub fn released(f: &Fragment) -> Fragment {
+    Fragment {
+        locator: f.locator.clone(),
+        sources: Vec::new(),
+        readers: f.readers.clone(),
+        sha256: None,
+        mode: None,
+    }
+}
+
 /// The operation that takes a region away; `None` when its file format is not declared.
 pub fn removal(path: &Path, locator: Option<&str>, fields: &[FieldRule]) -> Option<FileOp> {
     let path = path.to_path_buf();
@@ -325,13 +344,6 @@ pub fn retire<'a>(
     let view = view.into();
     let mut out = Retired::default();
     let mut dirs: Vec<(PathBuf, Fragment)> = Vec::new();
-    let gone = |f: &Fragment| Fragment {
-        locator: f.locator.clone(),
-        sources: Vec::new(),
-        readers: f.readers.clone(),
-        sha256: None,
-        mode: None,
-    };
     // Who stays on a region when some of its readers leave; `None` when none does.
     let using = |path: &Path, f: &Fragment| -> Option<BTreeSet<String>> {
         let (leaving, staying): (Vec<_>, Vec<_>) =
@@ -419,7 +431,7 @@ pub fn retire<'a>(
             }
             if change.before.as_ref().is_some_and(NodeState::is_dir) {
                 touched = true;
-                dirs.push((path.clone(), gone(f)));
+                dirs.push((path.clone(), released(f)));
                 continue;
             }
             if current.is_some() {
@@ -436,7 +448,7 @@ pub fn retire<'a>(
                 out.removed.push(region);
             }
             touched = true;
-            change.fragments.push(gone(f));
+            change.fragments.push(released(f));
         }
         // In the order the record has: what stays the same is not a change of ownership.
         change.fragments.sort_by_key(|f| {

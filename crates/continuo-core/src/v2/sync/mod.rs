@@ -45,7 +45,8 @@ use crate::{
             Confirmation, Effect, Effects, EntryKind, Fragment, Instance, ResolvedTarget, TxLock,
         },
         effective::{
-            exec::MergeDriver, status::Status, status::Summary, Held, Ledger, Pin, Record, State,
+            exec::MergeDriver, status::Status, status::Summary, Held, Landing, Ledger, Pin, Record,
+            State,
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
@@ -79,6 +80,11 @@ pub trait Hooks {
     /// theirs: leaving them out is never a request to delete.
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
+    }
+    /// Whether what is still recorded for `place`, which its landing left, can be judged on this
+    /// machine now. Without an answer nothing there is taken for gone.
+    fn judged(&self, _place: &Landing) -> bool {
+        false
     }
     /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;

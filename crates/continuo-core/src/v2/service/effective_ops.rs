@@ -10,6 +10,7 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    leaving,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -23,7 +24,7 @@ use crate::{
         effective::{
             exec,
             status::{SourceStop, Status},
-            Ledger, Record,
+            Landing, Ledger, Record,
         },
         effects::{AutoApply, EntryKey, Slot},
         git::publish::Staging,
@@ -111,6 +112,10 @@ impl Hooks for ServiceHooks<'_> {
             .get(commit)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn judged(&self, place: &Landing) -> bool {
+        targets::tellable(self.env, place)
     }
 
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
@@ -213,7 +218,8 @@ pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Va
 }
 
 /// A round's report. `held` is everything that waits on this machine, so each row says whether
-/// it is `new`: not waiting before this round, or waiting for another version.
+/// it is `new`: not waiting before this round, or waiting for another version. `left` is what
+/// landings that are gone left behind and nobody took away yet.
 fn reported(
     env: &ServiceEnv,
     lock: &TxLock,
@@ -234,6 +240,7 @@ fn reported(
         row["item"] = json!(h.key.to_string());
         row["new"] = json!(!same);
     }
+    out["left"] = json!(leaving::summary(env, &ledger(env)?)?);
     Ok(out)
 }
 

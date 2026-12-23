@@ -158,7 +158,7 @@ struct Uses {
 impl Uses {
     fn new(ctx: &Ctx, now: &Ledger, after: &Ledger, back: &Names) -> Result<Self> {
         let mut users = Users::new(&Writer::new(ctx.env.paths()).receipts()?);
-        leaving::approved(ctx, after, &mut users, &BTreeSet::new());
+        leaving::approved(ctx.env, after, &mut users, &BTreeSet::new());
         let host = ctx.env.adapters();
         let (mut write, mut fields) = (Vec::new(), Vec::new());
         for ledger in [now, after] {

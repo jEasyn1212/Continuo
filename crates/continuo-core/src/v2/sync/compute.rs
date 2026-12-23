@@ -25,7 +25,7 @@ use crate::{
             FileOp, Instance, NodeState, Ownership, PathScope, ReadOnlyView, ResolvedTarget,
             ScopedView, SkillInstall,
         },
-        drift::{Drift, Status as DriftStatus},
+        drift::{left, Drift, Status as DriftStatus},
         effective::{
             self, exec, held, status::Status, status::Summary, Bound, Change, Held, Item, Landing,
             Ledger, Loaded, Pin, Record, RecordKind,
@@ -509,11 +509,14 @@ impl Engine<'_> {
     /// ownership moves, with the rest of the apply. Keys whose every region converged or stays
     /// clean are returned too: the person wrote them, so the round's apply record leaves them
     /// out and undoing the round never takes their text back (review B N3).
+    ///
+    /// What a landing left `behind` where it was before says nothing about where it is now.
     #[allow(clippy::type_complexity)]
     fn hand_edits(
         &self,
         approved: &[(Instance, ResolvedTarget)],
         candidate: &[(Instance, ResolvedTarget)],
+        behind: &[left::Left],
         known: &dyn Fn(&EntryKey) -> bool,
     ) -> Result<(
         BTreeMap<EntryKey, Reason>,
@@ -537,6 +540,12 @@ impl Engine<'_> {
         for (_, t) in approved {
             let mut converged: Option<Converged> = None;
             for review in drift.inspect(&t.id)? {
+                let region = (review.region.path.clone(), review.region.locator.clone());
+                let elsewhere =
+                    |l: &left::Left| l.place.target.id == t.id && l.regions.contains(&region);
+                if behind.iter().any(elsewhere) {
+                    continue;
+                }
                 let reason = match review.status {
                     DriftStatus::Clean
                     | DriftStatus::Update
@@ -548,7 +557,6 @@ impl Engine<'_> {
                             Some(c) => c,
                             None => converged.insert(self.converged(&next, t, known)?),
                         };
-                        let region = (review.region.path.clone(), review.region.locator.clone());
                         if converged.regions.contains(&region) {
                             for source in &review.candidates {
                                 reclaimed.extend(keys_for(
@@ -567,7 +575,7 @@ impl Engine<'_> {
                         kind: EffectKind::Unknown,
                     },
                 };
-                regions.insert((review.region.path.clone(), review.region.locator.clone()));
+                regions.insert(region);
                 for source in &review.candidates {
                     for key in keys_for(&review.region.target, source.kind, &source.id, known) {
                         keys.insert(key, reason.clone());
@@ -1158,7 +1166,13 @@ impl Engine<'_> {
         let head = self.staging.worktree_head(self.worktree)?;
         let approved = self.approved(&l);
         let approved_rendered = self.approved_rendered(&l)?;
-        let owned = self.writer.ownership()?;
+        let mut owned = self.writer.ownership()?;
+        // What landings left where they were before: what is gone from there loses its record
+        // here, so a landing that comes back finds a free place.
+        let behind = left::left(&l, &owned, self.host);
+        let forgotten = left::forget(&l, &mut owned, self.host, None, |place| {
+            self.hooks.judged(place)
+        });
 
         let (commit, pairs) = match request {
             Request::Round { commit, .. } => (Some(commit.clone()), self.hooks.landings(commit)?),
@@ -1217,7 +1231,8 @@ impl Engine<'_> {
             detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let (hand, regions, reclaimed) = self.hand_edits(&approved_rendered, &pairs, &known)?;
+        let (hand, regions, reclaimed) =
+            self.hand_edits(&approved_rendered, &pairs, &behind, &known)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -1412,10 +1427,12 @@ impl Engine<'_> {
                             .details(which()))
                         }
                         Some(_) => {
+                            let mut details = which();
+                            details["next"] = serde_json::json!(transforms::BY_RECLAIM);
                             return Err(Code::ExternalChange.err(
                                 "the native file was edited by hand; resolve that edit before accepting",
                             )
-                            .details(which()))
+                            .details(details))
                         }
                         None => {}
                     }
@@ -1598,7 +1615,7 @@ impl Engine<'_> {
                     self.write_copies(copies.values().cloned().collect())?;
                 }
                 let moving_keys: BTreeSet<EntryKey> = moving.keys().cloned().collect();
-                let rendered = self.render(
+                let mut rendered = self.render(
                     &served,
                     &approved_rendered,
                     &regions,
@@ -1609,6 +1626,7 @@ impl Engine<'_> {
                     &absent,
                     (!write).then_some(&copies),
                 )?;
+                forgotten.record(&mut rendered.native, &owned)?;
                 let derived = Self::derived(
                     &rendered.native,
                     &owned,
@@ -1694,9 +1712,11 @@ impl Engine<'_> {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     })
                 {
-                    return Err(Code::ExternalChange.err(
-                        "the native file was edited by hand; resolve that edit before applying",
-                    ));
+                    return Err(Code::ExternalChange
+                        .err(
+                            "the native file was edited by hand; resolve that edit before applying",
+                        )
+                        .details(serde_json::json!({ "next": transforms::BY_RECLAIM })));
                 } else if !rendered.blocked.is_empty()
                     && moving_keys
                         .iter()
@@ -1777,6 +1797,8 @@ impl Engine<'_> {
                 }
             }
         }
+        let recorded = left::after(&owned, &rendered.native);
+        left::keep(&mut next, left.iter().cloned(), &recorded, self.host);
         // Connections that read the worktree follow it while they stay.
         if let Some(w) = &w {
             for landing in next.landings.values_mut() {

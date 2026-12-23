@@ -3,6 +3,7 @@
 //! Resolve again under the transaction lock before apply. C4 owns worktree advancement.
 //! A successful source commit does not by itself approve a native deployment.
 mod connection;
+pub mod left;
 mod reclaim;
 mod skills;
 #[cfg(all(test, unix))]

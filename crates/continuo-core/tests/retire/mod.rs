@@ -2,6 +2,7 @@
 //! as links and as copies, a note on demand and an MCP connection, for all three agents. The
 //! preview lists it, one confirmation removes it, a rollback puts it back as it was, and
 //! nothing but a real removal ever deletes anything.
+mod left;
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
