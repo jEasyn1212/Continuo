@@ -16,6 +16,7 @@ import {
 } from "../api";
 import { OPERATIONS, terminalCommand, type Method } from "../operations";
 import { CopyLine } from "./CopyLine";
+import { effectName } from "./effects";
 import { describeError } from "./errors";
 import { Modal } from "./Modal";
 
@@ -38,24 +39,6 @@ type RunLocal = <T>(
   params?: Params,
 ) => Promise<LocalOutcome<T>>;
 const ConfirmContext = createContext<RunLocal | null>(null);
-
-/** Effect kinds as core names them (`EffectKind::label`). */
-const EFFECTS: Record<string, string> = {
-  dynamic_command: "会运行的命令",
-  external_reference: "引用外部文件",
-  tool_permission: "工具权限",
-  executable_bit: "可执行标记",
-  executable_content: "可执行内容",
-  mcp_connection: "MCP 连接",
-  secret_destination: "凭据去向",
-  deletion: "删除",
-  layout_change: "布局",
-  visibility_expansion: "可见范围",
-  remote_change: "私有仓地址",
-  repository_revert: "仓库还原",
-  takeover: "接管",
-  unknown: "未知影响",
-};
 
 /**
  * Parameters that say which preview or version the person looked at. Sending the same one again
@@ -294,9 +277,7 @@ function Request({ request }: { request: ConfirmationRequest }) {
           <ul className="confirm-effects">
             {request.effects.map((effect, index) => (
               <li key={index}>
-                <span className="tag warn">
-                  {EFFECTS[effect.kind] ?? EFFECTS.unknown}
-                </span>
+                <span className="tag warn">{effectName(effect.kind)}</span>
                 <span>
                   {effect.detail}
                   {(effect.path || effect.entry) && (

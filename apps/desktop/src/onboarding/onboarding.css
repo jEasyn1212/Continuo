@@ -136,20 +136,20 @@
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 11px;
 }
-.ob-body details > summary {
+.ob-body details:not(.fold) > summary {
   padding: 4px 0;
   color: var(--muted);
   font-size: 12px;
   cursor: pointer;
 }
-.ob-body details > summary::before {
+.ob-body details:not(.fold) > summary::before {
   content: "▸ ";
 }
-.ob-body details[open] > summary::before {
+.ob-body details[open]:not(.fold) > summary::before {
   content: "▾ ";
   transform: none;
 }
-.ob-body details code {
+.ob-body details:not(.fold) code {
   display: block;
 }
 .ob-sources code {

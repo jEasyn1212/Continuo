@@ -1,26 +1,19 @@
-import { createContext, useContext, type ReactNode } from "react";
-import { AgentLogo, agentName, DiffView, ErrorNotice } from "../common";
+import { createContext, useContext } from "react";
+import {
+  AgentLogo,
+  CHANGES,
+  DiffView,
+  Effects,
+  ErrorNotice,
+  Fold,
+  FullPath,
+  oneLine,
+  PathText,
+  visible,
+} from "../common";
 import type { Impact } from "./reading";
-import type { Budget, Effect, FileChange, Preview, Reached } from "./types";
-import { oneLine, place, visible } from "./visible";
-import { CLASSES, EFFECTS, item, reasonText, USES } from "./words";
-
-export function Fold({
-  title,
-  open,
-  children,
-}: {
-  title: ReactNode;
-  open?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <details className="library-fold" open={open}>
-      <summary>{title}</summary>
-      <div>{children}</div>
-    </details>
-  );
-}
+import type { Budget, FileChange, Preview, Reached } from "./types";
+import { CLASSES, item, reasonText, USES } from "./words";
 
 export const landingName = (row: { title: string | null; target: string }) =>
   oneLine(row.title ?? row.target);
@@ -28,32 +21,6 @@ export const landingName = (row: { title: string | null; target: string }) =>
 /** Landings the edit itself reaches; the others only have something older waiting. */
 export const reached = (preview: Preview) =>
   preview.targets.filter((t) => t.items.length);
-
-/** Names of the landings as the service gives them, by ID; empty where it may not be asked. */
-export const Titles = createContext<ReadonlyMap<string, string>>(new Map());
-export function useTitle() {
-  const titles = useContext(Titles);
-  return (target: string) => oneLine(titles.get(target) ?? target);
-}
-/** Logo and name of one landing. */
-export function LandingLabel({
-  agent,
-  target,
-}: {
-  agent: string;
-  target: string;
-}) {
-  const title = useContext(Titles).get(target);
-  return (
-    <span className="agent-label">
-      <AgentLogo agent={agent} />
-      <span>
-        <strong>{title ? oneLine(title) : agentName(agent)}</strong>
-        {!title && target !== agent && <small>{oneLine(target)}</small>}
-      </span>
-    </span>
-  );
-}
 
 interface Spot extends FileChange {
   readers: string[];
@@ -95,12 +62,6 @@ function impactLine(preview: Preview): string {
     : `涉及 ${landings} 个落点，原生文件不用改`;
 }
 
-const CHANGES: Record<FileChange["change"], string> = {
-  create: "新建",
-  modify: "修改",
-  remove: "删除",
-  unchanged: "不变",
-};
 const HIDDEN = {
   encrypted: "内容已加密，不显示差异。",
   binary: "不是文字文件，不显示差异。",
@@ -117,7 +78,7 @@ function File({ file, open }: { file: Spot | FileChange; open?: boolean }) {
         {CHANGES[file.change]}
       </span>
       <span>
-        <code>{place(file.path)}</code>
+        <PathText path={file.path} still />
         {readers.length > 0 && <small>读它的落点：{readers.join("、")}</small>}
       </span>
     </>
@@ -125,6 +86,7 @@ function File({ file, open }: { file: Spot | FileChange; open?: boolean }) {
   return (
     <li>
       <Fold title={title} open={open}>
+        <FullPath path={file.path} />
         {file.diff && !key ? (
           <DiffView diff={visible(file.diff)} />
         ) : (
@@ -139,23 +101,6 @@ function File({ file, open }: { file: Spot | FileChange; open?: boolean }) {
         {file.truncated && <p className="muted">差异太长，后面的没有显示。</p>}
       </Fold>
     </li>
-  );
-}
-
-function Effects({ effects }: { effects: Effect[] }) {
-  if (!effects.length) return null;
-  return (
-    <ul className="confirm-effects" aria-label="需要留意的影响">
-      {effects.map((effect, index) => (
-        <li key={index}>
-          <span className="tag warn">{EFFECTS[effect.kind] ?? "其他影响"}</span>
-          <span>
-            {oneLine(effect.detail)}
-            {effect.path && <code>{place(effect.path)}</code>}
-          </span>
-        </li>
-      ))}
-    </ul>
   );
 }
 
@@ -224,7 +169,7 @@ export function ImpactView({ preview }: { preview: Preview }) {
             : "这一步要在本机确认。"}
         </p>
       )}
-      <Effects effects={preview.effects} />
+      {preview.effects.length > 0 && <Effects effects={preview.effects} />}
       {rows.length > 0 && (
         <ul className="rows" aria-label="受影响的落点">
           {rows.map((row) => (
@@ -235,7 +180,7 @@ export function ImpactView({ preview }: { preview: Preview }) {
       {files.length > 0 ? (
         <section>
           <h3>会改的原生文件</h3>
-          <ul className="library-files" aria-label="会改的原生文件">
+          <ul className="files" aria-label="会改的原生文件">
             {files.map((file, index) => (
               <File key={index} file={file} open={index === 0} />
             ))}
@@ -251,7 +196,7 @@ export function ImpactView({ preview }: { preview: Preview }) {
       )}
       {preview.changes.length > 0 && (
         <Fold title={`知识库里改的文件（${preview.changes.length}）`}>
-          <ul className="library-files" aria-label="知识库里改的文件">
+          <ul className="files" aria-label="知识库里改的文件">
             {preview.changes.map((file) => (
               <File key={file.path} file={file} open />
             ))}
@@ -260,7 +205,7 @@ export function ImpactView({ preview }: { preview: Preview }) {
       )}
       {also.length > 0 && (
         <Fold title={`还有 ${also.length} 项以前的内容没写进去，会一起处理`}>
-          <ul className="library-plain">
+          <ul className="bullets">
             {also.map((a, index) => (
               <li key={index}>
                 {a.landing}：{a.id}

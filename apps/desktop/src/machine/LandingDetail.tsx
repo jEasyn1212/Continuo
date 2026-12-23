@@ -1,32 +1,29 @@
 import {
-  AgentLabel,
+  AgentLogo,
   call,
+  Degradations,
+  Effects,
   ErrorNotice,
+  Files,
+  Fold,
+  Listed,
+  oneLine,
   Panel,
+  PathText,
+  patient,
   ServiceError,
   useConnection,
   useLoad,
   useShell,
+  useTitle,
   type Landing,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
 import { LocalEdit } from "./LocalEdit";
-import {
-  Degradations,
-  Effects,
-  Files,
-  Fold,
-  Outcome,
-  ReceiptId,
-  Steps,
-  WritesOff,
-  keyOf,
-} from "./parts";
+import { keyOf, Outcome, ReceiptId, WritesOff } from "./parts";
 import { editsOf, heldOf, regionsOf, UNREADABLE, type State } from "./states";
-import { patient } from "./patient";
 import type { Applied, MachineStatus, Plan } from "./types";
-import { oneLine, place } from "./visible";
 
 /** One landing: what is wrong, the real difference, writing it, and taking it back. */
 export function LandingDetail({
@@ -44,6 +41,7 @@ export function LandingDetail({
   reread: () => void;
 }) {
   const { openPage } = useShell();
+  const title = useTitle();
   const change = useChange(reread);
   const { id } = landing;
   const regions = regionsOf(status, id);
@@ -61,10 +59,7 @@ export function LandingDetail({
 
   return (
     <>
-      <Panel
-        title={id}
-        aside={<AgentLabel agent={landing.agent} landing={landing.agent} />}
-      >
+      <Panel title={title(id)} aside={<AgentLogo agent={landing.agent} />}>
         <Outcome change={change} />
         {state.about && <p>{state.about}</p>}
         {landing.status.state === "blocked" && (
@@ -83,7 +78,7 @@ export function LandingDetail({
         {held.length > 0 && (
           <div className="notice">
             <strong>{held.length} 处改动在等你决定</strong>
-            <ul className="machine-steps">
+            <ul className="bullets">
               {held.map((item) => (
                 <li key={item}>{oneLine(item.slice(id.length + 1))}</li>
               ))}
@@ -113,10 +108,10 @@ export function LandingDetail({
         )}
         {regions.length > 0 && (
           <Fold title={`Continuo 在这里管理 ${regions.length} 处`}>
-            <ul className="machine-files">
+            <ul className="files">
               {regions.map(({ region, candidates }, index) => (
                 <li key={index}>
-                  <code>{place(region.path)}</code>
+                  <PathText path={region.path} />
                   <small>
                     {keyOf(region.locator)}
                     来自 {candidates.map((c) => c.id).join("、") || "知识库"}
@@ -173,14 +168,14 @@ function WritePlan({
   if (!changes && settled)
     return <p className="muted">知识库里没有更新，不用写入。</p>;
   return (
-    <section className="machine-plan" aria-label="写入预览">
+    <section className="plan" aria-label="写入预览">
       <h3>
         {changes ? "会改这些文件" : "内容已经一样，只登记由 Continuo 管理"}
       </h3>
       <Files files={data.files} empty="不会改动任何文件。" />
       <Effects effects={data.effects} />
       <Degradations items={data.degradations} />
-      <Steps title="写入后要你自己做" items={data.manual_steps} />
+      <Listed title="写入后要你自己做" items={data.manual_steps} />
       <p className="muted">
         写入后，这个 agent 每次开始都会读这些内容，大约{" "}
         {data.budget.estimated_tokens} 个 token。

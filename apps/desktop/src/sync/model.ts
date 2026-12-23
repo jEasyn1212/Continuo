@@ -1,6 +1,8 @@
 import {
   call,
+  patient,
   ServiceError,
+  visible,
   type ConfirmationRequest,
   type SyncStatus,
 } from "../common";
@@ -175,17 +177,6 @@ export const UNAVAILABLE: Record<Unavailable, string> = {
   too_large: "文件太大，没有显示全。请到知识库文件夹里看完整内容再决定。",
 };
 
-/** Same list as `contract/display.rs`: what a screen hides or lets reorder the text. */
-const HIDDEN =
-  /[\p{Cc}\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu;
-/** Spells out characters nobody can see, so that two texts that look alike are alike. */
-export const visible = (text: string) =>
-  text.replace(HIDDEN, (c) =>
-    c === "\n" || c === "\t"
-      ? c
-      : `\\u{${c.codePointAt(0)!.toString(16).padStart(4, "0")}}`,
-  );
-
 export const time = (seconds: number | null | undefined) =>
   seconds
     ? new Date(seconds * 1000).toLocaleString("zh-CN", {
@@ -282,19 +273,4 @@ export function outcomeUnknown(error: unknown): boolean {
   );
 }
 
-/** Reads that need the machine's lock answer `busy` while another one runs: wait a little. */
-export async function patient<T>(read: () => Promise<T>): Promise<T> {
-  for (let tries = 0; ; tries++) {
-    try {
-      return await read();
-    } catch (error) {
-      if (
-        !(error instanceof ServiceError && error.code === "busy") ||
-        tries > 7
-      )
-        throw error;
-      await new Promise((resolve) => setTimeout(resolve, 150 + tries * 100));
-    }
-  }
-}
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

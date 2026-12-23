@@ -1,36 +1,31 @@
 import { useState } from "react";
 import {
-  agentName,
   call,
-  ErrorNotice,
-  NotYet,
-  Panel,
-  useConnection,
-  useLoad,
-} from "../common";
-import { useChange, type Change } from "./change";
-import {
-  Degradations,
   Effects,
+  ErrorNotice,
   Files,
   Fold,
-  Outcome,
-  Steps,
-  time,
-  WritesOff,
-} from "./parts";
-import { REVERT_PREVIEW, useOffered } from "./pending";
-import { patient } from "./patient";
+  Listed,
+  NotYet,
+  oneLine,
+  Panel,
+  PathText,
+  patient,
+  TakeoverPlan,
+  useConnection,
+  useLoad,
+  useTitle,
+  type TakenOver,
+  type TakeoverPreview,
+} from "../common";
+import { useChange, type Change } from "./change";
+import { Outcome, time, WritesOff } from "./parts";
 import type {
-  LegacyEntry,
   MachineStatus,
   Reverted,
   RevertPreview,
-  TakenOver,
-  TakeoverPreview,
   TakeoverStatus,
 } from "./types";
-import { oneLine, place } from "./visible";
 
 /** What an old tool left: the start and end marker of one block are one thing. */
 const traceOf = (marker: string) =>
@@ -38,7 +33,8 @@ const traceOf = (marker: string) =>
 
 /** An old tool wrote into a file Continuo took over: shown before everything else. */
 export function Alerts({ takeover }: { takeover: Partial<TakeoverStatus> }) {
-  const offered = useOffered();
+  const { can } = useConnection();
+  const title = useTitle();
   // One row per file, however often and by however many markers it was noticed.
   const files = new Map<string, Set<string>>();
   for (const { path, marker } of takeover.alerts ?? [])
@@ -49,19 +45,22 @@ export function Alerts({ takeover }: { takeover: Partial<TakeoverStatus> }) {
     <section className="notice error" role="alert" aria-label="旧工具写回">
       <strong>旧工具又写了 Continuo 接管的文件</strong>
       {paused.length > 0 && (
-        <p>为了不和它来回覆盖，已经暂停写入：{paused.join("、")}。</p>
+        <p>
+          为了不和它来回覆盖，已经暂停写入：{paused.map(title).join("、")}。
+        </p>
       )}
-      <ul className="machine-files">
+      <ul className="files">
         {[...files].map(([path, traces]) => (
           <li key={path}>
-            <code>{place(path)}</code>
+            <PathText path={path} />
             <small>又出现了 {[...traces].map(oneLine).join("、")}</small>
           </li>
         ))}
       </ul>
       <p>
         先停掉写它的旧工具，再从文件里删掉它写的那一段，然后点「刷新」。
-        {offered(REVERT_PREVIEW) === "ready" && "也可以在下面整批退回接管前。"}
+        {can("local.takeover_revert_preview") === "ready" &&
+          "也可以在下面整批退回接管前。"}
       </p>
     </section>
   );
@@ -78,7 +77,7 @@ export function Takeover({
   reread: () => void;
 }) {
   const { can } = useConnection();
-  const offered = useOffered();
+  const title = useTitle();
   const change = useChange(reread);
   const takeover = status?.takeover;
   const incomplete = takeover?.revert_incomplete;
@@ -88,7 +87,7 @@ export function Takeover({
   const which = batch ?? "takeover";
   const [opened, setOpened] = useState<string | null>(null);
   const open = opened === which;
-  const revertable = offered(REVERT_PREVIEW) === "ready";
+  const revertable = can("local.takeover_revert_preview") === "ready";
   const toggle = (label: string) => (
     <div className="actions">
       <button
@@ -137,11 +136,12 @@ export function Takeover({
       ) : active ? (
         <>
           <p>
-            {time(active.created_at)} 接管了 {active.targets.join("、")}
+            {time(active.created_at)} 接管了{" "}
+            {active.targets.map(title).join("、")}
             ，现在由 Continuo 写它们的配置。
           </p>
           <p className="muted">
-            接管前的文件备份在 <code>{place(active.backup_path)}</code>
+            接管前的文件备份在 <PathText path={active.backup_path} />
           </p>
         </>
       ) : takeover ? (
@@ -176,31 +176,14 @@ export function Takeover({
 }
 
 const Paths = ({ paths }: { paths: string[] }) => (
-  <ul className="machine-files">
+  <ul className="files">
     {paths.map((path) => (
       <li key={path}>
-        <code>{place(path)}</code>
+        <PathText path={path} />
       </li>
     ))}
   </ul>
 );
-
-const LEGACY: Record<LegacyEntry["state"], string> = {
-  manual_only: "要你自己停用",
-  active: "接管时会暂停",
-  writing: "正在写，等它结束",
-  paused: "已经停了",
-  unknown: "看不出停没停",
-};
-
-/** Which old content of a file the managed text takes the place of. */
-const replacedIn = (r: TakeoverPreview["resources"][number]) =>
-  [
-    ...r.legacy_blocks_replaced.map((b) => `${oneLine(b.tool)} 写的一段`),
-    ...(r.imported_duplicates_removed
-      ? [`${r.imported_duplicates_removed} 段已经导入知识库的原文`]
-      : []),
-  ].join("、");
 
 function Preview({ round, change }: { round: number; change: Change }) {
   const { can } = useConnection();
@@ -211,129 +194,16 @@ function Preview({ round, change }: { round: number; change: Change }) {
   if (error)
     return <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />;
   if (!data) return null;
-  const files = data.resources
-    .filter((r) => r.before_sha256 !== r.after_sha256)
-    .map((r) => ({
-      ...r,
-      change: !r.before_sha256
-        ? "create"
-        : !r.after_sha256
-          ? "remove"
-          : "modify",
-      note: replacedIn(r),
-    }));
-  // The same instructions come again among the steps; they belong to the tool.
-  const steps = data.manual_steps.filter(
-    (step) =>
-      !data.legacy_entries.some((e) => step.includes(e.stop_instructions)),
-  );
   return (
-    <section className="machine-plan" aria-label="接管预览">
-      {!data.ready && (
-        <div className="notice error">
-          <strong>还不能接管，先解决这 {data.blockers.length} 处</strong>
-          <ul className="machine-steps">
-            {data.blockers.map((blocker, index) => (
-              <li key={index}>
-                {oneLine(blocker.detail)}
-                {blocker.path && <code>{place(blocker.path)}</code>}
-              </li>
-            ))}
-          </ul>
+    <>
+      <TakeoverPlan
+        plan={data}
+        retry={
           <button type="button" onClick={reload}>
             重新预览
           </button>
-        </div>
-      )}
-      <h3>一起接管 {data.targets.length} 个</h3>
-      <ul className="rows">
-        {data.targets.map((target) => (
-          <li key={target.id}>
-            <span>
-              <strong>{agentName(target.agent)}</strong>
-              <small>{place(target.home)}</small>
-            </span>
-            <span className="muted">
-              {[
-                [target.always_notes, "条常驻"],
-                [target.on_demand_notes, "条按需"],
-                [[...target.skills, ...target.vendor_skills], "个技能"],
-                [target.mcp, "个 MCP"],
-              ]
-                .filter(([list]) => list.length)
-                .map(([list, unit]) => `${list.length} ${unit}`)
-                .join(" · ") || "没有内容"}
-            </span>
-          </li>
-        ))}
-      </ul>
-      <h3>会改这些文件</h3>
-      <Files files={files} />
-      {data.links.length > 0 && (
-        <Fold title={`${data.links.length} 个链接会改指向`}>
-          <ul className="machine-files">
-            {data.links.map((link) => (
-              <li key={link.path}>
-                <code>{place(link.path)}</code>
-                <small>
-                  {link.original_target
-                    ? `原来指向 ${place(link.original_target)}`
-                    : "原来没有"}
-                  {link.new_target
-                    ? `，以后指向 ${place(link.new_target)}`
-                    : "，以后是普通文件"}
-                </small>
-              </li>
-            ))}
-          </ul>
-        </Fold>
-      )}
-      <Effects effects={data.effects} />
-      <Degradations items={data.targets.flatMap((t) => t.degradations)} />
-      <h3>备份在哪</h3>
-      <p>
-        {data.backup_root ? (
-          <>
-            原来的文件会先备份到 <code>{place(data.backup_root)}</code>
-          </>
-        ) : (
-          "原来的文件会先备份，确认后显示具体位置。"
-        )}
-      </p>
-      {data.legacy_entries.length > 0 && (
-        <>
-          <h3>哪些旧工具要停用</h3>
-          <p className="muted">
-            Continuo 不会动旧工具的仓库和服务。它们再写回来时，这里会报警。
-          </p>
-          <ul className="rows">
-            {data.legacy_entries.map((entry) => (
-              <li key={entry.id}>
-                <span>
-                  <strong>{oneLine(entry.name)}</strong>
-                  <small>{oneLine(entry.stop_instructions)}</small>
-                </span>
-                <span
-                  className={entry.state === "paused" ? "tag done" : "tag warn"}
-                >
-                  {LEGACY[entry.state]}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-      <Steps title="还要你自己做" items={steps} />
-      <Steps title="接管后要重新加载" items={data.reload_required} />
-      {data.unverified_native_capabilities.length > 0 && (
-        <Fold title="还没有在真实 agent 上验证过的地方">
-          <ul className="machine-steps">
-            {data.unverified_native_capabilities.map((u, index) => (
-              <li key={index}>{oneLine(u.reason)}</li>
-            ))}
-          </ul>
-        </Fold>
-      )}
+        }
+      />
       {data.ready &&
         (can("local.takeover") === "ready" ? (
           <div className="actions">
@@ -355,7 +225,7 @@ function Preview({ round, change }: { round: number; change: Change }) {
         ) : (
           <WritesOff />
         ))}
-    </section>
+    </>
   );
 }
 
@@ -364,10 +234,10 @@ function TakenOverReceipt({ done }: { done: TakenOver }) {
     <>
       <strong>接管完成，写了 {done.written_paths.length} 个文件</strong>
       <p>
-        原来的文件备份在 <code>{place(done.backup_path)}</code>
+        原来的文件备份在 <PathText path={done.backup_path} />
       </p>
-      <Steps title="接下来要你自己做" items={done.manual_steps} />
-      <Steps title="要重新加载" items={done.reload_required} />
+      <Listed title="接下来要你自己做" items={done.manual_steps} />
+      <Listed title="要重新加载" items={done.reload_required} />
       <Fold title="接管编号">
         <code>{done.batch_id}</code>
       </Fold>
@@ -398,7 +268,7 @@ function Revert({
     `${JSON.stringify(params)}#${round}`,
     async () => {
       const preview = await patient(() =>
-        call<RevertPreview>(REVERT_PREVIEW, params),
+        call<RevertPreview>("local.takeover_revert_preview", params),
       );
       setSeen((old) => [
         ...new Set([
@@ -409,8 +279,10 @@ function Revert({
       return preview;
     },
   );
+  // Besides the chosen files: directories that something else has put files into.
+  const stays = data?.kept.filter((path) => !kept.includes(path)) ?? [];
   return (
-    <section className="machine-plan" aria-label="整批退回预览">
+    <section className="plan" aria-label="整批退回预览">
       {seen.length > 0 && (
         <fieldset className="machine-choices" disabled={change.busy}>
           <legend>接管以后，这些文件被别的程序改过</legend>
@@ -432,7 +304,7 @@ function Revert({
                 }
               />
               <span>
-                保留现状 <code>{place(path)}</code>
+                保留现状 <PathText path={path} />
               </span>
             </label>
           ))}
@@ -453,7 +325,23 @@ function Revert({
       {data && (
         <>
           <h3>会恢复成接管前的文件</h3>
-          <Files files={data.restore_paths.map((path) => ({ path }))} />
+          <Files
+            files={data.restore_paths.map((path) => ({ path }))}
+            empty="没有文件要恢复。"
+          />
+          {data.already_restored.length > 0 && (
+            <Fold
+              title={`${data.already_restored.length} 个已经是接管前的样子，不用再写`}
+            >
+              <Paths paths={data.already_restored} />
+            </Fold>
+          )}
+          {stays.length > 0 && (
+            <>
+              <h3>里面有别的内容，会留着的文件夹</h3>
+              <Paths paths={stays} />
+            </>
+          )}
           {data.legacy_entries_to_restore.length > 0 && (
             <p>
               会重新启用：
@@ -480,14 +368,14 @@ function Revert({
                         <strong>
                           已整批退回，恢复了 {done.restored_paths.length} 个文件
                         </strong>
-                        {kept.length > 0 && (
-                          <p>
-                            保留现状、以后不归 Continuo 管：
-                            {kept.map(place).join("、")}
-                          </p>
+                        {done.kept_paths.length > 0 && (
+                          <>
+                            <p>保留现状、以后不归 Continuo 管：</p>
+                            <Paths paths={done.kept_paths} />
+                          </>
                         )}
                         <p>
-                          备份还在 <code>{place(done.backup_preserved)}</code>
+                          备份还在 <PathText path={done.backup_preserved} />
                         </p>
                       </>
                     ),

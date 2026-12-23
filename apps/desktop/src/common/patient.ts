@@ -1,8 +1,9 @@
-import { ServiceError } from "../common";
+import { ServiceError } from "../api";
 
 /**
- * Reads of this page take the same short lock on the machine, so two at once can answer
- * `busy`. A read is asked again a few times before anyone is told; a change never is.
+ * Reads take the same short lock on the machine as everything else, so one can answer `busy`
+ * while another runs. A read is asked again for a while before anyone is told; a change never
+ * is.
  */
 export async function patient<T>(read: () => Promise<T>): Promise<T> {
   for (let tries = 0; ; tries++) {
@@ -10,7 +11,7 @@ export async function patient<T>(read: () => Promise<T>): Promise<T> {
       return await read();
     } catch (error) {
       const busy = error instanceof ServiceError && error.code === "busy";
-      if (!busy || tries === 8) throw error;
+      if (!busy || tries === 40) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }

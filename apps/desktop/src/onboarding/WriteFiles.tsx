@@ -1,9 +1,9 @@
 import { useEffect } from "react";
 import {
-  AgentLabel,
   call,
-  DiffView,
   ErrorNotice,
+  Files,
+  LandingLabel,
   ServiceError,
   useAgents,
   useLocalAction,
@@ -15,13 +15,6 @@ import { dependents, merge } from "./labels";
 import type { Update } from "./progress";
 import { Ended, Needs, Said, useChange, useFresh } from "./steps";
 import type { Plan } from "./types";
-
-const CHANGES = {
-  create: "新建",
-  modify: "修改",
-  remove: "删除",
-  unchanged: "不变",
-};
 
 /** What would be written for each landing of the layout, and the button that writes it. */
 export function WriteFiles({ update }: { update: Update }) {
@@ -83,7 +76,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
   return (
     <li aria-label={id}>
       <div className="ob-head">
-        <AgentLabel agent={agent} landing={id} />
+        <LandingLabel agent={agent} landing={id} />
         {data && !files.length && (
           <span className="tag done">
             {data.files.length ? "已经写好" : "没有要写的内容"}
@@ -113,14 +106,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
           </button>
         </div>
       )}
-      {files.map((file) => (
-        <details key={`${file.path}#${file.locator}`}>
-          <summary>
-            {CHANGES[file.change]} {file.path}
-          </summary>
-          {file.diff && <DiffView diff={file.diff} />}
-        </details>
-      ))}
+      {files.length > 0 && <Files files={files} />}
       {!!data?.manual_steps.length && (
         <ul className="ob-list" aria-label={`${id} 要留意的`}>
           {data.manual_steps.map((text, index) => (

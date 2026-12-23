@@ -5,6 +5,7 @@ import {
   ErrorNotice,
   NotYet,
   Panel,
+  patient,
   ServiceError,
   useConnection,
   useLoad,
@@ -57,22 +58,12 @@ export function Steps({ steps }: { steps: Step[] }) {
 }
 
 /**
- * Most reads of a wizard take the local lock for a moment, and one that finds it held is refused
- * as busy. So they run one after another, wait for another program to finish, and a change starts
- * after them.
+ * Most reads of a wizard take the local lock for a moment. So they run one after another, wait
+ * for another program to finish, and a change starts after them.
  */
 let queue: Promise<unknown> = Promise.resolve();
 function inTurn<T>(load: () => Promise<T>): Promise<T> {
-  const turn = queue.then(async () => {
-    for (let left = 10; ; left--)
-      try {
-        return await load();
-      } catch (error) {
-        const busy = error instanceof ServiceError && error.code === "busy";
-        if (!busy || !left) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
-  });
+  const turn = queue.then(() => patient(load));
   queue = turn.catch(() => {});
   return turn;
 }

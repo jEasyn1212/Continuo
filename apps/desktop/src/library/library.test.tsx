@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { Lab } from "./lab.testing";
+import { Lab } from "../common/lab.testing";
 
 let lab: Lab;
 beforeEach(() => {

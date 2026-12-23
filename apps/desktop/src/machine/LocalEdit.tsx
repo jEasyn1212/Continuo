@@ -2,18 +2,22 @@ import { useState } from "react";
 import {
   call,
   DiffView,
+  Effects,
   ErrorNotice,
+  Files,
   NotYet,
+  PathText,
+  patient,
+  place,
   ServiceError,
   useConnection,
   useLoad,
+  useTitle,
+  visible,
 } from "../common";
-import { patient } from "./patient";
 import type { Change } from "./change";
-import { Effects, Files, keyOf, ReceiptId, WritesOff } from "./parts";
-import { RECLAIM_PREVIEW, useOffered } from "./pending";
+import { keyOf, ReceiptId, WritesOff } from "./parts";
 import type { Reclaimed, ReclaimAction, ReclaimPreview, Region } from "./types";
-import { oneLine, place, visible } from "./visible";
 
 const ACTIONS: Record<
   ReclaimAction,
@@ -47,7 +51,7 @@ export function LocalEdit({
   change: Change;
 }) {
   const { can } = useConnection();
-  const offered = useOffered();
+  const title = useTitle();
   const [chosen, setChosen] = useState<ReclaimAction | null>(null);
   const address = {
     target: region.target,
@@ -56,29 +60,40 @@ export function LocalEdit({
   };
   // What was changed is the same whichever way it is settled, so it is shown before choosing.
   const action = chosen ?? actions[0];
-  const settleable = actions.length > 0 && offered(RECLAIM_PREVIEW) === "ready";
+  const settleable =
+    actions.length > 0 && can("local.reclaim_preview") === "ready";
   const { data, error, loading, reload } = useLoad(
     settleable ? `${action}#${round}` : null,
     () =>
       patient(() =>
-        call<ReclaimPreview>(RECLAIM_PREVIEW, { ...address, action }),
+        call<ReclaimPreview>("local.reclaim_preview", { ...address, action }),
       ),
   );
   const name = `处理 ${place(region.path)}`;
   return (
     <section className="inset" aria-label={name}>
       <h3>
-        <code>{place(region.path)}</code>
+        <PathText path={region.path} />
       </h3>
       <p className="muted">
         {keyOf(region.locator)}
         来自 {candidates.map((c) => c.id).join("、") || "知识库"}
-        {other_targets.length > 0 && ` · ${other_targets.join("、")} 也在用`}
+        {other_targets.length > 0 &&
+          ` · ${other_targets.map(title).join("、")} 也在用`}
       </p>
-      {data && data.edit && (
+      {data && (
         <>
           <h4>本机改了什么</h4>
-          <DiffView diff={visible(data.edit)} />
+          {data.edit.diff ? (
+            <DiffView diff={visible(data.edit.diff)} />
+          ) : (
+            <p className="muted">
+              没有留着上次写入的内容，所以列不出改了哪些字。
+            </p>
+          )}
+          {data.edit.truncated && (
+            <p className="muted">差异太长，没有全部显示。</p>
+          )}
         </>
       )}
       {!actions.length && (
@@ -123,7 +138,7 @@ export function LocalEdit({
           <h4>本机文件会改</h4>
           <Files files={data.native} empty="本机文件不动。" />
           {data.other_targets.length > 0 && (
-            <p>也会影响：{data.other_targets.join("、")}。</p>
+            <p>也会影响：{data.other_targets.map(title).join("、")}。</p>
           )}
           <Effects effects={data.effects} />
           {can("local.reclaim") === "ready" ? (

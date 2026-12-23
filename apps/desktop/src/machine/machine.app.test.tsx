@@ -1,6 +1,6 @@
-// The App's side of 本机应用: confirming, cancelling, and the previews whose operations are
-// agreed (docs of the task) but not merged yet. Only the Tauri bridge is replaced; answers have
-// the shape core gives. What the service has today runs for real in `machine.test.tsx`.
+// The App's side of 本机应用: states and answers that are hard to bring about for real. Only the
+// Tauri bridge is replaced; answers have the shape core gives. The same steps run against the
+// real service in `machine.test.tsx` (browser) and `machine.real.test.tsx` (App).
 import {
   act,
   cleanup,
@@ -18,9 +18,9 @@ import {
   OPERATIONS,
   ShellContext,
   type SyncStatus,
+  visible,
 } from "../common";
 import { MachinePage } from ".";
-import { visible } from "./visible";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -142,14 +142,7 @@ const plan = (files: object[], more: object = {}) => ({
   ...more,
 });
 
-const LATER = [
-  "local.receipts",
-  "local.rollback_preview",
-  "local.reclaim_preview",
-  "local.takeover_revert_preview",
-];
-async function open(later = true) {
-  const names = [...Object.keys(OPERATIONS), ...(later ? LATER : [])];
+async function open() {
   render(
     <ConnectionProvider
       connection={{
@@ -157,7 +150,7 @@ async function open(later = true) {
         version: "0",
         permissions: { write: true, network: true, admin: true },
         operations: new Map(
-          names.map((method) => [
+          Object.keys(OPERATIONS).map((method) => [
             method,
             {
               method,
@@ -427,7 +420,7 @@ test("A hand edit is shown first, settled only by a choice, and its receipt tell
         action === "reclaim"
           ? [{ path: "notes/rules.md", diff: "@@ -1 +1 @@\n-a\n+mine" }]
           : [],
-      edit: "@@ -1 +1 @@\n-written\n+mine",
+      edit: { diff: "@@ -1 +1 @@\n-written\n+mine" },
     });
   answers["local.reclaim"] = () => needs("local.reclaim");
   confirmed = () =>
@@ -478,6 +471,8 @@ const revert = (conflicts: string[], keep: string[] = []) => ({
   plan: `with-${keep.length}`,
   effects: [],
   restore_paths: [`${HOME}/.codex/AGENTS.md`],
+  already_restored: [],
+  kept: keep,
   legacy_entries_to_restore: [],
 });
 
@@ -533,7 +528,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
     });
   await open();
   await click("预览接管");
-  const shown = (await region_("接管预览")).textContent!;
+  const shown = (await region_("接管计划")).textContent!;
   for (const part of [
     "+new block",
     "会替换掉：my-hub 写的一段、1 段已经导入知识库的原文",
@@ -562,6 +557,7 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   confirmed = () =>
     ok({
       restored_paths: ["x"],
+      kept_paths: changed,
       legacy_restored: true,
       backup_preserved: `${HOME}/.config/continuo/backups/t1`,
     });
@@ -647,19 +643,4 @@ test("An old tool writing again is said once per file", async () => {
   expect(notice.textContent).toContain("又出现了 my-hub:identity先停掉");
   expect(notice.textContent).toContain("已经暂停写入：codex");
   expect(notice.textContent).toContain("先停掉写它的旧工具");
-});
-
-test("What the service cannot do yet is said plainly, without a button", async () => {
-  status.targets = [
-    {
-      target: "claude-code",
-      agent: "claude-code",
-      regions: [region("a.md", "edited", { actions: ["restore"] })],
-    },
-  ];
-  status.takeover = { alerts: [], paused_targets: [] };
-  await open(false);
-  expect(screen.getAllByText("尚未提供")).toHaveLength(3);
-  expect(screen.queryByRole("button", { name: /退回|恢复|收进/ })).toBeNull();
-  for (const method of LATER) expect(calls(method)).toHaveLength(0);
 });

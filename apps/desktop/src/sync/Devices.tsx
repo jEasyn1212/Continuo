@@ -1,19 +1,16 @@
 import { useState, type FormEvent } from "react";
 import {
+  agentName,
   ErrorNotice,
   Panel,
   useAgents,
   useConnection,
-  agentName,
+  useTitle,
+  visible,
   type Loaded,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
-import {
-  visible,
-  type DeviceList,
-  type Recipients,
-  type SecretList,
-} from "./model";
+import { type DeviceList, type Recipients, type SecretList } from "./model";
 
 /** An RFC 3339 time as the service stores it; shown as is when it is not one. */
 const joined = (at?: string | number) => {
@@ -486,7 +483,8 @@ function ThisDevice({
 
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const change = useChange(reread);
-  const { layout } = useAgents();
+  const { layout, titles } = useAgents();
+  const title = useTitle();
   const { can } = useConnection();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
@@ -497,6 +495,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const targets = layout?.targets ?? [];
   const landing = (id: string) => {
     const found = targets.find((t) => t.id === id);
+    if (titles.has(id)) return title(id);
     if (!found) return visible(id);
     const agent = agentName(found.agent);
     return found.id === found.agent ? agent : `${agent}（${visible(id)}）`;

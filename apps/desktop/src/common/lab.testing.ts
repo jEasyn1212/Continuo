@@ -1,12 +1,14 @@
-// A temporary HOME with fictional agents, the real CLI and the real Web bridge, for the tests
-// of this page. Needs the CLI: cargo build -p continuo-cli
-import { execFileSync } from "node:child_process";
+// A temporary HOME with fictional agents and the real CLI, reached through the real Web bridge
+// or in place of the App's commands, for the tests of every page. Needs the CLI:
+// cargo build -p continuo-cli
+import { execFile, execFileSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -17,10 +19,17 @@ import { vi } from "vitest";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
 
-const binary = path.resolve(
-  import.meta.dirname,
-  "../../../../target/debug/continuo",
-);
+/** `CONTINUO_TEST_CLI` names another build, such as one with the owner test double. */
+const binary =
+  process.env.CONTINUO_TEST_CLI ??
+  path.resolve(import.meta.dirname, "../../../../target/debug/continuo");
+/**
+ * Whether this CLI has the test double for the device owner (`--features test-owner-auth`).
+ * Without it nothing here may ask for the owner: macOS would show its real dialog.
+ */
+export const ownerDouble = () =>
+  JSON.parse(execFileSync(binary, ["version"], { encoding: "utf8" })).data
+    .owner_auth === "test-double";
 
 const sample = (file: string) =>
   path.resolve(
@@ -80,10 +89,13 @@ const SEVEN = [
     'set = "personal"\nnative_profile = "mambo"',
   ),
 ].join("");
+// The program's own output stays apart from what it says on the terminal.
 const TERMINAL = `
 import os, pty, sys
+out = os.dup(1)
 pid, fd = pty.fork()
 if pid == 0:
+    os.dup2(out, 1)
     os.execv(sys.argv[1], sys.argv[1:])
 os.write(fd, b"y\\n")
 while True:
@@ -93,13 +105,22 @@ while True:
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
+type Params = Record<string, unknown>;
+type Answer = {
+  ok: boolean;
+  data?: unknown;
+  error?: { code: string; message: string; details?: Params };
+};
+
 export class Lab {
-  dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-library-")));
+  dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
   home = path.join(this.dir, "home");
   /** Every call the page made, in order. */
-  sent: { method: string; params: Record<string, unknown> }[] = [];
+  sent: { method: string; params: Params }[] = [];
   /** Set to lose the answer of the next call of a method after the service did it. */
   lose: string | null = null;
+  /** What the owner test double answers: `pass`, `fail` or `cancel`. */
+  owner = "pass";
   private server?: {
     url: string;
     launchUrl: string;
@@ -116,6 +137,7 @@ export class Lab {
     GIT_ASKPASS: "/usr/bin/true",
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
+    CONTINUO_TEST_OWNER_AUTH: this.owner,
   });
   put(file: string, text: string | Buffer) {
     const to = path.join(this.home, file);
@@ -186,7 +208,7 @@ export class Lab {
     );
   }
   /** The CLI on a terminal of its own, where a person answers `y`. */
-  private confirm(...args: string[]) {
+  confirm(...args: string[]) {
     execFileSync("python3", ["-c", TERMINAL, binary, ...args], {
       env: this.env(),
       cwd: this.home,
@@ -222,18 +244,41 @@ export class Lab {
       ),
     });
   }
-  /**
-   * The seven landings of the daily layout, all applied: two Claude Code homes, Codex with a
-   * work and a personal profile, and two Hermes homes.
-   */
-  sevenLandings() {
+  /** Codex, in a version Continuo may write. */
+  codex() {
     this.put(
       ".local/bin/codex",
       "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
     );
     chmodSync(path.join(this.home, ".local/bin/codex"), 0o700);
+    this.put(".codex/AGENTS.md", "# Codex rules\n\nSmall diffs.\n");
+  }
+  /** Codex and Hermes next to Claude Code, all in one layout. */
+  threeAgents() {
+    this.codex();
+    this.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
+    this.put(".hermes/SOUL.md", "# Soul\n\nBe calm.\n");
+    this.library();
+    this.import("codex", "~/.codex");
+    this.import("hermes", "~/.hermes");
+    this.reviewed({
+      "layouts/default.toml":
+        this.read("library/layouts/default.toml") +
+        ["codex", "hermes"]
+          .map(
+            (a) =>
+              `\n[[targets]]\nid = "${a}"\nagent = "${a}"\nhome = "~/.${a}"\n`,
+          )
+          .join(""),
+    });
+  }
+  /**
+   * The seven landings of the daily layout, all applied: two Claude Code homes, Codex with a
+   * work and a personal profile, and two Hermes homes.
+   */
+  sevenLandings() {
+    this.codex();
     this.put(".claude-personal/CLAUDE.md", "# Home\n");
-    this.put(".codex/AGENTS.md", "# Desk\n");
     for (const profile of ["work", "personal"])
       this.put(`.codex/${profile}.config.toml`, 'model = "x"\n');
     this.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
@@ -284,9 +329,81 @@ export class Lab {
     });
     window.location.hash = new URL(server.launchUrl).hash;
   }
-  async close() {
+  /**
+   * What the App's two commands do, for a mocked `invoke`. The CLI on a terminal stands in for
+   * the native dialog, so the service decides and confirms as it really does.
+   */
+  invoke = async (
+    command: string,
+    args: { method: string; params: Params; binding?: string },
+  ) => {
+    const { method, params, binding } = args;
+    this.sent.push({ method, params });
+    let answer = await this.ask(method, params);
+    const asked = answer.error;
+    if (
+      command === "api_confirm" &&
+      asked?.code === "needs_local_confirmation"
+    ) {
+      if (asked.details?.binding !== binding)
+        return {
+          ok: false,
+          error: { code: "confirmation_stale", message: "" },
+        };
+      if (asked.details?.assurance === "owner" && !ownerDouble())
+        throw new Error(`${method} needs the owner test double`);
+      answer = await this.ask(method, params, true);
+    }
+    if (method === this.lose) {
+      this.lose = null;
+      throw new Error("no answer");
+    }
+    return answer;
+  };
+  private asked = 0;
+  private ask(method: string, params: Params, person = false) {
+    const input = path.join(this.dir, `input-${this.asked++}.json`);
+    writeFileSync(input, JSON.stringify(params));
+    const line = [binary, "call", method, "--input", input];
+    const [file, ...args] = person
+      ? ["python3", "-c", TERMINAL, ...line]
+      : line;
+    return new Promise<Answer>((resolve, reject) => {
+      const child = execFile(
+        file,
+        args,
+        { env: this.env(), cwd: this.home, maxBuffer: 1 << 26 },
+        (failure, out) => {
+          try {
+            resolve(JSON.parse(out));
+          } catch {
+            reject(failure ?? new Error(`no answer to ${method}`));
+          }
+        },
+      );
+      child.stdin?.end();
+    });
+  }
+
+  /** Keeps this HOME under a name; it records absolute paths, so it only works in its place. */
+  keep(name: string) {
+    renameSync(this.home, path.join(this.dir, name));
+  }
+  /** Puts a copy of a kept HOME in place. */
+  use(name: string) {
+    rmSync(this.home, { recursive: true, force: true });
+    execFileSync("cp", ["-Rp", path.join(this.dir, name), this.home]);
+    this.sent = [];
+    this.lose = null;
+  }
+  /** Stops the bridge and leaves the files. */
+  async stop() {
     vi.unstubAllGlobals();
     await this.server?.close();
+    this.server = undefined;
+  }
+  async close() {
+    await this.stop();
     rmSync(this.dir, { recursive: true, force: true });
   }
 }

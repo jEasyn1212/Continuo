@@ -1,0 +1,18 @@
+/** Effect kinds as core names them (`EffectKind::label`). */
+export const EFFECTS: Record<string, string> = {
+  dynamic_command: "会运行的命令",
+  external_reference: "引用外部文件",
+  tool_permission: "工具权限",
+  executable_bit: "可执行标记",
+  executable_content: "可执行内容",
+  mcp_connection: "MCP 连接",
+  secret_destination: "凭据去向",
+  deletion: "删除",
+  layout_change: "布局",
+  visibility_expansion: "可见范围",
+  remote_change: "私有仓地址",
+  repository_revert: "仓库还原",
+  takeover: "接管",
+  unknown: "未知影响",
+};
+export const effectName = (kind: string) => EFFECTS[kind] ?? EFFECTS.unknown;

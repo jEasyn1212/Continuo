@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  AgentLabel,
   call,
   Empty,
   ErrorNotice,
+  LandingLabel,
   Page,
   Panel,
+  patient,
   Reload,
   useAgents,
   useConnection,
@@ -15,7 +16,6 @@ import {
 import { LandingDetail } from "./LandingDetail";
 import { Layouts } from "./Layouts";
 import "./machine.css";
-import { patient } from "./patient";
 import { READING, stateOf, UNREAD } from "./states";
 import { Alerts, Takeover } from "./Takeover";
 import type { MachineStatus } from "./types";
@@ -113,7 +113,7 @@ export function MachinePage() {
                             });
                         }}
                       >
-                        <AgentLabel
+                        <LandingLabel
                           agent={landing.agent}
                           landing={landing.id}
                         />

@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useState } from "react";
 import {
   call,
   Page,
@@ -7,6 +7,7 @@ import {
   useLocalAction,
   useShell,
   type LocalStatus,
+  type TakenOver,
 } from "../common";
 import { Connections, byConnection } from "./Connections";
 import { ConnectRemote } from "./ConnectRemote";
@@ -33,7 +34,6 @@ import {
   useKept,
 } from "./steps";
 import { Takeover } from "./Takeover";
-import type { TakeoverPlan, TakeoverResult } from "./types";
 import { deviceProblem, pathProblem } from "./validate";
 import type { EntryProps } from ".";
 
@@ -43,12 +43,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
   const { layouts, layout, loading } = useAgents();
   const { can } = useConnection();
   const { progress, update } = useProgress("import");
-  const [plan, setPlan] = useState<TakeoverPlan>();
-  const [result, setResult] = useState<TakeoverResult>();
-  const onPlan = useCallback(
-    (next: TakeoverPlan | undefined) => setPlan(next),
-    [],
-  );
+  const [result, setResult] = useState<TakenOver>();
   const status = useFresh(
     layout && sync && can("local.status") === "ready"
       ? `${layout.id}@${sync.head}@${sync.checkout}@${!!result}`
@@ -64,7 +59,6 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
     finish();
     onDone();
   };
-  const report = result ?? plan;
 
   return (
     <Page
@@ -150,7 +144,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
               status.loading && !local ? (
                 <p role="status">正在读取本机状态…</p>
               ) : (
-                <Takeover update={update} onPlan={onPlan} onDone={setResult} />
+                <Takeover update={update} onDone={setResult} />
               ),
           },
           {
@@ -204,9 +198,9 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
               ]
             : []),
         ]}
-        unverified={report?.unverified_native_capabilities.map((u) => u.reason)}
+        unverified={result?.unverified_native_capabilities.map((u) => u.reason)}
         manual={[
-          ...(report?.manual_steps ?? []),
+          ...(result?.manual_steps ?? []),
           ...(result?.reload_required.map(
             (who) => `重新打开 ${who}，让它读到新内容。`,
           ) ?? []),

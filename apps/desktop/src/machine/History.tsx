@@ -1,16 +1,18 @@
 import { useState } from "react";
 import {
   call,
+  Effects,
   ErrorNotice,
+  Files,
   NotYet,
   Panel,
+  patient,
   useConnection,
   useLoad,
+  useTitle,
 } from "../common";
-import { patient } from "./patient";
 import type { Change } from "./change";
-import { Effects, Files, ReceiptId, time, WritesOff } from "./parts";
-import { RECEIPTS, ROLLBACK_PREVIEW, useOffered } from "./pending";
+import { ReceiptId, time, WritesOff } from "./parts";
 import type { Receipt, RollbackPreview, RolledBack } from "./types";
 
 const KINDS: Record<Receipt["kind"], string> = {
@@ -29,13 +31,18 @@ export function History({
   round: number;
   change: Change;
 }) {
-  const offered = useOffered();
+  const { can } = useConnection();
+  const title = useTitle();
   const ready =
-    offered(RECEIPTS) === "ready" && offered(ROLLBACK_PREVIEW) === "ready";
+    can("local.receipts") === "ready" &&
+    can("local.rollback_preview") === "ready";
   const [open, setOpen] = useState<string | null>(null);
   const { data, error, loading, reload } = useLoad(
     ready ? `${target}#${round}` : null,
-    () => patient(() => call<{ receipts: Receipt[] }>(RECEIPTS, { target })),
+    () =>
+      patient(() =>
+        call<{ receipts: Receipt[] }>("local.receipts", { target }),
+      ),
   );
   return (
     <Panel title="回滚">
@@ -60,7 +67,8 @@ export function History({
                   <small>
                     {receipt.at !== undefined && `${time(receipt.at)} · `}
                     {files.length} 个文件
-                    {others.length > 0 && ` · 同时写了 ${others.join("、")}`}
+                    {others.length > 0 &&
+                      ` · 同时写了 ${others.map(title).join("、")}`}
                   </small>
                 </span>
                 {receipt.kind === "takeover" ? (
@@ -103,7 +111,7 @@ function Rollback({
 }) {
   const { can } = useConnection();
   const { data, error, loading, reload } = useLoad(`${receipt}#${round}`, () =>
-    patient(() => call<RollbackPreview>(ROLLBACK_PREVIEW, { receipt })),
+    patient(() => call<RollbackPreview>("local.rollback_preview", { receipt })),
   );
   return (
     <section className="inset machine-rollback" aria-label="退回预览">

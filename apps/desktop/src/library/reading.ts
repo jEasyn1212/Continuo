@@ -1,23 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, ServiceError, useLoad, type Loaded } from "../common";
+import { call, patient, useLoad, type Loaded } from "../common";
 import type { Preview } from "./types";
-
-/**
- * Reads take the same short lock on the machine as everything else, so one can answer `busy`
- * while another runs. A read is asked again for a while before anyone is told; a change never
- * is.
- */
-export async function patient<T>(read: () => Promise<T>): Promise<T> {
-  for (let tries = 0; ; tries++) {
-    try {
-      return await read();
-    } catch (error) {
-      const busy = error instanceof ServiceError && error.code === "busy";
-      if (!busy || tries === 40) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-  }
-}
 
 /**
  * `useLoad` that asks again whenever `when` moves (a new commit, a manual refresh) and keeps

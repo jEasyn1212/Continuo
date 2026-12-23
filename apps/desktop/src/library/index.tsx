@@ -1,26 +1,26 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   call,
   Empty,
   ErrorNotice,
   Icon,
+  oneLine,
   Page,
   Reload,
   Tabs,
   useAgents,
-  useConnection,
   useLeave,
   useShell,
+  useTitle,
 } from "../common";
 import { Receipt, type Done } from "./acting";
 import { EntryView, useEditable } from "./EntryView";
-import { Titles, Unknown } from "./Impact";
+import { Unknown } from "./Impact";
 import "./library.css";
 import { NewEntry } from "./New";
 import { useKept } from "./reading";
 import { Reads } from "./Reads";
 import type { Composition, Kind, Listing, Row } from "./types";
-import { oneLine } from "./visible";
 import { isEntry, KINDS } from "./words";
 
 type Item = Row & { kind: Kind };
@@ -69,9 +69,9 @@ const keyOf = (kind: string, id: string) => `${kind}/${id}`;
 export function LibraryPage() {
   const { sync, refresh, refreshing, openEntry, openPage } = useShell();
   const { layout, layouts, layoutsError, loading } = useAgents();
+  const title = useTitle();
   const leave = useLeave();
   const editable = useEditable();
-  const { can } = useConnection();
   const [round, setRound] = useState(0);
   const [tab, setTab] = useState<"entries" | "reads">("entries");
   const [selected, setSelected] = useState(remembered);
@@ -89,23 +89,6 @@ export function LibraryPage() {
   const list = useKept("list", when, () => call<Listing>("library.list"));
   const composition = useKept(layout?.id ?? null, when, () =>
     call<Composition>("compose.preview"),
-  );
-  const named = useKept(
-    layout && can("adapter.list") === "ready" ? layout.id : null,
-    when,
-    () =>
-      call<{ adapters: { landings: { id: string; title: string }[] }[] }>(
-        "adapter.list",
-      ),
-  );
-  const titles = useMemo(
-    () =>
-      new Map(
-        named.data?.adapters.flatMap((a) =>
-          a.landings.map((l) => [l.id, l.title] as const),
-        ),
-      ),
-    [named.data],
   );
   const reread = useCallback(() => {
     setRound((n) => n + 1);
@@ -237,152 +220,150 @@ export function LibraryPage() {
             有 {unknown.length} 个落点现在算不出内容，先不会收到新的改动
           </strong>
           <p>
-            {unknown.map((t) => titles.get(t.target) ?? t.target).join("、")}
+            {unknown.map((t) => title(t.target)).join("、")}
             {items.some((e) => e.encrypted && e.sets.length)
               ? "。组合里有加密的内容，现在的版本还不能把它交给 agent。把加密的条目移出组合，就能恢复。"
               : "。原因在「每个 agent 读到什么」里。"}
           </p>
         </div>
       )}
-      <Titles.Provider value={titles}>
-        <Unknown.Provider value={unknown.length}>
-          {tab === "reads" ? (
-            !layout ? (
-              <Empty title="选好布局以后，这里会列出每个 agent 读到的内容" />
-            ) : !composition.data ? (
-              composition.loading && <p role="status">正在读取…</p>
-            ) : (
-              <Reads
-                composition={composition.data}
-                entries={entries}
-                target={target}
-                when={when}
-                onTarget={setTarget}
-                onOpen={(next, id) => {
-                  setTab("entries");
-                  show(next, id);
-                }}
-              />
-            )
-          ) : !list.data ? (
-            list.loading && <p role="status">正在读取…</p>
-          ) : !items.length && !creating ? (
-            <>
-              {done && <Receipt done={done} onClose={() => setDone(null)} />}
-              <Empty title="知识库里还没有内容">
-                <p>可以把这台电脑上已有的 agent 配置收进来。</p>
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => openEntry("import")}
-                >
-                  从这台电脑导入
-                </button>
-              </Empty>
-            </>
+      <Unknown.Provider value={unknown.length}>
+        {tab === "reads" ? (
+          !layout ? (
+            <Empty title="选好布局以后，这里会列出每个 agent 读到的内容" />
+          ) : !composition.data ? (
+            composition.loading && <p role="status">正在读取…</p>
           ) : (
-            <div className="split">
-              <div className="library-side">
-                <div className="library-find">
-                  <input
-                    type="search"
-                    aria-label="搜索条目"
-                    placeholder="搜索条目"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                  <select
-                    aria-label="只看哪一类"
-                    value={kind}
-                    onChange={(e) => setKind(e.target.value as Kind | "")}
-                  >
-                    <option value="">全部</option>
-                    {(Object.keys(KINDS) as Kind[]).map((k) => (
-                      <option key={k} value={k}>
-                        {KINDS[k].name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <nav className="split-list" aria-label="条目">
-                  {groups.map((g) => (
-                    <section key={g.key} aria-label={g.title}>
-                      <h2>
-                        {g.title}
-                        {g.idle && <span> · 没有布局在用</span>}
-                      </h2>
-                      {g.items.map((e) => {
-                        const key = keyOf(e.kind, e.id);
-                        const here = !creating && key === current;
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            className="row"
-                            aria-current={here ? "true" : undefined}
-                            onClick={() =>
-                              !here && void go(() => show(e.kind, e.id))
-                            }
-                          >
-                            <Icon name={KINDS[e.kind].icon} size={16} />
-                            <span>{oneLine(e.title)}</span>
-                            {e.vendor && <span className="tag">第三方</span>}
-                            {e.encrypted && <span className="tag">加密</span>}
-                          </button>
-                        );
-                      })}
-                    </section>
+            <Reads
+              composition={composition.data}
+              entries={entries}
+              target={target}
+              when={when}
+              onTarget={setTarget}
+              onOpen={(next, id) => {
+                setTab("entries");
+                show(next, id);
+              }}
+            />
+          )
+        ) : !list.data ? (
+          list.loading && <p role="status">正在读取…</p>
+        ) : !items.length && !creating ? (
+          <>
+            {done && <Receipt done={done} onClose={() => setDone(null)} />}
+            <Empty title="知识库里还没有内容">
+              <p>可以把这台电脑上已有的 agent 配置收进来。</p>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => openEntry("import")}
+              >
+                从这台电脑导入
+              </button>
+            </Empty>
+          </>
+        ) : (
+          <div className="split">
+            <div className="library-side">
+              <div className="library-find">
+                <input
+                  type="search"
+                  aria-label="搜索条目"
+                  placeholder="搜索条目"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+                <select
+                  aria-label="只看哪一类"
+                  value={kind}
+                  onChange={(e) => setKind(e.target.value as Kind | "")}
+                >
+                  <option value="">全部</option>
+                  {(Object.keys(KINDS) as Kind[]).map((k) => (
+                    <option key={k} value={k}>
+                      {KINDS[k].name}
+                    </option>
                   ))}
-                  {!groups.length && (
-                    <p className="muted">没有找到，换个词试试。</p>
-                  )}
-                </nav>
+                </select>
               </div>
-              <div className="split-detail" ref={detail}>
-                {done && <Receipt done={done} onClose={() => setDone(null)} />}
-                {creating ? (
-                  <NewEntry
+              <nav className="split-list" aria-label="条目">
+                {groups.map((g) => (
+                  <section key={g.key} aria-label={g.title}>
+                    <h2>
+                      {g.title}
+                      {g.idle && <span> · 没有布局在用</span>}
+                    </h2>
+                    {g.items.map((e) => {
+                      const key = keyOf(e.kind, e.id);
+                      const here = !creating && key === current;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          className="row"
+                          aria-current={here ? "true" : undefined}
+                          onClick={() =>
+                            !here && void go(() => show(e.kind, e.id))
+                          }
+                        >
+                          <Icon name={KINDS[e.kind].icon} size={16} />
+                          <span>{oneLine(e.title)}</span>
+                          {e.vendor && <span className="tag">第三方</span>}
+                          {e.encrypted && <span className="tag">加密</span>}
+                        </button>
+                      );
+                    })}
+                  </section>
+                ))}
+                {!groups.length && (
+                  <p className="muted">没有找到，换个词试试。</p>
+                )}
+              </nav>
+            </div>
+            <div className="split-detail" ref={detail}>
+              {done && <Receipt done={done} onClose={() => setDone(null)} />}
+              {creating ? (
+                <NewEntry
+                  entries={entries}
+                  when={when}
+                  reread={reread}
+                  onCancel={() => void go(() => setCreating(false))}
+                  onDone={(receipt, next, id) => {
+                    setDone(receipt);
+                    show(next, id);
+                  }}
+                />
+              ) : awaited ? (
+                <p role="status">正在读取…</p>
+              ) : (
+                entry && (
+                  <EntryView
+                    key={current}
+                    row={entry}
                     entries={entries}
+                    sets={sets}
+                    composition={composition.data}
                     when={when}
                     reread={reread}
-                    onCancel={() => void go(() => setCreating(false))}
-                    onDone={(receipt, next, id) => {
+                    onRead={(next) =>
+                      void go(() => {
+                        setTarget(next);
+                        setTab("reads");
+                      })
+                    }
+                    onDone={(receipt, id) => {
                       setDone(receipt);
-                      show(next, id);
+                      if (id !== entry.id) setRemoved(current!);
+                      if (id) show(entry.kind, id);
+                      else setSelected(null);
                     }}
                   />
-                ) : awaited ? (
-                  <p role="status">正在读取…</p>
-                ) : (
-                  entry && (
-                    <EntryView
-                      key={current}
-                      row={entry}
-                      entries={entries}
-                      sets={sets}
-                      composition={composition.data}
-                      when={when}
-                      reread={reread}
-                      onRead={(next) =>
-                        void go(() => {
-                          setTarget(next);
-                          setTab("reads");
-                        })
-                      }
-                      onDone={(receipt, id) => {
-                        setDone(receipt);
-                        if (id !== entry.id) setRemoved(current!);
-                        if (id) show(entry.kind, id);
-                        else setSelected(null);
-                      }}
-                    />
-                  )
-                )}
-              </div>
+                )
+              )}
             </div>
-          )}
-        </Unknown.Provider>
-      </Titles.Provider>
+          </div>
+        )}
+      </Unknown.Provider>
     </Page>
   );
 }

@@ -1,9 +1,8 @@
 import { useState } from "react";
-import { Panel, useConnection } from "../common";
+import { oneLine, Panel, useConnection } from "../common";
 import { Unfinished, useActing, type Done } from "./acting";
 import { Proposal } from "./Proposal";
 import type { Kind, Row, Written } from "./types";
-import { oneLine } from "./visible";
 import { KINDS, validId } from "./words";
 
 type Task = "rename" | "encrypt" | "delete";
@@ -187,7 +186,7 @@ export function Manage({
               加密以后，私有仓里的{KINDS[kind].name}只有你批准过的设备能打开。
             </strong>
           </p>
-          <ul className="library-plain">
+          <ul className="bullets">
             <li>
               以前的内容还是明文留在 Git 历史里，加密藏不住已经提交过的版本。
             </li>
