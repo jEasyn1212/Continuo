@@ -1547,6 +1547,11 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 例外：整个值都是 Continuo 写入的说明文字的键（现在只有 Codex 的 `developer_instructions`）给文字 diff，键名写在 hunk 头后面：`@@ -1,2 +1,3 @@ /developer_instructions`。同一个文件里其他键照旧只有键名，排在后面。`edit` 也一样。
 - 所有 diff 出自同一处（`v2::diff::Differ::show`）：两边先遮掉凭据再逐行比较；主目录写成 `~`，其他本机路径写成 `[local path]`；两边只差被遮掉的内容时，diff 只写一行 `\ Only screened content … differs`。
 - **大小上限**：单个文件 64 KiB，一次返回合计 512 KiB，按行截断。`truncated: true` 表示截断了，或太大没有生成 diff。
+- **写到一半失败**：当场退回，不留给下一次调用。`local.apply`、`local.rollback`、`local.reclaim`、`sync.decide`、`sync.undo_apply`、同步轮次（`apply.error`）和其他会写文件的操作都一样，只有一处实现（`service::put_back`）；接管和整批退回照旧自己退。返回原来的错误码，另有 `details`：
+  - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
+  - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。
+  - 连退回也做不到（刚写的文件又被别的程序改了，或目录被挪走）：返回 `journal_pending`，`paths` 是卡住的文件，`moved` 是不在原处的目录，`next` 是处理办法，`cause: {code, message}` 是最初的原因。处理完之前，别的改动都会返回同样的错误。
+- **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半进程被杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
 
 **回滚**
 
@@ -1875,7 +1880,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 - 收到的删除、`library.*` 提交后的那一轮：条目留在 `sync.held`，文件不动。`sync.decide` 接受后才撤，`sync.undo_apply` 放回。
 - 直接改完库再 `local.apply`：预览的 `files` 里列为 `remove`（配置文件是 `modify`），效果是 `deletion`，确认后和其他改动在同一个事务里写。`local.rollback` 放回，权限和软链也还原。
-- 写到一半失败，整个事务退回，条目继续等待，原因解决后可以再接受一次。
+- 写到一半失败，当场整个退回（§12.16），条目继续等待，原因解决后可以再接受一次。
 
 **`local.status`** 多一个状态 `remove`：库里已经没有它，本机还有，等 `local.apply` 或 `sync.decide`。以前显示成 `update`。
 

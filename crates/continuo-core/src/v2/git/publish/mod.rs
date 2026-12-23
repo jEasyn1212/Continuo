@@ -956,6 +956,9 @@ impl Staging {
         commit: &str,
         paths: &[String],
     ) -> Result<Vec<String>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
         let files = self.files(commit)?;
         let entries: BTreeMap<String, Entry> = ls_tree(&self.git, &self.dir, commit)?
             .into_iter()
@@ -1049,6 +1052,43 @@ impl Staging {
         let base = self.scratch(lock)?;
         export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
         Ok(Export(base))
+    }
+
+    /// Bring `paths`, which hold nothing but what one commit or another has there, to `commit`,
+    /// and `HEAD` with them. Every other file keeps its bytes.
+    fn place(&self, worktree: &Path, commit: &str, paths: &[String]) -> Result<()> {
+        self.git
+            .run(worktree, &["reset", "--quiet", "--mixed", commit], None)?;
+        let files = self.files(commit)?;
+        let (write, remove): (Vec<_>, Vec<_>) = self
+            .unreviewed(worktree, commit, paths)?
+            .into_iter()
+            .partition(|path| files.contains_key(path));
+        for path in &remove {
+            let file = worktree.join(path);
+            fs::remove_file(&file)?;
+            // As Git does, directories that are empty now go too.
+            for dir in file.ancestors().skip(1).take_while(|dir| *dir != worktree) {
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+        }
+        if !write.is_empty() {
+            let input: String = write.iter().map(|path| format!("{path}\0")).collect();
+            self.git.run(
+                worktree,
+                &["checkout-index", "--force", "--quiet", "-z", "--stdin"],
+                Some(input.as_bytes()),
+            )?;
+        }
+        let left = self.unreviewed(worktree, commit, paths)?;
+        if !left.is_empty() {
+            return Err(Code::GitFailed
+                .err("files of the library checkout could not be written")
+                .details(json!({ "paths": left })));
+        }
+        Ok(())
     }
 
     /// Is `worktree` a linked worktree of this staging repository?
@@ -1177,7 +1217,8 @@ impl Staging {
     /// repository's worktree (otherwise `already_exists`), must hold no nested Git metadata
     /// (`invalid_format_v1`), and must not have local edits or untracked files on a path the
     /// checkout changes (`external_change`, nothing touched). Checked-out bytes are re-hashed
-    /// against the commit.
+    /// against the commit. When Git stops halfway, or moves on without a file it could not
+    /// write, the worktree is back at the commit it was at before the error is returned.
     pub fn checkout(&self, lock: &TxLock, worktree: &Path, commit: &str) -> Result<()> {
         self.check_lock(lock)?;
         lock.guard().verify(worktree)?;
@@ -1248,7 +1289,8 @@ impl Staging {
                     .filter(|r| !r.is_empty())
                     .map(|r| String::from_utf8_lossy(r).into_owned())
                     .collect();
-                let mut conflicts: BTreeSet<String> = self
+                let paths: Vec<String> = changed.iter().cloned().collect();
+                let mut edited: BTreeSet<String> = self
                     .dirty(worktree)?
                     .into_iter()
                     .filter(|p| changed.contains(p))
@@ -1258,28 +1300,40 @@ impl Staging {
                 for path in &changed {
                     lock.guard().verify_node(&worktree.join(path))?;
                 }
-                conflicts.extend(self.unreviewed(
-                    worktree,
-                    &current,
-                    &changed.iter().cloned().collect::<Vec<_>>(),
-                )?);
+                edited.extend(self.unreviewed(worktree, &current, &paths)?);
+                let edited: Vec<String> = edited.into_iter().collect();
+                let conflicts = self.unreviewed(worktree, &target, &edited)?;
                 if !conflicts.is_empty() {
                     return Err(Code::ExternalChange
                         .err("the worktree has unreviewed edits on files this checkout changes")
                         .details(json!({ "paths": conflicts })));
                 }
-                self.git.run(
-                    worktree,
-                    &[
-                        "checkout",
-                        "--detach",
-                        "--quiet",
-                        "--no-overwrite-ignore",
-                        &target,
-                    ],
-                    None,
-                )?;
-                self.verify_worktree(worktree, &target, Some(&changed))?;
+                let moved = match edited.is_empty() {
+                    true => self
+                        .git
+                        .run(
+                            worktree,
+                            &[
+                                "checkout",
+                                "--detach",
+                                "--quiet",
+                                "--no-overwrite-ignore",
+                                &target,
+                            ],
+                            None,
+                        )
+                        .and_then(|_| self.verify_worktree(worktree, &target, Some(&changed))),
+                    // The process ended during an earlier one: some files are there already.
+                    false => self.place(worktree, &target, &paths),
+                };
+                if let Err(e) = moved {
+                    // Whoever wrote something else there meanwhile keeps it.
+                    let odd = self.unreviewed(worktree, &current, &paths)?;
+                    if self.unreviewed(worktree, &target, &odd)?.is_empty() {
+                        self.place(worktree, &current, &paths)?;
+                    }
+                    return Err(e);
+                }
             }
         }
         let now = trim(

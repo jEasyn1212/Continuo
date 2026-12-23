@@ -228,6 +228,19 @@ export function describeError(error: unknown): ErrorText {
       next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
+  // The write itself went wrong; the files are fine again.
+  if (details.rolled_back === true)
+    return {
+      title: "写到一半没有成功，已经全部退回原样",
+      next: ERRORS[code]?.[1] ?? RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  if (details.finished === true)
+    return {
+      title: "写入中途出过错，后来已经写完",
+      next: RELOAD,
+      detail: detailOf(code, message, details),
+    };
   const conflicts = details.conflicts as
     { kind: string; targets?: string[] }[] | undefined;
   const others = details.others as Other[] | undefined;

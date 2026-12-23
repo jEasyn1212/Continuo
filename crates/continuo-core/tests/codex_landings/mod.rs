@@ -5,6 +5,7 @@
 use super::*;
 
 mod decide;
+mod halfway;
 mod heads;
 mod install;
 mod returns;

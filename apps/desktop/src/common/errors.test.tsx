@@ -61,6 +61,16 @@ test("A directory that was moved during a write is named", () => {
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
 });
 
+test("A write that failed halfway says what became of the files", () => {
+  const said = (code: string, details: object) =>
+    describeError(new ServiceError(code, "raw", { ...details }));
+  const back = said("io_error", { rolled_back: true });
+  expect(back.title).toContain("已经全部退回原样");
+  expect(back.next).toBe(ERRORS.io_error[1]);
+  expect(said("io_error", { finished: true }).title).toContain("已经写完");
+  expect(said("io_error", {}).title).toBe(ERRORS.io_error[0]);
+});
+
 test("Landings that want something else at one place are named with what they want", () => {
   const conflicts = [
     { kind: "install_mode", targets: ["codex", "codex/work"], path: "~/a" },
