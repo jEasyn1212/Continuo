@@ -17,7 +17,7 @@ import { Icon, useTheme } from "./common/ui";
 import { LibraryPage } from "./library";
 import { MachinePage } from "./machine";
 import { Navigation, PAGES } from "./Navigation";
-import { Onboarding } from "./onboarding";
+import { Onboarding, unfinishedEntry } from "./onboarding";
 import { SyncPage } from "./sync";
 
 const CONTENT: Record<PageId, () => ReactNode> = {
@@ -83,7 +83,9 @@ function Pages({
   const leave = useLeave();
   const agents = useAgents();
   const [page, setPage] = useState<PageId>("library");
-  const [entry, setEntry] = useState<EntryId | null>(null);
+  const [entry, setEntry] = useState<EntryId | null>(() =>
+    unfinishedEntry(status.data ?? null),
+  );
   const main = useRef<HTMLElement>(null);
   const { data, error, loading, reload } = status;
   const { reload: reloadAgents } = agents;
