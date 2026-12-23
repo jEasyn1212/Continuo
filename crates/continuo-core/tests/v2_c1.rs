@@ -947,7 +947,7 @@ fn github_requires_private_visibility_or_manual_attestation_and_rechecks_provide
         d.s.clone()
             .with_visibility_probe(|_| Ok(Visibility::Unknown));
     let plan = unknown.preview_remote(&d.lock(), url).unwrap();
-    assert!(plan.needs_privacy_attestation());
+    assert!(plan.needs_privacy_attestation().is_some());
     let proof = approve(plan.binding());
     let private = d.s.clone().with_visibility_probe(|slug| {
         assert_eq!(slug, "fictional-owner/fictional-repo");
@@ -963,7 +963,7 @@ fn github_requires_private_visibility_or_manual_attestation_and_rechecks_provide
         "confirmation_stale"
     );
     let plan = private.preview_remote(&d.lock(), url).unwrap();
-    assert!(!plan.needs_privacy_attestation());
+    assert_eq!(plan.needs_privacy_attestation(), None);
     private
         .approve_remote(&d.lock(), &plan, &approve(plan.binding()))
         .unwrap();
@@ -976,7 +976,7 @@ fn github_requires_private_visibility_or_manual_attestation_and_rechecks_provide
     assert_eq!(visible.push(&d.lock()).unwrap_err().code, "blocked");
     // Approved by its ID: an answer that did not come is not another repository, and never
     // the approval of an earlier day.
-    let probes: [(fn(&str) -> continuo_core::Result<Visibility>, _, _); 4] = [
+    let probes: [(fn(&str) -> continuo_core::Result<Visibility>, _, _); 5] = [
         (
             |_| Ok(Visibility::Unreachable),
             "git_failed",
@@ -988,6 +988,11 @@ fn github_requires_private_visibility_or_manual_attestation_and_rechecks_provide
             "remote_unverified",
         ),
         (|_| Ok(Visibility::SignedOut), "blocked", "github_login"),
+        (
+            |_| Ok(Visibility::NoProgram),
+            "blocked",
+            "github_cli_missing",
+        ),
         (
             |_| Ok(Visibility::NotVisible),
             "blocked",

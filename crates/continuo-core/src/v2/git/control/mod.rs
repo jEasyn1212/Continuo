@@ -19,7 +19,10 @@ pub(crate) use plumbing::{
 };
 
 use crate::{
-    v2::contract::{cancel, Code, RoundLock},
+    v2::{
+        contract::{cancel, Code, RoundLock},
+        programs,
+    },
     Error, Result,
 };
 use serde_json::json;
@@ -201,9 +204,10 @@ impl Git {
         round: Option<&RoundLock>,
     ) -> Result<Output> {
         let timeout = cancel::time_left(self.timeout);
+        let git = programs::git()?;
         let mut cmd = match round {
-            Some(round) => watched(round.file(), timeout),
-            None => Command::new("git"),
+            Some(round) => watched(&git, round.file(), timeout),
+            None => Command::new(git),
         };
         for config in CONFIG {
             cmd.arg("-c").arg(config);
@@ -212,7 +216,7 @@ impl Git {
         for key in DROPPED {
             cmd.env_remove(key);
         }
-        cmd.envs(FIXED_ENV);
+        cmd.envs(FIXED_ENV).env("PATH", programs::path());
         if let Some(parent) = repo.parent().filter(|p| p.is_absolute()) {
             cmd.env("GIT_CEILING_DIRECTORIES", parent);
         }
@@ -246,13 +250,13 @@ impl Git {
     }
 }
 
-/// What runs instead of `git` for a transfer: it starts Git and waits for it, holding the lock
+/// What runs instead of Git (`$0`) for a transfer: it starts Git and waits for it, holding the lock
 /// as its standard input, which Git does not get. Whatever Git starts and leaves behind (a
 /// credential daemon) therefore cannot keep the lock. When Git runs too long, or is killed and
 /// may have left a helper talking to the remote, everything in the process group is ended.
 #[cfg(unix)]
 const WATCH: &str = r#"trap 'kill -KILL 0' ALRM
-command git "$@" </dev/null &
+"$0" "$@" </dev/null &
 wait $!
 code=$?
 [ $code -gt 128 ] && kill -KILL 0
@@ -262,10 +266,10 @@ exit $code"#;
 /// when nobody is left to end it after `limit`. No other child of this process gets the lock.
 /// The process has to lead a group of its own, as `bounded` makes it.
 #[cfg(unix)]
-fn watched(lock: &std::fs::File, limit: Duration) -> Command {
+fn watched(git: &Path, lock: &std::fs::File, limit: Duration) -> Command {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", WATCH, "git"]);
+    cmd.args(["-c", WATCH]).arg(git);
     let fd = lock.as_raw_fd();
     let seconds = limit.as_secs().saturating_add(5).min(u32::MAX.into()) as libc::c_uint;
     // Between fork and exec: async-signal-safe calls only, on the child's own descriptors. An

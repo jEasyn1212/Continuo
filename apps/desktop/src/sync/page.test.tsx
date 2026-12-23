@@ -266,6 +266,7 @@ test.each([
   ["git_failed", "remote_unreachable", "连不上 GitHub"],
   ["git_failed", "remote_unverified", "看不懂 GitHub 的回答"],
   ["blocked", "github_login", "gh auth login"],
+  ["blocked", "github_cli_missing", "brew install gh"],
   ["blocked", "repository_not_visible", "账号看不到它"],
 ])(
   "A repository that was not verified (%s, %s) says what to do",
