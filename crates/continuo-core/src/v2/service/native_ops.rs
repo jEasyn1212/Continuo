@@ -33,7 +33,7 @@ use crate::{
             error::Code,
             node_sha256,
             receipt::tightened,
-            Changeset, Confirmation, ConfirmationBinding, EffectKind, Effects, FileChange,
+            Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
             Fragment, Instance, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
             ResolvedTarget, ScopedView, SkillInstall,
         },
@@ -46,7 +46,7 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{fresh_effects, native_effects, Engine},
+        sync::{between, fresh_effects, graded, Engine},
         takeover::{
             store::{load_state, resume},
             verify,
@@ -68,18 +68,12 @@ struct NativePlan {
     binding: ConfirmationBinding,
     changes: Changeset,
     resolved: targets::Resolved,
-    /// Commit the target was rendered from (`main`, which the worktree is checked out at).
-    head: String,
-    /// For each connection, the skill copies its `${skill_dir:}` references run (recorded in
-    /// the landing, so the next C4 round sees the same version and does not freeze it again).
-    bound: BTreeMap<String, Vec<effective::Bound>>,
     /// Held copies those references and copy installs need that are not on this machine yet.
     copies: Vec<FileChange>,
-    /// Rendered from the effective landing while C4 holds the worktree back: the ledger
-    /// already records it, and the checkout must stay where the round left it.
-    held_back: bool,
     /// What the person is told about links it writes behind.
     linked: Vec<String>,
+    /// The effective ledger as this apply leaves it.
+    record: Option<FileChange>,
     /// Files whose permissions this apply tightens because they hold encrypted content.
     tightened: Vec<String>,
     /// Connections that go out of a file others are in too.
@@ -88,10 +82,6 @@ struct NativePlan {
     stays: Vec<String>,
     /// Secrets this takes back, and what to do about them.
     withdrawn: Vec<String>,
-    /// Landings the layout no longer has whose place this target takes.
-    replaced: BTreeSet<String>,
-    /// What is on record once this is written.
-    recorded: Ownership,
     /// The person gave this landing back; applying it ends that.
     given_back: bool,
 }
@@ -572,8 +562,6 @@ struct Materialized {
     reported: Effects,
     changes: Changeset,
     owned: Ownership,
-    /// Effects of what this moves, before the landing itself is judged.
-    effects: Effects,
     /// Files whose permissions this tightens because they hold encrypted content.
     tightened: Vec<String>,
     /// What the target rendered before and no longer does.
@@ -613,8 +601,8 @@ fn materialize(
     exclude_unmanaged(ctx, resolved, &mut plan, &mut skills)?;
     let target = &resolved.target;
     if plan.blocked() {
-        if env.adapters().silent(&resolved.instance) {
-            return Err(env.probes().no_answer());
+        if let Some(stopped) = env.adapters().stopped(&resolved.instance) {
+            return Err(env.adapters().refusal(&stopped));
         }
         let items: Vec<_> = plan
             .degradations
@@ -730,17 +718,11 @@ fn materialize(
     check_nodes(ctx, &changes)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
     changes.links = host.links([&resolved.instance], &changes)?;
-    // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
-    // writes nothing and asks nothing (review B M4).
-    let mut effects = transforms::moving_effects(&plan.effects, &changes, &owned);
-    effects.extend(transforms::derive_effects(&changes, &owned));
-    effects.extend(transforms::fragment_effects(&changes, &owned));
     Ok(Materialized {
         plan,
         reported,
         changes,
         owned,
-        effects,
         tightened,
         retired,
         replaced,
@@ -830,10 +812,7 @@ pub(super) fn impact(
         false,
         confidential,
     )?;
-    let before = approved
-        .and_then(|(i, t)| ctx.env.adapters().render(i, t).ok())
-        .into_iter()
-        .flat_map(|r| r.plan.effects.0);
+    let before = approved.into_iter().flat_map(|(i, t)| reported(ctx, i, t));
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
     let served = shown.skills.iter().map(|s| s.source.clone()).collect();
     let mut effects = Engine::derived(&m.changes, &m.owned, &adapter, &served, moving);
@@ -843,6 +822,45 @@ pub(super) fn impact(
     let mut files = Differ::new(ctx.env.home(), m.confidential).files(&m.changes, &m.owned);
     files.retain(|f| f.change != Change::Unchanged);
     Ok((files, effects))
+}
+
+/// What the adapter reports of a landing as it is approved; nothing when it cannot be rendered.
+fn reported(ctx: &Ctx, instance: &Instance, target: &ResolvedTarget) -> Vec<Effect> {
+    let rendered = ctx.env.adapters().render(instance, target);
+    rendered.map_or_else(|_| Vec::new(), |r| r.plan.effects.0)
+}
+
+/// Effects of applying one landing (§12.16): the entries it did not have, or had at another
+/// version, and what its files hold that this machine's do not yet. What is there already was
+/// confirmed when it was written: a plan whose files are all unchanged asks nothing.
+fn arriving(
+    ctx: &Ctx,
+    ledger: &Ledger,
+    next: Option<&Ledger>,
+    target: &str,
+    m: &Materialized,
+) -> Result<Effects> {
+    let approved = ledger.rendered(ctx.env.paths()).unwrap_or_default();
+    let before = approved
+        .iter()
+        .filter(|(_, t)| t.id == target)
+        .flat_map(|(i, t)| reported(ctx, i, t));
+    let moving = transforms::moving_effects(&m.reported, &m.changes, &m.owned);
+    let mut rest = Effects(fresh_effects(&moving, before));
+    rest.extend(transforms::derive_effects(&m.changes, &m.owned));
+    rest.extend(transforms::fragment_effects(&m.changes, &m.owned));
+    let entries = entries(ctx, ledger, next.unwrap_or(ledger))?;
+    graded(&m.changes, &m.owned, entries, rest, &m.confidential)
+}
+
+/// Effects of the entries that arrive when the ledger goes from `now` to `then`.
+fn entries(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<Effects> {
+    if now.landings == then.landings {
+        return Ok(Effects::none());
+    }
+    let state = active(ctx.env)?.state;
+    let staging = trusted_staging(ctx.env, &state);
+    between(&staging, &state.repo, ctx.env.paths(), now, then)
 }
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
@@ -861,6 +879,11 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal(env));
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
     }
+    // Before anything about entries that wait: they wait for the agent then, not for a decision.
+    // A held-back landing has the version on record, not the one the agent has now.
+    if let Some(stopped) = targets::stopped(env, &resolved.instance) {
+        return Err(env.adapters().refusal(&stopped));
+    }
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
     if !held_back {
@@ -878,19 +901,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             (shown, bound, copies)
         }
     };
-    let Materialized {
-        plan,
-        changes,
-        owned,
-        mut effects,
-        tightened,
-        retired,
-        replaced,
-        installs,
-        withdrawn,
-        confidential,
-        ..
-    } = materialize(
+    let m = materialize(
         ctx,
         &resolved,
         &shown,
@@ -900,6 +911,27 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         !held_back,
         confidential(ctx)?,
     )?;
+    // Held back: the landing is the ledger's own, and the checkout stays where the round left it.
+    let after = left::after(&m.owned, &m.changes);
+    let record = match held_back {
+        true => None,
+        false => recorded(ctx, &resolved, &head, &bound, &m.replaced, &after)?,
+    };
+    let next = record.as_ref().map(|c| Ledger::parse(&c.after));
+    let next = next.transpose()?;
+    let mut effects = arriving(ctx, &ledger, next.as_ref(), &resolved.target.id, &m)?;
+    let Materialized {
+        plan,
+        changes,
+        owned,
+        tightened,
+        retired,
+        replaced,
+        installs,
+        withdrawn,
+        confidential,
+        ..
+    } = m;
     let target = resolved.target.clone();
     installs::check(
         ctx,
@@ -938,8 +970,6 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             ),
         );
     }
-    let mut effects = effects.dedup();
-    confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
     let linked = changes.linked(env.home());
     manual_steps.extend(linked.iter().cloned());
@@ -965,7 +995,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         scope,
         before_digest(&changes, &owned)?,
         target.digest()?,
-        changes.digest()?,
+        // The files may stay the same while the code a connection loads does not.
+        digest_json(&(changes.digest()?, &effects))?,
     );
     let preview = PlanPreview {
         layout: target.layout.clone(),
@@ -980,7 +1011,6 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         files: Differ::new(env.home(), confidential).files(&changes, &owned),
     };
     Ok(NativePlan {
-        recorded: left::after(&owned, &changes),
         linked,
         tightened,
         connections: retired.connections(),
@@ -990,11 +1020,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         binding,
         changes,
         resolved,
-        head,
-        bound,
         copies,
-        held_back,
-        replaced,
+        record,
         given_back,
     })
 }
@@ -1111,20 +1138,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // Held copies and the ledger are Continuo's bookkeeping, written in the same batch.
     let mut changes = planned.changes;
     changes.changes.extend(planned.copies);
-    // Held back: the landing is the ledger's own, and the checkout stays where the round left it.
-    let record = if planned.held_back {
-        None
-    } else {
-        recorded(
-            ctx,
-            &planned.resolved,
-            &planned.head,
-            &planned.bound,
-            &planned.replaced,
-            &planned.recorded,
-        )?
-    };
-    if let Some(ledger) = record {
+    if let Some(ledger) = planned.record {
         changes.changes.push(ledger);
     }
     let resolved = planned.resolved;
@@ -1568,19 +1582,13 @@ fn native_files(
 /// What a rollback brings back is new to the agent, whoever approved it once: commands, imports,
 /// permission fields, scripts and connections are graded as `sync.undo_apply` grades them, from
 /// the entries the landings go back to and from the bytes that will be there (§12.16).
-fn returning(ctx: &Ctx, inverse: &Inverse) -> Result<Effects> {
+fn returning(ctx: &Ctx, inverse: &Inverse, confidential: &Confidential) -> Result<Effects> {
     let Inverse {
         settled,
         owned,
         now,
         after,
     } = inverse;
-    let mut effects = match now.landings == after.landings {
-        true => Effects::none(),
-        false => effective_ops::locked(ctx, |lock| {
-            effective_ops::with_engine(ctx.env, lock, |e| e.returning(now, after))
-        })?,
-    };
     let config = ctx.env.paths().config_dir();
     let native = Changeset {
         changes: settled
@@ -1593,23 +1601,25 @@ fn returning(ctx: &Ctx, inverse: &Inverse) -> Result<Effects> {
         links: Vec::new(),
         reverts: None,
     };
-    effects.extend(native_effects(&native, owned, &effects)?);
-    Ok(effects)
+    let mut rest = transforms::derive_effects(&settled.changes, owned);
+    rest.extend(settled.effects.clone());
+    graded(
+        &native,
+        owned,
+        entries(ctx, now, after)?,
+        rest,
+        confidential,
+    )
 }
 
 fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
     let inverse = inverse(ctx, writer, id)?;
-    let returning = returning(ctx, &inverse)?;
-    let Inverse { settled, owned, .. } = inverse;
-    let changes = settled.changes;
+    let confidential = confidential(ctx)?;
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
-    let mut effects = transforms::derive_effects(&changes, &owned);
-    effects.extend(settled.effects);
-    effects.extend(returning);
-    let mut effects = effects.dedup();
-    let confidential = confidential(ctx)?;
-    confidential.screen(&mut effects);
+    let effects = returning(ctx, &inverse, &confidential)?;
+    let Inverse { settled, owned, .. } = inverse;
+    let changes = settled.changes;
     let files = native_files(ctx, &changes, &owned, confidential);
     let mut details = vec![format!("那次写入的编号 {id}")];
     details.extend(settled.kept.iter().map(|k| {

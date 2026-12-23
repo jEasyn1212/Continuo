@@ -5,6 +5,7 @@ import { effectName } from "./effects";
 import { Fold } from "./Fold";
 import { PathText } from "./PathText";
 import { oneLine, visible } from "./visible";
+import { Said } from "./plain";
 
 export interface Effect {
   kind: string;
@@ -97,9 +98,11 @@ export function Effects({ effects }: { effects: Effect[] }) {
         <li key={index}>
           <span className="tag warn">{effectName(effect.kind)}</span>
           <span>
-            {oneLine(effect.detail)}
+            <Said text={effect.detail} />
             {(effect.path || effect.entry) && (
-              <PathText path={effect.path ?? nameOf(null, effect.entry!)} />
+              <small>
+                <PathText path={effect.path ?? nameOf(null, effect.entry!)} />
+              </small>
             )}
           </span>
         </li>
@@ -126,7 +129,9 @@ export function Degradations({ items }: { items: Degradation[] }) {
             </span>
             <span>
               {oneLine(d.item)}
-              <small>{oneLine(d.reason)}</small>
+              <small>
+                <Said text={d.reason} />
+              </small>
             </span>
           </li>
         ))}
@@ -156,16 +161,3 @@ export const Bullets = ({ items }: { items: ReactNode[] }) => (
     ))}
   </ul>
 );
-
-/** Core writes `说法: english detail`; the first part is for people, the rest is folded away. */
-export function Said({ text }: { text: string }) {
-  const [, head, rest] =
-    /^([^:]*[\u4e00-\u9fff][^:]*): (.+)$/s.exec(oneLine(text)) ?? [];
-  if (!head) return <>{oneLine(text)}</>;
-  return (
-    <>
-      {head}
-      <Fold title="详细">{rest}</Fold>
-    </>
-  );
-}

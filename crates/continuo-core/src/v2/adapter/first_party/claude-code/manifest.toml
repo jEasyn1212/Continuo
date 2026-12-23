@@ -8,6 +8,7 @@ id                 = "claude-code"
 name               = "Claude Code"
 api                = 1
 supported_versions = ">=1.0, <3.0"
+require_version    = true
 exclude            = ["projects", ".credentials.json", "history.jsonl", "sessions", "statsig", "todos", "debug"]
 
 [detect]

@@ -30,7 +30,7 @@ use crate::{
         effective::{held::read_node, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
-        sync::links_into,
+        sync::{graded, links_into},
         takeover::store::load_state,
         writer::Writer,
     },
@@ -273,8 +273,8 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
     if targets::judged(env, place) {
         return None;
     }
-    if env.probes().silent(&place.instance.agent) {
-        return Some(env.probes().no_answer());
+    if let Some(stopped) = targets::stopped(env, &place.instance) {
+        return Some(env.adapters().refusal(&stopped));
     }
     let why = "the agent of this target cannot be judged on this machine now; what it left stays";
     Some(Code::Blocked.err(why).details(json!({
@@ -721,10 +721,9 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
     }
     native_ops::check_nodes(ctx, &changes)?;
     let confidential = native_ops::confidential(ctx)?;
-    let mut effects = transforms::derive_effects(&changes, &owned);
-    effects.extend(transforms::fragment_effects(&changes, &owned));
-    let mut effects = effects.dedup();
-    confidential.screen(&mut effects);
+    let mut rest = transforms::derive_effects(&changes, &owned);
+    rest.extend(transforms::fragment_effects(&changes, &owned));
+    let effects = graded(&changes, &owned, Effects::none(), rest, &confidential)?;
     let at: Vec<_> = (places.iter())
         .map(|p| (&p.left.place, &p.left.regions))
         .collect();

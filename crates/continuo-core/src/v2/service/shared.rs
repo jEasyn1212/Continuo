@@ -10,12 +10,15 @@ use crate::{
     v2::{
         adapter::{
             host::HostView,
-            planner::retire::{removal, retire, Region, Users},
+            planner::{
+                retire::{removal, retire, Region, Users},
+                PlanConflict,
+            },
             transforms,
         },
         contract::{
             api::KeptPackage, Changeset, Code, Effects, EntryKind, FieldRule, FileChange, Fragment,
-            Ownership, PathScope, Receipt, ReceiptEntry,
+            NodeState, Ownership, PathScope, Receipt, ReceiptEntry, SkillInstall,
         },
         effective::{self, Item, Ledger},
         effects::Slot,
@@ -182,6 +185,46 @@ impl Uses {
     }
 }
 
+/// Places where `changes` turn a link back into a copy, or the other way round, although landings
+/// other than `back` approved the way it is installed now.
+fn reinstalled(
+    changes: &Changeset,
+    owned: &Ownership,
+    now: &Ledger,
+    back: &Names,
+) -> Vec<PlanConflict> {
+    let mut out = Vec::new();
+    for c in changes.changes.iter().filter(|c| c.swaps_kind()) {
+        let link = matches!(c.after, Some(NodeState::Symlink { .. }));
+        let otherwise = |target: &str, id: &str| {
+            let landing = now.landings.get(target);
+            landing.is_some_and(|l| {
+                let mut skills = l.target.skills.iter();
+                skills.any(|s| s.id == id && (s.install == SkillInstall::Symlink) != link)
+            })
+        };
+        let mut targets = Names::new();
+        for f in owned.get(&c.path).into_iter().flatten() {
+            let theirs = f.readers.iter().filter(|r| !back.contains(*r));
+            targets.extend(
+                theirs
+                    .filter(|r| f.sources.iter().any(|s| otherwise(r, &s.id)))
+                    .cloned(),
+            );
+        }
+        if !targets.is_empty() {
+            out.push(PlanConflict::InstallMode {
+                path: c.path.clone(),
+                targets: targets.into_iter().collect(),
+                detail: "these targets approved the way this is installed now; taking the \
+                         receipt back would change it for them too"
+                    .into(),
+            });
+        }
+    }
+    out
+}
+
 /// Holds the inverse `changes` of `receipt` against what was recorded since. `now` is the
 /// effective ledger, `after` the one the rollback leaves, and `then` gives the one right after
 /// the receipt.
@@ -336,6 +379,16 @@ pub(super) fn settle(
                 "paths": paths,
                 "next": "roll back the later writes of these targets first, or change the \
                          library and apply it",
+            })));
+    }
+    let conflicts = reinstalled(&out, owned, now, &back);
+    if !conflicts.is_empty() {
+        return Err(Code::Blocked
+            .err("other targets changed how they install this since; the receipt cannot be taken back alone")
+            .details(json!({
+                "conflicts": conflicts,
+                "next": "roll back the later writes of these targets first, or change the way all \
+                         of them install skills and apply that instead",
             })));
     }
     let mut effects = Effects::none();

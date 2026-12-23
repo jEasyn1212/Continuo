@@ -1,6 +1,8 @@
 import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS } from "../operations";
 import { useTitle } from "./agents";
+import { plainText } from "./plain";
+import { waitsForAgent } from "./stopped";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -131,6 +133,9 @@ const OWNER: Record<string, [title: string, next: string]> = {
   ],
 };
 
+const minutes = (seconds: number) =>
+  seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
+
 /** Why a round stopped before anything was sent: the private repository was not reached or not
  * trusted, or this computer's own copy cannot be read. */
 const REMOTE: Record<string, [title: string, next: string]> = {
@@ -223,6 +228,9 @@ export function outcomeUnknown(error: unknown): boolean {
   );
 }
 
+/** One place in a file only a person can put right; core's message says which and how. */
+const IN_FILE = ["duplicate_key", "unusual_format", "value_remains"];
+
 type Title = (landing: string) => string;
 export function describeError(
   error: unknown,
@@ -246,6 +254,31 @@ export function describeError(
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  // Which agent, where it was looked for and what to do: core knows, and says it.
+  const said = typeof details.next === "string" ? details.next : "";
+  if (said && waitsForAgent([{ reason: String(details.reason) }]))
+    return {
+      title: message,
+      next: said,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "owner_paused")
+    return {
+      title: details.damaged
+        ? "系统验证的次数记录坏过，先按失败太多次处理，暂时不再弹出，没有做任何改动"
+        : "系统验证连续几次没有通过，暂时不再弹出，没有做任何改动",
+      next: `再等 ${minutes(Number(details.wait_seconds) || 300)}后重试。${said}`,
+    };
+  if (details.reason === "owner_count_busy")
+    return {
+      title: "有别的程序正占着系统验证的次数记录，没有做任何改动",
+      next: said,
+    };
+  if (details.reason === "owner_count_unreadable")
+    return {
+      title: "读写不了系统验证的次数记录，没有做任何改动",
+      next: `检查 ${String(details.file)} 和它所在文件夹的权限，或者把这个文件移走，再试一次。`,
+    };
   if (code === "confirmation_declined" && details.reason === "input_cancelled")
     return {
       title: "没有输入完，没有做任何改动",
@@ -282,6 +315,42 @@ export function describeError(
     return {
       title: `这台电脑还没有写明命令「${String(details.command)}」是哪个程序，没有放行`,
       next: `在 Continuo 配置目录的 programs.toml 里，给落点 ${String(details.target)} 写上这个命令对应的程序，再放行一次。`,
+      detail: detailOf(code, message, details),
+    };
+  if (IN_FILE.includes(String(details.reason)))
+    return {
+      title: "这个文件要先手工改一处，没有写入",
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "native_changed")
+    return {
+      title: "这条连接在文件里被手改过，没有动它",
+      next: `先到「本机应用」看清${details.path ? ` ${String(details.path)} 里` : ""}改了什么，选好留哪一份，再试一次。`,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "ambiguous_route")
+    return {
+      title: "这个落点有几条连接用同一个密钥，分不清要动哪一条，没有做任何改动",
+      next: "到同步页的「设备与密钥」里，按连接一条一条放行或收回。",
+      detail: detailOf(code, message, details),
+    };
+  if (code === "not_found" && method === "secret.revoke")
+    return {
+      title: "没有可收回的，没有做任何改动",
+      next: "这条连接现在没有放行，文件里也没有它的密钥。",
+    };
+  // The write itself went wrong; the files are fine again.
+  if (details.rolled_back === true)
+    return {
+      title: "写到一半没有成功，已经全部退回原样",
+      next: ERRORS[code]?.[1] ?? RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  if (details.finished === true)
+    return {
+      title: "写入中途出过错，后来已经写完",
+      next: RELOAD,
       detail: detailOf(code, message, details),
     };
   const conflicts = details.conflicts as

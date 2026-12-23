@@ -4,6 +4,7 @@ import {
   Effects,
   ErrorNotice,
   Files,
+  Listed,
   NotYet,
   Panel,
   PathText,
@@ -164,6 +165,10 @@ function Rollback({
             </p>
           ))}
           <Effects effects={data.effects} />
+          <Listed
+            title="退回以后还要你自己做"
+            items={data.manual_steps ?? []}
+          />
           {can("local.rollback") === "ready" ? (
             <div className="actions">
               <button
@@ -182,6 +187,10 @@ function Rollback({
                             这些内容又回到了原来的目录，照旧列在这里，可以再移除。
                           </p>
                         )}
+                        <Listed
+                          title="还要你自己做"
+                          items={done.manual_steps ?? []}
+                        />
                         <p>在 agent 里开一个新会话，才会用上退回后的内容。</p>
                         <ReceiptId id={done.receipt} />
                       </>

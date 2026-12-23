@@ -2,6 +2,7 @@
 //! Changes are serialized through the integrator; see `docs/m1-interfaces.md`.
 pub mod adapter;
 pub mod api;
+mod attempts;
 pub(crate) mod b64;
 pub mod caller;
 pub mod cancel;

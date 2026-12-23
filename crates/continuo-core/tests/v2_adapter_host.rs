@@ -1342,8 +1342,9 @@ fn planner_expands_copy_skills_verifies_digests_and_enforces_last_reader_removal
     )
     .unwrap();
 
-    // Expanded copy has SKILL.md + executable scripts/run.sh with mode 0755 and ToolPermission /
-    // ExecutableBit / ExecutableContent effects!
+    // Expanded copy has SKILL.md + executable scripts/run.sh with mode 0755 and ExecutableBit /
+    // ExecutableContent effects! What SKILL.md brings is judged from what is there now, by the
+    // service.
     let run_sh_dest = hm_home.join("profiles/postcards/skills/deploy/scripts/run.sh");
     let run_change = merged
         .changeset
@@ -1352,11 +1353,6 @@ fn planner_expands_copy_skills_verifies_digests_and_enforces_last_reader_removal
         .find(|c| c.path == run_sh_dest)
         .expect("run.sh copied");
     assert_eq!(run_change.after.as_ref().unwrap().mode(), Some(0o755));
-    assert!(merged
-        .effects
-        .0
-        .iter()
-        .any(|e| e.kind == EffectKind::ToolPermission));
     assert!(merged
         .effects
         .0

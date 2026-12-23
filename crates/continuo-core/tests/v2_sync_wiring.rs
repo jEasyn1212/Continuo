@@ -62,7 +62,14 @@ impl Device {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap().join("home");
-        fs::create_dir(&home).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
         let s = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         Self {
@@ -1071,6 +1078,103 @@ fn a_reclaimed_hand_edit_syncs_without_repair_or_holds() {
     // A second round changes nothing and still asks for nothing.
     let again = a.timed().unwrap();
     assert_eq!(again["apply"]["held"], json!([]), "{again}");
+    a.quiet();
+}
+
+/// A connection the agent's file of `a` was changed for by hand, and the library with it. It
+/// waits for its confirmation; until then the file keeps what the person wrote and everything
+/// else goes on. Returns the file, what it said before and what it says now.
+fn reclaimed_connection(a: &Device) -> (PathBuf, String, String) {
+    a.reviewed(
+        SERVER,
+        "transport = \"http\"\nurl = \"https://desk.invalid/old\"\n",
+    );
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\n",
+    );
+    a.timed().unwrap();
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
+    a.quiet();
+
+    let file = a.home.join(".claude.json");
+    let old = fs::read_to_string(&file).unwrap();
+    let mine = old.replace("invalid/old", "invalid/new");
+    fs::write(&file, &mine).unwrap();
+    a.call("local.reclaim", a.edited("reclaim")).unwrap();
+    a.reviewed(PAPER, UPDATED);
+    a.goes_on(&json!([DESK]));
+    assert!(a.instructions().contains("ink"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    (file, old, mine)
+}
+
+impl Device {
+    /// To settle the one place on this machine that was edited by hand.
+    fn edited(&self, action: &str) -> Value {
+        let status = self.call("local.status", json!({})).unwrap();
+        let regions = status["targets"][0]["regions"].as_array().unwrap();
+        let mut edited = regions.iter().filter(|r| r["status"] != "clean");
+        let region = &edited.next().expect("nothing is edited")["region"];
+        assert!(edited.next().is_none(), "{status}");
+        json!({
+            "target": "claude-code",
+            "path": region["path"],
+            "locator": region["locator"],
+            "action": action,
+        })
+    }
+
+    /// Two scheduled rounds without an error, after which these wait.
+    fn goes_on(&self, waiting: &Value) {
+        for _ in 0..2 {
+            let got = self
+                .timed()
+                .unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+            assert!(got["apply"]["error"].is_null(), "{got}");
+        }
+        let held = self.call("sync.held", json!({})).unwrap();
+        let items = held["held"].as_array().unwrap().iter();
+        let items: Vec<_> = items.map(|h| h["item"].clone()).collect();
+        assert_eq!(&json!(items), waiting, "{held}");
+    }
+}
+
+#[test]
+fn a_reclaimed_connection_that_is_accepted_leaves_nothing_open() {
+    let (a, _b) = Device::sync_pair();
+    let (file, _, mine) = reclaimed_connection(&a);
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    a.goes_on(&json!([]));
+    a.quiet();
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+}
+
+/// Not wanted after all: what the library says stays, this machine keeps the approved version
+/// and the file goes back to it when the person says so.
+#[test]
+fn a_reclaimed_connection_that_is_turned_down_can_be_put_back() {
+    let (a, _b) = Device::sync_pair();
+    let (file, old, mine) = reclaimed_connection(&a);
+    a.call("sync.decide", json!({"item": DESK, "decision": "revoke"}))
+        .unwrap();
+    a.goes_on(&json!([]));
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    a.call("local.reclaim", a.edited("restore")).unwrap();
+    let says = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    let now = || says(&fs::read_to_string(&file).unwrap());
+    assert_eq!(now(), says(&old));
+    a.goes_on(&json!([]));
+    assert_eq!(now(), says(&old));
+    // Wanted again later, it is one answer away.
+    a.call("sync.unpin", json!({"item": DESK})).unwrap();
+    a.goes_on(&json!([DESK]));
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
+    assert_eq!(now(), says(&mine));
     a.quiet();
 }
 

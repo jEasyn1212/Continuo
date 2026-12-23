@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import {
   call,
+  Effects,
   ErrorNotice,
   KeptPackages,
   LandingLabel,
@@ -16,9 +17,16 @@ import {
 import { useChange } from "./change";
 import { Receipts } from "./History";
 import { WritePlan } from "./LandingDetail";
-import { LocalEdit } from "./LocalEdit";
-import { keyOf, Outcome } from "./parts";
-import type { LeftBehind, MachineStatus, Receipt } from "./types";
+import { ACTIONS, LocalEdit, ReclaimReceipt } from "./LocalEdit";
+import { keyOf, Outcome, WritesOff } from "./parts";
+import type {
+  LeftBehind,
+  MachineStatus,
+  Receipt,
+  Reclaimed,
+  ReclaimPreview,
+  Region,
+} from "./types";
 
 /** What stayed in the agents after a landing left the layout or got another folder. */
 export function Left({
@@ -133,6 +141,137 @@ export function Left({
   );
 }
 
+const settles = (r: Region) => r.actions.includes("unmanage");
+/** Settled with `top`: a whole folder or file takes what is in it along. */
+const under = (r: Region, top: Region) =>
+  r !== top &&
+  settles(top) &&
+  settles(r) &&
+  top.region.locator === null &&
+  (r.region.path === top.region.path ||
+    r.region.path.startsWith(`${top.region.path}/`));
+const tops = (all: Region[]) =>
+  all.filter((r) => !all.some((top) => under(r, top)));
+
+/** Why a place cannot be judged now, as core's step says it; the path in front is the place. */
+const UNSEEN = /^(.+?) 现在(是一个链接|看不到|是空的|读不到)/;
+type Step = [path: string, why: string];
+const stepOf = (step: string): Step | null => {
+  const [, path, why] = UNSEEN.exec(step) ?? [];
+  return path ? [path, why] : null;
+};
+const inside = (path: string, folder: string) =>
+  path === folder || path.startsWith(`${folder}/`);
+function reasonOf([path, why]: Step, within: boolean, may: boolean): string {
+  const what = /[^/]\.\w+$/.test(path) ? "文件" : "文件夹";
+  const here = within ? "里面有一处" : "这里";
+  const drop = may ? "；不要了就点「不再管理这一处」" : "";
+  switch (why) {
+    case "是一个链接":
+      return `${here}现在是一个链接，指到别的地方。把原来的${what}放回来就能继续清理${drop}。`;
+    case "看不到":
+      return `${here}现在不在，可能是外接盘没接上，或者 agent 正在重装。等它回来就能继续清理${drop}。`;
+    case "是空的":
+      return `${here}现在是空的，可能有程序正在写它。等内容回来就能继续清理${drop}。`;
+    default:
+      return `${here}现在读不到，或者内容读不懂。先让它能正常打开，再点「刷新」${drop}。`;
+  }
+}
+
+/** One place nobody can see now. It may be let go of, which only drops Continuo's record. */
+function Unseen({
+  region: { region, actions },
+  step,
+  below,
+  round,
+  change,
+  stuck,
+}: {
+  region: Region;
+  /** What core said about it. */
+  step?: Step;
+  below: number;
+  round: number;
+  change: ReturnType<typeof useChange>;
+  stuck: boolean;
+}) {
+  const { can } = useConnection();
+  const [open, setOpen] = useState(false);
+  const params = {
+    target: region.target,
+    path: region.path,
+    ...(region.locator ? { locator: region.locator } : {}),
+    action: "unmanage",
+  };
+  const { data, error, loading, reload } = useLoad(
+    open ? `unseen#${round}` : null,
+    () => patient(() => call<ReclaimPreview>("local.reclaim_preview", params)),
+  );
+  const { name, go, done: what } = ACTIONS.unmanage;
+  const may =
+    !stuck &&
+    actions.includes("unmanage") &&
+    can("local.reclaim_preview") === "ready";
+  return (
+    <li>
+      <span>
+        {keyOf(region.locator)}
+        <PathText path={region.path} />
+        {below > 0 && <small>连同里面的 {below} 处</small>}
+        {step && (
+          <small>{reasonOf(step, !inside(region.path, step[0]), may)}</small>
+        )}
+      </span>
+      {may && (
+        <span className="actions">
+          <button
+            type="button"
+            aria-expanded={open}
+            disabled={change.busy}
+            onClick={() => setOpen(!open)}
+          >
+            {open ? "收起" : name}
+          </button>
+        </span>
+      )}
+      {open && (
+        <div className="inset machine-wide">
+          <p>
+            Continuo
+            只去掉自己的记录，本机的文件和链接都不动。这个落点以后换回来，也不会再写这里。
+          </p>
+          {loading && <p role="status">正在预览…</p>}
+          {!!error && (
+            <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+          )}
+          {data && <Effects effects={data.effects} />}
+          {data &&
+            (can("local.reclaim") === "ready" ? (
+              <div className="actions">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={change.busy}
+                  onClick={() =>
+                    void change.run<Reclaimed>(
+                      "local.reclaim",
+                      { ...params, plan: data.binding },
+                      (done) => <ReclaimReceipt done={done} what={what} />,
+                    )
+                  }
+                >
+                  {go}
+                </button>
+              </div>
+            ) : (
+              <WritesOff />
+            ))}
+        </div>
+      )}
+    </li>
+  );
+}
+
 /** One folder a landing left: what is still there, and what a person can do about it. */
 function Place({
   row,
@@ -151,9 +290,9 @@ function Place({
     !!sync &&
     row.waiting.length > 0 &&
     !row.waiting.some((item) => sync.held?.includes(item));
-  const edits = row.regions.filter((r) => r.actions.length > 0);
-  const unclear = row.regions.filter(
-    (r) => r.status === "blocked" && !r.actions.length,
+  const unseen = row.regions.filter((r) => r.status === "blocked");
+  const edits = row.regions.filter(
+    (r) => r.status !== "blocked" && r.actions.length > 0,
   );
   // A folder that only stays for a hand edit is settled with that edit.
   const settled = stuck ? [] : edits.map((r) => r.region.path);
@@ -162,10 +301,21 @@ function Place({
   );
   // What is shown with its files is not said again; how to go on is said for this page below.
   const shown = [...(row.kept_packages ?? []).map((k) => k.path), ...settled];
+  // Why a place cannot be seen is said in its own line, with the button that settles it.
+  const about = (r: Region) => (step: string) => {
+    const [path] = stepOf(step) ?? [];
+    return (
+      !!path && (inside(r.region.path, path) || inside(path, r.region.path))
+    );
+  };
+  const listed = (row.error ? unseen.some(settles) : unseen.length > 0)
+    ? tops(unseen)
+    : [];
   const steps = row.manual_steps.filter(
     (step) =>
       !step.includes("local.apply") &&
-      !shown.some((path) => step.includes(path)),
+      !shown.some((path) => step.includes(path)) &&
+      !listed.some((r) => about(r)(step)),
   );
   return (
     <>
@@ -193,15 +343,22 @@ function Place({
           error={new ServiceError(row.error.code, row.error.message)}
         />
       )}
-      {!row.error && unclear.length > 0 && (
+      {listed.length > 0 && (
         <>
-          <h4>这几处现在看不出还在不在，先不动</h4>
-          <ul className="bullets">
-            {unclear.map(({ region }) => (
-              <li key={`${region.path}\0${region.locator}`}>
-                {keyOf(region.locator)}
-                <PathText path={region.path} />
-              </li>
+          <h4>这几处现在看不到，不知道还在不在，先不动</h4>
+          <ul className="rows" aria-label="现在看不到的">
+            {listed.map((r) => (
+              <Unseen
+                key={`${r.region.path}\0${r.region.locator}`}
+                region={r}
+                step={
+                  stepOf(row.manual_steps.find(about(r)) ?? "") ?? undefined
+                }
+                below={unseen.filter((other) => under(other, r)).length}
+                round={round}
+                change={change}
+                stuck={stuck}
+              />
             ))}
           </ul>
         </>

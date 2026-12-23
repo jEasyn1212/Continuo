@@ -1201,6 +1201,93 @@ fn checkout_creates_advances_and_protects_the_worktree() {
     );
 }
 
+/// Two commits that change, add and remove files in two directories, checked out at the first.
+#[cfg(unix)]
+fn two_commits(device: &Device) -> (String, String) {
+    let skill = |text: &str| format!("---\nname: fold\ndescription: Folds.\n---\n{text}\n");
+    device.init();
+    let first = device
+        .commit(&changeset(
+            "add: notes",
+            vec![
+                new_file("notes/old.md", b"Old.\n"),
+                new_file("notes/rules.md", b"One.\n"),
+                new_file("skills/fold/SKILL.md", skill("One").as_bytes()),
+            ],
+        ))
+        .unwrap();
+    device.checkout(&first).unwrap();
+    let second = device
+        .commit(&changeset(
+            "edit: notes",
+            vec![
+                new_file("notes/new.md", b"New.\n"),
+                delete("notes/old.md", b"Old.\n"),
+                edit("notes/rules.md", b"One.\n", b"Two.\n"),
+                edit(
+                    "skills/fold/SKILL.md",
+                    skill("One").as_bytes(),
+                    skill("Two").as_bytes(),
+                ),
+            ],
+        ))
+        .unwrap();
+    (first, second)
+}
+
+/// Git takes a file it cannot replace for a warning and moves `HEAD` all the same.
+#[cfg(unix)]
+#[test]
+fn a_checkout_that_cannot_write_everything_leaves_the_worktree_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let device = Device::new();
+    let tree = device.worktree();
+    let (first, second) = two_commits(&device);
+    fs::write(tree.join("draft.md"), b"mine\n").unwrap();
+    let locked = tree.join("skills/fold");
+    let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    let err = device.checkout(&second).unwrap_err();
+    mode(0o755);
+    assert_eq!(err.code, "git_failed", "{err}");
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), first);
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "?? draft.md");
+    assert_eq!(fs::read(tree.join("notes/rules.md")).unwrap(), b"One.\n");
+    assert_eq!(fs::read(tree.join("notes/old.md")).unwrap(), b"Old.\n");
+    assert!(!tree.join("notes/new.md").exists());
+    device.checkout(&second).unwrap();
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "?? draft.md");
+    assert_eq!(fs::read(tree.join("notes/rules.md")).unwrap(), b"Two.\n");
+}
+
+/// The process ended while Git was writing: `HEAD` is still at the first commit, and some files
+/// are at the second one already.
+#[cfg(unix)]
+#[test]
+fn a_checkout_that_was_cut_short_goes_on() {
+    let device = Device::new();
+    let tree = device.worktree();
+    let (first, second) = two_commits(&device);
+    fs::write(tree.join("notes/new.md"), b"New.\n").unwrap();
+    fs::remove_file(tree.join("notes/old.md")).unwrap();
+    // Somebody's own text is not from either commit.
+    fs::write(tree.join("notes/rules.md"), b"Mine.\n").unwrap();
+    let err = device.checkout(&second).unwrap_err();
+    assert_eq!(err.code, "external_change");
+    assert_eq!(
+        err.details.unwrap()["paths"],
+        serde_json::json!(["notes/rules.md"])
+    );
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), first);
+    assert!(!tree.join("notes/old.md").exists());
+    fs::write(tree.join("notes/rules.md"), b"Two.\n").unwrap();
+    device.checkout(&second).unwrap();
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), second);
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+    let skill = fs::read_to_string(tree.join("skills/fold/SKILL.md")).unwrap();
+    assert!(skill.ends_with("Two\n"));
+}
+
 #[test]
 fn remotes_with_credentials_are_refused_without_echo() {
     let device = Device::new();

@@ -49,7 +49,7 @@ use super::{
     diff::Differ,
     git::{control::Git, publish::Staging},
     secrets::sealed::Confidential,
-    writer::Writer,
+    writer::{SwitchOutcome, Writer},
 };
 use crate::{Error, Result};
 use serde_json::{json, Value};
@@ -267,8 +267,8 @@ pub struct Prepared {
 }
 
 /// The transaction a `commit` runs in: the held lock and what recovery found.
-pub struct Tx {
-    pub lock: TxLock,
+pub struct Tx<'a> {
+    pub lock: &'a TxLock,
     /// Writer recovery run before the second `prepare` (`Recovery::None` when there was no
     /// writer state yet).
     pub writer: RecoveryReport,
@@ -328,10 +328,11 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
+            serving(&env, caller, || {
                 super::git::control::reading(|| {
                     handlers::with_grant_host(&env, method, || {
                         Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                            .map_err(|e| env.adapters().explain(e))
                     })?
                 })
             })
@@ -352,7 +353,7 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
+            serving(&env, caller, || {
                 Self::run(&env, caller, method, params, move |_| handler.take())
             })
         })
@@ -565,11 +566,11 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     caller.cancel().check()?;
     super::contract::cancel::uncancellable(|| {
         let tx = Tx {
-            lock,
+            lock: &lock,
             writer,
             typed,
         };
-        commit(ctx, tx, again, confirmation)
+        commit(ctx, tx, again, confirmation).map_err(|cause| put_back(env, &lock, cause))
     })
 }
 
@@ -584,6 +585,11 @@ fn readable(home: &Path, effects: &Effects, summary: &[String]) -> (Effects, Vec
         effect.path = effect.path.as_deref().map(|p| differ.short(p));
     }
     (effects, summary.iter().map(|l| differ.short(l)).collect())
+}
+
+/// What a confirmation of this call needs around it.
+fn serving<T>(env: &ServiceEnv, caller: &Caller, call: impl FnOnce() -> T) -> T {
+    super::contract::owner::within(env.home(), || with_local_input(caller, call))
 }
 
 /// Install the confirming host's secure input for one call (C2 `with_local_input`).
@@ -677,6 +683,48 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
         takeover_ops::catch_up(env, lock)?;
     }
     Ok(writer)
+}
+
+/// What a failed operation left half written goes back at once, not with the next call: until
+/// then agents would read some files of one version and some of the other. The error says what
+/// became of it, and only when the files cannot go back either does the write stay open, with
+/// the files it is stuck on. A takeover puts its own batch back and is settled by now.
+pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
+    let writer = Writer::new(env.paths());
+    if !env.paths().writer_state().exists() || writer.settled().is_ok() {
+        return cause;
+    }
+    let ended = || -> Result<bool> {
+        let switch = writer.switch_pending()?;
+        let report = recover(env, lock)?;
+        Ok(match switch {
+            Some(switch) => writer
+                .switch_receipts()?
+                .iter()
+                .any(|r| r.switch.id == switch.id && r.outcome == SwitchOutcome::Completed),
+            None => matches!(report.action, Recovery::Completed { .. }),
+        })
+    };
+    let mut details = match &cause.details {
+        Some(details) if details.is_object() => details.clone(),
+        _ => json!({}),
+    };
+    let said = match ended() {
+        Ok(false) => {
+            details["rolled_back"] = json!(true);
+            "writing stopped halfway and everything is back as it was"
+        }
+        Ok(true) => {
+            details["finished"] = json!(true);
+            "writing was interrupted and has been finished; read the state again before trying once more"
+        }
+        Err(stuck) => {
+            let mut details = stuck.details.unwrap_or_else(|| json!({}));
+            details["cause"] = json!({"code": cause.code, "message": cause.message});
+            return Error::new(&stuck.code, stuck.message).details(details);
+        }
+    };
+    Error::new(&cause.code, format!("{said}: {}", cause.message)).details(details)
 }
 
 fn permitted(op: &Operation, caller: &Caller) -> bool {

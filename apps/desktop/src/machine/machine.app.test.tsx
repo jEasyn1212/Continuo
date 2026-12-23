@@ -411,6 +411,32 @@ test.each([
   },
 );
 
+test("An agent whose version is not known is named with what to do, and nothing is written", async () => {
+  const stopped = {
+    agent: "claude-code",
+    reason: "version_unknown",
+    what: "认不出 Claude Code 的版本",
+    next: "只找 ~/.local/bin。装在别处的，放一个链接。",
+  };
+  sync = { held: ["claude-code:always:rules"] };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "blocked")],
+      stopped,
+    },
+  ];
+  await open();
+  await screen.findByText(/认不出 Claude Code 的版本，所以先不写它/);
+  expect(text()).toContain("只找 ~/.local/bin");
+  expect(text()).toContain("因为版本，先不写");
+  expect(text()).not.toContain("认不出这处内容");
+  expect(text()).not.toContain("在等你决定");
+  expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
+  expect(calls("local.plan")).toHaveLength(0);
+});
+
 test("A landing that got another folder waits for a decision, not for a hand edit", async () => {
   const held = ["claude-code:always:rules", "claude-code:mcp:press"];
   sync = { held };
@@ -648,10 +674,16 @@ test("Rolling back is previewed and bound to that preview", async () => {
       effects: [],
       files: [file("a.md", "@@ -1 +1 @@\n-new\n+old")],
       kept: [{ path: "~/shared.md", targets: ["codex"] }],
+      manual_steps: ["对落点 codex 的连接「press」重新放行一次"],
     });
   answers["local.rollback"] = ({ plan }) =>
     plan === "b2"
-      ? ok({ receipt: "r-4", writes: 1, files: [] })
+      ? ok({
+          receipt: "r-4",
+          writes: 1,
+          files: [],
+          manual_steps: ["放行 press"],
+        })
       : no("plan_changed");
   await open();
   const history = await region_("回滚");
@@ -663,6 +695,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
   const shown = (await region_("退回预览")).textContent;
   expect(shown).toContain("+old");
   expect(shown).toMatch(/shared\.md 留着不动，codex 还在用。/);
+  expect(shown).toContain("对落点 codex 的连接「press」重新放行一次");
   expect(calls("local.rollback")).toHaveLength(0);
 
   binding = "b2";
@@ -674,6 +707,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
   expect(text()).not.toContain("已退回，");
   await click("退回这次写入");
   await screen.findByText(/已退回，写回了 1 个文件/);
+  expect(text()).toContain("放行 press");
   // Only the receipt: with a target too, core wants the receipt to belong to it alone.
   expect(calls("local.rollback").map((c) => c.params)).toEqual([
     { receipt: "r-3", plan: "b1" },
@@ -954,7 +988,7 @@ test("A hand edit a landing left is removed or kept by the person", async () => 
   await open();
   const panel = await region_(LEFT);
   await within(panel).findByText("+mine");
-  expect(panel.textContent).toContain("看不出还在不在，先不动~/.hermes/b.md");
+  expect(panel.textContent).toContain("不知道还在不在，先不动~/.hermes/b.md");
   expect(panel.textContent).not.toContain("还要你自己做");
   expect(panel.textContent).not.toContain("整个文件夹都会留下");
   expect(panel.textContent).not.toContain("也在用");
@@ -968,6 +1002,69 @@ test("A hand edit a landing left is removed or kept by the person", async () => 
     path: `${HOME}/.hermes/a.md`,
     action: "restore",
     plan: "for-restore",
+  });
+});
+
+test("What cannot be seen now is only let go of, a folder with all that is in it", async () => {
+  const [folder, config] = [".hermes/skills/fold", ".hermes/config.yaml"];
+  const unmanage = { actions: ["unmanage"] };
+  const key = region(config, "blocked", unmanage);
+  const link = `${HOME}/${folder} 现在是一个链接，指到别的地方。记录先留着；确定不要了，就对落点 claude-code 的 ${HOME}/${folder} 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动`;
+  status.left = [
+    behind({
+      // Also while the agent cannot be judged.
+      error: { code: "blocked", message: "words" },
+      regions: [
+        region(`${folder}/SKILL.md`, "blocked", unmanage),
+        region(folder, "blocked", unmanage),
+        region(".hermes/skills/folded", "blocked"),
+        { ...key, region: { ...key.region, locator: "/mcp_servers/press" } },
+      ],
+      manual_steps: [link],
+    }),
+  ];
+  answers["local.reclaim_preview"] = () =>
+    ok({
+      edit: { diff: null },
+      binding: "let-go",
+      effects: [
+        {
+          kind: "layout_change",
+          path: `${HOME}/${folder}`,
+          detail: "Continuo 以后不写这一处",
+        },
+      ],
+      other_targets: [],
+      native: [],
+      source: [],
+    });
+  answers["local.reclaim"] = ({ action }) =>
+    ok({ action, commit: null, receipt: "r" });
+  await open();
+  const panel = await region_(LEFT);
+  const list = within(panel).getByRole("list", { name: "现在看不到的" });
+  expect([...list.children].map((li) => li.textContent)).toEqual([
+    "~/.hermes/skills/fold连同里面的 1 处这里现在是一个链接，指到别的地方。把原来的文件夹放回来就能继续清理；不要了就点「不再管理这一处」。不再管理这一处",
+    "~/.hermes/skills/folded",
+    "/mcp_servers/press · ~/.hermes/config.yaml不再管理这一处",
+  ]);
+  // Said once, next to its button, and not in the words for a terminal.
+  expect(panel.textContent).not.toContain("还要你自己做");
+  expect(panel.textContent).not.toMatch(/命令行|local\.|unmanage/);
+  expect(panel.textContent).not.toMatch(/手改过|本机改了什么|已移除|删除/);
+  expect(calls("local.reclaim_preview")).toHaveLength(0);
+
+  const row = list.children[0] as HTMLElement;
+  await click("不再管理这一处", row);
+  await within(row).findByText(/Continuo 以后不写这一处/);
+  within(row).getByRole("button", { name: "收起" });
+  await click("不再管理这一处", row);
+  await within(panel).findByText(/这一处以后不归 Continuo 管/);
+  expect(calls("local.reclaim")[0].params).toEqual({
+    target: "claude-code",
+    path: `${HOME}/${folder}`,
+    action: "unmanage",
+    plan: "let-go",
   });
 });
 
@@ -1642,4 +1739,22 @@ test("A landing that would stop is named; a value that cannot be used is refused
 test("A layout without variables shows no panel for them", async () => {
   await open();
   expect(screen.queryByRole("region", { name: "布局变量" })).toBeNull();
+});
+
+test("What a file needs by hand first is said with the landing", async () => {
+  const step = `${HOME}/config.yaml 的「mcp_servers」里有两条「press」，只留下一条`;
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("config.yaml", "blocked", { other_targets: ["codex"] })],
+      manual_steps: [step],
+    },
+  ];
+  await open();
+  expect((await region_("要先手工改")).textContent).toContain(
+    step.replace(HOME, "~"),
+  );
+  await screen.findByText(/先照上面写的手工改这个文件/);
+  expect(text()).not.toContain("请到那个落点决定");
 });
