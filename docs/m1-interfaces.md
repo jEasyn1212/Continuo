@@ -494,7 +494,7 @@ sequenceDiagram
 | 操作 | 种类 | 做法 |
 |---|---|---|
 | `repo.init` | 修改 | `prepare`：`check_path(repo)`，`remote` 不是本地 bare 仓 → `blocked`，有远端时效果报 `RemoteChange`。`commit`：`Staging::init` → 新 UUIDv4 → `Library::init_changeset` → `Staging::commit` → `checkout(repo)` → 有 `remote` 就 `set_remote` → 写 `repo_state()`（仓路径和可信 `repo_id`）。**不写 `local.toml`**：首个布局由 `import.commit` 建好并通过校验后再写（格式 v1 第 4 节）。返回 `api::Init` |
-| `local.scan` | 读 | 对 `adapter::builtin_ids()` 逐个 `detect_scope(host)` → `ScopedView::new(&scopes)` → `detect(host, view)`。返回 `api::Scan`。不带 `roots` 时，除清单的默认根，还看 HOME 第一层里名字以 `detect.siblings.prefix` 开头的真实目录（不跟软链），里面有 `marks` 之一才列；只看名字和在不在，不打开。名字像备份或带日期的，实例带 `aside`：`backup` 或 `dated`，页面默认不勾。共用技能目录和读不了的根见 §12.34 |
+| `local.scan` | 读 | 对 `adapter::builtin_ids()` 逐个 `detect_scope(host)` → `ScopedView::new(&scopes)` → `detect(host, view)`。返回 `api::Scan`。不带 `roots` 时，除清单的默认根，还看 HOME 第一层里名字以 `detect.siblings.prefix` 开头的真实目录（不跟软链），里面有 `marks` 之一才列；只看名字和在不在，不打开。名字像备份或带日期的，实例带 `aside`：`backup` 或 `dated`，页面默认不勾。共用技能目录和不认的根见 §12.34，打不开的目录在 `unreachable` 里，见 §12.36 |
 | `import.preview` | 读 | 从 `repo_state()`/`local.toml` 找活跃工作树，`Library::open` 后核对 `repo_id`；`builtin(agent)`；按 `root` 找 `Instance`；`ScopedView::new(&scope(instance).read)`；`import::preview`（`parent = Staging::head()`） |
 | `import.commit` | 修改 | `prepare`：同上核对身份，`import::commit(request, preview)` 得变更集，绑定 `scope = 仓内路径`、`before = parent`、`target_version = preview`、`operations = RepoChangeset::digest()?`。`commit`：`Staging::commit` → `checkout`；首个布局成功后写 `local.toml`。返回 `api::ImportCommit` |
 | `local.plan` | 读 | `Library::open`（核对 `repo_id`）→ `layout::single::resolve` → `builtin(agent).render` → `scope(instance)` → `transforms::changeset(plan, &scope.write, ScopedView::new(&scope.write))` → `derive_effects(changes, Writer::ownership())` 并入 `plan.effects` → 按第 3 节约定算 `binding`（`method = "local.apply"`）。返回 `api::PlanPreview`（含脱敏的文本 diff） |
@@ -1535,9 +1535,10 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 - 每个文件和前后的权限都写在确认框里，也绑进确认，档位不变，仍是机主验证。绑定的是第一次确认时的清单（`Ctx::confirmed`）：确认以后哪个文件变了，只跳过它，加密照样算成功。
 - 推送失败或结果不明时一个都不动。结果不明的那次，清单跟着待发布记录保存，以后核对出已经发布（`Vault::reconcile`）时，按同一份清单收紧。
 - 每个文件单独写，走同一个写入器，有自己的备份、日志和回执。一个写不了不影响别的。
-- `library.encrypt` 的返回多两个字段：`tightened: [path]`；`not_tightened: [{path, reason}]`，`reason` 是 `edited`（确认以后内容或权限变了、被删掉或换成了别的）、`denied`（系统不让改）或 `failed`（其他）。没收紧的文件会出现在 `local.status` 的 `readable_by_others` 里，下次 `local.apply` 再收紧；被手改过的先按手改处理。
+- 在别处还有一个硬链接的文件收不紧。预览里 `tightens` 的那一行多一个 `why`（中文，可以直接显示），确认框里写的也是「收不紧，别的账户还能读」和原因。
+- `library.encrypt` 的返回多两个字段：`tightened: [path]`；`not_tightened: [{path, reason, why?}]`，`reason` 是 `edited`（确认以后内容或权限变了、被删掉或换成了别的）、`denied`（系统不让改）、`hard_link`（这个文件在别处还有一个硬链接，带 `why`）或 `failed`（其他）。没收紧的文件会出现在 `local.status` 的 `readable_by_others` 里，下次 `local.apply` 再收紧；被手改过的先按手改处理。
 - 推送失败或结果不明时不给这两个字段。已经发布、只是删本机原文没成功的错误（`details.published: true`），两个字段在 `details` 里。
-- 发布成功以后，在同一把锁里接着跑一轮本机应用（和 `sync.run` 的后半段是同一段代码，不取回、不推送），返回里的 `apply` 就是那一轮的结果。库工作目录当场前进到加密后的提交，原文文件随之删掉；以明文等待决定的那一份，也当场从本机清单（`effective.json`）里去掉。这一轮守的门槛和后台自动同步一样（`repo_ops::followed`）：还没确认过「自动应用」说明时，只清明文，agent 的文件一个都不写，本来会自动写的留给下一次同步；没应用过或已退回的落点、版本不支持的 agent、内容要人确认的条目，都照旧不写。那一轮出错，或者工作目录没能前进时，加密照样算成功，`notice` 改成写明这次没清掉、原因是什么，下一次同步成功后才没有；出错时 `apply` 是 `{error}`。
+- 发布成功以后，在同一把锁里接着跑一轮本机应用（和 `sync.run` 的后半段是同一段代码，不取回、不推送），返回里的 `apply` 就是那一轮的结果。库工作目录当场前进到加密后的提交，原文文件随之删掉；以明文等待决定的那一份，也当场从本机清单（`effective.json`）里去掉。这一轮守的门槛和后台自动同步一样（`repo_ops::followed`）：还没确认过「自动应用」说明时，只清明文，agent 文件的内容一个都不改，本来会自动写的留给下一次同步（上面说的收紧权限不等这个，当场就做）；没应用过或已退回的落点、版本不支持的 agent、内容要人确认的条目，都照旧不写。那一轮出错，或者工作目录没能前进时，加密照样算成功，`notice` 改成写明这次没清掉、原因是什么，下一次同步成功后才没有；出错时 `apply` 是 `{error}`。
 - 这种回执带 `tightens: true`，普通回滚不选它，指定它返回 `not_found`，`local.receipts` 不列。更早的写入照常可以回滚，见 §12.20 的「文件权限」。
 
 已经加密的条目、第三方快照返回 `blocked`；`note`、`skill` 以外的种类返回 `invalid_params`。这台电脑还不是批准过的成员设备时返回 `blocked`，`details` 是 `{"reason": "no_recipients", "next": "recovery.create"}`。
@@ -1605,6 +1606,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `repair` | `null` 或 `{action}`，`action` 直接交给 `sync.repair`：`review_main`（本机历史有没审过的提交）、`resume_import`（导入记录和历史对不上，但能回到那次导入）、`abandon`（回不去，只能放弃）、`normalize_paths`（技能文件名要改成标准写法，能改才提示）。导入只是中断了、重跑同一次导入就能接上时是 `null` |
 | `disclosure` | `null` 或字符串数组：还没确认过的「自动应用」首次告知，确认用 `sync.acknowledge {kind: "disclosure"}` |
 | `external_paths` | 工作树里没审过的改动，最多列 200 个路径；总数看 `external_changes` |
+| `last_error` | `null`，或上一轮没写成的内容和原因，见 §12.36 |
 
 **`sync.run`** 因为本机历史没审过而返回 `blocked` 时，`details.findings` 和 `sync.check` 列的一样：`[{path, rule, commit}]`；检查没发现问题就是空数组。
 
@@ -1651,7 +1653,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 例外：整个值都是 Continuo 写入的说明文字的键（现在只有 Codex 的 `developer_instructions`）给文字 diff，键名写在 hunk 头后面：`@@ -1,2 +1,3 @@ /developer_instructions`。同一个文件里其他键照旧只有键名，排在后面。`edit` 也一样。
 - 所有 diff 出自同一处（`v2::diff::Differ::show`）：两边先遮掉凭据再逐行比较；主目录写成 `~`，其他本机路径写成 `[local path]`；两边只差被遮掉的内容时，diff 只写一行 `\ Only screened content … differs`。
 - **大小上限**：单个文件 64 KiB，一次返回合计 512 KiB，按行截断。`truncated: true` 表示截断了，或太大没有生成 diff。
-- **写到一半失败**：当场退回，不留给下一次调用。`local.apply`、`local.rollback`、`local.reclaim`、`sync.decide`、`sync.undo_apply`、同步轮次（`apply.error`）和其他会写文件的操作都一样，只有一处实现（`service::put_back`）；接管和整批退回照旧自己退。返回原来的错误码，另有 `details`：
+- **写到一半失败**：当场退回，不留给下一次调用。同步轮次里只是某一处写不了时，那一处的落点停下，别的照常写，不算这一轮出错（§12.36）。`local.apply`、`local.rollback`、`local.reclaim`、`sync.decide`、`sync.undo_apply`、同步轮次（`apply.error`）和其他会写文件的操作都一样，只有一处实现（`service::put_back`）；接管和整批退回照旧自己退。返回原来的错误码，另有 `details`：
   - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
   - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。
   - 连退回也做不到（刚写的文件又被别的程序改了，或目录被挪走）：返回 `journal_pending`，`paths` 是卡住的文件，`moved` 是不在原处的目录，`next` 是处理办法，`cause: {code, message}` 是最初的原因。处理完之前，别的改动都会返回同样的错误。
@@ -2884,3 +2886,59 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 | `repo.join` | 自己的两次核对，不写 agent 的配置 | 无 | 无 |
 
 **用例**：`v2_sync_wiring` 的 `grant_inputs`（变量名、程序、版本、`local.toml` 在确认期间变化）；`v2_c3` 的 `what_changes_right_before_the_write_stops_the_release` 和 `the_host_is_read_again_under_every_lock`。
+
+### 12.36 一处读不了或写不了，只停那一个落点（`m1-one-landing`）
+
+agent 的目录随时可能换成软链、换成文件、没有权限，或者不能写。以前这种情况会让整台电脑的同步写入都失败。现在只停用到那个位置的落点，别的照常更新；修好以后，下一轮自动跟上。没有新操作、新参数，确认规则没变。
+
+**停哪些**
+
+- 一个落点里有一处不行，这个落点整个等着，不会写一半：它的指令、技能、连接都停在原来的版本。
+- 几个落点共用这个位置的（例如两个 Codex 配置根共用 `~/.agents/skills`），一起停。
+- 只在那一轮判断，不记下来。修好以后不用点什么，下一次同步就继续。
+
+**哪些情况**，`reason` 是中文，可以直接显示：
+
+| 情况 | `reason` |
+|---|---|
+| 配置根、技能目录或上层换成了软链 | 它是一个链接，不顺着它读写；换回原来的目录就能继续 |
+| 目录的位置上是一个文件 | 这里应该是一个目录，现在是一个文件；换回原来的目录就能继续 |
+| 目录没有读权限（配置根、`skills`、或里面装过内容的目录） | 没有权限读这个目录；改回权限就能继续 |
+| 要写的目录不能写 | 这个目录现在不能写；改成可以写就能继续 |
+| 文件或目录上了锁（访达的「已锁定」） | 它被锁定了，改不了；解除锁定就能继续 |
+| 要写的文件在别处还有一个硬链接 | 这个文件在别处还有一个硬链接，Continuo 不改这样的文件；只留一处就能继续 |
+| 事先看不出来，写的时候系统才拒绝 | 写到这里时失败了（系统给的原因）；处理好就能继续 |
+
+前六种在写之前查出来，这个落点什么都不写。最后一种是写到一半：这一次写过的全部退回，再不带这个落点重新写一遍，所以别的落点最后还是新内容。带共用技能目录链接的落点仍按 §12.34，`reason` 是那边的。
+
+「不能写」「上了锁」「有硬链接」只在这个落点有内容要更新时才算，没有新内容就不提。
+
+**在哪里看**
+
+- `sync.run` 的 `apply.unreachable`：`[{target, agent, path, reason}]`，`path` 写成 `~/…`。没有就不出现。这时 `apply.error` 是空的。
+- `sync.status` 的 `last_error`：上一轮的结果，后台同步出的错也在这里。下一轮都写成了就变回 `null`。
+
+  ```json
+  {"at": 1798065908, "code": "blocked",
+   "message": "这些落点这次没有更新，别的照常：hermes（~/.hermes/skills：没有权限读这个目录；改回权限就能继续）",
+   "landings": [{"target": "hermes", "agent": "hermes", "path": "~/.hermes/skills", "reason": "没有权限读这个目录；改回权限就能继续"}]}
+  ```
+
+  `landings` 有内容时，只是这几个落点没更新。`landings` 是空数组时，是整轮出错，`code`、`message`、`details` 就是那个错误。`at` 是从什么时候开始这样的，同样的问题一直在，时间不变。
+- `sync.held`：等着的条目是 `pause`，`effects` 里写着是哪里、为什么。共用同一位置、自己没问题的落点写「和 X 共用同一个位置，它现在停着：…」。不能接受，`sync.decide` 返回 `blocked`，`details.reason` 是同一句。
+- `local.status`：读不了的落点在 `unavailable` 里，别的落点照常列出。
+- `local.plan`、`local.apply`：对停着的落点返回 `blocked`，`details` 是 `{target, path, reason}`，什么都不写；对别的落点照常。事先看不出来、写到一半才失败的，错误码还是 `io_error`，写过的已经退回（`rolled_back: true`），`details` 同样带这三项。
+- `local.scan` 的 `unreachable`：`[{agent, path, reason}]`，这次看不了的位置，别的 agent 照常列出。用 `roots` 指定的位置没有 `agent`。没有就不出现。不认的软链仍在实例的 `refused` 里（§12.34）。
+
+**落点已经移出，或换了配置根**，原来的位置又读不了：别的落点不受影响。接受移出时，读得到的照常拿掉，读不到的留着记录，进 `local.status.left`，能读以后再清理。整个配置根都读不了时不能接受，`blocked` 的 `details` 写着是哪个目录、怎么处理。
+
+**人点了确认的写入**（`local.apply`、`sync.decide`、`sync.undo_apply`、`local.rollback`）不会自己减掉一部分再写：要么全写，要么全退回。
+
+**改接口的地方**
+
+- `adapter/host/reach.rs` 是唯一判断「哪里不行、为什么」的地方：`root_obstacle`（配置根）、`obstacles`（读）、`unwritable`（写之前）、`placed`（把写入器的错误换成是哪个落点、哪个位置）。
+- 写入器在一个节点上失败时，`details.node` 是那个节点（`writer::refused_node`）。
+- `HostView::open_each`：几个落点一起读时，打不开的根只影响它自己下面的路径。
+- `sync::Hooks::unreachable`、`Report.unreachable`、`effective::status::{Unreachable, LastError}`。`last_error` 只描述上一轮，不算资料库有变化，不会让下一轮多查一遍。
+
+**用例**：`v2_c4_wiring` 的 `retire::alone`（每种情况各走一遍：来了新内容，别的落点更新，它不动；共用的一起停；修好后下一轮跟上；库里删掉的内容修好后也清掉；移出和换根时原来的位置读不了；扫描）、`v2_library_ops` 的 `codex_landings::halfway`（写到一半失败）、`v2_sealed` 的 `encrypting_an_entry_closes_the_files_that_hold_it::except_one_with_another_name_elsewhere`、`adapter::host::reach` 的单测。
