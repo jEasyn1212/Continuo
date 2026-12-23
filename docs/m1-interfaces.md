@@ -2042,17 +2042,20 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 | 操作 | 权限 | 确认 | 做什么 |
 |---|---|---|---|
 | `vendor.preview_update` `{id, commit?, branch?}` | read + network | 不需要 | 拉到隔离目录，给出差异，不写知识库 |
-| `vendor.update` `{id, commit, plan?}` | write + network | **每次都要**，高风险时验证机主 | 用预览过的提交替换快照和锁，形成一个提交 |
+| `vendor.update` `{id, commit, branch?, plan?}` | write + network | **每次都要**，高风险时验证机主 | 用预览过的提交替换快照和锁，形成一个提交 |
 
-- 预览返回和 `library.preview` 一样的字段（§12.14），多一个 `source: {repo, license, from_commit, commit, binaries}`。把 `source.commit` 和 `plan` 传给 `vendor.update`。
-- 不传 `commit`、`branch` 就看上游默认分支。锁里不记分支名（format-v1 不收这个字段），要跟别的分支得每次传 `branch`。
+- 预览返回和 `library.preview` 一样的字段（§12.14），多一个 `source: {repo, license, from_commit, commit, from_branch, branch, binaries}`，两个分支为 `null` 就是来源的默认分支。把 `source.commit` 和 `plan`，以及预览时传过的 `branch`，一起传给 `vendor.update`；少传了 `branch`，计划就对不上，返回 `plan_changed`。
+- **跟哪个分支**　锁里有可选的 `branch`（`docs/format-v1.md`）。不传 `branch` 就看锁里记的那个，没记就看来源的默认分支；传了就看传的这个，确认后记进锁；传空串 `""` 是改回默认分支，锁里去掉这个字段。`commit` 仍是唯一依据，`branch` 不决定存哪一版。
+- 分支变了一定进确认摘要，例如「以后看新版本，从跟来源的默认分支改成跟「next」分支」。提交没变、只改分支也要确认，只改锁这一个文件。
+- 分支名先按格式校验，不合格返回 `invalid_params`，不会交给 git。各变体记的分支不一样又没传 `branch` 时，返回 `invalid_params`，请人填一个。
+- 旧版 Continuo 读到带 `branch` 的锁会判整库无效，要先升级所有设备。界面在填分支和确认换分支的地方写了这句。
 - 隔离目录是 `~/.config/continuo/cache/vendor/<来源摘要>`，不是知识库的一部分，可以随时删。确认时用预览拉好的那份，不再联网；更新完就清掉。
 - 用你自己的 SSH 密钥和 git 凭据，不弹提示；不跟随 HTTP 跳转，不拉子模块和标签，不跑钩子和过滤器。
 - 拉不到上游返回 `git_failed`；那个提交或目录没了返回 `not_found`。这两种情况快照都没动，照常可用。
 - 提交后和 `library.write` 一样跑一轮 C4：纯文字按规则自动生效，其余冻结等 `sync.decide`。
-- 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新。
+- 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新；两种都可以加 `--branch NAME`，`--branch ""` 改回默认分支。
 
-**页面**（`library/Source.tsx`）　第三方技能的详情里有「来源和更新」：来源、文件夹、提交、许可来自 `library.read` 的 `pins`，不联网。点「看有没有新版本」才调 `vendor.preview_update`，可以填分支；看过差异再点更新，传的是看过的那个 `commit` 和 `plan`。`git_failed`、`not_found` 都写明「快照没有动，照常可用」。「用在哪」里每个组合都有「给谁用」，改的是组合的 `fields.only`；页面改组合一律原样传回 `fields`，不再自己拼 TOML。
+**页面**（`library/Source.tsx`）　第三方技能的详情里有「来源和更新」：来源、文件夹、提交、许可来自 `library.read` 的 `pins`，不联网。点「看有没有新版本」才调 `vendor.preview_update`；分支输入框预填锁里记的那个，改了才传。看过差异再点更新，传的是看过的那个 `commit`、`plan` 和分支。版本没变、只换分支时，按钮是「以后跟这个分支」。`git_failed`、`not_found` 都写明「快照没有动，照常可用」。「用在哪」里每个组合都有「给谁用」，改的是组合的 `fields.only`；页面改组合一律原样传回 `fields`，不再自己拼 TOML。
 
 **还没做**　「本机改了第三方快照」时转成自有技能。
 

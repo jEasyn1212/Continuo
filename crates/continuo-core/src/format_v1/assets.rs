@@ -18,6 +18,8 @@ struct Snapshot {
     id: String,
     variant: String,
     repo: String,
+    #[serde(default)]
+    branch: Option<String>,
     commit: String,
     subdir: String,
     root: String,
@@ -87,6 +89,7 @@ impl SnapshotVerifier for UnchunkedSnapshots {
                         .bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                     || !git_remote(&s.repo)
+                    || s.branch.as_deref().is_some_and(|name| !git_branch(name))
                     || (s.subdir != "." && !relative(&s.subdir))
                     || s.license.trim().is_empty()
                     || s.root != format!("vendor/{}/{}", s.id, s.variant)
@@ -286,6 +289,27 @@ pub(crate) fn git_remote(remote: &str) -> bool {
                 _ => false,
             }
     })
+}
+
+/// The plain name of a branch, as `git check-ref-format` takes it below `refs/heads/`. Never an
+/// option, an expression (`main~1`, `@{u}`), a full ref or something that reads as a commit.
+pub(crate) fn git_branch(name: &str) -> bool {
+    let commit = matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
+    !commit
+        && (1..=200).contains(&name.len())
+        && !matches!(name, "@" | "HEAD")
+        && !name.starts_with(['-', '/'])
+        && !name.starts_with("refs/")
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains(['~', '^', ':', '?', '*', '[', '\\'])
+        && !name.chars().any(char::is_whitespace)
+        && crate::v2::contract::display_safe(name) == name
+        && super::nfc(name) == name
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 fn valid_query(url: &url::Url, secrets: &Names) -> bool {
@@ -600,5 +624,54 @@ impl SkillMetadata {
             return Err(invalid(path, "invalid skill metadata"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::git_branch;
+
+    #[test]
+    fn a_branch_is_a_plain_name() {
+        for name in ["main", "release/2.x", "纸样", "feature/a_b-c", "v1.lock.d"] {
+            assert!(git_branch(name), "{name}");
+        }
+        let oid = "4fd7dc1342c2fe9f3b086068ae89b02a7b722ec4";
+        for name in [
+            "",
+            "@",
+            "HEAD",
+            "-x",
+            "--upload-pack=x",
+            "/a",
+            "a/",
+            "a//b",
+            ".a",
+            "a/.b",
+            "a.",
+            "a.lock",
+            "a.lock/b",
+            "a..b",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a~1",
+            "a^",
+            "a:b",
+            "+a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "@{-1}",
+            "a@{u}",
+            "refs/heads/main",
+            "a\u{202e}b",
+            "e\u{301}",
+            oid,
+        ] {
+            assert!(!git_branch(name), "{name:?}");
+        }
+        assert!(!git_branch(&"a".repeat(201)));
     }
 }

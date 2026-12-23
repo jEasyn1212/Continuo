@@ -38,6 +38,8 @@ export interface Entry extends Row {
 export interface Pin {
   variant: string;
   repo: string;
+  /** The branch to look at for a newer version; `null`: the default one of the source. */
+  branch?: string | null;
   commit: string;
   subdir: string;
   license: string;
@@ -101,6 +103,8 @@ export interface Update extends Preview {
   source: {
     repo: string;
     license: string;
+    from_branch?: string | null;
+    branch?: string | null;
     from_commit: string;
     commit: string;
     /** Files that cannot be read as text, by path in the skill. */

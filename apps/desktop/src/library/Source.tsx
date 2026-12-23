@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  BranchNote,
   call,
   ErrorNotice,
   oneLine,
@@ -14,6 +15,8 @@ import { ImpactView } from "./Impact";
 import type { Pin, Update, Written } from "./types";
 
 const SAFE = "库里存的快照没有动，照常可用。";
+/** Only what the lock says about the source changes. */
+const sameCommit = ({ source }: Update) => source.commit === source.from_commit;
 const Commit = ({ id }: { id: string }) => (
   <code title={id}>{oneLine(id).slice(0, 12)}</code>
 );
@@ -34,7 +37,11 @@ export function Source({
   reread: () => void;
 }) {
   const { can } = useConnection();
-  const [branch, setBranch] = useState("");
+  // What the lock says; `undefined` where its variants do not agree.
+  const recorded = pins.every((p) => p.branch === pins[0].branch)
+    ? (pins[0].branch ?? "")
+    : undefined;
+  const [branch, setBranch] = useState(recorded ?? "");
   const [asking, setAsking] = useState(false);
   /** The last answer, and the branch it is about. */
   const [found, setFound] = useState<{
@@ -51,12 +58,14 @@ export function Source({
   const where = (name: string) =>
     name ? `「${oneLine(name)}」分支` : "默认分支";
 
+  /** An empty name is the default branch; left out, the recorded one stays. */
+  const follow = (name: string) => (name === recorded ? {} : { branch: name });
   const look = async () => {
     setAsking(true);
     setFound(null);
     setDone(null);
     acting.clear();
-    const params = wanted ? { id, branch: wanted } : { id };
+    const params = { id, ...follow(wanted) };
     const answer = await patient(() =>
       call<Update>("vendor.preview_update", params),
     ).then(
@@ -70,11 +79,14 @@ export function Source({
     const outcome = await acting.run<Written>("vendor.update", {
       id,
       commit: update.source.commit,
+      ...follow(found!.branch),
       plan: update.plan,
     });
     if (outcome.status === "done") {
       setDone({
-        what: `「${oneLine(title)}」换成了来源上的 ${update.source.commit.slice(0, 12)}`,
+        what: sameCommit(update)
+          ? `「${oneLine(title)}」以后跟来源的${where(found!.branch)}`
+          : `「${oneLine(title)}」换成了来源上的 ${update.source.commit.slice(0, 12)}`,
         written: outcome.data,
         preview: update,
       });
@@ -105,6 +117,10 @@ export function Source({
                 <dd>
                   <code>{oneLine(pin.repo)}</code>
                 </dd>
+              </div>
+              <div>
+                <dt>跟哪个分支</dt>
+                <dd>{pin.branch ? oneLine(pin.branch) : "来源的默认分支"}</dd>
               </div>
               {pin.subdir !== "." && (
                 <div>
@@ -164,7 +180,7 @@ export function Source({
       )}
       {lookable === "ready" && (
         <p className="muted">
-          只拉到隔离的地方比较，不改知识库。平时跟着别的分支的，每次都要填，来源记录里没有存分支名。
+          只拉到隔离的地方比较，不改知识库。换了分支的，确认更新以后会记下来，下次不用再填。
         </p>
       )}
       {asking && <p role="status">正在从来源拉取，慢的时候要几分钟。{SAFE}</p>}
@@ -182,11 +198,24 @@ export function Source({
       )}
       {update && !update.unchanged && (
         <div className="inset library-proposal">
-          <p>
-            <strong>来源的{where(found!.branch)}上有不一样的版本：</strong>
-            库里是 <Commit id={update.source.from_commit} />
-            ，来源上是 <Commit id={update.source.commit} />。
-          </p>
+          {sameCommit(update) ? (
+            <p>
+              <strong>版本没有变。</strong>
+            </p>
+          ) : (
+            <p>
+              <strong>来源的{where(found!.branch)}上有不一样的版本：</strong>
+              库里是 <Commit id={update.source.from_commit} />
+              ，来源上是 <Commit id={update.source.commit} />。
+            </p>
+          )}
+          {found!.branch !== recorded && (
+            <p>
+              确认以后会记下来：看新版本就跟来源的{where(found!.branch)}
+              {recorded !== undefined && `，原来跟的是${where(recorded)}`}。
+            </p>
+          )}
+          {found!.branch && found!.branch !== recorded && <BranchNote />}
           {update.source.binaries.length > 0 && (
             <div>
               <p className="warn-text">
@@ -221,7 +250,11 @@ export function Source({
               disabled={busy}
               onClick={() => void store(update)}
             >
-              {acting.busy ? "正在处理…" : "更新到这一版"}
+              {acting.busy
+                ? "正在处理…"
+                : sameCommit(update)
+                  ? "以后跟这个分支"
+                  : "更新到这一版"}
             </button>
           </div>
         </div>

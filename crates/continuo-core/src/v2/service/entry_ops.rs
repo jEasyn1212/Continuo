@@ -926,6 +926,14 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             (Action::Encrypt, _) => format!("把{}「{id}」整份加密", kind.label()),
             (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
             (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
+            (Action::Update, _)
+                if upstream
+                    .iter()
+                    .flat_map(|(pins, next)| pins.iter().zip(next))
+                    .all(|(pin, next)| pin.commit == next.commit) =>
+            {
+                format!("第三方技能「{id}」的版本不变，只改来源记录")
+            }
             (Action::Update, _) => format!("把第三方技能「{id}」更新到来源里的新版本"),
             (_, Some(to)) => format!("把{}「{id}」改名为「{to}」", kind.label()),
             (_, None) => format!("从知识库删除{}「{id}」", kind.label()),
@@ -951,6 +959,8 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             json!({
                 "repo": pins[0].repo,
                 "license": pins[0].license,
+                "from_branch": pins[0].branch,
+                "branch": next[0].branch,
                 "from_commit": pins[0].commit,
                 "commit": next[0].commit,
                 "binaries": next
@@ -961,6 +971,19 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         });
         if let Some((pins, next)) = &upstream {
             summary.push(format!("来源 {}，许可 {}", pins[0].repo, pins[0].license));
+            let named = |branch: &Option<String>| match branch {
+                Some(name) => format!("「{name}」分支"),
+                None => "默认分支".to_owned(),
+            };
+            let followed: BTreeSet<String> = pins.iter().map(|p| named(&p.branch)).collect();
+            let follow = named(&next[0].branch);
+            if followed.iter().any(|from| *from != follow) {
+                let from: Vec<String> = followed.into_iter().collect();
+                summary.push(format!(
+                    "以后看新版本，从跟来源的{}改成跟{follow}",
+                    from.join("、")
+                ));
+            }
             details.push(format!(
                 "「{id}」的来源提交从 {} 换成 {}",
                 pins[0].commit, next[0].commit
@@ -1085,13 +1108,14 @@ fn upstream(
     newest: bool,
 ) -> Result<(Vec<vendor::Pin>, Vec<vendor::Checkout>)> {
     let pins = with_main(ctx, true, |main| vendor::pins(main.view, id))?;
-    let want = match (text(params, "commit"), text(params, "branch")) {
-        (Some(commit), None) => Want::Commit(commit),
-        (None, Some(branch)) if newest => Want::Branch(branch),
-        (None, None) if newest => Want::Latest,
-        _ => return Err(Code::InvalidParams.err("give one commit, or one branch to preview")),
+    let branch = vendor_ops::branch(&pins, text(params, "branch"))?;
+    let want = match (text(params, "commit"), &branch) {
+        (Some(commit), _) => Want::Commit(commit),
+        (None, _) if !newest => return Err(Code::InvalidParams.err("name the previewed commit")),
+        (None, Some(branch)) => Want::Branch(branch),
+        (None, None) => Want::Latest,
     };
-    let sources = vendor_ops::upstream(ctx.env, &pins, &want)?;
+    let sources = vendor_ops::upstream(ctx.env, &pins, &want, branch.as_deref())?;
     Ok((pins, sources))
 }
 

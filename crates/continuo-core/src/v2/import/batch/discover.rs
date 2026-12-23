@@ -433,6 +433,7 @@ impl Inventory {
                 .map(|c| vendor::Pin {
                     variant: c.variant.clone(),
                     repo: c.repo.clone(),
+                    branch: c.branch.clone(),
                     commit: c.commit.clone(),
                     subdir: c.subdir.clone(),
                     license: c.license.clone(),

@@ -610,6 +610,12 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 "「{}」是第三方技能，来自 {} 的 {}（{}），许可 {}",
                 choice.id, pin.repo, pin.subdir, pin.variant, pin.license
             ));
+            if let Some(branch) = &pin.branch {
+                summary.push(format!(
+                    "「{}」以后看新版本，跟来源的「{branch}」分支",
+                    choice.id
+                ));
+            }
             details.push(format!("{} 的来源提交 {}", choice.id, pin.commit));
         }
         for field in &row.secrets {
