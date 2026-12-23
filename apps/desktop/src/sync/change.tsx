@@ -4,12 +4,13 @@ import {
   ErrorNotice,
   NotYet,
   OPERATIONS,
+  ServiceError,
   useConnection,
   useLocalAction,
   type LocalOutcome,
   type Method,
 } from "../common";
-import { outcomeUnknown } from "./model";
+import { mergedText, outcomeUnknown } from "./model";
 
 type Result =
   { kind: "done" | "note"; text: string } | { kind: "failed"; error: unknown };
@@ -87,6 +88,26 @@ export function Outcome({
 
 export function Unknown({ error }: { error: unknown }) {
   const { detail } = describeError(error);
+  // The push began; only the private repository knows how it ended.
+  if (error instanceof ServiceError && error.details.publication === "unknown")
+    return (
+      <div className="notice error" role="alert">
+        <strong>
+          {error.code === "cancelled" ? "已取消；" : ""}
+          还不能确定有没有推上去，下次同步会核对
+        </strong>
+        <p>
+          {mergedText(error.details)}
+          本机的改动都还在。下次同步会先查私有仓，已经推上去的不会再推一遍。
+        </p>
+        {detail && (
+          <details>
+            <summary>排查信息</summary>
+            <pre>{detail}</pre>
+          </details>
+        )}
+      </div>
+    );
   return (
     <div className="notice error" role="alert">
       <strong>结果未知：不知道这次改动有没有生效</strong>

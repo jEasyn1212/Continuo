@@ -301,17 +301,32 @@ test("No remote is only said when the service says so", async () => {
 });
 
 test.each([
-  ["connection_lost", {}],
-  ["git_failed", { publication: "unknown" }],
-])("An unknown result (%s) is said, not repeated", async (code, details) => {
-  answers["sync.run"] = new No(code, details);
-  await open();
-  const reads = made("sync.status").length;
-  await click("立即同步");
-  expect(panel()).toContain("结果未知");
-  expect(made("sync.run")).toHaveLength(1);
-  expect(made("sync.status").length).toBeGreaterThan(reads);
-});
+  ["connection_lost", {}, "结果未知"],
+  [
+    "git_failed",
+    { publication: "unknown" },
+    "还不能确定有没有推上去，下次同步会核对",
+  ],
+  [
+    "cancelled",
+    { publication: "unknown", received: true, applied: 1 },
+    "已取消；还不能确定有没有推上去，下次同步会核对",
+  ],
+])(
+  "An unknown result (%s) is said, not repeated",
+  async (code, details, says) => {
+    answers["sync.run"] = new No(code, details);
+    await open();
+    const reads = made("sync.status").length;
+    await click("立即同步");
+    expect(panel()).toContain(says);
+    expect(panel()).not.toContain("没有推送");
+    if ("received" in details)
+      expect(panel()).toContain("合进这台电脑，写进 agent 的有 1 项");
+    expect(made("sync.run")).toHaveLength(1);
+    expect(made("sync.status").length).toBeGreaterThan(reads);
+  },
+);
 
 test("A push that certainly failed says the changes are still here", async () => {
   answers["sync.run"] = new No("git_failed", { publication: "not_published" });

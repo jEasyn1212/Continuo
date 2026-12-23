@@ -22,7 +22,7 @@ use crate::{
     v2::{
         contract::{cancel, error::Code, Origin, RoundLock, TxLock},
         effective::status::{SourceStop, Status},
-        git::publish::{Approval, Outgoing, RecipientReview, Sent, Staging},
+        git::publish::{unanswered, Approval, Outgoing, RecipientReview, Staging},
         secrets::publish::Vault,
     },
     Result,
@@ -40,6 +40,8 @@ const NETWORK: Duration = Duration::from_secs(90);
 const NETWORK_BACKGROUND: Duration = Duration::from_secs(30);
 /// On top of it, to find out what became of a push that got no answer.
 const RECONCILE: Duration = Duration::from_secs(15);
+pub(super) const UNANSWERED: &str =
+    "the push may have arrived; nothing is retried until the remote is checked again";
 /// What the remote said last is only used this long after it: a longer wait for the transaction
 /// lock gives the lock back and asks again.
 const FRESH: Duration = Duration::from_secs(3);
@@ -253,8 +255,10 @@ fn received(
 }
 
 /// Step 4. A lost answer is not proof that nothing arrived; the same remote is asked, and the
-/// push is never repeated to find out. Cancelling prevents a push that did not start yet, and
-/// ends one that did, which is then looked up the same way.
+/// push is never repeated to find out. Nor is it proof that the commit is not there yet: the
+/// remote may still be working on it. Only a push that did not start or was refused did not
+/// arrive; anything else is left to the next round. Cancelling prevents a push that did not
+/// start yet, and ends one that did.
 fn publish(
     ctx: &Ctx,
     round: &RoundLock,
@@ -266,35 +270,27 @@ fn publish(
         Ok(()) => within(left, || s.send(round, out)),
         Err(e) => Err(e),
     };
-    let not_published = |e: crate::Error| {
-        let e = match Code::Cancelled.is(&e) {
-            true => Code::Cancelled.err("已取消，没有推送"),
-            false => e,
-        };
-        with(
-            e,
-            &json!({
-                "publication": "not_published",
-                "next": "nothing reached the remote; run sync again to plan anew",
-            }),
-        )
-    };
     let e = match sent {
-        Ok(Sent::Done { updated }) => return Ok(updated),
-        Ok(Sent::Unclear(e)) => e,
-        Err(e) => return Err(not_published(e)),
+        Err(e) if unanswered(&e) => e,
+        Err(e) => {
+            let e = match Code::Cancelled.is(&e) {
+                true => Code::Cancelled.err("已取消，没有推送"),
+                false => e,
+            };
+            return Err(with(
+                e,
+                &json!({
+                    "publication": "not_published",
+                    "next": "nothing reached the remote; run sync again to plan anew",
+                }),
+            ));
+        }
+        sent => return sent,
     };
     let arrived = cancel::uncancellable(|| within(&mut { RECONCILE }, || s.arrived(round, out)));
     match arrived {
-        Some(true) => Ok(true),
-        Some(false) => Err(not_published(e)),
-        None => Err(with(
-            e,
-            &json!({
-                "publication": "unknown",
-                "next": "the push may have arrived; nothing is retried until the remote is checked again",
-            }),
-        )),
+        true => Ok(true),
+        false => Err(with(e, &json!({"next": UNANSWERED}))),
     }
 }
 

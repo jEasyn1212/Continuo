@@ -118,7 +118,14 @@ gate() {{
 }}
 gate before
 [ -e refuse-{side} ] && exit 1
-git -c core.hooksPath="{gates}/hooks" {side}-pack "$@"
+set -- git -c core.hooksPath="{gates}/hooks" {side}-pack "$@"
+if [ -e "detached-{side}" ]; then
+  # Like a real server: whoever pushed cannot end it, and it finishes what it has received.
+  shift 3
+  set -- perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' git \
+    -c core.hooksPath="{gates}/hooks" -c receive.keepAlive=0 "$@"
+fi
+"$@"
 code=$?
 gate after
 exit $code
@@ -706,7 +713,8 @@ fn a_push_without_an_answer_is_looked_up_never_repeated() {
     let refuse = lab.remote.flag("refuse-receive");
     let error = lab.call("sync.run", json!({})).unwrap_err();
     assert_eq!(error.code, "git_failed", "{error}");
-    assert_eq!(error.details.unwrap()["publication"], "not_published");
+    // The connection ended without a word; that nothing is there yet proves nothing.
+    assert_eq!(error.details.unwrap()["publication"], "unknown");
     let calls = fs::read_to_string(lab.remote.gates.join("receive-calls")).unwrap();
     assert_eq!(calls.trim(), "2", "one push per round");
 
@@ -1030,6 +1038,44 @@ fn a_recovery_passphrase_is_not_asked_for_beside_a_round() {
     lab.ok("recovery.create", json!({}));
 }
 
+/// The address leads somewhere else by the time a person confirmed it: what they were shown is
+/// not what is there, so nothing is changed and nothing is sent.
+#[test]
+fn a_remote_that_changes_during_the_confirmation_is_not_taken() {
+    struct Then<F: Fn() + Send + Sync>(F);
+    impl<F: Fn() + Send + Sync> LocalConfirmer for Then<F> {
+        fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+            (self.0)();
+            Yes.confirm(request)
+        }
+    }
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    let elsewhere = lab.home.with_file_name("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let other = Remote::new(&elsewhere);
+    let again = other.copy("again.git");
+    let before = lab.baseline();
+    let change = json!({"remote": other.url()});
+    let (here, there) = (other.dir.clone(), again.dir.clone());
+    let swap = move || {
+        let aside = here.with_file_name("aside.git");
+        fs::rename(&here, &aside).unwrap();
+        fs::rename(&there, &here).unwrap();
+        fs::rename(&aside, &there).unwrap();
+    };
+    let person = Caller::cli_interactive(Policy::FULL, Box::new(Then(swap)));
+    let error = lab
+        .service(TURN)
+        .call(&person, "repo.remote", change.clone())
+        .unwrap_err();
+    assert_eq!(error.code, "confirmation_stale", "{error}");
+    assert_eq!((other.tip(), again.tip()), (None, None));
+    assert_eq!(lab.baseline(), before);
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.remote.main(), lab.head(), "still the old one");
+}
+
 /// Revoking a device during a fetch waits as well, and is planned on what the round merged.
 #[test]
 fn revoking_a_device_waits_for_the_round_and_builds_on_it() {
@@ -1199,6 +1245,37 @@ fn a_listed_conflict_survives_later_rounds() {
     assert!(lab.text(&lab.head(), &path).contains("mine"));
 }
 
+/// Deciding a conflict publishes, so it waits for a round that is on the network, and is told so
+/// when it cannot. Everything it is decided on is still there afterwards.
+#[test]
+fn a_conflict_is_not_decided_beside_a_round() {
+    let lab = Lab::live();
+    lab.note(RULES, "# Paper rules\n\nFold mine.\n");
+    lab.remote.publish(&format!("notes/{RULES}.md"), THEIRS);
+    assert_eq!(lab.call("sync.run", json!({})).unwrap_err().code, "blocked");
+    let version = lab.ok("sync.held", json!({}))["conflicts"][0]["version"].clone();
+    let choice = json!({"entry": format!("notes/{RULES}"), "choice": "local", "version": version});
+    let (head, remote) = (lab.head(), lab.remote.main());
+    let gate = lab.remote.stop("before", "upload", 1);
+    thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        let error = lab.with(SHORT, "sync.resolve", choice.clone()).unwrap_err();
+        assert_eq!(error.code, "syncing", "{error}");
+        lab.with(SHORT, "sync.held", json!({})).unwrap();
+        assert_eq!((lab.head(), lab.remote.main()), (head, remote));
+        let waiting = s.spawn(|| lab.call("sync.resolve", choice.clone()));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished());
+        drop(gate);
+        assert_eq!(round.join().unwrap().unwrap_err().code, "blocked");
+        waiting.join().unwrap().unwrap();
+    });
+    assert_eq!(lab.remote.main(), lab.head());
+    let text = lab.text(&lab.head(), &format!("notes/{RULES}.md"));
+    assert!(text.contains("mine"), "{text}");
+}
+
 /// A stand-in for `gh` in front of another process of this machine; nothing reaches the network.
 struct FakeGh<'a> {
     lab: &'a Lab,
@@ -1222,6 +1299,28 @@ impl<'a> FakeGh<'a> {
         );
         assert!(approved["ok"].is_object(), "{approved}");
         gh
+    }
+
+    /// Git finds the approved address in `remote` instead; nothing else about it changes.
+    fn leads_to(&self, remote: &Remote) {
+        let real = Command::new("sh").args(["-c", "command -v git"]).output();
+        let real = String::from_utf8(real.unwrap().stdout).unwrap();
+        // Refused by `check_transport` when Git itself is told to, so Git is not told.
+        script(
+            &self.bin.join("git"),
+            &format!(
+                r#"#!/bin/bash
+args=()
+for arg; do
+  case " $* " in *" --get-url "*) ;; *) [[ $arg == https://* ]] && arg="{}";; esac
+  args+=("$arg")
+done
+exec "{}" "${{args[@]}}"
+"#,
+                remote.url(),
+                real.trim()
+            ),
+        );
     }
 
     fn start(&self, gh: &str, calls: Value) -> Child {
@@ -1288,6 +1387,56 @@ fn an_unverified_github_repository_says_why() {
         assert!(given["details"]["reason"].is_null(), "{given}");
     }
     assert_eq!((lab.head(), lab.native()), (head, native));
+}
+
+/// The identity is asked for again right before the push. Whatever `gh` says about it then,
+/// nothing is sent.
+#[test]
+fn a_github_repository_that_changed_before_the_push_gets_nothing() {
+    let lab = Lab::live();
+    let gh = FakeGh::approved(&lab);
+    let elsewhere = lab.home.with_file_name("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let other = Remote::new(&elsewhere);
+    lab.gated(&other);
+    gh.leads_to(&other);
+    let run = json!([["sync.run", {}]]);
+    let ours = "printf '42\\tprivate\\n'\n";
+    let first = gh.run(ours, run.clone());
+    assert_eq!(first["ok"]["pushed"], true, "{first}");
+    let before = other.main();
+    assert_eq!(before, lab.head());
+    lab.note("mine", "Mine.\n");
+    let count = gh.bin.join("count");
+    for (later, code, reason) in [
+        ("exit 4", "blocked", json!("github_login")),
+        (
+            "echo 'gh: Server Error (HTTP 502)' >&2; exit 1",
+            "git_failed",
+            json!("remote_unreachable"),
+        ),
+        ("printf '42\\tpublic\\n'", "blocked", Value::Null),
+        ("printf '43\\tprivate\\n'", "blocked", Value::Null),
+    ] {
+        let _ = fs::remove_file(&count);
+        fs::write(other.gates.join("receive-calls"), "0").unwrap();
+        let answer = format!(
+            "echo x >> '{0}'\n[ $(wc -l < '{0}') -gt 1 ] && {{ {later}; exit; }}\n{ours}",
+            count.display()
+        );
+        let given = gh.run(&answer, run.clone());
+        assert_eq!(given["code"], code, "{later}: {given}");
+        assert_eq!(given["details"]["reason"], reason, "{later}: {given}");
+        assert_eq!(given["details"]["publication"], "not_published", "{given}");
+        assert_eq!(fs::read_to_string(&count).unwrap(), "x\nx\n", "{later}");
+        assert_eq!(
+            (other.calls("receive").as_str(), other.main()),
+            ("0", before.clone())
+        );
+    }
+    let done = gh.run(ours, run);
+    assert_eq!(done["ok"]["pushed"], true, "{done}");
+    assert_eq!(other.main(), lab.head());
 }
 
 /// `gh` is over at once and leaves a process that keeps its output open: the limit of ten
@@ -1400,6 +1549,36 @@ fn a_long_wait_for_the_lock_asks_the_remote_again() {
     assert_eq!(error.code, "push_rejected", "{error}");
     assert_eq!((lab.head(), lab.native()), (head.clone(), native));
     assert_eq!(lab.baseline(), head);
+}
+
+/// Others keep this machine busy after every one of the three looks at the remote: the round
+/// gives up with nothing changed, and the next one starts over.
+#[test]
+fn a_round_that_never_gets_its_turn_gives_up() {
+    let lab = Lab::live();
+    let theirs = lab.remote.publish(&format!("notes/{RULES}.md"), THEIRS);
+    let before = (lab.head(), lab.native(), lab.baseline());
+    let mut gate = lab.remote.stop("after", "upload", 3);
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        for look in 4..=6 {
+            gate.reached();
+            let held = lab.lock();
+            gate = lab.remote.gate(&format!("after-upload-{look}"));
+            // As above: well over the limit once the round is in line.
+            thread::sleep(Duration::from_secs(8));
+            drop(held);
+        }
+        gate.reached();
+        drop(gate);
+        round.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.code, "busy", "{error}");
+    assert_eq!(lab.remote.calls("upload"), "6");
+    assert_eq!((lab.head(), lab.native(), lab.baseline()), before);
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.head(), theirs);
+    assert!(lab.native().contains("Fold theirs."), "{}", lab.native());
 }
 
 /// The push itself compares the old `main`: whatever happened to it since the last question,
@@ -1670,7 +1849,7 @@ fn a_cancelled_round_never_starts_a_push() {
     let error = cancelled(lab.remote.stop("before", "receive", 1)).unwrap_err();
     assert_eq!(error.code, "cancelled", "{error}");
     let details = error.details.unwrap();
-    assert_eq!(details["publication"], "not_published", "{details}");
+    assert_eq!(details["publication"], "unknown", "{details}");
     assert_eq!(lab.remote.main(), before);
 
     // It had arrived already.
@@ -1681,6 +1860,49 @@ fn a_cancelled_round_never_starts_a_push() {
     );
     assert_eq!(lab.remote.main(), lab.head());
     assert_eq!(lab.baseline(), lab.head());
+}
+
+/// The remote has received everything and takes a while to move its `main`; this side gave up
+/// meanwhile. Looking at once finds the old value, which proves nothing.
+#[test]
+fn a_push_that_arrives_late_is_never_called_not_sent() {
+    let lab = Lab::live();
+    lab.remote.flag("detached-receive");
+    for code in ["cancelled", "git_failed"] {
+        lab.note("mine", &format!("Mine, {code}.\n"));
+        let (before, sent) = (lab.remote.main(), lab.head());
+        let cancel = Cancel::new();
+        let caller = Caller::mcp(Policy::FULL).with_cancel(cancel.clone());
+        let env = ServiceEnv::new(lab.home.clone(), LegacyDirs::new(&lab.home, None)).unwrap();
+        let service = Service::new(env.with_network_limit(match code {
+            "cancelled" => TURN * 6,
+            _ => Duration::from_secs(20),
+        }));
+        let gate = lab.remote.stop_update();
+        let error = thread::scope(|s| {
+            let round = s.spawn(|| service.call(&caller, "sync.run", json!({})));
+            gate.reached();
+            if code == "cancelled" {
+                cancel.cancel();
+            }
+            round.join().unwrap().unwrap_err()
+        });
+        assert_eq!(error.code, code, "{error}");
+        assert!(error.message.contains("还不能确定有没有推上去"), "{error}");
+        assert_eq!(error.details.unwrap()["publication"], "unknown");
+        assert_eq!(lab.remote.main(), before);
+        fs::write(lab.remote.gates.join("receive-calls"), "0").unwrap();
+        drop(gate);
+        until("the server", || lab.remote.main() == sent);
+        let next = lab.ok("sync.run", json!({}));
+        assert_eq!(
+            (&next["pushed"], &next["unpushed"]),
+            (&json!(false), &json!(0)),
+            "{next}"
+        );
+        assert_eq!(lab.remote.calls("receive"), "0", "never pushed again");
+        assert_eq!((lab.head(), lab.baseline()), (sent.clone(), json!(sent)));
+    }
 }
 
 /// The push arrived, and then this machine could not write that down. The failure says both.

@@ -10,6 +10,8 @@
 //! The bounded read loop and the process-group cleanup are extracted from
 //! `K/sync/control.rs @ fb30d4a` (`SyncRun::output`, `Process`); that module is neither called
 //! nor edited. Unix only, like the original.
+#[cfg(all(test, unix))]
+mod outlived;
 mod plumbing;
 
 pub(crate) use plumbing::{
@@ -173,11 +175,7 @@ impl Git {
         env: &[(&str, &OsStr)],
         round: Option<&RoundLock>,
     ) -> Result<Output> {
-        // Nobody is left to end a stalled transfer once this process is gone: `outlive` ends
-        // Git, and its HTTP helper gives up by itself.
-        const STALLED: [&str; 4] = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"];
-        let args = [&STALLED[..], args].concat();
-        self.spawn(repo, &args, None, env, round)
+        self.spawn(repo, args, None, env, round)
     }
 
     #[cfg(not(unix))]
@@ -203,7 +201,10 @@ impl Git {
         round: Option<&RoundLock>,
     ) -> Result<Output> {
         let timeout = cancel::time_left(self.timeout);
-        let mut cmd = Command::new("git");
+        let mut cmd = match round {
+            Some(round) => watched(round.file(), timeout),
+            None => Command::new("git"),
+        };
         for config in CONFIG {
             cmd.arg("-c").arg(config);
         }
@@ -217,9 +218,6 @@ impl Git {
         }
         for (key, value) in env {
             cmd.env(key, value);
-        }
-        if let Some(round) = round {
-            outlive(&mut cmd, round.file(), timeout);
         }
         let bounds = Bounds {
             timeout,
@@ -248,19 +246,33 @@ impl Git {
     }
 }
 
-/// Let one child keep `file` open, and with it the lock on it. Everything Git starts for a
-/// transfer inherits it from there; every other child of this process gets nothing. The child
-/// ends by itself a little after the limit this process would have enforced.
+/// What runs instead of `git` for a transfer: it starts Git and waits for it, holding the lock
+/// as its standard input, which Git does not get. Whatever Git starts and leaves behind (a
+/// credential daemon) therefore cannot keep the lock. When Git runs too long, or is killed and
+/// may have left a helper talking to the remote, everything in the process group is ended.
 #[cfg(unix)]
-fn outlive(cmd: &mut Command, file: &std::fs::File, limit: Duration) {
+const WATCH: &str = r#"trap 'kill -KILL 0' ALRM
+command git "$@" </dev/null &
+wait $!
+code=$?
+[ $code -gt 128 ] && kill -KILL 0
+exit $code"#;
+
+/// `git`, watched by a process that keeps `lock` (and the lock on it) open while Git runs, also
+/// when nobody is left to end it after `limit`. No other child of this process gets the lock.
+/// The process has to lead a group of its own, as `bounded` makes it.
+#[cfg(unix)]
+fn watched(lock: &std::fs::File, limit: Duration) -> Command {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
-    let fd = file.as_raw_fd();
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", WATCH, "git"]);
+    let fd = lock.as_raw_fd();
     let seconds = limit.as_secs().saturating_add(5).min(u32::MAX.into()) as libc::c_uint;
     // Between fork and exec: async-signal-safe calls only, on the child's own descriptors. An
-    // alarm survives exec. `file` is borrowed by the caller until the child was spawned.
+    // alarm survives exec. `lock` is borrowed by the caller until the child was spawned.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+            if libc::dup2(fd, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             libc::signal(libc::SIGALRM, libc::SIG_DFL);
@@ -268,6 +280,7 @@ fn outlive(cmd: &mut Command, file: &std::fs::File, limit: Duration) {
             Ok(())
         });
     }
+    cmd
 }
 
 /// Limits of one process.
@@ -594,33 +607,6 @@ mod tests {
         assert!(!ran.exists(), "never started");
         let limit = Duration::from_secs(60);
         assert_eq!(time_left(limit), limit, "it ends with the step");
-    }
-
-    /// Without the process that started it, a transfer keeps the lock and ends by itself.
-    #[test]
-    fn a_transfer_outlives_its_owner_for_a_while_only() {
-        use fs2::FileExt;
-        use std::os::unix::process::ExitStatusExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("round.lock");
-        let open = || {
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).truncate(false).write(true);
-            options.open(&path).unwrap()
-        };
-        let owner = open();
-        owner.lock_exclusive().unwrap();
-        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
-        let mut transfer = Command::new("sleep");
-        outlive(transfer.arg("60"), &owner, Duration::ZERO);
-        let mut transfer = transfer.spawn().unwrap();
-        // Closed without an unlock, as when the owner is killed.
-        drop(owner);
-        assert!(open().try_lock_exclusive().is_err());
-        assert_eq!(transfer.wait().unwrap().signal(), Some(libc::SIGALRM));
-        open().try_lock_exclusive().unwrap();
-        other.kill().unwrap();
-        other.wait().unwrap();
     }
 
     #[test]
