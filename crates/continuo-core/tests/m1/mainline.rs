@@ -566,13 +566,11 @@ fn waits_for_the_takeover(id: &'static str, furnish: fn(&Pair)) {
 }
 
 #[test]
-#[ignore = "P10 in docs/acceptance-m1.md: the scheduled round writes into the files, so everything is read twice"]
 fn texts_wait_for_the_takeover() {
     waits_for_the_takeover("G1-waiting-texts", texts);
 }
 
 #[test]
-#[ignore = "P10 in docs/acceptance-m1.md: every round fails, and after an edit the takeover does too"]
 fn skills_wait_for_the_takeover() {
     waits_for_the_takeover("G1-waiting-skills", furnish);
 }

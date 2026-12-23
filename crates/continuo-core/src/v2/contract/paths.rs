@@ -200,6 +200,47 @@ impl LegacyDirs {
     }
 }
 
+/// Whether `home` is the home directory of the account this process runs as, and nobody said
+/// otherwise. What belongs to the machine and not to HOME (the login keychain, programs every
+/// account shares) is out of reach for a test, a redirected HOME or another user's home.
+#[cfg(unix)]
+pub(crate) fn login_home(home: &Path) -> bool {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+    if cfg!(test)
+        || std::env::var_os("CONTINUO_TEST").is_some()
+        || std::env::var_os("HOME").as_deref() != Some(home.as_os_str())
+    {
+        return false;
+    }
+    let mut buffer = vec![0; 16384];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    // SAFETY: getpwuid_r stores the returned strings in our live buffer.
+    unsafe {
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            pwd.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || (*found).pw_dir.is_null()
+        {
+            return false;
+        }
+        home.as_os_str() == OsStr::from_bytes(CStr::from_ptr((*found).pw_dir).to_bytes())
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn login_home(_: &Path) -> bool {
+    false
+}
+
 /// `path` with every symbolic link in its deepest existing prefix resolved (macOS `/var` →
 /// `/private/var`, an automounted home); the part that does not exist yet is kept as written.
 /// Relative paths are returned unchanged. Read-only I/O.

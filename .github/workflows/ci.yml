@@ -89,3 +89,12 @@ jobs:
             echo "A release build accepted the test double"; exit 1
           fi
           grep -q "can never be part of a release build" "$RUNNER_TEMP/refused"
+      # A quiet round that one of them checked in full is short for the other one, too.
+      - name: The App and the CLI have the same number of rules
+        run: |
+          number() { grep -raoh 'continuo-rules:[0-9a-f]\{64\}' "$1" | sort -u; }
+          app=$(number apps/desktop/src-tauri/target/release/bundle/macos/Continuo.app/Contents/MacOS)
+          cli=$(number target/release/continuo)
+          echo "$app / $cli"
+          test "$(echo "$cli" | wc -l)" -eq 1
+          test -n "$cli" && test "$app" = "$cli"

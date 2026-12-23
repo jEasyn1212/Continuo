@@ -137,7 +137,7 @@ function Pieces({
     if (!source) return "";
     const set = entries.find((e) => e.kind === "set" && e.id === source.set);
     return source.required_by
-      ? `技能 ${source.required_by} 需要它`
+      ? `技能 ${titleOf("skill", source.required_by)} 需要它`
       : `来自「${oneLine(set?.title ?? source.set)}」`;
   };
   const open = (kind: Kind, id: string) => (

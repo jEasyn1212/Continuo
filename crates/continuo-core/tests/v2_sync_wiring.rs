@@ -1214,10 +1214,12 @@ fn three_agents_import_select_apply_and_preview_takeover_through_the_service() {
     assert!(!layout.contains(a.home.to_str().unwrap()), "{layout}");
     // Selected by the import itself, and every landing is ready on this machine.
     a.follows_default();
-    // The import read these roots, so planning them is no layout change.
+    // The import read these roots, so the places are nothing new: only the first write asks.
     for target in AGENTS {
         let plan = a.call("local.plan", json!({"target":target})).unwrap();
-        assert_eq!(plan["tier"], "auto", "{target}: {plan}");
+        assert_eq!(plan["effects"].as_array().unwrap().len(), 1, "{plan}");
+        let detail = plan["effects"][0]["detail"].as_str().unwrap();
+        assert!(detail.starts_with("第一次写进落点"), "{target}: {plan}");
     }
     a.takeover_ready();
     assert_eq!(a.timed().unwrap()["pushed"], false);

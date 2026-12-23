@@ -182,6 +182,14 @@ impl Lab {
             .unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details))
     }
 
+    /// The first apply of a landing is confirmed also for plain text: it starts the automatic
+    /// writes there.
+    fn first_apply(&self) -> Value {
+        self.fail("local.apply", json!({}), "needs_local_confirmation");
+        self.confirmed("local.apply", json!({}))
+            .unwrap_or_else(|e| panic!("local.apply: {e} {:?}", e.details))
+    }
+
     fn fail(&self, method: &str, params: Value, code: &str) -> Error {
         let e = self
             .call(method, params)
@@ -313,7 +321,7 @@ fn unreviewed_worktree_changes_never_reach_a_native_file() {
     lab.fail("local.plan", json!({}), "blocked");
     fs::remove_file(lab.library().join("notes/claude-code-instructions.md.age")).unwrap();
 
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     lab.sentinel_intact();
 }
 
@@ -368,7 +376,7 @@ fn hand_edits_inside_a_managed_block_are_never_overwritten() {
             .any(|s| s.as_str().unwrap().contains("原文仍在，接管前会出现重复")),
         "{steps:?}"
     );
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();
 
     // Edits outside the block (a CRLF preface, a suffix without a newline) are kept.
@@ -405,7 +413,7 @@ fn a_managed_block_this_machine_has_no_record_of_is_not_taken_over() {
     let lab = Lab::new(ORIGINAL);
     lab.init();
     lab.import();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     let written = fs::read(lab.claude_md()).unwrap();
     // The file carries a managed block, but this machine holds no receipt for it. The
     // effective ledger is no longer the one the newest receipt wrote, so C4 refuses first.
@@ -423,7 +431,7 @@ fn removing_the_last_reference_is_a_deletion_that_waits_for_confirmation() {
     let lab = Lab::new(ORIGINAL);
     lab.init();
     lab.import();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     // An ordinary reviewed edit of the note: plain text, applied without confirmation.
     lab.reviewed_edit(
         NOTE,
@@ -642,7 +650,7 @@ fn a_rendered_file_this_machine_cannot_read_back_is_never_written() {
     let lab = Lab::new(&sized(small));
     lab.init();
     lab.import();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     // Original kept outside plus the block around the same text: twice the note, plus markers.
     let overhead = fs::metadata(lab.claude_md()).unwrap().len() as usize - 2 * small;
     assert_eq!(lab.ok("local.apply", json!({}))["writes"], 0);
@@ -844,7 +852,7 @@ fn a_commit_no_import_made_is_never_finished_or_published() {
     let request =
         json!({"agent": "claude-code", "root": "~/.claude", "preview": preview["digest"]});
     lab.ok("import.commit", request.clone());
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     let worktree = lab.worktree_head();
     let native = fs::read(lab.claude_md()).unwrap();
     let local = fs::read(lab.config().join("local.toml")).unwrap();
@@ -982,7 +990,7 @@ fn paused_unknown_and_unsupported_local_choices_stop_the_plan() {
     lab.fail("local.plan", json!({}), "invalid_format_v1");
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
     fs::write(&local, &text).unwrap();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -993,7 +1001,7 @@ fn a_named_receipt_must_belong_to_the_named_target() {
     let lab = Lab::new(ORIGINAL);
     lab.init();
     lab.import();
-    let receipt = lab.ok("local.apply", json!({}))["receipt"].clone();
+    let receipt = lab.first_apply()["receipt"].clone();
     let written = fs::read(lab.claude_md()).unwrap();
     lab.fail(
         "local.rollback",
@@ -1070,7 +1078,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&away, &dir).unwrap();
     fs::write(lab.claude_md(), ORIGINAL).unwrap();
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1090,7 +1098,7 @@ fn the_duplicate_hint_only_counts_text_outside_the_managed_block() {
             .any(|s| s.as_str().unwrap().contains("原文仍在"))
     };
     assert!(hint(&lab.ok("local.plan", json!({}))));
-    assert_eq!(lab.ok("local.apply", json!({}))["writes"], 1);
+    assert_eq!(lab.first_apply()["writes"], 1);
     // Only the managed block is left; its marker line also contains the word `note`.
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     let block = &written[written.find(START).unwrap()..];

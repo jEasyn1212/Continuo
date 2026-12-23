@@ -26,16 +26,24 @@ use continuo_core::v2::{
         transforms,
     },
     contract::{
-        authorize, sha256_hex, Caller, Confirm, ConfirmationBinding, EffectKind, EntryKind,
-        ImportClass, ImportContent, Instance, Layer, LegacyDirs, LocalPaths, MemoryView, PathGuard,
-        Policy, ReadOnlyView, Recovery, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
-        ResolvedTarget, ScopedView, SkillFile, SkillInstall, Support, Tier, TxLock,
+        authorize, owner::testing::approve, sha256_hex, Caller, Confirm, ConfirmationBinding,
+        ConfirmationRequest, Decision, EffectKind, EntryKind, ImportClass, ImportContent, Instance,
+        Layer, LegacyDirs, LocalConfirmer, LocalPaths, MemoryView, PathGuard, Policy, ReadOnlyView,
+        Recovery, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+        ScopedView, SkillFile, SkillInstall, Support, Tier, TxLock,
     },
     service::{Service, ServiceEnv},
     writer::Writer,
 };
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
+
+struct Approve;
+impl LocalConfirmer for Approve {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        approve(request)
+    }
+}
 
 const SAMPLES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -785,9 +793,11 @@ fn path_guard_allows_only_declared_claude_json_and_refuses_home_siblings_and_leg
         )
         .unwrap();
     let plan = service.call(&caller, "local.plan", json!({})).unwrap();
+    // The first apply of a landing starts the automatic writes there: a person confirms it.
+    let person = Caller::cli_interactive(Policy::FULL, Box::new(Approve));
     service
         .call(
-            &caller,
+            &person,
             "local.apply",
             json!({"plan": plan["binding"].as_str().unwrap()}),
         )

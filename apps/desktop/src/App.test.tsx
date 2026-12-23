@@ -93,7 +93,7 @@ test("With a library there are three pages that show what the service says", asy
   await heading("同步");
   expect(screen.getByText("已存到本机")).toBeTruthy();
   expect(screen.getByText(/还没推送过/)).toBeTruthy();
-  await screen.findByText("还没有写入过");
+  await screen.findByText("还没有写进 agent，应用或接管以后才会自动更新");
 });
 
 test("What the App fetched by itself is shown without asking for it", async () => {

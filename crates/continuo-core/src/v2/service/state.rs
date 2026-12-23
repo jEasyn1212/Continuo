@@ -8,7 +8,7 @@ use super::ServiceEnv;
 use crate::{
     format_v1,
     v2::{
-        contract::{error::Code, is_id, sha256_hex, RepoChangeset},
+        contract::{error::Code, is_id, sha256_hex, RepoChangeset, TxLock},
         effective::Ledger,
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
@@ -207,6 +207,26 @@ pub(super) fn read_state(env: &ServiceEnv, path: &Path) -> Result<Option<String>
     Ok(Some(text))
 }
 
+/// The name of a file that `write_private` did not finish: this and `RANDOM` letters or digits.
+const UNFINISHED: &str = ".tmp-";
+const RANDOM: usize = 6;
+
+/// Take away what writes left behind that were killed. They only happen under the lock, so
+/// whoever just got it finds no other's in use. What does not go stays for the next time.
+pub(super) fn sweep(lock: &TxLock) {
+    let paths = lock.paths();
+    for dir in [paths.config_dir().to_path_buf(), paths.state()] {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let ours = (name.to_str().and_then(|n| n.strip_prefix(UNFINISHED)))
+                .is_some_and(|n| n.len() == RANDOM && n.bytes().all(|b| b.is_ascii_alphanumeric()));
+            if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Write `text` to `path` as a private file (0600) in a private directory (0700): same-directory
 /// temporary file, fsync, rename, directory fsync. Only called from `commit` under the lock.
 pub(super) fn write_private(env: &ServiceEnv, path: &Path, text: &str) -> Result<()> {
@@ -215,7 +235,10 @@ pub(super) fn write_private(env: &ServiceEnv, path: &Path, text: &str) -> Result
         .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
     env.guard().create_dir_all(dir)?;
     env.guard().verify_node(path)?;
-    let mut file = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(UNFINISHED)
+        .rand_bytes(RANDOM)
+        .tempfile_in(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -612,4 +635,55 @@ pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
         library,
         local,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![cfg(unix)]
+    use super::*;
+    use crate::v2::contract::LegacyDirs;
+
+    #[test]
+    fn whoever_gets_the_lock_takes_away_what_a_killed_write_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let config = env.paths().config_dir().to_path_buf();
+        // The names are the ones `write_private` uses.
+        let state = env.paths().state().join("checked.json");
+        write_private(&env, &state, "{}").unwrap();
+        let left = [".tmp-aB3xYz", "state/.tmp-000000"].map(|p| config.join(p));
+        let others = [
+            ".tmp-short",
+            "state/.tmp-aB3x_z",
+            "state/.tmp-aB3xYz1",
+            "state/x.tmp-aB3xYz",
+            "state/writer/.tmp-aB3xYz",
+            "state/checked.json",
+        ]
+        .map(|p| config.join(p));
+        fs::create_dir_all(config.join("state/writer")).unwrap();
+        for path in left.iter().chain(&others) {
+            fs::write(path, "left").unwrap();
+        }
+        fs::create_dir(config.join("state/.tmp-folder")).unwrap();
+        std::os::unix::fs::symlink("checked.json", config.join("state/.tmp-linked")).unwrap();
+
+        drop(env.lock().unwrap());
+        assert!(!left.iter().any(|p| p.exists()));
+        for path in others {
+            assert_eq!(fs::read_to_string(&path).unwrap(), "left", "{path:?}");
+        }
+        assert!(config.join("state/.tmp-folder").is_dir());
+        assert!(config.join("state/.tmp-linked").is_symlink());
+
+        // One that is being written is named like that, too.
+        let named = tempfile::Builder::new()
+            .prefix(UNFINISHED)
+            .rand_bytes(RANDOM)
+            .tempfile_in(&config)
+            .unwrap();
+        drop(env.lock().unwrap());
+        assert!(!named.path().exists());
+    }
 }

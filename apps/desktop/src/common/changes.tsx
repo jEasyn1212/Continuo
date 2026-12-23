@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { DiffView } from "./DiffView";
+import { useNames } from "./agents";
 import { effectName } from "./effects";
 import { Fold } from "./Fold";
 import { PathText } from "./PathText";
@@ -87,6 +88,7 @@ export function Files({
 }
 
 export function Effects({ effects }: { effects: Effect[] }) {
+  const nameOf = useNames();
   if (!effects.length)
     return <p className="muted">只改文字，没有需要特别留意的影响。</p>;
   return (
@@ -97,7 +99,7 @@ export function Effects({ effects }: { effects: Effect[] }) {
           <span>
             {oneLine(effect.detail)}
             {(effect.path || effect.entry) && (
-              <PathText path={effect.path ?? effect.entry!} />
+              <PathText path={effect.path ?? nameOf(null, effect.entry!)} />
             )}
           </span>
         </li>

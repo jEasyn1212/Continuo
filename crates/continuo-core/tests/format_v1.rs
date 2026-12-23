@@ -339,6 +339,23 @@ fn lock_belongs_to_one_skill_and_cannot_live_at_root() {
 }
 
 #[test]
+fn a_lock_may_name_the_branch_it_follows() {
+    let lock = "vendor/swatches/lock.toml";
+    for branch in ["next", "release/2.x"] {
+        let tmp = sample();
+        let line = format!("branch = \"{branch}\"\ncommit = ");
+        replace(tmp.path(), lock, "commit = ", &line);
+        validate(tmp.path(), Some(LOCAL)).unwrap();
+    }
+    for branch in ["", "--upload-pack=x", "main~1", "refs/heads/main", "a:b"] {
+        let tmp = sample();
+        let line = format!("branch = \"{branch}\"\ncommit = ");
+        replace(tmp.path(), lock, "commit = ", &line);
+        rejects(tmp.path(), LOCAL, lock, "invalid snapshot");
+    }
+}
+
+#[test]
 fn canonical_lists_match_fixture_and_merge_concurrent_insertions() {
     for path in [
         "sets/common.toml",

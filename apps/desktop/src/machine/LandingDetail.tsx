@@ -16,7 +16,8 @@ import {
   useLoad,
   useShell,
   useTitle,
-  itemName,
+  useItemName,
+  useNames,
   isMove,
   isSameText,
   KeptPackages,
@@ -27,7 +28,15 @@ import { useChange, type Change } from "./change";
 import { History } from "./History";
 import { LocalEdit } from "./LocalEdit";
 import { keyOf, Outcome, ReceiptId, WritesOff } from "./parts";
-import { editsOf, heldOf, regionsOf, UNREADABLE, type State } from "./states";
+import {
+  editsOf,
+  givenBack,
+  heldOf,
+  notStarted,
+  regionsOf,
+  UNREADABLE,
+  type State,
+} from "./states";
 import type { Applied, MachineStatus, Plan } from "./types";
 
 /** One landing: what is wrong, the real difference, writing it, and taking it back. */
@@ -37,6 +46,7 @@ export function LandingDetail({
   status,
   round,
   reread,
+  takeOver,
 }: {
   landing: Landing;
   state: State;
@@ -44,16 +54,20 @@ export function LandingDetail({
   /** Counts the page's reloads: previews are asked for again with each. */
   round: number;
   reread: () => void;
+  /** Opens the takeover plan below. */
+  takeOver: () => void;
 }) {
   const { sync } = useShell();
+  const { can } = useConnection();
   const title = useTitle();
+  const nameOf = useNames();
   const change = useChange(reread);
   const { id } = landing;
-  const regions = regionsOf(status, id);
+  // What others wrote to a file it shares is not its own yet.
+  const fresh = notStarted(status, id);
+  const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
   const edits = editsOf(regions, held);
-  // Never written: nothing here to protect, so all of it is previewed and confirmed at once.
-  const fresh = !!status && !regions.length;
   const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
   const exposed =
     status?.readable_by_others?.paths.filter((path) =>
@@ -63,6 +77,7 @@ export function LandingDetail({
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
   const stuck = !!status?.takeover?.revert_incomplete;
+  const back = !stuck && givenBack(status, id);
   const writable =
     status &&
     !stuck &&
@@ -109,6 +124,16 @@ export function LandingDetail({
         {stuck && (
           <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
         )}
+        {back && can("local.takeover_preview") === "ready" && (
+          <div className="actions">
+            <button type="button" onClick={takeOver}>
+              重新接管
+            </button>
+            <span className="muted">
+              agent 里原有的那份会换成知识库里的，不会出现两遍。
+            </span>
+          </div>
+        )}
         {(stuck ? [] : edits).map((region) => (
           <LocalEdit
             key={`${region.region.path}\0${region.region.locator}`}
@@ -120,8 +145,11 @@ export function LandingDetail({
         {writable && (
           <WritePlan
             target={id}
+            back={back}
+            fresh={fresh}
             settled={
-              regions.length > 0 &&
+              !back &&
+              !fresh &&
               regions.every((r) => ["clean", "kept"].includes(r.status))
             }
             round={round}
@@ -136,7 +164,9 @@ export function LandingDetail({
                   <PathText path={region.path} />
                   <small>
                     {keyOf(region.locator)}
-                    来自 {candidates.map((c) => c.id).join("、") || "知识库"}
+                    来自{" "}
+                    {candidates.map((c) => nameOf(c.kind, c.id)).join("、") ||
+                      "知识库"}
                   </small>
                 </li>
               ))}
@@ -159,6 +189,7 @@ function Waits({ items, round }: { items: string[]; round: number }) {
     can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
     () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
   );
+  const itemName = useItemName();
   const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
   return (
     <div className="notice">
@@ -199,6 +230,8 @@ export function WritePlan({
   target,
   removing = false,
   settled,
+  back = false,
+  fresh = false,
   round,
   change,
 }: {
@@ -207,6 +240,10 @@ export function WritePlan({
   removing?: boolean;
   /** Every place is recorded and the same as the library already. */
   settled: boolean;
+  /** Given back: writing it is what has it written by itself again. */
+  back?: boolean;
+  /** Never applied or taken over here. */
+  fresh?: boolean;
   round: number;
   change: Change;
 }) {
@@ -218,13 +255,18 @@ export function WritePlan({
   );
   if (loading) return <p role="status">正在预览…</p>;
   if (error) {
-    const waits =
-      error instanceof ServiceError &&
-      error.code === "blocked" &&
-      Array.isArray(error.details.items);
+    const blocked = error instanceof ServiceError && error.code === "blocked";
+    const waits = blocked && Array.isArray(error.details.items);
     return (
       <>
+        {back && <h3>重新应用</h3>}
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+        {(back || (fresh && blocked)) && !waits && (
+          <p className="muted">
+            多半是 agent 里原有的那份还在。
+            {back ? "重新接管" : "下面的「接管」"}会替换它，并且先备份。
+          </p>
+        )}
         {waits && (
           <button type="button" onClick={() => openPage("sync", "waiting")}>
             去同步页决定
@@ -253,6 +295,7 @@ export function WritePlan({
   return (
     <section className="plan" aria-label={removing ? "移除预览" : "写入预览"}>
       <h3>
+        {back && "重新应用："}
         {removing
           ? "会从这些地方移除"
           : changes
@@ -291,7 +334,11 @@ export function WritePlan({
               )
             }
           >
-            {removing ? "移除这些内容" : "写入到这个 agent"}
+            {removing
+              ? "移除这些内容"
+              : back
+                ? "重新应用到这个 agent"
+                : "写入到这个 agent"}
           </button>
         </div>
       ) : (

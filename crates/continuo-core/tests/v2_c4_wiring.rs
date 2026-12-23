@@ -208,10 +208,11 @@ impl LocalConfirmer for Shared {
     }
 }
 
-/// Plan and apply without effects (a batch caller is enough).
+/// Plan and apply; the first apply of a landing is confirmed.
 fn applied(lab: &Lab) -> Value {
     let plan = lab.ok("local.plan", json!({}));
-    lab.ok("local.apply", json!({"plan": plan["binding"]}))
+    let (done, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    done.unwrap_or_else(|e| panic!("{e} {:?}", e.details))
 }
 
 #[test]

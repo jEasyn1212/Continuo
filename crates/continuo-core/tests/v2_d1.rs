@@ -302,7 +302,7 @@ fn layouts_composition_and_status_come_from_the_approved_library() {
 fn a_hand_edit_is_resolved_only_with_local_confirmation() {
     let lab = Lab::new();
     lab.imported();
-    lab.ok("local.apply", json!({}));
+    lab.confirmed("local.apply", json!({})).unwrap();
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     assert!(written.contains("<!-- continuo:start -->"), "{written}");
     let edited = written.replace(

@@ -26,6 +26,7 @@ use crate::{
         },
         effective::{Landing, Ledger},
         secrets::sealed::Confidential,
+        takeover::store::load_state,
         writer::Writer,
     },
     Error, Result,
@@ -142,8 +143,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
     let behind = left::left(&ledger, &inputs.writer.ownership()?, &inputs.host);
+    let given_back = load_state(ctx.env.paths())?;
     let mut rows = Vec::new();
-    for (_, target) in &inputs.pairs {
+    for (instance, target) in &inputs.pairs {
         let mut reviews = inputs.with(ctx, lock, |d| d.inspect(&target.id))?;
         // What it left where it was before is listed there.
         reviews.retain(|r| behind.iter().all(|l| !has(l, r)));
@@ -155,12 +157,18 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             }
         }
         let kept = inputs.with(ctx, lock, |d| d.kept_packages(&target.id, &mut reviews))?;
-        rows.push(json!({
+        let mut row = json!({
             "target": target.id,
             "agent": target.agent,
             "regions": reviews,
             "kept_packages": kept,
-        }));
+        });
+        if let Some(g) = given_back.given_back(&target.id, instance) {
+            row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
+        } else if !ledger.started(&target.id, instance) {
+            row["not_started"] = json!(true);
+        }
+        rows.push(row);
     }
     let unavailable: Vec<Value> = (inputs.unavailable.iter())
         .map(|(id, e)| json!({"target": id, "error": {"code": e.code, "message": e.message, "details": e.details}}))
