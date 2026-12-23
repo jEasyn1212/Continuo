@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import {
   call,
+  decisions,
   describeError,
   ErrorNotice,
   mergedText,
@@ -187,6 +188,12 @@ function After({
   openTab: (tab: TabId) => void;
 }) {
   const { openPage } = useShell();
+  const stopped = decisions(
+    (apply.held ?? []).map(({ key }) => ({
+      item: `${key.target}:${key.slot}:${key.id}`,
+    })),
+    apply.code_changes,
+  );
   return (
     <>
       {apply.error && (
@@ -207,7 +214,11 @@ function After({
       )}
       {!!apply.held?.length && (
         <Todo
-          text={`${apply.held.length} 项改动没有自动应用，等你确认`}
+          text={
+            stopped < apply.held.length
+              ? `有 ${stopped} 处改动没有自动应用（共 ${apply.held.length} 项），等你决定`
+              : `${stopped} 项改动没有自动应用，等你确认`
+          }
           action="去看看"
           onClick={() => openTab("waiting")}
         />
@@ -269,6 +280,7 @@ function Todos({
 }) {
   const { openPage } = useShell();
   const waiting = held?.held.length ?? status.held.length;
+  const times = held ? decisions(held.held, held.code_changes) : waiting;
   const rows: [text: string, action: string, go: () => void][] = [];
   if (status.conflicts.length)
     rows.push([
@@ -284,7 +296,9 @@ function Todos({
     ]);
   if (waiting)
     rows.push([
-      `${waiting} 项改动等你确认，本机还在用原来的版本`,
+      times < waiting
+        ? `有 ${times} 处改动等你决定（共 ${waiting} 项），本机还在用原来的版本`
+        : `${waiting} 项改动等你确认，本机还在用原来的版本`,
       "去确认",
       () => openTab("waiting"),
     ]);

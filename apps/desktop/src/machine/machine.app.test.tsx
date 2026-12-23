@@ -257,8 +257,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
   expect(calls("local.plan")).toHaveLength(0);
-  await click("去同步页");
-  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting", "frozen:note:rules");
 });
 
 test("A landing whose agent has its own copy already is led to the takeover", async () => {
@@ -449,8 +449,85 @@ test("A landing that got another folder waits for a decision, not for a hand edi
   expect(text()).toContain("冻结中");
   expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
   expect(calls("local.plan")).toHaveLength(0);
-  await click("去同步页");
-  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:always:rules",
+  );
+});
+
+const CODE = {
+  items: [
+    { item: "claude-code:mcp:crane", version: "v1" },
+    { item: "claude-code:skill:fold", version: "v2" },
+    { item: "codex:mcp:crane", version: "v3" },
+  ],
+  connections: ["crane"],
+  skills: ["fold"],
+  targets: ["claude-code", "codex"],
+  files: { total: 1, paths: ["library/skills/fold/scripts/run.sh"] },
+};
+
+test("One change of code is one thing to decide, with a button right to it", async () => {
+  const held = [
+    "claude-code:mcp:crane",
+    "claude-code:skill:fold",
+    "claude-code:always:rules",
+  ];
+  sync = { held: [...held, "codex:mcp:crane"] };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "blocked")],
+    },
+  ];
+  answers["sync.held"] = () =>
+    ok({
+      held: sync.held!.map((item) => ({ item, reasons: [], base: "a" })),
+      code_changes: [CODE],
+    });
+  await open();
+  await screen.findByText("2 处改动在等你决定");
+  expect(text()).toContain(
+    "知识库里的一处代码变了，这里有 2 项用到它：crane、fold",
+  );
+  await click("去处理这一处代码变化");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:mcp:crane",
+  );
+  await click("去同步页决定");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:always:rules",
+  );
+});
+
+test("A preview refused for a change of code leads to that change", async () => {
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "pending")],
+    },
+  ];
+  answers["local.plan"] = () =>
+    no("blocked", {
+      items: ["claude-code:mcp:crane", "claude-code:skill:fold"],
+      code_changes: [CODE],
+    });
+  await open();
+  await click("去处理这一处代码变化");
+  expect(openPage).toHaveBeenLastCalledWith(
+    "sync",
+    "waiting",
+    "claude-code:mcp:crane",
+  );
+  expect(screen.queryByRole("button", { name: "去同步页决定" })).toBeNull();
 });
 
 test("A landing never written is written with one confirmation, whatever waits for it", async () => {
@@ -657,6 +734,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
       effects: [],
       files: [file("a.md", "@@ -1 +1 @@\n-new\n+old")],
       kept: [{ path: "~/shared.md", targets: ["codex"] }],
+      notes: ["退回以后，这些连接还是运行知识库里现在的代码"],
       manual_steps: ["对落点 codex 的连接「press」重新放行一次"],
     });
   answers["local.rollback"] = ({ plan }) =>
@@ -679,6 +757,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
   expect(shown).toContain("+old");
   expect(shown).toMatch(/shared\.md 留着不动，codex 还在用。/);
   expect(shown).toContain("对落点 codex 的连接「press」重新放行一次");
+  expect(shown).toContain("退回以后，这些连接还是运行知识库里现在的代码");
   expect(calls("local.rollback")).toHaveLength(0);
 
   binding = "b2";

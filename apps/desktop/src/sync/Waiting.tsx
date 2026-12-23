@@ -1,18 +1,18 @@
 import { useMemo, useState } from "react";
 import {
-  DiffView,
   Empty,
   ErrorNotice,
   isMove,
   isSameText,
   KeptPackages,
   AgentStops,
-  LandingLabel,
+  decisions,
+  ServiceError,
+  type CodeChange,
   type LocalOutcome,
   Panel,
   PathText,
   Said,
-  useAgents,
   useItemName,
   useNames,
   useShell,
@@ -22,7 +22,6 @@ import {
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
-  CHANGES,
   duration,
   useEntryName,
   readHeld,
@@ -30,7 +29,7 @@ import {
   time,
   UNAVAILABLE,
   type Conflict,
-  type FileChange,
+  type Decision,
   type Held,
   type HeldList,
   type RunReport,
@@ -38,6 +37,8 @@ import {
   type Side,
   type Status,
 } from "./model";
+import { Changes } from "./Changes";
+import { CodeChangeCard, LandingName, useOpenedFor } from "./CodeChange";
 import { compare } from "./compare";
 import { runText } from "./runText";
 
@@ -75,20 +76,24 @@ export function Waiting({
 }
 
 /** `target:slot:id` on screen: what it is, and which agent it goes to. */
-export function ItemLabel({ item }: { item: string }) {
-  const title = useTitle();
-  const { layout } = useAgents();
-  const { name, slot, target } = useItemName()(item);
-  const landing = layout?.targets.find((t) => t.id === target);
+export function ItemLabel({
+  item,
+  also = [],
+}: {
+  item: string;
+  /** The same entry at other landings. */
+  also?: string[];
+}) {
+  const itemName = useItemName();
+  const { name, slot } = itemName(item);
+  const targets = [item, ...also].flatMap((i) => itemName(i).target ?? []);
   return (
     <span className="sync-item">
       <strong>{name}</strong>
       <span className="tag">{slot}</span>
-      {landing ? (
-        <LandingLabel agent={landing.agent} landing={landing.id} />
-      ) : (
-        target && <span className="muted">{title(target)}</span>
-      )}
+      {targets.map((id) => (
+        <LandingName key={id} id={id} />
+      ))}
     </span>
   );
 }
@@ -478,7 +483,6 @@ function HeldPanel({
   reread: () => void;
 }) {
   const change = useChange(reread);
-  const { openPage } = useShell();
   const title = useTitle();
   const itemName = useItemName();
   if (!list)
@@ -526,42 +530,90 @@ function HeldPanel({
       },
     );
 
+  const groups = list.code_changes ?? [];
+  const grouped = new Set(groups.flatMap((g) => g.items.map((i) => i.item)));
+  const times = decisions(list.held, groups);
+  const decideAll = (
+    group: CodeChange,
+    items: CodeChange["items"],
+    decision: Decision,
+  ) =>
+    change.change(
+      async (): Promise<LocalOutcome<unknown>> => {
+        const outcome = await change.run("sync.decide", { items, decision });
+        // One of them got another change, or was decided elsewhere, while this was read.
+        return outcome.status === "failed" &&
+          outcome.error instanceof ServiceError &&
+          Array.isArray(outcome.error.details.items)
+          ? { status: "stale" }
+          : outcome;
+      },
+      (data) => {
+        const done = data as { with?: string[] } | null;
+        const left =
+          group.items.length - items.length - (done?.with?.length ?? 0);
+        const rest = `其余 ${left} 项还在用旧代码，等它们也都有了决定，新代码才会在连接里生效。`;
+        if (decision === "defer") return DECIDED.defer;
+        if (decision === "revoke")
+          return `${DECIDED.revoke}${left > 0 ? `其余 ${left} 项还在等你决定。` : ""}`;
+        return left > 0
+          ? `接受了 ${group.items.length - left} 项。${rest}`
+          : "都接受了，已经换成新代码。agent 里要开新会话才会用上。";
+      },
+    );
+
   return (
     <Panel
       title="等你确认"
-      aside={<span className="muted">{list.held.length} 项</span>}
+      aside={
+        <span className="muted">
+          {times < list.held.length
+            ? `要决定 ${times} 次，共 ${list.held.length} 项`
+            : `${times} 项`}
+        </span>
+      }
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
       <AgentStops items={list.stopped} />
       <Can method="sync.decide" />
       <Outcome of={change} />
-      {list.held.map((item) => (
-        <HeldCard
-          key={item.item}
-          item={item}
-          others={
-            item.with ??
-            list.held
-              .filter(
-                (h) =>
-                  h !== item &&
-                  isLayout(item) &&
-                  isLayout(h) &&
-                  h.key.target === item.key.target,
-              )
-              .map((h) => h.item)
-          }
+      {groups.map((group) => (
+        <CodeChangeCard
+          key={group.items.map((i) => i.item).join()}
+          change={group}
+          held={list.held}
           busy={change.busy}
-          decide={(decision) => void decide(item, decision)}
+          decide={(items, decision) => void decideAll(group, items, decision)}
         />
       ))}
+      {list.held
+        .filter((h) => !grouped.has(h.item))
+        .map((item) => (
+          <HeldCard
+            key={item.item}
+            item={item}
+            others={
+              item.with ??
+              list.held
+                .filter(
+                  (h) =>
+                    h !== item &&
+                    isLayout(item) &&
+                    isLayout(h) &&
+                    h.key.target === item.key.target,
+                )
+                .map((h) => h.item)
+            }
+            busy={change.busy}
+            decide={(decision) => void decide(item, decision)}
+          />
+        ))}
     </Panel>
   );
 }
 const fingerprint = (h: Held) =>
   JSON.stringify([h.base, h.candidate, h.commits, h.class, h.version]);
 
-type Decision = keyof typeof DECIDED | "accept";
 const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
 /** The landing left the layout; the library still has the entry. */
 const leaves = (h: Held) => h.candidate === null && isLayout(h);
@@ -622,16 +674,6 @@ const brief = (names: string[]) =>
     ? `「${names.slice(0, 3).join("」「")}」等 ${names.length} 项`
     : `「${names.join("」「")}」`;
 
-function LandingName({ id }: { id: string }) {
-  const landing = useAgents().layout?.targets.find((t) => t.id === id);
-  const title = useTitle();
-  return landing ? (
-    <LandingLabel agent={landing.agent} landing={id} />
-  ) : (
-    title(id)
-  );
-}
-
 function HeldCard({
   item,
   others,
@@ -645,6 +687,7 @@ function HeldCard({
   decide: (decision: Decision) => void;
 }) {
   const { openPage } = useShell();
+  const card = useOpenedFor([item.item]);
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
@@ -657,7 +700,7 @@ function HeldCard({
     (r) => !(stays && r.reason === "effect" && r.kind === "deletion"),
   );
   return (
-    <article className="sync-card" aria-label={name}>
+    <article ref={card} tabIndex={-1} className="sync-card" aria-label={name}>
       <header>
         <ItemLabel item={item.item} />
         <span className="muted">{time(item.since)} 起</span>
@@ -773,32 +816,3 @@ function HeldCard({
 const onlyOrder = ({ reasons, changes }: Held) =>
   reasons.some((r) => r.reason === "order") &&
   !!changes?.every((file) => !file.path.startsWith("notes/"));
-
-/** File by file, what a decision or an apply changes. */
-export function Changes({
-  changes,
-  missing,
-}: {
-  changes?: FileChange[] | null;
-  missing: string;
-}) {
-  if (!changes) return <Unseen>{missing}</Unseen>;
-  return changes.map((file) => (
-    <div key={file.path} className="sync-file">
-      <p>
-        <span className={file.change === "remove" ? "tag warn" : "tag"}>
-          {CHANGES[file.change]}
-        </span>{" "}
-        <PathText path={file.path} />
-      </p>
-      {file.diff ? (
-        <DiffView diff={visible(file.diff)} />
-      ) : (
-        !file.unavailable && <p className="muted">这个文件的内容这里不显示。</p>
-      )}
-      {file.unavailable && (
-        <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
-      )}
-    </div>
-  ));
-}

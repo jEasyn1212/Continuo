@@ -2,6 +2,8 @@ import {
   AgentLogo,
   AgentStops,
   call,
+  changesOf,
+  type CodeChange,
   Degradations,
   Effects,
   ErrorNotice,
@@ -18,6 +20,7 @@ import {
   patient,
   Said,
   ServiceError,
+  ToDecide,
   useConnection,
   useItemName,
   useLoad,
@@ -198,22 +201,40 @@ export function LandingDetail({
 /** What waits on the sync page. A landing that only got another folder says so. */
 function Waits({ items, round }: { items: string[]; round: number }) {
   const { can } = useConnection();
-  const { openPage } = useShell();
   const { data } = useLoad(
     can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
-    () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
+    () =>
+      patient(() =>
+        call<{ held: HeldEntry[]; code_changes?: CodeChange[] }>("sync.held"),
+      ),
   );
   const itemName = useItemName();
   const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
+  const groups = changesOf(data?.code_changes, items);
+  const single = items.filter(
+    (item) => !groups.some((g) => g.items.some((i) => i.item === item)),
+  );
+  const names = (item: string) => itemName(item).name;
   return (
     <div className="notice">
       <strong>
         {moves?.length
           ? "这个落点换了目录，等你决定"
-          : `${items.length} 处改动在等你决定`}
+          : `${groups.length + single.length} 处改动在等你决定`}
       </strong>
       <ul className="bullets">
-        {items.map((item) => {
+        {groups.map((group) => {
+          const here = group.items
+            .map((i) => i.item)
+            .filter((item) => items.includes(item));
+          return (
+            <li key={here[0]}>
+              知识库里的一处代码变了，这里有 {here.length} 项用到它：
+              {here.map(names).join("、")}
+            </li>
+          );
+        })}
+        {single.map((item) => {
           const { name, slot } = itemName(item);
           const move = moves?.find((h) => h.item === item);
           return (
@@ -232,9 +253,7 @@ function Waits({ items, round }: { items: string[]; round: number }) {
           接受其中任何一项，就是接受整个落点：写到新的目录，原来那里的会移除。决定之前，原来的目录照旧在用。
         </p>
       )}
-      <button type="button" onClick={() => openPage("sync", "waiting")}>
-        去同步页
-      </button>
+      <ToDecide items={items} changes={data?.code_changes} />
     </div>
   );
 }
@@ -262,7 +281,6 @@ export function WritePlan({
   change: Change;
 }) {
   const { can } = useConnection();
-  const { openPage } = useShell();
   const { data, error, loading, reload } = useLoad(
     can("local.plan") === "ready" ? `${target}#${round}` : null,
     () => patient(() => call<Plan>("local.plan", { target })),
@@ -282,9 +300,10 @@ export function WritePlan({
           </p>
         )}
         {waits && (
-          <button type="button" onClick={() => openPage("sync", "waiting")}>
-            去同步页决定
-          </button>
+          <ToDecide
+            items={error.details.items as string[]}
+            changes={error.details.code_changes as CodeChange[] | undefined}
+          />
         )}
       </>
     );

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Empty, ErrorNotice, Panel } from "../common";
+import { Empty, ErrorNotice, Panel, useItemName } from "../common";
 import { Can, Outcome, useChange } from "./change";
 import {
   time,
@@ -8,7 +8,8 @@ import {
   type Pin,
   type Status,
 } from "./model";
-import { Changes, ItemLabel } from "./Waiting";
+import { Changes } from "./Changes";
+import { ItemLabel } from "./Waiting";
 
 export function Records({
   status,
@@ -85,12 +86,20 @@ function Notices({ status, reread }: { status: Status; reread: () => void }) {
   );
 }
 
+/** One row for each entry: a change of code is applied to all its landings at once. */
 function ItemList({ items }: { items: string[] }) {
+  const itemName = useItemName();
+  const rows = new Map<string, string[]>();
+  for (const item of items) {
+    const { target } = itemName(item);
+    const row = target ? item.slice(target.length + 1) : item;
+    rows.set(row, [...(rows.get(row) ?? []), item]);
+  }
   return (
     <ul className="sync-items">
-      {items.map((item) => (
+      {[...rows.values()].map(([item, ...also]) => (
         <li key={item}>
-          <ItemLabel item={item} />
+          <ItemLabel item={item} also={also} />
         </li>
       ))}
     </ul>

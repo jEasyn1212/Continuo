@@ -1,5 +1,7 @@
 import { PathText } from "./PathText";
 import { useNames } from "./agents";
+import { changesOf, type CodeChange } from "./decisions";
+import { useShell } from "./shell";
 import { visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
@@ -70,4 +72,38 @@ export function KeptPackages({ items }: { items?: KeptPackage[] }) {
       </ul>
     </div>
   ));
+}
+
+/**
+ * Where what stops a landing is decided: each change of library code has a button that leads
+ * right to it, the rest one to the list.
+ */
+export function ToDecide({
+  items,
+  changes,
+}: {
+  /** `target:slot:id`, as `details.items` of a refusal names them. */
+  items: string[];
+  changes?: CodeChange[] | null;
+}) {
+  const { openPage } = useShell();
+  const groups = changesOf(changes, items);
+  const rest = items.filter(
+    (item) => !groups.some((g) => g.items.some((i) => i.item === item)),
+  );
+  const go = (item: string, text: string) => (
+    <button
+      key={item}
+      type="button"
+      onClick={() => openPage("sync", "waiting", item)}
+    >
+      {text}
+    </button>
+  );
+  return (
+    <>
+      {groups.map((g) => go(g.items[0].item, "去处理这一处代码变化"))}
+      {rest.length > 0 && go(rest[0], "去同步页决定")}
+    </>
+  );
 }

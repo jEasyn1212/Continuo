@@ -17,11 +17,11 @@ export interface Shell {
   /** Read it again after a change; also reloads the agents and layouts. */
   refresh: () => void;
   refreshing: boolean;
-  /** Both ask about unsaved drafts first. */
-  openPage: (page: PageId, part?: Part) => void;
+  /** Both ask about unsaved drafts first. `item`: the waiting entry it is about. */
+  openPage: (page: PageId, part?: Part, item?: string) => void;
   openEntry: (entry: EntryId) => void;
   /** What the page now shown was opened for; another object each time it is opened. */
-  part?: { id: Part };
+  part?: { id: Part; item?: string };
 }
 /** What acknowledging the first-use text starts, in the App only. */
 export const SYNCS_ITSELF =

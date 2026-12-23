@@ -4,6 +4,7 @@ import {
   ServiceError,
   useNames,
   visible,
+  type CodeChange,
   type ConfirmationRequest,
   type HeldEntry,
   type Stopped,
@@ -22,6 +23,8 @@ export interface FileChange {
   diff?: string;
   unavailable?: Unavailable;
 }
+/** `defer`: it goes on waiting; `revoke`: this version is not wanted. */
+export type Decision = "accept" | "defer" | "revoke";
 export type Unavailable = "encrypted" | "binary" | "too_large";
 export interface Held extends HeldEntry {
   key: { target: string; slot: Slot; id: string };
@@ -86,6 +89,8 @@ export interface HeldList {
   pins: Pin[];
   records: ApplyRecord[];
   conflicts?: Conflict[];
+  /** What one change of library code stopped, to be decided at once. */
+  code_changes?: CodeChange[];
 }
 export type RepairAction =
   "review_main" | "resume_import" | "abandon" | "normalize_paths";
@@ -107,7 +112,9 @@ export interface RunReport {
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
-    held?: unknown[];
+    held?: { key: Held["key"] }[];
+    /** `null`: could not be worked out this time. */
+    code_changes?: CodeChange[] | null;
     /** Agents that were not written although there is something new for them. */
     stopped?: (Stopped & { target: string })[];
     /** Folders a landing left with something still in them. */

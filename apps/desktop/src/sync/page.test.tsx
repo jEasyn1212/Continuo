@@ -791,6 +791,156 @@ test("A landing that left is removed from the agent only, and a folder with othe
   expect(panel()).toContain("文件夹整个留在本机，没有移除");
 });
 
+const CODE_ROWS = [
+  ["claude-code", "mcp", "crane"],
+  ["codex", "mcp", "crane"],
+  ["claude-code", "skill", "fold"],
+].map(([target, slot, id], n): Held => ({
+  ...HELD,
+  item: `${target}:${slot}:${id}`,
+  key: { target, slot: slot as "mcp" | "skill", id },
+  version: `v${n}`,
+  changes:
+    slot === "skill"
+      ? [{ path: "scripts/run.sh", change: "modify", diff: "+echo new" }]
+      : [],
+}));
+const CODE_CHANGE = {
+  items: CODE_ROWS.map(({ item, version }) => ({ item, version })),
+  connections: ["crane"],
+  skills: ["fold"],
+  targets: ["claude-code", "codex"],
+  files: {
+    total: 60,
+    paths: Array.from({ length: 50 }, (_, n) => `library/code/${n}.sh`),
+  },
+};
+const codeChange = () => {
+  answers["sync.held"] = lists({
+    held: [HELD, ...CODE_ROWS],
+    code_changes: [CODE_CHANGE],
+  });
+  answers["sync.status"] = status({
+    held: [HELD, ...CODE_ROWS].map((h) => h.item),
+  });
+};
+const codeCard = () =>
+  within(screen.getByRole("article", { name: "同一处代码变化" }));
+
+test("What one change of code stopped is one card and one answer", async () => {
+  codeChange();
+  answers["sync.decide"] = new Ask({
+    items: CODE_CHANGE.items,
+    applied: CODE_ROWS.map((h) => h.key),
+    with: [],
+  });
+  await open();
+  // Two decisions, not the four rows behind them.
+  screen.getByRole("tab", { name: "等你处理 (2)" });
+  await tab(/^等你处理/);
+  expect(panel()).toContain("要决定 2 次，共 4 项");
+  expect(screen.getAllByRole("article")).toHaveLength(2);
+  const card = codeCard();
+  const said = screen.getByRole("article", {
+    name: "同一处代码变化",
+  }).textContent;
+  expect(said).toContain("变了 60 个文件");
+  expect(said).toContain("还有 54 个");
+  expect(said).toContain("这里只列前 50 个");
+  expect(said).toMatch(/会用到的连接crane/);
+  expect(said).toMatch(/会用到的技能fold/);
+  expect(said).toContain("在这 2 个落点上");
+  expect(said).toContain("+echo new");
+  await click("看过了，全部接受", card);
+  await click("去确认");
+  expect(made("sync.decide")).toHaveLength(1);
+  expect(confirmed("sync.decide")).toHaveLength(1);
+  expect(made("sync.decide")[0].params).toEqual({
+    items: CODE_CHANGE.items,
+    decision: "accept",
+  });
+});
+
+test("What was applied for one change is one row for each entry", async () => {
+  answers["sync.held"] = lists({
+    records: [
+      {
+        id: "r1",
+        at: 1_797_000_000,
+        kind: "confirmed",
+        entries: CODE_ROWS.map((h) => h.item),
+        changes: [],
+        undo: null,
+      },
+    ],
+  });
+  await open();
+  await tab(/^记录/);
+  const [card] = screen.getAllByRole("article");
+  const rows = within(card).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  expect(rows[0].textContent).toMatch(/crane.*Claude Code.*codex/i);
+  expect(rows[1].textContent).toMatch(/fold.*Claude Code/i);
+});
+
+test.each([
+  ["都不要", "revoke"],
+  ["先不决定", "defer"],
+])("The whole change can also be answered with %s", async (name, decision) => {
+  codeChange();
+  answers["sync.decide"] = { items: CODE_CHANGE.items, decision };
+  await open();
+  await tab(/^等你处理/);
+  await click(name, codeCard());
+  expect(made("sync.decide")[0].params).toEqual({
+    items: CODE_CHANGE.items,
+    decision,
+  });
+});
+
+test("Some of it is ticked apart, and what that leaves on the old code is said", async () => {
+  codeChange();
+  answers["sync.decide"] = new Ask({ applied: [CODE_ROWS[0].key] });
+  await open();
+  await tab(/^等你处理/);
+  await click("分开处理…", codeCard());
+  const accept = (n: number) =>
+    codeCard().getByRole<HTMLButtonElement>("button", {
+      name: `接受选中的 ${n} 项`,
+    });
+  expect(accept(0).disabled).toBe(true);
+  const tick = (name: RegExp) =>
+    act(async () =>
+      fireEvent.click(codeCard().getByRole("checkbox", { name })),
+    );
+  // A connection as a whole, then one of its places taken out again.
+  await tick(/crane/);
+  expect(accept(2).disabled).toBe(false);
+  await act(async () =>
+    fireEvent.click(codeCard().getAllByRole("checkbox")[2]),
+  );
+  expect(panel()).toContain("其余的还在用旧代码");
+  expect(panel()).toContain("新代码才会在连接里生效");
+  await click("接受选中的 1 项", codeCard());
+  expect(made("sync.decide")[0].params).toEqual({
+    items: [CODE_CHANGE.items[0]],
+    decision: "accept",
+  });
+});
+
+test("A change that got a new version meanwhile is read again before it is answered", async () => {
+  codeChange();
+  answers["sync.decide"] = new No("invalid_params", {
+    items: [CODE_CHANGE.items[0].item],
+  });
+  await open();
+  await tab(/^等你处理/);
+  const read = made("sync.held").length;
+  await click("看过了，全部接受", codeCard());
+  expect(made("sync.held").length).toBeGreaterThan(read);
+  expect(made("sync.decide")).toHaveLength(1);
+});
+
 const side = (path: string, text: string) => ({
   deleted: false,
   files: [{ path, text }],

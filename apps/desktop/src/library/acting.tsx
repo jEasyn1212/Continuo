@@ -213,7 +213,16 @@ export function Receipt({
               还没写进 {landings(held.map((h) => h.target))}
               ，在那之前 agent 读到的是旧内容。
             </span>
-            <button type="button" onClick={() => openPage("sync")}>
+            <button
+              type="button"
+              onClick={() =>
+                openPage(
+                  "sync",
+                  "waiting",
+                  `${held[0].target}:${held[0].slot}:${held[0].id}`,
+                )
+              }
+            >
               去同步页确认
             </button>
           </li>
@@ -229,7 +238,7 @@ export function Receipt({
             <span className="tag warn">之前的改动</span>
             <span>还有 {earlier} 项在等你确认，和这次保存无关。</span>
             {!held.length && (
-              <button type="button" onClick={() => openPage("sync")}>
+              <button type="button" onClick={() => openPage("sync", "waiting")}>
                 去同步页确认
               </button>
             )}

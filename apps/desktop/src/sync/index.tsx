@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   call,
+  decisions,
   desktopAvailable,
   ErrorNotice,
   lastCheck,
@@ -70,7 +71,9 @@ export function SyncPage() {
 
   const waiting = status
     ? status.conflicts.length +
-      (held.data?.held.length ?? status.held.length) +
+      (held.data
+        ? decisions(held.data.held, held.data.code_changes)
+        : status.held.length) +
       (status.summary ? 1 : 0)
     : 0;
   const keys =
