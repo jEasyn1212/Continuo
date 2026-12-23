@@ -645,7 +645,7 @@ pub fn named_first<'a>(
 /// A repository path holding code (anything an indirect loader could execute): everything but
 /// Markdown and the library's own TOML records outside packages. Those count as well for a
 /// connection that may run anything ([`runs_anything`]).
-fn code_path(path: &str) -> bool {
+pub(super) fn code_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".md") || lower.ends_with(".markdown") {
         return false;

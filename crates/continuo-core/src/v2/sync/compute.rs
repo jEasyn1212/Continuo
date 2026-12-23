@@ -27,7 +27,7 @@ use crate::{
             paths::physical_path,
             sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
             EntryKind, FieldRule, FileChange, FileOp, Instance, LocalPaths, NodeState, Ownership,
-            PathScope, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
+            PathScope, ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall,
         },
         drift::{left, Drift, Status as DriftStatus},
         effective::{
@@ -67,7 +67,7 @@ impl Versioned {
         digest_json(&(self.item.version()?, bound))
     }
 
-    fn reads(&self, worktree: &Path, home: &Path) -> Option<Reads> {
+    pub fn reads(&self, worktree: &Path, home: &Path) -> Option<Reads> {
         match &self.item {
             Item::Mcp(m) => readers::reads(m, worktree, home),
             _ => None,
@@ -373,7 +373,7 @@ pub(crate) fn fresh_effects(
 }
 
 /// What the landings of `l` hold, entry by entry.
-fn approved(l: &Ledger) -> Entries {
+pub(super) fn approved(l: &Ledger) -> Entries {
     let mut out = Entries::new();
     for (tid, landing) in &l.landings {
         for ((slot, id), item) in effective::items(&landing.target) {
@@ -526,6 +526,29 @@ fn loaded_code(
         (Some(reads), Some(d)) => code_between(staging, &reads, &a.commit, &d.commit),
         _ => Ok(Vec::new()),
     }
+}
+
+/// Whether `d` is `a` but for the code in it: a connection as it was, whatever it runs, or a
+/// skill whose other files are the same. So are those of the skills a connection starts in.
+fn only_code(a: Option<&Versioned>, d: Option<&Versioned>) -> bool {
+    let words = |s: &ResolvedSkill| {
+        let mut s = s.clone();
+        s.source = PathBuf::new();
+        s.sha256.clear();
+        s.files
+            .retain(|f| !readers::code_path(&format!("{}/{}", s.root, f.path)));
+        s
+    };
+    let (Some(a), Some(d)) = (a, d) else {
+        return false;
+    };
+    let bound = |v: &Versioned| -> Vec<_> { v.bound.iter().map(|b| words(&b.skill)).collect() };
+    bound(a) == bound(d)
+        && match (&a.item, &d.item) {
+            (Item::Mcp(a), Item::Mcp(d)) => a == d,
+            (Item::Skill(a), Item::Skill(d)) => words(a) == words(d),
+            _ => false,
+        }
 }
 
 /// Effects of the landings going from those of `now` to those of `then` outside a round
@@ -2144,10 +2167,20 @@ impl Engine<'_> {
                     // The ledger keeps them, and `sync.held` shows them.
                     let mut effects = content.get(k).cloned().unwrap_or_default();
                     confidential.screen(&mut effects);
+                    let reasons = tiers.reasons(k);
+                    let judged = |r: &Reason| {
+                        matches!(
+                            r,
+                            Reason::Effect { .. } | Reason::Off | Reason::Summary | Reason::Pinned
+                        )
+                    };
                     held_list.push(Held {
                         key: k.clone(),
                         class: tiers.class(k),
-                        reasons: tiers.reasons(k),
+                        only_code: matches!(tiers.class(k), Class::Confirm | Class::Ask)
+                            && reasons.iter().all(judged)
+                            && only_code(approved.get(k), desired.get(k)),
+                        reasons,
                         base: previous.map_or_else(|| va.clone(), |h| h.base.clone()),
                         candidate: vd.clone(),
                         commits,
@@ -2272,6 +2305,9 @@ impl Engine<'_> {
             let ids: Vec<&str> = ids.iter().map(|(_, id)| id.as_str()).collect();
             summary.push(format!("落点 {t} 里文字的先后改成：{}", ids.join("、")));
         }
+        // Several that were chosen: one line for an entry, however many landings have it.
+        let several = matches!(request, Request::Decide { keys } if keys.len() > 1);
+        let mut said: Vec<(&str, &EntryKey, Vec<&str>, [Vec<String>; 2])> = Vec::new();
         for c in &moved {
             let state = match (&c.from, &c.to) {
                 (None, Some(_)) => "新装",
@@ -2283,19 +2319,36 @@ impl Engine<'_> {
                 }
                 _ => "更新",
             };
-            summary.push(format!("{state}{}", c.key.words()));
             fn mcp(item: Option<&Item>) -> Option<&crate::v2::contract::ResolvedMcp> {
                 match item {
                     Some(Item::Mcp(m)) => Some(m),
                     _ => None,
                 }
             }
+            let [mut lines, mut more] = [Vec::new(), Vec::new()];
             crate::v2::secrets::grants::describe(
-                &mut summary,
-                &mut details,
+                &mut lines,
+                &mut more,
                 mcp(c.from.as_ref()),
                 mcp(c.to.as_ref()),
             );
+            let about = [lines, more];
+            let same = said.iter_mut().find(|(how, key, _, what)| {
+                let entry = (*how, key.slot, &key.id, what);
+                several && entry == (state, c.key.slot, &c.key.id, &about)
+            });
+            match same {
+                Some((_, _, targets, _)) => targets.push(&c.key.target),
+                None => said.push((state, &c.key, vec![&c.key.target], about)),
+            }
+        }
+        for (state, key, targets, [lines, more]) in said {
+            summary.push(match several {
+                true => format!("{state}{}", key.words_at(&targets)),
+                false => format!("{state}{}", key.words()),
+            });
+            summary.extend(lines);
+            details.extend(more);
         }
         for path in &next
             .records

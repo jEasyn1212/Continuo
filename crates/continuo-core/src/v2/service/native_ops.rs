@@ -212,17 +212,24 @@ fn never_written(ledger: &Ledger, receipts: &[Receipt], target: &str) -> bool {
 /// C4 keeps every entry of this target that waits for a decision, or that this machine undid;
 /// writing the target here would overwrite them. The first write of a target is let through:
 /// `local.apply` confirms the whole target as a layout change, with every effect it has.
-fn refuse_waiting(ledger: &Ledger, writer: &Writer, target: &str) -> Result<()> {
+fn refuse_waiting(ctx: &Ctx, ledger: &Ledger, target: &str) -> Result<()> {
     let waiting = ledger.waiting(Some(target));
-    if waiting.is_empty() || never_written(ledger, &writer.receipts()?, target) {
+    if waiting.is_empty() || never_written(ledger, &writer(ctx).receipts()?, target) {
         return Ok(());
     }
+    // Only a hint: when it cannot be worked out now, deciding one by one works as well.
+    let changes = effective_ops::code_changes_of(ctx, ledger, target).unwrap_or_default();
+    let next = match changes.is_empty() {
+        true => "list them with sync.held and accept or revoke each with sync.decide",
+        false => {
+            "one change of library code stopped what `code_changes` lists, here and in other \
+             targets: accept or revoke all of it at once with sync.decide and those `items`. \
+             Decide the rest one by one (sync.held, sync.decide)"
+        }
+    };
     Err(Code::Blocked
         .err("changes for this target wait for a decision on this machine; nothing is written")
-        .details(json!({
-            "items": waiting,
-            "next": "list them with sync.held and accept or revoke each with sync.decide",
-        })))
+        .details(json!({ "items": waiting, "code_changes": changes, "next": next })))
 }
 
 /// The same for a place other landings read too: while one of them still waits for a decision
@@ -832,7 +839,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
     if !held_back {
-        refuse_waiting(&ledger, &writer(ctx), &resolved.target.id)?;
+        refuse_waiting(ctx, &ledger, &resolved.target.id)?;
     }
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),

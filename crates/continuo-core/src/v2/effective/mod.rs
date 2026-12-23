@@ -288,6 +288,10 @@ pub struct Held {
     /// Effects that hold it (details redacted when shown).
     #[serde(default)]
     pub effects: Effects,
+    /// Nothing but library code is another one: what one change of it stopped can be decided
+    /// at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_code: bool,
 }
 
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,

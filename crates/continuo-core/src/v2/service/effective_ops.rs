@@ -29,7 +29,7 @@ use crate::{
         effects::{AutoApply, EntryKey, Slot},
         git::publish::Staging,
         layout::single::Selection,
-        sync::{self, Absent, Engine, Hooks},
+        sync::{self, Absent, Engine, Hooks, OneChange, With},
         takeover::store::{load_state, TakeoverState},
         writer::{SwitchReceipt, Writer},
     },
@@ -268,8 +268,114 @@ fn reported(
         row["item"] = json!(h.key.to_string());
         row["new"] = json!(!same);
     }
-    out["left"] = json!(leaving::summary(env, &ledger(env)?)?);
+    let now = ledger(env)?;
+    out["left"] = json!(leaving::summary(env, &now)?);
+    // What was applied stays applied: without an answer the list is asked for again.
+    let changes = with_engine(env, lock, |e| code_changes(e, &now, None));
+    out["code_changes"] = json!(changes.ok());
     Ok(out)
+}
+
+/// How many files a list names; `total` counts all.
+const FILES_NAMED: usize = 50;
+
+/// What one change of library code stopped, as one question: `items` is what `sync.decide`
+/// takes, all of them or some. `with` is [`Engine::accepted_with`], when it is known already.
+fn code_changes(e: &Engine<'_>, ledger: &Ledger, with: Option<&With>) -> Result<Vec<Value>> {
+    if ledger.held.iter().filter(|h| h.only_code).count() < 2 {
+        return Ok(Vec::new());
+    }
+    let with = match with {
+        Some(with) => with,
+        None => &e.accepted_with(ledger)?,
+    };
+    e.one_change(ledger, with)?
+        .iter()
+        .map(|change| {
+            let items = change
+                .entries
+                .keys()
+                .map(|k| Ok(json!({"item": k.to_string(), "version": version(ledger, &with[k])?})))
+                .collect::<Result<Vec<_>>>()?;
+            let named = Named::new(change.entries.keys());
+            let files = change.files(change.entries.keys());
+            Ok(json!({
+                "items": items,
+                "connections": named.connections,
+                "skills": named.skills,
+                "targets": named.targets,
+                "files": {
+                    "total": files.len(),
+                    "paths": files.iter().take(FILES_NAMED).collect::<Vec<_>>(),
+                },
+            }))
+        })
+        .collect()
+}
+
+/// The same for a caller without the engine, as far as `target` waits for it.
+pub(super) fn code_changes_of(ctx: &Ctx, ledger: &Ledger, target: &str) -> Result<Vec<Value>> {
+    let mut changes = locked(ctx, |lock| {
+        with_engine(ctx.env, lock, |e| code_changes(e, ledger, None))
+    })?;
+    changes.retain(|c| {
+        let targets = c["targets"].as_array();
+        targets.is_some_and(|all| all.iter().any(|t| t == target))
+    });
+    Ok(changes)
+}
+
+/// What a set of entries is, for one sentence about all of them.
+struct Named<'k> {
+    connections: BTreeSet<&'k str>,
+    skills: BTreeSet<&'k str>,
+    targets: BTreeSet<&'k str>,
+}
+
+impl<'k> Named<'k> {
+    fn new(keys: impl IntoIterator<Item = &'k EntryKey>) -> Self {
+        let mut out = Self {
+            connections: BTreeSet::new(),
+            skills: BTreeSet::new(),
+            targets: BTreeSet::new(),
+        };
+        for key in keys {
+            let ids = match key.slot {
+                Slot::Skill => &mut out.skills,
+                _ => &mut out.connections,
+            };
+            ids.insert(&key.id);
+            out.targets.insert(&key.target);
+        }
+        out
+    }
+
+    /// `连接 3 个、落点 7 个`
+    fn count(&self) -> String {
+        let all = [
+            ("连接", &self.connections),
+            ("技能", &self.skills),
+            ("落点", &self.targets),
+        ];
+        let some = all.into_iter().filter(|(_, ids)| !ids.is_empty());
+        some.map(|(what, ids)| format!("{what} {} 个", ids.len()))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+/// One line for each entry, with the landings it is in.
+fn by_entry(keys: &BTreeSet<EntryKey>) -> Vec<String> {
+    let mut all: BTreeMap<(Slot, &str), (&EntryKey, Vec<&str>)> = BTreeMap::new();
+    for key in keys {
+        let (_, targets) = all
+            .entry((key.slot, &key.id))
+            .or_insert_with(|| (key, Vec::new()));
+        targets.push(&key.target);
+    }
+    all.values()
+        .map(|(key, targets)| key.words_at(targets).trim_start().to_owned())
+        .collect()
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
@@ -384,6 +490,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             };
             Ok(json!({
                 "held": held,
+                "code_changes": code_changes(e, &ledger, Some(&accepted))?,
                 "conflicts": conflicts,
                 "pins": e.pins()?.iter().map(|p| json!({
                     "item": p.key.to_string(),
@@ -412,20 +519,72 @@ pub(super) fn current_stop<'a>(
     Ok(current.then_some(stop))
 }
 
-enum Decision {
-    Accept(EntryKey, sync::Prepared),
-    Revoke(EntryKey),
-    Defer(EntryKey),
+enum Verdict {
+    Accept(sync::Prepared),
+    Revoke,
+    Defer,
 }
 
-/// Service form of an engine plan: the engine's binding, effects and summary.
-fn prepared(p: sync::Prepared, wrap: impl FnOnce(sync::Prepared) -> Decision) -> Prepared {
-    Prepared {
-        binding: p.confirmation_binding().clone(),
-        effects: p.effects.clone(),
-        summary: p.summary.clone(),
-        details: p.details.clone(),
-        state: Box::new(wrap(p)),
+struct Decision {
+    /// What was named, and whether as `items`.
+    keys: BTreeSet<EntryKey>,
+    several: bool,
+    verdict: Verdict,
+}
+
+/// What `sync.decide` is about: `item`, or `items` with a `version` each.
+fn asked(params: &Value) -> Result<(BTreeMap<EntryKey, Option<&str>>, bool)> {
+    let Some(rows) = params["items"].as_array() else {
+        let key = entry_key(text(params, "item").unwrap_or_default())?;
+        return Ok((BTreeMap::from([(key, text(params, "version"))]), false));
+    };
+    let mut keys = BTreeMap::new();
+    for row in rows {
+        let key = entry_key(text(row, "item").unwrap_or_default())?;
+        if keys.insert(key, text(row, "version")).is_some() {
+            return Err(Code::InvalidParams.err("items names an entry twice"));
+        }
+    }
+    if keys.is_empty() || params.get("item").is_some() || params.get("version").is_some() {
+        return Err(Code::InvalidParams
+            .err("give either one item with its version, or items with a version in each"));
+    }
+    Ok((keys, true))
+}
+
+/// Several entries are one question only when one change of library code is all they wait for.
+fn check_one_change(
+    e: &Engine<'_>,
+    ledger: &Ledger,
+    with: &With,
+    keys: &BTreeSet<EntryKey>,
+) -> Result<OneChange> {
+    let gone: Vec<String> = keys
+        .iter()
+        .filter(|k| ledger.held(k).is_none())
+        .map(EntryKey::to_string)
+        .collect();
+    if !gone.is_empty() {
+        return Err(Code::NotFound
+            .err("these entries are not frozen; list them again")
+            .details(json!({ "items": gone })));
+    }
+    let most = |c: &OneChange| keys.iter().filter(|k| c.entries.contains_key(k)).count();
+    let change = e.one_change(ledger, with)?.into_iter().max_by_key(most);
+    let outside = |k: &&EntryKey| change.as_ref().is_none_or(|c| !c.entries.contains_key(*k));
+    let others: Vec<String> = keys
+        .iter()
+        .filter(outside)
+        .map(EntryKey::to_string)
+        .collect();
+    match change {
+        Some(change) if others.is_empty() => Ok(change),
+        _ => Err(Code::InvalidParams
+            .err("only entries that wait for nothing but the same change of library code can be decided at once")
+            .details(json!({
+                "items": others,
+                "next": "decide these one by one with item; what goes together is in code_changes of sync.held",
+            }))),
     }
 }
 
@@ -440,62 +599,120 @@ fn check_plan(params: &Value, binding: &ConfirmationBinding) -> Result<()> {
 }
 
 pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let item = text(params, "item").unwrap_or_default();
-    let key = entry_key(item)?;
+    let (asked, several) = asked(params)?;
+    let keys: BTreeSet<EntryKey> = asked.keys().cloned().collect();
     let decision = text(params, "decision").unwrap_or_default();
     let out = locked(ctx, |lock| {
         let ledger = ledger(ctx.env)?;
         with_engine(ctx.env, lock, |e| {
-            let accepted = e.accepted_with(&ledger)?.remove(&key);
+            let with = e.accepted_with(&ledger)?;
             // What the person looked at, before anyone is asked: the candidate may have been
             // replaced since, and the question would then be about something they never saw.
-            if let Some(seen) = text(params, "version") {
-                let now = accepted.as_ref().map(|all| version(&ledger, all));
-                if now.transpose()?.as_deref() != Some(seen) {
+            for (key, seen) in &asked {
+                let Some(seen) = seen else {
+                    continue;
+                };
+                let now = with.get(key).map(|all| version(&ledger, all));
+                if now.transpose()?.as_deref() != Some(*seen) {
                     return Err(Code::PlanChanged
-                        .err("this frozen change is not the one that was listed; list it again"));
+                        .err("this frozen change is not the one that was listed; list it again")
+                        .details(json!({ "item": key.to_string() })));
                 }
             }
+            // The same for one of them, so that a person may pick any part of a change.
+            let change = match several && keys.len() > 1 {
+                true => Some(check_one_change(e, &ledger, &with, &keys)?),
+                false => None,
+            };
+            let named = |first: &str| -> Vec<String> {
+                let Some(change) = &change else {
+                    return Vec::new();
+                };
+                let files = change.files(&keys);
+                vec![
+                    format!(
+                        "{first}：{}，共 {} 项",
+                        Named::new(&keys).count(),
+                        keys.len()
+                    ),
+                    format!("变了 {} 个文件：{}", files.len(), files.join("、")),
+                ]
+            };
             match decision {
                 "accept" => {
-                    let plan = e.prepare_decide(std::slice::from_ref(&key))?;
-                    let mut out = prepared(plan, |p| Decision::Accept(key.clone(), p));
-                    let accepted = accepted.unwrap_or_default();
-                    out.summary
-                        .extend(accepted_files(ctx, e, &ledger, &accepted)?);
-                    Ok(out)
+                    let plan = e.prepare_decide(&keys.iter().cloned().collect::<Vec<_>>())?;
+                    let mut summary = named("一次接受同一处代码改动");
+                    summary.extend(plan.summary.iter().cloned());
+                    if change.is_none() {
+                        let accepted: BTreeSet<EntryKey> = keys
+                            .iter()
+                            .filter_map(|k| with.get(k))
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        summary.extend(accepted_files(ctx, e, &ledger, &accepted)?);
+                    }
+                    Ok(Prepared {
+                        binding: plan.confirmation_binding().clone(),
+                        effects: plan.effects.clone(),
+                        summary,
+                        details: plan.details.clone(),
+                        state: Box::new(Decision {
+                            keys: keys.clone(),
+                            several,
+                            verdict: Verdict::Accept(plan),
+                        }),
+                    })
                 }
                 "revoke" | "defer" => {
-                    let held = e
-                        .held()?
-                        .into_iter()
-                        .find(|h| h.key == key)
+                    let held = keys
+                        .iter()
+                        .map(|k| ledger.held(k))
+                        .collect::<Option<Vec<_>>>()
                         .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
-                    // Bound to the candidate shown: a newer arrival makes the decision stale.
+                    // Bound to the candidates shown: a newer arrival makes the decision stale.
+                    let candidates: Vec<_> = held.iter().map(|h| &h.candidate).collect();
+                    let states: Vec<_> = held
+                        .iter()
+                        .map(|h| (&h.base, &h.candidate, &h.commits))
+                        .collect();
                     let binding = ConfirmationBinding::new(
                         "sync.decide",
-                        vec![key.to_string()],
-                        digest_json(&(&held.base, &held.candidate, &held.commits))?,
+                        keys.iter().map(EntryKey::to_string).collect(),
+                        digest_json(&states)?,
                         decision,
-                        digest_json(&(decision, &held.candidate))?,
+                        digest_json(&(decision, &candidates))?,
                     );
-                    let summary = vec![if decision == "revoke" {
-                        format!(
-                            "不要这次改动，{}保持现在的版本，这份改动以后不再问",
-                            key.words()
-                        )
-                    } else {
-                        format!("{}先不决定，继续用现在的版本", key.words())
-                    }];
+                    let revoke = decision == "revoke";
+                    let mut summary = match revoke {
+                        true => {
+                            named("不要同一处代码改动，这些都保持现在的版本，这份改动以后不再问")
+                        }
+                        false => named("同一处代码改动先不决定，继续用现在的版本"),
+                    };
+                    if change.is_some() {
+                        summary.extend(by_entry(&keys));
+                    } else if let Some(key) = keys.first() {
+                        summary.push(match revoke {
+                            true => format!(
+                                "不要这次改动，{}保持现在的版本，这份改动以后不再问",
+                                key.words()
+                            ),
+                            false => format!("{}先不决定，继续用现在的版本", key.words()),
+                        });
+                    }
                     Ok(Prepared {
                         binding,
                         effects: Effects::none(),
                         summary,
                         details: Vec::new(),
-                        state: Box::new(if decision == "revoke" {
-                            Decision::Revoke(key.clone())
-                        } else {
-                            Decision::Defer(key.clone())
+                        state: Box::new(Decision {
+                            keys: keys.clone(),
+                            several,
+                            verdict: match revoke {
+                                true => Verdict::Revoke,
+                                false => Verdict::Defer,
+                            },
                         }),
                     })
                 }
@@ -533,20 +750,32 @@ pub(super) fn decide_commit(
     prepared: Prepared,
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
-    let decision: Decision = downcast(prepared)?;
-    with_engine(ctx.env, &tx.lock, |e| match decision {
-        Decision::Accept(key, p) => {
+    let Decision {
+        keys,
+        several,
+        verdict,
+    } = downcast(prepared)?;
+    let mut out = with_engine(ctx.env, &tx.lock, |e| match verdict {
+        Verdict::Accept(p) => {
             let report = e.commit(p, confirmation.as_ref())?;
             let mut out = serde_json::to_value(&report)?;
-            out["with"] = json!(besides(&key, &report.applied));
+            let besides = report.applied.iter().filter(|k| !keys.contains(k));
+            out["with"] = json!(besides.map(EntryKey::to_string).collect::<Vec<_>>());
             Ok(out)
         }
-        Decision::Revoke(key) => {
-            e.revoke(&key)?;
-            Ok(json!({"item": key.to_string(), "decision": "revoke"}))
+        Verdict::Revoke => {
+            e.revoke(&keys)?;
+            Ok(json!({"decision": "revoke"}))
         }
-        Decision::Defer(key) => Ok(json!({"item": key.to_string(), "decision": "defer"})),
-    })
+        Verdict::Defer => Ok(json!({"decision": "defer"})),
+    })?;
+    let mut items = keys.iter().map(EntryKey::to_string);
+    if several {
+        out["items"] = items.collect();
+    } else if out.get("decision").is_some() {
+        out["item"] = json!(items.next());
+    }
+    Ok(out)
 }
 
 struct Undo(sync::Prepared);

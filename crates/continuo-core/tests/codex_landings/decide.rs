@@ -227,9 +227,9 @@ fn a_landing_that_keeps_something_else_there_stops_it() {
 }
 
 /// Approves, after something else happened on this machine.
-struct Meanwhile {
-    home: PathBuf,
-    then: fn(&Lab),
+pub(super) struct Meanwhile {
+    pub home: PathBuf,
+    pub then: fn(&Lab),
 }
 
 impl LocalConfirmer for Meanwhile {

@@ -1,7 +1,7 @@
 //! A write that fails after some of its files are in place puts them back before it answers, so
 //! no agent reads half of two versions until the next call (§12.16).
 use super::{
-    decide::{decide, fold, round, waiting, LEDGER},
+    decide::{decide, fold, round, waiting, Decided, LEDGER},
     install::{folded, install},
     *,
 };
@@ -17,7 +17,7 @@ const TRIO: [&str; 3] = ["codex", "codex/work", "codex/personal"];
 const TARGET: &str = "claude-desk";
 
 /// Everything the agents read and what this machine has on record, with permissions.
-fn tree(lab: &Lab) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+pub(super) fn tree(lab: &Lab) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     fn walk(path: &Path, out: &mut BTreeMap<PathBuf, (u32, Vec<u8>)>) {
         let meta = fs::symlink_metadata(path).unwrap();
         let content = if meta.is_symlink() {
@@ -52,7 +52,7 @@ fn tree(lab: &Lab) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
 
 /// Runs `call` while nothing can be written in `dir`, which it reaches after other files: it
 /// fails, and everything is as it was by the time it answers.
-fn stopped(lab: &Lab, dir: &str, call: impl FnOnce() -> Value) -> Value {
+pub(super) fn stopped(lab: &Lab, dir: &str, call: impl FnOnce() -> Value) -> Value {
     let dir = lab.home.join(dir);
     let was = tree(lab);
     let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
@@ -71,7 +71,7 @@ fn stopped(lab: &Lab, dir: &str, call: impl FnOnce() -> Value) -> Value {
     error
 }
 
-fn refused(out: (Result<Value, Error>, Vec<ConfirmationRequest>)) -> Value {
+pub(super) fn refused(out: Decided) -> Value {
     serde_json::to_value(out.0.unwrap_err()).unwrap()
 }
 

@@ -54,6 +54,7 @@ continuo unpin --item TARGET:SLOT:ID
 continuo acknowledge [--kind notices|summary|disclosure]
 continuo held
 continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]
+continuo decide --item ITEM --item ITEM ... --decision ...   (what one change of library code stopped)
 continuo undo --record ID [--revert-repository]
 continuo describe | version
 continuo call METHOD [--input FILE|-]
@@ -374,10 +375,10 @@ pub fn parse(args: &[String]) -> Result<Command> {
         }
         "held" => ("sync.held", flags(rest, none, &[])?),
         "decide" => {
-            let parsed = flags(
+            let mut parsed = flags(
                 rest,
                 &[
-                    ("--item", "item", false),
+                    ("--item", "item", true),
                     ("--decision", "decision", false),
                     ("--version", "version", false),
                     ("--plan", "plan", false),
@@ -385,6 +386,19 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[],
             )?;
             require(&parsed.0, &["item", "decision"])?;
+            let Some(Value::Array(mut items)) = parsed.0.remove("item") else {
+                return Err(usage("name what to decide with --item"));
+            };
+            if items.len() == 1 {
+                parsed.0.insert("item".into(), items.remove(0));
+            } else if parsed.0.contains_key("version") {
+                return Err(usage(
+                    "--version goes with one --item; use --plan for several",
+                ));
+            } else {
+                let items = items.into_iter().map(|item| json!({ "item": item }));
+                parsed.0.insert("items".into(), items.collect());
+            }
             ("sync.decide", parsed)
         }
         "undo" => {
@@ -659,6 +673,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(d.params["version"], "abc");
+        let two = "decide --item a:mcp:fold --item b:mcp:fold --decision accept --plan abc";
+        assert_eq!(
+            parse(&args(two)).unwrap().params,
+            json!({"items": [{"item": "a:mcp:fold"}, {"item": "b:mcp:fold"}], "decision": "accept", "plan": "abc"})
+        );
+        assert!(parse(&args(&format!("{two} --version abc"))).is_err());
         assert_eq!(
             parse(&args("undo --record r1")).unwrap().params["record"],
             "r1"

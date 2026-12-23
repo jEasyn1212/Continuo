@@ -29,6 +29,7 @@ mod native;
 mod order;
 pub mod readers;
 mod together;
+pub use together::{OneChange, With};
 
 pub(crate) use compute::{between, code_asks_again, fresh_effects, item_effects};
 pub(crate) use native::{graded, joined, standing};
@@ -497,23 +498,25 @@ impl Engine<'_> {
         self.execute(again)
     }
 
-    /// Keep the approved version and do not offer this candidate again (`sync.decide`
+    /// Keep the approved versions and do not offer these candidates again (`sync.decide`
     /// revoke). A later, different candidate asks first.
-    pub fn revoke(&self, key: &EntryKey) -> Result<()> {
+    pub fn revoke(&self, keys: &BTreeSet<EntryKey>) -> Result<()> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
-        let held = l
-            .held(key)
-            .cloned()
-            .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
-        l.held.retain(|h| &h.key != key);
-        l.pins.retain(|p| &p.key != key);
-        l.pins.push(Pin {
-            key: key.clone(),
-            undone: held.candidate,
-            record: String::new(),
-            at: self.now,
-        });
+        for key in keys {
+            let held = l
+                .held(key)
+                .cloned()
+                .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+            l.held.retain(|h| &h.key != key);
+            l.pins.retain(|p| &p.key != key);
+            l.pins.push(Pin {
+                key: key.clone(),
+                undone: held.candidate,
+                record: String::new(),
+                at: self.now,
+            });
+        }
         self.write_ledger(&l, &loaded.node)
     }
 

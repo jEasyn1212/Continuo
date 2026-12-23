@@ -1553,6 +1553,7 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 |---|---|
 | `held[].version` | 这一项现在的摘要，由已批准版本、候选和是否删除算出，提交决定时带回去。接受这一条会连带接受别的条目时（`with`，§12.17），摘要把它们都算在内 |
 | `held[].with` | 接受这一条时一起接受的其他条目，见 §12.17 |
+| `code_changes` | 同一处代码变化挡住了多项时，可以一次决定的那几组，见 §12.17「同一处代码变化一次决定」 |
 | `held[].changes` | `FileChange[]`，从这个落点现在生效的版本到最新候选。从组合里移除时，文件还在库里，但对这个落点是 `remove`。条目自己的文件没变时，列出引起变化的组合、布局或代码文件。历史里已经找不到旧版本时是 `null` |
 | `conflicts` | `[{entry, version, local, remote, keep}]`，`local`、`remote` 是 `{deleted, files: [{path, text?, unavailable?}], sets: [{id, title}]}`，只列两边不同的文件，`text` 是脱敏后的全文，`sets` 是这一边现在还有哪些组合在用它，没有标题时 `title` 就是编号。`keep` 见下面「一边删、一边改」，两边都还有这一条时是 `null`。同一批冲突要一起决定，所以 `version` 都一样。没有冲突，或冲突之后库又变了，就是空数组 |
 | `records[].changes` | `FileChange[]`，这次应用改了什么。只有最新 20 条有，更早的和找不到版本的是 `null` |
@@ -1739,6 +1740,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **连接从知识库目录加载的代码**：间接加载的连接（§12.9 的 M5）运行的是知识库目录里的文件，所以生效清单给它记下批准时的提交号。它的定义没变、要写的文件也没变，但两个提交号之间有代码文件变了，就算这个连接变了：列一条 `executable_content`，写明是哪个连接、从哪个版本到哪个版本、共几个文件、哪些文件（连接里点了名的排在前面，太长会截断，所以先写总数），要机主验证；带密钥的再列一条 `secret_destination`。没有这次确认，记下的提交号不动。
   - 判断在 `sync::content_effects` 里，表里每个会改生效清单的入口都经过它，提交号往回走（回滚、撤回）也一样列。以前只有同步轮次会查：`local.apply` 不提这件事，却把提交号移到最新，之后的轮次就不再问。
   - 回滚退回这种批准时，知识库里的代码不会变。库里现在还是别的代码的话，确认摘要和 `local.rollback_preview` 的 `notes` 会写「知识库里的代码没有变，只退回这台电脑对它的批准记录；下一轮同步会重新问要不要用现在的代码」。
+  - 同步以后，同一处代码变化挡住的条目可以一次决定，见 §12.17。
   - `layout.select` 和等待决定期间的 `local.apply` 不移动提交号；接受别的条目、换别的落点也不会带着它走。
   - 不知道连接具体加载哪个文件，所以知识库里除 Markdown 和条目自己的 TOML 以外的文件都算。用裸名启动的连接（如 `npx`）也属于间接加载，改了任何一个技能脚本都会问到它们，和同步轮次一致。
   - **Markdown 只在有把握时才不算**。下面几种情况，连接可能把 Markdown 当脚本跑，又说不准是哪一个，知识库里的所有文件就都算，改一篇笔记也会问：
@@ -1833,9 +1835,49 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 用例：`v2_library_ops` 的 `codex_landings::decide`（换装法、一个落点要的不一样、确认期间变化、写入失败、脚本和共用文字）、`v2_sealed::a_package_several_landings_link_becomes_a_private_copy_for_all_at_once`（改成加密）。
 
+**同一处代码变化一次决定**（`Engine::one_change`）
+
+改一个技能脚本，会挡住装了这个技能的落点，也会挡住每个落点里可能加载它的连接（用 `npx`、`python3` 启动的都算，§12.16）。三条无关的连接在七个落点上，以前要确认 15 次。现在它们是一个问题，回答一次，验证一次。
+
+`code_changes[]` 每项是一组：
+
+```
+{
+  items: [{item, version}],                 // 直接传给 sync.decide；version 和 held[] 里那一行的相同
+  connections: ["crane"], skills: ["fold"], targets: ["claude-desk", "codex"],
+  files: {total: 62, paths: ["skills/tool/server.py", …]}   // 最多列 50 个，连接里点了名的在前；total 是全部
+}
+```
+
+| 在哪里 | 内容 |
+|---|---|
+| `sync.held` 的 `code_changes` | 现在所有的组，没有就是 `[]` |
+| `sync.run`、`library.*`、`layout.select` 返回的 `apply.code_changes` | 同上，这一轮之后的；算不出来时是 `null`，以 `sync.held` 为准 |
+| `local.plan`、`local.apply` 因为有等待项返回 `blocked` 时的 `details.code_changes` | 涉及这个落点的组。`details.next` 说明用 `sync.decide` 一次处理；`details.items` 照旧是这个落点的全部等待项 |
+
+`sync.decide` 的参数：`item`（可带 `version`）和 `items: [{item, version?}]` 二选一，`decision` 和 `plan` 不变。
+
+- `items` 可以是整组，也可以只挑一部分，但必须都在同一组里。三种决定都能用：`accept` 接受，`revoke` 全部不要，`defer` 先不决定。每次都是一次确认、一个事务，一起成一条应用记录；接受要机主验证。
+- 哪些进组：等待的原因**只有**代码变化。连接的定义和批准时一样；技能除了代码文件，其余文件、装法、说明都一样。还改了定义或文字、被手改过、布局变了、密钥没放行、排法变了、新装、要移除的，都不进组，照旧一条一条决定。一条接受时会带上不在组里的条目（`with`），它也不进组。
+- 按共同变了的文件分组：两处代码分别改、没有任何一项同时受两处影响时，是两组。只剩一项，或者接受其中任何一项本来就带上整组时，不列。
+- 共用同一处的落点还是上面那一套：只挑其中一个落点，另外几个照样一起接受，写在返回的 `with` 里。
+- 确认框先写「一次接受同一处代码改动：连接 3 个、技能 1 个、落点 7 个，共 28 项」，再写「变了 N 个文件：…」，然后每条连接、每个技能一行，后面是它的落点。连接的命令和「会加载哪些变过的代码」各只说一次；带密钥的连接照旧另列一条「密钥会交给变过的代码」。
+- 看确认框期间，其中任何一项变了，整次作废，什么都不写：版本变了是 `confirmation_stale` 或 `plan_changed`，多了别的改动是 `invalid_params`，已经被决定掉是 `not_found`。写到一半失败，全部退回，都继续等。
+- 只接受一部分时，知识库检出目录留在旧提交，因为没接受的还在读旧代码。已经接受的连接要等其余的也有了决定，才真正跑到新代码；技能不受影响。
+
+| 错误 | 什么时候 |
+|---|---|
+| `invalid_params` | `item` 和 `items` 同时给或都没给、`items` 是空的或有重复；有的条目不在同一组里，`details.items` 点名，`details.next` 说明 |
+| `not_found` | 有的条目已经不在等待，`details.items` 点名 |
+| `plan_changed` | 带了 `version` 而这一项变了，`details.item` 点名 |
+
+返回：`accept` 和以前一样是轮次报告，另有 `with`（`items` 以外又带上了哪些）和 `items`；`revoke`、`defer` 是 `{items, decision}`。传 `item` 时返回不变。命令行是 `continuo decide --item A --item B … --decision accept`，多个 `--item` 时不能带 `--version`，用 `--plan`。
+
+旧版本写下的生效清单没有记「只有代码变化」，更新后要先同步一轮，才会出现分组。
+
 **「不要」以后不再问**：等待项的版本以前把知识库的提交号也算进去，所以不要一处代码改动以后，知识库再有任何提交，同一份改动又会冒出来。现在按这条连接会加载的代码算：代码没再变就不问，再变才问。撤回（`sync.undo_apply`）以后也一样；以前撤回过的连接，代码再怎么变都不会再问。
 
-用例：`codex_landings::loads::a_refusal_lasts_until_the_code_is_another`。
+用例：`codex_landings::at_once`（一次接受、全部不要、只挑一部分、带着别的改动的、各种错误、确认期间变化、写入失败、文件很多）、`codex_landings::loads::a_refusal_lasts_until_the_code_is_another`。
 
 **给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
 

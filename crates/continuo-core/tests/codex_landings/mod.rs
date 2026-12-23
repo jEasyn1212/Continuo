@@ -4,6 +4,7 @@
 //! round does.
 use super::*;
 
+mod at_once;
 mod decide;
 mod doors;
 mod halfway;
