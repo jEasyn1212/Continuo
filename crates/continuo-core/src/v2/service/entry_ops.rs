@@ -679,11 +679,18 @@ fn written_effects(
 ) -> Result<Effects> {
     Ok(match kind {
         EntryKind::Note => {
-            let body = |view: &Reviewed<'_>| match view.contains(&format!("notes/{id}.md")) {
-                true => view.note(id).map(|n| Some(n.1)),
-                false => Ok(None),
+            // An index shows the title and the description too.
+            let text = |view: &Reviewed<'_>| -> Result<Option<String>> {
+                if !view.contains(&format!("notes/{id}.md")) {
+                    return Ok(None);
+                }
+                let (head, body, _) = view.note(id)?;
+                let shown = [head.title, head.description, Some(body)];
+                Ok(Some(
+                    shown.into_iter().flatten().collect::<Vec<_>>().join("\n"),
+                ))
             };
-            note_effects(id, body(before)?.as_deref(), body(after)?.as_deref())
+            note_effects(id, text(before)?.as_deref(), text(after)?.as_deref())
         }
         EntryKind::Skill => {
             let old = before.package(id);

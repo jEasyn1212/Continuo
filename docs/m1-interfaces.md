@@ -1101,6 +1101,21 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 解析前去掉 BOM，`\r\n` 和 `\r` 归一成 `\n`。
   - 以 `---` 开头但读不出完整头部的，按权限变更处理（高风险）。
   - 用例：`crlf_and_bom_frontmatter_changes_are_permission_changes`、`unreadable_frontmatter_is_a_permission_change`。
+  - 头部怎么认，见 §12.9.1。
+
+**12.9.1 SKILL.md 头部和文字里的引用怎么认**
+
+只有一处实现：`effects::skill_settings`（单看一份）和 `effects::skill_effects`（和批准过的比）用同一个 `skill_head`。同步、撤回、回滚、首次安装、导入、知识库编辑的预览都走它，不另写。
+
+- 先按行看：除 `name`、`description` 以外的每一行有变化，就是权限变了。再真的解析一遍 YAML，除这两个键以外的键值有变化，也是权限变了。两边取严的。只按行看不够：`allowed-tools: *d` 的值写在别的行上。
+- 下面这些情况，各种读法得到的设置不一样，或根本读不出来。只要文件有改动就按权限变了处理，不看改的是哪里：
+  - 头部里有 U+0085、U+2028、U+2029。按 YAML 1.1 它们也是换行，`description` 里夹一个，后面接 `allowed-tools: Bash`，有的程序读成说明，有的读成新设置；
+  - 解析失败、不是键值、分成了两份文档，或者有重复的键（包括里层）；
+  - 有合并键 `<<` 或标签（`!x`、`!!x`、`!<x>`）。
+- 开头的 `---` 前面有 BOM、空白、空行，后面有空格，换行是 `\r\n`、`\r` 或混用，都照样认。知识库的格式检查更严：第一行必须正好是 `---`，否则整个技能拒收。这里照样认，是因为要比较的还有 agent 目录里人手写的文件。
+- `@引用` 前面可以是任何空白（包括上面三种换行）和 BOM，JavaScript 的 `\s` 把 BOM 也算空白（`effects::starts_word`，适配器的扫描用的是同一个）。`` !`命令` `` 在哪里都认，和换行无关。
+- 按需笔记除了正文，标题和「什么时候读」里的命令、引用有变化也要确认：有的 agent 把它们写进一直加载的文件。
+- 用例：`effects::tests::a_head_readers_disagree_on_is_always_a_permission_change`、`a_head_is_found_however_it_is_written`、`an_import_starts_a_word_after_any_white_space`，`codex_landings/heads.rs`（首次安装和同步各跑一遍）。
 
 ### 12.10 审查 B 复核 f89f66c 的 N1–N4
 

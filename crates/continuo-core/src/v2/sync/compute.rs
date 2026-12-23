@@ -267,8 +267,8 @@ pub(crate) fn item_effects(
         Slot::Always | Slot::OnDemand => {
             effects.extend(note_effects(
                 id,
-                a.and_then(Item::body),
-                d.and_then(Item::body),
+                a.and_then(Item::text).as_deref(),
+                d.and_then(Item::text).as_deref(),
             ));
         }
         Slot::Skill => {
