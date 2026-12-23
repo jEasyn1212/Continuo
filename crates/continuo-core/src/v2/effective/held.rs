@@ -23,7 +23,7 @@ use crate::{
     Result,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -167,10 +167,20 @@ fn expected_skill(
 /// Verify an existing copy. `Ok(true)` when complete and intact, `Ok(false)` when absent,
 /// `external_change` when anything there differs (extra, missing or changed files).
 fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
+    match differing(dir, expected)? {
+        None => Ok(false),
+        Some(paths) if paths.is_empty() => Ok(true),
+        Some(_) => Err(tampered()),
+    }
+}
+
+/// What is not as `expected` in the copy at `dir`: extra, missing and changed files. `None` when
+/// there is no copy.
+fn differing(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<Option<Vec<PathBuf>>> {
     match read_node(dir)? {
-        None => return Ok(false),
+        None => return Ok(None),
         Some(NodeState::Dir) => {}
-        Some(_) => return Err(tampered()),
+        Some(_) => return Ok(Some(vec![dir.to_path_buf()])),
     }
     let wanted: BTreeSet<&Path> = expected.iter().map(|(p, _)| p.as_path()).collect();
     let mut found = BTreeSet::new();
@@ -180,17 +190,15 @@ fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
         .flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf))
         .filter(|p| p.starts_with(dir) && p != dir)
         .collect();
-    for path in &found {
-        if !wanted.contains(path.as_path()) && !dirs.contains(path) {
-            return Err(tampered());
-        }
-    }
+    let known = |path: &&PathBuf| wanted.contains(path.as_path()) || dirs.contains(*path);
+    let mut differ: Vec<PathBuf> = found.iter().filter(|p| !known(p)).cloned().collect();
     for (path, node) in expected {
         if read_node(path)?.as_ref() != Some(node) {
-            return Err(tampered());
+            differ.push(path.clone());
         }
     }
-    Ok(true)
+    differ.sort();
+    Ok(Some(differ))
 }
 
 fn walk(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -251,15 +259,69 @@ pub fn skill(
     Ok(Copy { path: dir, changes })
 }
 
+/// What a link of the person's own can be pointed at to keep its content ([`anything`]).
+#[derive(Debug, Clone)]
+pub struct Anything {
+    /// The content as it was. Never the directory somebody edited.
+    pub copy: Copy,
+    pub edited: Option<Edited>,
+}
+
+/// An earlier copy of the same content that somebody changed since: through the link, it was
+/// theirs to change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edited {
+    /// What the link led to.
+    pub path: PathBuf,
+    /// The files in it that are not as they were.
+    pub files: Vec<PathBuf>,
+}
+
+/// Finder's own file: nobody put it there.
+fn finders(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".DS_Store")
+}
+
+/// What is not as `wrote` left it in the copy `path` belongs to (a directory or one file of it):
+/// the digests of its files as they were written.
+pub fn edited(
+    paths: &LocalPaths,
+    path: &Path,
+    wrote: &BTreeMap<PathBuf, String>,
+) -> Result<Vec<PathBuf>> {
+    let root = root(paths);
+    let Ok(rel) = path.strip_prefix(&root) else {
+        return Ok(Vec::new());
+    };
+    let dir: PathBuf = root.join(rel.components().take(2).collect::<PathBuf>());
+    let known: BTreeMap<&PathBuf, &String> =
+        wrote.iter().filter(|(p, _)| p.starts_with(&dir)).collect();
+    if known.is_empty() || !matches!(read_node(&dir)?, Some(NodeState::Dir)) {
+        return Ok(Vec::new());
+    }
+    let mut there = BTreeSet::new();
+    walk(&dir, &mut there)?;
+    there.extend(known.keys().map(|p| (*p).clone()));
+    let mut differ = Vec::new();
+    for path in there.into_iter().filter(|p| !finders(p)) {
+        let node = read_node(&path)?;
+        let made = node.as_ref().is_some_and(NodeState::is_dir);
+        if !made && node.map(|n| n.sha256()).as_ref() != known.get(&path).copied() {
+            differ.push(path);
+        }
+    }
+    Ok(differ)
+}
+
 /// Held copy of what the library has at `path` in `commit`, a directory or one file: for a link
-/// that led there and has to keep its content. Returns what to point the link at; `None` when
-/// the commit has nothing there.
+/// that led there and has to keep its content. `None` when the commit has nothing there. A copy
+/// that was edited is left alone; another one is made next to it.
 pub fn anything(
     paths: &LocalPaths,
     staging: &Staging,
     commit: &str,
     path: &str,
-) -> Result<Option<Copy>> {
+) -> Result<Option<Anything>> {
     let files = staging.files(commit)?;
     let (root, one) = match (files.contains_key(path), path.rsplit_once('/')) {
         (true, Some((root, name))) => (root, Some(name)),
@@ -299,7 +361,7 @@ pub fn anything(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(64)
         .collect();
-    let package = ResolvedSkill {
+    let mut package = ResolvedSkill {
         id: format!("link-{id}"),
         layer: crate::v2::contract::Layer::Common,
         root: root.to_owned(),
@@ -308,11 +370,36 @@ pub fn anything(
         source: PathBuf::new(),
         files: found,
     };
-    let mut copy = skill(paths, staging, commit, &package)?;
-    if let Some(name) = one {
-        copy.path.push(name);
+    let at = |dir: PathBuf| match one {
+        Some(name) => dir.join(name),
+        None => dir,
+    };
+    let mut edited = None;
+    let mut others = 2..;
+    loop {
+        let dir = skill_dir(paths, &package.id, &package.files)?;
+        let mut expected = expected_skill(staging, commit, &package, &dir)?;
+        if let Some(mut files) = differing(&dir, &expected)? {
+            files.retain(|path| !finders(path));
+            // One that lost files is completed again: nothing of anybody is there.
+            let gone = |path: &PathBuf| matches!(read_node(path), Ok(None));
+            if !files.iter().all(gone) {
+                edited.get_or_insert(Edited {
+                    path: at(dir),
+                    files,
+                });
+                let other = others.next().unwrap_or(2);
+                package.id = format!("link-{id}-{other}");
+                continue;
+            }
+            expected.retain(|(path, _)| files.contains(path));
+        }
+        let copy = Copy {
+            path: at(dir),
+            changes: create(expected),
+        };
+        return Ok(Some(Anything { copy, edited }));
     }
-    Ok(Some(copy))
 }
 
 /// Verify a skill copy that must already exist (an execution entry about to use it).

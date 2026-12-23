@@ -17,7 +17,9 @@ use continuo_core::{
             RepoEntry, RepoFileChange, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
             ResolvedTarget, SkillFile, SkillInstall, TxLock,
         },
-        effective::{exec::MergeDriver, status::Status, Ledger, State as EffectiveState},
+        effective::{
+            exec::MergeDriver, standing::Standing, status::Status, Ledger, State as EffectiveState,
+        },
         effects::{AutoApply, EntryKey, Slot},
         git::{control::Git, publish::Staging, scan::Host as ScanHost},
         library::Library,
@@ -1030,8 +1032,8 @@ struct StubSyncHooks {
 }
 
 impl SyncHooks for StubSyncHooks {
-    fn first_by_hand(&self) -> bool {
-        false
+    fn standing(&self, _: &Ledger, _: &str, _: &Instance) -> Standing {
+        Standing::Open
     }
 
     fn landings(&self, _commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {

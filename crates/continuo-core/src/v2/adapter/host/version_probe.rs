@@ -68,6 +68,23 @@ pub(super) fn installs(agent: &str) -> Option<(&'static str, &'static [&'static 
     })
 }
 
+/// What an agent leaves in its configuration directory by running, besides the files an adapter
+/// reads: sign-in, settings, conversations. Only whether they are there is ever looked at.
+pub(super) fn traces(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude-code" => &[
+            "settings.json",
+            "projects",
+            "local/claude",
+            ".credentials.json",
+            "history.jsonl",
+        ],
+        "codex" => &["auth.json", "sessions", "history.jsonl"],
+        "hermes" => &[".env", "state.db", "auth.json", "sessions"],
+        _ => &[],
+    }
+}
+
 /// The program to ask, when there is one that may be run.
 fn program(guard: &PathGuard, programs: &Programs, name: &str) -> Option<PathBuf> {
     let Program::Found { path } = programs.find(name) else {

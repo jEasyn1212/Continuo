@@ -199,6 +199,11 @@ fn vars() -> Value {
     json!({"type": "object", "propertyNames": string(), "additionalProperties": value})
 }
 
+/// Link → which copy it leads to after a revert.
+fn copies() -> Value {
+    json!({"type": "object", "propertyNames": string(), "additionalProperties": one_of(&["edited", "original"])})
+}
+
 fn schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
     let properties: Map<String, Value> = properties
         .iter()
@@ -424,10 +429,10 @@ fn build() -> Vec<Operation> {
             schema(&[("plan", sha256()), ("replace_links", strings())], &["plan"])),
         op("local.takeover_revert_preview", "C5", RA, Never,
             "Preview giving one takeover batch back, also after an unfinished revert: files to restore, already restored and changed since, and the binding to confirm",
-            schema(&[("batch", string()), ("keep", strings())], &["batch"])),
+            schema(&[("batch", string()), ("keep", strings()), ("copies", copies())], &["batch"])),
         op("local.takeover_revert", "C5", WA, Always,
-            "Roll one takeover batch back to the recorded earlier state, or finish an unfinished revert. `keep` names files the preview lists as changed since the takeover, to leave as they are",
-            schema(&[("batch", string()), ("keep", strings()), ("plan", sha256())], &["batch"])),
+            "Roll one takeover batch back to the recorded earlier state, or finish an unfinished revert. `keep` names files the preview lists as changed since the takeover, to leave as they are; `copies` says for each link of its `edited_copies` which content the link shows",
+            schema(&[("batch", string()), ("keep", strings()), ("copies", copies()), ("plan", sha256())], &["batch"])),
         // Import
         op("import.preview", "A4", RA, Never,
             "Preview importing one agent root: sources, target repository paths and content digests",

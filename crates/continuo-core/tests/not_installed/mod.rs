@@ -75,7 +75,7 @@ fn an_agent_that_is_not_installed_is_passed_over_until_it_is() {
     assert_eq!(skipped["targets"], json!([]), "not in the layout either");
     let detail = skipped["detail"].as_str().unwrap();
     assert!(
-        detail.contains("没装 Hermes") && detail.contains("再导入"),
+        detail.contains("没找到 Hermes，这次跳过") && detail.contains("再导入"),
         "{detail}"
     );
     let (done, asked) = house.asked("local.takeover", json!({"plan": plan["plan"]}));
@@ -103,6 +103,53 @@ fn an_agent_that_is_not_installed_is_passed_over_until_it_is() {
     assert!(soul.contains("continuo:start"), "{soul}");
     assert_eq!(soul.matches(SOUL.trim()).count(), 1, "{soul}");
     house.follows();
+}
+
+/// It ran here, and its program is somewhere Continuo does not look: what it left of itself is
+/// enough to stop, though none of it is ever read.
+#[test]
+fn an_agent_that_has_run_here_is_not_passed_over() {
+    let house = furnished();
+    for (agent, root, traces) in [
+        (
+            "codex",
+            ".codex",
+            &["auth.json", "sessions/one.jsonl", "history.jsonl"][..],
+        ),
+        (
+            "claude-code",
+            ".claude",
+            &["settings.json", "projects/one/two.jsonl", "local/claude"],
+        ),
+        ("hermes", ".hermes", &[".env", "state.db"]),
+    ] {
+        house.uninstall(agent);
+        assert_eq!(house.preview()["skipped"][0]["agent"], agent);
+        for trace in traces {
+            house.put(&format!("{root}/{trace}"), "nobody reads this");
+            // Not readable, and still there.
+            house.mode(&format!("{root}/{trace}"), 0);
+            let (_, detail) = house.blocked();
+            assert!(
+                detail.contains(root) || detail.contains("没有它的配置"),
+                "{detail}"
+            );
+            fs::remove_dir_all(house.home.join(root)).unwrap();
+        }
+        match agent {
+            "codex" => {
+                house.put(
+                    ".local/lib/node_modules/@openai/codex/package.json",
+                    r#"{"name":"@openai/codex","version":"0.177.4"}"#,
+                );
+                house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+            }
+            _ => house.put("paper/cc/CLAUDE.md", "Desk rules.\n"),
+        }
+        if agent != "hermes" {
+            assert_eq!(house.preview()["ready"], true);
+        }
+    }
 }
 
 /// The other way round: the library's layout has all three, this computer does not (yet).

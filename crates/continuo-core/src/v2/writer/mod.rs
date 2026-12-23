@@ -161,6 +161,7 @@ impl Writer {
             check_directory(c)?;
         }
         validate_tree(changes)?;
+        crate::v2::effective::standing::guard(lock, self, changes)?;
         self.checkpoint("apply", "verified")?;
 
         if changes.is_noop() {

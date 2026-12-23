@@ -12,7 +12,7 @@ use crate::{
         contract::{
             paths::physical_path, view, Changeset, Code, Instance, Ownership, Plan, ResolvedSkill,
         },
-        effective::Ledger,
+        effective::{standing::Standing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
         takeover::store::load_state,
@@ -131,7 +131,7 @@ pub(super) fn fates(
     };
     let given_back = load_state(env.paths())?;
     // Landings that keep their files although the layout drops them: they cannot be rendered
-    // now, this machine never approved them, the person gave them back, or a landing that is not
+    // now, this machine never approved them or they are not open to it, or a landing that is not
     // ready uses the same root.
     let mut stuck: BTreeSet<String> = leaving
         .iter()
@@ -151,7 +151,7 @@ pub(super) fn fates(
                 })
             });
             if taken
-                || given_back.given_back(id, &landing.instance).is_some()
+                || Standing::of(&ledger, &given_back, id, &landing.instance) != Standing::Open
                 || host
                     .render(&landing.instance, &landing.target)?
                     .plan

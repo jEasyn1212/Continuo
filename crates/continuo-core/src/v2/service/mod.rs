@@ -17,6 +17,7 @@
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod adapter_ops;
 mod batch_ops;
+mod beside;
 mod drift_ops;
 mod effective_ops;
 mod entry_ops;
@@ -207,7 +208,7 @@ impl ServiceEnv {
 
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
+        Ok(TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?.asking_standing())
     }
 
     /// Become the one operation that talks to the remote. Never while holding `lock()`.

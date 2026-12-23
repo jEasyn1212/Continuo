@@ -40,7 +40,8 @@ use crate::{
             Instance, ResolvedTarget, TxLock,
         },
         effective::{
-            exec::MergeDriver, status::Status, status::Summary, Ledger, Pin, Record, State,
+            exec::MergeDriver, standing::Standing, status::Status, status::Summary, Ledger, Pin,
+            Record, State,
         },
         effects::{AutoApply, Class, EntryKey, Reason, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
@@ -80,14 +81,9 @@ pub trait Hooks {
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
     }
-    /// The person gave this landing back with a takeover and did not apply it since: nothing
-    /// writes there by itself, and what is there is theirs.
-    fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
-        false
-    }
-    /// Whether a landing waits for the person's first `local.apply` or takeover
-    /// ([`Ledger::started`](crate::v2::effective::Ledger::started)) before a round writes it.
-    fn first_by_hand(&self) -> bool;
+    /// Whether this landing may be written here without the person ([`Standing::of`]). One that
+    /// may not is left alone: what is there is theirs.
+    fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing;
     /// Held copies somebody besides the ledger still reads.
     fn read_copies(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
@@ -158,6 +154,9 @@ pub struct Report {
     /// Landings this round left alone because the person gave them back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub given_back: Vec<String>,
+    /// This round wrote no landing: the takeover record that says which are the person's is gone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub takeover_lost: bool,
     /// Landings this round left alone because nobody applied them or took them over here yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_started: Vec<String>,

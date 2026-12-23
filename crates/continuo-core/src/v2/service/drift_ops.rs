@@ -18,7 +18,7 @@ use crate::{
         contract::{error::Code, Confirmation, Instance, ResolvedTarget, TxLock},
         diff::Differ,
         drift::{Action, Drift, Review},
-        effective::Ledger,
+        effective::{standing::Standing, Ledger},
         secrets::sealed::Confidential,
         takeover::store::load_state,
         writer::Writer,
@@ -113,7 +113,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         .lock
         .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
-    let given_back = load_state(ctx.env.paths())?;
+    let takeover = load_state(ctx.env.paths())?;
     let mut rows = Vec::new();
     for (instance, target) in &inputs.pairs {
         let mut reviews = inputs.with(ctx, lock, |d| d.inspect(&target.id))?;
@@ -125,10 +125,14 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             }
         }
         let mut row = json!({"target": target.id, "agent": target.agent, "regions": reviews});
-        if let Some(g) = given_back.given_back(&target.id, instance) {
-            row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
-        } else if !ledger.started(&target.id, instance) {
-            row["not_started"] = json!(true);
+        match Standing::of(&ledger, &takeover, &target.id, instance) {
+            // The whole takeover says so (`takeover.lost`).
+            Standing::Open | Standing::Lost => {}
+            Standing::GivenBack => {
+                let g = takeover.given_back(&target.id, instance);
+                row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
+            }
+            Standing::NotStarted => row["not_started"] = json!(true),
         }
         rows.push(row);
     }

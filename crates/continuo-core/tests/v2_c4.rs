@@ -14,7 +14,7 @@ use continuo_core::{
             PathGuard, Policy, RepoBlob, RepoChangeset, RepoFileChange, ResolvedMcp, ResolvedNote,
             ResolvedOnDemand, ResolvedSkill, ResolvedTarget, SkillFile, SkillInstall, TxLock,
         },
-        effective::{held, Ledger, State},
+        effective::{held, standing::Standing, Ledger, State},
         effects::{AutoApply, Class, EntryKey, Reason, Slot},
         git::{
             control::Git,
@@ -420,8 +420,8 @@ impl<'a> Lib<'a> {
 
 impl Hooks for Lib<'_> {
     /// A new landing is listed and decided here, as one that moved is with the service.
-    fn first_by_hand(&self) -> bool {
-        false
+    fn standing(&self, _: &Ledger, _: &str, _: &Instance) -> Standing {
+        Standing::Open
     }
 
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {

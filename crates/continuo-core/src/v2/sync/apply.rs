@@ -68,7 +68,8 @@ impl Engine<'_> {
             record: p.record.clone(),
             applied: p.moved.iter().map(|c| c.key.clone()).collect(),
             held: views(&p.ledger),
-            given_back: p.given_back.iter().cloned().collect(),
+            given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
+            takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
@@ -130,7 +131,10 @@ impl Engine<'_> {
         };
         self.writer.begin_switch(self.lock, &switch)?;
         self.fault("native")?;
-        self.writer.apply(self.lock, &changeset)?;
+        {
+            let _by_hand = (!p.brought_back.is_empty()).then(|| self.lock.by_hand());
+            self.writer.apply(self.lock, &changeset)?;
+        }
         self.fault("checkout")?;
         if moves_worktree {
             let to = p.to.as_deref().unwrap_or_default();

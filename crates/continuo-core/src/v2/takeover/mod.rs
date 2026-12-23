@@ -53,8 +53,8 @@ use crate::{
         contract::{
             authorize, digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Caller,
             Changeset, Code, Confirm, Confirmation, ConfirmationBinding, Effect, EffectKind,
-            Effects, FileChange, Instance, LocalPaths, NodeState, Ownership, PathGuard, Receipt,
-            Recovery, TxLock,
+            Effects, FileChange, LocalPaths, NodeState, Ownership, PathGuard, Receipt, Recovery,
+            TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
@@ -64,7 +64,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -101,6 +101,11 @@ pub trait Hooks {
     /// blockers of a preview name them.
     fn replace_links(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
+    }
+    /// For links a revert points at a copy of their own whose content was edited since
+    /// ([`EditedCopy`]): what the person chose for each.
+    fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
+        BTreeMap::new()
     }
     /// Agents a complete takeover has to include when this machine has them (default: all three
     /// M1 first-party agents).
@@ -155,6 +160,29 @@ pub struct TakeoverReport {
     pub unverified_native_capabilities: Vec<UnverifiedCapability>,
 }
 
+/// What a link leads to after a revert when its copy was edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyChoice {
+    /// The copy with those edits.
+    Edited,
+    /// Another copy, as it was before the takeover. The edited one stays where it is.
+    Original,
+}
+
+/// A link that would lead to a copy of its own content which somebody edited since an earlier
+/// revert made it. The edits are in no library; the person says which content the link shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditedCopy {
+    pub link: PathBuf,
+    /// The edited copy.
+    pub copy: PathBuf,
+    /// What is not as it was in it.
+    pub files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<CopyChoice>,
+}
+
 /// Read-only preview of giving one takeover batch back (`local.takeover_revert`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevertPreview {
@@ -188,6 +216,9 @@ pub struct RevertPreview {
     /// content, since the worktree follows the library again.
     #[serde(default)]
     pub fixed_links: Vec<PathBuf>,
+    /// Copies of such links that were edited: each needs a choice before the revert is ready.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edited_copies: Vec<EditedCopy>,
     /// Where the files from before the takeover are kept, also afterwards.
     #[serde(default)]
     pub backup_path: PathBuf,
@@ -581,6 +612,7 @@ impl Takeover<'_> {
         let exec_result = (|| -> Result<Option<String>> {
             self.fault("after_switch_begin")?;
             self.fault("before_apply")?;
+            let _by_hand = lock.by_hand();
             let receipt = self.writer.apply(lock, &unified)?;
             let receipt_id = receipt.map(|r| r.id);
             self.fault("after_apply")?;
@@ -652,7 +684,15 @@ impl Takeover<'_> {
             .map(|c| c.path.clone())
             .collect();
 
-        state.resume(&landed(next_ledger, &targets.iter().collect()));
+        if std::mem::take(&mut state.lost) {
+            // Whether these were given back is not known: they wait for the person.
+            let others = next_ledger.started.iter().flatten();
+            let others = others
+                .filter(|(id, _)| !targets.contains(id))
+                .map(|(id, at)| (id.clone(), Some(at.clone())))
+                .collect();
+            state.give_back(&batch_id, self.now, next_ledger, others);
+        }
         state.writer_switched = true;
         state.active_batch = Some(batch_id.clone());
         state.background_paused = false;
@@ -777,6 +817,7 @@ impl Takeover<'_> {
             if let Some(receipt) = done {
                 match self.writer.rollback_plan(&receipt.id) {
                     Ok(rollback) => {
+                        let _by_hand = lock.by_hand();
                         if let Err(err) = self.writer.apply(lock, &rollback) {
                             let conflicts =
                                 verify::external_edits_since_takeover(self.guard, backup)
@@ -962,10 +1003,6 @@ impl Takeover<'_> {
                                 SwitchOutcome::Completed,
                                 self.now,
                             )?;
-                            let ledger = Ledger::load(self.paths, self.writer)?.ledger;
-                            let taken: BTreeSet<&String> =
-                                backup.nodes.iter().flat_map(|n| &n.targets).collect();
-                            state.resume(&landed(&ledger, &taken));
                             state.writer_switched = true;
                             state.active_batch = Some(journal.batch_id.clone());
                             state.background_paused = false;
@@ -1210,15 +1247,6 @@ impl Takeover<'_> {
 }
 
 /// Where the landings `targets` of a takeover are.
-fn landed(ledger: &Ledger, targets: &BTreeSet<&String>) -> Vec<(String, Instance)> {
-    ledger
-        .landings
-        .iter()
-        .filter(|(id, _)| targets.contains(id))
-        .map(|(id, l)| (id.clone(), l.instance.clone()))
-        .collect()
-}
-
 fn upsert_batch(
     state: &mut TakeoverState,
     backup: &store::TakeoverBackup,
