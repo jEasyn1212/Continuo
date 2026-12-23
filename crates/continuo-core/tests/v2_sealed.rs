@@ -1827,7 +1827,7 @@ fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
         assert_eq!(a.mode(SKILLS[1]), 0o700);
         assert_eq!(a.mode(&file("SKILL.md")), 0o600);
         assert_eq!(a.mode(&file("scripts/run.sh")), 0o700);
-        assert_eq!(a.text(&file("SKILL.md")), SKILL.replace(MARK, PLAIN));
+        assert_eq!(a.text(&file("SKILL.md")), package(SKILL, PLAIN));
         for target in codex {
             assert_eq!(a.apply(target)["writes"], 0, "{target}");
         }
@@ -1840,7 +1840,7 @@ fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
     assert_eq!(waits(), []);
     assert_eq!(
         a.text(&format!("{}/SKILL.md", SKILLS[1])),
-        SKILL.replace(MARK, PLAIN)
+        package(SKILL, PLAIN)
     );
     assert!(edge.is_symlink());
     // Following the library again for one of them says which ones still keep the link.
