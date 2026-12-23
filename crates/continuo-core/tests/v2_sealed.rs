@@ -911,20 +911,21 @@ fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
         format!("Paper rules of codex, {MARK}.\n").as_bytes(),
     );
     let note = "notes/codex.md.age";
-    push(&remote, &[(note, b"not a ciphertext".to_vec())], true);
+    push(&remote, &[(note, seal(&remote, b"\xff\xfe\x00"))], true);
     let less = "always = [\"claude-code\", \"codex\"]\n\n[[on_demand]]\nnote = \"hermes\"\nwhen = \"packing paper\"\n";
     commit(
         &remote,
         &[("sets/common.toml", Some(less.as_bytes().to_vec()))],
     );
-    let _ = a.by(&Caller::background(Policy::FULL), "sync.run", json!({}));
+    a.timed();
     for (i, target) in AGENTS.iter().enumerate() {
         landed(i);
         for item in a.held(target) {
             let params = json!({"item":item,"decision":"accept"});
             assert!(a.call("sync.decide", params).is_err(), "{item}");
         }
-        assert!(a.call("local.apply", json!({"target":target})).is_err());
+        let e = a.call("local.apply", json!({"target":target})).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e}");
         landed(i);
     }
 
