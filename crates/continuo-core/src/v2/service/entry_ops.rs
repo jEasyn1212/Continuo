@@ -38,6 +38,7 @@ use crate::{
         layout::single::{self, Expansion, Selection},
         library::{materialize, Edit, Library, Reviewed, Storage},
         secrets::{
+            encrypt::Tighten,
             grants,
             publish::{Sealing, Vault},
             sealed::{self, Confidential, Opener},
@@ -496,8 +497,9 @@ struct Planned {
     unresolved: Vec<Unresolved>,
     /// Of an update: where the snapshot comes from and which commits it moves between.
     source: Option<Value>,
-    /// Of an encryption: what it does not undo, and the landings that use the entry.
-    sealed: Option<(&'static str, Vec<String>)>,
+    /// Of an encryption: what it does not undo, the landings that use the entry, and the files
+    /// other accounts stop reading.
+    sealed: Option<(&'static str, Vec<String>, Tighten)>,
 }
 
 /// Reads a library file on either side of an edit.
@@ -924,16 +926,20 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let unresolved = landed.unresolved(&titles);
         let expansion = landed.expansion.take();
+        let hidden = sealing.as_ref().map(|_| format!("{}/{id}", kind.dir()));
+        let open = match &hidden {
+            Some(entry) => Tighten::find(ctx.env, entry)?,
+            None => Tighten::default(),
+        };
         let sealed = sealing.as_ref().map(|s| {
             let uses = |r: &&Resolved| {
                 let items = effective::items(&r.target);
                 items.keys().any(|(slot, i)| i == id && slot.kind() == kind)
             };
             let users = landed.ready.iter().filter(uses);
-            (s.notice, users.map(|r| r.target.id.clone()).collect())
+            (s.notice, users.map(|r| r.target.id.clone()).collect(), open)
         });
         let mut reached = reached(before_edit, landed, &mut read)?;
-        let hidden = sealing.as_ref().map(|_| format!("{}/{id}", kind.dir()));
         let confidential = Confidential::load(main.staging).with(hidden.as_deref());
         for r in &mut reached {
             confidential.screen(&mut r.effects);
@@ -1196,6 +1202,7 @@ pub(super) fn rows(
             caller: ctx.caller,
             op: ctx.op,
             lock: Some(main.lock),
+            confirmed: None,
         },
         main,
         view: edited.view,
@@ -1595,9 +1602,10 @@ fn show(params: &Value, p: Planned) -> Result<Value> {
         "targets": p.reached,
         "unresolved": p.unresolved,
     });
-    if let Some((notice, readers)) = p.sealed {
+    if let Some((notice, readers, open)) = p.sealed {
         out["notice"] = json!(notice);
         out["readers"] = json!(readers);
+        out["tightens"] = json!(open.rows());
     }
     Ok(out)
 }

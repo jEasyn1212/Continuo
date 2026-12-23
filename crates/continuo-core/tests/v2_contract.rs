@@ -177,6 +177,7 @@ fn catalog_is_complete_and_consistent() {
         "sync.rebuild",
         "secret.set",
         "secret.grant",
+        "secret.revoke",
         "device.setup",
         "device.approve",
         "device.confirm_recipient",
@@ -1559,6 +1560,7 @@ fn contract_types_round_trip_through_json() {
             }],
         }],
         reverts: None,
+        tightens: false,
     });
     round(RepoChangeset {
         message: "import: claude-code (1 note)".into(),

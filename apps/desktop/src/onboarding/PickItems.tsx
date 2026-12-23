@@ -4,12 +4,13 @@ import {
   agentName,
   call,
   ErrorNotice,
-  Reload,
+  type Instance,
   PathText,
+  Reload,
+  Said,
   useAgents,
   useShell,
   visible,
-  type Instance,
 } from "../common";
 import {
   agentNames,
@@ -543,7 +544,9 @@ function Row({
           </p>
         )}
         {item.column.reason && (!item.unreadable || item.quote) && (
-          <p className="warn-text">{item.column.reason}</p>
+          <p className="warn-text">
+            <Said text={item.column.reason} />
+          </p>
         )}
         {item.quote && (
           <>
@@ -572,7 +575,7 @@ function Row({
         {why && <p className="muted">{why}</p>}
         {item.warnings.map((warning, index) => (
           <p key={index} className="warn-text">
-            {warning}
+            <Said text={warning} />
           </p>
         ))}
         <ul className="ob-sources" aria-label={`${item.id} 的来源`}>
@@ -755,7 +758,9 @@ function Skipped({ skipped }: { skipped: BatchPreview["skipped"] }) {
             {skipped
               .filter((s) => s.reason === reason)
               .map((s, index) => (
-                <code key={index}>{s.path}</code>
+                <div key={index}>
+                  <PathText path={s.path} />
+                </div>
               ))}
           </li>
         ))}

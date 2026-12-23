@@ -105,7 +105,10 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
         </p>
       )}
       {status.state === "blocked" && (
-        <p className="warn-text">现在不能写入：{status.reason}</p>
+        <p className="warn-text">
+          现在不能写入：
+          <Said text={status.reason} />
+        </p>
       )}
       {plan.loading && !data && <p role="status">正在生成预览…</p>}
       {!!error && (

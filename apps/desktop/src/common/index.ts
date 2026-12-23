@@ -25,6 +25,7 @@ export * from "./Markdown";
 export * from "./Modal";
 export * from "./PathText";
 export * from "./patient";
+export * from "./plain";
 export * from "./requests";
 export * from "./saveStates";
 export * from "./shell";

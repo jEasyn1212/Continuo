@@ -9,7 +9,7 @@ use super::{
 use crate::v2::{
     compose,
     effective::{self, standing::Standing},
-    effects::{EntryKey, Slot as EntrySlot},
+    effects::{secret_ids, EntryKey, Slot as EntrySlot},
 };
 use crate::{
     v2::{
@@ -47,15 +47,20 @@ use std::{
 };
 
 mod destination;
+mod keep;
 mod ledger;
+mod place;
 mod private;
 mod program;
 mod publication;
 mod resolve;
+pub(crate) mod revoke;
+pub(crate) use keep::{server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
 pub use ledger::{rollback_plan, rollback_plan_except};
+use place::Route;
 pub use publication::{Publication, PublicationState};
-use resolve::{Batch, Route};
+use resolve::Batch;
 
 const WAIT: &str = "待配置";
 fn pending() -> crate::Error {
@@ -64,10 +69,34 @@ fn pending() -> crate::Error {
 fn reason(code: &str) -> crate::Error {
     Code::Blocked.err(WAIT).details(json!({"reason":code}))
 }
+/// `e` with one more detail.
+fn about(mut e: crate::Error, key: &str, value: Value) -> crate::Error {
+    let mut details = e.details.take().unwrap_or_else(|| json!({}));
+    if let Some(details) = details.as_object_mut() {
+        details.insert(key.into(), value);
+    }
+    e.details(details)
+}
+/// Several connections of the landing take the secret, and nobody said which one is meant.
+fn ambiguous(entries: impl Serialize) -> crate::Error {
+    about(reason("ambiguous_route"), "entries", json!(entries))
+}
+/// `e` says why a secret cannot be released.
+pub(crate) fn refused(e: &crate::Error) -> bool {
+    e.message == WAIT && Code::Blocked.is(e)
+}
+/// What a person has to change in a file first is said as it is; everything else is `other`.
+fn theirs(e: crate::Error, other: impl FnOnce() -> crate::Error) -> crate::Error {
+    match transforms::in_their_hands(&e) {
+        true => e,
+        false => other(),
+    }
+}
 fn diagnostic(e: crate::Error) -> crate::Error {
     if Code::NeedsLocalConfirmation.is(&e)
         || Code::ProbeFailed.is(&e)
-        || e.message == WAIT && Code::Blocked.is(&e)
+        || refused(&e)
+        || transforms::in_their_hands(&e)
     {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {
@@ -201,12 +230,18 @@ fn unsettled(e: &crate::Error) -> bool {
 
 /// Observe all live routes under the shared transaction lock. C4 calls
 /// this on every effective-version change, including removal and rollback.
-pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Result<Status> {
+pub fn inspect(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    target: &str,
+    entry: &str,
+    id: &str,
+) -> Result<Status> {
     let mut ledger = Ledger::load(env)?;
     let status = match Batch::read(env, host(env)?) {
         Ok(batch) => {
-            ledger.retain(&batch.routes)?;
-            match batch.unique(target, id) {
+            ledger.retain(&batch)?;
+            match batch.find(target, id, Some(entry)) {
                 Ok(i) if ledger.ready(&batch.routes[i])? => Status::Granted,
                 _ => Status::Pending,
             }
@@ -232,14 +267,24 @@ pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, Str
         // `inspect` drops every grant in this state.
         Err(_) => return Ok(None),
     };
-    let ledger = Ledger::load(env)?;
+    let mut ledger = Ledger::load(env)?;
+    // What the next write would drop does not count now either.
+    ledger.retain(&batch)?;
     let mut out = BTreeMap::new();
-    for route in batch.routes.iter().filter(|r| r.active) {
-        for (n, slot) in route.slots.iter().enumerate() {
-            let key = (route.target.clone(), route.server.clone(), slot.id.clone());
-            // One secret may fill several places of a connection: all of them count.
-            let all = out.entry(key).or_insert(true);
-            *all &= ledger.approved(route, n)?;
+    for route in &batch.routes {
+        for (n, slot) in route.asks.slots.iter().enumerate() {
+            let approved = ledger.approved(route, n)?;
+            for (target, _) in route.takers.iter().filter(|(_, bound)| bound.is_some()) {
+                let key = (target.clone(), route.server.clone(), slot.id.clone());
+                // One secret may fill several places of a connection: all of them count.
+                *out.entry(key).or_insert(true) &= approved;
+            }
+        }
+    }
+    // What was released where nothing can be judged for good is dropped with the next write.
+    for stopped in batch.stopped.iter().filter(|s| !s.unsettled) {
+        for (server, id) in &stopped.uses {
+            out.insert((stopped.target.clone(), server.clone(), id.clone()), false);
         }
     }
     Ok(Some(out))
@@ -252,7 +297,7 @@ struct Grant {
     ledger: Ledger,
     batch: Batch,
     index: usize,
-    slot: usize,
+    slots: Vec<usize>,
 }
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if ctx.op.method != "secret.grant" {
@@ -262,25 +307,29 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let target = params["target"].as_str().ok_or_else(pending)?;
     let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
     let mut ledger = Ledger::load(ctx.env).map_err(|_| reason("grant_ledger"))?;
-    ledger.retain(&batch.routes)?;
+    ledger.retain(&batch)?;
     // First: what such a landing has on record does not follow the library, so no round would
-    // make the connection the one of `unique`.
-    if batch.routes.iter().any(|r| r.target == target) {
+    // make the connection the one to release.
+    if batch.routes.iter().any(|r| r.takers.contains_key(target)) {
         applied(ctx.env, &batch.effective.ledger, target)?;
     }
-    let index = batch.unique(target, id)?;
+    let index = batch.find(target, id, params["entry"].as_str())?;
     let route = &batch.routes[index];
-    let slot = route
-        .slots
-        .iter()
-        .position(|s| s.id == id)
-        .ok_or_else(pending)?;
-    let selected = &route.slots[slot];
-    let config = route.op.op.path().display();
-    let mode = match &selected.variable {
-        Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
-        None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
-    };
+    // A connection may take the same secret in several places: they are shown and released
+    // together.
+    let all = &route.asks.slots;
+    let slots: Vec<usize> = (0..all.len()).filter(|n| all[*n].id == id).collect();
+    if slots.is_empty() {
+        return Err(pending());
+    }
+    let config = route.path.display();
+    // Not every place can hold the name of a variable: each says what is written there.
+    let mut places: BTreeMap<Option<&String>, Vec<String>> = BTreeMap::new();
+    for n in &slots {
+        let found = places.entry(all[*n].variable.as_ref()).or_default();
+        found.push(all[*n].words());
+    }
+    let readers = route.readers();
     let before = digest_json(&(
         ledger.revision(),
         node_sha256(&batch.effective.node),
@@ -288,19 +337,17 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         node_sha256(&route.before),
         &route.owners,
     ))?;
-    let operations = digest_json(&(&route.fingerprint, slot, &route.entry))?;
-    let binding = ConfirmationBinding::new(
-        "secret.grant",
-        vec![
-            target.into(),
-            id.into(),
-            route.server.clone(),
-            selected.label(),
-        ],
-        before,
-        &batch.head,
-        operations,
-    );
+    let operations = digest_json(&(
+        &route.fingerprint,
+        &slots,
+        &route.asks.entry,
+        &route.takers,
+        &readers,
+    ))?;
+    let mut scope = vec![target.into(), id.into(), route.server.clone()];
+    scope.extend(slots.iter().map(|n| all[*n].label()));
+    scope.extend(readers.iter().map(|id| format!("reader:{id}")));
+    let binding = ConfirmationBinding::new("secret.grant", scope, before, &batch.head, operations);
     let mut effects = Effects::none();
     effects.push(
         EffectKind::SecretDestination,
@@ -318,17 +365,39 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             route.server
         ),
         format!("去向：{}", route.display),
-        format!("放在{}；{mode}", selected.words()),
     ];
+    summary.extend(places.iter().map(|(variable, places)| {
+        let how = match variable {
+            Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
+            None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
+        };
+        format!("放在{}；{how}", places.join("、"))
+    }));
+    let users = route.recorded();
+    if users.len() > 1 {
+        summary.push(format!(
+            "这几个落点都有这个连接，也都读 {config}，放行后都能用：{}",
+            users.join("、")
+        ));
+    }
+    let only: Vec<&str> = (readers.into_iter())
+        .filter(|id| !users.iter().any(|user| user == id))
+        .collect();
+    if !only.is_empty() {
+        summary.push(format!(
+            "这几个落点没有这个连接，但也读 {config}，同样读得到密钥：{}",
+            only.join("、")
+        ));
+    }
     // The connection is released as a whole: what else it sends or is given is said too.
-    for (name, value) in settings(&route.entry) {
+    for (name, value) in settings(&route.asks.entry) {
         if !["命令", "地址", "工作目录"].contains(&name.as_str()) {
             summary.push(format!("这个连接的{name}：{value}"));
         }
     }
     // Only reviewed symbolic data. Never serialize a native before-image.
     let details = vec![
-        format!("连接写进配置后的全部设置 {}", route.entry),
+        format!("连接写进配置后的全部设置 {}", route.asks.entry),
         format!("在配置里的位置 {}", route.pointer),
         format!("设备名单第 {} 代", batch.generation),
         format!("放行指纹 {}", route.fingerprint),
@@ -350,7 +419,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             ledger,
             batch,
             index,
-            slot,
+            slots,
         }),
     })
 }
@@ -385,11 +454,15 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         mut ledger,
         mut batch,
         index,
-        slot,
+        slots,
     } = *prepared.state.downcast::<Grant>().map_err(|_| pending())?;
     let route = &batch.routes[index];
-    batch.check_release(ctx.env).map_err(changed)?;
-    ledger.approve(route, slot)?;
+    batch.check_release(ctx.env, route).map_err(changed)?;
+    let targets = json!(route.recorded());
+    let entry = route.server.clone();
+    for slot in slots {
+        ledger.approve(route, slot)?;
+    }
     let mut change = private::Writes::default();
     let status = if ledger.ready(route)? {
         let installed = batch
@@ -397,10 +470,13 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
             .map_err(diagnostic)?;
         ledger.installed(route, installed.clone())?;
         let live = &mut batch.effective;
-        live.ledger.released.insert(
-            EntryKey::new(&route.target, EntrySlot::Mcp, &route.server).to_string(),
-            digest_json(&(&route.op, installed))?,
-        );
+        let evidence = digest_json(&(&route.asks.op, installed))?;
+        for target in route.readers() {
+            live.ledger.released.insert(
+                EntryKey::new(target, EntrySlot::Mcp, &route.server).to_string(),
+                evidence.clone(),
+            );
+        }
         change
             .0
             .changes
@@ -412,7 +488,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         if let Some(NodeState::File { content, mode }) = &route.before {
             if *mode != 0o600 {
                 change.0.changes.push(FileChange {
-                    path: route.op.op.path().to_owned(),
+                    path: route.path.clone(),
                     before: route.before.clone(),
                     after: Some(NodeState::file_mode(content.clone(), 0o600)),
                     fragments: route.owners.clone(),
@@ -421,11 +497,11 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         }
         Status::Pending
     };
-    batch.check_release(ctx.env).map_err(changed)?;
+    batch.check_release(ctx.env, route).map_err(changed)?;
     let receipt = ledger
         .apply(ctx.env, &tx.lock, change)
         .map_err(|_| reason("write_failed"))?;
-    Ok(json!({"status":status,"receipt":receipt}))
+    Ok(json!({"status":status,"receipt":receipt,"entry":entry,"targets":targets}))
 }
 
 /// A filtered adapter cannot attest to the bytes it never saw. The host
@@ -444,79 +520,6 @@ pub(crate) fn installed(
     }
     let key = EntryKey::new(target, EntrySlot::Mcp, &source.id);
     Ok(live.released.get(&key.to_string()) == Some(&digest_json(&(op, digest_json(raw)?))?))
-}
-
-/// Do not replace a live credential with its handle on unrelated applies.
-/// Run only on the host after shared planning and ownership checks. A
-/// moving connection always installs the symbolic version first.
-pub(crate) fn preserve(
-    live: &effective::Ledger,
-    target: &str,
-    plan: &crate::v2::contract::Plan,
-    changes: &mut Changeset,
-    moving: impl Fn(&EntryKey) -> bool,
-) -> Result<()> {
-    if live.released.is_empty() {
-        return Ok(());
-    }
-    for op in &plan.ops {
-        let [source] = op.sources.as_slice() else {
-            continue;
-        };
-        if source.kind != crate::v2::contract::EntryKind::Mcp
-            || moving(&EntryKey::new(target, EntrySlot::Mcp, &source.id))
-        {
-            continue;
-        }
-        let FileOp::StructKey {
-            format,
-            path,
-            pointer,
-            ..
-        } = &op.op
-        else {
-            continue;
-        };
-        let Some(c) = changes.changes.iter_mut().find(|c| &c.path == path) else {
-            continue;
-        };
-        let Some(f) = c
-            .fragments
-            .iter_mut()
-            .find(|f| f.locator.as_ref() == Some(pointer))
-        else {
-            continue;
-        };
-        let raw = transforms::fragment_sha256(&op.op, c.before.as_ref())?;
-        if !installed(live, target, op, &raw)? {
-            continue;
-        }
-        if f.readers != [target] || f.sources != op.sources {
-            return Err(reason("shared_destination"));
-        }
-        let Some(NodeState::File {
-            content,
-            mode: 0o600,
-        }) = &c.before
-        else {
-            return Err(reason("native_mode"));
-        };
-        let mut restore = private::Op(op.op.clone());
-        if let FileOp::StructKey { value, .. } = &mut restore.0 {
-            *value = transforms::structured::extract(
-                *format,
-                std::str::from_utf8(content).map_err(|_| pending())?,
-                pointer,
-            )?;
-        }
-        c.after = transforms::materialize(&restore.0, c.after.as_ref())?;
-        f.sha256 = raw;
-        // Preserve the exact original bytes on a no-op, including JSON spacing.
-        if c.fragments.len() == 1 {
-            c.after.clone_from(&c.before);
-        }
-    }
-    Ok(())
 }
 
 /// A connection's settings one by one, every one of them, in the words of the summary.

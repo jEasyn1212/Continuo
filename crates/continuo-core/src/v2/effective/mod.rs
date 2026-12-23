@@ -255,6 +255,38 @@ impl Landing {
         self.target.id == other.target.id && !self.moved_to(&other.instance)
     }
 
+    /// See [`Ledger::rendered`].
+    pub fn rendered(&self, paths: &LocalPaths) -> Result<ResolvedTarget> {
+        let mut t = self.target.clone();
+        for m in &mut t.mcp {
+            let bound = self.bound.get(&m.id).cloned().unwrap_or_default();
+            exec::expand(&mut m.fields, &mut |id| {
+                let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
+                    Code::Blocked.err("an approved connection lost its skill copy")
+                })?;
+                held::verify_skill(paths, &b.skill)
+            })?;
+        }
+        Ok(t)
+    }
+
+    /// The connection `id` stays what it was in `old`, or away when it was not there.
+    pub fn keep_connection(&mut self, id: &str, old: Option<&Landing>) {
+        let key = slot_key(Slot::Mcp, id);
+        self.target.mcp.retain(|m| m.id != id);
+        self.commits.remove(&key);
+        self.bound.remove(id);
+        let Some(old) = old else {
+            return;
+        };
+        let was = old.target.mcp.iter().filter(|m| m.id == id);
+        self.target.mcp.extend(was.cloned());
+        let commit = old.commits.get(&key).cloned();
+        self.commits.extend(commit.map(|c| (key, c)));
+        let bound = old.bound.get(id).cloned();
+        self.bound.extend(bound.map(|b| (id.to_owned(), b)));
+    }
+
     /// This landing without its entries: where it is, for [`Record::left`] and [`Ledger::left`].
     pub fn place(&self) -> Landing {
         let mut target = self.target.clone();
@@ -515,21 +547,10 @@ impl Ledger {
     /// verified held copies each connection is bound to. What is live on this machine, and what
     /// hand edits are judged against.
     pub fn rendered(&self, paths: &LocalPaths) -> Result<Vec<(Instance, ResolvedTarget)>> {
-        let mut out = Vec::new();
-        for landing in self.landings.values() {
-            let mut t = landing.target.clone();
-            for m in &mut t.mcp {
-                let bound = landing.bound.get(&m.id).cloned().unwrap_or_default();
-                exec::expand(&mut m.fields, &mut |id| {
-                    let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
-                        Code::Blocked.err("an approved connection lost its skill copy")
-                    })?;
-                    held::verify_skill(paths, &b.skill)
-                })?;
-            }
-            out.push((landing.instance.clone(), t));
-        }
-        Ok(out)
+        let landings = self.landings.values();
+        landings
+            .map(|l| Ok((l.instance.clone(), l.rendered(paths)?)))
+            .collect()
     }
 
     /// Entries of `target` that wait for a decision on this machine or that it undid: C4

@@ -251,6 +251,8 @@ pub struct Ctx<'a> {
     /// `prepare` (D1), and the first one on a machine with local state. `None` otherwise; a
     /// handler that needs a lock there takes and drops its own.
     pub lock: Option<&'a TxLock>,
+    /// The first `prepare` of this call, for the second one: what the person has confirmed.
+    pub confirmed: Option<&'a Prepared>,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -399,6 +401,7 @@ impl Service {
             caller,
             op,
             lock: None,
+            confirmed: None,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -538,10 +541,16 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let again = prepare(
         &Ctx {
             lock: Some(&lock),
+            confirmed: Some(&prepared),
             ..*ctx
         },
         params,
-    )?;
+    )
+    // A release that could be confirmed and cannot be made now is a changed one too.
+    .map_err(|e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
+        true => changed.err("what this release depends on changed after it was confirmed; nothing was written, preview it again"),
+        false => e,
+    })?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
         let message = if typed.is_some() {
             "the plan changed while something was being typed; what was typed is discarded"

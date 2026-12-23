@@ -43,6 +43,8 @@ export type RegionStatus =
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
 export interface LocalStatus {
   targets: {
+    /** What a person has to change in a file first, ready to be shown. */
+    manual_steps?: string[];
     target: string;
     agent: string;
     regions: {
