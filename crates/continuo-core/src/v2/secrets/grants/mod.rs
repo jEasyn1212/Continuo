@@ -7,7 +7,8 @@ use super::{
     sealed, LIST, MANIFEST,
 };
 use crate::v2::{
-    compose, effective,
+    compose,
+    effective::{self, standing::Standing},
     effects::{EntryKey, Slot as EntrySlot},
 };
 use crate::{
@@ -31,6 +32,7 @@ use crate::{
         layout::single,
         library::Library,
         service::{Ctx, Handler, Prepared, ServiceEnv, Tx},
+        takeover::store::load_state,
         writer::Writer,
     },
     Result,
@@ -75,6 +77,14 @@ fn diagnostic(e: crate::Error) -> crate::Error {
     }
 }
 
+/// Something this release rests on is no longer what was confirmed a moment ago.
+fn changed(_: crate::Error) -> crate::Error {
+    Code::PlanChanged.err(
+        "what this release depends on changed on this machine after it was confirmed; nothing \
+         was written, preview and confirm it again",
+    )
+}
+
 /// Trusted process-local adapter registry and environment *names*. The
 /// interface may supply them from local configuration, never RPC parameters.
 #[derive(Clone)]
@@ -85,6 +95,8 @@ pub struct Host {
     pub programs: BTreeMap<(String, String), PathBuf>,
     /// (expanded target, secret ID) -> already provisioned native variable.
     pub variables: BTreeMap<(String, String), String>,
+    /// Digest of the `programs.toml` the two maps came from, `None` without that file.
+    pub mapping: Option<String>,
 }
 impl Host {
     pub fn new(adapters: AdapterHost) -> Self {
@@ -93,21 +105,84 @@ impl Host {
             versions: BTreeMap::new(),
             programs: BTreeMap::new(),
             variables: BTreeMap::new(),
+            mapping: None,
         }
     }
 }
-thread_local! {
-    static HOST: RefCell<Option<Rc<Host>>> = const { RefCell::new(None) };
+
+type Load = Rc<dyn Fn() -> Result<Rc<Host>>>;
+
+/// Where the running operation gets its host from, and what it read last.
+#[derive(Clone)]
+struct Source {
+    load: Load,
+    read: Rc<RefCell<Option<Rc<Host>>>>,
 }
+impl Source {
+    fn host(&self) -> Result<Rc<Host>> {
+        let known = self.read.borrow().clone();
+        if let Some(host) = known {
+            return Ok(host);
+        }
+        let host = (self.load)()?;
+        self.read.replace(Some(host.clone()));
+        Ok(host)
+    }
+}
+thread_local! {
+    static HOST: RefCell<Option<Source>> = const { RefCell::new(None) };
+}
+
+/// Run `call` with one fixed host.
 pub fn with_host<T>(host: Rc<Host>, call: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Rc<Host>>);
+    with_host_from(move || Ok(host.clone()), call)
+}
+
+/// Run `call` with the host `load` reads from this machine: when it is first needed, and again
+/// after every [`refresh`]. A person may take minutes to confirm and a remote to answer; what
+/// this machine's files said before that is not what they say now.
+pub fn with_host_from<T>(
+    load: impl Fn() -> Result<Rc<Host>> + 'static,
+    call: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Source>);
     impl Drop for Restore {
         fn drop(&mut self) {
             HOST.set(self.0.take());
         }
     }
-    let _guard = Restore(HOST.replace(Some(host)));
+    let _guard = Restore(HOST.replace(Some(Source {
+        load: Rc::new(load),
+        read: Rc::default(),
+    })));
     call()
+}
+
+/// Forget what the host read about this machine. Called whenever the transaction lock is taken
+/// and when a round starts, so nothing read earlier decides what is written under the lock.
+pub fn refresh() {
+    HOST.with_borrow(|source| {
+        if let Some(source) = source {
+            source.read.take();
+        }
+    });
+}
+
+/// The host of the running operation. An error here is about this machine's own files: nothing
+/// is known about any release then, so none is dropped for it.
+fn host(env: &ServiceEnv) -> Result<Rc<Host>> {
+    let Some(source) = HOST.with_borrow(Clone::clone) else {
+        return Ok(Rc::new(Host {
+            mapping: mapping(env)?,
+            ..Host::new(env.adapters())
+        }));
+    };
+    source.host()
+}
+
+/// Digest of this machine's `programs.toml` as it is now.
+fn mapping(env: &ServiceEnv) -> Result<Option<String>> {
+    Ok(env.programs()?.map(|text| sha256_hex(text.as_bytes())))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -128,7 +203,7 @@ fn unsettled(e: &crate::Error) -> bool {
 /// this on every effective-version change, including removal and rollback.
 pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Result<Status> {
     let mut ledger = Ledger::load(env)?;
-    let status = match Batch::read(env) {
+    let status = match Batch::read(env, host(env)?) {
         Ok(batch) => {
             ledger.retain(&batch.routes)?;
             match batch.unique(target, id) {
@@ -151,7 +226,7 @@ pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Resul
 /// its connection has a change that waits for a decision, or the live library is not the
 /// published one. `None`: nothing is released, this device is not set up for it.
 pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, String), bool>>> {
-    let batch = match Batch::read(env) {
+    let batch = match Batch::read(env, host(env)?) {
         Ok(batch) => batch,
         Err(e) if unsettled(&e) => return Ok(Some(BTreeMap::new())),
         // `inspect` drops every grant in this state.
@@ -185,9 +260,14 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     let id = params["id"].as_str().ok_or_else(pending)?;
     let target = params["target"].as_str().ok_or_else(pending)?;
-    let batch = Batch::read(ctx.env).map_err(diagnostic)?;
+    let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
     let mut ledger = Ledger::load(ctx.env).map_err(|_| reason("grant_ledger"))?;
     ledger.retain(&batch.routes)?;
+    // First: what such a landing has on record does not follow the library, so no round would
+    // make the connection the one of `unique`.
+    if batch.routes.iter().any(|r| r.target == target) {
+        applied(ctx.env, &batch.effective.ledger, target)?;
+    }
     let index = batch.unique(target, id)?;
     let route = &batch.routes[index];
     let slot = route
@@ -274,6 +354,26 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }),
     })
 }
+/// A release writes the agent's configuration, so the landing has to be the person's to write
+/// first: applying it does not wait for any release.
+fn applied(env: &ServiceEnv, live: &effective::Ledger, target: &str) -> Result<()> {
+    let takeover = load_state(env.paths()).map_err(|_| reason("takeover_state"))?;
+    let Some(landing) = live.landings.get(target) else {
+        return Ok(());
+    };
+    match Standing::of(live, &takeover, target, &landing.instance) {
+        Standing::Open => Ok(()),
+        // Nothing can be applied either until the record is back.
+        Standing::Lost => Standing::Lost.check(target),
+        Standing::GivenBack | Standing::NotStarted => Err(Code::Blocked
+            .err("还没有写进这个 agent：先应用或接管这个落点，再来放行。应用不用等放行，没放行的连接先待配置，其他内容照常写")
+            .details(json!({
+                "reason": "not_applied",
+                "target": target,
+                "next": "local.apply for this target, or local.takeover; then secret.grant again",
+            }))),
+    }
+}
 fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
     if ctx.op.method != "secret.grant"
         || !ctx.caller.can_confirm()
@@ -288,7 +388,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         slot,
     } = *prepared.state.downcast::<Grant>().map_err(|_| pending())?;
     let route = &batch.routes[index];
-    batch.check_release(ctx.env).map_err(diagnostic)?;
+    batch.check_release(ctx.env).map_err(changed)?;
     ledger.approve(route, slot)?;
     let mut change = private::Writes::default();
     let status = if ledger.ready(route)? {
@@ -321,7 +421,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         }
         Status::Pending
     };
-    batch.check_release(ctx.env).map_err(diagnostic)?;
+    batch.check_release(ctx.env).map_err(changed)?;
     let receipt = ledger
         .apply(ctx.env, &tx.lock, change)
         .map_err(|_| reason("write_failed"))?;

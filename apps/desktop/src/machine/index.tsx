@@ -19,8 +19,10 @@ import {
   useLoad,
   useShell,
 } from "../common";
+import { Interrupted } from "./Interrupted";
 import { LandingDetail } from "./LandingDetail";
 import { Layouts } from "./Layouts";
+import { Left } from "./Left";
 import "./machine.css";
 import { READING, stateOf, UNREAD } from "./states";
 import { Alerts, Takeover } from "./Takeover";
@@ -95,6 +97,7 @@ export function MachinePage() {
         <ErrorNotice error={layoutsError} />
       ) : (
         <>
+          <Interrupted status={status.data} round={round} reread={reread} />
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
           {layout && (
             <div className="machine-landings">
@@ -155,6 +158,14 @@ export function MachinePage() {
                 )}
               </div>
             </div>
+          )}
+          {layout && readable === "ready" && (
+            <Left
+              status={status.data}
+              present={layout.targets.map((t) => t.id)}
+              round={round}
+              reread={reread}
+            />
           )}
           <Variables round={round} reread={reread} />
           {layouts.length > 0 ? (

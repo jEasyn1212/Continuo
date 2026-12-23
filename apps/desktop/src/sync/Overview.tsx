@@ -1,8 +1,14 @@
 import { useState, type FormEvent } from "react";
 import {
+  type Beside,
+  besideStep,
+  besideText,
   call,
   describeError,
   ErrorNotice,
+  mergedText,
+  outcomeUnknown,
+  Unknown,
   NotYet,
   Panel,
   PathText,
@@ -14,14 +20,14 @@ import {
   useConnection,
   useShell,
   visible,
+  type LastCheck,
   type LocalStatus,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
   duration,
-  entryName,
+  useEntryName,
   findingsOf,
-  mergedText,
   ruleText,
   time,
   type DeviceList,
@@ -40,6 +46,7 @@ export function Overview({
   local,
   held,
   devices,
+  last,
   openTab,
   reread,
 }: {
@@ -47,6 +54,8 @@ export function Overview({
   local?: LocalStatus;
   held?: HeldList;
   devices?: DeviceList;
+  /** The last look the App took by itself. */
+  last: LastCheck | null;
   openTab: (tab: TabId) => void;
   reread: () => void;
 }) {
@@ -95,6 +104,9 @@ export function Overview({
       />
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
+        {last?.error && !sync.result && (
+          <Unattended at={last.at} error={last.error} openTab={openTab} />
+        )}
         <Can method="sync.run" />
         <div className="actions">
           <Can method="sync.check" quiet>
@@ -203,6 +215,13 @@ function After({
           onClick={() => openTab("waiting")}
         />
       )}
+      {!!apply.left?.length && (
+        <Todo
+          text="有落点离开布局以后，还留着一些内容没有移除"
+          action="去本机应用"
+          onClick={() => openPage("machine")}
+        />
+      )}
       {(!!takeover?.alerts?.length || !!takeover?.error) && (
         <Todo
           text={
@@ -296,12 +315,32 @@ function Todos({
       "去本机应用",
       () => openPage("machine"),
     ]);
-  if (!rows.length && !status.external_changes) return null;
+  const apart = status.disagreeing ?? [];
+  if (!rows.length && !status.external_changes && !apart.length) return null;
   return (
     <Panel title="等你处理">
       {rows.map(([text, action, go]) => (
         <Todo key={text} text={text} action={action} onClick={go} />
       ))}
+      {apart.length > 0 && (
+        <div role="group" aria-label="对不上的落点">
+          <p className="warn-text">
+            有落点共用同一个文件，要的内容却不一样。文件现在是其中一个的样子，对上之前
+            Continuo 不会动它：
+          </p>
+          <ul className="rows">
+            {apart.map((one, index) => (
+              <li key={index}>
+                <span>
+                  <PathText path={one.path} />
+                  <small>{besideText(one)}。</small>
+                </span>
+                <Step of={one} openTab={openTab} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {status.external_changes > 0 && (
         <div>
           <p>
@@ -324,6 +363,25 @@ function Todos({
         </div>
       )}
     </Panel>
+  );
+}
+
+/** The first thing to do about one of them; a plain sync has its own button below. */
+function Step({ of, openTab }: { of: Beside; openTab: (tab: TabId) => void }) {
+  const { openPage } = useShell();
+  const step = besideStep([of]);
+  if (step === "overview") return null;
+  return step === null ? (
+    <button type="button" onClick={() => openPage("library")}>
+      去知识库
+    </button>
+  ) : (
+    <button
+      type="button"
+      onClick={() => openTab(step === "records" ? "records" : "waiting")}
+    >
+      {step === "records" ? "去记录" : "去确认"}
+    </button>
   );
 }
 
@@ -476,6 +534,37 @@ function Disclosure({
   );
 }
 
+/** The last look the App took by itself did not work out. Nobody was watching, so it is said here. */
+function Unattended({
+  at,
+  error,
+  openTab,
+}: {
+  at: number;
+  error: ServiceError;
+  openTab: (tab: TabId) => void;
+}) {
+  const listed = (name: string) => {
+    const list = error.details[name];
+    return Array.isArray(list) && list.length > 0;
+  };
+  // Conflicts are under 等你处理 for as long as they are open; unsaved files in the way are not.
+  if (listed("conflicts") && !listed("drafts")) return null;
+  return (
+    <section className="sync-last" aria-label="最近一次自动同步">
+      <p>
+        <strong>最近一次自动同步没有成功</strong>（{time(at)}
+        ）。App 会自己再试，也可以点「立即同步」。
+      </p>
+      {outcomeUnknown(error) ? (
+        <Unknown error={error} />
+      ) : (
+        <Stopped error={error} openTab={openTab} />
+      )}
+    </section>
+  );
+}
+
 /** Why a check or a sync stopped: which entry, and what to do about it. */
 function Stopped({
   error,
@@ -607,7 +696,7 @@ const entryOf = (path: string) => {
   return name ? `${layer}/${name.replace(/\.(md|toml)(\.age)?$/, "")}` : path;
 };
 function EntryText({ entry }: { entry: string }) {
-  const { name, layer } = entryName(entry);
+  const { name, layer } = useEntryName()(entry);
   return (
     <>
       {layer && <span className="muted">{layer} </span>}

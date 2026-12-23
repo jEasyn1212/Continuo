@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   call,
+  desktopAvailable,
   ErrorNotice,
+  lastCheck,
+  onChecked,
   Page,
   patient,
   Reload,
@@ -37,7 +40,8 @@ export function SyncPage() {
   const [openedFor, setOpenedFor] = useState<typeof part>();
   if (part !== openedFor) {
     setOpenedFor(part);
-    setTab(part?.id === "waiting" ? "waiting" : "overview");
+    const place = part?.id;
+    setTab(place === "waiting" || place === "records" ? place : "overview");
   }
   const local = useLoad(
     layout && can("local.status") === "ready"
@@ -53,9 +57,16 @@ export function SyncPage() {
   const secrets = useLoad("secrets", () =>
     patient(() => call<SecretList>("secret.list")),
   );
+  const last = useLoad(desktopAvailable ? "last" : null, lastCheck);
+  const reloads = [local, held, devices, secrets, last].map((p) => p.reload);
+  const again = useCallback(() => {
+    for (const reload of reloads) reload();
+  }, reloads);
+  // What the App fetched by itself; the shell reads the state again for every page.
+  useEffect(() => onChecked(again), [again]);
   const reread = () => {
     refresh();
-    for (const part of [local, held, devices, secrets]) part.reload();
+    again();
   };
 
   const waiting = status
@@ -81,6 +92,7 @@ export function SyncPage() {
             local={local.data}
             held={held.data}
             devices={devices.data}
+            last={last.data ?? null}
             openTab={setTab}
             reread={reread}
           />,

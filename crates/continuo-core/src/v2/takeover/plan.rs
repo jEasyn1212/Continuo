@@ -7,7 +7,7 @@
 //! Pure read-only: `build_plan` NEVER writes to disk, NEVER mutates native files or Git,
 //! NEVER touches Hermes `memories/`, and NEVER leaks raw secrets in any output.
 use super::{
-    legacy::{strip_legacy_and_imported, LegacyBlock, LegacyEntry},
+    legacy::{strip_legacy_and_imported, Imported, LegacyBlock, LegacyEntry, Repeat, Stripped},
     store::{load_state, root, BackedNode, DriverSnapshot, TakeoverState},
     verify::{is_link, read_node, snapshot_drivers},
     Takeover,
@@ -16,21 +16,22 @@ use crate::{
     format_v1,
     v2::{
         adapter::{
-            host::{AdapterStatus, HostView, Program},
+            host::{AdapterStatus, HostView},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
-            transforms::{self, marked},
+            transforms::{self, marked, swap},
         },
         contract::{
             digest_json, is_id, node_sha256, redact::redact, view, Changeset, Code,
-            ConfirmationBinding, Degradation, Effect, EffectKind, Effects, FieldRule, FileChange,
-            FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope, ReadOnlyView,
-            ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
+            ConfirmationBinding, Degradation, Effect, EffectKind, Effects, EntryKind, FieldRule,
+            FileChange, FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope,
+            ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
         diff::Differ,
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
-        effects::{self as fx, EntryKey, Slot},
+        effects::{self as fx, EntryKey, Reason, Slot},
         import::batch as import_batch,
         secrets::sealed::{Confidential, Reach},
+        sync::{between, graded},
     },
     Result,
 };
@@ -179,15 +180,6 @@ impl Skipped {
     }
 }
 
-/// What is wrong with the program of an agent that nothing can be written for.
-struct Unwritable {
-    kind: BlockerKind,
-    /// In a few words, for somebody who goes on without the agent.
-    why: String,
-    /// And what to do about it.
-    detail: String,
-}
-
 /// The name people know a built-in agent by.
 pub(crate) fn agent_name(agent: &str) -> String {
     match crate::v2::adapter::builtin_manifest(agent) {
@@ -236,6 +228,9 @@ pub struct ResourcePreview {
     pub after_mode: Option<u32>,
     pub legacy_blocks_replaced: Vec<LegacyBlock>,
     pub imported_duplicates_removed: usize,
+    /// The texts these were, and in how many places each stood.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_duplicates: Vec<Repeat>,
     pub fragments: Vec<Fragment>,
     /// Screened diff (`v2::diff`): a structured file lists the keys that change; `None` for a
     /// link, a directory and binary content.
@@ -610,13 +605,13 @@ impl Takeover<'_> {
         let mut passed: Vec<TakeoverLanding> = Vec::new();
         for agent in &chosen {
             let mut own = landings.iter().filter(|l| l.instance.agent == *agent);
-            let Some(stop) = own.find_map(|l| self.unwritable(&l.instance)) else {
+            let Some(stop) = own.find_map(|l| self.host.stopped(&l.instance)) else {
                 continue;
             };
             let from = passed.len();
             passed.extend(landings.extract_if(.., |l| l.instance.agent == *agent));
             let targets = passed[from..].iter().map(|l| l.target.id.clone()).collect();
-            skipped.push(Skipped::chosen(agent, targets, &stop.why));
+            skipped.push(Skipped::chosen(agent, targets, &stop.what));
         }
         for agent in &required_agents {
             // A landing that is not ready names its own reason below.
@@ -628,12 +623,12 @@ impl Takeover<'_> {
             match self.hooks.without(agent)? {
                 Without::NotInstalled { targets } => {
                     let next = match targets.is_empty() {
-                        true => "装好以后，先在知识库页「再导入」，把它接进布局，再接管一次",
-                        false => "装好并运行过以后，再接管一次",
+                        true => "它在这台电脑上能用以后，先在知识库页「再导入」，把它接进布局，再接管一次",
+                        false => "它在这台电脑上能用以后，再接管一次",
                     };
                     skipped.push(Skipped {
                         agent: agent.clone(),
-                        detail: format!("这台电脑上没装 {}，跳过；{next}", agent_name(agent)),
+                        detail: format!("没找到 {}，这次跳过；{next}", agent_name(agent)),
                         targets,
                         chosen: false,
                     });
@@ -843,15 +838,22 @@ impl Takeover<'_> {
                     continue;
                 }
             }
-            let prepared_instance = self.host.prepare_instance(&landing.instance);
-            if let Some(stop) = self.unwritable(&landing.instance) {
+            if let Some(stopped) = self.host.stopped(&landing.instance) {
+                let (kind, then) = match stopped.reason {
+                    Reason::NoAnswer => (BlockerKind::AgentSilent, ""),
+                    _ => (BlockerKind::AdapterReadOnly, "改好以后重新预览。"),
+                };
+                let (what, next) = (stopped.what, stopped.next);
+                let detail = format!("{what}，整批停在预览。{next}{then}");
                 blockers.push(Blocker {
-                    may_skip: Some(landing.instance.agent.clone()),
-                    ..blocker(stop.kind, Some(&tid), None, stop.detail)
+                    may_skip: Some(stopped.agent),
+                    ..blocker(kind, Some(&tid), None, detail)
                 });
                 target_previews.push(preview_entry);
                 continue;
             }
+
+            let prepared_instance = self.host.prepare_instance(&landing.instance);
 
             // Verify every third-party skill keeps BOTH lock.toml AND verified snapshot in `commit`
             // (never downgrade to source-only).
@@ -1530,7 +1532,7 @@ impl Takeover<'_> {
         // are now or were when they were imported: the library goes on before a takeover (so the
         // agent never reads imported content twice and no legacy markers remain after takeover!).
         let mut legacy_blocks_by_path: BTreeMap<PathBuf, Vec<LegacyBlock>> = BTreeMap::new();
-        let mut deduped_by_path: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut repeats_by_path: BTreeMap<PathBuf, (Vec<Repeat>, Vec<Repeat>)> = BTreeMap::new();
         for change in &mut changes {
             let has_continuo_block = change
                 .fragments
@@ -1603,19 +1605,29 @@ impl Takeover<'_> {
                         continue;
                     }
                 };
-            let mut bodies = BTreeSet::new();
+            let mut imported = Vec::new();
             for (id, body) in always_by_path.get(&change.path).into_iter().flatten() {
-                bodies.insert(body.clone());
+                let text = |text: String, current| Imported {
+                    note: id.clone(),
+                    text,
+                    current,
+                };
+                imported.push(text(body.clone(), true));
                 if !outside_before.trim().is_empty() {
-                    bodies.extend(self.staging.past_notes(&commit, id)?);
+                    let past = self.staging.past_notes(&commit, id)?;
+                    imported.extend(past.into_iter().map(|old| text(old, false)));
                 }
             }
-            // A version may be the beginning of a longer one.
-            let mut bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
-            bodies.sort_by_key(|body| std::cmp::Reverse(body.len()));
-            match strip_legacy_and_imported(&outside_before, &bodies) {
-                Ok((cleaned_outside, legacy_blocks, deduped)) => {
-                    if !legacy_blocks.is_empty() || deduped > 0 {
+            match strip_legacy_and_imported(&outside_before, &imported) {
+                Ok(Stripped {
+                    text: cleaned_outside,
+                    blocks: legacy_blocks,
+                    removed,
+                    left,
+                }) => {
+                    let strips = !legacy_blocks.is_empty() || !removed.is_empty();
+                    repeats_by_path.insert(change.path.clone(), (removed, left));
+                    if strips {
                         let base = if cleaned_outside.is_empty() {
                             None
                         } else {
@@ -1629,7 +1641,6 @@ impl Takeover<'_> {
                                     mode: *mode,
                                 });
                                 legacy_blocks_by_path.insert(change.path.clone(), legacy_blocks);
-                                deduped_by_path.insert(change.path.clone(), deduped);
                             }
                             Err(err) => {
                                 blockers.push(blocker(
@@ -1692,9 +1703,40 @@ impl Takeover<'_> {
         let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
         let mut manual_steps = manual_steps;
         manual_steps.extend(tightened.iter().cloned());
-        confidential.screen(&mut effects);
+        for (path, (removed, left)) in &mut repeats_by_path {
+            for r in removed.iter_mut().chain(left.iter_mut()) {
+                let sealed = confidential.holds(EntryKind::Note, &r.note);
+                r.text = r.text.take().filter(|_| !sealed).map(|text| redact(&text));
+            }
+            manual_steps.extend(left.iter().map(|r| {
+                format!(
+                    "{} 里有 {} 处和笔记「{}」以前的版本一样的文字{}。太短，分不清是不是你自己写的，没有删；不要的话自己删",
+                    path.display(),
+                    r.places,
+                    r.note,
+                    r.text.as_ref().map(|text| format!("：「{text}」")).unwrap_or_default()
+                )
+            }));
+        }
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
+        let mut taken = loaded_ledger.ledger.clone();
+        taken.landings.extend(logical_landings.clone());
+        let entries = between(
+            self.staging,
+            self.worktree,
+            self.paths,
+            &loaded_ledger.ledger,
+            &taken,
+        )?;
+        let mut effects = graded(
+            &native_changeset,
+            &real_owned,
+            entries,
+            effects,
+            &confidential,
+        )?;
         // The batch hands every agent's native configuration to Continuo at once (review B M3):
         // whatever it renders, macOS verifies the device owner before it is confirmed.
         effects.push(
@@ -1768,12 +1810,12 @@ impl Takeover<'_> {
         }
 
         // Load and compute next C4 `effective::Ledger`.
-        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
         let mut next_ledger = loaded_ledger.ledger.clone();
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());
         next_ledger.checkout = Some(commit.clone());
 
+        let takeover = load_state(self.paths)?;
         let mut ledger_changes = Vec::new();
         for (tid, landing) in &logical_landings {
             let prev_items = loaded_ledger
@@ -1799,10 +1841,9 @@ impl Takeover<'_> {
                     },
                 });
             }
-            next_ledger.start(tid, &landing.instance);
+            next_ledger.open(tid, &landing.instance, &takeover);
             next_ledger.landings.insert(tid.clone(), landing.clone());
         }
-        next_ledger.held.clear();
         next_ledger.records.push(Record {
             id: uuid::Uuid::new_v4().to_string(),
             kind: RecordKind::Confirmed,
@@ -1825,10 +1866,9 @@ impl Takeover<'_> {
         let mut ownership_preview = Vec::new();
         let mut backed_nodes = Vec::with_capacity(native_changeset.changes.len());
         let mut original_links = BTreeMap::new();
-        let diffs =
-            Differ::new(self.host.user_home(), confidential).files(&native_changeset, &real_owned);
+        let differ = Differ::new(self.host.user_home(), confidential);
 
-        for (c, shown) in native_changeset.changes.iter().zip(diffs) {
+        for c in &native_changeset.changes {
             let targets: Vec<String> = c
                 .fragments
                 .iter()
@@ -1876,6 +1916,13 @@ impl Takeover<'_> {
                 targets: targets.clone(),
             });
 
+            if swap::swept(c) {
+                continue;
+            }
+            let shown = differ.file(c, &real_owned);
+            let imported_duplicates = repeats_by_path
+                .remove(&c.path)
+                .map_or_else(Vec::new, |(removed, _)| removed);
             resources.push(ResourcePreview {
                 path: c.path.clone(),
                 targets,
@@ -1884,7 +1931,8 @@ impl Takeover<'_> {
                 before_mode: c.before.as_ref().and_then(NodeState::mode),
                 after_mode: c.after.as_ref().and_then(NodeState::mode),
                 legacy_blocks_replaced: legacy_blocks_by_path.remove(&c.path).unwrap_or_default(),
-                imported_duplicates_removed: deduped_by_path.remove(&c.path).unwrap_or(0),
+                imported_duplicates_removed: imported_duplicates.iter().map(|r| r.places).sum(),
+                imported_duplicates,
                 fragments: c.fragments.clone(),
                 diff: shown.diff,
                 truncated: shown.truncated,
@@ -1927,8 +1975,8 @@ impl Takeover<'_> {
         let target_version = digest_json(&(&layout, &commit))?;
         let mut held_changes_vec: Vec<FileChange> = held_copy_changes.into_values().collect();
         // Include missing parent directories under `out/held/` as explicit `NodeState::Dir`
-        // changes so A3 removes them cleanly on rollback/revert (otherwise an empty held dir
-        // would fail `held::verify_dir` on retry).
+        // changes so A3 removes them cleanly on rollback/revert (otherwise empty held
+        // directories stay behind).
         let held_root = held::root(self.paths);
         let held_existing: BTreeSet<PathBuf> =
             held_changes_vec.iter().map(|c| c.path.clone()).collect();
@@ -2014,6 +2062,13 @@ impl Takeover<'_> {
                 r.path.display(),
                 r.targets.join("、")
             )));
+            if r.imported_duplicates_removed > 0 {
+                summary.push(redact(&format!(
+                    "在 {} 里删掉 {} 处已经导入过知识库的原文，全文在细节里",
+                    r.path.display(),
+                    r.imported_duplicates_removed
+                )));
+            }
         }
         summary.extend(tightened);
 
@@ -2053,37 +2108,6 @@ impl Takeover<'_> {
             original_links,
             ownership_before: real_owned,
             drivers: driver_snapshots,
-        })
-    }
-
-    /// Why nothing is written for an agent whose version is not known or not supported, and what
-    /// to do about it.
-    /// Why nothing can be written for the agent of `instance`, where that is about its program.
-    fn unwritable(&self, instance: &Instance) -> Option<Unwritable> {
-        if !matches!(
-            self.host.resolve(&instance.agent),
-            AdapterStatus::Available(_)
-        ) {
-            return None;
-        }
-        if self.host.silent(instance) {
-            return Some(Unwritable {
-                kind: BlockerKind::AgentSilent,
-                why: "这次没有问到它的版本".into(),
-                detail: format!(
-                    "这次没有问到 {} 的版本。先重新预览，再问一次",
-                    agent_name(&instance.agent)
-                ),
-            });
-        }
-        let read_only = self.host.prepare_instance(instance).read_only;
-        read_only.then(|| Unwritable {
-            kind: BlockerKind::AdapterReadOnly,
-            why: match &instance.version {
-                Some(version) => format!("不支持它的版本 {version}"),
-                None => "认不出它的版本".into(),
-            },
-            detail: self.read_only(instance),
         })
     }
 
@@ -2141,42 +2165,6 @@ impl Takeover<'_> {
             }
         }
         Ok(())
-    }
-
-    fn read_only(&self, instance: &Instance) -> String {
-        let name = agent_name(&instance.agent);
-        match &instance.version {
-            Some(version) => {
-                let supported = crate::v2::adapter::builtin_manifest(&instance.agent)
-                    .ok()
-                    .and_then(|m| m.supported_versions)
-                    .unwrap_or_else(|| "别的版本".into());
-                format!(
-                    "这台电脑上的 {name} 是 {version}，Continuo 支持的是 {supported}，整批停在预览。把 {name} 或 Continuo 更新到对得上的版本，再重新预览"
-                )
-            }
-            None => {
-                let agent = &instance.agent;
-                let why = match self.host.program(agent) {
-                    Some(Program::Refused { path, why }) => format!(
-                        "{} 不能运行：{why}。改好以后再重新预览",
-                        path.display()
-                    ),
-                    Some(Program::Found { path }) => format!(
-                        "{} 答的不是版本号。更新或重装 {name}，再重新预览",
-                        path.display()
-                    ),
-                    _ if self.host.packaged(agent) => {
-                        format!("主目录里装的那一份读不出版本。更新或重装 {name}，再重新预览")
-                    }
-                    _ => format!(
-                        "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；已经卸载的，可以这次先跳过它；把 {} 移走，以后就按没装处理",
-                        instance.home.display()
-                    ),
-                };
-                format!("认不出 {name} 的版本，整批停在预览。{why}")
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -6,15 +6,17 @@ pub mod filter_view;
 mod json_splice;
 mod materialize;
 pub mod probes;
-pub mod programs;
+mod stopped;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
-pub use programs::{Program, Programs};
+pub use stopped::Stopped;
 pub use version_probe::Answer;
+
+pub use crate::v2::programs::{Program, Programs};
 
 use crate::{
     v2::{
@@ -27,6 +29,7 @@ use crate::{
             HostEnv, ImportSet, Instance, InstanceScope, PathGuard, Plan, ResolvedMcp,
             ResolvedTarget, SkillInstall, Support,
         },
+        programs::absent,
     },
     Result,
 };
@@ -114,9 +117,15 @@ impl AdapterHost {
         let packages = version_probe::installs(agent).map_or(&[][..], |(_, packages)| packages);
         let none = |package: &&str| match self.user_home.join(package).symlink_metadata() {
             Ok(_) => false,
-            Err(e) => programs::absent(&e),
+            Err(e) => absent(&e),
         };
         !packages.iter().all(none)
+    }
+
+    /// Files and directories that show, below a configuration directory of `agent`, that it has
+    /// run there. They are never read.
+    pub fn traces(&self, agent: &str) -> &'static [&'static str] {
+        version_probe::traces(agent)
     }
 
     pub fn user_home(&self) -> &PathBuf {
@@ -320,6 +329,10 @@ impl AdapterHost {
                     }
                 }
             }
+        }
+
+        for item in &mut import_set.items {
+            crate::v2::secrets::sealed::unquoted(&mut item.effects);
         }
 
         // Defense-in-depth: guarantee no captured secret value leaked into the ImportSet.

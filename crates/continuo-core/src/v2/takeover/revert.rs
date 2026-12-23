@@ -11,7 +11,7 @@
 //! The landings it gives back are on record before anything is written ([`store::GivenBack`]):
 //! from then on only the person writes there again.
 use super::*;
-use crate::v2::effective::held;
+use crate::v2::{effective::held, secrets::sealed::Confidential, sync::graded, writer::Found};
 use std::{collections::BTreeMap, path::Component};
 
 /// A link of the person's own that led into the active worktree, and the held copy it is put
@@ -22,6 +22,14 @@ struct Fixed {
     /// The link as it was before the takeover.
     original: Option<NodeState>,
     copy: held::Copy,
+    edited: Option<EditedCopy>,
+}
+
+impl Fixed {
+    /// Its copy was edited, and nobody said which content the link is to show.
+    fn undecided(&self) -> bool {
+        self.edited.as_ref().is_some_and(|e| e.choice.is_none())
+    }
 }
 
 /// `path` without `.` and `..`, by its text alone.
@@ -66,6 +74,34 @@ fn listed(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// What is in the directory `path`.
+fn names(path: &Path) -> Result<BTreeSet<PathBuf>> {
+    std::fs::read_dir(path)?.map(|e| Ok(e?.path())).collect()
+}
+
+/// A directory to remove, or to turn back into a link, that still holds a node this plan does
+/// not remove.
+fn occupied(
+    changes: &[FileChange],
+    children: &dyn Fn(&Path) -> Result<BTreeSet<PathBuf>>,
+) -> Result<Option<usize>> {
+    let removing: BTreeSet<&Path> = changes
+        .iter()
+        .filter(|c| c.before.is_some() && c.after.is_none())
+        .map(|c| c.path.as_path())
+        .collect();
+    for (at, change) in changes.iter().enumerate() {
+        if !is_dir(&change.before) || is_dir(&change.after) {
+            continue;
+        }
+        let held = children(&change.path)?;
+        if held.iter().any(|child| !removing.contains(child.as_path())) {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
 }
 
 impl Takeover<'_> {
@@ -154,6 +190,7 @@ impl Takeover<'_> {
                 _ => (n.path.clone(), None),
             })
             .collect();
+        let mut choices = self.hooks.copies();
         let mut fixed = Vec::new();
         for node in &mut backup.nodes {
             // Continuo's own link follows the ledger, which the round after the revert serves.
@@ -165,9 +202,24 @@ impl Takeover<'_> {
                 continue;
             };
             // A link that led nowhere had no content to keep.
-            let Some(copy) = held::anything(self.paths, self.staging, &commit, &at)? else {
+            let Some(found) = held::anything(self.paths, self.staging, &commit, &at)? else {
                 continue;
             };
+            let mut copy = found.copy;
+            let edited = found.edited.map(|e| EditedCopy {
+                link: node.path.clone(),
+                copy: e.path,
+                files: e.files,
+                choice: choices.remove(&node.path),
+            });
+            if let Some(e) = &edited {
+                if e.choice == Some(CopyChoice::Edited) {
+                    copy = held::Copy {
+                        path: e.copy.clone(),
+                        changes: Vec::new(),
+                    };
+                }
+            }
             let to = NodeState::Symlink {
                 target: copy.path.clone(),
             };
@@ -175,9 +227,70 @@ impl Takeover<'_> {
                 link: node.path.clone(),
                 original: node.before.replace(to),
                 copy,
+                edited,
             });
         }
+        if !choices.is_empty() {
+            return Err(Code::InvalidParams
+                .err("copies may only name links the revert preview lists in edited_copies")
+                .details(serde_json::json!({"paths": choices.keys().collect::<Vec<_>>()})));
+        }
         Ok((backup, fixed))
+    }
+
+    /// Files of `backup` an interrupted write has put back as they were before the takeover.
+    fn back_already(&self, backup: &store::TakeoverBackup) -> Result<BTreeSet<PathBuf>> {
+        let Some(halfway) = self.writer.unfinished(self.guard)? else {
+            return Ok(BTreeSet::new());
+        };
+        let known = verify::managed(&backup.nodes);
+        let written = |path: &Path| {
+            let mut nodes = halfway.nodes.iter();
+            nodes.any(|(p, found)| p == path && *found == Found::Written)
+        };
+        let nodes = backup.nodes.iter().filter(|n| written(&n.path));
+        let back = nodes.filter(|n| {
+            verify::read_among(self.guard, &known, &n.path).is_ok_and(|now| now == n.before)
+        });
+        Ok(back.map(|n| n.path.clone()).collect())
+    }
+
+    /// Links that lead to a copy a revert made, with what somebody edited in it since. Nothing
+    /// of that is in the library.
+    pub fn edited_copies(&self) -> Result<Vec<EditedCopy>> {
+        let links = store::load_state(self.paths)?.fixed_links;
+        let links = links
+            .into_iter()
+            .filter(|(link, copy)| std::fs::read_link(link).is_ok_and(|to| to == *copy));
+        let links: Vec<(PathBuf, PathBuf)> = links.collect();
+        if links.is_empty() {
+            return Ok(Vec::new());
+        }
+        let copies = held::root(self.paths);
+        let mut wrote = BTreeMap::new();
+        for receipt in self.writer.receipts()? {
+            for entry in receipt.entries {
+                if entry.path.starts_with(&copies) {
+                    match entry.after {
+                        Some(sha) => wrote.insert(entry.path, sha),
+                        None => wrote.remove(&entry.path),
+                    };
+                }
+            }
+        }
+        let mut edited = Vec::new();
+        for (link, copy) in links {
+            let files = held::edited(self.paths, &copy, &wrote)?;
+            if !files.is_empty() {
+                edited.push(EditedCopy {
+                    link,
+                    copy,
+                    files,
+                    choice: None,
+                });
+            }
+        }
+        Ok(edited)
     }
 
     /// Where in the active worktree the link `path` led before the takeover, directly or through
@@ -220,6 +333,14 @@ impl Takeover<'_> {
         let owned = self.writer.ownership()?;
         let keep: BTreeSet<PathBuf> = keep.iter().cloned().collect();
         let known = verify::managed(&backup.nodes);
+        // Judged as it is once an interrupted write was taken back, which the revert does first.
+        let halfway = self.writer.unfinished(self.guard)?;
+        let read = |managed: &BTreeSet<&Path>, path: &Path| match &halfway {
+            Some(halfway) => halfway.read(managed, path, |path| {
+                verify::read_among(self.guard, managed, path)
+            }),
+            None => verify::read_among(self.guard, managed, path),
+        };
         let mut restored = Vec::new();
         let mut inconsistent = verify::verify_drivers(self.guard, &backup.drivers)?;
         let mut left = keep.clone();
@@ -266,7 +387,7 @@ impl Takeover<'_> {
         };
         let mut closed = BTreeSet::new();
         for node in backup.nodes.iter().filter(|n| is_dir(&n.before)) {
-            match verify::read_among(self.guard, &managed, &node.path) {
+            match read(&managed, &node.path) {
                 Ok(current) if current == node.before || as_left(node, &any_mode(&current)) => {}
                 Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
                 _ => {
@@ -280,7 +401,7 @@ impl Takeover<'_> {
                 if keep.contains(*dir) {
                     left.insert(node.path.clone());
                 }
-                if let Ok(current) = verify::read_among(self.guard, &managed, &node.path) {
+                if let Ok(current) = read(&managed, &node.path) {
                     changes.push(FileChange {
                         path: node.path.clone(),
                         before: current.clone(),
@@ -290,7 +411,7 @@ impl Takeover<'_> {
                 }
                 continue;
             }
-            let current = match verify::read_among(self.guard, &managed, &node.path) {
+            let current = match read(&managed, &node.path) {
                 Ok(current) => current,
                 // A special file, or a link that appeared on the way: not even readable.
                 Err(e) if Code::OutOfScope.is(&e) => {
@@ -335,7 +456,7 @@ impl Takeover<'_> {
                 let entry = r.entries.iter().find(|e| &e.path == path)?;
                 Some((r, entry))
             });
-            let current = verify::read_among(self.guard, &managed, path)?;
+            let current = read(&managed, path)?;
             if active(&owned, path) == active(before, path) {
                 // A directory made on the way to a file has no owner of its own.
                 let made = first.is_some_and(|(_, e)| e.written && e.before.is_none());
@@ -365,13 +486,18 @@ impl Takeover<'_> {
                 });
             }
         }
-        // A directory Continuo created goes away only when nothing stays in it.
-        while let Some(at) = self.occupied(&changes)? {
+        // A directory Continuo created goes away only when nothing stays in it but what Finder
+        // left.
+        let children = |path: &Path| match &halfway {
+            Some(halfway) => halfway.children(path),
+            None => names(path),
+        };
+        swap::sweep_among(&mut changes, &children, |path| read(&managed, path))?;
+        while let Some(at) = occupied(&changes, &children)? {
             let path = changes[at].path.clone();
             let stays = changes[at].before.clone();
             changes[at].after = stays;
-            for entry in std::fs::read_dir(&path)? {
-                let child = entry?.path();
+            for child in children(&path)? {
                 if !known.contains(child.as_path()) {
                     inconsistent.push(child);
                 }
@@ -419,27 +545,6 @@ impl Takeover<'_> {
         })
     }
 
-    /// A directory to remove, or to turn back into a link, that still holds a node this plan
-    /// does not remove.
-    fn occupied(&self, changes: &[FileChange]) -> Result<Option<usize>> {
-        let removing: BTreeSet<&Path> = changes
-            .iter()
-            .filter(|c| c.before.is_some() && c.after.is_none())
-            .map(|c| c.path.as_path())
-            .collect();
-        for (at, change) in changes.iter().enumerate() {
-            if !is_dir(&change.before) || is_dir(&change.after) {
-                continue;
-            }
-            for entry in std::fs::read_dir(&change.path)? {
-                if !removing.contains(entry?.path().as_path()) {
-                    return Ok(Some(at));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     /// The batch can be given back: it is live, or it is the one a revert left unfinished.
     fn check_revertible(&self, state: &TakeoverState, batch_id: &str) -> Result<()> {
         match &state.revert_incomplete {
@@ -455,6 +560,14 @@ impl Takeover<'_> {
             }
             None => {}
         }
+        // Interrupted, and not marked yet.
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|j| j.batch_id == batch_id)
+        {
+            return Ok(());
+        }
         let record = state
             .batch(batch_id)
             .ok_or_else(|| Code::NotFound.err("takeover batch not found"))?;
@@ -467,6 +580,7 @@ impl Takeover<'_> {
     fn revert_binding(
         &self,
         backup: &store::TakeoverBackup,
+        fixed: &[Fixed],
         plan: &RevertPlan,
         gives_back: &[String],
     ) -> Result<ConfirmationBinding> {
@@ -485,6 +599,8 @@ impl Takeover<'_> {
         scope.push(format!("batch:{}", backup.batch_id));
         scope.extend(plan.left.iter().map(|p| format!("keep:{}", p.display())));
         scope.extend(gives_back.iter().map(|t| format!("given_back:{t}")));
+        let copies = fixed.iter().filter(|f| !plan.left.contains(&f.link));
+        scope.extend(copies.map(|f| format!("copy:{}", f.copy.path.display())));
         let before = digest_json(&(
             plan.changes
                 .changes
@@ -512,16 +628,32 @@ impl Takeover<'_> {
         let (backup, fixed) = self.to_restore(batch_id)?;
         let plan = self.plan_revert(&backup, &fixed, keep)?;
         let gives_back = self.gives_back(&state, &backup);
-        let fixed_links: Vec<PathBuf> = fixed
-            .into_iter()
-            .map(|f| f.link)
-            .filter(|link| !plan.left.contains(link))
+        let there = |f: &&Fixed| !plan.left.contains(&f.link);
+        let edited_copies: Vec<EditedCopy> = fixed
+            .iter()
+            .filter(there)
+            .filter_map(|f| f.edited.clone())
             .collect();
+        let undecided = fixed.iter().filter(there).filter(|f| f.undecided()).count();
+        let as_edited = |f: &&Fixed| {
+            let choice = f.edited.as_ref().map(|e| e.choice);
+            matches!(choice, Some(None | Some(CopyChoice::Edited)))
+        };
+        let fixed_links: Vec<PathBuf> = fixed
+            .iter()
+            .filter(there)
+            .filter(|f| !as_edited(f))
+            .map(|f| f.link.clone())
+            .collect();
+        // What an interrupted revert got back already is back, although it is written once more.
+        let back = self.back_already(&backup)?;
+        let already_restored = listed(plan.restored.iter().chain(&back).cloned());
         let restore_paths: Vec<PathBuf> = plan
             .changes
             .effective()
+            .filter(|c| !swap::swept(c))
             .map(|c| c.path.clone())
-            .filter(|p| *p != Ledger::path(self.paths))
+            .filter(|p| *p != Ledger::path(self.paths) && !back.contains(p))
             .collect();
         let (manual, mut paused): (Vec<_>, Vec<_>) = backup
             .legacy_entries
@@ -536,34 +668,59 @@ impl Takeover<'_> {
             batch_id: batch_id.to_owned(),
             ready: false,
             external_conflicts: plan.inconsistent.clone(),
-            already_restored: plan.restored.clone(),
+            already_restored,
             kept: plan.left.iter().cloned().collect(),
             plan: String::new(),
             binding: None,
             effects: Effects::none(),
-            summary: vec![format!(
-                "接管以后有 {} 个文件被别处改过，为了不丢改动，先不覆盖",
-                plan.open.len()
-            )],
+            summary: Vec::new(),
             restore_paths,
             legacy_entries_to_restore: paused,
             legacy_entries_manual: manual,
             gives_back,
             fixed_links,
+            edited_copies,
             backup_path: store::backup_file(self.paths, batch_id)?,
         };
         if !plan.open.is_empty() {
+            preview.summary.push(format!(
+                "接管以后有 {} 个文件被别处改过，为了不丢改动，先不覆盖",
+                plan.open.len()
+            ));
+        }
+        if undecided > 0 {
+            preview.summary.push(format!(
+                "有 {undecided} 个链接的固定副本被改过，改动没有进知识库；选好留着现在的还是换回原来的，再退回"
+            ));
+        }
+        if !preview.summary.is_empty() {
             return Ok(preview);
         }
         let owned = self.writer.ownership()?;
-        let mut effects = redact_effects(&transforms::derive_effects(&plan.changes, &owned));
+        let native = Changeset {
+            changes: plan
+                .changes
+                .changes
+                .iter()
+                .filter(|c| c.path != Ledger::path(self.paths))
+                .cloned()
+                .collect(),
+            reverts: None,
+        };
+        let mut effects = redact_effects(&graded(
+            &native,
+            &owned,
+            Effects::none(),
+            transforms::derive_effects(&plan.changes, &owned),
+            &Confidential::load(self.staging),
+        )?);
         // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
         effects.push(
             EffectKind::Takeover,
             None,
             "这些 agent 配置交还给原来的工具",
         );
-        let binding = self.revert_binding(&backup, &plan, &preview.gives_back)?;
+        let binding = self.revert_binding(&backup, &fixed, &plan, &preview.gives_back)?;
         preview.ready = true;
         preview.plan = binding.digest()?;
         preview.binding = Some(binding);
@@ -584,6 +741,17 @@ impl Takeover<'_> {
                 p.display()
             )
         }));
+        preview
+            .summary
+            .extend(preview.edited_copies.iter().map(|e| {
+                let (link, copy) = (e.link.display(), e.copy.display());
+                match e.choice {
+                    Some(CopyChoice::Original) => {
+                        format!("{link} 的固定副本被改过：换回原来的内容，改过的那份还留在 {copy}")
+                    }
+                    _ => format!("{link} 的固定副本被改过：留着现在的内容，它没有进知识库"),
+                }
+            }));
         let names = |entries: &[LegacyEntry]| -> String {
             let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
             names.join("、")
@@ -600,10 +768,10 @@ impl Takeover<'_> {
                 names(&preview.legacy_entries_manual)
             ));
         }
-        if !plan.restored.is_empty() {
+        if !preview.already_restored.is_empty() {
             preview.summary.push(format!(
-                "{} 个文件已是接管前的样子，不再写入",
-                plan.restored.len()
+                "{} 个文件已是接管前的样子",
+                preview.already_restored.len()
             ));
         }
         preview.summary.extend(
@@ -662,11 +830,15 @@ impl Takeover<'_> {
         check_lock(self.paths, self.guard, lock)?;
         let mut state = store::load_state(self.paths)?;
         self.check_revertible(&state, batch_id)?;
-        // The attempt that left this batch unfinished may have left its switch journal too.
+        // The attempt that left this batch unfinished may have left its journals too. The writer's
+        // is taken back below, after the last check; what somebody changed since stays.
         let leftover = self.writer.switch_pending()?;
-        let own =
-            |s: &Switch| state.revert_incomplete.is_some() && s.kind.starts_with("local.takeover");
-        if state.pending.is_some() || leftover.as_ref().is_some_and(|s| !own(s)) {
+        let halfway = self.writer.unfinished(self.guard)?;
+        let stopped = state.revert_incomplete.is_some() || halfway.is_some();
+        let own = |s: &Switch| stopped && s.kind.starts_with("local.takeover");
+        if state.pending.is_some() && halfway.is_none()
+            || leftover.as_ref().is_some_and(|s| !own(s))
+        {
             return Err(
                 Code::JournalPending.err("an earlier transaction is still pending; recover first")
             );
@@ -688,10 +860,37 @@ impl Takeover<'_> {
                 plan.open,
             )?);
         }
-        if self.revert_binding(&backup, &plan, &gives_back)?.digest()? != proof.binding() {
+        let undecided = |f: &Fixed| f.undecided() && !plan.left.contains(&f.link);
+        let binding = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
+        if fixed.iter().any(undecided) || binding.digest()? != proof.binding() {
             return Err(Code::ConfirmationStale
                 .err("the revert plan changed after confirmation; preview again"));
         }
+
+        let (backup, fixed, plan) = match halfway {
+            None => (backup, fixed, plan),
+            Some(halfway) => {
+                if state.pending.is_some() {
+                    self.mark_revert_incomplete(
+                        lock,
+                        &mut state,
+                        &mut sync_status,
+                        &backup,
+                        INTERRUPTED,
+                        halfway.unknown,
+                    )?;
+                }
+                self.writer.recover_keeping(lock)?;
+                let (backup, fixed) = self.to_restore(batch_id)?;
+                let plan = self.plan_revert(&backup, &fixed, keep)?;
+                let now = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
+                if now.digest()? != proof.binding() {
+                    return Err(Code::ConfirmationStale
+                        .err("the revert plan changed after confirmation; preview again"));
+                }
+                (backup, fixed, plan)
+            }
+        };
 
         // The library's latest commit was live here, so it stays reviewed while the active
         // worktree is behind it.
@@ -703,15 +902,15 @@ impl Takeover<'_> {
 
         // The landings are given back from here on, before the first byte is written: whatever
         // happens next, a file that went back is never one that is written by itself.
-        let landings = Ledger::load(self.paths, self.writer)?.ledger.landings;
+        let ledger = Ledger::load(self.paths, self.writer)?.ledger;
         let gives_back = gives_back
             .into_iter()
             .map(|t| {
-                let instance = landings.get(&t).map(|l| l.instance.clone());
+                let instance = ledger.landings.get(&t).map(|l| l.instance.clone());
                 (t, instance)
             })
             .collect();
-        let given_back = state.give_back(batch_id, self.now, gives_back);
+        let given_back = state.give_back(batch_id, self.now, &ledger, gives_back);
         // Two links may lead to files of one directory: each file is written once.
         let mut copies: BTreeMap<PathBuf, FileChange> = BTreeMap::new();
         for f in fixed.iter().filter(|f| !plan.left.contains(&f.link)) {
@@ -760,6 +959,7 @@ impl Takeover<'_> {
         self.writer.begin_switch(lock, &switch)?;
         let written = (|| -> Result<Option<String>> {
             self.fault("before_revert_apply")?;
+            let _by_hand = lock.by_hand();
             if !copies.changes.is_empty() {
                 self.writer.apply(lock, &copies)?;
             }
@@ -946,6 +1146,7 @@ impl Takeover<'_> {
             paths
         };
         if let Some(receipt) = self.completed(switch).map_err(unknown)? {
+            let _by_hand = lock.by_hand();
             self.writer
                 .rollback_plan(&receipt.id)
                 .and_then(|back| self.writer.apply(lock, &back))

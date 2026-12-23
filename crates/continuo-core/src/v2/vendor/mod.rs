@@ -20,6 +20,7 @@ use crate::{
         },
         git::control::Git,
         library::{head, Reviewed},
+        programs,
     },
     Error, Result,
 };
@@ -806,10 +807,10 @@ fn source_identity(c: &Checkout) -> Result<()> {
 // Hash exactly the bytes captured for the plan. Large files are fed a part
 // at a time; never re-open a pathname or run an upstream clean filter.
 fn check_object(repo: &Path, expected: &str, parts: &[RepoBlob]) -> Result<()> {
-    let mut child = Command::new("git")
+    let mut child = Command::new(programs::git()?)
         .current_dir(repo)
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", programs::path())
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_ASKPASS", "/usr/bin/true")
         .env("GIT_TERMINAL_PROMPT", "0")

@@ -712,6 +712,76 @@ button.row[aria-current="true"] {
   align-items: baseline;
   gap: 8px;
 }
+/* The links of an older tool: often dozens, so one line each and their own scrolling. */
+.old-links {
+  justify-items: stretch;
+}
+.old-links-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.old-links-bar > span {
+  margin-right: auto;
+}
+.plan-files {
+  max-height: 420px;
+  overflow: auto;
+}
+.old-links-list {
+  display: grid;
+  gap: 14px;
+  max-height: 420px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.old-links fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.old-links legend {
+  padding: 0 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.old-links li {
+  display: grid;
+  grid-template-columns: minmax(120px, 2fr) minmax(0, 5fr);
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 5px 0;
+}
+.old-links li + li {
+  border-top: 1px solid var(--line);
+}
+.old-links label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.old-links li > small {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+}
+@media (max-width: 560px) {
+  .old-links li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .old-links li > small {
+    padding-left: 23px;
+  }
+}
 .bullets {
   display: grid;
   gap: 5px;
@@ -1012,4 +1082,14 @@ button.help-tip-trigger[aria-expanded="true"] {
   * {
     transition: none !important;
   }
+}
+
+/* The values a layout leaves to each machine: 「本机应用」 and the wizards. */
+.layout-vars label {
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
 }

@@ -181,8 +181,10 @@ test("Switching says what stays, what is left alone and why something is paused"
   await click("预览切换到 旅途轻装");
   const preview = await panel("切换预览");
   await within(preview).findByRole("button", { name: "切换到这个布局" }, LONG);
-  expect(preview.textContent).toContain("离开 1 个：claude-code");
-  expect(preview.textContent).toMatch(/暂时不写 1 个：road（要先设置 .*road/);
+  expect(preview.textContent).toContain("离开 1 个：Claude Code");
+  expect(preview.textContent).toMatch(
+    /暂时不写 1 个：Claude Code（road）（要先设置 .*road/,
+  );
   expect(preview.textContent).toContain("接受以后会移除 1 处");
   await click("取消", within(preview));
   expect(screen.queryByRole("region", { name: "切换预览" })).toBeNull();
@@ -199,7 +201,7 @@ test("Taking over is one page: why not yet, then the whole plan", async () => {
   expect(preview.textContent).toContain("还不能接管");
   expect(preview.textContent).toContain("缺少必需的 agent 落点：codex");
   const skipped = within(preview).getByRole("list", { name: "跳过的 agent" });
-  expect(skipped.textContent).toContain("这台电脑上没装 Hermes，跳过");
+  expect(skipped.textContent).toContain("没找到 Hermes，这次跳过");
   expect(skipped.textContent).not.toContain("Codex");
   expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   // Old tools are named with how to stop them, and never said to be stopped.
@@ -216,7 +218,7 @@ test("Three agents are taken over with one complete plan, confirmed outside the 
   const text = preview.textContent!;
   for (const file of [".claude/CLAUDE.md", ".codex/AGENTS.md", "SOUL.md"])
     expect(text).toContain(file);
-  expect(text).toContain("段已经导入知识库的原文");
+  expect(text).toContain("处已经导入知识库的原文");
   await act(async () => fireEvent.click(go));
   const dialog = await screen.findByRole("dialog", {}, LONG);
   expect(dialog.textContent).toContain("不能在浏览器里确认");

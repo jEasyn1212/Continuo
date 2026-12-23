@@ -68,6 +68,8 @@ fn previews() -> Vec<(&'static str, Value, &'static str, &'static str)> {
             "blocked",
             "ok",
         ),
+        // Nothing was interrupted: an empty answer, under the lock.
+        ("local.recover_preview", json!({}), "ok", "ok"),
         // No takeover happened here: found under the lock, like everything else.
         (
             "local.takeover_revert_preview",
@@ -138,6 +140,14 @@ impl Lab {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join(".claude")).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), note(0)).unwrap();
         let lab = Self { _tmp: tmp, home };
         let service = lab.service(TURN);

@@ -2,6 +2,7 @@ import { useMemo, useRef } from "react";
 import {
   call,
   ErrorNotice,
+  outcomeUnknown,
   ServiceError,
   useAgents,
   useLocalAction,
@@ -28,7 +29,7 @@ import {
 } from "./PickItems";
 import type { Pick, Progress, Update } from "./progress";
 import { RecoveryKey } from "./RecoveryKey";
-import { Ended, isUnknown, Needs, useChange, useFresh } from "./steps";
+import { Ended, Needs, useChange, useFresh } from "./steps";
 import type {
   BatchPreview,
   BatchResult,
@@ -310,10 +311,12 @@ export function ReviewImport({
         change={change}
         now={
           before.current && before.current !== sync?.head
-            ? isUnknown(change.error)
+            ? outcomeUnknown(change.error)
               ? "知识库的内容已经更新，刚才很可能导入成功了。已经在库里的不会再列出来；同名的会标成「要你决定」，不要重复勾选。"
               : "知识库的内容有更新，清单已经重新读取。"
-            : "这些内容还没有导入，agent 的文件没有动。"
+            : outcomeUnknown(change.error)
+              ? "还看不出这一批有没有进库，agent 的文件没有动。先到同步页同步一次，再看要不要重做。"
+              : "这些内容还没有导入，agent 的文件没有动。"
         }
       />
 

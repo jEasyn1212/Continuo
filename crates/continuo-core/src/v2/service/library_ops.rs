@@ -124,7 +124,7 @@ fn preview(ctx: &Ctx, approved: &Approved, to: &str) -> Result<single::SwitchPre
         |gone| {
             let next = selection.with_layout(to)?;
             let fates = leaving::fates(ctx, &approved.opened(ctx.env)?, &next, &ownership, gone)?;
-            Ok(fates.retire)
+            Ok((fates.retire, fates.kept))
         },
     )
 }

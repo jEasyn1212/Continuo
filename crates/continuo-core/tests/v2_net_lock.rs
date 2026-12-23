@@ -312,6 +312,14 @@ impl Lab {
         let root = tmp.path().canonicalize().unwrap();
         let home = root.join("home");
         fs::create_dir_all(home.join(".claude")).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), "# Paper rules\n\nFold.\n").unwrap();
         let lab = Self {
             remote: Remote::new(&root),
@@ -1380,6 +1388,41 @@ fn an_unverified_github_repository_says_why() {
         assert!(given["details"]["reason"].is_null(), "{given}");
     }
     assert_eq!((lab.head(), lab.native()), (head, native));
+}
+
+/// An App opened from Finder has the system directories in PATH and nothing else. The real `gh`
+/// is started where one is installed; its token is made up and its proxy leads nowhere, so it
+/// asks neither a keychain nor GitHub.
+#[test]
+fn an_app_opened_from_finder_finds_gh() {
+    const FINDER: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let lab = Lab::live();
+    drop(FakeGh::approved(&lab));
+    let gh = FINDER
+        .split(':')
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"])
+        .any(|dir| Path::new(dir).join("gh").exists());
+    let done = lab
+        .process_with(&json!([["sync.run", {}]]).to_string(), |c| {
+            c.env("PATH", FINDER)
+                .env("HOME", &lab.home)
+                .env("XDG_CONFIG_HOME", lab.home.join(".config"))
+                .env("GH_TOKEN", "fictional")
+                .env("HTTPS_PROXY", "http://127.0.0.1:9")
+                .env_remove("GH_CONFIG_DIR")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy");
+        })
+        .wait();
+    assert!(done.unwrap().success());
+    let answer = fs::read(lab.home.join("answer.json")).unwrap();
+    let given = &serde_json::from_slice::<Value>(&answer).unwrap()[0];
+    let reason = if gh {
+        "remote_unreachable"
+    } else {
+        "github_cli_missing"
+    };
+    assert_eq!(given["details"]["reason"], reason, "{given}");
 }
 
 /// The identity is asked for again right before the push. Whatever `gh` says about it then,

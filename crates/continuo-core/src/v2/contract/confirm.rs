@@ -262,7 +262,8 @@ pub(crate) fn request(
 ///   `needs_local_confirmation`, `confirmation_declined` or `confirmation_stale`;
 /// * when the effects need the device owner, macOS must then verify them for this binding
 ///   (`contract::owner`); failure, cancellation or unavailability is `confirmation_declined`
-///   with the reason. Callers without a confirmer never get that far, so MCP, Web, background
+///   with the reason. After several in a row, `needs_local_confirmation` for a while, before
+///   the interface asks (`contract::attempts`). Callers without a confirmer never get that far, so MCP, Web, background
 ///   and batch calls never bring up a system dialog.
 pub fn authorize(
     confirm: Confirm,
@@ -298,6 +299,9 @@ pub fn authorize_with(
             .err("confirm this change in the Continuo App or an interactive CLI")
             .details(request.fields()));
     };
+    if request.assurance == Assurance::Owner {
+        owner::open(&request)?;
+    }
     match confirmer.confirm(&request) {
         Decision::Approve => {
             if request.assurance == Assurance::Owner {

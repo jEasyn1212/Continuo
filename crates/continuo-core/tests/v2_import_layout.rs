@@ -4,10 +4,14 @@
 #![cfg(unix)]
 
 mod bad_head;
+mod beside;
 mod given_back;
 mod grades;
 mod not_installed;
 mod not_started;
+mod repeats;
+mod standing;
+mod walk;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -78,6 +82,10 @@ impl House {
             staging,
         };
         // Read from the install metadata: no launcher to start on a busy machine.
+        house.put(
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        );
         house.put(
             ".local/lib/node_modules/@openai/codex/package.json",
             r#"{"name":"@openai/codex","version":"0.177.4"}"#,

@@ -257,7 +257,7 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {
         let at = c.path.to_str().map(str::to_owned);
-        if swap::replaced_with(changes, &c.path) {
+        if swap::replaced_with(changes, &c.path) || swap::swept(c) {
             continue;
         }
         if !c.is_noop() {
@@ -351,6 +351,9 @@ fn widened(effects: &mut Effects, at: &Option<String>, before: u32, after: u32, 
     }
 }
 
+/// How a hand edit that is in the way is settled.
+pub const BY_RECLAIM: &str = "local.status shows the edit and what can be done with it; settle it with local.reclaim, then try again";
+
 /// Every managed region the plan writes must still be what this machine last wrote there,
 /// judged per path and locator against the newest recorded fragment:
 ///
@@ -390,9 +393,11 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                         .as_ref()
                         .is_some_and(|node| sealed::widened(node, &recorded)) => {}
             (Some(_), Some(_)) => {
+                let mut details = at();
+                details["next"] = serde_json::json!(BY_RECLAIM);
                 return Err(Code::ExternalChange
                     .err("a managed region was edited by hand since Continuo wrote it; nothing was written")
-                    .details(at()))
+                    .details(details))
             }
             (Some(_), None) => {
                 return Err(Code::ExternalChange

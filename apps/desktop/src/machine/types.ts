@@ -1,6 +1,7 @@
 /** What the `local.*` operations answer, as far as this page reads it. */
 import type {
   Degradation,
+  EditedCopy,
   Effect,
   FileSummary,
   KeptPackage,
@@ -100,12 +101,33 @@ export interface TakeoverStatus {
   } | null;
   /** Given back with a takeover and not written since. */
   given_back: { target: string; batch_id: string; at: number }[];
+  /** The record is gone, and with it which landings were given back: none is written. */
+  lost: boolean;
+  /** Links into a copy a revert made, whose content somebody edited: no library has that. */
+  edited_copies: EditedCopy[];
   revert_incomplete: {
     batch_id: string;
     reason: string;
     paths: string[];
     recorded_at: number;
   } | null;
+}
+/** One folder a landing left, by moving or by leaving the layout, with something still in it. */
+export interface LeftBehind {
+  target: string;
+  agent: string;
+  home: string;
+  /** `waiting`: its removal is not decided yet, and all of it is still in use. */
+  state: "left" | "waiting";
+  /** Entries of `sync.held`, when `state` is `waiting`. */
+  waiting: string[];
+  /** Something can go now, with `local.apply` of this target. */
+  removable: boolean;
+  regions: Region[];
+  kept_packages?: KeptPackage[];
+  manual_steps: string[];
+  /** Only while its agent cannot be judged. */
+  error?: { code: string; message: string };
 }
 export interface MachineStatus extends Omit<
   LocalStatus,
@@ -116,6 +138,25 @@ export interface MachineStatus extends Omit<
     kept_packages?: KeptPackage[];
   })[];
   takeover?: Partial<TakeoverStatus>;
+  left?: LeftBehind[];
+}
+
+/** `local.recover_preview`. Without `plan` nothing was interrupted. */
+export interface Interruption {
+  method?: string;
+  /** Every file is written; only the record is missing. */
+  complete?: boolean;
+  files: { path: string; state: "written" | "not_written" | "changed" }[];
+  /** Directories it wrote in that are not in their place any more. */
+  moved?: string[];
+  plan?: string;
+  effects?: Effect[];
+}
+export interface Settled {
+  /** Every file had been written: the record was completed and no file changed. */
+  finished: boolean;
+  restored: string[];
+  kept: string[];
 }
 
 /** `local.takeover_revert_preview`. */
@@ -137,6 +178,8 @@ export interface RevertPreview {
   gives_back?: string[];
   /** Links into the library's checkout that are put back leading to a copy of their own. */
   fixed_links?: string[];
+  /** Such copies somebody edited since: each link needs a choice. */
+  edited_copies?: EditedCopy[];
   /** Only a person runs these; Continuo never stopped them. */
   legacy_entries_manual: LegacyEntry[];
 }

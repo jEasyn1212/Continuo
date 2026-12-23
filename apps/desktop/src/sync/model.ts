@@ -1,10 +1,13 @@
 import {
+  type Beside,
   call,
   patient,
   ServiceError,
+  useNames,
   visible,
   type ConfirmationRequest,
   type HeldEntry,
+  type Stopped,
   type SyncStatus,
 } from "../common";
 
@@ -30,6 +33,8 @@ export interface Held extends HeldEntry {
   changes?: FileChange[] | null;
   /** Digest of exactly what is shown; the decision is refused when it moved. */
   version?: string;
+  /** The other items that accepting this one accepts too: `target:slot:id`. */
+  with?: string[];
 }
 export interface ApplyRecord {
   id: string;
@@ -39,6 +44,8 @@ export interface ApplyRecord {
   entries: string[];
   /** For an undo the record it undid, otherwise the undo that undid this one. */
   undo?: string | null;
+  /** The takeover that wrote it: given back as a whole, never undone by itself. */
+  batch?: string;
   changes?: FileChange[];
 }
 export interface Pin {
@@ -50,6 +57,21 @@ export interface Pin {
 export interface Side {
   deleted: boolean;
   files: { path: string; text?: string; unavailable?: Unavailable }[];
+  /** The sets that use it on this side. */
+  sets?: SetName[];
+}
+export interface SetName {
+  id: string;
+  /** What people call it; the ID where it has no title. */
+  title: string;
+}
+/** What keeping an entry does to the sets, when the other side deleted it. */
+export interface Keep {
+  back: SetName[];
+  /** Deleted on the other side as well, so it cannot go back there. */
+  gone: SetName[];
+  /** It was renamed there: `by` is in its place. */
+  replaced: (SetName & { by: string })[];
 }
 export interface Conflict {
   entry: string;
@@ -57,9 +79,13 @@ export interface Conflict {
   version?: string;
   local: Side;
   remote: Side;
+  /** `null` while both sides still have it. */
+  keep?: Keep | null;
 }
 export interface HeldList {
   held: Held[];
+  /** Why the entries of a landing wait for its agent, as it is now. */
+  stopped?: (Stopped & { target: string })[];
   pins: Pin[];
   records: ApplyRecord[];
   conflicts?: Conflict[];
@@ -71,6 +97,8 @@ export type Status = SyncStatus & {
   source?: { stamp?: unknown; drafts?: string[] } | null;
   repair?: { action: RepairAction } | null;
   external_paths?: string[];
+  /** Landings that share a file and want different things in it, from an earlier version. */
+  disagreeing?: Beside[];
 };
 export interface RunReport {
   /** `null`: no remote is configured. */
@@ -85,6 +113,10 @@ export interface RunReport {
   apply: {
     applied?: unknown[];
     held?: unknown[];
+    /** Agents that were not written although there is something new for them. */
+    stopped?: (Stopped & { target: string })[];
+    /** Folders a landing left with something still in them. */
+    left?: { target: string; home: string; removable: boolean }[];
     disclosure?: string[] | null;
     error?: { code: string; message: string; details?: object };
   };
@@ -129,6 +161,8 @@ export interface SecretList {
     entry?: string;
     /** `unknown`: a change of this connection still waits for a decision. */
     status: "granted" | "pending" | "unknown";
+    /** Other landings that read the very same place: releasing one releases all of them. */
+    with?: string[];
   }[];
 }
 
@@ -143,11 +177,14 @@ const LAYERS: Record<string, string> = {
   vendor: "第三方技能",
 };
 /** `notes/x` as people read it. */
-export function entryName(entry: string): { name: string; layer: string } {
-  const [layer, ...rest] = entry.split("/");
-  return rest.length && LAYERS[layer]
-    ? { name: visible(rest.join("/")), layer: LAYERS[layer] }
-    : { name: visible(entry), layer: "" };
+export function useEntryName() {
+  const nameOf = useNames();
+  return (entry: string): { name: string; layer: string } => {
+    const [layer, ...rest] = entry.split("/");
+    return rest.length && LAYERS[layer]
+      ? { name: nameOf(layer, rest.join("/")), layer: LAYERS[layer] }
+      : { name: visible(entry), layer: "" };
+  };
 }
 
 export const CHANGES = { create: "新增", modify: "修改", remove: "删除" };
@@ -204,6 +241,10 @@ const REASONS: Record<string, string> = {
   no_answer:
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问。",
   unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
+  version_unknown:
+    "同步时认不出这个 agent 的版本，所以先不写它。认得出以后，再同步一次就会接着写。",
+  version_unsupported:
+    "Continuo 不支持这个 agent 同步时的版本，所以先不写它。版本对得上以后，再同步一次就会接着写。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
@@ -243,26 +284,6 @@ export const ruleText = (rule: string) =>
 export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
-}
-
-/** The part of a round that did happen here, whatever became of its push. */
-export const mergedText = ({
-  received,
-  applied,
-}: ServiceError["details"]): string =>
-  received === true
-    ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
-    : "";
-
-const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
-/** Nobody can tell whether the change happened: say so, read again, never repeat it. */
-export function outcomeUnknown(error: unknown): boolean {
-  return (
-    error instanceof ServiceError &&
-    (NO_ANSWER.includes(error.code) ||
-      error.details.publication === "unknown" ||
-      error.details.published === true)
-  );
 }
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

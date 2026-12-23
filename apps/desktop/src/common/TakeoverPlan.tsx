@@ -11,7 +11,7 @@ import {
 } from "./changes";
 import { Fold } from "./Fold";
 import { PathText } from "./PathText";
-import { oneLine } from "./visible";
+import { oneLine, visible } from "./visible";
 
 export interface LegacyEntry {
   id: string;
@@ -23,6 +23,11 @@ export interface LegacyEntry {
   stop_instructions: string;
   note: string;
 }
+interface LinkChange {
+  path: string;
+  original_target?: string;
+  new_target?: string;
+}
 /** `local.takeover_preview`. `plan` is what `local.takeover` is bound to. */
 export interface TakeoverPreview {
   ready: boolean;
@@ -33,6 +38,9 @@ export interface TakeoverPreview {
     detail: string;
     /** The agent that may be left out of this takeover instead, by naming it in `skip`. */
     may_skip?: string;
+    /** `unverified_link`: what is written in the link, and why it could not be let go. */
+    link?: string;
+    behind?: "unread" | "different";
   }[];
   plan: string;
   effects: Effect[];
@@ -61,14 +69,15 @@ export interface TakeoverPreview {
     after_sha256: string | null;
     legacy_blocks_replaced: { tool: string }[];
     imported_duplicates_removed: number;
+    /** Which texts, and in how many places; no text when the library has it encrypted. */
+    imported_duplicates?: { note: string; text?: string; places: number }[];
     diff?: string;
     truncated?: boolean;
   }[];
-  links: {
-    path: string;
-    original_target?: string;
-    new_target?: string;
-  }[];
+  links: LinkChange[];
+  /** The `replace_links` that are moved away, and those that have nothing to do with it. */
+  replaced_links?: LinkChange[];
+  kept_links?: LinkChange[];
   legacy_entries: LegacyEntry[];
   manual_steps: string[];
   reload_required: string[];
@@ -143,7 +152,7 @@ const replacedIn = (r: TakeoverPreview["resources"][number]) =>
   [
     ...r.legacy_blocks_replaced.map((b) => `${oneLine(b.tool)} 写的一段`),
     ...(r.imported_duplicates_removed
-      ? [`${r.imported_duplicates_removed} 段已经导入知识库的原文`]
+      ? [`${r.imported_duplicates_removed} 处已经导入知识库的原文`]
       : []),
   ].join("、");
 
@@ -165,8 +174,11 @@ export function TakeoverPlan({
   /** More about the blockers. */
   why?: ReactNode;
 }) {
+  const replaced = plan.replaced_links ?? [];
+  const kept = plan.kept_links ?? [];
+  const chosen = new Set(replaced.map((link) => link.path));
   const files = plan.resources
-    .filter((r) => r.before_sha256 !== r.after_sha256)
+    .filter((r) => r.before_sha256 !== r.after_sha256 && !chosen.has(r.path))
     .map((r) => ({
       ...r,
       change: !r.before_sha256
@@ -176,7 +188,10 @@ export function TakeoverPlan({
           : ("modify" as const),
       note: replacedIn(r),
     }));
-  const links = moved(plan);
+  const repeats = plan.resources.flatMap((r) =>
+    (r.imported_duplicates ?? []).map((d) => ({ ...d, path: r.path })),
+  );
+  const links = moved(plan).filter((link) => !chosen.has(link.path));
   // The same instructions come again among the steps; they belong to the tool.
   const steps = plan.manual_steps.filter(
     (step) =>
@@ -192,13 +207,19 @@ export function TakeoverPlan({
       ),
     ),
   ];
+  // The links are asked about by `OldLinks`, above the plan.
+  const blockers = plan.blockers.filter((b) => b.kind !== "unverified_link");
+  // Said once, for all of them: these are links that go, not the agent's files.
+  const effects = plan.effects.filter(
+    (e) => e.kind !== "deletion" || !e.path || !chosen.has(e.path),
+  );
   return (
     <section className="plan" aria-label="接管计划">
-      {!plan.ready && (
+      {!plan.ready && (blockers.length > 0 || !plan.blockers.length) && (
         <div className="notice error" role="alert">
-          <strong>还不能接管，先解决这 {plan.blockers.length} 处</strong>
+          <strong>还不能接管，先解决这 {blockers.length} 处</strong>
           <Bullets
-            items={plan.blockers.map((blocker) => (
+            items={blockers.map((blocker) => (
               <>
                 {oneLine(blocker.detail)}
                 {blocker.path && <PathText path={blocker.path} />}
@@ -245,7 +266,61 @@ export function TakeoverPlan({
       </ul>
       <Skipped plan={plan} skip={skip} />
       <h3>会改这些文件</h3>
-      <Files files={files} />
+      {plan.ready || files.length > 0 ? (
+        // Dozens of skills are hundreds of files; the button below stays within reach.
+        <div className="plan-files">
+          <Files files={files} />
+        </div>
+      ) : (
+        <p className="muted">上面的都解决以后，才能列出会改哪些文件。</p>
+      )}
+      {repeats.length > 0 && (
+        <Fold
+          title={`会删掉 ${repeats.reduce((n, r) => n + r.places, 0)} 处重复的原文`}
+        >
+          <p className="muted">
+            它们和知识库里的文字一模一样，或者是它以前的版本。留着的话 agent
+            会读两遍。备份里有原来的文件。
+          </p>
+          <ul className="files" aria-label="会删掉的原文">
+            {repeats.map((r, index) => (
+              <li key={index}>
+                <PathText path={r.path} />
+                <small>
+                  {r.places} 处，笔记「{r.note}」
+                </small>
+                {r.text ? (
+                  <pre>{visible(r.text)}</pre>
+                ) : (
+                  <small>它在知识库里是加密的，这里不显示原文。</small>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Fold>
+      )}
+      {replaced.length > 0 && (
+        <p>
+          会移走你选的 {replaced.length}{" "}
+          个旧链接，用库里的。它们指向的文件夹和文件不动。
+        </p>
+      )}
+      {kept.length > 0 && (
+        <Fold title={`${kept.length} 个旧链接名字不同，会留着`}>
+          <ul className="files">
+            {kept.map((link) => (
+              <li key={link.path}>
+                <PathText path={link.path} />
+                {link.original_target && (
+                  <small>
+                    指向 <PathText path={link.original_target} />
+                  </small>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Fold>
+      )}
       {links.length > 0 && (
         <Fold title={`${links.length} 个链接会改指向`}>
           <ul className="files">
@@ -277,7 +352,9 @@ export function TakeoverPlan({
         文件里不归 Continuo
         管的设置原样保留。已经导入的原文会换成受管的那一份，不会出现两遍。
       </p>
-      <Effects effects={plan.effects} />
+      {plan.ready && (effects.length > 0 || !plan.effects.length) && (
+        <Effects effects={effects} />
+      )}
       {waiting.length > 0 && (
         <p className="warn-text">
           接管后，{waiting.join("、")}{" "}

@@ -24,8 +24,8 @@ use crate::{
         layout::single::Selection,
         takeover::store::load_state,
         takeover::{
-            self, Blocker, BlockerKind, LandingReadiness, LegacyController, ManualOnlyLegacy,
-            Takeover, TakeoverLanding, Without,
+            self, Blocker, BlockerKind, CopyChoice, LandingReadiness, LegacyController,
+            ManualOnlyLegacy, Takeover, TakeoverLanding, Without,
         },
         writer::Writer,
     },
@@ -50,6 +50,16 @@ struct ServiceHooks<'a> {
     chosen: Chosen,
     /// Landings of the commit last asked for that did not come out, with the reason.
     failed: RefCell<Vec<targets::Failed>>,
+}
+
+/// What the person chose for places the preview could not decide by itself.
+#[derive(Default, Clone)]
+struct Chosen {
+    /// Links to have moved away.
+    replace_links: BTreeSet<PathBuf>,
+    /// Agents to go on without.
+    skip: BTreeSet<String>,
+    copies: BTreeMap<PathBuf, CopyChoice>,
 }
 
 impl ServiceHooks<'_> {
@@ -165,7 +175,7 @@ impl takeover::Hooks for ServiceHooks<'_> {
                     agent: l.instance.agent,
                     home: Some(l.instance.home),
                     disabled: false,
-                    error: Code::NotFound.err("this agent is not installed"),
+                    error: Code::NotFound.err("this agent was not found"),
                 });
             }
         }
@@ -217,6 +227,10 @@ impl takeover::Hooks for ServiceHooks<'_> {
         self.chosen.skip.clone()
     }
 
+    fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
+        self.chosen.copies.clone()
+    }
+
     fn legacy(&self) -> &dyn LegacyController {
         &ManualOnlyLegacy
     }
@@ -241,23 +255,14 @@ fn with_takeover<T>(
     lock: &TxLock,
     f: impl FnOnce(&Takeover<'_>) -> Result<T>,
 ) -> Result<T> {
-    with_chosen(env, lock, &Chosen::default(), f)
-}
-
-/// What the person decided about the blockers of a preview.
-#[derive(Clone, Default)]
-struct Chosen {
-    /// Links to have moved away.
-    replace_links: BTreeSet<PathBuf>,
-    /// Agents to go on without.
-    skip: BTreeSet<String>,
+    with_choices(env, lock, Chosen::default(), f)
 }
 
 /// [`with_takeover`] with what the person chose.
-fn with_chosen<T>(
+fn with_choices<T>(
     env: &ServiceEnv,
     lock: &TxLock,
-    chosen: &Chosen,
+    chosen: Chosen,
     f: impl FnOnce(&Takeover<'_>) -> Result<T>,
 ) -> Result<T> {
     let active = active(env)?;
@@ -270,7 +275,7 @@ fn with_chosen<T>(
         state: &active.state,
         selection: active.local.as_ref().map(|l| l.selection.clone()),
         local: active.local.as_ref().map(|l| l.text.clone()),
-        chosen: chosen.clone(),
+        chosen,
         failed: RefCell::default(),
     };
     let takeover = Takeover {
@@ -307,6 +312,7 @@ fn chosen(ctx: &Ctx, params: &Value) -> Result<Chosen> {
     let chosen = Chosen {
         replace_links: paths(ctx, &params["replace_links"])?.into_iter().collect(),
         skip: skip.filter_map(Value::as_str).map(str::to_owned).collect(),
+        ..Chosen::default()
     };
     let any = !chosen.replace_links.is_empty() || !chosen.skip.is_empty();
     if any && matches!(ctx.caller.origin(), Origin::Mcp | Origin::Background) {
@@ -321,7 +327,7 @@ fn chosen(ctx: &Ctx, params: &Value) -> Result<Chosen> {
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let chosen = chosen(ctx, params)?;
     locked(ctx, |lock| {
-        with_chosen(ctx.env, lock, &chosen, |t| {
+        with_choices(ctx.env, lock, chosen, |t| {
             Ok(serde_json::to_value(t.preview()?)?)
         })
     })
@@ -336,7 +342,7 @@ struct Plan {
 pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let chosen = chosen(ctx, params)?;
     let preview = locked(ctx, |lock| {
-        with_chosen(ctx.env, lock, &chosen, |t| t.preview())
+        with_choices(ctx.env, lock, chosen.clone(), |t| t.preview())
     })?;
     if !preview.ready {
         let silent = |b: &Blocker| b.kind == BlockerKind::AgentSilent;
@@ -360,7 +366,10 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         binding,
         effects: preview.effects,
         summary: preview.summary,
-        details: vec![format!("接管用的提交 {}", preview.commit)],
+        details: [format!("接管用的提交 {}", preview.commit)]
+            .into_iter()
+            .chain(preview.resources.iter().flat_map(repeats))
+            .collect(),
         state: Box::new(Plan {
             digest: preview.plan,
             chosen,
@@ -378,8 +387,24 @@ pub(super) fn takeover_commit(
     let proof = confirmation.ok_or_else(|| {
         Code::NeedsLocalConfirmation.err("a takeover is always confirmed locally")
     })?;
-    with_chosen(ctx.env, &tx.lock, &chosen, |t| {
+    with_choices(ctx.env, &tx.lock, chosen, |t| {
         Ok(serde_json::to_value(t.execute(&tx.lock, &digest, &proof)?)?)
+    })
+}
+
+/// Every text a takeover takes out of `file` because the library has it.
+fn repeats(file: &takeover::ResourcePreview) -> impl Iterator<Item = String> + '_ {
+    file.imported_duplicates.iter().map(|r| {
+        let text = match &r.text {
+            Some(text) => format!("原文：{text}"),
+            None => "原文在知识库里是加密的，不显示".into(),
+        };
+        format!(
+            "在 {} 里删掉 {} 处笔记「{}」的原文。{text}",
+            file.path.display(),
+            r.places,
+            r.note
+        )
     })
 }
 
@@ -392,19 +417,31 @@ fn paths(ctx: &Ctx, list: &Value) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-/// The requested batch and the inconsistent files to leave as they are.
-fn revert_request(ctx: &Ctx, params: &Value) -> Result<(String, Vec<PathBuf>)> {
-    let keep = paths(ctx, &params["keep"])?;
-    Ok((text(params, "batch").unwrap_or_default().to_owned(), keep))
+/// The requested batch, the inconsistent files to leave as they are, and what a link with an
+/// edited copy is to show.
+fn revert_request(ctx: &Ctx, params: &Value) -> Result<Batch> {
+    let copies = params["copies"].as_object().into_iter().flatten();
+    let copies = copies.map(|(link, choice)| {
+        let choice = serde_json::from_value(choice.clone())?;
+        Ok((expand_path(ctx.env, link)?, choice))
+    });
+    Ok(Batch {
+        id: text(params, "batch").unwrap_or_default().to_owned(),
+        keep: paths(ctx, &params["keep"])?,
+        chosen: Chosen {
+            copies: copies.collect::<Result<_>>()?,
+            ..Chosen::default()
+        },
+    })
 }
 
 /// `local.takeover_revert_preview`: what giving the batch back would do with that `keep`, or
 /// which files are in the way. Nothing is recorded, not even that they are.
 pub(super) fn revert_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
-    let (batch, keep) = revert_request(ctx, params)?;
+    let Batch { id, keep, chosen } = revert_request(ctx, params)?;
     locked(ctx, |lock| {
-        with_takeover(ctx.env, lock, |t| {
-            Ok(serde_json::to_value(t.preview_revert(&batch, &keep)?)?)
+        with_choices(ctx.env, lock, chosen, |t| {
+            Ok(serde_json::to_value(t.preview_revert(&id, &keep)?)?)
         })
     })
 }
@@ -412,12 +449,16 @@ pub(super) fn revert_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
 struct Batch {
     id: String,
     keep: Vec<PathBuf>,
+    chosen: Chosen,
 }
 
 pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let (batch, keep) = revert_request(ctx, params)?;
+    let request = revert_request(ctx, params)?;
+    let (batch, keep) = (&request.id, &request.keep);
     let preview = locked(ctx, |lock| {
-        with_takeover(ctx.env, lock, |t| t.preview_revert(&batch, &keep))
+        with_choices(ctx.env, lock, request.chosen.clone(), |t| {
+            t.preview_revert(batch, keep)
+        })
     })?;
     if !preview.ready {
         return Err(Code::ExternalChange
@@ -427,8 +468,9 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 "paths": preview.external_conflicts.iter()
                     .filter(|p| !preview.kept.contains(p))
                     .collect::<Vec<_>>(),
+                "edited_copies": preview.edited_copies,
                 "summary": preview.summary,
-                "next": "put each file back as it was before or right after the takeover, or name it in keep to leave it as it is; local.takeover_revert_preview shows the result",
+                "next": "put each file back as it was before or right after the takeover, or name it in keep to leave it as it is; for each of edited_copies, say in copies whether its link shows the edited copy or the original; local.takeover_revert_preview shows the result",
             })));
     }
     let binding = preview
@@ -453,7 +495,7 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 format!("备份 {}", preview.backup_path.display()),
             ])
             .collect(),
-        state: Box::new(Batch { id: batch, keep }),
+        state: Box::new(request),
     })
 }
 
@@ -463,10 +505,10 @@ pub(super) fn revert_commit(
     prepared: Prepared,
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
-    let Batch { id, keep } = downcast(prepared)?;
+    let Batch { id, keep, chosen } = downcast(prepared)?;
     let proof = confirmation
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("a revert is always confirmed locally"))?;
-    let mut out = with_takeover(ctx.env, &tx.lock, |t| {
+    let mut out = with_choices(ctx.env, &tx.lock, chosen, |t| {
         Ok(serde_json::to_value(
             t.revert(&tx.lock, &id, &keep, &proof)?,
         )?)
@@ -516,6 +558,16 @@ pub(super) fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> 
     Ok(outcome.map(|o| serde_json::to_value(o)).transpose()?)
 }
 
+/// The batch only `local.takeover_revert` goes on with ([`Takeover::stopped`]).
+pub(super) fn unsettled(env: &ServiceEnv, lock: &TxLock) -> Result<Option<String>> {
+    let state = takeover::store::load_state(env.paths())?;
+    if state.pending.is_none() {
+        return Ok(state.revert_incomplete.map(|r| r.batch_id));
+    }
+    let stopped = with_takeover(env, lock, |t| t.stopped())?;
+    Ok(stopped.map(|r| r.batch_id))
+}
+
 /// Record legacy write-back after a takeover (sync path): alerts and paused landings.
 /// `None` before any takeover on this machine.
 pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
@@ -531,7 +583,8 @@ pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>
 /// is live and the one whose revert is unfinished. `None` before any takeover on this machine.
 pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
     let state = takeover::store::load_state(env.paths())?;
-    if state.batches.is_empty() && state.revert_incomplete.is_none() {
+    let stopped = with_takeover(env, lock, |t| t.stopped())?;
+    if state.batches.is_empty() && stopped.is_none() && !state.lost {
         return Ok(None);
     }
     let mut out = serde_json::to_value(with_takeover(env, lock, |t| t.writeback())?)?;
@@ -546,12 +599,21 @@ pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
             "created_at": b.created_at,
             "backup_path": b.backup_path,
         })));
+    let ledger = super::effective_ops::ledger(env)?;
     out["given_back"] = json!(state
         .given_back
         .iter()
+        .filter(|g| ledger.gave_back(g))
         .map(|g| json!({"target": g.target, "batch_id": g.batch_id, "at": g.at}))
         .collect::<Vec<_>>());
-    out["revert_incomplete"] = json!(state.revert_incomplete.as_ref().map(|r| json!({
+    let edited = with_takeover(env, lock, |t| t.edited_copies())?;
+    if !edited.is_empty() {
+        out["edited_copies"] = json!(edited);
+    }
+    if state.lost {
+        out["lost"] = json!(true);
+    }
+    out["revert_incomplete"] = json!(stopped.map(|r| json!({
         "batch_id": r.batch_id,
         "reason": r.reason,
         "paths": r.paths,

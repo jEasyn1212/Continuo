@@ -1023,29 +1023,17 @@ impl Reviewed<'_> {
             {
                 let mut set: Set = self.parse(path)?;
                 let initial = set.clone();
-                match kind {
-                    EntryKind::Note => {
-                        rewrite_ids(&mut set.always, id, new);
-                        rewrite_ids(&mut set.manual, id, new);
-                        set.on_demand.retain_mut(|d| rewrite(&mut d.note, id, new));
-                    }
-                    EntryKind::Skill => rewrite_ids(&mut set.skills, id, new),
-                    EntryKind::Mcp => rewrite_ids(&mut set.mcp, id, new),
-                    _ => continue,
-                }
-                if let Some(only) = set.only.of_mut(kind) {
-                    if let (Some(agents), Some(to)) = (only.remove(id), new) {
-                        only.insert(to.to_owned(), agents);
-                    }
-                }
+                set.rewrite(kind, id, new);
                 (set != initial).then(|| set.canonical_toml()).transpose()?
             } else if kind == EntryKind::Skill && path.starts_with("skills.d/") {
                 let mut meta: SkillMetadata = self.parse(path)?;
                 if meta.requires.iter().any(|r| r == id) {
-                    if new.is_none() {
+                    let Some(to) = new else {
                         return Err(Code::Blocked.err("skill still required by another skill"));
+                    };
+                    for required in meta.requires.iter_mut().filter(|r| *r == id) {
+                        *required = to.to_owned();
                     }
-                    rewrite_ids(&mut meta.requires, id, new);
                     Some(meta.canonical_toml()?)
                 } else {
                     None
@@ -1124,22 +1112,6 @@ fn rewrite_layout(mut layout: toml::Table, id: &str, new: Option<&str>) -> Resul
 
 fn encode_table(table: &toml::Table) -> Result<String> {
     toml_edit::ser::to_string(table).map_err(|_| Code::InvalidFormat.err("invalid structured file"))
-}
-
-fn rewrite(value: &mut String, id: &str, new: Option<&str>) -> bool {
-    if value != id {
-        return true;
-    }
-    if let Some(to) = new {
-        *value = to.to_owned();
-        true
-    } else {
-        false
-    }
-}
-
-fn rewrite_ids(values: &mut Vec<String>, id: &str, new: Option<&str>) {
-    values.retain_mut(|v| rewrite(v, id, new));
 }
 
 fn rewrite_skill_dir(value: &mut toml::Value, id: &str, new: Option<&str>) -> Result<bool> {

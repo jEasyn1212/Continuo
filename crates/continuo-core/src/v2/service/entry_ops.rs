@@ -32,7 +32,7 @@ use crate::{
             TxLock,
         },
         diff::Differ,
-        effective::{self, exec, held, Item, Ledger},
+        effective::{self, exec, held, standing::Standing, Item, Ledger},
         effects::{self as fx, class_of, AutoApply, Class, EntryKey, Reason, Side, Slot},
         git::publish::Staging,
         layout::single::{self, Expansion, Selection},
@@ -42,7 +42,7 @@ use crate::{
             publish::{Sealing, Vault},
             sealed::{self, Confidential, Opener},
         },
-        sync::{item_effects, note_effects},
+        sync::item_effects,
         takeover::store::load_state,
         vendor::{self, Import, Want},
         writer::Writer,
@@ -722,7 +722,7 @@ fn written_effects(
                     shown.into_iter().flatten().collect::<Vec<_>>().join("\n"),
                 ))
             };
-            note_effects(id, text(before)?.as_deref(), text(after)?.as_deref())
+            fx::note_effects(id, text(before)?.as_deref(), text(after)?.as_deref())
         }
         EntryKind::Skill => {
             let old = before.package(id);
@@ -1022,6 +1022,8 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     "以后看新版本，从跟来源的{}改成跟{follow}",
                     from.join("、")
                 ));
+            } else {
+                summary.push(format!("看新版本跟来源的{follow}"));
             }
             details.push(format!(
                 "「{id}」的来源提交从 {} 换成 {}",
@@ -1330,15 +1332,17 @@ impl Impact<'_> {
         let mut effects = Effects(r.effects.0.clone());
         let at = r.after.as_ref().or(r.before.as_ref()).map(|r| &r.instance);
         let taken = load_state(self.ctx.env.paths())?;
-        let given_back = at.is_some_and(|at| taken.given_back(&r.id, at).is_some());
-        let started = at.is_none_or(|at| self.ledger.started(&r.id, at));
+        let standing = at.map(|at| Standing::of(&self.ledger, &taken, &r.id, at));
+        let left_alone = match standing.unwrap_or(Standing::Open) {
+            Standing::Open => None,
+            Standing::GivenBack => Some(Reason::GivenBack),
+            Standing::NotStarted => Some(Reason::NotStarted),
+            Standing::Lost => Some(Reason::TakeoverLost),
+        };
         let files = match &r.after {
-            _ if given_back || !started => {
+            _ if left_alone.is_some() => {
                 // Whatever moves, a round leaves this landing alone.
-                reasons = BTreeSet::from([match given_back {
-                    true => Reason::GivenBack,
-                    false => Reason::NotStarted,
-                }]);
+                reasons = left_alone.into_iter().collect();
                 also.clear();
                 Ok((Vec::new(), Effects::none()))
             }
@@ -1358,8 +1362,8 @@ impl Impact<'_> {
                 if e.code == Code::ExternalChange.as_str() {
                     reasons.insert(Reason::HandEdit);
                 }
-                if Code::ProbeFailed.is(&e) {
-                    reasons.insert(Reason::NoAnswer);
+                if let Some(stopped) = at.and_then(|at| self.ctx.env.adapters().stopped(at)) {
+                    reasons.insert(stopped.reason);
                 }
                 (Vec::new(), Some(e))
             }

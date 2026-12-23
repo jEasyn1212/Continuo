@@ -10,7 +10,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { OPERATIONS } from "../operations";
 
@@ -72,6 +72,15 @@ const secretEffect = (path: string) => ({
   detail: "binds secret handle(s) [import-1] to MCP server `gallery`",
 });
 
+const TRIP = {
+  name: "trip",
+  default: null,
+  local: null,
+  value: null as string | null,
+  targets: ["claude-code"],
+  mcp: [],
+};
+
 /** What the service remembers. */
 let world: {
   library: boolean;
@@ -98,6 +107,10 @@ let world: {
   /** What a newer service adds. */
   facts: Json;
   thisDevice?: string;
+  /** The first landing still needs the variable `trip`. */
+  lacking?: boolean;
+  /** What the next sync leaves to the person. */
+  byHand?: string[];
 };
 let sent: { command: string; method: string; params: Json }[];
 /** Answers used once instead of the service's own, by `command method`. */
@@ -110,6 +123,7 @@ const CONFIRMED = new Set([
   "repo.join",
   "import.batch_commit",
   "layout.select",
+  "layout.set_vars",
   "local.apply",
   "local.takeover",
   "secret.grant",
@@ -155,7 +169,16 @@ const service: Record<string, (params: Json) => Answer> = {
               title: null,
               description: null,
               selected: world.selected,
-              targets: TARGETS,
+              targets: world.lacking
+                ? TARGETS.map((t, at) =>
+                    at
+                      ? t
+                      : {
+                          ...t,
+                          status: { state: "pending", missing: ["trip"] },
+                        },
+                  )
+                : TARGETS,
               needs: [],
               problem: null,
             },
@@ -179,7 +202,31 @@ const service: Record<string, (params: Json) => Answer> = {
   "sync.run": () => {
     if (world.approved) world.pushed = true;
     world.checkout = world.commit;
-    return ok({ remote: world.pushed ? head() : null });
+    return ok({
+      remote: world.pushed ? head() : null,
+      apply: world.byHand && { manual_steps: world.byHand },
+    });
+  },
+  "layout.vars": () =>
+    ok({ vars: [TRIP, { ...TRIP, name: "code", value: "/x" }] }),
+  "layout.preview_vars": ({ vars }) =>
+    ok({
+      plan: digest(40),
+      unchanged: false,
+      effects: [],
+      vars: [
+        {
+          ...TRIP,
+          before: { local: null, value: null },
+          after: { local: (vars as Json).trip, value: `${HOME}/away` },
+        },
+      ],
+      targets: [],
+      unresolved: [],
+    }),
+  "layout.set_vars": () => {
+    world.lacking = false;
+    return ok({ written: true, apply: null });
   },
   "sync.acknowledge": () => {
     world.facts = { ...world.facts, disclosure: null };
@@ -198,6 +245,11 @@ const service: Record<string, (params: Json) => Answer> = {
       local_only: [],
       drafts: [],
       paused: false,
+      // Shown and marked together, as landings that read one place are.
+      uses: ["claude-code", "codex"].map((target, _, all) => ({
+        ...{ id: "import-1", entry: "gallery", target, status: "pending" },
+        with: all.filter((other) => other !== target),
+      })),
     }),
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
@@ -1062,11 +1114,84 @@ test("A lost answer is not taken for a failure: it looks first, and does not imp
     throw new Error("gone");
   });
   await confirm();
-  await waitFor(() => expect(now()).toContain("不知道刚才那一步有没有做成"));
+  await waitFor(() => expect(now()).toContain("结果未知"));
   await waitFor(() => expect(now()).toContain("刚才勾选的都已在库里"));
   expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
   await click("继续下一步");
   await step("选布局");
+});
+
+// The push began and nobody answered: timed out, or cancelled in the middle.
+describe.each([
+  ["git_failed", "还不能确定有没有推上去，下次同步会核对"],
+  ["cancelled", "已取消；还不能确定有没有推上去，下次同步会核对"],
+])("A push without an answer (%s) is never called not done", (code, says) => {
+  const unanswered = () => no(code, { publication: "unknown" });
+  const NOT_DONE = /还没有推到|没有提交改动|还没有导入|没有恢复口令/;
+  const read = async () => {
+    await waitFor(() => expect(now()).toContain(says));
+    await waitFor(() => expect(now()).not.toContain("正在重新读取"));
+    expect(now()).not.toMatch(NOT_DONE);
+  };
+
+  test("the first one", async () => {
+    Object.assign(world, { library: true, approved: true });
+    render(<App />);
+    await click("从这台电脑导入");
+    await type("私有仓地址", REMOTE);
+    next("api_call sync.run", unanswered());
+    await click("地址已核对过，直接推送");
+    await read();
+    expect(now()).toContain("有没有到私有仓还不知道");
+    expect(sent.filter((s) => s.method === "sync.run")).toHaveLength(1);
+    // Asked again it looks first, and goes on.
+    await click("地址已核对过，直接推送");
+    await step("挑选并导入内容");
+  });
+
+  test("a batch, stored here or not", async () => {
+    await connected();
+    await click("核对要导入的内容");
+    next("api_confirm import.batch_commit", unanswered());
+    await click("导入这 2 项");
+    await confirm();
+    await read();
+    expect(now()).toContain("还看不出这一批有没有进库");
+    // This time the library of this machine has it already.
+    invoke.mockImplementationOnce(async () => {
+      world.imported = ["key-rules"];
+      world.commit++;
+      return unanswered();
+    });
+    await click("导入这 2 项");
+    await read();
+    await waitFor(() => expect(now()).toContain("很可能导入成功了"));
+  });
+
+  test("another batch", async () => {
+    await inUse();
+    await screen.findByText("已勾选 1 项");
+    await click("核对要导入的内容");
+    next("api_confirm import.batch_commit", unanswered());
+    await click("导入这 1 项");
+    await confirm();
+    await read();
+    expect(now()).toContain("还看不出这一批有没有进库");
+  });
+
+  test("the recovery passphrase", async () => {
+    await connected();
+    await screen.findByText("已勾选 2 项");
+    await act(async () =>
+      fireEvent.click(screen.getByLabelText("整份加密 style")),
+    );
+    await click("核对要导入的内容");
+    await screen.findByText("先创建恢复口令");
+    next("api_call recovery.create", unanswered());
+    await click("创建恢复口令");
+    await read();
+    expect(now()).toContain("还看不出恢复口令有没有建好");
+  });
 });
 
 test("Published but not finished here: never import again, only finish", async () => {
@@ -1102,7 +1227,7 @@ test("A takeover that is refused shows every reason and can wait", async () => {
   render(<App />);
   await step("接管这台电脑上的 agent");
   await screen.findByText(/目录与文件互换/);
-  await screen.findByText("codex");
+  await screen.findByText("Codex");
   expect(screen.queryByRole("button", { name: "按这份计划接管" })).toBeNull();
   world.ready = true;
   await click("刷新");
@@ -1117,6 +1242,51 @@ test("A takeover that is refused shows every reason and can wait", async () => {
   await click("先不接管");
   await step("收尾");
   expect(world.taken).toBe(false);
+});
+
+test("The takeover of the wizard asks about old links, and takes the choice along", async () => {
+  Object.assign(world, {
+    library: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    takenBack: true,
+  });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "import", open: true, library: { head: head() } }),
+  );
+  const path = `${HOME}/.claude/skills/fold`;
+  const usual = service["local.takeover_preview"];
+  service["local.takeover_preview"] = (params) => {
+    const chosen = !!params.replace_links;
+    const { data } = usual({}) as { data: object };
+    return ok({
+      ...data,
+      ready: chosen,
+      blockers: chosen
+        ? []
+        : [{ kind: "unverified_link", path, link: "/old/fold", detail: "" }],
+      replaced_links: chosen ? [{ path, original_target: "/old/fold" }] : [],
+      kept_links: [],
+    });
+  };
+  try {
+    render(<App />);
+    await step("接管这台电脑上的 agent");
+    await screen.findByText("有 1 个旧链接要你决定");
+    expect(screen.queryByRole("button", { name: "按这份计划接管" })).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "fold" }));
+    await click("按这份计划接管");
+    await confirm();
+    await step("收尾");
+    expect(changes("local.takeover")[0].params).toEqual({
+      replace_links: [path],
+      plan: digest(30),
+    });
+  } finally {
+    service["local.takeover_preview"] = usual;
+  }
 });
 
 test("Restore: join, skip the key, choose, write, and say which connections do not work", async () => {
@@ -1153,7 +1323,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   });
 
   await step("预览并写入这台电脑");
-  const row = within(await screen.findByLabelText("claude-code"));
+  const row = within(await screen.findByLabelText("Claude Code"));
   expect((await row.findByText("新建")).closest("li")!.textContent).toContain(
     "~/claude-code.json",
   );
@@ -1171,7 +1341,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
 
   await step("收尾");
   const list = screen.getByLabelText("暂时不能用的连接").textContent;
-  expect(list).toBe("galleryclaude-code、codex");
+  expect(list).toBe("galleryClaude Code、Codex");
   expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
 
   // Later, with the passphrase: one sync, then each connection can be released.
@@ -1182,9 +1352,71 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await click("做完了，重新检查");
   await click("同步");
   await step("收尾");
-  expect(await screen.findAllByRole("button", { name: "放行" })).toHaveLength(
-    2,
+  const [release, ...others] = await screen.findAllByRole("button", {
+    name: "放行",
+  });
+  expect(others).toHaveLength(1);
+  // Both read one place here, so one answer is for both.
+  expect(
+    await screen.findAllByText(/读的是同一个文件，会一起放行/),
+  ).toHaveLength(2);
+  next(
+    "api_confirm secret.grant",
+    ok({ status: "已放行", targets: ["claude-code", "codex"] }),
   );
+  await act(async () => fireEvent.click(release));
+  await confirm();
+  expect(await screen.findAllByText("上次在这里放行过")).toHaveLength(2);
+  expect(changes("secret.grant")).toHaveLength(1);
+});
+
+test("A value the layout lacks is set where the files are written, and what a sync leaves is told", async () => {
+  Object.assign(world, {
+    library: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    lacking: true,
+    byHand: ["在 `~/.claude/old.md` 里删掉旧的那段"],
+    commit: 2,
+  });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "restore", open: true, library: { head: head() } }),
+  );
+  render(<App />);
+  await step("预览并写入这台电脑");
+  await click("同步");
+  expect(
+    (await screen.findByRole("region", { name: "还要你自己做" })).textContent,
+  ).toContain("里删掉旧的那段");
+
+  const row = within(await screen.findByLabelText("Claude Code"));
+  row.getByText("要先填上 trip，才能写入。");
+  const form = within(screen.getByRole("region", { name: "先填这台电脑的值" }));
+  const field = await form.findByLabelText(/^trip/);
+  // Only what is lacking is asked here.
+  expect(form.queryByLabelText(/^code/)).toBeNull();
+  await act(async () =>
+    fireEvent.change(field, { target: { value: "~/away" } }),
+  );
+  await click("预览影响");
+  await click("设成这些值");
+  await confirm();
+  expect(changes("layout.set_vars")[0].params).toEqual({
+    vars: { trip: "~/away" },
+    plan: digest(40),
+  });
+  // The same step goes on, and what was left to do is still there.
+  await row.findByRole("button", { name: "写入 1 个文件" });
+  expect(screen.queryByRole("region", { name: "先填这台电脑的值" })).toBeNull();
+  await step("预览并写入这台电脑");
+  screen.getByRole("region", { name: "还要你自己做" });
+  await click("下一步");
+  await step("收尾");
+  expect(
+    screen.getByRole("region", { name: "要你自己做的" }).textContent,
+  ).toContain("old.md");
 });
 
 test("Restore keeps the address after a stop between the two confirmations", async () => {

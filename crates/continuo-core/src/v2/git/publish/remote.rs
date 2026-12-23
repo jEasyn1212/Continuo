@@ -30,7 +30,9 @@ pub enum Visibility {
     Public,
     /// No answer: offline, too slow, too many requests, or GitHub itself failed.
     Unreachable,
-    /// `gh` is missing, not signed in, or its sign-in is no longer accepted.
+    /// There is no `gh` here that may be started. Says nothing about GitHub.
+    NoProgram,
+    /// `gh` is not signed in, or its sign-in is no longer accepted.
     SignedOut,
     /// GitHub answered that this account sees no such repository.
     NotVisible,
@@ -55,10 +57,15 @@ impl Visibility {
                 "remote_unreachable",
                 "连不上 GitHub，或 GitHub 暂时不受理请求，没有核实远端仓库，请稍后重试",
             ),
+            Self::NoProgram => (
+                Code::Blocked,
+                "github_cli_missing",
+                "这台电脑上没有找到能用的 gh（GitHub 命令行工具），要先安装",
+            ),
             Self::SignedOut => (
                 Code::Blocked,
                 "github_login",
-                "没有登录 GitHub，或登录已失效。请在终端运行 gh auth login 后再同步（没有 gh 要先安装）",
+                "没有登录 GitHub，或登录已失效。请在终端运行 gh auth login 后再同步",
             ),
             Self::NotVisible => (
                 Code::Blocked,
@@ -75,7 +82,8 @@ pub struct RemotePlan {
     url: String,
     destination: Destination,
     binding: ConfirmationBinding,
-    manual: bool,
+    /// Why GitHub did not confirm that the repository is private.
+    unverified: Option<String>,
 }
 
 impl RemotePlan {
@@ -85,9 +93,10 @@ impl RemotePlan {
     pub fn repo_id(&self) -> &str {
         &self.destination.repo_id
     }
-    /// The interface must explicitly ask the person to attest private visibility.
-    pub fn needs_privacy_attestation(&self) -> bool {
-        self.manual
+    /// Why nobody but the person can say that the repository is private. The interface must
+    /// then ask them to attest it.
+    pub fn needs_privacy_attestation(&self) -> Option<&str> {
+        self.unverified.as_deref()
     }
 }
 
@@ -170,8 +179,12 @@ fn github_visibility(slug: &str) -> Result<Visibility> {
     use crate::v2::{
         contract::cancel,
         git::control::{bounded, Bounds, Stopped},
+        programs,
     };
-    let mut gh = std::process::Command::new("gh");
+    let Some(gh) = programs::find("gh") else {
+        return Ok(Visibility::NoProgram);
+    };
+    let mut gh = std::process::Command::new(gh);
     gh.args([
         "api",
         "--hostname",
@@ -180,6 +193,7 @@ fn github_visibility(slug: &str) -> Result<Visibility> {
         "--jq",
         r#"[.id,.visibility] | @tsv"#,
     ])
+    .env("PATH", programs::path())
     .env("GH_PROMPT_DISABLED", "1")
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_ASKPASS", "/usr/bin/true");
@@ -196,7 +210,6 @@ fn github_visibility(slug: &str) -> Result<Visibility> {
             &String::from_utf8_lossy(&out.stdout),
             &String::from_utf8_lossy(&out.stderr),
         )),
-        Err(Stopped::Start(std::io::ErrorKind::NotFound)) => Ok(Visibility::SignedOut),
         Err(Stopped::Cancelled) => {
             Err(Code::Cancelled.err("checking the remote was cancelled"))
         }
@@ -414,8 +427,7 @@ impl Staging {
             None => self.fetch_ref(lock, url)?,
         };
         let repo_id = self.library_id(&source)?;
-        let destination = self.remote_identity(lock, url, &repo_id)?;
-        let manual = destination.identity == "manual";
+        let (destination, unverified) = self.identify(lock.guard(), url, &repo_id)?;
         let old = self.remote_record()?;
         let binding = ConfirmationBinding::new(
             if head.is_none() {
@@ -432,7 +444,7 @@ impl Staging {
             url: url.into(),
             destination,
             binding,
-            manual,
+            unverified: unverified.map(|e| e.message),
         })
     }
 

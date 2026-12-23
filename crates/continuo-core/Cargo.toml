@@ -38,11 +38,18 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "block2", "LAContext", "LAError"] }
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 
+[build-dependencies]
+# The number of the rules (`build/rules.rs`).
+sha2 = "0.10"
+
 [features]
 # Replaces the macOS device-owner verification with `contract::owner::testing`. Only
 # `[dev-dependencies]` may enable it, and a release build refuses to compile with it
 # (`tests/v2_owner_guard.rs` checks both).
 test-owner-auth = []
+# Lets the tests of the pages stop a write of a real process halfway (`writer/halfway.rs`).
+# Refused by a release build too.
+test-halfway = []
 
 [dev-dependencies]
 continuo-core = { path = ".", features = ["test-owner-auth"] }

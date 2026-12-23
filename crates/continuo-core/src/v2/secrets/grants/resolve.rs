@@ -114,13 +114,11 @@ fn local_inputs(env: &ServiceEnv) -> Result<[Vec<u8>; 4]> {
 fn options(agent: &str, raw: &toml::Table) -> Result<serde_json::Map<String, Value>> {
     let value = serde_json::to_value(raw)?;
     let map = value.as_object().ok_or_else(pending)?;
-    HOST.with(|h| {
-        h.borrow()
-            .as_ref()
-            .ok_or_else(pending)?
-            .adapters
-            .validate_target_extension(agent, map)
-    })
+    let source = HOST.with_borrow(Clone::clone).ok_or_else(pending)?;
+    source
+        .host()?
+        .adapters
+        .validate_target_extension(agent, map)
 }
 fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
     if !path.starts_with(env.home()) || path.starts_with(env.paths().config_dir()) {
@@ -146,11 +144,8 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
     }
 }
 impl Batch {
-    pub fn read(env: &ServiceEnv) -> Result<Self> {
+    pub fn read(env: &ServiceEnv, host: Rc<Host>) -> Result<Self> {
         let device_error = || reason("device_or_library");
-        let host = HOST
-            .with(|h| h.borrow().clone())
-            .unwrap_or_else(|| Rc::new(Host::new(AdapterHost::new(env.home()))));
         if host.adapters.user_home() != env.home() {
             return Err(device_error());
         }
@@ -254,7 +249,7 @@ impl Batch {
             account: digest_json(&(&repo.repo_id, &repo.device))?,
             public: approval.public.clone(),
             repo: root,
-            inputs: digest_json(&local)?,
+            inputs: digest_json(&(&local, &host.mapping))?,
             ciphers,
         };
         let view = library
@@ -585,9 +580,9 @@ impl Batch {
         if self.staging.head()?.as_ref() != Some(&self.head)
             || self.staging.worktree_head(&self.repo)?.as_ref() != Some(&self.head)
             || sha256_hex(self.staging.remote()?.ok_or_else(pending)?.as_bytes()) != self.remote
-            || digest_json(&local_inputs(env)?)? != self.inputs
+            || digest_json(&(&local_inputs(env)?, &mapping(env)?))? != self.inputs
         {
-            return Err(pending());
+            return Err(Code::PlanChanged.err(WAIT));
         }
         Ok(())
     }

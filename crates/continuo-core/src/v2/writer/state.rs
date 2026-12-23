@@ -92,7 +92,7 @@ pub(super) fn make_receipt(
 }
 
 impl Writer {
-    fn load<T: DeserializeOwned + Serialize>(&self, name: &str) -> Result<Option<T>> {
+    pub(super) fn load<T: DeserializeOwned + Serialize>(&self, name: &str) -> Result<Option<T>> {
         match nodes::read(&self.dir.join(name))? {
             None => Ok(None),
             Some(NodeState::File { content, mode }) if mode & 0o111 == 0 => {

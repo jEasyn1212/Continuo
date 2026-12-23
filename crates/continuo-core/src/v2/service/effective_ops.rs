@@ -10,26 +10,32 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    leaving,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
+        adapter::host::Stopped,
         contract::{
-            digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
-            Effects, Instance, ResolvedTarget, TxLock,
+            api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
+            ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
+            standing::Standing,
             status::{SourceStop, Status},
-            Ledger, Record,
+            Held, Landing, Ledger, Record,
         },
-        effects::{AutoApply, EntryKey, Slot},
+        effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
         layout::single::Selection,
         sync::{self, Absent, Engine, Hooks},
-        takeover::store::{load_state, TakeoverState},
+        takeover::{
+            store::{load_state, TakeoverState},
+            BatchRecord,
+        },
         writer::{SwitchReceipt, Writer},
     },
     Result,
@@ -137,12 +143,16 @@ impl Hooks for ServiceHooks<'_> {
         Ok(known.get(commit).cloned().unwrap_or_default())
     }
 
-    fn given_back(&self, target: &str, instance: &Instance) -> bool {
-        self.takeover.given_back(target, instance).is_some()
+    fn judged(&self, place: &Landing) -> bool {
+        targets::tellable(self.env, place)
     }
 
-    fn first_by_hand(&self) -> bool {
-        true
+    fn stopped(&self, instance: &Instance) -> Option<Stopped> {
+        targets::stopped(self.env, instance)
+    }
+
+    fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing {
+        Standing::of(ledger, &self.takeover, target, instance)
     }
 
     fn read_copies(&self) -> BTreeSet<PathBuf> {
@@ -182,6 +192,8 @@ fn engine<T>(
     resolved: Option<RefCell<Resolved>>,
     f: impl FnOnce(&Engine<'_>) -> Result<T>,
 ) -> Result<T> {
+    // A round may follow a slow remote under the same lock.
+    crate::v2::secrets::grants::refresh();
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
@@ -249,7 +261,8 @@ pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Va
 }
 
 /// A round's report. `held` is everything that waits on this machine, so each row says whether
-/// it is `new`: not waiting before this round, or waiting for another version.
+/// it is `new`: not waiting before this round, or waiting for another version. `left` is what
+/// landings that are gone left behind and nobody took away yet.
 fn reported(
     env: &ServiceEnv,
     lock: &TxLock,
@@ -267,7 +280,7 @@ fn reported(
             })));
     }
     let before = ledger(env)?;
-    let report = with_engine(env, lock, run)?;
+    let report = with_engine(env, lock, run).map_err(|cause| super::put_back(env, lock, cause))?;
     let mut out = serde_json::to_value(&report)?;
     for (row, h) in out["held"]
         .as_array_mut()
@@ -281,7 +294,29 @@ fn reported(
         row["item"] = json!(h.key.to_string());
         row["new"] = json!(!same);
     }
+    let ledger = ledger(env)?;
+    let stops = stops(env, &ledger);
+    if !stops.is_empty() {
+        out["stopped"] = json!(stops);
+    }
+    out["left"] = json!(leaving::summary(env, &ledger)?);
     Ok(out)
+}
+
+/// The landings that have entries waiting because of their agent, with what is wrong with it now
+/// and what to do. One the agent of which is fine again is not listed: the next round goes on
+/// with it.
+fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
+    let waits = |h: &&Held| h.reasons.iter().any(Reason::of_the_agent);
+    let held = ledger.held.iter().filter(waits);
+    let targets: BTreeSet<&str> = held.map(|h| h.key.target.as_str()).collect();
+    let stopped = targets.into_iter().filter_map(|target| {
+        let landing = ledger.landings.get(target)?;
+        let mut row = json!(targets::stopped(env, &landing.instance)?);
+        row["target"] = json!(target);
+        Some(row)
+    });
+    stopped.collect()
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
@@ -340,10 +375,11 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let ledger = ledger(ctx.env)?;
+            let takeover = load_state(ctx.env.paths())?;
             let mut records = e.records()?;
             records.reverse();
             let status = e.status()?;
-            let mut history = History::new(e.staging, ctx.env.home())?;
+            let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
 
             // Files that differ, frozen entries first, then the newest records. Their text is
             // read in one go afterwards.
@@ -388,7 +424,13 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?;
             let records: Vec<Value> = records
                 .iter()
-                .map(|r| record_view(r, changes.next().flatten()))
+                .map(|r| {
+                    let mut row = record_view(r, changes.next().flatten());
+                    if let Some(batch) = takeover_of(&takeover, r) {
+                        row["batch"] = json!(batch);
+                    }
+                    row
+                })
                 .collect();
             let conflicts = match current_stop(e.staging, &status)? {
                 Some(stop) => history.conflicts(stop)?,
@@ -396,6 +438,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             };
             Ok(json!({
                 "held": held,
+                "stopped": stops(ctx.env, &ledger),
                 "conflicts": conflicts,
                 "pins": e.pins()?.iter().map(|p| json!({
                     "item": p.key.to_string(),
@@ -526,7 +569,7 @@ fn accepted_files(
     ledger: &Ledger,
     accepted: &BTreeSet<EntryKey>,
 ) -> Result<BTreeSet<String>> {
-    let mut history = History::new(e.staging, ctx.env.home())?;
+    let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
     let mut lines = BTreeSet::new();
     for k in accepted {
         let Some(held) = ledger.held(k) else {
@@ -581,7 +624,29 @@ pub(super) fn undo_record(ctx: &Ctx, record: &str) -> Result<Prepared> {
     prepare_undo(ctx, record, false)
 }
 
+/// The takeover that wrote apply record `r`. It moved files the record does not know about, so
+/// it is given back as a whole batch.
+fn takeover_of(state: &TakeoverState, r: &Record) -> Option<String> {
+    let of = |b: &&BatchRecord| {
+        r.kind == crate::v2::effective::RecordKind::Confirmed
+            && b.created_at == r.at
+            && Some(&b.commit) == r.commit.as_ref()
+    };
+    state.batches.iter().find(of).map(|b| b.batch_id.clone())
+}
+
 fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
+    let ledger = ledger(ctx.env)?;
+    let state = load_state(ctx.env.paths())?;
+    if let Some(batch) = ledger.record(record).and_then(|r| takeover_of(&state, r)) {
+        return Err(Code::Blocked
+            .err("this was written by a takeover, which is given back as a whole")
+            .details(json!({
+                "reason": "takeover_record",
+                "batch": batch,
+                "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
+            })));
+    }
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let p = if repository {
@@ -605,6 +670,7 @@ pub(super) struct UndoPreview {
     pub binding: String,
     pub effects: Effects,
     pub native: Changeset,
+    pub packages: Vec<KeptPackage>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -619,6 +685,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         binding: p.binding.clone(),
                         effects: p.effects.clone(),
                         native: p.native().clone(),
+                        packages: p.kept_packages().to_vec(),
                     })
                 })
                 .collect())

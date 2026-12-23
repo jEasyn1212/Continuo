@@ -61,6 +61,16 @@ test("A directory that was moved during a write is named", () => {
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
 });
 
+test("A write that failed halfway says what became of the files", () => {
+  const said = (code: string, details: object) =>
+    describeError(new ServiceError(code, "raw", { ...details }));
+  const back = said("io_error", { rolled_back: true });
+  expect(back.title).toContain("已经全部退回原样");
+  expect(back.next).toBe(ERRORS.io_error[1]);
+  expect(said("io_error", { finished: true }).title).toContain("已经写完");
+  expect(said("io_error", {}).title).toBe(ERRORS.io_error[0]);
+});
+
 test("Landings that want something else at one place are named with what they want", () => {
   const conflicts = [
     { kind: "install_mode", targets: ["codex", "codex/work"], path: "~/a" },
@@ -92,13 +102,51 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("Why a landing is not written has its own words, and what to do", () => {
+  const standing = read("crates/continuo-core/src/v2/effective/standing.rs");
+  for (const reason of [
+    "given_back",
+    "not_started",
+    "takeover_lost",
+    "not_applied",
+    "takeover_record",
+  ]) {
+    if (!["not_applied", "takeover_record"].includes(reason))
+      expect(standing).toContain(`"${reason}"`);
+    const { title, next } = describeError(
+      new ServiceError("blocked", "raw words", { reason, target: "codex" }),
+    );
+    expect(title).not.toBe(ERRORS.blocked[0]);
+    expect(next).toContain("本机应用页");
+  }
+});
+
+test("A shared connection that cannot be released says what differs or what is missing", () => {
+  const said = (details: object) =>
+    describeError(new ServiceError("blocked", "raw", { ...details }));
+  const differs = said({
+    reason: "readers_differ",
+    targets: ["codex", "codex/work"],
+    differs: ["命令：codex 是 a，codex/work 是 b"],
+  });
+  expect(differs.title).toContain("没有放行");
+  expect(differs.next).toContain("命令：codex 是 a，codex/work 是 b。");
+  const missing = said({
+    reason: "program_not_mapped",
+    command: "paper-scan",
+    target: "codex/work",
+  });
+  expect(missing.title).toContain("paper-scan");
+  expect(missing.next).toContain("codex/work");
+});
+
 test("Each reason a private repository could not be used has its own words", () => {
   const reasons = [
     ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(
-      /"(remote_[a-z]+|github_login|repository_not_visible|git_settings)"/g,
+      /"(remote_[a-z]+|github_[a-z_]+|repository_not_visible|git_settings)"/g,
     ),
   ].map((m) => m[1]);
-  expect(new Set(reasons).size).toBe(5);
+  expect(new Set(reasons).size).toBe(6);
   const said = [...new Set(reasons)].map((reason) => {
     const text = describeError(
       new ServiceError("blocked", "raw words", { reason }),
@@ -110,7 +158,7 @@ test("Each reason a private repository could not be used has its own words", () 
     }
     return text.title;
   });
-  expect(new Set(said).size).toBe(5);
+  expect(new Set(said).size).toBe(6);
   expect(said).not.toContain(ERRORS.blocked[0]);
 });
 
@@ -140,4 +188,39 @@ test("Why macOS did not verify the owner is told apart", () => {
   );
   expect(new Set(titles).size).toBe(3);
   for (const title of titles) expect(title).toContain("没有做任何改动");
+});
+
+test("An agent that is not written because of its version is named, with what to do", () => {
+  for (const [code, reason] of [
+    ["blocked", "version_unknown"],
+    ["blocked", "version_unsupported"],
+    ["probe_failed", "no_answer"],
+  ]) {
+    const { title, next } = describeError(
+      new ServiceError(code, "认不出 Codex 的版本，没有做任何改动", {
+        reason,
+        agent: "codex",
+        next: "只找这三处。改好以后再试一次。",
+      }),
+    );
+    expect(title).toBe("认不出 Codex 的版本，没有做任何改动");
+    expect(next).toBe("只找这三处。改好以后再试一次。");
+  }
+});
+
+test("Why no system dialog appears is told apart, and nobody is sent to pass one", () => {
+  const about = (details: object) =>
+    describeError(
+      new ServiceError("needs_local_confirmation", "", { ...details }),
+    );
+  const next = "先找出并停掉那个程序，不要去通过它弹的框。";
+  const paused = { reason: "owner_paused", wait_seconds: 252, next };
+  expect(about(paused).title).toContain("连续几次没有通过");
+  expect(about(paused).next).toBe(`再等 5 分钟后重试。${next}`);
+  expect(about({ ...paused, damaged: true }).title).toContain("记录坏过");
+  const busy = about({ reason: "owner_count_busy", next: "看是谁占着。" });
+  expect(busy.title).toContain("正占着");
+  expect(busy.next).toBe("看是谁占着。");
+  const lock = { reason: "owner_count_unreadable", file: "~/x.lock" };
+  expect(about(lock).next).toContain("~/x.lock");
 });

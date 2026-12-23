@@ -2,12 +2,12 @@
 //! rest on what an agent said when it was first asked: a launcher that is slow once can neither
 //! make a confirmed plan look changed nor drop an agent from it. Whether the version is still
 //! the same is asked again before anything is written ([`Probes::settle`]).
-use super::{
-    programs::Programs,
-    version_probe::{self, Answer},
-};
+use super::version_probe::{self, Answer};
 use crate::{
-    v2::contract::{error::Code, PathGuard},
+    v2::{
+        contract::{error::Code, PathGuard},
+        programs::Programs,
+    },
     Error, Result,
 };
 use serde_json::json;
@@ -85,6 +85,7 @@ impl Probes {
     fn run(&self, agent: &str, guard: &PathGuard) -> Option<Answer> {
         let programs = self.programs(guard.home());
         match agent {
+            "claude-code" => Some(version_probe::claude(guard, &programs, self.patience)),
             "hermes" => Some(version_probe::hermes(guard, &programs, self.patience)),
             "codex" => Some(version_probe::codex(guard, &programs, self.patience)),
             _ => None,

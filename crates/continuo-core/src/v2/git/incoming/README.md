@@ -4,7 +4,7 @@
 
 ## D1 的服务入口
 
-- `repo.join` 先用 `Staging::init` 建空 bare 仓，再用 `preview_remote` 取得远端审批计划。首次加入只把对象取入隔离引用。服务显示地址、库 ID 和可见性，按 `RemotePlan::binding()` 在本机确认。若 `needs_privacy_attestation()` 为真，明确要求确认这是私有仓。调用 `approve_remote` 后按下文接收，首次建活跃树需再按 `Incoming::join_binding` 核准目标和版本，执行 `finish_join`，最后由服务写 `repo.toml`。中断后重新取计划并复核，已有工作树必须指向同一版本且没有手改。
+- `repo.join` 先用 `Staging::init` 建空 bare 仓，再用 `preview_remote` 取得远端审批计划。首次加入只把对象取入隔离引用。服务显示地址、库 ID 和可见性，按 `RemotePlan::binding()` 在本机确认。若 `needs_privacy_attestation()` 给出了原因，把原因写出来，并明确要求确认这是私有仓。调用 `approve_remote` 后按下文接收，首次建活跃树需再按 `Incoming::join_binding` 核准目标和版本，执行 `finish_join`，最后由服务写 `repo.toml`。中断后重新取计划并复核，已有工作树必须指向同一版本且没有手改。
 - `repo.init` 在 `repo.toml` 缺失且隔离区已存在时，先读 `staged_repo_id`，复核或重新确认设备、目录、库 ID 和远端。空隔离区可以用新生成的 ID，已有提交仅接受完全一致的空库初始树。调用 `resume_init`，核对返回的提交和工作树后补写服务记录。若在设置远端之前中断，先按无远端恢复初始树，再走远端审批。
 - 更换远端也走 `preview_remote` 和 `approve_remote`。建议登记本机管理操作 `repo.remote`。A6 的 `set_remote` 仅保留首次本地 bare 仓初始化和同一批准的重试。旧的 `state/remote.toml` 缺少仓库身份，不能据此自动补批。Git 层在 `state/git/remote.json` 分别保存目的地批准和各地址的可信提交，换回旧地址仍检查原有基线。
 - 建议为 `sync.resolve`、`sync.repair`、`sync.rebuild` 登记本机确认操作。确认凭证由服务用计划自身的 binding 授权。涉及高风险效果时仍需 C4 的逐资源审批。客户端只提交选择或摘要，不能提交 `Confirmation`、函数或自行构造的计划。

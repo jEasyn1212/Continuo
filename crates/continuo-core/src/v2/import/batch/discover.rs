@@ -1,7 +1,8 @@
 use super::*;
 use crate::v2::{
-    adapter::{host::AdapterStatus, manifest::scan::scan_skill_frontmatter, transforms::marked},
-    effects::{note_tokens, skill_effects},
+    adapter::{host::AdapterStatus, transforms::marked},
+    effects::{note_effects, skill_effects, skill_text_effects},
+    secrets::sealed::unquoted,
 };
 
 const TAKEOVER: &str = "这段原文在接管时会换成受管块，导入不会改写原生文件。";
@@ -462,12 +463,12 @@ impl Inventory {
         if text.trim().is_empty() {
             return Ok(());
         }
-        if text.contains("!\u{60}") {
-            effects.push(EffectKind::DynamicCommand, None, "文字里有会运行的命令");
-        }
-        if note_tokens(&text).iter().any(|t| t.starts_with('@')) {
-            effects.push(EffectKind::ExternalReference, None, "文字里引用了外部文件");
-        }
+        let mut found = note_effects(id, None, Some(&text));
+        unquoted(&mut found);
+        found
+            .0
+            .retain(|e| !effects.0.iter().any(|f| f.kind == e.kind));
+        effects.extend(found);
         let real = loc
             .source
             .link
@@ -732,13 +733,21 @@ impl Inventory {
             row.column = attention("SKILL.md 的开头读不了");
             selectable = fix.is_some();
             if let Some(fix) = fix {
-                // What the adapter said about the head was about one it could not read.
-                row.effects.0.retain(|e| e.kind != EffectKind::Unknown);
-                row.column = Column::Common;
-                if let Some(found) = scan_skill_frontmatter(&fix.text) {
-                    row.column = attention(&found.detail);
-                    row.effects.push(found.kind, None, found.detail);
+                // What the adapter said about the file was about one with another head.
+                let file = file.display().to_string();
+                row.effects
+                    .0
+                    .retain(|e| e.path.as_deref() != Some(file.as_str()));
+                let mut said = skill_text_effects(name, "SKILL.md", None, &fix.text);
+                unquoted(&mut said);
+                row.column = match said.0.first() {
+                    Some(first) => attention(&first.detail),
+                    None => Column::Common,
+                };
+                for effect in &mut said.0 {
+                    effect.path = Some(file.clone());
                 }
+                row.effects.extend(said);
                 row.quote = Some(Quote {
                     line: fix.line,
                     before: fix.before,

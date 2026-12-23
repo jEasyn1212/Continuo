@@ -20,6 +20,7 @@
 //! commands and merge drivers) and the reader inventory used before freezing.
 pub mod exec;
 pub mod held;
+pub mod standing;
 pub mod status;
 
 use crate::{
@@ -249,7 +250,12 @@ impl Landing {
         ) != (&now.agent, &now.home, &now.native_profile)
     }
 
-    /// This landing without its entries: where it is, for [`Record::left`].
+    /// The same landing at the same directory.
+    pub fn same_place(&self, other: &Landing) -> bool {
+        self.target.id == other.target.id && !self.moved_to(&other.instance)
+    }
+
+    /// This landing without its entries: where it is, for [`Record::left`] and [`Ledger::left`].
     pub fn place(&self) -> Landing {
         let mut target = self.target.clone();
         target.always.clear();
@@ -366,10 +372,16 @@ pub struct Ledger {
     #[serde(default)]
     pub landings: BTreeMap<String, Landing>,
     /// Landings the person applied or took over on this machine, and where: only these are
-    /// written by a round. An import records a landing above before anyone does, so this is its
-    /// own record. `None` in a ledger from before it was kept ([`Self::starts`]).
+    /// written without them ([`standing`]). An import records a landing above before anyone does,
+    /// so this is its own record. It is missing only from a ledger older than the record, which
+    /// [`Self::parse`] completes once: the next write of the ledger keeps the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<BTreeMap<String, Instance>>,
+    /// Takeovers given back whose landing the person had written again since: target → batch.
+    /// The takeover state says what was given back ([`standing::Standing::of`] reads both). The
+    /// end of it is kept here, so it is written, and rolled back, with the apply that ended it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resumed: BTreeMap<String, String>,
     /// Hashes only. Maps an approved symbolic MCP operation to its exact
     /// materialized fragment. This is evidence of installation, never authority
     /// to release a value. C3 still requires a fresh destination grant.
@@ -381,6 +393,10 @@ pub struct Ledger {
     pub pins: Vec<Pin>,
     #[serde(default)]
     pub records: Vec<Record>,
+    /// Places a landing left while something of it stayed there, oldest first and without
+    /// entries (`drift::left`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Landing>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).
@@ -403,17 +419,25 @@ impl Ledger {
     /// Read and verify against the newest writer receipt for the ledger path.
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
         let path = ledger_path(paths);
-        let node = read_private(&path)?;
+        let mut node = read_private(&path)?;
         let latest = writer
             .receipts()?
             .into_iter()
             .rev()
             .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
-        let actual = node.as_ref().map(NodeState::sha256);
-        match &latest {
-            Some(entry) if entry.after == actual => {}
-            None if node.is_none() => {}
-            _ => return Err(untrusted()),
+        let trusted = |node: &Option<NodeState>| {
+            let actual = node.as_ref().map(NodeState::sha256);
+            latest
+                .as_ref()
+                .map_or(actual.is_none(), |e| e.after == actual)
+        };
+        if !trusted(&node) {
+            // An interrupted transaction got as far as the ledger: until it is finished, the
+            // one before is in force.
+            node = writer.before_interruption(&path)?.ok_or_else(untrusted)?;
+            if !trusted(&node) {
+                return Err(untrusted());
+            }
         }
         let ledger = Self::parse(&node)?;
         Ok(Loaded { ledger, node })
@@ -424,16 +448,31 @@ impl Ledger {
     pub fn parse(node: &Option<NodeState>) -> Result<Ledger> {
         Ok(match node {
             Some(NodeState::File { content, .. }) => {
-                let ledger: Ledger = serde_json::from_slice(content).map_err(|_| untrusted())?;
+                let mut ledger: Ledger =
+                    serde_json::from_slice(content).map_err(|_| untrusted())?;
                 if ledger.format != FORMAT {
                     return Err(Code::InvalidFormat
                         .err("the effective ledger has an unknown format; upgrade Continuo"));
+                }
+                // Before the record existed only an apply, a takeover or a round put approved
+                // entries in a landing.
+                if ledger.started.is_none() {
+                    let written = (ledger.landings.iter())
+                        .filter(|(_, l)| !items(&l.target).is_empty())
+                        .map(|(id, l)| (id.clone(), l.instance.clone()));
+                    ledger.started = Some(written.collect());
+                    let closed: Vec<String> = (ledger.landings.iter())
+                        .filter(|(id, l)| !ledger.started(id, &l.instance))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    closed.iter().for_each(|id| ledger.close(id));
                 }
                 ledger
             }
             Some(_) => return Err(untrusted()),
             None => Ledger {
                 format: FORMAT,
+                started: Some(BTreeMap::new()),
                 ..Ledger::default()
             },
         })
@@ -453,34 +492,11 @@ impl Ledger {
         })
     }
 
-    /// See `started`. An older ledger tells them by their approved entries: only an apply, a
-    /// takeover or a round put any there.
-    pub fn starts(&self) -> BTreeMap<String, Instance> {
-        self.started.clone().unwrap_or_else(|| {
-            let written = self
-                .landings
-                .iter()
-                .filter(|(_, l)| !items(&l.target).is_empty());
-            written
-                .map(|(id, l)| (id.clone(), l.instance.clone()))
-                .collect()
-        })
-    }
-
     /// Whether the person has the landing `target` at `instance` written on this machine. The
     /// same place under another name in the layout counts.
     pub fn started(&self, target: &str, instance: &Instance) -> bool {
-        self.starts()
-            .iter()
-            .any(|(id, at)| id == target || same_place(at, instance))
-    }
-
-    /// The person applied or took over the landing `target`. Part of the ledger write that goes
-    /// with it, so it holds exactly when that succeeded.
-    pub fn start(&mut self, target: &str, instance: &Instance) {
-        let mut starts = self.starts();
-        starts.insert(target.to_owned(), instance.clone());
-        self.started = Some(starts);
+        let mut starts = self.started.iter().flatten();
+        starts.any(|(id, at)| id == target || same_place(at, instance))
     }
 
     pub fn held(&self, key: &EntryKey) -> Option<&Held> {

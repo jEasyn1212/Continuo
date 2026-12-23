@@ -3,11 +3,12 @@ import {
   call,
   Effects,
   ErrorNotice,
-  nothingToTake,
   Files,
   Fold,
   Listed,
   NotYet,
+  nothingToTake,
+  OldLinks,
   oneLine,
   Skipped,
   Panel,
@@ -16,8 +17,10 @@ import {
   skipParams,
   TakeoverPlan,
   useConnection,
+  useLinkChoice,
   useLoad,
   useTitle,
+  type EditedCopy,
   type TakenOver,
   type TakeoverPreview,
 } from "../common";
@@ -140,6 +143,30 @@ export function Takeover({
         }
       >
         <Outcome change={change} />
+        {takeover?.lost && (
+          <div className="notice error" role="alert">
+            <strong>这台电脑的接管记录不见了，先不写任何落点</strong>
+            <p>
+              这里接管过，但分不清哪些落点你已经退回，所以同步照常，agent
+              的文件一个都不动。可以从备份放回状态目录里的
+              takeover/state.json，也可以在这里重新接管。
+            </p>
+          </div>
+        )}
+        {!!takeover?.edited_copies?.length && (
+          <div className="notice" role="group" aria-label="被改过的固定副本">
+            <strong>这些链接指向的固定副本被改过，改动没有进知识库</strong>
+            <p>
+              退回接管时，指向知识库的链接改成指向一份固定副本。在那里改的内容只在这台电脑上，不会同步。要长期留着，到知识库页改同一条内容。
+            </p>
+            <Paths
+              paths={takeover.edited_copies.flatMap((c) => [
+                c.link,
+                ...c.files,
+              ])}
+            />
+          </div>
+        )}
         {incomplete ? (
           <div className="notice error">
             <strong>上次退回没有做完，两边的自动写入都停着</strong>
@@ -241,15 +268,30 @@ function Preview({
   const { can } = useConnection();
   const [agents, setAgents] = useState<string[]>([]);
   const skip = { agents, set: setAgents };
-  const params = skipParams(skip);
+  const choice = useLinkChoice();
+  const params = { ...skipParams(skip), ...choice.params };
   const { data, error, loading, reload } = useLoad(
     `takeover#${round}#${JSON.stringify(params)}`,
     () =>
       patient(() => call<TakeoverPreview>("local.takeover_preview", params)),
   );
-  if (loading) return <p role="status">正在核对所有 agent…</p>;
+  const links = (
+    <OldLinks choice={choice} plan={data} busy={change.busy} again={reload} />
+  );
+  if (loading || !choice.settled)
+    return (
+      <>
+        {links}
+        <p role="status">正在核对所有 agent…</p>
+      </>
+    );
   if (error)
-    return <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />;
+    return (
+      <>
+        {links}
+        <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+      </>
+    );
   if (!data) return null;
   if (again && nothingToTake(data))
     return (
@@ -260,6 +302,7 @@ function Preview({
     );
   return (
     <>
+      {links}
       <TakeoverPlan
         plan={data}
         skip={skip}
@@ -279,7 +322,7 @@ function Preview({
               onClick={() =>
                 void change.run<TakenOver>(
                   "local.takeover",
-                  { plan: data.plan, ...params },
+                  { ...params, plan: data.plan },
                   (done) => <TakenOverReceipt done={done} />,
                 )
               }
@@ -328,8 +371,22 @@ function Revert({
   const [keep, setKeep] = useState<string[]>([]);
   // A changed choice is a new preview; the files stay listed while it loads.
   const [seen, setSeen] = useState<string[]>([]);
+  const [copies, setCopies] = useState<Record<string, "edited" | "original">>(
+    {},
+  );
+  const [touched, setTouched] = useState<EditedCopy[]>([]);
   const kept = [...keep].sort();
-  const params = { batch, ...(kept.length ? { keep: kept } : {}) };
+  // Only what the last preview still asks about: anything else would be refused.
+  const chosen = Object.fromEntries(
+    touched.flatMap(({ link }) =>
+      copies[link] ? [[link, copies[link]] as const] : [],
+    ),
+  );
+  const params = {
+    batch,
+    ...(kept.length ? { keep: kept } : {}),
+    ...(Object.keys(chosen).length ? { copies: chosen } : {}),
+  };
   const { data, error, loading, reload } = useLoad(
     `${JSON.stringify(params)}#${round}`,
     async () => {
@@ -342,6 +399,7 @@ function Revert({
           ...preview.external_conflicts,
         ]),
       ]);
+      setTouched(preview.edited_copies ?? []);
       return preview;
     },
   );
@@ -390,6 +448,36 @@ function Revert({
           </div>
         </fieldset>
       )}
+      {touched.map((one) => (
+        <fieldset
+          key={one.link}
+          className="machine-choices"
+          disabled={change.busy}
+        >
+          <legend>这个链接的固定副本被改过</legend>
+          <p>
+            <PathText path={one.link} />{" "}
+            指向上次退回时留的一份副本。这些文件和那时不一样，改动没有进知识库：
+          </p>
+          <Paths paths={one.files} />
+          {(
+            [
+              ["edited", "留着现在的内容"],
+              ["original", "换回原来的内容，改过的那份留在原处"],
+            ] as const
+          ).map(([value, label]) => (
+            <label key={value}>
+              <input
+                type="radio"
+                name={`copy ${one.link}`}
+                checked={copies[one.link] === value}
+                onChange={() => setCopies({ ...copies, [one.link]: value })}
+              />
+              <span>{label}</span>
+            </label>
+          ))}
+        </fieldset>
+      ))}
       {loading && <p role="status">正在预览…</p>}
       {!!error && (
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
@@ -407,7 +495,7 @@ function Revert({
           )}
           {data.already_restored.length > 0 && (
             <Fold
-              title={`${data.already_restored.length} 个已经是接管前的样子，不用再写`}
+              title={`${data.already_restored.length} 个已经是接管前的样子`}
             >
               <Paths paths={data.already_restored} />
             </Fold>
@@ -443,7 +531,7 @@ function Revert({
           )}
           <Effects effects={data.effects} />
           {!data.ready ? (
-            <p className="muted">上面被改过的文件都有了决定，才能整批退回。</p>
+            <p className="muted">上面每一处都有了决定，才能整批退回。</p>
           ) : can("local.takeover_revert") === "ready" ? (
             <div className="actions">
               <button

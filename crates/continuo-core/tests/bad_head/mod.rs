@@ -21,14 +21,14 @@ impl House {
         house
     }
 
-    fn held(&self) -> Vec<Value> {
+    fn waiting_rows(&self) -> Vec<Value> {
         let held = self.ok("sync.held", json!({}));
         held["held"].as_array().unwrap().clone()
     }
 
     /// `fold` waits at Claude Code, and nothing else does. It is not a removal.
     fn only_fold_waits(&self) -> Value {
-        let held = self.held();
+        let held = self.waiting_rows();
         assert_eq!(held.len(), 1, "{held:#?}");
         let row = held.into_iter().next().unwrap();
         assert_eq!(row["item"], "claude-code:skill:fold");
@@ -104,7 +104,7 @@ fn an_import_leaves_out_one_skill_or_quotes_its_description() {
     house.take_over();
     assert_eq!(house.read(AT), QUOTED);
     house.follows();
-    assert_eq!(house.held(), Vec::<Value>::new());
+    assert_eq!(house.waiting_rows(), Vec::<Value>::new());
 }
 
 /// The library got such a version after this machine installed a good one: that one stays, and
@@ -156,7 +156,7 @@ fn the_installed_version_of_an_unreadable_skill_stays() {
 
     house.pushed_by_another("skills/fold/SKILL.md", &QUOTED.replace("Once.", "Twice."));
     house.follows();
-    assert_eq!(house.held(), Vec::<Value>::new());
+    assert_eq!(house.waiting_rows(), Vec::<Value>::new());
     assert!(house.read(AT).contains("Twice."));
 }
 

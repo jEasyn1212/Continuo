@@ -13,7 +13,7 @@ use super::Engine;
 use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::retire::Users},
-        contract::{Instance, Ownership, ResolvedTarget},
+        contract::{EntryKind, Instance, Ownership, ResolvedTarget},
         effective::{Held, Ledger},
         effects::{EntryKey, Reason, Slot},
     },
@@ -44,14 +44,15 @@ impl<'a> Together<'a> {
         owned: &Ownership,
     ) -> Result<Self> {
         let held = &ledger.held[..];
-        // The others that have this entry already and wait for the version it waits for.
+        // The others that have this entry already and wait for the version it waits for, or for
+        // it to go.
         let twins = |h: &Held| -> Vec<&'a EntryKey> {
             held.iter()
                 .filter(|o| {
                     o.key.target != h.key.target
                         && (o.key.slot, &o.key.id) == (h.key.slot, &h.key.id)
-                        && o.candidate.is_some()
                         && o.candidate == h.candidate
+                        && (o.candidate.is_some() || h.base.is_some())
                         && o.base.is_some()
                 })
                 .map(|o| &o.key)
@@ -91,12 +92,19 @@ impl<'a> Together<'a> {
                         handed.insert((*from, *to));
                     }
                 }
+                // A package goes with its last reader, so each landing can let go of it alone. A
+                // text shares its region with the others there: without it, it is another text.
+                let one_text =
+                    |k: &EntryKey| f.locator.is_some() && k.slot.kind() == EntryKind::Note;
                 let holds = |k: &EntryKey| {
                     f.sources
                         .iter()
                         .any(|s| s.id == k.id && Slot::of(s.kind).contains(&k.slot))
                 };
                 for (h, twins) in waiting.iter().filter(|(h, _)| holds(&h.key)) {
+                    if h.candidate.is_none() && !one_text(&h.key) {
+                        continue;
+                    }
                     let target = h.key.target.as_str();
                     if reads(target) || (h.base.is_none() && renders(target)) {
                         let there = twins.iter().filter(|k| reads(&k.target));
