@@ -1,6 +1,7 @@
 //! Pure TOML codecs and three-way merge for ordered reference lists.
 //! Git transport, conflict UI and registration of a driver belong to the host.
-use super::{invalid, Demand, Map, Names, Result, Set, SkillMetadata};
+use super::{invalid, Demand, Map, Names, Only, Result, Set, SkillMetadata};
+use crate::v2::contract::EntryKind;
 use serde::Serialize;
 use toml_edit::Item;
 
@@ -86,12 +87,55 @@ fn ordered(
     Ok(merged)
 }
 
+/// Keep the references a merge kept. `kept` already decided every removal.
+fn kept_ids<T>(
+    field: &str,
+    [base, left, right]: [&[String]; 3],
+    kept: &Map<T>,
+) -> Result<Vec<String>> {
+    ordered(field, base, left, right, |id| kept.contains_key(id))
+}
+
 fn members(field: &str, base: &[String], left: &[String], right: &[String]) -> Result<Vec<String>> {
     // A unilateral removal of an existing member must not be resurrected.
     ordered(field, base, left, right, |id| {
         let has = |list: &[String]| list.iter().any(|s| s == id);
         !has(base) || (has(left) && has(right))
     })
+}
+
+impl Only {
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.skills.is_empty() && self.mcp.is_empty()
+    }
+
+    fn of(&self, kind: EntryKind) -> Option<&Map<Vec<String>>> {
+        match kind {
+            EntryKind::Note => Some(&self.notes),
+            EntryKind::Skill => Some(&self.skills),
+            EntryKind::Mcp => Some(&self.mcp),
+            EntryKind::Set | EntryKind::Layout => None,
+        }
+    }
+
+    pub fn of_mut(&mut self, kind: EntryKind) -> Option<&mut Map<Vec<String>>> {
+        match kind {
+            EntryKind::Note => Some(&mut self.notes),
+            EntryKind::Skill => Some(&mut self.skills),
+            EntryKind::Mcp => Some(&mut self.mcp),
+            EntryKind::Set | EntryKind::Layout => None,
+        }
+    }
+
+    /// The agents an entry is limited to; `None` when it goes to every agent.
+    pub fn agents(&self, kind: EntryKind, id: &str) -> Option<&[String]> {
+        self.of(kind)?.get(id).map(Vec::as_slice)
+    }
+
+    pub fn allows(&self, kind: EntryKind, id: &str, agent: &str) -> bool {
+        self.agents(kind, id)
+            .is_none_or(|agents| agents.iter().any(|a| a == agent))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -122,12 +166,65 @@ impl Set {
         {
             return Err(invalid(path, "empty title or trigger"));
         }
+        for kind in [EntryKind::Note, EntryKind::Skill, EntryKind::Mcp] {
+            for (id, agents) in self.only.of(kind).into_iter().flatten() {
+                if !self.references(kind, id) {
+                    return Err(invalid(path, "only names an entry this set does not use"));
+                }
+                if agents.is_empty()
+                    || !agents.iter().all(|a| super::is_id(a))
+                    || agents
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        != agents.len()
+                {
+                    return Err(invalid(path, "only needs distinct agent IDs"));
+                }
+            }
+        }
         Ok(())
     }
 
+    /// Whether this set names the entry, however it is loaded.
+    pub fn references(&self, kind: EntryKind, id: &str) -> bool {
+        let has = |list: &[String]| list.iter().any(|v| v == id);
+        match kind {
+            EntryKind::Note => {
+                has(&self.always)
+                    || has(&self.manual)
+                    || self.on_demand.iter().any(|d| d.note == id)
+            }
+            EntryKind::Skill => has(&self.skills),
+            EntryKind::Mcp => has(&self.mcp),
+            EntryKind::Set | EntryKind::Layout => false,
+        }
+    }
+
+    /// The one written form: agent lists sorted, everything else in its own order.
     pub fn canonical_toml(&self) -> Result<String> {
         self.check_fields("sets")?;
-        encode(self)
+        let mut set = self.clone();
+        for kind in [EntryKind::Note, EntryKind::Skill, EntryKind::Mcp] {
+            for agents in set.only.of_mut(kind).into_iter().flat_map(Map::values_mut) {
+                agents.sort();
+            }
+        }
+        encode(&set)
+    }
+
+    fn scope(&self, kind: EntryKind, id: &str) -> Option<Names> {
+        self.only
+            .agents(kind, id)
+            .map(|agents| agents.iter().cloned().collect())
+    }
+
+    /// Every reference with the agents it is limited to: one value per entry, so that a merge
+    /// can never keep a reference and lose its limit.
+    fn scoped(&self, kind: EntryKind, ids: &[String]) -> Map<Option<Names>> {
+        ids.iter()
+            .map(|id| (id.clone(), self.scope(kind, id)))
+            .collect()
     }
 
     pub(super) fn check_modes(&self) -> Result<()> {
@@ -158,9 +255,45 @@ impl Set {
         Ok(out)
     }
 
-    /// Both loading mode and trigger belong to a single note reference.
+    /// Loading mode, trigger and the agents it is limited to belong to a single reference.
     pub fn merge(base: &Self, left: &Self, right: &Self) -> Result<Self> {
-        let modes = merge_map(&base.modes()?, &left.modes()?, &right.modes()?)?;
+        let notes = |set: &Self| -> Result<Map<(Mode, Option<Names>)>> {
+            Ok(set
+                .modes()?
+                .into_iter()
+                .map(|(id, mode)| {
+                    let scope = set.scope(EntryKind::Note, &id);
+                    (id, (mode, scope))
+                })
+                .collect())
+        };
+        let notes = merge_map(&notes(base)?, &notes(left)?, &notes(right)?)?;
+        let modes: Map<Mode> = notes
+            .iter()
+            .map(|(id, (mode, _))| (id.clone(), mode.clone()))
+            .collect();
+        let merged = |kind, pick: fn(&Self) -> &Vec<String>| {
+            merge_map(
+                &base.scoped(kind, pick(base)),
+                &left.scoped(kind, pick(left)),
+                &right.scoped(kind, pick(right)),
+            )
+        };
+        let skills = merged(EntryKind::Skill, |s| &s.skills)?;
+        let mcp = merged(EntryKind::Mcp, |s| &s.mcp)?;
+        let limits = |scopes: Vec<(&String, &Option<Names>)>| {
+            scopes
+                .into_iter()
+                .filter_map(|(id, scope)| {
+                    Some((id.clone(), scope.as_ref()?.iter().cloned().collect()))
+                })
+                .collect()
+        };
+        let only = Only {
+            notes: limits(notes.iter().map(|(id, (_, s))| (id, s)).collect()),
+            skills: limits(skills.iter().collect()),
+            mcp: limits(mcp.iter().collect()),
+        };
         let ids = |s: &Set| {
             s.on_demand
                 .iter()
@@ -188,8 +321,13 @@ impl Set {
             manual: ordered("manual", &base.manual, &left.manual, &right.manual, |id| {
                 modes.get(id) == Some(&Mode::Manual)
             })?,
-            skills: members("skills", &base.skills, &left.skills, &right.skills)?,
-            mcp: members("mcp", &base.mcp, &left.mcp, &right.mcp)?,
+            skills: kept_ids(
+                "skills",
+                [&base.skills, &left.skills, &right.skills],
+                &skills,
+            )?,
+            mcp: kept_ids("mcp", [&base.mcp, &left.mcp, &right.mcp], &mcp)?,
+            only,
         })
     }
 }

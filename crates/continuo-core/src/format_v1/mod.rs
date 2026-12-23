@@ -75,6 +75,23 @@ pub struct Set {
     pub skills: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<String>,
+    /// Entries of this set that only the listed agents get. A whitelist: an agent connected
+    /// later never receives them by default.
+    #[serde(skip_serializing_if = "Only::is_empty")]
+    pub only: Only,
+}
+
+/// Per kind, so that a note, a skill and a connection of the same name stay apart:
+/// entry ID → agent IDs. An entry without a key goes to every agent.
+#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Only {
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub notes: Map<Vec<String>>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub skills: Map<Vec<String>>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub mcp: Map<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

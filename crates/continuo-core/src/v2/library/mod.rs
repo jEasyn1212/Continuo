@@ -778,7 +778,7 @@ impl Reviewed<'_> {
         checked_file(&self.library.root, &path)?;
         let before = self.entries.get(&path).cloned();
         let content = match kind {
-            EntryKind::Set => format_v1::parse::<Set>(&path, edit.content)?.canonical_toml()?,
+            EntryKind::Set => self.set_text(id, &path, edit.content)?,
             _ => edit.content.to_owned(),
         };
         let blob = RepoBlob {
@@ -796,6 +796,22 @@ impl Reviewed<'_> {
                 after: Some(blob),
             }],
         })
+    }
+
+    /// The canonical form of a written set. An entry taken out of the set takes its limit with
+    /// it; a limit on something the set never used is a mistake and refused.
+    fn set_text(&self, id: &str, path: &str, content: &str) -> Result<String> {
+        let mut set: Set = format_v1::parse(path, content)?;
+        if self.contains(path) {
+            let prior = self.library.set(id)?.unwrap_or_default();
+            let now = set.clone();
+            for kind in [EntryKind::Note, EntryKind::Skill, EntryKind::Mcp] {
+                if let Some(only) = set.only.of_mut(kind) {
+                    only.retain(|id, _| now.references(kind, id) || !prior.references(kind, id));
+                }
+            }
+        }
+        set.canonical_toml()
     }
 
     fn move_file(&self, kind: EntryKind, id: &str, path: &str, to: &str) -> Result<RepoFileChange> {
@@ -883,6 +899,11 @@ impl Reviewed<'_> {
                     EntryKind::Skill => rewrite_ids(&mut set.skills, id, new),
                     EntryKind::Mcp => rewrite_ids(&mut set.mcp, id, new),
                     _ => continue,
+                }
+                if let Some(only) = set.only.of_mut(kind) {
+                    if let (Some(agents), Some(to)) = (only.remove(id), new) {
+                        only.insert(to.to_owned(), agents);
+                    }
                 }
                 (set != initial).then(|| set.canonical_toml()).transpose()?
             } else if kind == EntryKind::Skill && path.starts_with("skills.d/") {
