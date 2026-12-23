@@ -188,7 +188,7 @@ test.runIf(ownerDouble())(
     const edited = await row("fold");
     expect(edited.textContent).toMatch(/被手工改过，第 \d+ 行还有放行过的密钥/);
     expect(edited.textContent).not.toMatch(/命令行|在等决定/);
-    within(edited).getByText("现在说不准");
+    within(edited).getByText("被手工改过，密钥还在");
     await click("收回", edited);
     await answer("去确认");
     await says(/备份里还有旧的密钥/);

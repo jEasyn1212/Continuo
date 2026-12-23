@@ -729,11 +729,11 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(form.textContent).toContain("加密以后照样能读到");
   const know = within(form).getByRole("list", { name: "加密前要知道" });
   expect([...know.children].map((li) => li.textContent)).toEqual([
-    expect.stringContaining(LEFT_PLAIN),
     expect.stringContaining("不能在这里改、删除，或者改回明文"),
     expect.stringContaining("要先在设备名单里"),
     expect.stringContaining("设备钥匙和恢复口令都丢了"),
   ]);
+  expect(form.textContent).toContain(LEFT_PLAIN);
   expect(
     within(form).getByText("更多").closest("details")!.textContent,
   ).toContain("用到它的布局：书桌");

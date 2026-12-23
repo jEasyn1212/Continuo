@@ -1434,6 +1434,16 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
       use("mirror", "pending"),
       use("github", "granted"),
       use("mail", "unknown"),
+      use("torn", "unknown", {
+        manual_steps: [
+          "连接「torn」写在 /tmp/config.toml，被手工改过，可能还有放行过的密钥。整条删掉",
+        ],
+      }),
+      use("gone", "unknown", {
+        manual_steps: [
+          "连接「gone」写在 /tmp/config.toml，已经不归 Continuo 管，第 3、9 行还有放行过的密钥。删掉这几行里的密钥",
+        ],
+      }),
       use("post", "unknown", {
         manual_steps: [
           "连接「post」写在 /tmp/config.toml，被手工改过，第 7 行还有放行过的密钥。可以收回放行（命令行是 secret.revoke），只去掉密钥",
@@ -1469,6 +1479,12 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   expect(buttons("mail")).toEqual(["收回"]);
   // Edited by hand: where it stands, not that a change waits.
   expect(row("post").textContent).toContain("第 7 行还有放行过的密钥");
+  expect(row("post").textContent).toContain("被手工改过，密钥还在");
+  expect(row("post").textContent).not.toContain("说不准");
+  expect(row("gone").textContent).toContain("密钥还在");
+  // Nobody found it, so nobody says that it is there.
+  for (const name of ["mail", "torn"])
+    expect(row(name).textContent).toContain("现在说不准");
   expect(row("post").textContent).not.toMatch(/在等决定|secret\.revoke/);
   expect(buttons("post")).toEqual(["收回"]);
 
