@@ -22,6 +22,8 @@ pub(super) struct Lab {
     pub approved: Vec<PathBuf>,
     /// Links the person chose to have moved away.
     pub chosen: BTreeSet<PathBuf>,
+    /// Changed files the person wants back as they were before the takeover.
+    pub restore: BTreeSet<PathBuf>,
 }
 
 /// Everything a takeover or a revert may change, permanent backups and journals aside.
@@ -39,6 +41,7 @@ impl Lab {
         Self {
             approved: env.approved(),
             chosen: BTreeSet::new(),
+            restore: BTreeSet::new(),
             env,
             legacy: MockLegacy::with_controllable_auto(),
             writer,
@@ -55,6 +58,7 @@ impl Lab {
         let mut hooks = TestHooks::new(env, &self.legacy);
         hooks.approved = self.approved.clone();
         hooks.chosen = self.chosen.clone();
+        hooks.restore = self.restore.clone();
         hooks.on_fault = Some(Box::new(fault));
         let takeover = Takeover {
             paths: &env.paths,
@@ -373,6 +377,165 @@ fn an_unfinished_revert_is_finished_with_the_files_to_keep() {
     );
 }
 
+/// `restore` gives the earlier content of a changed file back, and only of one the preview says
+/// it can. What the file held is in the backup the report names, a further edit after the
+/// preview is never overwritten, and an attempt that fails or dies leaves the edit in place.
+#[test]
+fn a_changed_file_goes_back_when_the_person_says_so() {
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    lab.incomplete(&batch);
+    let stopped = lab.machine();
+    let edited = lab.claude_md();
+    let codex = lab.env.codex_home.join("AGENTS.md");
+    let open = lab.preview(&batch, &[]).unwrap();
+    assert_eq!(open.restorable, [edited.clone()]);
+    assert!(open.replaced.is_empty() && !open.ready);
+
+    // Nothing else may be named, nor one file in both lists.
+    for (restore, keep) in [
+        (vec![codex.clone()], vec![]),
+        (vec![edited.clone(), lab.env.codex_home.clone()], vec![]),
+        (vec![edited.clone()], vec![edited.clone()]),
+    ] {
+        lab.restore = restore.into_iter().collect();
+        let err = lab.preview(&batch, &keep).unwrap_err();
+        assert!(Code::InvalidParams.is(&err), "{err}");
+        let allowed = &err.details.unwrap()["allowed"];
+        assert_eq!(*allowed, serde_json::json!([edited]));
+    }
+
+    lab.restore = [edited.clone()].into();
+    let ready = lab.preview(&batch, &[]).unwrap();
+    assert!(ready.ready && ready.kept.is_empty());
+    assert_eq!(ready.replaced, [edited.clone()]);
+    assert!(ready.restore_paths.contains(&edited));
+    let name = edited.to_str().unwrap();
+    assert!(ready.summary.iter().any(|l| l.ends_with(name)));
+    // Keeping it is another plan.
+    let restore = std::mem::take(&mut lab.restore);
+    let kept = lab.preview(&batch, std::slice::from_ref(&edited)).unwrap();
+    assert_ne!(kept.plan, ready.plan);
+    lab.restore = restore;
+
+    // Edited once more after the preview: refused, and that edit stays.
+    fs::write(&edited, "Edited again.\n").unwrap();
+    let stale = lab.with(
+        |_| false,
+        |t, lock| {
+            let proof = t
+                .authorize_revert(&app_confirm(ready.binding.as_ref().unwrap()), &ready)
+                .unwrap();
+            t.revert(lock, &batch, &[], &proof).unwrap_err()
+        },
+    );
+    assert!(Code::ConfirmationStale.is(&stale), "{stale}");
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "Edited again.\n");
+    fs::write(&edited, EDIT).unwrap();
+
+    for step in STEPS {
+        let err = lab.revert(&batch, &[], |s| s == step).unwrap_err();
+        assert_eq!(err.details.as_ref().unwrap()["rolled_back"], true, "{step}");
+        assert_eq!(lab.machine(), stopped, "{step}");
+    }
+}
+
+/// Dead at the first, middle and last writes of a revert that gives a changed file its earlier
+/// content back: what the file held is there again to be asked about, or the revert is
+/// finished whole.
+#[test]
+fn a_file_that_was_going_back_is_asked_about_again() {
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let edited = lab.claude_md();
+    fs::write(&edited, EDIT).unwrap();
+    lab.restore = [edited.clone()].into();
+    let start = lab.machine();
+    let saved = Saved::of(&lab);
+    let held = |lab: &Lab, report: &RevertReport| {
+        let [one] = &report.replaced[..] else {
+            panic!("{:?}", report.replaced)
+        };
+        assert_eq!(one.path, edited);
+        assert!(one.backup.as_ref().unwrap().is_file());
+        let id = report.receipt_id.as_ref().unwrap();
+        match lab.writer.backed_up(id, &edited).unwrap() {
+            Some(NodeState::File { content, .. }) => assert_eq!(content, EDIT.as_bytes()),
+            other => panic!("{}", other.is_some()),
+        }
+        assert!(report.kept_paths.is_empty());
+        assert_eq!(lab.machine(), before);
+        lab.closed(&batch);
+    };
+    const MANY: usize = 10_000;
+    dying(&mut lab, MANY);
+    held(&lab, &lab.revert(&batch, &[], |_| false).unwrap());
+    let writes = MANY - LEFT.get();
+    let mut undone = 0;
+    for at in [1, writes / 2, writes - 1, writes] {
+        saved.put_back(&mut lab);
+        dying(&mut lab, at);
+        let run = AssertUnwindSafe(|| lab.revert(&batch, &[], |_| false).unwrap());
+        assert!(catch_unwind(run).is_err(), "{at} of {writes}");
+        lab.writer = lab.env.writer();
+        let halfway = lab.with(|_| false, |t, _| t.writer.unfinished(t.guard).unwrap());
+        if halfway.unwrap().complete {
+            assert_eq!(at, writes);
+            let done = lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
+            assert!(matches!(done, Some(RecoveryOutcome::Completed { .. })));
+            assert_eq!(lab.machine(), before);
+            lab.closed(&batch);
+            continue;
+        }
+        undone += usize::from(fs::read_to_string(&edited).unwrap() != EDIT);
+        let restore = std::mem::take(&mut lab.restore);
+        let open = lab.preview(&batch, &[]).unwrap();
+        lab.restore = restore;
+        assert_eq!(open.external_conflicts, [edited.clone()], "{at}");
+        assert_eq!(open.restorable, [edited.clone()], "{at}");
+        assert!(!open.already_restored.contains(&edited), "{at}");
+        assert!(!open.taken_back.is_empty(), "{at}");
+        held(&lab, &lab.revert(&batch, &[], |_| false).unwrap());
+    }
+    assert!(undone > 0, "the file was already replaced when it stopped");
+    // Taken back by a sync instead: the edit is there again.
+    saved.put_back(&mut lab);
+    dying(&mut lab, writes - 1);
+    let run = AssertUnwindSafe(|| lab.revert(&batch, &[], |_| false).unwrap());
+    assert!(catch_unwind(run).is_err());
+    lab.writer = lab.env.writer();
+    lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
+    assert_eq!(lab.machine(), start);
+}
+
+/// A file somebody removed can be had back; a directory in its place, or one whose folder is
+/// gone too, can only be left.
+#[test]
+fn only_a_file_in_its_folder_is_offered_back() {
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let edited = lab.claude_md();
+    fs::remove_file(&edited).unwrap();
+    fs::create_dir(&edited).unwrap();
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert_eq!(preview.external_conflicts, [edited.clone()]);
+    assert!(preview.restorable.is_empty());
+    fs::remove_dir(&edited).unwrap();
+    assert_eq!(
+        lab.preview(&batch, &[]).unwrap().restorable,
+        [edited.clone()]
+    );
+    lab.restore = [edited.clone()].into();
+    let report = lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(report.replaced.len(), 1);
+    assert_eq!(report.replaced[0].backup, None);
+    assert_eq!(lab.machine(), before);
+    lab.closed(&batch);
+}
+
 /// Without `keep`: the person puts the file back, either as the takeover left it or as it was
 /// before, and the retry finishes with everything as it was before the takeover.
 #[test]
@@ -571,7 +734,7 @@ fn dying(lab: &mut Lab, at: usize) {
 /// Dead after each single write of a revert or a takeover, with and without a file somebody
 /// changes before Continuo runs again. Without, recovery does it alone. With, the preview lists
 /// what is back, what is not and what was changed, and the revert goes on once the person said
-/// what stays; no file of `state/` has to be touched by hand.
+/// what stays and what goes back; no file of `state/` has to be touched by hand.
 fn stopped_halfway(taking: bool) {
     let mut blocked = 0;
     let mut lab = Lab::new();
@@ -596,6 +759,13 @@ fn stopped_halfway(taking: bool) {
             if !edit {
                 lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
                 let now = lab.machine();
+                // Everything was written: a takeover is live then, and given back like any other.
+                if taking && lab.state().active_batch.is_some() {
+                    let batch = lab.state().active_batch.unwrap();
+                    lab.revert(&batch, &[], |_| false).unwrap();
+                    assert_eq!(lab.machine(), before, "{at}");
+                    continue;
+                }
                 assert!(now == before || now == start, "{at}");
                 assert!(lab.state().pending.is_none() && lab.state().revert_incomplete.is_none());
                 continue;
@@ -607,6 +777,7 @@ fn stopped_halfway(taking: bool) {
                 _ => lab.env.codex_home.join("AGENTS.md"),
             };
             fs::write(&edited, EDIT).unwrap();
+            lab.restore.clear();
             let halfway = lab.machine();
             let (state, unfinished) = lab.with(
                 |_| false,
@@ -634,13 +805,24 @@ fn stopped_halfway(taking: bool) {
                 assert_eq!(lab.machine().0, halfway.0, "{case}");
                 assert_eq!(lab.state().revert_incomplete.unwrap().batch_id, batch);
             }
-            let keep = std::slice::from_ref(&edited);
+            let goes_back = at % 4 < 2;
+            let keep = match goes_back {
+                true => &[][..],
+                false => std::slice::from_ref(&edited),
+            };
+            if goes_back {
+                lab.restore.insert(edited.clone());
+            }
             let done = lab.revert(&batch, keep, |_| false);
             let done = done.unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.details));
             assert_eq!(done.kept_paths, keep, "{case}");
-            assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+            assert_eq!(done.replaced.len(), usize::from(goes_back), "{case}");
             let mut now = lab.machine();
-            now.0.insert(edited.clone(), before.0[&edited].clone());
+            if !goes_back {
+                assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+                now.0.insert(edited.clone(), before.0[&edited].clone());
+            }
+            lab.restore.clear();
             assert_eq!(now, before, "{case}");
             lab.closed(&batch);
         }

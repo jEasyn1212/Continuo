@@ -107,6 +107,11 @@ pub trait Hooks {
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
         BTreeMap::new()
     }
+    /// Files a revert finds changed since the takeover that the person wants back as they were
+    /// before it ([`RevertPreview::restorable`]); what they hold now is kept as a backup.
+    fn restore(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
+    }
     /// Agents a complete takeover has to include when this machine has them (default: all three
     /// M1 first-party agents).
     fn required_agents(&self) -> Vec<String> {
@@ -189,8 +194,19 @@ pub struct RevertPreview {
     pub batch_id: String,
     pub ready: bool,
     /// Paths that are neither as the takeover left them nor as they were before it; NEVER
-    /// overwritten. The revert is ready once each is put back or named in `keep`.
+    /// overwritten unless the person asks for exactly that one. The revert is ready once each
+    /// is put back or named in `keep` or `restore`.
     pub external_conflicts: Vec<PathBuf>,
+    /// Those of `external_conflicts` that `restore` may name: files whose earlier content can
+    /// take the place of what is there now.
+    #[serde(default)]
+    pub restorable: Vec<PathBuf>,
+    /// The requested `restore`: what they hold now goes to the backup of this revert.
+    #[serde(default)]
+    pub replaced: Vec<PathBuf>,
+    /// Files an interrupted write has written, which go back to what they were before it first.
+    #[serde(default)]
+    pub taken_back: Vec<PathBuf>,
     /// Files the takeover changed that are already back as they were before it.
     #[serde(default)]
     pub already_restored: Vec<PathBuf>,
@@ -224,6 +240,14 @@ pub struct RevertPreview {
     pub backup_path: PathBuf,
 }
 
+/// A file whose content a revert replaced on request, and where that content is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaced {
+    pub path: PathBuf,
+    /// `None` when there was no file any more.
+    pub backup: Option<PathBuf>,
+}
+
 /// Result of a completed, verified explicit revert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevertReport {
@@ -233,6 +257,10 @@ pub struct RevertReport {
     pub restored_paths: Vec<PathBuf>,
     #[serde(default)]
     pub kept_paths: Vec<PathBuf>,
+    /// Files changed since the takeover whose earlier content the person asked for, each with
+    /// the local backup of what it held.
+    #[serde(default)]
+    pub replaced: Vec<Replaced>,
     pub legacy_restored: bool,
     pub drivers_verified: usize,
     pub backup_preserved: PathBuf,

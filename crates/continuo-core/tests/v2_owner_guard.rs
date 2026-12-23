@@ -198,6 +198,7 @@ fn every_grade_row_is_checked_by_a_real_call() {
         "secret.grant",
         "local.takeover_revert",
         "local.takeover_revert keep",
+        "local.takeover_revert restore",
         "local.apply mcp and script",
         "local.rollback script",
         "local.rollback remove",
