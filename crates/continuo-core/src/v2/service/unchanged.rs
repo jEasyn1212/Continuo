@@ -140,8 +140,9 @@ fn files(root: &Path, apart: &[PathBuf]) -> Option<Vec<(String, Option<String>)>
     Some(found)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #![cfg(unix)]
     use crate::v2::{
         contract::{
             owner::testing::approve, Caller, ConfirmationRequest, Decision, LegacyDirs,
@@ -324,7 +325,6 @@ mod tests {
         let (checked, full) = lab.round();
         assert!(checked);
         assert_eq!(short["apply"], full["apply"]);
-        println!("{:#}", short["apply"]);
         assert_eq!(fs::read_to_string(&native).unwrap(), edited);
     }
 }
