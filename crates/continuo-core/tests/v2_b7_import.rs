@@ -126,6 +126,7 @@ impl Museum {
             capacity: u64::MAX,
             layout: None,
             personas: &self.personas,
+            connect: false,
         }
     }
     fn write(&self, name: &str, content: &str) {

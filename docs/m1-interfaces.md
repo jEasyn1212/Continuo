@@ -1859,17 +1859,17 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 **来源属于哪个人格**　`sources[]` 的 `persona` 可以不传，按这个顺序定：
 
 1. 调用者传的 `persona`；传公共集的 ID（一般是 `common`）就是明确不属于任何人格。
-2. 本机布局已给这个根绑定的组合（含 `set_override`）。
+2. 本机布局已给这个根绑定的组合（含 `set_override`）。布局里已经有这个根、但没写组合的，就是没有人格，不再按 profile 的名字猜。
 3. 原生 profile 的名字。
 
 `import.batch_preview` 返回 `sources`，和传入的顺序一致：
 
 ```json
 {"agent": "codex", "root": "~/.codex", "native_profile": "work",
- "persona": "work", "from": "profile", "shared": false}
+ "persona": "work", "from": "profile", "shared": false, "bound": false}
 ```
 
-`from` 是 `chosen`、`layout`、`profile` 或 `none`。`shared: true` 表示这家的每个 profile 都读这个根（Codex 默认根），不能归给一个人格，界面不要给它选人格。
+`from` 是 `chosen`、`layout`、`profile` 或 `none`。`shared: true` 表示这家的每个 profile 都读这个根（Codex 默认根），不能归给一个人格，界面不要给它选人格。`bound` 说布局里有没有接上这个根；没有人格的 profile，共用根接上了就算接上。
 
 **归组建议**　每条可选内容带 `suggestion`，只是建议，`choices` 说了算：
 
@@ -1915,6 +1915,38 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - `targets` 是空的，就是选了却在这台电脑上哪儿都装不到，只存进知识库；界面要标出来。本机停用或缺变量的落点不算去处。
 - 有 `only` 又有去处的，写「只给 X」，不算装不到。
 - 确认摘要里逐条写同样的话。
+
+**再导入一批**　知识库用起来以后，这台电脑上新装的技能、新接的 agent 走同一对操作。库里的内容、分组和 `only` 都不动，布局只加缺的落点。实现在 `V/import/batch/held.rs`。
+
+已经在库里的按内容认，不看名字，列在 `existing`，不出现在 `items`：
+
+```json
+{"kind": "skill", "id": "fold", "found_as": "fold", "sources": ["…"],
+ "compared": "same", "sets": [{"set": "common", "only": ["claude-code"]}]}
+```
+
+- `found_as` 和 `id` 不同，是上次导入时改过名。
+- `compared`：`same`；`except_secrets` 是连接的设置一样，密钥没有比（上次不带密钥导入的也认得出）；`name_only` 是链接到第三方技能、库里有它的快照，只比了名字。
+- Continuo 自己装到 agent 里的技能链接在 `skipped`，原因 `managed`。
+
+名字被别的内容占用的，留在 `items` 里（`attention`，默认不勾），要换名字才能导入，不能覆盖。`differences[<key>]` 给两边的内容：
+
+```json
+{"path": "SKILL.md", "library": "…", "found": "…", "omitted": null}
+```
+
+- `path` 对文字是空串，对技能是文件，对连接是设置名。一边是 `null` 就是那边没有。
+- `omitted` 有值时不给内容：`encrypted`、`third_party`、`deleted`、`secret`、`binary`、`large`（超过 256 KB）、`permission`、`setting`。连接只列哪几项设置不同，从不给值。
+- 只给本机的人看；MCP 和后台拿到的是空对象，`digest` 不受影响。
+
+**只接新的 agent**　没有选内容时，预览和提交都传 `connect: true`，这一批只在布局里加落点，确认摘要写「不导入内容，只在…的布局里接上新的 agent 配置」。没有新落点就是 `invalid_params`。不传 `connect`、`choices` 又是空的，和以前一样不算一批。
+
+**接着怎么写进 agent**　新收进来的，原文还在 agent 自己的文件夹里，应用不会盖掉它（技能目录会让这个 agent 的 `local.plan` 整个 `blocked`）。两条路：
+
+- 再接管一次：`local.takeover_preview`、`local.takeover` 在已经接管的电脑上照样能用，每次是单独一批，各有备份。退回时先退最近一次，上一次随即重新成为生效的那一批，可以接着退。
+- 自己移走原文，再到「本机应用」里写入。
+
+界面：知识库页头「再导入」、同步页「再导入一次」都进 `import_more`（`ImportMore.tsx`）；第一次用的向导（`import`）不变。本机应用页在接管过的电脑上有「再接管一次」。
 
 **顺带改的**　导入登记新落点时，仓库只导出一次、落点只解析一次（`approve_roots`）。逐个落点应用时保留共用文件的其他读者，见 §12.19。
 

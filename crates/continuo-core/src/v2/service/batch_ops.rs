@@ -12,7 +12,9 @@ use super::{
 use crate::{
     v2::{
         adapter::{self, host::AdapterHost},
-        contract::{digest_json, Code, Confirmation, RepoBlob, RepoFileChange, TxLock},
+        contract::{
+            caller::Origin, digest_json, Code, Confirmation, RepoBlob, RepoFileChange, TxLock,
+        },
         git::publish::Staging,
         import::batch::{Batch, Destination, Preview, Selection, Source},
         layout::single::{self, bind, Conflict, Expansion, ImportedRoot, Role, Status},
@@ -192,6 +194,8 @@ struct SourceView {
     from: PersonaFrom,
     /// Every profile of the agent reads this root, so it cannot belong to one persona.
     shared: bool,
+    /// The layout has a landing for it already.
+    bound: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -331,25 +335,42 @@ fn with_batch<T>(
             persona: None,
             shared,
         };
-        // Said by the person, else what the layout binds, else the profile's own name.
-        let (persona, from) = if let Some(set) = text(source, "persona") {
-            ((set != common).then(|| set.to_owned()), PersonaFrom::Chosen)
-        } else if let Some(set) = bind::bound_set(
+        // Said by the person, else what the layout binds, else the profile's own name. A landing
+        // that is there without a persona was left that way: nothing is guessed for it.
+        let bound = bind::bound_set(
             &layout,
             existing.as_deref(),
             env.home(),
             &machine,
             &imported,
-        )?
-        .flatten()
-        {
-            (Some(set), PersonaFrom::Layout)
+        )?;
+        let covered = bound.is_some();
+        let (persona, from) = if let Some(set) = text(source, "persona") {
+            ((set != common).then(|| set.to_owned()), PersonaFrom::Chosen)
+        } else if let Some(set) = bound {
+            (set, PersonaFrom::Layout)
         } else if let Some(name) = profile.filter(|name| *name != common) {
             (Some(name.to_owned()), PersonaFrom::Profile)
         } else {
             (None, PersonaFrom::None)
         };
         imported.persona = persona.clone();
+        // A profile without a persona needs nothing beyond the root its agent shares.
+        let covered = covered
+            || shared
+                && profile.is_some()
+                && persona.is_none()
+                && bind::bound_set(
+                    &layout,
+                    existing.as_deref(),
+                    env.home(),
+                    &machine,
+                    &ImportedRoot {
+                        native_profile: None,
+                        ..imported.clone()
+                    },
+                )?
+                .is_some();
         views.push(SourceView {
             agent: agent.to_owned(),
             root: home
@@ -359,6 +380,7 @@ fn with_batch<T>(
             persona: persona.clone(),
             from,
             shared: shared && profile.is_none(),
+            bound: covered,
         });
         if home.is_some() {
             roots.push(imported);
@@ -442,6 +464,7 @@ fn with_batch<T>(
         guard: env.guard(),
         layout: layout_change.as_ref(),
         personas: &personas,
+        connect: params["connect"] == true,
     };
     f(&batch, &choices, &context, &live, &landings)
 }
@@ -483,6 +506,11 @@ fn landing_view(p: &Preview, l: &Landings) -> Value {
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let (p, landings, common) = inspect(ctx, params)?;
     let mut out = serde_json::to_value(&p)?;
+    // Native text goes to the person at this machine only; an agent asking gets the names.
+    out["differences"] = match ctx.caller.origin() {
+        Origin::Mcp | Origin::Background => json!({}),
+        _ => serde_json::to_value(&p.differences)?,
+    };
     out["layout"] = landing_view(&p, &landings);
     // Without a private repository the batch is stored on this machine only, and these items
     // keep it from being stored at all.
@@ -500,7 +528,7 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if text(params, "preview") != Some(p.digest.as_str()) {
         return Err(Code::PlanChanged.err("batch changed, preview the selection again"));
     }
-    if p.choices.is_empty() {
+    if p.choices.is_empty() && p.changes.is_empty() {
         return Err(invalid());
     }
     if !landings.conflicts.is_empty() {
@@ -511,10 +539,14 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             )
             .details(json!({"layout": landings.layout, "conflicts": landings.conflicts})));
     }
+    let what = |library: &str| match p.choices.len() {
+        0 => format!("不导入内容，只在{library}的布局里接上新的 agent 配置"),
+        count => format!("导入 {count} 项到{library}"),
+    };
     let mut summary = vec![match &landings.store.way {
         Way::Push(url) => format!(
-            "导入 {} 项到知识库，并推送到私有仓 {url}；agent 自己的文件不变",
-            p.choices.len()
+            "{}，并推送到私有仓 {url}；agent 自己的文件不变",
+            what("知识库")
         ),
         Way::Local { remote } => {
             let needs = NeedsRemote::of(&p);
@@ -522,8 +554,8 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 return Err(needs.refusal(*remote));
             }
             format!(
-                "导入 {} 项到这台电脑上的知识库，先不推送，agent 自己的文件不变；连上私有仓后，下次同步再推送，推送前会照常核对私有仓并检查全部历史",
-                p.choices.len()
+                "{}，先不推送，agent 自己的文件不变；连上私有仓后，下次同步再推送，推送前会照常核对私有仓并检查全部历史",
+                what("这台电脑上的知识库")
             )
         }
     }];

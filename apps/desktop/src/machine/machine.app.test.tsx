@@ -557,6 +557,32 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
   await screen.findByRole("button", { name: "预览整批退回" });
 });
 
+test("A machine that was taken over can be taken over once more, for a later import", async () => {
+  status.takeover = ACTIVE;
+  answers["local.takeover_preview"] = () =>
+    ok({
+      ready: false,
+      blockers: [{ kind: "x", detail: "先停在这里" }],
+      plan: "",
+      effects: [],
+      targets: [],
+      resources: [],
+      links: [],
+      legacy_entries: [],
+      manual_steps: [],
+      reload_required: [],
+      unverified_native_capabilities: [],
+    });
+  await open();
+  await screen.findByRole("button", { name: "预览整批退回" });
+  expect(calls("local.takeover_preview")).toEqual([]);
+  await click("再接管一次");
+  expect((await region_("接管计划")).textContent).toContain("先停在这里");
+  expect(text()).toContain("先退最近一次，再退上一次");
+  await click("收起接管计划");
+  expect(screen.queryByRole("region", { name: "接管计划" })).toBeNull();
+});
+
 test("Reverting asks about each changed file; none is kept unless chosen", async () => {
   const changed = [`${HOME}/.claude/CLAUDE.md`, `${HOME}/.hermes/SOUL.md`];
   status.takeover = ACTIVE;
