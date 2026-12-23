@@ -429,12 +429,15 @@ export class Lab {
   };
   private said = () =>
     readFileSync(path.join(this.dir, "said.txt"), "utf8").replaceAll("\r", "");
-  /** Declines once to learn what would be confirmed, as the App does before its dialog. */
+  /**
+   * Stops once at the owner's verification to learn what would be confirmed, as the App does
+   * before its dialog. No verification comes up then, so it is none that did not pass.
+   */
   private async requested(method: string, params: Params): Promise<Answer> {
     if (!mayConfirm())
       throw new Error(`${method} needs a CLI with the owner test double`);
     const { owner } = this;
-    this.owner = "cancel";
+    this.owner = "unavailable";
     const answer = await this.ask(method, params, "n");
     this.owner = owner;
     if (answer.error?.code !== "confirmation_declined") return answer;
