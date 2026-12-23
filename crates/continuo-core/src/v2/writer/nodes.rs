@@ -2,7 +2,11 @@
 //! staging, verification and rename so a replaced parent cannot redirect a write.
 //! Guard, write and link handling extracted from K/native.rs @ fb30d4a.
 //! Read-back check extracted from K/mcp/install.rs @ fb30d4a.
-use super::{changed, same, Code, NodeState, Result, Writer};
+use super::{
+    changed,
+    places::{DirId, Places},
+    same, Code, NodeState, Result, Writer,
+};
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, OsStr, OsString},
@@ -56,7 +60,7 @@ pub(super) fn validate(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn mkdir(dir: &File, leaf: &CStr) -> Result<()> {
+fn mkdir(dir: &File, leaf: &CStr) -> io::Result<()> {
     // SAFETY: dir and leaf are live and the mode is valid.
     check(unsafe { libc::mkdirat(dir.as_raw_fd(), leaf.as_ptr(), 0o700) })?;
     Ok(())
@@ -95,6 +99,23 @@ fn directory(path: &Path, create: bool) -> Result<Option<File>> {
         };
     }
     Ok(Some(dir))
+}
+
+fn id(dir: &File) -> io::Result<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir.metadata()?;
+    Ok(DirId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+/// The directory at `path`; `None` when nothing is there.
+pub(super) fn dir_id(path: &Path) -> Result<Option<DirId>> {
+    match directory(path, false)? {
+        Some(dir) => Ok(Some(id(&dir)?)),
+        None => Ok(None),
+    }
 }
 
 pub(super) fn names(path: &Path) -> Result<Vec<OsString>> {
@@ -227,6 +248,73 @@ fn unlink(dir: &File, leaf: &CStr, is_dir: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Move `from` over `to`, which the caller has just compared.
+fn rename_over(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
+    let fd = dir.as_raw_fd();
+    // SAFETY: both names are single components of the same pinned directory.
+    check(unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) })?;
+    Ok(())
+}
+
+/// Move `from` to `to`, where nothing may be: the kernel judges that in the same step, so
+/// whatever somebody else puts there first stays (`AlreadyExists`).
+#[cfg(target_os = "macos")]
+fn rename_new(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
+    let fd = dir.as_raw_fd();
+    // SAFETY: as in `rename_over`.
+    check(unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_EXCL) })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_new(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
+    let fd = dir.as_raw_fd();
+    // The system call itself: older C libraries have no function for it.
+    // SAFETY: as in `rename_over`; the arguments are those of renameat2(2).
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            fd,
+            from.as_ptr(),
+            fd,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rename_new(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+}
+
+/// The directory of `path` is not where it was when it was opened, or when this transaction
+/// began. What was written into it went along.
+fn displaced(path: &Path) -> crate::Error {
+    let dir = path.parent().unwrap_or(path);
+    Code::ExternalChange
+        .err("a directory was moved or replaced while it was being written in; the journal is kept")
+        .details(serde_json::json!({ "paths": [dir], "moved": [dir] }))
+}
+
+/// Why no node could be put at `path`, where nothing was.
+fn not_placed(path: &Path, error: io::Error) -> crate::Error {
+    match error.raw_os_error() {
+        Some(libc::EEXIST) => Code::ExternalChange
+            .err("something else appeared where a node was about to be written; it was kept")
+            .details(serde_json::json!({ "paths": [path] })),
+        // `ENOTSUP` on macOS; Linux reports an unknown flag or system call.
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => Code::Blocked
+            .err("this file system cannot add a node without replacing what may be there")
+            .details(serde_json::json!({ "paths": [path] })),
+        _ => error.into(),
+    }
+}
+
 struct Temp<'a> {
     dir: &'a File,
     name: &'a CStr,
@@ -240,6 +328,7 @@ impl Drop for Temp<'_> {
 }
 
 impl Writer {
+    /// `places` is where the transaction writes; `None` for this writer's own files.
     pub(super) fn replace(
         &self,
         phase: &str,
@@ -247,6 +336,7 @@ impl Writer {
         before: &Option<NodeState>,
         after: &Option<NodeState>,
         temp: &str,
+        places: Option<&Places>,
     ) -> Result<()> {
         validate(path)?;
         let dir = directory(
@@ -256,6 +346,11 @@ impl Writer {
         .ok_or_else(changed)?;
         let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
         let tmp = name(OsStr::new(temp))?;
+        let opened = id(&dir)?;
+        let in_place = || match places {
+            Some(places) if !places.hold(path, opened) => Err(displaced(path)),
+            _ => Ok(()),
+        };
         if let (Some(NodeState::DirMode { .. }), Some(NodeState::DirMode { mode })) =
             (before, after)
         {
@@ -264,9 +359,11 @@ impl Writer {
                 return Err(changed());
             }
             let node = open_at(&dir, &leaf, libc::O_DIRECTORY)?;
+            in_place()?;
             node.set_permissions(fs::Permissions::from_mode(*mode))?;
             self.checkpoint(phase, "chmod")?;
             node.sync_all()?;
+            in_place()?;
             if !same(&read(path)?, after) {
                 return Err(changed());
             }
@@ -327,26 +424,26 @@ impl Writer {
         if !same(&read_at(&dir, &leaf)?, before) {
             return Err(changed());
         }
+        self.checkpoint(phase, "publish")?;
+        in_place()?;
         if let Some(staged) = staged {
             // rename cannot put a directory and another node in each other's place. The old one
             // goes first (a directory only when it is empty); the journal has both.
-            if before.is_some() && was_dir != after.as_ref().is_some_and(NodeState::is_dir) {
+            let swap = before.is_some() && was_dir != after.as_ref().is_some_and(NodeState::is_dir);
+            if swap {
                 unlink(&dir, &leaf, was_dir)?;
                 self.checkpoint(phase, "swap")?;
+                in_place()?;
             }
-            // SAFETY: both names are single components of the same pinned directory.
-            check(unsafe {
-                libc::renameat(
-                    dir.as_raw_fd(),
-                    tmp.as_ptr(),
-                    dir.as_raw_fd(),
-                    leaf.as_ptr(),
-                )
-            })?;
+            if swap || before.is_none() {
+                rename_new(&dir, &tmp, &leaf).map_err(|e| not_placed(path, e))?;
+            } else {
+                rename_over(&dir, &tmp, &leaf)?;
+            }
             std::mem::forget(staged);
             self.checkpoint(phase, "rename")?;
         } else if after.is_some() {
-            mkdir(&dir, &leaf)?;
+            mkdir(&dir, &leaf).map_err(|e| not_placed(path, e))?;
             self.checkpoint(phase, "mkdir")?;
         } else {
             unlink(&dir, &leaf, was_dir)?;
@@ -354,6 +451,7 @@ impl Writer {
         }
         dir.sync_all()?;
         self.checkpoint(phase, "dirsync")?;
+        in_place()?;
         if !same(&read(path)?, after) {
             return Err(changed());
         }

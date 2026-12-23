@@ -12,7 +12,7 @@ use crate::{
         drift::connection_digest,
         effective::{self, status::SourceStop, Held, Item, Ledger, Record},
         effects::{self as fx, EntryKey, Slot},
-        git::publish::{logical_entry, Staging},
+        git::publish::{logical_entry, Kept, SetName, Staging},
         secrets::sealed::Confidential,
         sync::readers::code_path,
     },
@@ -68,6 +68,8 @@ impl Differs {
 pub(super) struct Side {
     deleted: bool,
     files: Vec<SideFile>,
+    /// The sets that name the entry on this side.
+    sets: Vec<SetName>,
 }
 
 #[derive(Serialize)]
@@ -86,6 +88,8 @@ pub(super) struct Conflict {
     version: String,
     local: Side,
     remote: Side,
+    /// What keeping it does to the sets, when one side deleted it.
+    keep: Option<Kept>,
 }
 
 /// Files of one logical entry, without its deletion marker.
@@ -335,10 +339,11 @@ impl<'a> History<'a> {
             .collect();
         let blobs = self.read(wanted)?;
         let (differ, left) = (&self.differ, &mut self.left);
-        Ok(rows
+        let mut rows = rows
             .iter()
             .map(|(entry, sealed, sides)| {
                 let [local, remote] = sides.each_ref().map(|(deleted, files)| Side {
+                    sets: Vec::new(),
                     deleted: *deleted,
                     files: files
                         .iter()
@@ -365,9 +370,17 @@ impl<'a> History<'a> {
                     version: stop.stamp.clone(),
                     local,
                     remote,
+                    keep: None,
                 }
             })
-            .collect())
+            .collect::<Vec<_>>();
+        for row in &mut rows {
+            let staging = self.staging;
+            row.local.sets = staging.sets_naming(local, &row.entry)?;
+            row.remote.sets = staging.sets_naming(remote, &row.entry)?;
+            row.keep = (staging.kept(local, remote, &row.entry)?).map(|(_, kept)| kept);
+        }
+        Ok(rows)
     }
 }
 
@@ -414,11 +427,11 @@ impl Move {
     }
 }
 
-/// What a decision is about: everything accepting this entry would accept, each with its
-/// approved version, its candidate and whether the candidate removes it.
-pub(super) fn version(ledger: &Ledger, key: &EntryKey) -> Result<String> {
-    let rows: Vec<_> = ledger
-        .accepted_with(key)
+/// What a decision is about: everything accepting an entry would accept
+/// (`Engine::accepted_with`), each with its approved version, its candidate and whether the
+/// candidate removes it.
+pub(super) fn version(ledger: &Ledger, accepted: &BTreeSet<EntryKey>) -> Result<String> {
+    let rows: Vec<_> = accepted
         .iter()
         .filter_map(|k| ledger.held(k))
         .map(|h| (&h.key, &h.base, &h.candidate, h.candidate.is_none()))

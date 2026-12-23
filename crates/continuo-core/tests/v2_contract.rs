@@ -1213,6 +1213,7 @@ fn host_derives_effects_from_the_final_diff() {
         }],
         readers: readers.iter().map(|r| r.to_string()).collect(),
         sha256: Some(sha256_hex(b"body")),
+        mode: None,
     };
     let set = Changeset {
         changes: vec![
@@ -1261,6 +1262,19 @@ fn host_derives_effects_from_the_final_diff() {
         ],
         reverts: None,
     };
+    let dir = |path: &str, before, after| FileChange {
+        path: path.into(),
+        before: Some(NodeState::DirMode { mode: before }),
+        after: Some(NodeState::DirMode { mode: after }),
+        fragments: vec![],
+    };
+    let mut set = set;
+    set.changes.extend([
+        dir("/h/private-dir", 0o700, 0o755),
+        dir("/h/group-dir", 0o750, 0o770),
+        dir("/h/open-dir", 0o750, 0o755),
+        dir("/h/closed-dir", 0o755, 0o700),
+    ]);
     let mut owned = Ownership::new();
     owned.insert("/h/CLAUDE.md".into(), vec![fragment(&["claude-desk"])]);
     let kinds: BTreeSet<_> = transforms::derive_effects(&set, &owned)
@@ -1281,6 +1295,12 @@ fn host_derives_effects_from_the_final_diff() {
         (EffectKind::SecretDestination, "/h/token"),
         (EffectKind::SecretDestination, "/h/group"),
         (EffectKind::SecretDestination, "/h/open"),
+        // What is in a directory is behind its permissions too.
+        (EffectKind::VisibilityExpansion, "/h/private-dir"),
+        (EffectKind::SecretDestination, "/h/private-dir"),
+        (EffectKind::VisibilityExpansion, "/h/group-dir"),
+        (EffectKind::VisibilityExpansion, "/h/open-dir"),
+        (EffectKind::SecretDestination, "/h/open-dir"),
     ] {
         assert!(
             kinds.contains(&(expected.0, expected.1.to_string())),
@@ -1303,6 +1323,10 @@ fn host_derives_effects_from_the_final_diff() {
     assert_eq!(graded("/h/group"), Assurance::Owner);
     assert_eq!(graded("/h/open"), Assurance::Owner);
     assert_eq!(graded("/h/shared"), Assurance::Presence);
+    assert_eq!(graded("/h/private-dir"), Assurance::Owner);
+    assert_eq!(graded("/h/open-dir"), Assurance::Owner);
+    assert_eq!(graded("/h/group-dir"), Assurance::Presence);
+    assert!(!kinds.iter().any(|(_, path)| path == "/h/closed-dir"));
     // Ownership-only change: bytes equal, readers differ.
     assert!(set.changes[3].is_noop());
     assert!(set.ownership_changed(&owned));
@@ -1511,6 +1535,8 @@ fn contract_types_round_trip_through_json() {
             path: "/h/CLAUDE.md".into(),
             before: None,
             after: Some("a".into()),
+            before_mode: None,
+            after_mode: None,
             backup: None,
             baseline: Some("baseline-r-0".into()),
             written: true,
@@ -1519,6 +1545,7 @@ fn contract_types_round_trip_through_json() {
                 sources: vec![source],
                 readers: vec!["claude-desk".into()],
                 sha256: Some(sha256_hex(b"rules\n")),
+                mode: None,
             }],
         }],
         reverts: None,

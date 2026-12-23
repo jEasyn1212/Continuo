@@ -24,11 +24,13 @@ mod file_view;
 mod handlers;
 mod history_view;
 mod import_ops;
+mod installs;
 mod leaving;
 mod library_ops;
 mod native_ops;
 mod repo_ops;
 mod round_ops;
+mod shared;
 mod state;
 mod sync_ops;
 mod takeover_ops;
@@ -197,7 +199,14 @@ impl ServiceEnv {
 
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
+        let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        super::secrets::grants::refresh();
+        Ok(lock)
+    }
+
+    /// `<config>/programs.toml` as it is now (see `handlers::local_programs`).
+    pub(crate) fn programs(&self) -> Result<Option<String>> {
+        state::read_state(self, &self.paths.config_dir().join("programs.toml"))
     }
 
     /// Become the one operation that talks to the remote. Never while holding `lock()`.
@@ -600,22 +609,34 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     };
     if let Recovery::Blocked { paths: blocked } = &writer.action {
         let home = env.home();
-        let shown: Vec<String> = blocked
-            .iter()
-            .map(|p| match p.strip_prefix(home) {
+        let shown = |paths: &[PathBuf]| -> Vec<String> {
+            let show = |p: &PathBuf| match p.strip_prefix(home) {
                 Ok(rest) => format!("~/{}", rest.display()),
                 Err(_) => p.display().to_string(),
-            })
-            .collect();
+            };
+            paths.iter().map(show).collect()
+        };
+        let moved = Writer::new(paths).displaced()?;
+        let mut next = "each listed file holds bytes that match neither the state before nor \
+                        after the interrupted write. Put back the bytes you want (the backup \
+                        under the writer state keeps the earlier version), or move away what \
+                        was not there before, then run the command again; nothing else is \
+                        changed until then"
+            .to_owned();
+        if !moved.is_empty() {
+            next = format!(
+                "the directories in `moved` are not the ones the interrupted write was made in: \
+                 they were moved, replaced or removed meanwhile, and what is in them cannot be \
+                 confirmed. Move the original directory back to its place. For the rest, {next}"
+            );
+        }
         return Err(Code::JournalPending
             .err("an interrupted write left files in an unknown state; resolve them first")
             .details(json!({
                 "journal": writer.journal,
-                "paths": shown,
-                "next": "each listed file holds bytes that match neither the state before nor \
-                         after the interrupted write. Put back the bytes you want (the backup \
-                         under the writer state keeps the earlier version), then run the \
-                         command again; nothing else is changed until then",
+                "paths": shown(blocked),
+                "moved": shown(&moved),
+                "next": next,
             })));
     }
     if paths.git_state().exists() {

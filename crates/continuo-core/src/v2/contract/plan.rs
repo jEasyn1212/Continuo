@@ -203,6 +203,9 @@ pub enum NodeState {
     },
 }
 
+/// Permissions of a new directory.
+pub const NEW_DIR_MODE: u32 = 0o700;
+
 /// `Dir` equals a directory with any permissions, so this is a match and not transitive.
 impl PartialEq for NodeState {
     fn eq(&self, other: &Self) -> bool {
@@ -253,6 +256,14 @@ impl NodeState {
         }
     }
 
+    /// Permission bits of a directory, when they are known.
+    pub fn dir_mode(&self) -> Option<u32> {
+        match self {
+            NodeState::DirMode { mode } => Some(*mode),
+            _ => None,
+        }
+    }
+
     /// Any execute bit set on a file.
     pub fn executable(&self) -> bool {
         self.mode().is_some_and(|m| m & 0o111 != 0)
@@ -295,9 +306,19 @@ pub struct FragmentSource {
     pub sha256: String,
 }
 
+/// A directory whose permissions are not the recorded ones. A record without them (written
+/// before they were kept) accepts any, and so does a node that is no directory.
+pub fn dir_mode_changed(node: Option<&NodeState>, recorded: Option<u32>) -> bool {
+    match (node.and_then(NodeState::dir_mode), recorded) {
+        // A new directory may inherit setgid from the one it is made in.
+        (Some(now), Some(then)) => (now ^ then) & 0o777 != 0,
+        _ => false,
+    }
+}
+
 /// One managed region of a native node: the ownership record B8 and C4 reclaim, freeze and
 /// revert by.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fragment {
     /// Block start marker or key pointer; `None` = the whole node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,7 +332,34 @@ pub struct Fragment {
     /// Marked block: `sha256_hex` of the body as `marked::extract` returns it. Whole node:
     /// `NodeState::sha256()`. Structured key: `sha256_hex` of the canonical JSON value (B3).
     pub sha256: Option<String>,
+    /// Permissions the directory at this path was left with, filled in by `Writer::ownership`:
+    /// its digest does not cover them. A change set does not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
+
+/// Who has what there. The permissions of a directory are not part of it: a render does not know
+/// them, and they alone are no change of ownership.
+impl PartialEq for Fragment {
+    fn eq(&self, other: &Self) -> bool {
+        let Fragment {
+            locator,
+            sources,
+            readers,
+            sha256,
+            mode: _,
+        } = self;
+        (locator, sources, readers, sha256)
+            == (
+                &other.locator,
+                &other.sources,
+                &other.readers,
+                &other.sha256,
+            )
+    }
+}
+
+impl Eq for Fragment {}
 
 /// Current ownership as recorded by the writer: fragments per native path.
 pub type Ownership = BTreeMap<PathBuf, Vec<Fragment>>;
@@ -332,6 +380,17 @@ impl FileChange {
     /// Unchanged bytes, mode and link target: the native node is never written.
     pub fn is_noop(&self) -> bool {
         self.before == self.after
+    }
+
+    /// Permissions this leaves a directory with. A new one on the way to a file belongs to
+    /// nobody, so nothing is said about it.
+    pub fn dir_mode(&self) -> Option<u32> {
+        match (&self.before, &self.after) {
+            (_, Some(NodeState::DirMode { mode })) => Some(*mode),
+            (Some(before), Some(NodeState::Dir)) => before.dir_mode(),
+            (None, Some(NodeState::Dir)) if !self.fragments.is_empty() => Some(NEW_DIR_MODE),
+            _ => None,
+        }
     }
 
     /// Something is there before and after, and only one of them is a directory. The two never
