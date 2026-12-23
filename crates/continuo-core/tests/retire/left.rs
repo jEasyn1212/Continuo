@@ -714,13 +714,10 @@ fn what_is_there_again_as_it_was_is_recognized() {
     fs::write(root.join("SKILL.md"), &mine).unwrap();
     switch(&lab, "default");
     round(&lab);
-    let params = json!({"item": "hermes:skill:fold", "decision": "accept"});
-    let (result, _) = lab.confirmed("sync.decide", params);
-    assert_eq!(result.unwrap_err().code, "blocked");
+    lab.fail("local.apply", json!({"target": "hermes"}), "blocked");
     assert_eq!(fs::read_to_string(root.join("SKILL.md")).unwrap(), mine);
     fs::write(root.join("SKILL.md"), SKILL).unwrap();
-    accept_all(&lab);
-    assert_eq!(rows(&lab), Vec::<Value>::new());
+    write_back(&lab);
     lab.sentinel_intact();
 }
 
