@@ -1830,7 +1830,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 配置文件只删 Continuo 写的那个键和它旁边的分隔符，其余字节不变：别的连接、单独成行的注释、空格和换行都留在原处。JSON、TOML 和 YAML 都是这样，包括 Hermes 写成一行的 YAML（`mcp_servers: { a: …, b: … }`）。没有账本记录的一律不碰。
 
-有些写法没法只删这一项，例如 YAML 里用了锚点、`? 键` 或转义过的键名。这时不重排文件，按「要手工删」处理：文件保持原样，账本记录留着，其余改动照常执行。`local.plan` 的 `manual_steps`、确认摘要，以及 `sync.decide`、`sync.undo_apply` 返回的 `manual_steps`（没有就不返回这个字段）写明哪个文件要删哪一项；`local.status` 里这一处是 `kept`。人删掉以后，下一次 `local.apply` 清掉记录。
+TOML 和 YAML 每次删完都拿结果和原文比对：除了这一项和它的分隔符，还有别的字节变了，就算没法只删这一项。例如 YAML 里用了锚点、`? 键`、转义过的键名，键在三层以上又有手写的排版，或者 TOML 写成一行、文件里又混用两种换行。这时不重排文件，按「要手工删」处理：文件保持原样，账本记录留着，其余改动照常执行。`local.plan` 的 `manual_steps`、确认摘要，以及 `sync.decide`、`sync.undo_apply` 返回的 `manual_steps`（没有就不返回这个字段）写明哪个文件要删哪一项；`local.status` 里这一处是 `kept`。人删掉以后，下一次 `local.apply` 清掉记录。
 
 | 情况 | 结果 |
 |---|---|

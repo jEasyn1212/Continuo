@@ -244,3 +244,48 @@ fn a_connection_that_cannot_be_taken_out_alone_is_refused() {
         assert!(!refused.message.contains("mine"), "{refused}");
     }
 }
+
+/// Whatever way a member is taken out, the result is held against the file: a line break, a
+/// value or the layout of anything else that would change along leaves the file as it is.
+#[test]
+fn a_removal_that_would_change_anything_else_is_refused() {
+    let refused = |format, text: &str, at: &str| {
+        let refused = structured::apply(format, Some(text), at, None).unwrap_err();
+        assert_eq!(refused.code, "blocked", "{text}");
+        assert!(
+            refused.message.contains("original file retained"),
+            "{refused}"
+        );
+    };
+    let table = "mcp_servers = { mine = { command =   'q' }, archive = { url = 'p' } } # m";
+    // Both kinds of line breaks: one of them would be rewritten.
+    refused(
+        Toml,
+        &format!("# h\r\nk   = 'a'\n{table}\nz   = 1\n"),
+        SERVER,
+    );
+    refused(Toml, &format!("k = '''\nA\n'''\r\n{table}\r\n"), SERVER);
+    // Deeper than any agent has its connections: the section would be laid out anew.
+    let deep = "tools:\n  servers:\n    archive: {url: p} # a\n    mine: {command:   'q'} # keep me\nz:   1\n";
+    refused(Yaml, deep, "/tools/servers/archive");
+    refused(
+        Yaml,
+        "a:\n  b:\n    archive: 1\n    mine:   'q'\n",
+        "/a/b/archive",
+    );
+
+    // Without that the same member goes, at any depth.
+    for text in [
+        "# h\nk   = 'a'\nmcp_servers = { mine = { command =   'q' }«, archive = { url = 'p' } »} # m\nz   = 1\n",
+        "mcp_servers = {« archive = { url = 'p' },»  mine = { command =   'q' }  } # m\n[z.b]\nq=1\n[y]\nq =  1\n",
+    ] {
+        removes(Toml, text);
+        removes(Toml, &text.replace('\n', "\r\n"));
+    }
+    let plain = "a:\n  b:\n    archive: 1\n    mine: q\nz:   'z' # z\n";
+    let left = structured::apply(Yaml, Some(plain), "/a/b/archive", None);
+    assert_eq!(
+        left.unwrap().unwrap(),
+        plain.replace("    archive: 1\n", "")
+    );
+}

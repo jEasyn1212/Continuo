@@ -12,8 +12,9 @@
 //! - Keys outside the pointer (unknown fields, sibling servers, comments in TOML, unrelated
 //!   top-level YAML sections) stay unchanged.
 //! - Removing a key changes that member and the separator next to it, nothing else: siblings,
-//!   comments on lines of their own, spacing and line endings stay byte for byte. Where the file
-//!   is written so that this cannot be done, removing returns `blocked` and the person does it.
+//!   comments on lines of their own, spacing and line endings stay byte for byte. The result is
+//!   held against the file; where it is written so that this cannot be done, removing returns
+//!   `blocked` and the person does it.
 //! - Malformed input files return `blocked` without quoting file contents.
 use crate::{
     v2::contract::{error::Code, sha256_hex, StructFormat},
@@ -22,6 +23,13 @@ use crate::{
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use toml_edit::{Item, Table, TableLike};
+
+/// The way a file is written does not let go of one member alone.
+fn entangled() -> crate::Error {
+    Code::Blocked.err(
+        "this member cannot be removed without rewriting what is around it; original file retained",
+    )
+}
 
 fn malformed(format: StructFormat) -> crate::Error {
     let name = match format {
@@ -239,8 +247,13 @@ pub fn apply(
     if previous == value {
         return Ok(current.map(str::to_owned));
     }
+    let raw = current.unwrap_or("");
+    let taken = |out: String| match value.is_some() || cut_out(raw, &out) {
+        true => Ok(Some(out)),
+        false => Err(entangled()),
+    };
     if format == StructFormat::Toml {
-        return apply_toml(current.unwrap_or(""), &segments, previous, value).map(Some);
+        return taken(apply_toml(raw, &segments, previous, value)?);
     }
     if let Some(v) = value {
         set_segments(&mut doc, &segments, v.clone())?;
@@ -248,10 +261,33 @@ pub fn apply(
         remove_pointer(&mut doc, pointer)?;
     }
     if format == StructFormat::Yaml {
-        return apply_yaml(current, &segments, &doc, value.is_none()).map(Some);
+        return taken(apply_yaml(current, &segments, &doc, value.is_none())?);
     }
     let out = serde_json::to_string_pretty(&doc).map_err(|_| malformed(format))? + "\n";
     Ok(Some(out))
+}
+
+/// Whether `out` is `raw` with one member taken out and nothing else changed: either it was cut
+/// out in one place, or every line that is left stands in `raw` as it is, in the same order.
+fn cut_out(raw: &str, out: &str) -> bool {
+    let same = |(a, b): &(u8, u8)| a == b;
+    let ahead = raw.bytes().zip(out.bytes()).take_while(same).count();
+    let behind = raw.bytes().rev().zip(out.bytes().rev());
+    if ahead + behind.take_while(same).count() >= out.len() {
+        return true;
+    }
+    let stands = |was: &str, line: &str| {
+        // The comment of a line that goes stays on a line of its own, and a table whose last
+        // member goes stays empty.
+        let comment = line.trim_start().starts_with('#') && was.trim_end().ends_with(line.trim());
+        let emptied = line.replacen(": {}", ":", 1) == was;
+        // At the end of a file without a final line break.
+        let last = !line.ends_with('\n') && was.trim_end_matches(['\r', '\n']) == line;
+        was == line || comment || emptied || last
+    };
+    let mut lines = raw.split_inclusive('\n');
+    out.split_inclusive('\n')
+        .all(|line| lines.any(|was| stands(was, line)))
 }
 
 fn toml_value(value: &Value) -> Result<toml_edit::Value> {
@@ -367,7 +403,29 @@ fn apply_toml(
     if raw.contains("\r\n") {
         out = out.replace('\n', "\r\n");
     }
+    if value.is_none() && !toml_is_without(raw, &out, segments) {
+        return Err(entangled());
+    }
     Ok(out)
+}
+
+/// Whether `out` says what `raw` says without the member. A table that existed only through its
+/// members is gone with the last one.
+fn toml_is_without(raw: &str, out: &str, segments: &[String]) -> bool {
+    let parse = |text: &str| parse_document(StructFormat::Toml, Some(text)).ok();
+    let (Some(mut wanted), Some(mut found)) = (parse(raw), parse(out)) else {
+        return false;
+    };
+    remove_segments(&mut wanted, segments);
+    for doc in [&mut wanted, &mut found] {
+        for depth in (1..segments.len()).rev() {
+            let parent = &segments[..depth];
+            if get_segments(doc, parent) == Some(&json!({})) {
+                remove_segments(doc, parent);
+            }
+        }
+    }
+    wanted == found
 }
 
 /// `raw` without the lines that hold the keys and headers under `segments`. A comment on a line
@@ -408,20 +466,7 @@ fn toml_without(raw: &str, segments: &[String]) -> Option<String> {
             out.pop();
         }
     }
-    // A table that existed only through its members is gone with the last one.
-    let parse = |text: &str| parse_document(StructFormat::Toml, Some(text)).ok();
-    let mut wanted = parse(raw)?;
-    remove_segments(&mut wanted, segments);
-    let mut found = parse(&out)?;
-    for doc in [&mut wanted, &mut found] {
-        for depth in (1..segments.len()).rev() {
-            let parent = &segments[..depth];
-            if get_segments(doc, parent) == Some(&json!({})) {
-                remove_segments(doc, parent);
-            }
-        }
-    }
-    (wanted == found).then_some(out)
+    toml_is_without(raw, &out, segments).then_some(out)
 }
 
 /// Where the headers of an item start, and what its values cover.
@@ -517,9 +562,7 @@ fn apply_yaml(
                 };
                 let edited = ways.into_iter().flatten().find(exact);
                 if edited.is_none() && removes {
-                    return Err(Code::Blocked.err(
-                        "this member cannot be removed without rewriting what is around it; original file retained",
-                    ));
+                    return Err(entangled());
                 }
                 edited
             }
