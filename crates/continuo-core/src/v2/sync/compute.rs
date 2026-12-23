@@ -12,7 +12,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::{self, read_by, HostView, Obstacle, Stopped},
+            host::{self, read_by, HostView, Obstacle, Stopped, TWICE},
             planner::{
                 self,
                 retire::{retire, Users},
@@ -2443,6 +2443,25 @@ impl Engine<'_> {
                 }
             }
         }
+        // Places that cannot be read or written now. A landing that is left out is planned as it
+        // was approved, so the same place may be known from both; one row says it.
+        let mut places = match &commit {
+            Some(c) => self.hooks.unreachable(c)?,
+            None => Vec::new(),
+        };
+        for (id, o) in &rendered.barred {
+            let path = self.host.shown(&o.at);
+            if places.iter().any(|u| (&u.target, &u.path) == (id, &path)) {
+                continue;
+            }
+            let its = served.iter().find(|s| &s.id == id);
+            places.push(Unreachable {
+                target: id.clone(),
+                agent: its.map_or_else(String::new, |s| s.instance.agent.clone()),
+                path,
+                reason: o.why.clone(),
+            });
+        }
         // Frozen entries: the first approved version stays the base, the candidate follows.
         let mut held_list = Vec::new();
         match request {
@@ -2621,26 +2640,12 @@ impl Engine<'_> {
         summary.extend(rendered.steps.iter().cloned());
         let _ = sha256_hex;
         let readers = host::readers(&rendered.native, &owned);
-        let mut unreachable = match &commit {
-            Some(c) => self.hooks.unreachable(c)?,
-            None => Vec::new(),
-        };
         // A file with another name is read as before; it is in the way of a change only.
         let waits = |id: &str| {
             let mut all = held_list.iter();
             all.any(|h| h.key.target == id && h.class == Class::Pause)
         };
-        let barred = rendered.barred.iter();
-        let barred = barred.filter(|(id, o)| !o.is_twice() || waits(id));
-        unreachable.extend(barred.map(|(id, o)| {
-            Unreachable {
-                target: id.clone(),
-                agent: (served.iter().find(|s| &s.id == id))
-                    .map_or_else(String::new, |s| s.instance.agent.clone()),
-                path: self.host.shown(&o.at),
-                reason: o.why.clone(),
-            }
-        }));
+        places.retain(|u| u.reason != TWICE || waits(&u.target));
         Ok(Planned {
             inverse,
             method,
@@ -2667,7 +2672,7 @@ impl Engine<'_> {
             held: held_list,
             given_back,
             not_started,
-            unreachable,
+            unreachable: places,
             readers,
         })
     }

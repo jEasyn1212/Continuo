@@ -99,7 +99,9 @@ fn says_who(lab: &Lab, stopped: &[&str], place: [&str; 2]) {
     names(&last["message"], place);
     let rows = last["landings"].as_array().unwrap();
     assert!(!rows.is_empty());
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
+        let same = |r: &&Value| (&r["target"], &r["path"]) == (&row["target"], &row["path"]);
+        assert_eq!(rows[i..].iter().filter(same).count(), 1, "{rows:?}");
         let target = row["target"].as_str().unwrap();
         assert!(stopped.contains(&target), "{row}");
         let agent = target.trim_end_matches("-two");

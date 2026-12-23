@@ -76,10 +76,6 @@ impl Obstacle {
         self.why == LINK
     }
 
-    pub fn is_twice(&self) -> bool {
-        self.why == TWICE
-    }
-
     /// Whether what is at `path` cannot be reached, or holds what cannot.
     pub fn hides(&self, path: &Path) -> bool {
         path.starts_with(&self.at) || self.at.starts_with(path)
