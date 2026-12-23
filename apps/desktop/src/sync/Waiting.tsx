@@ -15,6 +15,8 @@ import {
   isSameText,
   KeptPackages,
   AgentStops,
+  asksAfterwards,
+  byWaiting,
   waitsForAgent,
   visible,
   type LocalOutcome,
@@ -62,7 +64,10 @@ export function Waiting({
       {error ? (
         <ErrorNotice error={error} />
       ) : (
-        <HeldPanel held={held} count={status.held.length} reread={reread} />
+        <>
+          <HeldPanel held={held} count={status.held.length} reread={reread} />
+          <VersionPanel held={held} />
+        </>
       )}
       {nothing && !error && !status.held.length && !loading && (
         <Empty title="没有要你处理的改动">
@@ -489,7 +494,8 @@ function HeldPanel({
         </Can>
       </Panel>
     ) : null;
-  if (!list.held.length) return <Outcome of={change} />;
+  const { decide: entries } = byWaiting(list.held);
+  if (!entries.length) return <Outcome of={change} />;
 
   const decide = (item: Held, decision: Decision) =>
     change.change(
@@ -528,13 +534,12 @@ function HeldPanel({
   return (
     <Panel
       title="等你确认"
-      aside={<span className="muted">{list.held.length} 项</span>}
+      aside={<span className="muted">{entries.length} 项</span>}
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
-      <AgentStops items={list.stopped} />
       <Can method="sync.decide" />
       <Outcome of={change} />
-      {list.held.map((item) => (
+      {entries.map((item) => (
         <HeldCard
           key={item.item}
           item={item}
@@ -553,6 +558,26 @@ function HeldPanel({
           busy={change.busy}
           decide={(decision) => void decide(item, decision)}
         />
+      ))}
+    </Panel>
+  );
+}
+/** What waits for the version of its agent: nothing to decide, so no buttons and no count. */
+function VersionPanel({ held: list }: { held?: HeldList }) {
+  const { version } = byWaiting(list?.held);
+  if (!version.length && !list?.stopped?.length) return null;
+  return (
+    <Panel
+      title="因为版本，先不写"
+      aside={
+        version.length > 0 && (
+          <span className="muted">{version.length} 项，不用你确认</span>
+        )
+      }
+    >
+      <AgentStops items={list?.stopped} />
+      {version.map((item) => (
+        <HeldCard key={item.item} item={item} others={[]} busy />
       ))}
     </Panel>
   );
@@ -637,13 +662,14 @@ function HeldCard({
   /** The other items that accepting this one accepts. */
   others: string[];
   busy: boolean;
-  decide: (decision: Decision) => void;
+  /** Absent where there is nothing to decide. */
+  decide?: (decision: Decision) => void;
 }) {
   const { openPage } = useShell();
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
-  const waits = waitsForAgent(item.reasons);
+  const waits = waitsForAgent(item);
   const itemName = useItemName();
   const { name } = itemName(item.item);
   // The folder stays, so nothing here may say that it goes.
@@ -658,7 +684,13 @@ function HeldCard({
         <span className="muted">{time(item.since)} 起</span>
       </header>
       <p>
-        <strong>{waits ? "先停着，现在不用你决定。" : outcome(item)}</strong>
+        <strong>
+          {!waits
+            ? outcome(item)
+            : asksAfterwards(item)
+              ? "先停着，现在不用你决定。版本对了再同步一次，之后会先问你。"
+              : "先停着，现在不用你决定。版本对了再同步一次，就会自动写入。"}
+        </strong>
       </p>
       {!waits && others.length > 0 && (
         <div className="inset">
@@ -734,14 +766,14 @@ function HeldCard({
               type="button"
               className="danger"
               disabled={busy}
-              onClick={() => decide("revoke")}
+              onClick={() => decide?.("revoke")}
             >
               不要这个候选
             </button>
             <button
               type="button"
               disabled={busy}
-              onClick={() => decide("defer")}
+              onClick={() => decide?.("defer")}
             >
               暂缓
             </button>
@@ -750,7 +782,7 @@ function HeldCard({
                 type="button"
                 className="primary"
                 disabled={busy}
-                onClick={() => decide("accept")}
+                onClick={() => decide?.("accept")}
               >
                 接受
               </button>

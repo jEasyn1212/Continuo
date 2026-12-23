@@ -252,7 +252,7 @@ export function describeError(
   }
   // Which agent, where it was looked for and what to do: core knows, and says it.
   const said = typeof details.next === "string" ? details.next : "";
-  if (said && waitsForAgent([{ reason: String(details.reason) }]))
+  if (said && waitsForAgent({ reasons: [{ reason: String(details.reason) }] }))
     return {
       title: message,
       next: said,

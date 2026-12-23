@@ -1649,10 +1649,13 @@ impl Engine<'_> {
                 {
                     return Err(waits_for_person(&change.key.target));
                 }
-                // The version on record is the last one Continuo wrote for.
+                // Taking back is the person's way out, so it does not wait for a version: it is
+                // written for the one on record, the last one Continuo wrote for.
                 let landings = r.changes.iter().map(|c| l.landings.get(&c.key.target));
-                let mut landings = landings.flatten();
-                if let Some(s) = landings.find_map(|a| self.hooks.stopped(&a.instance)) {
+                let mut unwritable = landings
+                    .flatten()
+                    .filter(|a| self.host.stopped(&a.instance).is_some());
+                if let Some(s) = unwritable.find_map(|a| self.hooks.stopped(&a.instance)) {
                     return Err(self.host.refusal(&s));
                 }
                 if *repository {

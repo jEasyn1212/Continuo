@@ -28,23 +28,43 @@ impl Answer {
     }
 }
 
+/// Hermes, installed by its own script: the program it puts in place is a link or a small script
+/// that leads into its directory, and what is there says the version. Any other program is
+/// asked itself; the directory alone counts only when there is no program at all.
 pub(super) fn hermes(guard: &PathGuard, programs: &Programs, patience: Duration) -> Answer {
     let home = guard.home();
+    let root = home.join(HERMES);
+    let installed = || guard.verify(&root).ok().and_then(|_| metadata(home));
     let program = match program(guard, programs, "hermes") {
-        Ok(program) => program,
+        Ok(Some(program)) => program,
+        Ok(None) => return Answer::known(installed()),
         Err(Unusable) => return Answer::Unknown,
     };
-    let installed = guard
-        .verify(&home.join(".hermes/hermes-agent"))
-        .ok()
-        .and_then(|_| metadata(home));
-    match (installed, program) {
-        (Some(version), _) => Answer::Version(version),
-        (None, Some(program)) => probe_cli(&program, &programs.path(), patience),
-        (None, None) => Answer::Unknown,
+    match leads_into(&program, &root).then(installed).flatten() {
+        Some(version) => Answer::Version(version),
+        None => probe_cli(&program, &programs.path(), patience),
     }
 }
 
+/// Whether `program` is a file in the directory `root`, or a script that names one there.
+fn leads_into(program: &Path, root: &Path) -> bool {
+    use std::io::Read;
+    let Ok(real) = program.canonicalize() else {
+        return false;
+    };
+    if root.canonicalize().is_ok_and(|root| real.starts_with(root)) {
+        return true;
+    }
+    let mut text = Vec::new();
+    let read = std::fs::File::open(&real).map(|file| file.take(4096).read_to_end(&mut text));
+    let named = format!("{}/", root.display());
+    matches!(read, Ok(Ok(_))) && text.starts_with(b"#!") && {
+        String::from_utf8_lossy(&text).contains(&named)
+    }
+}
+
+/// Where Hermes installs itself below HOME.
+const HERMES: &str = ".hermes/hermes-agent";
 /// What the npm packages are called.
 const CLAUDE: &str = "@anthropic-ai/claude-code";
 const CODEX: &str = "@openai/codex";
@@ -65,7 +85,7 @@ pub(super) fn installs(agent: &str) -> Option<(&'static str, &'static [&'static 
     Some(match agent {
         "claude-code" => ("claude", &CLAUDE_PACKAGES),
         "codex" => ("codex", &CODEX_PACKAGES),
-        "hermes" => ("hermes", &[".hermes/hermes-agent"]),
+        "hermes" => ("hermes", &[HERMES]),
         _ => return None,
     })
 }
@@ -91,39 +111,48 @@ fn program(
     Ok(Some(path))
 }
 
-/// Codex CLI, the same way as Hermes: the installed package's own metadata first, then the
-/// program itself (`codex --version`, found by [`Programs`]), given `patience` to answer.
-/// Nothing on PATH and nothing a manifest, the data repository or a profile names is ever run;
-/// an unknown version keeps every Codex landing read-only.
+/// Codex CLI, installed and asked like Claude Code ([`by_npm_or_alone`]). An unknown version
+/// keeps every Codex landing read-only.
 pub(super) fn codex(guard: &PathGuard, programs: &Programs, patience: Duration) -> Answer {
-    let program = match program(guard, programs, "codex") {
-        Ok(program) => program,
-        Err(Unusable) => return Answer::Unknown,
-    };
-    match (packaged(guard, &CODEX_PACKAGES, CODEX), program) {
-        (Some(version), _) => Answer::Version(version),
-        (None, Some(program)) => probe_codex_cli(&program, &programs.path(), patience),
-        (None, None) => Answer::Unknown,
-    }
+    let npm = (CODEX, &CODEX_PACKAGES[..]);
+    by_npm_or_alone(guard, programs, "codex", npm, |program| {
+        probe_codex_cli(program, &programs.path(), patience)
+    })
 }
 
-/// Claude Code, installed in one of two ways: by npm, whose link leads into the package, or as
-/// one executable of its own. The package the program lies in says its version; otherwise the
-/// program does. A package below HOME counts only when there is no program at all, because it
-/// stays behind when somebody changes from npm to the executable.
+/// Claude Code ([`by_npm_or_alone`]).
 pub(super) fn claude(guard: &PathGuard, programs: &Programs, patience: Duration) -> Answer {
-    let program = match program(guard, programs, "claude") {
+    let npm = (CLAUDE, &CLAUDE_PACKAGES[..]);
+    by_npm_or_alone(guard, programs, "claude", npm, |program| {
+        probe_claude_cli(program, &programs.path(), patience)
+    })
+}
+
+/// The version of the program `name` in use. It is installed in one of two ways: by npm, whose
+/// link leads into the package, or as one executable of its own. The package the program lies
+/// in says its version; otherwise the program does. A package below HOME counts only when there
+/// is no program at all, because it stays behind when somebody changes from npm to the
+/// executable. Nothing on PATH and nothing a manifest, the data repository or a profile names
+/// is ever run.
+fn by_npm_or_alone(
+    guard: &PathGuard,
+    programs: &Programs,
+    name: &str,
+    (npm, below_home): (&str, &[&str]),
+    ask: impl FnOnce(&Path) -> Answer,
+) -> Answer {
+    let program = match program(guard, programs, name) {
         Ok(Some(program)) => program,
-        Ok(None) => return Answer::known(packaged(guard, &CLAUDE_PACKAGES, CLAUDE)),
+        Ok(None) => return Answer::known(packaged(guard, below_home, npm)),
         Err(Unusable) => return Answer::Unknown,
     };
     let around = program.canonicalize().ok().and_then(|real| {
-        let root = real.ancestors().find(|dir| dir.ends_with(CLAUDE))?;
-        package(root, CLAUDE)
+        let root = real.ancestors().find(|dir| dir.ends_with(npm))?;
+        package(root, npm)
     });
     match around {
         Some(version) => Answer::Version(version),
-        None => probe_claude_cli(&program, &programs.path(), patience),
+        None => ask(&program),
     }
 }
 
@@ -172,7 +201,7 @@ fn metadata(home: &Path) -> Option<String> {
         "pyproject.toml",
     ];
     // Use the device installation, never the root supplied to local.scan.
-    let root = ".hermes/hermes-agent";
+    let root = HERMES;
     let scope = FILES.iter().fold(PathScope::new(home), |scope, file| {
         scope.file(format!("{root}/{file}"))
     });
@@ -598,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_reads_its_package_first_then_the_fixed_launcher() {
+    fn codex_is_the_program_in_use_not_a_package_left_behind() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let guard = PathGuard::new(
@@ -609,37 +638,76 @@ mod tests {
         let programs = Programs::of(&home);
         let probe = || codex(&guard, &programs, LONG);
         assert_eq!(probe(), Answer::Unknown);
-        // The fixed launcher, private and local; `codex-cli X.Y.Z` as Codex prints it.
-        let program = launcher(
-            &home,
-            "codex",
-            "[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'",
-        );
-        assert_eq!(probe(), said("0.177.4"));
-        mode(&program, 0o777);
-        assert_eq!(probe(), Answer::Unknown);
-        launcher(&home, "codex", "exit 1");
-        // The package's own metadata wins, and only a package that says it is Codex counts.
+        // Without a program the package says it, and only one that says it is Codex counts.
         let package = home.join(".local/lib/node_modules/@openai/codex");
-        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(package.join("bin")).unwrap();
         let says = |name: &str, version: &str| {
             let text = format!("{{\"name\": \"{name}\", \"version\": \"{version}\"}}");
             fs::write(package.join("package.json"), text).unwrap();
         };
-        says("@openai/other", "0.177.4");
+        says("@openai/other", "0.40.0");
+        assert_eq!(probe(), Answer::Unknown);
+        says("@openai/codex", "0.40.0");
+        assert_eq!(probe(), said("0.40.0"));
+        // npm: the link leads into the package, and nothing is run.
+        fs::write(package.join("bin/codex.js"), "#!/bin/sh\nexit 1\n").unwrap();
+        mode(&package.join("bin/codex.js"), 0o755);
+        let link = home.join(".local/bin/codex");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink("../lib/node_modules/@openai/codex/bin/codex.js", &link).unwrap();
+        assert_eq!(probe(), said("0.40.0"));
+        // An executable of its own took the link's place, and the package stayed behind.
+        fs::remove_file(&link).unwrap();
+        for version in ["0.177.4", "9.9.9"] {
+            let program = launcher(
+                &home,
+                "codex",
+                &format!("[ \"$1\" = --version ] && echo 'codex-cli {version}'"),
+            );
+            assert_eq!(probe(), said(version));
+            mode(&program, 0o777);
+            assert_eq!(probe(), Answer::Unknown, "not one that may be run");
+        }
+        launcher(&home, "codex", "exit 1");
         assert_eq!(
             probe(),
             Answer::Silent("failed"),
-            "the failing launcher is asked instead"
+            "the package is no answer"
         );
-        says("@openai/codex", "0.177.4");
-        assert_eq!(probe(), said("0.177.4"));
-        says("@openai/codex", "0.177.4-rc.1");
+    }
+
+    #[test]
+    fn hermes_is_the_program_in_use_not_a_directory_left_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let legacy = crate::v2::contract::LegacyDirs::new(&home, None);
+        let guard = PathGuard::new(home.clone(), legacy).unwrap();
+        let programs = Programs::of(&home);
+        let probe = || hermes(&guard, &programs, LONG);
+        let root = home.join(HERMES);
+        let own = root.join("venv/bin/hermes");
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        fs::write(root.join("VERSION"), "0.1.0\n").unwrap();
+        assert_eq!(probe(), said("0.1.0"), "no program anywhere");
+        // Its own link, and its own script: the directory says the version, nothing is run.
+        fs::write(&own, "#!/bin/sh\nexit 1\n").unwrap();
+        mode(&own, 0o755);
+        let link = home.join(".local/bin/hermes");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&own, &link).unwrap();
+        assert_eq!(probe(), said("0.1.0"));
+        fs::remove_file(&link).unwrap();
+        launcher(
+            &home,
+            "hermes",
+            &format!("exec \"{}\" \"$@\"", own.display()),
+        );
+        assert_eq!(probe(), said("0.1.0"));
+        // Another program is in use now.
+        launcher(&home, "hermes", "echo 'Hermes Agent v0.9.0'");
+        assert_eq!(probe(), said("0.9.0"));
+        launcher(&home, "hermes", "exit 1");
         assert_eq!(probe(), Answer::Silent("failed"));
-        // Only a program that may be run leaves the word to the package.
-        says("@openai/codex", "0.177.4");
-        mode(&program, 0o777);
-        assert_eq!(probe(), Answer::Unknown);
     }
 
     #[test]
@@ -653,8 +721,8 @@ mod tests {
         fs::create_dir_all(home.join(".hermes/hermes-agent")).unwrap();
         fs::write(home.join(".hermes/hermes-agent/VERSION"), "0.22.5\n").unwrap();
         assert_eq!(probe(), said("0.22.5"));
-        let program = launcher(&home, "hermes", "exit 1");
-        assert_eq!(probe(), said("0.22.5"));
+        let program = launcher(&home, "hermes", "echo 0.22.6");
+        assert_eq!(probe(), said("0.22.6"));
         mode(&program, 0o777);
         assert_eq!(probe(), Answer::Unknown);
     }

@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import {
+  byWaiting,
   call,
   describeError,
   ErrorNotice,
@@ -33,6 +34,7 @@ import {
   type RepairAction,
   type RunReport,
   type Status,
+  waitingCounts,
 } from "./model";
 import { runText } from "./runText";
 
@@ -94,6 +96,7 @@ export function Overview({
       <SaveStates states={saveStates(status, local)} />
       <Todos
         status={status}
+        local={local}
         held={held}
         devices={devices}
         openTab={openTab}
@@ -187,6 +190,7 @@ function After({
   openTab: (tab: TabId) => void;
 }) {
   const { openPage } = useShell();
+  const { decide } = byWaiting(apply.held);
   return (
     <>
       {apply.error && (
@@ -205,9 +209,9 @@ function After({
           />
         </>
       )}
-      {!!apply.held?.length && (
+      {decide.length > 0 && (
         <Todo
-          text={`${apply.held.length} 项改动没有自动应用，等你确认`}
+          text={`${decide.length} 项改动没有自动应用，等你确认`}
           action="去看看"
           onClick={() => openTab("waiting")}
         />
@@ -256,19 +260,21 @@ function Todo({
 /** Everything that waits for the person, each with the place where it is handled. */
 function Todos({
   status,
+  local,
   held,
   devices,
   openTab,
   failure,
 }: {
   status: Status;
+  local?: LocalStatus;
   held?: HeldList;
   devices?: DeviceList;
   openTab: (tab: TabId) => void;
   failure: unknown;
 }) {
   const { openPage } = useShell();
-  const waiting = held?.held.length ?? status.held.length;
+  const { decide, version } = waitingCounts(status, held, local);
   const rows: [text: string, action: string, go: () => void][] = [];
   if (status.conflicts.length)
     rows.push([
@@ -282,10 +288,16 @@ function Todos({
       "去看汇总",
       () => openTab("waiting"),
     ]);
-  if (waiting)
+  if (decide)
     rows.push([
-      `${waiting} 项改动等你确认，本机还在用原来的版本`,
+      `${decide} 项改动等你确认，本机还在用原来的版本`,
       "去确认",
+      () => openTab("waiting"),
+    ]);
+  if (version)
+    rows.push([
+      `${version} 项改动因为 agent 的版本先不写，不用你确认`,
+      "看怎么处理",
       () => openTab("waiting"),
     ]);
   if (devices?.review)

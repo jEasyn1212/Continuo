@@ -1,4 +1,5 @@
 import {
+  byWaiting,
   call,
   patient,
   ServiceError,
@@ -6,6 +7,7 @@ import {
   visible,
   type ConfirmationRequest,
   type HeldEntry,
+  type LocalStatus,
   type Stopped,
   type SyncStatus,
 } from "../common";
@@ -107,7 +109,7 @@ export interface RunReport {
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
-    held?: unknown[];
+    held?: { reasons?: { reason: string }[] }[];
     /** Agents that were not written although there is something new for them. */
     stopped?: (Stopped & { target: string })[];
     /** Folders a landing left with something still in them. */
@@ -234,11 +236,9 @@ const REASONS: Record<string, string> = {
   layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",
   not_granted: "它要用的密钥还没有在这台电脑上放行。",
   no_answer:
-    "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问。",
-  version_unknown:
-    "同步时认不出这个 agent 的版本，所以先不写它。认得出以后，再同步一次就会接着写。",
-  version_unsupported:
-    "Continuo 不支持这个 agent 同步时的版本，所以先不写它。版本对得上以后，再同步一次就会接着写。",
+    "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
+  version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
+  version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
@@ -278,6 +278,26 @@ export const ruleText = (rule: string) =>
 export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
+}
+
+/**
+ * How many entries wait for a decision, and how many for the version of their agent. Until the
+ * list is read, the latter are those of the landings the machine's status says it about.
+ */
+export function waitingCounts(
+  status: Status,
+  held: HeldList | undefined,
+  local: LocalStatus | undefined,
+): { decide: number; version: number } {
+  if (held) {
+    const { decide, version } = byWaiting(held.held);
+    return { decide: decide.length, version: version.length };
+  }
+  const stopped = local?.targets.filter((t) => t.stopped) ?? [];
+  const version = status.held.filter((item) =>
+    stopped.some((t) => item.startsWith(`${t.target}:`)),
+  ).length;
+  return { decide: status.held.length - version, version };
 }
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

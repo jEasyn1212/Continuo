@@ -170,8 +170,8 @@ export function stateOf(
   if (unavailable)
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
   if (givenBack(status, id)) return GIVEN_BACK;
-  if (stoppedOf(status, id)) return STOPPED;
   if (notStarted(status, id)) return NEVER;
+  if (stoppedOf(status, id)) return STOPPED;
   const regions = regionsOf(status, id);
   const held = heldOf(status, id, waiting);
   const states = regions
