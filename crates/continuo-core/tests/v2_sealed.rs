@@ -1413,9 +1413,9 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],
-        "vendor.update" | "adapter.install" | "merge_driver.register" => {
-            vec![json!({"id":"lamp"})]
-        }
+        "vendor.preview_update" => vec![json!({"id":"paper"})],
+        "vendor.update" => vec![json!({"id":"paper","commit":"0".repeat(40)})],
+        "adapter.install" | "merge_driver.register" => vec![json!({"id":"lamp"})],
         "adapter.trust" => vec![json!({"id":"lamp","sha256":zero})],
         "migrate07.preview" => vec![json!({"snapshot":"~/none"})],
         "migrate07.commit" => vec![json!({"snapshot":"~/none","preview":zero})],
