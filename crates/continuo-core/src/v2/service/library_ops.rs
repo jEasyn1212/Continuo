@@ -94,7 +94,7 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     if let Some(back) = held_back {
         out["held_back"] = json!({
             "items": back.ledger.waiting(None),
-            "next": "layouts are listed as this machine approved them; switching needs these decided first with sync.held and sync.decide",
+            "next": format!("layouts are listed as this machine approved them; before switching, {}", back.ledger.settle(None)),
         });
     }
     Ok(out)

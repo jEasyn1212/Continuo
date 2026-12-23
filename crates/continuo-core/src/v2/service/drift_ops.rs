@@ -200,7 +200,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     if let Some(items) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,
-            "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
+            "next": format!("the active library stays at the version this machine approved, every other entry is shown as it is live; {}", ledger.settle(None)),
         });
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records
@@ -471,7 +471,7 @@ fn requested<T>(
             .err("this fragment's entry waits for a decision on this machine; only its approved text can be restored before that")
             .details(json!({
                 "items": items,
-                "next": "undo the hand edit with action restore, then list the entry with sync.held and accept or revoke it with sync.decide",
+                "next": format!("undo the hand edit with action restore; then {}", ledger.settle(Some(&review.region.target))),
             })));
     }
     inputs

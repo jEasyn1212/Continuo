@@ -1033,7 +1033,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 | `sync.acknowledge` | 变更，`Always` | `kind` 取 `notices`（默认，事后通知）、`summary`（离线或大批量摘要）、`disclosure`（首次告知）。确认摘要后下轮仍按风险分级 |
 
 - **生效清单取代 `targets.toml`**：落点批准就是清单里的落点身份（agent、根、原生配置、目标形状）。`import.commit` 在写 `local.toml` 之前记一个只有身份的落点。`local.plan` 和 `local.apply` 遇到没有批准或身份变了的落点，会加一条 `layout_change` 效果，必须本机确认，不再直接 `blocked`。`local.apply` 在同一个写入事务里把每个条目记成当前 `main` 的提交，并更新 `applied`、`checkout`。
-- **`batch_one_gate` 删除**：计划里的高风险效果（动态命令、删除、布局变化等）改走正常的按风险确认，`unknown` 仍暂停。目标有冻结项或钉住项时，`local.apply` 返回 `blocked`，`next` 指向 `sync.held` 和 `sync.decide`，不允许绕过冻结。`auto_apply = "text"` 不再算不支持的本机选择。
+- **`batch_one_gate` 删除**：计划里的高风险效果（动态命令、删除、布局变化等）改走正常的按风险确认，`unknown` 仍暂停。目标有冻结项或钉住项时，`local.apply` 返回 `blocked`，不允许绕过冻结。`next` 按情况说：冻结的到 `sync.held` 里看、用 `sync.decide` 决定；选过「不要」的（钉住项）已经没有可决定的，用 `sync.unpin` 恢复跟随。下面几处 `held_back` 和 `next` 用的是同一句。`auto_apply = "text"` 不再算不支持的本机选择。
 - **回滚分流**：`Switch` 新增 `record`，记下这次切换属于哪条应用记录。`local.rollback` 指定的回执如果属于某轮 C4，就转去撤回那条记录；不指定回执时，从新到旧找：仍然有效的 C4 记录（不是撤回、也没被撤回）走撤回，普通 `local.apply` 回执走原来的回滚。库内回执（首次加密的清理）和 Continuo 自己的记账回执（只动 `config_dir` 下的文件，比如 `out/held/` 副本和清单）一律跳过，指定时拒绝。返回的 `writes` 和 `files` 不算清单节点。
 - **本机可信程序（`<config>/programs.toml`，0600，不进同步库）**：
 
@@ -2555,7 +2555,7 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 - 按落点编号认，也按 agent、目录和原生配置认：布局给同一个地方换了编号，照样暂停。
 - 接管过几次、只退最近一次时，仍归别的生效批次管的落点不暂停。
 - 同步照常取回、合并、推送。轮次跳过这些落点：不写、不冻结、不撤除，`sync.run.apply.given_back` 列出它们。纯文字、确认摘要（「知道了」）、撤除、换布局都一样。对它们 `sync.decide`、`sync.undo_apply` 返回 `blocked`。
-- 唯一的例外：退回后 agent 仍在用的连接，如果它运行的库内代码变了，照旧冻结，等人决定。跳过它等于放行没批准的代码。
+- 唯一的例外：退回后 agent 仍在用的连接，如果它运行的库内代码变了，照旧冻结，等人决定。跳过它等于放行没批准的代码。连接的定义也一起变了时，人接受以后，新的定义会写进这个落点的配置文件：确认里列明要写哪个文件，要机主验证。
 - 改动预览（`library.preview` 等）里，这些落点的 `reasons` 是 `given_back`，`class` 是 `pause`，没有 `files`。
 - `local.status`：`takeover.given_back` 列出全部，`targets[]` 对应的行带 `given_back: {batch_id, at}`。
 

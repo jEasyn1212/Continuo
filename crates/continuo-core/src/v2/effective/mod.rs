@@ -551,6 +551,19 @@ impl Ledger {
             .collect()
     }
 
+    /// What the person does about the entries `waiting` lists. One they kept at its old version
+    /// has its decision already: nothing is left to accept, it follows the library again.
+    pub fn settle(&self, target: Option<&str>) -> &'static str {
+        let here = |k: &EntryKey| target.is_none_or(|t| k.target == t);
+        let held = self.held.iter().any(|h| here(&h.key));
+        let kept = self.pins.iter().any(|p| here(&p.key));
+        match (held, kept) {
+            (true, true) => "accept or revoke each entry under `held` in sync.held with sync.decide; let each one under `pins`, which this machine keeps at an earlier version, follow the library again with sync.unpin",
+            (false, true) => "this machine keeps an earlier version of these (`pins` in sync.held); let each follow the library again with sync.unpin",
+            _ => "list them with sync.held and accept or revoke each with sync.decide",
+        }
+    }
+
     /// Approved item of a key.
     pub fn item(&self, key: &EntryKey) -> Option<Item> {
         self.landings

@@ -713,6 +713,8 @@ impl Inventory {
             .and_then(|s| s.to_str())
             .filter(|s| is_id(s))
             .unwrap_or(&item.id);
+        // One script or ten: the preview says once what kind of thing is in there.
+        let effects = effects.dedup();
         let mut row = candidate(name, EntryKind::Skill, loc, item.column, digest, effects)?;
         if !selectable {
             row.column = attention("需提供来源锁")

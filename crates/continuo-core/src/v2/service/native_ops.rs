@@ -227,7 +227,7 @@ fn refuse_waiting(ledger: &Ledger, writer: &Writer, target: &str) -> Result<()> 
         .err("changes for this target wait for a decision on this machine; nothing is written")
         .details(json!({
             "items": waiting,
-            "next": "list them with sync.held and accept or revoke each with sync.decide",
+            "next": ledger.settle(Some(target)),
         })))
 }
 
@@ -975,9 +975,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     manual_steps.extend(duplicate_steps(ctx, &target, &head, &changes)?);
     manual_steps.extend(retired_steps(&retired));
     if held_back {
-        manual_steps.push(
-            "这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".into(),
-        );
+        manual_steps.push(match ledger.held.is_empty() {
+            false => "这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".into(),
+            true => "有改动你在这台电脑上选了「不要」，还留着旧版本，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们恢复跟随才应用（命令行是 sync.held 和 sync.unpin）".into(),
+        });
     }
     let mut scope: Vec<String> = vec![target.id.clone()];
     scope.extend(replaced.iter().map(|id| format!("replaces:{id}")));

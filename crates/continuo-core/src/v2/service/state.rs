@@ -145,7 +145,7 @@ impl HeldBack {
                 "commit": self.head,
                 "checkout": self.checkout,
                 "items": self.ledger.waiting(None),
-                "next": "list them with sync.held and accept or revoke each with sync.decide; local.status, local.plan and local.reclaim keep working on everything else",
+                "next": format!("{}; local.status, local.plan and local.reclaim keep working on everything else", self.ledger.settle(None)),
             }))
     }
 }
