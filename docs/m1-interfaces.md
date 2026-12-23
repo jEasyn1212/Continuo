@@ -1258,7 +1258,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - 原生文件、路径、名字里的字先过 `visible()`、`oneLine()`，看不见的字符会写出来。
 - `<TakeoverPlan />` 是完整的接管计划，首次使用向导和本机应用页用同一个；接管按钮由页面自己放。
 - 读数据时用 `patient(read)`，遇到 `busy` 会等一会儿再问；改动不能包在里面。
-- `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。CI 的 `desktop-renderer` 另编一个带替身的 CLI，专门跑 `takeover.real.test.tsx`；`test:ui` 里它是跳过的。确认内容是从终端文字里读出来的，改终端的确认文字（§12.22）要同时改 `lab.testing.ts` 的 `requested`。
+- `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。要机主验证的用例写在 `*.real.test.tsx` 里，用 `test.runIf(ownerDouble())`；CI 的 `desktop-renderer` 另编一个带替身的 CLI，按这个文件名跑全部，有一条被跳过就算失败，`test:ui` 里没有替身才跳过。`desktop-native` 检查编出来的 App 和发布版 CLI 里没有替身。确认内容是从终端文字里读出来的，改终端的确认文字（§12.22）要同时改 `lab.testing.ts` 的 `requested`。
 
 **其他公共组件**
 
