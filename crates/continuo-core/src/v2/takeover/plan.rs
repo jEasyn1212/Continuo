@@ -1591,7 +1591,7 @@ impl Takeover<'_> {
                 while let Some(dir) = cur {
                     if dir.exists()
                         || existing_paths.contains(dir)
-                        || !view::allowed(&write_scopes, dir)
+                        || !write_scopes.iter().any(|s| s.reaches(dir))
                     {
                         break;
                     }
