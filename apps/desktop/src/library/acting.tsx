@@ -104,8 +104,16 @@ export function Receipt({
         </button>
       </div>
     );
-  const applied = written.apply?.applied ?? [];
-  const held = written.apply?.held ?? [];
+  // The round after a save also reports whatever was already waiting on this machine.
+  const items = preview && new Set(preview.targets.flatMap((t) => t.items));
+  const mine = (key: { target: string; slot: string; id: string }) =>
+    !items || items.has(`${key.target}:${key.slot}:${key.id}`);
+  const wrote = written.apply?.applied ?? [];
+  const waiting = (written.apply?.held ?? []).map((h) => h.key);
+  const applied = wrote.filter(mine);
+  const held = waiting.filter(mine);
+  const earlier = waiting.length - held.length;
+  const caughtUp = wrote.length - applied.length;
   if (!written.written)
     return (
       <div className="notice" role="status">
@@ -136,12 +144,29 @@ export function Receipt({
           <li>
             <span className="tag warn">等你确认</span>
             <span>
-              还没写进{landings(held.map((h) => h.key.target))}
+              还没写进 {landings(held.map((h) => h.target))}
               ，在那之前 agent 读到的是旧内容。
             </span>
             <button type="button" onClick={() => openPage("sync")}>
               去同步页确认
             </button>
+          </li>
+        )}
+        {caughtUp > 0 && (
+          <li>
+            <span className="tag">顺带写入</span>
+            <span>之前还没生效的 {caughtUp} 项也一起写进了 agent。</span>
+          </li>
+        )}
+        {earlier > 0 && (
+          <li>
+            <span className="tag warn">之前的改动</span>
+            <span>还有 {earlier} 项在等你确认，和这次保存无关。</span>
+            {!held.length && (
+              <button type="button" onClick={() => openPage("sync")}>
+                去同步页确认
+              </button>
+            )}
           </li>
         )}
         {written.apply?.error && (

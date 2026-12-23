@@ -56,6 +56,14 @@ export function EntryView({
   const writable = editable && text && !row.vendor;
   const content = entry?.content ?? "";
   const manual = row.sets.some((s) => s.use === "manual");
+  if (gone && !draft.dirty)
+    return (
+      <Panel title={oneLine(row.title)}>
+        <p role="status">
+          这一条已经不在库里了，可能在别处被删除或改名。从列表里选别的条目继续看。
+        </p>
+      </Panel>
+    );
   return (
     <>
       <Panel
@@ -75,7 +83,7 @@ export function EntryView({
           编号 {id}
           {row.description && ` · ${oneLine(row.description)}`}
         </p>
-        {read.error !== undefined && !(gone && draft.dirty) && (
+        {read.error !== undefined && !gone && (
           <ErrorNotice error={read.error} retry={read.reload} />
         )}
         {!entry ? (
@@ -113,20 +121,22 @@ export function EntryView({
           </>
         )}
       </Panel>
-      {entry?.files && entry.files.length > 1 && (
+      {!gone && entry?.files && entry.files.length > 1 && (
         <Files id={id} files={entry.files} when={when} />
       )}
-      <Uses
-        row={row}
-        sets={sets}
-        composition={composition}
-        when={when}
-        locked={draft.dirty}
-        editable={editable}
-        reread={reread}
-        onRead={onRead}
-      />
-      {editable && (
+      {!gone && (
+        <Uses
+          row={row}
+          sets={sets}
+          composition={composition}
+          when={when}
+          locked={draft.dirty}
+          editable={editable}
+          reread={reread}
+          onRead={onRead}
+        />
+      )}
+      {!gone && editable && (
         <Manage
           row={row}
           entries={entries}

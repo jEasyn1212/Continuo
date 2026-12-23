@@ -300,7 +300,7 @@ test("What waits, what failed to be written and what is not pushed are told apar
     });
   await save();
   let receipt = (await toast("「规矩」改好了")).parentElement!;
-  expect(receipt.textContent).toContain("还没写进Desk · one");
+  expect(receipt.textContent).toContain("还没写进 Desk · one");
   expect(receipt.textContent).not.toContain("已写进 agent");
   texts.rules = "---\ntitle: 规矩\n---\nnew\n";
   await click("刷新");
@@ -313,6 +313,29 @@ test("What waits, what failed to be written and what is not pushed are told apar
   expect(receipt.textContent).toContain("写入那一步没有完成");
   await click("看本机应用", receipt);
   expect(openPage).toHaveBeenCalledWith("machine");
+});
+
+test("Older changes still waiting are not blamed on this save", async () => {
+  await open();
+  await type("「规矩」的正文", "new\n");
+  answers["library.write"] = () =>
+    written({
+      apply: {
+        applied: [
+          { target: "one", slot: "always", id: "rules" },
+          { target: "one", slot: "always", id: "late" },
+        ],
+        held: [{ key: { target: "one", slot: "always", id: "old" } }],
+      },
+    });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("已写进 agentDesk · one");
+  expect(receipt.textContent).not.toContain("还没写进 Desk");
+  expect(receipt.textContent).toContain(
+    "之前还没生效的 1 项也一起写进了 agent",
+  );
+  expect(receipt.textContent).toContain("还有 1 项在等你确认，和这次保存无关");
 });
 
 test("Cancelling a confirmation keeps the text; confirming saves it", async () => {
@@ -380,6 +403,17 @@ test("An entry deleted elsewhere leaves the text on screen", async () => {
   expect(
     (screen.getByLabelText("「规矩」的正文") as HTMLTextAreaElement).value,
   ).toBe("new\n");
+});
+
+test("An entry deleted elsewhere offers nothing that can no longer work", async () => {
+  await open();
+  await screen.findByLabelText("「规矩」的正文");
+  rows = rows.filter((r) => r.id !== "rules");
+  await click("刷新");
+  await screen.findByText(/这一条已经不在库里了/);
+  expect(screen.queryByLabelText("「规矩」的正文")).toBeNull();
+  for (const name of ["放进组合", "移出", "改编号", "删除", "保存"])
+    expect(screen.queryByRole("button", { name })).toBeNull();
 });
 
 test("Deleting and renaming go through the confirmation and show what is left", async () => {
