@@ -39,7 +39,36 @@ export interface LocalStatus {
   }[];
   unavailable: { target: string; error: { code: string; message: string } }[];
   held_back?: { items: string[] };
-  takeover?: unknown;
+  /** Only on a machine where a takeover was made or tried. */
+  takeover?: TakeoverStatus;
+}
+/** Times are seconds since 1970. */
+export interface TakeoverStatus {
+  /** Marks of an earlier tool that are there now, one per file and mark. */
+  alerts: {
+    batch_id: string;
+    path: string;
+    targets: string[];
+    marker: string;
+    observed_digest: string | null;
+    detected_at: number;
+  }[];
+  paused_targets: string[];
+  /** The batch Continuo manages now. */
+  active: {
+    batch_id: string;
+    layout: string;
+    targets: string[];
+    created_at: number;
+    backup_path: string;
+  } | null;
+  /** 退回未完成: retry with `local.takeover_revert` for the same batch. */
+  revert_incomplete: {
+    batch_id: string;
+    reason: string;
+    paths: string[];
+    recorded_at: number;
+  } | null;
 }
 
 export interface SaveState {

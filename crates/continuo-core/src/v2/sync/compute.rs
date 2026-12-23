@@ -22,6 +22,7 @@ use crate::{
             Ledger, Loaded, Pin, Record, RecordKind,
         },
         effects::{self as fx, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
+        git::publish::Export,
     },
     Result,
 };
@@ -622,6 +623,7 @@ impl Engine<'_> {
         owned: &Ownership,
         ledger: &Ledger,
         moving: &BTreeSet<EntryKey>,
+        exports: &BTreeMap<String, Export>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
             native: Changeset::default(),
@@ -693,10 +695,16 @@ impl Engine<'_> {
         }
         let view = HostView::open(&scopes, &fields)?;
         let held_root = held::root(self.lock.paths());
-        let sources = if held_root.is_dir() {
-            Some(ScopedView::new(&[PathScope::new(&held_root).tree("")])?)
-        } else {
+        let roots: Vec<PathScope> = Some(held_root.as_path())
+            .filter(|root| root.is_dir())
+            .into_iter()
+            .chain(exports.values().map(Export::path))
+            .map(|root| PathScope::new(root).tree(""))
+            .collect();
+        let sources = if roots.is_empty() {
             None
+        } else {
+            Some(ScopedView::new(&roots)?)
         };
         let outcome = planner::inspect(
             &plans,
@@ -877,7 +885,9 @@ impl Engine<'_> {
         Ok(true)
     }
 
-    pub(super) fn compute(&self, request: &Request) -> Result<Planned> {
+    /// `write: false` is for reads: held copies a plan needs and this machine does not have are
+    /// not created, only read from an isolated export of their approved commit.
+    pub(super) fn compute(&self, request: &Request, write: bool) -> Result<Planned> {
         let paths = self.lock.paths();
         let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
@@ -1048,22 +1058,8 @@ impl Engine<'_> {
             }
             Request::Decide { keys } => {
                 method = "sync.decide";
-                let mut keys = keys.clone();
-                // A layout change is accepted for the whole landing at once.
-                for k in keys.clone() {
-                    if l.held(&k)
-                        .is_some_and(|h| h.reasons.contains(&Reason::Layout))
-                    {
-                        keys.extend(
-                            l.held
-                                .iter()
-                                .filter(|h| {
-                                    h.key.target == k.target && h.reasons.contains(&Reason::Layout)
-                                })
-                                .map(|h| h.key.clone()),
-                        );
-                    }
-                }
+                let keys: BTreeSet<EntryKey> =
+                    keys.iter().flat_map(|k| l.accepted_with(k)).collect();
                 for k in &keys {
                     let h = l
                         .held(k)
@@ -1222,7 +1218,7 @@ impl Engine<'_> {
                 let next = self.next_targets(&l, &pairs, &approved, &moving);
                 let mut copies = BTreeMap::new();
                 let mut unservable = BTreeSet::new();
-                let served = self.serve(next, &at_w, &mut copies, &mut unservable)?;
+                let mut served = self.serve(next, &at_w, &mut copies, &mut unservable)?;
                 // An entry that moves but cannot be served is frozen (paused); an approved
                 // reader that cannot be redirected keeps the worktree where it is.
                 let mut added = false;
@@ -1243,7 +1239,12 @@ impl Engine<'_> {
                 if added {
                     continue;
                 }
-                self.write_copies(copies.values().cloned().collect())?;
+                let mut exports = BTreeMap::new();
+                if write {
+                    self.write_copies(copies.values().cloned().collect())?;
+                } else {
+                    self.read_missing(&mut served, &copies, &mut exports)?;
+                }
                 let moving_keys: BTreeSet<EntryKey> = moving.keys().cloned().collect();
                 let rendered = self.render(
                     &served,
@@ -1252,6 +1253,7 @@ impl Engine<'_> {
                     &owned,
                     &l,
                     &moving_keys,
+                    &exports,
                 )?;
                 let derived = self.derived(&rendered, &owned, &moving_keys);
                 if let Request::Round { .. } = request {
@@ -1660,6 +1662,36 @@ impl Engine<'_> {
 
     /// Held copies are content-addressed and nothing reads them until a later switch points a
     /// reader there, so they are written ahead of the plan that uses them.
+    /// Point copy installs whose held copy is not on this machine at their package in an export
+    /// of the approved commit. The planner checks every file against the approved digests, as it
+    /// does for a held copy.
+    fn read_missing(
+        &self,
+        served: &mut [Served],
+        copies: &BTreeMap<PathBuf, FileChange>,
+        exports: &mut BTreeMap<String, Export>,
+    ) -> Result<()> {
+        for s in served {
+            for skill in &mut s.rendered.skills {
+                if skill.install != SkillInstall::Copy
+                    || !copies.keys().any(|path| path.starts_with(&skill.source))
+                {
+                    continue;
+                }
+                let commit = s
+                    .commits
+                    .get(&effective::slot_key(Slot::Skill, &skill.id))
+                    .ok_or_else(|| Code::Internal.err("a served skill has no approved commit"))?;
+                if !exports.contains_key(commit) {
+                    let export = self.staging.export(self.lock, commit)?;
+                    exports.insert(commit.clone(), export);
+                }
+                skill.source = exports[commit].path().join(&skill.root);
+            }
+        }
+        Ok(())
+    }
+
     fn write_copies(&self, changes: Vec<FileChange>) -> Result<()> {
         if changes.is_empty() {
             return Ok(());

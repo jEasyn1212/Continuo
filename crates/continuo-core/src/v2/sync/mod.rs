@@ -163,6 +163,11 @@ impl Prepared {
     pub fn confirmation_binding(&self) -> &crate::v2::contract::ConfirmationBinding {
         &self.planned.binding
     }
+
+    /// Native nodes this writes. Holds raw bytes: shown only through `v2::diff`.
+    pub(crate) fn native(&self) -> &crate::v2::contract::Changeset {
+        &self.planned.native
+    }
 }
 
 fn redacted(effects: &Effects) -> Effects {
@@ -216,7 +221,7 @@ impl Engine<'_> {
             commit: commit.to_owned(),
             fetched_at,
         };
-        let planned = self.compute(&request)?;
+        let planned = self.compute(&request, true)?;
         let mut report = self.execute(planned)?;
         report.recovered = recovered;
         Ok(report)
@@ -243,6 +248,19 @@ impl Engine<'_> {
         )
     }
 
+    /// [`Self::prepare_undo`] for a read: the same plan and binding, but an unfinished
+    /// transaction is refused instead of recovered, and a held copy the undo still needs is
+    /// read from its approved commit instead of being created.
+    pub fn preview_undo(&self, record: &str) -> Result<Prepared> {
+        self.writer.settled()?;
+        let request = Request::Undo {
+            record: record.to_owned(),
+            repository: false,
+        };
+        let planned = self.compute(&request, false)?;
+        self.prepared(request, Confirm::IfHighRisk, planned)
+    }
+
     /// Explicit repository undo, always confirmed, with the inverse bound to staging main.
     pub fn prepare_revert(&self, record: &str) -> Result<Prepared> {
         self.recover()?;
@@ -256,7 +274,16 @@ impl Engine<'_> {
     }
 
     fn prepare(&self, request: Request, confirm: Confirm) -> Result<Prepared> {
-        let planned = self.compute(&request)?;
+        let planned = self.compute(&request, true)?;
+        self.prepared(request, confirm, planned)
+    }
+
+    fn prepared(
+        &self,
+        request: Request,
+        confirm: Confirm,
+        planned: compute::Planned,
+    ) -> Result<Prepared> {
         Ok(Prepared {
             method: planned.method,
             binding: planned.binding.digest()?,
@@ -284,7 +311,7 @@ impl Engine<'_> {
     /// any change since the preview makes the confirmation stale.
     pub fn commit(&self, prepared: Prepared, proof: Option<&Confirmation>) -> Result<Report> {
         self.recover()?;
-        let again = self.compute(&prepared.request)?;
+        let again = self.compute(&prepared.request, true)?;
         if again.binding.digest()? != prepared.binding {
             return Err(Code::ConfirmationStale
                 .err("the change was confirmed against an older state; preview again")
@@ -371,8 +398,13 @@ impl Engine<'_> {
     }
 
     fn disclosure(&self, status: &Status) -> Option<&'static [&'static str]> {
-        (self.mode == AutoApply::Text && !status.disclosed).then_some(&AUTO_APPLY_DISCLOSURE[..])
+        disclosure(self.mode, status)
     }
+}
+
+/// What `auto_apply = "text"` means, until the person has acknowledged it.
+pub(crate) fn disclosure(mode: AutoApply, status: &Status) -> Option<&'static [&'static str]> {
+    (mode == AutoApply::Text && !status.disclosed).then_some(&AUTO_APPLY_DISCLOSURE[..])
 }
 
 fn views(l: &Ledger) -> Vec<HeldView> {

@@ -118,6 +118,7 @@ impl Vault<'_> {
         }
         self.state.issued = issued;
         self.state.approved = Some(trust);
+        self.state.request = None;
         self.state.reviewed_at = Some(oid.to_owned());
         Ok(())
     }

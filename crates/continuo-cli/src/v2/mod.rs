@@ -34,23 +34,24 @@ continuo scan [--root PATH]...
 continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SHA256)
 continuo plan [--target ID]
 continuo apply [--target ID] [--plan SHA256]
-continuo rollback [--target ID] [--receipt ID]
+continuo rollback [--target ID] [--receipt ID] [--plan SHA256]
 continuo status
 continuo reclaim --target ID --path PATH --action reclaim|restore|unmanage [--locator TEXT]
+                 [--plan SHA256]
 continuo compose [--target ID]
 continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo encrypt notes/ID.md | skills/ID
 continuo vendor update ID [--branch NAME] | ID --commit OID [--plan SHA256]
 continuo sync [--background]
 continuo sync status | check
-continuo sync resolve --entry KIND/ID --choice local|remote
+continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
 continuo sync repair --action review_main|resume_import|abandon|normalize_paths
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
 continuo unpin --item TARGET:SLOT:ID
 continuo acknowledge [--kind notices|summary|disclosure]
 continuo held
-continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--plan SHA256]
+continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]
 continuo undo --record ID [--revert-repository]
 continuo describe | version
 continuo call METHOD [--input FILE|-]
@@ -196,6 +197,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[
                     ("--target", "target", false),
                     ("--receipt", "receipt", false),
+                    ("--plan", "plan", false),
                 ],
                 &[],
             )?,
@@ -209,6 +211,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     ("--path", "path", false),
                     ("--locator", "locator", false),
                     ("--action", "action", false),
+                    ("--plan", "plan", false),
                 ],
                 &[],
             )?;
@@ -265,7 +268,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
         "sync" if rest.first().is_some_and(|s| s == "resolve") => {
             let parsed = flags(
                 &rest[1..],
-                &[("--entry", "entry", false), ("--choice", "choice", false)],
+                &[
+                    ("--entry", "entry", false),
+                    ("--choice", "choice", false),
+                    ("--version", "version", false),
+                ],
                 &[],
             )?;
             require(&parsed.0, &["entry", "choice"])?;
@@ -338,6 +345,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[
                     ("--item", "item", false),
                     ("--decision", "decision", false),
+                    ("--version", "version", false),
                     ("--plan", "plan", false),
                 ],
                 &[],
@@ -612,17 +620,29 @@ mod tests {
         assert_eq!(d.method, "sync.decide");
         assert_eq!(d.params["item"], "desk:mcp:fold");
         assert!(parse(&args("decide --item desk:mcp:fold")).is_err());
+        let d = parse(&args(
+            "decide --item desk:mcp:fold --decision accept --version abc",
+        ))
+        .unwrap();
+        assert_eq!(d.params["version"], "abc");
         assert_eq!(
             parse(&args("undo --record r1")).unwrap().params["record"],
             "r1"
         );
         assert_eq!(parse(&args("status")).unwrap().method, "local.status");
         let c = parse(&args(
-            "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m",
+            "reclaim --target t --path ~/.claude/CLAUDE.md --action restore --locator m --plan abc",
         ))
         .unwrap();
         assert_eq!(c.method, "local.reclaim");
         assert_eq!(c.params["locator"], "m");
+        assert_eq!(c.params["plan"], "abc");
+        assert_eq!(
+            parse(&args("rollback --receipt r1 --plan abc"))
+                .unwrap()
+                .params,
+            json!({"receipt": "r1", "plan": "abc"})
+        );
         assert_eq!(
             parse(&args("layout select --layout work --plan abc"))
                 .unwrap()

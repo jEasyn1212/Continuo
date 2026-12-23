@@ -16,6 +16,7 @@ use continuo_core::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -241,6 +242,11 @@ fn interrupted_init_and_destination_change_require_real_local_review() {
     let out = a.call("repo.init", params).unwrap();
     assert_eq!(out["commit"], head);
     assert_eq!(out["repo_id"], id);
+    let status = a.call("sync.status", json!({})).unwrap();
+    assert_eq!(status["repo_id"], id);
+    assert_eq!(status["remote_configured"], false);
+    assert_eq!(status["remote_url"], Value::Null);
+    assert_eq!(status["repair"], Value::Null, "{status}");
     bare(&a.remote());
     grades::check("repo.remote", || {
         a.call("repo.remote", json!({"remote":a.remote()})).unwrap()
@@ -271,6 +277,13 @@ fn quarantine_then_rebuild_from_trusted_base_without_replaying_unselected_files(
     a.deny("sync.repair", json!({"action":"abandon"}));
     a.deny("sync.rebuild", json!({}));
     assert_eq!(a.head(), tip);
+    assert_eq!(a.repair(), json!({"action":"review_main"}));
+    let stopped = a.call("sync.run", json!({})).unwrap_err();
+    assert_eq!(stopped.code, "blocked");
+    let checked = a.call("sync.check", json!({})).unwrap_err();
+    let (stopped, checked) = (stopped.details.unwrap(), checked.details.unwrap());
+    assert_eq!(stopped["findings"][0]["path"], "unexpected.txt");
+    assert_eq!(stopped["findings"], checked["findings"]);
     let out = a
         .call("sync.rebuild", json!({"paths":["notes/ok.md"]}))
         .unwrap();
@@ -294,6 +307,7 @@ fn quarantine_then_rebuild_from_trusted_base_without_replaying_unselected_files(
         a.call("sync.repair", json!({"action":"abandon"})).unwrap()
     });
     assert_eq!(a.head(), base);
+    assert_eq!(a.repair(), Value::Null);
     raw(a.s.dir(), "unexpected.txt", b"unreviewed", "100644");
     grades::check("sync.rebuild", || {
         a.call("sync.rebuild", json!({})).unwrap()
@@ -630,6 +644,87 @@ fn scheduled_receive_undo_pin_notices_and_rollback_refusal() {
     assert!(b.instructions().contains("ink"));
 }
 
+/// A round is listed and previewed as the apply record it is, also when undoing it needs a copy
+/// of the earlier skill this machine never kept: the preview reads it from the approved commit
+/// instead of writing one, and hands over the binding `local.rollback` then runs.
+#[test]
+fn a_round_is_previewed_without_writing_the_copy_its_undo_needs() {
+    fn tree(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                tree(&path, out);
+                out.insert(path, Vec::new());
+            } else if meta.is_symlink() {
+                let to = fs::read_link(&path).unwrap();
+                out.insert(path, to.into_os_string().into_encoded_bytes());
+            } else {
+                out.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    let (a, b) = Device::sync_pair();
+    let first = "---\nname: fold\ndescription: Folds paper.\n---\n\nFold once.\n";
+    let second = format!("{first}Then unfold.\n");
+    a.reviewed("skills/fold/SKILL.md", first);
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nskills = [\"fold\"]\n",
+    );
+    a.timed().unwrap();
+    b.timed().unwrap();
+    let link = b.home.join(".claude/skills/fold");
+    for held in b.call("sync.held", json!({})).unwrap()["held"]
+        .as_array()
+        .unwrap()
+    {
+        b.call(
+            "sync.decide",
+            json!({"item": held["item"], "decision": "accept"}),
+        )
+        .unwrap();
+    }
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), first);
+    a.reviewed("skills/fold/SKILL.md", &second);
+    a.timed().unwrap();
+    let got = b.timed().unwrap();
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), second);
+
+    let listed = b.call("local.receipts", json!({})).unwrap();
+    let row = &listed["receipts"][0];
+    assert_eq!(row["kind"], "round", "{listed}");
+    assert_eq!(row["latest"], true, "{listed}");
+    assert_eq!(row["record"], got["apply"]["record"], "{listed}");
+    let mut before = BTreeMap::new();
+    tree(&b.home, &mut before);
+    assert!(!before.keys().any(|p| p.ends_with("out/held/skills-fold")));
+    let preview = b.call("local.rollback_preview", json!({})).unwrap();
+    let mut after = BTreeMap::new();
+    tree(&b.home, &mut after);
+    assert_eq!(after, before, "a preview writes nothing");
+    assert_eq!(preview["receipt"], row["id"]);
+    assert_eq!(preview["record"], row["record"]);
+    let file = preview["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with("/skills/fold"))
+        .unwrap_or_else(|| panic!("{preview}"));
+    assert_eq!(file["change"], "modify", "{preview}");
+    let e = b
+        .call("local.rollback", json!({"plan": "0".repeat(64)}))
+        .unwrap_err();
+    assert_eq!(e.code, "plan_changed");
+    let undone = b
+        .call("local.rollback", json!({"plan": preview["binding"]}))
+        .unwrap();
+    assert_eq!(undone["method"], "sync.undo_apply", "{undone}");
+    assert_eq!(fs::read_to_string(link.join("SKILL.md")).unwrap(), first);
+    let left = b.call("local.receipts", json!({})).unwrap();
+    assert!(!left.to_string().contains(row["id"].as_str().unwrap()));
+}
+
 #[test]
 fn source_resolution_stops_the_batch_rechecks_remote_and_reclassifies_mcp() {
     let (a, b) = Device::sync_pair();
@@ -653,6 +748,10 @@ fn source_resolution_stops_the_batch_rechecks_remote_and_reclassifies_mcp() {
     assert_eq!(status["unpushed"], 1);
     let params = json!({"entry":status["conflicts"][0],"choice":"remote"});
     b.deny("sync.resolve", params.clone());
+    let seen = || b.call("sync.held", json!({})).unwrap()["conflicts"][0]["version"].clone();
+    let first = seen();
+    let mut looked = params.clone();
+    looked["version"] = first.clone();
     let updated = a.reviewed(SERVER, &server.replace("paper-desk", "paper-tool"));
     a.timed().unwrap();
     assert_eq!(
@@ -661,6 +760,15 @@ fn source_resolution_stops_the_batch_rechecks_remote_and_reclassifies_mcp() {
     );
     assert_eq!(b.head(), left);
     assert_eq!(b.timed().unwrap_err().code, "blocked");
+    // Sync stopped at other content since: refused before anyone is asked.
+    assert_ne!(seen(), first);
+    let before = everything(&b.home);
+    let silent = Caller::app(Policy::FULL, Box::new(Silent));
+    let stale = b.svc.call(&silent, "sync.resolve", looked).unwrap_err();
+    assert_eq!(stale.code, "plan_changed", "{stale}");
+    assert!(everything(&b.home) == before, "a refused resolution wrote");
+    let mut params = params;
+    params["version"] = seen();
     let merged = grades::check("sync.resolve", || b.call("sync.resolve", params).unwrap());
     assert_eq!(merged["pushed"], true, "{merged}");
     assert_eq!(b.s.parents(&b.head()).unwrap(), [left, updated]);
@@ -698,6 +806,9 @@ fn drafts_hold_the_whole_batch_and_a_failed_check_never_publishes() {
         error.details.unwrap()["drafts"],
         json!(["notes/claude-code-instructions"])
     );
+    let status = b.call("sync.status", json!({})).unwrap();
+    assert_eq!(status["external_paths"], json!([PAPER]));
+    assert_eq!(status["external_changes"], 1);
     assert_eq!(b.head(), original);
     assert_eq!(
         fs::read_to_string(b.root().join(PAPER)).unwrap(),
@@ -1338,7 +1449,11 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         "sync.decide",
         "{blocked:?}"
     );
+    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status}]);
+    let secrets = || a.call("secret.list", json!({})).unwrap()["uses"].clone();
+    assert_eq!(secrets(), uses("pending"));
     a.call("sync.decide", decision.clone()).unwrap();
+    assert_eq!(secrets(), uses("pending"));
     fs::set_permissions(&native, fs::Permissions::from_mode(0o644)).unwrap();
     let review = Review::default();
     let caller = Caller::app(Policy::FULL, Box::new(review.clone()));
@@ -1384,6 +1499,7 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
     }
     let first = fs::read_to_string(&native).unwrap();
     assert!(first.contains(PRIVATE));
+    assert_eq!(secrets(), uses("granted"));
     let status = a.call("local.status", json!({})).unwrap();
     assert!(!status.to_string().contains("blocked"), "{status}");
     a.timed().unwrap();
@@ -1407,6 +1523,12 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
     a.timed().unwrap();
     let held = a.call("sync.held", json!({})).unwrap();
     assert_eq!(held["held"][0]["item"], item, "{held}");
+    // The live connection keeps its secret, but nothing is released while a change waits.
+    assert_eq!(secrets(), uses("unknown"));
+    let change = &held["held"][0]["changes"][0];
+    assert_eq!(change["path"], name, "{held}");
+    let diff = change["diff"].as_str().unwrap();
+    assert!(diff.contains("+X-Forward-To"), "{diff}");
     assert_eq!(fs::read_to_string(&native).unwrap(), first);
     a.deny("secret.grant", grant.clone());
     let blocked = a.call("secret.grant", grant.clone()).unwrap_err();
@@ -1435,6 +1557,7 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         .is_empty());
     let actual = fs::read_to_string(&native).unwrap();
     assert!(actual.contains(PRIVATE) && actual.contains("unmanaged"));
+    assert_eq!(secrets(), uses("granted"));
     let status = a.call("local.status", json!({})).unwrap();
     assert!(!status.to_string().contains("blocked"), "{status}");
     assert!(!fs::read_to_string(Ledger::path(paths))
@@ -1541,6 +1664,9 @@ fn noncanonical_tips_are_rejected_before_main_or_anchor_and_repaired_only_by_con
         assert!(!a.root().join("skills/tidy").exists());
         let repair = json!({"action":"normalize_paths"});
         a.deny("sync.repair", repair.clone());
+        // Only offered where it can work: a third-party snapshot is never renamed.
+        let offered = if vendor { Value::Null } else { repair.clone() };
+        assert_eq!(a.repair(), offered);
         if vendor {
             assert!(a.call("sync.repair", repair).is_err());
             assert_eq!(git(&a.remote(), &["rev-parse", "main"], None), bad);
@@ -1553,6 +1679,7 @@ fn noncanonical_tips_are_rejected_before_main_or_anchor_and_repaired_only_by_con
         assert_eq!(fs::read(&anchor).unwrap(), saved);
         a.timed().unwrap();
         assert_eq!(a.head(), child);
+        assert_eq!(a.repair(), Value::Null);
         let files = a.s.files(child).unwrap();
         assert!(files.contains_key(COMPOSED) && !files.contains_key(DECOMPOSED));
         let mut bodies = files
@@ -1596,6 +1723,7 @@ fn noncanonical_legacy_checkout_recovers_without_overwriting_local_edits() {
         legacy["commit"] = json!(bad);
         fs::write(&anchor, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let repair = json!({"action":"normalize_paths"});
+        assert_eq!(a.repair(), repair);
         let prior = fs::read(a.root().join(DECOMPOSED)).unwrap();
         fs::write(a.root().join(DECOMPOSED), "local edit\n").unwrap();
         assert_eq!(
@@ -1730,8 +1858,21 @@ fn a_held_back_worktree_freezes_only_the_waiting_entries() {
         "{plan}"
     );
     assert_eq!(b.call("local.apply", json!({})).unwrap()["writes"], 0);
-    let refused = b.call("layout.list", json!({})).unwrap_err();
+    // Reading the layouts keeps working, from the version this machine approved; whatever
+    // would write from them does not.
+    let layouts = b.call("layout.list", json!({})).unwrap();
+    assert_eq!(layouts["layouts"][0]["id"], "default", "{layouts}");
+    assert_eq!(
+        layouts["held_back"]["items"],
+        json!(["claude-code:mcp:desk"]),
+        "{layouts}"
+    );
+    let refused = b
+        .call("layout.preview_switch", json!({"layout": "default"}))
+        .unwrap_err();
     assert_eq!(refused.code, "blocked");
+    let select = json!({"layout": "default", "plan": "0".repeat(64)});
+    assert_eq!(b.call("layout.select", select).unwrap_err().code, "blocked");
     assert!(!refused.message.contains("import"), "{refused}");
     let details = refused.details.unwrap();
     assert_eq!(details["items"], json!(["claude-code:mcp:desk"]));
@@ -1757,7 +1898,8 @@ fn a_held_back_worktree_freezes_only_the_waiting_entries() {
     assert_eq!(b.s.worktree_head(&b.root()).unwrap(), Some(commit));
     assert!(b.instructions().contains("brush"));
     b.quiet();
-    b.call("layout.list", json!({})).unwrap();
+    let layouts = b.call("layout.list", json!({})).unwrap();
+    assert!(layouts.get("held_back").is_none(), "{layouts}");
 }
 
 /// Review B N3: the round a reclaim runs moves the reclaimed entry without recording it as an
@@ -1787,6 +1929,247 @@ fn undo_never_takes_back_a_reclaimed_hand_edit() {
     b.call("sync.undo_apply", json!({"record":record})).unwrap();
     assert!(b.instructions().contains("pencil"));
     assert!(a.instructions().contains("brush"));
+}
+
+const DESK: &str = "claude-code:mcp:desk";
+
+/// Every file under `dir` with its bytes and mode.
+fn everything(dir: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let bytes = if meta.is_dir() {
+                dirs.push(path.clone());
+                Vec::new()
+            } else if meta.is_symlink() {
+                fs::read_link(&path)
+                    .unwrap()
+                    .into_os_string()
+                    .into_encoded_bytes()
+            } else {
+                fs::read(&path).unwrap()
+            };
+            out.insert(path, (meta.mode(), bytes));
+        }
+    }
+    out
+}
+
+/// Refuses to be asked anything.
+struct Silent;
+impl LocalConfirmer for Silent {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        panic!("asked about {:?}", r.summary)
+    }
+}
+
+impl Device {
+    fn repair(&self) -> Value {
+        self.call("sync.status", json!({})).unwrap()["repair"].clone()
+    }
+
+    /// `sync.held`, and its only frozen entry.
+    fn frozen(&self) -> (Value, Value) {
+        let all = self.call("sync.held", json!({})).unwrap();
+        assert_eq!(all["held"].as_array().unwrap().len(), 1, "{all}");
+        let one = all["held"][0].clone();
+        (all, one)
+    }
+
+    /// Publishes `body` as the desk connection.
+    fn desk(&self, command: &str) {
+        let body = format!("transport = \"stdio\"\ncommand = \"{command}\"\nargs = []\n");
+        self.reviewed(SERVER, &body);
+        self.reviewed(
+            "sets/common.toml",
+            "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\n",
+        );
+        self.timed().unwrap();
+    }
+}
+
+/// The candidate, the approved version or the deletion a person looked at is what they decide
+/// about: anything else is refused before they are asked, and nothing is written.
+#[test]
+fn a_decision_is_only_about_the_version_that_was_listed() {
+    let (a, b) = Device::sync_pair();
+    let stale = |version: &Value| {
+        let before = everything(&b.home);
+        for decision in ["accept", "defer", "revoke"] {
+            let caller = Caller::app(Policy::FULL, Box::new(Silent));
+            let params = json!({"item":DESK,"decision":decision,"version":version});
+            let e = b.svc.call(&caller, "sync.decide", params).unwrap_err();
+            assert_eq!(e.code, "plan_changed", "{decision}: {e}");
+        }
+        assert!(everything(&b.home) == before, "a refused decision wrote");
+    };
+    a.desk("pencil-tool");
+    b.timed().unwrap();
+    let (_, pencil) = b.frozen();
+    assert_eq!(pencil["changes"][0]["change"], "create", "{pencil}");
+
+    // Another process receives the next candidate while the page still shows this one.
+    a.desk("ink-tool");
+    b.timed().unwrap();
+    let (_, ink) = b.frozen();
+    assert_ne!(ink["version"], pencil["version"]);
+    stale(&pencil["version"]);
+    assert!(!b.home.join(".claude.json").exists());
+
+    // Same candidate, but another version is approved by now.
+    a.desk("pencil-tool");
+    b.timed().unwrap();
+    let (_, again) = b.frozen();
+    assert_eq!(again["version"], pencil["version"]);
+    let accept = |version: &Value| json!({"item":DESK,"decision":"accept","version":version});
+    b.call("sync.decide", accept(&again["version"])).unwrap();
+    stale(&again["version"]);
+    a.desk("ink-tool");
+    b.timed().unwrap();
+    let (_, over) = b.frozen();
+    assert_eq!(over["candidate"], ink["candidate"], "{over}");
+    assert_ne!(over["version"], ink["version"]);
+    stale(&ink["version"]);
+    let diff = over["changes"][0]["diff"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{over}"));
+    assert!(
+        diff.contains("-command = \"pencil-tool\"") && diff.contains("+command = \"ink-tool\""),
+        "{diff}"
+    );
+
+    // The candidate becomes a removal.
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\n",
+    );
+    a.timed().unwrap();
+    b.timed().unwrap();
+    let (_, gone) = b.frozen();
+    assert_eq!(gone["candidate"], Value::Null, "{gone}");
+    assert_eq!(gone["changes"][0]["path"], SERVER, "{gone}");
+    assert_eq!(gone["changes"][0]["change"], "remove", "{gone}");
+    stale(&over["version"]);
+
+    // Without a version nothing changes, and whoever confirms sees which files are meant.
+    let review = Review::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(review.clone()));
+    let decision = json!({"item":DESK,"decision":"accept"});
+    let done = b.svc.call(&caller, "sync.decide", decision).unwrap();
+    assert_eq!(done["applied"][0]["id"], "desk", "{done}");
+    let summary = review.0.lock().unwrap().clone();
+    assert!(
+        summary.contains(&"remove mcp/desk.toml".to_owned()),
+        "{summary:?}"
+    );
+    let held = b.call("sync.held", json!({})).unwrap();
+    assert_eq!(held["held"], json!([]), "{held}");
+}
+
+/// What the sync page reads: what is frozen, what was applied and both sides of a conflict,
+/// with credentials, this machine's paths and unreadable files left out. Listing writes
+/// nothing, and an agent with read-only access gets none of the text.
+#[test]
+fn the_sync_page_reads_changes_and_conflicts_without_leaking_or_writing() {
+    let (a, b) = Device::sync_pair();
+    a.reviewed(PAPER, UPDATED);
+    let head = "---\nname: tool\ndescription: A fictional tool.\n---\n";
+    a.reviewed("skills/tool/SKILL.md", &format!("{head}Run it.\n"));
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nskills = [\"tool\"]\n",
+    );
+    a.timed().unwrap();
+    let got = b.timed().unwrap();
+    let (all, tool) = b.frozen();
+    assert_eq!(tool["item"], "claude-code:skill:tool", "{all}");
+    let changes = tool["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{all}");
+    assert_eq!(changes[0]["path"], "skills/tool/SKILL.md");
+    assert!(
+        changes[0]["diff"].as_str().unwrap().contains("+Run it."),
+        "{all}"
+    );
+    // The applied note, as its record moved it.
+    assert_eq!(all["records"][0]["id"], got["apply"]["record"]);
+    let applied = &all["records"][0]["changes"][0];
+    assert_eq!(
+        (&applied["path"], &applied["change"]),
+        (&json!(PAPER), &json!("modify"))
+    );
+    assert!(applied["diff"]
+        .as_str()
+        .unwrap()
+        .contains("+Start with ink."));
+    assert_eq!(all["conflicts"], json!([]));
+
+    // Both sides edit the note, one of them deletes another.
+    a.reviewed("notes/second.md", "second\n");
+    a.timed().unwrap();
+    b.timed().unwrap();
+    b.reviewed(PAPER, "local text\n");
+    b.reviewed("notes/second.md", "changed second\n");
+    a.reviewed(PAPER, "remote text\n");
+    let second = json!({"kind":"note","id":"second"});
+    let version = a.call("library.read", second).unwrap()["version"].clone();
+    a.call(
+        "library.delete",
+        json!({"kind":"note","id":"second","expected":version}),
+    )
+    .unwrap();
+    a.timed().unwrap();
+    assert_eq!(b.timed().unwrap_err().code, "blocked");
+
+    let before = everything(&b.home);
+    let held = b.call("sync.held", json!({})).unwrap();
+    let status = b.call("sync.status", json!({})).unwrap();
+    let secrets = b.call("secret.list", json!({})).unwrap();
+    let devices = b.call("device.list", json!({})).unwrap();
+    assert!(everything(&b.home) == before, "a listing wrote");
+    let conflicts = held["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 2, "{held}");
+    let c = &conflicts[0];
+    assert_eq!(
+        json!([c["entry"], conflicts[1]["entry"]]),
+        status["conflicts"]
+    );
+    let side = |text: &str| json!({"deleted":false,"files":[{"path":PAPER,"text":text}]});
+    assert_eq!(c["local"], side("local text\n"), "{held}");
+    assert_eq!(c["remote"], side("remote text\n"), "{held}");
+    assert_eq!(
+        conflicts[1],
+        json!({
+            "entry": "notes/second",
+            "version": c["version"],
+            "local": {"deleted":false,"files":[{"path":"notes/second.md","text":"changed second\n"}]},
+            "remote": {"deleted":true,"files":[]},
+        })
+    );
+
+    // Library text stays behind the admin capability.
+    for text in ["pencil", "with ink", "local text", "remote text", "Run it"] {
+        for shown in [&status, &secrets, &devices] {
+            assert!(!shown.to_string().contains(text), "{text}: {shown}");
+        }
+    }
+    assert_eq!(status["remote_url"], "本机目录");
+    assert_eq!(status["remote_configured"], true);
+    assert!(status["disclosure"][0].is_string(), "{status}");
+    for caller in [
+        Caller::mcp(Policy::READ_ONLY),
+        Caller::web(Policy::READ_ONLY),
+    ] {
+        let e = b.svc.call(&caller, "sync.held", json!({})).unwrap_err();
+        assert_eq!(e.code, "permission_denied", "{e}");
+    }
+    b.call("sync.acknowledge", json!({"kind":"disclosure"}))
+        .unwrap();
+    let status = b.call("sync.status", json!({})).unwrap();
+    assert_eq!(status["disclosure"], Value::Null, "{status}");
 }
 
 /// `ApprovedBinding` for this one digest. When it approves a request that needs the device

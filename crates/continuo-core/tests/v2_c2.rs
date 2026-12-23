@@ -555,10 +555,39 @@ fn pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_
     a.run("secret.set", json!({"id":"paper"})).unwrap();
     a.run("secret.publish", json!({})).unwrap();
     let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    let before = b.run("device.list", json!({})).unwrap();
+    assert_eq!(
+        before["this_device"],
+        json!({"id":"second","member":false,"key":null}),
+        "{before}"
+    );
     let request = b.run("device.request", json!({})).unwrap();
     a.pull().unwrap();
     let req = "secrets/pending/second.toml";
     assert!(a.text(req).contains("request_id"));
+    // Both devices show the code and fingerprint of the same key.
+    let asked = b.run("device.list", json!({})).unwrap();
+    assert_eq!(
+        asked["this_device"],
+        json!({"id":"second","member":false,"key":"file","pairing_code":request["pairing_code"]}),
+        "{asked}"
+    );
+    let waiting = a.run("device.list", json!({})).unwrap();
+    assert_eq!(
+        waiting["pending"],
+        json!([{
+            "device": "second",
+            "pairing_code": request["pairing_code"],
+            "fingerprint": waiting["pending"][0]["fingerprint"],
+        }]),
+        "{waiting}"
+    );
+    assert!(waiting["pending"][0]["fingerprint"].is_string());
+    assert_eq!(
+        waiting["this_device"],
+        json!({"id":"first","member":true,"key":"file"}),
+        "{waiting}"
+    );
     let preview = a.as_caller(
         &Caller::mcp(Policy::FULL),
         "device.approve",
@@ -594,6 +623,13 @@ fn pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_
         .unwrap();
     b.pull().unwrap();
     assert_eq!(b.plaintext("secrets/paper.age"), VALUE.as_bytes());
+    let joined = b.run("device.list", json!({})).unwrap();
+    assert_eq!(joined["pending"], json!([]), "{joined}");
+    assert_eq!(
+        joined["this_device"],
+        json!({"id":"second","member":true,"key":"file"}),
+        "{joined}"
+    );
     b.run("secret.set", json!({"id":"offline"})).unwrap();
     let local = edit(
         &b.s,
@@ -627,6 +663,46 @@ fn pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_
         .unwrap()
         .decrypt(std::iter::once(&key as &dyn age::Identity))
         .is_err());
+}
+/// Whoever can write the repository may swap the key in a request, and add a code or
+/// fingerprint of their own. What the approving device shows comes from the key that is there,
+/// what the asking device shows from the key it made, so the two codes differ. Neither reads
+/// the private key: a keychain would ask.
+#[test]
+fn a_swapped_pairing_key_shows_a_different_code_than_the_asking_device() {
+    let a = Device::source();
+    a.create();
+    let b = Device::new("second", Some(&a.remote), Rc::new(Input::default()));
+    let request = b.run("device.request", json!({})).unwrap();
+    a.pull().unwrap();
+    let honest = a.run("device.list", json!({})).unwrap()["pending"][0].clone();
+    assert_eq!(honest["pairing_code"], request["pairing_code"]);
+    let req = "secrets/pending/second.toml";
+    let mut swapped: toml::Table = a.text(req).parse().unwrap();
+    swapped["public_key"] = Identity::generate().to_public().to_string().into();
+    let body = toml_edit::ser::to_string(&swapped).unwrap();
+    edit(&a.s, &a.lock(), &[(req, body.into_bytes())]);
+    fs::rename(a.key(), a.key().with_extension("away")).unwrap();
+    fs::rename(b.key(), b.key().with_extension("away")).unwrap();
+    let shown = a.run("device.list", json!({})).unwrap()["pending"][0].clone();
+    assert_eq!(shown["device"], "second");
+    for field in ["pairing_code", "fingerprint"] {
+        assert!(shown[field].is_string(), "{shown}");
+        assert_ne!(shown[field], honest[field], "{field}");
+    }
+    let own = b.run("device.list", json!({})).unwrap()["this_device"].clone();
+    assert_eq!(own["pairing_code"], request["pairing_code"], "{own}");
+
+    // A request nobody can check has neither, whatever it claims.
+    let claims = format!(
+        "pairing_code = {}\nfingerprint = {}\n",
+        honest["pairing_code"], honest["fingerprint"]
+    );
+    edit(&a.s, &a.lock(), &[(req, claims.into_bytes())]);
+    assert_eq!(
+        a.run("device.list", json!({})).unwrap()["pending"],
+        json!([{"device":"second","pairing_code":null,"fingerprint":null}])
+    );
 }
 #[test]
 fn same_generation_different_recipient_set_cannot_be_approved_or_publish_a_draft() {

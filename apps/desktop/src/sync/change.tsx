@@ -1,0 +1,147 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  describeError,
+  ErrorNotice,
+  NotYet,
+  OPERATIONS,
+  useConnection,
+  useLocalAction,
+  type LocalOutcome,
+  type Method,
+} from "../common";
+import { outcomeUnknown } from "./model";
+
+type Result =
+  { kind: "done" | "note"; text: string } | { kind: "failed"; error: unknown };
+
+/**
+ * One change at a time for one part of the page: runs it through the shared confirmation, keeps
+ * how it ended on screen, and reads everything again whenever something may have moved. Nothing
+ * is ever repeated on its own.
+ */
+export function useChange(reread: () => void) {
+  const run = useLocalAction();
+  const [result, setResult] = useState<Result | null>(null);
+  const [busy, setBusy] = useState(false);
+  const there = useRef(true);
+  useEffect(() => {
+    there.current = true;
+    return () => void (there.current = false);
+  }, []);
+
+  async function change<T>(
+    start: () => Promise<LocalOutcome<T>>,
+    done: string | ((data: T) => string),
+  ): Promise<LocalOutcome<T> | null> {
+    if (busy) return null;
+    setBusy(true);
+    setResult(null);
+    const outcome = await start();
+    if (!there.current) return outcome;
+    setBusy(false);
+    if (outcome.status === "done")
+      setResult({
+        kind: "done",
+        text: typeof done === "string" ? done : done(outcome.data),
+      });
+    if (outcome.status === "stale")
+      setResult({
+        kind: "note",
+        text: "内容在你确认之前变了，没有做任何改动。已经重新读取，请再看一遍。",
+      });
+    if (outcome.status === "elsewhere")
+      setResult({
+        kind: "note",
+        text: "这里还没有做任何改动。在 App 或终端里做完后，点右上角「刷新」看结果。",
+      });
+    if (outcome.status === "failed")
+      setResult({
+        kind: "failed",
+        error: outcome.error,
+      });
+    if (["done", "stale", "failed"].includes(outcome.status)) reread();
+    return outcome;
+  }
+  return { run, change, busy, result, clear: () => setResult(null) };
+}
+export type Change = ReturnType<typeof useChange>;
+
+/** How the last change of this part ended. `explain` may put a failure in better words. */
+export function Outcome({
+  of: { result },
+  explain,
+}: {
+  of: Change;
+  explain?: (error: unknown) => ReactNode;
+}) {
+  if (!result) return null;
+  if (result.kind !== "failed")
+    return (
+      <p className="notice" role="status">
+        {result.text}
+      </p>
+    );
+  if (outcomeUnknown(result.error)) return <Unknown error={result.error} />;
+  return explain?.(result.error) ?? <ErrorNotice error={result.error} />;
+}
+
+export function Unknown({ error }: { error: unknown }) {
+  const { detail } = describeError(error);
+  return (
+    <div className="notice error" role="alert">
+      <strong>结果未知：不知道这次改动有没有生效</strong>
+      <p>
+        可能已经做了一部分，也可能什么都没做。先不要重做：点右上角「刷新」，对照刷新后的状态再决定。
+      </p>
+      {detail && (
+        <details>
+          <summary>排查信息</summary>
+          <pre>{detail}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+const READ: Method[] = ["sync.held", "sync.check", "device.list"];
+const NETWORK: Method[] = [
+  ...(["sync.run", "sync.resolve", "sync.repair", "sync.rebuild"] as const),
+  ...(["repo.remote", "secret.publish", "secret.forget"] as const),
+  ...(["device.request", "device.approve", "device.revoke"] as const),
+  "recovery.create",
+];
+/**
+ * Shows the controls when the service can do it here, and otherwise says why it cannot; a list
+ * says it once above its rows and keeps the rows `quiet`.
+ */
+export function Can({
+  method,
+  quiet,
+  children,
+}: {
+  method: Method;
+  quiet?: boolean;
+  children?: ReactNode;
+}) {
+  const { can } = useConnection();
+  const state = can(method);
+  if (state === "ready") return children;
+  if (quiet) return null;
+  if (state === "not_provided") return <NotYet>{OPERATIONS[method]}。</NotYet>;
+  const flags = READ.includes(method)
+    ? "--allow-admin"
+    : NETWORK.includes(method)
+      ? "--allow-admin、--allow-writes 和 --allow-network"
+      : "--allow-admin 和 --allow-writes";
+  return (
+    <p className="muted">
+      网页没有开启「{OPERATIONS[method]}」需要的权限。重启 Continuo Web 并加上{" "}
+      {flags}，或者打开 Continuo App。
+    </p>
+  );
+}
+
+/** What the service of this version does not tell yet. */
+export function Unseen({ children }: { children: ReactNode }) {
+  return <p className="muted">{children}这一版还看不到。</p>;
+}

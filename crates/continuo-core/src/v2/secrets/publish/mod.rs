@@ -37,6 +37,7 @@ mod review;
 mod service;
 mod transaction;
 use model::*;
+pub(crate) use service::list;
 pub use service::{handler, with_local_input};
 
 #[derive(Deserialize)]
@@ -72,6 +73,11 @@ struct State {
     hold: Option<String>,
     pending: Option<transaction::Attempt>,
     drafts: BTreeMap<String, Draft>,
+    /// This device's own pairing request, kept until it is a recipient. Its code is computed
+    /// from here, never from the copy in the repository: whoever replaced the key there would
+    /// otherwise see both devices agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<Pending>,
 }
 pub struct Vault<'a> {
     env: &'a ServiceEnv,

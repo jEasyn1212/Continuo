@@ -1,15 +1,11 @@
 //! Repository files as the pages show them: what changed, a redacted diff with a size limit,
 //! and why there is none (ciphertext, binary, too large). No value is ever quoted for a file
 //! that is not plain text.
-use super::native_ops::line_diff;
-use crate::v2::contract::{api::Change, redact::redact};
+use crate::v2::{contract::api::Change, diff::Differ};
 use serde::Serialize;
-use std::path::Path;
 
 /// Largest text one file contributes to a response, on either side.
 pub(super) const TEXT_LIMIT: usize = 512 * 1024;
-/// Largest diff of one file; a longer one is cut at a line and marked.
-pub(super) const DIFF_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,7 +25,7 @@ pub(super) struct FileView {
     /// The diff was cut; the rest is not shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
-    /// Why there is no diff.
+    /// Why there is no diff, or not all of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<Unavailable>,
 }
@@ -53,72 +49,60 @@ pub(super) fn readable<'a>(path: &str, bytes: &'a [u8]) -> Result<&'a str, Unava
         .ok_or(Unavailable::Binary)
 }
 
-/// Text for display: credentials removed, and this machine's home shown as `~`.
-pub(super) fn shown(text: &str, home: &Path) -> String {
-    let text = redact(text);
-    match home.to_str().filter(|h| h.len() > 1) {
-        Some(home) => text.replace(home, "~"),
-        None => text,
-    }
-}
-
 /// `before` → `after` of one repository file; `None` when nothing changed.
 pub(super) fn file_view(
     path: &str,
     before: Option<&[u8]>,
     after: Option<&[u8]>,
-    home: &Path,
+    differ: &Differ,
 ) -> Option<FileView> {
-    let change = match (before, after) {
-        (None, None) => return None,
-        (None, Some(_)) => Change::Create,
-        (Some(_), None) => Change::Remove,
-        (Some(a), Some(b)) if a == b => return None,
-        _ => Change::Modify,
-    };
+    if before == after {
+        return None;
+    }
+    let side = |bytes: Option<&[u8]>| bytes.map(|b| readable(path, b).map(str::to_owned));
+    Some(compared(path, side(before), side(after), differ))
+}
+
+/// The same for sides already read: `None` when the file is not there, `Err` when its text is
+/// not shown.
+pub(super) fn compared(
+    path: &str,
+    before: Option<Result<String, Unavailable>>,
+    after: Option<Result<String, Unavailable>>,
+    differ: &Differ,
+) -> FileView {
     let mut view = FileView {
         path: path.to_owned(),
-        change,
+        change: Change::between(before.is_some(), after.is_some(), false),
         diff: None,
         truncated: false,
         unavailable: None,
     };
-    let side = |bytes: Option<&[u8]>| match bytes {
-        None => Ok(String::new()),
-        Some(b) => readable(path, b).map(|t| shown(t, home)),
-    };
-    match (side(before), side(after)) {
-        (Ok(a), Ok(b)) => match line_diff(&a, &b, &format!("/{path}")) {
-            Some(diff) => (view.diff, view.truncated) = cut(diff),
-            None => view.unavailable = Some(Unavailable::TooLarge),
-        },
+    match (
+        before.unwrap_or(Ok(String::new())),
+        after.unwrap_or(Ok(String::new())),
+    ) {
+        (Ok(a), Ok(b)) => {
+            // Not a source of a native file: whoever calls this decided whether to show it.
+            let shown = differ.text([], &a, &b, path);
+            (view.diff, view.truncated) = (shown.diff, shown.truncated);
+            view.unavailable = view.truncated.then_some(Unavailable::TooLarge);
+        }
         (Err(why), _) | (_, Err(why)) => view.unavailable = Some(why),
     }
-    Some(view)
-}
-
-/// At most `DIFF_LIMIT` bytes, whole lines only.
-fn cut(mut diff: String) -> (Option<String>, bool) {
-    if diff.len() <= DIFF_LIMIT {
-        return (Some(diff), false);
-    }
-    let mut end = DIFF_LIMIT;
-    while !diff.is_char_boundary(end) {
-        end -= 1;
-    }
-    let end = diff[..end].rfind('\n').map_or(end, |at| at + 1);
-    diff.truncate(end);
-    (Some(diff), true)
+    view
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v2::diff::FILE_LIMIT;
+    use std::path::Path;
 
     const HOME: &str = "/Users/fictional";
 
     fn view(path: &str, a: Option<&[u8]>, b: Option<&[u8]>) -> FileView {
-        file_view(path, a, b, Path::new(HOME)).unwrap()
+        file_view(path, a, b, &Differ::new(Path::new(HOME))).unwrap()
     }
 
     #[test]
@@ -168,7 +152,14 @@ mod tests {
         let long: String = (0..9000).map(|n| format!("line {n}\n")).collect();
         let v = view("notes/a.md", None, Some(long.as_bytes()));
         let diff = v.diff.unwrap();
-        assert!(v.truncated && diff.len() <= DIFF_LIMIT && diff.ends_with('\n'));
-        assert!(file_view("notes/a.md", Some(b"x"), Some(b"x"), Path::new(HOME)).is_none());
+        assert!(v.truncated && diff.len() <= FILE_LIMIT && diff.ends_with('\n'));
+        assert_eq!(v.unavailable, Some(Unavailable::TooLarge));
+        assert!(file_view(
+            "notes/a.md",
+            Some(b"x"),
+            Some(b"x"),
+            &Differ::new(Path::new(HOME))
+        )
+        .is_none());
     }
 }

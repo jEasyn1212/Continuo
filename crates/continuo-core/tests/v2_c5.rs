@@ -5,6 +5,7 @@
 //! profiles, `~/.continuo`, `~/my-hub`, `~/my-core`, `~/my-skills`, or `~/.task`.
 #![cfg(unix)]
 
+mod c5_revert;
 use continuo_core::{
     format_v1::{Demand, Set},
     v2::{
@@ -1642,7 +1643,7 @@ fn explicit_revert_restores_all_and_external_edit_marks_revert_incomplete_keepin
         let lock = env.lock();
         let report = takeover.execute(&lock, &preview.plan, &proof).unwrap();
 
-        let rev_preview = takeover.preview_revert(&report.batch_id).unwrap();
+        let rev_preview = takeover.preview_revert(&report.batch_id, &[]).unwrap();
         assert!(rev_preview.ready);
         // Non-interactive caller cannot revert.
         assert!(Code::NeedsLocalConfirmation.is(&takeover
@@ -1655,7 +1656,7 @@ fn explicit_revert_restores_all_and_external_edit_marks_revert_incomplete_keepin
             )
             .unwrap();
         let rev_report = takeover
-            .revert(&lock, &report.batch_id, &rev_proof)
+            .revert(&lock, &report.batch_id, &[], &rev_proof)
             .unwrap();
         assert!(rev_report.legacy_restored);
         assert!(rev_report.backup_preserved.is_file());
@@ -1710,7 +1711,7 @@ fn explicit_revert_restores_all_and_external_edit_marks_revert_incomplete_keepin
         let lock = env.lock();
         let report = takeover.execute(&lock, &preview.plan, &proof).unwrap();
 
-        let rev_preview = takeover.preview_revert(&report.batch_id).unwrap();
+        let rev_preview = takeover.preview_revert(&report.batch_id, &[]).unwrap();
         let rev_proof = takeover
             .authorize_revert(
                 &app_confirm(rev_preview.binding.as_ref().unwrap()),
@@ -1723,7 +1724,7 @@ fn explicit_revert_restores_all_and_external_edit_marks_revert_incomplete_keepin
         fs::write(&edited_path, b"Hand edit made after takeover!\n").unwrap();
 
         let err = takeover
-            .revert(&lock, &report.batch_id, &rev_proof)
+            .revert(&lock, &report.batch_id, &[], &rev_proof)
             .unwrap_err();
         assert!(Code::ExternalChange.is(&err));
         assert_eq!(err.details.as_ref().unwrap()["status"], "退回未完成");
@@ -2037,6 +2038,7 @@ fn counterexamples_unreviewed_hand_edit_secret_redaction_local_path_commit_and_c
             pre_legacy_entries: MockLegacy::with_controllable_auto().inspect().unwrap(),
             backup_ready: false,
             switch_id: None,
+            keep: vec![],
         });
         continuo_core::v2::takeover::store::save_state(&lock, &st).unwrap();
 

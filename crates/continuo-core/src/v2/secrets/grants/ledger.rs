@@ -76,9 +76,12 @@ impl Ledger {
         self.grants.insert(r.key(n)?, r.current.clone());
         Ok(())
     }
+    pub fn approved(&self, r: &Route, n: usize) -> Result<bool> {
+        Ok(self.grants.get(&r.key(n)?) == Some(&r.current))
+    }
     pub fn ready(&self, r: &Route) -> Result<bool> {
         for n in 0..r.slots.len() {
-            if self.grants.get(&r.key(n)?) != Some(&r.current) {
+            if !self.approved(r, n)? {
                 return Ok(false);
             }
         }

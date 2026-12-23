@@ -30,6 +30,7 @@ use crate::{
             redact, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, EntryKind,
             Layer, RepoChangeset, RepoEntry, ResolvedMcp, ResolvedTarget, SkillInstall, TxLock,
         },
+        diff::Differ,
         effective::{self, exec, held, Item, Ledger},
         effects::{self as fx, class_of, AutoApply, Class, EntryKey, Reason, Side, Slot},
         git::publish::Staging,
@@ -788,6 +789,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let effects = effects.dedup();
 
+        let differ = Differ::new(ctx.env.home());
         let files: Vec<FileView> = changes
             .changes
             .iter()
@@ -797,7 +799,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     .as_ref()
                     .and_then(|_| read(Side::Approved, &c.path).ok()?);
                 let after = c.after.as_ref().map(|b| b.content.as_slice());
-                file_view::file_view(&c.path, before.as_deref(), after, ctx.env.home())
+                file_view::file_view(&c.path, before.as_deref(), after, &differ)
             })
             .collect();
         let mut summary = vec![match (action, &new_id) {

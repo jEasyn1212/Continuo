@@ -23,6 +23,7 @@
 //! * Hermes automatic memory (`memories/`) is strictly zero-read and zero-write.
 pub mod legacy;
 pub mod plan;
+mod revert;
 pub mod store;
 pub mod verify;
 
@@ -41,13 +42,15 @@ pub use store::{
 };
 pub use verify::DriverCheck;
 
+use revert::paused_by;
+
 use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::KnownReader, transforms},
         contract::{
             authorize, digest_json, node_sha256, redact::redact, Caller, Changeset, Code, Confirm,
-            Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, LocalPaths, NodeState,
-            PathGuard, Recovery, TxLock,
+            Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange, LocalPaths,
+            NodeState, Ownership, PathGuard, Receipt, Recovery, TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
@@ -91,7 +94,7 @@ pub trait Hooks {
     }
     /// Deterministic test interruption points (`after_pause`, `after_wait_idle`, `after_backup`,
     /// `after_switch_begin`, `before_apply`, `after_apply`, `after_checkout`, `after_readback`,
-    /// `before_recovery`, `before_revert_apply`, `after_revert_apply`).
+    /// `before_recovery`, `before_revert_apply`, `after_revert_apply`, `after_revert_checkout`).
     #[doc(hidden)]
     fn fault(&self, _step: &str) -> bool {
         false
@@ -128,13 +131,20 @@ pub struct TakeoverReport {
     pub unverified_native_capabilities: Vec<UnverifiedCapability>,
 }
 
-/// Read-only preview of reverting one active takeover batch (`local.takeover_revert`).
+/// Read-only preview of giving one takeover batch back (`local.takeover_revert`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevertPreview {
     pub batch_id: String,
     pub ready: bool,
-    /// Paths modified externally since takeover; NEVER overwritten.
+    /// Paths that are neither as the takeover left them nor as they were before it; NEVER
+    /// overwritten. The revert is ready once each is put back or named in `keep`.
     pub external_conflicts: Vec<PathBuf>,
+    /// Files the takeover changed that are already back as they were before it.
+    #[serde(default)]
+    pub already_restored: Vec<PathBuf>,
+    /// Left as they are: the requested `keep` and directories that still hold something.
+    #[serde(default)]
+    pub kept: Vec<PathBuf>,
     pub plan: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<ConfirmationBinding>,
@@ -151,6 +161,8 @@ pub struct RevertReport {
     pub receipt_id: Option<String>,
     pub switch_id: String,
     pub restored_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub kept_paths: Vec<PathBuf>,
     pub legacy_restored: bool,
     pub drivers_verified: usize,
     pub backup_preserved: PathBuf,
@@ -287,7 +299,7 @@ impl Takeover<'_> {
         let mut state = store::load_state(self.paths)?;
         if let Some(inc) = &state.revert_incomplete {
             return Err(Code::ExternalChange
-                .err("上一次退回未完成，请先人工核对现场后再接管")
+                .err("上一次退回未完成，请先用 local.takeover_revert 完成退回后再接管")
                 .details(serde_json::json!({
                     "status": REVERT_INCOMPLETE_LABEL,
                     "batch_id": inc.batch_id,
@@ -329,6 +341,7 @@ impl Takeover<'_> {
             pre_legacy_entries: pre_pause_legacy.clone(),
             backup_ready: false,
             switch_id: None,
+            keep: Vec::new(),
         });
         store::save_state(lock, &state)?;
 
@@ -769,6 +782,7 @@ impl Takeover<'_> {
             self.staging,
             self.worktree,
             backup,
+            &verify::Except::nothing(),
         )?;
         if !check.ok() {
             return mark_incomplete(check.reasons.join("; "), check.mismatches);
@@ -821,472 +835,6 @@ impl Takeover<'_> {
                 "legacy_restored": true,
                 "cause_code": cause.code,
             })))
-    }
-
-    /// Read-only preview of explicitly reverting an active takeover batch (`local.takeover_revert`).
-    /// Never overwrites external edits; lists every conflicting path.
-    pub fn preview_revert(&self, batch_id: &str) -> Result<RevertPreview> {
-        let state = store::load_state(self.paths)?;
-        if let Some(inc) = &state.revert_incomplete {
-            return Err(Code::ExternalChange
-                .err("上一次退回未完成，请先人工核对现场")
-                .details(serde_json::json!({
-                    "status": REVERT_INCOMPLETE_LABEL,
-                    "batch_id": inc.batch_id,
-                    "paths": inc.paths,
-                })));
-        }
-        let record = state
-            .batch(batch_id)
-            .ok_or_else(|| Code::NotFound.err("takeover batch not found"))?;
-        if record.status != BatchStatus::Active {
-            return Err(Code::Blocked.err("only an active takeover batch can be reverted"));
-        }
-        let backup = store::load_backup(self.paths, batch_id)?
-            .ok_or_else(|| Code::NotFound.err("permanent takeover backup not found"))?;
-        let receipt_id = backup
-            .receipt_id
-            .as_deref()
-            .ok_or_else(|| Code::NotFound.err("takeover batch has no recorded receipt"))?;
-
-        let mut conflicts = verify::external_edits_since_takeover(self.guard, &backup)?;
-        let driver_bad = verify::verify_drivers(self.guard, &backup.drivers)?;
-        conflicts.extend(driver_bad);
-        conflicts.sort();
-        conflicts.dedup();
-
-        let restore_paths: Vec<PathBuf> = backup.nodes.iter().map(|n| n.path.clone()).collect();
-        if !conflicts.is_empty() {
-            return Ok(RevertPreview {
-                batch_id: batch_id.to_owned(),
-                ready: false,
-                external_conflicts: conflicts.clone(),
-                plan: String::new(),
-                binding: None,
-                effects: Effects::none(),
-                summary: vec![format!(
-                    "检测到 {} 处接管后外部改动，为保护现场不会覆盖",
-                    conflicts.len()
-                )],
-                restore_paths,
-                legacy_entries_to_restore: backup.legacy_entries,
-            });
-        }
-
-        let rollback = match self.writer.rollback_plan(receipt_id) {
-            Ok(plan) => plan,
-            Err(err) if Code::ExternalChange.is(&err) => {
-                return Ok(RevertPreview {
-                    batch_id: batch_id.to_owned(),
-                    ready: false,
-                    external_conflicts: restore_paths.clone(),
-                    plan: String::new(),
-                    binding: None,
-                    effects: Effects::none(),
-                    summary: vec!["检测到接管后外部改动，为保护现场不会覆盖".into()],
-                    restore_paths,
-                    legacy_entries_to_restore: backup.legacy_entries,
-                });
-            }
-            Err(err) => return Err(err),
-        };
-
-        let owned = self.writer.ownership()?;
-        let mut effects = redact_effects(&transforms::derive_effects(&rollback, &owned));
-        // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
-        effects.push(
-            EffectKind::Takeover,
-            None,
-            format!("退回接管批次 `{batch_id}`，所有受管资源交还原工具"),
-        );
-        let mut scope: Vec<String> = restore_paths
-            .iter()
-            .filter_map(|p| p.to_str().map(str::to_owned))
-            .collect();
-        scope.push(format!("batch:{batch_id}"));
-        let before = digest_json(&(
-            rollback
-                .changes
-                .iter()
-                .map(|c| (&c.path, node_sha256(&c.before)))
-                .collect::<Vec<_>>(),
-            &owned,
-            self.staging.worktree_head(self.worktree)?,
-        ))?;
-        let operations = rollback.digest()?;
-        let binding =
-            ConfirmationBinding::new("local.takeover_revert", scope, before, batch_id, operations);
-        let plan = binding.digest()?;
-        let summary = vec![
-            format!(
-                "整体退回接管批次 `{batch_id}`：恢复 {} 个受管资源、所有权与旧入口状态（不撤回已推导入提交）",
-                restore_paths.len()
-            ),
-            format!("永久备份将保留在 {}", store::backup_file(self.paths, batch_id)?.display()),
-        ];
-
-        Ok(RevertPreview {
-            batch_id: batch_id.to_owned(),
-            ready: true,
-            external_conflicts: Vec::new(),
-            plan,
-            binding: Some(binding),
-            effects,
-            summary,
-            restore_paths,
-            legacy_entries_to_restore: backup.legacy_entries,
-        })
-    }
-
-    /// Obtain local interactive confirmation for reverting a takeover batch (`Confirm::Always`).
-    pub fn authorize_revert(
-        &self,
-        caller: &Caller,
-        preview: &RevertPreview,
-    ) -> Result<Confirmation> {
-        if !preview.ready {
-            return Err(Code::ExternalChange
-                .err("takeover revert detected external edits; resolve conflicts before reverting")
-                .details(serde_json::json!({
-                    "batch_id": preview.batch_id,
-                    "conflicts": preview.external_conflicts,
-                })));
-        }
-        let binding = preview
-            .binding
-            .as_ref()
-            .ok_or_else(|| Code::Blocked.err("revert preview has no confirmation binding"))?;
-        authorize(
-            Confirm::Always,
-            caller,
-            binding,
-            &preview.effects,
-            &preview.summary,
-        )?
-        .ok_or_else(|| Code::NeedsLocalConfirmation.err("local interactive confirmation required"))
-    }
-
-    /// Execute a confirmed explicit overall revert (`local.takeover_revert`) under `TxLock`.
-    ///
-    /// If ANY external edit is found (either at re-verify or during apply/verification),
-    /// preserves the scene untouched, marks `"退回未完成"`, keeps BOTH Continuo's background
-    /// writes AND controllable legacy entries paused, and NEVER reports success.
-    pub fn revert(
-        &self,
-        lock: &TxLock,
-        batch_id: &str,
-        proof: &Confirmation,
-    ) -> Result<RevertReport> {
-        check_lock(self.paths, self.guard, lock)?;
-        let mut state = store::load_state(self.paths)?;
-        if let Some(inc) = &state.revert_incomplete {
-            return Err(Code::ExternalChange
-                .err("上一次退回未完成，请先人工核对现场")
-                .details(serde_json::json!({
-                    "status": REVERT_INCOMPLETE_LABEL,
-                    "batch_id": inc.batch_id,
-                    "paths": inc.paths,
-                })));
-        }
-        if state.pending.is_some() || self.writer.switch_pending()?.is_some() {
-            return Err(
-                Code::JournalPending.err("an earlier transaction is still pending; recover first")
-            );
-        }
-        let backup = store::load_backup(self.paths, batch_id)?
-            .ok_or_else(|| Code::NotFound.err("permanent takeover backup not found"))?;
-        let backup_path = store::backup_file(self.paths, batch_id)?;
-        let receipt_id = backup
-            .receipt_id
-            .clone()
-            .ok_or_else(|| Code::NotFound.err("takeover batch has no recorded receipt"))?;
-
-        // Pause Continuo's own background writes while keeping controllable legacy entries paused.
-        let pre_background_paused = state.background_paused;
-        state.background_paused = true;
-        state.legacy_paused = true;
-        state.pending = Some(TakeoverJournal {
-            batch_id: batch_id.to_owned(),
-            kind: JournalKind::Revert,
-            binding: proof.binding().to_owned(),
-            commit: backup.commit.clone(),
-            started_at: self.now,
-            pre_background_paused,
-            pre_legacy_entries: backup.legacy_entries.clone(),
-            backup_ready: true,
-            switch_id: None,
-        });
-        store::save_state(lock, &state)?;
-        let mut sync_status = Status::load(self.paths)?;
-        sync_status.paused = Some("整体退回执行中，两边自动写入保持暂停".into());
-        sync_status.save(lock)?;
-
-        let mark_incomplete = |state: &mut TakeoverState,
-                               sync_status: &mut Status,
-                               reason: String,
-                               mut paths: Vec<PathBuf>|
-         -> Result<RevertReport> {
-            paths.sort();
-            paths.dedup();
-            state.background_paused = true;
-            state.legacy_paused = true;
-            state.pending = None;
-            state.revert_incomplete = Some(RevertIncomplete {
-                batch_id: batch_id.to_owned(),
-                label: REVERT_INCOMPLETE_LABEL.into(),
-                reason: redact(&reason),
-                paths: paths.clone(),
-                recorded_at: self.now,
-            });
-            upsert_batch(
-                state,
-                &backup,
-                &backup_path,
-                BatchStatus::RevertIncomplete,
-                self.now,
-            );
-            store::save_state(lock, state)?;
-            sync_status.paused = Some(format!(
-                "{REVERT_INCOMPLETE_LABEL}：退回遇外部改动，两边自动写入均保持暂停"
-            ));
-            sync_status.save(lock)?;
-            Err(Code::ExternalChange
-                .err(format!(
-                    "{REVERT_INCOMPLETE_LABEL}：退回过程中检测到外部改动，已保护现场，两边自动写入均保持暂停"
-                ))
-                .details(serde_json::json!({
-                    "status": REVERT_INCOMPLETE_LABEL,
-                    "batch_id": batch_id,
-                    "reason": redact(&reason),
-                    "paths": paths,
-                    "background_paused": true,
-                    "legacy_paused": true,
-                })))
-        };
-
-        // Re-check for external edits under the lock BEFORE writing anything.
-        let mut conflicts = verify::external_edits_since_takeover(self.guard, &backup)?;
-        conflicts.extend(verify::verify_drivers(self.guard, &backup.drivers)?);
-        if !conflicts.is_empty() {
-            return mark_incomplete(
-                &mut state,
-                &mut sync_status,
-                "external modification detected on managed files before revert".into(),
-                conflicts,
-            );
-        }
-
-        let rollback = match self.writer.rollback_plan(&receipt_id) {
-            Ok(r) => r,
-            Err(err) if Code::ExternalChange.is(&err) => {
-                return mark_incomplete(
-                    &mut state,
-                    &mut sync_status,
-                    "external modification detected by writer rollback_plan".into(),
-                    backup.nodes.iter().map(|n| n.path.clone()).collect(),
-                );
-            }
-            Err(err) => {
-                state.background_paused = pre_background_paused;
-                state.pending = None;
-                store::save_state(lock, &state)?;
-                sync_status.paused = None;
-                sync_status.save(lock)?;
-                return Err(err);
-            }
-        };
-
-        // Re-verify confirmation binding under TxLock.
-        let owned = self.writer.ownership()?;
-        let mut scope: Vec<String> = backup
-            .nodes
-            .iter()
-            .filter_map(|n| n.path.to_str().map(str::to_owned))
-            .collect();
-        scope.push(format!("batch:{batch_id}"));
-        let before = digest_json(&(
-            rollback
-                .changes
-                .iter()
-                .map(|c| (&c.path, node_sha256(&c.before)))
-                .collect::<Vec<_>>(),
-            &owned,
-            self.staging.worktree_head(self.worktree)?,
-        ))?;
-        let binding = ConfirmationBinding::new(
-            "local.takeover_revert",
-            scope,
-            before,
-            batch_id,
-            rollback.digest()?,
-        );
-        if binding.digest()? != proof.binding() {
-            state.background_paused = pre_background_paused;
-            state.pending = None;
-            store::save_state(lock, &state)?;
-            sync_status.paused = None;
-            sync_status.save(lock)?;
-            return Err(Code::ConfirmationStale
-                .err("the revert plan changed after confirmation; preview again"));
-        }
-
-        // Write C4 Switch journal for the revert.
-        let switch_id = uuid::Uuid::new_v4().to_string();
-        let current_head = self.staging.worktree_head(self.worktree)?;
-        let ledger_path = Ledger::path(self.paths);
-        let ledger_node = rollback.changes.iter().find(|c| c.path == ledger_path);
-        let switch = Switch {
-            id: switch_id.clone(),
-            kind: "local.takeover_revert".into(),
-            record: None,
-            plan: proof.binding().to_owned(),
-            worktree: self.worktree.to_path_buf(),
-            from: current_head.clone(),
-            to: backup.worktree_commit_before.clone(),
-            changeset: rollback.digest()?,
-            receipts_before: self.writer.receipts()?.len(),
-            nodes: rollback
-                .changes
-                .iter()
-                .filter(|c| c.path != ledger_path && !c.is_noop())
-                .map(|c| SwitchNode {
-                    path: c.path.clone(),
-                    before: node_sha256(&c.before),
-                    after: node_sha256(&c.after),
-                })
-                .collect(),
-            links: rollback
-                .changes
-                .iter()
-                .filter(|c| {
-                    !c.is_noop()
-                        && (matches!(c.before, Some(NodeState::Symlink { .. }))
-                            || matches!(c.after, Some(NodeState::Symlink { .. })))
-                })
-                .map(|c| {
-                    let target = |n: &Option<NodeState>| match n {
-                        Some(NodeState::Symlink { target }) => Some(target.clone()),
-                        _ => None,
-                    };
-                    SwitchLink {
-                        path: c.path.clone(),
-                        before: target(&c.before),
-                        after: target(&c.after),
-                    }
-                })
-                .collect(),
-            held: Vec::new(),
-            ledger: SwitchNode {
-                path: ledger_path,
-                before: ledger_node.and_then(|c| node_sha256(&c.before)),
-                after: ledger_node.and_then(|c| node_sha256(&c.after)),
-            },
-        };
-        if let Some(j) = &mut state.pending {
-            j.switch_id = Some(switch_id.clone());
-        }
-        store::save_state(lock, &state)?;
-        self.writer.begin_switch(lock, &switch)?;
-
-        let apply_res = (|| -> Result<Option<String>> {
-            self.fault("before_revert_apply")?;
-            let r = self.writer.apply(lock, &rollback)?;
-            self.fault("after_revert_apply")?;
-            if current_head != backup.worktree_commit_before {
-                if let Some(prev) = &backup.worktree_commit_before {
-                    self.staging.checkout(lock, self.worktree, prev)?;
-                }
-            }
-            Ok(r.map(|r| r.id))
-        })();
-
-        let revert_receipt_id = match apply_res {
-            Ok(id) => id,
-            Err(err) => {
-                // Attempt recovery; any unknown state preserves scene and marks RevertIncomplete.
-                if let Ok(rep) = self.writer.recover(lock) {
-                    if let Recovery::Blocked { paths } = rep.action {
-                        return mark_incomplete(
-                            &mut state,
-                            &mut sync_status,
-                            "revert interrupted with externally modified files".into(),
-                            paths,
-                        );
-                    }
-                }
-                return mark_incomplete(
-                    &mut state,
-                    &mut sync_status,
-                    format!("revert execution failed: {}", err.message),
-                    Vec::new(),
-                );
-            }
-        };
-
-        // Full verification BEFORE restoring controllable legacy entries!
-        let check = verify::verify_full_restore(
-            self.guard,
-            self.paths,
-            self.writer,
-            self.staging,
-            self.worktree,
-            &backup,
-        )?;
-        if !check.ok() {
-            return mark_incomplete(
-                &mut state,
-                &mut sync_status,
-                check.reasons.join("; "),
-                check.mismatches,
-            );
-        }
-
-        self.writer
-            .finish_switch(lock, &switch, SwitchOutcome::Completed, self.now)?;
-
-        // ONLY AFTER full verification passes: restore controllable legacy entries!
-        if let Err(err) = self
-            .hooks
-            .legacy()
-            .restore_controllable(&backup.legacy_entries)
-        {
-            return mark_incomplete(
-                &mut state,
-                &mut sync_status,
-                format!(
-                    "restoring controllable legacy entries failed: {}",
-                    err.message
-                ),
-                Vec::new(),
-            );
-        }
-
-        state.writer_switched = false;
-        state.active_batch = None;
-        state.background_paused = false;
-        state.legacy_paused = false;
-        state.pending = None;
-        state.paused_targets.clear();
-        upsert_batch(
-            &mut state,
-            &backup,
-            &backup_path,
-            BatchStatus::Reverted,
-            self.now,
-        );
-        store::save_state(lock, &state)?;
-        sync_status.paused = None;
-        sync_status.save(lock)?;
-
-        Ok(RevertReport {
-            batch_id: batch_id.to_owned(),
-            receipt_id: revert_receipt_id,
-            switch_id,
-            restored_paths: backup.nodes.iter().map(|n| n.path.clone()).collect(),
-            legacy_restored: true,
-            drivers_verified: backup.drivers.len(),
-            backup_preserved: backup_path,
-        })
     }
 
     /// Recover an interrupted takeover or revert journal after a crash/restart, reusing A3
@@ -1413,6 +961,7 @@ impl Takeover<'_> {
                             self.staging,
                             self.worktree,
                             &backup,
+                            &verify::Except::nothing(),
                         )?;
                         if !check.ok() {
                             state.background_paused = true;
@@ -1485,95 +1034,90 @@ impl Takeover<'_> {
                 }
             }
             JournalKind::Revert => {
-                if let (Some(sw), Some(backup)) = (pending_sw, backup) {
-                    let check = verify::verify_full_restore(
-                        self.guard,
-                        self.paths,
-                        self.writer,
-                        self.staging,
-                        self.worktree,
-                        &backup,
-                    )?;
-                    if check.ok() {
-                        self.writer
-                            .finish_switch(lock, &sw, SwitchOutcome::Completed, self.now)?;
-                        self.hooks
-                            .legacy()
-                            .restore_controllable(&backup.legacy_entries)?;
-                        state.writer_switched = false;
-                        state.active_batch = None;
-                        state.background_paused = false;
-                        state.legacy_paused = false;
-                        state.pending = None;
-                        upsert_batch(
-                            &mut state,
-                            &backup,
-                            &backup_path,
-                            BatchStatus::Reverted,
-                            self.now,
-                        );
-                        store::save_state(lock, &state)?;
-                        sync_status.paused = None;
-                        sync_status.save(lock)?;
-                        return Ok(Some(RecoveryOutcome::Completed {
-                            batch_id: journal.batch_id,
-                            kind: JournalKind::Revert,
-                        }));
-                    }
-                    state.background_paused = true;
-                    state.legacy_paused = true;
-                    state.pending = None;
-                    state.revert_incomplete = Some(RevertIncomplete {
-                        batch_id: journal.batch_id.clone(),
-                        label: REVERT_INCOMPLETE_LABEL.into(),
-                        reason: check.reasons.join("; "),
-                        paths: check.mismatches.clone(),
-                        recorded_at: self.now,
-                    });
-                    store::save_state(lock, &state)?;
-                    sync_status.paused = Some(format!(
-                        "{REVERT_INCOMPLETE_LABEL}：中断退回恢复遇异常，两边自动写入保持暂停"
-                    ));
-                    sync_status.save(lock)?;
-                    return Err(Code::ExternalChange
-                        .err(format!("{REVERT_INCOMPLETE_LABEL}：退回恢复未通过核验"))
-                        .details(serde_json::json!({
-                            "status": REVERT_INCOMPLETE_LABEL,
-                            "paths": check.mismatches,
-                        })));
-                }
-                state.pending = None;
-                store::save_state(lock, &state)?;
+                return self.recover_revert(lock, &mut state, &mut sync_status, &journal);
             }
         }
         Ok(None)
     }
 
+    /// Legacy write-back as it stands now, without recording anything (status views).
+    pub fn writeback(&self) -> Result<WritebackReport> {
+        let alerts = self.standing_alerts(&store::load_state(self.paths)?)?;
+        Ok(WritebackReport {
+            paused_targets: paused_by(&alerts).into_iter().collect(),
+            alerts,
+        })
+    }
+
     /// Detect whether legacy tools (`me sync`, `link-rules`, `link-skills`, `sync-all`, etc.)
-    /// wrote legacy markers or re-pointed managed links back after takeover.
+    /// wrote legacy markers or re-pointed managed links back after takeover, and record it.
     ///
-    /// When detected: records the alert and observed state digest (never overwrites the file),
-    /// pauses all affected landings in `TakeoverState::paused_targets`, and marks `Status.paused`.
-    /// Never reads or writes Hermes `memories/` or any unmanaged directory.
+    /// An alert stands for one marker in one file of one batch: it is recorded once, with the
+    /// time and digest it was first seen with, and goes away with the marker, as does the pause
+    /// of the landings only it named. Nothing is written when nothing changed. The file itself
+    /// is never overwritten. Never reads or writes Hermes `memories/` or any unmanaged directory.
     pub fn detect_writeback(&self, lock: &TxLock) -> Result<WritebackReport> {
+        const NOTICE: &str = "检测到旧工具标记写回";
         check_lock(self.paths, self.guard, lock)?;
         let mut state = store::load_state(self.paths)?;
-        let Some(batch_id) = state.active_batch.clone() else {
-            return Ok(WritebackReport {
-                alerts: Vec::new(),
-                paused_targets: state.paused_targets.into_iter().collect(),
+        let alerts = self.standing_alerts(&state)?;
+        let paused = paused_by(&alerts);
+        if alerts != state.writeback_alerts || paused != state.paused_targets {
+            state.writeback_alerts.clone_from(&alerts);
+            state.paused_targets.clone_from(&paused);
+            store::save_state(lock, &state)?;
+        }
+        let paused_targets: Vec<String> = paused.into_iter().collect();
+        if state.revert_incomplete.is_none() {
+            let mut sync_status = Status::load(self.paths)?;
+            let shown = sync_status.paused.as_deref();
+            let notice = (!alerts.is_empty()).then(|| {
+                format!(
+                    "{NOTICE}，已报警并暂停相关落点：{}",
+                    paused_targets.join(", ")
+                )
             });
+            // Another reason to pause is left alone when the last marker is gone.
+            let ours = shown.is_some_and(|s| s.starts_with(NOTICE));
+            if shown != notice.as_deref() && (notice.is_some() || ours) {
+                sync_status.paused = notice;
+                sync_status.save(lock)?;
+            }
+        }
+        Ok(WritebackReport {
+            alerts,
+            paused_targets,
+        })
+    }
+
+    /// Every legacy marker present in the active batch now, one alert each. One that `state`
+    /// already records keeps its record.
+    fn standing_alerts(&self, state: &TakeoverState) -> Result<Vec<WritebackAlert>> {
+        let Some(batch_id) = state.active_batch.clone() else {
+            return Ok(Vec::new());
         };
         let Some(backup) = store::load_backup(self.paths, &batch_id)? else {
-            return Ok(WritebackReport {
-                alerts: Vec::new(),
-                paused_targets: state.paused_targets.into_iter().collect(),
-            });
+            return Ok(state.writeback_alerts.clone());
         };
-
-        let mut new_alerts = Vec::new();
+        let mut alerts: Vec<WritebackAlert> = Vec::new();
+        let mut alert = |path: &Path, targets: &[String], marker: &str, digest: Option<String>| {
+            let marker = redact(marker);
+            let same =
+                |a: &WritebackAlert| a.batch_id == batch_id && a.path == path && a.marker == marker;
+            if alerts.iter().any(same) {
+                return;
+            }
+            let known = state.writeback_alerts.iter().find(|a| same(a)).cloned();
+            alerts.push(known.unwrap_or_else(|| WritebackAlert {
+                batch_id: batch_id.clone(),
+                path: path.to_path_buf(),
+                targets: targets.to_vec(),
+                marker,
+                observed_digest: digest,
+                detected_at: self.now,
+            }));
+        };
         let mut checked_skill_parents = BTreeSet::new();
-
         for node in &backup.nodes {
             // Defense in depth: never read auto-memory paths.
             if node.path.components().any(|c| {
@@ -1588,50 +1132,25 @@ impl Takeover<'_> {
             match &current {
                 Some(NodeState::File { content, .. }) => {
                     if let Ok(text) = std::str::from_utf8(content) {
-                        let markers = legacy::scan_legacy_markers(text);
-                        for marker in markers {
-                            new_alerts.push(WritebackAlert {
-                                batch_id: batch_id.clone(),
-                                path: node.path.clone(),
-                                targets: node.targets.clone(),
-                                marker,
-                                observed_digest: observed_digest.clone(),
-                                detected_at: self.now,
-                            });
+                        for marker in legacy::scan_legacy_markers(text) {
+                            alert(&node.path, &node.targets, &marker, observed_digest.clone());
                         }
                     }
                 }
                 Some(NodeState::Symlink { target }) => {
                     if let Some(orig) = backup.original_links.get(&node.path) {
                         if target == orig && observed_digest != node.after_sha256 {
-                            new_alerts.push(WritebackAlert {
-                                batch_id: batch_id.clone(),
-                                path: node.path.clone(),
-                                targets: node.targets.clone(),
-                                marker: format!(
-                                    "legacy-symlink-restored:{}",
-                                    redact(&orig.display().to_string())
-                                ),
-                                observed_digest: observed_digest.clone(),
-                                detected_at: self.now,
-                            });
+                            let marker = format!("legacy-symlink-restored:{}", orig.display());
+                            alert(&node.path, &node.targets, &marker, observed_digest);
                         }
                     }
                     if let Some(parent) = node.path.parent() {
                         if checked_skill_parents.insert(parent.to_path_buf()) {
                             for m in MY_HUB_SKILL_MARKERS {
                                 let marker_path = parent.join(m);
-                                if let Ok(Some(m_node)) =
-                                    verify::read_node(self.guard, &marker_path)
+                                if let Ok(Some(found)) = verify::read_node(self.guard, &marker_path)
                                 {
-                                    new_alerts.push(WritebackAlert {
-                                        batch_id: batch_id.clone(),
-                                        path: marker_path,
-                                        targets: node.targets.clone(),
-                                        marker: m.into(),
-                                        observed_digest: Some(m_node.sha256()),
-                                        detected_at: self.now,
-                                    });
+                                    alert(&marker_path, &node.targets, m, Some(found.sha256()));
                                 }
                             }
                         }
@@ -1640,28 +1159,7 @@ impl Takeover<'_> {
                 _ => {}
             }
         }
-
-        if !new_alerts.is_empty() {
-            for alert in &new_alerts {
-                for tid in &alert.targets {
-                    state.paused_targets.insert(tid.clone());
-                }
-            }
-            state.writeback_alerts.extend(new_alerts.clone());
-            store::save_state(lock, &state)?;
-            let paused_list: Vec<String> = state.paused_targets.iter().cloned().collect();
-            let mut sync_status = Status::load(self.paths)?;
-            sync_status.paused = Some(format!(
-                "检测到旧工具标记写回，已报警并暂停相关落点：{}",
-                paused_list.join(", ")
-            ));
-            sync_status.save(lock)?;
-        }
-
-        Ok(WritebackReport {
-            alerts: new_alerts,
-            paused_targets: state.paused_targets.into_iter().collect(),
-        })
+        Ok(alerts)
     }
 }
 
