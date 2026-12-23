@@ -2,8 +2,8 @@
 //! files behind `sync.held`'s `changes` and `conflicts`, and behind the summary of an
 //! acceptance.
 //!
-//! Nothing here quotes an encrypted entry. An entry that is encrypted in any version involved,
-//! or in `main` now, gives file names only: its older plain text is just as private.
+//! Nothing here quotes an encrypted entry. An entry that is encrypted in any version this
+//! machine has gives file names only: its older plain text is just as private.
 use super::file_view::{self, compared, readable, FileView, Unavailable, TEXT_LIMIT};
 use crate::{
     v2::{
@@ -13,6 +13,7 @@ use crate::{
         effective::{self, status::SourceStop, Held, Item, Ledger, Record},
         effects::{self as fx, EntryKey, Slot},
         git::publish::{logical_entry, Staging},
+        secrets::sealed::Confidential,
         sync::readers::code_path,
     },
     Result,
@@ -87,11 +88,6 @@ pub(super) struct Conflict {
     remote: Side,
 }
 
-/// Whole-file ciphertext of an entry (`notes/<id>`, `skills/<id>`) in a tree.
-fn sealed(tree: &Tree, entry: &str) -> bool {
-    tree.contains_key(&format!("{entry}.md.age")) || tree.contains_key(&format!("{entry}.tar.age"))
-}
-
 /// Files of one logical entry, without its deletion marker.
 fn files_of<'t>(
     tree: &'t Tree,
@@ -105,6 +101,7 @@ fn files_of<'t>(
 pub(super) struct History<'a> {
     staging: &'a Staging,
     differ: Differ,
+    confidential: Confidential,
     main: String,
     trees: BTreeMap<String, Tree>,
     /// Blob of every version of every connection file, by path and entry digest.
@@ -116,7 +113,9 @@ impl<'a> History<'a> {
     pub fn new(staging: &'a Staging, home: &Path) -> Result<Self> {
         Ok(Self {
             staging,
-            differ: Differ::new(home),
+            // Library files are judged entry by entry here, before any text reaches it.
+            differ: Differ::new(home, Confidential::default()),
+            confidential: Confidential::load(staging),
             main: staging
                 .head()?
                 .ok_or_else(|| Code::NotFound.err("no library commit"))?,
@@ -236,11 +235,7 @@ impl<'a> History<'a> {
             from.insert(path.clone(), id.clone());
         }
         let (from, to) = (&from, tree(&m.to));
-        let hidden = |entry: &str| {
-            [from, to, tree(&Some(main.clone()))]
-                .iter()
-                .any(|t| sealed(t, entry))
-        };
+        let hidden = |entry: &str| self.confidential.covers(entry);
         // `among` decides per path whether its text stays hidden; `None` leaves the path out.
         let differing = |among: &dyn Fn(&str) -> Option<bool>| -> Vec<Differs> {
             let paths: BTreeSet<&String> = from.keys().chain(to.keys()).collect();
@@ -322,9 +317,7 @@ impl<'a> History<'a> {
         for entry in &stop.conflicts {
             rows.push((
                 entry,
-                [ours, theirs, &self.trees[&main]]
-                    .iter()
-                    .any(|t| sealed(t, entry)),
+                self.confidential.covers(entry),
                 [(ours, theirs), (theirs, ours)].map(|(tree, other)| {
                     (
                         files_of(tree, entry).next().is_none(),

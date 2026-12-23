@@ -256,6 +256,22 @@ impl Writer {
         .ok_or_else(changed)?;
         let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
         let tmp = name(OsStr::new(temp))?;
+        if let (Some(NodeState::DirMode { .. }), Some(NodeState::DirMode { mode })) =
+            (before, after)
+        {
+            // The directory stays with everything in it; only its permissions change.
+            if !same(&read_at(&dir, &leaf)?, before) {
+                return Err(changed());
+            }
+            let node = open_at(&dir, &leaf, libc::O_DIRECTORY)?;
+            node.set_permissions(fs::Permissions::from_mode(*mode))?;
+            self.checkpoint(phase, "chmod")?;
+            node.sync_all()?;
+            if !same(&read(path)?, after) {
+                return Err(changed());
+            }
+            return self.checkpoint(phase, "readback");
+        }
         let staged = match after {
             Some(NodeState::File { content, mode }) => {
                 let mut file = open_at(&dir, &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;

@@ -38,8 +38,8 @@ pub use expand::{
 };
 pub use local::{select_in_local, Selection};
 pub use switch::{
-    can_release, preview_switch, retire, select, Fate, Kept, Paused, Retire, SwitchPreview,
-    TargetRef,
+    can_release, preview_switch, preview_switch_with, readers, retire, retiring, select, Fate,
+    Kept, Paused, Retire, SwitchPreview, TargetRef,
 };
 
 /// The one binding of a generated layout.

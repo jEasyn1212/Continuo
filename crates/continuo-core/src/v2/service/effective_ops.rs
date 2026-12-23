@@ -29,7 +29,7 @@ use crate::{
         effects::{AutoApply, EntryKey, Slot},
         git::publish::Staging,
         layout::single::Selection,
-        sync::{self, Engine, Hooks},
+        sync::{self, Absent, Engine, Hooks},
         writer::{SwitchReceipt, Writer},
     },
     Result,
@@ -47,6 +47,10 @@ struct ServiceHooks<'a> {
     state: &'a RepoState,
     selection: Option<Selection>,
     local: Option<String>,
+    /// Per commit already resolved, the landings an encrypted entry stopped and why.
+    unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Per commit already resolved, the landings its layout has that are not rendered here.
+    absent: RefCell<BTreeMap<String, Absent>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -64,13 +68,50 @@ impl Hooks for ServiceHooks<'_> {
             // No layout selected yet: nothing lands on this machine.
             None => Vec::new(),
             Some(selection) => {
-                targets::landings_at(self.env, self.lock, self.state, selection, commit)?
+                let landed =
+                    targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+                self.unopened.borrow_mut().insert(
+                    commit.to_owned(),
+                    landed
+                        .unopened
+                        .into_iter()
+                        .map(|u| (u.target.id, u.error.message))
+                        .collect(),
+                );
+                self.absent
+                    .borrow_mut()
+                    .insert(commit.to_owned(), landed.absent);
+                landed.ready
             }
         };
         if let Some(known) = known {
             known.borrow_mut().insert(commit.to_owned(), pairs.clone());
         }
         Ok(pairs)
+    }
+
+    fn unopened(&self, commit: &str) -> Result<BTreeMap<String, String>> {
+        if !self.unopened.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .unopened
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn absent(&self, commit: &str) -> Result<Absent> {
+        if !self.absent.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .absent
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
@@ -124,6 +165,8 @@ fn engine<T>(
         state: &active.state,
         selection,
         local,
+        unopened: RefCell::default(),
+        absent: RefCell::default(),
         resolved,
     };
     let engine = Engine {
@@ -161,6 +204,12 @@ pub(super) fn round(
     fetched_at: Option<u64>,
 ) -> Result<Value> {
     let report = with_engine(env, lock, |e| e.round(commit, fetched_at))?;
+    Ok(serde_json::to_value(report)?)
+}
+
+/// The same round when only the layout of this machine changed ([`Engine::list`]).
+pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Value> {
+    let report = with_engine(env, lock, |e| e.list(commit))?;
     Ok(serde_json::to_value(report)?)
 }
 

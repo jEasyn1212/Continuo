@@ -7,8 +7,15 @@
 use crate::{
     format_v1::{self, Set, SkillMetadata, SnapshotFile, SnapshotVerifier},
     v2::contract::{
-        is_id, redact, Code, EntryKind, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange,
-        SkillFile,
+        is_id, redact, sha256_hex, Code, EntryKind, RepoBlob, RepoChangeset, RepoEntry,
+        RepoFileChange, SkillFile, SkillInstall,
+    },
+    v2::{
+        effective::held,
+        secrets::{
+            encrypt::Skill,
+            sealed::{self, Clear, Opener},
+        },
     },
     Result,
 };
@@ -17,6 +24,7 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// An opened format-1 library. Private fields are A1's to change.
@@ -311,6 +319,8 @@ pub struct Reviewed<'a> {
     entries: &'a BTreeMap<String, RepoEntry>,
     vendor: BTreeMap<String, SnapshotFile>,
     pub(crate) copies: BTreeMap<String, PathBuf>,
+    /// Set only where the text is rendered on this machine (`Reviewed::opened`).
+    opener: Option<Arc<Opener>>,
 }
 
 impl Library {
@@ -331,6 +341,7 @@ impl Library {
             entries,
             vendor: BTreeMap::new(),
             copies: BTreeMap::new(),
+            opener: None,
         };
         reviewed.recheck()?;
         self.check_identity()?;
@@ -408,11 +419,124 @@ impl Reviewed<'_> {
         format_v1::parse(path, &self.text(path)?)
     }
 
+    /// Read encrypted entries too, opened in memory with this device's key: for composing what
+    /// is written on this machine. Without it an encrypted entry is refused, so an operation
+    /// that returns library text never holds it.
+    pub(crate) fn opened(mut self, opener: Arc<Opener>) -> Self {
+        self.opener = Some(opener);
+        self
+    }
+
+    /// The approved ciphertext at `path`, opened. `None` when the library has no such file.
+    fn open(&self, path: &str) -> Result<Option<Arc<Clear>>> {
+        if !self.contains(path) {
+            return Ok(None);
+        }
+        let opener = self
+            .opener
+            .as_ref()
+            .ok_or_else(|| Code::Blocked.err("an encrypted entry is not shown"))?;
+        let tree = |p: &str| {
+            self.contains(p)
+                .then(|| self.read(p).map(|blob| blob.content))
+                .transpose()
+        };
+        opener
+            .open(path, &self.read(path)?.content, &tree)
+            .map(Some)
+    }
+
+    /// Files of the encrypted skill that owns `root` (`skills/<id>` or a variant below it), and
+    /// the prefix of `root` inside the package.
+    fn sealed_package(&self, root: &str) -> Result<Option<(String, Arc<Clear>, String)>> {
+        let Some(rest) = root.strip_prefix("skills/") else {
+            return Ok(None);
+        };
+        let (id, variant) = rest.split_once('/').unwrap_or((rest, ""));
+        let path = format!("skills/{id}.tar.age");
+        let prefix = if variant.is_empty() {
+            String::new()
+        } else {
+            format!("{variant}/")
+        };
+        Ok(self.open(&path)?.map(|clear| (path, clear, prefix)))
+    }
+
+    /// Version of a skill as composed. For an encrypted one it is the digest its files would
+    /// have in plain text, so encrypting them again for a new recipient list changes nothing.
+    pub(crate) fn version(&self, id: &str) -> Result<String> {
+        let Some((path, clear, _)) = self.sealed_package(&format!("skills/{id}"))? else {
+            return self.previous(EntryKind::Skill, id);
+        };
+        let files = package_files(&path, &clear)?;
+        let mut paths: Vec<(String, bool, String)> = files
+            .iter()
+            .map(|(name, blob)| {
+                (
+                    format!("skills/{id}/{name}"),
+                    blob.executable,
+                    sha256_hex(&blob.content),
+                )
+            })
+            .collect();
+        let metadata = format!("skills.d/{id}.toml");
+        if let Some(entry) = self.entries.get(&metadata) {
+            paths.push((metadata, entry.executable, entry.sha256.clone()));
+        }
+        Ok(logical_digest(
+            paths
+                .iter()
+                .map(|(path, exec, sha)| Ok((path.as_str(), (*exec, decode_digest(sha)?))))
+                .collect::<Result<_>>()?,
+        ))
+    }
+
+    /// Where agents read an on-demand note: the worktree, or this machine's private copy of an
+    /// encrypted one.
+    pub(crate) fn note_source(&self, id: &str, sha256: &str) -> Result<PathBuf> {
+        match &self.opener {
+            Some(opener) if self.contains(&format!("notes/{id}.md.age")) => {
+                held::note_path(opener.env().paths(), id, sha256)
+            }
+            _ => Ok(self.library.root.join(format!("notes/{id}.md"))),
+        }
+    }
+
+    /// Where a skill is installed from. A verified vendor copy and an encrypted skill's private
+    /// copy (0700) are only ever copied, never linked to.
+    pub(crate) fn skill_source(
+        &self,
+        id: &str,
+        root: &str,
+        files: &[SkillFile],
+        requested: SkillInstall,
+    ) -> Result<(PathBuf, SkillInstall)> {
+        if let Some(copy) = self.vendor_copy(root) {
+            return Ok((copy.to_owned(), SkillInstall::Copy));
+        }
+        match &self.opener {
+            Some(opener) if self.contains(&format!("skills/{id}.tar.age")) => Ok((
+                held::skill_dir(opener.env().paths(), id, files)?,
+                SkillInstall::Copy,
+            )),
+            _ => Ok((self.library.root.join(root), requested)),
+        }
+    }
+
     pub fn note(&self, id: &str) -> Result<(format_v1::Note, String, String)> {
         check_id(id)?;
         let path = format!("notes/{id}.md");
-        if self.contains(&format!("{path}.age")) {
-            return Err(Code::Blocked.err("encrypted note requires an approved decrypted copy"));
+        let sealed = format!("{path}.age");
+        if let Some(clear) = self.open(&sealed)? {
+            let Clear::Note(text) = &*clear else {
+                return Err(sealed::malformed(&sealed));
+            };
+            if redact::suspect(text.as_bytes()).is_some() {
+                return Err(sealed::credential(&sealed));
+            }
+            let (meta, body) =
+                format_v1::split_note(&path, id, text).map_err(|_| sealed::malformed(&sealed))?;
+            return Ok((meta, body.to_owned(), sha256_hex(text.as_bytes())));
         }
         let text = self.text(&path)?;
         let (meta, body) = format_v1::split_note(&path, id, &text)?;
@@ -579,6 +703,22 @@ impl Reviewed<'_> {
     pub fn skill_files(&self, root: &str) -> Result<Vec<SkillFile>> {
         let prefix = format!("{root}/");
         let mut files = Vec::new();
+        if let Some((path, clear, prefix)) = self.sealed_package(root)? {
+            for (name, blob) in package_files(&path, &clear)? {
+                if let Some(relative) = name.strip_prefix(&prefix) {
+                    files.push(SkillFile {
+                        path: relative.into(),
+                        sha256: sha256_hex(&blob.content),
+                        len: blob.content.len() as u64,
+                        executable: blob.executable,
+                    });
+                }
+            }
+            if !files.iter().any(|f| f.path == "SKILL.md") {
+                return Err(sealed::malformed(&path));
+            }
+            return Ok(files);
+        }
         if let Some(copy) = self.vendor_copy(root) {
             let expected = self.vendor_files(root);
             crate::v2::vendor::verify_copy(copy, &expected)?;
@@ -631,38 +771,59 @@ impl Reviewed<'_> {
         if let Some(copy) = self.vendor_copy(root) {
             return crate::v2::vendor::copy_name(copy);
         }
+        if let Some((path, clear, prefix)) = self.sealed_package(root)? {
+            let text = package_files(&path, &clear)?
+                .get(&format!("{prefix}SKILL.md"))
+                .and_then(|blob| std::str::from_utf8(&blob.content).ok())
+                .ok_or_else(|| sealed::malformed(&path))?;
+            if redact::suspect(text.as_bytes()).is_some() {
+                return Err(sealed::credential(&path));
+            }
+            return Ok(header(text).map_err(|_| sealed::malformed(&path))?.0);
+        }
         Ok(self.skill_header(root)?.0)
     }
 
-    /// `name` and `description` of a package's `SKILL.md`; both are required.
+    /// `name` and `description` of a plain package's `SKILL.md`; both are required.
     pub fn skill_header(&self, root: &str) -> Result<(String, String)> {
-        let text = self.text(&format!("{root}/SKILL.md"))?;
-        let mut lines = text.lines();
-        let malformed = || Code::InvalidFormat.err("invalid SKILL.md frontmatter");
-        if lines.next() != Some("---") {
-            return Err(malformed());
-        }
-        let mut header = String::new();
-        for line in lines {
-            if line == "---" {
-                let fields: serde_yaml::Mapping =
-                    serde_yaml::from_str(&header).map_err(|_| malformed())?;
-                let field = |key: &str| {
-                    fields
-                        .get(key)
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(malformed)
-                };
-                let description = field("description")?;
-                return Ok((field("name")?, description));
-            }
-            header.push_str(line);
-            header.push('\n');
-        }
-        Err(malformed())
+        header(&self.text(&format!("{root}/SKILL.md"))?)
     }
+}
+
+fn package_files<'a>(path: &str, clear: &'a Clear) -> Result<&'a Skill> {
+    match clear {
+        Clear::Skill(files) => Ok(files),
+        Clear::Note(_) => Err(sealed::malformed(path)),
+    }
+}
+
+/// `name` and `description` in the frontmatter of a `SKILL.md`.
+fn header(text: &str) -> Result<(String, String)> {
+    let mut lines = text.lines();
+    let malformed = || Code::InvalidFormat.err("invalid SKILL.md frontmatter");
+    if lines.next() != Some("---") {
+        return Err(malformed());
+    }
+    let mut header = String::new();
+    for line in lines {
+        if line == "---" {
+            let fields: serde_yaml::Mapping =
+                serde_yaml::from_str(&header).map_err(|_| malformed())?;
+            let field = |key: &str| {
+                fields
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(malformed)
+            };
+            let description = field("description")?;
+            return Ok((field("name")?, description));
+        }
+        header.push_str(line);
+        header.push('\n');
+    }
+    Err(malformed())
 }
 
 fn decode_digest(hex: &str) -> Result<[u8; 32]> {

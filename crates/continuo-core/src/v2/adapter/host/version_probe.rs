@@ -236,6 +236,19 @@ mod tests {
         time::Instant,
     };
 
+    /// A launcher written a moment ago can be busy on Linux: another test's child process still
+    /// holds the descriptor it was written through until it execs. Ask again, for a while.
+    fn settled(probe: impl Fn() -> Option<String>) -> Option<String> {
+        let start = Instant::now();
+        loop {
+            let found = probe();
+            if found.is_some() || start.elapsed() > Duration::from_secs(10) {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn launcher_must_be_local_and_private_and_finish_before_timeout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -252,7 +265,7 @@ mod tests {
         fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(probe().is_none());
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(probe().as_deref(), Some("0.22.5"));
+        assert_eq!(settled(probe).as_deref(), Some("0.22.5"));
         fs::write(&program, "#!/bin/sh\necho 'v0.22.5'\nexit 2\n").unwrap();
         assert!(probe().is_none());
         fs::write(&program, "#!/bin/sh\nsleep 15\n").unwrap();
@@ -284,7 +297,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(codex(&guard).as_deref(), Some("0.177.4"));
+        assert_eq!(settled(|| codex(&guard)).as_deref(), Some("0.177.4"));
         fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).unwrap();
         assert_eq!(codex(&guard), None);
         fs::write(&program, "#!/bin/sh\nsleep 15\n").unwrap();

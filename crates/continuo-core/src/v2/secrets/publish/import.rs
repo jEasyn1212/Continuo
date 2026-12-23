@@ -15,6 +15,29 @@ impl Vault<'_> {
         ))
     }
 
+    /// The same reviewed change set as a local commit only, for a library that has no remote
+    /// yet or was never pushed. Nothing in it may need encryption. The first push still reviews
+    /// the destination and scans the whole history, like any other local commit.
+    pub(crate) fn store_import(
+        &self,
+        lock: &TxLock,
+        change: &RepoChangeset,
+        inputs: &PrivateInputs,
+    ) -> Result<String> {
+        if !inputs.is_empty()
+            || change
+                .paths()
+                .any(|p| p.starts_with("secrets/") || p.ends_with(".age"))
+        {
+            return Err(invalid());
+        }
+        self.current(lock)?;
+        if self.state.pending.is_some() || self.state.hold.is_some() {
+            return Err(blocked());
+        }
+        self.s.commit(lock, change)
+    }
+
     pub(crate) fn publish_import(
         &mut self,
         lock: &TxLock,

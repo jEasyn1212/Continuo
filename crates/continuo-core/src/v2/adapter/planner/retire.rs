@@ -1,0 +1,355 @@
+//! What a target no longer renders leaves this machine in the same write (core-model 5.3,
+//! `docs/sync.md` 删除).
+//!
+//! Adapters only say what they want; that something is missing from a plan is never a request
+//! to delete it. The host decides, from three facts:
+//! * the writer recorded the region for that target (anything else is not Continuo's);
+//! * every landing that may read it was rendered, and none of them renders it any more. A
+//!   landing that cannot be rendered now keeps what it was recorded as reading;
+//! * the bytes still are what was recorded. A region edited by hand stays for the person.
+//!
+//! The callers add when a region may go at all: with an entry that moves (a round, a
+//! decision), or with a plan the person confirms (`local.apply`).
+use super::{super::host::MaterializeView, PhysicalPaths};
+use crate::{
+    v2::{
+        adapter::transforms::{self, marked, swap},
+        contract::{
+            view, Changeset, FieldRule, FileChange, FileOp, Fragment, NodeState, Ownership,
+            PathScope, Plan, Receipt, ResolvedSkill, SkillInstall,
+        },
+        secrets::sealed,
+    },
+    Result,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+/// A managed region: a native path and, inside a shared file, its locator.
+pub type Region = (PathBuf, Option<String>);
+
+fn physical(path: &Path) -> PathBuf {
+    PhysicalPaths::from_fs()
+        .resolve(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Every region one landing's plan writes, by physical path.
+#[derive(Debug, Default)]
+pub struct Rendered {
+    regions: BTreeMap<PathBuf, BTreeSet<Option<String>>>,
+    links: BTreeSet<PathBuf>,
+}
+
+impl Rendered {
+    /// `skills` are the target's own, before anything left files out of them: a copied package
+    /// renders all of its files.
+    pub fn new(plan: &Plan, skills: &[ResolvedSkill]) -> Result<Self> {
+        let paths = PhysicalPaths::from_fs();
+        let mut out = Self::default();
+        for planned in &plan.ops {
+            // Asking for a region to be gone is not using it.
+            if matches!(
+                planned.op,
+                FileOp::Remove { .. }
+                    | FileOp::MarkedBlock { body: None, .. }
+                    | FileOp::StructKey { value: None, .. }
+            ) {
+                continue;
+            }
+            let path = paths.resolve(planned.op.path())?;
+            match &planned.op {
+                FileOp::Symlink { .. } => {
+                    out.links.insert(path.clone());
+                }
+                FileOp::Dir { .. } => {
+                    let files = super::find_copy_skill(&planned.sources, skills)
+                        .filter(|s| s.install == SkillInstall::Copy)
+                        .map(|s| s.files.as_slice())
+                        .unwrap_or_default();
+                    for file in files {
+                        let file = Path::new(&file.path);
+                        for part in file.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+                            out.regions.entry(path.join(part)).or_default().insert(None);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            out.regions
+                .entry(path)
+                .or_default()
+                .insert(planned.op.locator());
+        }
+        Ok(out)
+    }
+
+    /// Whether the plan writes this region, or another form of the node it is in: a whole file
+    /// where a region was, a region where a whole file was, a link above it.
+    fn has(&self, path: &Path, locator: &Option<String>) -> bool {
+        self.regions
+            .get(path)
+            .is_some_and(|at| at.contains(locator) || at.contains(&None) || locator.is_none())
+            || path.ancestors().skip(1).any(|p| self.links.contains(p))
+    }
+}
+
+/// Who still uses a region, across the landings of this machine.
+#[derive(Debug, Default)]
+pub struct Users {
+    rendered: BTreeMap<String, Rendered>,
+    /// Landings that cannot be rendered now (adapter missing or version unknown).
+    unknown: BTreeSet<String>,
+    /// Every target the writer ever recorded as reading a region.
+    readers: BTreeMap<Region, BTreeSet<String>>,
+}
+
+impl Users {
+    pub fn new(receipts: &[Receipt]) -> Self {
+        let mut readers: BTreeMap<Region, BTreeSet<String>> = BTreeMap::new();
+        for entry in receipts.iter().flat_map(|r| &r.entries) {
+            for f in &entry.fragments {
+                readers
+                    .entry((entry.path.clone(), f.locator.clone()))
+                    .or_default()
+                    .extend(f.readers.iter().cloned());
+            }
+        }
+        Self {
+            readers,
+            ..Self::default()
+        }
+    }
+
+    /// `plan` is `None` when the landing could not be rendered at all.
+    pub fn add(&mut self, target: &str, plan: Option<&Plan>, skills: &[ResolvedSkill]) {
+        let rendered = plan
+            .filter(|p| !p.blocked())
+            .and_then(|p| Rendered::new(p, skills).ok());
+        match rendered {
+            Some(rendered) => {
+                self.rendered.insert(target.to_owned(), rendered);
+            }
+            None => {
+                self.unknown.insert(target.to_owned());
+            }
+        }
+    }
+
+    /// `target` was rendered, and its plan does not write this region.
+    pub fn dropped(&self, target: &str, path: &Path, locator: &Option<String>) -> bool {
+        let path = physical(path);
+        self.rendered
+            .get(target)
+            .is_some_and(|r| !r.has(&path, locator))
+    }
+
+    /// `target` was rendered, and its plan writes this region.
+    pub fn renders(&self, target: &str, path: &Path, locator: &Option<String>) -> bool {
+        let path = physical(path);
+        self.rendered
+            .get(target)
+            .is_some_and(|r| r.has(&path, locator))
+    }
+
+    /// `target` is a landing of this machine.
+    fn lands(&self, target: &str) -> bool {
+        self.rendered.contains_key(target) || self.unknown.contains(target)
+    }
+
+    /// Landings that render this region now, or that may.
+    pub fn of(&self, path: &Path, locator: &Option<String>) -> BTreeSet<String> {
+        let real = physical(path);
+        let recorded = self.readers.get(&(path.to_path_buf(), locator.clone()));
+        let rendered = self
+            .rendered
+            .iter()
+            .filter(|(_, r)| r.has(&real, locator))
+            .map(|(id, _)| id);
+        let unknown = self
+            .unknown
+            .iter()
+            .filter(|id| recorded.is_some_and(|r| r.contains(*id)));
+        rendered.chain(unknown).cloned().collect()
+    }
+}
+
+/// What [`retire`] did, for the preview.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Retired {
+    /// Regions that go away with this change set.
+    pub removed: Vec<Region>,
+    /// No longer rendered, but not what Continuo wrote: left as they are, still recorded.
+    pub edited: Vec<Region>,
+    /// Folders left behind because they hold files Continuo did not write.
+    pub kept: Vec<PathBuf>,
+}
+
+/// The operation that takes a region away; `None` when its file format is not declared.
+pub fn removal(path: &Path, locator: Option<&str>, fields: &[FieldRule]) -> Option<FileOp> {
+    let path = path.to_path_buf();
+    Some(match locator {
+        None => FileOp::Remove { path },
+        Some(at) if at.starts_with('/') => FileOp::StructKey {
+            format: fields
+                .iter()
+                .find(|r| physical(&r.path) == physical(&path))?
+                .format,
+            path,
+            pointer: at.to_owned(),
+            value: None,
+        },
+        Some(start) => FileOp::MarkedBlock {
+            path,
+            start: start.to_owned(),
+            end: marked::END.to_owned(),
+            body: None,
+        },
+    })
+}
+
+/// Take what nobody renders any more out of `changes`. `leaves` says whether a recorded reader
+/// gives a region up now; the region goes when no landing stays on it or uses it, and
+/// otherwise only loses the readers that leave. Regions of a rewritten file that this change
+/// set does not mention keep their ownership record.
+pub fn retire<'a>(
+    changes: &mut Changeset,
+    owned: &Ownership,
+    users: &Users,
+    view: impl Into<MaterializeView<'a>>,
+    write: &[PathScope],
+    fields: &[FieldRule],
+    leaves: impl Fn(&str, &Path, &Fragment) -> bool,
+) -> Result<Retired> {
+    let view = view.into();
+    let mut out = Retired::default();
+    let mut dirs: Vec<(PathBuf, Fragment)> = Vec::new();
+    let gone = |f: &Fragment| Fragment {
+        locator: f.locator.clone(),
+        sources: Vec::new(),
+        readers: f.readers.clone(),
+        sha256: None,
+    };
+    for (path, recorded) in owned {
+        let at = changes.changes.iter().position(|c| &c.path == path);
+        if at.is_some_and(|i| {
+            let now = &changes.changes[i].fragments;
+            now.iter().any(|f| f.locator.is_none())
+        }) {
+            continue;
+        }
+        let mut change = match at {
+            Some(i) => changes.changes[i].clone(),
+            None => FileChange {
+                path: path.clone(),
+                before: None,
+                after: None,
+                fragments: Vec::new(),
+            },
+        };
+        let mut read = at.is_some();
+        let mut touched = false;
+        for f in recorded.iter().filter(|f| f.sha256.is_some()) {
+            if change.fragments.iter().any(|c| c.locator == f.locator) {
+                continue;
+            }
+            let (leaving, staying): (Vec<_>, Vec<_>) =
+                f.readers.iter().cloned().partition(|r| leaves(r, path, f));
+            if leaving.is_empty() {
+                change.fragments.push(f.clone());
+                continue;
+            }
+            let mut using = users.of(path, &f.locator);
+            using.extend(staying.into_iter().filter(|r| users.lands(r)));
+            let op =
+                removal(path, f.locator.as_deref(), fields).filter(|_| view::allowed(write, path));
+            let Some(op) = op else {
+                change.fragments.push(f.clone());
+                continue;
+            };
+            if !read {
+                change.before = view.current(&op)?;
+                change.after.clone_from(&change.before);
+                read = true;
+            }
+            if !using.is_empty() {
+                let readers: Vec<String> = using.into_iter().collect();
+                touched |= readers != f.readers;
+                change.fragments.push(Fragment {
+                    readers,
+                    ..f.clone()
+                });
+                continue;
+            }
+            let current = transforms::fragment_sha256(&op, change.before.as_ref())?;
+            // A whole node is checked like one a swap replaces. Only wider permissions on it are
+            // no edit of the person's (`sealed`).
+            let intact = match (&f.locator, &change.before) {
+                (_, None) => true,
+                (None, Some(node)) => {
+                    swap::owns(owned, path, node)
+                        || f.sha256
+                            .as_deref()
+                            .is_some_and(|sha| sealed::widened(node, sha))
+                }
+                (Some(_), Some(_)) => current.is_none() || current == f.sha256,
+            };
+            if !intact {
+                out.edited.push((path.clone(), f.locator.clone()));
+                change.fragments.push(f.clone());
+                continue;
+            }
+            touched = true;
+            if change.before.as_ref().is_some_and(NodeState::is_dir) {
+                dirs.push((path.clone(), gone(f)));
+                continue;
+            }
+            if current.is_some() {
+                change.after = view.apply(&op, change.after.as_ref())?;
+                out.removed.push((path.clone(), f.locator.clone()));
+            }
+            change.fragments.push(gone(f));
+        }
+        // In the order the record has: what stays the same is not a change of ownership.
+        change.fragments.sort_by_key(|f| {
+            recorded
+                .iter()
+                .position(|r| r.locator == f.locator)
+                .unwrap_or(usize::MAX)
+        });
+        match at {
+            Some(i) => changes.changes[i] = change,
+            None if touched && !change.fragments.is_empty() => changes.changes.push(change),
+            None => {}
+        }
+    }
+    // A folder goes only when everything in it goes. Children first.
+    dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, fragment) in dirs {
+        let empties = view.list(&path)?.iter().all(|name| {
+            let child = path.join(name);
+            changes
+                .changes
+                .iter()
+                .any(|c| c.path == child && c.before.is_some() && c.after.is_none())
+        });
+        // With its permissions, so a rollback gives back the same folder.
+        let before = view.node(&path)?;
+        let after = if empties {
+            out.removed.push((path.clone(), None));
+            None
+        } else {
+            out.kept.push(path.clone());
+            before.clone()
+        };
+        changes.changes.push(FileChange {
+            path,
+            before,
+            after,
+            fragments: vec![fragment],
+        });
+    }
+    Ok(out)
+}

@@ -29,7 +29,8 @@ use std::{
 };
 use tempfile::TempDir;
 
-const TURN: Duration = Duration::from_secs(60);
+/// Long enough for every read in line on a busy machine.
+const TURN: Duration = Duration::from_secs(240);
 const SHORT: Duration = Duration::from_millis(50);
 const RULES: &str = "claude-code-instructions";
 
@@ -44,6 +45,8 @@ fn locked_reads() -> Vec<(&'static str, Value)> {
         ),
         ("adapter.list", json!({})),
         ("sync.held", json!({})),
+        // What leaves with the old layout comes from the receipts.
+        ("layout.preview_switch", json!({"layout": "default"})),
         ("local.plan", json!({})),
         ("local.status", json!({})),
         ("local.takeover_preview", json!({})),

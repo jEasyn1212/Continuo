@@ -11,11 +11,14 @@ mod tests;
 use super::{
     adapter::{
         host::{AdapterHost, AdapterStatus, HostView},
+        planner::retire::removal,
         transforms,
     },
     contract::{api::FileSummary, *},
     diff::{Differ, Shown, SourceDiff},
+    effective::held::read_node,
     git::publish::Staging,
+    secrets::sealed::{Confidential, Reach},
     writer::Writer,
 };
 use crate::Result;
@@ -31,6 +34,8 @@ use std::{
 pub enum Status {
     Clean,
     Update,
+    /// The library no longer renders this here: the next confirmed apply takes it away.
+    Remove,
     Edited,
     Conflict,
     /// Both changes produced the same bytes. Only ownership may need updating.
@@ -353,9 +358,7 @@ impl Drift<'_> {
         let fragment = &receipt.entries[0].fragments[0];
         let op = skills::operation(&plan, target, region, self.lock.guard())?;
         let Some(op) = op else {
-            // An absent desired operation is never authority to delete a node.
-            row.status = compare(&row.base, &row.current, &None);
-            return Ok(());
+            return self.compare_retired(plan, &rendered.scope, receipt, snapshot);
         };
         if skills::pending(&op, target, self.lock.guard()) {
             row.status = Status::PendingReview;
@@ -408,12 +411,10 @@ impl Drift<'_> {
         } else {
             skills::copy_change(&plan, fragment, target, &change).map(Candidate::Copy)
         };
+        // An edit that no single source explains is never claimed for one of them; the whole
+        // fragment can still be restored.
         if snapshot.candidate.is_some() {
             row.actions.push(Action::Reclaim);
-        } else if row.current.is_some() && row.candidates.len() > 1 {
-            // The boundaries no longer identify a unique source. Show candidates
-            // only, without offering a destructive action on the combined block.
-            return Ok(());
         }
         // Do not let one reader choose a different desired value for a shared path.
         let agrees = fragment.readers.iter().all(|id| {
@@ -437,6 +438,50 @@ impl Drift<'_> {
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
         snapshot.effects = plan.effects;
+        Ok(())
+    }
+
+    /// A recorded region the target no longer renders. Nothing here deletes it: the next apply
+    /// does, when it still is what Continuo wrote. A region edited by hand waits for the
+    /// person, who removes it (`Restore`: the library has nothing here) or keeps it as their
+    /// own (`Unmanage`).
+    fn compare_retired(
+        &self,
+        mut plan: Plan,
+        scope: &InstanceScope,
+        receipt: &Receipt,
+        snapshot: &mut Snapshot,
+    ) -> Result<()> {
+        let row = &mut snapshot.review;
+        let region = &row.region;
+        if row.current.is_none() || row.current == row.base {
+            row.status = Status::Remove;
+            return Ok(());
+        }
+        row.status = Status::Edited;
+        let fragment = &receipt.entries[0].fragments[0];
+        let op =
+            removal(&region.path, region.locator.as_deref(), &scope.fields).ok_or_else(stale)?;
+        plan.ops = vec![op.into()];
+        let view = HostView::open(&scope.write, &scope.fields)?;
+        let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
+        let mut change = changes.changes.pop().ok_or_else(stale)?;
+        change.fragments[0].readers.clone_from(&fragment.readers);
+        // Another landing that still renders it decides from its own side.
+        let mut others = fragment.readers.iter().filter(|id| *id != &region.target);
+        let alone = others.all(|id| {
+            self.target(id).is_ok_and(|(i, t)| {
+                self.host.render(i, t).is_ok_and(|r| {
+                    !r.plan.blocked()
+                        && skills::operation(&r.plan, t, region, self.lock.guard())
+                            .is_ok_and(|op| op.is_none())
+                })
+            })
+        });
+        if alone {
+            row.actions = vec![Action::Restore, Action::Unmanage];
+            snapshot.change = Some(change);
+        }
         Ok(())
     }
 
@@ -474,29 +519,40 @@ impl Drift<'_> {
                 changed.push(differ.source(&preview.review.candidates, &c.path, &before, after));
             }
         }
+        Ok(Shows {
+            native: differ.files(&native, &owned),
+            source: changed,
+            edit: self.edit(&preview.review, differ)?,
+            preview,
+        })
+    }
+
+    /// What the hand edit of a fragment was, whatever can be done about it.
+    pub fn edit(&self, review: &Review, differ: &Differ) -> Result<Shown> {
+        let region = &review.region;
         let written = match self.latest()?.get(&region.path) {
             Some(receipt) => self.writer.baseline(&receipt.id, &region.path)?,
             None => None,
         };
-        let now = native.changes.first().and_then(|c| c.before.as_ref());
         // Without a stored copy of a file that was written there is nothing to compare with.
-        let edit = if written.is_some() || preview.review.base.is_none() {
-            differ.fragment(
-                &preview.review.candidates,
-                &region.path,
-                region.locator.as_deref(),
-                written.as_ref(),
-                now,
-            )
-        } else {
-            Shown::default()
-        };
-        Ok(Shows {
-            native: differ.files(&native, &owned),
-            source: changed,
-            edit,
-            preview,
-        })
+        if written.is_none() && review.base.is_some() {
+            return Ok(Shown::default());
+        }
+        // Every entry of the fragment: the edit may be attributed to one of them, but the text
+        // around it belongs to the others.
+        let from: Vec<_> = (self.writer.ownership()?.remove(&region.path).into_iter())
+            .flatten()
+            .filter(|f| f.locator == region.locator)
+            .flat_map(|f| f.sources)
+            .collect();
+        self.lock.guard().verify_node(&region.path)?;
+        Ok(differ.fragment(
+            &from,
+            &region.path,
+            region.locator.as_deref(),
+            written.as_ref(),
+            read_node(&region.path)?.as_ref(),
+        ))
     }
 
     fn build(&self, review: &Review, action: Action) -> Result<Prepared> {
@@ -556,10 +612,13 @@ impl Drift<'_> {
             }
         }
         change.fragments = fragments;
-        let native = Changeset {
+        let mut native = Changeset {
             changes: vec![change],
             reverts: None,
         };
+        // A restored file is written like any other apply: private when it holds encrypted text.
+        let tightened =
+            Confidential::load(self.staging).tighten(&mut native, &owned, Reach::Written);
         effects.extend(transforms::derive_effects(&native, &owned));
         effects.extend(transforms::fragment_effects(&native, &owned));
         let mut scope = review.other_targets.clone();
@@ -598,6 +657,7 @@ impl Drift<'_> {
                 review.other_targets.join("、")
             ));
         }
+        summary.extend(tightened);
         Ok(Prepared {
             preview: Preview {
                 review: review.clone(),

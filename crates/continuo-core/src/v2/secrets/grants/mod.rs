@@ -4,7 +4,7 @@ use super::{
     envelope,
     identity::{self, Backend},
     publish::Vault,
-    LIST, MANIFEST,
+    sealed, LIST, MANIFEST,
 };
 use crate::v2::{
     compose, effective,

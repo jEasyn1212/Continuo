@@ -29,6 +29,7 @@ use crate::{
             control::{export_tree, failure, ls_tree, read_blobs, safe_relative, Entry, Git},
             scan,
         },
+        secrets::sealed::{self, Opener},
     },
     Result,
 };
@@ -64,6 +65,8 @@ pub struct Staging {
     host: scan::Host,
     /// Physical check of the staging and state directories for calls without a lock.
     guard: Option<PathGuard>,
+    /// Opens encrypted entries in memory for `clear`; nothing else in here decrypts.
+    opener: Option<std::sync::Arc<Opener>>,
     /// Test synchronization point, called with the staging directory and a step name.
     hook: Option<fn(&Path, &str)>,
     visibility: fn(&str) -> Result<Visibility>,
@@ -211,6 +214,7 @@ impl Staging {
             git,
             host: scan::Host::default(),
             guard: None,
+            opener: None,
             hook: None,
             visibility: github_visibility,
         }
@@ -227,6 +231,12 @@ impl Staging {
     /// (calls with a lock use the lock's guard).
     pub fn with_guard(mut self, guard: PathGuard) -> Self {
         self.guard = Some(guard);
+        self
+    }
+
+    /// Let [`Self::clear`] open encrypted entries with this device's key.
+    pub(crate) fn with_opener(mut self, opener: std::sync::Arc<Opener>) -> Self {
+        self.opener = Some(opener);
         self
     }
 
@@ -689,6 +699,40 @@ impl Staging {
         Ok(read_blobs(&self.git, &self.dir, &[entry.oid.as_str()], MAX_BLOB)?.remove(&entry.oid))
     }
 
+    /// [`Self::show`] for rendering on this machine: when `commit` holds the entry of `path`
+    /// as a whole-file ciphertext, its text opened in memory with this device's key. Never use
+    /// it for anything that is committed, pushed or returned to a caller.
+    pub(crate) fn clear(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        sealed::read(self.opener.as_deref(), path, &|p| self.show(commit, p))
+    }
+
+    /// Ciphertext paths of every note and skill encrypted in any commit this repository has.
+    pub(crate) fn ever_encrypted(&self) -> Result<BTreeSet<String>> {
+        self.require()?;
+        let out = self.run(
+            &[
+                "log",
+                "--all",
+                "--diff-merges=combined",
+                "--format=",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--",
+                ":(glob)notes/*.md.age",
+                ":(glob)skills/*.tar.age",
+            ],
+            None,
+        )?;
+        let out = String::from_utf8(out)
+            .map_err(|_| Code::GitFailed.err("unexpected non-UTF-8 Git output"))?;
+        Ok(out
+            .split(['\0', '\n'])
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Parents of `commit`, in order (empty for a root commit).
     pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
         self.require()?;
@@ -803,6 +847,39 @@ impl Staging {
                 Ok((e.path.clone(), RepoEntry::of(bytes, e.mode == "100755")))
             })
             .collect()
+    }
+
+    /// What directory `dir` held at every commit up to `commit` that changed it, newest first:
+    /// its regular files by their path inside it, as in [`Self::approved_entries`].
+    pub fn past(&self, commit: &str, dir: &str) -> Result<Vec<BTreeMap<String, RepoEntry>>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let log = trim(self.run(
+            &["log", "--full-history", "--format=%H", &commit, "--", dir],
+            None,
+        )?)?;
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let mut past = Vec::new();
+        for commit in log.lines() {
+            let tree = ls_tree(&self.git, &self.dir, commit)?;
+            let files: Vec<_> = tree
+                .iter()
+                .filter(|e| e.regular())
+                .filter_map(|e| Some((e.path.strip_prefix(&prefix)?, e)))
+                .collect();
+            let oids: Vec<&str> = files.iter().map(|(_, e)| e.oid.as_str()).collect();
+            let blobs = read_blobs(&self.git, &self.dir, &oids, MAX_BLOB)?;
+            // A version with a file too large to read cannot be compared.
+            let version: Option<BTreeMap<String, RepoEntry>> = files
+                .into_iter()
+                .map(|(path, e)| {
+                    let bytes = blobs.get(&e.oid)?;
+                    Some((path.to_owned(), RepoEntry::of(bytes, e.mode == "100755")))
+                })
+                .collect();
+            past.extend(version.filter(|v| !v.is_empty() && !past.contains(v)));
+        }
+        Ok(past)
     }
 
     /// Commit checked out in `worktree`, `None` when it is not a worktree of this repository.

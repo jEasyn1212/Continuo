@@ -13,7 +13,7 @@
 use super::{
     adapter_ops, effective_ops,
     file_view::{self, FileView, Unavailable},
-    native_ops,
+    leaving, native_ops,
     repo_ops::{downcast, settled_head, text},
     state::{active, check_commit_identity, trusted_staging, Active, RepoState},
     targets::{self, Resolved},
@@ -28,16 +28,22 @@ use crate::{
             digest_json,
             error::Code,
             redact, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, EntryKind,
-            Layer, RepoChangeset, RepoEntry, ResolvedMcp, ResolvedTarget, SkillInstall, TxLock,
+            FileChange, Layer, RepoChangeset, RepoEntry, ResolvedMcp, ResolvedTarget, SkillInstall,
+            TxLock,
         },
         diff::Differ,
         effective::{self, exec, held, Item, Ledger},
         effects::{self as fx, class_of, AutoApply, Class, EntryKey, Reason, Side, Slot},
         git::publish::Staging,
-        layout::single,
+        layout::single::{self, Expansion, Selection},
         library::{materialize, Edit, Library, Reviewed, Storage},
-        secrets::{grants, publish::Vault},
+        secrets::{
+            grants,
+            publish::Vault,
+            sealed::{self, Confidential, Opener},
+        },
         sync::{item_effects, note_effects},
+        writer::Writer,
     },
     Error, Result,
 };
@@ -46,6 +52,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    sync::Arc,
 };
 
 /// The library at `main`, on its own export.
@@ -58,16 +65,14 @@ pub(super) struct Main<'a> {
     pub view: &'a Reviewed<'a>,
 }
 
-/// `settled` also requires that nothing on this machine is half done, for an edit on top.
-pub(super) fn with_main<T>(
-    ctx: &Ctx,
-    settled: bool,
-    f: impl FnOnce(&Main) -> Result<T>,
-) -> Result<T> {
+/// `edit` opens it for an edit on top: nothing on this machine may be half done, and encrypted
+/// entries are opened in memory, to render what the edit does to each landing. Without it they
+/// stay closed, so a listing never holds their text.
+pub(super) fn with_main<T>(ctx: &Ctx, edit: bool, f: impl FnOnce(&Main) -> Result<T>) -> Result<T> {
     effective_ops::locked(ctx, |lock| {
         let active = active(ctx.env)?;
         let staging = trusted_staging(ctx.env, &active.state);
-        let head = if settled {
+        let head = if edit {
             settled_head(ctx, &active, &staging)?
         } else {
             let head = staging
@@ -79,7 +84,10 @@ pub(super) fn with_main<T>(
         let entries = staging.approved_entries(&head)?;
         let export = staging.export(lock, &head)?;
         let library = Library::open(export.path())?;
-        let view = library.reviewed(&entries)?;
+        let mut view = library.reviewed(&entries)?;
+        if edit {
+            view = view.opened(Arc::new(Opener::new(ctx.env)));
+        }
         f(&Main {
             lock,
             active: &active,
@@ -479,15 +487,26 @@ impl Reached {
     }
 }
 
-type Landings = (Vec<Resolved>, Vec<(String, Error)>);
+#[derive(Default)]
+struct Landings {
+    ready: Vec<Resolved>,
+    failed: Vec<(String, Error)>,
+    /// `None`: this machine follows no layout yet.
+    expansion: Option<Expansion>,
+}
 
 /// Every landing of the layout this machine follows, at one tree.
 fn landings(ctx: &Ctx, active: &Active, view: &Reviewed<'_>) -> Result<Landings> {
     let Some(local) = &active.local else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Landings::default());
     };
     let expansion = single::expand(view, ctx.env.home(), &local.selection, &targets::rules())?;
-    Ok(targets::resolve_all(ctx.env, view, &expansion))
+    let (ready, failed) = targets::resolve_all(ctx.env, view, &expansion);
+    Ok(Landings {
+        ready,
+        failed,
+        expansion: Some(expansion),
+    })
 }
 
 /// Compare the landings of both trees entry by entry, with the effects of each move. An edit
@@ -499,9 +518,9 @@ fn reached(
     read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
 ) -> Result<Vec<Reached>> {
     let broken: Vec<Value> = after
-        .1
+        .failed
         .iter()
-        .filter(|(id, _)| before.0.iter().any(|r| r.target.id == *id))
+        .filter(|(id, _)| before.ready.iter().any(|r| r.target.id == *id))
         .map(|(id, e)| json!({"target": id, "code": e.code, "message": e.message}))
         .collect();
     if !broken.is_empty() {
@@ -510,12 +529,12 @@ fn reached(
             .details(json!({"targets": broken})));
     }
     let mut old: BTreeMap<String, Resolved> = before
-        .0
+        .ready
         .into_iter()
         .map(|r| (r.target.id.clone(), r))
         .collect();
     let mut pairs: Vec<(String, Option<Resolved>, Option<Resolved>)> = after
-        .0
+        .ready
         .into_iter()
         .map(|r| (r.target.id.clone(), old.remove(&r.target.id), Some(r)))
         .collect();
@@ -719,14 +738,15 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             };
         }
         let library = Library::open(export.path())?;
-        let view = library.reviewed(&entries)?;
+        let opener = Arc::new(Opener::new(ctx.env));
+        let view = library.reviewed(&entries)?.opened(opener.clone());
         let old_root = main.view.library().root();
         let mut read = |side: Side, path: &str| {
             let root = match side {
                 Side::Approved => old_root,
                 Side::Desired => export.path(),
             };
-            Ok(fs::read(root.join(path)).ok())
+            sealed::read(Some(&opener), path, &|p| Ok(fs::read(root.join(p)).ok()))
         };
 
         let mut effects = match action {
@@ -738,17 +758,18 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 detail: format!("知识库里不再有{}「{id}」", kind.label()),
             }]),
         };
-        let reached = reached(
-            landings(ctx, main.active, main.view)?,
-            landings(ctx, main.active, &view)?,
-            &mut read,
-        )?;
-        for r in &reached {
+        let mut landed = landings(ctx, main.active, &view)?;
+        let expansion = landed.expansion.take();
+        let mut reached = reached(landings(ctx, main.active, main.view)?, landed, &mut read)?;
+        let confidential = Confidential::load(main.staging);
+        for r in &mut reached {
+            confidential.screen(&mut r.effects);
             effects.extend(Effects(r.effects.0.clone()));
         }
         let effects = effects.dedup();
 
-        let differ = Differ::new(ctx.env.home());
+        // The files of the library this edit writes; it never writes an encrypted entry.
+        let differ = Differ::new(ctx.env.home(), Confidential::default());
         let files: Vec<FileView> = changes
             .changes
             .iter()
@@ -838,6 +859,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     Some(text) => AutoApply::from_local_toml(text)?,
                     None => AutoApply::Text,
                 };
+                let gone = reached
+                    .iter()
+                    .filter(|r| r.after.is_none())
+                    .map(|r| r.id.clone())
+                    .collect();
                 let at = Impact {
                     ctx: Ctx {
                         env: ctx.env,
@@ -845,6 +871,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                         op: ctx.op,
                         lock: Some(main.lock),
                     },
+                    main,
+                    view: &view,
+                    selection: main.active.local.as_ref().map(|l| &l.selection),
+                    expansion: expansion.as_ref(),
+                    gone: &gone,
                     ledger: &ledger,
                     mode,
                     from: export.path(),
@@ -882,6 +913,13 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
 /// itself writes held copies).
 struct Impact<'a> {
     ctx: Ctx<'a>,
+    main: &'a Main<'a>,
+    /// The edited library, and what the layout this machine follows is in it.
+    view: &'a Reviewed<'a>,
+    selection: Option<&'a Selection>,
+    expansion: Option<&'a Expansion>,
+    /// Landings of this machine it no longer has.
+    gone: &'a BTreeSet<String>,
     ledger: &'a Ledger,
     mode: AutoApply,
     /// The export the edited library was resolved on, and the worktree agents read later.
@@ -954,7 +992,7 @@ impl Impact<'_> {
         title: Option<&String>,
         read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
     ) -> Result<Option<Value>> {
-        let also = self.also(r, read)?;
+        let mut also = self.also(r, read)?;
         if !r.touched() && also.is_empty() {
             return Ok(None);
         }
@@ -988,17 +1026,26 @@ impl Impact<'_> {
                 reasons.insert(Reason::Pinned);
             }
         }
-        let (files, error) = match &r.after {
-            None => (Vec::new(), None),
-            Some(after) => match self.files(r, after, &also) {
-                Ok(files) => (files, None),
-                Err(e) => {
-                    if e.code == Code::ExternalChange.as_str() {
-                        reasons.insert(Reason::HandEdit);
-                    }
-                    (Vec::new(), Some(e))
+        let mut effects = Effects(r.effects.0.clone());
+        let files = match &r.after {
+            None => self.leaving(&r.id).map(|files| (files, Effects::none())),
+            Some(after) => self.landed(r, after, &mut also),
+        };
+        let (files, error) = match files {
+            Ok((files, derived)) => {
+                // An entry that waits for another reason is held before anything is rendered.
+                if class_of(&reasons) == Class::Auto {
+                    reasons.extend(derived.0.iter().map(|e| Reason::Effect { kind: e.kind }));
+                    effects.extend(derived);
                 }
-            },
+                (files, None)
+            }
+            Err(e) => {
+                if e.code == Code::ExternalChange.as_str() {
+                    reasons.insert(Reason::HandEdit);
+                }
+                (Vec::new(), Some(e))
+            }
         };
         let budget = |side: &Option<Resolved>| side.as_ref().map(|r| compose::budget(&r.target));
         let any = r.after.as_ref().or(r.before.as_ref()).map(|r| &r.target);
@@ -1010,7 +1057,7 @@ impl Impact<'_> {
             "items": r.moved.iter().map(|k| key(k).to_string()).collect::<Vec<_>>(),
             "class": class_of(&reasons),
             "reasons": reasons,
-            "effects": r.effects,
+            "effects": effects.dedup(),
             "budget": {"before": budget(&r.before), "after": budget(&r.after)},
             "files": files,
         });
@@ -1035,31 +1082,65 @@ impl Impact<'_> {
         Ok(Some(out))
     }
 
+    /// The native files of a landing, and what writing them adds to the effects of the edit. As
+    /// in a round, an entry whose native change turns out to need a decision is left out and
+    /// the rest is rendered again.
+    fn landed(
+        &self,
+        r: &Reached,
+        after: &Resolved,
+        also: &mut BTreeMap<(Slot, String), BTreeSet<Reason>>,
+    ) -> Result<(Vec<FileSummary>, Effects)> {
+        loop {
+            let (files, derived) = self.files(r, after, also)?;
+            let mut effects = Effects::none();
+            let mut held = false;
+            for (key, found) in derived {
+                match also.get_mut(&(key.slot, key.id)) {
+                    Some(reasons) => {
+                        for e in found.0 {
+                            held |= reasons.insert(Reason::Effect { kind: e.kind });
+                        }
+                    }
+                    None => effects.extend(found),
+                }
+            }
+            if !held {
+                return Ok((files, effects));
+            }
+        }
+    }
+
     /// The landing with this edit accepted, what the round applies by itself in it, and
-    /// everything else left as it is live now.
+    /// everything else left as it is live now. A landing this machine has not applied yet, or
+    /// that is bound elsewhere now, is only ever accepted whole, so it is shown whole.
     fn files(
         &self,
         r: &Reached,
         after: &Resolved,
         also: &BTreeMap<(Slot, String), BTreeSet<Reason>>,
-    ) -> Result<Vec<FileSummary>> {
+    ) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
         let paths = self.ctx.env.paths();
         let live = match self.known(r)? {
             true => self
                 .ledger
                 .rendered(paths)?
                 .into_iter()
-                .map(|(_, t)| t)
-                .find(|t| t.id == r.id),
+                .find(|(_, t)| t.id == r.id),
             false => None,
         };
         let target = self.served(&after.target);
-        let mut chosen = live.as_ref().map(effective::items).unwrap_or_default();
+        let mut chosen = live
+            .as_ref()
+            .map(|(_, t)| effective::items(t))
+            .unwrap_or_default();
+        let taken = also
+            .iter()
+            .filter(|(_, reasons)| class_of(*reasons) == Class::Auto)
+            .map(|(key, _)| key);
+        let moving: BTreeSet<_> = r.moved.iter().chain(taken).cloned().collect();
         for (key, mut item) in effective::items(&target) {
-            let taken = also
-                .get(&key)
-                .is_some_and(|reasons| class_of(reasons) == Class::Auto);
-            if !r.moved.contains(&key) && !taken {
+            if live.is_some() && !moving.contains(&key) {
                 continue;
             }
             if let Item::Mcp(m) = &mut item {
@@ -1080,7 +1161,51 @@ impl Impact<'_> {
             instance: after.instance.clone(),
             target,
         };
-        native_ops::impact(&self.ctx, &resolved, &shown, self.ledger)
+        let moving = moving
+            .iter()
+            .map(|(slot, id)| EntryKey::new(&r.id, *slot, id))
+            .collect();
+        native_ops::impact(
+            &self.ctx,
+            &resolved,
+            &shown,
+            &self.copies(&resolved.target)?,
+            self.ledger,
+            self.expansion,
+            live.as_ref(),
+            &moving,
+        )
+    }
+
+    /// What goes with landing `id`, which the edited layout no longer has.
+    fn leaving(&self, id: &str) -> Result<Vec<FileSummary>> {
+        let Some(selection) = self.selection else {
+            return Ok(Vec::new());
+        };
+        let owned = Writer::new(self.ctx.env.paths()).ownership()?;
+        let fates = leaving::fates(&self.ctx, self.view, selection, &owned, self.gone)?;
+        let differ = Differ::new(self.ctx.env.home(), Confidential::load(self.main.staging));
+        let mut files = differ.files(&fates.changes, &owned);
+        // Several may leave at once: each names its own files, and the directories above them.
+        files.retain(|f| {
+            owned.iter().any(|(path, fragments)| {
+                path.starts_with(&f.path)
+                    && fragments.iter().any(|x| x.readers.iter().any(|r| r == id))
+            })
+        });
+        Ok(files)
+    }
+
+    /// Private copies of encrypted packages this machine has not written yet. An edit never
+    /// changes them, so they are what `main` holds.
+    fn copies(&self, target: &ResolvedTarget) -> Result<Vec<FileChange>> {
+        let paths = self.ctx.env.paths();
+        let root = held::root(paths);
+        let mut out = Vec::new();
+        for s in target.skills.iter().filter(|s| s.source.starts_with(&root)) {
+            out.extend(held::skill(paths, self.main.staging, self.main.head, s)?.changes);
+        }
+        Ok(out)
     }
 
     /// Links point at the active worktree; copies are read from the export, where the edited

@@ -6,6 +6,7 @@
 #![cfg(unix)]
 
 mod c5_revert;
+mod c5_skills;
 use continuo_core::{
     format_v1::{Demand, Set},
     v2::{
@@ -116,7 +117,8 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<NodeState>> {
                     }),
                 );
             } else if ft.is_dir() {
-                out.insert(p.clone(), Some(NodeState::Dir));
+                let mode = meta.permissions().mode() & 0o7777;
+                out.insert(p.clone(), Some(NodeState::DirMode { mode }));
                 walk(&p, out);
             } else if ft.is_file() {
                 let mode = meta.permissions().mode() & 0o7777;

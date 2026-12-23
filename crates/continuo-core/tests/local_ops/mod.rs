@@ -920,3 +920,152 @@ fn an_apply_swaps_a_linked_skill_and_a_copy_both_ways() {
     assert_eq!(installed(), copied);
     lab.sentinel_intact();
 }
+
+/// Three standing notes make one block, and the person changed the second in the native file.
+fn three_notes(lab: &Lab) -> (String, String) {
+    lab.imported();
+    let set = fs::read_to_string(lab.library().join("sets/common.toml")).unwrap();
+    let one = "\"claude-code-instructions\"";
+    assert!(set.contains(one), "{set}");
+    let set = set.replace(one, &format!("{one}, \"second\", \"third\""));
+    lab.reviewed_files(&[
+        ("notes/second.md", b"Second line.\n", false),
+        ("notes/third.md", b"Third line.\n", false),
+        ("sets/common.toml", set.as_bytes(), false),
+    ]);
+    applied(lab);
+    let written = lab.claude_md();
+    let edited = written.replace("Second line.", "My line.");
+    assert_ne!(edited, written);
+    fs::write(lab.home.join(".claude/CLAUDE.md"), &edited).unwrap();
+    (written, edited)
+}
+
+/// The parameters of `local.reclaim` and its preview for that block.
+fn block(action: &str, plan: Option<&Value>) -> Value {
+    let mut params =
+        json!({"target": "claude-code", "path": "~/.claude/CLAUDE.md", "action": action});
+    if let Some(plan) = plan {
+        params["plan"] = plan.clone();
+    }
+    params
+}
+
+impl Lab {
+    /// The one managed block of the one target, as `local.status` lists it.
+    fn row(&self) -> Value {
+        let status = self.look("local.status", json!({}));
+        let regions = status["targets"][0]["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 1, "{status}");
+        regions[0].clone()
+    }
+
+    /// The preview without an action: what the person changed, and nothing to run.
+    fn only_the_edit(&self) {
+        let mut params = block("", None);
+        params.as_object_mut().unwrap().remove("action");
+        let preview = self.look("local.reclaim_preview", params.clone());
+        assert_eq!(preview.as_object().unwrap().len(), 1, "{preview}");
+        let edit = diff(&preview["edit"]);
+        assert!(edit.contains("\n-Second line.\n"), "{edit}");
+        assert!(edit.contains("\n+My line.\n"), "{edit}");
+        self.shareable(&preview);
+        self.refuses("local.reclaim", params, "invalid_params");
+    }
+}
+
+/// The library and this machine both changed the block, and nothing says which note the
+/// person's words belong to: they are shown, and the block can be restored, never claimed.
+#[test]
+fn an_edit_among_several_notes_is_shown_and_restored_but_never_claimed() {
+    let lab = Lab::new();
+    let (written, edited) = three_notes(&lab);
+    lab.reviewed_edit("notes/third.md", b"Third line, new.\n");
+    let row = lab.row();
+    assert_eq!(row["status"], "conflict", "{row}");
+    assert_eq!(row["candidates"].as_array().unwrap().len(), 3, "{row}");
+    assert_eq!(row["actions"], json!(["restore", "unmanage"]), "{row}");
+    lab.only_the_edit();
+    for method in ["local.reclaim_preview", "local.reclaim"] {
+        lab.refuses(method, block("reclaim", None), "blocked");
+    }
+
+    let preview = lab.look("local.reclaim_preview", block("restore", None));
+    let native = diff(&preview["native"][0]);
+    for line in ["-My line.", "+Second line.", "+Third line, new."] {
+        assert!(native.contains(&format!("\n{line}\n")), "{line}: {native}");
+    }
+    assert_eq!(preview["source"], json!([]));
+    lab.fail(
+        "local.reclaim",
+        block("restore", None),
+        "needs_local_confirmation",
+    );
+    assert_eq!(lab.claude_md(), edited);
+    let (result, shown) = grades::check("local.reclaim restore text", || {
+        lab.confirmed("local.reclaim", block("restore", Some(&preview["binding"])))
+    });
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(shown[0].binding, preview["binding"].as_str().unwrap());
+    let now = written.replace("Third line.", "Third line, new.");
+    assert_eq!(lab.claude_md(), now);
+    assert_eq!(lab.row()["status"], "clean");
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.ok("sync.held", json!({}))["held"], json!([]));
+    assert_eq!(lab.claude_md(), now);
+}
+
+/// After a sync the library's change waits because of the hand edit, and it cannot be decided
+/// while the edit is there. What comes back is the text this machine approved; the change
+/// follows the ordinary rules afterwards.
+#[test]
+fn a_waiting_entry_gets_its_approved_text_back_before_it_is_decided() {
+    let lab = Lab::new();
+    let (written, edited) = three_notes(&lab);
+    lab.reviewed_files(&[
+        ("notes/second.md", b"Second line, new.\n", false),
+        ("notes/third.md", b"Run !`make check` first.\n", false),
+    ]);
+    lab.ok("sync.run", json!({}));
+    let items = |lab: &Lab| -> Vec<String> {
+        let held = lab.ok("sync.held", json!({}));
+        let held = held["held"].as_array().unwrap().iter();
+        held.map(|h| h["item"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (second, third) = ("claude-code:always:second", "claude-code:always:third");
+    assert_eq!(items(&lab), [second, third]);
+    let accept = json!({"item": third, "decision": "accept"});
+    lab.refuses("sync.decide", accept.clone(), "external_change");
+    assert_eq!(lab.row()["actions"], json!(["restore"]));
+    lab.only_the_edit();
+    for action in ["reclaim", "unmanage"] {
+        let e = lab.refuses("local.reclaim", block(action, None), "blocked");
+        assert_eq!(e.details.unwrap()["items"], json!([second, third]));
+    }
+
+    let preview = lab.look("local.reclaim_preview", block("restore", None));
+    let native = diff(&preview["native"][0]);
+    assert!(native.contains("\n+Second line.\n"), "{native}");
+    assert!(
+        !native.contains("new.") && !native.contains("make"),
+        "{native}"
+    );
+    assert_eq!(lab.claude_md(), edited);
+    let (result, _) = grades::check("local.reclaim restore text", || {
+        lab.confirmed("local.reclaim", block("restore", Some(&preview["binding"])))
+    });
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(lab.claude_md(), written);
+
+    // The plain text arrives by itself, the command still has to be accepted.
+    lab.ok("sync.run", json!({}));
+    let synced = written.replace("Second line.", "Second line, new.");
+    assert_eq!(lab.claude_md(), synced);
+    assert_eq!(items(&lab), [third]);
+    let (result, shown) = lab.confirmed("sync.decide", accept);
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(shown.len(), 1);
+    assert!(lab.claude_md().contains("Run !`make check` first."));
+    assert_eq!(items(&lab), [""; 0]);
+}

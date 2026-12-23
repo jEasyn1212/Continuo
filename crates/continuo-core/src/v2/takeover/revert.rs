@@ -26,6 +26,10 @@ pub(super) struct RevertPlan {
     to: Option<String>,
 }
 
+fn is_dir(node: &Option<NodeState>) -> bool {
+    node.as_ref().is_some_and(NodeState::is_dir)
+}
+
 fn listed(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     paths
         .into_iter()
@@ -91,7 +95,7 @@ impl Takeover<'_> {
         let receipt = self.batch_receipt(backup)?;
         let owned = self.writer.ownership()?;
         let keep: BTreeSet<PathBuf> = keep.iter().cloned().collect();
-        let known: BTreeSet<&Path> = backup.nodes.iter().map(|n| n.path.as_path()).collect();
+        let known = verify::managed(&backup.nodes);
         let mut restored = Vec::new();
         let mut inconsistent = verify::verify_drivers(self.guard, &backup.drivers)?;
         let mut left = keep.clone();
@@ -115,8 +119,44 @@ impl Takeover<'_> {
                 .collect(),
             None => Vec::new(),
         };
+        let managed: BTreeSet<&Path> = known
+            .iter()
+            .copied()
+            .chain(owned.keys().chain(before.keys()).map(PathBuf::as_path))
+            .collect();
+        let as_left = |node: &store::BackedNode, current: &Option<NodeState>| {
+            node_sha256(current) == node.after_sha256
+                || only_ours(&later, &node.path, Some(&node.after_sha256), current)
+        };
+        // A directory of the batch that is somebody else's node now: what was in it has no
+        // place to go back to, and is decided with the directory.
+        let mut closed = BTreeSet::new();
+        for node in backup.nodes.iter().filter(|n| is_dir(&n.before)) {
+            match verify::read_among(self.guard, &managed, &node.path) {
+                Ok(current) if current == node.before || as_left(node, &current) => {}
+                Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
+                _ => {
+                    closed.insert(node.path.as_path());
+                }
+            }
+        }
         for node in &backup.nodes {
-            let current = match verify::read_node(self.guard, &node.path) {
+            let above = |dir: &&Path| node.path != **dir && node.path.starts_with(dir);
+            if let Some(dir) = closed.iter().find(|dir| above(dir)) {
+                if keep.contains(*dir) {
+                    left.insert(node.path.clone());
+                }
+                if let Ok(current) = verify::read_among(self.guard, &managed, &node.path) {
+                    changes.push(FileChange {
+                        path: node.path.clone(),
+                        before: current.clone(),
+                        after: current,
+                        fragments: recorded(&node.path),
+                    });
+                }
+                continue;
+            }
+            let current = match verify::read_among(self.guard, &managed, &node.path) {
                 Ok(current) => current,
                 // A special file, or a link that appeared on the way: not even readable.
                 Err(e) if Code::OutOfScope.is(&e) => {
@@ -130,9 +170,7 @@ impl Takeover<'_> {
                     restored.push(node.path.clone());
                 }
                 current.clone()
-            } else if node_sha256(&current) == node.after_sha256
-                || only_ours(&later, &node.path, Some(&node.after_sha256), &current)
-            {
+            } else if as_left(node, &current) {
                 node.before.clone()
             } else {
                 inconsistent.push(node.path.clone());
@@ -161,7 +199,7 @@ impl Takeover<'_> {
                 let entry = r.entries.iter().find(|e| &e.path == path)?;
                 Some((r, entry))
             });
-            let current = verify::read_node(self.guard, path)?;
+            let current = verify::read_among(self.guard, &managed, path)?;
             if active(&owned, path) == active(before, path) {
                 // A directory made on the way to a file has no owner of its own.
                 let made = first.is_some_and(|(_, e)| e.written && e.before.is_none());
@@ -245,7 +283,8 @@ impl Takeover<'_> {
         })
     }
 
-    /// A directory to remove that still holds a node this plan does not remove.
+    /// A directory to remove, or to turn back into a link, that still holds a node this plan
+    /// does not remove.
     fn occupied(&self, changes: &[FileChange]) -> Result<Option<usize>> {
         let removing: BTreeSet<&Path> = changes
             .iter()
@@ -253,7 +292,7 @@ impl Takeover<'_> {
             .map(|c| c.path.as_path())
             .collect();
         for (at, change) in changes.iter().enumerate() {
-            if change.before != Some(NodeState::Dir) || change.after.is_some() {
+            if !is_dir(&change.before) || is_dir(&change.after) {
                 continue;
             }
             for entry in std::fs::read_dir(&change.path)? {

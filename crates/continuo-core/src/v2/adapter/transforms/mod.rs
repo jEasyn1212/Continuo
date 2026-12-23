@@ -14,9 +14,13 @@ pub mod structured;
 pub mod swap;
 
 use crate::{
-    v2::contract::{
-        error::Code, not_implemented, sha256_hex, view, Changeset, EffectKind, Effects, FileChange,
-        FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan, PlanOp, ReadOnlyView,
+    v2::{
+        contract::{
+            error::Code, not_implemented, sha256_hex, view, Changeset, EffectKind, Effects,
+            FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan, PlanOp,
+            ReadOnlyView,
+        },
+        secrets::sealed,
     },
     Result,
 };
@@ -366,6 +370,15 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
         match (recorded, current) {
             (Some(recorded), Some(current)) if recorded == current => {}
             (Some(_), Some(current)) if desired.as_ref() == Some(&current) => {}
+            // Another program gave other users permissions on a file kept private because it
+            // holds encrypted content: the content is still what was written, and the next
+            // write tightens it again.
+            (Some(recorded), Some(_))
+                if locator.is_none()
+                    && change
+                        .before
+                        .as_ref()
+                        .is_some_and(|node| sealed::widened(node, &recorded)) => {}
             (Some(_), Some(_)) => {
                 return Err(Code::ExternalChange
                     .err("a managed region was edited by hand since Continuo wrote it; nothing was written")

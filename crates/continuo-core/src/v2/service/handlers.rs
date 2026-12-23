@@ -141,7 +141,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         "adapter.list" => Handler::LockedRead(adapter_ops::list),
         "compose.preview" => Handler::Read(library_ops::compose_preview),
         "layout.list" => Handler::Read(library_ops::layout_list),
-        "layout.preview_switch" => Handler::Read(library_ops::preview_switch),
+        "layout.preview_switch" => Handler::LockedRead(library_ops::preview_switch),
         "layout.select" => Handler::Mutate {
             prepare: library_ops::select_prepare,
             commit: library_ops::select_commit,
@@ -334,7 +334,7 @@ fn probed_versions(env: &ServiceEnv) -> Result<BTreeMap<String, String>> {
             .collect());
     }
     let approved = targets::Approved::load(env)?;
-    let view = approved.view()?;
+    let view = approved.opened(env)?;
     let expansion = approved.expansion(env, &view)?;
     let (resolved, _) = targets::resolve_all(env, &view, &expansion);
     Ok(resolved

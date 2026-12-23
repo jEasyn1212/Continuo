@@ -12,10 +12,7 @@ use crate::{
     Result,
 };
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub struct Origin {
@@ -164,9 +161,9 @@ pub fn resolve(
                     layer,
                     title,
                     body,
+                    path: view.note_source(id, &sha256)?,
                     sha256,
                     when: when.unwrap_or_default(),
-                    path: view.library().root().join(format!("notes/{id}.md")),
                     paths,
                 }),
             }
@@ -274,7 +271,7 @@ impl State {
                     } else {
                         format!("skills/{id}")
                     };
-                    let sha = view.previous(EntryKind::Skill, &id)?;
+                    let sha = view.version(&id)?;
                     self.origins
                         .push(scope.origin(EntryKind::Skill, &id, &sha, parent));
                     stack.push(Visit::Emit(id.clone(), root, sha));
@@ -292,18 +289,13 @@ impl State {
                     self.names.insert(name, files.clone());
                     self.installed.insert(id.clone(), sha256.clone());
                     if scope.emit {
+                        let (source, install) =
+                            view.skill_source(&id, &root, &files, target.install)?;
                         target.skills.push(ResolvedSkill {
                             id,
                             layer: scope.layer,
-                            source: view
-                                .vendor_copy(&root)
-                                .map(Path::to_owned)
-                                .unwrap_or_else(|| view.library().root().join(&root)),
-                            install: if view.vendor_copy(&root).is_some() {
-                                crate::v2::contract::SkillInstall::Copy
-                            } else {
-                                target.install
-                            },
+                            source,
+                            install,
                             root,
                             sha256,
                             files,

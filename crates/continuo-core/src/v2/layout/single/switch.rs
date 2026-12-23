@@ -82,8 +82,13 @@ pub struct Paused {
 pub enum Fate {
     /// The last reader leaves: the managed region may be removed.
     Release,
-    /// Other readers remain: the resource stays and is rewritten for them.
+    /// Other readers remain, or a landing of the new layout writes it: the resource stays and
+    /// is rewritten for them.
     DropReader,
+    /// Nobody uses it any more, but it stays: edited by hand, a folder that holds other files,
+    /// or a landing that cannot be judged now (adapter missing, another one on the same root is
+    /// not ready).
+    Keep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -110,33 +115,45 @@ pub fn retire(ownership: &Ownership, leaving: &BTreeSet<String>) -> Vec<Retire> 
     let mut out = Vec::new();
     for (path, fragments) in ownership {
         for fragment in fragments {
-            let going = pick(fragment, |r| leaving.contains(r));
+            let going = readers(fragment, |r| leaving.contains(r));
             if going.is_empty() {
                 continue;
             }
-            let remaining = pick(fragment, |r| !leaving.contains(r));
-            let mut entries: Vec<String> = fragment.sources.iter().map(|s| s.id.clone()).collect();
-            entries.sort();
-            entries.dedup();
-            out.push(Retire {
-                path: path.clone(),
-                locator: fragment.locator.clone(),
-                fate: if can_release(&fragment.readers, leaving) {
-                    Fate::Release
-                } else {
-                    Fate::DropReader
-                },
-                leaving: going,
-                remaining,
-                recorded: fragment.sha256.clone(),
-                entries,
-            });
+            let fate = if can_release(&fragment.readers, leaving) {
+                Fate::Release
+            } else {
+                Fate::DropReader
+            };
+            let remaining = readers(fragment, |r| !leaving.contains(r));
+            out.push(retiring(path, fragment, fate, going, remaining));
         }
     }
     out
 }
 
-fn pick(fragment: &Fragment, keep: impl Fn(&String) -> bool) -> Vec<String> {
+pub fn retiring(
+    path: &Path,
+    fragment: &Fragment,
+    fate: Fate,
+    leaving: Vec<String>,
+    remaining: impl IntoIterator<Item = String>,
+) -> Retire {
+    let mut entries: Vec<String> = fragment.sources.iter().map(|s| s.id.clone()).collect();
+    entries.sort();
+    entries.dedup();
+    Retire {
+        path: path.to_path_buf(),
+        locator: fragment.locator.clone(),
+        fate,
+        leaving,
+        remaining: remaining.into_iter().collect(),
+        recorded: fragment.sha256.clone(),
+        entries,
+    }
+}
+
+/// Recorded readers of a region, sorted.
+pub fn readers(fragment: &Fragment, keep: impl Fn(&String) -> bool) -> Vec<String> {
     let mut ids: Vec<String> = fragment
         .readers
         .iter()
@@ -168,6 +185,21 @@ pub fn preview_switch(
     ownership: &Ownership,
     rules: &Rules,
 ) -> Result<SwitchPreview> {
+    let by_id = |leaving: &BTreeSet<String>| Ok(retire(ownership, leaving));
+    preview_switch_with(view, home, selection, to, ownership, rules, by_id)
+}
+
+/// [`preview_switch`] with the fate of the leaving landings' resources decided by the caller,
+/// who can render the new layout and compare files and keys instead of target IDs.
+pub fn preview_switch_with(
+    view: &Reviewed<'_>,
+    home: &Path,
+    selection: &Selection,
+    to: &str,
+    ownership: &Ownership,
+    rules: &Rules,
+    fates: impl FnOnce(&BTreeSet<String>) -> Result<Vec<Retire>>,
+) -> Result<SwitchPreview> {
     let new = expand_layout(view, to, home, selection, rules)?;
     if let LayoutState::Missing { available } = &new.state {
         return Err(Code::NotFound
@@ -185,6 +217,7 @@ pub fn preview_switch(
     let owned: BTreeSet<&String> = ownership
         .values()
         .flatten()
+        .filter(|f| f.sha256.is_some())
         .flat_map(|f| f.readers.iter())
         .collect();
     let mut added = Vec::new();
@@ -221,7 +254,7 @@ pub fn preview_switch(
         .map(|id| (*id).clone())
         .collect();
     let leaving: BTreeSet<String> = removed.iter().cloned().collect();
-    let retire = retire(ownership, &leaving);
+    let retire = fates(&leaving)?;
 
     let from = selection.layout.clone();
     let mut effects = Effects::none();

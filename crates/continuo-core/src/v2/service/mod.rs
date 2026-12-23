@@ -22,6 +22,7 @@ mod file_view;
 mod handlers;
 mod history_view;
 mod import_ops;
+mod leaving;
 mod library_ops;
 mod native_ops;
 mod repo_ops;
@@ -38,6 +39,7 @@ use super::{
     },
     diff::Differ,
     git::{control::Git, publish::Staging},
+    secrets::sealed::Confidential,
     writer::Writer,
 };
 use crate::Result;
@@ -420,7 +422,8 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
 /// Effects and summary as a person reads them: paths under the home directory start with `~`.
 /// The details keep every path as it is.
 fn readable(home: &Path, effects: &Effects, summary: &[String]) -> (Effects, Vec<String>) {
-    let differ = Differ::new(home);
+    // Only paths are rewritten here; what may be quoted was decided where the text was made.
+    let differ = Differ::new(home, Confidential::default());
     let mut effects = effects.clone();
     for effect in &mut effects.0 {
         effect.detail = differ.short(&effect.detail);

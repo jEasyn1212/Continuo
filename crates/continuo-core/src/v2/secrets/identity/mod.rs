@@ -3,7 +3,7 @@
 //! error, never permission to silently create a replacement file identity.
 use super::{blocked, envelope::identity, invalid, MAX};
 use crate::{
-    v2::contract::{PathGuard, TxLock},
+    v2::contract::{LocalPaths, PathGuard, TxLock},
     Result,
 };
 use age::{secrecy::ExposeSecret, x25519::Identity};
@@ -106,14 +106,14 @@ pub(super) fn load(
     account: &str,
     create: bool,
 ) -> Result<Identity> {
+    if !create {
+        return existing(lock.guard(), lock.paths(), backend, account);
+    }
     match backend {
         Backend::File => {
-            let path = lock.paths().config_dir().join("keys/device.key");
+            let path = key_file(lock.paths());
             if let Some(bytes) = read(lock.guard(), &path, true)? {
                 return identity(&bytes);
-            }
-            if !create {
-                return Err(blocked());
             }
             let key = Identity::generate();
             save(
@@ -124,7 +124,28 @@ pub(super) fn load(
             )?;
             Ok(key)
         }
-        Backend::Keychain => keychain(lock, account, create),
+        Backend::Keychain => keychain(lock.guard(), account, create),
+    }
+}
+
+fn key_file(paths: &LocalPaths) -> std::path::PathBuf {
+    paths.config_dir().join("keys/device.key")
+}
+
+/// The device key that already exists. Never creates one, writes nothing and needs no lock, so
+/// reads and previews can open encrypted entries with it.
+pub(super) fn existing(
+    guard: &PathGuard,
+    paths: &LocalPaths,
+    backend: Backend,
+    account: &str,
+) -> Result<Identity> {
+    match backend {
+        Backend::File => match read(guard, &key_file(paths), true)? {
+            Some(bytes) => identity(&bytes),
+            None => Err(blocked()),
+        },
+        Backend::Keychain => keychain(guard, account, false),
     }
 }
 // The only Keychain operations used here are read and insert-if-absent.
@@ -156,7 +177,7 @@ fn unavailable_keychain() -> crate::Error {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain(_: &TxLock, _account: &str, _create: bool) -> Result<Identity> {
+fn keychain(_: &PathGuard, _account: &str, _create: bool) -> Result<Identity> {
     Err(unavailable_keychain())
 }
 
@@ -195,8 +216,8 @@ impl Store for security_framework::os::macos::keychain::SecKeychain {
 }
 
 #[cfg(target_os = "macos")]
-fn keychain(lock: &TxLock, account: &str, create: bool) -> Result<Identity> {
-    quiet_keychain(lock, |kc| access(kc, account, create))
+fn keychain(guard: &PathGuard, account: &str, create: bool) -> Result<Identity> {
+    quiet_keychain(guard, |kc| access(kc, account, create))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -206,7 +227,7 @@ pub(super) fn store_local(_: &TxLock, _: &str, _: &[u8]) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn store_local(lock: &TxLock, account: &str, value: &[u8]) -> Result<()> {
-    quiet_keychain(lock, |kc| {
+    quiet_keychain(lock.guard(), |kc| {
         const SERVICE: &str = "continuo-local-secret";
         match kc.find_generic_password(SERVICE, account) {
             Ok((prior, _)) => {
@@ -266,14 +287,14 @@ fn login_home(home: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn quiet_keychain<T>(
-    lock: &TxLock,
+    guard: &PathGuard,
     action: impl FnOnce(&security_framework::os::macos::keychain::SecKeychain) -> Result<T>,
 ) -> Result<T> {
     use security_framework::os::macos::keychain::SecKeychain;
     use std::sync::Mutex;
     // The login keychain is process-global, independent of HOME. Never open
     // it for a test, a redirected HOME or a service scoped to another user.
-    if !login_home(lock.guard().home()) {
+    if !login_home(guard.home()) {
         return Err(unavailable_keychain());
     }
     static SERIAL: Mutex<()> = Mutex::new(());

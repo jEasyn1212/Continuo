@@ -407,3 +407,49 @@ fn only_a_checked_swap_between_a_directory_and_a_link_is_written() {
         b"In the library.\n"
     );
 }
+
+/// The files in it are written as usual, and a directory whose old permissions could not be
+/// worked with again is refused.
+#[test]
+fn a_directory_that_stays_only_changes_its_permissions() {
+    let h = Home::new();
+    as_dir(&h.root);
+    let dir = h.root.join("skills/fold");
+    let old = state(&h.root);
+    let plan = |mode: u32| {
+        batch_of(vec![
+            change(dir.clone(), dir_mode(0o755), dir_mode(mode)),
+            change(
+                dir.join("SKILL.md"),
+                Some(NodeState::file_mode(TREE[0].2, TREE[0].1)),
+                Some(NodeState::file_mode("Fold twice.\n", 0o600)),
+            ),
+        ])
+    };
+    let mut new = old.clone();
+    new.insert(dir.clone(), (0o700, b"dir".to_vec()));
+    new.insert(dir.join("SKILL.md"), (0o600, b"Fold twice.\n".to_vec()));
+    for step in ["chmod", "readback"] {
+        let stopped = interrupt(&h, "node", step, 1);
+        stopped.apply(&h.lock, &plan(0o700)).unwrap_err();
+        let report = h.writer.recover(&h.lock).unwrap();
+        assert_eq!(report.action, Recovery::RolledBack, "{step}");
+        assert_eq!(state(&h.root), old, "{step}");
+    }
+    let receipt = h.apply(&plan(0o700));
+    assert_eq!(state(&h.root), new);
+    let back = h.rollback(&receipt.id).unwrap();
+    assert_eq!(state(&h.root), old);
+    h.rollback(&back.id).unwrap();
+    assert_eq!(state(&h.root), new);
+
+    // It has other permissions than the plan says.
+    let stale = h.writer.apply(&h.lock, &plan(0o750)).unwrap_err();
+    assert_eq!(stale.code, "external_change");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let closed = batch_of(vec![change(dir.clone(), dir_mode(0o500), dir_mode(0o700))]);
+    let error = h.writer.apply(&h.lock, &closed).unwrap_err();
+    assert_eq!(error.code, "blocked");
+    assert_eq!(state(&h.root)[&dir].0, 0o500);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+}

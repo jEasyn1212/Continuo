@@ -3,18 +3,23 @@
 //! served from held copies where the worktree no longer has that version), attribute the
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
-use super::{readers, Engine, Request};
+use super::{readers, Absent, Engine, Request};
 use crate::{
     v2::{
         adapter::{
             host::HostView,
-            planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
+            planner::{
+                self,
+                retire::{retire, Users},
+                PhysicalPaths, PlanConflict, TargetPlan,
+            },
             transforms,
         },
         contract::{
-            digest_json, sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind,
-            Effects, EntryKind, FieldRule, FileChange, Instance, NodeState, Ownership, PathScope,
-            ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
+            digest_json, paths::physical_path, sha256_hex, Changeset, Code, ConfirmationBinding,
+            Effect, EffectKind, Effects, EntryKind, FieldRule, FileChange, FileOp, Instance,
+            NodeState, Ownership, PathScope, ReadOnlyView, ResolvedTarget, ScopedView,
+            SkillInstall,
         },
         drift::{Drift, Status as DriftStatus},
         effective::{
@@ -22,7 +27,7 @@ use crate::{
             Ledger, Loaded, Pin, Record, RecordKind,
         },
         effects::{self as fx, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
-        git::publish::Export,
+        secrets::sealed::{self, Confidential, Reach},
     },
     Result,
 };
@@ -114,6 +119,8 @@ struct Rendered {
     dropped: BTreeSet<(String, EntryKind, String)>,
     /// Link targets this plan serves (worktree sources and held copies).
     served: BTreeSet<PathBuf>,
+    /// Files whose permissions are tightened because they hold encrypted content.
+    tightened: Vec<String>,
 }
 
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
@@ -243,6 +250,23 @@ pub(crate) fn item_effects(
     Ok(effects)
 }
 
+/// Effects an adapter reports for this render and did not report for the approved one.
+pub(crate) fn fresh_effects(
+    rendered: &Effects,
+    approved: impl IntoIterator<Item = Effect>,
+) -> Vec<Effect> {
+    let before: BTreeSet<(EffectKind, Option<String>, Option<String>)> = approved
+        .into_iter()
+        .map(|e| (e.kind, e.path, e.entry))
+        .collect();
+    rendered
+        .0
+        .iter()
+        .filter(|e| !before.contains(&(e.kind, e.path.clone(), e.entry.clone())))
+        .cloned()
+        .collect()
+}
+
 impl Engine<'_> {
     fn approved(&self, l: &Ledger) -> Entries {
         let mut out = Entries::new();
@@ -333,22 +357,47 @@ impl Engine<'_> {
         a: Option<&Versioned>,
         d: Option<&Versioned>,
     ) -> Result<Effects> {
-        let commit = |v: Option<&Versioned>| v.map(|v| v.commit.clone()).unwrap_or_default();
-        let (ac, dc) = (commit(a), commit(d));
         let staging = self.staging;
-        let mut effects = item_effects(
+        let judged = item_effects(
             key.slot,
             &key.id,
             a.map(|v| &v.item),
             d.map(|v| &v.item),
             &mut |side, path| {
-                let commit = match side {
-                    Side::Approved => &ac,
-                    Side::Desired => &dc,
+                let version = match side {
+                    Side::Approved => a,
+                    Side::Desired => d,
                 };
-                staging.show(commit, path)
+                let Some(version) = version else {
+                    return Ok(None);
+                };
+                match (staging.clear(&version.commit, path), &version.item) {
+                    // An encrypted version approved under an older recipient list: this
+                    // machine still has its verified copy.
+                    (Err(e), Item::Skill(s)) if sealed::refused(&e) => {
+                        let file = path
+                            .strip_prefix(s.root.trim_end_matches('/'))
+                            .and_then(|rest| rest.strip_prefix('/'))
+                            .unwrap_or(path);
+                        let copy = held::skill_dir(self.lock.paths(), &s.id, &s.files)?.join(file);
+                        match held::read_node(&copy)? {
+                            Some(NodeState::File { content, .. }) => Ok(Some(content)),
+                            _ => Err(e),
+                        }
+                    }
+                    (bytes, _) => bytes,
+                }
             },
-        )?;
+        );
+        let mut effects = match judged {
+            Err(e) if sealed::refused(&e) => Effects(vec![Effect {
+                kind: EffectKind::Unknown,
+                path: None,
+                entry: Some(key.id.clone()),
+                detail: e.message,
+            }]),
+            judged => judged?,
+        };
         if let (Slot::Mcp, Some(a), Some(d)) = (key.slot, a, d) {
             let digests = |v: &Versioned| {
                 v.bound
@@ -412,7 +461,10 @@ impl Engine<'_> {
             let mut converged: Option<Converged> = None;
             for review in drift.inspect(&t.id)? {
                 let reason = match review.status {
-                    DriftStatus::Clean | DriftStatus::Update | DriftStatus::Converged => continue,
+                    DriftStatus::Clean
+                    | DriftStatus::Update
+                    | DriftStatus::Remove
+                    | DriftStatus::Converged => continue,
                     DriftStatus::Edited | DriftStatus::Conflict => {
                         let converged = match &mut converged {
                             Some(c) => c,
@@ -492,7 +544,37 @@ impl Engine<'_> {
         Ok(out)
     }
 
+    /// Approved entries of landings that cannot be composed at `w` (an encrypted entry does
+    /// not open) still read the worktree where the switch to `w` leaves their files alone.
+    fn unopened_at(
+        &self,
+        w: &str,
+        unopened: &BTreeMap<String, String>,
+        approved: &Entries,
+    ) -> Result<Entries> {
+        let mut out = Entries::new();
+        for (key, v) in approved
+            .iter()
+            .filter(|(k, _)| unopened.contains_key(&k.target))
+        {
+            let source = match &v.item {
+                Item::Skill(s) => &s.source,
+                Item::OnDemand(n) => &n.path,
+                _ => continue,
+            };
+            let Some(rel) = under(source, self.worktree) else {
+                continue;
+            };
+            if v.commit == w || !touches(&self.staging.changed(&v.commit, w)?, &rel) {
+                out.insert(key.clone(), v.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// The source a worktree-backed item has in the worktree at `w`, if it is that version.
+    /// The private copy an encrypted entry is read from is not one: it may still have to be
+    /// written.
     fn worktree_source(&self, item: &Item, at_w: &Entries) -> Result<Option<PathBuf>> {
         for (key, v) in at_w {
             if key.slot != item.slot() || key.id != item.id() {
@@ -501,11 +583,14 @@ impl Engine<'_> {
             match (item, &v.item) {
                 (Item::Skill(a), Item::Skill(b))
                     if a.root == b.root
+                        && b.source.starts_with(self.worktree)
                         && held::skill_digest(&a.files)? == held::skill_digest(&b.files)? =>
                 {
                     return Ok(Some(b.source.clone()))
                 }
-                (Item::OnDemand(a), Item::OnDemand(b)) if a.sha256 == b.sha256 => {
+                (Item::OnDemand(a), Item::OnDemand(b))
+                    if a.sha256 == b.sha256 && b.path.starts_with(self.worktree) =>
+                {
                     return Ok(Some(b.path.clone()))
                 }
                 _ => {}
@@ -610,6 +695,98 @@ impl Engine<'_> {
         Ok(out)
     }
 
+    /// What accepting `keys` accepts. A layout change is accepted for the whole landing at once,
+    /// and together with the landing on the other side of the same files: when one landing
+    /// gives up a region that another one is about to write (a new ID for the same root, or
+    /// for the same shared skills), it is rewritten in place, never removed and then installed
+    /// again.
+    fn whole_landings(
+        &self,
+        keys: &BTreeSet<EntryKey>,
+        l: &Ledger,
+        pairs: &[(Instance, ResolvedTarget)],
+        owned: &Ownership,
+        absent: &Absent,
+    ) -> Result<BTreeSet<EntryKey>> {
+        let moved = |h: &&Held| h.reasons.contains(&Reason::Layout);
+        let changing: BTreeSet<&str> = l
+            .held
+            .iter()
+            .filter(moved)
+            .map(|h| h.key.target.as_str())
+            .collect();
+        let mut group: BTreeSet<&str> = keys
+            .iter()
+            .filter(|k| l.held(k).is_some_and(|h| moved(&h)))
+            .map(|k| k.target.as_str())
+            .collect();
+        if group.is_empty() {
+            return Ok(keys.clone());
+        }
+        let mut users = Users::default();
+        for (i, t) in pairs {
+            if changing.contains(t.id.as_str()) {
+                let plan = self.host.render(i, t)?.plan;
+                users.add(&t.id, Some(&plan), &t.skills);
+            }
+        }
+        // (gives the region up, is about to write it)
+        let mut handed: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (path, fragments) in owned {
+            for f in fragments.iter().filter(|f| f.sha256.is_some()) {
+                let reads = |t: &str| f.readers.iter().any(|r| r == t);
+                let renders = |t: &str| users.renders(t, path, &f.locator);
+                for from in changing.iter().filter(|t| reads(t) && !renders(t)) {
+                    for to in changing.iter().filter(|t| !reads(t) && renders(t)) {
+                        handed.insert((from, to));
+                    }
+                }
+            }
+        }
+        loop {
+            let before = group.len();
+            for (from, to) in &handed {
+                if group.contains(from) || group.contains(to) {
+                    group.extend([from, to]);
+                }
+            }
+            if group.len() == before {
+                break;
+            }
+        }
+        // A landing of this layout that is not rendered here keeps its place.
+        for id in &group {
+            let Some(old) = l.landings.get(*id).map(|l| &l.instance.home) else {
+                continue;
+            };
+            if pairs.iter().any(|(i, t)| t.id == *id && &i.home == old) {
+                continue;
+            }
+            let same = |home: &&PathBuf| physical_path(home) == physical_path(old);
+            if let Some((by, _)) = absent
+                .iter()
+                .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
+            {
+                return Err(Code::Blocked
+                    .err("a landing of this layout uses the same directory and is not ready on this machine; the files stay as they are")
+                    .details(serde_json::json!({
+                        "target": id,
+                        "waits_for": by,
+                        "next": "enable that landing, or fix what stops it (layout.list says what), then decide again",
+                    })));
+            }
+        }
+        let mut out = keys.clone();
+        out.extend(
+            l.held
+                .iter()
+                .filter(moved)
+                .filter(|h| group.contains(h.key.target.as_str()))
+                .map(|h| h.key.clone()),
+        );
+        Ok(out)
+    }
+
     fn render(
         &self,
         served: &[Served],
@@ -618,7 +795,9 @@ impl Engine<'_> {
         owned: &Ownership,
         ledger: &Ledger,
         moving: &BTreeSet<EntryKey>,
-        exports: &BTreeMap<String, Export>,
+        confidential: &Confidential,
+        absent: &Absent,
+        pending: Option<&BTreeMap<PathBuf, FileChange>>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
             native: Changeset::default(),
@@ -627,6 +806,7 @@ impl Engine<'_> {
             adapter: BTreeMap::new(),
             dropped: BTreeSet::new(),
             served: BTreeSet::new(),
+            tightened: Vec::new(),
         };
         let drift = Drift {
             host: self.host,
@@ -635,6 +815,8 @@ impl Engine<'_> {
             targets: approved,
             lock: self.lock,
         };
+        let mut users = Users::new(&self.writer.receipts()?);
+        let mut relocated: BTreeSet<String> = BTreeSet::new();
         let mut plans = Vec::new();
         let mut scopes: Vec<PathScope> = Vec::new();
         let mut fields: Vec<FieldRule> = Vec::new();
@@ -643,26 +825,25 @@ impl Engine<'_> {
                 out.served.insert(skill.source.clone());
             }
             let r = self.host.render(&s.instance, &s.rendered)?;
+            users.add(&s.id, Some(&r.plan), &s.rendered.skills);
             if r.plan.blocked() {
                 out.blocked.insert(s.id.clone());
                 continue;
             }
-            let before: BTreeSet<(EffectKind, Option<String>, Option<String>)> = approved
+            let before = approved
                 .iter()
                 .filter(|(_, t)| t.id == s.id)
                 .filter_map(|(i, t)| self.host.render(i, t).ok())
-                .flat_map(|r| r.plan.effects.0)
-                .map(|e| (e.kind, e.path, e.entry))
-                .collect();
-            let fresh: Vec<Effect> = r
-                .plan
-                .effects
-                .0
-                .iter()
-                .filter(|e| !before.contains(&(e.kind, e.path.clone(), e.entry.clone())))
-                .cloned()
-                .collect();
+                .flat_map(|r| r.plan.effects.0);
+            let fresh = fresh_effects(&r.plan.effects, before);
             out.adapter.insert(s.id.clone(), fresh);
+            // A landing without entries writes nothing; what it had is retired below, unless
+            // another landing takes it.
+            if effective::items(&s.logical).is_empty() {
+                scopes.extend(r.scope.write);
+                fields.extend(r.scope.fields);
+                continue;
+            }
             let mut plan = r.plan;
             let mut skills = s.rendered.skills.clone();
             drift.exclude_unmanaged(&mut plan, &mut skills)?;
@@ -675,8 +856,38 @@ impl Engine<'_> {
                 }
                 !hit
             });
+            // The planner expands a copied package into its files: leave out the edited ones too.
+            for p in &plan.ops {
+                let FileOp::Dir { path } = &p.op else {
+                    continue;
+                };
+                for skill in skills.iter_mut().filter(|k| {
+                    k.install == SkillInstall::Copy
+                        && p.sources
+                            .iter()
+                            .any(|src| src.kind == EntryKind::Skill && src.id == k.id)
+                }) {
+                    let all = skill.files.len();
+                    skill
+                        .files
+                        .retain(|file| !regions.contains(&(path.join(&file.path), None)));
+                    if skill.files.len() < all {
+                        out.dropped
+                            .insert((s.id.clone(), EntryKind::Skill, skill.id.clone()));
+                    }
+                }
+            }
             scopes.extend(r.scope.write.iter().cloned());
             fields.extend(r.scope.fields.iter().cloned());
+            // A landing that moved to another root gives up what it had at the old one, also
+            // entries whose new version was undone here: they are written at the new root too.
+            let old = ledger.landings.get(&s.id);
+            if let Some(old) = old.filter(|old| old.moved_to(&s.instance)) {
+                relocated.insert(s.id.clone());
+                let scope = self.host.scope(&old.instance)?;
+                scopes.extend(scope.write);
+                fields.extend(scope.fields);
+            }
             plans.push(TargetPlan {
                 target_id: s.id.clone(),
                 plan,
@@ -685,28 +896,32 @@ impl Engine<'_> {
                 skills,
             });
         }
-        if plans.is_empty() {
+        if scopes.is_empty() {
             return Ok(out);
         }
         let view = HostView::open(&scopes, &fields)?;
-        let held_root = held::root(self.lock.paths());
-        let roots: Vec<PathScope> = Some(held_root.as_path())
-            .filter(|root| root.is_dir())
-            .into_iter()
-            .chain(exports.values().map(Export::path))
-            .map(|root| PathScope::new(root).tree(""))
-            .collect();
-        let sources = if roots.is_empty() {
-            None
-        } else {
-            Some(ScopedView::new(&roots)?)
+        let sources: Option<Box<dyn ReadOnlyView>> = match pending {
+            Some(copies) => {
+                let skills: Vec<_> = plans.iter().flat_map(|p| p.skills.clone()).collect();
+                let copies: Vec<_> = copies.values().cloned().collect();
+                Some(Box::new(held::sources(&skills, &copies)?))
+            }
+            None => {
+                let root = held::root(self.lock.paths());
+                if root.is_dir() {
+                    let scope = PathScope::new(&root).tree("");
+                    Some(Box::new(ScopedView::new(&[scope])?))
+                } else {
+                    None
+                }
+            }
         };
         let outcome = planner::inspect(
             &plans,
             &self.hooks.known_readers(),
             &PhysicalPaths::from_fs(),
             view.materializer(),
-            sources.as_ref().map(|s| s as &dyn ReadOnlyView),
+            sources.as_deref(),
             owned,
         )?;
         out.conflicts = outcome.conflicts;
@@ -721,24 +936,46 @@ impl Engine<'_> {
                     |k| moving.contains(k),
                 )?;
             }
+            // What moves away takes its files, links and keys with it. Nothing else does: a
+            // region no moving entry explains waits for a plan a person confirms.
+            retire(
+                &mut out.native,
+                owned,
+                &users,
+                view.materializer(),
+                &scopes,
+                &fields,
+                |reader, path, f| {
+                    !absent.contains_key(reader)
+                        && users.dropped(reader, path, &f.locator)
+                        && !f.sources.is_empty()
+                        && (relocated.contains(reader)
+                            || f.sources.iter().all(|src| {
+                                !keys_for(reader, src.kind, &src.id, |k| moving.contains(k))
+                                    .is_empty()
+                            }))
+                },
+            )?;
+            out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
         }
         Ok(out)
     }
 
     /// Derived effects of the native diff, per entry that moves. `None` for an effect no moving
-    /// entry explains (reported against every moving entry of the readers).
-    fn derived(
-        &self,
-        r: &Rendered,
+    /// entry explains (reported against every moving entry of the readers). `adapter` holds the
+    /// new effects each target's adapter reports, `served` the link targets this render uses.
+    pub(crate) fn derived(
+        native: &Changeset,
         owned: &Ownership,
+        adapter: &BTreeMap<String, Vec<Effect>>,
+        served: &BTreeSet<PathBuf>,
         moving: &BTreeSet<EntryKey>,
     ) -> BTreeMap<EntryKey, Effects> {
         let mut out: BTreeMap<EntryKey, Effects> = BTreeMap::new();
-        let mut effects = transforms::derive_effects(&r.native, owned);
-        effects.extend(transforms::fragment_effects(&r.native, owned));
+        let mut effects = transforms::derive_effects(native, owned);
+        effects.extend(transforms::fragment_effects(native, owned));
         for e in effects.0 {
-            let Some(c) = r
-                .native
+            let Some(c) = native
                 .changes
                 .iter()
                 .find(|c| e.path.as_deref() == c.path.to_str())
@@ -751,7 +988,7 @@ impl Engine<'_> {
                 if let (Some(NodeState::Symlink { .. }), Some(NodeState::Symlink { target })) =
                     (&c.before, &c.after)
                 {
-                    if r.served.contains(target) {
+                    if served.contains(target) {
                         continue;
                     }
                 }
@@ -785,7 +1022,7 @@ impl Engine<'_> {
                 out.entry(k).or_default().0.push(e.clone());
             }
         }
-        for (tid, list) in &r.adapter {
+        for (tid, list) in adapter {
             for e in list {
                 let keys: Vec<EntryKey> = match &e.entry {
                     Some(id) => moving
@@ -881,7 +1118,7 @@ impl Engine<'_> {
     }
 
     /// `write: false` is for reads: held copies a plan needs and this machine does not have are
-    /// not created, only read from an isolated export of their approved commit.
+    /// not created, only read from memory (an encrypted package must not reach the disk here).
     pub(super) fn compute(&self, request: &Request, write: bool) -> Result<Planned> {
         let paths = self.lock.paths();
         let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
@@ -903,6 +1140,15 @@ impl Engine<'_> {
             }
             Request::Undo { .. } => (None, Vec::new()),
         };
+        let unopened = match &commit {
+            Some(c) => self.hooks.unopened(c)?,
+            None => BTreeMap::new(),
+        };
+        let absent = match &commit {
+            Some(c) => self.hooks.absent(c)?,
+            None => Absent::new(),
+        };
+        let confidential = Confidential::load(self.staging);
         let mut unbound = BTreeSet::new();
         let desired = match &commit {
             Some(c) => self.desired(&pairs, c, &mut unbound)?,
@@ -917,6 +1163,19 @@ impl Engine<'_> {
                 }
                 _ => None,
             })
+        };
+        let moved = |tid: &str| -> bool {
+            let now = pairs.iter().find(|(_, t)| t.id == tid);
+            l.landings
+                .get(tid)
+                .zip(now)
+                .is_some_and(|(a, (i, _))| a.moved_to(i))
+        };
+        let elsewhere = |k: &EntryKey| Effect {
+            kind: EffectKind::LayoutChange,
+            path: None,
+            entry: Some(k.id.clone()),
+            detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
         let (hand, regions, reclaimed) = self.hand_edits(&approved_rendered, &pairs, &known)?;
@@ -933,19 +1192,41 @@ impl Engine<'_> {
         let mut undo_pins = Vec::new();
         let mut inverse = None;
         let mut undo_of: Option<String> = None;
+        let mut returning: Vec<Landing> = Vec::new();
         let method;
         match request {
             Request::Round {
                 commit: c,
                 fetched_at,
+                later,
             } => {
                 method = "sync.run";
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
                 keys.extend(desired.keys().cloned());
-                for k in &keys {
+                for k in keys.difference(later) {
                     let a = approved.get(k);
                     let d = desired.get(k);
                     let va = a.map(Versioned::version).transpose()?;
+                    if let Some(why) = unopened.get(&k.target) {
+                        // What arrived for this landing cannot be read here, so its effect is
+                        // unknown: the approved version stays and nothing can accept it. A
+                        // key that is only locked for now, with nothing new, freezes nothing.
+                        if l.applied.as_deref() == Some(c.as_str()) && l.held(k).is_none() {
+                            continue;
+                        }
+                        let mut ce = Effects::none();
+                        ce.push(EffectKind::Unknown, None, why.clone());
+                        tiers.add(
+                            k,
+                            Reason::Effect {
+                                kind: EffectKind::Unknown,
+                            },
+                        );
+                        content.insert(k.clone(), ce);
+                        let candidate = digest_json(&("unopened", c, k))?;
+                        changed.insert(k.clone(), (va, Some(candidate), None));
+                        continue;
+                    }
                     let mut vd = d.map(Versioned::version).transpose()?;
                     let code = match (a, d) {
                         (Some(a), Some(_)) => match &a.item {
@@ -959,7 +1240,9 @@ impl Engine<'_> {
                     if code {
                         vd = Some(digest_json(&(vd, c))?);
                     }
-                    if va == vd {
+                    // The same version at another directory still has files to write and remove.
+                    let moves = moved(&k.target);
+                    if va == vd && !moves {
                         continue;
                     }
                     if let Some(pin) = l.pin(k) {
@@ -981,6 +1264,9 @@ impl Engine<'_> {
                         tiers.add(k, Reason::Off);
                     }
                     let mut ce = self.content_effects(k, a, d)?;
+                    if moves {
+                        ce.0.push(elsewhere(k));
+                    }
                     if code {
                         ce.0.push(Effect {
                             kind: EffectKind::ExecutableContent,
@@ -1053,8 +1339,7 @@ impl Engine<'_> {
             }
             Request::Decide { keys } => {
                 method = "sync.decide";
-                let keys: BTreeSet<EntryKey> =
-                    keys.iter().flat_map(|k| l.accepted_with(k)).collect();
+                let keys = self.whole_landings(keys, &l, &pairs, &owned, &absent)?;
                 for k in &keys {
                     let h = l
                         .held(k)
@@ -1064,10 +1349,21 @@ impl Engine<'_> {
                             "the effect of this change could not be determined; it stays paused",
                         ));
                     }
-                    if hand.contains_key(k) {
-                        return Err(Code::ExternalChange.err(
-                            "the native file was edited by hand; resolve that edit before accepting",
-                        ));
+                    if let Some(why) = unopened.get(&k.target) {
+                        return Err(Code::Blocked.err(why.clone()));
+                    }
+                    match hand.get(k) {
+                        Some(Reason::Effect { .. }) => {
+                            return Err(Code::Blocked.err(
+                                "what this machine has for this entry cannot be judged now (agent missing or its version unknown); it stays as it is",
+                            ))
+                        }
+                        Some(_) => {
+                            return Err(Code::ExternalChange.err(
+                                "the native file was edited by hand; resolve that edit before accepting",
+                            ))
+                        }
+                        None => {}
                     }
                     let a = approved.get(k);
                     let d = desired.get(k);
@@ -1075,6 +1371,9 @@ impl Engine<'_> {
                     let va = a.map(Versioned::version).transpose()?;
                     let mut vd = d.map(Versioned::version).transpose()?;
                     let mut ce = self.content_effects(k, a, d)?;
+                    if moved(&k.target) {
+                        ce.0.push(elsewhere(k));
+                    }
                     if let (Some(Item::Mcp(m)), Some(c)) = (a.map(|v| &v.item), &commit) {
                         if readers::opaque(m)
                             && self
@@ -1141,6 +1440,7 @@ impl Engine<'_> {
                     inverse = Some(self.staging.inverse(r, super::merge::merge3)?);
                 }
                 undo_of = Some(r.id.clone());
+                returning = r.left.clone();
                 for ch in &r.changes {
                     let current = approved.get(&ch.key);
                     let to = ch.to.as_ref().map(|item| Versioned {
@@ -1194,11 +1494,17 @@ impl Engine<'_> {
                 head.clone()
             };
             let at_w = match (&w, &commit) {
-                (Some(w), Some(c)) if w == c => desired.clone(),
+                (Some(w), Some(c)) if w == c => {
+                    let mut at_w = desired.clone();
+                    at_w.extend(self.unopened_at(w, &unopened, &approved)?);
+                    at_w
+                }
                 (Some(w), _) => {
                     let mut ignore = BTreeSet::new();
                     let pairs = self.hooks.landings(w)?;
-                    self.desired(&pairs, w, &mut ignore)?
+                    let mut at_w = self.desired(&pairs, w, &mut ignore)?;
+                    at_w.extend(self.unopened_at(w, &self.hooks.unopened(w)?, &approved)?);
+                    at_w
                 }
                 (None, _) => Entries::new(),
             };
@@ -1210,10 +1516,10 @@ impl Engine<'_> {
                     .filter(|(k, _)| !held_by_tiers(&tiers, k))
                     .map(|(k, (_, _, t))| (k.clone(), t.clone()))
                     .collect();
-                let next = self.next_targets(&l, &pairs, &approved, &moving);
+                let next = self.next_targets(&l, &pairs, &returning, &approved, &moving);
                 let mut copies = BTreeMap::new();
                 let mut unservable = BTreeSet::new();
-                let mut served = self.serve(next, &at_w, &mut copies, &mut unservable)?;
+                let served = self.serve(next, &at_w, &mut copies, &mut unservable)?;
                 // An entry that moves but cannot be served is frozen (paused); an approved
                 // reader that cannot be redirected keeps the worktree where it is.
                 let mut added = false;
@@ -1234,11 +1540,8 @@ impl Engine<'_> {
                 if added {
                     continue;
                 }
-                let mut exports = BTreeMap::new();
                 if write {
                     self.write_copies(copies.values().cloned().collect())?;
-                } else {
-                    self.read_missing(&mut served, &copies, &mut exports)?;
                 }
                 let moving_keys: BTreeSet<EntryKey> = moving.keys().cloned().collect();
                 let rendered = self.render(
@@ -1248,9 +1551,17 @@ impl Engine<'_> {
                     &owned,
                     &l,
                     &moving_keys,
-                    &exports,
+                    &confidential,
+                    &absent,
+                    (!write).then_some(&copies),
                 )?;
-                let derived = self.derived(&rendered, &owned, &moving_keys);
+                let derived = Self::derived(
+                    &rendered.native,
+                    &owned,
+                    &rendered.adapter,
+                    &rendered.served,
+                    &moving_keys,
+                );
                 if let Request::Round { .. } = request {
                     let mut added = false;
                     for (tid, kind, id) in &rendered.dropped {
@@ -1365,26 +1676,32 @@ impl Engine<'_> {
                 effects.extend(d.clone());
             }
         }
+        confidential.screen(&mut effects);
 
         // The next ledger.
         let mut next = l.clone();
         next.format = effective::FORMAT;
         let desired_ids: BTreeSet<&str> = pairs.iter().map(|(_, t)| t.id.as_str()).collect();
+        let mut left = Vec::new();
         for s in &served {
             let empty = effective::items(&s.logical).is_empty();
+            let landing = Landing {
+                instance: s.instance.clone(),
+                target: s.logical.clone(),
+                commits: s.commits.clone(),
+                bound: s.bound.clone(),
+            };
             if empty && (!desired_ids.contains(s.id.as_str()) || !l.landings.contains_key(&s.id)) {
-                next.landings.remove(&s.id);
+                if next.landings.remove(&s.id).is_some() {
+                    left.push(landing);
+                }
                 continue;
             }
-            next.landings.insert(
-                s.id.clone(),
-                Landing {
-                    instance: s.instance.clone(),
-                    target: s.logical.clone(),
-                    commits: s.commits.clone(),
-                    bound: s.bound.clone(),
-                },
-            );
+            if let Some(old) = next.landings.insert(s.id.clone(), landing) {
+                if old.moved_to(&s.instance) {
+                    left.push(old.place());
+                }
+            }
         }
         // Connections that read the worktree follow it while they stay.
         if let Some(w) = &w {
@@ -1493,6 +1810,7 @@ impl Engine<'_> {
                     .map(|c| c.path.clone())
                     .collect(),
                 undo: undo_of.clone(),
+                left,
             });
         }
         next.prune(self.now);
@@ -1570,9 +1888,16 @@ impl Engine<'_> {
             .unwrap_or_default()
         {
             if record_id.is_some() {
-                summary.push(format!("写入 {}", path.display()));
+                let gone = rendered
+                    .native
+                    .changes
+                    .iter()
+                    .any(|c| &c.path == path && c.after.is_none());
+                let verb = if gone { "移除" } else { "写入" };
+                summary.push(format!("{verb} {}", path.display()));
             }
         }
+        summary.extend(rendered.tightened.iter().cloned());
         let _ = sha256_hex;
         Ok(Planned {
             inverse,
@@ -1603,6 +1928,7 @@ impl Engine<'_> {
         &self,
         l: &Ledger,
         pairs: &[(Instance, ResolvedTarget)],
+        returning: &[Landing],
         approved: &Entries,
         moving: &BTreeMap<EntryKey, Option<Versioned>>,
     ) -> Vec<(String, Next)> {
@@ -1613,7 +1939,9 @@ impl Engine<'_> {
             let landing = l.landings.get(&tid);
             let desired = pairs.iter().find(|(_, t)| t.id == tid);
             let moves = moving.keys().any(|k| k.target == tid);
-            let (instance, shape) = match (landing, desired) {
+            let back = returning.iter().find(|r| r.target.id == tid);
+            let (instance, shape) = match (back.or(landing), desired) {
+                (Some(r), _) if back.is_some() => (r.instance.clone(), r.target.clone()),
                 (Some(a), Some((i, t))) => {
                     let same = effective::identity(&a.instance, &a.target).ok()
                         == effective::identity(i, t).ok();
@@ -1663,36 +1991,6 @@ impl Engine<'_> {
 
     /// Held copies are content-addressed and nothing reads them until a later switch points a
     /// reader there, so they are written ahead of the plan that uses them.
-    /// Point copy installs whose held copy is not on this machine at their package in an export
-    /// of the approved commit. The planner checks every file against the approved digests, as it
-    /// does for a held copy.
-    fn read_missing(
-        &self,
-        served: &mut [Served],
-        copies: &BTreeMap<PathBuf, FileChange>,
-        exports: &mut BTreeMap<String, Export>,
-    ) -> Result<()> {
-        for s in served {
-            for skill in &mut s.rendered.skills {
-                if skill.install != SkillInstall::Copy
-                    || !copies.keys().any(|path| path.starts_with(&skill.source))
-                {
-                    continue;
-                }
-                let commit = s
-                    .commits
-                    .get(&effective::slot_key(Slot::Skill, &skill.id))
-                    .ok_or_else(|| Code::Internal.err("a served skill has no approved commit"))?;
-                if !exports.contains_key(commit) {
-                    let export = self.staging.export(self.lock, commit)?;
-                    exports.insert(commit.clone(), export);
-                }
-                skill.source = exports[commit].path().join(&skill.root);
-            }
-        }
-        Ok(())
-    }
-
     fn write_copies(&self, changes: Vec<FileChange>) -> Result<()> {
         if changes.is_empty() {
             return Ok(());

@@ -1,6 +1,9 @@
 //! `compose.preview` (B1) and `layout.list / preview_switch / select` (B2), wired by D1.
 //! Every read comes from the approved library (`targets::Approved`), never the worktree alone.
 use super::{
+    effective_ops,
+    handlers::with_grant_host,
+    leaving,
     repo_ops::{downcast, text},
     state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
@@ -22,8 +25,9 @@ use serde_json::{json, Value};
 /// servers it would receive, where each came from, and the resident and index budget.
 pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let approved = Approved::load(ctx.env)?;
-    let view = approved.view()?;
+    let view = approved.opened(ctx.env)?;
     let expansion = approved.expansion(ctx.env, &view)?;
+    let encrypted = |id: &str| approved.entries.contains_key(&format!("notes/{id}.md.age"));
     let ids: Vec<String> = match text(params, "target") {
         Some(id) => vec![targets::pick(&expansion, Some(id))?],
         None => expansion.landings.iter().map(|l| l.id.clone()).collect(),
@@ -51,7 +55,13 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                     "agent": t.agent,
                     "persona": t.persona,
                     "always": t.always.iter().map(|n| &n.id).collect::<Vec<_>>(),
-                    "on_demand": t.on_demand.iter().map(|n| json!({"id": n.id, "when": n.when, "paths": n.paths})).collect::<Vec<_>>(),
+                    "on_demand": t.on_demand.iter().map(|n| {
+                        // The path scope is part of the note's text: not shown when encrypted.
+                        match encrypted(&n.id) {
+                            true => json!({"id": n.id, "encrypted": true}),
+                            false => json!({"id": n.id, "when": n.when, "paths": n.paths}),
+                        }
+                    }).collect::<Vec<_>>(),
                     "manual": t.manual,
                     "skills": t.skills.iter().map(|s| json!({"id": s.id, "install": s.install})).collect::<Vec<_>>(),
                     "mcp": t.mcp.iter().map(|m| &m.id).collect::<Vec<_>>(),
@@ -59,7 +69,9 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                     "sources": sources,
                 })
             }
-            Err(e) => json!({"target": id, "error": {"code": e.code, "message": e.message}}),
+            Err(e) => {
+                json!({"target": id, "error": {"code": e.code, "message": e.message, "details": e.details}})
+            }
         };
         out.push(row);
     }
@@ -100,13 +112,19 @@ fn current(approved: &Approved) -> Result<Selection> {
 fn preview(ctx: &Ctx, approved: &Approved, to: &str) -> Result<single::SwitchPreview> {
     let view = approved.view()?;
     let ownership = Writer::new(ctx.env.paths()).ownership()?;
-    single::preview_switch(
+    let selection = current(approved)?;
+    single::preview_switch_with(
         &view,
         ctx.env.home(),
-        &current(approved)?,
+        &selection,
         to,
         &ownership,
         &targets::rules(),
+        |gone| {
+            let next = selection.with_layout(to)?;
+            let fates = leaving::fates(ctx, &approved.opened(ctx.env)?, &next, &ownership, gone)?;
+            Ok(fates.retire)
+        },
     )
 }
 
@@ -123,12 +141,16 @@ struct SelectPlan {
     /// Set when this machine followed no layout: the first `local.toml`, checked against the
     /// approved commit before it is written.
     first: Option<(RepoState, String)>,
+    /// The approved commit the round is computed for.
+    head: String,
 }
 
 /// Switch this machine to another layout from the exact preview the person saw, or pick the
-/// first one on a machine that follows none yet (a joined device). Only `local.toml` changes
-/// here (comments and order kept); native files change on the next `local.apply` per target,
-/// and a retired target keeps its files until rollback or C5.
+/// first one on a machine that follows none yet (a joined device). `local.toml` changes here
+/// (comments and order kept), and the answer lists what now waits for a decision on this
+/// machine; the agents' files stay as they are. A target the new layout does not have
+/// keeps its files until the person accepts that it leaves with `sync.decide`, or applies the
+/// target that takes its place.
 pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let approved = Approved::load(ctx.env)?;
     let to = text(params, "layout").ok_or_else(|| Code::InvalidParams.err("layout is required"))?;
@@ -195,6 +217,7 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             layout: to.to_owned(),
             text,
             first,
+            head: approved.head.clone(),
         }),
     })
 }
@@ -210,7 +233,20 @@ pub(super) fn select_commit(
         trusted_staging(ctx.env, state).validate_local(&tx.lock, head, &plan.text)?;
     }
     write_private(ctx.env, &ctx.env.paths().local_toml(), &plan.text)?;
-    Ok(
-        json!({"layout": plan.layout, "next": "preview and apply each target with local.plan and local.apply"}),
-    )
+    // The switch is done, whatever happens here: a listing that fails is reported next to it,
+    // and the next sync lists the same.
+    let listed = with_grant_host(ctx.env, "sync.run", || {
+        effective_ops::listed(ctx.env, &tx.lock, &plan.head)
+    });
+    let (apply, next) = match listed.and_then(|listed| listed) {
+        Ok(report) => (
+            report,
+            "decide what waits in apply.held with sync.decide; preview and apply a target that is new here with local.plan and local.apply",
+        ),
+        Err(e) => (
+            json!({ "error": e }),
+            "the layout is switched, but what it changes here is not worked out yet; run sync.run to list it",
+        ),
+    };
+    Ok(json!({"layout": plan.layout, "apply": apply, "next": next}))
 }

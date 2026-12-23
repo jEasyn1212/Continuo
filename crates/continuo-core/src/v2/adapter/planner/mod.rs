@@ -14,6 +14,8 @@
 //!   Continuo owns it (`owned`).
 //! - `SkillInstall::Copy` ops are expanded from approved `ResolvedSkill::source` copies after
 //!   verifying every file's length and SHA-256 against `ResolvedSkill::files`.
+pub mod retire;
+
 use crate::{
     v2::{
         adapter::transforms,
@@ -63,14 +65,16 @@ pub struct PhysicalPaths {
     /// When true, consult the local filesystem (`fs::canonicalize` on the deepest existing
     /// parent directory) without following a final leaf symlink.
     use_fs: bool,
+    /// Links the plan replaces by a directory, at their physical paths.
+    kept: BTreeSet<PathBuf>,
 }
 
 impl PhysicalPaths {
     /// Resolve symlinked parent directories using the real filesystem (never follows the leaf).
     pub fn from_fs() -> Self {
         Self {
-            aliases: BTreeMap::new(),
             use_fs: true,
+            ..Self::default()
         }
     }
 
@@ -78,8 +82,14 @@ impl PhysicalPaths {
     pub fn from_aliases(aliases: BTreeMap<PathBuf, PathBuf>) -> Self {
         Self {
             aliases,
-            use_fs: false,
+            ..Self::default()
         }
+    }
+
+    /// Plan what goes below `link`, given as [`Self::resolve`] returns it, at its own place: the
+    /// plan puts a directory there, and nothing is written where the link leads.
+    pub fn keep(&mut self, link: PathBuf) {
+        self.kept.insert(link);
     }
 
     /// Resolve `path` to its physical path. For a file/symlink node, parent directories are
@@ -121,6 +131,18 @@ impl PhysicalPaths {
         let Some(leaf) = cur.file_name() else {
             return Ok(cur);
         };
+        if !self.kept.is_empty() {
+            for above in parent.ancestors() {
+                let (Some(dir), Some(name)) = (above.parent(), above.file_name()) else {
+                    break;
+                };
+                let link = canonicalize_existing_prefix(dir).join(name);
+                if self.kept.contains(&link) {
+                    let rest = cur.strip_prefix(above).unwrap_or(Path::new(leaf));
+                    return Ok(link.join(rest));
+                }
+            }
+        }
         let resolved_parent = canonicalize_existing_prefix(parent);
         Ok(resolved_parent.join(leaf))
     }
