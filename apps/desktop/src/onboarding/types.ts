@@ -109,6 +109,16 @@ export interface SourceView {
   /** The layout has a landing for it already. */
   bound?: boolean;
 }
+/** A configuration the service may not read. The others go on without it. */
+export interface RefusedSource {
+  /** Which one of the request, from 0. */
+  source: number;
+  agent: string;
+  root: string;
+  native_profile: string | null;
+  path: string;
+  reason: string;
+}
 export interface Landing {
   id: string;
   agent: string;
@@ -134,7 +144,9 @@ export interface BatchPreview {
   effects: Effect[];
   changes: { path: string }[];
   incomplete: string[];
+  /** The configurations it read, in the order asked for. */
   sources: SourceView[];
+  refused?: RefusedSource[];
   vendors: VendorView[];
   /** Where each chosen entry lands on this machine; no targets: nowhere. */
   reach: { key: string; targets: string[] }[];

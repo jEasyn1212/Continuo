@@ -240,6 +240,7 @@ fn a_landing_recorded_with_a_version_of_old_goes_on_in_one_round() {
         let changes = Changeset {
             changes: vec![change],
             reverts: None,
+            links: Vec::new(),
         };
         writer.apply(&lock, &changes).unwrap();
     }

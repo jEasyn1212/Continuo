@@ -128,10 +128,27 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
     let instances = detected(ctx.env, roots)?;
     let host = ctx.env.adapters();
     let silent: Vec<bool> = instances.iter().map(|i| host.silent(i)).collect();
+    let refused: Vec<Option<Value>> = (instances.iter())
+        .map(|i| match host.own_skills(i, ctx.env.guard()) {
+            Err(e) if Code::OutOfScope.is(&e) => Ok(e.details),
+            other => other.map(|()| None),
+        })
+        .collect::<Result<_>>()?;
     let mut out = serde_json::to_value(Scan { instances })?;
     // Not the same as a version nobody can tell: looking again is all it takes.
     for (n, _) in silent.iter().enumerate().filter(|(_, silent)| **silent) {
         out["instances"][n]["no_answer"] = json!(true);
+    }
+    // An import leaves these out, so whoever ticks them can be told before.
+    for (n, why) in refused.into_iter().enumerate() {
+        if let Some(why) = why {
+            out["instances"][n]["refused"] = why;
+        }
+    }
+    for i in out["instances"].as_array_mut().into_iter().flatten() {
+        if let Some(why) = i["home"].as_str().and_then(old_copy) {
+            i["aside"] = json!(why);
+        }
     }
     Ok(out)
 }
@@ -146,12 +163,38 @@ pub(super) fn detected(env: &ServiceEnv, roots: Vec<PathBuf>) -> Result<Vec<Inst
     Ok(instances)
 }
 
+/// Why the directory with this name is more likely a copy somebody put away than one in use.
+fn old_copy(root: &str) -> Option<&'static str> {
+    let name = root.rsplit('/').next()?.to_ascii_lowercase();
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric()).peekable();
+    let mut dated = false;
+    while let Some(word) = words.next() {
+        let plain = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        if plain.contains("backup") || matches!(plain, "bak" | "old") {
+            return Some("backup");
+        }
+        let digits = |w: &str| w.bytes().take_while(u8::is_ascii_digit).count();
+        // 20261223, 20261223T0930 or 2026-12-23
+        dated |= digits(word) >= 6
+            || word.len() == 4
+                && word.starts_with("20")
+                && digits(word) == 4
+                && words.peek().is_some_and(|w| w.len() == 2 && digits(w) == 2);
+    }
+    dated.then_some("dated")
+}
+
 /// What one built-in adapter detects at `roots`, or at its default roots when `roots` is empty.
 pub(super) fn detected_by(
     env: &ServiceEnv,
     id: &str,
     roots: Vec<PathBuf>,
 ) -> Result<Vec<Instance>> {
+    let roots = if roots.is_empty() {
+        env.adapters().roots(id)?
+    } else {
+        roots
+    };
     let host = host(env, roots);
     let adapter = adapter::builtin(id)?;
     let scopes = adapter.detect_scope(&host)?;
@@ -176,6 +219,8 @@ pub(super) fn configured(env: &ServiceEnv, agent: &str, roots: Vec<PathBuf>) -> 
             native_profile: None,
             version: None,
             read_only: true,
+            skills_home: None,
+            skills_with: Vec::new(),
         });
         for instance in &instances {
             for scope in env.adapters().scope(instance)?.read {
@@ -223,6 +268,7 @@ impl Source {
         checked(ctx.env, &root)?;
         let adapter = adapter::builtin(text(params, "agent").unwrap_or_default())?;
         let instance = instance_at(ctx.env, adapter.as_ref(), &root)?;
+        ctx.env.adapters().own_skills(&instance, ctx.env.guard())?;
         let scope = adapter.scope(&instance)?;
         let view = view(ctx.env, &scope.read, &scope.fields)?;
         let staging = trusted_staging(ctx.env, &active.state);
@@ -297,7 +343,7 @@ impl Source {
 }
 
 /// `~/…` for paths under home, so a message never needs the absolute local path.
-fn portable(home: &Path, path: &Path) -> String {
+pub(super) fn portable(home: &Path, path: &Path) -> String {
     match path.strip_prefix(home) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
@@ -519,6 +565,7 @@ pub(super) fn approve_roots(
         &Changeset {
             changes: vec![next.change(paths, &loaded.node)?],
             reverts: None,
+            links: Vec::new(),
         },
     )?;
     Ok(())

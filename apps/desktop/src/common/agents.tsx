@@ -25,6 +25,14 @@ export interface Instance {
   read_only: boolean;
   /** The agent did not say its version this time. Looking again is all it takes. */
   no_answer?: boolean;
+  /** Its folder is named like a copy put away (`backup`) or with a date (`dated`). */
+  aside?: "backup" | "dated";
+  /** The configuration its skills directory belongs to, when it only has a link to it. */
+  skills_home?: string;
+  /** Other configurations of the agent that read the same skills directory. */
+  skills_with?: string[];
+  /** It cannot be imported, and why; the others can. */
+  refused?: { path: string; reason: string };
 }
 /** One landing (落点) of a layout, as `layout.list` describes it. */
 export interface Landing {

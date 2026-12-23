@@ -11,6 +11,8 @@ mod scan;
 mod schema;
 pub mod version;
 
+pub use schema::Siblings;
+
 use crate::{
     v2::{
         adapter::transforms::{
@@ -49,6 +51,10 @@ pub struct ManifestSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_versions: Option<String>,
     pub variants: usize,
+    /// Default configuration root, relative to the user home.
+    pub home: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siblings: Option<Siblings>,
     pub target_extensions: ExtensionSchema,
     pub mcp_extensions: ExtensionSchema,
 }
@@ -60,6 +66,8 @@ pub fn validate(text: &str) -> Result<ManifestSummary> {
         info: spec.info,
         supported_versions: spec.supported_versions.map(|v| v.as_str().to_string()),
         variants: spec.variants.len(),
+        home: spec.default_home,
+        siblings: spec.siblings,
         target_extensions: spec.target_x,
         mcp_extensions: spec.mcp_x,
     })
@@ -228,6 +236,22 @@ impl DeclarativeAdapter {
             .or_else(|| skills.install_modes.first().copied())
             .filter(|mode| skills.install_modes.contains(mode))
             .ok_or_else(|| Code::Blocked.err("unsupported skill install mode"))
+    }
+
+    /// Where the skills of `instance` are below its configuration root, when that is where this
+    /// adapter puts them: not in a directory of the whole machine, nor in one of a profile.
+    pub(super) fn skills_below(&self, instance: &Instance) -> Result<Option<String>> {
+        let (body, _) = self.effective(instance.version.as_deref());
+        let Some(skills) = body.skills.filter(|_| instance.native_profile.is_none()) else {
+            return Ok(None);
+        };
+        let at = self.resolve_template(&skills.writes[0], &instance.home, None)?;
+        Ok(at.and_then(|(root, rel)| (root == instance.home).then_some(rel)))
+    }
+
+    /// The default configuration root below HOME, and how the others are told.
+    pub(super) fn roots(&self) -> (&str, Option<&Siblings>) {
+        (&self.spec.default_home, self.spec.siblings.as_ref())
     }
 
     /// Active MCP codec for `version`, if `[mcp]` is declared.
@@ -421,7 +445,7 @@ impl DeclarativeAdapter {
         for (root, rel, is_tree) in entries {
             let scope = by_root.entry(root.clone()).or_insert_with(|| {
                 let mut s = PathScope::new(&root);
-                if root == instance.home {
+                if root == instance.home || Some(&root) == instance.skills_home.as_ref() {
                     for ex in &self.spec.exclude {
                         s = s.exclude(ex);
                         if let (Some(template), Some(profile)) =
@@ -535,9 +559,11 @@ impl DeclarativeAdapter {
         }
         if let Some(sk) = &body.skills {
             for rd in &sk.reads {
-                if let Some((r, rel)) =
-                    self.resolve_template(rd, &instance.home, instance.native_profile.as_deref())?
-                {
+                if let Some((r, rel)) = self.resolve_template(
+                    rd,
+                    instance.skills_root(),
+                    instance.native_profile.as_deref(),
+                )? {
                     out.push(Self::join_rel(&r, &rel));
                 }
             }
@@ -612,12 +638,16 @@ impl Adapter for DeclarativeAdapter {
         }
         if let Some(skills) = &body.skills {
             for rd in &skills.reads {
-                if let Some((r, rel)) = self.resolve_template(rd, &instance.home, profile)? {
+                if let Some((r, rel)) =
+                    self.resolve_template(rd, instance.skills_root(), profile)?
+                {
                     read_entries.push((r, rel, true));
                 }
             }
             for wr in &skills.writes {
-                if let Some((r, rel)) = self.resolve_template(wr, &instance.home, profile)? {
+                if let Some((r, rel)) =
+                    self.resolve_template(wr, instance.skills_root(), profile)?
+                {
                     read_entries.push((r.clone(), rel.clone(), true));
                     write_entries.push((r, rel, true));
                 }
@@ -665,6 +695,8 @@ impl Adapter for DeclarativeAdapter {
                     native_profile: None,
                     version: None,
                     read_only: false,
+                    skills_home: None,
+                    skills_with: Vec::new(),
                 });
             }
             if let Some(pd) = &self.spec.profiles_dir {
@@ -683,6 +715,8 @@ impl Adapter for DeclarativeAdapter {
                                 native_profile: Some(name),
                                 version: None,
                                 read_only: false,
+                                skills_home: None,
+                                skills_with: Vec::new(),
                             });
                         }
                     }
@@ -699,6 +733,8 @@ impl Adapter for DeclarativeAdapter {
                                     native_profile: Some(profile.to_string()),
                                     version: None,
                                     read_only: false,
+                                    skills_home: None,
+                                    skills_with: Vec::new(),
                                 });
                             }
                         }
@@ -804,7 +840,9 @@ impl Adapter for DeclarativeAdapter {
         if let Some(skills) = &body.skills {
             let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
             for rd in &skills.reads {
-                let Some((root, rel)) = self.resolve_template(rd, &instance.home, profile)? else {
+                let Some((root, rel)) =
+                    self.resolve_template(rd, instance.skills_root(), profile)?
+                else {
                     continue;
                 };
                 let dir = Self::join_rel(&root, &rel);
@@ -1079,7 +1117,7 @@ impl Adapter for DeclarativeAdapter {
             };
             let write_tpl = &skills_cfg.writes[0];
             let Some((sk_root, sk_rel)) =
-                self.resolve_template(write_tpl, &instance.home, profile)?
+                self.resolve_template(write_tpl, instance.skills_root(), profile)?
             else {
                 push_block(
                     &mut degradations,
@@ -1104,6 +1142,7 @@ impl Adapter for DeclarativeAdapter {
                 );
             };
             let skills_dir = Self::join_rel(&sk_root, &sk_rel);
+            let skills_shared = skills_cfg.scope == "shared" || !instance.skills_with.is_empty();
 
             for od in &skill_on_demand {
                 let dest = skills_dir.join(&od.id).join("SKILL.md");
@@ -1114,7 +1153,7 @@ impl Adapter for DeclarativeAdapter {
                     &dest,
                     &od.id,
                 ));
-                if skills_cfg.scope == "shared" && od.layer != Layer::Common {
+                if skills_shared && od.layer != Layer::Common {
                     effects.0.push(Effect {
                         kind: EffectKind::VisibilityExpansion,
                         path: Some(dest.display().to_string()),
@@ -1172,7 +1211,7 @@ impl Adapter for DeclarativeAdapter {
                         });
                     }
                 }
-                if skills_cfg.scope == "shared" && skill.layer != Layer::Common {
+                if skills_shared && skill.layer != Layer::Common {
                     effects.0.push(Effect {
                         kind: EffectKind::VisibilityExpansion,
                         path: Some(dest.display().to_string()),
@@ -1267,7 +1306,9 @@ impl Adapter for DeclarativeAdapter {
         let mut skill_dirs: Vec<PathBuf> = Vec::new();
         if let Some(skills) = &body.skills {
             for wr in &skills.writes {
-                if let Some((r, rel)) = self.resolve_template(wr, &instance.home, profile)? {
+                if let Some((r, rel)) =
+                    self.resolve_template(wr, instance.skills_root(), profile)?
+                {
                     skill_dirs.push(Self::join_rel(&r, &rel));
                 }
             }

@@ -422,6 +422,8 @@ impl FileChange {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changeset {
     pub changes: Vec<FileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<super::DirLink>,
     /// Set by `Writer::rollback_plan`: the receipt this change set reverts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverts: Option<String>,

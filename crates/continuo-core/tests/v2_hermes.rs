@@ -137,6 +137,8 @@ impl Env {
             native_profile: profile.map(str::to_string),
             version: Some(VERSION.into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         }
     }
 
