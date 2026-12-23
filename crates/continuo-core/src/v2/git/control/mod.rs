@@ -243,9 +243,19 @@ fn prepare(cmd: &mut Command, repo: &Path, args: &[&str]) {
 /// as its standard input, which Git does not get. Whatever Git starts and leaves behind (a
 /// credential daemon) therefore cannot keep the lock. When Git runs too long, or is killed and
 /// may have left a helper talking to the remote, everything in the process group is ended.
+///
+/// Git has the same limit of its own, for when this process is killed as well: an alarm, which
+/// survives exec but not fork, so it is set between the two by the one program every supported
+/// system has for that. Without it Git still runs, watched only. The programs Git starts have
+/// no alarm. The one for HTTP gives up by itself after as long without any data; `ssh`, or a
+/// server that keeps sending a little, may stay until the other side ends it.
 #[cfg(unix)]
 const WATCH: &str = r#"trap 'kill -KILL 0' ALRM
-command git "$@" </dev/null &
+limit=$1
+shift
+set -- git "$@"
+[ -x /usr/bin/perl ] && set -- /usr/bin/perl -e 'alarm shift; exec { $ARGV[0] } @ARGV; exit 127' "$limit" "$@"
+command "$@" </dev/null &
 wait $!
 code=$?
 [ $code -gt 128 ] && kill -KILL 0
@@ -258,9 +268,11 @@ exit $code"#;
 fn watched(lock: &std::fs::File, limit: Duration) -> Command {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", WATCH, "git"]);
     let fd = lock.as_raw_fd();
-    let seconds = limit.as_secs().saturating_add(5).min(u32::MAX.into()) as libc::c_uint;
+    let seconds = limit.as_secs().saturating_add(5).min(i32::MAX as u64) as libc::c_uint;
+    cmd.args(["-c", WATCH, "git", &seconds.to_string()]);
+    cmd.args(["-c", "http.lowSpeedLimit=1", "-c"]);
+    cmd.arg(format!("http.lowSpeedTime={seconds}"));
     // Between fork and exec: async-signal-safe calls only, on the child's own descriptors. An
     // alarm survives exec. `lock` is borrowed by the caller until the child was spawned.
     unsafe {
