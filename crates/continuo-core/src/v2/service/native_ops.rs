@@ -12,6 +12,7 @@ use super::{
     import_ops::check_scope,
     leaving::{self, Applying},
     repo_ops::{downcast, text},
+    shared::{self, Kept, Settled},
     state::{active, trusted_staging},
     targets, Ctx, Prepared, Tx,
 };
@@ -764,6 +765,8 @@ pub(super) fn plan(ctx: &Ctx, params: &Value) -> Result<Value> {
 struct WritePlan {
     changes: Changeset,
     files: Vec<FileSummary>,
+    /// Files a rollback leaves to the landings that came to read them since.
+    kept: Vec<Kept>,
     reverts: Option<String>,
 }
 
@@ -836,6 +839,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         state: Box::new(WritePlan {
             changes,
             files: planned.preview.files,
+            kept: Vec::new(),
             reverts: None,
         }),
     })
@@ -868,6 +872,22 @@ pub(super) fn apply_commit(
     })?)
 }
 
+/// The effective ledger as receipt `receipts[at]` left it: what the next write of the ledger
+/// backed up, or the one there is now.
+fn ledger_after(
+    writer: &Writer,
+    receipts: &[Receipt],
+    at: usize,
+    path: &Path,
+    now: &Option<NodeState>,
+) -> Result<Option<NodeState>> {
+    let writes = |r: &&Receipt| r.entries.iter().any(|e| e.written && e.path == path);
+    match receipts[at + 1..].iter().find(writes) {
+        Some(next) => writer.backed_up(&next.id, path),
+        None => Ok(now.clone()),
+    }
+}
+
 /// When receipt `id` recorded landings in the effective ledger and a later write rewrote the
 /// ledger since, the ledger as it is now with only those landings back at their state before
 /// `id` (`Some(None)` when that is already the case). Held entries, pins, records and the
@@ -891,12 +911,7 @@ fn rebased_ledger(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Option<Option<
     if loaded.node.as_ref().map(NodeState::sha256) == entry.after {
         return Ok(None);
     }
-    // What `id` wrote is what the next ledger write backed up.
-    let next = receipts[at + 1..]
-        .iter()
-        .find(|r| r.entries.iter().any(|e| e.written && e.path == path))
-        .ok_or_else(|| Code::Internal.err("the effective ledger changed without a receipt"))?;
-    let wrote = writer.backed_up(&next.id, &path)?;
+    let wrote = ledger_after(writer, &receipts, at, &path, &loaded.node)?;
     if wrote.as_ref().map(NodeState::sha256) != entry.after {
         return Err(Code::ExternalChange.err(
             "the effective ledger history does not match this apply; nothing was rolled back",
@@ -1089,7 +1104,8 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
 }
 
 /// The inverse of an ordinary receipt as it can be applied now, with the recorded ownership.
-fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Changeset, Ownership)> {
+/// Places other landings came to read since stay with them (`shared`).
+fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)> {
     // C3: a rollback never brings back an old native secret value; connections whose grant
     // changed are rebuilt from the verified earlier source, or the rollback pauses. Held copies
     // stay: they are content-addressed, may serve later landings, and a removed copy would
@@ -1109,12 +1125,33 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Changeset, Ownership
             plan
         }
     };
-    check_nodes(ctx, &changes)?;
     let owned = writer.ownership()?;
+    let receipts = writer.receipts()?;
+    let at = receipts
+        .iter()
+        .position(|r| r.id == id)
+        .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+    let path = effective::ledger_path(ctx.env.paths());
+    let now = Ledger::load(ctx.env.paths(), writer)?;
+    let after = match changes.changes.iter().find(|c| c.path == path) {
+        Some(change) => Ledger::parse(&change.after)?,
+        None => now.ledger.clone(),
+    };
+    let settled = shared::settle(
+        ctx,
+        &receipts[at],
+        changes,
+        &owned,
+        &now.ledger,
+        &after,
+        || Ledger::parse(&ledger_after(writer, &receipts, at, &path, &now.node)?),
+    )?;
+    let changes = &settled.changes;
+    check_nodes(ctx, changes)?;
     if changes.is_noop() && !changes.ownership_changed(&owned) {
         return Err(Code::NotFound.err("nothing to roll back"));
     }
-    Ok((changes, owned))
+    Ok((settled, owned))
 }
 
 /// Files of the agents only: the ledger node an apply recorded is reverted with it, but it is
@@ -1127,11 +1164,23 @@ fn native_files(ctx: &Ctx, changes: &Changeset, owned: &Ownership) -> Result<Vec
 }
 
 fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
-    let (changes, owned) = inverse(ctx, writer, id)?;
+    let (settled, owned) = inverse(ctx, writer, id)?;
+    let changes = settled.changes;
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
-    let effects = transforms::derive_effects(&changes, &owned);
+    let mut effects = transforms::derive_effects(&changes, &owned);
+    effects.extend(settled.effects);
     let files = native_files(ctx, &changes, &owned)?;
+    let mut details = vec![format!("那次写入的编号 {id}")];
+    details.extend(settled.kept.iter().map(|k| {
+        let targets: Vec<&str> = k.targets.iter().map(String::as_str).collect();
+        let name = k.path.strip_prefix(ctx.env.home()).unwrap_or(&k.path);
+        format!(
+            "{} 留着不动，还在用的落点：{}",
+            name.display(),
+            targets.join("、")
+        )
+    }));
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "local.rollback",
@@ -1142,10 +1191,11 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
         ),
         effects,
         summary: summary_lines("把 agent 的文件恢复成那次写入之前的样子", &files),
-        details: vec![format!("那次写入的编号 {id}")],
+        details,
         state: Box::new(WritePlan {
             changes,
             files,
+            kept: settled.kept,
             reverts: Some(id.to_owned()),
         }),
     })
@@ -1171,7 +1221,7 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
 pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let writer = writer(ctx);
     let chosen = choose(ctx, &writer, params)?;
-    let (binding, effects, files) = match &chosen {
+    let (binding, effects, files, kept) = match &chosen {
         Chosen::Round { record, .. } => {
             if record.is_empty() {
                 undo_round(ctx, record)?;
@@ -1181,14 +1231,14 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                 .pop()
                 .ok_or_else(|| Code::Internal.err("one undo preview"))??;
             let files = native_files(ctx, &undo.native, &owned)?;
-            (undo.binding, undo.effects, files)
+            (undo.binding, undo.effects, files, Vec::new())
         }
         Chosen::Receipt(id) => {
             let prepared = receipt_rollback(ctx, &writer, id)?;
             let binding = prepared.binding.digest()?;
             let effects = prepared.effects.clone();
             let plan: WritePlan = downcast(prepared)?;
-            (binding, effects, plan.files)
+            (binding, effects, plan.files, plan.kept)
         }
     };
     let mut out = json!({
@@ -1196,6 +1246,7 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
         "binding": binding,
         "effects": effects,
         "files": files,
+        "kept": kept,
     });
     if let Chosen::Round { record, .. } = &chosen {
         out["record"] = json!(record);

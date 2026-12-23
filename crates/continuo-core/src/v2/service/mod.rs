@@ -26,6 +26,7 @@ mod leaving;
 mod library_ops;
 mod native_ops;
 mod repo_ops;
+mod shared;
 mod state;
 mod sync_ops;
 mod takeover_ops;

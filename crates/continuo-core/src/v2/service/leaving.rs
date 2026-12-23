@@ -28,7 +28,7 @@ fn same_root(a: &Instance, b: &Instance) -> bool {
 
 /// The landings of `ledger` as this machine approved them, without `skip`. One that cannot be
 /// rendered now counts as using whatever it was ever recorded as reading.
-fn approved(ctx: &Ctx, ledger: &Ledger, users: &mut Users, skip: &BTreeSet<String>) {
+pub(super) fn approved(ctx: &Ctx, ledger: &Ledger, users: &mut Users, skip: &BTreeSet<String>) {
     let host = AdapterHost::new(ctx.env.home());
     let rendered = ledger.rendered(ctx.env.paths()).unwrap_or_default();
     for id in ledger.landings.keys().filter(|id| !skip.contains(*id)) {
