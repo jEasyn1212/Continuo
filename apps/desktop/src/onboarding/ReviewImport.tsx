@@ -2,6 +2,7 @@ import { useMemo, useRef } from "react";
 import {
   call,
   ErrorNotice,
+  outcomeUnknown,
   ServiceError,
   useAgents,
   useLocalAction,
@@ -17,8 +18,8 @@ import {
   useName,
 } from "./labels";
 import {
+  answered,
   choicesOf,
-  included,
   sourceKey,
   sourcesOf,
   unbound,
@@ -27,7 +28,7 @@ import {
 } from "./PickItems";
 import type { Pick, Progress, Update } from "./progress";
 import { RecoveryKey } from "./RecoveryKey";
-import { Ended, isUnknown, Needs, useChange, useFresh } from "./steps";
+import { Ended, Needs, useChange, useFresh } from "./steps";
 import type {
   BatchPreview,
   BatchResult,
@@ -58,11 +59,11 @@ export function ReviewImport({
   const before = useRef<string | null>(null);
   const sources = useMemo(
     () => sourcesOf(instances, progress),
-    [instances, progress.excluded, progress.personas],
+    [instances, progress.excluded, progress.added, progress.personas],
   );
   const vendors = useMemo(
     () => vendorsOf(instances, progress),
-    [instances, progress.excluded, progress.vendors],
+    [instances, progress.excluded, progress.added, progress.vendors],
   );
   const devices = useFresh(
     sync ? `devices@${sync.head}@${sync.remote}` : null,
@@ -193,7 +194,7 @@ export function ReviewImport({
         s.root === conflict.home &&
         s.native_profile === conflict.native_profile,
     );
-    const instance = included(instances, progress.excluded)[at];
+    const instance = answered(instances, progress, preview!)[at];
     if (instance)
       update((old) => ({
         personas: {
@@ -300,10 +301,12 @@ export function ReviewImport({
         change={change}
         now={
           before.current && before.current !== sync?.head
-            ? isUnknown(change.error)
+            ? outcomeUnknown(change.error)
               ? "知识库的内容已经更新，刚才很可能导入成功了。已经在库里的不会再列出来；同名的会标成「要你决定」，不要重复勾选。"
               : "知识库的内容有更新，清单已经重新读取。"
-            : "这些内容还没有导入，agent 的文件没有动。"
+            : outcomeUnknown(change.error)
+              ? "还看不出这一批有没有进库，agent 的文件没有动。先到同步页同步一次，再看要不要重做。"
+              : "这些内容还没有导入，agent 的文件没有动。"
         }
       />
 

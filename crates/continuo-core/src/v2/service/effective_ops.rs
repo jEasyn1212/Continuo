@@ -30,6 +30,7 @@ use crate::{
         git::publish::Staging,
         layout::single::Selection,
         sync::{self, Absent, Engine, Hooks},
+        takeover::store::{load_state, TakeoverState},
         writer::{SwitchReceipt, Writer},
     },
     Result,
@@ -38,6 +39,7 @@ use serde_json::{json, Value};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
 };
 
 /// What C4 asks of the integrator, answered from this machine's approved state.
@@ -54,6 +56,8 @@ struct ServiceHooks<'a> {
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
+    /// Landings the person gave back, and the copies their links lead to since.
+    takeover: TakeoverState,
 }
 
 type Resolved = BTreeMap<String, Vec<(Instance, ResolvedTarget)>>;
@@ -70,12 +74,16 @@ impl Hooks for ServiceHooks<'_> {
             Some(selection) => {
                 let landed =
                     targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+                let unplaced = landed.unplaced.into_iter().map(|u| {
+                    let why = targets::unplaced(&u.error).unwrap_or(u.error.message);
+                    (u.target.id, why)
+                });
+                let unopened = landed.unopened.into_iter();
                 self.unopened.borrow_mut().insert(
                     commit.to_owned(),
-                    landed
-                        .unopened
-                        .into_iter()
+                    unopened
                         .map(|u| (u.target.id, u.error.message))
+                        .chain(unplaced)
                         .collect(),
                 );
                 self.absent
@@ -116,6 +124,18 @@ impl Hooks for ServiceHooks<'_> {
 
     fn judged(&self, place: &Landing) -> bool {
         targets::judged(self.env, place)
+    }
+
+    fn given_back(&self, target: &str, instance: &Instance) -> bool {
+        self.takeover.given_back(target, instance).is_some()
+    }
+
+    fn first_by_hand(&self) -> bool {
+        true
+    }
+
+    fn read_copies(&self) -> BTreeSet<PathBuf> {
+        self.takeover.fixed_copies()
     }
 
     fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool> {
@@ -174,6 +194,7 @@ fn engine<T>(
         unopened: RefCell::default(),
         absent: RefCell::default(),
         resolved,
+        takeover: load_state(env.paths())?,
     };
     let engine = Engine {
         lock,
@@ -225,6 +246,17 @@ fn reported(
     lock: &TxLock,
     run: impl FnOnce(&Engine) -> Result<sync::Report>,
 ) -> Result<Value> {
+    // "Both sides stay paused" while a revert is unfinished: nobody knows yet whose the files
+    // of that batch are.
+    if let Some(open) = load_state(env.paths())?.revert_incomplete {
+        return Err(Code::Blocked
+            .err("退回未完成，先不自动写任何落点；请先把那一批退回完成")
+            .details(json!({
+                "batch_id": open.batch_id,
+                "paths": open.paths,
+                "next": "local.takeover_revert",
+            })));
+    }
     let before = ledger(env)?;
     let report = with_engine(env, lock, run)?;
     let mut out = serde_json::to_value(&report)?;

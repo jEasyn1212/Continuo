@@ -71,6 +71,18 @@ test("Nothing written, partly written and unreadable are not called written", ()
   expect(saveStates(sync({ held: ["a"] })).written.tone).toBe("todo");
 });
 
+test("A landing nobody applied yet is neither a failure nor a backlog", () => {
+  const all = local(["blocked"], ["update"]);
+  for (const t of all.targets) t.not_started = true;
+  expect(saveStates(sync(), all).written).toEqual({
+    tone: "unknown",
+    text: "还没有写进 agent，应用或接管以后才会自动更新",
+  });
+  const one = local(["clean"], ["update"]);
+  one.targets[1].not_started = true;
+  expect(saveStates(sync(), one).written.tone).toBe("done");
+});
+
 test("What the library dropped but this machine still has is not called written", () => {
   const { tone, text } = saveStates(
     sync({ held: ["a"] }),

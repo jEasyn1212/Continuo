@@ -43,6 +43,8 @@ fn instance(home: &Path) -> Instance {
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     }
 }
 
@@ -536,6 +538,18 @@ fn import_classifies_edge_cases_without_reading_more() {
         kinds,
         [EffectKind::DynamicCommand, EffectKind::ExternalReference]
     );
+    // Whatever stands before the import.
+    for before in ["\u{feff}", "See\u{2028}", "See\u{85}", "See\r"] {
+        let text = format!("{before}@~/notes/extra.md\n");
+        let view = MemoryView::new().file(&path, text);
+        let kinds: Vec<_> = cc.import(&inst, &view).unwrap().items[0]
+            .effects
+            .0
+            .iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, [EffectKind::ExternalReference], "{before:?}");
+    }
     assert!(cc
         .import(&inst, &MemoryView::new().file(&path, "plain\n"))
         .unwrap()

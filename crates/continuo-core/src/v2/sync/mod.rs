@@ -25,10 +25,12 @@ mod compute;
 pub mod grants;
 pub mod launchd;
 mod merge;
+mod native;
 pub mod readers;
 mod together;
 
 pub(crate) use compute::{fresh_effects, item_effects, note_effects};
+pub(crate) use native::native_effects;
 
 use crate::{
     v2::{
@@ -69,7 +71,8 @@ pub trait Hooks {
     /// composition (D1). Worktree-backed sources point into the active worktree.
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>>;
     /// Landings left out of `landings(commit)` because an encrypted entry they use cannot be
-    /// opened on this machine, with why. They keep what this machine approved and stay paused;
+    /// opened on this machine, or because their skills are behind a link that is not followed,
+    /// with why. They keep what this machine approved and stay paused;
     /// they are never taken for a landing the library removed.
     fn unopened(&self, _commit: &str) -> Result<BTreeMap<String, String>> {
         Ok(BTreeMap::new())
@@ -92,6 +95,18 @@ pub trait Hooks {
     /// `[merge_drivers]` of `local.toml`.
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
+    }
+    /// The person gave this landing back with a takeover and did not apply it since: nothing
+    /// writes there by itself, and what is there is theirs.
+    fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
+        false
+    }
+    /// Whether a landing waits for the person's first `local.apply` or takeover
+    /// ([`Ledger::started`](crate::v2::effective::Ledger::started)) before a round writes it.
+    fn first_by_hand(&self) -> bool;
+    /// Held copies somebody besides the ledger still reads.
+    fn read_copies(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
     }
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
@@ -162,6 +177,12 @@ pub struct Report {
     /// release again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub manual_steps: Vec<String>,
+    /// Landings this round left alone because the person gave them back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub given_back: Vec<String>,
+    /// Landings this round left alone because nobody applied them or took them over here yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_started: Vec<String>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,
@@ -286,7 +307,12 @@ impl Engine<'_> {
             };
             let scope = self.host.scope(&landing.instance)?;
             let view = HostView::open(&scope.write, &scope.fields)?;
-            for path in owned.keys().filter(|p| view::allowed(&scope.write, p)) {
+            // Nobody looks through a link that took the place of the directory it wrote.
+            let left = self.host.left_skills(&landing.instance)?;
+            let its_place = |p: &&PathBuf| {
+                view::allowed(&scope.write, p) && !left.as_ref().is_some_and(|l| p.starts_with(l))
+            };
+            for path in owned.keys().filter(its_place) {
                 let Some(f) = swap::whole(&owned, path).filter(its) else {
                     continue;
                 };
@@ -517,6 +543,7 @@ impl Engine<'_> {
             &crate::v2::contract::Changeset {
                 changes: vec![change],
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
         Ok(())

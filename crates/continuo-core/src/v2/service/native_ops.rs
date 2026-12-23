@@ -15,7 +15,7 @@ use super::{
     repo_ops::{downcast, text},
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
-    targets, Ctx, Prepared, Tx,
+    targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -33,9 +33,9 @@ use crate::{
             error::Code,
             node_sha256,
             receipt::tightened,
-            Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, EntryKind,
-            FileChange, Fragment, Instance, NodeState, Ownership, Plan, Receipt, Recovery,
-            ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall,
+            Changeset, Confirmation, ConfirmationBinding, EffectKind, Effects, FileChange,
+            Fragment, Instance, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
+            ResolvedTarget, ScopedView, SkillInstall,
         },
         diff::Differ,
         drift::{left, Drift},
@@ -46,8 +46,11 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{fresh_effects, Engine},
-        takeover::verify,
+        sync::{fresh_effects, native_effects, Engine},
+        takeover::{
+            store::{load_state, resume},
+            verify,
+        },
         writer::Writer,
     },
     Result,
@@ -75,6 +78,8 @@ struct NativePlan {
     /// Rendered from the effective landing while C4 holds the worktree back: the ledger
     /// already records it, and the checkout must stay where the round left it.
     held_back: bool,
+    /// What the person is told about links it writes behind.
+    linked: Vec<String>,
     /// Files whose permissions this apply tightens because they hold encrypted content.
     tightened: Vec<String>,
     /// Connections that go out of a file others are in too.
@@ -87,6 +92,8 @@ struct NativePlan {
     replaced: BTreeSet<String>,
     /// What is on record once this is written.
     recorded: Ownership,
+    /// The person gave this landing back; applying it ends that.
+    given_back: bool,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -126,7 +133,7 @@ pub(super) fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
 /// against this machine's choices (see `targets`).
 fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
     if let Some(live) = targets::Live::load(ctx.env)? {
-        return held_back_target(live, params);
+        return held_back_target(ctx.env, live, params);
     }
     let approved = targets::Approved::load(ctx.env)?;
     let view = approved.opened(ctx.env)?;
@@ -166,7 +173,7 @@ struct Source {
 /// While C4 holds the active worktree back, a target is what this machine has live: its
 /// effective landing. The plan then only restores what is approved; a landing the ledger does
 /// not hold yet (new, or changed by a layout edit) waits for the decisions like the worktree.
-fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
+fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Result<Source> {
     let landings = &live.back.ledger.landings;
     let id = match text(params, "target") {
         Some(id) => id.to_owned(),
@@ -185,6 +192,7 @@ fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
     let Some(landing) = landings.get(&id) else {
         return Err(live.back.refusal());
     };
+    targets::still_there(env, &id, &landing.instance)?;
     let shown = live
         .pairs
         .iter()
@@ -233,6 +241,44 @@ fn refuse_waiting(ledger: &Ledger, writer: &Writer, target: &str) -> Result<()> 
         .details(json!({
             "items": waiting,
             "next": "list them with sync.held and accept or revoke each with sync.decide",
+        })))
+}
+
+/// The same for a place other landings read too: while one of them still waits for a decision
+/// about an entry this target has as well, or the person kept its old version, writing the new
+/// one here would hand it to that landing undecided, and no round could plan the two together.
+fn refuse_waiting_beside(
+    ledger: &Ledger,
+    target: &ResolvedTarget,
+    changes: &Changeset,
+    owned: &Ownership,
+    replaced: &BTreeSet<String>,
+) -> Result<()> {
+    let mut beside = BTreeSet::new();
+    for c in changes.changes.iter().filter(|c| !c.is_noop()) {
+        for was in owned.get(&c.path).into_iter().flatten() {
+            let moves = |f: &Fragment| f.locator == was.locator && f.sha256 != was.sha256;
+            if c.fragments.iter().any(moves) {
+                beside.extend(was.readers.iter());
+            }
+        }
+    }
+    beside.retain(|id| **id != target.id && !replaced.contains(*id));
+    let entries = effective::items(target);
+    let held = ledger.held.iter().map(|h| &h.key);
+    let waiting: Vec<String> = held
+        .chain(ledger.pins.iter().map(|p| &p.key))
+        .filter(|k| beside.contains(&k.target) && entries.contains_key(&(k.slot, k.id.clone())))
+        .map(|k| k.to_string())
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    Err(Code::Blocked
+        .err("another target reads the same place and its change there waits for a decision; nothing is written")
+        .details(json!({
+            "items": waiting,
+            "next": "decide it first (sync.held, sync.decide, or sync.unpin for one that was kept), then apply",
         })))
 }
 
@@ -289,6 +335,10 @@ fn recorded(
         .map(|(_, l)| l.place())
         .collect();
     // The landings whose place this target takes are gone, with everything they waited for.
+    next.start(&resolved.target.id, &resolved.instance);
+    if let Some(started) = &mut next.started {
+        started.retain(|id, _| !replaced.contains(id));
+    }
     next.landings.retain(|id, _| !replaced.contains(id));
     next.held.retain(|h| !replaced.contains(&h.key.target));
     next.pins.retain(|p| !replaced.contains(&p.key.target));
@@ -448,7 +498,14 @@ fn check_readable(changes: &Changeset) -> Result<()> {
 /// A note whose text is still in the file outside the managed block is read twice by the
 /// agent until takeover (C5) replaces the original with the block. Only text outside the block
 /// counts: the markers and the block's own copy never do.
-fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> {
+/// So is one whose text was edited in the library since: the agent then reads both versions.
+fn duplicate_steps(
+    ctx: &Ctx,
+    target: &ResolvedTarget,
+    head: &str,
+    changes: &Changeset,
+) -> Result<Vec<String>> {
+    let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
     use transforms::marked::{splice, END, START};
     let mut steps = Vec::new();
     for c in &changes.changes {
@@ -469,10 +526,23 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
                     c.path.display(),
                     note.id
                 ));
+                continue;
+            }
+            let earlier = !outside.trim().is_empty()
+                && staging
+                    .past_notes(head, &note.id)?
+                    .iter()
+                    .any(|old| !old.trim().is_empty() && outside.contains(old.trim()));
+            if earlier {
+                steps.push(format!(
+                    "原文仍在，接管前会出现重复：{} 里还有「{}」以前的原文，在 Continuo 管的那一段外面，agent 会同时读到新旧两份；接管以后就只剩一份",
+                    c.path.display(),
+                    note.id
+                ));
             }
         }
     }
-    steps
+    Ok(steps)
 }
 
 pub(super) fn retired_steps(retired: &Retired) -> Vec<String> {
@@ -662,6 +732,7 @@ fn materialize(
     forgotten.record(&mut changes, &owned);
     check_nodes(ctx, &changes)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
+    changes.links = host.links([&resolved.instance], &changes)?;
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
     // writes nothing and asks nothing (review B M4).
     let mut effects = transforms::moving_effects(&plan.effects, &changes, &owned);
@@ -783,6 +854,16 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let (mut resolved, head) = (source.resolved, source.head);
     let ledger = effective_ops::ledger(env)?;
     let held_back = source.live.is_some();
+    // Applying is how the person has a landing they gave back written again. What the ledger
+    // records of it is from before the takeover, so it is not applied while the worktree waits.
+    let given_back = load_state(env.paths())?
+        .given_back(&resolved.target.id, &resolved.instance)
+        .is_some();
+    let started = ledger.started(&resolved.target.id, &resolved.instance);
+    if held_back && (given_back || !started) {
+        let waiting = targets::Live::load(env)?.map(|live| live.back.refusal());
+        return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
+    }
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
     if !held_back {
@@ -830,7 +911,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         &ledger,
         source.expansion.as_ref(),
     )?;
-    if !approved_landing(&ledger, &resolved)? {
+    refuse_waiting_beside(&ledger, &target, &changes, &owned, &replaced)?;
+    if started && !approved_landing(&ledger, &resolved)? {
         effects.push(
             EffectKind::LayoutChange,
             Some(target.home.display().to_string()),
@@ -840,12 +922,33 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             ),
         );
     }
+    if given_back {
+        effects.push(
+            EffectKind::LayoutChange,
+            Some(target.home.display().to_string()),
+            format!(
+                "你退回过落点 {} 的接管：这次应用成功以后，它恢复自动写入",
+                target.id
+            ),
+        );
+    } else if !started {
+        effects.push(
+            EffectKind::LayoutChange,
+            Some(target.home.display().to_string()),
+            format!(
+                "第一次写进落点 {}：这次应用成功以后，知识库里的文字改动会自动写进去",
+                target.id
+            ),
+        );
+    }
     let mut effects = effects.dedup();
     confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
+    let linked = changes.linked(env.home());
+    manual_steps.extend(linked.iter().cloned());
     manual_steps.extend(tightened.iter().cloned());
     manual_steps.extend(withdrawn.iter().cloned());
-    manual_steps.extend(duplicate_steps(&target, &changes));
+    manual_steps.extend(duplicate_steps(ctx, &target, &head, &changes)?);
     manual_steps.extend(retired_steps(&retired));
     if held_back {
         manual_steps.push(
@@ -881,6 +984,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     };
     Ok(NativePlan {
         recorded: left::after(&owned, &changes),
+        linked,
         tightened,
         connections: retired.connections(),
         stays: retired.stays(),
@@ -894,6 +998,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         copies,
         held_back,
         replaced,
+        given_back,
     })
 }
 
@@ -914,6 +1019,8 @@ struct WritePlan {
     /// What else stays, and what does not come back.
     manual_steps: Vec<String>,
     reverts: Option<String>,
+    /// A landing given back that is written by itself again once this is applied.
+    resumes: Option<(String, Instance)>,
 }
 
 fn summary_lines(first: &str, files: &[FileSummary]) -> Vec<String> {
@@ -969,10 +1076,19 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 packages: Vec::new(),
                 manual_steps: Vec::new(),
                 reverts: None,
+                resumes: None,
             }),
         });
     }
-    let planned = native_plan(ctx, params)?;
+    let planned = native_plan(ctx, params).map_err(|e| {
+        // A skills directory that became another one since the person confirmed.
+        match targets::unplaced(&e).filter(|_| ctx.lock.is_some()) {
+            Some(_) => Code::PlanChanged
+                .err("a skills directory changed since this was confirmed; nothing was written")
+                .details(e.details.unwrap_or_default()),
+            None => e,
+        }
+    })?;
     check_shown(params, &planned.preview)?;
     let target = &planned.resolved.target.id;
     let mut summary = summary_lines(
@@ -981,6 +1097,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     );
     let mut details = Vec::new();
     summary.extend(planned.connections);
+    summary.extend(planned.linked);
     summary.extend(planned.tightened);
     summary.extend(planned.withdrawn);
     summary.extend(planned.stays);
@@ -1013,6 +1130,8 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if let Some(ledger) = record {
         changes.changes.push(ledger);
     }
+    let resolved = planned.resolved;
+    let resumes = (planned.given_back).then(|| (resolved.target.id.clone(), resolved.instance));
     Ok(Prepared {
         binding: planned.binding,
         effects: planned.preview.effects,
@@ -1025,6 +1144,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             packages: Vec::new(),
             manual_steps: Vec::new(),
             reverts: None,
+            resumes,
         }),
     })
 }
@@ -1041,6 +1161,9 @@ pub(super) fn apply_commit(
 ) -> Result<Value> {
     let plan: WritePlan = downcast(prepared)?;
     let receipt = writer(ctx).apply(&tx.lock, &plan.changes)?;
+    if let Some((target, at)) = &plan.resumes {
+        resume(&tx.lock, target, at)?;
+    }
     // Native files only: the ledger node and held copies are bookkeeping.
     let config = ctx.env.paths().config_dir();
     Ok(serde_json::to_value(Apply {
@@ -1117,6 +1240,13 @@ fn rebased_ledger(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Option<Option<
             Some(landing) => rebased.landings.insert(t.clone(), landing.clone()),
             None => rebased.landings.remove(t),
         };
+        if let Some(landing) = after.landings.get(t) {
+            if !before.started(t, &landing.instance) {
+                let mut starts = rebased.starts();
+                starts.remove(t);
+                rebased.started = Some(starts);
+            }
+        }
     }
     // Places whose last remains this receipt took away have them again.
     let again = |p: &&effective::Landing| {
@@ -1302,9 +1432,18 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
     Ok(Chosen::Receipt(id.to_owned()))
 }
 
+/// An ordinary receipt taken back.
+struct Inverse {
+    settled: Settled,
+    owned: Ownership,
+    /// The effective ledger as it is, and as the rollback leaves it.
+    now: Ledger,
+    after: Ledger,
+}
+
 /// The inverse of an ordinary receipt as it can be applied now, with the recorded ownership.
 /// Places other landings came to read since stay with them (`shared`).
-fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)> {
+fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     // C3: a rollback never brings back an old native secret value; connections whose grant
     // changed are rebuilt from the verified earlier source, or the rollback pauses. Held copies
     // stay: they are content-addressed, may serve later landings, and a removed copy would
@@ -1381,6 +1520,10 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)>
     let written = &mut settled.changes;
     let private = confidential(ctx)?.tighten(written, &Ownership::new(), Reach::Written);
     settled.stays.extend(private);
+    let instances = after.landings.values().map(|l| &l.instance);
+    settled.changes.links = (ctx.env.adapters())
+        .links(instances, &settled.changes)
+        .map_err(|e| targets::led_away(ctx.env, e))?;
     let changes = &settled.changes;
     check_nodes(ctx, changes)?;
     // A file goes back, or who has what does. A release that was taken back does not.
@@ -1396,57 +1539,74 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)>
     {
         return Err(Code::NotFound.err("nothing to roll back"));
     }
-    Ok((settled, owned))
+    Ok(Inverse {
+        settled,
+        owned,
+        now: now.ledger,
+        after,
+    })
 }
 
 /// Files of the agents only: the ledger node an apply recorded is reverted with it, but it is
 /// bookkeeping.
-fn native_files(ctx: &Ctx, changes: &Changeset, owned: &Ownership) -> Result<Vec<FileSummary>> {
+fn native_files(
+    ctx: &Ctx,
+    changes: &Changeset,
+    owned: &Ownership,
+    confidential: Confidential,
+) -> Vec<FileSummary> {
     let config = ctx.env.paths().config_dir();
-    let mut files = Differ::new(ctx.env.home(), confidential(ctx)?).files(changes, owned);
+    let mut files = Differ::new(ctx.env.home(), confidential).files(changes, owned);
     files.retain(|f| !f.path.starts_with(config));
-    Ok(files)
+    files
 }
 
-/// Connections a rollback writes back that are not there now. To the agent each is a new
-/// program or address, whoever approved it once, so it is graded like one an apply adds.
-/// Going back to an earlier value of a connection that is there is not (§12.16).
-fn returning_connections(changes: &Changeset, owned: &Ownership) -> Effects {
-    let mut effects = Effects::none();
-    for change in changes.effective() {
-        let recorded = owned.get(&change.path).map(Vec::as_slice).unwrap_or(&[]);
-        let there = |f: &Fragment| {
-            recorded
-                .iter()
-                .any(|r| r.locator == f.locator && r.sha256.is_some())
-        };
-        let back = change
-            .fragments
+/// What a rollback brings back is new to the agent, whoever approved it once: commands, imports,
+/// permission fields, scripts and connections are graded as `sync.undo_apply` grades them, from
+/// the entries the landings go back to and from the bytes that will be there (§12.16).
+fn returning(ctx: &Ctx, inverse: &Inverse) -> Result<Effects> {
+    let Inverse {
+        settled,
+        owned,
+        now,
+        after,
+    } = inverse;
+    let mut effects = match now.landings == after.landings {
+        true => Effects::none(),
+        false => effective_ops::locked(ctx, |lock| {
+            effective_ops::with_engine(ctx.env, lock, |e| e.returning(now, after))
+        })?,
+    };
+    let config = ctx.env.paths().config_dir();
+    let native = Changeset {
+        changes: settled
+            .changes
+            .changes
             .iter()
-            .filter(|f| f.sha256.is_some() && !there(f));
-        for source in back.flat_map(|f| &f.sources) {
-            if source.kind == EntryKind::Mcp {
-                effects.0.push(Effect {
-                    kind: EffectKind::McpConnection,
-                    path: change.path.to_str().map(str::to_owned),
-                    entry: Some(source.id.clone()),
-                    detail: "把现在没有的 MCP 连接重新装上".into(),
-                });
-            }
-        }
-    }
-    effects
+            .filter(|c| !c.path.starts_with(config))
+            .cloned()
+            .collect(),
+        links: Vec::new(),
+        reverts: None,
+    };
+    effects.extend(native_effects(&native, owned, &effects)?);
+    Ok(effects)
 }
 
 fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
-    let (settled, owned) = inverse(ctx, writer, id)?;
+    let inverse = inverse(ctx, writer, id)?;
+    let returning = returning(ctx, &inverse)?;
+    let Inverse { settled, owned, .. } = inverse;
     let changes = settled.changes;
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
     let mut effects = transforms::derive_effects(&changes, &owned);
     effects.extend(settled.effects);
-    effects.extend(returning_connections(&changes, &owned));
-    let files = native_files(ctx, &changes, &owned)?;
+    effects.extend(returning);
+    let mut effects = effects.dedup();
+    let confidential = confidential(ctx)?;
+    confidential.screen(&mut effects);
+    let files = native_files(ctx, &changes, &owned, confidential);
     let mut details = vec![format!("那次写入的编号 {id}")];
     details.extend(settled.kept.iter().map(|k| {
         let targets: Vec<&str> = k.targets.iter().map(String::as_str).collect();
@@ -1458,6 +1618,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
         )
     }));
     let mut summary = summary_lines("把 agent 的文件恢复成那次写入之前的样子", &files);
+    summary.extend(changes.linked(ctx.env.home()));
     summary.extend(settled.stays.iter().cloned());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
@@ -1477,6 +1638,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
             packages: settled.packages,
             manual_steps: settled.stays,
             reverts: Some(id.to_owned()),
+            resumes: None,
         }),
     })
 }
@@ -1510,7 +1672,7 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             let undo = effective_ops::undo_previews(ctx, std::slice::from_ref(record))?
                 .pop()
                 .ok_or_else(|| Code::Internal.err("one undo preview"))??;
-            let files = native_files(ctx, &undo.native, &owned)?;
+            let files = native_files(ctx, &undo.native, &owned, confidential(ctx)?);
             let steps = undo.manual_steps;
             (
                 undo.binding,

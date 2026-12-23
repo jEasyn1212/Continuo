@@ -108,7 +108,7 @@ pub(crate) fn fetch(
         Want::Latest | Want::Branch(_) => {
             let from = match want {
                 Want::Branch(name) => {
-                    if run(&["check-ref-format", "--branch", name], &PLAIN).is_err() {
+                    if !format_v1::git_branch(name) {
                         return Err(Code::InvalidParams.err("not a branch name"));
                     }
                     format!("refs/heads/{name}")

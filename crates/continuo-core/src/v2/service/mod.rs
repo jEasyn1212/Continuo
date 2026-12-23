@@ -35,6 +35,7 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod unchanged;
 mod vars_ops;
 mod vendor_ops;
 
@@ -130,6 +131,14 @@ impl ServiceEnv {
         self
     }
 
+    /// Test seam: look for the agents' programs in `shared` instead of the directories every
+    /// account of this machine shares. No environment variable, setting or parameter does this.
+    #[doc(hidden)]
+    pub fn with_programs_in(mut self, shared: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.probes = self.probes.looking_in(shared);
+        self
+    }
+
     fn upstream_url<'a>(&'a self, repo: &'a str) -> &'a str {
         self.mirrors.get(repo).map_or(repo, String::as_str)
     }
@@ -160,7 +169,7 @@ impl ServiceEnv {
     fn for_operation(&self, method: &str) -> Self {
         let writes = Service::handler_kind(method) == Some(HandlerKind::Mutate);
         Self {
-            probes: Probes::for_operation(writes),
+            probes: self.probes.next_operation(writes),
             ..self.clone()
         }
     }
@@ -200,6 +209,7 @@ impl ServiceEnv {
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
         let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        state::sweep(&lock);
         super::secrets::grants::refresh();
         Ok(lock)
     }
@@ -319,9 +329,11 @@ impl Service {
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                handlers::with_grant_host(&env, method, || {
-                    Self::run(&env, caller, method, params, |m| handlers::handler(m))
-                })?
+                super::git::control::reading(|| {
+                    handlers::with_grant_host(&env, method, || {
+                        Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                    })?
+                })
             })
         })
     }
@@ -659,6 +671,10 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             .is_some_and(|s| s.kind.starts_with("sync."))
     {
         effective_ops::with_engine(env, lock, |e| e.recover())?;
+    }
+    // A revert that was interrupted before its round.
+    if paths.takeover_state().exists() {
+        takeover_ops::catch_up(env, lock)?;
     }
     Ok(writer)
 }

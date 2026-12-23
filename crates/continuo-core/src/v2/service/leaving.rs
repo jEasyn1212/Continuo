@@ -30,6 +30,7 @@ use crate::{
         effective::{held::read_node, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
+        takeover::store::load_state,
         writer::Writer,
     },
     Result,
@@ -152,8 +153,10 @@ pub(super) fn fates(
         write.extend(scope.write);
         fields.extend(scope.fields);
     };
+    let given_back = load_state(env.paths())?;
     // Landings that keep their files although the layout drops them: they cannot be rendered
-    // now, this machine never approved them, or a landing that is not ready uses the same root.
+    // now, this machine never approved them, the person gave them back, or a landing that is not
+    // ready uses the same root.
     let mut stuck: BTreeSet<String> = leaving
         .iter()
         .filter(|id| !ledger.landings.contains_key(*id))
@@ -171,7 +174,10 @@ pub(super) fn fates(
                     physical_path(&t.home) == physical_path(&landing.instance.home)
                 })
             });
-            if taken || !targets::judged(env, landing) {
+            if taken
+                || given_back.given_back(id, &landing.instance).is_some()
+                || !targets::judged(env, landing)
+            {
                 stuck.insert(id.clone());
             }
         } else if next.is_some_and(|r| !same_root(&r.instance, &landing.instance)) {
@@ -507,6 +513,7 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
     let changes = Changeset {
         changes: changes.into_values().collect(),
         reverts: None,
+        links: Vec::new(),
     };
     let mut effects = Effects::none();
     let mut summary = vec![format!(

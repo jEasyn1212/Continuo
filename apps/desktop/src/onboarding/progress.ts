@@ -30,6 +30,8 @@ export interface Progress {
   remote: string;
   /** Agent configurations left out, and the choices by item. */
   excluded: string[];
+  /** Configurations read although the service takes them for an old copy. */
+  added: string[];
   /** What each configuration is used for, where the person said so. */
   personas: Record<string, string>;
   /** Only what the person changed; the rest follows the service's suggestion. */
@@ -45,6 +47,8 @@ export interface Progress {
   written: boolean;
   connections: Dependent[];
   granted: string[];
+  /** What syncing here left to the person. */
+  byHand: string[];
 }
 
 const fresh = (entry: EntryId): Progress => ({
@@ -55,6 +59,7 @@ const fresh = (entry: EntryId): Progress => ({
   device: "",
   remote: "",
   excluded: [],
+  added: [],
   personas: {},
   picks: {},
   vendors: {},
@@ -67,6 +72,7 @@ const fresh = (entry: EntryId): Progress => ({
   written: false,
   connections: [],
   granted: [],
+  byHand: [],
 });
 
 function read(): Progress | null {

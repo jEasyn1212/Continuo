@@ -335,15 +335,7 @@ fn a_new_script_and_a_shared_text_go_for_all_that_read_them() {
     assert_eq!(list[&house("codex")], [house("codex/work")], "{list:?}");
     assert_eq!(list[&fold("codex")], [fold("codex/work")], "{list:?}");
     assert_eq!(list[&house("claude-desk")], [""; 0], "{list:?}");
-    let new = &list[&fold("codex/personal")];
-    for item in [
-        house("codex"),
-        house("codex/work"),
-        fold("codex"),
-        fold("codex/work"),
-    ] {
-        assert!(new.contains(&item), "{new:?}");
-    }
+    assert!(!list.keys().any(|k| k.starts_with("codex/personal")));
 
     let agents = || super::text(&lab, ".codex/AGENTS.md");
     assert!(!agents().contains("!`date`"));
@@ -356,10 +348,23 @@ fn a_new_script_and_a_shared_text_go_for_all_that_read_them() {
     assert!(list.contains_key(&house("claude-desk")), "{list:?}");
     assert_eq!(list[&fold("codex")], [fold("codex/work")], "{list:?}");
 
-    // The new one is accepted whole and takes along what is out of date where it installs.
-    let done = done(decide(&lab, &fold("codex/personal"), "accept"));
-    let with = done["with"].as_array().unwrap();
-    assert!(with.contains(&json!(fold("codex"))), "{done}");
+    // The first apply of the new one would hand the script to the other two undecided. It waits
+    // for them, also when one of them kept its old version.
+    let personal = json!({"target": "codex/personal"});
+    for reader in ["codex", "codex/work"] {
+        let e = lab.fail("local.apply", personal.clone(), "blocked");
+        let items = e.details.unwrap()["items"].to_string();
+        assert!(items.contains(&fold(reader)), "{items}");
+    }
+    done(decide(&lab, &fold("codex"), "revoke"));
+    lab.fail("local.apply", personal, "blocked");
+    lab.ok("sync.run", json!({}));
+    assert_eq!(script(), "#!/bin/sh\necho one\n");
+    done(lab.confirmed("sync.unpin", json!({"item": fold("codex")})));
+    lab.ok("sync.run", json!({}));
+    done(decide(&lab, &fold("codex"), "accept"));
+    apply(&lab, "codex/personal");
+    lab.ok("sync.run", json!({}));
     assert_eq!(script(), "#!/bin/sh\necho two\n");
     let list = waiting(&lab);
     assert!(!list.keys().any(|k| k.starts_with("codex")), "{list:?}");

@@ -3,7 +3,10 @@
 //! against a temporary HOME with fictional configurations.
 #![cfg(unix)]
 
+mod given_back;
 mod grades;
+mod not_installed;
+mod not_started;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -63,7 +66,9 @@ impl House {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap().join("home");
         fs::create_dir(&home).unwrap();
-        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None))
+            .unwrap()
+            .with_programs_in([home.join("brew/bin")]);
         let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         let house = Self {
             _tmp: tmp,
@@ -707,6 +712,10 @@ fn moved(house: &House, from: &str) -> Vec<String> {
 
 /// Every file below the native roots, with links as their target.
 fn everything(house: &House) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    everything_in(&house.home.join("paper"))
+}
+
+fn everything_in(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     fn walk(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -722,7 +731,7 @@ fn everything(house: &House) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     let mut out = Default::default();
-    walk(&house.home.join("paper"), &mut out);
+    walk(root, &mut out);
     out
 }
 
@@ -942,7 +951,11 @@ fn a_new_agent_is_connected_without_importing_anything() {
     );
     assert_eq!(moved(&house, &before), ["layouts/default.toml"]);
     let plan = house.ok("local.plan", json!({"target": "codex"}));
-    assert_eq!(plan["tier"], "auto", "the import read this root: {plan}");
+    // The import read this root, so the place itself is nothing new: only the first write asks.
+    let effects = plan["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{plan}");
+    let detail = effects[0]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("第一次写进落点 codex"), "{plan}");
 }
 
 /// A connection that came with a secret is recognised without looking at the value.
@@ -977,4 +990,76 @@ fn a_connection_is_recognised_without_its_secret() {
     assert_eq!(*both, setting, "{changed:#}");
     assert!(!changed.to_string().contains("other.invalid"));
     assert!(!changed.to_string().contains("fictional-value"));
+}
+
+/// The directories of a machine that kept its agents in line with links: a second Claude root
+/// whose skills are the first one's, skills that lie in a checkout, and copies put away.
+fn linked_house() -> House {
+    use std::os::unix::fs::symlink;
+    let house = House::new();
+    let rules = format!("<!-- my-skills:rules:start -->\n{LABELS}<!-- my-skills:rules:end -->\n");
+    house.put(".claude/CLAUDE.md", &format!("{rules}{CATALOG}"));
+    house.put(".claude-personal/CLAUDE.md", &format!("{rules}{SCRAPBOOK}"));
+    house.put("my-skills/press/SKILL.md", SKILL);
+    fs::create_dir(house.home.join(".claude/skills")).unwrap();
+    for (from, to) in [
+        ("my-skills/press", ".claude/skills/press"),
+        (".claude/skills", ".claude-personal/skills"),
+        (".claude", ".claude-link"),
+    ] {
+        symlink(house.home.join(from), house.home.join(to)).unwrap();
+    }
+    house.put(".claude-old/settings.json", "{}");
+    house.put(".claude-personal.bak/CLAUDE.md", "Old.\n");
+    house.put(".claude-20260102/CLAUDE.md", "Older.\n");
+    house.put(".claude-2026-01-02/skills/press/SKILL.md", SKILL);
+    // None of these is a configuration: an empty one, somebody's files, a file, another name.
+    fs::create_dir(house.home.join(".claude-cache")).unwrap();
+    house.put(".claude-notes/readme.md", "x");
+    house.put(".claude-file", "x");
+    house.put(".claudette/CLAUDE.md", "x");
+    house.put(".claude-gold/.claude.json", "{}");
+    house
+}
+
+/// Nobody has to type where the second Claude root is, and a copy put away says that it is one.
+#[test]
+fn a_scan_finds_every_configuration_root_right_below_home() {
+    let house = linked_house();
+    let before = everything_in(&house.home);
+    let found = house.ok("local.scan", json!({}));
+    let claude: Vec<(String, &Value)> = found["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["agent"] == "claude-code")
+        .map(|i| {
+            let home = Path::new(i["home"].as_str().unwrap());
+            let name = home.strip_prefix(&house.home).unwrap();
+            (name.to_str().unwrap().to_owned(), &i["aside"])
+        })
+        .collect();
+    let (backup, dated) = (json!("backup"), json!("dated"));
+    let expected = [
+        (".claude", &Value::Null),
+        (".claude-2026-01-02", &dated),
+        (".claude-20260102", &dated),
+        (".claude-gold", &Value::Null),
+        (".claude-old", &backup),
+        (".claude-personal", &Value::Null),
+        (".claude-personal.bak", &backup),
+    ];
+    assert_eq!(claude, expected.map(|(name, why)| (name.to_owned(), why)));
+    // The other two keep to their own rules, and so does a search that names its places.
+    let others = found["instances"].as_array().unwrap().iter();
+    let others: Vec<_> = others.filter(|i| i["agent"] != "claude-code").collect();
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert_eq!(others[0]["agent"], "hermes");
+    let named = house.ok("local.scan", json!({"roots": ["~/.claude"]}));
+    let named = named["instances"].as_array().unwrap();
+    assert_eq!(
+        named.iter().filter(|i| i["agent"] == "claude-code").count(),
+        1
+    );
+    assert_eq!(everything_in(&house.home), before);
 }

@@ -1,6 +1,7 @@
 //! A machine that already has skills is imported and taken over (docs/m1-interfaces.md §12.18):
 //! what was imported is replaced where it is, no second copy stays, whatever differs from the
 //! import stops the preview by name, and a revert brings back every byte and permission.
+mod shared;
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -283,6 +284,9 @@ impl Device {
         }
         let git = |args: &[&str]| Git::default().run(&kit, args, None).unwrap();
         git(&["init", "--template=", "-b", "main"]);
+        // Git 2.47 and later goes on tidying in the background after a commit, with lock files
+        // that come and go while this folder is compared.
+        git(&["config", "maintenance.auto", "false"]);
         let from = "https://source.invalid/art/paper-kit.git";
         git(&["remote", "add", "origin", from]);
         git(&["add", "--", "."]);

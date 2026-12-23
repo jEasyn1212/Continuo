@@ -379,3 +379,11 @@ export function Tabs<T extends string>({
     </div>
   );
 }
+
+/** Versions from before the field refuse the whole library once a lock names a branch. */
+export const BranchNote = () => (
+  <p className="warn-text">
+    分支名会记进知识库。先把所有电脑上的 Continuo
+    都升级：旧版读到它，会把整个知识库当成无效，停在原来的内容上。
+  </p>
+);

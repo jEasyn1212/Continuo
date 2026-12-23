@@ -14,7 +14,7 @@
 //! 4. `landings_at` does the same for any commit of `main` on an isolated export (C4 hooks).
 use super::{
     effective_ops,
-    import_ops::instances_at,
+    import_ops::{instances_at, portable},
     state::{
         active, checked, held_back, reviewed_head, trusted_staging, Active, HeldBack, LocalChoice,
         RepoState,
@@ -246,23 +246,120 @@ pub(super) fn resolve(
     let host = env.adapters();
     let shadowed = host.shadowed(&instance)?;
     if !shadowed.is_empty() {
-        let shown: Vec<String> = shadowed
-            .iter()
-            .map(|p| match p.strip_prefix(env.home()) {
-                Ok(rest) => format!("~/{}", rest.display()),
-                Err(_) => p.display().to_string(),
-            })
-            .collect();
+        let shown: Vec<String> = shadowed.iter().map(|p| portable(env.home(), p)).collect();
         return Err(Code::Blocked
             .err("another file replaces this agent's instruction file; the target is paused until it is removed or emptied")
             .details(json!({"target": target.id, "shadowed_by": shown})));
     }
+    skills_place(env, expansion, id, &instance)?;
     target.install = host.skill_install(&instance, landing.requested_install)?;
     let composed = compose::resolve(view, target, None, &expansion.vars)?;
     Ok(Resolved {
         instance,
         target: composed.target,
     })
+}
+
+/// Refuses a landing whose skills directory cannot be written now: it is a link that is not
+/// accepted, it leads to a configuration root this layout does not write, or it is not where it
+/// was when this machine approved the landing.
+fn skills_place(
+    env: &ServiceEnv,
+    expansion: &Expansion,
+    id: &str,
+    instance: &Instance,
+) -> Result<()> {
+    let host = env.adapters();
+    host.own_skills(instance, env.guard())?;
+    if let Some(approved) = effective_ops::ledger(env)?.landings.get(id) {
+        same_skills(env, id, &approved.instance, instance)?;
+    }
+    let Some(home) = &instance.skills_home else {
+        return Ok(());
+    };
+    let at = |l: &&Landing| l.target.as_ref().is_some_and(|t| &t.home == home);
+    let mut there = (expansion.landings.iter())
+        .filter(|l| l.agent == instance.agent)
+        .filter(at);
+    if there.any(|l| l.status == single::expand::Status::Ready) {
+        return Ok(());
+    }
+    let shown = portable(env.home(), home);
+    Err(Code::Blocked
+        .err("this target has its skills in the directory of another configuration root that is not written here")
+        .details(json!({
+            "target": id,
+            "path": portable(env.home(), &instance.home),
+            "shares": shown,
+            "reason": format!("它和 {shown} 共用技能目录，把那个也加进布局；停用了的话先启用"),
+        })))
+}
+
+/// Refuses when the skills directory of landing `id` is no longer the one this machine approved:
+/// its link leads elsewhere, or one of a link and a directory took the other's place. Nothing
+/// follows it there, and nothing is removed where it was.
+pub(super) fn same_skills(
+    env: &ServiceEnv,
+    id: &str,
+    approved: &Instance,
+    now: &Instance,
+) -> Result<()> {
+    let moved = (&approved.agent, &approved.home) != (&now.agent, &now.home);
+    if moved || approved.skills_home == now.skills_home {
+        return Ok(());
+    }
+    let shown = |i: &Instance| match &i.skills_home {
+        Some(home) => format!("{} 里的技能目录", portable(env.home(), home)),
+        None => "它自己的技能目录".to_owned(),
+    };
+    Err(Code::Blocked
+        .err("the skills directory of this target is not the one that was approved; it is paused")
+        .details(json!({
+            "target": id,
+            "path": portable(env.home(), &approved.home),
+            "reason": format!(
+                "它原来用的是{}，现在是{}。没有跟着改，原来那边的技能也没有动。改回原来的样子就会继续；要换成现在这样，先把这个落点移出布局，再加回来",
+                shown(approved),
+                shown(now),
+            ),
+        })))
+}
+
+/// Where the skills directory `e` refuses is, and why, for the person.
+pub(super) fn unplaced(e: &crate::Error) -> Option<String> {
+    let of = |name: &str| e.details.as_ref()?.get(name)?.as_str();
+    Some(format!("{}：{}", of("path")?, of("reason")?))
+}
+
+/// [`same_skills`] for a landing that is written as it was approved, without looking for it
+/// again.
+pub(super) fn still_there(env: &ServiceEnv, id: &str, approved: &Instance) -> Result<()> {
+    let adapter = adapter::builtin(&approved.agent)?;
+    let now = instances_at(env, adapter.as_ref(), &approved.home)?
+        .into_iter()
+        .find(|i| i.native_profile == approved.native_profile);
+    match now {
+        Some(now) => {
+            env.adapters().own_skills(&now, env.guard())?;
+            same_skills(env, id, approved, &now)
+        }
+        None => Ok(()),
+    }
+}
+
+/// For a rollback: a link that no longer leads where the earlier write went is for the person to
+/// put back first, asking again changes nothing.
+pub(super) fn led_away(env: &ServiceEnv, e: crate::Error) -> crate::Error {
+    let link = e.details.as_ref().and_then(|d| d["path"].as_str());
+    let (true, Some(link)) = (Code::PlanChanged.is(&e), link) else {
+        return e;
+    };
+    Code::Blocked
+        .err("a link this write went by no longer leads there; nothing was written")
+        .details(json!({
+            "path": portable(env.home(), Path::new(link)),
+            "reason": "那次写入时它指向另一个配置目录的技能目录，现在不是了；先改回原来的样子，再恢复",
+        }))
 }
 
 /// Whether this machine can tell what the agent of an approved landing reads now. The ledger
@@ -339,10 +436,24 @@ pub(super) fn landings_at(
 pub(super) struct Landed {
     pub ready: Vec<(Instance, ResolvedTarget)>,
     pub unopened: Vec<Unopened>,
+    /// Those left out because their skills directory cannot be written now ([`skills_place`]).
+    pub unplaced: Vec<Unopened>,
     /// Every landing the layout has that is not in `ready`, with its root when that is known:
     /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent
     /// cannot be judged now.
     pub absent: BTreeMap<String, Option<PathBuf>>,
+    /// Those of `absent` that are neither `unopened` nor `unplaced`, with the reason.
+    pub failed: Vec<Failed>,
+}
+
+pub(super) struct Failed {
+    pub id: String,
+    pub agent: String,
+    /// `None` when the layout's root could not be worked out here.
+    pub home: Option<PathBuf>,
+    /// This machine paused it.
+    pub disabled: bool,
+    pub error: crate::Error,
 }
 
 pub(super) struct Unopened {
@@ -383,24 +494,43 @@ pub(super) fn landed_at(
             absent.insert(id.clone(), Some(landing.instance.home.clone()));
         }
     }
-    let unopened = failed
+    let (closed, failed): (Vec<_>, Vec<_>) = failed
         .into_iter()
-        .filter(|(_, error)| sealed::refused(error))
+        .partition(|(_, error)| sealed::refused(error));
+    let (stray, failed): (Vec<_>, Vec<_>) = failed
+        .into_iter()
+        .partition(|(_, error)| unplaced(error).is_some());
+    let failed = failed
+        .into_iter()
         .filter_map(|(id, error)| {
-            let target = expansion.get(&id)?.target.clone()?;
-            Some(Unopened {
-                instance: Instance {
-                    agent: target.agent.clone(),
-                    home: target.home.clone(),
-                    native_profile: target.native_profile.clone(),
-                    version: None,
-                    read_only: false,
-                },
-                target,
+            let landing = expansion.get(&id)?;
+            Some(Failed {
+                agent: landing.agent.clone(),
+                home: landing.target.as_ref().map(|t| t.home.clone()),
+                disabled: landing.status == single::expand::Status::Disabled,
+                id,
                 error,
             })
         })
         .collect();
+    let left_out = |(id, error): (String, crate::Error)| {
+        let target = expansion.get(&id)?.target.clone()?;
+        Some(Unopened {
+            instance: Instance {
+                agent: target.agent.clone(),
+                home: target.home.clone(),
+                native_profile: target.native_profile.clone(),
+                version: None,
+                read_only: false,
+                skills_home: None,
+                skills_with: Vec::new(),
+            },
+            target,
+            error,
+        })
+    };
+    let unopened = closed.into_iter().filter_map(left_out).collect();
+    let unplaced = stray.into_iter().filter_map(left_out).collect();
     let ready = resolved
         .into_iter()
         .map(|r| {
@@ -411,7 +541,9 @@ pub(super) fn landed_at(
     Ok(Landed {
         ready,
         unopened,
+        unplaced,
         absent,
+        failed,
     })
 }
 

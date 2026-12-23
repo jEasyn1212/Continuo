@@ -419,6 +419,11 @@ impl<'a> Lib<'a> {
 }
 
 impl Hooks for Lib<'_> {
+    /// A new landing is listed and decided here, as one that moved is with the service.
+    fn first_by_hand(&self) -> bool {
+        false
+    }
+
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {
         let set: Set = toml::from_str(&self.text(commit, "sets/common.toml").unwrap()).unwrap();
         let instance = |agent: &str, home: PathBuf| Instance {
@@ -427,6 +432,8 @@ impl Hooks for Lib<'_> {
             native_profile: None,
             version: Some("2.1.341".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let mut out = vec![(
             instance("claude-code", self.d.claude()),

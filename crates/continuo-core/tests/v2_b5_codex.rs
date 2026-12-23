@@ -109,6 +109,8 @@ impl Paper {
             native_profile: profile.map(String::from),
             version: Some("0.177.4".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         }
     }
 

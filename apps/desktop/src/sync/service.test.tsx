@@ -57,6 +57,9 @@ const count = (method: string) =>
 beforeAll(() => {
   lab = new Lab();
   lab.library();
+  lab.confirm("apply");
+  // One edit since: the next round has something to write.
+  save(NOTE, "# Paper rules\n\nWrite the test first.\nLabel every folder.\n");
   lab.keep("imported");
   lab.use("imported");
   lab.cli("sync");

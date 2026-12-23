@@ -779,6 +779,8 @@ impl ThreeAgentEnv {
             native_profile: None,
             version: Some("1.5.0".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let claude_work_target = ResolvedTarget {
             layout: "mini-daily".into(),
@@ -802,6 +804,8 @@ impl ThreeAgentEnv {
             native_profile: None,
             version: Some("1.5.0".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let claude_personal_target = ResolvedTarget {
             layout: "mini-daily".into(),
@@ -825,6 +829,8 @@ impl ThreeAgentEnv {
             native_profile: None,
             version: Some("0.177.4".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let codex_root_target = ResolvedTarget {
             layout: "mini-daily".into(),
@@ -848,6 +854,8 @@ impl ThreeAgentEnv {
             native_profile: Some("work".into()),
             version: Some("0.177.4".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let codex_work_target = ResolvedTarget {
             layout: "mini-daily".into(),
@@ -871,6 +879,8 @@ impl ThreeAgentEnv {
             native_profile: Some("personal".into()),
             version: Some("0.177.4".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let codex_personal_target = ResolvedTarget {
             layout: "mini-daily".into(),
@@ -894,6 +904,8 @@ impl ThreeAgentEnv {
             native_profile: None,
             version: Some("0.22.5".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let hermes_work_target = ResolvedTarget {
             layout: "mini-daily".into(),
@@ -917,6 +929,8 @@ impl ThreeAgentEnv {
             native_profile: Some("mambo".into()),
             version: Some("0.22.5".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let hermes_personal_target = ResolvedTarget {
             layout: "mini-daily".into(),
@@ -1030,6 +1044,10 @@ struct StubSyncHooks {
 }
 
 impl SyncHooks for StubSyncHooks {
+    fn first_by_hand(&self) -> bool {
+        false
+    }
+
     fn landings(&self, _commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {
         Ok(self.pairs.clone())
     }
@@ -1313,6 +1331,7 @@ fn blockers_stop_entire_batch_in_preview_no_partial_takeover() {
                         fragments: vec![],
                     }],
                     reverts: None,
+                    links: Vec::new(),
                 },
             )
             .unwrap();
@@ -2077,6 +2096,7 @@ fn counterexamples_unreviewed_hand_edit_secret_redaction_local_path_commit_and_c
             backup_ready: false,
             switch_id: None,
             keep: vec![],
+            given_back: vec![],
         });
         continuo_core::v2::takeover::store::save_state(&lock, &st).unwrap();
 

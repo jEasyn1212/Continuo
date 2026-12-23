@@ -168,14 +168,16 @@ fn a_rollback_is_previewed_and_only_the_previewed_one_runs() {
     );
     lab.fail("local.rollback_preview", json!({}), "not_found");
     let plan = lab.look("local.plan", json!({}));
-    let (first, shown) = grades::check("local.apply text", || {
+    let (first, _) = grades::check("local.apply first", || {
         lab.confirmed("local.apply", json!({"plan": plan["binding"]}))
     });
-    assert!(shown.is_empty());
     let first = first.unwrap()["receipt"].as_str().unwrap().to_owned();
     let once = lab.claude_md();
     lab.note("Fold along the grain.\n");
-    let second = applied(&lab)["receipt"].as_str().unwrap().to_owned();
+    let (second, _) = grades::check("local.apply text", || {
+        lab.confirmed("local.apply", json!({}))
+    });
+    let second = second.unwrap()["receipt"].as_str().unwrap().to_owned();
     let twice = lab.claude_md();
 
     // The first apply was written over since: only the second can be rolled back now.

@@ -5,6 +5,7 @@ pub mod filter;
 pub mod filter_view;
 mod materialize;
 pub mod probes;
+mod shared;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
@@ -12,6 +13,8 @@ pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
 pub use version_probe::Answer;
+
+pub use crate::v2::programs::{Program, Programs};
 
 use crate::{
     v2::{
@@ -24,6 +27,7 @@ use crate::{
             HostEnv, ImportSet, Instance, InstanceScope, PathGuard, Plan, ResolvedMcp,
             ResolvedTarget, SkillInstall, Support,
         },
+        programs::absent,
     },
     Result,
 };
@@ -89,6 +93,31 @@ impl AdapterHost {
     /// instance waits, and nothing about it is recorded.
     pub fn silent(&self, instance: &Instance) -> bool {
         instance.version.is_none() && self.probes.silent(&instance.agent)
+    }
+
+    /// Whether nothing of `agent` itself is on this machine: no program where Continuo looks for
+    /// programs, and no package of an installation below HOME. Not known for an agent nobody
+    /// knows the program of. Something that is there but may not be run, does not answer or
+    /// says no version is still there.
+    pub fn not_here(&self, agent: &str) -> bool {
+        version_probe::installs(agent)
+            .is_some_and(|_| self.program(agent) == Some(Program::Missing) && !self.packaged(agent))
+    }
+
+    /// The program of `agent`; `None` when nobody knows what it is called.
+    pub fn program(&self, agent: &str) -> Option<Program> {
+        let (name, _) = version_probe::installs(agent)?;
+        Some(self.probes.programs(&self.user_home).find(name))
+    }
+
+    /// Whether an installation below HOME keeps the package of `agent`.
+    pub fn packaged(&self, agent: &str) -> bool {
+        let packages = version_probe::installs(agent).map_or(&[][..], |(_, packages)| packages);
+        let none = |package: &&str| match self.user_home.join(package).symlink_metadata() {
+            Ok(_) => false,
+            Err(e) => absent(&e),
+        };
+        !packages.iter().all(none)
     }
 
     pub fn user_home(&self) -> &PathBuf {
@@ -187,14 +216,20 @@ impl AdapterHost {
         if found.is_empty() {
             return Ok(found);
         }
-        let version = match self.probes.ask(&adapter.info().id, guard) {
-            None => return Ok(found),
-            Some(Answer::Version(version)) => Some(version),
-            Some(Answer::Unknown | Answer::Silent(_)) => None,
+        let id = &adapter.info().id;
+        let version = match self.probes.ask(id, guard) {
+            None => None,
+            Some(Answer::Version(version)) => Some(Some(version)),
+            Some(Answer::Unknown | Answer::Silent(_)) => Some(None),
         };
         for instance in &mut found {
-            instance.version = version.clone();
-            *instance = self.prepare_instance(instance);
+            if let Some(version) = &version {
+                instance.version.clone_from(version);
+                *instance = self.prepare_instance(instance);
+            }
+            if let AdapterStatus::Available(adapter) = self.resolve(id) {
+                self.share(&adapter, instance, guard)?;
+            }
         }
         Ok(found)
     }

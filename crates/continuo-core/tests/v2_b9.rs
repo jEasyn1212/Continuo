@@ -106,6 +106,7 @@ impl Sample {
             checkout: self.up.clone(),
             variant: "default".into(),
             repo: REPO.into(),
+            branch: None,
             commit: git(&self.up, &["rev-parse", "HEAD"]),
             subdir: "paper".into(),
             license: "UNKNOWN".into(),

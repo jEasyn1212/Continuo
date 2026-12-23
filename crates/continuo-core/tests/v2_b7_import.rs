@@ -105,6 +105,8 @@ impl Museum {
                     .into(),
                 ),
                 read_only: false,
+                skills_home: None,
+                skills_with: Vec::new(),
             },
             persona: persona.map(String::from),
         });
@@ -573,6 +575,32 @@ fn codex_old_refs_and_untrusted_imports_are_never_copied_as_packages() {
         m.staging.show(&head, "notes/guide.md").unwrap().unwrap(),
         b"Core.\n"
     );
+}
+
+/// Not only one that has a line to itself, and whatever ends the line before it.
+#[test]
+fn an_import_anywhere_in_a_text_is_reported() {
+    for text in [
+        "See @~/notes/extra.md first.\n",
+        "First.\u{2028}@~/notes/extra.md\n",
+        "First.\u{85}@~/notes/extra.md\n",
+        "First. \u{feff}@~/notes/extra.md\n",
+        "Write to me@example.invalid.\n",
+    ] {
+        let m = Museum::new();
+        m.write("desk/CLAUDE.md", text);
+        let view = m.checked();
+        let all = m.batch(&view).preview(&Selection::new()).unwrap();
+        let [row] = &all.items[..] else {
+            panic!("{text:?}: {} items", all.items.len());
+        };
+        let import = |e: &Effect| e.kind == EffectKind::ExternalReference;
+        assert_eq!(
+            row.effects.0.iter().any(import),
+            text.contains("extra.md"),
+            "{text:?}"
+        );
+    }
 }
 
 #[test]

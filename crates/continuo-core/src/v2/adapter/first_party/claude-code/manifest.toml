@@ -12,6 +12,8 @@ exclude            = ["projects", ".credentials.json", "history.jsonl", "session
 
 [detect]
 home = "~/.claude"
+# Other configuration roots (`CLAUDE_CONFIG_DIR`): directories right below HOME.
+siblings = { prefix = ".claude-", marks = ["CLAUDE.md", "settings.json", "skills", ".claude.json"] }
 
 [instructions]
 file            = "CLAUDE.md"

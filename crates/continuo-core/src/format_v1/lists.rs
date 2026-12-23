@@ -201,6 +201,60 @@ impl Set {
         }
     }
 
+    /// The entries of this kind the set names, however they are loaded.
+    pub(crate) fn named(&self, kind: EntryKind) -> Names {
+        match kind {
+            EntryKind::Note => {
+                let demand = self.on_demand.iter().map(|d| &d.note);
+                let lists = self.always.iter().chain(&self.manual);
+                lists.chain(demand).cloned().collect()
+            }
+            EntryKind::Skill => self.skills.iter().cloned().collect(),
+            EntryKind::Mcp => self.mcp.iter().cloned().collect(),
+            EntryKind::Set | EntryKind::Layout => Names::new(),
+        }
+    }
+
+    /// Name the entry `new` instead of `id`, or not at all.
+    pub(crate) fn rewrite(&mut self, kind: EntryKind, id: &str, new: Option<&str>) {
+        match kind {
+            EntryKind::Note => {
+                rewrite_ids(&mut self.always, id, new);
+                rewrite_ids(&mut self.manual, id, new);
+                self.on_demand.retain_mut(|d| rewrite(&mut d.note, id, new));
+            }
+            EntryKind::Skill => rewrite_ids(&mut self.skills, id, new),
+            EntryKind::Mcp => rewrite_ids(&mut self.mcp, id, new),
+            EntryKind::Set | EntryKind::Layout => return,
+        }
+        if let Some(only) = self.only.of_mut(kind) {
+            if let (Some(agents), Some(to)) = (only.remove(id), new) {
+                only.insert(to.to_owned(), agents);
+            }
+        }
+    }
+
+    /// Name the entry again as `from` does: loaded the same way, for the same agents, and next
+    /// to the neighbour it has there.
+    pub(crate) fn put_back(&mut self, kind: EntryKind, id: &str, from: &Self) {
+        if self.references(kind, id) {
+            return;
+        }
+        match kind {
+            EntryKind::Note => {
+                insert_near(&mut self.always, &from.always, String::as_str, id);
+                insert_near(&mut self.manual, &from.manual, String::as_str, id);
+                insert_near(&mut self.on_demand, &from.on_demand, |d| &d.note, id);
+            }
+            EntryKind::Skill => insert_near(&mut self.skills, &from.skills, String::as_str, id),
+            EntryKind::Mcp => insert_near(&mut self.mcp, &from.mcp, String::as_str, id),
+            EntryKind::Set | EntryKind::Layout => return,
+        }
+        if let (Some(only), Some(agents)) = (self.only.of_mut(kind), from.only.agents(kind, id)) {
+            only.insert(id.to_owned(), agents.to_vec());
+        }
+    }
+
     /// The one written form: agent lists sorted, everything else in its own order.
     pub fn canonical_toml(&self) -> Result<String> {
         self.check_fields("sets")?;
@@ -335,6 +389,34 @@ impl Set {
             only,
         })
     }
+}
+
+fn rewrite(value: &mut String, id: &str, new: Option<&str>) -> bool {
+    if value != id {
+        return true;
+    }
+    if let Some(to) = new {
+        *value = to.to_owned();
+        true
+    } else {
+        false
+    }
+}
+
+fn rewrite_ids(values: &mut Vec<String>, id: &str, new: Option<&str>) {
+    values.retain_mut(|v| rewrite(v, id, new));
+}
+
+/// Insert the item `id` of `from` after the closest one before it that `list` has, or else
+/// before the closest one after it.
+fn insert_near<T: Clone>(list: &mut Vec<T>, from: &[T], name: fn(&T) -> &str, id: &str) {
+    let Some(at) = from.iter().position(|v| name(v) == id) else {
+        return;
+    };
+    let find = |v: &T| list.iter().position(|w| name(w) == name(v));
+    let after = from[..at].iter().rev().find_map(find).map(|i| i + 1);
+    let to = after.or_else(|| from[at + 1..].iter().find_map(find));
+    list.insert(to.unwrap_or(list.len()), from[at].clone());
 }
 
 impl SkillMetadata {

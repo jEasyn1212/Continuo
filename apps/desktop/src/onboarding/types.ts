@@ -33,6 +33,7 @@ export interface Item {
   pins?: {
     variant: string;
     repo: string;
+    branch?: string | null;
     commit: string;
     subdir: string;
     license: string;
@@ -83,11 +84,15 @@ export interface VendorGrant {
   manifest?: string;
   repo?: string;
   license?: string;
+  /** The branch to look at for newer versions. */
+  branch?: string;
 }
 /** What the service found for one grant. */
 export interface VendorView {
   id: string;
   repo: string | null;
+  /** What the source list says; only followed when the person takes it. */
+  listed_branch?: string | null;
   missing: ("checkout" | "repo")[];
   problem: string | null;
   warnings: string[];
@@ -103,6 +108,16 @@ export interface SourceView {
   shared: boolean;
   /** The layout has a landing for it already. */
   bound?: boolean;
+}
+/** A configuration the service may not read. The others go on without it. */
+export interface RefusedSource {
+  /** Which one of the request, from 0. */
+  source: number;
+  agent: string;
+  root: string;
+  native_profile: string | null;
+  path: string;
+  reason: string;
 }
 export interface Landing {
   id: string;
@@ -129,7 +144,9 @@ export interface BatchPreview {
   effects: Effect[];
   changes: { path: string }[];
   incomplete: string[];
+  /** The configurations it read, in the order asked for. */
   sources: SourceView[];
+  refused?: RefusedSource[];
   vendors: VendorView[];
   /** Where each chosen entry lands on this machine; no targets: nowhere. */
   reach: { key: string; targets: string[] }[];
@@ -170,6 +187,8 @@ export interface JoinResult {
 }
 export interface SyncRun {
   remote: string | null;
+  /** What applying the round left to the person. */
+  apply?: { manual_steps?: string[] } | null;
 }
 
 export interface LayoutChange {

@@ -51,10 +51,9 @@ fn remote_review(plan: &RemotePlan, first: String) -> (Effects, Vec<String>, Vec
         "以后知识库的改动会推送到这个仓库，也从它取回",
     );
     let mut summary = vec![first];
-    if plan.needs_privacy_attestation() {
-        summary.push(
-            "没法自动核实这个仓库是不是私有的。你自己核实过它是你的私有仓，才点确认。".into(),
-        );
+    if let Some(why) = plan.needs_privacy_attestation() {
+        summary.push(format!("没法自动核实这个仓库是不是私有的：{why}。"));
+        summary.push("你自己核实过它是你的私有仓，才点确认。".into());
     }
     let details = vec![
         format!("知识库编号 {}", plan.repo_id()),

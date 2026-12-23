@@ -368,6 +368,8 @@ fn version_variants_select_correctly_and_unknown_version_or_missing_plugin_is_re
         native_profile: None,
         version: Some("0.140.2".into()),
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     assert_eq!(adapter.selected_variant(Some("0.140.2")), Some("<0.150"));
     let old_scope = adapter.scope(&old_inst).unwrap();
@@ -445,6 +447,8 @@ fn version_variants_select_correctly_and_unknown_version_or_missing_plugin_is_re
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     assert!(host.prepare_instance(&missing_inst).read_only);
     assert!(host.scope(&missing_inst).unwrap().write.is_empty());
@@ -528,6 +532,8 @@ fn host_filters_fields_and_replaces_secrets_with_handles_before_adapter_on_impor
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
 
     let scope = host.scope(&inst).unwrap();
@@ -935,6 +941,8 @@ fn planner_merges_physical_paths_and_fragments_and_blocks_install_mode_conflicts
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let inst_personal = Instance {
         agent: "claude-demo".into(),
@@ -942,6 +950,8 @@ fn planner_merges_physical_paths_and_fragments_and_blocks_install_mode_conflicts
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
 
     // Case A: Both targets install `folio` as Symlink -> merged into ONE physical FileChange!
@@ -1064,6 +1074,8 @@ fn planner_requires_confirmation_when_persona_item_expands_readers_and_merges_mc
         native_profile: Some("work".into()),
         version: Some("0.177.4".into()),
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let inst_personal = Instance {
         agent: "codex-demo".into(),
@@ -1071,6 +1083,8 @@ fn planner_requires_confirmation_when_persona_item_expands_readers_and_merges_mc
         native_profile: Some("personal".into()),
         version: Some("0.177.4".into()),
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
 
     let common_note = make_note("labels", Layer::Common, "Shared rules.\n");
@@ -1262,6 +1276,8 @@ fn planner_expands_copy_skills_verifies_digests_and_enforces_last_reader_removal
         native_profile: Some("postcards".into()),
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
 
     let skill = ResolvedSkill {
@@ -1487,6 +1503,8 @@ fn hermes_bundled_manifest_and_memory_exclusion_work_via_host_view() {
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let scope = host.scope(&inst).unwrap();
 
@@ -1618,6 +1636,8 @@ fn detect_profiles_read_owned_struct_keys_and_planner_conflict_and_scope_guards(
         native_profile: Some("work".into()),
         version: Some("0.177.4".into()),
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let mut work_tgt = empty_target("codex/work", "codex-demo", &codex_home);
     work_tgt.native_profile = Some("work".into());
@@ -1780,6 +1800,8 @@ fn detect_profiles_read_owned_struct_keys_and_planner_conflict_and_scope_guards(
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let hm_read_view = host.open_read_view(&hm_inst).unwrap();
     let hm_import = host.import(&hm_inst, &hm_read_view).unwrap();
