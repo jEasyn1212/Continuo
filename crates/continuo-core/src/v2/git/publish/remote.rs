@@ -28,7 +28,7 @@ pub enum Visibility {
         repository_id: String,
     },
     Public,
-    /// No answer: offline, too slow, or GitHub itself failed.
+    /// No answer: offline, too slow, too many requests, or GitHub itself failed.
     Unreachable,
     /// `gh` is missing, not signed in, or its sign-in is no longer accepted.
     SignedOut,
@@ -53,7 +53,7 @@ impl Visibility {
             Self::Unreachable => (
                 Code::GitFailed,
                 "remote_unreachable",
-                "连不上 GitHub，没有核实远端仓库，请稍后重试",
+                "连不上 GitHub，或 GitHub 暂时不受理请求，没有核实远端仓库，请稍后重试",
             ),
             Self::SignedOut => (
                 Code::Blocked,
@@ -136,81 +136,73 @@ fn github_answer(code: Option<i32>, stdout: &str, stderr: &str) -> Visibility {
             _ => Visibility::Unknown,
         };
     }
-    // `gh` ends the message of an HTTP error with its status; 4 is its own "sign in first".
-    let status = stderr
-        .trim_end()
-        .strip_suffix(')')
-        .and_then(|s| s.rsplit_once("(HTTP "))
-        .and_then(|(_, status)| status.parse::<u16>().ok());
-    match status {
-        _ if code == Some(4) => Visibility::SignedOut,
+    if code == Some(4) {
+        return Visibility::SignedOut; // `gh`'s own "sign in first"
+    }
+    // The message of an HTTP error ends with its status, on any line: advice may follow it.
+    let status = |line: &str| -> Option<u16> {
+        let (_, status) = line.trim_end().strip_suffix(')')?.rsplit_once("(HTTP ")?;
+        status.parse().ok()
+    };
+    let mut found = stderr.lines().filter_map(status);
+    let first = found.next();
+    if found.any(|other| Some(other) != first) {
+        return Visibility::Unknown;
+    }
+    let limited = || stderr.to_ascii_lowercase().contains("rate limit");
+    // Without a status there was no answer, when `gh` or its HTTP client says so.
+    let offline = |line: &str| {
+        line.starts_with("error connecting to ") || line.contains("\"https://api.github.com/")
+    };
+    match first {
         Some(401) => Visibility::SignedOut,
-        Some(403) if stderr.to_ascii_lowercase().contains("rate limit") => Visibility::Unreachable,
+        Some(403) if limited() => Visibility::Unreachable,
         Some(403 | 404 | 410 | 451) => Visibility::NotVisible,
-        _ => Visibility::Unreachable,
+        Some(429 | 500..=599) => Visibility::Unreachable,
+        None if stderr.lines().any(offline) => Visibility::Unreachable,
+        _ => Visibility::Unknown,
     }
 }
 
 /// Bound the optional GitHub visibility lookup. No prompt, no raw gh diagnostics,
 /// only the stable numeric repository ID and visibility reach the parent.
 fn github_visibility(slug: &str) -> Result<Visibility> {
-    use crate::v2::contract::cancel;
-    use std::{
-        io::Read,
-        process::{Command, Stdio},
-        time::{Duration, Instant},
+    use crate::v2::{
+        contract::cancel,
+        git::control::{bounded, Bounds, Stopped},
     };
-    let child = Command::new("gh")
-        .args([
-            "api",
-            "--hostname",
-            "github.com",
-            &format!("repos/{slug}"),
-            "--jq",
-            r#"[.id,.visibility] | @tsv"#,
-        ])
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "/usr/bin/true")
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Visibility::SignedOut),
-        Err(_) => return Ok(Visibility::Unknown),
+    let mut gh = std::process::Command::new("gh");
+    gh.args([
+        "api",
+        "--hostname",
+        "github.com",
+        &format!("repos/{slug}"),
+        "--jq",
+        r#"[.id,.visibility] | @tsv"#,
+    ])
+    .env("GH_PROMPT_DISABLED", "1")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_ASKPASS", "/usr/bin/true");
+    // A failed request prints the answer's whole body as well.
+    let bounds = Bounds {
+        timeout: cancel::time_left(std::time::Duration::from_secs(10)),
+        stdout: 128,
+        truncate: true,
+        stderr: 4096,
     };
-    let until = Instant::now() + cancel::time_left(Duration::from_secs(10));
-    let status = loop {
-        let cancelled = cancel::cancelled();
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if !cancelled && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(30))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if cancelled {
-                    return Err(Code::Cancelled.err("checking the remote was cancelled"));
-                }
-                return Ok(Visibility::Unreachable);
-            }
+    match bounded(&mut gh, None, &bounds) {
+        Ok(out) => Ok(github_answer(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )),
+        Err(Stopped::Start(std::io::ErrorKind::NotFound)) => Ok(Visibility::SignedOut),
+        Err(Stopped::Cancelled) => {
+            Err(Code::Cancelled.err("checking the remote was cancelled"))
         }
-    };
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    if let Some(pipe) = child.stdout {
-        pipe.take(128).read_to_end(&mut stdout)?;
+        Err(Stopped::TimedOut) => Ok(Visibility::Unreachable),
+        Err(_) => Ok(Visibility::Unknown),
     }
-    if let Some(pipe) = child.stderr {
-        pipe.take(4096).read_to_end(&mut stderr)?;
-    }
-    Ok(github_answer(
-        status.code(),
-        &String::from_utf8_lossy(&stdout),
-        &String::from_utf8_lossy(&stderr),
-    ))
 }
 
 fn unapproved() -> crate::Error {
@@ -557,12 +549,19 @@ mod visibility_tests {
             (1, "{}", "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n", Unreachable),
             (1, "{}", "gh: slow down (HTTP 429)\n", Unreachable),
             (1, "{}", "gh: Server Error (HTTP 500)\n", Unreachable),
-            (1, "", "invalid character '<' looking for beginning of value\n", Unreachable),
+            // A long answer is cut, and advice may follow what went wrong.
+            (1, "{}", "gh: Bad credentials (HTTP 401)\nTry authenticating with:  gh auth login\n", SignedOut),
+            (1, "{}", "gh: Not Found (HTTP 404)\r\n\nIs the name right?", NotVisible),
+            (1, "{}", "gh: API rate limit exceeded\nfor 192.0.2.1. (HTTP 403)\nSee the docs\n", Unreachable),
+            (1, "{}", "gh: Bad credentials (HTTP 401)\ngh: Not Found (HTTP 404)\n", Unknown),
+            (1, "{}", "gh: I'm a teapot (HTTP 418)\n", Unknown),
+            (1, "", "error connecting to api.github.com\ncheck your internet connection\n", Unreachable),
+            (1, "", "invalid character '<' looking for beginning of value\n", Unknown),
             (1, "", "Get \"https://api.github.com/repos/acme/x\": dial tcp: no route\n", Unreachable),
-            (1, "", "", Unreachable),
+            (1, "", "", Unknown),
         ] {
             assert_eq!(github_answer(Some(code), stdout, stderr), expected, "{stderr}");
         }
-        assert_eq!(github_answer(None, "42\tprivate\n", ""), Unreachable);
+        assert_eq!(github_answer(None, "42\tprivate\n", ""), Unknown);
     }
 }

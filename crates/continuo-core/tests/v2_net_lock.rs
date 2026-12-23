@@ -126,6 +126,15 @@ exit $code
                 gates.display()
             ),
         );
+        // Stops once the remote's `main` was announced and the push has arrived in full.
+        script(
+            &gates.join("hooks/pre-receive"),
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\ncd \"{}\"\nmv before-update at-before-update 2>/dev/null \
+                 || exit 0\nwhile [ -e at-before-update ]; do sleep 0.02; done\n",
+                gates.display()
+            ),
+        );
         Self { dir, gates }
     }
 
@@ -146,12 +155,63 @@ exit $code
     /// Stop the next call number `n` of this side, counted from now.
     fn stop(&self, gate: &str, side: &str, n: u32) -> Gate {
         fs::write(self.gates.join(format!("{side}-calls")), "0").unwrap();
-        let name = format!("{gate}-{side}-{n}");
-        self.flag(&name);
+        self.gate(&format!("{gate}-{side}-{n}"))
+    }
+
+    /// Stop the next push after the remote announced its `main`, right before it moves it.
+    fn stop_update(&self) -> Gate {
+        self.gate("before-update")
+    }
+
+    fn gate(&self, name: &str) -> Gate {
+        self.flag(name);
         Gate {
-            armed: self.gates.join(&name),
+            armed: self.gates.join(name),
             at: self.gates.join(format!("at-{name}")),
         }
+    }
+
+    fn calls(&self, side: &str) -> String {
+        let calls = fs::read_to_string(self.gates.join(format!("{side}-calls"))).unwrap();
+        calls.trim().to_owned()
+    }
+
+    fn set_main(&self, commit: Option<&str>) {
+        match commit {
+            Some(commit) => git(&self.dir, &["update-ref", "refs/heads/main", commit]),
+            None => git(&self.dir, &["update-ref", "-d", "refs/heads/main"]),
+        };
+    }
+
+    /// `None`: there is no `main`.
+    fn tip(&self) -> Option<String> {
+        let tip = git(
+            &self.dir,
+            &["for-each-ref", "refs/heads/main", "--format=%(objectname)"],
+        );
+        (!tip.is_empty()).then_some(tip)
+    }
+
+    /// Another repository with the same history, beside this one.
+    fn copy(&self, name: &str) -> Self {
+        let dir = self.dir.with_file_name(name);
+        let copied = Command::new("cp")
+            .arg("-R")
+            .args([&self.dir, &dir])
+            .status();
+        assert!(copied.unwrap().success());
+        Self {
+            dir,
+            gates: self.gates.clone(),
+        }
+    }
+
+    /// `other` takes the place of this one; again puts everything back.
+    fn swap(&self, other: &Self) {
+        let aside = self.dir.with_file_name("aside.git");
+        fs::rename(&self.dir, &aside).unwrap();
+        fs::rename(&other.dir, &self.dir).unwrap();
+        fs::rename(&aside, &other.dir).unwrap();
     }
 
     /// Another device publishes one file on top of whatever is there.
@@ -319,6 +379,15 @@ impl Lab {
 
     fn text(&self, commit: &str, path: &str) -> String {
         git(&self.staging_dir(), &["show", &format!("{commit}:{path}")])
+    }
+
+    fn native(&self) -> String {
+        fs::read_to_string(self.home.join(".claude/CLAUDE.md")).unwrap()
+    }
+
+    /// The commit this machine last verified on the remote.
+    fn baseline(&self) -> Value {
+        self.ok("sync.status", json!({}))["remote"].clone()
     }
 
     fn lock(&self) -> TxLock {
@@ -531,7 +600,7 @@ fn a_killed_round_is_continued_by_the_next_one() {
 
     lab.note("mine", "Mine.\n");
     let theirs = lab.remote.publish("notes/second.md", "Second.\n");
-    // The first two calls look at the remote and fetch; the third belongs to the push.
+    // Look and fetch; the third call belongs to the push.
     let gate = lab.remote.stop("before", "upload", 3);
     let mut child = lab.process(&run);
     gate.reached();
@@ -686,7 +755,7 @@ fn a_fetch_can_be_cancelled_and_leaves_nothing_behind() {
     let lab = Lab::live();
     lab.remote.publish("notes/arrival.md", "Arrived.\n");
     let before = lab.head();
-    // While the remote is asked for its head, and while that is fetched.
+    // While the remote is asked for its head, while that is fetched, and while it is asked again.
     for call in [1, 2] {
         let gate = lab.remote.stop("before", "upload", call);
         let cancel = Cancel::new();
@@ -993,65 +1062,144 @@ fn a_listed_conflict_survives_later_rounds() {
     assert!(lab.text(&lab.head(), &path).contains("mine"));
 }
 
+/// A stand-in for `gh` in front of another process of this machine; nothing reaches the network.
+struct FakeGh<'a> {
+    lab: &'a Lab,
+    bin: PathBuf,
+}
+
+impl<'a> FakeGh<'a> {
+    /// The remote was approved by its GitHub ID.
+    fn approved(lab: &'a Lab) -> Self {
+        let bin = lab.home.with_file_name("bin");
+        fs::create_dir(&bin).unwrap();
+        script(
+            &bin.join("gh"),
+            &format!("#!/bin/sh\n. \"{}/answer\"\n", bin.display()),
+        );
+        let gh = Self { lab, bin };
+        let url = "https://github.com/fictional-owner/fictional-repo.git";
+        let approved = gh.run(
+            "printf '42\\tprivate\\n'\n",
+            json!([["repo.remote", {"remote": url}]]),
+        );
+        assert!(approved["ok"].is_object(), "{approved}");
+        gh
+    }
+
+    fn start(&self, gh: &str, calls: Value) -> Child {
+        fs::write(self.bin.join("answer"), gh).unwrap();
+        let path = format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap());
+        self.lab.process_with(&calls.to_string(), |c| {
+            c.env("PATH", &path);
+        })
+    }
+
+    fn run(&self, gh: &str, calls: Value) -> Value {
+        assert!(self.start(gh, calls).wait().unwrap().success());
+        self.answer()
+    }
+
+    fn answer(&self) -> Value {
+        let answer = fs::read(self.lab.home.join("answer.json")).unwrap();
+        serde_json::from_slice::<Value>(&answer).unwrap()[0].clone()
+    }
+}
+
 /// A GitHub remote whose identity cannot be verified: nothing is fetched, and the reason says
-/// what to do. A stand-in for `gh` answers as the real one does; nothing reaches the network.
+/// what to do. The stand-in answers as the real `gh` does.
 #[test]
 fn an_unverified_github_repository_says_why() {
     let lab = Lab::live();
-    let bin = lab.home.with_file_name("bin");
-    fs::create_dir(&bin).unwrap();
-    script(
-        &bin.join("gh"),
-        &format!("#!/bin/sh\n. \"{}/answer\"\n", bin.display()),
-    );
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let run = |gh: &str, calls: Value| -> Value {
-        fs::write(bin.join("answer"), gh).unwrap();
-        let mut child = lab.process_with(&calls.to_string(), |c| {
-            c.env("PATH", &path);
-        });
-        assert!(child.wait().unwrap().success());
-        let answer = fs::read(lab.home.join("answer.json")).unwrap();
-        serde_json::from_slice::<Value>(&answer).unwrap()[0].clone()
-    };
-    let url = "https://github.com/fictional-owner/fictional-repo.git";
-    let approved = run(
-        "printf '42\\tprivate\\n'\n",
-        json!([["repo.remote", {"remote": url}]]),
-    );
-    assert!(approved["ok"].is_object(), "{approved}");
-    let head = lab.head();
-    for (gh, code, reason) in [
+    let gh = FakeGh::approved(&lab);
+    let (head, native) = (lab.head(), lab.native());
+    // Longer than what is kept of either output.
+    let long = "printf '%0200000d' 0; printf '%0200000d' 0 >&2";
+    for (answer, code, reason) in [
         (
-            "echo 'error connecting to api.github.com' >&2; exit 1",
+            "echo 'error connecting to api.github.com' >&2; exit 1".to_owned(),
             "git_failed",
             "remote_unreachable",
         ),
         (
-            "echo 'gh: Server Error (HTTP 502)' >&2; exit 1",
+            "echo 'gh: Server Error (HTTP 502)' >&2; exit 1".into(),
             "git_failed",
             "remote_unreachable",
         ),
-        ("exit 4", "blocked", "github_login"),
+        ("exit 4".into(), "blocked", "github_login"),
         (
-            "echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1",
+            format!("printf 'gh: Bad credentials (HTTP 401)\\nTry again\\n' >&2; {long}; exit 1"),
             "blocked",
             "github_login",
         ),
         (
-            "echo 'gh: Not Found (HTTP 404)' >&2; exit 1",
+            "echo 'gh: Not Found (HTTP 404)' >&2; exit 1".into(),
             "blocked",
             "repository_not_visible",
         ),
+        (format!("{long}; exit 0"), "git_failed", "remote_unverified"),
     ] {
-        let answer = run(gh, json!([["sync.run", {}]]));
-        assert_eq!(answer["code"], code, "{answer}");
-        assert_eq!(answer["details"]["reason"], reason, "{answer}");
+        let given = gh.run(&answer, json!([["sync.run", {}]]));
+        assert_eq!(given["code"], code, "{answer:.90}: {given}");
+        assert_eq!(given["details"]["reason"], reason, "{answer:.90}: {given}");
+        let given = given.to_string();
+        assert!(!given.contains("credentials"), "{given}");
     }
-    for gh in ["printf '42\\tpublic\\n'\n", "printf '43\\tprivate\\n'\n"] {
-        let answer = run(gh, json!([["sync.run", {}]]));
-        assert_eq!(answer["code"], "blocked", "{answer}");
-        assert!(answer["details"]["reason"].is_null(), "{answer}");
+    for answer in ["printf '42\\tpublic\\n'\n", "printf '43\\tprivate\\n'\n"] {
+        let given = gh.run(answer, json!([["sync.run", {}]]));
+        assert_eq!(given["code"], "blocked", "{given}");
+        assert!(given["details"]["reason"].is_null(), "{given}");
     }
-    assert_eq!(lab.head(), head);
+    assert_eq!((lab.head(), lab.native()), (head, native));
+}
+
+/// `gh` is over at once and leaves a process that keeps its output open: the limit of ten
+/// seconds holds for reading as well, and the round is free after it.
+#[test]
+fn what_gh_leaves_behind_cannot_hold_the_round() {
+    let lab = Lab::live();
+    let gh = FakeGh::approved(&lab);
+    let pid = gh.bin.join("pid");
+    let start = Instant::now();
+    let given = gh.run(
+        &format!("sleep 600 &\necho $! > \"{}\"\nexit 0\n", pid.display()),
+        json!([["sync.run", {}]]),
+    );
+    let took = start.elapsed();
+    assert_eq!(given["details"]["reason"], "remote_unreachable", "{given}");
+    assert!(took < TURN, "{took:?}");
+    drop(lab.service(Duration::ZERO).env().round().unwrap());
+    let pid: i32 = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+    until("the end of what was left", || {
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status();
+        !alive.unwrap().success()
+    });
+}
+
+/// What another device changed; plain text that a round applies on its own.
+const THEIRS: &str = "# Paper rules\n\nFold theirs.\n";
+
+/// Two processes, not two threads: the second waits for the first, and is told what it did.
+#[test]
+fn rounds_of_two_processes_take_turns() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    let run = json!([["sync.run", {}]]).to_string();
+    let gate = lab.remote.stop("before", "receive", 1);
+    let mut first = lab.process(&run);
+    gate.reached();
+    let round = lab.service(SHORT).env().round().map(drop);
+    assert_eq!(round.unwrap_err().code, "syncing");
+    let mut second = lab.process(&run);
+    thread::sleep(Duration::from_millis(500));
+    assert!(second.try_wait().unwrap().is_none());
+    drop(gate);
+    assert!(first.wait().unwrap().success());
+    assert!(second.wait().unwrap().success());
+    assert_eq!(lab.remote.calls("receive"), "1");
+    assert_eq!(lab.remote.main(), lab.head());
+    assert_eq!(lab.ok("sync.status", json!({}))["unpushed"], 0);
 }
