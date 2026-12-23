@@ -1011,6 +1011,90 @@ fn checkout_detects_bytes_converted_by_repository_attributes() {
     assert_ne!(head, first);
 }
 
+/// Every file is judged as one `git hash-object --no-filters` for it would, whatever its name.
+#[cfg(unix)]
+#[test]
+fn files_compared_together_are_judged_as_one_by_one() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let device = Device::new();
+    device.init();
+    let work = device.worktree();
+    let names = [
+        "-w",
+        "\"quoted\".md",
+        "\"",
+        " lead",
+        "trail ",
+        "a b.md",
+        "#x",
+        ":(glob)*",
+        "纸/折.md",
+        "$HOME",
+    ];
+    let states = ["same", "edited", "mode", "gone", "link", "dir", "crlf"];
+    let mut paths = Vec::new();
+    let mut files: Vec<(&str, String, &[u8])> = Vec::new();
+    for state in states {
+        for name in names {
+            let path = format!("{state}/{name}");
+            files.push(("100644", path.clone(), b"one\ntwo\n"));
+            paths.push(path);
+        }
+    }
+    files.push(("100755", "run".into(), b"run\n"));
+    paths.push("run".into());
+    let given: Vec<(&str, &str, &[u8])> = files.iter().map(|(m, p, b)| (&**p, *m, *b)).collect();
+    let commit = raw_commit(device.dir(), &given, "names");
+    raw(device.dir(), &["update-ref", "refs/heads/main", &commit]);
+    device.checkout(&commit).unwrap();
+    for path in &paths {
+        let file = work.join(path);
+        match path.split('/').next().unwrap() {
+            "edited" => fs::write(&file, "one\nTWO\n").unwrap(),
+            "crlf" => fs::write(&file, "one\r\ntwo\r\n").unwrap(),
+            "mode" => fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap(),
+            "gone" => fs::remove_file(&file).unwrap(),
+            "link" => {
+                fs::remove_file(&file).unwrap();
+                // The same bytes behind it make it no regular file.
+                symlink(work.join("same/a b.md"), &file).unwrap();
+            }
+            "dir" => {
+                fs::remove_file(&file).unwrap();
+                fs::create_dir(&file).unwrap();
+            }
+            _ => {}
+        }
+    }
+    fs::write(work.join("untracked \"x\""), "new").unwrap();
+    paths.extend(["untracked \"x\"", "nowhere", "../outside", "a\nb"].map(String::from));
+    paths.reverse();
+
+    let alone: Vec<String> = paths
+        .iter()
+        .filter(|path| {
+            let file = work.join(path);
+            let meta = fs::symlink_metadata(&file);
+            let entry = given.iter().find(|(p, ..)| p == path);
+            match (meta, entry) {
+                (Err(_), None) => path.contains("..") || path.contains('\n'),
+                (Ok(meta), Some((_, mode, _))) if meta.is_file() => {
+                    let id = raw_text(&work, &["hash-object", "--no-filters", "--", path]);
+                    let stored =
+                        raw_text(device.dir(), &["rev-parse", &format!("{commit}:{path}")]);
+                    id != stored || (meta.permissions().mode() & 0o111 != 0) != (*mode == "100755")
+                }
+                _ => true,
+            }
+        })
+        .cloned()
+        .collect();
+    let staging = &device.staging;
+    let together = staging.unreviewed(&work, &commit, &paths).unwrap();
+    assert_eq!(together, alone);
+    assert_eq!(alone.len(), 6 * names.len() + 3);
+}
+
 #[test]
 fn checkout_creates_advances_and_protects_the_worktree() {
     let device = Device::new();

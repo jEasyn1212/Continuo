@@ -308,9 +308,11 @@ impl Service {
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                handlers::with_grant_host(&env, method, || {
-                    Self::run(&env, caller, method, params, |m| handlers::handler(m))
-                })?
+                super::git::control::reading(|| {
+                    handlers::with_grant_host(&env, method, || {
+                        Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                    })?
+                })
             })
         })
     }

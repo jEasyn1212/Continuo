@@ -28,7 +28,7 @@ use crate::{
             PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, RoundLock, TxLock,
         },
         git::{
-            control::{export_tree, failure, ls_tree, read_blobs, safe_relative, Entry, Git},
+            control::{export_tree, failure, ls_tree, read, read_blobs, safe_relative, Entry, Git},
             scan,
         },
         secrets::sealed::{self, Opener},
@@ -394,34 +394,15 @@ impl Staging {
     /// Current `main`, `None` before the first commit.
     pub fn head(&self) -> Result<Option<String>> {
         self.require()?;
-        let args = [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "refs/heads/main^{commit}",
-        ];
-        let out = self.git.output(&self.dir, &args, None, &[])?;
-        if out.status.success() {
-            Ok(Some(trim(out.stdout)?))
-        } else if out.status.code() == Some(1) {
-            Ok(None)
-        } else {
-            Err(failure(&args, &out))
-        }
+        read(&self.git, &self.dir, |r| r.commit_id(MAIN))
     }
 
     fn resolve(&self, commit: &str) -> Result<String> {
         if commit.is_empty() || commit.starts_with('-') || commit.contains(char::is_whitespace) {
             return Err(Code::InvalidParams.err("invalid commit"));
         }
-        let spec = format!("{commit}^{{commit}}");
-        let args = ["rev-parse", "--verify", "--quiet", spec.as_str()];
-        let out = self.git.output(&self.dir, &args, None, &[])?;
-        if out.status.success() {
-            trim(out.stdout)
-        } else {
-            Err(Code::NotFound.err("commit not found in the staging repository"))
-        }
+        read(&self.git, &self.dir, |r| r.commit_id(commit))?
+            .ok_or_else(|| Code::NotFound.err("commit not found in the staging repository"))
     }
 
     /// Commit exactly `changes` on top of `changes.parent`: `main` must still be that commit
@@ -605,9 +586,7 @@ impl Staging {
         self.verify_index(&env, &expected, changes)?;
         let tree_oid = trim(indexed(&["write-tree"], None)?)?;
         if let Some(head) = &head {
-            if second.is_none()
-                && trim(self.run(&["rev-parse", &format!("{head}^{{tree}}")], None)?)? == tree_oid
-            {
+            if second.is_none() && read(&self.git, &self.dir, |r| r.tree_id(head))? == tree_oid {
                 return Ok(head.clone());
             }
         }
@@ -762,31 +741,27 @@ impl Staging {
     pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
         self.require()?;
         let commit = self.resolve(commit)?;
-        let line = trim(self.run(&["rev-list", "--parents", "-n", "1", &commit], None)?)?;
-        Ok(line.split_whitespace().skip(1).map(str::to_owned).collect())
+        read(&self.git, &self.dir, |r| {
+            Ok(r.commit(&commit)?.parents.clone())
+        })
     }
 
     /// Paths whose entry differs between `from` and `to` (bytes, mode or presence).
     pub fn changed(&self, from: &str, to: &str) -> Result<BTreeSet<String>> {
         self.require()?;
         let (from, to) = (self.resolve(from)?, self.resolve(to)?);
-        let out = self.run(
-            &[
-                "diff-tree",
-                "-r",
-                "-z",
-                "--no-renames",
-                "--name-only",
-                &from,
-                &to,
-            ],
-            None,
-        )?;
-        Ok(out
-            .split(|&b| b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| String::from_utf8_lossy(p).into_owned())
-            .collect())
+        let (from, to) = (
+            ls_tree(&self.git, &self.dir, &from)?,
+            ls_tree(&self.git, &self.dir, &to)?,
+        );
+        let mut differ: BTreeMap<&str, &Entry> =
+            from.iter().map(|e| (e.path.as_str(), e)).collect();
+        for e in &to {
+            if differ.insert(&e.path, e) == Some(e) {
+                differ.remove(e.path.as_str());
+            }
+        }
+        Ok(differ.into_keys().map(str::to_owned).collect())
     }
 
     /// Regular files of `commit` as (path, executable).
@@ -910,14 +885,10 @@ impl Staging {
     /// Commit checked out in `worktree`, `None` when it is not a worktree of this repository.
     pub fn worktree_head(&self, worktree: &Path) -> Result<Option<String>> {
         self.require()?;
-        if !self.owns(worktree)? {
+        let Some(name) = self.linked(worktree)? else {
             return Ok(None);
-        }
-        Ok(Some(trim(self.git.run(
-            worktree,
-            &["rev-parse", "--verify", "HEAD"],
-            None,
-        )?)?))
+        };
+        self.linked_head(&name).map(Some)
     }
 
     /// Of `paths`, those whose file in `worktree` differs from `commit` in bytes or executable
@@ -928,13 +899,15 @@ impl Staging {
         commit: &str,
         paths: &[String],
     ) -> Result<Vec<String>> {
-        let files = self.files(commit)?;
+        self.require()?;
         let entries: BTreeMap<String, Entry> = ls_tree(&self.git, &self.dir, commit)?
             .into_iter()
             .filter(|e| e.regular())
             .map(|e| (e.path.clone(), e))
             .collect();
         let mut differ = Vec::new();
+        // Present on both sides with the same executable bit: the bytes decide.
+        let mut compare: Vec<&Entry> = Vec::new();
         for path in paths {
             if !safe_relative(path) {
                 differ.push(path.clone());
@@ -956,12 +929,11 @@ impl Staging {
                     };
                     #[cfg(not(unix))]
                     let executable = false;
-                    let oid = trim(self.git.run(
-                        worktree,
-                        &["hash-object", "--no-filters", "--", path],
-                        None,
-                    )?)?;
-                    oid == entry.oid && Some(&executable) == files.get(path)
+                    let same = executable == (entry.mode == "100755");
+                    if same {
+                        compare.push(entry);
+                    }
+                    same
                 }
                 _ => false,
             };
@@ -969,7 +941,11 @@ impl Staging {
                 differ.push(path.clone());
             }
         }
-        Ok(differ)
+        let rewritten = self.rewritten(worktree, &compare)?;
+        differ.extend(rewritten);
+        // As they were asked for.
+        let differ: BTreeSet<String> = differ.into_iter().collect();
+        Ok((paths.iter().filter(|p| differ.contains(*p)).cloned()).collect())
     }
 
     /// Of `paths`, those with local edits or untracked files in `worktree`: a checkout that
@@ -1023,29 +999,42 @@ impl Staging {
         Ok(Export(base))
     }
 
-    /// Is `worktree` a linked worktree of this staging repository?
+    /// `HEAD` of the linked worktree Git calls `name`, as seen from this repository.
+    fn linked_head(&self, name: &str) -> Result<String> {
+        let head = format!("worktrees/{name}/HEAD");
+        read(&self.git, &self.dir, |r| r.known(&head))
+    }
+
     fn owns(&self, worktree: &Path) -> Result<bool> {
+        Ok(self.linked(worktree)?.is_some())
+    }
+
+    /// Git's name for `worktree` when it is a linked worktree of this staging repository.
+    fn linked(&self, worktree: &Path) -> Result<Option<String>> {
         let pointer = worktree.join(".git");
         if !fs::symlink_metadata(&pointer).is_ok_and(|meta| meta.is_file()) {
-            return Ok(false);
+            return Ok(None);
         }
         let Ok(text) = fs::read_to_string(pointer) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(admin) = text.trim().strip_prefix("gitdir: ") else {
-            return Ok(false);
+            return Ok(None);
         };
         let (Ok(admin), Ok(root)) = (
             fs::canonicalize(admin),
             fs::canonicalize(self.dir.join("worktrees")),
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         if admin.parent() != Some(root.as_path()) {
-            return Ok(false);
+            return Ok(None);
         }
         let back = fs::read_to_string(admin.join("gitdir"))?;
-        Ok(fs::canonicalize(back.trim())? == fs::canonicalize(worktree.join(".git"))?)
+        if fs::canonicalize(back.trim())? != fs::canonicalize(worktree.join(".git"))? {
+            return Ok(None);
+        }
+        Ok(admin.file_name().and_then(OsStr::to_str).map(str::to_owned))
     }
 
     /// Only the worktree root may hold Git metadata (its `.git` file).
@@ -1076,6 +1065,31 @@ impl Staging {
         Ok(())
     }
 
+    /// Of `entries`, the paths whose file in `worktree` has other bytes. One process hashes all
+    /// of them, without filters or line-ending conversion.
+    fn rewritten(&self, worktree: &Path, entries: &[&Entry]) -> Result<Vec<String>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One path per line: a quote at the start would mean a quoted path.
+        let input: String = entries.iter().map(|e| format!("./{}\n", e.path)).collect();
+        let limit = entries.len() * 80 + 1024;
+        let git = match limit > self.git.output_limit() {
+            true => &self.git.with_output_limit(limit),
+            false => &self.git,
+        };
+        let args = ["hash-object", "--no-filters", "--stdin-paths"];
+        let out = git.run(worktree, &args, Some(input.as_bytes()))?;
+        let hashes = String::from_utf8_lossy(&out);
+        if hashes.lines().count() != entries.len() {
+            return Err(Code::GitFailed.err("unexpected hash-object output"));
+        }
+        Ok((entries.iter().zip(hashes.lines()))
+            .filter(|(e, hash)| e.oid != *hash)
+            .map(|(e, _)| e.path.clone())
+            .collect())
+    }
+
     /// The worktree's files for `paths` must hash to the commit's blobs (no conversion).
     fn verify_worktree(
         &self,
@@ -1088,22 +1102,7 @@ impl Staging {
             .filter(|e| e.regular() && !e.path.contains('\n'))
             .filter(|e| paths.is_none_or(|p| p.contains(&e.path)))
             .collect();
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let input: String = entries.iter().map(|e| format!("{}\n", e.path)).collect();
-        let out = self.git.run(
-            worktree,
-            &["hash-object", "--no-filters", "--stdin-paths"],
-            Some(input.as_bytes()),
-        )?;
-        let hashes = String::from_utf8_lossy(&out);
-        let differ: Vec<&str> = entries
-            .iter()
-            .zip(hashes.lines().chain(std::iter::repeat("")))
-            .filter(|(e, h)| e.oid != *h)
-            .map(|(e, _)| e.path.as_str())
-            .collect();
+        let differ = self.rewritten(worktree, &entries.iter().collect::<Vec<_>>())?;
         if !differ.is_empty() {
             return Err(Code::GitFailed
                 .err("worktree bytes differ from the commit; a line-ending or filter setting converted them")
@@ -1197,29 +1196,11 @@ impl Staging {
             self.verify_worktree(worktree, &target, None)?;
         } else {
             Self::refuse_nested_metadata(worktree)?;
-            let current = trim(self.git.run(
-                worktree,
-                &["rev-parse", "--verify", "HEAD"],
-                None,
-            )?)?;
+            let current = self
+                .worktree_head(worktree)?
+                .ok_or_else(|| Code::GitFailed.err("the worktree has no commit"))?;
             if current != target {
-                let out = self.run(
-                    &[
-                        "diff-tree",
-                        "-r",
-                        "-z",
-                        "--name-only",
-                        "--no-renames",
-                        &current,
-                        &target,
-                    ],
-                    None,
-                )?;
-                let changed: BTreeSet<String> = out
-                    .split(|&b| b == 0)
-                    .filter(|r| !r.is_empty())
-                    .map(|r| String::from_utf8_lossy(r).into_owned())
-                    .collect();
+                let changed = self.changed(&current, &target)?;
                 let mut conflicts: BTreeSet<String> = self
                     .dirty(worktree)?
                     .into_iter()
@@ -1254,11 +1235,7 @@ impl Staging {
                 self.verify_worktree(worktree, &target, Some(&changed))?;
             }
         }
-        let now = trim(
-            self.git
-                .run(worktree, &["rev-parse", "--verify", "HEAD"], None)?,
-        )?;
-        if now != target {
+        if self.worktree_head(worktree)?.as_ref() != Some(&target) {
             return Err(Code::Internal.err("worktree HEAD did not move to the commit"));
         }
         Ok(())

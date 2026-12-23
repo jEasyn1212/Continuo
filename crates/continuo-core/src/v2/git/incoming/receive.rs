@@ -137,32 +137,24 @@ impl Staging {
     }
 
     pub(crate) fn ancestor(&self, base: &str, tip: &str) -> Result<bool> {
-        let args = ["merge-base", "--is-ancestor", base, tip];
-        let out = self.git.output(&self.dir, &args, None, &[])?;
-        match out.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(Code::GitFailed.err("could not verify Git ancestry")),
-        }
+        read(&self.git, &self.dir, |r| r.is_ancestor(base, tip))
     }
 
     fn root_commit(&self, tip: &str) -> Result<String> {
-        let root = trim(self.run(&["rev-list", "--max-parents=0", tip, "--"], None)?)?;
-        if !full_oid(&root) {
-            return Err(Code::RepoMismatch.err("history needs one library root"));
-        }
-        Ok(root)
+        let roots = read(&self.git, &self.dir, |r| r.roots(tip))?;
+        <[String; 1]>::try_from(roots)
+            .map(|[root]| root)
+            .map_err(|_| Code::RepoMismatch.err("history needs one library root"))
     }
 
     fn common_base(&self, local: &str, remote: &str) -> Result<String> {
         if self.root_commit(local)? != self.root_commit(remote)? {
             return Err(Code::RepoMismatch.err("remote and local histories have different roots"));
         }
-        let base = trim(self.run(&["merge-base", "--all", local, remote], None)?)?;
-        if !full_oid(&base) {
-            return Err(Code::Blocked.err("history has no unique merge base"));
-        }
-        Ok(base)
+        let bases = read(&self.git, &self.dir, |r| r.merge_bases(local, remote))?;
+        <[String; 1]>::try_from(bases)
+            .map(|[base]| base)
+            .map_err(|_| Code::Blocked.err("history has no unique merge base"))
     }
 
     /// A bare, single-ref clone. No local branch, worktree, tags, tracking
@@ -227,6 +219,9 @@ impl Staging {
     // whole sensitive tree. Accept only exact inheritance from the trusted
     // history at that merge, never a local choice of ciphertext.
     pub(crate) fn sensitive_history(&self, remote: Option<&str>, local: &str) -> Result<bool> {
+        if remote == Some(local) {
+            return Ok(false);
+        }
         let range = remote.map_or_else(|| local.to_owned(), |base| format!("{base}..{local}"));
         let commits = trim(self.run(
             &[
@@ -604,23 +599,20 @@ impl Staging {
 
     /// How many commits of `head` the remote does not have at `remote`.
     pub(crate) fn ahead(&self, remote: &str, head: &str) -> Result<usize> {
-        let range = format!("{remote}..{head}");
-        let count = trim(self.run(&["rev-list", "--count", &range, "--"], None)?)?;
-        count
-            .parse()
-            .map_err(|_| Code::GitFailed.err("unexpected commit count"))
+        read(&self.git, &self.dir, |r| r.range(Some(remote), head)).map(|new| new.len())
     }
 
     pub(crate) fn backlog(&self, head: &str) -> Result<(usize, Option<u64>)> {
-        let range = self
-            .anchor()?
-            .map_or_else(|| head.to_owned(), |b| format!("{b}..{head}"));
-        let out = trim(self.run(&["rev-list", "--timestamp", &range, "--"], None)?)?;
-        let oldest = out
-            .lines()
-            .filter_map(|l| l.split_once(' ')?.0.parse::<u64>().ok())
-            .min();
-        Ok((out.lines().count(), oldest))
+        let anchor = self.anchor()?;
+        read(&self.git, &self.dir, |r| {
+            let new = r.range(anchor.as_deref(), head)?;
+            let mut oldest = None;
+            for oid in &new {
+                let time = r.commit(oid)?.time;
+                oldest = Some(oldest.map_or(time, |t: u64| t.min(time)));
+            }
+            Ok((new.len(), oldest))
+        })
     }
 
     /// These edits stay outside the index. Only revision digests enter the incoming plan.
@@ -813,7 +805,9 @@ impl Staging {
             self.publication_plan(lock, recorded, head, head, check)?;
             return Ok(None);
         };
-        self.run(&["update-ref", INCOMING, remote], None)?;
+        if self.resolve(INCOMING).ok().as_deref() != Some(remote) {
+            self.run(&["update-ref", INCOMING, remote], None)?;
+        }
         let incoming = self.verify_incoming(
             lock,
             approval.destination.clone(),

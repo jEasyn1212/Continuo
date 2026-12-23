@@ -290,11 +290,7 @@ impl Staging {
     }
 
     fn validate_deletions(&self, base: Option<&str>, head: &str) -> Result<()> {
-        let range = base.map_or_else(|| head.to_owned(), |b| format!("{b}..{head}"));
-        let log = trim(self.run(&["rev-list", "--parents", &range, "--"], None)?)?;
-        for line in log.lines() {
-            let mut fields = line.split_whitespace();
-            let Some(oid) = fields.next() else { continue };
+        for oid in &read(&self.git, &self.dir, |r| r.range(base, head))? {
             let current = grouped(&self.checked_entries(oid, oid != head)?);
             let mut markers = BTreeMap::new();
             for (key, files) in &current {
@@ -309,8 +305,8 @@ impl Staging {
             }
             let mut inherited = BTreeSet::new();
             let mut removed = BTreeMap::new();
-            for parent in fields {
-                for (key, files) in grouped(&self.checked_entries(parent, true)?) {
+            for parent in self.parents(oid)? {
+                for (key, files) in grouped(&self.checked_entries(&parent, true)?) {
                     if !matches!(
                         key.split_once('/').map(|(kind, _)| kind),
                         Some(

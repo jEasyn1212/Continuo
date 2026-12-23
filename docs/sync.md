@@ -26,6 +26,7 @@
   - 一律带 `GIT_TERMINAL_PROMPT=0` 和 `GIT_ASKPASS`，固定 `-c core.autocrlf=false`。
   - 禁用 hooks（`core.hooksPath` 指向空目录）；
   - 输出上限、超时、取消、进程组清理沿用 `sync/control.rs`；
+  - 一次调用里读提交、文件树和文件内容共用常驻的 `git cat-file`，同一个对象只读一次；每次回答都核对编号、类型、大小上限和是否完整，对不上就报错并结束那个进程。会移动的名字（`main`、工作树的 HEAD）每次重新问；
   - 日志不回显认证诊断。
 
 ## 节奏

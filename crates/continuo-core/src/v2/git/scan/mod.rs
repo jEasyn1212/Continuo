@@ -17,8 +17,8 @@ pub(crate) use rules::mask_local_paths;
 use crate::{
     format_v1::{self, SkillMetadata},
     v2::{
-        contract::{sha256_hex, Code, RepoChangeset},
-        git::control::{export_entries, ls_tree, project_paths, read_blobs, Entry, Git},
+        contract::{digest_json, sha256_hex, Code, RepoChangeset},
+        git::control::{export_entries, ls_tree, project_paths, read, read_blobs, Entry, Git},
     },
     Result,
 };
@@ -310,42 +310,11 @@ fn revision(name: &str) -> Result<&str> {
 
 /// New-side entries of `commit` against `parent` (added or modified, not deleted).
 fn changed(git: &Git, repo: &Path, parent: &str, commit: &str) -> Result<Vec<Entry>> {
-    let out = git.run(
-        repo,
-        &[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
-            "--raw",
-            parent,
-            commit,
-        ],
-        None,
-    )?;
-    let mut entries = Vec::new();
-    let mut records = out.split(|&b| b == 0).filter(|r| !r.is_empty());
-    while let Some(meta) = records.next() {
-        let meta = String::from_utf8_lossy(meta);
-        let path = records
-            .next()
-            .ok_or_else(|| Code::GitFailed.err("unexpected diff-tree output"))?;
-        let path = std::str::from_utf8(path)
-            .map_err(|_| Code::GitFailed.err("repository tree has a non-UTF-8 path"))?;
-        // `:old_mode new_mode old_oid new_oid status`
-        let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
-        let [_, mode, _, oid, _status] = fields.as_slice() else {
-            return Err(Code::GitFailed.err("unexpected diff-tree output"));
-        };
-        if *mode != "000000" {
-            entries.push(Entry {
-                mode: (*mode).to_owned(),
-                oid: (*oid).to_owned(),
-                path: path.to_owned(),
-            });
-        }
-    }
-    Ok(entries)
+    let old = ls_tree(git, repo, parent)?;
+    let old: BTreeMap<&str, &Entry> = old.iter().map(|e| (e.path.as_str(), e)).collect();
+    let mut new = ls_tree(git, repo, commit)?;
+    new.retain(|e| old.get(e.path.as_str()) != Some(&e));
+    Ok(new)
 }
 
 /// Content a commit introduced: its whole tree for a root commit; for a merge, only entries
@@ -364,19 +333,6 @@ fn introduced(git: &Git, repo: &Path, commit: &str, parents: &[String]) -> Resul
         entries.retain(|e| other.contains(&(e.path.clone(), e.oid.clone())));
     }
     Ok(entries)
-}
-
-/// Parents and message of a commit, from its raw object.
-fn commit_object(git: &Git, repo: &Path, commit: &str) -> Result<(Vec<String>, String)> {
-    let raw = git.run(repo, &["cat-file", "commit", commit], None)?;
-    let raw = String::from_utf8_lossy(&raw);
-    let (header, message) = raw.split_once("\n\n").unwrap_or((&raw, ""));
-    let parents = header
-        .lines()
-        .filter_map(|l| l.strip_prefix("parent "))
-        .map(str::to_owned)
-        .collect();
-    Ok((parents, message.to_owned()))
 }
 
 pub(crate) const NORMALIZE: &str = "sync: normalize skill paths to NFC";
@@ -402,24 +358,31 @@ pub fn outgoing_with(
     host: &Host,
 ) -> Result<()> {
     let head = revision(head)?;
-    let exclude = remote.map(revision).transpose()?.map(|r| format!("^{r}"));
-    let mut args = vec!["rev-list", "--topo-order", "--reverse", head];
-    if let Some(exclude) = &exclude {
-        args.push(exclude);
-    }
-    args.push("--");
-    let list = git.run(repo, &args, None)?;
-    let commits: Vec<String> = String::from_utf8_lossy(&list)
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let remote = remote.map(revision).transpose()?;
+    // Commit IDs and `host` decide everything below, so within one call the same question has
+    // the same answer.
+    let (question, commits) = read(git, repo, |r| {
+        let ids = (
+            r.known(head)?,
+            remote.map(|name| r.known(name)).transpose()?,
+        );
+        let question = digest_json(&("outgoing", &ids, &host.roots, &host.repo_id))?;
+        if r.passed(&question) {
+            return Ok((question, None));
+        }
+        Ok((question, Some(r.range(ids.1.as_deref(), &ids.0)?)))
+    })?;
+    let Some(commits) = commits else {
+        return Ok(());
+    };
     let mut findings = Findings::default();
     // (commit, path, oid) of every regular file to read, after the cheap checks.
     let mut queue: Vec<(String, Entry)> = Vec::new();
     let mut corrected = BTreeSet::new();
     for commit in &commits {
-        let (parents, message) = commit_object(git, repo, commit)?;
-        message_rules(&mut findings, &message, Some(commit), host);
+        let object = read(git, repo, |r| r.commit(commit))?;
+        let (parents, message) = (&object.parents, &object.message);
+        message_rules(&mut findings, message, Some(commit), host);
         // An old tree is safe to audit under its projected names only when
         // a single-parent child proves that precise lossless correction.
         // Never accept an uncorrected tip, or trust a commit message alone.
@@ -434,7 +397,7 @@ pub fn outgoing_with(
                 }
             }
         }
-        for entry in introduced(git, repo, commit, &parents)? {
+        for entry in introduced(git, repo, commit, parents)? {
             match entry.mode.as_str() {
                 "120000" => findings.add(&entry.path, rules::SYMLINK, Some(commit)),
                 "160000" => findings.add(&entry.path, rules::SUBMODULE, Some(commit)),
@@ -456,12 +419,11 @@ pub fn outgoing_with(
         };
         // Review records are read from the same commit's tree.
         let read = |path: &str| -> Option<Vec<u8>> {
-            git.run(
-                repo,
-                &["cat-file", "blob", &format!("{commit}:{path}")],
-                None,
-            )
-            .ok()
+            let tree = ls_tree(git, repo, commit).ok()?;
+            let oid = &tree.iter().find(|e| e.path == path)?.oid;
+            read_blobs(git, repo, &[oid], rules::MAX_FILE)
+                .ok()?
+                .remove(oid)
         };
         file_rules(
             &mut findings,
@@ -482,19 +444,31 @@ pub fn outgoing_with(
         order.push(head);
     }
     for commit in order {
-        let tree = git.run(repo, &["rev-parse", &format!("{commit}^{{tree}}")], None)?;
+        let tree = read(git, repo, |r| r.tree_id(commit))?;
         let repair = commit != head && corrected.contains(commit);
         if !trees.insert((tree, repair)) {
             continue;
         }
         whole_tree(git, repo, commit, host, repair)?;
     }
-    Ok(())
+    read(git, repo, |r| {
+        r.pass(question);
+        Ok(())
+    })
 }
 
 /// Export one commit's tree and run the whole-tree rules on it: no special entries,
 /// `format_v1::validate`, and the trusted `repo_id`.
 fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -> Result<()> {
+    // Nothing but the tree and the expected library decides it (the commit only names it).
+    let (question, passed) = read(git, repo, |r| {
+        let question = digest_json(&("tree", r.tree_id(commit)?, repair, &host.repo_id))?;
+        let passed = r.passed(&question);
+        Ok((question, passed))
+    })?;
+    if passed {
+        return Ok(());
+    }
     let scratch = tempfile::tempdir()?;
     let mut entries = ls_tree(git, repo, commit)?;
     if repair {
@@ -525,7 +499,10 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
     if let Some(expected) = &host.repo_id {
         repo_id_of(scratch.path(), expected, Some(commit))?;
     }
-    Ok(())
+    read(git, repo, |r| {
+        r.pass(question);
+        Ok(())
+    })
 }
 
 /// Rule name of a commit whose whole tree fails format-1 validation.
