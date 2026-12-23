@@ -1,7 +1,7 @@
 // Switching layouts and an edit nobody can place, in the App against the real service.
 import { cleanup, screen, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { Lab, mayConfirm } from "../common/lab.testing";
+import { Lab, ownerDouble } from "../common/lab.testing";
 import {
   answer,
   choose,
@@ -16,8 +16,8 @@ import {
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 
-/** Confirming here takes a CLI that cannot show the real macOS dialog. */
-const confirming = test.runIf(mayConfirm());
+/** The connection among what is written takes the owner of the machine. */
+const confirming = test.runIf(ownerDouble());
 const claude = (id: string, home: string) =>
   `\n[[targets]]\nid = "${id}"\nagent = "claude-code"\nhome = "${home}"\nset = "work"\n`;
 const layout = (title: string, ...targets: string[]) =>

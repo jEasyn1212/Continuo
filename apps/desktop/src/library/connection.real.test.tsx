@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { Lab, mayConfirm } from "../common/lab.testing";
+import { Lab, ownerDouble } from "../common/lab.testing";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -46,7 +46,7 @@ const sample = (file: string) =>
     ),
   );
 
-test.runIf(mayConfirm())(
+test.runIf(ownerDouble())(
   "A connection gets another address, and a new one is stored and then put to use",
   async () => {
     lab = new Lab();
