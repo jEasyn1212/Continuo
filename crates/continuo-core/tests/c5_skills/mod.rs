@@ -568,3 +568,66 @@ fn a_link_with_a_name_of_the_library_goes_when_checked_or_chosen() {
     lab.revert(&batch, &[], |_| false).unwrap();
     assert_eq!(lab.machine(), before);
 }
+
+/// A file of a package may be a link. It is compared only when the place it finally leads to may
+/// be read; anywhere else it is named, even though the text behind it is the library's.
+#[test]
+fn a_link_inside_a_package_is_read_only_where_the_person_allowed_it() {
+    let (mut lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    let outside = env.home.join("private/pairs.md");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, VENDOR_REF_MD).unwrap();
+    // Straight out, and by way of a link the agent's own directory holds.
+    let installed = env.claude_work.join("skills/swatches/references/pairs.md");
+    let second = env
+        .hermes_home
+        .join("skills/paper/swatches/references/pairs.md");
+    let step = env.hermes_home.join("skills/paper/pairs.md");
+    relink(&outside, &installed);
+    relink(&outside, &step);
+    relink(Path::new("../../pairs.md"), &second);
+    let before = lab.machine();
+    let preview = lab.look();
+    assert!(!preview.ready);
+    let named: Vec<_> = preview
+        .blockers
+        .iter()
+        .map(|b| (b.kind, b.path.as_ref()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (BlockerKind::UnverifiedLink, Some(&installed)),
+            (BlockerKind::HandEdit, Some(&second)),
+        ]
+    );
+    assert_eq!(preview.blockers[0].link.as_ref(), Some(&outside));
+
+    // Where a skill is installed the person may let the link go, but nothing else that differs.
+    fs::remove_dir_all(env.hermes_home.join("skills/paper/swatches")).unwrap();
+    lab.chosen.insert(installed.clone());
+    assert_eq!(lab.ready().replaced_links[0].path, installed);
+    let extra = installed.with_file_name("mine.md");
+    relink(&outside, &extra);
+    lab.chosen.insert(extra.clone());
+    let preview = lab.look();
+    assert_eq!(preview.blockers.len(), 1);
+    assert_eq!(preview.blockers[0].kind, BlockerKind::HandEdit);
+    assert_eq!(preview.blockers[0].path.as_ref(), Some(&extra));
+    fs::remove_file(&extra).unwrap();
+
+    // The folder was named for the import: compared, and nobody is asked.
+    lab.chosen.clear();
+    lab.approved.push(outside.parent().unwrap().into());
+    assert!(lab.ready().replaced_links.is_empty());
+    assert_eq!(lab.machine().0.get(&outside), before.0.get(&outside));
+
+    // The directory that holds the skills is itself somewhere else: nothing there is looked at.
+    let shelf = env.claude_personal.join("skills");
+    fs::rename(&shelf, env.home.join("moved-skills")).unwrap();
+    relink(&env.home.join("moved-skills"), &shelf);
+    let preview = lab.look();
+    let kinds: Vec<_> = preview.blockers.iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [BlockerKind::PlannerConflict]);
+}

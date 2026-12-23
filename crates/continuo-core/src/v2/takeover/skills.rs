@@ -82,7 +82,7 @@ struct Seen {
     /// `None` for a node that can be neither compared nor backed up (a special file, a hard
     /// link, a file over the read limit).
     node: Option<NodeState>,
-    /// What an agent reads there: the file, or the file a link leads to.
+    /// What an agent reads there: the file, or the file a link leads to, when that may be read.
     entry: Option<RepoEntry>,
 }
 
@@ -391,7 +391,8 @@ impl Shelf<'_> {
             }
             return Ok(());
         }
-        if !node.is_dir() {
+        // The planner refuses a place outside the agent's own directories.
+        if !node.is_dir() || !view::allowed(&self.reach, place) {
             return Ok(());
         }
         let tree = self.tree(place)?;
@@ -417,20 +418,34 @@ impl Shelf<'_> {
             }
             return Ok(());
         }
-        let wrong = self.differences(place, &tree, skill)?;
-        for path in &wrong {
-            found.block(
-                target,
-                path.clone(),
-                format!(
-                    "{}：和库里的技能 `{}` 对不上（多出、缺少、改过，或者读不了），不会替换 {}",
-                    path.display(),
-                    skill.id,
-                    place.display()
-                ),
-            );
+        let mut whole = true;
+        for path in self.differences(place, &tree, skill)? {
+            // Whatever a link in place of one of its files leads to, the person may let it go.
+            let link = tree
+                .iter()
+                .find(|seen| seen.path == path && kept(seen))
+                .and_then(|seen| match &seen.node {
+                    Some(NodeState::Symlink { target }) if seen.entry.is_some() => {
+                        Some((target, Behind::Different))
+                    }
+                    Some(NodeState::Symlink { target }) => Some((target, Behind::Unknown)),
+                    _ => None,
+                });
+            whole &= match link {
+                Some((to, behind)) => found.link(target, &path, to, &skill.id, behind),
+                None => {
+                    let detail = format!(
+                        "{}：和库里的技能 `{}` 对不上（多出、缺少、改过，或者读不了），不会替换 {}",
+                        path.display(),
+                        skill.id,
+                        place.display()
+                    );
+                    found.block(target, path, detail);
+                    false
+                }
+            };
         }
-        if !wrong.is_empty() || !found.restorable(target, &tree) {
+        if !whole || !found.restorable(target, &tree) {
             return Ok(());
         }
         for seen in tree {
@@ -619,16 +634,20 @@ impl Shelf<'_> {
         Ok(false)
     }
 
+    /// Where the link `at` finally leads, when that may be read.
+    fn real(&self, at: &Path) -> Option<PathBuf> {
+        fs::canonicalize(at)
+            .ok()
+            .filter(|real| view::allowed(&self.reach, real))
+    }
+
     /// What the link `at` leads to, by `same`. It is read only where Continuo may read.
     fn behind(
         &self,
         at: &Path,
         same: impl FnOnce(&Path, &[Seen]) -> Result<bool>,
     ) -> Result<Behind> {
-        let real = fs::canonicalize(at)
-            .ok()
-            .filter(|real| view::allowed(&self.reach, real));
-        let Some(real) = real else {
+        let Some(real) = self.real(at) else {
             return Ok(Behind::Unknown);
         };
         // The history of a checkout is no part of the skill it holds.
@@ -699,9 +718,9 @@ impl Shelf<'_> {
                 }
             }
             let entry = match &node {
-                Some(NodeState::Symlink { .. }) => match fs::canonicalize(&path) {
-                    Ok(real) => self.node(&real)?,
-                    Err(_) => None,
+                Some(NodeState::Symlink { .. }) => match self.real(&path) {
+                    Some(real) => self.node(&real)?,
+                    None => None,
                 },
                 _ => None,
             };
