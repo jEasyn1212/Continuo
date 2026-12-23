@@ -30,9 +30,9 @@ use crate::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
             digest_json,
             error::Code,
-            node_sha256, Changeset, Confirmation, ConfirmationBinding, EffectKind, Effects,
-            FileChange, Instance, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
-            ResolvedTarget, ScopedView, SkillInstall,
+            node_sha256, Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects,
+            EntryKind, FileChange, Fragment, Instance, NodeState, Ownership, Plan, Receipt,
+            Recovery, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall,
         },
         diff::Differ,
         drift::Drift,
@@ -1163,6 +1163,36 @@ fn native_files(ctx: &Ctx, changes: &Changeset, owned: &Ownership) -> Result<Vec
     Ok(files)
 }
 
+/// Connections a rollback writes back that are not there now. To the agent each is a new
+/// program or address, whoever approved it once, so it is graded like one an apply adds.
+/// Going back to an earlier value of a connection that is there is not (§12.16).
+fn returning_connections(changes: &Changeset, owned: &Ownership) -> Effects {
+    let mut effects = Effects::none();
+    for change in changes.effective() {
+        let recorded = owned.get(&change.path).map(Vec::as_slice).unwrap_or(&[]);
+        let there = |f: &Fragment| {
+            recorded
+                .iter()
+                .any(|r| r.locator == f.locator && r.sha256.is_some())
+        };
+        let back = change
+            .fragments
+            .iter()
+            .filter(|f| f.sha256.is_some() && !there(f));
+        for source in back.flat_map(|f| &f.sources) {
+            if source.kind == EntryKind::Mcp {
+                effects.0.push(Effect {
+                    kind: EffectKind::McpConnection,
+                    path: change.path.to_str().map(str::to_owned),
+                    entry: Some(source.id.clone()),
+                    detail: "把现在没有的 MCP 连接重新装上".into(),
+                });
+            }
+        }
+    }
+    effects
+}
+
 fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
     let (settled, owned) = inverse(ctx, writer, id)?;
     let changes = settled.changes;
@@ -1170,6 +1200,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
     // file the apply created needs local confirmation).
     let mut effects = transforms::derive_effects(&changes, &owned);
     effects.extend(settled.effects);
+    effects.extend(returning_connections(&changes, &owned));
     let files = native_files(ctx, &changes, &owned)?;
     let mut details = vec![format!("那次写入的编号 {id}")];
     details.extend(settled.kept.iter().map(|k| {
