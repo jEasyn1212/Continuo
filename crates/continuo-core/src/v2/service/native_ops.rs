@@ -695,14 +695,11 @@ fn materialize(
     let mut retired = {
         let (mut write, mut fields) = (scope.write.clone(), scope.fields.clone());
         for id in replaced.iter().chain([&target.id]) {
-            let Some(old) = ledger.landings.get(id).map(|l| &l.instance) else {
+            let Some(old) = ledger.landings.get(id) else {
                 continue;
             };
-            if (&old.agent, &old.home) != (&resolved.instance.agent, &resolved.instance.home) {
-                let old = env.adapters().scope(old)?;
-                for s in &old.write {
-                    check_scope(env, s)?;
-                }
+            if old.moved_to(&resolved.instance) {
+                let old = leaving::openable(env, env.adapters().scope(&old.instance)?);
                 write.extend(old.write);
                 fields.extend(old.fields);
             }
@@ -1082,7 +1079,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     let planned = native_plan(ctx, params).map_err(|e| {
         // A skills directory that became another one since the person confirmed.
-        match targets::unplaced(&e).filter(|_| ctx.lock.is_some()) {
+        match targets::unplaced(&e).filter(|_| ctx.confirmed.is_some()) {
             Some(_) => Code::PlanChanged
                 .err("a skills directory changed since this was confirmed; nothing was written")
                 .details(e.details.unwrap_or_default()),

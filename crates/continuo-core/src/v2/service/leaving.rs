@@ -282,7 +282,7 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
 
 /// What of `scope` this machine may open and can. The rest is not looked at, and what is
 /// recorded there stays.
-fn openable(env: &ServiceEnv, scope: InstanceScope) -> InstanceScope {
+pub(super) fn openable(env: &ServiceEnv, scope: InstanceScope) -> InstanceScope {
     let part = |s: &PathScope, files: Vec<String>, trees: Vec<String>| PathScope {
         files,
         trees,

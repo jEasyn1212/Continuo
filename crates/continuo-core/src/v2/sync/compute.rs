@@ -1092,10 +1092,13 @@ impl Engine<'_> {
             out.taken_back = kept.taken_back;
             out.packages = retired.kept;
             out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
-            let here = served
+            let (here, gone): (Vec<_>, Vec<_>) = served
                 .iter()
-                .filter(|s| !absent.contains_key(&s.id) && !left_skills.contains(s.id.as_str()));
-            out.native.links = self.host.links(here.map(|s| &s.instance), &out.native)?;
+                .filter(|s| !absent.contains_key(&s.id) && !left_skills.contains(s.id.as_str()))
+                .partition(|s| !effective::items(&s.logical).is_empty());
+            let mut links = (self.host).links(here.iter().map(|s| &s.instance), &out.native)?;
+            links.extend((self.host).links_left(gone.iter().map(|s| &s.instance), &out.native)?);
+            out.native.links = links;
         }
         Ok(out)
     }

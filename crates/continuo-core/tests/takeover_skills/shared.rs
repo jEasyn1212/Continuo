@@ -3,7 +3,10 @@
 //! §12.34): both read it, it is written and owned once, at its real path, and the link is never
 //! touched.
 use super::*;
-use continuo_core::v2::{contract::LocalPaths, writer::Writer};
+use continuo_core::v2::{
+    contract::{catalog, LocalPaths},
+    writer::Writer,
+};
 
 const LINK: &str = ".claude-personal/skills";
 const DIR: &str = ".claude/skills";
@@ -115,9 +118,75 @@ impl Device {
         let owned = Writer::new(&LocalPaths::for_home(&self.home)).ownership();
         let owned = owned.unwrap();
         let all = owned.get(&self.at(path)).into_iter().flatten();
-        let mut readers: Vec<_> = all.flat_map(|f| f.readers.clone()).collect();
+        let live = all.filter(|f| f.sha256.is_some());
+        let mut readers: Vec<_> = live.flat_map(|f| f.readers.clone()).collect();
         readers.sort();
         readers
+    }
+
+    /// The landings `local.status` cannot show. No read that asks for nothing in particular fails
+    /// as a whole because of one of them. (Without a receipt, a rollback is about the last write.)
+    #[track_caller]
+    fn paused(&self) -> Vec<Value> {
+        let reads = catalog().iter().filter(|op| {
+            !op.access.write && !op.access.network && op.method != "local.rollback_preview"
+        });
+        for op in reads {
+            if let Err(e) = self.call(op.method, json!({})) {
+                let asks = ["invalid_params", "not_implemented"].contains(&&*e.code);
+                assert!(asks, "{}: {e} {:?}", op.method, e.details);
+            }
+        }
+        let status = self.call("local.status", json!({})).unwrap();
+        let rows = status["unavailable"].as_array().unwrap().iter();
+        rows.map(|r| r["target"].clone()).collect()
+    }
+
+    /// A sync round nothing stops; the landings it waits for.
+    fn round(&self) -> Value {
+        let done = self.call("sync.run", json!({})).unwrap();
+        assert!(done["apply"]["error"].is_null(), "{done:#}");
+        done["apply"]["not_started"].clone()
+    }
+
+    fn layout(&self) -> String {
+        let now = self.call("library.read", json!({"kind":"layout","id":"default"}));
+        now.unwrap()["content"].as_str().unwrap().to_owned()
+    }
+
+    fn layout_without(&self, id: &str) -> String {
+        let layout = self.layout();
+        let its = format!("id = \"{id}\"");
+        let parts: Vec<_> = layout.split("[[targets]]").collect();
+        let left: Vec<_> = (parts.iter().copied())
+            .filter(|p| !p.contains(&its))
+            .collect();
+        assert_eq!(left.len() + 1, parts.len(), "{layout}");
+        left.join("[[targets]]")
+    }
+
+    /// The landing leaves the layout, everything that follows from it is accepted, and the
+    /// layout has it again as it was. `while_gone` is what is so in between.
+    fn out_and_in(&self, id: &str, while_gone: impl FnOnce()) {
+        let (layout, without) = (self.layout(), self.layout_without(id));
+        self.write("layout", "default", json!({ "content": without }));
+        self.accept_all();
+        self.round();
+        assert_eq!(self.held(), [Value::Null; 0]);
+        while_gone();
+        self.write("layout", "default", json!({ "content": layout }));
+        self.round();
+    }
+
+    /// The person applies it: it is there, and stays as it is.
+    fn applied(&self, id: &str) {
+        let target = json!({ "target": id });
+        let done = self.call("local.apply", target.clone());
+        done.unwrap_or_else(|e| panic!("{id}: {e} {:?}", e.details));
+        assert_eq!(self.call("local.apply", target).unwrap()["writes"], 0);
+        assert_eq!(self.paused(), [Value::Null; 0]);
+        self.round();
+        assert_eq!(self.held(), [Value::Null; 0]);
     }
 
     fn refusal(&self, method: &str, params: Value) -> (String, String) {
@@ -248,20 +317,8 @@ fn two_roots_with_one_skills_directory_go_all_the_way_and_come_back() {
 
     // The second root leaves the layout: what the first one uses stays, also in the directory
     // they share, and only what was there for the second goes.
-    let layout = a
-        .call("library.read", json!({"kind":"layout","id":"default"}))
-        .unwrap();
-    let text = layout["content"].as_str().unwrap();
-    let parts: Vec<&str> = text.split("[[targets]]").collect();
-    assert_eq!(parts.len(), 5, "{text}");
-    let gone = format!("id = \"{}\"", of(true));
-    let left: Vec<&str> = parts.into_iter().filter(|p| !p.contains(&gone)).collect();
-    assert_eq!(left.len(), 4, "{text}");
-    a.write(
-        "layout",
-        "default",
-        json!({"content": left.join("[[targets]]")}),
-    );
+    let without = a.layout_without(&of(true));
+    a.write("layout", "default", json!({ "content": without }));
     a.accept_all();
     assert!(!a.at(DIR).join("crane").exists());
     for id in ["guide", "press"] {
@@ -274,22 +331,30 @@ fn two_roots_with_one_skills_directory_go_all_the_way_and_come_back() {
     assert_eq!(a.all(), before);
 }
 
-/// Everything imported and taken over; what the two Claude roots are called in the layout.
+impl Device {
+    /// Everything imported and taken over; what the two Claude roots are called in the layout.
+    fn taken(&self) -> (Value, [String; 2]) {
+        self.import_found(self.batch(&FOUR));
+        let batch = self.take()["batch_id"].clone();
+        let landings = self.call("local.status", json!({})).unwrap()["targets"].clone();
+        let mut ids: Vec<String> = landings
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["agent"] == "claude-code")
+            .map(|t| t["target"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort_by_key(|id| id.contains("personal"));
+        (batch, ids.try_into().unwrap())
+    }
+}
+
+/// The two roots with one skills directory, taken over.
 fn both_taken() -> (Device, Value, [String; 2]) {
     let a = Device::with_shared_skills();
     fs::remove_file(a.at(".claude/skills/press")).unwrap();
-    a.import_found(a.batch(&FOUR));
-    let batch = a.take()["batch_id"].clone();
-    let landings = a.call("local.status", json!({})).unwrap()["targets"].clone();
-    let mut ids: Vec<String> = landings
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|t| t["agent"] == "claude-code")
-        .map(|t| t["target"].as_str().unwrap().to_owned())
-        .collect();
-    ids.sort_by_key(|id| id.contains("personal"));
-    (a, batch, ids.try_into().unwrap())
+    let (batch, ids) = a.taken();
+    (a, batch, ids)
 }
 
 /// Nobody took these over: each root starts with an apply of its own, also when the directory
@@ -534,6 +599,20 @@ fn a_linked_root_alone_waits_for_the_one_it_shares_with() {
     // It came in for the second root only, so only that one has it from the library.
     let readers = a.readers(".claude/skills/guide");
     assert!(matches!(&readers[..], [one] if one.contains("personal")));
+    // So does taking the other one out of the layout again.
+    let status = a.call("local.status", json!({})).unwrap();
+    let rows = status["targets"].as_array().unwrap().iter();
+    let mut roots = rows.filter(|t| t["agent"] == "claude-code" && t["target"] != id);
+    let other = roots.next().unwrap()["target"].as_str().unwrap();
+    let now = a.call("library.read", json!({"kind":"layout","id":"default"}));
+    let params = json!({"kind":"layout","id":"default","expected":now.unwrap()["version"],
+        "content":a.layout_without(other)});
+    let (code, details) = a.refusal("library.write", params);
+    assert_eq!(code, "blocked");
+    assert!(
+        details.contains(why) && details.contains("先移出这个"),
+        "{details}"
+    );
 }
 
 /// What one source may not have read keeps only that source out, by name and with the reason.
@@ -581,4 +660,186 @@ fn a_source_that_is_refused_does_not_stop_the_others() {
     let (code, details) = a.refusal("import.batch_preview", a.batch(&FOUR[1..2]));
     assert_eq!(code, "out_of_scope");
     assert!(details.contains("~/.claude-personal/skills"), "{details}");
+}
+
+/// The two roots stop sharing one directory. The second landing leaves, comes back and is
+/// applied where its skills are now, also after everything was given back.
+fn no_longer_shared(change: impl FnOnce(&Device)) {
+    let (a, batch, [first, second]) = both_taken();
+    a.add_skill("crane", CRANE, "personal");
+    a.accept_all();
+    let away = a.at("elsewhere");
+    guide(&away.join("guide"));
+    let elsewhere = tree(&away);
+    fs::remove_file(a.at(LINK)).unwrap();
+    change(&a);
+    let of = |dir: &str, id: &str| a.readers(&format!("{dir}/{id}"));
+    assert_eq!(a.paused(), [json!(second)]);
+    a.round();
+
+    // What was there for the second one only goes, also in the directory it does not lead to
+    // any more. What the first one uses stays its own.
+    a.out_and_in(&second, || {
+        assert!(!a.at(DIR).join("crane").exists());
+        assert_eq!(of(DIR, "crane"), [""; 0]);
+        assert_eq!(of(DIR, "guide"), [first.clone()]);
+        assert_eq!(a.readers(".claude-personal/CLAUDE.md"), [""; 0]);
+        let status = a.call("local.status", json!({})).unwrap();
+        assert_eq!(status["left"], json!([]), "{status:#}");
+        assert_eq!(a.paused(), [Value::Null; 0]);
+    });
+    if a.at(LINK).is_symlink() {
+        // It is in the layout again, and says why it cannot be written.
+        assert_eq!(a.paused(), [json!(second)]);
+        let (code, details) = a.refusal("local.apply", json!({ "target": second }));
+        assert_eq!(code, "out_of_scope");
+        assert!(details.contains("它是一个链接"), "{details}");
+        fs::remove_file(a.at(LINK)).unwrap();
+    }
+    a.applied(&second);
+    for id in ["guide", "crane"] {
+        assert!(a.at(LINK).join(id).join("SKILL.md").exists(), "{id}");
+        assert_eq!(of(LINK, id), [second.clone()]);
+    }
+    assert_eq!(of(DIR, "guide"), [first.clone()]);
+    assert!(!a.at(DIR).join("crane").exists());
+
+    a.give_back(&batch);
+    for (dir, id) in [(DIR, "guide"), (LINK, "guide"), (LINK, "crane")] {
+        assert_eq!(of(dir, id), [""; 0], "{dir}/{id}");
+    }
+    assert!(!a.at(LINK).join("guide").exists());
+    assert_eq!(a.paused(), [Value::Null; 0]);
+    a.out_and_in(&second, || ());
+    a.applied(&second);
+    assert_eq!(of(LINK, "guide"), [second.clone()]);
+    assert_eq!(tree(&away), elsewhere);
+}
+
+#[test]
+fn a_link_that_became_a_directory_lets_its_landing_leave_and_come_back() {
+    no_longer_shared(|a| fs::create_dir(a.at(LINK)).unwrap());
+}
+
+#[test]
+fn a_link_that_leads_elsewhere_lets_its_landing_leave_and_come_back() {
+    no_longer_shared(|a| symlink(a.at("elsewhere"), a.at(LINK)).unwrap());
+}
+
+#[test]
+fn a_link_that_is_gone_lets_its_landing_leave_and_come_back() {
+    no_longer_shared(|_| ());
+}
+
+/// Two roots with a directory each, everything imported and taken over. Then the directory of
+/// the second is put aside as `own-skills` and a link to that of the first takes its place.
+fn becomes_shared() -> (Device, Value, [String; 2]) {
+    let a = Device::with_shared_skills();
+    fs::remove_file(a.at(".claude/skills/press")).unwrap();
+    fs::remove_file(a.at(LINK)).unwrap();
+    guide(&a.at(LINK).join("guide"));
+    let (batch, ids) = a.taken();
+    fs::rename(a.at(LINK), a.at("own-skills")).unwrap();
+    symlink(a.at(DIR), a.at(LINK)).unwrap();
+    (a, batch, ids)
+}
+
+/// Two roots start to share one directory. The second landing leaves, comes back and is applied
+/// as a reader of it; what it had stays on record until it can be seen again.
+#[test]
+fn a_directory_that_became_a_link_lets_its_landing_leave_and_come_back() {
+    let (a, batch, [first, second]) = becomes_shared();
+    let own = tree(&a.at("own-skills"));
+    let of = |dir: &str| a.readers(&format!("{dir}/guide"));
+    let read = |dir: &str| fs::read_to_string(a.at(dir).join("guide/SKILL.md")).unwrap();
+    assert_eq!(a.paused(), [json!(second)]);
+    a.round();
+    let left = || a.call("local.status", json!({})).unwrap()["left"].clone();
+
+    a.out_and_in(&second, || {
+        assert_eq!(of(LINK), [second.clone()]);
+        assert_eq!(of(DIR), [first.clone()]);
+        let row = left()[0].clone();
+        assert_eq!(row["target"], json!(second), "{row:#}");
+        assert_eq!(row["removable"], false);
+        assert_eq!(row["regions"][0]["status"], "blocked");
+        assert_eq!(row["regions"][0]["actions"], json!(["unmanage"]));
+        assert_eq!(a.paused(), [Value::Null; 0]);
+    });
+    a.applied(&second);
+    assert_eq!(of(DIR), [first.clone(), second.clone()]);
+    a.write(
+        "skill",
+        "guide",
+        json!({"content": GUIDE.replace("grain", "crease")}),
+    );
+    a.accept_all();
+    assert!(read(LINK).contains("crease"));
+    assert_eq!(tree(&a.at("own-skills")), own);
+
+    // Its directory is back: what it left there is seen again, can go, and is its own again
+    // when it comes back instead.
+    fs::remove_file(a.at(LINK)).unwrap();
+    fs::rename(a.at("own-skills"), a.at(LINK)).unwrap();
+    assert_eq!(a.paused(), [json!(second)]);
+    a.out_and_in(&second, || {
+        assert_eq!(left()[0]["removable"], true, "{:#}", left());
+        let plan = a.call("local.plan", json!({ "target": second })).unwrap();
+        assert!(plan["files"]
+            .to_string()
+            .contains(".claude-personal/skills/guide"));
+        assert_eq!(of(DIR), [first.clone()]);
+    });
+    a.applied(&second);
+    assert_eq!((of(LINK), of(DIR)), (vec![second], vec![first]));
+    assert_eq!(left(), json!([]));
+    assert!(read(LINK).contains("crease") && read(DIR).contains("crease"));
+
+    a.give_back(&batch);
+    for dir in [DIR, LINK] {
+        assert!(!a.at(dir).join("guide").is_symlink());
+        assert!(read(dir).contains("grain"));
+    }
+}
+
+/// The same change, and everything is given back at once: what is behind the link cannot be, so
+/// the person keeps it as it is, and all the rest returns.
+#[test]
+fn giving_everything_back_leaves_what_is_behind_a_new_link() {
+    let (a, batch, [first, second]) = becomes_shared();
+    let own = tree(&a.at("own-skills"));
+    let preview = a
+        .call("local.takeover_revert_preview", json!({ "batch": batch }))
+        .unwrap();
+    let kept = json!([a.at(LINK).join("guide")]);
+    assert_eq!(preview["external_conflicts"], kept, "{preview:#}");
+    let done = a.call(
+        "local.takeover_revert",
+        json!({ "batch": batch, "keep": kept }),
+    );
+    done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let back = a.at(DIR).join("guide");
+    assert!(!back.is_symlink() && back.join("scripts/run.sh").exists());
+    assert_eq!(a.readers(&format!("{DIR}/guide")), [""; 0]);
+    assert_eq!(fs::read_link(a.at(LINK)).unwrap(), a.at(DIR));
+    assert_eq!(tree(&a.at("own-skills")), own);
+    assert_eq!(a.paused(), [Value::Null; 0]);
+    a.round();
+
+    // What is still on record behind the link stops nobody from starting again, and can be let go
+    // of.
+    fs::remove_dir_all(&back).unwrap();
+    for id in [&first, &second] {
+        a.applied(id);
+    }
+    assert_eq!(a.readers(&format!("{DIR}/guide")), [first, second.clone()]);
+    let left = || a.call("local.status", json!({})).unwrap()["left"].clone();
+    assert_eq!(left()[0]["regions"][0]["actions"], json!(["unmanage"]));
+    let behind = json!({"target":second,"path":a.at(LINK).join("guide"),"action":"unmanage"});
+    let preview = a.call("local.reclaim_preview", behind.clone());
+    preview.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let done = a.call("local.reclaim", behind);
+    done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(left(), json!([]));
+    assert_eq!(tree(&a.at("own-skills")), own);
 }

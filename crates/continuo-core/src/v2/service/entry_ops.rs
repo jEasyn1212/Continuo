@@ -574,20 +574,30 @@ impl Landings {
 }
 
 /// An edit after which a landing no longer resolves (conflicting load modes, a missing
-/// trigger) is refused: this machine could not render it.
+/// trigger, the root whose skills directory it shares gone) is refused: this machine could not
+/// render it.
 fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
-    let broken: Vec<Value> = after
+    let broken: Vec<_> = after
         .failed
         .iter()
         .filter(|(id, _)| before.ready.iter().any(|r| r.target.id == *id))
-        .map(|(id, e)| json!({"target": id, "code": e.code, "message": e.message}))
         .collect();
     if broken.is_empty() {
         return Ok(());
     }
+    let row =
+        |(id, e): &&(String, Error)| json!({"target": id, "code": e.code, "message": e.message});
+    let mut details = json!({ "targets": broken.iter().map(row).collect::<Vec<_>>() });
+    let unplaced: Vec<String> = (broken.iter().filter_map(|(_, e)| targets::unplaced(e))).collect();
+    if !unplaced.is_empty() {
+        details["reason"] = json!(format!(
+            "{}。要把那个移出布局，先移出这个",
+            unplaced.join("；")
+        ));
+    }
     Err(Code::Blocked
         .err("this machine could not render these targets after the edit; nothing was written")
-        .details(json!({"targets": broken})))
+        .details(details))
 }
 
 /// Compare the landings of both sides entry by entry, with the effects of each move.

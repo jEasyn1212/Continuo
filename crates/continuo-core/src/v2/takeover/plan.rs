@@ -27,6 +27,7 @@ use crate::{
             ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
         diff::Differ,
+        drift::left,
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
@@ -1738,6 +1739,7 @@ impl Takeover<'_> {
         next_ledger.checkout = Some(commit.clone());
 
         let mut ledger_changes = Vec::new();
+        let mut moved = Vec::new();
         for (tid, landing) in &logical_landings {
             let prev_items = loaded_ledger
                 .ledger
@@ -1763,8 +1765,12 @@ impl Takeover<'_> {
                 });
             }
             next_ledger.start(tid, &landing.instance);
-            next_ledger.landings.insert(tid.clone(), landing.clone());
+            let old = next_ledger.landings.insert(tid.clone(), landing.clone());
+            let old = old.filter(|old| old.moved_to(&landing.instance));
+            moved.extend(old.map(|old| old.place()));
         }
+        let recorded = left::after(&real_owned, &native_changeset);
+        left::keep(&mut next_ledger, moved, &recorded, self.host);
         next_ledger.held.clear();
         next_ledger.records.push(Record {
             id: uuid::Uuid::new_v4().to_string(),

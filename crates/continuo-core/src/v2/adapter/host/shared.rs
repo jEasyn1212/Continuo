@@ -30,6 +30,7 @@ const MISSING: &str = "它指向的目录不存在";
 const SECOND_LINK: &str = "它指向的地方又是一个链接，只认一层";
 const NOT_A_DIRECTORY: &str = "它指向的不是目录";
 const BEHIND_A_LINK: &str = "它指向的目录，上层还有别的链接";
+const DETOUR: &str = "它的写法绕过了别的链接，实际通到的不是写的那个目录";
 const FOREIGN: &str = "它指向的目录不是当前用户的";
 const OPEN: &str = "它指向的目录别的用户也能写";
 
@@ -217,7 +218,12 @@ impl AdapterHost {
         if writable_by_others(&meta) {
             return Err(refused(OPEN));
         }
-        Ok(other.clone())
+        // Nothing is accepted here that the check before a write refuses.
+        match DirLink::of(&link, &dir) {
+            Err(e) if Code::PlanChanged.is(&e) => Err(refused(DETOUR)),
+            Err(e) => Err(e),
+            Ok(_) => Ok(other.clone()),
+        }
     }
 
     /// The links `instances` read their skills through, where `changes` writes behind them.
@@ -245,6 +251,24 @@ impl AdapterHost {
         }
         out.sort_by(|a: &DirLink, b| a.link.cmp(&b.link));
         out.dedup();
+        Ok(out)
+    }
+
+    /// [`Self::links`] of landings that go away. What one of them wrote through a link that leads
+    /// elsewhere by now goes away all the same: it lies in the directory itself.
+    pub(in crate::v2) fn links_left<'a>(
+        &self,
+        instances: impl IntoIterator<Item = &'a Instance>,
+        changes: &Changeset,
+    ) -> Result<Vec<DirLink>> {
+        let mut out = Vec::new();
+        for instance in instances {
+            match self.links([instance], changes) {
+                Ok(links) => out.extend(links),
+                Err(e) if Code::PlanChanged.is(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(out)
     }
 

@@ -239,14 +239,18 @@ impl Landing {
         self.commits.get(&slot_key(slot, id)).map(String::as_str)
     }
 
-    /// Whether `now` is this landing at another directory: its entries may be the same, but
-    /// every file is written there and removed here.
+    /// Whether `now` is this landing at another directory, or with its skills in another one: its
+    /// entries may be the same, but files are written there and removed here.
     pub fn moved_to(&self, now: &Instance) -> bool {
-        (
-            &self.instance.agent,
-            &self.instance.home,
-            &self.instance.native_profile,
-        ) != (&now.agent, &now.home, &now.native_profile)
+        let at = |i: &Instance| {
+            (
+                i.agent.clone(),
+                i.home.clone(),
+                i.native_profile.clone(),
+                i.skills_home.clone(),
+            )
+        };
+        at(&self.instance) != at(now)
     }
 
     /// The same landing at the same directory.

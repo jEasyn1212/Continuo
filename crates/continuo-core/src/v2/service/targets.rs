@@ -30,6 +30,7 @@ use crate::{
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
         secrets::sealed::{self, Opener},
+        takeover::store::load_state,
     },
     Result,
 };
@@ -271,8 +272,15 @@ fn skills_place(
 ) -> Result<()> {
     let host = env.adapters();
     host.own_skills(instance, env.guard())?;
-    if let Some(approved) = effective_ops::ledger(env)?.landings.get(id) {
-        same_skills(env, id, &approved.instance, instance)?;
+    let ledger = effective_ops::ledger(env)?;
+    if let Some(approved) = ledger.landings.get(id) {
+        // Nobody has written it yet, or it was given back: the person starts it where it is now.
+        let given_back = load_state(env.paths())?
+            .given_back(id, &approved.instance)
+            .is_some();
+        if ledger.started(id, &approved.instance) && !given_back {
+            same_skills(env, id, &approved.instance, instance)?;
+        }
     }
     let Some(home) = &instance.skills_home else {
         return Ok(());

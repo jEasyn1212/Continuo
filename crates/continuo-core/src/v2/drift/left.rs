@@ -87,11 +87,20 @@ pub fn left(ledger: &Ledger, owned: &Ownership, host: &AdapterHost) -> Vec<Left>
         return out;
     }
     let now = Now::new(ledger, host);
-    for place in ledger.left.iter().rev() {
+    let places: Vec<_> = (ledger.left.iter().rev())
+        .map(|place| (place, writes(host, &place.instance)))
+        .collect();
+    for (place, was) in &places {
         let id = &place.target.id;
-        let was = writes(host, &place.instance);
+        // One root may have been left twice, with its skills in another directory each time.
+        let others = |path: &Path| {
+            let its =
+                |(p, was): &(&Landing, Vec<_>)| &p.target.id == id && view::allowed(was, path);
+            !view::allowed(was, path) && places.iter().any(its)
+        };
         let mut regions = BTreeSet::new();
-        for (path, fragments) in owned.iter().filter(|(p, _)| within(place, &was, p)) {
+        let within = |p: &Path| within(place, was, p) && !others(p);
+        for (path, fragments) in owned.iter().filter(|(p, _)| within(p)) {
             let live = fragments.iter().filter(|f| f.sha256.is_some());
             regions.extend(
                 live.filter(|f| f.readers.contains(id) && !now.used(path, f))
@@ -103,7 +112,7 @@ pub fn left(ledger: &Ledger, owned: &Ownership, host: &AdapterHost) -> Vec<Left>
         }
         if !regions.is_empty() {
             out.push(Left {
-                place: place.clone(),
+                place: (*place).clone(),
                 regions,
             });
         }

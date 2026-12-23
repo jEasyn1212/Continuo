@@ -1178,7 +1178,14 @@ impl Takeover<'_> {
             }) {
                 continue;
             }
-            let current = verify::read_among(self.guard, &managed, &node.path)?;
+            // A file nobody can read now says nothing new; what is on record for it stays.
+            let Ok(current) = verify::read_among(self.guard, &managed, &node.path) else {
+                let known = state.writeback_alerts.iter();
+                for a in known.filter(|a| a.batch_id == batch_id && a.path == node.path) {
+                    alert(&a.path, &a.targets, &a.marker, a.observed_digest.clone());
+                }
+                continue;
+            };
             let observed_digest = node_sha256(&current);
             match &current {
                 Some(NodeState::File { content, .. }) => {

@@ -408,19 +408,9 @@ impl Takeover<'_> {
             reverts: receipt.map(|r| r.id),
             links: Vec::new(),
         };
-        // What Continuo wrote through a link that leads elsewhere by now goes away all the same:
-        // it lies in the directory itself.
-        for landing in Ledger::load(self.paths, self.writer)?
-            .ledger
-            .landings
-            .values()
-        {
-            match self.host.links([&landing.instance], &changes) {
-                Ok(links) => changes.links.extend(links),
-                Err(e) if Code::PlanChanged.is(&e) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        let landed = Ledger::load(self.paths, self.writer)?.ledger.landings;
+        let landed = landed.values().map(|l| &l.instance);
+        changes.links = self.host.links_left(landed, &changes)?;
         Ok(RevertPlan {
             changes,
             restored: listed(restored),
