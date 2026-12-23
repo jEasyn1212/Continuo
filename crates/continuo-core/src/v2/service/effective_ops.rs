@@ -304,6 +304,7 @@ fn prepared(p: sync::Prepared, wrap: impl FnOnce(sync::Prepared) -> Decision) ->
         binding: p.confirmation_binding().clone(),
         effects: p.effects.clone(),
         summary: p.summary.clone(),
+        details: p.details.clone(),
         state: Box::new(wrap(p)),
     }
 }
@@ -356,14 +357,18 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                     digest_json(&(decision, &held.candidate))?,
                 );
                 let summary = vec![if decision == "revoke" {
-                    format!("keep the approved version of {key}; do not offer this candidate again")
+                    format!(
+                        "不要这次改动，{}保持现在的版本，这份改动以后不再问",
+                        key.words()
+                    )
                 } else {
-                    format!("leave {key} frozen for now")
+                    format!("{}先不决定，继续用现在的版本", key.words())
                 }];
                 Ok(Prepared {
                     binding,
                     effects: Effects::none(),
                     summary,
+                    details: Vec::new(),
                     state: Box::new(if decision == "revoke" {
                         Decision::Revoke(key.clone())
                     } else {
@@ -447,6 +452,7 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
                 binding: p.confirmation_binding().clone(),
                 effects: p.effects.clone(),
                 summary: p.summary.clone(),
+                details: p.details.clone(),
                 state: Box::new(Undo(p)),
             })
         })
@@ -540,14 +546,14 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let status = e.status()?;
-            let (release, scope, before, description) = if ctx.op.method == "sync.unpin" {
+            let (release, scope, before, summary, details) = if ctx.op.method == "sync.unpin" {
                 let key = entry_key(text(params, "item").unwrap_or_default())?;
                 let pin = e
                     .pins()?
                     .into_iter()
                     .find(|p| p.key == key)
                     .ok_or_else(|| Code::NotFound.err("this entry is not pinned"))?;
-                let name = key.to_string();
+                let (name, words) = (key.to_string(), key.words());
                 (
                     Release::Pin(key),
                     name.clone(),
@@ -556,11 +562,15 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         e.staging.head()?,
                         e.held()?.into_iter().find(|h| h.key == pin.key),
                     ))?,
-                    format!("解除 {name} 的钉住，下一轮重新按风险分级"),
+                    vec![format!(
+                        "{}恢复跟随知识库，下次同步时重新判断要不要先问你",
+                        words
+                    )],
+                    Vec::new(),
                 )
             } else {
                 let kind = text(params, "kind").unwrap_or("notices");
-                let (release, before, line) = match kind {
+                let (release, before, summary, details) = match kind {
                     "summary" => {
                         let s = status
                             .summary
@@ -568,37 +578,45 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         (
                             Release::Summary,
                             digest_json(&s)?,
-                            format!(
-                                "提交 {} 影响 {} 项，确认读过摘要后下一轮重新分级。涉及 {}",
-                                s.commit,
-                                s.entries.len(),
-                                s.entries.join("、")
-                            ),
+                            vec![
+                                format!(
+                                    "看过离线期间的 {} 项改动，下次同步时重新判断要不要先问你",
+                                    s.entries.len()
+                                ),
+                                format!("涉及：{}", s.entries.join("、")),
+                            ],
+                            vec![format!("改动所在的提交 {}", s.commit)],
                         )
                     }
                     "disclosure" => (
                         Release::Disclosure,
                         digest_json(&status.disclosed)?,
-                        crate::v2::effects::AUTO_APPLY_DISCLOSURE.join(" "),
+                        crate::v2::effects::AUTO_APPLY_DISCLOSURE
+                            .map(str::to_owned)
+                            .to_vec(),
+                        Vec::new(),
                     ),
                     _ => (
                         Release::Notices,
                         digest_json(&status.notices)?,
-                        format!(
-                            "标记 {} 条自动应用通知为已读。涉及 {}",
-                            status.notices.len(),
-                            status
-                                .notices
-                                .iter()
-                                .flat_map(|notice| notice.entries.iter().map(String::as_str))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter()
-                                .collect::<Vec<_>>()
-                                .join("、")
-                        ),
+                        vec![
+                            format!("把 {} 条自动写入的通知标为已看", status.notices.len()),
+                            format!(
+                                "涉及：{}",
+                                status
+                                    .notices
+                                    .iter()
+                                    .flat_map(|notice| notice.entries.iter().map(String::as_str))
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect::<Vec<_>>()
+                                    .join("、")
+                            ),
+                        ],
+                        Vec::new(),
                     ),
                 };
-                (release, kind.to_owned(), before, line)
+                (release, kind.to_owned(), before, summary, details)
             };
             let binding = ConfirmationBinding::new(
                 ctx.op.method,
@@ -611,7 +629,8 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             Ok(Prepared {
                 binding,
                 effects: Effects::none(),
-                summary: vec![description],
+                summary,
+                details,
                 state: Box::new(release),
             })
         })

@@ -145,18 +145,41 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let (text, change, first) = match local {
         Some(local) => (
             select_in_local(&local.text, to)?,
-            format!("follow layout {to} instead of {}", local.layout),
+            format!("这台电脑改用布局「{to}」，原来用「{}」", local.layout),
             None,
         ),
         None => (
             local_toml(&approved.active.state, to)?,
-            format!("follow layout {to} on this machine (it followed none)"),
+            format!("这台电脑开始用布局「{to}」，之前没有选过"),
             Some((approved.active.state.clone(), approved.head.clone())),
         ),
     };
     let mut effects = Effects::none();
     // Switching layouts changes what every target of this machine renders: always confirmed.
-    effects.push(EffectKind::LayoutChange, None, change.clone());
+    effects.push(
+        EffectKind::LayoutChange,
+        None,
+        "决定这台电脑上每个 agent 读到什么",
+    );
+    let mut summary = vec![change];
+    let mut row = |what: &str, ids: Vec<&str>| {
+        if !ids.is_empty() {
+            summary.push(format!("{what}：{}", ids.join("、")));
+        }
+    };
+    row(
+        "新增的落点",
+        preview.added.iter().map(|t| t.id.as_str()).collect(),
+    );
+    row(
+        "不再写入的落点，已有的文件先留着",
+        preview.removed.iter().map(String::as_str).collect(),
+    );
+    row(
+        "暂时写不了的落点",
+        preview.paused.iter().map(|t| t.id.as_str()).collect(),
+    );
+    summary.push("现在只改这个选择；agent 的文件要到下次应用时才会变".into());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "layout.select",
@@ -166,7 +189,8 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             preview.digest.clone(),
         ),
         effects,
-        summary: vec![change, format!("preview {}", preview.digest)],
+        summary,
+        details: vec![format!("预览的摘要 {}", preview.digest)],
         state: Box::new(SelectPlan {
             layout: to.to_owned(),
             text,

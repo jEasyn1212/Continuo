@@ -861,9 +861,9 @@ fn check_visibility_expansion(
                 path: Some(path.display().to_string()),
                 entry: Some(src.id.clone()),
                 detail: format!(
-                    "persona/project entry `{}` on shared resource is visible to additional reader(s): {}",
+                    "「{}」写在共用的位置，这些落点也会读到：{}",
                     src.id,
-                    extra_readers.join(", ")
+                    extra_readers.join("、")
                 ),
             });
         }

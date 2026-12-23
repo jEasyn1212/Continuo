@@ -12,8 +12,8 @@ use super::{
 use crate::{
     v2::{
         contract::{
-            api::Init, authorize, sha256_hex, Code, Confirm, Confirmation, EffectKind, Effects,
-            RepoBlob, RepoChangeset, RepoFileChange, TxLock,
+            api::Init, authorize_with, confirm, sha256_hex, Code, Confirm, Confirmation,
+            EffectKind, Effects, RepoBlob, RepoChangeset, RepoFileChange, TxLock,
         },
         git::{
             control::safe_relative,
@@ -42,21 +42,25 @@ fn state(ctx: &Ctx) -> Result<RepoState> {
     Ok(state)
 }
 
-fn remote_review(plan: &RemotePlan, url: &str) -> (Effects, Vec<String>) {
+/// Effects, summary and details of trusting a repository, `first` with what it is trusted for.
+fn remote_review(plan: &RemotePlan, first: String) -> (Effects, Vec<String>, Vec<String>) {
     let mut effects = Effects::none();
-    effects.push(EffectKind::RemoteChange, None, "核对私有仓库和库身份");
-    let mut summary = vec![
-        format!("远端 {url}"),
-        format!(
-            "库 ID {}，提交 {}",
-            plan.repo_id(),
-            plan.binding().target_version
-        ),
-    ];
+    effects.push(
+        EffectKind::RemoteChange,
+        None,
+        "以后知识库的改动会推送到这个仓库，也从它取回",
+    );
+    let mut summary = vec![first];
     if plan.needs_privacy_attestation() {
-        summary.push("无法自动核实可见性。仅在你已核实这是自己的私有仓库时批准。".into());
+        summary.push(
+            "没法自动核实这个仓库是不是私有的。你自己核实过它是你的私有仓，才点确认。".into(),
+        );
     }
-    (effects, summary)
+    let details = vec![
+        format!("知识库编号 {}", plan.repo_id()),
+        format!("仓库现在的提交 {}", plan.binding().target_version),
+    ];
+    (effects, summary, details)
 }
 
 fn save_remote(ctx: &Ctx, repo_id: &str, url: &str) -> Result<()> {
@@ -106,14 +110,18 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
             return Err(Code::Blocked.err("resume initialization before changing repositories"));
         }
         let plan = s.preview_remote(&lock, url)?;
-        let (effects, summary) = remote_review(&plan, url);
+        let (effects, summary, details) = remote_review(
+            &plan,
+            format!("用 {url} 作为这台电脑的私有仓，从它取回知识库"),
+        );
         drop(lock);
-        let proof = authorize(
+        let proof = authorize_with(
             Confirm::Always,
             ctx.caller,
             plan.binding(),
             &effects,
             &summary,
+            &details,
         )?
         .ok_or_else(missing)?;
         let lock = join_lock(ctx)?;
@@ -136,49 +144,47 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
     effects.push(
         EffectKind::LayoutChange,
         None,
-        "建立首次活跃检出，不写入原生配置",
+        "第一次把知识库放到这台电脑上，不改 agent 的配置",
     );
-    let mut summary = vec![
+    let summary = [
         format!(
-            "库 {}，远端 {url}，提交 {}",
-            record.repo_id,
-            incoming.remote()
+            "把知识库取到 {}，这台电脑叫「{device}」",
+            record.repo.display()
         ),
-        format!("设备 {device}，检出至 {}", record.repo.display()),
         format!(
-            "已验证 {} 个文件，其中 {} 个有执行位。不会批准设备或放行密钥。",
+            "来自 {url}，共 {} 个文件，其中 {} 个可执行，都通过了检查",
             files.len(),
             files.values().filter(|e| **e).count()
         ),
+        "不会批准设备，也不会放行密钥".to_owned(),
+    ];
+    let (effects, mut summary) = super::readable(ctx.env.home(), &effects, &summary);
+    let details = vec![
+        format!("知识库编号 {}", record.repo_id),
+        format!("仓库现在的提交 {}", incoming.remote()),
     ];
     let enrollment = files.contains_key("secrets/recipients.toml");
     if enrollment {
         summary.push(ENROLL.into());
     }
     drop(lock);
-    let proof = match authorize(Confirm::Always, ctx.caller, &binding, &effects, &summary) {
+    let proof = match authorize_with(
+        Confirm::Always,
+        ctx.caller,
+        &binding,
+        &effects,
+        &summary,
+        &details,
+    ) {
         // The App's first click is bound only to the remote. Present the
         // next review without using that click to authorize the checkout.
         Err(e) if first && Code::ConfirmationStale.is(&e) => {
-            // Display-safe like every confirmation request (recheck F1): the remote URL and
-            // path are the caller's text.
-            let summary: Vec<String> = summary
-                .iter()
-                .map(|line| crate::v2::contract::display_safe(line))
-                .collect();
-            // The same fields as the first review, so one dialog shows both.
-            let digest = binding.digest()?;
-            let details = json!({
-                "method": "repo.join",
-                "code": crate::v2::contract::confirm::short_code(&digest),
-                "assurance": effects.assurance(),
-                "binding": digest,
-                "summary": summary,
-                "effects": effects,
-            });
+            // Built and display-safe like every confirmation request (recheck F1), so one
+            // dialog shows both.
+            let request = confirm::request(&binding, &effects, &summary, &details)?;
             return Err(Code::NeedsLocalConfirmation
                 .err("远端已批准，请在本机核对首次检出")
-                .details(super::sanitize(details)));
+                .details(super::sanitize(request.fields())));
         }
         other => other?.ok_or_else(missing)?,
     };
@@ -214,11 +220,12 @@ pub(super) fn remote_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if plan.binding().method != "repo.remote" {
         return Err(Code::Blocked.err("complete join first"));
     }
-    let (effects, summary) = remote_review(&plan, url);
+    let (effects, summary, details) = remote_review(&plan, format!("把知识库的私有仓换成 {url}"));
     Ok(Prepared {
         binding: plan.binding().clone(),
         effects,
         summary,
+        details,
         state: Box::new((url.to_owned(), plan)),
     })
 }
@@ -243,14 +250,15 @@ pub(super) fn backup_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let oid = text(params, "commit").unwrap_or_default();
     let (backup, binding) = locked(ctx, |lock| s.backup_removal(lock, &record.repo, oid))?;
     let mut effects = Effects::none();
-    effects.push(EffectKind::Deletion, None, "删除本机路径修复备份");
+    effects.push(EffectKind::Deletion, None, "删除统一文件名时留下的备份");
     Ok(Prepared {
         binding,
         effects,
-        summary: vec![format!(
-            "删除旧工作树 {}（提交 {oid}），保留隔离引用、活跃工作树及远端历史",
-            backup.display()
-        )],
+        summary: vec![
+            format!("删除统一文件名时留下的备份 {}", backup.display()),
+            "正在用的知识库、私有仓和历史都不动".into(),
+        ],
+        details: vec![format!("备份对应的提交 {oid}")],
         state: Box::new(oid.to_owned()),
     })
 }
@@ -276,16 +284,19 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             s.path_repair_plan(lock, &record.repo, &record.repo_id)
         })?;
         let mut summary = vec![format!(
-            "核对远端 {}，保留两种拼法的全部内容和执行位，以后继提交修复路径，不改写历史",
-            plan.binding.target_version
+            "把 {} 个文件名改成统一的存法，内容和可执行标记不变，另存一个新提交，不改写历史",
+            plan.names.len()
         )];
         if plan.current {
             summary.push(format!(
-                "本机已检出旧路径。复核后将旧工作树完整保留在 {}，在原位检出更正提交",
+                "这台电脑上的知识库会换成改好的版本，原来的整份留在 {}",
                 plan.backup.display()
             ));
         }
-        summary.extend(
+        summary.extend(plan.names.iter().map(|(_, b)| b.clone()));
+        // The two spellings look the same: only the escapes tell them apart.
+        let mut details = vec![format!("私有仓现在的提交 {}", plan.binding.target_version)];
+        details.extend(
             plan.names
                 .iter()
                 .map(|(a, b)| format!("NFD → NFC　{} → {}", a.escape_debug(), b.escape_debug())),
@@ -293,6 +304,7 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         return Ok(Prepared {
             binding: plan.binding.clone(),
             summary,
+            details,
             effects: Effects::none(),
             state: Box::new(plan),
         });
@@ -306,17 +318,23 @@ pub(super) fn repair_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         s.preview_repair(lock, &record.repo, &record.repo_id, action)
     })?;
     let summary = vec![
-        format!(
-            "修复隔离区 {action:?}，从 {} 到 {}",
-            plan.binding().before,
-            plan.target()
-        ),
-        "仅调整本机隔离区。被替换的历史将保留在隔离引用中，不切换活跃树。".into(),
+        match action {
+            Repair::Abandon => "放弃这台电脑上没推送、也没生效的提交，回到正在用的版本",
+            Repair::ResumeImport => "退回到上次导入存下的提交，好把那次导入接着做完",
+            Repair::ReviewMain => "检查本机知识库里来路不明的提交，通过后当成正常改动收下",
+        }
+        .into(),
+        "只动这台电脑上的知识库历史，换下来的历史会另外留着；agent 正在用的内容不变".into(),
+    ];
+    let details = vec![
+        format!("原来的提交 {}", plan.binding().before),
+        format!("之后的提交 {}", plan.target()),
     ];
     Ok(Prepared {
         binding: plan.binding().clone(),
         effects: Effects::none(),
         summary,
+        details,
         state: Box::new(plan),
     })
 }
@@ -403,26 +421,34 @@ pub(super) fn rebuild_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let binding = s.rebuild_binding(lock, &plan)?;
         Ok((plan, binding))
     })?;
-    let mut summary = vec![format!(
-        "先隔离本机提交 {}，从可信远端 {} 重建。只带回下列 {} 个文件，不推送或切换活跃树。",
-        binding.before,
-        binding.target_version,
-        plan.changes.len()
-    )];
+    let mut summary = vec![
+        "把本机没推送的历史另外留着，再从私有仓重建知识库的历史".to_owned(),
+        match plan.changes.len() {
+            0 => "本机没推送的改动都不带回".into(),
+            n => format!("只带回下面 {n} 个文件，本机其余没推送的改动不带回"),
+        },
+    ];
+    let mut details = vec![
+        format!("本机的提交 {}", binding.before),
+        format!("私有仓的提交 {}", binding.target_version),
+    ];
     for c in &plan.changes {
         if let Some(blob) = &c.after {
-            summary.push(format!(
-                "{}，摘要 {}，可执行 {}",
-                c.path,
-                blob.entry().sha256,
-                blob.executable
-            ));
+            let mark = if blob.executable {
+                "（可执行）"
+            } else {
+                ""
+            };
+            summary.push(format!("{}{mark}", c.path));
+            details.push(format!("{} 的内容摘要 {}", c.path, blob.entry().sha256));
         }
     }
+    summary.push("不会推送，agent 正在用的内容也不变".into());
     Ok(Prepared {
         binding,
         effects: Effects::none(),
         summary,
+        details,
         state: Box::new(plan),
     })
 }

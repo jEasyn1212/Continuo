@@ -230,7 +230,7 @@ pub fn preview_switch(
             EffectKind::LayoutChange,
             None,
             format!(
-                "switch layout: {} added, {} kept, {} removed",
+                "换布局：新增 {} 个落点，保留 {} 个，移除 {} 个",
                 added.len(),
                 kept.len(),
                 removed.len()
@@ -242,7 +242,7 @@ pub fn preview_switch(
         effects.push(
             EffectKind::Deletion,
             path,
-            "the last reader leaves, so this resource is no longer managed",
+            "不再有落点用到它，Continuo 以后不管这一份",
         );
         if let Some(entry) = item.entries.first() {
             if let Some(last) = effects.0.last_mut() {

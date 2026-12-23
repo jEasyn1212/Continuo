@@ -31,7 +31,8 @@ const needs = (more: object = {}) =>
     binding: BINDING,
     code: "3676-9D7F",
     assurance: "presence",
-    summary: ["follow layout travel instead of default"],
+    summary: ["这台电脑改用布局「travel」，原来用「default」"],
+    details: ["预览的摘要 c0"],
     effects: [
       { kind: "layout_change", detail: "travel" },
       { kind: "brand_new_kind", detail: "something", path: "notes/a.md" },
@@ -71,12 +72,17 @@ test("The person sees what core computed first, then the App confirms that very 
     .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
   await click("切换");
   const text = screen.getByRole("dialog").textContent!;
-  expect(text).toContain("follow layout travel instead of default");
+  expect(text).toContain("这台电脑改用布局「travel」，原来用「default」");
   expect(text).toContain("布局");
   expect(text).toContain("未知影响");
   expect(text).toContain("notes/a.md");
   expect(text).toContain("3676-9D7F");
   expect(text).toContain("Touch ID");
+  // What only serves to compare is folded away, whole.
+  const folded = screen.getByRole("group");
+  expect(folded.hasAttribute("open")).toBe(false);
+  expect(folded.textContent).toContain("预览的摘要 c0");
+  expect(folded.textContent).toContain(BINDING);
   expect(document.activeElement?.textContent).toBe("取消");
   expect(commands()).toEqual(["api_call"]);
 
@@ -165,11 +171,10 @@ test.each(["version", "expected"])(
 );
 
 test("Two confirmations in a row are both shown", async () => {
-  // An answer without a code still gets one, from its binding.
   invoke
     .mockResolvedValueOnce(needs())
     .mockResolvedValueOnce(
-      needs({ binding: "abcd1234" + "0".repeat(56), code: undefined }),
+      needs({ binding: "abcd1234" + "0".repeat(56), code: "ABCD-1234" }),
     )
     .mockResolvedValueOnce(ok(null));
   await click("切换");

@@ -113,19 +113,20 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let remote = text(params, "remote").map(str::to_owned);
     let mut effects = Effects::none();
     let mut summary = vec![format!(
-        "create an empty library at {} for device {device}",
+        "在 {} 建立一个空的知识库，这台电脑叫「{device}」",
         repo.display()
     )];
+    let mut details = Vec::new();
     if resume {
-        effects.push(
-            EffectKind::LayoutChange,
-            None,
-            "verify and finish the interrupted initialization",
-        );
-        summary.push(format!(
-            "续做初始化，仅接受原始空库，库 ID {}，提交 {}",
-            initial_id.as_deref().unwrap_or("待创建"),
-            head.as_deref().unwrap_or("无")
+        effects.push(EffectKind::LayoutChange, None, "接着做完上次中断的建立");
+        summary.push("上次建立到一半中断了，这次接着做完；只认当时那个空库".into());
+        details.push(format!(
+            "知识库编号 {}",
+            initial_id.as_deref().unwrap_or("还没有")
+        ));
+        details.push(format!(
+            "现在的提交 {}",
+            head.as_deref().unwrap_or("还没有")
         ));
     }
     let mut destination: Option<(PathBuf, u64, u64)> = None;
@@ -143,9 +144,9 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         effects.push(
             EffectKind::RemoteChange,
             Some(url.clone()),
-            "library commits will be pushed to this repository",
+            "知识库的改动会推送到这个仓库",
         );
-        summary.push(format!("push the library to {url}"));
+        summary.push(format!("用 {url} 作为私有仓，知识库会推送到那里"));
     }
     let binding = ConfirmationBinding::new(
         "repo.init",
@@ -158,6 +159,7 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         binding,
         effects,
         summary,
+        details,
         state: Box::new(InitPlan {
             repo,
             device,
@@ -329,10 +331,8 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
         None => String::new(),
     };
     let summary = vec![match &remote {
-        Some(url) => {
-            format!("fetch and verify {url}, reconcile with {head}, then fast-forward only")
-        }
-        None => "no remote is configured; nothing is pushed".to_owned(),
+        Some(url) => format!("从 {url} 取回改动并检查，和本机的合并后再推送"),
+        None => "还没有接私有仓，什么都不会推送".to_owned(),
     }];
     Ok(Prepared {
         binding: ConfirmationBinding::new(
@@ -344,6 +344,7 @@ pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
         ),
         effects: Effects::none(),
         summary,
+        details: vec![format!("本机的提交 {head}")],
         state: Box::new(SyncPlan {
             head,
             remote,
@@ -692,33 +693,49 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         );
         let binding = incoming.resolution_binding(&choices)?;
         let mut summary = vec![format!(
-            "合并本机 {} 和远端 {}，复核生效规则后推送",
-            plan.head,
-            incoming.remote()
+            "按你的选择解决 {} 处冲突，然后检查并推送到私有仓",
+            choices.len()
         )];
+        let mut details = vec![
+            format!("本机的提交 {}", plan.head),
+            format!("私有仓的提交 {}", incoming.remote()),
+        ];
         if let Some(content) = text(params, "content") {
-            summary.push(format!(
-                "合并笔记的 SHA-256 为 {}",
+            details.push(format!(
+                "合并后内容的摘要 {}",
                 crate::v2::contract::sha256_hex(content.as_bytes())
             ));
         }
         for (key, decision) in &choices {
             let side = if key == entry && choice == "merged" {
-                "合并后的笔记"
+                "合并后的内容"
             } else if *decision == Side::Local {
-                "本机"
+                "这台电脑的版本"
             } else {
-                "远端"
+                "私有仓的版本"
             };
-            summary.push(format!("{key} 采用{side}版本"));
+            summary.push(format!("{}：用{side}", entry_words(key)));
         }
         Ok(Prepared {
             binding,
             effects: Effects::none(),
             summary,
+            details,
             state: Box::new(Resolution(plan, incoming, choices)),
         })
     })
+}
+
+/// `notes/guardrails` as people say it: `文字「guardrails」`.
+fn entry_words(key: &str) -> String {
+    use crate::v2::contract::EntryKind::*;
+    let named = [Note, Skill, Mcp, Set, Layout]
+        .into_iter()
+        .find_map(|kind| Some((kind, key.strip_prefix(kind.dir())?.strip_prefix('/')?)));
+    match named {
+        Some((kind, id)) => format!("{}「{id}」", kind.label()),
+        None => key.to_owned(),
+    }
 }
 
 pub(super) fn resolve_commit(

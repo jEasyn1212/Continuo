@@ -33,7 +33,7 @@ use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::KnownReader},
         contract::{
-            authorize, redact::redact, Caller, Code, Confirm, Confirmation, Effect, Effects,
+            authorize_with, redact::redact, Caller, Code, Confirm, Confirmation, Effect, Effects,
             Instance, ResolvedTarget, TxLock,
         },
         effective::{
@@ -137,6 +137,7 @@ pub struct Prepared {
     pub binding: String,
     pub effects: Effects,
     pub summary: Vec<String>,
+    pub details: Vec<String>,
     confirm: Confirm,
     request: Request,
     planned: compute::Planned,
@@ -289,6 +290,7 @@ impl Engine<'_> {
             binding: planned.binding.digest()?,
             effects: redacted(&planned.effects),
             summary: planned.summary.iter().map(|s| redact(s)).collect(),
+            details: planned.details.iter().map(|s| redact(s)).collect(),
             confirm,
             request,
             planned,
@@ -298,12 +300,13 @@ impl Engine<'_> {
     /// Ask the caller's local confirmer about exactly this plan. Callers without one (MCP,
     /// background, batch CLI) get `needs_local_confirmation`.
     pub fn authorize(&self, caller: &Caller, prepared: &Prepared) -> Result<Option<Confirmation>> {
-        authorize(
+        authorize_with(
             prepared.confirm,
             caller,
             &prepared.planned.binding,
             &prepared.planned.effects,
             &prepared.summary,
+            &prepared.details,
         )
     }
 

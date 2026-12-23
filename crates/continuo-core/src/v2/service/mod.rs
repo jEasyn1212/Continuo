@@ -32,10 +32,11 @@ mod targets;
 
 use super::{
     contract::{
-        authorize, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256, operation,
-        Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths, Origin,
-        PathGuard, Recovery, RecoveryReport, TxLock,
+        authorize_with, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256,
+        operation, Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths,
+        Origin, PathGuard, Recovery, RecoveryReport, TxLock,
     },
+    diff::Differ,
     git::{control::Git, publish::Staging},
     writer::Writer,
 };
@@ -148,8 +149,10 @@ pub struct Prepared {
     pub binding: ConfirmationBinding,
     /// Effects of the real plan (reported and derived); decide whether confirmation is needed.
     pub effects: Effects,
-    /// Human-readable lines for the confirmation prompt; redacted before display.
+    /// What happens, in plain words, for the person who confirms; redacted before display.
     pub summary: Vec<String>,
+    /// Digests, commits, fingerprints and complete settings, for whoever wants to compare them.
+    pub details: Vec<String>,
     /// Handler-private plan carried to `commit` (downcast there).
     pub state: Box<dyn Any + Send>,
 }
@@ -317,12 +320,14 @@ impl Service {
                     drop(lock);
                     report
                 });
-                let confirmation: Option<Confirmation> = authorize(
+                let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
+                let confirmation: Option<Confirmation> = authorize_with(
                     op.confirm,
                     caller,
                     &prepared.binding,
-                    &prepared.effects,
-                    &prepared.summary,
+                    &effects,
+                    &summary,
+                    &prepared.details,
                 )?;
                 caller.cancel().check()?;
                 let lock = env.lock()?;
@@ -356,6 +361,18 @@ impl Service {
             }
         }
     }
+}
+
+/// Effects and summary as a person reads them: paths under the home directory start with `~`.
+/// The details keep every path as it is.
+fn readable(home: &Path, effects: &Effects, summary: &[String]) -> (Effects, Vec<String>) {
+    let differ = Differ::new(home);
+    let mut effects = effects.clone();
+    for effect in &mut effects.0 {
+        effect.detail = differ.short(&effect.detail);
+        effect.path = effect.path.as_deref().map(|p| differ.short(p));
+    }
+    (effects, summary.iter().map(|l| differ.short(l)).collect())
 }
 
 /// Install the confirming host's secure input for one call (C2 `with_local_input`).

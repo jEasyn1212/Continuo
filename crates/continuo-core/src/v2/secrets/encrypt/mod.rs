@@ -133,7 +133,7 @@ pub(super) use source::{source, verify};
 pub const HISTORY_WARNING: &str = "历史里的明文仍然看得到";
 pub fn preview(first: bool) -> &'static str {
     if first {
-        "首次发布只提交密文。确认发布成功后删除活跃树中的原明文，本机私有备份仍可能保留。"
+        "私有仓只会收到加密后的内容。确认推送成功后，删除这台电脑上的明文；本机的备份里可能还留着一份"
     } else {
         HISTORY_WARNING
     }

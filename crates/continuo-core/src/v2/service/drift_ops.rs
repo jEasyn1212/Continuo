@@ -244,6 +244,7 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         binding: preview.binding,
         effects: preview.effects,
         summary: preview.summary,
+        details: Vec::new(),
         state: Box::new(ReclaimPlan {
             review: preview.review,
             action: preview.action,

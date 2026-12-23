@@ -245,8 +245,9 @@ pub fn changeset<'a>(
 
 /// Effects the host derives from the final diff, independent of what the adapter reported:
 /// deletions, new or changed links, execute bits and executable content, widened permissions
-/// (a credential destination when the file was private to its owner), and fragments gaining
-/// readers compared with the recorded `owned` state.
+/// (a credential destination when the file was private to its owner, or when everybody on this
+/// machine can now read or change it), and fragments gaining readers compared with the recorded
+/// `owned` state.
 pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {
@@ -257,56 +258,53 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
         if !c.is_noop() {
             match (&c.before, &c.after) {
                 (Some(_), None) => {
-                    effects.push(EffectKind::Deletion, at.clone(), "removes a native node")
+                    effects.push(EffectKind::Deletion, at.clone(), "删除 agent 的文件")
                 }
                 (before, Some(NodeState::Symlink { .. })) => {
                     if before.as_ref().is_some_and(NodeState::is_dir) {
                         effects.push(
                             EffectKind::Deletion,
                             at.clone(),
-                            "replaces a directory and everything in it",
+                            "换掉整个目录和里面的全部内容",
                         );
                     }
                     effects.push(
                         EffectKind::ExternalReference,
                         at.clone(),
-                        "creates or changes a link",
+                        "新建或改掉一个链接",
                     )
                 }
                 (_, Some(after @ NodeState::File { mode, .. })) => {
                     let before_mode = c.before.as_ref().and_then(NodeState::mode);
                     if after.executable() {
                         if !c.before.as_ref().is_some_and(NodeState::executable) {
-                            effects.push(
-                                EffectKind::ExecutableBit,
-                                at.clone(),
-                                "sets an execute bit",
-                            );
+                            effects.push(EffectKind::ExecutableBit, at.clone(), "让文件变成可执行");
                         }
                         effects.push(
                             EffectKind::ExecutableContent,
                             at.clone(),
-                            "writes executable content",
+                            "写入可执行的内容",
                         );
                     }
                     if let Some(before_mode) = before_mode {
-                        if mode & 0o077 & !before_mode != 0 {
+                        let gained = mode & 0o077 & !before_mode;
+                        if gained != 0 {
                             effects.push(
                                 EffectKind::VisibilityExpansion,
                                 at.clone(),
-                                "widens file permissions",
+                                "放宽了文件的权限",
                             );
                             // A file only its owner could read is where agents keep tokens and
                             // auth (`~/.claude.json`, `auth.json`): opening it to other users
                             // decides who can read those credentials, so the device owner
-                            // confirms it (review B M3 recheck F4). Other widenings stay
-                            // visibility changes.
-                            if before_mode & 0o077 == 0 {
+                            // confirms it (review B M3 recheck F4). So does giving everybody a
+                            // read or write they did not have, whatever the group could do
+                            // (N2). Other widenings stay visibility changes.
+                            if before_mode & 0o077 == 0 || gained & 0o006 != 0 {
                                 effects.push(
                                     EffectKind::SecretDestination,
                                     at.clone(),
-                                    "opens a file only its owner could read (where credentials \
-                                     live) to other users",
+                                    "这台电脑上的其他账户也能读到或改掉这个文件，里面可能有密钥",
                                 );
                             }
                         }
@@ -315,11 +313,7 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 _ => {}
             }
             if c.swaps_kind() && !c.checked_swap() {
-                effects.push(
-                    EffectKind::Unknown,
-                    at.clone(),
-                    "changes the kind of a native node",
-                );
+                effects.push(EffectKind::Unknown, at.clone(), "文件、目录或链接之间互换");
             }
         }
         let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
@@ -335,7 +329,7 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 effects.push(
                     EffectKind::VisibilityExpansion,
                     at.clone(),
-                    "a managed region gains readers",
+                    "会有更多落点读到这一处",
                 );
             }
         }
@@ -450,7 +444,7 @@ pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 effects.push(
                     EffectKind::Deletion,
                     at.clone(),
-                    "removes a managed region and everything it rendered",
+                    "移除 Continuo 写在这里的整段内容",
                 );
                 continue;
             };
@@ -464,7 +458,7 @@ pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                         kind: EffectKind::Deletion,
                         path: at.clone(),
                         entry: Some(source.id.clone()),
-                        detail: "stops rendering an entry in this region".into(),
+                        detail: "这一条不再写在这里".into(),
                     });
                 }
             }

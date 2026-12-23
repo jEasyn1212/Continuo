@@ -53,23 +53,24 @@ fn setup_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     effects.push(
         EffectKind::SecretDestination,
         None,
-        "选择本机设备私钥的存放位置",
+        "这台电脑的钥匙能解开发给它的全部密钥和加密内容",
     );
     Ok(Prepared {
         binding: v.setup_binding(backend)?,
         effects,
         summary: vec![
-            format!(
-                "库 {}，设备 {}，密钥位置 {}",
-                v.repo.repo_id,
-                v.repo.device,
-                backend.reference()
-            ),
+            format!("给这台电脑「{}」准备一把钥匙", v.repo.device),
             match backend {
-                Backend::File => "私钥将保存在本机独立文件中（0600），请保护本机账户和备份。",
-                Backend::Keychain => "私钥将保存在本机登录钥匙串中。",
+                Backend::File => {
+                    "钥匙存成本机上的一个文件，只有你的账户能读（0600）；请保护好这个账户和它的备份"
+                }
+                Backend::Keychain => "钥匙存进这台 Mac 的登录钥匙串",
             }
             .into(),
+        ],
+        details: vec![
+            format!("知识库编号 {}", v.repo.repo_id),
+            format!("钥匙的位置 {}", backend.reference()),
         ],
         state: Box::new(backend),
     })
@@ -239,10 +240,36 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut cleanup = None;
     let mut scope = vec![v.repo.repo_id.clone(), v.repo.device.clone()];
     let mut effects = Effects::none();
-    let mut summary = vec![
-        format!("{method} {id}"),
-        format!("设备 {}，密钥位置 {}", v.repo.device, v.backend.reference()),
-    ];
+    let mut summary = vec![match method {
+        "library.encrypt" => format!(
+            "把{}「{id}」整份加密",
+            if kind == "skill" { "技能" } else { "文字" }
+        ),
+        "secret.set" => format!("填写密钥「{id}」；先存在这台电脑上，发布后别的设备才用得到"),
+        "secret.publish" => format!(
+            "把 {} 个密钥加密后推送到私有仓：{}",
+            v.state.drafts.len(),
+            v.state
+                .drafts
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("、")
+        ),
+        "secret.forget" => format!("移除密钥「{id}」，并推送到私有仓"),
+        "device.request" => format!("让这台电脑「{}」申请加入设备名单", v.repo.device),
+        "device.approve" => format!("批准设备「{id}」加入；它以后能解开全部密钥和加密内容"),
+        "device.revoke" => format!("撤销设备「{id}」，再为剩下的设备重新加密全部密钥和加密内容"),
+        "device.confirm_recipient" => {
+            "确认新的设备名单；以后密钥和加密内容都按这份名单加密".to_owned()
+        }
+        _ => format!("创建或更换恢复口令，在这台电脑「{}」上输入", v.repo.device),
+    }];
+    let mut details = vec![format!(
+        "这台电脑叫 {}，钥匙的位置 {}",
+        v.repo.device,
+        v.backend.reference()
+    )];
     if !id.is_empty() {
         scope.push(checked(&id)?.to_owned());
     }
@@ -250,7 +277,12 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         if let Some(anchor) = v.s.anchor()? {
             if anchor != head && v.list(&anchor)?.is_some() {
                 target = anchor;
-                summary.push(format!("只在已核验的远端提交 {target} 上办理入名单。本地提交 {head} 将保留，批准后再次同步才会发布。"));
+                summary.push(
+                    "按私有仓上核验过的版本办理加入；这台电脑上没推送的改动会留着，加入后再同步时才推送"
+                        .into(),
+                );
+                details.push(format!("私有仓上核验过的提交 {target}"));
+                details.push(format!("本机的提交 {head}"));
             }
         }
     }
@@ -260,16 +292,20 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             let data = encrypt::source(&v.s, v.env.guard(), &v.repo.repo, &head, &kind, &id)?;
             source = Some(data.digest());
             summary.push(encrypt::preview(data.tracked.is_empty()).into());
-            summary.push(format!("{}，完整内容摘要 {}", data.path, data.digest()));
+            details.push(format!("加密前的内容摘要 {}", data.digest()));
             if data.tracked.is_empty() {
-                effects.push(EffectKind::Deletion, None, "远端确认发布后从活跃树删除明文");
+                effects.push(EffectKind::Deletion, None, "推送成功后删掉这台电脑上的明文");
                 for path in data.cleanup.nodes.keys() {
-                    summary.push(format!("删除本机明文 {path}"));
+                    summary.push(format!("删除本机的明文 {path}"));
                     scope.push(path.clone());
                 }
                 cleanup = Some(data.cleanup);
             } else {
-                effects.push(EffectKind::Deletion, None, "同一提交移除原明文");
+                effects.push(
+                    EffectKind::Deletion,
+                    None,
+                    "存入密文的同时移除知识库里的明文",
+                );
                 scope.extend(data.tracked);
             }
             destinations.push(data.path);
@@ -277,7 +313,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         "device.confirm_recipient" => {
             target = v.state.hold.clone().ok_or_else(blocked)?;
             let new = v.list(&target)?.ok_or_else(blocked)?;
-            v.describe_review(&new, &mut summary)?;
+            v.describe_review(&new, &mut summary, &mut details)?;
             let digest = sha256_hex(&v.bytes(&target, LIST)?);
             if Some(new.generation) != params["generation"].as_u64()
                 || v.state.approved.as_ref().is_some_and(|t| {
@@ -292,18 +328,20 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             let path = format!("secrets/pending/{id}.toml");
             let pending: Pending = parse(&v.bytes(&head, &path)?)?;
             summary.push(format!(
-                "请与申请设备核对配对码 {}，一致才批准",
+                "配对码 {}，和「{id}」屏幕上显示的一样才批准",
                 pending.code(&v.repo.repo_id)?
             ));
-            summary.push(format!(
-                "申请设备 {id}，公钥指纹 {}",
+            details.push(format!(
+                "{id} 的公钥指纹 {}",
                 review::fingerprint(&pending.public_key)
             ));
             scope.push(path);
         }
-        "device.revoke" | "secret.forget" => {
-            effects.push(EffectKind::Deletion, None, "移除并停止使用")
-        }
+        "device.revoke" | "secret.forget" => effects.push(
+            EffectKind::Deletion,
+            None,
+            format!("移除「{id}」，以后不再用它"),
+        ),
         "secret.publish" => {
             if v.state.drafts.is_empty() {
                 return Err(blocked());
@@ -312,7 +350,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
         "recovery.create" => {
             summary.push(
-                "首次创建或更换恢复钥匙。新设备恢复需输入原口令。口令与设备分开保管。".into(),
+                "换新电脑时要靠它恢复。已经有口令的，要先输入原来的；新口令请和电脑分开保管".into(),
             );
         }
         _ => {}
@@ -322,19 +360,33 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
     if let Some(list) = v.list(&target)? {
         if method == "recovery.create" && v.state.approved.is_none() {
-            v.describe_review(&list, &mut summary)?;
-            summary.push(format!("恢复将向以下 {} 个收件人重加密全部密钥和加密文件，包括恢复公钥及本机新设备。请在另一台可信设备核对名单和指纹。",list.devices.len()+2));
+            v.describe_review(&list, &mut summary, &mut details)?;
+            summary.push(format!(
+                "全部密钥和加密内容会重新加密，能解开的共 {} 方：名单上的设备、恢复口令和这台电脑",
+                list.devices.len() + 2
+            ));
+            summary.push("请先在另一台可信设备上核对名单和详情里的指纹".into());
         } else if method != "device.confirm_recipient" && v.state.approved.is_some() {
             v.check_attribution(&list)?;
         }
-        summary.push(format!(
+        if !list.devices.is_empty() {
+            summary.push(format!(
+                "名单上现有的设备：{}",
+                list.devices
+                    .iter()
+                    .map(|d| d.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+        details.push(format!(
             "名单第 {} 代，恢复公钥指纹 {}",
             list.generation,
             review::fingerprint(&list.recovery)
         ));
         for d in &list.devices {
-            summary.push(format!(
-                "{}，名单标注批准方 {}，公钥指纹 {}",
+            details.push(format!(
+                "{}，名单写着由 {} 批准，公钥指纹 {}",
                 d.id,
                 d.approved_by,
                 review::fingerprint(&d.public_key)
@@ -347,6 +399,9 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             destinations.extend(v.manifest(&target)?.files.into_iter().map(|item| item.path));
         }
     }
+    if !destinations.is_empty() {
+        summary.push(format!("会写入 {} 个加密文件：", destinations.len()));
+    }
     for path in destinations {
         summary.push(path.clone());
         scope.push(path);
@@ -354,7 +409,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     effects.push(
         EffectKind::SecretDestination,
         None,
-        "本机核准密钥或加密内容的去向",
+        "决定谁能解开密钥和加密内容",
     );
     let remote = if method == "secret.set" {
         None
@@ -363,12 +418,13 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     };
     let before = digest_json(&(&head, &v.repo.repo, &v.original, &v.config, &remote))?;
     let operations = digest_json(&(
-        params, &scope, &source, &effects, &target, &summary, &cleanup,
+        params, &scope, &source, &effects, &target, &summary, &details, &cleanup,
     ))?;
     let binding = ConfirmationBinding::new(method, scope, before, &target, operations);
     Ok(Prepared {
         binding,
         summary,
+        details,
         effects,
         state: Box::new(Plan {
             method,

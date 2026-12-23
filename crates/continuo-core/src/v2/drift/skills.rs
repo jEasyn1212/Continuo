@@ -203,14 +203,14 @@ impl Drift<'_> {
             effects.push(
                 EffectKind::ExecutableBit,
                 path.clone(),
-                "changes a skill file's executable bit",
+                "改了技能文件的可执行标记",
             );
         }
         if after.executable || !file.path.ends_with(".md") {
             effects.push(
                 EffectKind::ExecutableContent,
                 path.clone(),
-                "changes a script or skill resource",
+                "改了技能里的脚本或资源",
             );
         }
         if file.path.ends_with("/SKILL.md") {
@@ -222,7 +222,7 @@ impl Drift<'_> {
                 effects.push(
                     EffectKind::ToolPermission,
                     path.clone(),
-                    "changes skill frontmatter",
+                    "改了技能开头的设置",
                 );
             }
         }
@@ -230,14 +230,14 @@ impl Drift<'_> {
             effects.push(
                 EffectKind::DynamicCommand,
                 path.clone(),
-                "skill contains a dynamic command",
+                "技能里有会运行的命令",
             );
         }
         if text.contains('@') {
             effects.push(
                 EffectKind::ExternalReference,
                 path,
-                "skill may reference an external file",
+                "技能里可能引用了外部文件",
             );
         }
         Ok(RepoChangeset {

@@ -54,9 +54,9 @@ pub(super) struct Differs {
 impl Differs {
     pub fn line(&self) -> String {
         let verb = match (&self.before, &self.after) {
-            (None, _) => "create",
-            (_, None) => "remove",
-            _ => "modify",
+            (None, _) => "新建",
+            (_, None) => "删除",
+            _ => "修改",
         };
         format!("{verb} {}", self.path)
     }
@@ -585,7 +585,7 @@ mod tests {
             .iter()
             .map(Differs::line)
             .collect();
-        assert_eq!(lines, ["remove notes/a.md", "create notes/a.md.age"]);
+        assert_eq!(lines, ["删除 notes/a.md", "新建 notes/a.md.age"]);
         for m in [m, moved("a", &one, &two)] {
             let hidden = shown(&mut history, &m);
             assert!(!hidden.to_string().contains("private words"), "{hidden}");

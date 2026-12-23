@@ -630,6 +630,13 @@ button.row[aria-current="true"] {
   display: block;
   color: var(--muted);
 }
+.confirm-details ul {
+  display: grid;
+  gap: 4px;
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
 .confirm-code {
   padding: 1px 7px;
   border-radius: 5px;

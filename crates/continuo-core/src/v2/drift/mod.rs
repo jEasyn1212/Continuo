@@ -572,23 +572,32 @@ impl Drift<'_> {
             digest_json(&self.targets)?,
             digest_json(&(action, &native, &source, &effects))?,
         );
-        let summary = vec![
-            format!("{action:?} {} ({})", region.target, region.path.display()),
-            format!(
-                "Region: {}",
-                region.locator.as_deref().unwrap_or("whole node")
-            ),
-            format!(
-                "Sources: {}",
-                review
-                    .candidates
-                    .iter()
-                    .map(|s| s.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            format!("Other targets: {}", review.other_targets.join(", ")),
+        let mut summary = vec![
+            match action {
+                Action::Reclaim => "把你在 agent 文件里手改的内容收回知识库",
+                Action::Restore => "丢掉 agent 文件里手改的内容，写回知识库的版本",
+                Action::Unmanage => "以后不再管 agent 文件里的这一处，现有内容留着",
+            }
+            .to_owned(),
+            match region.locator.as_deref() {
+                Some(at) => format!(
+                    "落点 {}，{} 里的「{at}」",
+                    region.target,
+                    region.path.display()
+                ),
+                None => format!("落点 {}，整个 {}", region.target, region.path.display()),
+            },
         ];
+        if !review.candidates.is_empty() {
+            let ids: Vec<&str> = review.candidates.iter().map(|s| s.id.as_str()).collect();
+            summary.push(format!("内容来自知识库里的：{}", ids.join("、")));
+        }
+        if !review.other_targets.is_empty() {
+            summary.push(format!(
+                "同一处还有这些落点在用：{}",
+                review.other_targets.join("、")
+            ));
+        }
         Ok(Prepared {
             preview: Preview {
                 review: review.clone(),

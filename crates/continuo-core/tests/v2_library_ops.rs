@@ -664,8 +664,11 @@ fn deleting_and_renaming_follow_every_reference() {
     let renamed = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert_eq!(renamed["id"], "paper-rules");
     let summary = shown[0].summary.join("\n");
-    assert!(summary.contains("used by sets common, work"), "{summary}");
-    assert!(summary.contains("reaches target claude-code"), "{summary}");
+    assert!(
+        summary.contains("这些组合在用它，会一起改：common、work"),
+        "{summary}"
+    );
+    assert!(summary.contains("受影响的落点：claude-code"), "{summary}");
     assert!(lab.at_main("sets/work.toml").contains("paper-rules"));
     lab.fail(
         "library.read",

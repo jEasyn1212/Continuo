@@ -39,7 +39,10 @@ export interface ConfirmationRequest {
   method: Method;
   /** Empty when the service gave no preview to this entry point. */
   binding: string;
+  /** What happens, to whom, and where it comes from. */
   summary: string[];
+  /** Digests, fingerprints and complete settings, for whoever wants to compare them. */
+  details: string[];
   effects: { kind: string; path?: string; entry?: string; detail: string }[];
   /** `owner`: after confirming, macOS verifies the device owner (Touch ID or login password). */
   assurance: "presence" | "owner";
@@ -185,17 +188,14 @@ function unwrap<T>(method: Method, result: Envelope<T>): T {
   if (code !== "needs_local_confirmation")
     throw new ServiceError(code, message, details, method);
   const binding = String(details.binding ?? "");
-  const short = binding.slice(0, 8).toUpperCase();
   throw new NeedsLocalConfirmation({
     method,
     binding,
     summary: (details.summary as string[]) ?? [],
+    details: (details.details as string[]) ?? [],
     effects: (details.effects as ConfirmationRequest["effects"]) ?? [],
     assurance: details.assurance === "owner" ? "owner" : "presence",
-    // The second step of `repo.join` sends no code; it is the start of the binding.
-    code: String(
-      details.code ?? (short && `${short.slice(0, 4)}-${short.slice(4)}`),
-    ),
+    code: String(details.code ?? ""),
   });
 }
 

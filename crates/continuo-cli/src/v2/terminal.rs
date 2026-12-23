@@ -189,33 +189,33 @@ impl Drop for Quiet {
 /// whose summary and effect text are display-safe (`contract::display`, review B M3 recheck
 /// F1): a name read from a native file cannot clear the screen, move the cursor, start a line
 /// that looks like Continuo's own, or reorder the text around it.
+///
+/// The details come first, so what is done and what it affects stands right above the question
+/// however long they are.
 fn prompt(request: &ConfirmationRequest) -> String {
-    let mut text = format!("continuo: {} needs your confirmation\n", request.method);
-    for line in &request.summary {
-        text.push_str(&format!("  {line}\n"));
-    }
-    for effect in &request.effects.0 {
-        let kind = serde_json::to_value(effect.kind).unwrap_or_default();
-        text.push_str(&format!(
-            "  effect {}: {}\n",
-            kind.as_str().unwrap_or("?"),
-            effect.detail
-        ));
-    }
-    text.push_str(&format!(
-        "  binding {} (code {})\n",
-        request.binding,
-        request.code()
-    ));
+    let shown = request.text();
+    let code = request.code();
+    let mut text = format!(
+        "continuo：「{}」（{}）需要你确认\n\n详情\n",
+        request.title, request.method
+    );
+    let mut lines = |all: &[String]| {
+        for line in all {
+            text.push_str(&format!("  {line}\n"));
+        }
+        text.push('\n');
+    };
+    lines(&shown.details);
+    lines(&shown.body);
+    text.push_str(&format!("确认码 {code}\n"));
     if request.assurance == Assurance::Owner {
         // No `y`: a program that opened its own pseudo-terminal could type it.
         text.push_str(&format!(
-            "These effects need the device owner. macOS will now ask for Touch ID or your \
-             login password; check that it shows code {}. Cancel it to decline.\n",
-            request.code()
+            "接下来 macOS 会要求 Touch ID 或登录密码。系统框里也应该是确认码 {code}，\
+             不一样或者不想继续，就在那里取消。\n",
         ));
     } else {
-        text.push_str("Confirm? [y/N] ");
+        text.push_str("确认吗？[y/N] ");
     }
     text
 }
@@ -367,7 +367,7 @@ mod tests {
         let text = prompt(&hostile_request());
         for line in text.split('\n') {
             assert!(!line.chars().any(is_unsafe), "{line:?}");
-            assert!(!line.trim_start().starts_with("确认"), "{line:?}");
+            assert!(!line.trim_start().starts_with("确认 repo.init"), "{line:?}");
         }
         assert!(!text.contains('\x1b') && !text.contains('\r') && !text.contains('\u{202e}'));
         assert!(
@@ -376,5 +376,9 @@ mod tests {
         );
         assert!(text.contains("\\u{202e}"), "{text}");
         assert!(!text.contains("[y/N]"), "high-risk: no y");
+        assert!(
+            text.starts_with("continuo：「批量导入」（import.batch_commit）需要你确认\n"),
+            "{text}"
+        );
     }
 }

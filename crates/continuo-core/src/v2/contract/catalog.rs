@@ -81,6 +81,54 @@ pub fn operation(method: &str) -> Option<&'static Operation> {
     catalog().iter().find(|o| o.method == method)
 }
 
+/// What people see an operation as when it asks them something: the same words as in the App
+/// (`apps/desktop/src/operations.ts`), checked by a test.
+pub fn title(method: &str) -> &str {
+    match method {
+        "repo.init" => "建立知识库",
+        "repo.join" => "从私有仓恢复",
+        "repo.remote" => "更换私有仓",
+        "library.write" => "保存条目",
+        "library.delete" => "删除条目",
+        "library.rename_id" => "修改条目名",
+        "library.encrypt" => "整份加密",
+        "vendor.update" => "更新第三方技能",
+        "local.apply" => "应用到本机",
+        "local.rollback" => "回滚",
+        "local.reclaim" => "处理本机改动",
+        "local.takeover" => "接管",
+        "local.takeover_revert" => "退回接管前",
+        "import.commit" => "导入",
+        "import.batch_commit" => "批量导入",
+        "layout.select" => "切换布局",
+        "layout.save_from_local" => "另存为布局",
+        "sync.remove_path_backup" => "删除修复备份",
+        "sync.repair" => "修复同步",
+        "sync.rebuild" => "从私有仓重建",
+        "sync.run" => "同步",
+        "sync.decide" => "决定一项改动",
+        "sync.undo_apply" => "撤回自动应用",
+        "sync.unpin" => "恢复跟随",
+        "sync.acknowledge" => "标为已看",
+        "sync.resolve" => "解决冲突",
+        "secret.set" => "填写密钥",
+        "secret.forget" => "移除密钥",
+        "secret.publish" => "发布密钥",
+        "secret.grant" => "放行密钥",
+        "device.setup" => "设置本机钥匙",
+        "device.request" => "申请加入",
+        "device.approve" => "批准设备",
+        "device.confirm_recipient" => "确认设备名单",
+        "device.revoke" => "撤销设备",
+        "recovery.create" => "创建恢复口令",
+        "merge_driver.register" => "登记合并程序",
+        "adapter.install" => "安装适配器",
+        "adapter.trust" => "信任适配器",
+        "migrate07.commit" => "迁移旧库",
+        other => other,
+    }
+}
+
 // Access shorthands.
 const R: Access = Access {
     write: false,

@@ -350,7 +350,7 @@ impl Takeover<'_> {
             binding: None,
             effects: Effects::none(),
             summary: vec![format!(
-                "检测到 {} 处接管后外部改动，为保护现场不会覆盖",
+                "接管以后有 {} 个文件被别处改过，为了不丢改动，先不覆盖",
                 plan.open.len()
             )],
             restore_paths,
@@ -365,7 +365,7 @@ impl Takeover<'_> {
         effects.push(
             EffectKind::Takeover,
             None,
-            format!("退回接管批次 `{batch_id}`，所有受管资源交还原工具"),
+            "这些 agent 配置交还给原来的工具",
         );
         let binding = self.revert_binding(&backup, &plan)?;
         preview.ready = true;
@@ -373,7 +373,7 @@ impl Takeover<'_> {
         preview.binding = Some(binding);
         preview.effects = effects;
         preview.summary = vec![format!(
-            "整体退回接管批次 `{batch_id}`：恢复 {} 个受管资源、所有权与旧入口状态（不撤回已推导入提交）",
+            "退回到接管之前：恢复 {} 个文件和旧工具的入口；已经导入知识库的内容不撤回",
             preview.restore_paths.len()
         )];
         if !plan.restored.is_empty() {
@@ -388,7 +388,7 @@ impl Takeover<'_> {
                 .map(|p| format!("保留现状，不恢复：{}", p.display())),
         );
         preview.summary.push(format!(
-            "永久备份将保留在 {}",
+            "接管前的备份一直留在 {}",
             store::backup_file(self.paths, batch_id)?.display()
         ));
         Ok(preview)

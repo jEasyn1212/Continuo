@@ -9,6 +9,7 @@
 //! Presence shows up as an extra dialog here. `tests/v2_owner_guard.rs` checks every row is used.
 #![allow(dead_code)]
 use continuo_core::v2::contract::{
+    catalog,
     owner::testing::{take_approved, take_shown},
     Assurance::{self, Owner, Presence},
 };
@@ -123,7 +124,7 @@ pub fn check<T>(case: &str, call: impl FnOnce() -> T) -> T {
     assert_eq!(shown.len(), owners.len(), "{case}: macOS dialogs {shown:?}");
     for (reason, method) in shown.iter().zip(owners) {
         assert!(
-            reason.starts_with(&format!("确认 {method}（确认码 ")),
+            reason.starts_with(&format!("确认「{}」（确认码 ", catalog::title(method))),
             "{case}: {reason}"
         );
     }

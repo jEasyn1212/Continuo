@@ -16,8 +16,8 @@ serde_json = "1"
 # (review B M3); already in Tauri's own dependency tree.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSButton", "NSControl", "NSResponder", "NSView"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSButton", "NSControl", "NSFont", "NSResponder", "NSScrollView", "NSText", "NSTextView", "NSView", "objc2-core-foundation"] }
 
 [dev-dependencies]
 # The macOS device-owner verification test double; tests only (review B M3).

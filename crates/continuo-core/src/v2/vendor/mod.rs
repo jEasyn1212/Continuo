@@ -1258,7 +1258,7 @@ pub fn copy_plan(
         effects.push(
             EffectKind::ExecutableContent,
             Some(root),
-            "third-party snapshot copy requires local review",
+            "别人写的技能，要先在这台电脑上看过",
         );
     }
     view.recheck()?;

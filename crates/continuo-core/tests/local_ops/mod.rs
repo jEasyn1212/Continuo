@@ -913,7 +913,7 @@ fn an_apply_swaps_a_linked_skill_and_a_copy_both_ways() {
     assert_eq!(fs::read(&mine).unwrap(), b"mine");
     fs::remove_file(&mine).unwrap();
     let plan = apply(true);
-    assert!(plan["effects"].to_string().contains("replaces a directory"));
+    assert!(plan["effects"].to_string().contains("换掉整个目录"));
     assert!(is_link());
     assert_eq!(installed(), linked);
     roll();

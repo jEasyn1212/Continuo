@@ -314,7 +314,11 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 digest_json(&("finish", &head, &record.root, &record.layout))?,
             ),
             effects: Effects::none(),
-            summary: vec![format!("finish the import committed as {head}")],
+            summary: vec![format!(
+                "接着做完上次中断的导入（{agent} 的 {}）",
+                record.root.display()
+            )],
+            details: vec![format!("那次导入的提交 {head}")],
             state: Box::new(ImportPlan {
                 changes: None,
                 head,
@@ -340,11 +344,12 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .err("the active worktree has local changes in files this import writes; nothing was committed")
             .details(json!({"paths": conflicts})));
     }
-    let summary = vec![format!(
-        "commit {} file(s) to the library: {}",
-        paths.len(),
-        paths.join(", ")
+    let mut summary = vec![format!(
+        "从 {agent} 的 {} 导入 {} 个文件到知识库，agent 自己的文件不变",
+        source.instance.home.display(),
+        paths.len()
     )];
+    summary.extend(paths.iter().cloned());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "import.commit",
@@ -355,6 +360,7 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         ),
         effects: Effects::none(),
         summary,
+        details: Vec::new(),
         state: Box::new(ImportPlan {
             head: changes.parent.clone().unwrap_or_default(),
             record: PendingImport::new(

@@ -1304,7 +1304,7 @@ impl Takeover<'_> {
             effects.push(
                 EffectKind::ExternalReference,
                 phys.to_str().map(str::to_owned),
-                "replaces a legacy symlinked instruction file with a managed file",
+                "把旧工具的链接换成 Continuo 管理的文件",
             );
         }
 
@@ -1471,7 +1471,7 @@ impl Takeover<'_> {
         effects.push(
             EffectKind::Takeover,
             None,
-            "接管本机 agent 的原生配置：受管资源、所有权记录与旧入口一起交给 Continuo",
+            "这台电脑上的 agent 配置以后由 Continuo 写",
         );
         if effects.tier() == Tier::Pause {
             blockers.push(blocker(
@@ -1703,22 +1703,28 @@ impl Takeover<'_> {
 
         let mut summary = vec![
             format!(
-                "三家整批接管：布局 `{layout}`，共 {} 个落点、{} 个受管资源、{} 条链接",
+                "把这台电脑上的 agent 配置一次交给 Continuo 管理：布局「{layout}」，{} 个落点、{} 处内容、{} 条链接",
                 target_previews.len(),
                 resources.len(),
                 links.len()
             ),
+            format!("涉及的落点：{}", {
+                let ids: Vec<&str> = target_previews.iter().map(|t| t.id.as_str()).collect();
+                ids.join("、")
+            }),
             format!(
-                "旧入口：{} 项（手动入口不宣称禁用，不修改旧仓，不停止服务）",
+                "旧工具的入口有 {} 项：不改旧仓库，不停旧服务，要手动停用的照步骤自己来",
                 legacy_entries.len()
             ),
-            format!("合并驱动核验：{} 项", driver_snapshots.len()),
         ];
+        if !driver_snapshots.is_empty() {
+            summary.push(format!("核对过 {} 个合并程序", driver_snapshots.len()));
+        }
         for r in &resources {
             summary.push(redact(&format!(
-                "受管资源 {}（落点：{}）",
+                "接管 {}（落点 {}）",
                 r.path.display(),
-                r.targets.join(", ")
+                r.targets.join("、")
             )));
         }
 

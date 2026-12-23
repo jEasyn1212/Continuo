@@ -202,7 +202,8 @@ impl Drop for Holder {
 #[test]
 fn reads_at_the_same_time_answer_as_they_do_alone() {
     let lab = Lab::live();
-    let service = lab.service(TURN);
+    // Twenty-four calls wait for each other here: the last one's turn takes all of them.
+    let service = lab.service(TURN * 10);
     let answer = |method: &str, params: &Value| match call(&service, method, params.clone()) {
         Ok(_) => "ok".to_owned(),
         Err(e) => e.code,

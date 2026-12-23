@@ -155,6 +155,7 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         binding,
         effects: preview.effects,
         summary: preview.summary,
+        details: vec![format!("接管用的提交 {}", preview.commit)],
         state: Box::new(Plan(preview.plan)),
     })
 }
@@ -232,6 +233,11 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         binding,
         effects: preview.effects,
         summary: preview.summary,
+        details: preview
+            .restore_paths
+            .iter()
+            .map(|p| format!("恢复 {}", p.display()))
+            .collect(),
         state: Box::new(Batch { id: batch, keep }),
     })
 }

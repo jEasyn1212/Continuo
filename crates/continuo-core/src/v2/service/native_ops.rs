@@ -507,7 +507,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             EffectKind::LayoutChange,
             Some(target.home.display().to_string()),
             format!(
-                "target {} is new on this machine, or its root, agent or options changed",
+                "落点 {} 在这台电脑上是新的，或者换了目录、agent 或选项",
                 target.id
             ),
         );
@@ -560,20 +560,25 @@ struct WritePlan {
     reverts: Option<String>,
 }
 
-fn summary_lines(files: &[FileSummary]) -> Vec<String> {
-    files
+fn summary_lines(first: &str, files: &[FileSummary]) -> Vec<String> {
+    let mut lines: Vec<String> = files
         .iter()
-        .filter(|f| f.change != Change::Unchanged)
-        .map(|f| {
+        .filter_map(|f| {
             let verb = match f.change {
-                Change::Create => "create",
-                Change::Modify => "modify",
-                Change::Remove => "remove",
-                Change::Unchanged => "keep",
+                Change::Create => "新建",
+                Change::Modify => "修改",
+                Change::Remove => "删除",
+                Change::Unchanged => return None,
             };
-            format!("{verb} {}", f.path.display())
+            Some(format!("{verb} {}", f.path.display()))
         })
-        .collect()
+        .collect();
+    let first = match lines.len() {
+        0 => format!("{first}，不改任何文件"),
+        n => format!("{first}，共 {n} 个文件"),
+    };
+    lines.insert(0, first);
+    lines
 }
 
 pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
@@ -581,13 +586,18 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if text(params, "plan").is_some_and(|p| p != planned.preview.binding) {
         return Err(Code::PlanChanged.err("the plan changed since it was previewed; preview again"));
     }
-    let mut summary = summary_lines(&planned.preview.files);
+    let target = &planned.resolved.target.id;
+    let mut summary = summary_lines(
+        &format!("把知识库的内容写进落点 {target}"),
+        &planned.preview.files,
+    );
+    let mut details = Vec::new();
     let live = effective_ops::ledger(ctx.env)?;
     let prior = live.landings.get(&planned.resolved.target.id);
     for m in &planned.resolved.target.mcp {
         let old = prior.and_then(|p| p.target.mcp.iter().find(|old| old.id == m.id));
         if old != Some(m) {
-            crate::v2::secrets::grants::describe(&mut summary, old, Some(m));
+            crate::v2::secrets::grants::describe(&mut summary, &mut details, old, Some(m));
         }
     }
     // C4 tiers replace the batch-1 refusal: effects are confirmed on this machine (callers
@@ -608,6 +618,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         binding: planned.binding,
         effects: planned.preview.effects,
         summary,
+        details,
         state: Box::new(WritePlan {
             changes,
             files: planned.preview.files,
@@ -916,7 +927,8 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
             changes.digest()?,
         ),
         effects,
-        summary: summary_lines(&files),
+        summary: summary_lines("把 agent 的文件恢复成那次写入之前的样子", &files),
+        details: vec![format!("那次写入的编号 {id}")],
         state: Box::new(WritePlan {
             changes,
             files,

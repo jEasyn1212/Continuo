@@ -219,7 +219,10 @@ pub fn mcp_effects(id: &str, transport: &str, path: Option<String>, fields: &Val
         kind: EffectKind::McpConnection,
         path: path.clone(),
         entry: Some(id.to_string()),
-        detail: format!("configures {transport} MCP server `{id}`"),
+        detail: match transport {
+            "stdio" => format!("MCP 连接「{id}」，在本机启动程序"),
+            _ => format!("MCP 连接「{id}」，连到网上的服务"),
+        },
     });
     let handles = find_secret_handles(fields);
     if !handles.is_empty() {
@@ -228,10 +231,7 @@ pub fn mcp_effects(id: &str, transport: &str, path: Option<String>, fields: &Val
             kind: EffectKind::SecretDestination,
             path,
             entry: Some(id.to_string()),
-            detail: format!(
-                "binds secret handle(s) [{}] to MCP server `{id}`",
-                names.join(", ")
-            ),
+            detail: format!("把密钥 [{}] 交给 MCP 连接「{id}」", names.join(", ")),
         });
     }
     effects

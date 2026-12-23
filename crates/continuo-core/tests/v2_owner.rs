@@ -136,7 +136,7 @@ fn presence_never_asks_macos_and_owner_asks_once_per_confirmation() {
     assert_eq!(request.assurance, Assurance::Owner);
     let shown = take_shown();
     assert_eq!(shown.len(), 1);
-    assert!(shown[0].contains("local.apply"), "{shown:?}");
+    assert!(shown[0].contains("应用到本机"), "{shown:?}");
     assert!(shown[0].contains(&request.code()), "{shown:?}");
     assert!(shown[0].contains("adds a dynamic command"), "{shown:?}");
     // The pass counted once: the same binding confirmed again asks macOS again.
@@ -390,7 +390,7 @@ fn a_hostile_server_name_reaches_every_confirmation_surface_escaped() {
             carrier.contains("paper\\x1b[2J\\x1b[1;31m\\n确认 repo.init"),
             "the name is shown, escaped: {carrier}"
         );
-        assert!(carrier.ends_with("\\u{202e}") || carrier.contains("\\u{202e}`"));
+        assert!(carrier.ends_with("\\u{202e}") || carrier.contains("\\u{202e}」"));
     }
     // The macOS prompt counts the high-risk kinds; no line of it can pose as another.
     assert!(prompt.ends_with("；需要机主验证：MCP 连接"), "{prompt}");

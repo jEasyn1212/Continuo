@@ -404,8 +404,8 @@ fn batch_one_closed_loop_through_the_cli() {
     assert_eq!(created["ok"], true, "{created}");
     assert_eq!(code, 0);
     lab.owner.set("");
-    assert!(!lab.printed.borrow().contains("Confirm? [y/N]"));
-    assert!(lab.printed.borrow().contains(&format!("code {short}")));
+    assert!(!lab.printed.borrow().contains("[y/N]"));
+    assert!(lab.printed.borrow().contains(&format!("确认码 {short}")));
     let created = &created["data"];
     let repo_id = created["repo_id"].as_str().unwrap();
     assert!(uuid::Uuid::parse_str(repo_id).is_ok());
@@ -755,10 +755,10 @@ fn effects_need_local_confirmation_and_apply_once_confirmed() {
     assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
     lab.owner.set("pass");
     let (code, confirmed, terminal) = lab.on_tty(&["apply", "--plan", binding], "", true);
-    assert!(!terminal.contains("Confirm? [y/N]"), "{terminal}");
+    assert!(!terminal.contains("[y/N]"), "{terminal}");
     assert_eq!(confirmed["ok"], true, "{confirmed}");
     assert_eq!(code, 0);
-    assert!(terminal.contains("dynamic_command"), "{terminal}");
+    assert!(terminal.contains("会运行的命令"), "{terminal}");
     assert_eq!(confirmed["data"]["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     assert!(written.contains("Run !`make check` first."), "{written}");
@@ -823,7 +823,7 @@ fn secret_grant_and_held_through_the_binary() {
     let (code, refused) = lab.run_tty(&call, "y\n");
     assert_ne!(code, 0);
     assert_eq!(refused["error"]["code"], "invalid_format_v1", "{refused}");
-    assert!(!lab.printed.borrow().contains("needs your confirmation"));
+    assert!(!lab.printed.borrow().contains("需要你确认"));
     fs::write(
         lab.config().join("programs.toml"),
         "[programs.claude-code]\nnode = \"/usr/bin/env\"\n\n[variables.claude-code]\npaper = \"PAPER_TOKEN\"\n",
@@ -931,11 +931,8 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
         );
         assert_eq!(refused["error"]["details"]["assurance"], "owner");
         assert_eq!(refused["error"]["details"]["reason"], reason);
-        assert!(!terminal.contains("Confirm? [y/N]"), "{terminal}");
-        assert!(
-            terminal.contains("Touch ID or your login password"),
-            "{terminal}"
-        );
+        assert!(!terminal.contains("[y/N]"), "{terminal}");
+        assert!(terminal.contains("Touch ID 或登录密码"), "{terminal}");
         assert!(!lab.home.join(".config").exists());
         assert!(lab.remote_main().is_none());
     }
@@ -970,7 +967,7 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
     let (code, restored, terminal) = lab.on_tty(&reclaim, "y\n", true);
     assert_eq!(restored["ok"], true, "{restored}");
     assert_eq!(code, 0);
-    assert!(terminal.contains("Confirm? [y/N]"), "{terminal}");
+    assert!(terminal.contains("[y/N]"), "{terminal}");
     assert!(!terminal.contains("Touch ID"), "{terminal}");
     let now = fs::read_to_string(lab.claude_md()).unwrap();
     assert!(!now.contains("Edited by hand."), "{now}");

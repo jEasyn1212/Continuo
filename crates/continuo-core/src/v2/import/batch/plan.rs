@@ -162,21 +162,26 @@ impl Batch<'_> {
                     sets.insert(name.clone(), library.set(name)?.unwrap_or_default());
                 }
                 add_reference(sets.get_mut(name).ok_or_else(invalid)?, &row, id)?;
-                effects.extend(row.effects.clone());
+                // Whoever confirms the batch reads which entry each effect belongs to.
+                let mut own = row.effects.clone();
                 if !choice.secrets.is_empty() || choice.encrypt {
-                    effects.push(
+                    own.push(
                         EffectKind::SecretDestination,
                         None,
-                        "review secret storage and encryption",
+                        "密钥或加密内容按你选的方式保存",
                     );
                 }
                 if name == library.common() && row.column != Column::Common {
-                    effects.push(
+                    own.push(
                         EffectKind::VisibilityExpansion,
                         None,
-                        "placement in common set needs review",
+                        "放进公共组合，所有人格都会读到",
                     );
                 }
+                for effect in &mut own.0 {
+                    effect.entry.get_or_insert_with(|| id.clone());
+                }
+                effects.extend(own);
                 match content {
                     Content::Note(text) if choice.encrypt => {
                         private.insert(

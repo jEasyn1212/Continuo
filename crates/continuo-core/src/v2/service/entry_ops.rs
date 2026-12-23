@@ -453,6 +453,7 @@ struct Planned {
     files: Vec<FileView>,
     effects: Effects,
     summary: Vec<String>,
+    details: Vec<String>,
     binding: ConfirmationBinding,
     /// Sets and layouts that use the entry before the edit.
     sets: Vec<Value>,
@@ -638,7 +639,7 @@ fn written_effects(
                     kind: EffectKind::LayoutChange,
                     path: None,
                     entry: Some(id.to_owned()),
-                    detail: "adds or changes what a layout puts where".into(),
+                    detail: "改了哪些内容放到哪个 agent".into(),
                 });
             }
             effects
@@ -734,7 +735,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 kind: EffectKind::Deletion,
                 path: None,
                 entry: Some(id.to_owned()),
-                detail: format!("removes {} {id} from the library", kind_name(kind)),
+                detail: format!("知识库里不再有{}「{id}」", kind.label()),
             }]),
         };
         let reached = reached(
@@ -761,21 +762,24 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             })
             .collect();
         let mut summary = vec![match (action, &new_id) {
-            (Action::Write, _) => format!("write {} {id}", kind_name(kind)),
-            (_, Some(to)) => format!("rename {} {id} to {to}", kind_name(kind)),
-            (_, None) => format!("delete {} {id}", kind_name(kind)),
+            (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
+            (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
+            (_, Some(to)) => format!("把{}「{id}」改名为「{to}」", kind.label()),
+            (_, None) => format!("从知识库删除{}「{id}」", kind.label()),
         }];
+        let mut details = Vec::new();
         summary.extend(files.iter().map(|f| {
             let verb = match f.change {
-                Change::Create => "create",
-                Change::Remove => "remove",
-                _ => "modify",
+                Change::Create => "新建",
+                Change::Remove => "删除",
+                _ => "修改",
             };
             format!("{verb} {}", f.path)
         }));
         if kind == EntryKind::Mcp && action == Action::Write {
             grants::describe(
                 &mut summary,
+                &mut details,
                 connection(main.view, id)?.as_ref(),
                 connection(&view, id)?.as_ref(),
             );
@@ -785,15 +789,22 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         if action != Action::Write {
             let named = index.set_ids(kind, id);
             if !named.is_empty() {
-                summary.push(format!("used by sets {}", named.join(", ")));
+                summary.push(format!("这些组合在用它，会一起改：{}", named.join("、")));
             }
             if !layouts.is_empty() {
                 let layouts: Vec<&str> = layouts.iter().map(String::as_str).collect();
-                summary.push(format!("used by layouts {}", layouts.join(", ")));
+                summary.push(format!("这些布局用到它：{}", layouts.join("、")));
             }
         }
-        let touched = reached.iter().filter(|r| r.touched());
-        summary.extend(touched.map(|r| format!("reaches target {}", r.id)));
+        let touched: Vec<&str> = reached
+            .iter()
+            .filter(|r| r.touched())
+            .map(|r| r.id.as_str())
+            .collect();
+        summary.push(match touched.is_empty() {
+            true => "这台电脑上没有落点受影响".to_owned(),
+            false => format!("这台电脑上受影响的落点：{}", touched.join("、")),
+        });
         let after = match &new_id {
             Some(id) => Some(view.previous(kind, id)?),
             None => None,
@@ -858,6 +869,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             files,
             effects,
             summary,
+            details,
             binding,
             sets,
             layouts,
@@ -1131,6 +1143,7 @@ fn prepare(ctx: &Ctx, params: &Value, action: Action) -> Result<Prepared> {
         binding: p.binding.clone(),
         effects: p.effects.clone(),
         summary: p.summary.clone(),
+        details: p.details.clone(),
         state: Box::new(p),
     })
 }

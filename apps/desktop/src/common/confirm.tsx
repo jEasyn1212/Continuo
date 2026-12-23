@@ -276,7 +276,7 @@ function Code({ request }: { request: ConfirmationRequest }) {
   return <code className="confirm-code">{request.code}</code>;
 }
 
-/** Core's own request, as text: summary, effects and code. */
+/** Core's own request, as text: summary, effects, details and code. */
 function Request({ request }: { request: ConfirmationRequest }) {
   if (!request.binding) return null;
   return (
@@ -308,6 +308,15 @@ function Request({ request }: { request: ConfirmationRequest }) {
           </ul>
         </section>
       )}
+      <details className="confirm-details">
+        <summary>详情</summary>
+        <ul>
+          {request.details.map((line, index) => (
+            <li key={index}>{line}</li>
+          ))}
+          <li>绑定摘要 {request.binding}</li>
+        </ul>
+      </details>
       <p>
         确认码 <Code request={request} />
       </p>

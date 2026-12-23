@@ -68,6 +68,7 @@ pub(super) struct Planned {
     pub moved: Vec<Change>,
     pub effects: Effects,
     pub summary: Vec<String>,
+    pub details: Vec<String>,
     pub binding: ConfirmationBinding,
     pub plan: String,
     pub offline: Option<Summary>,
@@ -160,22 +161,16 @@ pub(crate) fn note_effects(id: &str, old: Option<&str>, new: Option<&str>) -> Ef
         })
     };
     if old.is_some() && new.is_none() {
-        push(EffectKind::Deletion, "removes a note");
+        push(EffectKind::Deletion, "移除一段文字");
     } else {
         let before = old.map(fx::note_tokens).unwrap_or_default();
         let after = new.map(fx::note_tokens).unwrap_or_default();
         let diff: Vec<&String> = before.symmetric_difference(&after).collect();
         if diff.iter().any(|t| t.starts_with('!')) {
-            push(
-                EffectKind::DynamicCommand,
-                "adds, changes or removes a dynamic command",
-            );
+            push(EffectKind::DynamicCommand, "新增、改动或去掉会运行的命令");
         }
         if diff.iter().any(|t| t.starts_with('@')) {
-            push(
-                EffectKind::ExternalReference,
-                "adds, changes or removes an import",
-            );
+            push(EffectKind::ExternalReference, "新增、改动或去掉引用的文件");
         }
     }
     effects
@@ -215,10 +210,10 @@ pub(crate) fn item_effects(
                     })
                 };
                 if o.root != n.root {
-                    push(EffectKind::ExternalReference, "the package root changed");
+                    push(EffectKind::ExternalReference, "技能换了来源目录");
                 }
                 if o.install != n.install {
-                    push(EffectKind::LayoutChange, "the install mode changed");
+                    push(EffectKind::LayoutChange, "安装方式变了");
                 }
             }
             effects.extend(fx::skill_effects(
@@ -366,7 +361,7 @@ impl Engine<'_> {
                     kind: EffectKind::ExecutableContent,
                     path: None,
                     entry: Some(key.id.clone()),
-                    detail: "the approved skill copy this connection runs changed".into(),
+                    detail: "这个连接要运行的技能副本变了".into(),
                 });
             }
         }
@@ -991,7 +986,7 @@ impl Engine<'_> {
                             kind: EffectKind::ExecutableContent,
                             path: None,
                             entry: Some(k.id.clone()),
-                            detail: "code this connection loads from the library changed".into(),
+                            detail: "这个连接从知识库加载的代码变了".into(),
                         });
                         if let Some(Item::Mcp(m)) = d.map(|v| &v.item) {
                             if !fx::secret_ids(&m.fields).is_empty() {
@@ -999,13 +994,13 @@ impl Engine<'_> {
                                     kind: EffectKind::SecretDestination,
                                     path: None,
                                     entry: Some(k.id.clone()),
-                                    detail: "a credential would reach code that changed".into(),
+                                    detail: "密钥会交给变过的代码".into(),
                                 });
                             }
                         }
                     }
                     if unbound.contains(k) {
-                        ce.push(EffectKind::Unknown, None, "a ${skill_dir:} names no skill");
+                        ce.push(EffectKind::Unknown, None, "${skill_dir:} 写的技能不存在");
                     }
                     for e in &ce.0 {
                         tiers.add(k, Reason::Effect { kind: e.kind });
@@ -1090,8 +1085,7 @@ impl Engine<'_> {
                                 kind: EffectKind::ExecutableContent,
                                 path: None,
                                 entry: Some(k.id.clone()),
-                                detail: "code this connection loads from the library changed"
-                                    .into(),
+                                detail: "这个连接从知识库加载的代码变了".into(),
                             });
                             if let Some(t) = &mut target {
                                 t.commit = c.clone();
@@ -1110,7 +1104,8 @@ impl Engine<'_> {
                                     kind: EffectKind::SecretDestination,
                                     path: None,
                                     entry: Some(k.id.clone()),
-                                    detail: "a credential this connection uses is not granted on this machine (待配置)".into(),
+                                    detail: "用到的密钥还没在这台电脑上放行，放行前连接先不写入"
+                                        .into(),
                                 });
                             }
                         }
@@ -1531,26 +1526,30 @@ impl Engine<'_> {
         let binding =
             ConfirmationBinding::new(method, scope, before, target_version, operations.clone());
         let plan = digest_json(&(&commit, rendered.native.digest()?, &w, &versions))?;
-        let mut summary = Vec::new();
+        let (mut summary, mut details) = (Vec::new(), Vec::new());
+        if undo_of.is_some() {
+            summary.push("撤回一次写入，回到写入前的版本".to_owned());
+        }
         if let Some(changes) = &inverse {
             effects.push(
                 EffectKind::RepositoryRevert,
                 None,
-                "还原仓库会创建新提交，下次同步会发布",
+                "知识库里会多一个还原的提交，下次同步推送出去",
             );
-            summary.push(format!(
-                "在 {} 上还原以下源文件，其余改动保留",
+            summary.push("知识库里的这些文件也一起还原，其余改动保留：".to_owned());
+            summary.extend(changes.paths().map(str::to_owned));
+            details.push(format!(
+                "从这个提交还原 {}",
                 changes.parent.as_deref().unwrap_or_default()
             ));
-            summary.extend(changes.paths().map(str::to_owned));
         }
         for c in &moved {
             let state = match (&c.from, &c.to) {
-                (None, Some(_)) => "install",
-                (Some(_), None) => "remove",
-                _ => "update",
+                (None, Some(_)) => "新装",
+                (Some(_), None) => "移除",
+                _ => "更新",
             };
-            summary.push(format!("{state} {}", c.key));
+            summary.push(format!("{state}{}", c.key.words()));
             fn mcp(item: Option<&Item>) -> Option<&crate::v2::contract::ResolvedMcp> {
                 match item {
                     Some(Item::Mcp(m)) => Some(m),
@@ -1559,6 +1558,7 @@ impl Engine<'_> {
             }
             crate::v2::secrets::grants::describe(
                 &mut summary,
+                &mut details,
                 mcp(c.from.as_ref()),
                 mcp(c.to.as_ref()),
             );
@@ -1570,7 +1570,7 @@ impl Engine<'_> {
             .unwrap_or_default()
         {
             if record_id.is_some() {
-                summary.push(format!("writes {}", path.display()));
+                summary.push(format!("写入 {}", path.display()));
             }
         }
         let _ = sha256_hex;
@@ -1585,6 +1585,7 @@ impl Engine<'_> {
             moved,
             effects,
             summary,
+            details,
             binding,
             plan,
             offline,

@@ -136,7 +136,7 @@ fn review(request: &ImportRequest) -> Result<(ImportPreview, RepoChangeset)> {
                 kind: EffectKind::ExecutableBit,
                 path: Some(item.source.path.display().to_string()),
                 entry: Some(item.id.clone()),
-                detail: "the source file is executable".into(),
+                detail: "源文件带可执行标记".into(),
             });
         }
         sources.push(item.source.clone());

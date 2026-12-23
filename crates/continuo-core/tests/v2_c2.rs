@@ -1009,14 +1009,14 @@ fn review_sync_before_pairing_or_recovery_does_not_stick() {
         json!({"generation":2}),
     )
     .unwrap();
-    assert!(seen.text().contains("新增 second"));
+    assert!(seen.text().contains("新增设备「second」"));
     b.pull().unwrap();
     let c = Device::new("third", Some(&a.remote), a.input.clone());
     c.pull().unwrap();
     let seen = Record::default();
     c.as_caller(&seen.caller(), "recovery.create", json!({}))
         .unwrap();
-    assert!(seen.text().contains("4 个收件人"));
+    assert!(seen.text().contains("共 4 方"));
     assert!(seen.text().contains("另一台可信设备"));
     assert!(c.text(LIST).contains("third"));
 }
@@ -1070,7 +1070,7 @@ fn review_offline_third_device_never_encrypts_to_revoked_device() {
         json!({"generation":g}),
     )
     .unwrap();
-    assert!(seen.text().contains("移除 second"));
+    assert!(seen.text().contains("移除设备「second」"));
     c.pull().unwrap();
     c.run("secret.publish", json!({})).unwrap();
     let bkey: Identity = fs::read_to_string(b.key()).unwrap().parse().unwrap();
@@ -1298,7 +1298,7 @@ fn review_first_encrypt_removes_untracked_plaintext_from_active_tree() {
             json!({"kind":"note","id":"fresh"}),
         )
         .unwrap();
-    assert!(seen.text().contains("删除本机明文 notes/fresh.md"));
+    assert!(seen.text().contains("删除本机的明文 notes/fresh.md"));
     assert!(result["notice"].as_str().unwrap().contains("删除"));
     assert!(!path.exists());
     assert!(!git(
@@ -1432,7 +1432,9 @@ fn confirmation_highlights_changed_device_and_recovery_keys_before_approval() {
     impl LocalConfirmer for Decline {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
             // Records what it was shown without approving (no verification is scripted).
-            self.0 .0.lock().unwrap().extend(r.summary.clone());
+            let mut shown = self.0 .0.lock().unwrap();
+            shown.extend(r.summary.clone());
+            shown.extend(r.details.clone());
             Decision::Decline
         }
     }
@@ -1441,8 +1443,15 @@ fn confirmation_highlights_changed_device_and_recovery_keys_before_approval() {
     assert!(b
         .as_caller(&caller, "device.confirm_recipient", json!({"generation":3}))
         .is_err());
-    assert!(seen.text().contains("换钥 first"));
-    assert!(seen.text().contains("恢复公钥变更"));
+    let text = seen.text();
+    assert!(text.contains("设备「first」换了钥匙"), "{text}");
+    assert!(text.contains("恢复口令换过了"), "{text}");
+    // Both keys can be compared, before and after.
+    for line in ["first 的公钥指纹 ", "恢复公钥指纹 "] {
+        let line = text.lines().find(|l| l.starts_with(line)).unwrap();
+        let (before, after) = line.split_once(" → ").unwrap();
+        assert!(!before.ends_with(after), "{line}");
+    }
     assert_eq!(b.run("device.list", json!({})).unwrap()["paused"], true);
 }
 

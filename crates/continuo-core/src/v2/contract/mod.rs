@@ -30,7 +30,9 @@ pub use caller::{
 };
 pub use cancel::Cancel;
 pub use catalog::{catalog, operation, Access, Confirm, Operation};
-pub use confirm::{authorize, Confirmation, ConfirmationBinding, ConfirmationRequest};
+pub use confirm::{
+    authorize, authorize_with, Confirmation, ConfirmationBinding, ConfirmationRequest,
+};
 pub use display::display_safe;
 pub use effects::{Assurance, Effect, EffectKind, Effects, Tier};
 pub use error::{not_implemented, Code};

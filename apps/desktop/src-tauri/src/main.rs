@@ -20,7 +20,7 @@ use continuo_core::{
     },
     Error, Result,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -64,33 +64,28 @@ impl LocalConfirmer for Native {
     }
 }
 
-/// Title and text of the native dialog, from core's request only.
-fn dialog_text(request: &ConfirmationRequest) -> (String, String) {
-    let title = format!("确认 {}？", request.method);
-    let mut text = String::new();
-    for line in &request.summary {
-        text.push_str(line);
-        text.push('\n');
-    }
-    for effect in &request.effects.0 {
-        let kind = serde_json::to_value(effect.kind).unwrap_or_default();
-        text.push_str(&format!(
-            "· {}：{}\n",
-            kind.as_str().unwrap_or("?"),
-            effect.detail
-        ));
-    }
-    text.push_str(&format!(
-        "\n确认码 {}（绑定摘要 {}）",
-        request.code(),
-        request.binding
-    ));
+/// What the native dialog shows, from core's request only.
+struct DialogText {
+    title: String,
+    text: String,
+    /// In a scrolling box below the text: digests and whatever else somebody may compare.
+    details: String,
+}
+
+fn dialog_text(request: &ConfirmationRequest) -> DialogText {
+    let shown = request.text();
+    let mut text = shown.body.join("\n");
+    text.push_str(&format!("\n\n确认码 {}", request.code()));
     if request.assurance == Assurance::Owner {
         text.push_str(
-            "\n\n点「确认」后 macOS 会要求 Touch ID 或登录密码；系统框里应显示同一个确认码，否则请取消。",
+            "\n点「确认」后 macOS 会要求 Touch ID 或登录密码；系统框里应显示同一个确认码，否则请取消。",
         );
     }
-    (title, text)
+    DialogText {
+        title: format!("确认「{}」？", request.title),
+        text,
+        details: format!("详情\n{}", shown.details.join("\n")),
+    }
 }
 
 /// `NSAlert` on the main thread; the calling worker waits for the answer.
@@ -100,27 +95,41 @@ struct Alert(tauri::AppHandle);
 #[cfg(target_os = "macos")]
 impl Dialog for Alert {
     fn ask(&self, request: &ConfirmationRequest) -> bool {
-        let (title, text) = dialog_text(request);
+        let shown = dialog_text(request);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let shown = self.0.run_on_main_thread(move || {
-            let _ = tx.send(alert(&title, &text));
+            let _ = tx.send(alert(&shown));
         });
         shown.is_ok() && rx.recv().unwrap_or(false)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn alert(title: &str, text: &str) -> bool {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSAlertStyle};
-    use objc2_foundation::NSString;
+fn alert(shown: &DialogText) -> bool {
+    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSBorderType, NSFont, NSScrollView,
+        NSTextView,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(text));
+    alert.setMessageText(&NSString::from_str(&shown.title));
+    alert.setInformativeText(&NSString::from_str(&shown.text));
+    // Read-only text the person can scroll through and copy from, however long it is.
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(420.0, 110.0));
+    let details = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+    details.setEditable(false);
+    details.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    details.setString(&NSString::from_str(&shown.details));
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+    scroll.setBorderType(NSBorderType::BezelBorder);
+    scroll.setHasVerticalScroller(true);
+    scroll.setDocumentView(Some(&details));
+    alert.setAccessoryView(Some(&scroll));
     // "取消" comes first, so Return cancels; confirming takes a click on "确认".
     alert.addButtonWithTitle(&NSString::from_str("取消"));
     alert.addButtonWithTitle(&NSString::from_str("确认"));
@@ -163,14 +172,7 @@ fn present(env: ServiceEnv, method: &str, params: Value) -> Value {
             "needs_local_confirmation",
             "confirm this change in the Continuo App",
         )
-        .details(json!({
-            "method": request.method,
-            "binding": request.binding,
-            "summary": request.summary,
-            "effects": request.effects,
-            "assurance": request.assurance,
-            "code": request.code(),
-        })))),
+        .details(request.fields()))),
         (result, _) => envelope(result),
     }
 }
@@ -255,6 +257,7 @@ mod tests {
     //! scripted dialog and the core test double for the macOS verification.
     use super::*;
     use continuo_core::v2::contract::owner::testing::{script, take_shown, Outcome};
+    use serde_json::json;
     use std::{path::Path, process::Command, sync::atomic::AtomicUsize, sync::atomic::Ordering};
 
     /// The person's answer in the native dialog, and how often it was shown.
@@ -263,7 +266,7 @@ mod tests {
     impl Dialog for Scripted {
         fn ask(&self, request: &ConfirmationRequest) -> bool {
             self.1.fetch_add(1, Ordering::SeqCst);
-            self.2.lock().unwrap().push(dialog_text(request).1);
+            self.2.lock().unwrap().push(dialog_text(request).text);
             self.0
         }
     }
@@ -449,9 +452,13 @@ mod tests {
         let _ = authorize(Confirm::Always, &caller, &binding, &effects, &summary);
         let request = seen.0.lock().unwrap().pop().unwrap();
         assert_eq!(request.assurance, Assurance::Owner);
-        let (title, text) = dialog_text(&request);
+        let DialogText {
+            title,
+            text,
+            details,
+        } = dialog_text(&request);
         let reason = owner::reason(&request);
-        for shown in [&title, &text, &reason] {
+        for shown in [&title, &text, &details, &reason] {
             for line in shown.split('\n') {
                 assert!(!line.chars().any(is_unsafe), "{line:?}");
                 assert!(!line.starts_with("确认 repo.init"), "{line:?}");

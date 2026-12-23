@@ -343,7 +343,7 @@ sequenceDiagram
 - `local.plan` 返回的 `binding` 用 `method = "local.apply"` 计算，`local.apply` 的 `prepare` 用同样的输入重算，两边才对得上；
 - `before` 取计划所依据的本机现状（`Changeset` 里每个 `(path, node_sha256(before))` 加当前所有权的 `digest_json`；数据仓操作取 `parent`），`target_version` 取 `ResolvedTarget::digest()?` 或提交号，`operations` 取 `Changeset::digest()?` / `RepoChangeset::digest()?`，`scope` 取落点 ID 或仓内路径；
 - `Always` 操作的 App 流程：先调对应的只读预览（`local.plan`、`local.takeover_preview`……）拿到 `binding`、摘要和效果，本机点击后用 `ApprovedBinding::new(binding)` 调执行操作；
-- `IfHighRisk` 操作被拦时，`needs_local_confirmation` 的 `details` 带 `binding`、脱敏后的 `summary` 和 `effects`。
+- `IfHighRisk` 操作被拦时，`needs_local_confirmation` 的 `details` 带 `binding`、脱敏后的 `summary` 和 `effects`，全部字段见 §12.18。
 
 **错误码**（`contract::Code`，字符串稳定）：
 
@@ -643,7 +643,7 @@ sequenceDiagram
 
 - **契约仍可能要改**（例如 `ResolvedMcp` 字段、结构化键的 Set/Remove），按规矩走集成人。
 - **未持锁的外部写入者**：写入器在锁内复核 `before` 到 rename 之间，没拿锁的外部程序（agent 自己、编辑器）仍可能插进来写，只能事后由回读和漂移检测发现（A3）。
-- **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.15）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
+- **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.17）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
 - **非 Unix 平台**：直接阻断（A3、`ScopedView`）。
 - **软链配置**：`CLAUDE.md` 是软链（my-hub、my-core 常见布置）时导入跳过、物化 `blocked`；`~/.config/continuo` 被 dotfiles 链出去时 `PathGuard` 拒绝。认链接和接管归 C5。
 - **凭据规则既会漏也会误伤**：`redact` 和 A5 的扫描都按形状匹配，示例令牌、文档里的样例串会被拦；没覆盖到的格式会漏。用户手工 `git push` 不受这些保护。
@@ -1126,13 +1126,13 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **验证在核心里做**（`V/contract/owner.rs`）：
   - `authorize` 在界面的确认者批准之后，`assurance == Owner` 时调 `owner::verify`。界面看不到这一步，也就跳不过它。
   - 用 LocalAuthentication 的 `deviceOwnerAuthentication` 策略：有 Touch ID 用指纹，没有就要登录密码。
-  - 每次新建 `LAContext`，不设复用窗口。系统框文字是「确认 <操作>（确认码 XXXX-XXXX）：<摘要第一行>」，§12.12 起后面再接高风险效果的种类计数。120 秒没人答就 `invalidate`，按取消处理。
+  - 每次新建 `LAContext`，不设复用窗口。系统框文字是「确认「<操作的中文名>」（确认码 XXXX-XXXX）：<摘要第一行>」，§12.12 起后面再接高风险效果的种类计数。120 秒没人答就 `invalidate`，按取消处理。
   - 一次验证只确认一次调用：`authorize` 每次都为它正在判定的这个请求（这个绑定摘要）重新验证，结果只是这个绑定的 `Confirmation`；`Confirmation` 不能复制，由 `Service::call` 交给这一次的 `commit` 消耗。没有留下可以给改过的计划或第二次调用再用的东西，计划在加锁重新准备时变了就是 `confirmation_stale`。（b67916f 里的 `Proof::issue/redeem` 随机数在同一个函数里自发自收，没有安全作用，§12.12 已删。）
   - 失败、取消、超时、不可用（非 macOS、没设登录密码、没有图形会话）都返回 `confirmation_declined`，详情是 `{assurance: "owner", reason: failed|cancelled|unavailable, code, why}`。
-- **CLI**（`C/v2/terminal.rs`）：高风险时打印摘要、效果和确认码，说明接下来 macOS 会要 Touch ID 或登录密码，不再问 y。低风险照旧问 `Confirm? [y/N]`，也显示确认码。
+- **CLI**（`C/v2/terminal.rs`）：高风险时打印详情、摘要、效果和确认码，说明接下来 macOS 会要 Touch ID 或登录密码，不再问 y。低风险问 `确认吗？[y/N]`，也显示确认码。文字的样子见 §12.18。
 - **App**（`apps/desktop/src-tauri/src/main.rs`）：
   - `api_confirm` 不再凭 webview 传来的 binding 直接确认，webview 只能发起请求。它传的 binding 只用来判断看过的预览还是不是最新：不同就返回 `confirmation_stale`，不弹框。
-  - 核心要确认时，Rust 在主线程弹 `NSAlert`，内容是核心自己算出的摘要、效果、确认码和绑定摘要。第一个按钮是「取消」，回车就取消；要点「确认」才算。高风险接着走 macOS 验证。
+  - 核心要确认时，Rust 在主线程弹 `NSAlert`，内容是核心自己算出的摘要、效果和确认码；绑定摘要等长串在框里可以滚动的「详情」栏（§12.18）。第一个按钮是「取消」，回车就取消；要点「确认」才算。高风险接着走 macOS 验证。
   - 非 macOS 的 App 没有原生对话框，一律不确认。
 - **自动化不会被卡住**：MCP、Web、后台、批处理调用者没有确认者，永远只拿到 `needs_local_confirmation`，不会触发任何系统框。
 - **没有后门**：
@@ -1166,9 +1166,9 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 表里每行是一个操作（同一操作多种情况分行），列出这次调用依次问到的每道确认和它的档位：`repo.init`（带远端）、`repo.join` 两道（Owner、Presence）、`device.setup`、`recovery.create`、`device.request`、`device.approve`、`device.confirm_recipient`、`device.revoke`、`secret.set`、`secret.publish`、`secret.forget`、`secret.grant`、`library.encrypt`、`import.batch_commit`（MCP）、`local.takeover`、`local.takeover_revert`（带不带 `keep` 都是 Owner）、`local.apply`（含脚本和 MCP 是 Owner，纯文字不问）、`local.rollback`（写回脚本是 Owner，只删除是 Presence，纯文字不问）、`sync.decide` 接受脚本（Owner）、暂缓和撤回（Presence）、`local.reclaim` 还原 MCP（Owner）、还原文字和 `unmanage`（Presence）、`layout.select`（Presence）。和复核报告实测的档位一致。
   - `grades::check` 包住测试里一次真实的 `Service::call`，核对确认的顺序和档位，并核对 macOS 系统框恰好每道 Owner 一次、写着那个操作。所在用例：`v2_sync_wiring`、`v2_c2`、`v2_c4_wiring`（新增 `resolving_a_hand_edited_connection_is_graded_by_what_it_does`；撤回用例先暂缓再撤回）、`v2_d1`。`v2_owner_guard::every_grade_row_is_checked_by_a_real_call` 要求表里每行都有调用。
   - 替身去掉了全局的 `set_default`。测试的确认者批准时调 `owner::testing::approve`（或用 `OwnerPresent` 包一层），只给这一个 Owner 请求排一次「通过」；Presence 请求什么都不排。档位低了，调用会因替身「不可用」失败；档位高了，表会多出一次系统框。`v2_owner_guard` 检查替身里没有 `set_default`、原子量这类全局开关。派生的 CLI 测试进程仍只读 `CONTINUO_TEST_OWNER_AUTH`。
-- **F4**：`derive_effects` 在放宽权限时，如果原文件只有属主能读（组和他人位全为 0，如 0600），除 `visibility_expansion` 外再报一条 `secret_destination`（Owner）：agent 的令牌和认证就放在这种文件里。其余放宽（如 0640 → 0644）仍只是 `visibility_expansion`（Presence）。用例 `v2_contract::host_derives_effects_from_the_final_diff`。
+- **F4**：`derive_effects` 在放宽权限时，如果原文件只有属主能读（组和他人位全为 0，如 0600），除 `visibility_expansion` 外再报一条 `secret_destination`（Owner）：agent 的令牌和认证就放在这种文件里。其余放宽只是 `visibility_expansion`（Presence）；§12.18 起，让其他人（others）能读或能写的放宽也算 `secret_destination`。用例 `v2_contract::host_derives_effects_from_the_final_diff`。
 - **F6**：`system.version` 多一个 `owner_auth`：带替身的构建是 `test-double`，普通构建在 macOS 上是 `macos`，其他系统是 `unavailable`（`owner::mode()`）。CLI 第一次确认前，带替身的构建在 stderr 打一行 `continuo: warning: test build; ...`。`v2_contract` 检查测试构建报 `test-double`；`v2_smoke` 检查 stderr 警告只打一次、`call system.version` 报 `test-double`；`web/server.test.mjs` 要求网页服务用的二进制（`cargo build -p continuo-cli`）不是 `test-double`。
-- **F7 第一点**：系统框文字在摘要第一行后面接高风险效果的种类计数，按种类固定顺序，一个就只写名字，例如「确认 local.takeover（确认码 3F9A-1C2E）：三家整批接管…；需要机主验证：可执行内容 5、MCP 连接 4、接管」。名字来自新的 `EffectKind::label()`。
+- **F7 第一点**：系统框文字在摘要第一行后面接高风险效果的种类计数，按种类固定顺序，一个就只写名字，例如「确认「接管」（确认码 3F9A-1C2E）：三家整批接管…；需要机主验证：可执行内容 5、MCP 连接 4、接管」。名字来自新的 `EffectKind::label()`。
 - **和说明的差异**：F4 没有新增效果种类，复用 `secret_destination`（「谁能读到凭据」本来就归它），线上格式不变。表里的 `secret.*` 覆盖 `set`、`publish`、`forget`、`grant`；`device.*` 覆盖 `setup`、`request`、`approve`、`confirm_recipient`、`revoke`。
 
 ### 12.13 D2a：三页外壳和公共层（D2b–D2e 只看这一节就能开工）
@@ -1259,8 +1259,8 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 - App 的安全输入框（`LocalInput`）仍是待办。`secret.set`、`recovery.create` 等要输入密钥或口令的操作，在 App 里会得到 `elsewhere`，引导到终端。
 - `library.*` 读写和 `adapter.list` 已经接上，用法见 §12.14。公共层 `useAgents()` 还是把 ID 拼成名字（`claude-code` → Claude Code），没有改用 `adapter.list` 的名字。
-- 确认摘要、效果说明是核心原文，现在多为英文。界面不翻译，免得和原生对话框里的不一致。
-- `repo.join` 第二道确认现在和第一道一样带 `code` 和 `assurance`（§12.14）。界面取绑定摘要前 8 位的写法只是兜底，算出来是同一个码。
+- 确认摘要、效果说明是核心给的中文原文，界面照原样显示，不改写，免得和原生对话框里的不一致。
+- `repo.join` 第二道确认现在和第一道一样带 `code` 和 `assurance`（§12.14）。界面直接用 `code`，不再自己算。
 - 没有浏览目录的操作，所以旧的目录选择器删了。选目录要等服务提供，或让人输入路径。
 - 直接关掉 App 窗口时，草稿提示（`beforeunload`）不一定出现，没有在真实 App 里验证过；要可靠拦住得改 `src-tauri/`。
 
@@ -1553,7 +1553,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 **用例**：`v2_c4_wiring` 的 `local_ops`（服务层）、`v2_sync_wiring::a_round_is_previewed_without_writing_the_copy_its_undo_needs`（两台设备的轮次）、`v2_c5` 的 `c5_revert`（故障、进程被杀、重试）、`v2::diff` 单测、`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。
 
-### 12.15 技能目录和软链互换
+### 12.17 技能目录和软链互换
 
 技能先用软链装好，后来要换成副本（布局改了 `install`，或整文件加密后必须是权限 700 的副本），或者反过来，都是一次普通的写入。以前这里一律阻断，`sync.decide` 会一直报「a symlink and a copy cannot share the same install path」。`local.apply`、`sync.run`、`sync.decide`、`sync.undo_apply`、`local.rollback` 现在都能用，没有新参数。
 
@@ -1575,3 +1575,45 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 **给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
 
 **用例**：`v2_writer` 的 `writer_swap`（两个方向，在每个写入步骤真实退出进程再恢复，恢复过程也逐步中断）、`v2_c4` 的 `c4_swap`（轮次、决定、撤销、中断）、`v2_c4_wiring` 的 `local_ops::an_apply_swaps_a_linked_skill_and_a_copy_both_ways`。
+
+### 12.18 确认内容：中文正文和「详情」
+
+确认的绑定（方法、范围、旧内容摘要、目标版本、操作摘要）和档位都没有变，变的只是给人看的文字。核心一次算出全部文字，终端、App 原生对话框、网页弹窗只负责显示，不再各写一套。
+
+**`needs_local_confirmation` 的 `details`**（`ConfirmationRequest::fields()`，每个操作、每道确认都一样，包括 `repo.join` 第二道）
+
+```json
+{
+  "method": "library.write",
+  "title": "保存条目",
+  "binding": "3f9a1c2e…",
+  "code": "3F9A-1C2E",
+  "assurance": "owner",
+  "summary": ["保存 MCP 连接「press」", "受影响的落点：claude-code"],
+  "details": ["…长校验码、提交号、完整设置、被截短的长行…"],
+  "effects": [{"kind": "mcp_connection", "entry": "press", "path": "~/.claude.json", "detail": "新增 MCP 连接「press」"}]
+}
+```
+
+| 字段 | 内容 |
+|---|---|
+| `title` | 操作的中文名，来自 `contract::catalog::title`，和 `apps/desktop/src/operations.ts` 用词一致（单测核对） |
+| `summary` | 要做什么、影响谁、来自哪里。不放长校验码；主目录下的路径写成 `~/…` |
+| `details` | 需要核对时才看的：摘要、提交号、指纹、收件人公钥、连接改动前后的完整设置，和正文里被截短的行的全文。路径写全 |
+| `effects` | 和以前一样按真实效果列出，`detail` 改成中文 |
+
+- **正文的样子**（`ConfirmationRequest::text()`）：先是 `summary`，空一行，再是「影响：」，每个效果一行 `· 种类：说明（条目，路径）`；说明里已经写过的条目和路径不重复。绑定摘要在详情的最后一行。
+- **三个出口**：
+  - 终端先打「详情」，再打正文、确认码和问题，问题总在最后。机主档不问 `y`。
+  - App 的 `NSAlert` 正文是 `summary` 和「影响」，「详情」在下面一个可以滚动、可以选中复制的只读框里。
+  - 网页弹窗把「详情」折叠起来，点开能看全。
+  - 系统验证框：`确认「<title>」（确认码 …）：<summary 第一行>；需要机主验证：<高风险种类计数>`。
+- **不丢关键信息**：
+  - 超过 400 个字符的行在正文里截短，末尾写「（太长，全文见详情）」，全文（最多 16 KiB）在详情里。
+  - 连接变了（保存、同步决定、接管）时，每一项设置逐条写「原来 → 现在」；命令、地址和带密钥的设置就算没变也写出来，因为密钥会交给新的命令或地址。改动前后的完整设置在详情里。
+  - 放行密钥（`secret.grant`）时，写明去向（程序、参数、工作目录或地址）、放在哪里，和这个连接其余的每一项设置；完整设置在详情里。
+  - 接受远端改动、接管、退回、导入，都按条目和落点说清会改哪些东西。
+- **看不见的字符**（审查 N1）：`display_safe` 现在转义全部 `Cf`、`Zl`、`Zp` 类字符，加上不显示的变体选择符、盲文空格、对象替换符、韩文和高棉文填充符等。看得见的空格（不换行空格、全角空格）保留。
+- **权限放宽**（审查 N2）：放宽之后其他人（others）能读或能写，也报 `secret_destination`，要机主验证；只放宽给组、而且原来就不是只有属主能读的，仍是 `visibility_expansion`。
+
+写新操作时：`Prepared` 有 `summary` 和 `details` 两个字段，人要看懂的放 `summary`，只为核对的放 `details`；计划里影响结果的内容照旧要进绑定，不要只写在文字里。

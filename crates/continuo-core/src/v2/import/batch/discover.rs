@@ -187,7 +187,7 @@ impl Batch<'_> {
                     .push(digest_json(&(&item.source, &stat))?);
                 if stat.is_some_and(|s| s.kind == NodeKind::File && s.executable) {
                     item.effects
-                        .push(EffectKind::ExecutableBit, None, "executable import source");
+                        .push(EffectKind::ExecutableBit, None, "源文件带可执行标记");
                 }
                 let managed = self
                     .ownership
@@ -287,14 +287,10 @@ impl Inventory {
             return Ok(());
         }
         if text.contains("!\u{60}") {
-            effects.push(EffectKind::DynamicCommand, None, "dynamic command in note");
+            effects.push(EffectKind::DynamicCommand, None, "文字里有会运行的命令");
         }
         if text.lines().any(|l| l.trim_start().starts_with('@')) {
-            effects.push(
-                EffectKind::ExternalReference,
-                None,
-                "external reference in note",
-            );
+            effects.push(EffectKind::ExternalReference, None, "文字里引用了外部文件");
         }
         let real = loc
             .source
@@ -431,7 +427,7 @@ impl Inventory {
             imported.origin = Origin::Reference;
             let mut risk = effects.clone();
             if view.stat(&real)?.is_some_and(|s| s.executable) {
-                risk.push(EffectKind::ExecutableBit, None, "executable note source")
+                risk.push(EffectKind::ExecutableBit, None, "源文件带可执行标记")
             }
             self.evidence.push(digest_json(&(
                 &path,
@@ -505,7 +501,7 @@ impl Inventory {
             }
             loc.source.link = Some(target.clone());
             if view.stat(&target)?.is_some_and(|s| s.executable) {
-                effects.push(EffectKind::ExecutableBit, None, "executable reference");
+                effects.push(EffectKind::ExecutableBit, None, "引用的文件带可执行标记");
             }
             let text = String::from_utf8(bytes).map_err(|_| blocked())?;
             let id = if target == file {
@@ -670,15 +666,15 @@ fn package(view: &HostView, root: &Path, effects: &mut Effects) -> Result<encryp
                 NodeKind::File => {
                     let content = view.read(&path)?.ok_or_else(stale)?;
                     if stat.executable {
-                        effects.push(EffectKind::ExecutableBit, None, "executable skill file")
+                        effects.push(
+                            EffectKind::ExecutableBit,
+                            None,
+                            "技能里有带可执行标记的文件",
+                        )
                     }
                     if stat.executable || rel.starts_with("scripts/") || content.starts_with(b"#!")
                     {
-                        effects.push(
-                            EffectKind::ExecutableContent,
-                            None,
-                            "skill contains executable content",
-                        );
+                        effects.push(EffectKind::ExecutableContent, None, "技能里有脚本或程序");
                     }
                     result.insert(
                         rel.into(),

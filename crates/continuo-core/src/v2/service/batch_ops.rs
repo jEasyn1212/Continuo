@@ -13,7 +13,7 @@ use crate::{
     v2::{
         adapter::{self, host::AdapterHost},
         contract::{digest_json, Code, Confirmation, RepoBlob, RepoFileChange, TxLock},
-        import::batch::{Batch, Preview, Selection, Source},
+        import::batch::{Batch, Destination, Preview, Selection, Source},
         layout::single::{self, ImportedRoot},
         secrets::publish::Vault,
         writer::Writer,
@@ -199,54 +199,66 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         .remote()?
         .ok_or_else(|| Code::Blocked.err("approve a remote before publishing a batch"))?;
     let mut summary = vec![format!(
-        "向已批准的远端 {remote} 发布 {} 项，原生文件不变",
+        "导入 {} 项到知识库，并推送到私有仓 {remote}；agent 自己的文件不变",
         p.choices.len()
     )];
+    let mut details = Vec::new();
     for row in p.items.iter().filter(|r| p.choices.contains_key(&r.key)) {
         let choice = &p.choices[&row.key];
-        let mode = if choice.encrypt {
-            "整项加密"
-        } else {
-            "保留普通内容"
+        let kind = row.kind.label();
+        let stored = match choice.encrypt {
+            true => "，整份加密",
+            false => "",
         };
+        let name = match row.id == choice.id {
+            true => format!("{kind}「{}」", row.id),
+            false => format!("{kind}「{}」，存成「{}」", row.id, choice.id),
+        };
+        let sources: Vec<String> = row
+            .sources
+            .iter()
+            .map(|s| format!("{} 的 {}", s.agent, s.source.path.display()))
+            .collect();
         summary.push(format!(
-            "{} → {} / {}，{mode}，摘要 {}",
-            row.id, choice.set, choice.id, row.sha256
+            "{name}，放进组合「{}」{stored}；来自 {}",
+            choice.set,
+            sources.join("、")
         ));
-        for source in &row.sources {
-            summary.push(format!(
-                "{}，来源 {}",
-                source.agent,
-                source.source.path.display()
-            ));
-        }
         for field in &row.secrets {
+            let kept = match choice.secrets[&field.key] {
+                Destination::Encrypted => "加密后存进知识库",
+                Destination::LocalOnly => "只存在这台电脑上",
+                Destination::Discard => "不导入，以后重新填",
+            };
             summary.push(format!(
-                "{} → {:?}",
-                field.field, choice.secrets[&field.key]
+                "「{}」里 {} 的密钥：{kept}",
+                choice.id, field.field
             ));
         }
-        summary.extend(row.warnings.iter().cloned());
+        summary.extend(
+            row.warnings
+                .iter()
+                .map(|w| format!("「{}」：{w}", choice.id)),
+        );
+        details.push(format!("{} 的内容摘要 {}", choice.id, row.sha256));
     }
     let layout = landing_view(&p, &landings);
     if let Some(targets) = layout["targets"].as_array().filter(|t| !t.is_empty()) {
         let ids: Vec<&str> = targets.iter().filter_map(Value::as_str).collect();
         summary.push(format!(
-            "布局 {} 新增目标：{}（按勾选的根生成，接入这些目标不算布局变更）",
+            "布局「{}」新增落点：{}",
             landings.layout,
             ids.join("、")
         ));
         if landings.selects {
-            summary.push(format!(
-                "本机开始使用布局 {}（写入 local.toml）",
-                landings.layout
-            ));
+            summary.push(format!("这台电脑开始用布局「{}」", landings.layout));
         }
     }
     Ok(Prepared {
         binding: p.binding,
         effects: p.effects,
         summary,
+        details,
         state: Box::new(params.clone()),
     })
 }

@@ -95,7 +95,17 @@ impl Differ {
 
     /// `text` as it may be shown: no credential, no path of this machine.
     pub fn screen(&self, text: &str) -> String {
-        let mut text = redact(text);
+        mask_local_paths(&self.tilde(&redact(text), true))
+    }
+
+    /// `text` with paths under the user's home starting with `~`, and nothing else changed.
+    pub fn short(&self, text: &str) -> String {
+        self.tilde(text, false)
+    }
+
+    /// The home written as `~`, `anywhere` or only where a path starts.
+    fn tilde(&self, text: &str, anywhere: bool) -> String {
+        let mut text = text.to_owned();
         for home in &self.homes {
             let mut out = String::with_capacity(text.len());
             let mut rest = text.as_str();
@@ -106,14 +116,19 @@ impl Differ {
                 let whole = after
                     .bytes()
                     .next()
-                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || b"._-".contains(&b)));
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+                    && (anywhere
+                        || out
+                            .bytes()
+                            .next_back()
+                            .is_none_or(|b| !(b.is_ascii_alphanumeric() || b"._~-/".contains(&b))));
                 out.push_str(if whole { "~" } else { home });
                 rest = after;
             }
             out.push_str(rest);
             text = out;
         }
-        mask_local_paths(&text)
+        text
     }
 
     /// The only way a diff leaves this module. `from` names the library entries either side was
@@ -564,6 +579,11 @@ mod tests {
         }
         assert!(diff.starts_with("--- a/~/CLAUDE.md\n"), "{diff}");
         assert!(diff.contains("-see ~/notes and /lab/homestead"), "{diff}");
+        // In a confirmation nothing but the home itself is rewritten, and only at a path's start.
+        assert_eq!(
+            differ.short("写 /lab/home/a，不动 /disk/lab/home/a 和 /lab/homestead"),
+            "写 ~/a，不动 /disk/lab/home/a 和 /lab/homestead"
+        );
         assert!(diff.contains("+see [local path], twice"), "{diff}");
         // Only the credential changed: say so instead of an empty diff.
         let diff = differ
