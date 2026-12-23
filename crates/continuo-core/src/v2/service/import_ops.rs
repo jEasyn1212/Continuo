@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::HostView},
+        adapter::{self, host::HostView, manifest::Siblings},
         contract::{
             api::{ImportCommit, Scan},
             digest_json,
@@ -129,6 +129,11 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
     for (n, _) in silent.iter().enumerate().filter(|(_, silent)| **silent) {
         out["instances"][n]["no_answer"] = json!(true);
     }
+    for i in out["instances"].as_array_mut().into_iter().flatten() {
+        if let Some(why) = i["home"].as_str().and_then(old_copy) {
+            i["aside"] = json!(why);
+        }
+    }
     Ok(out)
 }
 
@@ -142,12 +147,66 @@ pub(super) fn detected(env: &ServiceEnv, roots: Vec<PathBuf>) -> Result<Vec<Inst
     Ok(instances)
 }
 
+/// The default configuration root of an adapter and the others its manifest describes: real
+/// directories right below HOME, told by their name and by what lies in them. Nothing is opened.
+fn default_roots(env: &ServiceEnv, id: &str) -> Result<Vec<PathBuf>> {
+    let manifest = adapter::builtin_manifest(id)?;
+    let mut others = Vec::new();
+    if let Some(Siblings { prefix, marks }) = manifest.siblings {
+        for entry in std::fs::read_dir(env.home())? {
+            let entry = entry?;
+            let named = entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix(&*prefix)
+                    .is_some_and(|rest| !rest.is_empty())
+            });
+            let root = entry.path();
+            if named
+                && entry.file_type()?.is_dir()
+                && marks
+                    .iter()
+                    .any(|m| root.join(m).symlink_metadata().is_ok())
+            {
+                others.push(root);
+            }
+        }
+    }
+    others.sort();
+    others.insert(0, env.home().join(manifest.home));
+    Ok(others)
+}
+
+/// Why the directory with this name is more likely a copy somebody put away than one in use.
+fn old_copy(root: &str) -> Option<&'static str> {
+    let name = root.rsplit('/').next()?.to_ascii_lowercase();
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric()).peekable();
+    let mut dated = false;
+    while let Some(word) = words.next() {
+        let plain = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        if plain.contains("backup") || matches!(plain, "bak" | "old") {
+            return Some("backup");
+        }
+        let digits = |w: &str| w.bytes().take_while(u8::is_ascii_digit).count();
+        // 20261223, 20261223T0930 or 2026-12-23
+        dated |= digits(word) >= 6
+            || word.len() == 4
+                && word.starts_with("20")
+                && digits(word) == 4
+                && words.peek().is_some_and(|w| w.len() == 2 && digits(w) == 2);
+    }
+    dated.then_some("dated")
+}
+
 /// What one built-in adapter detects at `roots`, or at its default roots when `roots` is empty.
 pub(super) fn detected_by(
     env: &ServiceEnv,
     id: &str,
     roots: Vec<PathBuf>,
 ) -> Result<Vec<Instance>> {
+    let roots = if roots.is_empty() {
+        default_roots(env, id)?
+    } else {
+        roots
+    };
     let host = host(env, roots);
     let adapter = adapter::builtin(id)?;
     let scopes = adapter.detect_scope(&host)?;

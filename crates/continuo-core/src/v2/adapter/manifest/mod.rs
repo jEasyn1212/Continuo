@@ -11,6 +11,8 @@ mod scan;
 mod schema;
 pub mod version;
 
+pub use schema::Siblings;
+
 use crate::{
     v2::{
         adapter::transforms::{
@@ -48,6 +50,10 @@ pub struct ManifestSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_versions: Option<String>,
     pub variants: usize,
+    /// Default configuration root, relative to the user home.
+    pub home: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siblings: Option<Siblings>,
     pub target_extensions: ExtensionSchema,
     pub mcp_extensions: ExtensionSchema,
 }
@@ -59,6 +65,8 @@ pub fn validate(text: &str) -> Result<ManifestSummary> {
         info: spec.info,
         supported_versions: spec.supported_versions.map(|v| v.as_str().to_string()),
         variants: spec.variants.len(),
+        home: spec.default_home,
+        siblings: spec.siblings,
         target_extensions: spec.target_x,
         mcp_extensions: spec.mcp_x,
     })

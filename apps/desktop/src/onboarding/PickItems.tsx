@@ -37,27 +37,26 @@ import { isId } from "./validate";
 
 export const sourceKey = (i: Instance) =>
   `${i.agent}#${i.home}#${i.native_profile ?? ""}`;
+/** An old copy is only read when the person says so, everything else unless they say no. */
+const reads = (i: Instance, { excluded, added }: Progress) =>
+  i.aside ? added.includes(sourceKey(i)) : !excluded.includes(sourceKey(i));
 /** The configurations to read, in the order the service answers about them. */
-export const included = (instances: Instance[], excluded: string[]) =>
-  instances.filter((i) => !excluded.includes(sourceKey(i)));
-export const sourcesOf = (
-  instances: Instance[],
-  { excluded, personas }: Progress,
-) =>
-  included(instances, excluded).map((i) => ({
+export const included = (instances: Instance[], progress: Progress) =>
+  instances.filter((i) => reads(i, progress));
+export const sourcesOf = (instances: Instance[], progress: Progress) =>
+  included(instances, progress).map((i) => ({
     agent: i.agent,
     root: i.home,
     ...(i.native_profile && { native_profile: i.native_profile }),
-    ...(personas[sourceKey(i)] && { persona: personas[sourceKey(i)] }),
+    ...(progress.personas[sourceKey(i)] && {
+      persona: progress.personas[sourceKey(i)],
+    }),
   }));
 
 /** The folders of third-party skills the person opened, for the configurations still read. */
-export function vendorsOf(
-  instances: Instance[],
-  { excluded, vendors }: Progress,
-) {
-  const agents = new Set(included(instances, excluded).map((i) => i.agent));
-  return Object.entries(vendors)
+export function vendorsOf(instances: Instance[], progress: Progress) {
+  const agents = new Set(included(instances, progress).map((i) => i.agent));
+  return Object.entries(progress.vendors)
     .map(([id, grant]) => ({
       id,
       ...grant,
@@ -151,7 +150,7 @@ export function FoundAgents({
   more?: boolean;
 }) {
   const { instances, loading, scanError, reload } = useAgents();
-  const read = included(instances, progress.excluded);
+  const read = included(instances, progress);
   return (
     <section className="ob-block" aria-label="这台电脑上的 agent">
       <div className="ob-head">
@@ -170,7 +169,8 @@ export function FoundAgents({
         <ul className="ob-group">
           {instances.map((instance) => {
             const key = sourceKey(instance);
-            const on = !progress.excluded.includes(key);
+            const on = reads(instance, progress);
+            const list = instance.aside ? "added" : "excluded";
             const view = views?.[read.indexOf(instance)];
             return (
               <li key={key}>
@@ -180,9 +180,9 @@ export function FoundAgents({
                     checked={on}
                     onChange={() =>
                       update({
-                        excluded: on
-                          ? [...progress.excluded, key]
-                          : progress.excluded.filter((k) => k !== key),
+                        [list]: progress[list].includes(key)
+                          ? progress[list].filter((k) => k !== key)
+                          : [...progress[list], key],
                       })
                     }
                   />
@@ -197,6 +197,13 @@ export function FoundAgents({
                     {more && view && (
                       <span className={view.bound ? "tag" : "tag done"}>
                         {view.bound ? "已经在布局里" : "新的，会接上"}
+                      </span>
+                    )}
+                    {instance.aside && (
+                      <span className="tag">
+                        {instance.aside === "backup"
+                          ? "文件夹名像备份，默认不勾"
+                          : "文件夹名带日期，像备份，默认不勾"}
                       </span>
                     )}
                     {instance.read_only && (
@@ -285,11 +292,11 @@ export function PickItems({
   const { sync } = useShell();
   const sources = useMemo(
     () => sourcesOf(instances, progress),
-    [instances, progress.excluded, progress.personas],
+    [instances, progress.excluded, progress.added, progress.personas],
   );
   const vendors = useMemo(
     () => vendorsOf(instances, progress),
-    [instances, progress.excluded, progress.vendors],
+    [instances, progress.excluded, progress.added, progress.vendors],
   );
   const found = useFresh(
     sources.length && sync
