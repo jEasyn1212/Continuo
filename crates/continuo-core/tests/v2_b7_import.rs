@@ -672,6 +672,7 @@ fn ownership_tracks_the_installed_link_even_after_the_package_changed() {
             sources: vec![],
             readers: vec![],
             sha256: Some(sha256_hex(b"old link")),
+            mode: None,
         }],
     );
     let view = m.checked();

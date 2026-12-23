@@ -1439,6 +1439,8 @@ mod tests {
                 path: path.into(),
                 before: Some("plain".into()),
                 after: None,
+                before_mode: None,
+                after_mode: None,
                 backup: None,
                 baseline: None,
                 written: true,

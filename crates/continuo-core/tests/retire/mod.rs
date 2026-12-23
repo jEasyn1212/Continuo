@@ -418,7 +418,10 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     apply(&lab, "codex-two");
     assert!(!exists(&lab, ".agents/skills/fold"));
 
-    // Hermes has a copy with a file and a connection the person changed.
+    // Hermes has a copy with a file and a connection the person changed. A folder other users
+    // may look into now is no such change.
+    let scripts = lab.home.join(".hermes/skills/fold/scripts");
+    fs::set_permissions(&scripts, fs::Permissions::from_mode(0o755)).unwrap();
     let doc = lab.home.join(".hermes/skills/fold/SKILL.md");
     fs::write(&doc, format!("{SKILL}My own line.\n")).unwrap();
     let config = lab.home.join(".hermes/config.yaml");

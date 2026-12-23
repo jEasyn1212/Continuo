@@ -216,6 +216,7 @@ impl Found {
             sources: Vec::new(),
             readers: Vec::new(),
             sha256: Some(node.sha256()),
+            mode: None,
         });
         reader(&mut claim.readers, target);
     }
@@ -230,6 +231,7 @@ impl Found {
                 sources: Vec::new(),
                 readers: Vec::new(),
                 sha256: None,
+                mode: None,
             }],
         });
         reader(&mut gone.fragments[0].readers, target);

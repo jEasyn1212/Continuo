@@ -2,6 +2,7 @@
 //! rolled back, and stopped at every write step (a real process exit), including the moment
 //! the old node is gone and the new one is not there yet.
 use super::*;
+use continuo_core::v2::adapter::transforms::swap;
 
 const TREE: &[(&str, u32, &str)] = &[
     ("SKILL.md", 0o644, "Fold once.\n"),
@@ -452,4 +453,147 @@ fn a_directory_that_stays_only_changes_its_permissions() {
     assert_eq!(error.code, "blocked");
     assert_eq!(state(&h.root)[&dir].0, 0o500);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// Permissions somebody gave a directory after a write are theirs, like the bytes of a file.
+#[test]
+fn a_directory_whose_permissions_changed_since_is_not_rolled_back() {
+    // Only its permissions were written.
+    let h = Home::new();
+    as_dir(&h.root);
+    let dir = h.root.join("skills/fold");
+    let receipt = h.apply(&batch_of(vec![change(
+        dir.clone(),
+        dir_mode(0o755),
+        dir_mode(0o700),
+    )]));
+    let entry = &receipt.entries[0];
+    assert_eq!(
+        (entry.before_mode, entry.after_mode),
+        (Some(0o755), Some(0o700))
+    );
+    chmod(&dir, 0o710);
+    let error = h.writer.rollback_plan(&receipt.id).unwrap_err();
+    assert_eq!(error.code, "external_change");
+    assert_eq!(mode_of(&dir), 0o710);
+    chmod(&dir, 0o700);
+    h.rollback(&receipt.id).unwrap();
+    assert_eq!(mode_of(&dir), 0o755);
+
+    // It took the place of a link, with a directory in it.
+    for changed in ["skills/fold", "skills/fold/scripts"] {
+        let h = Home::new();
+        store(&h.root);
+        as_link(&h.root);
+        let old = state(&h.root);
+        let receipt = h.apply(&to_dir(&h.root));
+        let changed = h.root.join(changed);
+        chmod(&changed, 0o750);
+        let now = state(&h.root);
+        let error = h.writer.rollback_plan(&receipt.id).unwrap_err();
+        assert_eq!(error.code, "external_change", "{changed:?}");
+        assert_eq!(state(&h.root), now);
+        chmod(&changed, 0o700);
+        h.rollback(&receipt.id).unwrap();
+        assert_eq!(state(&h.root), old);
+    }
+}
+
+/// Receipts and journals of earlier versions do not say what permissions a directory had: they
+/// are read, rolled back and recovered as before.
+#[test]
+fn records_without_directory_permissions_still_work() {
+    let forget = |path: &Path| {
+        let record = fs::read_to_string(path).unwrap();
+        let (_, data) = record.split_once(r#","data":"#).unwrap();
+        let mut data = data.strip_suffix('}').unwrap().to_owned();
+        for silent in [r#","before_mode":493"#, r#","after_mode":448"#] {
+            assert!(data.contains(silent), "{data}");
+            data = data.replace(silent, "");
+        }
+        let digest = sha256_hex(data.as_bytes());
+        fs::write(path, format!(r#"{{"digest":"{digest}","data":{data}}}"#)).unwrap();
+    };
+    let h = Home::new();
+    as_dir(&h.root);
+    let dir = h.root.join("skills/fold");
+    let mut plan = batch_of(vec![change(dir.clone(), dir_mode(0o755), dir_mode(0o700))]);
+    plan.changes[0].fragments[0].locator = None;
+    let mode = || h.writer.ownership().unwrap()[&dir][0].mode;
+
+    let stopped = interrupt(&h, "node", "chmod", 1);
+    stopped.apply(&h.lock, &plan).unwrap_err();
+    forget(&h.journal());
+    let report = h.writer.recover(&h.lock).unwrap();
+    let Recovery::Completed { receipt } = report.action else {
+        panic!("{report:?}")
+    };
+    assert_eq!(mode(), None);
+    chmod(&dir, 0o710);
+    let back = h.rollback(&receipt).unwrap();
+    assert_eq!(mode_of(&dir), 0o755);
+
+    let receipt = h.apply(&plan);
+    assert_eq!(mode(), Some(0o700));
+    let stored = |id: &str| {
+        let mut files = fs::read_dir(h.writer.dir()).unwrap();
+        let name = format!("-{id}.json");
+        files
+            .find_map(|f| {
+                let path = f.unwrap().path();
+                let file = path.file_name()?.to_str()?;
+                (file.starts_with("receipt-") && file.ends_with(&name)).then_some(path)
+            })
+            .unwrap()
+    };
+    forget(&stored(&receipt.id));
+    assert_ne!(back.id, receipt.id);
+    assert_eq!(mode(), None);
+    chmod(&dir, 0o710);
+    h.rollback(&receipt.id).unwrap();
+    assert_eq!(mode_of(&dir), 0o755);
+}
+
+/// The record says what a directory was left with, not what somebody made of it since, and a
+/// change of its permissions alone is no reason to record it again.
+#[test]
+fn ownership_keeps_the_permissions_a_directory_was_written_with() {
+    let h = Home::new();
+    let dir = h.root.join("skills");
+    let mut plan = batch_of(vec![change(dir.clone(), None, Some(NodeState::Dir))]);
+    plan.changes[0].fragments[0].locator = None;
+    let owned = || h.writer.ownership().unwrap()[&dir].clone();
+    h.apply(&plan);
+    assert_eq!(owned()[0].mode, Some(0o700));
+
+    chmod(&dir, 0o755);
+    let again = |plan: &Changeset| h.writer.apply(&h.lock, plan).unwrap();
+    plan.changes[0].before = dir_mode(0o755);
+    assert!(again(&plan).is_none());
+    plan.changes[0].fragments[0].readers.push("three".into());
+    let receipt = again(&plan).unwrap();
+    assert_eq!((receipt.writes, owned()[0].mode), (0, Some(0o700)));
+    assert_eq!(mode_of(&dir), 0o755);
+    // Taking the reader back is no write to the directory either.
+    h.rollback(&receipt.id).unwrap();
+    assert_eq!(
+        (owned()[0].readers.len(), owned()[0].mode),
+        (2, Some(0o700))
+    );
+    assert_eq!(mode_of(&dir), 0o755);
+
+    // It is not removed as it is now, nor replaced by a link.
+    let node = dir_mode(0o755).unwrap();
+    let owned = h.writer.ownership().unwrap();
+    assert!(swap::owns(&owned, &dir, &node));
+    assert!(!swap::untouched(&owned, &dir, &node));
+    assert!(swap::untouched(&owned, &dir, &dir_mode(0o700).unwrap()));
 }

@@ -912,6 +912,12 @@ fn an_apply_swaps_a_linked_skill_and_a_copy_both_ways() {
     assert!(named.contains("skills/fold/mine.txt"), "{named}");
     assert_eq!(fs::read(&mine).unwrap(), b"mine");
     fs::remove_file(&mine).unwrap();
+    // So do its permissions.
+    fs::set_permissions(&edge, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = lab.fail("local.plan", json!({}), "external_change");
+    let named = error.details.unwrap()["paths"].to_string();
+    assert!(named.contains("skills/fold"), "{named}");
+    fs::set_permissions(&edge, fs::Permissions::from_mode(0o700)).unwrap();
     let plan = apply(true);
     assert!(plan["effects"].to_string().contains("换掉整个目录"));
     assert!(is_link());

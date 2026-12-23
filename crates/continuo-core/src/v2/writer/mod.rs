@@ -33,7 +33,7 @@ pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
-        plan::node_sha256, Changeset, Code, FileChange, LocalPaths, NodeState, Ownership, Receipt,
+        plan::Fragment, Changeset, Code, FileChange, LocalPaths, NodeState, Ownership, Receipt,
         Recovery, RecoveryReport, TxLock,
     },
     Result,
@@ -263,7 +263,7 @@ impl Writer {
             }
             let current = nodes::read_among(&managed, &entry.path)?;
             let after = if entry.written {
-                if node_sha256(&current) != entry.after {
+                if !entry.left(&current) {
                     return Err(changed());
                 }
                 self.backup(id, index, entry)?
@@ -345,7 +345,17 @@ impl Writer {
             if stop == Some(receipt.id.as_str()) {
                 break;
             }
-            for entry in receipt.entries {
+            for mut entry in receipt.entries {
+                // What a hand edit made of a directory is not its record: only a write, or the
+                // first record of it, says what its permissions are.
+                let recorded = owned.get(&entry.path).and_then(|f| whole(f)?.mode);
+                let mode = match entry.written {
+                    true => entry.after_mode,
+                    false => recorded.or(entry.after_mode),
+                };
+                for f in &mut entry.fragments {
+                    f.mode = mode.filter(|_| f.locator.is_none() && f.sha256.is_some());
+                }
                 owned.insert(entry.path, entry.fragments);
             }
         }
@@ -521,6 +531,11 @@ fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
         (Some(NodeState::DirMode { mode }), Some(NodeState::DirMode { .. })) => mode & !0o700 == 0,
         _ => false,
     }
+}
+
+/// The record of a node as a whole, when there is one.
+fn whole(fragments: &[Fragment]) -> Option<&Fragment> {
+    fragments.iter().find(|f| f.locator.is_none())
 }
 
 fn managed(changes: &Changeset) -> BTreeSet<&Path> {

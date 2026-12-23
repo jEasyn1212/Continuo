@@ -49,9 +49,10 @@ use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::KnownReader, transforms},
         contract::{
-            authorize, digest_json, node_sha256, redact::redact, Caller, Changeset, Code, Confirm,
-            Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange, LocalPaths,
-            NodeState, Ownership, PathGuard, Receipt, Recovery, TxLock,
+            authorize, digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Caller,
+            Changeset, Code, Confirm, Confirmation, ConfirmationBinding, Effect, EffectKind,
+            Effects, FileChange, LocalPaths, NodeState, Ownership, PathGuard, Receipt, Recovery,
+            TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,

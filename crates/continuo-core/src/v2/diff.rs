@@ -585,6 +585,7 @@ mod tests {
             sha256: Some("new".into()),
             readers: vec![],
             sources: vec![],
+            mode: None,
         };
         let mut changes = Changeset {
             changes: vec![FileChange {
@@ -662,6 +663,7 @@ mod tests {
                     sha256: String::new(),
                 })
                 .collect(),
+            mode: None,
         };
         let path = PathBuf::from("/lab/home/.codex/work.config.toml");
         let at = "/developer_instructions";

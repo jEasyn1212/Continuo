@@ -1212,6 +1212,7 @@ impl Takeover<'_> {
                             sources: Vec::new(),
                             readers: vec![tp.target_id.clone()],
                             sha256: Some(curr_sha),
+                            mode: None,
                         });
                     }
                 }
@@ -1362,6 +1363,7 @@ impl Takeover<'_> {
                     sources,
                     readers: readers.into_iter().collect(),
                     sha256: sha,
+                    mode: None,
                 }],
             });
             effects.push(
@@ -1706,6 +1708,7 @@ impl Takeover<'_> {
                 path: c.path.clone(),
                 before: c.before.clone(),
                 after_sha256: after_sha.clone(),
+                after_mode: c.dir_mode(),
                 targets: targets.clone(),
             });
 

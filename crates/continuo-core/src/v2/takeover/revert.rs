@@ -125,15 +125,25 @@ impl Takeover<'_> {
             .chain(owned.keys().chain(before.keys()).map(PathBuf::as_path))
             .collect();
         let as_left = |node: &store::BackedNode, current: &Option<NodeState>| {
-            node_sha256(current) == node.after_sha256
-                || only_ours(&later, &node.path, Some(&node.after_sha256), current)
+            node.left(current)
+                || only_ours(
+                    &later,
+                    &node.path,
+                    Some((&node.after_sha256, node.after_mode)),
+                    current,
+                )
         };
         // A directory of the batch that is somebody else's node now: what was in it has no
-        // place to go back to, and is decided with the directory.
+        // place to go back to, and is decided with the directory. Other permissions alone are a
+        // change of the directory, not of what is in it.
+        let any_mode = |node: &Option<NodeState>| match is_dir(node) {
+            true => Some(NodeState::Dir),
+            false => node.clone(),
+        };
         let mut closed = BTreeSet::new();
         for node in backup.nodes.iter().filter(|n| is_dir(&n.before)) {
             match verify::read_among(self.guard, &managed, &node.path) {
-                Ok(current) if current == node.before || as_left(node, &current) => {}
+                Ok(current) if current == node.before || as_left(node, &any_mode(&current)) => {}
                 Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
                 _ => {
                     closed.insert(node.path.as_path());
@@ -885,24 +895,34 @@ impl Takeover<'_> {
 }
 
 /// Whether `path` went from `start` to `current` through `receipts` alone: each write found what
-/// the one before it left. `start: None` begins with what the first of them found.
+/// the one before it left. `start: None` begins with what the first of them found. A directory
+/// is known by its digest and its permissions; receipts that do not say those accept any.
 fn only_ours(
     receipts: &[Receipt],
     path: &Path,
-    start: Option<&Option<String>>,
+    start: Option<(&Option<String>, Option<u32>)>,
     current: &Option<NodeState>,
 ) -> bool {
-    let mut at = start.cloned();
+    let mut at = start;
     for entry in receipts.iter().flat_map(|r| &r.entries) {
         if entry.path != path {
             continue;
         }
-        if at.as_ref().is_some_and(|at| at != &entry.before) {
+        let known = at.and_then(|(_, mode)| mode);
+        if at.is_some_and(|(sha256, _)| sha256 != &entry.before)
+            || known.is_some_and(|mode| entry.before_mode.is_some_and(|found| found != mode))
+        {
             return false;
         }
-        at = Some(entry.after.clone());
+        let mode = match entry.written {
+            true => entry.after_mode,
+            false => known.or(entry.after_mode),
+        };
+        at = Some((&entry.after, mode));
     }
-    at == Some(node_sha256(current))
+    at.is_some_and(|(sha256, mode)| {
+        sha256 == &node_sha256(current) && !dir_mode_changed(current.as_ref(), mode)
+    })
 }
 
 /// Landings that standing write-back alerts pause.

@@ -542,6 +542,7 @@ pub fn inspect<'a>(
                     sources: Vec::new(),
                     readers,
                     sha256: None,
+                    mode: None,
                 }],
             });
             continue;
@@ -648,6 +649,7 @@ pub fn inspect<'a>(
                     sources: merged_sources,
                     readers: all_targets.into_iter().collect(),
                     sha256: sha,
+                    mode: None,
                 }],
             });
         } else {
@@ -730,6 +732,7 @@ pub fn inspect<'a>(
                     sources,
                     readers: authors.into_iter().collect(),
                     sha256: sha,
+                    mode: None,
                 });
             }
             changeset.changes.push(FileChange {

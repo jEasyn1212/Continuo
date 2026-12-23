@@ -102,6 +102,7 @@ fn change(path: PathBuf, before: Option<NodeState>, after: Option<NodeState>) ->
             sources: vec![],
             readers: vec!["one".into(), "two".into()],
             sha256: node_sha256(&after),
+            mode: None,
         }],
         before,
         after,

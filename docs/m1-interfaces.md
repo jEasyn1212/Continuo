@@ -76,7 +76,7 @@
 | 合并 | 同路径重复 → `blocked` | 整节点操作（文件、目录、链接、删除、插件包）必须独占路径；片段操作（标记块、结构化键）按计划顺序折叠，同一 `locator` 出现两次 → `blocked`；每个操作留一条 `Fragment`，`readers = [plan.target]`，`sources` 取自 `PlanOp.sources` |
 | 模式 | 只有执行位，其余权限由写入器自定 | 新文件 0644（可执行 0755）；已有文件保留原权限，只增减执行位；`private` 去掉组和其他人位。标记块保留原模式，新建时 0644 |
 | 新函数 | — | `materialize(op, current)` 公开；`fragment_sha256(op, after) -> Result<Option<String>>`；`current_node(view, path)` 读 `Stat.mode` |
-| 新函数 | — | `derive_effects(&Changeset, &Ownership) -> Effects`：宿主从最终差异补算删除（`Deletion`）、链接（`ExternalReference`）、执行位与可执行内容（`ExecutableBit`、`ExecutableContent`）、权限放宽或片段新增读者（`VisibilityExpansion`）、目录和文件互换（`Unknown`；登记过的技能目录和软链互换除外，§12.17） |
+| 新函数 | — | `derive_effects(&Changeset, &Ownership) -> Effects`：宿主从最终差异补算删除（`Deletion`）、链接（`ExternalReference`）、执行位与可执行内容（`ExecutableBit`、`ExecutableContent`）、文件或目录的权限放宽、片段新增读者（`VisibilityExpansion`）、目录和文件互换（`Unknown`；登记过的技能目录和软链互换除外，§12.17） |
 
 ### 0.6 数据仓变更集（`V/contract/repo.rs`、`V/import/mod.rs`、`api.rs`，审查第 8 项）
 
@@ -436,7 +436,7 @@ sequenceDiagram
 | `apply(&TxLock, &Changeset) -> Option<Receipt>` | 锁不是本 `LocalPaths` 的 → `internal_error`。有未完成日志 → `journal_pending`。逐节点复核当前 `NodeState == before`（含 mode），任何一个不符 → `external_change`，一个字节都不写。然后：备份 `before` → 写前日志落盘（含前后节点、fsync）→ 逐节点同目录临时文件（**按 `after.mode` 精确设置**）、fsync、rename、目录 fsync、回读核对 `sha256` → 存 `after` 基线和回执 → 删日志。路径先过 `lock.guard().verify_node`（见 0.11）；不顺着父目录的软链写，拒绝硬链和特殊文件（`out_of_scope`）；`after.mode` 带 setuid、setgid 或 sticky 位 → `blocked` |
 | 零写入 | 字节和所有权都没变（`changes.is_noop() && !changes.ownership_changed(&self.ownership()?)`）→ 返回 `None`，不建日志、不备份、不存回执、不建目录 |
 | 只改所有权 | 字节不变但片段变了 → 不碰原生文件，只存一份 `writes: 0`、每条 `written: false` 的回执 |
-| `rollback_plan(id) -> Changeset` | 只读。回执 `id` 里每个写过的节点：当前字节必须仍是它记录的 `after`（否则 `external_change`），`before` = 当前节点，`after` = 备份的 `before`；没写过的节点只回退所有权（片段没变就跳过）；`fragments` 一律取该回执之前该路径的所有权；`reverts = Some(id)`。服务层授权后用 `apply` 写，锁内复核不符时 `apply` 报 `external_change` |
+| `rollback_plan(id) -> Changeset` | 只读。回执 `id` 里每个写过的节点：当前字节（目录则是权限，§12.17）必须仍是它记录的 `after`（否则 `external_change`），`before` = 当前节点，`after` = 备份的 `before`；没写过的节点只回退所有权（片段没变就跳过）；`fragments` 一律取该回执之前该路径的所有权；`reverts = Some(id)`。服务层授权后用 `apply` 写，锁内复核不符时 `apply` 报 `external_change` |
 | `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`（目录和软链互换时还可以是「旧的已移走、新的还没放上」，§12.17），写入时的目录也必须还是原来那个（§12.17），否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
 | `receipt(id)` / `receipts()` / `ownership()` | 读已存回执；`receipts()` 从旧到新；`ownership()` 每个路径取最新一份列出它的回执里的片段 |
 
@@ -1592,6 +1592,14 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 **怎么写**：目录本身是一条变更，里面每个节点各是一条变更，全部在同一个写入器事务里，备份、日志、恢复都走原来的流程。`NodeState` 多了一种 `dir_mode`，带目录的权限位，只有核对过的互换才用它，这样整个目录能按原权限恢复；摘要不变，旧回执照常能用。
 
+**目录权限也要核对**：目录的摘要不含权限，所以另外记。回执每条多两个可选字段 `before_mode`、`after_mode`，`Writer::ownership()` 的整节点片段带上 `mode`（写入时留下的权限；别人后来改的不算进去，也不算所有权变化，重复应用照样零写入），接管备份的节点多一个 `after_mode`。
+
+- 按回执回滚：目录权限和回执留下的不一样，返回 `external_change`，不覆盖。
+- 目录换链接：目录或里面的子目录权限被改过，和文件被手改一样处理，列出路径，不换。
+- 整批退回：见 §12.18。
+- 只比九个读写执行位。写文件时顺带建的上级目录、接管时原样留用的目录没有这份记录，旧版本写的回执、日志和备份也没有：没有记录的不核对权限，照旧恢复。
+- 放宽目录权限和放宽文件同样分级：别的账户多了权限是 `visibility_expansion`；原来只有属主能进，或者所有账户多了读写权，再加一条 `secret_destination`，要机主验证。
+
 - 目录换链接：先删里面的文件，再删子目录，备好临时链接后删掉空目录，最后把临时链接改名过去。
 - 链接换目录：备好权限正确的临时目录，删掉链接，改名过去，再写子目录和文件。
 - 「旧的已经拿走、新的还没放上」是日志认识的中间状态，`recover` 从这里退回原样。目录里这时多出别人的文件，恢复会停下来（`Blocked`），不删它。
@@ -1648,6 +1656,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 - 接管后有人在技能的位置放了自己的目录：`external_conflicts` 只列这个目录，不逐个列里面的文件；`keep` 它就整个保留。
 - 接管后安装方式又变过（如换成 700 的副本），也能退回。
+- 目录的权限在接管后被人改过：`external_conflicts` 列出这个目录。改回去就照常退回；`keep` 它就保留现在的权限，里面的内容照样退回。接管时原样留用的目录，退回本来就不动它。
 
 **限制**
 
@@ -1740,7 +1749,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 要同时满足四条，缺一条就不动：
 
 1. 所有权账本记着这一处是 Continuo 写的，读者里有正在写入的落点；
-2. 当前内容和回执一致。目录要里面的每个节点都一致，核对方式和 §12.17 的互换是同一个函数；
+2. 当前内容和回执一致。目录要里面的每个节点都一致，核对方式和 §12.17 的互换是同一个函数（目录权限不在内，见下表）；
 3. 这个落点现在渲染的计划里没有它；
 4. 没有别的落点还在用。按实际文件和键判断，不看落点编号，所以两个 Codex 目录共用的技能根要等最后一个不用了才撤。
 
@@ -1750,7 +1759,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 |---|---|
 | 被手改过 | 不动。`local.status` 里是 `edited`，`local.plan` 的 `manual_steps` 说明。用 `local.reclaim` 决定：`restore` 移除，`unmanage` 留给自己管 |
 | 目录里有别人的文件 | 只撤 Continuo 写的文件，目录留下 |
-| 别的程序放宽了权限 | 不算手改，照样撤 |
+| 别的程序放宽了文件或目录的权限 | 不算手改，照样撤；回滚按撤除前的权限放回 |
 | 读不到已批准的提交 | 返回错误，不撤 |
 | 加密条目解不开 | 落点暂停，不撤（§12.20） |
 | agent 不在、版本未知、落点停用 | 落点暂停，不撤；占着同一个目录的旧落点也不撤 |

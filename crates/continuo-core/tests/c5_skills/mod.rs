@@ -6,7 +6,10 @@ use super::{
     c5_revert::{Lab, Machine},
     *,
 };
-use continuo_core::v2::takeover::{BlockerKind, TakeoverPreview};
+use continuo_core::v2::{
+    contract::Changeset,
+    takeover::{BlockerKind, TakeoverPreview},
+};
 use std::{
     cell::Cell,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -466,6 +469,61 @@ fn a_directory_put_in_place_of_a_link_is_kept_whole() {
     now.0.retain(|p, _| !p.starts_with(&place));
     then.0.retain(|p, _| !p.starts_with(&place));
     assert_eq!(now, then);
+    lab.closed(&batch);
+}
+
+/// Permissions somebody gave a directory after the takeover are not undone unasked: one the
+/// takeover made, one Continuo installed later, and one it left alone.
+#[test]
+fn a_directory_whose_permissions_changed_after_the_takeover_is_the_persons_call() {
+    let (lab, _) = Lab::with_skills();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let made = lab.env.hermes_home.join("skills/folio");
+    let later = lab.env.claude_work.join("skills/folio");
+    let alone = lab.env.hermes_home.join("profiles/mambo/skills/swatches");
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!((mode(&made), mode(&alone)), (0o700, 0o711));
+    // A directory before the takeover, a link after it, and a directory again.
+    let mut fragments = lab.writer.ownership().unwrap()[&later].clone();
+    let copy = NodeState::DirMode { mode: 0o700 };
+    fragments[0].sha256 = Some(copy.sha256());
+    let change = FileChange {
+        path: later.clone(),
+        before: Some(NodeState::Symlink {
+            target: fs::read_link(&later).unwrap(),
+        }),
+        after: Some(copy),
+        fragments,
+    };
+    let changes = Changeset {
+        changes: vec![change],
+        reverts: None,
+    };
+    let written = lab.writer.apply(&lab.env.lock(), &changes).unwrap();
+    assert_eq!(written.unwrap().writes, 1);
+    assert!(lab.preview(&batch, &[]).unwrap().ready);
+
+    for dir in [&made, &later, &alone] {
+        chmod(dir, 0o750);
+    }
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert!(!preview.ready);
+    let mut changed = vec![made.clone(), later.clone()];
+    changed.sort();
+    assert_eq!(preview.external_conflicts, changed);
+
+    // Put back, one goes back with the rest; kept, only what is in the other does.
+    chmod(&made, 0o700);
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert_eq!(preview.external_conflicts, [later.clone()]);
+    lab.revert(&batch, std::slice::from_ref(&later), |_| false)
+        .unwrap();
+    for dir in [&later, &alone] {
+        assert_eq!(mode(dir), 0o750, "{dir:?}");
+        chmod(dir, 0o711);
+    }
+    assert_eq!(lab.machine(), before);
     lab.closed(&batch);
 }
 

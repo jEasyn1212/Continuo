@@ -1,7 +1,11 @@
 //! Local, immutable backups and receipts. The journal carries its own copies
 //! of both states, so a restart does not depend on a fresh render.
 use super::{changed, nodes, places::Places, Code, NodeState, Receipt, Result, Writer};
-use crate::v2::contract::{digest_json, plan::node_sha256, Changeset, ReceiptEntry};
+use crate::v2::contract::{
+    digest_json,
+    plan::{dir_mode_changed, node_sha256},
+    Changeset, ReceiptEntry,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -68,6 +72,8 @@ pub(super) fn make_receipt(
                 path: c.path.clone(),
                 before: node_sha256(&c.before),
                 after: node_sha256(&c.after),
+                before_mode: c.before.as_ref().and_then(NodeState::dir_mode),
+                after_mode: c.dir_mode(),
                 backup: (written && c.before.is_some()).then(|| backup_name(&id, index)),
                 baseline: matches!(c.after, Some(NodeState::File { .. }))
                     .then(|| baseline_name(&id, index)),
@@ -124,10 +130,15 @@ impl Writer {
             return Ok(None);
         };
         let r = &j.receipt;
-        if !valid_id(&r.id)
-            || j.changes.is_noop()
-            || *r != make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?
-        {
+        let mut made = make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?;
+        // An earlier version kept no permissions of directories.
+        let silent = |e: &ReceiptEntry| e.before_mode.is_none() && e.after_mode.is_none();
+        if r.entries.iter().all(silent) {
+            for entry in &mut made.entries {
+                (entry.before_mode, entry.after_mode) = (None, None);
+            }
+        }
+        if !valid_id(&r.id) || j.changes.is_noop() || *r != made {
             return Err(corrupt());
         }
         Ok(Some(j))
@@ -196,7 +207,8 @@ impl Writer {
             Some(name) => self.load(&name)?,
             None => None,
         };
-        if node_sha256(&node) != entry.before {
+        if node_sha256(&node) != entry.before || dir_mode_changed(node.as_ref(), entry.before_mode)
+        {
             return Err(corrupt());
         }
         Ok(node)
