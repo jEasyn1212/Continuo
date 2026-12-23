@@ -160,6 +160,26 @@ pub(super) fn detected_by(
         .detect(adapter.as_ref(), &host, &detect, env.guard())
 }
 
+/// Where `agent` keeps its configuration unless told otherwise, with each profile there. Its
+/// program is not asked anything.
+pub(super) fn usual(env: &ServiceEnv, agent: &str) -> Result<Vec<Instance>> {
+    let adapter = adapter::builtin(agent)?;
+    let host = host(env, Vec::new());
+    let scopes = adapter.detect_scope(&host)?;
+    // A root that is a link itself is not looked into for profiles.
+    let mut out = view(env, &scopes, &[])
+        .and_then(|view| adapter.detect(&host, &view))
+        .unwrap_or_default();
+    out.extend(scopes.into_iter().map(|scope| Instance {
+        agent: agent.to_owned(),
+        home: scope.root,
+        native_profile: None,
+        version: None,
+        read_only: true,
+    }));
+    Ok(out)
+}
+
 /// Whether `agent` has a file of its own on this machine, at its usual root or at one of
 /// `roots`: its configuration, or what running it leaves there. A root without one is only a
 /// folder, and skills do not count: other tools put them there too.

@@ -4,6 +4,7 @@
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
 use super::{
+    noticed::{noticed, Noticed},
     readers::{self, Reads},
     together::{layout, Together},
     Absent, Engine, Request, Unreadable,
@@ -12,6 +13,7 @@ use crate::{
     v2::{
         adapter::{
             host::{HostView, Stopped},
+            onlookers::Onlooker,
             planner::{
                 self,
                 beside::{wants, Place, Want},
@@ -184,6 +186,29 @@ fn keys_for<'a>(
         .map(|slot| key_of(target, *slot, id))
         .filter(|k| known(k))
         .collect()
+}
+
+/// The entries in `moving` a change is about, only those named `entry` if it is given, and
+/// every landing that reads there.
+pub(super) fn reached(
+    c: &FileChange,
+    owned: &Ownership,
+    moving: &BTreeSet<EntryKey>,
+    entry: Option<&str>,
+) -> (BTreeSet<EntryKey>, BTreeSet<String>) {
+    let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
+    let (mut keys, mut readers) = (BTreeSet::new(), BTreeSet::new());
+    for f in c.fragments.iter().chain(recorded) {
+        readers.extend(f.readers.iter().cloned());
+        for reader in &f.readers {
+            for s in &f.sources {
+                if entry.is_none_or(|id| id == s.id) {
+                    keys.extend(keys_for(reader, s.kind, &s.id, |k| moving.contains(k)));
+                }
+            }
+        }
+    }
+    (keys, readers)
 }
 
 /// What other landings keep at a place this decision needs (`details.others`): the state of
@@ -1246,20 +1271,7 @@ impl Engine<'_> {
                     }
                 }
             }
-            let recorded = owned.get(&c.path).cloned().unwrap_or_default();
-            let mut keys = BTreeSet::new();
-            let mut readers = BTreeSet::new();
-            for f in c.fragments.iter().chain(recorded.iter()) {
-                readers.extend(f.readers.iter().cloned());
-                for reader in &f.readers {
-                    for s in &f.sources {
-                        if e.entry.as_ref().is_some_and(|id| id != &s.id) {
-                            continue;
-                        }
-                        keys.extend(keys_for(reader, s.kind, &s.id, |k| moving.contains(k)));
-                    }
-                }
-            }
+            let (mut keys, readers) = reached(c, owned, moving, e.entry.as_deref());
             if keys.is_empty() {
                 if c.is_noop() {
                     continue;
@@ -1847,7 +1859,14 @@ impl Engine<'_> {
         let held_by_tiers = |tiers: &Tiers, k: &EntryKey| -> bool {
             matches!(request, Request::Round { .. }) && tiers.held(k)
         };
-        let (served, rendered, moving, derived, copies, w) = loop {
+        // Looked for when there is something to write, once: nothing is written while this runs.
+        let mut onlookers: Option<Vec<Onlooker>> = None;
+        let agent_of = |id: &str| {
+            let now = pairs.iter().find(|(_, t)| t.id == id).map(|(i, _)| i);
+            let known = now.or_else(|| Some(&l.landings.get(id)?.instance));
+            known.map(|i| i.agent.clone())
+        };
+        let (served, rendered, moving, derived, beside, copies, w) = loop {
             let w = if advance {
                 commit.clone()
             } else {
@@ -1929,15 +1948,43 @@ impl Engine<'_> {
                     (!write).then_some(&copies),
                 )?;
                 forgotten.record(&mut rendered.native, &owned)?;
-                let derived = Self::derived(
+                let mut derived = Self::derived(
                     &rendered.native,
                     &owned,
                     &rendered.adapter,
                     &rendered.served,
                     &moving_keys,
                 );
+                let beside = match moving_keys.is_empty() || rendered.native.changes.is_empty() {
+                    true => BTreeMap::new(),
+                    // Working out what they read takes a walk through their folders.
+                    false => {
+                        let looking = match &onlookers {
+                            Some(known) => known,
+                            None => {
+                                let at = commit.as_deref().or(l.applied.as_deref());
+                                onlookers.insert(self.hooks.onlookers(at, &l, &owned)?)
+                            }
+                        };
+                        noticed(&rendered.native, &owned, &moving_keys, &agent_of, looking)
+                    }
+                };
+                let news = |list: &[Noticed]| -> Vec<Effect> {
+                    let new = list.iter().filter(|n| !l.told.contains(&n.told));
+                    new.map(|n| n.effect.clone()).collect()
+                };
                 if let Request::Round { .. } = request {
                     let mut added = false;
+                    for (k, list) in &beside {
+                        for e in news(list) {
+                            added |= tiers.add(k, Reason::Effect { kind: e.kind });
+                            // Who it is, for the list of what waits.
+                            let said = content.entry(k.clone()).or_default();
+                            if !said.0.contains(&e) {
+                                said.0.push(e);
+                            }
+                        }
+                    }
                     for (tid, kind, id) in &rendered.dropped {
                         for k in keys_for(tid, *kind, id, |k| moving_keys.contains(k)) {
                             added |= tiers.add(&k, Reason::HandEdit);
@@ -2026,10 +2073,14 @@ impl Engine<'_> {
                 {
                     return Err(Code::Blocked
                         .err("the adapter for this target is unavailable; it stays paused"));
+                } else {
+                    for (k, list) in &beside {
+                        derived.entry(k.clone()).or_default().0.extend(news(list));
+                    }
                 }
-                break Some((served, rendered, moving, derived, copies));
+                break Some((served, rendered, moving, derived, beside, copies));
             };
-            let Some((served, rendered, moving, derived, copies)) = result else {
+            let Some((served, rendered, moving, derived, beside, copies)) = result else {
                 advance = false;
                 continue;
             };
@@ -2056,7 +2107,7 @@ impl Engine<'_> {
                     }
                 }
             }
-            break (served, rendered, moving, derived, copies, w);
+            break (served, rendered, moving, derived, beside, copies, w);
         };
         let _ = copies;
 
@@ -2123,6 +2174,12 @@ impl Engine<'_> {
             }
         }
         next.started = Some(started);
+        if let Some(onlookers) = &onlookers {
+            next.told
+                .retain(|told| onlookers.iter().any(|o| o.still(told)));
+            next.told
+                .extend(beside.values().flatten().map(|n| n.told.clone()));
+        }
         let recorded = left::after(&owned, &rendered.native);
         left::keep(&mut next, left.iter().cloned(), &recorded, self.host);
         // Connections that read the worktree follow it while they stay.

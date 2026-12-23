@@ -17,6 +17,7 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterStatus, HostView},
+            onlookers::{alters, effect, names_at, How, Seen, Told},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
             transforms::{self, marked, swap},
         },
@@ -1744,6 +1745,18 @@ impl Takeover<'_> {
             None,
             "这台电脑上的 agent 配置以后由 Continuo 写",
         );
+        let moves = worktree_before.as_deref() != Some(&commit);
+        let told = self.leave_alone(
+            &passed,
+            &skipped,
+            &landings,
+            &real_owned,
+            &native_changeset,
+            moves.then_some((worktree_before.as_deref(), &commit)),
+            &loaded_ledger.ledger,
+            &mut effects,
+            &mut blockers,
+        )?;
         if effects.tier() == Tier::Pause {
             blockers.push(blocker(
                 BlockerKind::UnknownEffect,
@@ -1752,12 +1765,6 @@ impl Takeover<'_> {
                 "展开后的写入计划包含无法安全处理的变更（例如目录与文件/软链互换），整体停在预览",
             ));
         }
-        self.leave_alone(
-            &passed,
-            &native_changeset,
-            worktree_before.as_deref() != Some(&commit),
-            &mut blockers,
-        )?;
         for c in &native_changeset.changes {
             if let Some(NodeState::File { content, .. }) = &c.after {
                 if content.len() as u64 > ScopedView::DEFAULT_LIMIT {
@@ -1778,6 +1785,21 @@ impl Takeover<'_> {
                 }
                 _ => false,
             };
+            // Nor a file with a second name: that one would keep the old content.
+            let two_names = matches!(c.before, Some(NodeState::File { .. }))
+                && !c.is_noop()
+                && names_at(&c.path) > 1;
+            if two_names && blockers.iter().all(|b| b.path.as_ref() != Some(&c.path)) {
+                blockers.push(blocker(
+                    BlockerKind::HandEdit,
+                    None,
+                    Some(c.path.clone()),
+                    format!(
+                        "{} 还有另一个名字（硬链接），Continuo 不写这样的文件。先把它换成单独的一份，再重新预览",
+                        c.path.display()
+                    ),
+                ));
+            }
             if stuck {
                 blockers.push(blocker(
                     BlockerKind::HandEdit,
@@ -1814,6 +1836,7 @@ impl Takeover<'_> {
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());
         next_ledger.checkout = Some(commit.clone());
+        next_ledger.told.extend(told);
 
         let takeover = load_state(self.paths)?;
         let mut ledger_changes = Vec::new();
@@ -2111,37 +2134,114 @@ impl Takeover<'_> {
         })
     }
 
-    /// What was passed over by choice stays byte for byte: nothing it reads is written for
-    /// another agent, and what it has from an earlier takeover is not swapped by moving the
-    /// library's folder on.
+    /// Who reads what this writes without being taken over. What was passed over by choice stays
+    /// byte for byte: nothing it reads is written for another agent, through whatever link it
+    /// reads it, and what it has from an earlier takeover is not swapped by moving the library's
+    /// folder on. For anyone else it is part of what is confirmed: an effect, and what the
+    /// person is told of from now on.
+    #[allow(clippy::too_many_arguments)]
     fn leave_alone(
         &self,
         passed: &[TakeoverLanding],
+        skipped: &[Skipped],
+        landings: &[TakeoverLanding],
+        owned: &Ownership,
         changes: &Changeset,
-        moves: bool,
+        moves: Option<(Option<&str>, &str)>,
+        ledger: &Ledger,
+        effects: &mut Effects,
         blockers: &mut Vec<Blocker>,
-    ) -> Result<()> {
-        let ledger = match passed.is_empty() {
-            true => return Ok(()),
-            false => Ledger::load(self.paths, self.writer)?.ledger,
+    ) -> Result<BTreeSet<Told>> {
+        let left: BTreeMap<&str, Option<&str>> = (skipped.iter())
+            .filter(|s| s.chosen)
+            .map(|s| (s.agent.as_str(), s.targets.first().map(String::as_str)))
+            .collect();
+        // The files of the library's folder that become others with this.
+        let mut moved = Vec::new();
+        if let Some((Some(from), to)) = moves {
+            let changed = self.staging.changed(from, to)?.into_iter();
+            moved.extend(changed.map(|rel| self.worktree.join(rel)));
+        }
+        let agent_of = |id: &String| {
+            let mut own = landings.iter().filter(|l| &l.target.id == id);
+            own.next().map(|l| l.instance.agent.as_str())
         };
-        for l in passed {
-            let name = agent_name(&l.instance.agent);
-            let scope = self.host.scope(&l.instance)?;
-            for c in changes.changes.iter().filter(|c| !c.is_noop()) {
-                if c.path.starts_with(&l.instance.home) || view::allowed(&scope.read, &c.path) {
-                    blockers.push(blocker(
-                        BlockerKind::PlannerConflict,
-                        Some(&l.target.id),
-                        Some(c.path.clone()),
-                        format!("{name} 也读这里，要改它就不能跳过 {name}"),
-                    ));
-                }
-            }
-            let Some(old) = ledger.landings.get(&l.target.id).filter(|_| moves) else {
-                continue;
+        let mut places: Vec<(&Path, BTreeSet<&str>)> = Vec::new();
+        for c in &changes.changes {
+            let shows = |target: &Path| moved.iter().any(|path| path.starts_with(target));
+            let other = match &c.after {
+                Some(NodeState::Symlink { target }) => alters(c) || shows(target),
+                _ => alters(c),
             };
-            let now = effective::items(&l.target);
+            if other {
+                let readers = c.fragments.iter().flat_map(|f| &f.readers);
+                places.push((&c.path, readers.filter_map(agent_of).collect()));
+            }
+        }
+        places.extend(moved.iter().map(|path| (path.as_path(), BTreeSet::new())));
+
+        let mut told = BTreeSet::new();
+        let taken = landings.iter().map(|l| l.target.id.clone()).collect();
+        for o in self.hooks.onlookers(&taken, ledger, owned)? {
+            let name = agent_name(&o.agent);
+            let skipped = left.get(o.agent.as_str());
+            let mut said = BTreeSet::new();
+            for (path, writers) in &places {
+                let own = || {
+                    let home = skipped.is_some() && path.starts_with(&o.home);
+                    home.then(|| Seen {
+                        through: path.to_path_buf(),
+                        place: path.to_path_buf(),
+                        how: How::Direct,
+                    })
+                };
+                let Some(seen) = o.meets(path, writers).or_else(own) else {
+                    continue;
+                };
+                let known = o.told(seen.clone());
+                if !said.insert(known.clone()) {
+                    continue;
+                }
+                let Some(target) = skipped else {
+                    if !ledger.told.contains(&known) {
+                        effects.0.push(effect(path, &name, &seen, None));
+                        told.insert(known);
+                    }
+                    continue;
+                };
+                let with: Vec<String> = writers.iter().map(|agent| agent_name(agent)).collect();
+                let with = match with.is_empty() {
+                    true => "知识库的文件夹".into(),
+                    false => with.join("、"),
+                };
+                let (through, place) = (seen.through.display(), seen.place.display());
+                let detail = match seen.how {
+                    How::Direct => format!("{name} 也读这里，和 {with} 共用，要改它就不能跳过 {name}"),
+                    How::Link => format!(
+                        "{name} 读的 {through} 是一个链接，指到 {place}，和 {with} 共用。这次要改这里，所以不能跳过 {name}。先把这个链接换成单独的一份，或者等 {name} 能用以后一起接管"
+                    ),
+                    How::SameFile => format!(
+                        "{name} 读的 {through} 和 {} 是同一个文件（硬链接），和 {with} 共用。这次要改它，所以不能跳过 {name}。先把其中一个换成单独的一份，再重新预览",
+                        path.display()
+                    ),
+                    How::Unsure => format!(
+                        "{name} 读的 {through} 里内容太多，没有看完，说不准它和 {with} 有没有共用的文件，所以不能跳过 {name}"
+                    ),
+                };
+                blockers.push(blocker(
+                    BlockerKind::PlannerConflict,
+                    *target,
+                    Some(path.to_path_buf()),
+                    detail,
+                ));
+            }
+        }
+
+        let own = (ledger.landings.iter()).filter(|(_, l)| left.contains_key(&*l.instance.agent));
+        for (id, old) in own.filter(|_| moves.is_some()) {
+            let name = agent_name(&old.instance.agent);
+            let now = passed.iter().find(|l| &l.target.id == id);
+            let now = now.map_or_else(BTreeMap::new, |l| effective::items(&l.target));
             for (key, item) in effective::items(&old.target) {
                 let linked = match &item {
                     effective::Item::Skill(s) => s.install == SkillInstall::Symlink,
@@ -2154,7 +2254,7 @@ impl Takeover<'_> {
                 if linked && !same {
                     blockers.push(blocker(
                         BlockerKind::PlannerConflict,
-                        Some(&l.target.id),
+                        Some(id),
                         None,
                         format!(
                             "{name} 直接读着知识库文件夹里的「{}」，现在接管会把它换成新版本。先在同步页处理等着的改动，再跳过 {name}",
@@ -2164,7 +2264,7 @@ impl Takeover<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(told)
     }
 
     #[allow(clippy::too_many_arguments)]

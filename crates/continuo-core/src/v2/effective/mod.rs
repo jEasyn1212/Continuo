@@ -25,6 +25,7 @@ pub mod status;
 
 use crate::{
     v2::{
+        adapter::onlookers::Told,
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
             NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
@@ -37,7 +38,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -397,6 +398,10 @@ pub struct Ledger {
     /// entries (`drift::left`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Agents that read through a link of their own what is written for another one, as the
+    /// person was told and went on (`adapter::onlookers`). Only what is new is asked about.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub told: BTreeSet<Told>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).

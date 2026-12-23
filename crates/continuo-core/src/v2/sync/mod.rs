@@ -26,16 +26,19 @@ pub mod grants;
 pub mod launchd;
 mod merge;
 mod native;
+mod noticed;
 pub mod readers;
 mod together;
 
 pub(crate) use compute::{between, fresh_effects, item_effects};
 pub(crate) use native::{graded, joined};
+pub(crate) use noticed::noticed;
 
 use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView, Stopped},
+            onlookers::Onlooker,
             planner::{
                 retire::{package, Users},
                 KnownReader,
@@ -44,7 +47,8 @@ use crate::{
         },
         contract::{
             api::KeptPackage, authorize_with, redact::redact, view, Caller, Code, Confirm,
-            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, ResolvedTarget, TxLock,
+            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, Ownership,
+            ResolvedTarget, TxLock,
         },
         effective::{
             exec::MergeDriver, standing::Standing, status::Status, status::Summary, Held, Landing,
@@ -118,6 +122,16 @@ pub trait Hooks {
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
+    }
+    /// Agents of this machine nothing is written for at `commit`, with what they read. Asked
+    /// only when something is about to be written.
+    fn onlookers(
+        &self,
+        _commit: Option<&str>,
+        _ledger: &Ledger,
+        _owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        Ok(Vec::new())
     }
     /// Contract-test interruption points: `native`, `checkout`, `receipt`.
     #[doc(hidden)]

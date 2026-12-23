@@ -7,6 +7,7 @@ mod bad_head;
 mod beside;
 mod given_back;
 mod grades;
+mod looking_on;
 mod not_installed;
 mod not_started;
 mod repeats;
