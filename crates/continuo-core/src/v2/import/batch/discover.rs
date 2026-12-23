@@ -1,7 +1,8 @@
 use super::*;
 use crate::v2::{
     adapter::{host::AdapterStatus, transforms::marked},
-    effects::{note_effects, same_lines, skill_effects},
+    effects::{note_effects, skill_effects},
+    secrets::sealed::unquoted,
 };
 
 const TAKEOVER: &str = "这段原文在接管时会换成受管块，导入不会改写原生文件。";
@@ -180,6 +181,15 @@ impl Batch<'_> {
                 if skip.reason == SkipReason::OutOfScope {
                     if let Ok(Some(stat)) = view.stat(&skip.path) {
                         if let Some(link) = stat.link {
+                            // A skill Continuo installed is a link into the library.
+                            let owned = self.ownership.get(&skip.path);
+                            if owned.is_some_and(|all| all.iter().any(|f| f.sha256.is_some())) {
+                                inventory.skipped.push(Skip {
+                                    path: skip.path,
+                                    reason: SkipReason::Managed,
+                                });
+                                continue;
+                            }
                             inventory.local(self, source, skip.path, link)?;
                             continue;
                         }
@@ -424,6 +434,7 @@ impl Inventory {
                 .map(|c| vendor::Pin {
                     variant: c.variant.clone(),
                     repo: c.repo.clone(),
+                    branch: c.branch.clone(),
                     commit: c.commit.clone(),
                     subdir: c.subdir.clone(),
                     license: c.license.clone(),
@@ -450,11 +461,12 @@ impl Inventory {
         if text.trim().is_empty() {
             return Ok(());
         }
-        let mut lines = note_effects(id, None, Some(&text));
-        lines
+        let mut found = note_effects(id, None, Some(&text));
+        unquoted(&mut found);
+        found
             .0
-            .retain(|e| !effects.0.iter().any(|f| same_lines(e, f)));
-        effects.extend(lines);
+            .retain(|e| !effects.0.iter().any(|f| f.kind == e.kind));
+        effects.extend(found);
         let real = loc
             .source
             .link

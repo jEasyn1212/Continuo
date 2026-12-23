@@ -87,7 +87,10 @@ impl Engine<'_> {
             commit: p.ledger.applied.clone(),
             record: p.record.clone(),
             applied: p.moved.iter().map(|c| c.key.clone()).collect(),
-            held: self.views(&p.ledger),
+            held: self.views(&p.ledger)?,
+            manual_steps: p.manual_steps.clone(),
+            given_back: p.given_back.iter().cloned().collect(),
+            not_started: p.not_started.iter().cloned().collect(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
             summary: p.offline.clone().or(status.summary.clone()),
@@ -198,6 +201,7 @@ impl Engine<'_> {
             self.writer,
             &p.ledger,
             &self.hooks.drivers()?,
+            self.hooks.read_copies(),
         )
     }
 

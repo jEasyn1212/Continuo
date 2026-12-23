@@ -1,6 +1,6 @@
 //! `repo.init`, and the parts of a sync that `sync.run` (`round_ops`) and `sync.resolve` share.
 use super::{
-    round_ops::UNANSWERED,
+    round_ops::{with, UNANSWERED},
     state::{
         active, check_commit_identity, checked, expand_path, pending_file, pending_import,
         read_state, remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
@@ -19,7 +19,9 @@ use crate::{
         },
         effective::status::Status,
         effects::AutoApply,
-        git::publish::{check_remote_url, local_remote_path, unanswered, Incoming, Side, Staging},
+        git::publish::{
+            check_remote_url, local_remote_path, unanswered, Incoming, SetName, Side, Staging,
+        },
         library::Library,
         secrets::grants::{Publication, PublicationState},
         secrets::publish::Vault,
@@ -329,15 +331,27 @@ pub(super) fn settled(ctx: &Ctx, lock: &TxLock, at: u64) -> Result<()> {
     status.save(lock)
 }
 
-/// The effective round of the integrated `head`: the report every sync starts with.
-pub(super) fn applied(ctx: &Ctx, lock: &TxLock, head: &str, fetched_at: Option<u64>) -> Value {
+/// The effective round of the integrated `head`: the report every sync starts with. What stops
+/// an agent's part is said in the report; `Err` when the local Git repository did not give what
+/// it should have, a missing or damaged object for one. Then nothing that depends on it counts,
+/// and nothing is sent.
+pub(super) fn applied(
+    ctx: &Ctx,
+    lock: &TxLock,
+    head: &str,
+    fetched_at: Option<u64>,
+) -> Result<Value> {
+    let local = |e: crate::Error| match Code::GitFailed.is(&e) {
+        true => Err(with(e, &json!({"reason": "local_git"}))),
+        false => Ok(json!({"error":e})),
+    };
     let mut value = json!({"fetched_at":fetched_at});
     // C5 writeback detection precedes C4. This round never accepts a frozen
     // change, even when the user has just confirmed a source merge.
     match super::takeover_ops::writeback(ctx.env, lock) {
         Ok(Some(report)) => value["takeover"] = report,
         Ok(None) => {}
-        Err(e) => value["takeover"] = json!({"error":e}),
+        Err(e) => value["takeover"] = local(e)?,
     }
     // The remote may have kept this round waiting; an agent that did not answer in time only
     // holds back its own targets.
@@ -345,9 +359,9 @@ pub(super) fn applied(ctx: &Ctx, lock: &TxLock, head: &str, fetched_at: Option<u
     let round = settled.and_then(|_| super::effective_ops::round(ctx.env, lock, head, fetched_at));
     value["apply"] = match round {
         Ok(report) => report,
-        Err(e) => json!({"error":e}),
+        Err(e) => local(e)?,
     };
-    value
+    Ok(value)
 }
 
 /// Integrate, apply and publish a confirmed resolution, all under the one lock.
@@ -373,7 +387,10 @@ fn resolve(
     }
     let at = super::effective_ops::now();
     settled(ctx, &tx.lock, at)?;
-    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at));
+    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at)).map_err(|e| {
+        let facts = json!({"received": true, "publication": "not_published"});
+        with(e, &facts)
+    })?;
     let result = if plan.head == incoming.remote() {
         SyncRun {
             head: plan.head.clone(),
@@ -642,6 +659,7 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 "私有仓的版本"
             };
             summary.push(format!("{}：用{side}", entry_words(key)));
+            summary.extend(set_words(&s, &plan.head, incoming.remote(), key, &choices)?);
         }
         Ok(Prepared {
             binding,
@@ -651,6 +669,53 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             state: Box::new(Resolution(plan, incoming, choices)),
         })
     })
+}
+
+/// What a decision about an entry one side deleted does to the sets.
+fn set_words(
+    s: &Staging,
+    local: &str,
+    remote: &str,
+    key: &str,
+    choices: &BTreeMap<String, Side>,
+) -> Result<Vec<String>> {
+    let Some((keeps, mut kept)) = s.kept(local, remote, key)? else {
+        return Ok(Vec::new());
+    };
+    // A set the other side deleted stays when that was decided too.
+    let stays = |set: &SetName| choices.get(&format!("sets/{}", set.id)) == Some(&keeps);
+    kept.gone.retain(|set| !stays(set));
+    let name = |set: &SetName| format!("「{}」", set.title);
+    let names = |sets: &[SetName]| sets.iter().map(name).collect::<Vec<_>>().join("、");
+    let mut out = Vec::new();
+    if choices.get(key) != Some(&keeps) {
+        let commit = match keeps {
+            Side::Local => local,
+            Side::Remote => remote,
+        };
+        let sets = s.sets_naming(commit, key)?;
+        if !sets.is_empty() {
+            out.push(format!("从这些组合里去掉：{}", names(&sets)));
+        }
+        return Ok(out);
+    }
+    if !kept.back.is_empty() {
+        out.push(format!("放回这些组合：{}", names(&kept.back)));
+    }
+    if !kept.gone.is_empty() {
+        out.push(format!(
+            "原来还在这些组合里，组合现在没有了，要用就自己加到别的组合：{}",
+            names(&kept.gone)
+        ));
+    }
+    for r in &kept.replaced {
+        out.push(format!(
+            "组合{}里已经改用「{}」，这一条不放回去",
+            name(&r.set),
+            r.by
+        ));
+    }
+    Ok(out)
 }
 
 /// `notes/guardrails` as people say it: `文字「guardrails」`.

@@ -138,6 +138,7 @@ test("Joining is led to the terminal with the same values", async () => {
 
 test("What the service refuses to take over is shown with its reasons", async () => {
   lab.put(".claude.json", "{}");
+  lab.put(".codex/config.toml", "");
   lab.library();
   localStorage.setItem(
     "continuo.onboarding",

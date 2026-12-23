@@ -214,6 +214,80 @@ fn a_transfer_without_an_end_frees_the_round_without_its_service() {
     assert!(machine.remembers(&theirs, "example.invalid"));
 }
 
+/// Without its service and without the process that watches it, Git ends itself at the limit.
+/// So does its helper when the server is silent; one that is kept busy stays, as documented.
+#[test]
+fn a_transfer_ends_itself_when_nobody_is_left_to_end_it() {
+    let (asked, stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let host = {
+        let (asked, stop) = (asked.clone(), stop.clone());
+        serve(move |mut stream, request| {
+            asked.store(true, Ordering::SeqCst);
+            if request.starts_with("GET /silent") {
+                // Returns when the other side is gone.
+                let _ = stream.read(&mut [0]);
+                return;
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            while !stop.load(Ordering::SeqCst) && stream.write_all(b"####").is_ok() {
+                thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    for path in ["silent", "busy"] {
+        asked.store(false, Ordering::SeqCst);
+        let machine = Machine::new();
+        let url = format!("http://{host}/{path}");
+        // Parent, process and command of everything started for this address.
+        let running = || -> Vec<[String; 3]> {
+            let out = Command::new("ps")
+                .args(["-A", "-ww", "-o", "ppid=,pid=,command="])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| line.contains(&url))
+                .map(|line| {
+                    let mut fields = line.split_whitespace().map(str::to_owned);
+                    let ids = [fields.next().unwrap(), fields.next().unwrap()];
+                    let [parent, pid] = ids;
+                    [parent, pid, fields.collect::<Vec<_>>().join(" ")]
+                })
+                .collect()
+        };
+        let child = |of: &str| -> String {
+            let all = running();
+            let mut children = all.iter().filter(|[parent, ..]| parent == of);
+            children.next().unwrap_or_else(|| panic!("{of}: {all:?}"))[1].clone()
+        };
+        let mut service = machine.transfer(&url, 3);
+        until("the request", || asked.load(Ordering::SeqCst));
+        let watcher = child(&service.id().to_string());
+        let git = child(&watcher);
+        let helper = child(&git);
+        service.kill().unwrap();
+        service.wait().unwrap();
+        let there = |id: &str| running().iter().any(|[_, pid, _]| pid == id);
+        assert_eq!(
+            unsafe { libc::kill(watcher.parse().unwrap(), libc::SIGKILL) },
+            0
+        );
+        // Nobody keeps the round any more, though Git is still there.
+        until("the round", || machine.round().is_some());
+        assert!(there(&git), "{path}");
+        until("the end of Git", || !there(&git));
+        if path == "busy" {
+            assert!(there(&helper));
+            stop.store(true, Ordering::SeqCst);
+        }
+        until("the end of its helper", || running().is_empty());
+    }
+}
+
 /// `credential.helper=cache` starts a daemon during the transfer that stays for its own time.
 /// It keeps neither the round nor is it ended with the transfer.
 #[test]

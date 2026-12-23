@@ -3,6 +3,9 @@ import {
   call,
   describeError,
   ErrorNotice,
+  mergedText,
+  outcomeUnknown,
+  Unknown,
   NotYet,
   Panel,
   PathText,
@@ -10,16 +13,18 @@ import {
   SaveStates,
   saveStates,
   ServiceError,
+  SYNCS_ITSELF,
+  useConnection,
   useShell,
   visible,
+  type LastCheck,
   type LocalStatus,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
   duration,
-  entryName,
+  useEntryName,
   findingsOf,
-  mergedText,
   ruleText,
   time,
   type DeviceList,
@@ -38,6 +43,7 @@ export function Overview({
   local,
   held,
   devices,
+  last,
   openTab,
   reread,
 }: {
@@ -45,6 +51,8 @@ export function Overview({
   local?: LocalStatus;
   held?: HeldList;
   devices?: DeviceList;
+  /** The last look the App took by itself. */
+  last: LastCheck | null;
   openTab: (tab: TabId) => void;
   reread: () => void;
 }) {
@@ -93,6 +101,9 @@ export function Overview({
       />
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
+        {last?.error && !sync.result && (
+          <Unattended at={last.at} error={last.error} openTab={openTab} />
+        )}
         <Can method="sync.run" />
         <div className="actions">
           <Can method="sync.check" quiet>
@@ -199,6 +210,13 @@ function After({
           text={`${apply.held.length} 项改动没有自动应用，等你确认`}
           action="去看看"
           onClick={() => openTab("waiting")}
+        />
+      )}
+      {!!apply.left?.length && (
+        <Todo
+          text="有落点离开布局以后，还留着一些内容没有移除"
+          action="去本机应用"
+          onClick={() => openPage("machine")}
         />
       )}
       {(!!takeover?.alerts?.length || !!takeover?.error) && (
@@ -440,33 +458,68 @@ function Disclosure({
   reread: () => void;
 }) {
   const change = useChange(reread);
+  const { connection } = useConnection();
   if (!lines?.length || settled)
     return change.result ? <Outcome of={change} /> : null;
   return (
-    <Panel title="自动应用是怎么回事">
-      <ul className="sync-lines">
-        {lines.map((line) => (
-          <li key={line}>{line}</li>
-        ))}
-      </ul>
-      <Can method="sync.acknowledge">
-        <div className="actions">
-          <button
-            type="button"
-            disabled={change.busy}
-            onClick={() =>
-              void change.change(
-                () => change.run("sync.acknowledge", { kind: "disclosure" }),
-                "记下了，不会再提醒。",
-              )
-            }
-          >
-            知道了
-          </button>
-        </div>
-      </Can>
-      <Outcome of={change} />
-    </Panel>
+    <div data-part="disclosure" tabIndex={-1}>
+      <Panel title="自动应用是怎么回事">
+        <ul className="sync-lines">
+          {lines.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+        {connection.mode === "app" && <p className="muted">{SYNCS_ITSELF}</p>}
+        <Can method="sync.acknowledge">
+          <div className="actions">
+            <button
+              type="button"
+              disabled={change.busy}
+              onClick={() =>
+                void change.change(
+                  () => change.run("sync.acknowledge", { kind: "disclosure" }),
+                  "记下了，不会再提醒。",
+                )
+              }
+            >
+              知道了
+            </button>
+          </div>
+        </Can>
+        <Outcome of={change} />
+      </Panel>
+    </div>
+  );
+}
+
+/** The last look the App took by itself did not work out. Nobody was watching, so it is said here. */
+function Unattended({
+  at,
+  error,
+  openTab,
+}: {
+  at: number;
+  error: ServiceError;
+  openTab: (tab: TabId) => void;
+}) {
+  const listed = (name: string) => {
+    const list = error.details[name];
+    return Array.isArray(list) && list.length > 0;
+  };
+  // Conflicts are under 等你处理 for as long as they are open; unsaved files in the way are not.
+  if (listed("conflicts") && !listed("drafts")) return null;
+  return (
+    <section className="sync-last" aria-label="最近一次自动同步">
+      <p>
+        <strong>最近一次自动同步没有成功</strong>（{time(at)}
+        ）。App 会自己再试，也可以点「立即同步」。
+      </p>
+      {outcomeUnknown(error) ? (
+        <Unknown error={error} />
+      ) : (
+        <Stopped error={error} openTab={openTab} />
+      )}
+    </section>
   );
 }
 
@@ -601,7 +654,7 @@ const entryOf = (path: string) => {
   return name ? `${layer}/${name.replace(/\.(md|toml)(\.age)?$/, "")}` : path;
 };
 function EntryText({ entry }: { entry: string }) {
-  const { name, layer } = entryName(entry);
+  const { name, layer } = useEntryName()(entry);
   return (
     <>
       {layer && <span className="muted">{layer} </span>}
@@ -731,7 +784,7 @@ function Repair({
                 </button>
               )}
               {action === "resume_import" && (
-                <button type="button" onClick={() => openEntry("import")}>
+                <button type="button" onClick={() => openEntry("import_more")}>
                   再导入一次
                 </button>
               )}

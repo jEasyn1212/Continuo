@@ -253,7 +253,7 @@ const ELSEWHERE: [(&str, &[&str]); 4] = [
         ],
     ),
     (
-        "puts the files of the person back (`c5_revert`)",
+        "puts the files of the person back (`what_the_person_had_comes_back_judged`)",
         &["local.takeover_revert"],
     ),
     (
@@ -398,7 +398,7 @@ fn accept(lab: &Lab) -> (Vec<Value>, Vec<Effect>) {
         };
         let accept = json!({"item": row["item"], "decision": "accept"});
         let (result, shown) = lab.confirmed("sync.decide", accept);
-        said.extend(shown[0].effects.0.clone());
+        said.extend(shown.iter().flat_map(|r| r.effects.0.clone()));
         records.push(done((result, shown))["record"].clone());
     }
 }
@@ -524,8 +524,7 @@ mod enter {
             params.as_object_mut().unwrap().retain(|_, v| !v.is_null());
             let (result, shown) = lab.confirmed("local.reclaim", params);
             let asked = shown.iter().flat_map(|r| r.effects.0.clone());
-            // What the landing has in other places is listed as well, and said to be there.
-            said.extend(asked.filter(|e| !e.detail.starts_with("同一落点的别处，这次不动：")));
+            said.extend(asked);
             result.unwrap_or_else(|e| panic!("{row}: {e} {:?}", e.details));
         }
         said
@@ -554,6 +553,110 @@ mod enter {
         ));
         accept(&lab).1
     }
+}
+
+/// Whatever only goes says nothing is new: entries that leave with `local.apply`, a landing that
+/// leaves with `sync.decide`, and what that left behind (§12.21), edited since or not.
+#[test]
+fn what_goes_brings_nothing_in() {
+    let goes = |said: &[Effect], what: &str| {
+        let deleted = said.iter().any(|e| e.kind == EffectKind::Deletion);
+        let new: Vec<_> = said.iter().filter(|e| by_content(e.kind)).collect();
+        assert!(deleted && new.is_empty(), "{what}: {new:#?} {deleted}");
+    };
+    for way in ["copy", "symlink"] {
+        let lab = ready(way);
+        library(&lab, true);
+        apply(&lab, TARGET);
+        library(&lab, false);
+        goes(&asked(&lab), &format!("{way}, entries"));
+        library(&lab, true);
+        lab.ok("sync.run", json!({}));
+
+        // A folder with something of the person in it stays when the landing goes.
+        let fold = lab.home.join(DIR).join("skills/fold");
+        let own = (way == "copy").then(|| fold.join("user.txt"));
+        if let Some(own) = &own {
+            fs::write(own, "mine\n").unwrap();
+        }
+        let next = "[[targets]]\nid = \"claude-trip\"";
+        let (_, rest) = LAYOUT.split_once(next).unwrap();
+        let without = format!("title = \"Paper house\"\n\n{next}{rest}");
+        lab.reviewed(&[("layouts/default.toml", without.as_bytes(), false)]);
+        goes(&accept(&lab).1, &format!("{way}, landing"));
+        assert_eq!(text(&lab, ".claude-desk/CLAUDE.md"), "# Desk\n", "{way}");
+
+        let Some(own) = own else {
+            assert_eq!(lab.ok("local.status", json!({}))["left"], json!([]));
+            continue;
+        };
+        fs::write(fold.join("SKILL.md"), format!("{SKILL}Mine.\n")).unwrap();
+        fs::remove_file(own).unwrap();
+        let (result, shown) = lab.confirmed(
+            "local.reclaim",
+            json!({"target": TARGET, "path": "~/.claude-desk/skills/fold/SKILL.md", "action": "restore"}),
+        );
+        result.unwrap();
+        goes(&shown[0].effects.0, "an edit of what was left");
+        goes(&asked(&lab), "what was left");
+        apply(&lab, TARGET);
+        assert!(!fold.exists());
+    }
+}
+
+/// `local.takeover_revert` puts back what the person had, which the agent reads anew: it is
+/// judged by its content too, though no entry of the library is behind it.
+#[test]
+fn what_the_person_had_comes_back_judged() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = stocked("symlink");
+    library(&lab, true);
+    let dir = lab.home.join(DIR);
+    fs::create_dir_all(dir.join("skills/fold/scripts")).unwrap();
+    for (file, text) in [
+        ("CLAUDE.md", HOUSE_RUNS),
+        (
+            ".claude.json",
+            "{\"mcpServers\": {\"crane\": {\"command\": \"my-crane\"}}}\n",
+        ),
+        ("skills/fold/SKILL.md", SKILL),
+        ("skills/fold/scripts/run.sh", "#!/bin/sh\necho fold\n"),
+        ("skills/fold/data.txt", "fold\n"),
+    ] {
+        fs::write(dir.join(file), text).unwrap();
+    }
+    let script = dir.join("skills/fold/scripts/run.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let preview = lab.ok("local.takeover_preview", json!({}));
+    assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+    let taken = done(lab.confirmed("local.takeover", json!({"plan": preview["plan"]})));
+    let batch = json!({"batch": taken["batch_id"]});
+    let back = || {
+        let preview = lab.ok("local.takeover_revert_preview", batch.clone());
+        let mut said = effects(&preview);
+        said.retain(|e| by_content(e.kind));
+        said
+    };
+    let details =
+        |said: &[Effect]| -> BTreeSet<String> { said.iter().map(|e| e.detail.clone()).collect() };
+    // The texts and the skill are as they were, now in a folder of the person again, and the
+    // connection was another.
+    let same = [
+        "改了 MCP 连接的命令、参数、环境变量、地址或认证",
+        "让文件变成可执行",
+        "写入可执行的内容",
+    ];
+    assert_eq!(details(&back()), BTreeSet::from(same.map(str::to_owned)));
+
+    // Once they left the machine, all of it is new again.
+    library(&lab, false);
+    accept(&lab);
+    let said = back();
+    assert_eq!(details(&said).len(), said.len(), "{said:#?}");
+    // Nothing says which note a line of the person belongs to.
+    let had = KINDS.iter().filter(|k| k.entry != "steps");
+    let had = had.map(|k| k.says.replace("文字「house」", "文字「CLAUDE.md」"));
+    assert_eq!(details(&said), had.collect());
 }
 
 /// The other side of it: the ways people write a `SKILL.md` go in by themselves, one after the

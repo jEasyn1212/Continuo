@@ -3,7 +3,6 @@
 // cargo build -p continuo-cli
 import { execFile, execFileSync } from "node:child_process";
 import {
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -111,6 +110,24 @@ with open(sys.argv[2], "wb") as said:
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
+// The same, and types the recovery passphrase it showed once more when asked for it.
+const REPEATS = `
+import os, pty, re, sys
+pid, fd = pty.fork()
+if pid == 0: os.execv(sys.argv[1], sys.argv[1:])
+said = ""
+while True:
+    try: text = os.read(fd, 4096)
+    except OSError: break
+    if not text: break
+    said += text.decode(errors="ignore")
+    shown = re.search(r"\\n  ([a-z-]{30,})\\r", said)
+    if shown and said.rstrip().endswith("：") and shown.end() < len(said) - 2:
+        os.write(fd, shown[1].encode() + b"\\n")
+        said = ""
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+
 type Params = Record<string, unknown>;
 type Answer = {
   ok: boolean;
@@ -131,9 +148,10 @@ const tracked = <T>(call: Promise<T>) => {
   running.add(over);
   return call;
 };
-afterEach(async () => {
+const settled = async () => {
   while (running.size) await Promise.all(running);
-});
+};
+afterEach(settled);
 
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
@@ -189,18 +207,25 @@ export class Lab {
       { env: this.env(), cwd: path.join(this.home, cwd), encoding: "utf8" },
     ).trim();
 
+  /** One operation of the service that asks nobody. */
+  private call = (method: string, input: object) =>
+    JSON.parse(
+      execFileSync(binary, ["call", method, "--input", "-"], {
+        env: this.env(),
+        input: JSON.stringify(input),
+        encoding: "utf8",
+      }),
+    ).data;
+  /** A deletion, which a person confirms. */
+  delete(kind: string, id: string) {
+    const { version } = this.call("library.read", { kind, id });
+    this.put("delete.json", JSON.stringify({ kind, id, expected: version }));
+    this.confirm("call", "library.delete", "--input", "delete.json");
+  }
   /** An edit made somewhere else, through the service. */
   write(kind: string, id: string, change: (old: string) => string) {
-    const call = (method: string, input: object) =>
-      JSON.parse(
-        execFileSync(binary, ["call", method, "--input", "-"], {
-          env: this.env(),
-          input: JSON.stringify(input),
-          encoding: "utf8",
-        }),
-      ).data;
-    const { content, version } = call("library.read", { kind, id });
-    call("library.write", {
+    const { content, version } = this.call("library.read", { kind, id });
+    this.call("library.write", {
       kind,
       id,
       content: change(content),
@@ -239,6 +264,37 @@ export class Lab {
       stdio: "ignore",
     });
   }
+  /**
+   * `library()` with a private repository next to this HOME and this machine on its list of
+   * devices, with a key in a file: what encrypting needs. Only with the owner test double.
+   */
+  privateLibrary() {
+    const remote = path.join(this.dir, "remote.git");
+    const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
+    execFileSync("git", [...bare, remote], { env: this.env() });
+    const library = ["--repo", "~/library", "--device", "paper-desk"];
+    this.confirm("init", ...library, "--remote", remote);
+    this.import("claude-code", "~/.claude");
+    this.confirm("device", "setup", "--backend", "file");
+    this.cli("sync");
+    execFileSync(
+      "python3",
+      ["-c", REPEATS, binary, "call", "recovery.create"],
+      { env: this.env(), cwd: this.home, stdio: "ignore" },
+    );
+    this.cli("sync");
+  }
+  /** Files another machine changed and pushed to the private repository. */
+  elsewhere(files: Record<string, (old: string) => string>) {
+    const there = "../elsewhere";
+    this.git(".", "clone", "--quiet", path.join(this.dir, "remote.git"), there);
+    for (const [file, change] of Object.entries(files)) {
+      this.put(`${there}/${file}`, change(this.read(`${there}/${file}`)));
+      this.git(there, "add", "--", file);
+    }
+    this.git(there, "commit", "--quiet", "-m", "edit: elsewhere");
+    this.git(there, "push", "--quiet", "origin", "HEAD:main");
+  }
   /** Shared, work and personal texts, a skill that needs a third-party one, a connection. */
   shelves(sets: Record<string, string> = {}) {
     this.library();
@@ -270,11 +326,11 @@ export class Lab {
   }
   /** Codex, in a version Continuo may write. */
   codex() {
+    // What an npm install leaves; a program asked for its version is slow on a busy machine.
     this.put(
-      ".local/bin/codex",
-      "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+      ".local/lib/node_modules/@openai/codex/package.json",
+      '{"name":"@openai/codex","version":"0.177.4"}',
     );
-    chmodSync(path.join(this.home, ".local/bin/codex"), 0o700);
     this.put(".codex/AGENTS.md", "# Codex rules\n\nSmall diffs.\n");
   }
   /** Codex and Hermes next to Claude Code, all in one layout. */
@@ -496,11 +552,12 @@ export class Lab {
     this.sent = [];
     this.lose = null;
   }
-  /** Stops the bridge and leaves the files. */
+  /** Stops the bridge, lets what the page still asked for end, and leaves the files. */
   async stop() {
     vi.unstubAllGlobals();
     await this.server?.close();
     this.server = undefined;
+    await settled();
   }
   async close() {
     await this.stop();

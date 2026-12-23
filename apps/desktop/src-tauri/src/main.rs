@@ -130,8 +130,9 @@ async fn api_call(
     let env = app.env.clone();
     let checks = app.checks.clone();
     Ok(tauri::async_runtime::spawn_blocking(move || {
+        let read = params["kind"] == "disclosure";
         let answer = present(env, &method, params);
-        checks.after(&method, &answer);
+        checks.after(&method, read, &answer);
         answer
     })
     .await
@@ -151,8 +152,9 @@ async fn api_confirm(
     let dialog = app.dialog.clone();
     let checks = app.checks.clone();
     Ok(tauri::async_runtime::spawn_blocking(move || {
+        let read = params["kind"] == "disclosure";
         let answer = confirmed(env, dialog, &method, params, binding);
-        checks.after(&method, &answer);
+        checks.after(&method, read, &answer);
         answer
     })
     .await
@@ -214,9 +216,13 @@ mod tests {
     //! same functions as the two commands against a temporary HOME and bare repository, with a
     //! scripted dialog and the core test double for the macOS verification.
     use super::*;
-    use continuo_core::v2::contract::{
-        owner::testing::{script, take_shown, Outcome},
-        Assurance, ExposeSecret, Secret,
+    use checking::Look;
+    use continuo_core::v2::{
+        contract::{
+            owner::testing::{script, take_shown, Outcome},
+            Assurance, ExposeSecret, Secret,
+        },
+        sync::cadence::Due,
     };
     use dialog::{dialog_text, DialogText, Question};
     use serde_json::json;
@@ -339,6 +345,18 @@ mod tests {
                 self.params.clone(),
                 binding.to_owned(),
             )
+        }
+
+        /// Fictional instructions of an agent, so that there is a layout.
+        fn import(&self) {
+            let claude = self.home.join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(claude.join("CLAUDE.md"), "Fold on paper lines.\n").unwrap();
+            let mut params = json!({"agent": "claude-code", "root": "~/.claude"});
+            let preview = present(self.env(), "import.preview", params.clone());
+            params["preview"] = preview["data"]["digest"].clone();
+            let imported = present(self.env(), "import.commit", params);
+            assert_eq!(imported["ok"], true, "{imported}");
         }
 
         fn created(&self) -> bool {
@@ -497,78 +515,100 @@ mod tests {
         assert!(!shown.contains(VALUE) && !shown.contains(WRONG));
     }
 
-    /// The App's own look at the remote waits until the person has read what is applied without
-    /// asking, starts right after that and stays allowed when the App is opened again. Nobody
-    /// is ever asked anything.
+    /// The App syncs by itself only once the person has read what is applied without asking:
+    /// right after that, after a save, and when it is opened again. Nobody is asked anything.
     #[test]
     fn the_app_syncs_by_itself_only_after_the_first_use_text_was_read() {
         let lab = Lab::new();
         let remote = PathBuf::from(lab.params["remote"].as_str().unwrap());
         let pushed = || remote.join("refs/heads/main").exists();
-        assert!(checking::look(&lab.env()).is_none(), "no library yet");
+        let look = |due| checking::look(&lab.env(), due);
+        let not_now = |due| matches!(look(due), Look::NotNow) && !pushed();
+        let round = |due| match look(due) {
+            Look::Ended(done) => done,
+            Look::NotNow => panic!("not now"),
+            Look::GaveWay => panic!("gave way"),
+        };
+        let done = |answer: Value| {
+            assert_eq!(answer["ok"], true, "{answer}");
+            answer
+        };
+        assert!(not_now(Due::Fetch), "no library yet");
         assert!(!lab.created());
         let person = dialog(true);
         let binding = lab.preview()["binding"].as_str().unwrap().to_owned();
         script([Outcome::Pass]);
-        assert_eq!(lab.confirm(&person, &binding)["ok"], true);
-        assert!(checking::look(&lab.env()).is_none() && !pushed());
-
-        // `off` applies nothing without asking, so there is nothing to read first.
-        std::fs::create_dir_all(lab.home.join(".claude")).unwrap();
-        std::fs::write(lab.home.join(".claude/CLAUDE.md"), "Fold on paper lines.\n").unwrap();
-        let mut params = json!({"agent": "claude-code", "root": "~/.claude"});
-        let preview = present(lab.env(), "import.preview", params.clone());
-        params["preview"] = preview["data"]["digest"].clone();
-        let imported = present(lab.env(), "import.commit", params);
-        assert_eq!(imported["ok"], true, "{imported}");
-        let local = lab.home.join(".config/continuo/local.toml");
-        let text = std::fs::read_to_string(&local).unwrap();
-        assert!(!text.contains("auto_apply"));
-        assert!(checking::look(&lab.env()).is_none() && !pushed());
-        std::fs::write(&local, format!("auto_apply = \"off\"\n{text}")).unwrap();
-        let round = checking::look(&lab.env()).unwrap().unwrap();
-        assert!(round["pushed"] == true && pushed(), "{round}");
-        std::fs::write(&local, &text).unwrap();
-        assert!(checking::look(&lab.env()).is_none());
+        done(lab.confirm(&person, &binding));
+        lab.import();
+        assert!(not_now(Due::Fetch) && not_now(Due::Publish));
 
         let checks = Checks::new();
         let (tell, told) = std::sync::mpsc::channel();
         checks.clone().start(lab.env(), move || {
             let _ = tell.send(());
         });
-        while !checks.waiting() {
+        while checks.waits() == 0 {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let params = json!({"kind": "disclosure"});
         let asked = present(lab.env(), "sync.acknowledge", params.clone());
-        checks.after("sync.acknowledge", &asked);
+        checks.after("sync.acknowledge", true, &asked);
         let binding = asked["error"]["details"]["binding"].as_str().unwrap();
-        let read = confirmed(
+        let read = done(confirmed(
             lab.env(),
             person.clone(),
             "sync.acknowledge",
             params,
             binding.to_owned(),
-        );
-        assert_eq!(read["ok"], true, "{read}");
-        assert!(told.try_recv().is_err());
-        checks.after("sync.acknowledge", &read);
+        ));
+        assert!(told.try_recv().is_err() && !pushed());
+        checks.after("sync.acknowledge", true, &read);
         told.recv_timeout(std::time::Duration::from_secs(60))
             .unwrap();
         assert!(checks.last()["error"].is_null(), "{}", checks.last());
+        assert!(pushed());
         let _ = take_shown();
         let shown = person.1.load(Ordering::SeqCst);
 
         // Opened again: a new process has only what is on disk.
-        let round = checking::look(&lab.env()).unwrap().unwrap();
-        assert_eq!(round["remote"], round["head"], "{round}");
+        let again = round(Due::Fetch).unwrap();
+        assert_eq!(again["remote"], again["head"], "{again}");
+        // The round for a save only takes place when there is something to push.
+        assert!(matches!(look(Due::Publish), Look::NotNow));
+        let mut note = json!({"action": "write", "kind": "note", "id": "ink",
+            "content": "---\ntitle: Ink\n---\nTest the colour first.\n"});
+        let preview = done(present(lab.env(), "library.preview", note.clone()));
+        note.as_object_mut().unwrap().remove("action");
+        note["plan"] = preview["data"]["plan"].clone();
+        done(present(lab.env(), "library.write", note));
         let busy = lab.env().round().unwrap();
-        assert!(checking::look(&lab.env()).is_none(), "another round runs");
+        assert!(matches!(look(Due::Publish), Look::GaveWay));
         drop(busy);
+        assert_eq!(round(Due::Publish).unwrap()["sent"], 1);
+
         std::fs::rename(&remote, remote.with_extension("away")).unwrap();
-        assert!(checking::look(&lab.env()).unwrap().is_err());
+        assert!(round(Due::Fetch).is_err());
         assert_eq!(person.1.load(Ordering::SeqCst), shown);
         assert!(take_shown().is_empty());
+    }
+
+    /// `off` applies nothing without asking, so there is nothing to read first.
+    #[test]
+    fn with_automatic_applying_off_the_app_syncs_at_once() {
+        let lab = Lab::new();
+        let binding = lab.preview()["binding"].as_str().unwrap().to_owned();
+        script([Outcome::Pass]);
+        assert_eq!(lab.confirm(&dialog(true), &binding)["ok"], true);
+        let _ = take_shown();
+        lab.import();
+        let local = lab.home.join(".config/continuo/local.toml");
+        let text = std::fs::read_to_string(&local).unwrap();
+        assert!(!text.contains("auto_apply"));
+        std::fs::write(&local, format!("auto_apply = \"off\"\n{text}")).unwrap();
+        let Look::Ended(Ok(round)) = checking::look(&lab.env(), Due::Fetch) else {
+            panic!("no round");
+        };
+        assert_eq!(round["pushed"], true, "{round}");
     }
 
     /// Review B M3 recheck F1: the MCP server name from the report (screen clear, colour, a

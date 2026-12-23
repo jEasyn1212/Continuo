@@ -339,23 +339,16 @@ impl Lab {
         }
     }
 
-    /// Imported and published; that round already applied the plain text.
-    fn imported() -> Self {
+    /// Imported, applied and published.
+    fn live() -> Self {
         let lab = Self::empty();
         let mut source = json!({"agent": "claude-code", "root": "~/.claude"});
         source["preview"] = lab.ok("import.preview", source.clone())["digest"].clone();
         lab.ok("import.commit", source);
-        lab.ok("sync.run", json!({}));
-        assert_eq!(lab.remote.main(), lab.head());
-        lab
-    }
-
-    /// Imported, applied and published.
-    fn live() -> Self {
-        let lab = Self::imported();
         let plan = lab.ok("local.plan", json!({}))["binding"].clone();
         lab.ok("local.apply", json!({"plan": plan}));
         lab.ok("sync.run", json!({}));
+        assert_eq!(lab.remote.main(), lab.head());
         lab
     }
 
@@ -1174,7 +1167,7 @@ fn the_first_publication_goes_to_an_empty_remote_only() {
 /// the new baseline and changes nothing else.
 #[test]
 fn recording_a_push_keeps_what_another_process_wrote_meanwhile() {
-    let lab = Lab::imported();
+    let lab = Lab::live();
     lab.note("mine", "Mine.\n");
     let sent = lab.head();
     // Everything recorded on this machine except the baseline.
@@ -1387,6 +1380,41 @@ fn an_unverified_github_repository_says_why() {
         assert!(given["details"]["reason"].is_null(), "{given}");
     }
     assert_eq!((lab.head(), lab.native()), (head, native));
+}
+
+/// An App opened from Finder has the system directories in PATH and nothing else. The real `gh`
+/// is started where one is installed; its token is made up and its proxy leads nowhere, so it
+/// asks neither a keychain nor GitHub.
+#[test]
+fn an_app_opened_from_finder_finds_gh() {
+    const FINDER: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let lab = Lab::live();
+    drop(FakeGh::approved(&lab));
+    let gh = FINDER
+        .split(':')
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"])
+        .any(|dir| Path::new(dir).join("gh").exists());
+    let done = lab
+        .process_with(&json!([["sync.run", {}]]).to_string(), |c| {
+            c.env("PATH", FINDER)
+                .env("HOME", &lab.home)
+                .env("XDG_CONFIG_HOME", lab.home.join(".config"))
+                .env("GH_TOKEN", "fictional")
+                .env("HTTPS_PROXY", "http://127.0.0.1:9")
+                .env_remove("GH_CONFIG_DIR")
+                .env_remove("NO_PROXY")
+                .env_remove("no_proxy");
+        })
+        .wait();
+    assert!(done.unwrap().success());
+    let answer = fs::read(lab.home.join("answer.json")).unwrap();
+    let given = &serde_json::from_slice::<Value>(&answer).unwrap()[0];
+    let reason = if gh {
+        "remote_unreachable"
+    } else {
+        "github_cli_missing"
+    };
+    assert_eq!(given["details"]["reason"], reason, "{given}");
 }
 
 /// The identity is asked for again right before the push. Whatever `gh` says about it then,

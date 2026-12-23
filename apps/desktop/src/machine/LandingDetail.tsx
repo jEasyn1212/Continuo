@@ -16,13 +16,27 @@ import {
   useLoad,
   useShell,
   useTitle,
+  useItemName,
+  useNames,
+  isMove,
+  isSameText,
+  KeptPackages,
+  type HeldEntry,
   type Landing,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
 import { LocalEdit } from "./LocalEdit";
 import { keyOf, Outcome, ReceiptId, WritesOff } from "./parts";
-import { editsOf, heldOf, regionsOf, UNREADABLE, type State } from "./states";
+import {
+  editsOf,
+  givenBack,
+  heldOf,
+  notStarted,
+  regionsOf,
+  UNREADABLE,
+  type State,
+} from "./states";
 import type { Applied, MachineStatus, Plan } from "./types";
 
 /** One landing: what is wrong, the real difference, writing it, and taking it back. */
@@ -32,6 +46,7 @@ export function LandingDetail({
   status,
   round,
   reread,
+  takeOver,
 }: {
   landing: Landing;
   state: State;
@@ -39,18 +54,30 @@ export function LandingDetail({
   /** Counts the page's reloads: previews are asked for again with each. */
   round: number;
   reread: () => void;
+  /** Opens the takeover plan below. */
+  takeOver: () => void;
 }) {
-  const { openPage } = useShell();
+  const { sync } = useShell();
+  const { can } = useConnection();
   const title = useTitle();
+  const nameOf = useNames();
   const change = useChange(reread);
   const { id } = landing;
-  const regions = regionsOf(status, id);
-  const edits = editsOf(regions);
-  const held = heldOf(status, id);
+  // What others wrote to a file it shares is not its own yet.
+  const fresh = notStarted(status, id);
+  const regions = fresh ? [] : regionsOf(status, id);
+  const held = heldOf(status, id, sync?.held);
+  const edits = editsOf(regions, held);
+  const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
+  const exposed =
+    status?.readable_by_others?.paths.filter((path) =>
+      regions.some((r) => r.region.path === path),
+    ) ?? [];
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
   const stuck = !!status?.takeover?.revert_incomplete;
+  const back = !stuck && givenBack(status, id);
   const writable =
     status &&
     !stuck &&
@@ -58,7 +85,7 @@ export function LandingDetail({
     !unavailable &&
     !paused &&
     !edits.length &&
-    !held.length;
+    (fresh || !held.length);
 
   return (
     <>
@@ -78,21 +105,34 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && (
+        {held.length > 0 && !writable && <Waits items={held} round={round} />}
+        <KeptPackages items={kept} />
+        {exposed.length > 0 && (
           <div className="notice">
-            <strong>{held.length} 处改动在等你决定</strong>
+            <p>
+              这些文件里有加密条目的内容，但这台电脑上的其他账户也能读。写入一次，就会改成只有你的账户能读。
+            </p>
             <ul className="bullets">
-              {held.map((item) => (
-                <li key={item}>{oneLine(item.slice(id.length + 1))}</li>
+              {exposed.map((path) => (
+                <li key={path}>
+                  <PathText path={path} />
+                </li>
               ))}
             </ul>
-            <button type="button" onClick={() => openPage("sync")}>
-              去同步页
-            </button>
           </div>
         )}
         {stuck && (
           <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
+        )}
+        {back && can("local.takeover_preview") === "ready" && (
+          <div className="actions">
+            <button type="button" onClick={takeOver}>
+              重新接管
+            </button>
+            <span className="muted">
+              agent 里原有的那份会换成知识库里的，不会出现两遍。
+            </span>
+          </div>
         )}
         {(stuck ? [] : edits).map((region) => (
           <LocalEdit
@@ -105,8 +145,12 @@ export function LandingDetail({
         {writable && (
           <WritePlan
             target={id}
+            back={back}
+            fresh={fresh}
             settled={
-              regions.length > 0 && regions.every((r) => r.status === "clean")
+              !back &&
+              !fresh &&
+              regions.every((r) => ["clean", "kept"].includes(r.status))
             }
             round={round}
             change={change}
@@ -120,7 +164,9 @@ export function LandingDetail({
                   <PathText path={region.path} />
                   <small>
                     {keyOf(region.locator)}
-                    来自 {candidates.map((c) => c.id).join("、") || "知识库"}
+                    来自{" "}
+                    {candidates.map((c) => nameOf(c.kind, c.id)).join("、") ||
+                      "知识库"}
                   </small>
                 </li>
               ))}
@@ -135,16 +181,69 @@ export function LandingDetail({
   );
 }
 
+/** What waits on the sync page. A landing that only got another folder says so. */
+function Waits({ items, round }: { items: string[]; round: number }) {
+  const { can } = useConnection();
+  const { openPage } = useShell();
+  const { data } = useLoad(
+    can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
+    () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
+  );
+  const itemName = useItemName();
+  const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
+  return (
+    <div className="notice">
+      <strong>
+        {moves?.length
+          ? "这个落点换了目录，等你决定"
+          : `${items.length} 处改动在等你决定`}
+      </strong>
+      <ul className="bullets">
+        {items.map((item) => {
+          const { name, slot } = itemName(item);
+          const move = moves?.find((h) => h.item === item);
+          return (
+            <li key={item}>
+              {name} {slot && <span className="tag">{slot}</span>}
+              {move &&
+                (isSameText(move)
+                  ? " 换了位置，内容没变"
+                  : " 换了位置，内容也有新版本")}
+            </li>
+          );
+        })}
+      </ul>
+      {!!moves?.length && (
+        <p>
+          接受其中任何一项，就是接受整个落点：写到新的目录，原来那里的会移除。决定之前，原来的目录照旧在用。
+        </p>
+      )}
+      <button type="button" onClick={() => openPage("sync", "waiting")}>
+        去同步页
+      </button>
+    </div>
+  );
+}
+
 /** `local.plan`, then `local.apply` of exactly that plan. */
-function WritePlan({
+export function WritePlan({
   target,
+  removing = false,
   settled,
+  back = false,
+  fresh = false,
   round,
   change,
 }: {
   target: string;
+  /** Of a landing that left the layout: nothing is written, what it left is taken away. */
+  removing?: boolean;
   /** Every place is recorded and the same as the library already. */
   settled: boolean;
+  /** Given back: writing it is what has it written by itself again. */
+  back?: boolean;
+  /** Never applied or taken over here. */
+  fresh?: boolean;
   round: number;
   change: Change;
 }) {
@@ -156,15 +255,20 @@ function WritePlan({
   );
   if (loading) return <p role="status">正在预览…</p>;
   if (error) {
-    const waits =
-      error instanceof ServiceError &&
-      error.code === "blocked" &&
-      Array.isArray(error.details.items);
+    const blocked = error instanceof ServiceError && error.code === "blocked";
+    const waits = blocked && Array.isArray(error.details.items);
     return (
       <>
+        {back && <h3>重新应用</h3>}
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+        {(back || (fresh && blocked)) && !waits && (
+          <p className="muted">
+            多半是 agent 里原有的那份还在。
+            {back ? "重新接管" : "下面的「接管」"}会替换它，并且先备份。
+          </p>
+        )}
         {waits && (
-          <button type="button" onClick={() => openPage("sync")}>
+          <button type="button" onClick={() => openPage("sync", "waiting")}>
             去同步页决定
           </button>
         )}
@@ -173,21 +277,45 @@ function WritePlan({
   }
   if (!data) return null;
   const changes = data.files.some((f) => f.change !== "unchanged");
+  // The files of a removal say already that they go.
+  const effects = data.effects.filter(
+    (e) => !removing || e.kind !== "deletion",
+  );
+  const steps = data.manual_steps.filter(
+    // The folders that stay are named above already.
+    (step) => !data.kept_packages?.some((k) => step.includes(k.path)),
+  );
   if (!changes && settled)
-    return <p className="muted">知识库里没有更新，不用写入。</p>;
+    return (
+      <>
+        <p className="muted">知识库里没有更新，不用写入。</p>
+        <Listed title="还要你自己做" items={steps} />
+      </>
+    );
   return (
-    <section className="plan" aria-label="写入预览">
+    <section className="plan" aria-label={removing ? "移除预览" : "写入预览"}>
       <h3>
-        {changes ? "会改这些文件" : "内容已经一样，只登记由 Continuo 管理"}
+        {back && "重新应用："}
+        {removing
+          ? "会从这些地方移除"
+          : changes
+            ? "会改这些文件"
+            : "内容已经一样，只登记由 Continuo 管理"}
       </h3>
       <Files files={data.files} empty="不会改动任何文件。" />
-      <Effects effects={data.effects} />
+      {(!removing || effects.length > 0) && <Effects effects={effects} />}
       <Degradations items={data.degradations} />
-      <Listed title="写入后要你自己做" items={data.manual_steps} />
-      <p className="muted">
-        写入后，这个 agent 每次开始都会读这些内容，大约{" "}
-        {data.budget.estimated_tokens} 个 token。
-      </p>
+      {removing ? (
+        <p className="muted">移除之前会先备份。上面说留着的，这次都不动。</p>
+      ) : (
+        <>
+          <Listed title="写入后要你自己做" items={steps} />
+          <p className="muted">
+            写入后，这个 agent 每次开始都会读这些内容，大约{" "}
+            {data.budget.estimated_tokens} 个 token。
+          </p>
+        </>
+      )}
       {data.tier === "pause" ? (
         <p className="notice error">
           里面有判断不了的影响，所以不能写入。先在知识库里改掉它。
@@ -202,11 +330,15 @@ function WritePlan({
               void change.run<Applied>(
                 "local.apply",
                 { target, plan: data.binding },
-                (done) => <AppliedReceipt done={done} />,
+                (done) => <AppliedReceipt done={done} removing={removing} />,
               )
             }
           >
-            写入到这个 agent
+            {removing
+              ? "移除这些内容"
+              : back
+                ? "重新应用到这个 agent"
+                : "写入到这个 agent"}
           </button>
         </div>
       ) : (
@@ -216,17 +348,29 @@ function WritePlan({
   );
 }
 
-function AppliedReceipt({ done }: { done: Applied }) {
+function AppliedReceipt({
+  done,
+  removing,
+}: {
+  done: Applied;
+  removing: boolean;
+}) {
   return (
     <>
       <strong>
-        {done.writes
-          ? `已写入 ${done.writes} 个文件，并读回核对过`
-          : done.receipt
-            ? "已登记由 Continuo 管理，没有改动文件"
-            : "本来就一致，没有写任何文件"}
+        {removing
+          ? done.writes
+            ? "已移除，原来的内容有备份"
+            : "已经没有能移除的内容，没有动文件"
+          : done.writes
+            ? `已写入 ${done.writes} 个文件，并读回核对过`
+            : done.receipt
+              ? "已登记由 Continuo 管理，没有改动文件"
+              : "本来就一致，没有写任何文件"}
       </strong>
-      {done.recovery != null && <p>写入前，先处理好了上次中断的写入。</p>}
+      {done.recovery != null && (
+        <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
+      )}
       {!!done.kept?.length && (
         <p>
           这些文件那时被其他程序改过，留着没动：
@@ -242,7 +386,11 @@ function AppliedReceipt({ done }: { done: Applied }) {
       {done.writes > 0 && (
         <>
           <Files files={done.files.map(({ diff: _, ...file }) => file)} />
-          <p>在这个 agent 里开一个新会话，才会用上新内容。</p>
+          <p>
+            {removing
+              ? "在这个 agent 里开一个新会话，才会不再读到它们。"
+              : "在这个 agent 里开一个新会话，才会用上新内容。"}
+          </p>
         </>
       )}
       <ReceiptId id={done.receipt} />

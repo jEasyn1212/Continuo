@@ -3,6 +3,7 @@ import type {
   Degradation,
   Effect,
   FileSummary,
+  KeptPackage,
   LegacyEntry,
   LocalStatus,
 } from "../common";
@@ -20,6 +21,7 @@ export interface Plan {
     estimated_tokens: number;
   };
   manual_steps: string[];
+  kept_packages?: KeptPackage[];
   files: FileSummary[];
 }
 /** `local.apply`. No receipt: nothing changed, so nothing can be rolled back. */
@@ -61,6 +63,8 @@ export type ReclaimAction = "reclaim" | "restore" | "unmanage";
 export type Region = LocalStatus["targets"][number]["regions"][number] & {
   /** Library entries this place is written from. */
   candidates: { id: string; kind: string }[];
+  /** What the library wants here now; `null`: nothing any more. */
+  desired?: string | null;
 };
 /** `local.reclaim_preview`. `binding` is the `plan` of `local.reclaim`. */
 export interface ReclaimPreview {
@@ -96,6 +100,8 @@ export interface TakeoverStatus {
     created_at: number;
     backup_path: string;
   } | null;
+  /** Given back with a takeover and not written since. */
+  given_back: { target: string; batch_id: string; at: number }[];
   revert_incomplete: {
     batch_id: string;
     reason: string;
@@ -103,12 +109,33 @@ export interface TakeoverStatus {
     recorded_at: number;
   } | null;
 }
+/** One folder a landing left, by moving or by leaving the layout, with something still in it. */
+export interface LeftBehind {
+  target: string;
+  agent: string;
+  home: string;
+  /** `waiting`: its removal is not decided yet, and all of it is still in use. */
+  state: "left" | "waiting";
+  /** Entries of `sync.held`, when `state` is `waiting`. */
+  waiting: string[];
+  /** Something can go now, with `local.apply` of this target. */
+  removable: boolean;
+  regions: Region[];
+  kept_packages?: KeptPackage[];
+  manual_steps: string[];
+  /** Only while its agent cannot be judged. */
+  error?: { code: string; message: string };
+}
 export interface MachineStatus extends Omit<
   LocalStatus,
   "targets" | "takeover"
 > {
-  targets: { target: string; agent: string; regions: Region[] }[];
+  targets: (Omit<LocalStatus["targets"][number], "regions"> & {
+    regions: Region[];
+    kept_packages?: KeptPackage[];
+  })[];
   takeover?: Partial<TakeoverStatus>;
+  left?: LeftBehind[];
 }
 
 /** `local.takeover_revert_preview`. */
@@ -124,11 +151,20 @@ export interface RevertPreview {
   already_restored: string[];
   /** Stay as they are: chosen, or a directory that has something in it. */
   kept: string[];
+  /** Old tools Continuo stopped and starts again. */
   legacy_entries_to_restore: LegacyEntry[];
+  /** Landings nothing is written to by itself afterwards. */
+  gives_back?: string[];
+  /** Links into the library's checkout that are put back leading to a copy of their own. */
+  fixed_links?: string[];
+  /** Only a person runs these; Continuo never stopped them. */
+  legacy_entries_manual: LegacyEntry[];
 }
 export interface Reverted {
   restored_paths: string[];
   kept_paths: string[];
   legacy_restored: boolean;
   backup_preserved: string;
+  /** The round that brings the checkout to the latest commit again; the revert stands. */
+  apply?: { error?: { code: string; message: string } };
 }

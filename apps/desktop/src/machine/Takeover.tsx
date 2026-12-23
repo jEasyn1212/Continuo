@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   call,
   Effects,
@@ -7,12 +7,16 @@ import {
   Fold,
   Listed,
   NotYet,
+  nothingToTake,
+  OldLinks,
   oneLine,
+  Skipped,
   Panel,
   PathText,
   patient,
   TakeoverPlan,
   useConnection,
+  useLinkChoice,
   useLoad,
   useTitle,
   type TakenOver,
@@ -71,10 +75,13 @@ export function Takeover({
   status,
   round,
   reread,
+  wanted,
 }: {
   status: MachineStatus | undefined;
   round: number;
   reread: () => void;
+  /** Goes up when a landing above asks for the takeover plan. */
+  wanted: number;
 }) {
   const { can } = useConnection();
   const title = useTitle();
@@ -88,6 +95,18 @@ export function Takeover({
   const which = batch ?? "takeover";
   const [opened, setOpened] = useState<string | null>(null);
   const open = opened === which;
+  // A later import may have brought in what an agent still has as files of its own.
+  const more = `more ${which}`;
+  const back = takeover?.given_back ?? [];
+  const panel = useRef<HTMLDivElement>(null);
+  const plan = active ? more : which;
+  const asked = useRef(wanted);
+  useEffect(() => {
+    if (asked.current === wanted) return;
+    asked.current = wanted;
+    setOpened(plan);
+    panel.current?.scrollIntoView?.({ block: "start" });
+  }, [wanted, plan]);
   const revertable = can("local.takeover_revert_preview") === "ready";
   const toggle = (label: string) => (
     <div className="actions">
@@ -108,69 +127,96 @@ export function Takeover({
       </Panel>
     ) : null;
   return (
-    <Panel
-      title="接管"
-      aside={
-        incomplete ? (
-          <span className="tag warn">退回没有做完</span>
-        ) : (
-          active && <span className="tag done">已接管</span>
-        )
-      }
-    >
-      <Outcome change={change} />
-      {incomplete ? (
-        <div className="notice error">
-          <strong>上次退回没有做完，两边的自动写入都停着</strong>
-          <p>
-            {time(incomplete.recorded_at)}
-            ，退回时发现下面的文件被别的程序改过，Continuo
-            没有覆盖它们。逐个决定以后，就能把剩下的退完。
-          </p>
-          <Paths paths={incomplete.paths} />
-          {incomplete.reason && (
-            <Fold title="当时的原因">
-              <p>{oneLine(incomplete.reason)}</p>
-            </Fold>
-          )}
-        </div>
-      ) : active ? (
-        <>
-          <p>
-            {time(active.created_at)} 接管了{" "}
-            {active.targets.map(title).join("、")}
-            ，现在由 Continuo 写它们的配置。
-          </p>
-          <p className="muted">
-            接管前的文件备份在 <PathText path={active.backup_path} />
-          </p>
-        </>
-      ) : (
-        <p>
-          把这个布局里的 agent 一次交给
-          Continuo：替换旧工具写的内容，先备份，以后可以整批退回。
-        </p>
-      )}
-      {batch ? (
-        revertable ? (
-          <>
-            {(!incomplete || open) && toggle("预览整批退回")}
-            {(incomplete || open) && (
-              <Revert batch={batch} round={round} change={change} />
+    <div ref={panel}>
+      <Panel
+        title="接管"
+        aside={
+          incomplete ? (
+            <span className="tag warn">退回没有做完</span>
+          ) : active ? (
+            <span className="tag done">已接管</span>
+          ) : (
+            back.length > 0 && <span className="tag">已退回</span>
+          )
+        }
+      >
+        <Outcome change={change} />
+        {incomplete ? (
+          <div className="notice error">
+            <strong>上次退回没有做完，两边的自动写入都停着</strong>
+            <p>
+              {time(incomplete.recorded_at)}
+              ，退回时发现下面的文件被别的程序改过，Continuo
+              没有覆盖它们。逐个决定以后，就能把剩下的退完。
+            </p>
+            <Paths paths={incomplete.paths} />
+            {incomplete.reason && (
+              <Fold title="当时的原因">
+                <p>{oneLine(incomplete.reason)}</p>
+              </Fold>
             )}
+          </div>
+        ) : active ? (
+          <>
+            <p>
+              {time(active.created_at)} 接管了{" "}
+              {active.targets.map(title).join("、")}
+              ，现在由 Continuo 写它们的配置。
+            </p>
+            <p className="muted">
+              接管前的文件备份在 <PathText path={active.backup_path} />
+            </p>
+          </>
+        ) : back.length > 0 ? (
+          <p>
+            你退回了接管。{back.map((row) => title(row.target)).join("、")}{" "}
+            先不自动写，知识库照常同步。要恢复，在上面逐个重新应用，或者在这里重新接管。
+          </p>
+        ) : (
+          <p>
+            把这个布局里的 agent 一次交给
+            Continuo：替换旧工具写的内容，先备份，以后可以整批退回。
+          </p>
+        )}
+        {batch ? (
+          revertable ? (
+            <>
+              {(!incomplete || open) && toggle("预览整批退回")}
+              {(incomplete || open) && (
+                <Revert batch={batch} round={round} change={change} />
+              )}
+            </>
+          ) : (
+            <NotYet>看过差异以后，把所有 agent 整批退回接管前。</NotYet>
+          )
+        ) : can("local.takeover_preview") === "ready" ? (
+          <>
+            {toggle(back.length > 0 ? "预览重新接管" : "预览接管")}
+            {open && <Preview round={round} change={change} />}
           </>
         ) : (
-          <NotYet>看过差异以后，把所有 agent 整批退回接管前。</NotYet>
-        )
-      ) : can("local.takeover_preview") === "ready" ? (
-        <>
-          {toggle("预览接管")}
-          {open && <Preview round={round} change={change} />}
-        </>
-      ) : (
-        <WritesOff />
-      )}
-    </Panel>
+          <WritesOff />
+        )}
+        {active && !incomplete && can("local.takeover_preview") === "ready" && (
+          <>
+            <p className="muted">
+              后来又导入过 agent 里原有的内容，或者新接了
+              agent：再接管一次，把原来的那份换成知识库里的。退回时先退最近一次，再退上一次。
+            </p>
+            <div className="actions">
+              <button
+                type="button"
+                aria-expanded={opened === more}
+                onClick={() => setOpened(opened === more ? null : more)}
+              >
+                {opened === more ? "收起接管计划" : "再接管一次"}
+              </button>
+            </div>
+            {opened === more && <Preview again round={round} change={change} />}
+          </>
+        )}
+      </Panel>
+    </div>
   );
 }
 
@@ -184,17 +230,51 @@ const Paths = ({ paths }: { paths: string[] }) => (
   </ul>
 );
 
-function Preview({ round, change }: { round: number; change: Change }) {
+function Preview({
+  again,
+  round,
+  change,
+}: {
+  again?: boolean;
+  round: number;
+  change: Change;
+}) {
   const { can } = useConnection();
-  const { data, error, loading, reload } = useLoad(`takeover#${round}`, () =>
-    patient(() => call<TakeoverPreview>("local.takeover_preview")),
+  const choice = useLinkChoice();
+  const { params } = choice;
+  const { data, error, loading, reload } = useLoad(
+    `takeover#${round}#${JSON.stringify(params)}`,
+    () =>
+      patient(() => call<TakeoverPreview>("local.takeover_preview", params)),
   );
-  if (loading) return <p role="status">正在核对所有 agent…</p>;
+  const links = (
+    <OldLinks choice={choice} plan={data} busy={change.busy} again={reload} />
+  );
+  if (loading || !choice.settled)
+    return (
+      <>
+        {links}
+        <p role="status">正在核对所有 agent…</p>
+      </>
+    );
   if (error)
-    return <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />;
+    return (
+      <>
+        {links}
+        <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+      </>
+    );
   if (!data) return null;
+  if (again && nothingToTake(data))
+    return (
+      <>
+        <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>
+        <Skipped plan={data} />
+      </>
+    );
   return (
     <>
+      {links}
       <TakeoverPlan
         plan={data}
         retry={
@@ -213,7 +293,7 @@ function Preview({ round, change }: { round: number; change: Change }) {
               onClick={() =>
                 void change.run<TakenOver>(
                   "local.takeover",
-                  { plan: data.plan },
+                  { ...params, plan: data.plan },
                   (done) => <TakenOverReceipt done={done} />,
                 )
               }
@@ -258,6 +338,7 @@ function Revert({
   change: Change;
 }) {
   const { can } = useConnection();
+  const title = useTitle();
   const [keep, setKeep] = useState<string[]>([]);
   // A changed choice is a new preview; the files stay listed while it loads.
   const [seen, setSeen] = useState<string[]>([]);
@@ -278,11 +359,14 @@ function Revert({
       return preview;
     },
   );
-  const old = data?.legacy_entries_to_restore ?? [];
-  const stopped = old.filter((e) => e.disabled_by_continuo);
-  const byHand = old.filter((e) => !e.disabled_by_continuo);
+  const stopped = data?.legacy_entries_to_restore ?? [];
+  const byHand = data?.legacy_entries_manual ?? [];
   // Besides the chosen files: directories that something else has put files into.
   const stays = data?.kept.filter((path) => !kept.includes(path)) ?? [];
+  // A link that will point at a fixed copy is listed there, not as put back.
+  const restored =
+    data?.restore_paths.filter((path) => !data.fixed_links?.includes(path)) ??
+    [];
   return (
     <section className="plan" aria-label="整批退回预览">
       {seen.length > 0 && (
@@ -326,11 +410,15 @@ function Revert({
       )}
       {data && (
         <>
-          <h3>会恢复成接管前的文件</h3>
-          <Files
-            files={data.restore_paths.map((path) => ({ path }))}
-            empty="没有文件要恢复。"
-          />
+          {(restored.length > 0 || !data.fixed_links?.length) && (
+            <>
+              <h3>会恢复成接管前的文件</h3>
+              <Files
+                files={restored.map((path) => ({ path }))}
+                empty="没有文件要恢复。"
+              />
+            </>
+          )}
           {data.already_restored.length > 0 && (
             <Fold
               title={`${data.already_restored.length} 个已经是接管前的样子，不用再写`}
@@ -351,6 +439,21 @@ function Revert({
             <p className="muted">
               {`${byHand.map((e) => oneLine(e.name)).join("、")} 要你自己运行，Continuo 不会替你运行它们。`}
             </p>
+          )}
+          {!!data.gives_back?.length && (
+            <p>
+              退回以后，{data.gives_back.map(title).join("、")}{" "}
+              先不自动写，知识库照常同步。重新应用或者重新接管以后才恢复。
+            </p>
+          )}
+          {!!data.fixed_links?.length && (
+            <>
+              <h3>会改为指向一份固定副本的链接</h3>
+              <p className="muted">
+                它们原来指向知识库的文件夹。内容和接管前一样，以后同步也不会改变它。
+              </p>
+              <Paths paths={data.fixed_links} />
+            </>
           )}
           <Effects effects={data.effects} />
           {!data.ready ? (
@@ -375,6 +478,17 @@ function Revert({
                             <p>保留现状、以后不归 Continuo 管：</p>
                             <Paths paths={done.kept_paths} />
                           </>
+                        )}
+                        {!!data.gives_back?.length && (
+                          <p>
+                            {data.gives_back.map(title).join("、")}{" "}
+                            先不自动写。要恢复，重新应用或者重新接管。
+                          </p>
+                        )}
+                        {done.apply?.error && (
+                          <p>
+                            知识库在这台电脑上还没跟到最新，下次同步会再试。
+                          </p>
                         )}
                         <p>
                           备份还在 <PathText path={done.backup_preserved} />

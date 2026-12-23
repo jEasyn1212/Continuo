@@ -172,3 +172,120 @@ fn empty_replacement_of_an_implicit_table_is_not_a_delete() {
         Some(desired)
     );
 }
+
+/// `text` with the parts between `«` and `»` left out, and `text` with them: what removing the
+/// managed connection gives, and the file it is removed from.
+fn removes(format: StructFormat, text: &str) {
+    let original = text.replace(['«', '»'], "");
+    let mut expected = String::new();
+    for part in text.split('»') {
+        expected.push_str(part.split('«').next().unwrap());
+    }
+    let left = structured::apply(format, Some(&original), SERVER, None)
+        .unwrap_or_else(|e| panic!("{e}: {original}"))
+        .unwrap();
+    assert_eq!(left, expected, "{original}");
+}
+
+#[test]
+fn removing_a_connection_leaves_every_other_byte_of_an_inline_yaml_table() {
+    for text in [
+        "# mine\nmcp_servers: { mine: { command: 'my-own' }«, archive: {\"url\": \"p\"}» } # belongs to me\nmodel: {a:   1}\n",
+        "mcp_servers: {«archive: {url: p}, »mine: {command:   'q'}}\n",
+        "mcp_servers: {«archive: {url: p}»}\n",
+        // Commas, braces and comment signs inside quotes and plain text are not the table's.
+        "mcp_servers: {mine: {command: 'it''s, }', \"x\": [1, {a: b}]}«, \"archive\": {url: http://a.b/c#d}», z: 'a, # b'} # z\n",
+    ] {
+        removes(Yaml, text);
+        removes(Yaml, &text.replace('\n', "\r\n"));
+    }
+    // Over several lines, with comments of the person's own.
+    let original = "mcp_servers: {\n  mine: {command: q}, # m\n  # above\n  archive: {url: p}, # a\n  z: {command: z} # z\n} # end\nmodel: 1\n";
+    let left = structured::apply(Yaml, Some(original), SERVER, None)
+        .unwrap()
+        .unwrap();
+    for kept in [
+        "  mine: {command: q}",
+        "# m\n",
+        "# above\n",
+        "  z: {command: z} # z\n} # end\nmodel: 1\n",
+    ] {
+        assert!(left.contains(kept), "{kept}: {left}");
+    }
+    assert!(!left.contains("archive"), "{left}");
+}
+
+#[test]
+fn removing_a_connection_leaves_the_comments_and_spacing_around_it() {
+    for text in [
+        "mcp_servers:\n  mine: {command: 'q'} # q\n  # above\n«  archive:\n    url: p\n    args: []\n»\n  z:\n    command:   z\n",
+        "mcp_servers:\r\n«  archive:\r\n    url: p\r\n»  mine: {command: 'q'} # x\r\n",
+    ] {
+        removes(Yaml, text);
+    }
+    for text in [
+        "# mine\nmodel   = \"fictional\" # as it is\n\n[mcp_servers.mine] # keep\ncommand = 'my-own'\n«\n[mcp_servers.archive] # c\nurl   = 'p'\n\n[mcp_servers.archive.env]\nA='b'\n»\n# about paper\n[projects.paper] # x\ntrust_level = 'trusted'\n",
+        "[mcp_servers]\nmine = { command = 'q' } # m\n# above\n«archive = { url = 'p' }\n»other = { command='x' }\n",
+        "a = 1\r\n«[mcp_servers.archive]\r\nurl='p'\r\n»[b] # z\r\nc=2",
+    ] {
+        removes(Toml, text);
+    }
+}
+
+#[test]
+fn a_connection_that_cannot_be_taken_out_alone_is_refused() {
+    for text in [
+        "mcp_servers: {? archive : {url: p}, mine: {command: 'q'}} # m\n",
+        "mcp_servers: &all {archive: {url: p}, mine: {command: 'q'}} # m\n",
+        "mcp_servers:\n  \"arch\\u0069ve\": {url: p}\n  mine: {command: 'q'} # m\n",
+    ] {
+        let refused = structured::apply(Yaml, Some(text), SERVER, None).unwrap_err();
+        assert_eq!(refused.code, "blocked", "{text}");
+        assert!(!refused.message.contains("mine"), "{refused}");
+    }
+}
+
+/// Whatever way a member is taken out, the result is held against the file: a line break, a
+/// value or the layout of anything else that would change along leaves the file as it is.
+#[test]
+fn a_removal_that_would_change_anything_else_is_refused() {
+    let refused = |format, text: &str, at: &str| {
+        let refused = structured::apply(format, Some(text), at, None).unwrap_err();
+        assert_eq!(refused.code, "blocked", "{text}");
+        assert!(
+            refused.message.contains("original file retained"),
+            "{refused}"
+        );
+    };
+    let table = "mcp_servers = { mine = { command =   'q' }, archive = { url = 'p' } } # m";
+    // Both kinds of line breaks: one of them would be rewritten.
+    refused(
+        Toml,
+        &format!("# h\r\nk   = 'a'\n{table}\nz   = 1\n"),
+        SERVER,
+    );
+    refused(Toml, &format!("k = '''\nA\n'''\r\n{table}\r\n"), SERVER);
+    // Deeper than any agent has its connections: the section would be laid out anew.
+    let deep = "tools:\n  servers:\n    archive: {url: p} # a\n    mine: {command:   'q'} # keep me\nz:   1\n";
+    refused(Yaml, deep, "/tools/servers/archive");
+    refused(
+        Yaml,
+        "a:\n  b:\n    archive: 1\n    mine:   'q'\n",
+        "/a/b/archive",
+    );
+
+    // Without that the same member goes, at any depth.
+    for text in [
+        "# h\nk   = 'a'\nmcp_servers = { mine = { command =   'q' }«, archive = { url = 'p' } »} # m\nz   = 1\n",
+        "mcp_servers = {« archive = { url = 'p' },»  mine = { command =   'q' }  } # m\n[z.b]\nq=1\n[y]\nq =  1\n",
+    ] {
+        removes(Toml, text);
+        removes(Toml, &text.replace('\n', "\r\n"));
+    }
+    let plain = "a:\n  b:\n    archive: 1\n    mine: q\nz:   'z' # z\n";
+    let left = structured::apply(Yaml, Some(plain), "/a/b/archive", None);
+    assert_eq!(
+        left.unwrap().unwrap(),
+        plain.replace("    archive: 1\n", "")
+    );
+}

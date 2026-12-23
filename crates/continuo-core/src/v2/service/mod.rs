@@ -35,6 +35,7 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod unchanged;
 mod vars_ops;
 mod vendor_ops;
 
@@ -130,6 +131,14 @@ impl ServiceEnv {
         self
     }
 
+    /// Test seam: look for the agents' programs in `shared` instead of the directories every
+    /// account of this machine shares. No environment variable, setting or parameter does this.
+    #[doc(hidden)]
+    pub fn with_programs_in(mut self, shared: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.probes = self.probes.looking_in(shared);
+        self
+    }
+
     fn upstream_url<'a>(&'a self, repo: &'a str) -> &'a str {
         self.mirrors.get(repo).map_or(repo, String::as_str)
     }
@@ -160,7 +169,7 @@ impl ServiceEnv {
     fn for_operation(&self, method: &str) -> Self {
         let writes = Service::handler_kind(method) == Some(HandlerKind::Mutate);
         Self {
-            probes: Probes::for_operation(writes),
+            probes: self.probes.next_operation(writes),
             ..self.clone()
         }
     }
@@ -199,7 +208,15 @@ impl ServiceEnv {
 
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
+        let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        state::sweep(&lock);
+        super::secrets::grants::refresh();
+        Ok(lock)
+    }
+
+    /// `<config>/programs.toml` as it is now (see `handlers::local_programs`).
+    pub(crate) fn programs(&self) -> Result<Option<String>> {
+        state::read_state(self, &self.paths.config_dir().join("programs.toml"))
     }
 
     /// Become the one operation that talks to the remote. Never while holding `lock()`.
@@ -310,9 +327,11 @@ impl Service {
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                handlers::with_grant_host(&env, method, || {
-                    Self::run(&env, caller, method, params, |m| handlers::handler(m))
-                })?
+                super::git::control::reading(|| {
+                    handlers::with_grant_host(&env, method, || {
+                        Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                    })?
+                })
             })
         })
     }
@@ -588,6 +607,17 @@ fn with_local_input<T>(caller: &Caller, call: impl FnOnce() -> T) -> T {
 /// or revert goes first: C5 finishes or rolls back its own journal (running the writer's and
 /// C4's switch recovery itself) and only then restores legacy entries.
 fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
+    let writer = end_writes(env, lock)?;
+    // A revert that was interrupted before its round.
+    if env.paths().takeover_state().exists() {
+        takeover_ops::catch_up(env, lock)?;
+    }
+    Ok(writer)
+}
+
+/// Every write that stopped halfway is finished or taken back. Nothing new is started, so this
+/// can also end what such a round left.
+fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     let paths = env.paths();
     if paths.takeover_state().exists() {
         takeover_ops::recover(env, lock)?;
@@ -712,7 +742,7 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
     }
     let ended = || -> Result<(bool, Vec<PathBuf>)> {
         let switch = writer.switch_pending()?;
-        let report = recover(env, lock)?;
+        let report = end_writes(env, lock)?;
         let finished = match switch {
             Some(switch) => writer
                 .switch_receipts()?

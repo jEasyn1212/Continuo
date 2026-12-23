@@ -2,10 +2,13 @@ import { useEffect } from "react";
 import {
   call,
   ErrorNotice,
+  OldLinks,
+  nothingToTake,
   Reload,
   ServiceError,
   TakeoverPlan,
   useAgents,
+  useLinkChoice,
   useLocalAction,
   useShell,
   useTitle,
@@ -14,27 +17,38 @@ import {
   type TakeoverPreview,
 } from "../common";
 import { CatchUp } from "./CatchUp";
+import { MissingVariables } from "./MissingVariables";
 import { merge, takeoverDependents } from "./labels";
-import type { Update } from "./progress";
+import type { Progress, Update } from "./progress";
 import { Ended, Needs, Recheck, useChange, useFresh } from "./steps";
 
 /** One complete plan and one confirmation, or not now. */
 export function Takeover({
+  progress,
   update,
   onDone,
+  again,
 }: {
+  progress: Progress;
   update: Update;
   onDone: (result: TakenOver) => void;
+  /** After a later batch: whether this machine was taken over before. */
+  again?: "taken" | "first";
 }) {
   const { sync } = useShell();
   const { layout } = useAgents();
   const run = useLocalAction();
   const change = useChange();
+  const choice = useLinkChoice();
+  const { params } = choice;
   const plan = useFresh(
-    sync && layout ? `${layout.id}@${sync.head}@${sync.checkout}` : null,
-    () => call<TakeoverPreview>("local.takeover_preview"),
+    sync && layout
+      ? `${layout.id}@${sync.head}@${sync.checkout}#${JSON.stringify(params)}`
+      : null,
+    () => call<TakeoverPreview>("local.takeover_preview", params),
   );
   const { data } = plan;
+  const settled = !!again && !!data && nothingToTake(data);
   // Noted when it is shown: the takeover itself may be done in a terminal.
   useEffect(() => {
     if (data?.ready)
@@ -48,24 +62,41 @@ export function Takeover({
       disabled={change.busy}
       onClick={() => update({ takeoverLater: true })}
     >
-      先不接管
+      {settled ? "下一步" : "先不接管"}
     </button>
   );
 
   async function take(digest: string) {
     await change.go(
-      () => run<TakenOver>("local.takeover", { plan: digest }),
+      () => run<TakenOver>("local.takeover", { ...params, plan: digest }),
       onDone,
     );
   }
 
   return (
     <Needs methods={["local.takeover_preview", "local.takeover"]}>
-      <CatchUp />
-      <p>
-        接管以后，这几个 agent 的指令、技能和连接由 Continuo
-        统一写入，不再靠旧的同步工具。全部一起换，中途失败会整批退回。也可以先不接管，以后在「本机应用」里再做。
-      </p>
+      <CatchUp progress={progress} update={update} />
+      {again === "taken" ? (
+        <p>
+          这台电脑接管过了。这次收进来的，原来那份还在 agent
+          自己的文件夹里；再接管一次，才会换成知识库里的那份，在这之前 Continuo
+          写不进那个
+          agent。写之前照样先备份。以后要退回，先退这一次，再退上一次。
+        </p>
+      ) : (
+        <p>
+          接管以后，这几个 agent 的指令、技能和连接由 Continuo
+          统一写入，不再靠旧的同步工具。全部一起换，中途失败会整批退回。也可以先不接管，以后在「本机应用」里再做。
+        </p>
+      )}
+      <MissingVariables />
+      {settled && <p>agent 的文件已经和知识库一致，这一步不用做。</p>}
+      <OldLinks
+        choice={choice}
+        plan={data}
+        busy={change.busy}
+        again={plan.reload}
+      />
       {plan.error ? (
         <ErrorNotice error={plan.error} retry={plan.reload} />
       ) : !data ? (
@@ -84,11 +115,11 @@ export function Takeover({
       <div className="actions">
         <Recheck />
         {later}
-        {data?.ready && (
+        {data?.ready && !settled && (
           <button
             type="button"
             className="primary"
-            disabled={plan.loading || change.busy}
+            disabled={plan.loading || change.busy || !choice.settled}
             onClick={() => void take(data.plan)}
           >
             按这份计划接管

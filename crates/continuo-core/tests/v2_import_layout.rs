@@ -3,7 +3,10 @@
 //! against a temporary HOME with fictional configurations.
 #![cfg(unix)]
 
+mod given_back;
 mod grades;
+mod not_installed;
+mod not_started;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -63,7 +66,9 @@ impl House {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap().join("home");
         fs::create_dir(&home).unwrap();
-        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None))
+            .unwrap()
+            .with_programs_in([home.join("brew/bin")]);
         let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         let house = Self {
             _tmp: tmp,
@@ -694,4 +699,291 @@ fn a_batch_is_confirmed_for_one_repository_and_its_verified_commit() {
     assert_eq!(house.pushed("origin.git"), head);
     assert_eq!(house.again(&params).1["published"], true);
     assert_eq!(house.pushed("origin.git"), house.staging.head().unwrap());
+}
+
+const CRANE: &str = "---\nname: crane\ndescription: Fold a crane\n---\nFold twice.\n";
+
+/// The library files that changed since `from`, in order.
+fn moved(house: &House, from: &str) -> Vec<String> {
+    let head = house.staging.head().unwrap().unwrap();
+    let paths = house.staging.changed(from, &head).unwrap();
+    paths.into_iter().collect()
+}
+
+/// Every file below the native roots, with links as their target.
+fn everything(house: &House) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                walk(&path, out);
+            } else if meta.is_symlink() {
+                let to = fs::read_link(&path).unwrap();
+                out.insert(path, to.into_os_string().into_encoded_bytes());
+            } else {
+                out.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = Default::default();
+    walk(&house.home.join("paper"), &mut out);
+    out
+}
+
+/// Three agents are imported and taken over; later one of them has a new skill, one text of the
+/// library changed there, and a fourth configuration appears. The second batch adds what is
+/// new and nothing else, and a second takeover puts it in place.
+#[test]
+fn a_second_batch_adds_only_what_is_new() {
+    let house = House::new();
+    house.put("paper/cc-desk/CLAUDE.md", "Desk rules.\n");
+    house.put(
+        "paper/cc-desk/skills/fold/SKILL.md",
+        "---\nname: fold\ndescription: Fold\n---\nOnce.\n",
+    );
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    let sources = json!([
+        {"agent": "claude-code", "root": "~/paper/cc-desk"},
+        {"agent": "codex", "root": "~/paper/cx"},
+        {"agent": "hermes", "root": "~/paper/hm"}
+    ]);
+    let found = house.ok("import.batch_preview", json!({"sources": sources}));
+    assert_eq!(found["existing"], json!([]));
+    assert_eq!(found["differences"], json!({}));
+    assert_eq!(found["sources"][0]["bound"], false);
+    let mut choices = house.suggested(&found);
+    // Under another name than it was found with.
+    choices[row(&found, "claude-code-instructions")["key"]
+        .as_str()
+        .unwrap()]["id"] = json!("desk-rules");
+    house.import(sources.clone(), choices);
+    let original = everything(&house);
+    let take = || {
+        let plan = house.ok("local.takeover_preview", json!({}));
+        assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+        house.ok("local.takeover", json!({"plan": plan["plan"]}))["batch_id"].clone()
+    };
+    let first = take();
+    let (sets, layout) = (
+        house.at_main("sets/common.toml").unwrap(),
+        house.at_main("layouts/default.toml").unwrap(),
+    );
+    let before = house.staging.head().unwrap().unwrap();
+    let taken = everything(&house);
+
+    house.put("paper/cc-desk/skills/crane/SKILL.md", CRANE);
+    house.put("paper/cc-trip/CLAUDE.md", "Desk rules.\n");
+    house.put(
+        "paper/cc-trip/skills/fold/SKILL.md",
+        "---\nname: fold\ndescription: Fold\n---\nTwice.\n",
+    );
+    let found_natives = everything(&house);
+    let mut more = sources.clone();
+    more.as_array_mut()
+        .unwrap()
+        .push(json!({"agent": "claude-code", "root": "~/paper/cc-trip"}));
+    let found = house.ok("import.batch_preview", json!({"sources": more}));
+    // The same text is recognised under the name the library has for it.
+    let held = &found["existing"];
+    assert_eq!(held.as_array().unwrap().len(), 1, "{found:#}");
+    assert_eq!(held[0]["id"], "desk-rules");
+    assert_eq!(held[0]["found_as"], "claude-code-instructions");
+    assert_eq!(held[0]["compared"], "same");
+    assert_eq!(
+        held[0]["sets"],
+        json!([{"set": "common", "only": ["claude-code"]}])
+    );
+    let bound: Vec<_> = found["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["bound"])
+        .collect();
+    assert_eq!(bound, [true, true, true, false]);
+    // Another content under a name the library has: both are shown, nothing is ticked.
+    let fold = row(&found, "fold");
+    assert_eq!(fold["column"]["column"], "attention");
+    let both = &found["differences"][fold["key"].as_str().unwrap()];
+    assert_eq!(both[0]["path"], "SKILL.md");
+    assert!(both[0]["library"].as_str().unwrap().contains("Once."));
+    assert!(both[0]["found"].as_str().unwrap().contains("Twice."));
+    // An agent that asks gets the names, not the text.
+    let mcp = Caller::mcp(Policy::FULL);
+    let seen = house
+        .service
+        .call(&mcp, "import.batch_preview", json!({"sources": more}))
+        .unwrap();
+    assert_eq!(seen["differences"], json!({}));
+    assert_eq!(seen["digest"], found["digest"]);
+
+    let mut choices = house.suggested(&found);
+    choices
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| key != fold["key"].as_str().unwrap());
+    let (preview, _) = house.import(more.clone(), choices);
+    assert_eq!(preview["layout"]["targets"], json!(["claude-code-2"]));
+    assert_eq!(preview["layout"]["filled"], json!([]));
+    assert_eq!(
+        moved(&house, &before),
+        [
+            "layouts/default.toml",
+            "sets/common.toml",
+            "skills/crane/SKILL.md"
+        ]
+    );
+    assert!(house
+        .at_main("layouts/default.toml")
+        .unwrap()
+        .starts_with(&layout));
+    let now: toml::Table = house.at_main("sets/common.toml").unwrap().parse().unwrap();
+    let old: toml::Table = sets.parse().unwrap();
+    assert_eq!(now["always"], old["always"]);
+    for (id, only) in old["only"]["skills"].as_table().unwrap() {
+        assert_eq!(&now["only"]["skills"][id], only, "{id}");
+    }
+    assert_eq!(now["skills"], toml::Value::from(vec!["fold", "crane"]));
+    assert_eq!(
+        everything(&house),
+        found_natives,
+        "an import never writes to an agent"
+    );
+
+    // The found skill is still a folder of its own, so nothing is written beside it…
+    let refused = house
+        .call("local.plan", json!({"target": "claude-code"}))
+        .unwrap_err();
+    assert_eq!(refused.code, "blocked");
+    // …and the other `fold` stops the takeover by name, until the person puts it aside.
+    let plan = house.ok("local.takeover_preview", json!({}));
+    assert_eq!(plan["ready"], false);
+    assert!(plan["blockers"][0]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("cc-trip/skills/fold/SKILL.md"));
+    fs::remove_dir_all(house.home.join("paper/cc-trip/skills/fold")).unwrap();
+    let ready = everything(&house);
+    let second = take();
+    assert_eq!(
+        house.ok("local.plan", json!({"target": "claude-code"}))["tier"],
+        "auto"
+    );
+    let again = house.ok("import.batch_preview", json!({"sources": more}));
+    assert_eq!(again["items"], json!([]), "{again:#}");
+
+    // Given back one after the other, down to what was there before Continuo.
+    let active = || house.ok("local.status", json!({}))["takeover"]["active"]["batch_id"].clone();
+    let give_back = |batch: &Value| {
+        let plan = house.ok("local.takeover_revert_preview", json!({"batch": batch}));
+        house.ok(
+            "local.takeover_revert",
+            json!({"batch": batch, "plan": plan["plan"]}),
+        );
+    };
+    assert_eq!(active(), second);
+    give_back(&second);
+    assert_eq!(everything(&house), ready);
+    // The library is ahead of what was in force before that takeover; one round catches up.
+    house.ok("sync.run", json!({}));
+    assert_eq!(active(), first, "the takeover before is in force again");
+    fs::remove_dir_all(house.home.join("paper/cc-desk/skills/crane")).unwrap();
+    fs::remove_dir_all(house.home.join("paper/cc-trip")).unwrap();
+    assert_eq!(everything(&house), taken);
+    give_back(&first);
+    assert_eq!(everything(&house), original);
+}
+
+/// A new agent that holds only what the library has already is connected without importing, and
+/// a landing that was left without a persona is not given one by the name of its profile.
+#[test]
+fn a_new_agent_is_connected_without_importing_anything() {
+    let house = House::new();
+    house.put("paper/cc-desk/CLAUDE.md", LABELS);
+    house.put("paper/hm/profiles/work/SOUL.md", CATALOG);
+    let sources = json!([
+        {"agent": "claude-code", "root": "~/paper/cc-desk"},
+        {"agent": "hermes", "root": "~/paper/hm", "native_profile": "work", "persona": "common"}
+    ]);
+    let found = house.ok("import.batch_preview", json!({"sources": sources}));
+    let mut choices = house.suggested(&found);
+    for choice in choices.as_object_mut().unwrap().values_mut() {
+        choice["only"] = json!([]);
+    }
+    house.import(sources, choices);
+    let before = house.staging.head().unwrap().unwrap();
+
+    house.put("paper/cx/AGENTS.md", LABELS);
+    let more = json!([
+        {"agent": "claude-code", "root": "~/paper/cc-desk"},
+        {"agent": "hermes", "root": "~/paper/hm", "native_profile": "work"},
+        {"agent": "codex", "root": "~/paper/cx"}
+    ]);
+    let mut params = json!({"sources": more, "choices": {}});
+    let plain = house.ok("import.batch_preview", params.clone());
+    assert_eq!(plain["items"], json!([]), "{plain:#}");
+    assert_eq!(plain["changes"], json!([]));
+    assert_eq!(plain["sources"][1]["from"], "layout");
+    assert_eq!(plain["sources"][1]["persona"], Value::Null);
+    params["preview"] = plain["digest"].clone();
+    let refused = house
+        .call("import.batch_commit", params.clone())
+        .unwrap_err();
+    assert_eq!(refused.code, "invalid_params");
+
+    params.as_object_mut().unwrap().remove("preview");
+    params["connect"] = json!(true);
+    let preview = house.ok("import.batch_preview", params.clone());
+    assert_eq!(preview["layout"]["targets"], json!(["codex"]));
+    assert_eq!(preview["layout"]["filled"], json!([]));
+    params["preview"] = preview["digest"].clone();
+    let (done, asked) = house.asked("import.batch_commit", params);
+    assert_eq!(done.unwrap()["layout"]["targets"], json!(["codex"]));
+    assert!(
+        asked[0].summary[0].starts_with("不导入内容"),
+        "{:?}",
+        asked[0].summary
+    );
+    assert_eq!(moved(&house, &before), ["layouts/default.toml"]);
+    let plan = house.ok("local.plan", json!({"target": "codex"}));
+    // The import read this root, so the place itself is nothing new: only the first write asks.
+    let effects = plan["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{plan}");
+    let detail = effects[0]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("第一次写进落点 codex"), "{plan}");
+}
+
+/// A connection that came with a secret is recognised without looking at the value.
+#[test]
+fn a_connection_is_recognised_without_its_secret() {
+    let house = House::new();
+    let gallery = |value: &str, url: &str| {
+        house.put(
+            "paper/cc-desk/.claude.json",
+            &json!({"mcpServers": {"gallery": {"type": "http", "url": url,
+                "headers": {"Authorization": format!("Bearer {value}")}}}})
+            .to_string(),
+        )
+    };
+    gallery("fictional-value-one", "https://gallery.invalid");
+    let sources = json!([{"agent": "claude-code", "root": "~/paper/cc-desk"}]);
+    let found = house.ok("import.batch_preview", json!({"sources": sources}));
+    let item = row(&found, "gallery");
+    let mut choices = house.suggested(&found);
+    let key = item["key"].as_str().unwrap();
+    choices[key]["secrets"] = json!({(item["secrets"][0]["key"].as_str().unwrap()): "discard"});
+    house.import(sources.clone(), choices);
+
+    let again = house.ok("import.batch_preview", json!({"sources": sources}));
+    assert_eq!(again["items"], json!([]), "{again:#}");
+    assert_eq!(again["existing"][0]["compared"], "except_secrets");
+    gallery("fictional-value-two", "https://other.invalid");
+    let changed = house.ok("import.batch_preview", json!({"sources": sources}));
+    let both = &changed["differences"][row(&changed, "gallery")["key"].as_str().unwrap()][0];
+    // Which setting, never its value: a native connection is not quoted.
+    let setting = json!({"path": "url", "library": null, "found": null, "omitted": "setting"});
+    assert_eq!(*both, setting, "{changed:#}");
+    assert!(!changed.to_string().contains("other.invalid"));
+    assert!(!changed.to_string().contains("fictional-value"));
 }

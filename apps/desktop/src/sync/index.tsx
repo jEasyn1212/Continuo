@@ -1,7 +1,10 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   call,
+  desktopAvailable,
   ErrorNotice,
+  lastCheck,
+  onChecked,
   Page,
   patient,
   Reload,
@@ -29,11 +32,16 @@ import "./sync.css";
  * mounted, so a half-made choice or the result of the last step survives looking elsewhere.
  */
 export function SyncPage() {
-  const { sync, syncError, refresh, refreshing } = useShell();
+  const { sync, syncError, refresh, refreshing, part } = useShell();
   const status: Status | null = sync;
   const { layout } = useAgents();
   const { can } = useConnection();
   const [tab, setTab] = useState<TabId>("overview");
+  const [openedFor, setOpenedFor] = useState<typeof part>();
+  if (part !== openedFor) {
+    setOpenedFor(part);
+    setTab(part?.id === "waiting" ? "waiting" : "overview");
+  }
   const local = useLoad(
     layout && can("local.status") === "ready"
       ? `${layout.id}@${sync?.head}`
@@ -48,9 +56,16 @@ export function SyncPage() {
   const secrets = useLoad("secrets", () =>
     patient(() => call<SecretList>("secret.list")),
   );
+  const last = useLoad(desktopAvailable ? "last" : null, lastCheck);
+  const reloads = [local, held, devices, secrets, last].map((p) => p.reload);
+  const again = useCallback(() => {
+    for (const reload of reloads) reload();
+  }, reloads);
+  // What the App fetched by itself; the shell reads the state again for every page.
+  useEffect(() => onChecked(again), [again]);
   const reread = () => {
     refresh();
-    for (const part of [local, held, devices, secrets]) part.reload();
+    again();
   };
 
   const waiting = status
@@ -76,6 +91,7 @@ export function SyncPage() {
             local={local.data}
             held={held.data}
             devices={devices.data}
+            last={last.data ?? null}
             openTab={setTab}
             reread={reread}
           />,

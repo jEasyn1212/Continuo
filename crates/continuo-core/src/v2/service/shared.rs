@@ -17,8 +17,8 @@ use crate::{
             transforms,
         },
         contract::{
-            Changeset, Code, Effects, EntryKind, FieldRule, FileChange, Fragment, NodeState,
-            Ownership, PathScope, Receipt, ReceiptEntry, SkillInstall,
+            api::KeptPackage, Changeset, Code, Effects, EntryKind, FieldRule, FileChange, Fragment,
+            NodeState, Ownership, PathScope, Receipt, ReceiptEntry, SkillInstall,
         },
         effective::{self, Item, Ledger},
         effects::Slot,
@@ -46,6 +46,9 @@ pub(super) struct Settled {
     pub kept: Vec<Kept>,
     /// Effects of what goes away because nobody is left to read it.
     pub effects: Effects,
+    /// Skills nobody is left to read that stay as a whole, and what else does.
+    pub packages: Vec<KeptPackage>,
+    pub stays: Vec<String>,
 }
 
 type Names = BTreeSet<String>;
@@ -158,7 +161,7 @@ struct Uses {
 impl Uses {
     fn new(ctx: &Ctx, now: &Ledger, after: &Ledger, back: &Names) -> Result<Self> {
         let mut users = Users::new(&Writer::new(ctx.env.paths()).receipts()?);
-        leaving::approved(ctx, after, &mut users, &BTreeSet::new());
+        leaving::approved(ctx.env, after, &mut users, &BTreeSet::new());
         let host = ctx.env.adapters();
         let (mut write, mut fields) = (Vec::new(), Vec::new());
         for ledger in [now, after] {
@@ -388,6 +391,7 @@ pub(super) fn settle(
             })));
     }
     let mut effects = Effects::none();
+    let (mut packages, mut stays) = (Vec::new(), Vec::new());
     if let Some(uses) = uses.filter(|_| !leave.is_empty()) {
         let view = HostView::open(&uses.write, &uses.fields)?;
         // Apart from what is restored: regions it does not mention would keep their record.
@@ -409,6 +413,8 @@ pub(super) fn settle(
                     .is_some_and(|names| names.contains(reader))
             },
         )?;
+        stays = retired.stays();
+        packages = retired.kept;
         let removed: BTreeSet<&PathBuf> = retired.removed.iter().map(|(path, _)| path).collect();
         let gone = Changeset {
             changes: out
@@ -426,5 +432,7 @@ pub(super) fn settle(
         changes: out,
         kept,
         effects,
+        packages,
+        stays,
     })
 }

@@ -1,9 +1,9 @@
-import { desktopAvailable, useLocalAction } from "../common";
+import { desktopAvailable, outcomeUnknown, useLocalAction } from "../common";
 import { Ended, Needs, Recheck, useChange } from "./steps";
 
 /**
  * `recovery.create`: makes the recovery passphrase on the first machine, asks for it on the
- * next one. It is typed in a terminal; it never passes through this page.
+ * next one. It is typed in the App's own native window or in a terminal, never in this page.
  */
 export function RecoveryKey({ first, now }: { first: boolean; now: string }) {
   const run = useLocalAction();
@@ -13,11 +13,20 @@ export function RecoveryKey({ first, now }: { first: boolean; now: string }) {
       <div className="ob-block">
         <p className="muted">
           {desktopAvailable
-            ? "口令只在终端里输入，不会经过这个窗口。点下面的按钮会给出要运行的那一行。"
-            : "口令只在终端里输入，不会经过浏览器。点下面的按钮会给出要运行的那一行。"}
-          {first && "屏幕上只显示一次，请抄下来，和电脑分开放。"}
+            ? "确认以后会弹出一个小窗口，口令在那里输入，不会经过这个页面。"
+            : "口令要在 Continuo App 或终端里输入，不会经过浏览器。点下面的按钮会给出要运行的那一行。"}
+          {first && "新口令只显示一次，请抄下来，和电脑分开放。"}
         </p>
-        <Ended change={change} now={now} />
+        <Ended
+          change={change}
+          now={
+            !outcomeUnknown(change.error)
+              ? now
+              : first
+                ? "还看不出恢复口令有没有建好。如果已经显示过口令，先把它留着，到同步页同步一次再看。"
+                : "还看不出这台电脑有没有加进去。到同步页同步一次再看。"
+          }
+        />
         <div className="actions">
           <Recheck />
           <button

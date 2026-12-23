@@ -15,7 +15,7 @@ use crate::{
     v2::{
         adapter::{
             manifest::marked_note,
-            transforms::{marked, structured::get_pointer},
+            transforms::{marked, structured::get_pointer, swap},
         },
         contract::{
             sha256_hex, Changeset, Code, Effect, EffectKind, Effects, EntryKind, Fragment,
@@ -70,6 +70,16 @@ fn root(changes: &Changeset, owned: &Ownership, path: &Path) -> PathBuf {
     };
     let own = entries(path);
     let above = path.parent().unwrap_or(path);
+    if own.is_empty() {
+        // The person's own files, which come back with a revert: into the place Continuo had a
+        // package at, or next to the `SKILL.md` that comes with them.
+        let starts = |dir: &&Path| {
+            let doc = dir.join("SKILL.md");
+            !entries(dir).is_empty() || changes.changes.iter().any(|c| c.path == doc)
+        };
+        let start = above.ancestors().find(starts).unwrap_or(above);
+        return start.to_path_buf();
+    }
     above
         .ancestors()
         .take_while(|dir| !entries(dir).is_disjoint(&own))
@@ -329,7 +339,7 @@ fn native_effects(
     };
     let mut out = Effects::none();
     let mut packages: BTreeMap<PathBuf, Package> = BTreeMap::new();
-    for c in changes.effective() {
+    for c in changes.effective().filter(|c| !swap::swept(c)) {
         let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
         let mut regions: BTreeMap<Option<&str>, Vec<&FragmentSource>> = BTreeMap::new();
         for f in recorded.iter().chain(&c.fragments) {

@@ -10,6 +10,7 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    leaving,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -17,18 +18,19 @@ use super::{
 use crate::{
     v2::{
         contract::{
-            digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
-            Effects, Instance, ResolvedTarget, TxLock,
+            api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
+            ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
             status::{SourceStop, Status},
-            Ledger, Record,
+            Landing, Ledger, Record,
         },
         effects::{AutoApply, EntryKey, Slot},
         git::publish::Staging,
         layout::single::Selection,
         sync::{self, Absent, Engine, Hooks},
+        takeover::store::{load_state, TakeoverState},
         writer::{SwitchReceipt, Writer},
     },
     Result,
@@ -37,6 +39,7 @@ use serde_json::{json, Value};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
 };
 
 /// What C4 asks of the integrator, answered from this machine's approved state.
@@ -53,6 +56,8 @@ struct ServiceHooks<'a> {
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
+    /// Landings the person gave back, and the copies their links lead to since.
+    takeover: TakeoverState,
 }
 
 type Resolved = BTreeMap<String, Vec<(Instance, ResolvedTarget)>>;
@@ -113,6 +118,22 @@ impl Hooks for ServiceHooks<'_> {
             .unwrap_or_default())
     }
 
+    fn judged(&self, place: &Landing) -> bool {
+        targets::tellable(self.env, place)
+    }
+
+    fn given_back(&self, target: &str, instance: &Instance) -> bool {
+        self.takeover.given_back(target, instance).is_some()
+    }
+
+    fn first_by_hand(&self) -> bool {
+        true
+    }
+
+    fn read_copies(&self) -> BTreeSet<PathBuf> {
+        self.takeover.fixed_copies()
+    }
+
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
         sync::grants::granted(self.env, lock, target, secret)
     }
@@ -146,6 +167,8 @@ fn engine<T>(
     resolved: Option<RefCell<Resolved>>,
     f: impl FnOnce(&Engine<'_>) -> Result<T>,
 ) -> Result<T> {
+    // A round may follow a slow remote under the same lock.
+    crate::v2::secrets::grants::refresh();
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
@@ -167,6 +190,7 @@ fn engine<T>(
         unopened: RefCell::default(),
         absent: RefCell::default(),
         resolved,
+        takeover: load_state(env.paths())?,
     };
     let engine = Engine {
         lock,
@@ -211,12 +235,24 @@ pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Va
 }
 
 /// A round's report. `held` is everything that waits on this machine, so each row says whether
-/// it is `new`: not waiting before this round, or waiting for another version.
+/// it is `new`: not waiting before this round, or waiting for another version. `left` is what
+/// landings that are gone left behind and nobody took away yet.
 fn reported(
     env: &ServiceEnv,
     lock: &TxLock,
     run: impl FnOnce(&Engine) -> Result<sync::Report>,
 ) -> Result<Value> {
+    // "Both sides stay paused" while a revert is unfinished: nobody knows yet whose the files
+    // of that batch are.
+    if let Some(open) = load_state(env.paths())?.revert_incomplete {
+        return Err(Code::Blocked
+            .err("退回未完成，先不自动写任何落点；请先把那一批退回完成")
+            .details(json!({
+                "batch_id": open.batch_id,
+                "paths": open.paths,
+                "next": "local.takeover_revert",
+            })));
+    }
     let before = ledger(env)?;
     let report = with_engine(env, lock, run).map_err(|cause| super::put_back(env, lock, cause))?;
     let mut out = serde_json::to_value(&report)?;
@@ -232,6 +268,7 @@ fn reported(
         row["item"] = json!(h.key.to_string());
         row["new"] = json!(!same);
     }
+    out["left"] = json!(leaving::summary(env, &ledger(env)?)?);
     Ok(out)
 }
 
@@ -556,6 +593,7 @@ pub(super) struct UndoPreview {
     pub binding: String,
     pub effects: Effects,
     pub native: Changeset,
+    pub packages: Vec<KeptPackage>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -570,6 +608,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         binding: p.binding.clone(),
                         effects: p.effects.clone(),
                         native: p.native().clone(),
+                        packages: p.kept_packages().to_vec(),
                     })
                 })
                 .collect())

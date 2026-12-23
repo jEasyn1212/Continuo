@@ -206,12 +206,7 @@ impl Drift<'_> {
             }
             // Only what this note renders is shown (review B L4): the rest of each target is
             // rendered unchanged.
-            effects
-                .0
-                .extend(result.plan.effects.0.into_iter().filter(|e| {
-                    e.entry.as_deref() == Some(edit.id.as_str())
-                        || (e.entry.is_none() && e.kind == EffectKind::Unknown)
-                }));
+            effects.extend(super::effects_of(result.plan.effects, &edit.id));
             if target.id == region.target {
                 let op = result
                     .plan

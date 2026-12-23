@@ -152,11 +152,32 @@ impl Lab {
         assert!(state.background_paused && state.legacy_paused && state.pending.is_none());
     }
 
+    /// The landings on record as given back.
+    pub fn given_back(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .state()
+            .given_back
+            .into_iter()
+            .map(|g| g.target)
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The landings of `batch`.
+    pub fn targets(&self, batch: &str) -> Vec<String> {
+        let mut out = self.state().batch(batch).unwrap().targets.clone();
+        out.sort();
+        out
+    }
+
     /// The batch is given back and nothing of the attempts is left.
     pub fn closed(&self, batch: &str) {
         let state = self.state();
         assert!(state.revert_incomplete.is_none() && state.pending.is_none());
         assert!(state.active_batch.is_none() && !state.writer_switched);
+        assert_eq!(self.given_back(), self.targets(batch));
+        assert!(state.catch_up, "the next round brings the worktree forward");
         assert!(!state.background_paused && !state.legacy_paused);
         assert!(state.writeback_alerts.is_empty() && state.paused_targets.is_empty());
         assert_eq!(state.batch(batch).unwrap().status, BatchStatus::Reverted);
@@ -197,6 +218,14 @@ fn a_failed_revert_puts_the_whole_batch_back_and_can_be_tried_again() {
     lab.closed(&batch);
 }
 
+/// The record as it is on disk, while the lock is held.
+fn recorded(lab: &Lab) -> Vec<String> {
+    let state = continuo_core::v2::takeover::store::load_state(&lab.env.paths).unwrap();
+    let mut out: Vec<String> = state.given_back.into_iter().map(|g| g.target).collect();
+    out.sort();
+    out
+}
+
 /// The process dies at each step. Recovery finishes the revert or puts it back whole; either
 /// way the batch ends as it was before the takeover.
 #[test]
@@ -206,19 +235,26 @@ fn a_revert_killed_at_any_step_is_recovered_whole() {
         let before = lab.machine();
         let batch = lab.take_over();
         let taken = lab.machine();
+        let all = lab.targets(&batch);
+        assert_eq!(lab.given_back(), Vec::<String>::new());
         let died = catch_unwind(AssertUnwindSafe(|| {
             lab.revert(&batch, &[], |s| {
+                // On record before the first file is written.
+                assert_eq!(recorded(&lab), all, "{s}");
                 assert_ne!(s, step, "the process dies here");
                 false
             })
         }));
         assert!(died.is_err(), "{step}");
         assert!(lab.state().pending.is_some(), "{step}");
+        assert_eq!(lab.given_back(), all, "{step}");
         match lab.with(|_| false, |t, lock| t.recover(lock)).unwrap() {
             // Everything was back already when it died.
             Some(RecoveryOutcome::Completed { .. }) => assert_ne!(step, STEPS[0]),
             Some(RecoveryOutcome::RolledBack { .. }) => {
                 assert_eq!(lab.machine(), taken, "{step}");
+                // Still taken over: nothing was given back.
+                assert_eq!(lab.given_back(), Vec::<String>::new(), "{step}");
                 assert!(lab.state().pending.is_none() && lab.state().revert_incomplete.is_none());
                 lab.revert(&batch, &[], |_| false).unwrap();
             }

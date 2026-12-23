@@ -1,8 +1,11 @@
 import { useState } from "react";
 import {
   call,
+  desktopAvailable,
   Page,
   useAgents,
+  useNames,
+  useTitle,
   useConnection,
   useLocalAction,
   useShell,
@@ -41,6 +44,8 @@ import type { EntryProps } from ".";
 export function ImportEntry({ onBack, onDone }: EntryProps) {
   const { sync } = useShell();
   const { layouts, layout, loading } = useAgents();
+  const nameOf = useNames();
+  const title = useTitle();
   const { can } = useConnection();
   const { progress, update } = useProgress("import");
   const [result, setResult] = useState<TakenOver>();
@@ -133,7 +138,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
             title: "选布局",
             done: !!layout,
             summary: layout && `本机在用「${layout.title ?? layout.id}」。`,
-            body: () => <AfterImport progress={progress} />,
+            body: () => <AfterImport progress={progress} update={update} />,
           },
           {
             title: "接管这台电脑上的 agent",
@@ -144,7 +149,11 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
               status.loading && !local ? (
                 <p role="status">正在读取本机状态…</p>
               ) : (
-                <Takeover update={update} onDone={setResult} />
+                <Takeover
+                  progress={progress}
+                  update={update}
+                  onDone={setResult}
+                />
               ),
           },
           {
@@ -191,7 +200,9 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
       <LeftOver
         missing={[
           "浏览文件夹来选位置。现在要自己输入路径。",
-          "在这个窗口里输入恢复口令。现在只能在终端里输入。",
+          ...(desktopAvailable
+            ? []
+            : ["在浏览器里输入恢复口令。请到 Continuo App 或终端里输入。"]),
           ...(progress.incomplete.length
             ? [
                 `取全这些第三方技能：${progress.incomplete.join("、")}。它们保持原样，没有导入。`,
@@ -214,7 +225,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
                 ),
               ).map(
                 ([connection, agents]) =>
-                  `放行 ${connection} 的密钥（${agents.join("、")}）。`,
+                  `放行 ${nameOf("mcp", connection)} 的密钥（${agents.map(title).join("、")}）。`,
               )
             : []),
         ]}
@@ -293,7 +304,13 @@ export function Place({
 }
 
 /** Usually the import already chose the layout; this is for when it stopped halfway. */
-function AfterImport({ progress }: { progress: Progress }) {
+function AfterImport({
+  progress,
+  update,
+}: {
+  progress: Progress;
+  update: Update;
+}) {
   return (
     <>
       {progress.imported && (
@@ -301,7 +318,7 @@ function AfterImport({ progress }: { progress: Progress }) {
           内容已经在库里，但本机这边还没收尾。不要再导一次，做完这一步就行。
         </p>
       )}
-      <CatchUp />
+      <CatchUp progress={progress} update={update} />
       <ChooseLayout />
     </>
   );

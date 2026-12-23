@@ -156,6 +156,34 @@ pub struct FileSummary {
     pub truncated: bool,
 }
 
+/// The folder of a skill nothing uses any more that stays as a whole, because something in it
+/// is not as Continuo wrote it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptPackage {
+    pub path: PathBuf,
+    /// The skill it was installed for.
+    pub entry: String,
+    /// Targets that no longer use it.
+    pub targets: Vec<String>,
+    /// What keeps it. A folder Continuo did not write is named without what it holds.
+    pub files: Vec<KeptFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptFile {
+    pub path: PathBuf,
+    pub reason: KeptReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptReason {
+    /// Continuo did not write it.
+    Foreign,
+    /// Continuo wrote it, and it changed since.
+    Edited,
+}
+
 /// `local.plan`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanPreview {
@@ -169,6 +197,8 @@ pub struct PlanPreview {
     pub degradations: Vec<Degradation>,
     pub budget: Budget,
     pub manual_steps: Vec<String>,
+    #[serde(default)]
+    pub kept_packages: Vec<KeptPackage>,
     pub files: Vec<FileSummary>,
 }
 

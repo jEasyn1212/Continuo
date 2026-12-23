@@ -255,6 +255,70 @@ pub fn skill(
     Ok(Copy { path: dir, changes })
 }
 
+/// Held copy of what the library has at `path` in `commit`, a directory or one file: for a link
+/// that led there and has to keep its content. Returns what to point the link at; `None` when
+/// the commit has nothing there.
+pub fn anything(
+    paths: &LocalPaths,
+    staging: &Staging,
+    commit: &str,
+    path: &str,
+) -> Result<Option<Copy>> {
+    let files = staging.files(commit)?;
+    let (root, one) = match (files.contains_key(path), path.rsplit_once('/')) {
+        (true, Some((root, name))) => (root, Some(name)),
+        (true, None) => ("", Some(path)),
+        (false, _) => (path, None),
+    };
+    let mut found = Vec::new();
+    for (file, executable) in &files {
+        let rel = match root {
+            "" => Some(file.as_str()),
+            root => file.strip_prefix(root).and_then(|r| r.strip_prefix('/')),
+        };
+        let Some(rel) = rel else {
+            continue;
+        };
+        if one.is_some_and(|name| name != rel) {
+            continue;
+        }
+        let bytes = staging
+            .clear(commit, file)?
+            .ok_or_else(|| Code::PlanChanged.err("a library file is not in its commit"))?;
+        found.push(SkillFile {
+            path: rel.to_owned(),
+            sha256: sha256_hex(&bytes),
+            executable: *executable,
+            len: bytes.len() as u64,
+        });
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let id: String = root
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    let package = ResolvedSkill {
+        id: format!("link-{id}"),
+        layer: crate::v2::contract::Layer::Common,
+        root: root.to_owned(),
+        install: SkillInstall::Symlink,
+        sha256: String::new(),
+        source: PathBuf::new(),
+        files: found,
+    };
+    let mut copy = skill(paths, staging, commit, &package)?;
+    if let Some(name) = one {
+        copy.path.push(name);
+    }
+    Ok(Some(copy))
+}
+
 /// Verify a skill copy that must already exist (an execution entry about to use it).
 pub fn verify_skill(paths: &LocalPaths, skill: &ResolvedSkill) -> Result<PathBuf> {
     let dir = skill_dir(paths, &skill.id, &skill.files)?;
@@ -337,9 +401,9 @@ pub(crate) fn collect(
     writer: &crate::v2::writer::Writer,
     ledger: &super::Ledger,
     drivers: &[super::exec::MergeDriver],
+    mut keep: BTreeSet<PathBuf>,
 ) -> Result<()> {
     let paths = lock.paths();
-    let mut keep = BTreeSet::new();
     // A local driver can pin a script in a different version from the
     // installed skill. Keep its resource until the driver is unregistered.
     for driver in drivers {
@@ -513,7 +577,14 @@ mod tests {
             ],
             sha256: sha256_hex(b"approved"),
         };
-        collect(&lock, &writer, &super::super::Ledger::default(), &[driver]).unwrap();
+        collect(
+            &lock,
+            &writer,
+            &super::super::Ledger::default(),
+            &[driver],
+            BTreeSet::new(),
+        )
+        .unwrap();
         assert!(script.exists());
         let keep = BTreeSet::from([path("keep"), script]);
         assert!(!path("old").parent().unwrap().exists());

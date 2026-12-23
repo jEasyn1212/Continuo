@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import {
   Fold,
   HelpTip,
@@ -7,8 +7,10 @@ import {
   useLeave,
   visible,
 } from "../common";
+import { refused } from "./connection";
+import { ConnectionForm } from "./ConnectionForm";
 import { Receipt, Unfinished, useActing, type Done } from "./acting";
-import { LiveImpact, useImpactLine } from "./Impact";
+import { LiveImpact, impactLine } from "./Impact";
 import { useImpact } from "./reading";
 import type { Entry, Written } from "./types";
 import { join, split } from "./words";
@@ -35,7 +37,8 @@ export function useText(read: Entry | undefined): Draft {
   const [text, setText] = useState("");
   const [theirs, setTheirs] = useState<Entry | null>(null);
   const dirty = !!base && text !== base.content;
-  useEffect(() => {
+  // Before anything can be clicked or typed: later, this would answer for an older state.
+  useLayoutEffect(() => {
     if (!read || typeof read.content !== "string") return;
     const same = read.content === base?.content || read.content === text;
     if (!dirty || same) {
@@ -88,15 +91,16 @@ export function Editor({
   reread: () => void;
 }) {
   const leave = useLeave();
-  const line = useImpactLine();
   const acting = useActing(reread);
   const [attempt, setAttempt] = useState<string | null>(null);
   const [done, setDone] = useState<Done | null>(null);
+  // Only a form knows what is missing; a text is always complete.
+  const [problem, setProblem] = useState("");
   const { base, text, dirty, theirs } = draft;
   const { kind, id, title } = entry;
   useDraft(dirty, `「${title}」`);
   const impact = useImpact(
-    dirty && base && !theirs && !gone
+    dirty && base && !theirs && !gone && !problem
       ? { action: "write", kind, id, content: text, expected: base.version }
       : null,
     when,
@@ -127,9 +131,15 @@ export function Editor({
       preview,
     });
   }
-  function edit(next: string) {
+  function edit(next: string, wrong = "") {
     setDone(null);
-    if (!acting.busy) draft.edit(next);
+    if (acting.busy) return;
+    setProblem(wrong);
+    draft.edit(next);
+  }
+  function reset() {
+    setProblem("");
+    draft.reset();
   }
 
   return (
@@ -141,29 +151,43 @@ export function Editor({
         void save();
       }}
     >
-      <MarkdownEditor
-        label={`「${title}」的正文`}
-        value={body}
-        disabled={acting.busy}
-        onChange={(value) => edit(join(text, meta, value))}
-      />
-      <Fold title="标题和说明">
-        <label className="library-field">
-          <span className="muted">
-            {kind === "skill"
-              ? "agent 靠 description 决定什么时候用这个技能。name 要和编号一样。"
-              : "每行一项，例如 title: 护栏。description 说明什么时候该读它。"}
-          </span>
-          <textarea
-            aria-label="标题和说明"
-            rows={Math.min(10, meta.split("\n").length + 1)}
-            value={meta}
+      {kind === "mcp" ? (
+        base && (
+          <ConnectionForm
+            entry={base}
+            text={text}
             disabled={acting.busy}
-            spellCheck={false}
-            onChange={(event) => edit(join(text, event.target.value, body))}
+            error={impact.error}
+            onChange={edit}
           />
-        </label>
-      </Fold>
+        )
+      ) : (
+        <>
+          <MarkdownEditor
+            label={`「${title}」的正文`}
+            value={body}
+            disabled={acting.busy}
+            onChange={(value) => edit(join(text, meta, value))}
+          />
+          <Fold title="标题和说明">
+            <label className="library-field">
+              <span className="muted">
+                {kind === "skill"
+                  ? "agent 靠 description 决定什么时候用这个技能。name 要和编号一样。"
+                  : "每行一项，例如 title: 护栏。description 说明什么时候该读它。"}
+              </span>
+              <textarea
+                aria-label="标题和说明"
+                rows={Math.min(10, meta.split("\n").length + 1)}
+                value={meta}
+                disabled={acting.busy}
+                spellCheck={false}
+                onChange={(event) => edit(join(text, event.target.value, body))}
+              />
+            </label>
+          </Fold>
+        </>
+      )}
 
       {gone && dirty && (
         <div className="notice error" role="alert">
@@ -178,7 +202,7 @@ export function Editor({
           mine={text}
           theirs={theirs.content ?? ""}
           onMine={draft.keepMine}
-          onTheirs={draft.reset}
+          onTheirs={reset}
         />
       )}
       {settled ? (
@@ -196,7 +220,7 @@ export function Editor({
         <Unfinished acting={acting} />
       )}
       {done && !dirty && <Receipt done={done} onClose={() => setDone(null)} />}
-      {dirty && !theirs && !gone && (
+      {dirty && !theirs && !gone && !problem && (
         <section className="library-live" aria-label="保存后的影响">
           <h3>
             保存后的影响
@@ -216,16 +240,18 @@ export function Editor({
                 ? "不能保存：这一条已经不在库里了"
                 : theirs
                   ? "先在上面选好留哪一份"
-                  : impact.error
-                    ? "影响算不出来，现在不能保存"
-                    : !impact.fresh
-                      ? "还没保存 · 正在算影响，算好就能保存"
-                      : `还没保存 · ${line(impact.data!)}`}
+                  : problem || refused(impact.error)
+                    ? "还没填好，现在不能保存"
+                    : impact.error
+                      ? "影响算不出来，现在不能保存"
+                      : !impact.fresh
+                        ? "还没保存 · 正在算影响，算好就能保存"
+                        : `还没保存 · ${impactLine(impact.data!)}`}
           </span>
           <button
             type="button"
             disabled={acting.busy}
-            onClick={() => void leave().then((go) => go && draft.reset())}
+            onClick={() => void leave().then((go) => go && reset())}
           >
             放弃修改
           </button>

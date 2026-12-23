@@ -15,7 +15,15 @@ export interface SyncStatus {
   summary: { offline: number; entries: string[]; at: number } | null;
   paused: string | null;
   failure: { count: number } | null;
+  remote_configured?: boolean;
+  /** What is applied without asking, until the person has acknowledged it once. */
+  disclosure?: string[] | null;
 }
+/** Why no sync writes a landing, by the reason a preview gives: the person starts it. */
+export const BY_HAND: Record<string, string> = {
+  given_back: "你退回了它的接管，重新应用或重新接管以后才写",
+  not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
+};
 export type RegionStatus =
   | "clean"
   | "update"
@@ -25,6 +33,8 @@ export type RegionStatus =
   | "deleted"
   /** Gone from the library and still on this machine, until written or decided. */
   | "remove"
+  /** Gone from the library too, but its folder has files that are not Continuo's to remove. */
+  | "kept"
   | "pending_review"
   | "blocked";
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
@@ -38,9 +48,15 @@ export interface LocalStatus {
       actions: ("reclaim" | "restore" | "unmanage")[];
       other_targets: string[];
     }[];
+    /** Its takeover was given back: only the person writes there until they apply it. */
+    given_back?: { batch_id: string; at: number };
+    /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
+    not_started?: boolean;
   }[];
   unavailable: { target: string; error: { code: string; message: string } }[];
   held_back?: { items: string[] };
+  /** Files with encrypted content that other accounts can read; the next write tightens them. */
+  readable_by_others?: { paths: string[] };
   /** Only on a machine where a takeover was made or tried. */
   takeover?: TakeoverStatus;
 }
@@ -64,6 +80,8 @@ export interface TakeoverStatus {
     created_at: number;
     backup_path: string;
   } | null;
+  /** Landings of batches that were given back and not written since. */
+  given_back?: { target: string; batch_id: string; at: number }[];
   /** 退回未完成: retry with `local.takeover_revert` for the same batch. */
   revert_incomplete: {
     batch_id: string;
@@ -132,7 +150,16 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
       ? { tone: "done", text: "原生文件已写" }
       : { tone: "todo", text: "库里有更新还没写入" };
   }
-  const regions = local.targets.flatMap((t) => t.regions.map((r) => r.status));
+  // What only the person writes, given back or never applied, is not waiting for anything.
+  const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
+  if (local.targets.length && !targets.length)
+    return {
+      tone: "unknown",
+      text: local.targets.some((t) => t.given_back)
+        ? "你退回了接管，先不自动写"
+        : "还没有写进 agent，应用或接管以后才会自动更新",
+    };
+  const regions = targets.flatMap((t) => t.regions.map((r) => r.status));
   const count = (...wanted: RegionStatus[]) =>
     regions.filter((status) => wanted.includes(status)).length;
   const trouble =
@@ -145,6 +172,7 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     "update",
     "pending_review",
     "remove",
+    "kept",
   );
   if (known < regions.length)
     return {
@@ -164,8 +192,8 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
         .filter(Boolean)
         .join("、")}还没写入`,
     };
-  const never = local.targets.filter((t) => !t.regions.length).length;
-  if (never === local.targets.length)
+  const never = targets.filter((t) => !t.regions.length).length;
+  if (never === targets.length)
     return { tone: "unknown", text: "还没有写入过" };
   if (never) return { tone: "todo", text: `还有 ${never} 个落点没写入` };
   return { tone: "done", text: "原生文件已写" };

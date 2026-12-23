@@ -25,8 +25,8 @@ pub mod status;
 use crate::{
     v2::{
         contract::{
-            digest_json, Code, Effects, FileChange, Instance, LocalPaths, NodeState, ResolvedMcp,
-            ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+            digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
+            NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
         },
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
@@ -190,6 +190,13 @@ pub fn identity(instance: &Instance, target: &ResolvedTarget) -> Result<String> 
     ))
 }
 
+/// The same root of the same agent, whatever the layout calls it.
+pub fn same_place(a: &Instance, b: &Instance) -> bool {
+    a.agent == b.agent
+        && a.native_profile == b.native_profile
+        && physical_path(&a.home) == physical_path(&b.home)
+}
+
 /// Live state of one entry on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -242,7 +249,12 @@ impl Landing {
         ) != (&now.agent, &now.home, &now.native_profile)
     }
 
-    /// This landing without its entries: where it is, for [`Record::left`].
+    /// The same landing at the same directory.
+    pub fn same_place(&self, other: &Landing) -> bool {
+        self.target.id == other.target.id && !self.moved_to(&other.instance)
+    }
+
+    /// This landing without its entries: where it is, for [`Record::left`] and [`Ledger::left`].
     pub fn place(&self) -> Landing {
         let mut target = self.target.clone();
         target.always.clear();
@@ -363,6 +375,11 @@ pub struct Ledger {
     pub checkout: Option<String>,
     #[serde(default)]
     pub landings: BTreeMap<String, Landing>,
+    /// Landings the person applied or took over on this machine, and where: only these are
+    /// written by a round. An import records a landing above before anyone does, so this is its
+    /// own record. `None` in a ledger from before it was kept ([`Self::starts`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<BTreeMap<String, Instance>>,
     /// Hashes only. Maps an approved symbolic MCP operation to its exact
     /// materialized fragment. This is evidence of installation, never authority
     /// to release a value. C3 still requires a fresh destination grant.
@@ -374,6 +391,10 @@ pub struct Ledger {
     pub pins: Vec<Pin>,
     #[serde(default)]
     pub records: Vec<Record>,
+    /// Places a landing left while something of it stayed there, oldest first and without
+    /// entries (`drift::left`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Landing>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).
@@ -444,6 +465,36 @@ impl Ledger {
             after: Some(self.node()?),
             fragments: Vec::new(),
         })
+    }
+
+    /// See `started`. An older ledger tells them by their approved entries: only an apply, a
+    /// takeover or a round put any there.
+    pub fn starts(&self) -> BTreeMap<String, Instance> {
+        self.started.clone().unwrap_or_else(|| {
+            let written = self
+                .landings
+                .iter()
+                .filter(|(_, l)| !items(&l.target).is_empty());
+            written
+                .map(|(id, l)| (id.clone(), l.instance.clone()))
+                .collect()
+        })
+    }
+
+    /// Whether the person has the landing `target` at `instance` written on this machine. The
+    /// same place under another name in the layout counts.
+    pub fn started(&self, target: &str, instance: &Instance) -> bool {
+        self.starts()
+            .iter()
+            .any(|(id, at)| id == target || same_place(at, instance))
+    }
+
+    /// The person applied or took over the landing `target`. Part of the ledger write that goes
+    /// with it, so it holds exactly when that succeeded.
+    pub fn start(&mut self, target: &str, instance: &Instance) {
+        let mut starts = self.starts();
+        starts.insert(target.to_owned(), instance.clone());
+        self.started = Some(starts);
     }
 
     pub fn held(&self, key: &EntryKey) -> Option<&Held> {

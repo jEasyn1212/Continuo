@@ -28,6 +28,16 @@
   font-size: 12px;
 }
 
+.machine-left {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.machine-left + .machine-left {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
 .machine-choices {
   display: grid;
   gap: 8px;

@@ -38,10 +38,11 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 type Params = Record<string, unknown>;
 type Answer = { ok: boolean; data?: unknown; error?: unknown };
 const ok = (data: unknown): Answer => ({ ok: true, data });
-const no = (code: string, details: object = {}): Answer => ({
-  ok: false,
-  error: { code, message: "words of the service", details },
-});
+const no = (
+  code: string,
+  details: object = {},
+  message = "words of the service",
+): Answer => ({ ok: false, error: { code, message, details } });
 const needs = (method: string) => () =>
   no("needs_local_confirmation", {
     method,
@@ -91,6 +92,7 @@ let texts: Record<string, string | null>;
 let reaches: object[];
 let plans: number;
 let blocked: string[];
+let unresolved: object[];
 let answers: Record<string, (params: Params) => Answer>;
 let confirmed: (method: string, params: Params) => Answer;
 let sent: { command: string; method: string; params: Params }[];
@@ -113,6 +115,7 @@ beforeEach(() => {
   blocked = [];
   openPage.mockReset();
   reaches = [landing("one")];
+  unresolved = [];
   rows = [
     row("set", "common", { title: "共用", common: true, layouts: ["main"] }),
     row("note", "rules", {
@@ -121,6 +124,7 @@ beforeEach(() => {
       layouts: ["main"],
     }),
     row("note", "spare", { title: "备用" }),
+    row("layout", "main", { title: "书桌" }),
   ];
   texts = {
     rules: "---\ntitle: 规矩\n---\nold\n",
@@ -129,7 +133,16 @@ beforeEach(() => {
   answers = {
     "local.scan": () => ok({ instances: [] }),
     "layout.list": () =>
-      ok({ layouts: [{ id: "main", selected: true, targets: [], needs: [] }] }),
+      ok({
+        layouts: [
+          {
+            id: "main",
+            selected: true,
+            targets: [{ id: "one", agent: "desk", status: { state: "ready" } }],
+            needs: [],
+          },
+        ],
+      }),
     "library.list": () => ok({ head: "h1", entries: rows }),
     "library.read": ({ kind, id }) => {
       const found = rows.find((r) => r.kind === kind && r.id === id);
@@ -154,6 +167,7 @@ beforeEach(() => {
         sets: [],
         layouts: [],
         targets: reaches,
+        unresolved,
       }),
     "compose.preview": () =>
       ok({
@@ -470,35 +484,390 @@ test("Deleting and renaming go through the confirmation and show what is left", 
   });
 });
 
-test("Encryption warns about history, is refused while in use, and hides the text afterwards", async () => {
+const PRESS = `# the printer
+description = "打印队列"
+transport = "http"
+url = "https://press.invalid/mcp"
+
+[headers]
+Authorization = "Bearer \${secret:press-token}"
+
+[x.codex]
+startup_timeout_sec = 30
+`;
+function connection() {
+  rows.push(row("mcp", "press", { title: "press" }));
+  const read = answers["library.read"];
+  answers["library.read"] = (params) =>
+    params.id === "press"
+      ? ok({
+          ...rows.find((r) => r.id === "press"),
+          path: "mcp/press.toml",
+          content: PRESS,
+          fields: {
+            description: "打印队列",
+            transport: "http",
+            url: "https://press.invalid/mcp",
+            headers: { Authorization: "Bearer ${secret:press-token}" },
+            x: { codex: { startup_timeout_sec: 30 } },
+          },
+        })
+      : read(params);
+  secrets = {
+    published: ["press-token", "other"],
+    local_only: [],
+    drafts: ["fresh"],
+  };
+  answers["secret.list"] = () => ok(secrets);
+}
+let secrets: { published: string[]; local_only: string[]; drafts: string[] };
+const fill = (label: string, value: string) =>
+  act(async () =>
+    fireEvent.change(await screen.findByLabelText(label), {
+      target: { value },
+    }),
+  );
+
+test("Another address with the same secret says where the secret goes, then saves the whole file", async () => {
+  connection();
+  answers["library.write"] = needs("library.write");
+  confirmed = () =>
+    written({
+      apply: {
+        applied: [],
+        held: [{ key: { target: "one", slot: "mcp", id: "press" } }],
+      },
+    });
+  await open();
+  await click(/^press/);
+  // Only names, never a value; what one agent alone has stays as it is.
+  expect(
+    (
+      (await screen.findByLabelText(
+        "Authorization用哪个密钥",
+      )) as HTMLSelectElement
+    ).value,
+  ).toBe("press-token");
+  expect(text()).toContain("注释会去掉");
+  expect(calls("library.preview")).toHaveLength(0);
+  await fill("地址", "https://new.invalid/mcp");
+  await screen.findByText("地址换了，密钥没换：密钥会交给新的地址");
+  expect(text()).toContain("press-token 会交给 https://new.invalid/mcp");
+  await act(async () => fireEvent.click(await screen.findByLabelText(/Desk$/)));
+  await waitFor(() =>
+    expect(
+      (screen.getByRole("button", { name: "保存" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false),
+  );
+  await click("保存");
+  await click("去确认");
+  await screen.findByText("「press」改好了");
+  expect(calls("library.write", "api_confirm")[0].params).toMatchObject({
+    kind: "mcp",
+    id: "press",
+    expected: "press-1",
+    content: PRESS.replace("# the printer\n", "")
+      .replace("press.invalid", "new.invalid")
+      .replace("[x.codex]", '[targets]\nexclude = ["desk"]\n\n[x.codex]'),
+  });
+});
+
+test("A connection that is not complete cannot be saved, and typing back changes nothing", async () => {
+  connection();
+  await open();
+  await click(/^press/);
+  await fill("地址", "press.invalid");
+  await screen.findByText("地址写得不对，要以 https:// 或 http:// 开头。");
+  expect(text()).toContain("还没填好，现在不能保存");
+  expect(calls("library.preview")).toHaveLength(0);
+  await fill("地址", "https://press.invalid/mcp");
+  expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+});
+
+test("What the service refuses is marked on its field, in an open connection and in a new one", async () => {
+  connection();
+  const refuse = (field: string, why: string) => () =>
+    no(
+      "invalid_format_v1",
+      { path: "mcp/press.toml", field },
+      `mcp/press.toml: ${field}：${why}`,
+    );
+  answers["library.preview"] = refuse("url", "要写完整的地址");
+  await open();
+  await click(/^press/);
+  const marked = () =>
+    [...document.querySelectorAll('[aria-invalid="true"]')].map((e) =>
+      e.getAttribute("aria-label"),
+    );
+  await fill("地址", "https://new.invalid/mcp");
+  const said = await screen.findByText("要写完整的地址", {
+    selector: ".library-why",
+  });
+  const address = screen.getByLabelText("地址") as HTMLInputElement;
+  expect(address.getAttribute("aria-describedby")).toBe(said.id);
+  expect(address.value).toBe("https://new.invalid/mcp");
+  expect(text()).toContain("有一处填得不对，还不能保存");
+  answers["library.preview"] = refuse("headers.Authorization", "名字不能重复");
+  await fill("地址", "https://newer.invalid/mcp");
+  await screen.findByText("名字不能重复", { selector: ".library-why" });
+  expect(marked()).toEqual(["第 1 个请求头的名字", "Authorization用哪个密钥"]);
+  expect(text()).toContain("还没填好，现在不能保存");
+  await click("放弃修改");
+  await click("放弃修改", await screen.findByRole("alertdialog"));
+
+  answers["library.preview"] = refuse("args", "不能引用密钥");
+  await click("新建");
+  await fill("种类", "mcp");
+  await fill("编号（英文，用作文件名）", "shop");
+  await act(async () =>
+    fireEvent.click(screen.getByLabelText("在这台电脑上启动程序")),
+  );
+  await fill("启动命令（只写程序本身）", "npx");
+  await screen.findByText("不能引用密钥", { selector: ".library-why" });
+  expect(
+    (screen.getByRole("button", { name: "存进知识库" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+});
+
+test("A new secret is named here, typed elsewhere, and usable once published", async () => {
+  connection();
+  answers["secret.set"] = () => {
+    secrets.drafts.push("added");
+    return ok({});
+  };
+  answers["secret.publish"] = () => {
+    secrets.published.push(...secrets.drafts.splice(0));
+    return ok({});
+  };
+  await open();
+  await click(/^press/);
+  const select = (await screen.findByLabelText(
+    "Authorization用哪个密钥",
+  )) as HTMLSelectElement;
+  await fill("新密钥的名字", "press-token");
+  expect(text()).toContain("已经有这个名字了");
+  await fill("新密钥的名字", "added");
+  await click("填写新密钥");
+  await screen.findByText(/fresh、added 填好了，但还没发布/);
+  expect(calls("secret.set")[0].params).toEqual({ id: "added" });
+  const option = (id: string) =>
+    [...select.options].find((o) => o.value === id)!;
+  expect(option("added").disabled).toBe(true);
+  await click("发布");
+  await waitFor(() => expect(option("added").disabled).toBe(false));
+});
+
+test("A new connection says that one more step puts it to use", async () => {
+  connection();
+  answers["library.write"] = () => written();
+  await open();
+  await click("新建");
+  await fill("种类", "mcp");
+  await fill("编号（英文，用作文件名）", "shop");
+  await fill("地址", "https://shop.invalid/mcp");
+  expect(text()).toContain("各确认一次");
+  await waitFor(() =>
+    expect(
+      (screen.getByRole("button", { name: "存进知识库" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false),
+  );
+  rows.push(row("mcp", "shop"));
+  await click("存进知识库");
+  await screen.findByText(/还差一步：在下面「用在哪」里放进组合/);
+  expect(calls("library.write")[0].params).toMatchObject({
+    kind: "mcp",
+    id: "shop",
+    content: 'transport = "http"\nurl = "https://shop.invalid/mcp"\n',
+  });
+});
+
+/** What `library.preview` says of an encryption: no plan, and no text. */
+const sealing =
+  (more: object = {}) =>
+  ({ action }: Params) =>
+    action === "encrypt"
+      ? ok({
+          plan: null,
+          version: "rules-1",
+          next_version: null,
+          unchanged: false,
+          assurance: "owner",
+          effects: [],
+          changes: [],
+          sets: [],
+          layouts: [],
+          targets: [],
+          unresolved: [],
+          notice: "历史里的明文仍然看得到",
+          readers: ["one"],
+          ...more,
+        })
+      : no("invalid_params");
+
+test("Encryption names who reads it and warns about history, then hides the text", async () => {
+  answers["library.preview"] = sealing();
   answers["library.encrypt"] = needs("library.encrypt");
   confirmed = () => {
     rows = rows.map((r) =>
-      r.id === "spare" ? { ...r, encrypted: true, title: "spare" } : r,
+      r.id === "rules" ? { ...r, encrypted: true, title: "rules" } : r,
     );
-    texts.spare = null;
+    texts.rules = null;
     return ok({ commit: "c" });
   };
   await open();
   await click("加密", await manage());
-  expect((await manage()).textContent).toContain("还在组合「共用」里");
-  expect(
-    within(await manage()).queryByRole("button", { name: /然后加密/ }),
-  ).toBeNull();
-
-  await click("备用");
-  await click("加密", await manage());
-  expect((await manage()).textContent).toContain("明文留在 Git 历史里");
-  await click("看确认内容，然后加密", await manage());
+  const readers = await screen.findByRole("list", { name: "在用它的落点" });
+  expect(readers.textContent).toContain("one");
+  const form = await manage();
+  expect(form.textContent).toContain("加密以后照样能读到");
+  expect(form.textContent).toContain("用布局「书桌」的其他电脑");
+  expect(form.textContent).toContain("历史里的明文仍然看得到");
+  expect(form.textContent).toContain("写给 agent 的内容不变");
+  expect(calls("library.preview").at(-1)!.params).toEqual({
+    action: "encrypt",
+    kind: "note",
+    id: "rules",
+    expected: "rules-1",
+  });
+  await click("看确认内容，然后加密", form);
   await act(async () =>
     fireEvent.click(
       within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
     ),
   );
-  await toast("「备用」已经加密，并推送到私有仓");
+  await toast("「规矩」已经加密，并推送到私有仓");
+  expect(calls("library.encrypt", "api_confirm")[0].params).toEqual({
+    kind: "note",
+    id: "rules",
+  });
   await screen.findByText(/整份加密了/);
   expect(document.querySelector("textarea")).toBeNull();
+  // Neither works on an encrypted entry, so neither is offered.
+  for (const name of ["改编号", "删除", "加密"])
+    expect(within(await manage()).queryByRole("button", { name })).toBeNull();
+  await click("去同步");
+  expect(openPage).toHaveBeenCalledWith("sync");
 });
+
+test.each([
+  ["git_failed", { publication: "unknown" }, "还不能确定有没有推上去"],
+  ["cancelled", { publication: "unknown" }, "已取消；还不能确定有没有推上去"],
+  ["connection_lost", {}, "结果未知"],
+  // It is encrypted there; only the rest of it here is not known.
+  ["external_change", { published: true }, "结果未知"],
+])(
+  "An encryption nobody knows the end of (%s) is not called undone",
+  async (code, details, says) => {
+    answers["library.preview"] = sealing();
+    answers["library.encrypt"] = () => no(code, details);
+    await open();
+    await click("加密", await manage());
+    await click("看确认内容，然后加密", await manage());
+    await screen.findByText(new RegExp(says));
+    expect(text()).not.toMatch(/没有提交改动|已经加密|没有覆盖它/);
+    expect(calls("library.encrypt")).toHaveLength(1);
+  },
+);
+
+test("Files others may read are made private with the encryption, and one that was not says why", async () => {
+  const at = (name: string) => `/Users/paper/.${name}/RULES.md`;
+  answers["library.preview"] = sealing({
+    tightens: ["one", "two", "six"].map((n) => ({ path: at(n), from: "0644" })),
+  });
+  answers["library.encrypt"] = () =>
+    ok({
+      tightened: [at("one")],
+      not_tightened: [
+        { path: at("two"), reason: "edited" },
+        { path: at("six"), reason: "something_new" },
+      ],
+    });
+  await open();
+  await click("加密", await manage());
+  const list = (name: string) => screen.findByRole("list", { name });
+  expect((await list("会改成只有你能读的文件")).textContent).toContain(
+    "~/.two/RULES.md",
+  );
+  // Nothing is left to do by hand any more.
+  expect((await manage()).textContent).not.toContain("里写入一次");
+  await click("看确认内容，然后加密", await manage());
+  expect((await list("已经改成只有你能读的文件")).textContent).toBe(
+    "~/.one/RULES.md",
+  );
+  const open_ = (await list("别的账户还能读的文件")).textContent;
+  expect(open_).toContain("~/.two/RULES.md 确认以后被改过，没有动它");
+  expect(open_).toContain("~/.six/RULES.md 没有成功");
+});
+
+test("Encryption says which files are replaced, and that this waits for a decision", async () => {
+  answers["library.preview"] = sealing({
+    targets: [
+      landing("one", {
+        class: "confirm",
+        reasons: [{ reason: "effect", kind: "layout_change" }],
+        files: [{ path: "~/.one/skills/fold", change: "modify" }],
+      }),
+    ],
+  });
+  answers["library.encrypt"] = () => ok({ commit: "c" });
+  await open();
+  await click("加密", await manage());
+  const files = await screen.findByRole("list", { name: "要换的文件" });
+  expect(files.textContent).toContain("~/.one/skills/fold");
+  expect((await manage()).textContent).toContain("先等你在同步页确认");
+  expect((await manage()).textContent).not.toContain("内容不变");
+  await click("看确认内容，然后加密", await manage());
+  await screen.findByText(/同步以后有 1 个落点的文件要换/);
+});
+
+test("Encryption of a text no landing reads says so, and one that cannot be told says that", async () => {
+  answers["library.preview"] = sealing({ readers: [] });
+  await open();
+  await click("加密", await manage());
+  await screen.findByText(/没有落点在用它/);
+  cleanup();
+  answers["library.preview"] = sealing({
+    readers: [],
+    unresolved: [{ target: "two", title: null, code: "blocked", message: "" }],
+  });
+  await open();
+  await click("加密", await manage());
+  await screen.findByRole("list", { name: "暂时算不出影响的落点" });
+  expect(text()).not.toContain("没有落点在用它");
+});
+
+test("Encryption waits for its preview, and one that failed can be asked for again", async () => {
+  answers["library.preview"] = () => no("probe_failed");
+  await open();
+  await click("加密", await manage());
+  await screen.findByText(/没有回答自己的版本/);
+  const button = () =>
+    screen.getByRole("button", { name: /然后加密/ }) as HTMLButtonElement;
+  expect(button().disabled).toBe(true);
+  answers["library.preview"] = sealing();
+  await click("重试", await manage());
+  await waitFor(() => expect(button().disabled).toBe(false));
+});
+
+test.each([
+  ["no_recipients", /还不在设备名单里/],
+  ["not_recipient", /还不在设备名单里/],
+  ["recipient_confirmation", /设备名单还没在这台电脑上核对过/],
+])(
+  "A machine that cannot encrypt yet (%s) is led to the sync page",
+  async (reason, words) => {
+    answers["library.preview"] = () => no("blocked", { reason });
+    await open();
+    await click("加密", await manage());
+    await screen.findByText(words);
+    expect(screen.queryByRole("button", { name: /然后加密/ })).toBeNull();
+    await click("去同步页", await manage());
+    expect(openPage).toHaveBeenCalledWith("sync");
+  },
+);
 
 test("Encryption that is not provided has no button", async () => {
   await open(["library.encrypt"]);
@@ -515,10 +884,46 @@ test("Landings that cannot be worked out are never counted as unaffected", async
   reaches = [];
   await open();
   await screen.findByText(/有 2 个落点现在算不出内容/);
+  unresolved = [
+    {
+      target: "two",
+      title: "Desk · two",
+      code: "blocked",
+      message: "words",
+      details: { variable: "desk" },
+    },
+    { target: "three", title: null, code: "not_found", message: "words" },
+  ];
   await type("「规矩」的正文", "new\n");
-  await screen.findByText(/没有落点会受影响，另有 2 个落点算不出来/, {
+  await screen.findByText(/有 2 个落点暂时算不出影响/, {
     selector: ".library-bar span",
   });
+  expect(text()).not.toContain("没有落点会受影响");
+  expect(text()).toContain("Desk · two现在写不了：缺变量「desk」");
+  answers["library.write"] = () =>
+    written({ apply: { applied: [], held: [] } });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("有 2 个落点暂时算不出影响");
+});
+
+test("What waits because of this save is told by the service", async () => {
+  await open();
+  await type("「规矩」的正文", "new\n");
+  const key = (id: string) => ({ target: "one", slot: "always", id });
+  answers["library.write"] = () =>
+    written({
+      apply: {
+        held: [
+          { key: key("rules"), new: false },
+          { key: key("moved"), new: true },
+        ],
+      },
+    });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("还没写进 Desk · one");
+  expect(receipt.textContent).toContain("还有 1 项在等你确认，和这次保存无关");
 });
 
 test("One file read by several landings is one place; what waits says why", async () => {
@@ -650,7 +1055,7 @@ const PIN = {
 };
 const NEXT = "b".repeat(40);
 /** A third-party skill on screen, and what looking for a newer version answers. */
-async function skill(more: object = {}) {
+async function skill(more: object = {}, pin: object = PIN) {
   rows = [
     ...rows,
     row("skill", "fold", {
@@ -664,7 +1069,7 @@ async function skill(more: object = {}) {
   answers["library.read"] = (params) => {
     const answer = read(params);
     return params.id === "fold"
-      ? ok({ ...(answer.data as object), pins: [PIN] })
+      ? ok({ ...(answer.data as object), pins: [pin] })
       : answer;
   };
   answers["vendor.preview_update"] = () => {
@@ -717,7 +1122,46 @@ test("A third-party skill says where it comes from, and a newer version is looke
   expect(calls("vendor.update", "api_confirm")[0].params).toEqual({
     id: "fold",
     commit: NEXT,
+    branch: "paper",
     plan: "plan-1",
+  });
+});
+
+test("The recorded branch is looked at without typing it, and leaving it is confirmed alone", async () => {
+  answers["vendor.update"] = needs("vendor.update");
+  confirmed = () => written();
+  const source = await skill({}, { ...PIN, branch: "next" });
+  expect(source.textContent).toContain("跟哪个分支next");
+  const input = within(source).getByLabelText<HTMLInputElement>("看哪个分支");
+  expect(input.value).toBe("next");
+  const newer = answers["vendor.preview_update"];
+  answers["vendor.preview_update"] = (params) => {
+    const data = newer(params).data as { source: object };
+    return ok({ ...data, source: { ...data.source, commit: PIN.commit } });
+  };
+  await click("看有没有新版本", source);
+  expect(calls("vendor.preview_update")[0].params).toEqual({ id: "fold" });
+
+  await type("看哪个分支", "");
+  await click("看有没有新版本", source);
+  await within(source).findByText(/原来跟的是「next」分支/);
+  expect(source.textContent).toContain("版本没有变");
+  expect(calls("vendor.preview_update")[1].params).toEqual({
+    id: "fold",
+    branch: "",
+  });
+  await click("以后跟这个分支", source);
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
+  );
+  await toast("「fold」以后跟来源的默认分支");
+  expect(calls("vendor.update", "api_confirm")[0].params).toEqual({
+    id: "fold",
+    commit: PIN.commit,
+    branch: "",
+    plan: "plan-2",
   });
 });
 

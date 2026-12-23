@@ -238,6 +238,37 @@ fn shared_skills_and_connections_stay_with_their_readers() {
     assert_eq!(fs::read_link(&link).unwrap(), target);
 }
 
+/// The last reader of a copied skill goes back, and a file of the person is in its folder: the
+/// skill stays as a whole, and both the preview and the question say so.
+#[test]
+fn a_skill_with_something_of_the_person_in_it_stays_and_is_named() {
+    let (lab, edge) = super::install::folded();
+    super::install::install(&lab, &["codex", "codex/work"].map(|id| (id, "copy")));
+    let first = apply(&lab, "codex");
+    let second = apply(&lab, "codex/work");
+    back(&lab, &first);
+    fs::write(edge.join("mine.txt"), "Scissors in the drawer.\n").unwrap();
+
+    let receipt = json!({ "receipt": second["receipt"] });
+    let preview = lab.ok("local.rollback_preview", receipt.clone());
+    let kept = preview["kept_packages"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{preview:#}");
+    assert_eq!(kept[0]["entry"], "fold");
+    assert_eq!(kept[0]["targets"], json!(["codex/work"]));
+    let files = kept[0]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{preview:#}");
+    assert_eq!(files[0]["reason"], "foreign");
+    let gone = |p: &Value| p["effects"].to_string().contains("skills/fold");
+    assert!(!gone(&preview), "{preview:#}");
+
+    let (rolled, shown) = lab.confirmed("local.rollback", receipt);
+    rolled.unwrap();
+    let told = |line: &String| line.contains("skills/fold 整个留下") && line.contains("mine.txt");
+    assert!(shown[0].summary.iter().any(told), "{:?}", shown[0].summary);
+    assert_eq!(fs::read_to_string(edge.join("SKILL.md")).unwrap(), FOLD);
+    assert!(!text(&lab, AGENTS).contains(HOUSE));
+}
+
 /// A hand edit that `restore` replaced comes back with that receipt, but not under a landing
 /// that took over the library's text since.
 #[test]

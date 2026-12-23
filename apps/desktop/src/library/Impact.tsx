@@ -1,4 +1,3 @@
-import { createContext, useContext } from "react";
 import {
   AgentLogo,
   CHANGES,
@@ -8,8 +7,11 @@ import {
   Fold,
   oneLine,
   PathText,
+  UnresolvedList,
+  useItemName,
   visible,
 } from "../common";
+import { refused } from "./connection";
 import type { Impact } from "./reading";
 import type { Budget, FileChange, Preview, Reached } from "./types";
 import { CLASSES, item, reasonText, USES } from "./words";
@@ -41,16 +43,15 @@ export function spots(preview: Preview): Spot[] {
   return [...found.values()];
 }
 
-/** Landings whose content cannot be worked out now. A preview leaves them out without a word. */
-export const Unknown = createContext(0);
-
 /** The impact in one sentence, for the bar that stays on screen while editing. */
-export function useImpactLine(): (preview: Preview) => string {
-  const unknown = useContext(Unknown);
-  return (preview) =>
-    impactLine(preview) + (unknown ? `，另有 ${unknown} 个落点算不出来` : "");
+export function impactLine(preview: Preview): string {
+  const unknown = preview.unresolved?.length;
+  if (!unknown) return known(preview);
+  return reached(preview).length
+    ? `${known(preview)}，另有 ${unknown} 个落点暂时算不出`
+    : `有 ${unknown} 个落点暂时算不出影响`;
 }
-function impactLine(preview: Preview): string {
+function known(preview: Preview): string {
   const landings = reached(preview).length;
   if (!landings) return "这台电脑上没有落点会受影响";
   const places = new Set(
@@ -149,17 +150,21 @@ function Landing({ row }: { row: Reached }) {
 
 /** Everything a preview says: landings with their budget, native files, library files. */
 export function ImpactView({ preview }: { preview: Preview }) {
+  const itemName = useItemName();
   const rows = reached(preview);
   const files = spots(preview);
-  const line = useImpactLine();
   const also = preview.targets.flatMap((t) =>
-    (t.also ?? []).map((a) => ({ ...item(a.item), landing: landingName(t) })),
+    (t.also ?? []).map((a) => ({
+      name: itemName(a.item).name,
+      landing: landingName(t),
+    })),
   );
   return (
     <div className="library-impact">
       <p>
-        <strong>{line(preview)}</strong>
+        <strong>{impactLine(preview)}</strong>
       </p>
+      <UnresolvedList items={preview.unresolved} />
       {preview.assurance && (
         <p className="warn-text">
           {preview.assurance === "owner"
@@ -206,7 +211,7 @@ export function ImpactView({ preview }: { preview: Preview }) {
           <ul className="bullets">
             {also.map((a, index) => (
               <li key={index}>
-                {a.landing}：{a.id}
+                {a.landing}：{a.name}
               </li>
             ))}
           </ul>
@@ -216,8 +221,36 @@ export function ImpactView({ preview }: { preview: Preview }) {
   );
 }
 
+/** What an encryption changes on this machine once it is synced, after a decision of its own. */
+export function SealedFiles({ preview }: { preview: Preview }) {
+  return (
+    <section>
+      <p>这些落点的文件要换成只有你的账户能读的副本：</p>
+      <ul className="rows" aria-label="文件要换的落点">
+        {reached(preview).map((row) => (
+          <Landing key={row.target} row={row} />
+        ))}
+      </ul>
+      <ul className="files" aria-label="要换的文件">
+        {spots(preview).map((file, index) => (
+          <File key={index} file={file} />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** The panel's body while the answer follows what is typed. */
 export function LiveImpact({ impact }: { impact: Impact }) {
+  const no = refused(impact.error);
+  if (no)
+    return (
+      <div className="notice error" role="alert">
+        <strong>有一处填得不对，还不能保存</strong>
+        <p>{oneLine(no.why)}</p>
+        <p className="muted">改好以后会自动重新算影响。</p>
+      </div>
+    );
   if (impact.error)
     return <ErrorNotice error={impact.error} retry={impact.again} />;
   return (

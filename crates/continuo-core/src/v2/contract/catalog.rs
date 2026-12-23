@@ -170,6 +170,10 @@ const WNA: Access = Access {
 fn string() -> Value {
     json!({"type": "string", "minLength": 1})
 }
+/// A branch of a third-party source; empty is its default branch.
+fn branch() -> Value {
+    json!({"type": "string"})
+}
 fn id() -> Value {
     json!({"type": "string", "format": "id"})
 }
@@ -296,6 +300,7 @@ fn batch(commit: bool) -> Value {
             ("manifest", string()),
             ("repo", string()),
             ("license", string()),
+            ("branch", branch()),
         ],
         &["id", "sources"],
     );
@@ -303,6 +308,7 @@ fn batch(commit: bool) -> Value {
         "vendors",
         json!({"type":"array","uniqueItems":true,"items":vendor}),
     ));
+    fields.push(("connect", json!({"type":"boolean"})));
     if commit {
         fields.push(("preview", sha256()));
         schema(&fields, &["sources", "choices", "preview"])
@@ -378,10 +384,10 @@ fn build() -> Vec<Operation> {
             schema(&[("target", string())], &[])),
         op("vendor.preview_update", "M2", RN, Never,
             "Fetch a third-party skill from its recorded source into isolation and show what the stored snapshot would become; stores nothing",
-            schema(&[("id", id()), ("commit", string()), ("branch", string())], &["id"])),
+            schema(&[("id", id()), ("commit", string()), ("branch", branch())], &["id"])),
         op("vendor.update", "M2", WN, Always,
             "Replace the stored snapshot of a third-party skill with the previewed commit; always confirmed on this machine",
-            schema(&[("id", id()), ("commit", string()), ("plan", sha256())], &["id", "commit"])),
+            schema(&[("id", id()), ("commit", string()), ("branch", branch()), ("plan", sha256())], &["id", "commit"])),
         // This machine
         op("local.scan", "A6", RA, Never,
             "Detect agent configuration roots on this machine; reads nothing outside declared paths",

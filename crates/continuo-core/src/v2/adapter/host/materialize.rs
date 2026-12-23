@@ -61,7 +61,7 @@ impl MaterializeView<'_> {
         self.view.list(dir)
     }
 
-    pub(in crate::v2::adapter) fn current(&self, op: &FileOp) -> Result<Option<NodeState>> {
+    pub(in crate::v2) fn current(&self, op: &FileOp) -> Result<Option<NodeState>> {
         let path = op.path();
         let (Some(host), FileOp::StructKey { format, .. }) = (self.native, op) else {
             return transforms::current_node(self.view, path);

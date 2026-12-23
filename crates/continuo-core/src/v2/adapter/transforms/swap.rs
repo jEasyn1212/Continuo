@@ -9,11 +9,19 @@
 use crate::{
     v2::{
         adapter::host::MaterializeView,
-        contract::{plan::dir_mode_changed, Changeset, FileChange, Fragment, NodeState, Ownership},
+        contract::{
+            api::{KeptFile, KeptReason},
+            plan::dir_mode_changed,
+            Changeset, FileChange, Fragment, NodeState, Ownership,
+        },
+        secrets::sealed,
     },
     Result,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Permissions of the directory that replaces a link: only its owner reads the copy.
 const COPY_MODE: u32 = 0o700;
@@ -27,6 +35,23 @@ pub fn owns(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
     })
 }
 
+/// The whole node Continuo recorded at `path`, if it still has one there.
+pub fn whole<'a>(owned: &'a Ownership, path: &Path) -> Option<&'a Fragment> {
+    let recorded = owned.get(path)?;
+    recorded
+        .iter()
+        .find(|f| f.locator.is_none() && f.sha256.is_some())
+}
+
+/// [`owns`], also when another program gave other users permissions on it: that is no edit of
+/// the person's (`sealed`).
+pub fn intact(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
+    owns(owned, path, node)
+        || whole(owned, path)
+            .and_then(|f| f.sha256.as_deref())
+            .is_some_and(|sha| sealed::widened(node, sha))
+}
+
 /// [`owns`], and nobody gave a directory other permissions since. Asked before one goes away:
 /// the permissions a person gave it are theirs, like an edit of a file.
 pub fn untouched(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
@@ -35,6 +60,120 @@ pub fn untouched(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
         && !(owned.get(path).into_iter().flatten())
             .filter(whole)
             .any(|f| dir_mode_changed(Some(node), f.mode))
+}
+
+/// What Finder leaves in every folder somebody opened: a regular file of exactly this name. It
+/// is nobody's work, so it never keeps a folder here, and it goes with the folder.
+pub fn litter(path: &Path, node: &NodeState) -> bool {
+    matches!(node, NodeState::File { .. }) && path.file_name().is_some_and(|n| n == ".DS_Store")
+}
+
+/// `change` takes [`litter`] away with its folder, or puts it back: not worth a line anywhere.
+/// A file of that name somebody renders is no litter.
+pub fn swept(change: &FileChange) -> bool {
+    let node = match (&change.before, &change.after) {
+        (Some(node), None) | (None, Some(node)) => node,
+        _ => return false,
+    };
+    litter(&change.path, node) && change.fragments.iter().all(|f| f.sha256.is_none())
+}
+
+/// The [`litter`] that is all that would stay among `children` of a folder once what `goes`
+/// went; `None` when anything else stays. `read` answers nothing for a node that may not go.
+pub fn only_litter(
+    children: impl IntoIterator<Item = PathBuf>,
+    goes: impl Fn(&Path) -> bool,
+    read: impl Fn(&Path) -> Result<Option<NodeState>>,
+) -> Option<Vec<(PathBuf, NodeState)>> {
+    let mut out = Vec::new();
+    for path in children.into_iter().filter(|path| !goes(path)) {
+        match read(&path) {
+            Ok(Some(node)) if litter(&path, &node) => out.push((path, node)),
+            // Also one that cannot be read: it is somebody's.
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The folders `changes` gives back to what was there before Continuo take [`litter`] along.
+pub fn sweep(
+    changes: &mut Vec<FileChange>,
+    read: impl Fn(&Path) -> Result<Option<NodeState>>,
+) -> Result<()> {
+    let is_dir = |node: &Option<NodeState>| node.as_ref().is_some_and(NodeState::is_dir);
+    let mut found = Vec::new();
+    for folder in changes
+        .iter()
+        .filter(|c| is_dir(&c.before) && !is_dir(&c.after))
+    {
+        let children: Vec<PathBuf> = fs::read_dir(&folder.path)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<_>>()?;
+        let goes = |path: &Path| removes(changes, path);
+        found.extend(only_litter(children, goes, &read).unwrap_or_default());
+    }
+    changes.extend(found.into_iter().map(|(path, node)| FileChange {
+        path,
+        before: Some(node),
+        after: None,
+        fragments: Vec::new(),
+    }));
+    Ok(())
+}
+
+/// One of `changes` takes the node at `path` away.
+pub fn removes(changes: &[FileChange], path: &Path) -> bool {
+    changes
+        .iter()
+        .any(|c| c.path == path && c.before.is_some() && c.after.is_none())
+}
+
+/// `node` goes away with the directory it is in.
+pub fn gone(path: PathBuf, node: NodeState, readers: Vec<String>) -> FileChange {
+    FileChange {
+        path,
+        before: Some(node),
+        after: None,
+        fragments: vec![Fragment {
+            locator: None,
+            sources: Vec::new(),
+            readers,
+            sha256: None,
+            mode: None,
+        }],
+    }
+}
+
+/// What stands below `dir` that is not as Continuo wrote it, except [`litter`]. A folder it did
+/// not write is named without what it holds.
+pub fn strangers(
+    view: &MaterializeView<'_>,
+    dir: &Path,
+    owned: &Ownership,
+) -> Result<Vec<KeptFile>> {
+    let mut out = Vec::new();
+    for name in view.list(dir)? {
+        let path = dir.join(name);
+        // A special file, or one the view refuses to read, is not ours either.
+        match view.node(&path) {
+            Ok(Some(node)) if intact(owned, &path, &node) => {
+                if node.is_dir() {
+                    out.extend(strangers(view, &path, owned)?);
+                }
+            }
+            Ok(None) => {}
+            Ok(Some(node)) if litter(&path, &node) => {}
+            _ => {
+                let reason = match whole(owned, &path) {
+                    Some(_) => KeptReason::Edited,
+                    None => KeptReason::Foreign,
+                };
+                out.push(KeptFile { path, reason });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Complete every swap in `changes` that this machine may make, and return the nodes that stand
@@ -75,7 +214,8 @@ pub fn complete(
     Ok(blocking)
 }
 
-/// Remove everything below `dir`, or name what this machine does not own.
+/// Remove everything below `dir`, or name what this machine does not own. [`litter`] is in
+/// nobody's way.
 fn empty(
     view: &MaterializeView<'_>,
     dir: &Path,
@@ -87,7 +227,7 @@ fn empty(
         let path = dir.join(name);
         // A special file, or one the view refuses to read, is not ours either.
         let node = match view.node(&path) {
-            Ok(Some(node)) if untouched(owned, &path, &node) => node,
+            Ok(Some(node)) if untouched(owned, &path, &node) || litter(&path, &node) => node,
             Ok(None) => continue,
             _ => {
                 blocking.push(path);
@@ -103,18 +243,7 @@ fn empty(
             .flatten()
             .flat_map(|f| f.readers.iter().cloned())
             .collect();
-        removed.push(FileChange {
-            path,
-            before: Some(node),
-            after: None,
-            fragments: vec![Fragment {
-                locator: None,
-                sources: Vec::new(),
-                readers,
-                sha256: None,
-                mode: None,
-            }],
-        });
+        removed.push(gone(path, node, readers));
     }
     Ok(())
 }

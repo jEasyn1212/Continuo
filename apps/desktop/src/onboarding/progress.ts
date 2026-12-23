@@ -45,6 +45,8 @@ export interface Progress {
   written: boolean;
   connections: Dependent[];
   granted: string[];
+  /** What syncing here left to the person. */
+  byHand: string[];
 }
 
 const fresh = (entry: EntryId): Progress => ({
@@ -67,12 +69,13 @@ const fresh = (entry: EntryId): Progress => ({
   written: false,
   connections: [],
   granted: [],
+  byHand: [],
 });
 
 function read(): Progress | null {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    return saved?.entry === "import" || saved?.entry === "restore"
+    return ["import", "import_more", "restore"].includes(saved?.entry)
       ? { ...fresh(saved.entry), ...saved }
       : null;
   } catch {

@@ -34,13 +34,22 @@ jobs:
         working-directory: apps/desktop
       - run: npm run test:ui
         working-directory: apps/desktop
-      # Takeover and giving it back need the device owner: only a build with the test double,
-      # which no release build can contain, may be asked for that here.
+      # What only the device owner may do needs a CLI with the owner test double. Every
+      # `*.real.test.tsx` runs with it, so a new one needs no change here.
       - run: cargo build -p continuo-cli --locked --features continuo-core/test-owner-auth --target-dir target/owner-double
-      - run: npx vitest run src/machine/takeover.real.test.tsx
+      - name: Real tests with the owner test double, none skipped
         working-directory: apps/desktop
         env:
           CONTINUO_TEST_CLI: ${{ github.workspace }}/target/owner-double/debug/continuo
+        run: |
+          test "$("$CONTINUO_TEST_CLI" version | jq -r .data.owner_auth)" = test-double
+          # Tests that need the double have the name that brings them here.
+          misnamed=$(grep -rl ownerDouble src | grep -vE '\.real\.test\.tsx$|/lab\.testing\.ts$' || true)
+          if [ -n "$misnamed" ]; then echo "Rename to *.real.test.tsx: $misnamed"; exit 1; fi
+          npx vitest run .real.test. --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/real.json"
+          jq -e '.numTotalTests > 0 and .numPassedTests == .numTotalTests' "$RUNNER_TEMP/real.json"
+      # The text the job on macOS looks for in what is shipped; here it has to be there.
+      - run: grep -qa CONTINUO_TEST_OWNER_AUTH target/owner-double/debug/continuo
   desktop-native:
     runs-on: macos-latest
     steps:
@@ -56,3 +65,25 @@ jobs:
       - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
       - run: npm run app:build
         working-directory: apps/desktop
+      - run: cargo build --release -p continuo-cli --locked
+      - name: Nothing that is shipped has the owner test double
+        run: |
+          app=apps/desktop/src-tauri/target/release/bundle/macos/Continuo.app
+          cli=target/release/continuo
+          test -d "$app/Contents/MacOS"
+          test "$("$cli" version | jq -r .data.owner_auth)" = macos
+          if grep -ra CONTINUO_TEST_OWNER_AUTH "$app" "$cli"; then echo "The test double is in there"; exit 1; fi
+          # And a release build that asks for it does not compile.
+          if cargo check --release -p continuo-core --locked --features test-owner-auth 2> "$RUNNER_TEMP/refused"; then
+            echo "A release build accepted the test double"; exit 1
+          fi
+          grep -q "can never be part of a release build" "$RUNNER_TEMP/refused"
+      # A quiet round that one of them checked in full is short for the other one, too.
+      - name: The App and the CLI have the same number of rules
+        run: |
+          number() { grep -raoh 'continuo-rules:[0-9a-f]\{64\}' "$1" | sort -u; }
+          app=$(number apps/desktop/src-tauri/target/release/bundle/macos/Continuo.app/Contents/MacOS)
+          cli=$(number target/release/continuo)
+          echo "$app / $cli"
+          test "$(echo "$cli" | wc -l)" -eq 1
+          test -n "$cli" && test "$app" = "$cli"
