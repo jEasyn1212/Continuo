@@ -17,7 +17,7 @@ use super::{
     repo_ops::{downcast, settled_head, text},
     state::{active, check_commit_identity, trusted_staging, Active, RepoState},
     targets::{self, Resolved},
-    Ctx, Prepared, Tx,
+    vendor_ops, Ctx, Prepared, Tx,
 };
 use crate::{
     format_v1::{Layout, Set, SkillMetadata},
@@ -43,6 +43,7 @@ use crate::{
             sealed::{self, Confidential, Opener},
         },
         sync::{item_effects, note_effects},
+        vendor::{self, Import, Want},
         writer::Writer,
     },
     Error, Result,
@@ -170,6 +171,9 @@ impl Index {
         for (set_id, set) in &self.sets {
             let mut used = |how: &str, when: Option<&String>| {
                 let mut row = json!({"id": set_id, "use": how});
+                if let Some(agents) = set.only.agents(kind, id) {
+                    row["only"] = json!(agents);
+                }
                 if let Some(when) = when {
                     row["when"] = json!(when);
                 }
@@ -196,18 +200,20 @@ impl Index {
         out
     }
 
-    fn naming(&self, set: &str) -> Vec<String> {
+    /// Layouts with a target that takes `set`; with `only`, a target of one of those agents.
+    fn naming(&self, set: &str, only: Option<&[String]>) -> Vec<String> {
         self.layouts
             .iter()
             .filter(|(_, l)| {
-                set == self.common
-                    || l.targets.iter().any(|t| {
-                        t.set.as_deref() == Some(set)
+                l.targets.iter().any(|t| {
+                    only.is_none_or(|agents| agents.contains(&t.agent))
+                        && (set == self.common
+                            || t.set.as_deref() == Some(set)
                             || t.native_profiles
                                 .iter()
                                 .flat_map(|p| p.values())
-                                .any(|s| s == set)
-                    })
+                                .any(|s| s == set))
+                })
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -215,24 +221,19 @@ impl Index {
 
     /// Layouts that bring an entry to some target, through a set or a skill that requires it.
     fn layouts(&self, kind: EntryKind, id: &str) -> BTreeSet<String> {
-        let sets: Vec<String> = match kind {
-            EntryKind::Layout => Vec::new(),
-            EntryKind::Set => vec![id.to_owned()],
-            EntryKind::Skill => self
-                .installers(id)
+        let named = |entry: &str| -> BTreeSet<String> {
+            self.sets
                 .iter()
-                .flat_map(|skill| self.set_ids(kind, skill))
-                .collect(),
-            _ => self.set_ids(kind, id),
+                .filter(|(_, set)| set.references(kind, entry))
+                .flat_map(|(set_id, set)| self.naming(set_id, set.only.agents(kind, entry)))
+                .collect()
         };
-        sets.iter().flat_map(|s| self.naming(s)).collect()
-    }
-
-    fn set_ids(&self, kind: EntryKind, id: &str) -> Vec<String> {
-        self.sets(kind, id)
-            .iter()
-            .filter_map(|v| v["id"].as_str().map(str::to_owned))
-            .collect()
+        match kind {
+            EntryKind::Layout => BTreeSet::new(),
+            EntryKind::Set => self.naming(id, None).into_iter().collect(),
+            EntryKind::Skill => self.installers(id).iter().flat_map(|s| named(s)).collect(),
+            _ => named(id),
+        }
     }
 }
 
@@ -425,6 +426,8 @@ enum Action {
     Write,
     Delete,
     Rename,
+    /// A third-party snapshot from its source.
+    Update,
 }
 
 impl Action {
@@ -442,6 +445,7 @@ impl Action {
             Self::Write => "library.write",
             Self::Delete => "library.delete",
             Self::Rename => "library.rename_id",
+            Self::Update => "vendor.update",
         }
     }
 }
@@ -467,6 +471,8 @@ struct Planned {
     sets: Vec<Value>,
     layouts: BTreeSet<String>,
     reached: Vec<Value>,
+    /// Of an update: where the snapshot comes from and which commits it moves between.
+    source: Option<Value>,
 }
 
 /// One landing of this machine, on both sides of an edit.
@@ -559,7 +565,7 @@ fn reached(
             effects.push(
                 EffectKind::LayoutChange,
                 None,
-                format!("target {id} is added, removed or bound differently"),
+                format!("落点 {id} 是新增、移除或换了绑定"),
             );
         }
         let mut moved = BTreeSet::new();
@@ -626,11 +632,15 @@ fn written_effects(
         }
         EntryKind::Skill => {
             let old = before.package(id);
+            let dir = match after.contains(&format!("vendor/{id}/lock.toml")) {
+                true => "vendor",
+                false => "skills",
+            };
             fx::skill_effects(
                 id,
                 (!old.is_empty()).then_some(old.as_slice()),
                 Some(&after.package(id)),
-                &mut |side, path| read(side, &format!("skills/{id}/{path}")),
+                &mut |side, path| read(side, &format!("{dir}/{id}/{path}")),
             )?
         }
         EntryKind::Mcp => fx::mcp_effects(
@@ -666,6 +676,20 @@ fn written_effects(
     })
 }
 
+/// The text of a write. A set can also come as its fields, the ones `library.read` returns, so
+/// that a form never has to write TOML.
+fn written(kind: EntryKind, params: &Value) -> Result<String> {
+    match (text(params, "content"), params.get("fields")) {
+        (Some(content), None) => Ok(content.to_owned()),
+        (None, Some(fields)) if kind == EntryKind::Set => {
+            serde_json::from_value::<Set>(fields.clone())
+                .map_err(|_| Code::InvalidParams.err("fields are not those of a set"))?
+                .draft_toml()
+        }
+        _ => Err(Code::InvalidParams.err("content is required, or fields for a set")),
+    }
+}
+
 /// The layout this machine follows is named in `local.toml`, which no commit rewrites.
 fn refuse_followed_layout(active: &Active, kind: EntryKind, id: &str) -> Result<()> {
     match &active.local {
@@ -680,6 +704,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
     let kind = kind_of(params)?;
     let id = id_of(params, "id")?;
     let expected = text(params, "expected");
+    // Fetched before the library is locked: a slow source holds nothing up.
+    let upstream = match action {
+        Action::Update => Some(upstream(ctx, id, params, impact)?),
+        _ => None,
+    };
     with_main(ctx, true, |main| {
         let exists = main.view.stored().contains_key(&(kind, id.to_owned()));
         let before = match exists {
@@ -693,9 +722,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         };
         let (changes, new_id) = match action {
             Action::Write => {
+                let content = written(kind, params)?;
                 let edit = Edit {
-                    content: text(params, "content")
-                        .ok_or_else(|| Code::InvalidParams.err("content is required"))?,
+                    content: &content,
                     path: text(params, "path"),
                     executable: params["executable"].as_bool(),
                 };
@@ -703,6 +732,17 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     main.view.write(main.head, kind, id, edit, expected)?,
                     Some(id.to_owned()),
                 )
+            }
+            Action::Update => {
+                let (_, sources) = upstream.as_ref().ok_or_else(missing)?;
+                let guard = ctx.env.guard();
+                let import =
+                    vendor::prepare_import(guard, main.view, main.head, id, sources, u64::MAX)?;
+                let Import::Ready { mut plan, .. } = import else {
+                    return Err(Code::TooLarge.err("the new snapshot is too large to be stored"));
+                };
+                plan.message = format!("update: vendor/{id}");
+                (plan, Some(id.to_owned()))
             }
             Action::Delete | Action::Rename => {
                 let current = before.as_deref().ok_or_else(missing)?;
@@ -750,7 +790,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         };
 
         let mut effects = match action {
-            Action::Write => written_effects(kind, id, main.view, &view, &mut read)?,
+            Action::Write | Action::Update => {
+                written_effects(kind, id, main.view, &view, &mut read)?
+            }
             _ => Effects(vec![Effect {
                 kind: EffectKind::Deletion,
                 path: None,
@@ -785,6 +827,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         let mut summary = vec![match (action, &new_id) {
             (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
             (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
+            (Action::Update, _) => format!("把第三方技能「{id}」更新到来源里的新版本"),
             (_, Some(to)) => format!("把{}「{id}」改名为「{to}」", kind.label()),
             (_, None) => format!("从知识库删除{}「{id}」", kind.label()),
         }];
@@ -805,10 +848,39 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 connection(&view, id)?.as_ref(),
             );
         }
+        let source = upstream.as_ref().map(|(pins, next)| {
+            json!({
+                "repo": pins[0].repo,
+                "license": pins[0].license,
+                "from_commit": pins[0].commit,
+                "commit": next[0].commit,
+                "binaries": next
+                    .iter()
+                    .flat_map(|c| c.binary_sha256.keys().map(|p| format!("{}/{p}", c.variant)))
+                    .collect::<Vec<_>>(),
+            })
+        });
+        if let Some((pins, next)) = &upstream {
+            summary.push(format!("来源 {}，许可 {}", pins[0].repo, pins[0].license));
+            details.push(format!(
+                "「{id}」的来源提交从 {} 换成 {}",
+                pins[0].commit, next[0].commit
+            ));
+            for c in next {
+                for (path, sha) in &c.binary_sha256 {
+                    summary.push(format!("带二进制文件 {}/{path}", c.variant));
+                    details.push(format!("{}/{path} 的内容摘要 {sha}", c.variant));
+                }
+            }
+        }
         let index = Index::new(main.view)?;
         let (sets, layouts) = (index.sets(kind, id), index.layouts(kind, id));
-        if action != Action::Write {
-            let named = index.set_ids(kind, id);
+        if matches!(action, Action::Delete | Action::Rename) {
+            let named: Vec<String> = index
+                .sets(kind, id)
+                .iter()
+                .filter_map(|v| v["id"].as_str().map(str::to_owned))
+                .collect();
             if !named.is_empty() {
                 summary.push(format!("这些组合在用它，会一起改：{}", named.join("、")));
             }
@@ -905,8 +977,28 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             sets,
             layouts,
             reached: rows,
+            source,
         })
     })
+}
+
+/// The recorded sources of a stored third-party skill, and the same variants at the wanted
+/// commit in an isolated checkout.
+fn upstream(
+    ctx: &Ctx,
+    id: &str,
+    params: &Value,
+    newest: bool,
+) -> Result<(Vec<vendor::Pin>, Vec<vendor::Checkout>)> {
+    let pins = with_main(ctx, true, |main| vendor::pins(main.view, id))?;
+    let want = match (text(params, "commit"), text(params, "branch")) {
+        (Some(commit), None) => Want::Commit(commit),
+        (None, Some(branch)) if newest => Want::Branch(branch),
+        (None, None) if newest => Want::Latest,
+        _ => return Err(Code::InvalidParams.err("give one commit, or one branch to preview")),
+    };
+    let sources = vendor_ops::upstream(ctx.env, &pins, &want)?;
+    Ok((pins, sources))
 }
 
 /// What a round would do with an edit on this machine, without writing anything (a round
@@ -1226,7 +1318,27 @@ impl Impact<'_> {
 /// (`plan`) that binds the edit to exactly this.
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let action = Action::of(text(params, "action").unwrap_or_default())?;
-    let p = planned(ctx, action, params, true)?;
+    show(params, planned(ctx, action, params, true)?)
+}
+
+/// `preview` of a third-party snapshot moved to another commit of its source. The checkout stays
+/// in isolation until the update is confirmed, so confirming needs no network.
+pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let params = json!({
+        "kind": "skill",
+        "action": "update",
+        "id": params["id"],
+        "commit": params["commit"],
+        "branch": params["branch"],
+    });
+    let mut p = planned(ctx, Action::Update, &params, true)?;
+    let source = p.source.take();
+    let mut out = show(&params, p)?;
+    out["source"] = json!(source);
+    Ok(out)
+}
+
+fn show(params: &Value, p: Planned) -> Result<Value> {
     Ok(json!({
         "action": text(params, "action"),
         "kind": p.kind,
@@ -1277,6 +1389,12 @@ pub(super) fn write_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     prepare(ctx, params, Action::Write)
 }
 
+pub(super) fn update_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let mut params = params.clone();
+    params["kind"] = json!("skill");
+    prepare(ctx, &params, Action::Update)
+}
+
 pub(super) fn delete_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     prepare(ctx, params, Action::Delete)
 }
@@ -1299,6 +1417,10 @@ pub(super) fn commit(
     let staging = trusted_staging(ctx.env, &p.state);
     let commit = staging.commit_confirmed(&tx.lock, &p.changes, &p.state.repo)?;
     let written = commit != p.head;
+    if let Some(repo) = p.source.as_ref().and_then(|s| s["repo"].as_str()) {
+        // Only a cache: what cannot be removed is overwritten by the next preview.
+        let _ = vendor::discard(ctx.env.guard(), ctx.env.paths(), repo);
+    }
     let apply = match written {
         false => Value::Null,
         true => match effective_ops::round(ctx.env, &tx.lock, &commit, None) {

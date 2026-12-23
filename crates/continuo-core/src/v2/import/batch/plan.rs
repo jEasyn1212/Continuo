@@ -1,6 +1,15 @@
 use super::*;
 
-fn add_reference(set: &mut Set, row: &Candidate, id: &str) -> Result<()> {
+fn add_reference(set: &mut Set, row: &Candidate, choice: &Choice) -> Result<()> {
+    let id = choice.id.as_str();
+    if !choice.only.is_empty() {
+        let mut agents = choice.only.clone();
+        agents.sort();
+        set.only
+            .of_mut(row.kind)
+            .ok_or_else(invalid)?
+            .insert(id.into(), agents);
+    }
     let list = match row.kind {
         EntryKind::Mcp => &mut set.mcp,
         EntryKind::Skill => &mut set.skills,
@@ -142,13 +151,21 @@ impl Batch<'_> {
                     }));
                     continue;
                 }
-                row.column = attention("目标已存在，请选择其他 ID，原有内容不会被覆盖");
+                // A third-party skill keeps the name its source knows it by.
+                row.column = if matches!(content, Content::Vendor(_)) {
+                    row.selectable = false;
+                    attention("库里已经有这个技能的另一个版本，请在知识库里更新它")
+                } else {
+                    attention("目标已存在，请选择其他 ID，原有内容不会被覆盖")
+                };
             }
             if let Some(choice) = choices.get(&row.key) {
                 let id = &choice.id;
                 if !row.selectable
                     || !is_id(id)
                     || !is_id(&choice.set)
+                    || !choice.only.iter().all(|agent| is_id(agent))
+                    || choice.only.iter().collect::<BTreeSet<_>>().len() != choice.only.len()
                     || !used.insert((row.kind, id.clone()))
                     || self.occupied(row.kind, id)
                     || (row.kind != EntryKind::Mcp && !choice.secrets.is_empty())
@@ -161,7 +178,7 @@ impl Batch<'_> {
                 if !sets.contains_key(name) {
                     sets.insert(name.clone(), library.set(name)?.unwrap_or_default());
                 }
-                add_reference(sets.get_mut(name).ok_or_else(invalid)?, &row, id)?;
+                add_reference(sets.get_mut(name).ok_or_else(invalid)?, &row, choice)?;
                 // Whoever confirms the batch reads which entry each effect belongs to.
                 let mut own = row.effects.clone();
                 if !choice.secrets.is_empty() || choice.encrypt {
@@ -171,11 +188,17 @@ impl Batch<'_> {
                         "密钥或加密内容按你选的方式保存",
                     );
                 }
-                if name == library.common() && row.column != Column::Common {
+                let undecided = matches!(row.column, Column::Attention { .. });
+                if (undecided && name == library.common())
+                    || row
+                        .suggestion
+                        .as_ref()
+                        .is_some_and(|s| s.widened_by(choice, library.common()))
+                {
                     own.push(
                         EffectKind::VisibilityExpansion,
                         None,
-                        "放进公共组合，所有人格都会读到",
+                        "会有更多 agent 或人格读到它，导入前读不到",
                     );
                 }
                 for effect in &mut own.0 {
@@ -212,6 +235,15 @@ impl Batch<'_> {
                             return Err(invalid());
                         }
                         vendors.push(id.clone());
+                        // An agent with its own variant is told so; the others read `default`.
+                        let own = row.pins.iter().filter(|p| p.variant != "default");
+                        let mut meta = library.skill_metadata(id)?.unwrap_or_default();
+                        let before = meta.variants.len();
+                        meta.variants
+                            .extend(own.map(|p| (p.variant.clone(), p.variant.clone())));
+                        if meta.variants.len() > before {
+                            changes.changes.push(library.put_skill_metadata(id, &meta)?);
+                        }
                         match import {
                             Import::Ready { plan, .. } => {
                                 for file in plan.changes {
@@ -255,6 +287,13 @@ impl Batch<'_> {
         }
         if choices.len() != used.len() {
             return Err(invalid());
+        }
+        if !choices.is_empty() {
+            for name in self.personas {
+                if !sets.contains_key(name) && library.set(name)?.is_none() {
+                    sets.insert(name.clone(), Set::default());
+                }
+            }
         }
         for (name, set) in sets {
             changes.changes.push(library.put_set(&name, &set)?);

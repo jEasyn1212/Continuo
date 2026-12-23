@@ -1111,10 +1111,15 @@ fn three_agents_import_select_apply_and_preview_takeover_through_the_service() {
     assert_eq!(choices.as_object().unwrap().len(), 3, "{found}");
     params["choices"] = choices;
     let preview = a.call("import.batch_preview", params.clone()).unwrap();
-    assert_eq!(
-        preview["layout"],
-        json!({"layout":"default","targets":AGENTS,"selects":true})
-    );
+    let layout = &preview["layout"];
+    assert_eq!(layout["layout"], "default");
+    assert_eq!(layout["targets"], json!(AGENTS));
+    assert_eq!(layout["selects"], true);
+    assert_eq!(layout["conflicts"], json!([]));
+    // Chosen for everyone here, against the suggestion: each one then lands three times.
+    for reach in preview["reach"].as_array().unwrap() {
+        assert_eq!(reach["targets"], json!(AGENTS), "{preview}");
+    }
     assert!(
         preview["changes"]
             .as_array()

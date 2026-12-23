@@ -9,49 +9,84 @@ import {
   useShell,
   type Instance,
 } from "../common";
-import { effectNames, encryptable, KINDS, plural, SKIPS } from "./labels";
+import {
+  agentNames,
+  COMMON,
+  effectNames,
+  encryptable,
+  KINDS,
+  plural,
+  setName,
+  SKIPS,
+  suggestionText,
+  useName,
+} from "./labels";
 import type { Pick, Progress, Update } from "./progress";
+import { isExternal, Vendors, VendorSource } from "./Vendors";
 import { Needs, useFresh } from "./steps";
-import type { BatchPreview, Destination, Item } from "./types";
+import type { BatchPreview, Destination, Item, SourceView } from "./types";
 import { isId } from "./validate";
 
 export const sourceKey = (i: Instance) =>
   `${i.agent}#${i.home}#${i.native_profile ?? ""}`;
-export const sourcesOf = (instances: Instance[], excluded: string[]) =>
-  instances
-    .filter((i) => !excluded.includes(sourceKey(i)))
-    .map((i) => ({
-      agent: i.agent,
-      root: i.home,
-      ...(i.native_profile && { native_profile: i.native_profile }),
-    }));
+/** The configurations to read, in the order the service answers about them. */
+export const included = (instances: Instance[], excluded: string[]) =>
+  instances.filter((i) => !excluded.includes(sourceKey(i)));
+export const sourcesOf = (
+  instances: Instance[],
+  { excluded, personas }: Progress,
+) =>
+  included(instances, excluded).map((i) => ({
+    agent: i.agent,
+    root: i.home,
+    ...(i.native_profile && { native_profile: i.native_profile }),
+    ...(personas[sourceKey(i)] && { persona: personas[sourceKey(i)] }),
+  }));
+
+/** The folders of third-party skills the person opened, for the configurations still read. */
+export function vendorsOf(
+  instances: Instance[],
+  { excluded, vendors }: Progress,
+) {
+  const agents = new Set(included(instances, excluded).map((i) => i.agent));
+  return Object.entries(vendors)
+    .map(([id, grant]) => ({
+      id,
+      ...grant,
+      sources: grant.sources.filter((s) => agents.has(s.agent)),
+    }))
+    .filter((grant) => grant.sources.length > 0);
+}
 
 /** The service's proposal; what it marks for attention waits for the person. */
-export function pickOf(item: Item, saved: Pick | undefined): Pick {
-  if (saved) return { ...saved, on: saved.on && item.selectable };
+export function pickOf(item: Item, saved: Partial<Pick> | undefined): Pick {
   const { column, set } = item.column;
-  return {
-    on: item.selectable && (column === "common" || column === "persona"),
+  const pick = {
+    on: column === "common" || column === "persona",
     id: item.id,
-    set: set ?? "common",
+    set: item.suggestion?.set ?? set ?? COMMON,
+    only: item.suggestion?.only ?? [],
     encrypt: false,
     secrets: Object.fromEntries(
       item.secrets.map((s) => [s.key, "encrypted" as const]),
     ),
+    ...saved,
   };
+  return { ...pick, on: pick.on && item.selectable };
 }
 
 /** What `import.batch_preview` and `import.batch_commit` take, from the ticked items. */
-export function choicesOf(items: Item[], picks: Record<string, Pick>) {
+export function choicesOf(items: Item[], picks: Progress["picks"]) {
   return Object.fromEntries(
     items
       .map((item) => [item, pickOf(item, picks[item.key])] as const)
       .filter(([, pick]) => pick.on)
-      .map(([item, { id, set, encrypt, secrets }]) => [
+      .map(([item, { id, set, only, encrypt, secrets }]) => [
         item.key,
         {
           id,
           set,
+          ...(only?.length && { only }),
           ...(encryptable(item) && encrypt && { encrypt }),
           ...(item.secrets.length > 0 && { secrets }),
         },
@@ -60,7 +95,7 @@ export function choicesOf(items: Item[], picks: Record<string, Pick>) {
 }
 
 /** Why the ticked names cannot be used, by item. */
-export function nameProblems(items: Item[], picks: Record<string, Pick>) {
+export function nameProblems(items: Item[], picks: Progress["picks"]) {
   const seen = new Map<string, string>();
   const problems: Record<string, string> = {};
   for (const item of items) {
@@ -81,13 +116,17 @@ export function nameProblems(items: Item[], picks: Record<string, Pick>) {
 export function FoundAgents({
   progress,
   update,
+  views,
   onReload,
 }: {
   progress: Progress;
   update: Update;
+  /** What the service takes each included configuration for; without it, no such choice. */
+  views?: SourceView[];
   onReload?: () => void;
 }) {
   const { instances, loading, scanError, reload } = useAgents();
+  const read = included(instances, progress.excluded);
   return (
     <section className="ob-block" aria-label="这台电脑上的 agent">
       <div className="ob-head">
@@ -107,6 +146,7 @@ export function FoundAgents({
           {instances.map((instance) => {
             const key = sourceKey(instance);
             const on = !progress.excluded.includes(key);
+            const view = views?.[read.indexOf(instance)];
             return (
               <li key={key}>
                 <label className="ob-check">
@@ -138,6 +178,17 @@ export function FoundAgents({
                     )}
                   </span>
                 </label>
+                {view && (
+                  <Persona
+                    name={instance.native_profile ?? instance.home}
+                    view={view}
+                    onChange={(persona) =>
+                      update((old) => ({
+                        personas: { ...old.personas, [key]: persona },
+                      }))
+                    }
+                  />
+                )}
               </li>
             );
           })}
@@ -151,6 +202,43 @@ export function FoundAgents({
   );
 }
 
+/** What one configuration is used for: what is found in it is suggested for that. */
+function Persona({
+  name,
+  view,
+  onChange,
+}: {
+  name: string;
+  view: SourceView;
+  onChange: (persona: string) => void;
+}) {
+  if (view.shared)
+    return (
+      <small className="ob-more muted">
+        {agentNames([view.agent])} 的所有配置都会读这里，只能放共用的内容。
+      </small>
+    );
+  const set = view.persona ?? COMMON;
+  return (
+    <label className="ob-more ob-use">
+      这份配置平时用来做什么
+      <select
+        value={set}
+        aria-label={`${agentNames([view.agent])} ${name} 的用途`}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        {[...new Set([COMMON, "work", "personal", set])].map((id) => (
+          <option key={id} value={id}>
+            {id === COMMON ? "不分用途" : useName(id)}
+          </option>
+        ))}
+      </select>
+      {view.from === "layout" && <small>照现在的布局</small>}
+      {view.from === "profile" && <small>按配置名猜的，不对就改</small>}
+    </label>
+  );
+}
+
 export function PickItems({
   progress,
   update,
@@ -161,12 +249,18 @@ export function PickItems({
   const { instances } = useAgents();
   const { sync } = useShell();
   const sources = useMemo(
-    () => sourcesOf(instances, progress.excluded),
-    [instances, progress.excluded],
+    () => sourcesOf(instances, progress),
+    [instances, progress.excluded, progress.personas],
+  );
+  const vendors = useMemo(
+    () => vendorsOf(instances, progress),
+    [instances, progress.excluded, progress.vendors],
   );
   const found = useFresh(
-    sources.length && sync ? JSON.stringify([sources, sync.head]) : null,
-    () => call<BatchPreview>("import.batch_preview", { sources }),
+    sources.length && sync
+      ? JSON.stringify([sources, vendors, sync.head])
+      : null,
+    () => call<BatchPreview>("import.batch_preview", { sources, vendors }),
   );
   const items = found.data?.items ?? [];
   const pick = (item: Item) => pickOf(item, progress.picks[item.key]);
@@ -174,23 +268,27 @@ export function PickItems({
     update((old) => ({
       picks: {
         ...old.picks,
-        [item.key]: { ...pickOf(item, old.picks[item.key]), ...patch },
+        [item.key]: { ...old.picks[item.key], ...patch },
       },
     }));
   const problems = nameProblems(items, progress.picks);
+  const agents = [...new Set(instances.map((i) => i.agent))];
   const count = items.filter((item) => pick(item).on).length;
   const groups = (
     [
       ["attention", "要你决定的", "默认没有勾选。看过原因再决定要不要导入。"],
-      ["common", "所有 agent 共用", ""],
-      ["persona", "只给某一种用途", ""],
+      ["common", "建议共用", ""],
+      ["persona", "建议只给某一种用途", ""],
+      ["one", "建议只给原来的 agent", "想让别的 agent 也用，可以改。"],
       ["local", "只留在这台电脑", "这些内容不会进知识库。"],
     ] as const
   )
     .map(([column, title, note]) => ({
       title,
       note,
-      items: items.filter((item) => item.column.column === column),
+      items: items.filter(
+        (item) => groupOf(item) === column && !isExternal(item),
+      ),
     }))
     .filter((group) => group.items.length > 0);
 
@@ -199,6 +297,7 @@ export function PickItems({
       <FoundAgents
         progress={progress}
         update={update}
+        views={found.loading ? undefined : found.data?.sources}
         onReload={found.reload}
       />
 
@@ -232,6 +331,8 @@ export function PickItems({
                       key={item.key}
                       item={item}
                       pick={pick(item)}
+                      agents={agents}
+                      update={update}
                       problem={problems[item.key]}
                       set={(patch) => set(item, patch)}
                     />
@@ -239,6 +340,14 @@ export function PickItems({
                 </ul>
               </section>
             ))}
+            <Vendors
+              items={items}
+              views={found.data.vendors}
+              grants={progress.vendors}
+              busy={found.loading}
+              update={update}
+              reload={found.reload}
+            />
             <Skipped skipped={found.data.skipped} />
           </>
         )
@@ -260,11 +369,8 @@ export function PickItems({
   );
 }
 
-const SETS: Record<string, string> = {
-  common: "所有 agent 共用",
-  work: "只给工作用",
-  personal: "只给个人用",
-};
+const groupOf = ({ column: { column }, suggestion }: Item) =>
+  column === "common" && suggestion?.basis === "one_agent" ? "one" : column;
 const DESTINATIONS: Record<Destination, string> = {
   encrypted: "加密后同步到其他电脑",
   local_only: "只留在这台电脑",
@@ -274,21 +380,42 @@ const DESTINATIONS: Record<Destination, string> = {
 function Row({
   item,
   pick,
+  agents,
   problem,
   set,
+  update,
 }: {
   item: Item;
   pick: Pick;
+  agents: string[];
   problem?: string;
   set: (patch: Partial<Pick>) => void;
+  update: Update;
 }) {
   const effects = effectNames(item.effects);
   // What needs a decision is often the name; do not hide it.
   const [open, setOpen] = useState(item.column.column === "attention");
   const vendor = item.sources.some((s) => s.origin === "vendor");
   const sets = [
-    ...new Set([...Object.keys(SETS), item.column.set ?? "common", pick.set]),
+    ...new Set([
+      COMMON,
+      "work",
+      "personal",
+      item.suggestion?.set ?? COMMON,
+      pick.set,
+    ]),
   ];
+  const only = pick.only ?? [];
+  const why = suggestionText(item);
+  // Every profile of an agent may read the same file; it is one place.
+  const places = item.sources.filter(
+    ({ source: { path, locator } }, index, all) =>
+      all.findIndex(
+        ({ source }) =>
+          source.path === path &&
+          (source.locator ?? null) === (locator ?? null),
+      ) === index,
+  );
   return (
     <li>
       <label className="ob-check">
@@ -302,9 +429,9 @@ function Row({
           <strong>{item.id}</strong>
           <span className="ob-tags">
             <span className="tag">{KINDS[item.kind]}</span>
-            {item.sources.length > 1 && (
+            {places.length > 1 && (item.pins?.length ?? 0) < 2 && (
               <span className="tag done">
-                {item.sources.length} 处内容相同，合成一份
+                {places.length} 处内容相同，合成一份
               </span>
             )}
             {item.secrets.length > 0 && (
@@ -324,13 +451,15 @@ function Row({
         {item.column.reason && (
           <p className="warn-text">{item.column.reason}</p>
         )}
+        <VendorSource item={item} update={update} />
+        {why && <p className="muted">{why}</p>}
         {item.warnings.map((warning, index) => (
           <p key={index} className="warn-text">
             {warning}
           </p>
         ))}
         <ul className="ob-sources" aria-label={`${item.id} 的来源`}>
-          {item.sources.map((s, index) => (
+          {places.map((s, index) => (
             <li key={index}>
               <small>
                 来自 {agentName(s.agent)}
@@ -348,8 +477,13 @@ function Row({
             >
               <summary>
                 改名字、给谁用
-                {(pick.id !== item.id || pick.set !== "common") &&
-                  `（${pick.id}，${SETS[pick.set] ?? pick.set}）`}
+                {`（${[
+                  pick.id !== item.id && pick.id,
+                  setName(pick.set),
+                  only.length ? `只给 ${agentNames(only)}` : "所有 agent",
+                ]
+                  .filter(Boolean)
+                  .join("，")}）`}
               </summary>
               <div className="ob-pair">
                 <label className="ob-field">
@@ -374,17 +508,18 @@ function Row({
                   >
                     {sets.map((id) => (
                       <option key={id} value={id}>
-                        {SETS[id] ?? id}
+                        {setName(id)}
                       </option>
                     ))}
                   </select>
                 </label>
               </div>
-              {pick.set !== "common" && (
-                <p className="muted">
-                  还要在布局里指定哪个 agent 用这一组，它才会装进去。
-                </p>
-              )}
+              <Only
+                item={item}
+                only={only}
+                agents={agents}
+                onChange={(only) => set({ only })}
+              />
             </details>
             {encryptable(item) && (
               <label className="ob-check">
@@ -429,6 +564,53 @@ function Row({
         )}
       </div>
     </li>
+  );
+}
+
+/** Which agents get it. Naming them keeps it from every agent added later. */
+function Only({
+  item,
+  only,
+  agents,
+  onChange,
+}: {
+  item: Item;
+  only: string[];
+  agents: string[];
+  onChange: (only: string[]) => void;
+}) {
+  const own = [...new Set(item.sources.map((s) => s.agent))];
+  return (
+    <fieldset className="ob-choices" aria-label={`${item.id} 给哪些 agent`}>
+      <label className="ob-check">
+        <input
+          type="checkbox"
+          checked={!only.length}
+          onChange={() => onChange(only.length ? [] : own)}
+        />
+        <span>所有 agent，以后新接入的也算</span>
+      </label>
+      {only.length > 0 &&
+        [...new Set([...agents, ...only])].map((agent) => {
+          const on = only.includes(agent);
+          return (
+            <label key={agent} className="ob-check ob-more">
+              <input
+                type="checkbox"
+                checked={on}
+                // The last one stays: none at all would mean every agent.
+                disabled={on && only.length === 1}
+                onChange={() =>
+                  onChange(
+                    on ? only.filter((a) => a !== agent) : [...only, agent],
+                  )
+                }
+              />
+              <span>{agentNames([agent])}</span>
+            </label>
+          );
+        })}
+    </fieldset>
   );
 }
 

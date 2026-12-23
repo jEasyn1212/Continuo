@@ -968,3 +968,73 @@ fn adapters_are_listed_with_versions_and_landing_titles() {
     );
     assert_eq!(carried["landings"][0]["title"], "Pressroom");
 }
+
+/// Who gets an entry is read next to its sets and written as the set's fields.
+#[test]
+fn a_set_shows_and_changes_which_agents_get_an_entry() {
+    let lab = Lab::live();
+    let listed = |lab: &Lab| entry(&lab.ok("library.list", json!({})), "note", RULES).clone();
+    assert!(listed(&lab)["sets"][0].get("only").is_none());
+    let write = |fields: &Value| {
+        let (preview, params) = lab.previewed(
+            "write",
+            json!({"kind": "set", "id": "common", "fields": fields}),
+        );
+        (preview, params)
+    };
+    let mut fields = lab.read("set", "common")["fields"].clone();
+
+    // Kept from every agent but one this machine does not have: this machine loses it.
+    fields["only"] = json!({"notes": {RULES: ["codex"]}});
+    let (preview, params) = write(&fields);
+    assert_eq!(
+        preview["targets"][0]["target"], "claude-code",
+        "{preview:#}"
+    );
+    assert_ne!(preview["tier"], "auto", "leaving an agent is a removal");
+    let result = done(lab.confirmed("library.write", params));
+    assert_eq!(result["written"], true);
+    let row = listed(&lab);
+    assert_eq!(row["sets"][0]["only"], json!(["codex"]));
+    assert_eq!(
+        row["layouts"],
+        json!([]),
+        "no target of this layout takes it"
+    );
+    assert_eq!(
+        lab.read("set", "common")["fields"]["only"]["notes"][RULES],
+        json!(["codex"])
+    );
+
+    // Out of the set, its limit goes with it; a limit on something unused is refused.
+    let mut gone = lab.read("set", "common")["fields"].clone();
+    gone["always"] = json!([]);
+    let (preview, _) = write(&gone);
+    assert!(!preview["changes"][0]["diff"].to_string().contains("+[only"));
+    let mut wrong = fields.clone();
+    wrong["only"]["skills"] = json!({"fold": ["codex"]});
+    lab.fail(
+        "library.preview",
+        json!({"action": "write", "kind": "set", "id": "common", "fields": wrong}),
+        "invalid_format_v1",
+    );
+    for bad in [
+        json!({"kind": "set", "id": "common", "action": "write"}),
+        json!({"kind": "set", "id": "common", "action": "write", "fields": {"unknown": 1}}),
+        json!({"kind": "note", "id": RULES, "action": "write", "fields": {"title": "x"}}),
+        json!({"kind": "set", "id": "common", "action": "write", "content": "", "fields": {}}),
+    ] {
+        lab.fail("library.preview", bad, "invalid_params");
+    }
+
+    // Wider again: judged by the landings it newly reaches, like any other set edit.
+    fields["only"] = json!({});
+    let (preview, params) = write(&fields);
+    assert_eq!(
+        preview["targets"][0]["target"], "claude-code",
+        "{preview:#}"
+    );
+    done(lab.confirmed("library.write", params));
+    assert!(listed(&lab)["sets"][0].get("only").is_none());
+    assert!(!lab.at_main("sets/common.toml").contains("only"));
+}

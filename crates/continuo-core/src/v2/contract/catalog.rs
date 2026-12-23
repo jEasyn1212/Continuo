@@ -140,6 +140,11 @@ const RA: Access = Access {
     network: false,
     admin: true,
 };
+const RN: Access = Access {
+    write: false,
+    network: true,
+    admin: false,
+};
 const W: Access = Access {
     write: true,
     network: false,
@@ -214,6 +219,31 @@ fn op(
     }
 }
 
+/// A persona set as `library.read` returns it (format v1 section 3).
+fn set_fields() -> Value {
+    let ids = || json!({"type":"array","uniqueItems":true,"items":id()});
+    let limits = || json!({"type":"object","propertyNames":id(),"additionalProperties":ids()});
+    let demand = schema(&[("note", id()), ("when", string())], &["note"]);
+    schema(
+        &[
+            ("title", string()),
+            ("always", ids()),
+            ("on_demand", json!({"type":"array","items":demand})),
+            ("manual", ids()),
+            ("skills", ids()),
+            ("mcp", ids()),
+            (
+                "only",
+                schema(
+                    &[("notes", limits()), ("skills", limits()), ("mcp", limits())],
+                    &[],
+                ),
+            ),
+        ],
+        &[],
+    )
+}
+
 fn batch(commit: bool) -> Value {
     let source = schema(
         &[
@@ -229,6 +259,10 @@ fn batch(commit: bool) -> Value {
         &[
             ("id", id()),
             ("set", id()),
+            (
+                "only",
+                json!({"type":"array","uniqueItems":true,"items":id()}),
+            ),
             ("encrypt", json!({"type":"boolean"})),
             ("secrets", routes),
         ],
@@ -244,6 +278,24 @@ fn batch(commit: bool) -> Value {
             json!({"type":"object","propertyNames":sha256(),"additionalProperties":choice}),
         ),
     ];
+    let place = schema(&[("agent", id()), ("path", string())], &["agent", "path"]);
+    let vendor = schema(
+        &[
+            ("id", id()),
+            (
+                "sources",
+                json!({"type":"array","minItems":1,"uniqueItems":true,"items":place}),
+            ),
+            ("manifest", string()),
+            ("repo", string()),
+            ("license", string()),
+        ],
+        &["id", "sources"],
+    );
+    fields.push((
+        "vendors",
+        json!({"type":"array","uniqueItems":true,"items":vendor}),
+    ));
     if commit {
         fields.push(("preview", sha256()));
         schema(&fields, &["sources", "choices", "preview"])
@@ -287,22 +339,24 @@ fn build() -> Vec<Operation> {
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),
+                ("fields", set_fields()),
                 ("path", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("new_id", id()),
                 ("expected", sha256()),
             ], &["action", "kind", "id"])),
         op("library.write", "B1", W, Risk,
-            "Write one library entry against its expected digest and commit it",
+            "Write one library entry against its expected digest and commit it; a set takes `content` or its `fields`",
             schema(&[
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),
+                ("fields", set_fields()),
                 ("path", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("expected", sha256()),
                 ("plan", sha256()),
-            ], &["kind", "id", "content"])),
+            ], &["kind", "id"])),
         op("library.delete", "B1", W, Risk,
             "Delete one entry with a deletion marker; removing an in-use resource needs confirmation",
             schema(&[("kind", kind()), ("id", id()), ("expected", sha256()), ("plan", sha256())], &["kind", "id", "expected"])),
@@ -315,9 +369,12 @@ fn build() -> Vec<Operation> {
         op("compose.preview", "B1", R, Never,
             "Resolve the composition of a target with impact, sources and budget",
             schema(&[("target", string())], &[])),
-        op("vendor.update", "M2", WN, Risk,
-            "Fetch a third-party skill from its source and preview the snapshot change",
-            schema(&[("id", id()), ("commit", string())], &["id"])),
+        op("vendor.preview_update", "M2", RN, Never,
+            "Fetch a third-party skill from its recorded source into isolation and show what the stored snapshot would become; stores nothing",
+            schema(&[("id", id()), ("commit", string()), ("branch", string())], &["id"])),
+        op("vendor.update", "M2", WN, Always,
+            "Replace the stored snapshot of a third-party skill with the previewed commit; always confirmed on this machine",
+            schema(&[("id", id()), ("commit", string()), ("plan", sha256())], &["id", "commit"])),
         // This machine
         op("local.scan", "A6", RA, Never,
             "Detect agent configuration roots on this machine; reads nothing outside declared paths",

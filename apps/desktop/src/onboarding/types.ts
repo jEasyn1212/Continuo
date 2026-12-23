@@ -17,12 +17,29 @@ export interface Item {
     set?: string;
     reason?: string;
   };
+  /** The service's advice, with what it rests on; not for what stays on this machine. */
+  suggestion?: {
+    set: string;
+    /** Agents to limit it to; empty means every agent. */
+    only: string[];
+    basis: "shared" | "persona" | "one_agent";
+  } | null;
   sources: {
     agent: string;
     profile: string | null;
     source: { path: string; locator?: string | null };
     origin: string;
     takeover: string | null;
+  }[];
+  /** A skill link that leads elsewhere: its text only, nothing there was read. */
+  external?: { path: string; manifest: string | null } | null;
+  /** Of a third-party skill: what the lock will record, by variant. */
+  pins?: {
+    variant: string;
+    repo: string;
+    commit: string;
+    subdir: string;
+    license: string;
   }[];
   effects: Effect[];
   secrets: { key: string; field: string; options: Destination[] }[];
@@ -34,8 +51,49 @@ export interface Item {
 export interface Choice {
   id: string;
   set: string;
+  only?: string[];
   encrypt?: boolean;
   secrets?: Record<string, Destination>;
+}
+/** Folders the person named for one third-party skill, and what they filled in. */
+export interface VendorGrant {
+  sources: { agent: string; path: string }[];
+  manifest?: string;
+  repo?: string;
+  license?: string;
+}
+/** What the service found for one grant. */
+export interface VendorView {
+  id: string;
+  repo: string | null;
+  missing: ("checkout" | "repo")[];
+  problem: string | null;
+  warnings: string[];
+}
+/** One ticked configuration, in the order it was asked for. */
+export interface SourceView {
+  agent: string;
+  root: string;
+  native_profile: string | null;
+  persona: string | null;
+  from: "chosen" | "layout" | "profile" | "none";
+  /** Every profile of the agent reads it, so it cannot belong to one persona. */
+  shared: boolean;
+}
+export interface Landing {
+  id: string;
+  agent: string;
+  native_profile: string | null;
+  persona: string | null;
+}
+export interface LayoutConflict {
+  kind: "other_set" | "shared_root";
+  target: string | null;
+  agent: string;
+  home: string;
+  native_profile: string | null;
+  bound: string | null;
+  wanted: string | null;
 }
 export interface BatchPreview {
   digest: string;
@@ -44,7 +102,18 @@ export interface BatchPreview {
   effects: Effect[];
   changes: { path: string }[];
   incomplete: string[];
-  layout: { layout: string; targets: string[]; selects: boolean };
+  sources: SourceView[];
+  vendors: VendorView[];
+  /** Where each chosen entry lands on this machine; no targets: nowhere. */
+  reach: { key: string; targets: string[] }[];
+  layout: {
+    layout: string;
+    targets: string[];
+    filled: string[];
+    selects: boolean;
+    conflicts: LayoutConflict[];
+    landings: Landing[];
+  };
 }
 export interface BatchResult {
   commit: string;

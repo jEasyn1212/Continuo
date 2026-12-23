@@ -419,19 +419,19 @@ fn finish_local(
         ));
     }
     let selection = single::Selection::from_local(&crate::format_v1::parse("local.toml", &text)?)?;
-    approve_root(ctx, tx, &selection, commit, &target.id)?;
+    approve_roots(ctx, tx, &selection, commit, &[target.id])?;
     write_private(ctx.env, &ctx.env.paths().local_toml(), &text)
 }
 
-/// Record `id`'s landing identity in the effective ledger unless the ledger already holds that
-/// target. A landing that does not resolve here (agent not found) is left unapproved; applying
-/// it then needs a local confirmation.
-pub(super) fn approve_root(
+/// Record the landing identity of `ids` in the effective ledger, except those it already holds.
+/// A landing that does not resolve here (agent not found) is left unapproved; applying it then
+/// needs a local confirmation.
+pub(super) fn approve_roots(
     ctx: &Ctx,
     tx: &Tx,
     selection: &single::Selection,
     commit: &str,
-    id: &str,
+    ids: &[String],
 ) -> Result<()> {
     use crate::v2::{
         contract::Changeset,
@@ -439,33 +439,33 @@ pub(super) fn approve_root(
         writer::Writer,
     };
     let state = &active(ctx.env)?.state;
-    let Some((instance, mut shape)) =
-        targets::landings_at(ctx.env, &tx.lock, state, selection, commit)?
-            .into_iter()
-            .find(|(_, t)| t.id == id)
-    else {
-        return Ok(());
-    };
     let paths = ctx.env.paths();
     let writer = Writer::new(paths);
     let loaded = Ledger::load(paths, &writer)?;
-    if loaded.ledger.landings.contains_key(id) {
+    let mut next = loaded.ledger.clone();
+    // One export and one resolution of the layout, however many landings are new.
+    for (instance, mut shape) in targets::landings_at(ctx.env, &tx.lock, state, selection, commit)?
+    {
+        if !ids.contains(&shape.id) || next.landings.contains_key(&shape.id) {
+            continue;
+        }
+        shape.always.clear();
+        shape.on_demand.clear();
+        shape.skills.clear();
+        shape.mcp.clear();
+        next.landings.insert(
+            shape.id.clone(),
+            Landing {
+                instance,
+                target: shape,
+                commits: Default::default(),
+                bound: Default::default(),
+            },
+        );
+    }
+    if next.landings.len() == loaded.ledger.landings.len() {
         return Ok(());
     }
-    shape.always.clear();
-    shape.on_demand.clear();
-    shape.skills.clear();
-    shape.mcp.clear();
-    let mut next = loaded.ledger.clone();
-    next.landings.insert(
-        id.to_owned(),
-        Landing {
-            instance,
-            target: shape,
-            commits: Default::default(),
-            bound: Default::default(),
-        },
-    );
     writer.apply(
         &tx.lock,
         &Changeset {

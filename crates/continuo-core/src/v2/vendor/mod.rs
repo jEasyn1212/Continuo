@@ -6,6 +6,10 @@
 //! variant, build copy_plan from the effective Reviewed inventory, authorize
 //! its effects and use Writer::apply under the host lock, then bind_copy.
 //! No path, source credential or Git diagnostic belongs in a portable lock.
+mod fetch;
+
+pub(crate) use fetch::{discard, fetch, Want};
+
 use crate::{
     format_v1::{self, is_id, SnapshotFile, SnapshotVerifier},
     v2::{
@@ -308,14 +312,18 @@ impl Stream {
         self.prior.drain(..self.prior.len().saturating_sub(overlap));
         Ok(())
     }
+    /// Digest of what was read when it is not text.
+    fn binary_digest(&self) -> Option<String> {
+        (self.binary || !self.utf8.is_empty())
+            .then(|| format!("{:x}", self.hash.clone().finalize()))
+    }
     fn finish(self, executable: bool, approval: Option<&String>) -> Result<SnapshotFile> {
         if let Some(header) = self.header {
             check_skill(&header)?;
         }
+        let binary = self.binary || !self.utf8.is_empty();
         let sha256 = self.hash.finalize().into();
-        if approval.is_some_and(|d| d != &hex(&sha256))
-            || (approval.is_none() && (self.binary || !self.utf8.is_empty()))
-        {
+        if approval.is_some_and(|d| d != &hex(&sha256)) || (approval.is_none() && binary) {
             return Err(bad("missing or stale binary approval digest"));
         }
         Ok(SnapshotFile {
@@ -638,7 +646,38 @@ fn warnings(warnings: &mut Vec<Warning>, s: &Snapshot, size: u64) {
     }
 }
 
+/// Where one stored variant comes from, as the lock records it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Pin {
+    pub variant: String,
+    pub repo: String,
+    pub commit: String,
+    pub subdir: String,
+    pub license: String,
+}
+
+/// The recorded sources of a stored third-party skill, by variant.
+pub(crate) fn pins(view: &Reviewed<'_>, id: &str) -> Result<Vec<Pin>> {
+    let path = format!("vendor/{id}/lock.toml");
+    if !is_id(id) || !view.contains(&path) {
+        return Err(Code::NotFound.err("the library stores no third-party skill of this name"));
+    }
+    let lock: Lock = view.parse(&path)?;
+    Ok(lock
+        .snapshot
+        .into_iter()
+        .map(|s| Pin {
+            variant: s.variant,
+            repo: s.repo,
+            commit: s.commit,
+            subdir: s.subdir,
+            license: s.license,
+        })
+        .collect())
+}
+
 /// Local input only. The checkout location is never serialized into the lock.
+#[derive(Clone)]
 pub struct Checkout {
     pub checkout: PathBuf,
     pub variant: String,
@@ -648,6 +687,20 @@ pub struct Checkout {
     pub license: String,
     /// Host's prior review, indexed by expanded installation-relative path.
     pub binary_sha256: Map<String>,
+    /// The person or their source list names `repo`, because the checkout itself names no
+    /// usable one. Otherwise its origin has to be exactly `repo`.
+    pub declared: bool,
+}
+
+/// Binary files the snapshot of this checkout would hold, by installed path, with the digest
+/// the person approves by confirming the import that lists them.
+pub(crate) fn binaries(guard: &PathGuard, c: &Checkout) -> Result<Map<String>> {
+    let mut found = Map::new();
+    let entries = capture(c, guard, u64::MAX, Some(&mut found))?;
+    Ok(expand_links(&entries)?
+        .into_iter()
+        .filter_map(|(name, source)| Some((name, found.get(&source)?.clone())))
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -706,19 +759,30 @@ fn git(checkout: &Path, args: &[&str]) -> Result<Vec<u8>> {
         )
         .map_err(|_| Code::Blocked.err("cannot verify local source checkout"))
 }
+/// The one origin a checkout records; `None` without one, or with several.
+pub(crate) fn origin(checkout: &Path) -> Result<Option<String>> {
+    let config = git(
+        checkout,
+        &["config", "--local", "--no-includes", "--null", "--list"],
+    )?;
+    let config = String::from_utf8(config).map_err(|_| bad("unreadable origin"))?;
+    let mut urls = config
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("remote.origin.url\n"));
+    Ok(match (urls.next(), urls.next()) {
+        (Some(url), None) => Some(url.to_owned()),
+        _ => None,
+    })
+}
+
+pub(crate) fn checked_out(checkout: &Path) -> Result<String> {
+    let commit = git(checkout, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    Ok(String::from_utf8_lossy(&commit).trim().to_owned())
+}
+
 fn source_identity(c: &Checkout) -> Result<()> {
     let repo = &c.checkout;
-    let origin = git(
-        repo,
-        &[
-            "config",
-            "--local",
-            "--no-includes",
-            "--get-all",
-            "remote.origin.url",
-        ],
-    )?;
-    if origin != format!("{}\n", c.repo).as_bytes() {
+    if !c.declared && origin(repo)?.as_deref() != Some(c.repo.as_str()) {
         return Err(Code::Blocked.err("upstream origin mismatch"));
     }
     if git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])?
@@ -859,7 +923,13 @@ fn expand_links(entries: &Map<Source>) -> Result<Map<String>> {
 fn capacity_error() -> Error {
     Code::TooLarge.err("snapshot exceeds available storage")
 }
-fn capture(c: &Checkout, guard: &PathGuard, mut available: u64) -> Result<Map<Source>> {
+/// With `review`, binary files are collected there instead of having to be approved already.
+fn capture(
+    c: &Checkout,
+    guard: &PathGuard,
+    mut available: u64,
+    mut review: Option<&mut Map<String>>,
+) -> Result<Map<Source>> {
     guard.verify(&c.checkout)?;
     if !c
         .checkout
@@ -974,7 +1044,14 @@ fn capture(c: &Checkout, guard: &PathGuard, mut available: u64) -> Result<Map<So
                             executable: exec && len <= PART_BYTES,
                         });
                     }
-                    let info = stream.finish(exec, c.binary_sha256.get(&path))?;
+                    let info = match review.as_mut().zip(stream.binary_digest()) {
+                        Some((review, digest)) => {
+                            let info = stream.finish(exec, Some(&digest))?;
+                            review.insert(path.clone(), digest);
+                            info
+                        }
+                        None => stream.finish(exec, c.binary_sha256.get(&path))?,
+                    };
                     check_object(&c.checkout, hash, &parts)?;
                     Source::File(parts, info)
                 }
@@ -1019,7 +1096,7 @@ fn build(
     if !metadata(&s, id) {
         return Err(bad("invalid snapshot source"));
     }
-    let mut entries = capture(c, guard, capacity)?;
+    let mut entries = capture(c, guard, capacity, None)?;
     let expanded = expand_links(&entries)?;
     if !expanded.contains_key("SKILL.md") {
         return Err(bad("missing SKILL.md"));

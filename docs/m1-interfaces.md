@@ -596,7 +596,7 @@ sequenceDiagram
 | 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
 | 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.18）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
 | 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | 已落实（§12.18）：来源位置的同一份技能在同一个事务里移除，退回时放回；同名但内容不同的停在预览 |
-| 第二批审查 B L3 | 第三方技能不能经服务导入：`batch_ops` 的 `vendors` 固定为空，`discover` 把外部技能标成不可选，`vendor.update` 未实现。没有降级，但退出条件 ① 的「第三方快照」在服务层不可达 | B9、D1，M1 退出评审单列 |
+| 第二批审查 B L3 | 第三方技能不能经服务导入 | 已落实（§12.25） |
 | 第二批审查 B L4 | `reclaim` 确认框和 `local.plan` 的效果带出整个目标的全部效果，并按落点重复 | 已落实（§12.9，随 M4） |
 | 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | 已落实（§12.20）：没连私有仓或还没首推时，普通内容只提交到本机，之后由 `sync.run` 推送；需要私有仓的内容仍被挡住，并按三类列出。审查 A 的 L5 是 `sync.resolve` 的 `others` 校验，已在 `m1-review-a-fixes` 修，和这一条无关 |
 | 第二批审查 B L6 | Claude Code 不探测版本（清单 `>=1.0,<3.0`，没开 `require_version`），未知版本照样写；Hermes、Codex 已按「未知版本只读」 | B3/C5：补探测，或在 M1 写明例外 |
@@ -1066,7 +1066,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 审查 B 列出合 main 前必须改的 M1–M6。本版改了 M1、M2、M4、M5、M6，每项都按报告里的复现写成了用例；M3 等负责人定确认方式，没动（§6）。L1–L9 记在 §6，其中 L4 随 M4 一起改了。同一版合入了 Codex 的审查 A 修复 `m1-review-a-fixes`（fd4904a：审查 A 的 M1、M3、L2、L5、L6、L9）。合并时 `native_ops` 的冲突是这样解的：先按 C3 的 `grants::preserve` 保留已放行的连接，再用 M4 的 `moving_effects` 只统计会变的条目；CLI 的 `sync repair` 用法说明补上了 `normalize_paths`。
 
 - **M1 三家布局走得通**：
-  - `import.batch_commit` 在同一个已确认的发布提交里，给本机所跟随的布局（还没选过就是 `default`）补上勾选的每个根对应的 `[[targets]]`。根要在 HOME 下，写成 `~/…`；同一 agent、根和原生配置已经绑定过就跳过；ID 用 agent 名，重名时加 `-2`、`-3`；原有文本、注释和顺序都保留（`layout::single::add_targets`）。
+  - `import.batch_commit` 在同一个已确认的发布提交里，给本机所跟随的布局（还没选过就是 `default`）补上勾选的每个根对应的 `[[targets]]`。根要在 HOME 下，写成 `~/…`；原有文本、注释和顺序都保留。人格绑定、ID 和冲突规则见 §12.24（`layout::single::bind`）。
   - 布局改动作为 `Batch.layout` 并入同一个变更集，所以出现在预览的 `changes` 里，也在确认绑定之内。`import.batch_preview` 另外返回 `layout: {layout, targets, selects}`，确认摘要里也列出新增目标。
   - 本机还没有 `local.toml` 时，发布并检出后写入第一份 `local.toml`（先对该提交做 `validate_local`），并把新增目标的落点身份记进生效清单（与单源导入的 `approve_root` 相同）：导入读过的根，应用上去不算布局变更。发布之后这一步失败时，返回的错误带 `published: true`，并提示用 `layout.select` 收尾。
   - `layout.preview_switch` 和 `layout.select` 在本机还没选布局时也能用（审查 A L1：新加入的设备能从仓库里的布局中选一组）：起点是空选择，`select` 写第一份 `local.toml`，提交前对已批准的提交做 `validate_local`。这一步照旧带 `layout_change` 效果，只能本机确认；之后对没批准过的落点 `local.apply` 也要本机确认。
@@ -1295,6 +1295,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 - `title` 总有值：标题、技能名或 ID。`description` 没写就没有这个字段。
 - `sets[].use`：`always`、`on_demand`（另有 `when`）、`manual`、`skill`、`mcp`。`sets` 和 `layouts` 都是空的，就是没被用到。
+- `sets[].only`（可选）：`["claude-code"]`，这个组合只把它给列出的 agent；没有这个字段就是都给。`layouts` 已按它筛过：布局里没有这些 agent 的落点就不列。
 - 技能另有 `required_by`（因为依赖而被装上时）；公共集有 `common: true`。
 - 加密条目只有元数据：`encrypted: true`，标题就是 ID，没有描述。
 - `version` 是条目内容的摘要，编辑时原样传回 `expected`。
@@ -1308,6 +1309,8 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 **`library.preview`** `{action, kind, id, …}`，`action` 是 `write`、`delete`、`rename_id`
 
+- 写组合时可以不传 `content`，改传 `fields`：和 `library.read` 返回的 `fields` 同形，改完原样传回，服务端写成规范 TOML。两者只能传一个，`fields` 只用于 `kind: "set"`。改「给谁用」就是改 `fields.only`：`{"notes": {"<id>": ["codex"]}, "skills": {…}, "mcp": {…}}`，去掉键就是都给。条目从组合里移走时，它的键由服务端去掉；键指向这个组合没用到的条目，返回 `invalid_format_v1`。
+- 改 `only` 照样按真实落点算：从某家拿走算移除，给更多家按新增内容的效果分档，都在 `targets` 里列出。
 - 写：`content`；技能可加 `path`（默认 `SKILL.md`）和 `executable`。删除不用别的参数。改名加 `new_id`。
 - `expected` 可以不传，按当前版本预览；传了就要对得上，否则 `plan_changed`。
 
@@ -1335,7 +1338,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `targets[].also`：`[{item, class, reasons}]`，这次没改到、但本机还没生效的条目，写入后那一轮会一起处理。刚导入、还没应用过时一定会有。`items` 为空的落点就是只因为它才列出来的。`files` 已经算上其中 `auto` 的部分。
 - `targets[].error`：这个落点算不出文件，附错误码和说明。
 
-**`library.write`** `{kind, id, content, path?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
+**`library.write`** `{kind, id, content | fields, path?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
 
 ```json
 {"kind": "note", "id": "guardrails", "commit": "2ca0…", "written": true, "version": "36c5…",
@@ -1834,3 +1837,132 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 限制：系统控件和粘贴板里留下的副本不归 Continuo 管；Continuo 自己的内存副本用完清零。
 
 **用例**：`v2_c2::typing_holds_no_lock_and_is_discarded_when_the_plan_changed`（输入时锁是空的，期间别的写入照常完成，计划变了就丢弃；取消和宿主错误分开，宿主的错误文字不外传）、`v2_c2` 原有的并发推送和中断用例、Tauri `what_is_typed_in_the_app_reaches_neither_the_webview_nor_a_file`、`confirm.test.tsx`。
+
+### 12.24 批量导入：归组建议、布局绑定、去向（`m1-import-layout`）
+
+目标：导入后不用手改文件，挑好的内容就能装到该去的 agent。实现在 `V/import/batch/suggest.rs`、`V/layout/single/bind.rs`、`V/service/batch_ops.rs`；端到端用例在 `tests/v2_import_layout.rs`。
+
+**来源属于哪个人格**　`sources[]` 的 `persona` 可以不传，按这个顺序定：
+
+1. 调用者传的 `persona`；传公共集的 ID（一般是 `common`）就是明确不属于任何人格。
+2. 本机布局已给这个根绑定的组合（含 `set_override`）。
+3. 原生 profile 的名字。
+
+`import.batch_preview` 返回 `sources`，和传入的顺序一致：
+
+```json
+{"agent": "codex", "root": "~/.codex", "native_profile": "work",
+ "persona": "work", "from": "profile", "shared": false}
+```
+
+`from` 是 `chosen`、`layout`、`profile` 或 `none`。`shared: true` 表示这家的每个 profile 都读这个根（Codex 默认根），不能归给一个人格，界面不要给它选人格。
+
+**归组建议**　每条可选内容带 `suggestion`，只是建议，`choices` 说了算：
+
+```json
+{"set": "common", "only": ["hermes"], "basis": "one_agent", "reason": "只在 hermes 出现"}
+```
+
+| `basis` | 依据 | `set` | `only` |
+|---|---|---|---|
+| `shared` | 多家 agent 里内容相同 | 公共集 | 空 |
+| `persona` | 每处来源都属于同一个人格 | 该人格 | 文字为空；只在一家出现的技能和 MCP 是那一家 |
+| `one_agent` | 只在一家出现，看不出人格 | 公共集 | 那一家 |
+
+- 共享位置（清单里 `scope = "shared"`）的内容不算哪个人格的。
+- `column` 跟着建议走；有动态命令、疑似密钥、加载方式不一致的仍是 `attention`。
+- 两家给自己的说明起了同一个 ID 时，文字自动改成 `<id>-<人格或 agent>`；多家共有的说明叫 `shared-instructions` 或 `<人格>-instructions`。技能和 MCP 的名字是 agent 认的，重名仍要人改。
+
+**`choices[<key>]`** 多一个可选字段 `only: [agent ID]`，不传或空数组就是都给。落进组合文件的 `only`（format-v1 第 3 节）。选得比建议更宽（更多 agent 或别的人格）时，效果里有 `visibility_expansion`。
+
+**布局随归组生成**　勾选的每个根，在同一次提交里绑到它的人格：
+
+- Claude Code 和 Hermes 写 `set`（有 profile 的另写 `native_profile`）；Codex 同一个根只写一条，人格放进 `native_profiles`。
+- 新落点的 ID 是 `<agent>-<人格>`，没有人格就用 agent 名，重名再编号。绑定用到、库里还没有的组合会一起建出来（空的）。
+- 比较根时先展开本机变量，`${var:desk}/.codex` 和 `~/work/.codex` 是同一个根就不会重复加。
+- 已有布局只补缺的人格，记在 `layout.filled`；其他字、注释和顺序不动。补上人格的旧落点，下次应用照旧按布局变化在本机确认。
+- 和已有绑定不同就不写，列在 `layout.conflicts`，这时 `import.batch_commit` 返回 `blocked`，`details.conflicts` 相同，不弹确认：
+
+```json
+{"kind": "other_set", "target": "claude-code-personal", "agent": "claude-code", "home": "~/.claude-personal",
+ "native_profile": null, "bound": "personal", "wanted": "work"}
+```
+
+`kind: "shared_root"` 是想把 Codex 默认根归给一个人格。出路是改来源的 `persona`，或到知识库改布局。
+
+`layout.landings` 是导入后本机的全部落点：`[{id, agent, native_profile, persona, status}]`，还没选内容时也有。
+
+**每条内容去哪里**　`reach` 每个已选条目一行：
+
+```json
+{"key": "7c1e…", "id": "press", "set": "common", "only": ["hermes"], "targets": ["hermes"]}
+```
+
+- `targets` 是空的，就是选了却在这台电脑上哪儿都装不到，只存进知识库；界面要标出来。本机停用或缺变量的落点不算去处。
+- 有 `only` 又有去处的，写「只给 X」，不算装不到。
+- 确认摘要里逐条写同样的话。
+
+**顺带改的**　导入登记新落点时，仓库只导出一次、落点只解析一次（`approve_roots`）。逐个落点应用时保留共用文件的其他读者，见 §12.19。
+
+### 12.25 第三方技能：指认来源、存快照、更新（`m1-import-layout`）
+
+目标：从别处链接来的技能，来源和快照都进知识库。实现在 `V/service/vendor_ops.rs`、`V/import/batch/{discover,external}.rs`、`V/vendor/{mod,fetch}.rs`；用例在 `tests/v2_vendor_ops.rs`。
+
+**先发现，不读**　agent 技能目录里指到目录外面的链接，`import.batch_preview` 只读链接文字，不看那边有什么：
+
+```json
+{"id": "fold", "kind": "skill", "column": {"column": "local"}, "selectable": false,
+ "external": {"path": "/…/.skills-vendor/kit/fold", "manifest": "/…/skills.external.json"}}
+```
+
+`manifest` 只是按 my-skills 的摆放位置猜的，没有确认它存在；路径里没有 `.skills-vendor` 时是 `null`。
+
+**由人指认**　`import.batch_preview` 和 `import.batch_commit` 多一个 `vendors`，两次要传一样的：
+
+```json
+"vendors": [{"id": "fold", "sources": [{"agent": "claude-code", "path": "~/hub/.skills-vendor/kit/fold"}],
+             "manifest": "~/hub/skills.external.json", "repo": "https://…", "license": "MIT"}]
+```
+
+- 路径必须是这台电脑前的人给的。MCP 和后台调用带非空的 `vendors`，只得到 `needs_local_confirmation`，什么都不读。界面要等人点了「读取来源」才传 `external.path`。
+- `sources` 不能有重复项：一个 agent 的几份配置链到同一处，只传一次。
+- `manifest`、`repo`、`license` 可以不传。来源地址按这个顺序定：检出的 `remote.origin.url`、人填的 `repo`、清单里的 `repo`。检出和人填的对不上就停下；检出和清单对不上，按检出的存并提醒。许可没人说就是 `UNKNOWN`。
+- 只认普通检出（`.git` 是目录）。worktree 和子模块的历史在别处，按「不在检出里」处理。
+
+返回里 `vendors` 和传入的顺序一致，哪一项有问题只影响那一项：
+
+```json
+{"id": "fold", "sources": [{"agent": "claude-code", "path": "/…/fold", "variant": "default"}],
+ "variants": [{"variant": "default", "checkout": "/…/kit", "subdir": "fold", "commit": "09fd…", "binaries": []}],
+ "repo": "https://…", "repo_from": "checkout", "license": "MIT", "missing": [], "problem": null, "warnings": []}
+```
+
+| 字段 | 值 | 页面怎么办 |
+|---|---|---|
+| `missing` | `checkout`：文件夹不在 git 检出里 | 让人填克隆下来的文件夹 |
+| | `repo`：检出、清单里都没有能用的地址 | 让人填 `repo` 或 `manifest` |
+| `problem` | 中文说明：有没提交的改动、内容像密钥、来源对不上等 | 照原样显示，处理后再读一次 |
+| `repo_from` | `checkout`、`person`、`manifest` | 后两种没有检出记录可以核对 |
+
+读好的技能在 `items` 里变成一条可选内容，`column` 是 `attention`，`sources[].origin` 是 `vendor`，`pins` 是 `[{variant, repo, commit, subdir, license}]`。之后和别的内容一样用 `choices` 选，名字不能改。库里已有的第三方技能不可选，要换版本用 `vendor.update`。
+
+**存什么**　`vendor/<id>/lock.toml`，加每个变体一份 `vendor/<id>/<variant>/`。多数 agent 用的那份是 `default`，目录不同的 agent 另存一份，变体名就是 agent ID，并写进 `skills.d/<id>.toml` 的 `variants`。带脚本、可执行位或二进制的，照现有规则走高风险确认；确认正文列出来源和许可，提交和每个二进制的摘要在「详情」里。
+
+原来的链接不动。落点上那个位置已经有别人的链接，要接管（`local.takeover`）才会换成知识库里的快照。
+
+**更新**
+
+| 操作 | 权限 | 确认 | 做什么 |
+|---|---|---|---|
+| `vendor.preview_update` `{id, commit?, branch?}` | read + network | 不需要 | 拉到隔离目录，给出差异，不写知识库 |
+| `vendor.update` `{id, commit, plan?}` | write + network | **每次都要**，高风险时验证机主 | 用预览过的提交替换快照和锁，形成一个提交 |
+
+- 预览返回和 `library.preview` 一样的字段（§12.14），多一个 `source: {repo, license, from_commit, commit, binaries}`。把 `source.commit` 和 `plan` 传给 `vendor.update`。
+- 不传 `commit`、`branch` 就看上游默认分支。锁里不记分支名（format-v1 不收这个字段），要跟别的分支得每次传 `branch`。
+- 隔离目录是 `~/.config/continuo/cache/vendor/<来源摘要>`，不是知识库的一部分，可以随时删。确认时用预览拉好的那份，不再联网；更新完就清掉。
+- 用你自己的 SSH 密钥和 git 凭据，不弹提示；不跟随 HTTP 跳转，不拉子模块和标签，不跑钩子和过滤器。
+- 拉不到上游返回 `git_failed`；那个提交或目录没了返回 `not_found`。这两种情况快照都没动，照常可用。
+- 提交后和 `library.write` 一样跑一轮 C4：纯文字按规则自动生效，其余冻结等 `sync.decide`。
+- 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新。
+
+**还没做**　技能详情页里的更新入口（知识库页，D2b）；「本机改了第三方快照」时转成自有技能。

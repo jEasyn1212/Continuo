@@ -109,7 +109,7 @@
 }
 .ob-group {
   display: grid;
-  gap: 6px;
+  gap: 12px;
 }
 .ob-items > li {
   display: grid;
@@ -130,6 +130,22 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 11px;
   margin-left: 23px;
+}
+.ob-use {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+  margin-top: 5px;
+}
+.ob-use select {
+  width: auto;
+}
+details > .ob-choices {
+  margin-top: 11px;
+}
+.ob-reach {
+  display: block;
 }
 .ob-pair {
   display: grid;

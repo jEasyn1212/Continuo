@@ -85,6 +85,7 @@ fn set(always: &[&str], on_demand: &[&str], skills: &[&str], mcp: &[&str]) -> St
         manual: Vec::new(),
         skills: own(skills),
         mcp: own(mcp),
+        only: Default::default(),
     }
     .canonical_toml()
     .unwrap()
@@ -440,6 +441,7 @@ impl Hooks for Lib<'_> {
                 manual: Vec::new(),
                 skills: set.skills.clone(),
                 mcp: Vec::new(),
+                only: Default::default(),
             };
             out.push((
                 instance(agent, home.clone()),

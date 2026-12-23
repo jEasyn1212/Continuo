@@ -85,6 +85,7 @@ pub fn resolve(
     let persona = target.persona.clone();
     let mut state = State::default();
     let mut on_demand_paths = BTreeMap::new();
+    let mut layers = Vec::new();
     for (layer, name) in [
         (Layer::Common, Some(common)),
         (Layer::Persona, persona.as_deref()),
@@ -97,6 +98,22 @@ pub fn resolve(
             return Err(Code::InvalidFormat.err("invalid set ID"));
         }
         let set: Set = view.parse(&format!("sets/{set_id}.toml"))?;
+        layers.push((layer, set_id, set));
+    }
+    // An entry reaches this agent when any set that names it lets it through. A skill that every
+    // set keeps from this agent must not come back in as the dependency of another one.
+    let agent = target.agent.clone();
+    let named = |allowed: bool| -> BTreeSet<String> {
+        layers
+            .iter()
+            .flat_map(|(_, _, set)| set.skills.iter().map(move |id| (set, id)))
+            .filter(|(set, id)| set.only.allows(EntryKind::Skill, id, &agent) == allowed)
+            .map(|(_, id)| id.clone())
+            .collect()
+    };
+    state.denied = &named(false) - &named(true);
+    for (layer, set_id, set) in layers {
+        let allowed = |kind, id: &str| set.only.allows(kind, id, &agent);
         let scope = Scope {
             layer,
             set: set_id,
@@ -112,6 +129,7 @@ pub fn resolve(
                     .map(|d| (&d.note, LoadMode::OnDemand, d.when.clone())),
             )
             .chain(set.manual.iter().map(|id| (id, LoadMode::Manual, None)))
+            .filter(|(id, ..)| allowed(EntryKind::Note, id))
         {
             let (meta, body, sha256) = view.note(id)?;
             let when = if mode == LoadMode::OnDemand {
@@ -168,11 +186,11 @@ pub fn resolve(
                 }),
             }
         }
-        for id in set.skills {
-            state.skill(view, &scope, &mut target, id)?;
+        for id in set.skills.iter().filter(|id| allowed(EntryKind::Skill, id)) {
+            state.skill(view, &scope, &mut target, id.clone())?;
         }
-        for id in set.mcp {
-            state.connection(view, &scope, &mut target, &id, vars)?;
+        for id in set.mcp.iter().filter(|id| allowed(EntryKind::Mcp, id)) {
+            state.connection(view, &scope, &mut target, id, vars)?;
         }
     }
     view.recheck()?;
@@ -217,6 +235,8 @@ struct State {
     // One approved tree, agent and install mode per resolution. An ID has
     // exactly one variant here. Distinct IDs may still collide by native name.
     installed: BTreeMap<String, String>,
+    /// Skills the sets of this target keep from its agent.
+    denied: BTreeSet<String>,
     names: BTreeMap<String, Vec<SkillFile>>,
     connections: BTreeMap<String, Value>,
     accounts: BTreeMap<String, Vec<(String, String)>>,
@@ -243,6 +263,9 @@ impl State {
                         self.origins
                             .push(scope.origin(EntryKind::Skill, &id, sha, parent));
                         continue;
+                    }
+                    if self.denied.contains(&id) {
+                        return Err(Code::Blocked.err("required skill excluded for target"));
                     }
                     if !visiting.insert(id.clone()) {
                         return Err(Code::Blocked.err("cyclic skill dependency"));
