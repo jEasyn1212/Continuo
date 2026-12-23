@@ -15,6 +15,9 @@ pub(super) fn private_dir(_: &Path) -> Result<()> {
 pub(super) fn read(_: &Path) -> Result<Option<NodeState>> {
     unsupported()
 }
+pub(super) fn read_in(_: &Path, _: &[&str]) -> Result<Vec<Option<NodeState>>> {
+    unsupported()
+}
 pub(super) fn detached(_: &BTreeSet<&Path>, _: &Path) -> bool {
     false
 }
@@ -22,6 +25,9 @@ pub(super) fn read_among(_: &BTreeSet<&Path>, _: &Path) -> Result<Option<NodeSta
     unsupported()
 }
 pub(super) fn names(_: &Path) -> Result<Vec<OsString>> {
+    unsupported()
+}
+pub(super) fn remove(_: &Path) -> Result<()> {
     unsupported()
 }
 pub(super) fn sync_parent(_: &Path) -> Result<()> {

@@ -203,6 +203,18 @@ pub(super) fn read(path: &Path) -> Result<Option<NodeState>> {
     read_at(&dir, &name(path.file_name().ok_or_else(unsafe_path)?)?)
 }
 
+/// [`read`] of several names in one directory, which is looked up once.
+pub(super) fn read_in(path: &Path, leaves: &[&str]) -> Result<Vec<Option<NodeState>>> {
+    validate(path)?;
+    let Some(dir) = directory(path, false)? else {
+        return Ok(vec![None; leaves.len()]);
+    };
+    leaves
+        .iter()
+        .map(|leaf| read_at(&dir, &name(OsStr::new(leaf))?))
+        .collect()
+}
+
 /// Whether a node of `managed` above `path` is on disk as something other than a directory.
 /// `path` then names nothing of its own, and is never looked up through that node.
 pub(super) fn detached(managed: &BTreeSet<&Path>, path: &Path) -> bool {
@@ -225,6 +237,19 @@ fn unlink(dir: &File, leaf: &CStr, is_dir: bool) -> io::Result<()> {
     // SAFETY: both inputs live through unlinkat; directory deletion is nonrecursive.
     check(unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), flags) })?;
     Ok(())
+}
+
+/// Remove a regular file that has no other name. A link, a hard link or anything else in its
+/// place stays.
+pub(super) fn remove(path: &Path) -> Result<()> {
+    validate(path)?;
+    let dir = directory(path.parent().ok_or_else(unsafe_path)?, false)?.ok_or_else(changed)?;
+    let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
+    let meta = stat(&dir, &leaf)?.ok_or_else(changed)?;
+    if meta.st_mode & libc::S_IFMT != libc::S_IFREG || meta.st_nlink != 1 {
+        return Err(unsafe_path());
+    }
+    Ok(unlink(&dir, &leaf, false)?)
 }
 
 struct Temp<'a> {
