@@ -1,0 +1,693 @@
+import { useState, type FormEvent } from "react";
+import {
+  ErrorNotice,
+  Panel,
+  useAgents,
+  useConnection,
+  agentName,
+  type Loaded,
+} from "../common";
+import { Can, Outcome, Unseen, useChange } from "./change";
+import {
+  visible,
+  type DeviceList,
+  type Recipients,
+  type SecretList,
+} from "./model";
+
+/** An RFC 3339 time as the service stores it; shown as is when it is not one. */
+const joined = (at?: string | number) => {
+  if (at === undefined) return "";
+  const date = new Date(typeof at === "number" ? at * 1000 : at);
+  return Number.isNaN(date.getTime())
+    ? visible(String(at))
+    : date.toLocaleDateString("zh-CN", { dateStyle: "medium" });
+};
+const approver = (by?: string) =>
+  !by || by === "init"
+    ? "第一台设备"
+    : by === "recovery"
+      ? "用恢复口令加入"
+      : `由 ${visible(by)} 批准`;
+
+export function Devices({
+  devices,
+  secrets,
+  reread,
+}: {
+  devices: Loaded<DeviceList>;
+  secrets: Loaded<SecretList>;
+  reread: () => void;
+}) {
+  const outside =
+    devices.data?.this_device?.member === false && !!devices.data.recipients;
+  return (
+    <>
+      <Can method="device.list">
+        {devices.error ? (
+          <ErrorNotice error={devices.error} />
+        ) : !devices.data ? (
+          <p role="status">正在读取设备…</p>
+        ) : (
+          <>
+            <Review list={devices.data} reread={reread} />
+            {/* What a machine that is not on the list needs first is to get on it. */}
+            {outside && <ThisDevice list={devices.data} reread={reread} />}
+            {!outside && <Pending list={devices.data} reread={reread} />}
+            <Members
+              list={devices.data}
+              secrets={secrets.data}
+              reread={reread}
+            />
+            {!outside && <ThisDevice list={devices.data} reread={reread} />}
+          </>
+        )}
+      </Can>
+      {secrets.error ? (
+        <ErrorNotice error={secrets.error} />
+      ) : (
+        secrets.data && <Secrets list={secrets.data} reread={reread} />
+      )}
+    </>
+  );
+}
+
+/** A recipient list that arrived from the repository and nobody checked here yet. */
+function Review({ list, reread }: { list: DeviceList; reread: () => void }) {
+  const change = useChange(reread);
+  const { review, recipients } = list;
+  if (!review) return <Outcome of={change} />;
+  const known = new Map(recipients?.devices.map((d) => [d.id, d.public_key]));
+  const next = new Set(review.devices.map((d) => d.id));
+  const state = (id: string, key: string) =>
+    !known.has(id) ? "新加入" : known.get(id) !== key ? "换了钥匙" : "";
+  // `recipients` is the list at the same tip when nothing older is kept: then all are to check.
+  const same = JSON.stringify(recipients) === JSON.stringify(review);
+  return (
+    <Panel
+      title="核对能解开密钥的设备"
+      aside={<span className="tag warn">等你核对</span>}
+    >
+      <p>
+        私有仓里的设备名单变了。名单上的每台设备都能解开你的密钥，所以在你核对之前，密钥不会更新，也不会交给新设备。有不认识的就不要确认，先去查私有仓是谁改的。
+      </p>
+      <ul className="rows">
+        {review.devices.map((device) => {
+          const mark = same ? "" : state(device.id, device.public_key);
+          return (
+            <li key={device.id}>
+              <span>
+                <strong>{visible(device.id)}</strong>
+                <small>
+                  {joined(device.joined_at)} {approver(device.approved_by)}
+                </small>
+              </span>
+              {mark && <span className="tag warn">{mark}</span>}
+            </li>
+          );
+        })}
+        {!same &&
+          recipients?.devices
+            .filter((device) => !next.has(device.id))
+            .map((device) => (
+              <li key={device.id}>
+                <strong>{visible(device.id)}</strong>
+                <span className="tag">不在名单里了</span>
+              </li>
+            ))}
+      </ul>
+      {!same && recipients && recipients.recovery !== review.recovery && (
+        <p className="warn-text">
+          恢复钥匙也换了。不是你自己换的，就不要确认。
+        </p>
+      )}
+      <Can method="device.confirm_recipient">
+        <p className="muted">
+          确认框里会列出每台设备的钥匙指纹，拿不准就到另一台已经核对过的电脑上对照。
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () =>
+                  change.run("device.confirm_recipient", {
+                    generation: review.generation,
+                  }),
+                "名单核对好了。点「立即同步」继续。",
+              )
+            }
+          >
+            核对并确认
+          </button>
+        </div>
+      </Can>
+      <Outcome of={change} />
+    </Panel>
+  );
+}
+
+function Pending({ list, reread }: { list: DeviceList; reread: () => void }) {
+  const change = useChange(reread);
+  const [name, setName] = useState("");
+  const approve = async (device: string) => {
+    const outcome = await change.change(
+      () => change.run("device.approve", { device }),
+      `批准了 ${visible(device)}。它要等自己同步之后才能解开密钥。`,
+    );
+    if (outcome?.status === "done") setName("");
+  };
+  if (!list.recipients || (list.pending && !list.pending.length))
+    return <Outcome of={change} />;
+  return (
+    <Panel title="申请加入的设备">
+      <p>
+        批准之后，那台设备就能解开你的全部密钥。先走到新设备跟前，看它屏幕上的配对码，和
+        {list.pending ? "这里" : "确认框里"}
+        的一模一样才批准。只看这台电脑上的名字不够，名字谁都能写。
+      </p>
+      <Can method="device.approve" />
+      {list.pending ? (
+        <ul className="rows">
+          {list.pending.map((request) => (
+            <li key={request.device}>
+              <span>
+                <strong>{visible(request.device)}</strong>
+                <small>配对码</small>
+                <code className="sync-code">
+                  {visible(request.pairing_code)}
+                </code>
+              </span>
+              <Can method="device.approve" quiet>
+                <button
+                  type="button"
+                  disabled={change.busy}
+                  onClick={() => void approve(request.device)}
+                >
+                  新设备上也是这个码，批准
+                </button>
+              </Can>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <>
+          <Unseen>有哪些设备在申请，</Unseen>
+          <Can method="device.approve" quiet>
+            <form
+              className="inset"
+              onSubmit={(event: FormEvent) => {
+                event.preventDefault();
+                void approve(name.trim());
+              }}
+            >
+              <label>
+                新设备的名字
+                <input
+                  value={name}
+                  spellCheck={false}
+                  autoComplete="off"
+                  onChange={(event) => setName(event.target.value)}
+                />
+              </label>
+              <p className="muted">
+                配对码会显示在下一步的确认框里，在那里和新设备上的对照。
+              </p>
+              <div className="actions">
+                <button disabled={!name.trim() || change.busy}>
+                  去核对配对码
+                </button>
+              </div>
+            </form>
+          </Can>
+        </>
+      )}
+      <Outcome of={change} />
+    </Panel>
+  );
+}
+
+function Members({
+  list,
+  secrets,
+  reread,
+}: {
+  list: DeviceList;
+  secrets?: SecretList;
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  const [asking, setAsking] = useState<string | null>(null);
+  const recipients: Recipients | null = list.recipients;
+  if (!recipients)
+    return (
+      <Panel title="能解开密钥的设备">
+        <p className="muted">
+          还没有启用密钥。只同步文字和技能的话，用不着设置。
+        </p>
+      </Panel>
+    );
+  const mine = list.this_device?.id;
+  // Only a machine on the list can change it.
+  const outside = list.this_device?.member === false;
+  const revoke = async (device: string) => {
+    const outcome = await change.change(
+      () => change.run("device.revoke", { device }),
+      `撤销了 ${visible(device)}，密钥已经重新加密。它以前见过的密钥仍然要一个个换掉。`,
+    );
+    if (outcome && outcome.status !== "cancelled") setAsking(null);
+  };
+  return (
+    <Panel
+      title="能解开密钥的设备"
+      aside={<span className="muted">{recipients.devices.length} 台</span>}
+    >
+      {!outside && <Can method="device.revoke" />}
+      <Outcome of={change} />
+      <ul className="rows">
+        {recipients.devices.map((device) => (
+          <li key={device.id}>
+            <span>
+              <strong>{visible(device.id)}</strong>
+              <small>
+                {joined(device.joined_at)} {approver(device.approved_by)}
+              </small>
+            </span>
+            {device.id === mine ? (
+              <span className="tag">这台电脑</span>
+            ) : (
+              <Can method="device.revoke" quiet>
+                {asking !== device.id && !outside && (
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={change.busy}
+                    onClick={() => setAsking(device.id)}
+                  >
+                    撤销…
+                  </button>
+                )}
+              </Can>
+            )}
+            {asking === device.id && (
+              <div
+                className="inset sync-wide"
+                role="group"
+                aria-label={`撤销 ${device.id}`}
+              >
+                <p>
+                  <strong>先去 GitHub 收回它的访问权。</strong>
+                  不收回的话，它还能拉取和改动私有仓。
+                </p>
+                <p>
+                  撤销之后，新的密钥不再给它；它已经拿到过的收不回来，要去各个网站换新的：
+                  {secrets
+                    ? secrets.published.map(visible).join("、") ||
+                      "目前没有发布过密钥"
+                    : "密钥列表还没读出来"}
+                  。
+                </p>
+                {!mine && <p className="muted">不能撤销你正在用的这台电脑。</p>}
+                <div className="actions">
+                  <button type="button" onClick={() => setAsking(null)}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    disabled={change.busy}
+                    onClick={() => void revoke(device.id)}
+                  >
+                    撤销这台设备
+                  </button>
+                </div>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Panel>
+  );
+}
+
+const KEYS = {
+  file: "存在本机的独立文件里",
+  keychain: "存在 macOS 登录钥匙串里",
+};
+
+/** Key storage, joining and the recovery passphrase of the machine in front of the person. */
+function ThisDevice({
+  list,
+  reread,
+}: {
+  list: DeviceList;
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  const [code, setCode] = useState<string | null>(null);
+  const me = list.this_device;
+  const started = list.recipients !== null;
+  // Unknown is not `false`: every step the service may still allow stays on offer.
+  const member = me?.member;
+  const needsKey = !me || me.key === null;
+  const pairing = me?.pairing_code ?? code;
+  // Counting steps only makes sense when it is known that none was taken.
+  const step = (n: 1 | 2) =>
+    me?.key === null ? `第${n === 1 ? "一" : "二"}步：` : "";
+  const setup = (backend: "keychain" | "file") =>
+    void change.change(
+      () => change.run("device.setup", { backend }),
+      `这台电脑的钥匙做好了，${KEYS[backend]}。`,
+    );
+  const request = async () => {
+    const outcome = await change.change(
+      () => change.run<{ pairing_code?: string }>("device.request"),
+      "申请发出去了。到一台已经能用的电脑上打开这个页面，核对配对码后批准。",
+    );
+    if (outcome?.status === "done") setCode(outcome.data.pairing_code ?? null);
+  };
+  return (
+    <Panel
+      title={me ? `这台电脑 · ${visible(me.id)}` : "这台电脑"}
+      aside={
+        member !== undefined && (
+          <span className={member ? "tag done" : "tag"}>
+            {member ? "能解开密钥" : "还不能解开密钥"}
+          </span>
+        )
+      }
+    >
+      {me ? (
+        <p>
+          {me.key ? `这台电脑的钥匙${KEYS[me.key]}。` : "这台电脑还没有钥匙。"}
+        </p>
+      ) : (
+        <Unseen>这台电脑有没有钥匙、在不在名单里，</Unseen>
+      )}
+      <Outcome of={change} />
+      {pairing && member !== true && (
+        <div className="inset">
+          <p>在另一台电脑上批准之前，核对那边显示的是不是同一个配对码：</p>
+          <code className="sync-code">{visible(pairing)}</code>
+        </div>
+      )}
+      {needsKey && member !== true && (
+        <Can method="device.setup">
+          <div className="inset">
+            <h3>{step(1)}给这台电脑做一把钥匙</h3>
+            <p>
+              密钥加密后才进私有仓，要有钥匙才能解开。钥匙只留在这台电脑上。
+            </p>
+            <div className="actions">
+              <button
+                type="button"
+                disabled={change.busy}
+                onClick={() => setup("file")}
+              >
+                存成独立文件
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={change.busy}
+                onClick={() => setup("keychain")}
+              >
+                存进登录钥匙串
+              </button>
+            </div>
+          </div>
+        </Can>
+      )}
+      {started && member !== true && (
+        <Can method="device.request">
+          <div className="inset">
+            <h3>{step(2)}申请加入</h3>
+            <p>发出申请后会显示一个配对码，在另一台能用的电脑上核对并批准。</p>
+            <div className="actions">
+              <button
+                type="button"
+                disabled={change.busy || me?.key === null}
+                onClick={() => void request()}
+              >
+                {me?.key === null ? "先做好钥匙" : "申请加入"}
+              </button>
+            </div>
+          </div>
+        </Can>
+      )}
+      <Can method="recovery.create">
+        <div className="inset">
+          <h3>
+            {!started
+              ? `${step(2)}设置恢复口令，启用密钥`
+              : member === false
+                ? "没有别的电脑了？用恢复口令加入"
+                : member
+                  ? "更换恢复口令"
+                  : "恢复口令"}
+          </h3>
+          <p>
+            {started && member === false
+              ? "输入原来的恢复口令，这台电脑就能解开密钥，不用别的电脑批准。"
+              : "Continuo 会生成一个口令，只显示这一次，抄下来后要再输一遍。所有电脑都丢了时，只有它能找回密钥，所以要记在别处，不要和电脑放在一起。"}
+            {started &&
+              member === undefined &&
+              "这台电脑还没加入的话，不会生成新的，要输入原来的口令。"}
+          </p>
+          <div className="actions">
+            <button
+              type="button"
+              disabled={change.busy || me?.key === null}
+              onClick={() =>
+                void change.change(
+                  () => change.run("recovery.create"),
+                  "恢复口令设置好了。",
+                )
+              }
+            >
+              {me?.key === null
+                ? "先做好钥匙"
+                : !started
+                  ? "设置恢复口令"
+                  : member === false
+                    ? "用恢复口令加入"
+                    : member
+                      ? "更换恢复口令"
+                      : "设置或输入恢复口令"}
+            </button>
+          </div>
+        </div>
+      </Can>
+    </Panel>
+  );
+}
+
+function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
+  const change = useChange(reread);
+  const { layout } = useAgents();
+  const { can } = useConnection();
+  const [name, setName] = useState("");
+  const [target, setTarget] = useState("");
+  const [open, setOpen] = useState<string | null>(null);
+  const ids = [
+    ...new Set([...list.published, ...list.local_only, ...list.drafts]),
+  ].sort();
+  const targets = layout?.targets ?? [];
+  const landing = (id: string) => {
+    const found = targets.find((t) => t.id === id);
+    if (!found) return visible(id);
+    const agent = agentName(found.agent);
+    return found.id === found.agent ? agent : `${agent}（${visible(id)}）`;
+  };
+  const set = (id: string) =>
+    change.change(
+      () => change.run("secret.set", { id }),
+      `${visible(id)} 填好了，只在这台电脑上。点「发布」才会加密后存进私有仓。`,
+    );
+  const grant = (id: string, to: string) =>
+    void change.change(
+      () => change.run("secret.grant", { id, target: to }),
+      `${visible(id)} 可以在这台电脑上给 ${landing(to)} 用了。到「本机应用」写入后生效。`,
+    );
+  return (
+    <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>
+      <p className="muted">这里只有名字和状态，任何地方都不显示密钥本身。</p>
+      {list.paused && (
+        <p className="warn-text">
+          设备名单要先核对，或者上一次操作还没收尾，密钥暂时不能改。
+        </p>
+      )}
+      <Outcome of={change} />
+      {list.drafts.length > 0 && (
+        <div className="sync-todo">
+          <span>{list.drafts.length} 个填好了还没发布，别的电脑用不了</span>
+          <Can method="secret.publish" quiet>
+            <button
+              type="button"
+              disabled={change.busy}
+              onClick={() =>
+                void change.change(
+                  () => change.run("secret.publish"),
+                  "加密后发布到私有仓了。别的电脑同步之后才能用上。",
+                )
+              }
+            >
+              发布
+            </button>
+          </Can>
+        </div>
+      )}
+      <Can method="secret.set" />
+      {ids.length > 0 && !list.uses && (
+        <Unseen>哪些密钥已经放行给了谁，</Unseen>
+      )}
+      <ul className="rows">
+        {ids.map((id) => {
+          const uses = list.uses?.filter((use) => use.id === id);
+          return (
+            <li key={id}>
+              <span>
+                <strong>{visible(id)}</strong>
+                <small>
+                  {list.drafts.includes(id)
+                    ? "填好了，还没发布"
+                    : list.published.includes(id)
+                      ? "已加密存进私有仓"
+                      : "只在这台电脑上"}
+                </small>
+              </span>
+              <span className="actions">
+                <Can method="secret.set" quiet>
+                  <button
+                    type="button"
+                    disabled={change.busy}
+                    onClick={() => void set(id)}
+                  >
+                    换新值
+                  </button>
+                </Can>
+                {(can("secret.grant") === "ready" ||
+                  can("secret.forget") === "ready") && (
+                  <button
+                    type="button"
+                    aria-expanded={open === id}
+                    onClick={() => setOpen(open === id ? null : id)}
+                  >
+                    放行和移除
+                  </button>
+                )}
+              </span>
+              {open === id && (
+                <div className="inset sync-wide">
+                  <Can method="secret.grant">
+                    <p>
+                      放行之后，这台电脑会把它写进那个 agent
+                      的配置文件。确认框里会写明交给哪个程序、连到哪里。
+                    </p>
+                    {uses ? (
+                      uses.length ? (
+                        <ul className="rows">
+                          {uses.map((use) => (
+                            <li key={`${use.target}:${use.entry}`}>
+                              <span>
+                                {landing(use.target)}
+                                {use.entry && (
+                                  <small>{visible(use.entry)}</small>
+                                )}
+                              </span>
+                              {use.status === "granted" ? (
+                                <span className="tag done">已放行</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={change.busy}
+                                  onClick={() => grant(id, use.target)}
+                                >
+                                  放行
+                                </button>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="muted">现在没有 MCP 用到它。</p>
+                      )
+                    ) : (
+                      <div className="sync-line">
+                        <select
+                          aria-label="放行给哪个落点"
+                          value={target}
+                          onChange={(event) => setTarget(event.target.value)}
+                        >
+                          <option value="">选一个落点</option>
+                          {targets.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {landing(t.id)}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!target || change.busy}
+                          onClick={() => grant(id, target)}
+                        >
+                          放行
+                        </button>
+                      </div>
+                    )}
+                  </Can>
+                  <Can method="secret.forget">
+                    <div className="actions">
+                      <span className="muted">
+                        移除后所有电脑都不能再用它，网站上的旧密钥要另外作废
+                      </span>
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={change.busy}
+                        onClick={() =>
+                          void change.change(
+                            () => change.run("secret.forget", { id }),
+                            `移除了 ${visible(id)}。`,
+                          )
+                        }
+                      >
+                        移除
+                      </button>
+                    </div>
+                  </Can>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <Can method="secret.set" quiet>
+        <form
+          className="sync-line"
+          onSubmit={(event: FormEvent) => {
+            event.preventDefault();
+            void set(name.trim()).then(
+              (outcome) => outcome?.status === "done" && setName(""),
+            );
+          }}
+        >
+          <input
+            aria-label="新密钥的名字"
+            placeholder="新密钥的名字，比如 github-token"
+            value={name}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event) => setName(event.target.value)}
+          />
+          <button disabled={!name.trim() || change.busy}>填写新密钥</button>
+        </form>
+        <p className="muted">
+          这里只填名字，不要把密钥本身写进来；密钥在下一步的安全输入里填。
+        </p>
+      </Can>
+    </Panel>
+  );
+}
