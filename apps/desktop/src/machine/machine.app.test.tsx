@@ -1507,6 +1507,12 @@ test("A landing that would stop is named; a value that cannot be used is refused
         details: { status: { missing: ["desk"] } },
         stops: true,
       },
+      {
+        target: "codex",
+        title: "Codex",
+        code: "not_found",
+        message: "no configuration of this agent at that root",
+      },
     ],
   });
   await open();
@@ -1515,6 +1521,9 @@ test("A landing that would stop is named; a value that cannot be used is refused
   await click("预览影响", panel);
   await within(panel).findByText(
     "Claude Code会停下，已有的文件先留着：缺变量「desk」",
+  );
+  expect(panel.textContent).toContain(
+    "Codex现在写不了：那个位置没有这个 agent 的配置文件夹",
   );
   expect(panel.textContent).not.toContain("没有落点受影响");
 
