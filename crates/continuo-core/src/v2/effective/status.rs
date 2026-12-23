@@ -82,6 +82,30 @@ pub struct SourceStop {
     pub drafts: BTreeSet<String>,
 }
 
+/// A landing that waits as a whole because one of its places cannot be read or written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreachable {
+    pub target: String,
+    pub agent: String,
+    /// `~/…`
+    pub path: String,
+    /// What is wrong there and what helps, for the person.
+    pub reason: String,
+}
+
+/// What the last round could not write: anything at all, or some `landings` alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastError {
+    /// Since when it is like this.
+    pub at: u64,
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+    #[serde(default)]
+    pub landings: Vec<Unreachable>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +130,9 @@ pub struct Status {
     /// Why the last round paused, until a round completes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// Gone with the first round that writes everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<LastError>,
 }
 
 /// A plan that failed this many times in a row is not retried automatically.
@@ -165,6 +192,24 @@ impl Status {
         result
     }
 
+    /// Keep what the last round could not write; whether that says anything new.
+    pub fn remember(&mut self, now: Option<LastError>) -> bool {
+        let same = match (&self.last_error, &now) {
+            (Some(old), Some(new)) => {
+                let since = LastError {
+                    at: old.at,
+                    ..new.clone()
+                };
+                *old == since
+            }
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if !same {
+            self.last_error = now;
+        }
+        !same
+    }
+
     pub fn failed(&mut self, plan: &str) {
         match &mut self.failure {
             Some(f) if f.plan == plan => f.count += 1,
@@ -222,5 +267,27 @@ mod tests {
         s.failed("p");
         assert!(s.stopped("p"));
         assert!(!s.stopped("q"));
+    }
+
+    #[test]
+    fn an_error_that_stays_the_same_keeps_its_time() {
+        let error = |at: u64, message: &str| {
+            Some(LastError {
+                at,
+                code: "blocked".into(),
+                message: message.into(),
+                details: None,
+                landings: Vec::new(),
+            })
+        };
+        let mut s = Status::default();
+        assert!(!s.remember(None));
+        assert!(s.remember(error(1, "a")));
+        assert!(!s.remember(error(2, "a")));
+        assert_eq!(s.last_error, error(1, "a"));
+        assert!(s.remember(error(3, "b")));
+        assert_eq!(s.last_error, error(3, "b"));
+        assert!(s.remember(None));
+        assert_eq!(s.last_error, None);
     }
 }

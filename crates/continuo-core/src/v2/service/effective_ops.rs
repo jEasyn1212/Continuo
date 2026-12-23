@@ -24,7 +24,7 @@ use crate::{
         },
         effective::{
             exec,
-            status::{SourceStop, Status},
+            status::{LastError, SourceStop, Status, Unreachable},
             Held, Landing, Ledger, Record,
         },
         effects::{AutoApply, EntryKey, Reason, Slot},
@@ -247,6 +247,55 @@ pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Va
 /// it is `new`: not waiting before this round, or waiting for another version. `left` is what
 /// landings that are gone left behind and nobody took away yet.
 fn reported(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    run: impl FnOnce(&Engine) -> Result<sync::Report>,
+) -> Result<Value> {
+    let out = report(env, lock, run);
+    let kept = remember(env, lock, out.as_ref());
+    out.and_then(|report| kept.map(|()| report))
+}
+
+/// What a round could not write, for `sync.status`: a round nobody waits for says it nowhere
+/// else.
+pub(super) fn remember(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    round: std::result::Result<&Value, &crate::Error>,
+) -> Result<()> {
+    let mut status = Status::load(env.paths())?;
+    let at = now();
+    let last = match round {
+        Err(e) => Some(LastError {
+            at,
+            code: e.code.clone(),
+            message: e.message.clone(),
+            details: e.details.clone(),
+            landings: Vec::new(),
+        }),
+        Ok(report) => {
+            let rows = report["unreachable"].clone();
+            let landings: Vec<Unreachable> = serde_json::from_value(rows).unwrap_or_default();
+            let each = landings
+                .iter()
+                .map(|l| format!("{}（{}：{}）", l.target, l.path, l.reason));
+            let each: Vec<String> = each.collect();
+            (!each.is_empty()).then(|| LastError {
+                at,
+                code: Code::Blocked.as_str().to_owned(),
+                message: format!("这些落点这次没有更新，别的照常：{}", each.join("；")),
+                details: None,
+                landings,
+            })
+        }
+    };
+    match status.remember(last) {
+        true => status.save(lock),
+        false => Ok(()),
+    }
+}
+
+fn report(
     env: &ServiceEnv,
     lock: &TxLock,
     run: impl FnOnce(&Engine) -> Result<sync::Report>,
