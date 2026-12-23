@@ -144,13 +144,21 @@ confirming(
     expect(existsSync(path.dirname(own))).toBe(false);
     expect(lab.read("mine.txt")).toBe("mine\n");
     await click("知道了", left);
+
+    const past = await region("最近移除的");
     await waitFor(
       () =>
         expect(
-          screen.queryByRole("region", { name: "离开布局后留下的内容" }),
+          screen.queryByRole("region", { name: "claude-code 留下的内容" }),
         ).toBeNull(),
       LONG,
     );
+    await click("预览退回", past);
+    // Only plain text comes back, so the preview was all there is to ask.
+    await click("退回这次移除", past);
+    await says(/^已退回，写回了/);
+    expect(lab.read(`.claude/${FOLD}`)).toContain("先对折。");
+    await region("claude-code 留下的内容");
   },
 );
 
