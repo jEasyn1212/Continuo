@@ -152,7 +152,14 @@ pub struct RevertPreview {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub restore_paths: Vec<PathBuf>,
+    /// Automatic entries the takeover paused; giving the batch back starts them again.
     pub legacy_entries_to_restore: Vec<LegacyEntry>,
+    /// Entries only a person runs. Continuo never stopped them and does not start them.
+    #[serde(default)]
+    pub legacy_entries_manual: Vec<LegacyEntry>,
+    /// Where the files from before the takeover are kept, also afterwards.
+    #[serde(default)]
+    pub backup_path: PathBuf,
 }
 
 /// Result of a completed, verified explicit revert.

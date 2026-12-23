@@ -1322,6 +1322,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         | "local.status"
         | "local.takeover_preview"
         | "layout.list"
+        | "layout.vars"
         | "sync.status"
         | "sync.check"
         | "sync.held"
@@ -1396,6 +1397,12 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "import.batch_commit" => vec![batch()],
         "layout.preview_switch" | "layout.save_from_local" => vec![json!({"layout":"default"})],
         "layout.select" => vec![json!({"layout":"default","plan":zero})],
+        "layout.preview_vars" => vec![json!({"vars":{"desk":"~/desk"}})],
+        "layout.set_vars" => {
+            let vars = json!({"desk":"~/desk"});
+            let preview = d.ok("layout.preview_vars", json!({"vars":vars}));
+            vec![json!({"vars":vars,"plan":preview["plan"]})]
+        }
         "sync.decide" => ["defer", "revoke", "accept"]
             .iter()
             .flat_map(|decision| {

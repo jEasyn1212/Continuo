@@ -686,6 +686,12 @@ impl Drift<'_> {
             Action::Unmanage => {
                 change.after.clone_from(&change.before);
                 fragments.remove(idx);
+                // Only the record goes: to call it a deletion would announce what never happens.
+                effects.push(
+                    EffectKind::LayoutChange,
+                    Some(region.path.display().to_string()),
+                    "Continuo 以后不写这一处，文件里现有的内容不动",
+                );
             }
             Action::Restore => {
                 effects = snapshot.effects;
@@ -727,7 +733,9 @@ impl Drift<'_> {
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
         effects.extend(transforms::derive_effects(&native, &owned));
-        effects.extend(transforms::fragment_effects(&native, &owned));
+        if action != Action::Unmanage {
+            effects.extend(transforms::fragment_effects(&native, &owned));
+        }
         // The preview, the confirmation and the check before the write all take them from here.
         let mut effects = effects.dedup();
         confidential.screen(&mut effects);

@@ -173,8 +173,9 @@ confirming(
     await choose("radio", /不再管理这一处/);
     const box = await editBox();
     await within(box).findByText("本机文件不动。", {}, LONG);
-    // The service calls it a deletion; the page says of what.
-    await within(box).findByText(/去掉 Continuo 的管理记录/, {}, LONG);
+    // Nothing is deleted, and nothing says so.
+    await within(box).findByText(/文件里现有的内容不动/, {}, LONG);
+    expect(box.textContent).not.toContain("删除");
     await click("不再管理这一处", box);
     await answer("去确认");
     await says("这一处以后不归 Continuo 管，本机内容没有动");

@@ -8,6 +8,7 @@
 
 mod codex_landings;
 mod grades;
+mod layout_vars;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -581,14 +582,22 @@ fn connections_and_scripts_need_the_owner_and_wait_on_this_machine() {
         lab.confirmed("library.write", write)
     }));
     // Committed, but frozen on this machine until it is decided.
-    assert_eq!(out["apply"]["held"].as_array().unwrap().len(), 1, "{out}");
+    let frozen = |out: &Value| {
+        let held = out["apply"]["held"].as_array().unwrap();
+        assert_eq!(held.len(), 1, "{out}");
+        assert_eq!(held[0]["item"], "claude-code:mcp:press", "{out}");
+        held[0]["new"].clone()
+    };
+    assert_eq!(frozen(&out), true);
     assert_eq!(fs::read(lab.home.join(".claude.json")).ok(), native);
-    // The library stays readable and writable meanwhile.
+    // The library stays readable and writable meanwhile. The next edit reports the frozen
+    // entry too, as one that was already waiting.
     lab.ok("library.list", json!({}));
-    lab.ok(
+    let spare = lab.ok(
         "library.write",
         json!({"kind": "note", "id": "spare", "content": "A spare sheet.\n"}),
     );
+    assert_eq!(frozen(&spare), false);
     lab.accept();
     let native = fs::read_to_string(lab.home.join(".claude.json")).unwrap();
     assert!(native.contains("press.paper.invalid"), "{native}");

@@ -40,6 +40,8 @@ continuo reclaim --target ID --path PATH --action reclaim|restore|unmanage [--lo
                  [--plan SHA256]
 continuo compose [--target ID]
 continuo layout list | preview --layout ID | select --layout ID --plan SHA256
+continuo layout vars [--layout ID]
+continuo layout set [NAME=VALUE]... [--unset NAME]... [--plan SHA256]
 continuo encrypt notes/ID.md | skills/ID
 continuo vendor update ID [--branch NAME] | ID --commit OID [--plan SHA256]
 continuo sync [--background]
@@ -225,7 +227,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
         "layout" => {
             let (sub, rest) = rest
                 .split_first()
-                .ok_or_else(|| usage("layout needs list, preview or select"))?;
+                .ok_or_else(|| usage("layout needs list, preview, select, vars or set"))?;
             match sub.as_str() {
                 "list" => ("layout.list", flags(rest, none, &[])?),
                 "preview" => {
@@ -242,7 +244,41 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     require(&parsed.0, &["layout", "plan"])?;
                     ("layout.select", parsed)
                 }
-                _ => return Err(usage("layout needs list, preview or select")),
+                "vars" => (
+                    "layout.vars",
+                    flags(rest, &[("--layout", "layout", false)], &[])?,
+                ),
+                // Without a plan: show what the values would change, and the plan to confirm.
+                "set" => {
+                    let given = rest.iter().take_while(|a| !a.starts_with("--")).count();
+                    let (values, rest) = rest.split_at(given);
+                    let spec: Spec = &[("--unset", "unset", true), ("--plan", "plan", false)];
+                    let (mut params, set) = flags(rest, spec, &[])?;
+                    let mut vars = Map::new();
+                    for pair in values {
+                        let (name, value) = pair
+                            .split_once('=')
+                            .ok_or_else(|| usage("a variable is given as NAME=VALUE"))?;
+                        vars.insert(name.to_owned(), json!(value));
+                    }
+                    let unset = params.remove("unset").unwrap_or_default();
+                    for name in unset.as_array().into_iter().flatten() {
+                        vars.insert(name.as_str().unwrap_or_default().to_owned(), Value::Null);
+                    }
+                    if vars.is_empty() || vars.len() != given + unset.as_array().map_or(0, Vec::len)
+                    {
+                        return Err(usage(
+                            "name each variable once, as NAME=VALUE or --unset NAME",
+                        ));
+                    }
+                    let method = match params.contains_key("plan") {
+                        true => "layout.set_vars",
+                        false => "layout.preview_vars",
+                    };
+                    params.insert("vars".into(), Value::Object(vars));
+                    (method, (params, set))
+                }
+                _ => return Err(usage("layout needs list, preview, select, vars or set")),
             }
         }
         "device" if rest.first().is_some_and(|s| s == "setup") => {
@@ -649,6 +685,18 @@ mod tests {
                 .method,
             "layout.select"
         );
+        let set = parse(&args("layout set desk=~/Desk --unset code")).unwrap();
+        assert_eq!(set.method, "layout.preview_vars");
+        assert_eq!(
+            set.params,
+            json!({"vars": {"desk": "~/Desk", "code": null}})
+        );
+        let set = parse(&args("layout set desk=a=b --plan abc")).unwrap();
+        assert_eq!(set.method, "layout.set_vars");
+        assert_eq!(set.params, json!({"vars": {"desk": "a=b"}, "plan": "abc"}));
+        for bad in ["", " desk", " --plan abc", " desk=x --unset desk"] {
+            assert!(parse(&args(&format!("layout set{bad}"))).is_err(), "{bad}");
+        }
         assert_eq!(
             parse(&args("encrypt notes/paper.md")).unwrap().params,
             json!({"kind": "note", "id": "paper"})

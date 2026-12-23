@@ -562,6 +562,21 @@ pub(super) struct Active {
     pub local: Option<LocalChoice>,
 }
 
+impl Active {
+    /// The selected layout and this machine's choices; stops on settings not honoured yet.
+    pub fn choice(&self) -> Result<&LocalChoice> {
+        let local = self.local.as_ref().ok_or_else(|| {
+            Code::NotFound.err("no layout is selected on this machine yet; import first")
+        })?;
+        if local.unsupported {
+            return Err(Code::Blocked.err(
+                "local.toml uses a setting this release cannot honour yet; nothing is rendered",
+            ));
+        }
+        Ok(local)
+    }
+}
+
 pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
     let state = RepoState::load(env)?
         .ok_or_else(|| Code::NotFound.err("this machine has no library yet; run init first"))?;

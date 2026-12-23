@@ -432,9 +432,9 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
             let body = note.body.trim();
             if !body.is_empty() && outside.contains(body) {
                 steps.push(format!(
-                    "原文仍在，接管前会出现重复: the original text of note {} is still in {} outside the managed block, so the agent reads it twice until takeover (C5)",
-                    note.id,
-                    c.path.display()
+                    "原文仍在，接管前会出现重复：{} 里还有「{}」的原文，在 Continuo 管的那一段外面，agent 会读到两遍；接管以后就只剩一份",
+                    c.path.display(),
+                    note.id
                 ));
             }
         }
@@ -444,10 +444,12 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
 
 fn retired_steps(retired: &Retired) -> Vec<String> {
     let edited = retired.edited.iter().map(|(path, locator)| {
-        let at = locator.as_deref().unwrap_or("whole node");
+        let at = match locator {
+            Some(at) => format!("{} 里的「{at}」", path.display()),
+            None => path.display().to_string(),
+        };
         format!(
-            "{} ({at}) 已不在这个落点的组合里，但被手改过，这次不动。用 local.reclaim 决定：restore 移除，unmanage 留给自己管",
-            path.display()
+            "{at} 已不在这个落点的组合里，但被手改过，这次不动。要移除就选「恢复成知识库的样子」，要自己留着就选「不再管理这一处」（命令行是 local.reclaim 的 restore 和 unmanage）"
         )
     });
     let folders = retired.folders.iter().map(|path| {
@@ -716,7 +718,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     manual_steps.extend(retired_steps(&retired));
     if held_back {
         manual_steps.push(
-            "changes wait for a decision on this machine (sync.held, sync.decide), so this plan renders what this machine approved; library and layout changes made since apply after them".into(),
+            "这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".into(),
         );
     }
     let mut scope: Vec<String> = vec![target.id.clone()];
