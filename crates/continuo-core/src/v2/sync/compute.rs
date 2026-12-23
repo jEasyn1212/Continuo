@@ -3,7 +3,11 @@
 //! served from held copies where the worktree no longer has that version), attribute the
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
-use super::{readers, Absent, Engine, Request};
+use super::{
+    readers,
+    together::{layout, Together},
+    Absent, Engine, Request,
+};
 use crate::{
     v2::{
         adapter::{
@@ -139,6 +143,72 @@ fn keys_for<'a>(
         .map(|slot| key_of(target, *slot, id))
         .filter(|k| known(k))
         .collect()
+}
+
+/// What other landings keep at a place this decision needs (`details.others`): the state of
+/// their entry there, and what they want of it. `wants` is `None` when that is not known now.
+fn others<'a>(
+    conflicts: &[PlanConflict],
+    owned: &Ownership,
+    l: &Ledger,
+    moving: &BTreeMap<EntryKey, Option<Versioned>>,
+    wants: impl Fn(&EntryKey) -> Option<Option<&'a Versioned>>,
+) -> Vec<serde_json::Value> {
+    let mut out = BTreeMap::new();
+    for conflict in conflicts {
+        let (path, at, targets) = match conflict {
+            PlanConflict::InstallMode { path, targets, .. }
+            | PlanConflict::NodeKind { path, targets, .. } => (path, None, targets),
+            PlanConflict::Content {
+                path,
+                locator,
+                targets,
+                ..
+            } => (path, locator.as_ref(), targets),
+            _ => continue,
+        };
+        let there: BTreeSet<(EntryKind, &str)> = owned
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter(|f| at.is_none() || f.locator.as_ref() == at)
+            .flat_map(|f| f.sources.iter().map(|s| (s.kind, s.id.as_str())))
+            .collect();
+        for (k, new) in moving {
+            if !targets.contains(&k.target) || !there.contains(&(k.slot.kind(), &k.id)) {
+                continue;
+            }
+            for target in targets {
+                let other = key_of(target, k.slot, &k.id);
+                if moving.contains_key(&other) {
+                    continue;
+                }
+                let state = match (l.held(&other), l.pin(&other)) {
+                    (Some(_), _) => "waiting",
+                    (None, Some(_)) => "kept",
+                    (None, None) => "unchanged",
+                };
+                let wants = wants(&other).map(|v| match v.map(|v| &v.item) {
+                    None => serde_json::json!({ "removed": true }),
+                    Some(Item::Skill(s)) => serde_json::json!({
+                        "install": s.install,
+                        "same_content": matches!(
+                            new.as_ref().map(|v| &v.item),
+                            Some(Item::Skill(n)) if n.sha256 == s.sha256
+                        ),
+                    }),
+                    Some(item) => serde_json::json!({
+                        "same_content": new.as_ref().is_some_and(|n| &n.item == item),
+                    }),
+                });
+                let row = serde_json::json!({
+                    "item": other.to_string(), "target": target, "state": state, "wants": wants,
+                });
+                out.insert(other, row);
+            }
+        }
+    }
+    out.into_values().collect()
 }
 
 fn under(path: &Path, root: &Path) -> Option<String> {
@@ -695,67 +765,16 @@ impl Engine<'_> {
         Ok(out)
     }
 
-    /// What accepting `keys` accepts. A layout change is accepted for the whole landing at once,
-    /// and together with the landing on the other side of the same files: when one landing
-    /// gives up a region that another one is about to write (a new ID for the same root, or
-    /// for the same shared skills), it is rewritten in place, never removed and then installed
-    /// again.
-    fn whole_landings(
+    /// Whether the landings of `group` can be written whole now.
+    fn ready(
         &self,
-        keys: &BTreeSet<EntryKey>,
+        group: &BTreeSet<&str>,
         l: &Ledger,
         pairs: &[(Instance, ResolvedTarget)],
-        owned: &Ownership,
         absent: &Absent,
-    ) -> Result<BTreeSet<EntryKey>> {
-        let moved = |h: &&Held| h.reasons.contains(&Reason::Layout);
-        let changing: BTreeSet<&str> = l
-            .held
-            .iter()
-            .filter(moved)
-            .map(|h| h.key.target.as_str())
-            .collect();
-        let mut group: BTreeSet<&str> = keys
-            .iter()
-            .filter(|k| l.held(k).is_some_and(|h| moved(&h)))
-            .map(|k| k.target.as_str())
-            .collect();
-        if group.is_empty() {
-            return Ok(keys.clone());
-        }
-        let mut users = Users::default();
-        for (i, t) in pairs {
-            if changing.contains(t.id.as_str()) {
-                let plan = self.host.render(i, t)?.plan;
-                users.add(&t.id, Some(&plan), &t.skills);
-            }
-        }
-        // (gives the region up, is about to write it)
-        let mut handed: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for (path, fragments) in owned {
-            for f in fragments.iter().filter(|f| f.sha256.is_some()) {
-                let reads = |t: &str| f.readers.iter().any(|r| r == t);
-                let renders = |t: &str| users.renders(t, path, &f.locator);
-                for from in changing.iter().filter(|t| reads(t) && !renders(t)) {
-                    for to in changing.iter().filter(|t| !reads(t) && renders(t)) {
-                        handed.insert((from, to));
-                    }
-                }
-            }
-        }
-        loop {
-            let before = group.len();
-            for (from, to) in &handed {
-                if group.contains(from) || group.contains(to) {
-                    group.extend([from, to]);
-                }
-            }
-            if group.len() == before {
-                break;
-            }
-        }
+    ) -> Result<()> {
         // A landing of this layout that is not rendered here keeps its place.
-        for id in &group {
+        for id in group {
             let Some(old) = l.landings.get(*id).map(|l| &l.instance.home) else {
                 continue;
             };
@@ -776,15 +795,7 @@ impl Engine<'_> {
                     })));
             }
         }
-        let mut out = keys.clone();
-        out.extend(
-            l.held
-                .iter()
-                .filter(moved)
-                .filter(|h| group.contains(h.key.target.as_str()))
-                .map(|h| h.key.clone()),
-        );
-        Ok(out)
+        Ok(())
     }
 
     fn render(
@@ -1349,8 +1360,9 @@ impl Engine<'_> {
             }
             Request::Decide { keys } => {
                 method = "sync.decide";
-                let keys = self.whole_landings(keys, &l, &pairs, &owned, &absent)?;
-                for k in &keys {
+                let (all, whole) = Together::new(self.host, &l, &pairs, &owned)?.of(keys);
+                self.ready(&whole, &l, &pairs, &absent)?;
+                for k in &all {
                     let h = l
                         .held(k)
                         .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
@@ -1359,24 +1371,30 @@ impl Engine<'_> {
                             .err("the agent of this target did not say its version; sync again")
                             .details(serde_json::json!({ "target": k.target })));
                     }
+                    // Which one it is: not always the entry that was chosen.
+                    let which = || serde_json::json!({ "item": k.to_string() });
                     if h.class == Class::Pause {
-                        return Err(Code::Blocked.err(
-                            "the effect of this change could not be determined; it stays paused",
-                        ));
+                        return Err(Code::Blocked
+                            .err(
+                                "the effect of this change could not be determined; it stays paused",
+                            )
+                            .details(which()));
                     }
                     if let Some(why) = unopened.get(&k.target) {
-                        return Err(Code::Blocked.err(why.clone()));
+                        return Err(Code::Blocked.err(why.clone()).details(which()));
                     }
                     match hand.get(k) {
                         Some(Reason::Effect { .. }) => {
                             return Err(Code::Blocked.err(
                                 "what this machine has for this entry cannot be judged now (agent missing or its version unknown); it stays as it is",
-                            ))
+                            )
+                            .details(which()))
                         }
                         Some(_) => {
                             return Err(Code::ExternalChange.err(
                                 "the native file was edited by hand; resolve that edit before accepting",
-                            ))
+                            )
+                            .details(which()))
                         }
                         None => {}
                     }
@@ -1407,9 +1425,9 @@ impl Engine<'_> {
                         }
                     }
                     if unbound.contains(k) {
-                        return Err(
-                            Code::Blocked.err("a ${skill_dir:} names no skill; it stays paused")
-                        );
+                        return Err(Code::Blocked
+                            .err("a ${skill_dir:} names no skill; it stays paused")
+                            .details(which()));
                     }
                     if let Some(Item::Mcp(m)) = d.map(|v| &v.item) {
                         for secret in fx::secret_ids(&m.fields) {
@@ -1631,9 +1649,25 @@ impl Engine<'_> {
                         continue;
                     }
                 } else if !rendered.conflicts.is_empty() {
+                    let mut details = serde_json::json!({ "conflicts": rendered.conflicts });
+                    if let Request::Decide { .. } = request {
+                        let listed = |t: &str| pairs.iter().any(|(_, r)| r.id == t);
+                        let known = |t: &str| listed(t) || !absent.contains_key(t);
+                        let others = others(&rendered.conflicts, &owned, &l, &moving, |k| match l
+                            .held(k)
+                        {
+                            Some(_) if known(&k.target) => Some(desired.get(k)),
+                            Some(_) => None,
+                            None => Some(approved.get(k)),
+                        });
+                        if !others.is_empty() {
+                            details["others"] = serde_json::json!(others);
+                            details["next"] = "these landings use the same place and keep something else there: give all of them the same version and one way to install it, or decide what they wait for first".into();
+                        }
+                    }
                     return Err(Code::Blocked
                         .err("shared resource planning found conflicts; nothing will be written")
-                        .details(serde_json::json!({ "conflicts": rendered.conflicts })));
+                        .details(details));
                 } else if !rendered.dropped.is_empty()
                     && rendered.dropped.iter().any(|(t, kind, id)| {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
@@ -1880,6 +1914,16 @@ impl Engine<'_> {
                 changes.parent.as_deref().unwrap_or_default()
             ));
         }
+        if let Request::Decide { keys } = request {
+            let landings: BTreeSet<&str> = moved.iter().map(|c| c.key.target.as_str()).collect();
+            if landings.iter().any(|t| keys.iter().all(|k| k.target != *t)) {
+                let all: Vec<&str> = landings.into_iter().collect();
+                summary.push(format!(
+                    "这几个落点用的是同一处，一起接受：{}",
+                    all.join("、")
+                ));
+            }
+        }
         for c in &moved {
             let state = match (&c.from, &c.to) {
                 (None, Some(_)) => "新装",
@@ -1958,13 +2002,19 @@ impl Engine<'_> {
             let landing = l.landings.get(&tid);
             let desired = pairs.iter().find(|(_, t)| t.id == tid);
             let moves = moving.keys().any(|k| k.target == tid);
+            // Part of a layout change went along with another landing: the rest still waits as
+            // one, so this landing is not taken for changed yet.
+            let part = l
+                .held
+                .iter()
+                .any(|h| layout(h) && h.key.target == tid && !moving.contains_key(&h.key));
             let back = returning.iter().find(|r| r.target.id == tid);
             let (instance, shape) = match (back.or(landing), desired) {
                 (Some(r), _) if back.is_some() => (r.instance.clone(), r.target.clone()),
                 (Some(a), Some((i, t))) => {
                     let same = effective::identity(&a.instance, &a.target).ok()
                         == effective::identity(i, t).ok();
-                    if same || moves {
+                    if same || (moves && !part) {
                         (i.clone(), t.clone())
                     } else {
                         (a.instance.clone(), a.target.clone())

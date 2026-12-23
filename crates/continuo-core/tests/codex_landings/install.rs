@@ -6,7 +6,7 @@ const LOCAL: &str = ".config/continuo/local.toml";
 const WITH_FOLD: &[u8] = b"title = \"Shared\"\nalways = [\"house\"]\nskills = [\"fold\"]\n";
 
 /// Every landing has the skill `fold`, which no layout says how to install.
-fn folded() -> (Lab, PathBuf) {
+pub(super) fn folded() -> (Lab, PathBuf) {
     let lab = house();
     lab.reviewed(&[
         ("skills/fold/SKILL.md", FOLD.as_bytes(), false),
@@ -17,7 +17,7 @@ fn folded() -> (Lab, PathBuf) {
 }
 
 /// This machine's own choice of how some landings install skills.
-fn install(lab: &Lab, choices: &[(&str, &str)]) {
+pub(super) fn install(lab: &Lab, choices: &[(&str, &str)]) {
     let path = lab.home.join(LOCAL);
     let text = fs::read_to_string(&path).unwrap();
     let own = "\n[skills.per_target]\n";
@@ -29,7 +29,7 @@ fn install(lab: &Lab, choices: &[(&str, &str)]) {
     fs::write(&path, text).unwrap();
 }
 
-fn is_link(path: &Path) -> bool {
+pub(super) fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).unwrap().is_symlink()
 }
 
