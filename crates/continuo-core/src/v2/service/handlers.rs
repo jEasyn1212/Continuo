@@ -28,6 +28,9 @@ pub enum Handler {
     Join,
     /// No persistent side effects at all (no files, locks, Git or network writes).
     Read(fn(&Ctx, &Value) -> Result<Value>),
+    /// A read that needs the transaction lock (receipts, the effective ledger, an export of
+    /// `main`). The service takes it before the handler reads anything and passes it in `Ctx`.
+    LockedRead(fn(&Ctx, &Value) -> Result<Value>),
     /// `prepare` must be free of side effects and compute the real plan, including the
     /// effects it derives from the final diff. The service runs it twice: before `authorize`
     /// and again under the lock after recovery, and refuses when the two differ. `commit`
@@ -74,7 +77,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: import_ops::commit_prepare,
             commit: import_ops::commit_commit,
         },
-        "local.plan" => Handler::Read(native_ops::plan),
+        "local.plan" => Handler::LockedRead(native_ops::plan),
         "local.apply" => Handler::Mutate {
             prepare: native_ops::apply_prepare,
             commit: native_ops::apply_commit,
@@ -97,7 +100,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: repo_ops::sync_prepare,
             commit: repo_ops::sync_commit,
         },
-        "sync.held" => Handler::Read(effective_ops::held),
+        "sync.held" => Handler::LockedRead(effective_ops::held),
         "sync.decide" => Handler::Mutate {
             prepare: effective_ops::decide_prepare,
             commit: effective_ops::decide_commit,
@@ -106,9 +109,9 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: effective_ops::undo_prepare,
             commit: effective_ops::undo_commit,
         },
-        "library.list" => Handler::Read(entry_ops::list),
-        "library.read" => Handler::Read(entry_ops::read),
-        "library.preview" => Handler::Read(entry_ops::preview),
+        "library.list" => Handler::LockedRead(entry_ops::list),
+        "library.read" => Handler::LockedRead(entry_ops::read),
+        "library.preview" => Handler::LockedRead(entry_ops::preview),
         "library.write" => Handler::Mutate {
             prepare: entry_ops::write_prepare,
             commit: entry_ops::commit,
@@ -121,7 +124,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: entry_ops::rename_prepare,
             commit: entry_ops::commit,
         },
-        "adapter.list" => Handler::Read(adapter_ops::list),
+        "adapter.list" => Handler::LockedRead(adapter_ops::list),
         "compose.preview" => Handler::Read(library_ops::compose_preview),
         "layout.list" => Handler::Read(library_ops::layout_list),
         "layout.preview_switch" => Handler::Read(library_ops::preview_switch),
@@ -129,12 +132,12 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: library_ops::select_prepare,
             commit: library_ops::select_commit,
         },
-        "local.status" => Handler::Read(drift_ops::status),
+        "local.status" => Handler::LockedRead(drift_ops::status),
         "local.reclaim" => Handler::Mutate {
             prepare: drift_ops::reclaim_prepare,
             commit: drift_ops::reclaim_commit,
         },
-        "local.takeover_preview" => Handler::Read(takeover_ops::preview),
+        "local.takeover_preview" => Handler::LockedRead(takeover_ops::preview),
         "local.takeover" => Handler::Mutate {
             prepare: takeover_ops::takeover_prepare,
             commit: takeover_ops::takeover_commit,

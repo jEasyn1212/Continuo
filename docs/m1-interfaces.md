@@ -242,6 +242,8 @@ Codex 对 `m1-batch1`（5223f3d）的交叉审查共 20 项，全部在本版处
 | `out/`、`adapters/` | `out()`、`adapters()` | 第一批不用 |
 
 - **事务锁**：整个本机只有一把锁 `TxLock`。服务层在每个修改操作 `authorize` 之后拿一次，先跑恢复、再重算计划，然后把锁放进 `Tx` 交给 `commit`；`commit` 再传给 `Writer` 和 `Staging`（参数 `&TxLock` 就是「持有锁」的证明，它们会核对 `lock.paths()` 是自己的那套路径）。包内代码不要自己再去拿锁，否则会自锁（`busy`）。
+- **等锁**：`ServiceEnv::lock()` 最多等 10 秒，超时仍是 `busy`，等待中能取消（`cancelled`）。同一进程里按先后排队；已经持锁的线程再拿会立刻 `busy`，不会等自己。`Caller::background` 不等，和以前一样让给正在进行的操作，定时的几轮不会堆起来。测试用 `with_lock_wait` 换成短上限。
+- **要锁的读操作**登记成 `Handler::LockedRead`：服务层先拿锁再调用处理函数，锁在 `Ctx::lock` 里。不要用 `Handler::Read` 再自己拿锁：先读一部分、等锁、再读剩下的，会把写之前和写之后的内容拼在一起。修改操作的第一次 `prepare` 在有本机状态时也在锁内跑，`authorize` 之前放开。
 
 ## 2. 契约速览（`V/contract/`）
 
@@ -319,7 +321,7 @@ sequenceDiagram
 3. 输入不超过 1 MiB（`input_too_large`）；任何层级的参数名含 `confirm` 或 `approv` 一律 `invalid_params`（辅助防线，不回显参数名）；按目录里的封闭 schema 校验（字符串非空、`format: id / sha256`、枚举、整数范围、字符串数组去重，禁止多余字段）。错误消息固定，只带 schema 里已有的字段名；
 4. `Confirm::Always` 的操作，调用方不能确认 → `needs_local_confirmation`（只带 `method`）；
 5. 注册表里没有处理函数 → `not_implemented`（`details.owner` 写明哪个包）；
-6. 读操作直接执行；修改操作：`prepare`（无副作用，算出真实计划、`ConfirmationBinding`、补算后的效果和摘要）→ `authorize` → 拿 `TxLock` → 恢复（写入器、Git）→ 再 `prepare` → 两次的 `binding` 与 `effects` 必须相同 → `commit(ctx, Tx, 第二次的结果, confirmation)`。
+6. 读操作直接执行，要锁的（`LockedRead`）先拿 `TxLock`；修改操作：`prepare`（无副作用，算出真实计划、`ConfirmationBinding`、补算后的效果和摘要）→ `authorize` → 拿 `TxLock` → 恢复（写入器、Git）→ 再 `prepare` → 两次的 `binding` 与 `effects` 必须相同 → `commit(ctx, Tx, 第二次的结果, confirmation)`。
 
 **拒绝参数自批的依据**是封闭 schema 加上入口自己构造的 `Caller`：请求里没有任何字段能变成确认，参数名过滤只是辅助。
 
@@ -355,7 +357,7 @@ sequenceDiagram
 | `plan_changed` | 预览摘要和当前输入不符，或锁内重算的计划变了，重新预览 |
 | `external_change` | 磁盘字节不是任何已知状态，保留现场 |
 | `journal_pending` | 有未完成的写前日志且无法自动恢复，先处理 |
-| `busy` | 本机事务锁被占 |
+| `busy` | 本机事务锁被占，等了 10 秒仍没轮到（后台调用不等） |
 | `not_found` / `already_exists` | |
 | `invalid_format_v1` | 数据仓不合格式 v1（沿用 `format_v1` 的码） |
 | `repo_mismatch` | `repo_id` 和受信任的库不同 |
@@ -656,6 +658,10 @@ sequenceDiagram
 - **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码、摘要第一行和高风险效果的种类计数（§12.12），人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
 - **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。它能认出来：`system.version` 的 `owner_auth` 是 `test-double`（普通构建是 `macos`，非 macOS 是 `unavailable`），CLI 第一次确认前在 stderr 打一行警告（§12.12）。
 - **确认文本是转义过的**（§12.12）：名字里的控制字符、换行、方向和不可见字符都显示成 `\x1b`、`\n`、`\u{202e}` 这样的转义，过长截断。看起来怪的名字就是名字本身怪，不要当成 Continuo 自己的提示。预览和列表这类读接口（如 `sync.held`、接管预览）的 JSON 仍是原文，网页按文本显示，不是确认面。
+- **读操作会排队**：`library.list / read / preview`、`adapter.list`、`sync.held`、`local.plan / status / takeover_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
+- **联网时一直持锁**：`sync.run` 从取回、核对到推送都在同一次持锁里；`repo.remote`、`repo.join`、`sync.rebuild` 联网核对或取回时，以及发布密钥、批准设备、`library.encrypt` 等发布类操作取回和推送时也是。单条 git 命令最长 60 秒，网络慢时上面那些读操作会等满 10 秒后报 `busy`。`sync.status` 不拿锁，这时仍能读。
+- **等人输入时持锁**：确认框和 macOS 验证弹出时不持锁（`authorize` 在两次拿锁之间，`repo.join` 的两次核对也是）。但 `secret.set` 等人输入密钥值，`recovery.create` 等人输入或重打口令，都在 `commit` 里，这时持锁，上面那些读操作会等满 10 秒后报 `busy`。要改得在确认和拿锁之间加一个输入阶段，属于确认流程，未改。
+- **不拿锁的读操作**（`sync.status`、`compose.preview`、`layout.list` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
 
 ## 10. B1 格式与组合
 
