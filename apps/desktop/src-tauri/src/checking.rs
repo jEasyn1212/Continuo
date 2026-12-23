@@ -1,13 +1,15 @@
-//! While the App is open it looks at the remote by itself: when it opens, then every five
-//! minutes, later and later while that fails (docs/sync.md; the times are core's `Cadence`).
-//! Each look is an ordinary `sync.run` as a background caller: it has nobody to ask, never
-//! waits for another operation, and leaves everything that needs a decision for the person.
-//! One thread does them one after the other, so they cannot pile up.
+//! While the App is open it syncs by itself: when it opens, every five minutes, and about 30
+//! seconds after something was saved, less and less often while the remote fails
+//! (docs/sync.md; the times are core's `Cadence`). Each round is an ordinary `sync.run` as a
+//! background caller: it has nobody to ask, never waits for another operation, and leaves
+//! everything that needs a decision for the person. One thread runs them one after the other,
+//! so they cannot pile up. Quitting does not wait for one: the first round after opening the
+//! App again catches up.
 use continuo_core::{
     v2::{
-        contract::{Caller, Code, Policy},
+        contract::{operation, Caller, Code, Policy},
         service::{envelope, Service, ServiceEnv},
-        sync::cadence::Cadence,
+        sync::cadence::{Cadence, Due},
     },
     Result,
 };
@@ -18,32 +20,36 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-struct Plan {
-    cadence: Cadence,
-    /// The person moved the next look while one was under way; that one no longer does.
-    moved: bool,
-}
-
 pub struct Checks {
     opened: Instant,
-    plan: Mutex<Plan>,
+    plan: Mutex<Cadence>,
     sooner: Condvar,
     last: Mutex<Value>,
 }
 
-/// `None` when this was not the moment to look, which is not a failure either: there is no
-/// library or no remote, nobody has read yet what is applied without asking, or another
-/// operation is at work.
-pub fn look(env: &ServiceEnv) -> Option<Result<Value>> {
+pub enum Look {
+    /// There is no library or no remote, nobody has read yet what is applied without asking,
+    /// or what was saved left nothing to push.
+    NotNow,
+    /// Another operation was at work.
+    GaveWay,
+    Ended(Result<Value>),
+}
+
+pub fn look(env: &ServiceEnv, due: Due) -> Look {
     let service = Service::new(env.clone());
     let call = |method| service.call(&Caller::background(Policy::FULL), method, json!({}));
-    let ready = |s: Value| s["remote_configured"] == true && s["disclosure"].is_null();
+    let ready = |s: Value| {
+        s["remote_configured"] == true
+            && s["disclosure"].is_null()
+            && (due == Due::Fetch || s["unpushed"] != 0)
+    };
     if !call("sync.status").is_ok_and(ready) {
-        return None;
+        return Look::NotNow;
     }
     match call("sync.run") {
-        Err(e) if Code::Busy.is(&e) || Code::Syncing.is(&e) => None,
-        done => Some(done),
+        Err(e) if Code::Busy.is(&e) || Code::Syncing.is(&e) => Look::GaveWay,
+        done => Look::Ended(done),
     }
 }
 
@@ -55,23 +61,19 @@ impl Checks {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             opened: Instant::now(),
-            plan: Mutex::new(Plan {
-                cadence: Cadence::start(0),
-                moved: false,
-            }),
+            plan: Mutex::new(Cadence::start(0)),
             sooner: Condvar::new(),
             last: Mutex::new(Value::Null),
         })
     }
 
-    /// Until the App quits; `told` hears of every look that took place.
+    /// Until the App quits; `told` hears of every round that took place.
     pub fn start(self: Arc<Self>, env: ServiceEnv, told: impl Fn() + Send + 'static) {
         thread::spawn(move || loop {
-            self.wait();
-            let result = look(&env);
-            let looked = result.is_some();
-            self.ended(result);
-            if looked {
+            let look = look(&env, self.wait());
+            let ended = matches!(look, Look::Ended(_));
+            self.ended(look);
+            if ended {
                 told();
             }
         });
@@ -81,29 +83,33 @@ impl Checks {
         self.opened.elapsed().as_secs()
     }
 
-    fn wait(&self) {
+    fn wait(&self) -> Due {
         let mut plan = held(&self.plan);
-        while let Some(seconds @ 1..) = plan.cadence.wait(self.now()) {
-            let woken = self.sooner.wait_timeout(plan, Duration::from_secs(seconds));
+        loop {
+            if let Some(due) = plan.begin(self.now()) {
+                return due;
+            }
+            let wait = Duration::from_secs(plan.wait(self.now()));
+            let woken = self.sooner.wait_timeout(plan, wait);
             plan = woken.unwrap_or_else(PoisonError::into_inner).0;
         }
-        plan.moved = false;
     }
 
-    fn ended(&self, result: Option<Result<Value>>) {
+    fn ended(&self, look: Look) {
         let now = self.now();
         // Conflicts are for the person to settle; the remote answered.
         let answered = |e: &continuo_core::Error| {
             (e.details.as_ref()).is_some_and(|details| !details["source"].is_null())
         };
         let mut plan = held(&self.plan);
-        match &result {
-            _ if plan.moved => {}
-            Some(Err(e)) if !answered(e) => plan.cadence.failed(now),
-            _ => plan.cadence.fetched(now),
+        match &look {
+            Look::NotNow => plan.skipped(now),
+            Look::GaveWay => plan.gave_way(now),
+            Look::Ended(Err(e)) if !answered(e) => plan.failed(now),
+            Look::Ended(_) => plan.fetched(now),
         }
         drop(plan);
-        if let Some(result) = result {
+        if let Look::Ended(result) = look {
             self.note(envelope(result));
         }
     }
@@ -115,30 +121,33 @@ impl Checks {
         *held(&self.last) = json!({"at": at, "error": answer["error"].take()});
     }
 
-    /// What the person did in the App can make the next look later or due now.
-    pub fn after(&self, method: &str, answer: &Value) {
-        if answer["ok"] != true {
+    /// What the person did in the App can move the next round. `read`: it was the first-use
+    /// text that they acknowledged.
+    pub fn after(&self, method: &str, read: bool, answer: &Value) {
+        if answer["ok"] != true || !operation(method).is_some_and(|o| o.access.write) {
             return;
         }
+        let now = self.now();
         let mut plan = held(&self.plan);
         match method {
-            "sync.run" => {
-                plan.cadence.fetched(self.now());
-                self.note(answer.clone());
-            }
-            "sync.acknowledge" => plan.cadence.explicit(self.now()),
-            _ => return,
+            "sync.run" => plan.fetched(now),
+            "sync.acknowledge" if read => plan.explicit(),
+            // Whether it left a commit to push is asked when the round is due.
+            _ => plan.saved(now),
         }
-        plan.moved = true;
+        drop(plan);
+        if method == "sync.run" {
+            self.note(answer.clone());
+        }
         self.sooner.notify_all();
     }
 
     #[cfg(test)]
-    pub fn waiting(&self) -> bool {
-        held(&self.plan).cadence.wait(self.now()) > Some(0)
+    pub fn waits(&self) -> u64 {
+        held(&self.plan).wait(self.now())
     }
 
-    /// How the last look ended: `{at, error}`, `null` before the first one.
+    /// How the last round ended: `{at, error}`, `null` before the first one.
     pub fn last(&self) -> Value {
         held(&self.last).clone()
     }
@@ -146,58 +155,59 @@ impl Checks {
 
 #[cfg(test)]
 mod tests {
+    //! When rounds are due is tested with core's `Cadence` and its own clock.
     use super::*;
     use continuo_core::Error;
 
-    fn failed(code: &str) -> Option<Result<Value>> {
-        Some(Err(Error::new(code, "no")))
+    fn failed(code: &str) -> Look {
+        Look::Ended(Err(Error::new(code, "no")))
     }
 
     #[test]
-    fn looks_follow_each_other_and_a_failing_remote_is_asked_less_often() {
+    fn how_a_round_ended_and_what_the_person_did_moves_the_next_one() {
         let checks = Checks::new();
-        let wait = || {
-            let mut plan = held(&checks.plan);
-            plan.moved = false;
-            plan.cadence.wait(checks.now()).unwrap()
-        };
-        let about = |minutes: u64| (minutes * 60 - 5..=minutes * 60).contains(&wait());
-        assert_eq!(wait(), 0, "one look when the App opens");
-        checks.ended(Some(Ok(json!({}))));
-        assert!(about(5));
+        let about = |seconds: u64| (seconds - 5..=seconds).contains(&checks.waits());
+        assert_eq!(checks.waits(), 0, "one round when the App opens");
+        assert!(checks.last().is_null());
+        checks.wait();
+        checks.ended(Look::Ended(Ok(json!({}))));
+        assert!(about(300));
         assert!(checks.last()["error"].is_null() && checks.last()["at"].is_u64());
-        for minutes in [5, 10, 20, 40, 60, 60] {
-            checks.ended(failed("git_failed"));
-            assert!(about(minutes), "{minutes}");
-        }
-        assert_eq!(checks.last()["error"]["code"], "git_failed");
 
-        // Not the moment to look: nothing was learned, and the next one is not put off.
-        checks.ended(None);
-        assert!(about(5));
-        assert_eq!(checks.last()["error"]["code"], "git_failed");
+        // A save, but neither a read nor something that was refused.
+        let (yes, no) = (json!({"ok": true, "data": {}}), json!({"ok": false}));
+        checks.after("library.read", false, &yes);
+        checks.after("library.write", false, &no);
+        assert!(about(300));
+        checks.after("library.write", false, &yes);
+        assert!(about(30));
 
-        // The person's own sync says the remote answers again; one that failed says nothing.
         checks.ended(failed("git_failed"));
         checks.ended(failed("git_failed"));
-        checks.after("sync.run", &json!({"ok": false}));
-        checks.after("library.write", &json!({"ok": true}));
-        assert!(about(10));
-        checks.after("sync.run", &json!({"ok": true, "data": {}}));
-        assert!(about(5));
+        checks.after("library.write", false, &yes);
+        assert!(about(600));
+        // Nothing was learned about the remote.
+        checks.ended(Look::NotNow);
+        checks.ended(Look::GaveWay);
+        checks.after("sync.run", false, &no);
+        assert!(about(600));
+        assert_eq!(checks.last()["error"]["code"], "git_failed");
+        // The person's own sync says the remote answers again.
+        checks.after("sync.run", false, &yes);
+        assert!(about(300));
         assert!(checks.last()["error"].is_null());
 
         // A conflict waits for the person, and the remote is still looked at as usual.
         for _ in 0..3 {
             let stop = Error::new("blocked", "review").details(json!({"source": {}}));
-            checks.ended(Some(Err(stop)));
-            assert!(about(5));
+            checks.ended(Look::Ended(Err(stop)));
+            assert!(about(300));
         }
 
-        // Read while a look was under way that still found it unread.
-        checks.after("sync.acknowledge", &json!({"ok": true}));
-        checks.ended(None);
-        assert_eq!(wait(), 0);
-        checks.wait();
+        // Read while a round was under way that still found it unread.
+        checks.after("sync.acknowledge", true, &yes);
+        checks.ended(Look::NotNow);
+        assert_eq!(checks.waits(), 0);
+        assert_eq!(checks.wait(), Due::Fetch);
     }
 }

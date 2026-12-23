@@ -7,8 +7,10 @@ import {
   Panel,
   patient,
   ServiceError,
+  SYNCS_ITSELF,
   useConnection,
   useLoad,
+  useLocalAction,
   useShell,
   type LocalOutcome,
   type Method,
@@ -230,6 +232,52 @@ export function Needs({
     );
   }
   return children;
+}
+
+/**
+ * In front of a button that syncs: what is applied without asking from then on, read once. The
+ * wizard shows it where the person is, because leaving for the sync page would break it off.
+ */
+export function ReadFirst({ children }: { children: ReactNode }) {
+  const { sync } = useShell();
+  const { can, connection } = useConnection();
+  const run = useLocalAction();
+  const change = useChange();
+  const lines = sync?.disclosure;
+  if (!lines?.length) return children;
+  // Only the App syncs by itself and has to know that this was read.
+  const asks = connection.mode === "app" && can("sync.acknowledge") === "ready";
+  return (
+    <>
+      <div className="inset">
+        <strong>同步之前先看一下</strong>
+        <ul className="bullets">
+          {lines.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+        {asks && <p className="muted">{SYNCS_ITSELF}</p>}
+        <Ended change={change} now="还没有同步。" />
+        {asks && (
+          <div className="actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={change.busy}
+              onClick={() =>
+                void change.go(() =>
+                  run("sync.acknowledge", { kind: "disclosure" }),
+                )
+              }
+            >
+              知道了
+            </button>
+          </div>
+        )}
+      </div>
+      {!asks && children}
+    </>
+  );
 }
 
 /** A labelled input that says what is wrong once it was left. */

@@ -113,8 +113,9 @@ const CONFIRMED = new Set([
   "local.apply",
   "local.takeover",
   "secret.grant",
+  "recovery.create",
+  "sync.acknowledge",
 ]);
-const TYPED = new Set(["recovery.create"]);
 const head = () => digest(world.commit);
 
 const service: Record<string, (params: Json) => Answer> = {
@@ -179,6 +180,10 @@ const service: Record<string, (params: Json) => Answer> = {
     if (world.approved) world.pushed = true;
     world.checkout = world.commit;
     return ok({ remote: world.pushed ? head() : null });
+  },
+  "sync.acknowledge": () => {
+    world.facts = { ...world.facts, disclosure: null };
+    return ok({});
   },
   "device.list": () =>
     ok({
@@ -392,6 +397,10 @@ const service: Record<string, (params: Json) => Answer> = {
     });
   },
   "secret.grant": () => ok({ status: "已放行" }),
+  "recovery.create": () => {
+    world.recipients = ["studio-mac"];
+    return ok({});
+  },
 };
 
 beforeEach(() => {
@@ -424,8 +433,6 @@ beforeEach(() => {
       const answer = once.get(`${command} ${method}`)?.shift();
       if (answer instanceof Error) throw answer;
       if (answer) return answer;
-      if (command === "api_call" && TYPED.has(method))
-        return no("needs_local_confirmation", { method });
       if (command === "api_call" && CONFIRMED.has(method))
         return no("needs_local_confirmation", {
           method,
@@ -552,6 +559,37 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
   await screen.findByRole("heading", { level: 1, name: "知识库" });
   await reopen();
   await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
+test("What is applied without asking is read before the first sync", async () => {
+  const text = "撤回只能恢复配置";
+  const facts = { repo_id: "one", disclosure: [text] };
+  Object.assign(world, { library: true, facts });
+  render(<App />);
+  await click("从这台电脑导入");
+  await step("连上私有仓");
+  expect(now()).toContain(text);
+  expect(screen.queryByRole("button", { name: "核对并连接" })).toBeNull();
+  await type("私有仓地址", REMOTE);
+  await click("知道了");
+  await confirm();
+  expect(changes("sync.acknowledge")[0].params).toEqual({ kind: "disclosure" });
+  await click("核对并连接");
+  await confirm();
+  await step("挑选并导入内容");
+  expect(sent.filter((s) => s.method === "sync.run")).toHaveLength(1);
+
+  // The same for the copy of this machine that lags behind.
+  cleanup();
+  Object.assign(world, { layouts: true, selected: true, commit: 2, facts });
+  render(<App />);
+  await step("接管这台电脑上的 agent");
+  await screen.findByText(text);
+  expect(screen.queryByRole("button", { name: "同步" })).toBeNull();
+  await click("知道了");
+  await confirm();
+  await click("同步");
+  await waitFor(() => expect(world.checkout).toBe(2));
 });
 
 test("Closing in the middle leads back to the same step, and nothing is done twice", async () => {
@@ -852,18 +890,19 @@ test("Encrypted content asks for the private repository, then for a passphrase, 
 
   await screen.findByText("先创建恢复口令");
   await click("创建恢复口令");
-  expect(screen.getByRole("dialog").textContent).toContain(
-    "continuo call recovery.create",
+  // Typed in the App's own window, never here. Closing that window changes nothing.
+  expect(now()).toContain("确认以后会弹出一个小窗口，口令在那里输入");
+  expect(document.body.textContent).not.toContain("只能在终端里输入");
+  next(
+    "api_confirm recovery.create",
+    no("confirmation_declined", { reason: "input_cancelled" }),
   );
-  await click("知道了");
+  await confirm();
+  await screen.findByText(/没有输入完/);
+  await click("关闭");
   expect(now()).toContain("还没有恢复口令，内容也还没有导入");
-  // Done in the terminal; the page finds out by looking again.
-  world.recipients = ["studio-mac"];
-  await act(async () =>
-    fireEvent.click(
-      screen.getAllByRole("button", { name: "做完了，重新检查" })[0],
-    ),
-  );
+  await click("创建恢复口令");
+  await confirm();
   await click("导入这 2 项");
   await confirm();
   await step("接管这台电脑上的 agent");

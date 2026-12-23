@@ -1,3 +1,5 @@
+import type { Unresolved } from "../common";
+
 /** What the page lists; `set` and `layout` only say where these are used. */
 export type Kind = "note" | "skill" | "mcp";
 export type Use = "always" | "on_demand" | "manual" | "skill" | "mcp";
@@ -87,6 +89,7 @@ export interface Reached {
 }
 /** `library.preview`. */
 export interface Preview {
+  /** Empty for an encryption, whose own confirmation binds it. */
   plan: string;
   version: string | null;
   unchanged: boolean;
@@ -96,6 +99,11 @@ export interface Preview {
   sets: { id: string; use: Use }[];
   layouts: string[];
   targets: Reached[];
+  /** Landings this edit cannot be worked out for now, and why. */
+  unresolved?: Unresolved[];
+  /** Of an encryption: what it does not undo, and the landings that go on reading the entry. */
+  notice?: string;
+  readers?: string[];
 }
 
 /** `vendor.preview_update`: the same for the snapshot of a newer commit. */
@@ -118,7 +126,11 @@ export interface Written {
   version: string | null;
   apply: {
     applied?: { target: string; slot: string; id: string }[];
-    held?: { key: { target: string; slot: string; id: string } }[];
+    /** Everything that waits on this machine; `new`: only since this change. */
+    held?: {
+      key: { target: string; slot: string; id: string };
+      new?: boolean;
+    }[];
     error?: { code: string; message: string };
   } | null;
 }

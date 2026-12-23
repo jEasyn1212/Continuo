@@ -1,7 +1,19 @@
 import { useState } from "react";
-import { oneLine, Panel, useConnection } from "../common";
-import { Unfinished, useActing, type Done } from "./acting";
+import {
+  ErrorNotice,
+  LandingLabel,
+  oneLine,
+  Panel,
+  ServiceError,
+  UnresolvedList,
+  useAgents,
+  useConnection,
+  useShell,
+} from "../common";
+import { Unfinished, useActing, type Acting, type Done } from "./acting";
+import { reached, SealedFiles } from "./Impact";
 import { Proposal } from "./Proposal";
+import { useImpact } from "./reading";
 import type { Kind, Row, Written } from "./types";
 import { KINDS, validId } from "./words";
 
@@ -26,7 +38,6 @@ export function Manage({
   /** `id`: what to show next; `null` when the entry is gone. */
   onDone: (done: Done, id: string | null) => void;
 }) {
-  const { can } = useConnection();
   const [task, setTask] = useState<Task | null>(null);
   const [newId, setNewId] = useState("");
   const acting = useActing(reread);
@@ -51,12 +62,14 @@ export function Manage({
     (s) => `「${oneLine(sets.find((x) => x.id === s.id)?.title ?? s.id)}」`,
   );
   const encryptable = kind !== "mcp" && !row.encrypted && !row.vendor;
-  // Core cannot give an encrypted entry to an agent yet: every landing using it would stop.
-  const inUse = row.sets.length > 0 || !!row.required_by?.length;
-  const mayEncrypt = can("library.encrypt");
   return (
     <Panel title="管理">
-      {locked ? (
+      {row.encrypted ? (
+        <p className="muted">
+          加密的条目不能改编号，也不能删除。不想再给 agent
+          用，就在上面把它从组合里移出。
+        </p>
+      ) : locked ? (
         <p className="muted">先保存或放弃正在改的内容，再来改编号或删除。</p>
       ) : !task ? (
         <div className="actions library-start">
@@ -180,70 +193,188 @@ export function Manage({
           </p>
         </Proposal>
       ) : (
-        <div className="inset library-proposal">
+        <Encrypt
+          row={row}
+          name={name}
+          when={when}
+          acting={acting}
+          onCancel={close}
+          onDone={(done) => onDone(done, id)}
+        />
+      )}
+    </Panel>
+  );
+}
+
+/** Encrypts the whole entry: who reads it now goes on reading it, and what stays readable. */
+function Encrypt({
+  row,
+  name,
+  when,
+  acting,
+  onCancel,
+  onDone,
+}: {
+  row: Row & { kind: Kind };
+  name: string;
+  when: string;
+  acting: Acting;
+  onCancel: () => void;
+  onDone: (done: Done) => void;
+}) {
+  const { can } = useConnection();
+  const { openPage } = useShell();
+  const may = can("library.encrypt");
+  const { kind, id, version } = row;
+  const impact = useImpact(
+    may === "not_provided"
+      ? null
+      : { action: "encrypt", kind, id, expected: version },
+    when,
+  );
+  const preview = impact.fresh ? impact.data : undefined;
+  const { error } = impact;
+  // Why this device cannot encrypt for anybody yet.
+  const outside =
+    error instanceof ServiceError && error.code === "blocked"
+      ? error.details.reason
+      : undefined;
+  const readers = preview?.readers ?? [];
+  const changed = preview ? reached(preview).length : 0;
+  return (
+    <div className="inset library-proposal">
+      <p>
+        <strong>
+          加密以后，私有仓里的{KINDS[kind].name}只有你批准过的设备能打开。
+        </strong>
+      </p>
+      {outside ? (
+        <div className="notice">
           <p>
-            <strong>
-              加密以后，私有仓里的{KINDS[kind].name}只有你批准过的设备能打开。
-            </strong>
+            {outside === "recipient_confirmation"
+              ? "能解开密钥的设备名单还没在这台电脑上核对过，现在加密不了。先同步一次，核对名单。"
+              : "这台电脑还不在设备名单里，现在加密不了。先到「设备与密钥」里建好恢复口令，或者申请加入。"}
           </p>
-          <ul className="bullets">
-            <li>
-              以前的内容还是明文留在 Git 历史里，加密藏不住已经提交过的版本。
-            </li>
-            <li>
-              加密后这里只显示编号，不显示标题和正文，也不能在这里改或改回明文。
-            </li>
-            <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
-            <li>要连上私有仓，加密后的文件会马上推送上去。</li>
-          </ul>
-          {inUse ? (
+          <button type="button" onClick={() => openPage("sync")}>
+            去同步页
+          </button>
+        </div>
+      ) : error ? (
+        <ErrorNotice error={error} retry={impact.again} />
+      ) : (
+        may !== "not_provided" &&
+        !preview && (
+          <p role="status" className="muted">
+            正在算影响…
+          </p>
+        )
+      )}
+      {preview && (
+        <>
+          {preview.notice && (
             <p className="warn-text">
-              {usedBy.length
-                ? `${name}还在组合${usedBy.join("、")}里。`
-                : `还有技能需要${name}。`}
-              现在的版本还不能把加密的内容交给
-              agent，加密以后，用到它的落点会全部停止更新。要加密的话，先把它从这些地方移出。
+              <strong>{oneLine(preview.notice)}</strong>
+              ：加密只管以后的提交，以前提交过的版本还在 Git 历史里。
             </p>
+          )}
+          {readers.length > 0 ? (
+            <Readers list={readers} />
           ) : (
-            mayEncrypt !== "ready" && (
-              <p className="muted">
-                {mayEncrypt === "off"
-                  ? "这个网页没有开启需要的权限。请到 App 里做，或者重启 Continuo Web 并加上 --allow-writes --allow-admin --allow-network。"
-                  : "这个功能尚未提供。"}
+            !preview.unresolved?.length && (
+              <p>这台电脑上没有落点在用它，不影响任何 agent。</p>
+            )
+          )}
+          {changed > 0 ? (
+            <SealedFiles preview={preview} />
+          ) : (
+            readers.length > 0 && (
+              <p>
+                写给 agent
+                的内容不变。文件原来别的账户也能读的话，到「本机应用」里写入一次，就会改成只有你的账户能读。
               </p>
             )
           )}
-          <Unfinished acting={acting} />
-          <div className="actions">
-            <button type="button" disabled={acting.busy} onClick={close}>
-              取消
-            </button>
-            {mayEncrypt === "ready" && !inUse && (
-              <button
-                type="button"
-                className="primary"
-                disabled={acting.busy}
-                onClick={async () => {
-                  const outcome = await acting.run<unknown>("library.encrypt", {
-                    kind,
-                    id,
-                  });
-                  if (outcome.status === "done")
-                    onDone(
-                      {
-                        what: `${name}已经加密，并推送到私有仓`,
-                        note: "以前的明文还留在 Git 历史里。",
-                      },
-                      id,
-                    );
-                }}
-              >
-                {acting.busy ? "正在处理…" : "看确认内容，然后加密"}
-              </button>
-            )}
-          </div>
-        </div>
+          <UnresolvedList items={preview.unresolved} />
+        </>
       )}
-    </Panel>
+      <ul className="bullets">
+        {readers.length > 0 && (
+          <li>
+            写给 agent 的文件必须是明文，agent 才读得懂。备份里也可能留着明文。
+          </li>
+        )}
+        {row.layouts.length > 0 && (
+          <li>
+            用布局 {row.layouts.join("、")}{" "}
+            的其他电脑，要先在设备名单里，才能继续收到它的更新。
+          </li>
+        )}
+        <li>
+          加密后这里只显示编号，不显示标题和正文，也不能在这里改、改编号、删除，或者改回明文。
+        </li>
+        <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
+        <li>要连上私有仓，加密后的文件会马上推送上去。</li>
+      </ul>
+      {may !== "ready" && (
+        <p className="muted">
+          {may === "off"
+            ? "这个网页没有开启需要的权限。请到 App 里做，或者重启 Continuo Web 并加上 --allow-writes --allow-admin --allow-network。"
+            : "这个功能尚未提供。"}
+        </p>
+      )}
+      <Unfinished acting={acting} />
+      <div className="actions">
+        <button type="button" disabled={acting.busy} onClick={onCancel}>
+          取消
+        </button>
+        {may === "ready" && !outside && (
+          <button
+            type="button"
+            className="primary"
+            disabled={acting.busy || !preview}
+            onClick={async () => {
+              const outcome = await acting.run<unknown>("library.encrypt", {
+                kind,
+                id,
+              });
+              if (outcome.status === "done")
+                onDone({
+                  what: `${name}已经加密，并推送到私有仓`,
+                  note:
+                    "以前的明文还留在 Git 历史里。" +
+                    (readers.length
+                      ? "还差一步：到同步页同步一次，这台电脑才会换成加密后的版本。"
+                      : "") +
+                    (changed
+                      ? `同步以后有 ${changed} 个落点的文件要换，先等你在那里确认。`
+                      : ""),
+                  sync: readers.length > 0,
+                });
+            }}
+          >
+            {acting.busy ? "正在处理…" : "看确认内容，然后加密"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Readers({ list }: { list: string[] }) {
+  const { layout } = useAgents();
+  return (
+    <>
+      <p>这台电脑上有 {list.length} 个落点在用它，加密以后照样能读到：</p>
+      <ul className="rows" aria-label="在用它的落点">
+        {list.map((id) => (
+          <li key={id}>
+            <LandingLabel
+              agent={layout?.targets.find((t) => t.id === id)?.agent ?? id}
+              landing={id}
+            />
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }

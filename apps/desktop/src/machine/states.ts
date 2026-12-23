@@ -47,6 +47,13 @@ const REGIONS: Record<RegionStatus, State> = {
     text: "会移除",
     about: "知识库里已经没有这处内容，本机还有。写入或决定以后，才会移除。",
   },
+  kept: {
+    rank: 19,
+    mark: "–",
+    text: "文件夹留着",
+    about:
+      "知识库里已经没有这个技能，但它的文件夹里有你自己放的或改过的文件，所以整个文件夹都留着。",
+  },
   update: {
     rank: 12,
     mark: "↓",
@@ -65,6 +72,14 @@ const REGIONS: Record<RegionStatus, State> = {
     text: "一致",
     about: "本机文件和知识库一样。",
   },
+};
+/** `kept` for one key of a file, where a folder has no locator. */
+const BY_HAND: State = {
+  rank: 12,
+  mark: "✎",
+  text: "有一项要手工删",
+  about:
+    "知识库里已经没有这一项，但它在配置文件里的写法没法只删它自己，所以 Continuo 没有动。要删就自己改那个文件，再点「刷新」。",
 };
 /** A state this page does not know yet, from a newer service. */
 const UNKNOWN: State = {
@@ -129,6 +144,7 @@ export function stateOf(
   landing: Landing,
   status: MachineStatus | undefined,
   otherwise: State,
+  waiting: string[] = [],
 ): State {
   const { status: ready, id } = landing;
   if (ready.state === "disabled") return DISABLED;
@@ -138,7 +154,7 @@ export function stateOf(
       mark: "⚠",
       text: `要先设置 ${ready.missing.join("、")}`,
       about:
-        "布局用到了要在每台电脑上单独填的值。请在 ~/.config/continuo/local.toml 的 [vars] 里填好，再点「刷新」。填好之前不会写入。",
+        "布局用到了要在每台电脑上单独填的值。请在下面的「布局变量」里填好，填好之前不会写入。",
     };
   if (ready.state === "blocked") return REGIONS.blocked;
   if (!status) return otherwise;
@@ -147,10 +163,18 @@ export function stateOf(
   if (unavailable)
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
   if (givenBack(status, id)) return GIVEN_BACK;
-  const states = regionsOf(status, id).map(
-    (r): State => REGIONS[r.status] ?? UNKNOWN,
-  );
-  if (heldOf(status, id).length) states.push(REGIONS.pending_review);
+  const regions = regionsOf(status, id);
+  // What waits for a landing that was never written is the whole landing.
+  if (!regions.length && !status.held_back?.items.length) return NEVER;
+  const held = heldOf(status, id, waiting);
+  const states = regions
+    .filter((r) => !held.length || !undecided(r))
+    .map((r): State =>
+      r.status === "kept" && r.region.locator?.startsWith("/")
+        ? BY_HAND
+        : (REGIONS[r.status] ?? UNKNOWN),
+    );
+  if (held.length) states.push(REGIONS.pending_review);
   if (!states.length) return NEVER;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
@@ -168,15 +192,23 @@ export const givenBack = (
   !!status?.takeover?.given_back?.some((row) => row.target === target) ||
   !!status?.targets.find((t) => t.target === target)?.given_back;
 
-/** Entries of a landing that wait for a decision (`target:slot:id`). */
+/** Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`. */
 export const heldOf = (
   status: MachineStatus | undefined,
   target: string,
+  waiting: string[] = [],
 ): string[] =>
-  (status?.held_back?.items ?? []).filter((i) => i.startsWith(`${target}:`));
+  [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter((i) =>
+    i.startsWith(`${target}:`),
+  );
+
+/** Not readable where the layout points now: the landing moved, and that waits for a decision. */
+const undecided = (r: Region) => r.status === "blocked" && !r.actions.length;
 
 /** Places that need a person before anything is written: changed by hand, deleted or unclear. */
-export const editsOf = (regions: Region[]) =>
-  regions.filter((r) =>
-    ["edited", "conflict", "deleted", "blocked"].includes(r.status),
+export const editsOf = (regions: Region[], held: string[]) =>
+  regions.filter(
+    (r) =>
+      ["edited", "conflict", "deleted", "blocked"].includes(r.status) &&
+      !(held.length && undecided(r)),
   );

@@ -3,6 +3,7 @@ import type {
   Degradation,
   Effect,
   FileSummary,
+  KeptPackage,
   LegacyEntry,
   LocalStatus,
 } from "../common";
@@ -20,6 +21,7 @@ export interface Plan {
     estimated_tokens: number;
   };
   manual_steps: string[];
+  kept_packages?: KeptPackage[];
   files: FileSummary[];
 }
 /** `local.apply`. No receipt: nothing changed, so nothing can be rolled back. */
@@ -59,6 +61,8 @@ export type ReclaimAction = "reclaim" | "restore" | "unmanage";
 export type Region = LocalStatus["targets"][number]["regions"][number] & {
   /** Library entries this place is written from. */
   candidates: { id: string; kind: string }[];
+  /** What the library wants here now; `null`: nothing any more. */
+  desired?: string | null;
 };
 /** `local.reclaim_preview`. `binding` is the `plan` of `local.reclaim`. */
 export interface ReclaimPreview {
@@ -109,6 +113,7 @@ export interface MachineStatus extends Omit<
 > {
   targets: (Omit<LocalStatus["targets"][number], "regions"> & {
     regions: Region[];
+    kept_packages?: KeptPackage[];
   })[];
   takeover?: Partial<TakeoverStatus>;
 }
@@ -126,11 +131,14 @@ export interface RevertPreview {
   already_restored: string[];
   /** Stay as they are: chosen, or a directory that has something in it. */
   kept: string[];
+  /** Old tools Continuo stopped and starts again. */
   legacy_entries_to_restore: LegacyEntry[];
   /** Landings nothing is written to by itself afterwards. */
   gives_back?: string[];
   /** Links into the library's checkout that are put back leading to a copy of their own. */
   fixed_links?: string[];
+  /** Only a person runs these; Continuo never stopped them. */
+  legacy_entries_manual: LegacyEntry[];
 }
 export interface Reverted {
   restored_paths: string[];
