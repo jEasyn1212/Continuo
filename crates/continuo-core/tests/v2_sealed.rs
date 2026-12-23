@@ -153,8 +153,11 @@ impl Device {
     }
     /// The scheduled sync: nobody is there to confirm anything.
     fn timed(&self) -> Value {
-        self.by(&Caller::background(Policy::FULL), "sync.run", json!({}))
-            .unwrap_or_else(|e| panic!("sync.run: {e} {:?}", e.details))
+        let round = self
+            .by(&Caller::background(Policy::FULL), "sync.run", json!({}))
+            .unwrap_or_else(|e| panic!("sync.run: {e} {:?}", e.details));
+        assert!(round["apply"]["error"].is_null(), "{}", round["apply"]);
+        round
     }
     fn head(&self) -> String {
         self.s.head().unwrap().unwrap()
@@ -1349,13 +1352,14 @@ fn no_operation_returns_the_text_of_an_encrypted_entry() {
         );
         a.timed();
     };
-    // One note of the managed block, and one file of the installed package.
+    // One note of the managed block, and one file of the installed package. The entries that
+    // were not edited keep arriving.
     let edit = |i: usize| {
         let doc = format!("{}/SKILL.md", SKILLS[i]);
-        for (path, from) in [(NATIVES[i], "Fold twice."), (&doc, "Fold it")] {
-            let text = a
-                .text(path)
-                .replace(from, &format!("Edited by the {MARK}."));
+        for (path, from) in [(NATIVES[i], "Paper rules of codex"), (&doc, "Fold it")] {
+            let text = a.text(path);
+            assert!(text.contains(from), "{path}");
+            let text = text.replace(from, &format!("Edited by the {MARK}."));
             fs::write(a.home.join(path), text).unwrap();
         }
     };
