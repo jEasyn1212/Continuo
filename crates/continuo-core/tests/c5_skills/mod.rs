@@ -6,7 +6,7 @@ use super::{
     c5_revert::{Lab, Machine},
     *,
 };
-use continuo_core::v2::takeover::TakeoverPreview;
+use continuo_core::v2::takeover::{BlockerKind, TakeoverPreview};
 use std::{
     cell::Cell,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -467,4 +467,104 @@ fn a_directory_put_in_place_of_a_link_is_kept_whole() {
     then.0.retain(|p, _| !p.starts_with(&place));
     assert_eq!(now, then);
     lab.closed(&batch);
+}
+
+/// Links of an earlier tool that only lead to a folder, or a text, called like something in the
+/// library: they are not the import, whatever stands behind them, and stay.
+#[test]
+fn a_link_that_only_leads_to_a_name_of_the_library_stays() {
+    let (lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    let tool = env.home.join("another-tool");
+    plain(&tool.join("folio"), &[("SKILL.md", OTHER)]);
+    plain(&tool.join("notes"), &[("palette.md", OTHER)]);
+    let whole = env.hermes_home.join("skills/paper/binding-two");
+    let single = env.hermes_home.join("skills/paper/sewing/SKILL.md");
+    relink(&tool.join("folio"), &whole);
+    relink(&tool.join("notes/palette.md"), &single);
+    let before = lab.machine();
+    let preview = lab.ready();
+    let kept: Vec<&PathBuf> = preview.kept_links.iter().map(|l| &l.path).collect();
+    assert_eq!(kept, [&whole, &single]);
+    assert_eq!(
+        preview.kept_links[0].original_target.as_ref(),
+        Some(&tool.join("folio"))
+    );
+    assert!(!preview
+        .resources
+        .iter()
+        .any(|r| r.path == whole || r.path == single));
+    let batch = lab.take_over();
+    for link in [&whole, &single] {
+        assert_eq!(lab.machine().0.get(link), before.0.get(link), "{link:?}");
+    }
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+}
+
+/// Links under a name of the library: outside what may be read they are only listed by where
+/// they point; inside, other content is no reason to let them go either. The person decides.
+#[test]
+fn a_link_with_a_name_of_the_library_goes_when_checked_or_chosen() {
+    let (mut lab, _) = Lab::with_skills();
+    lab.ready();
+    let env = &lab.env;
+    let other = env.home.join("another-tool");
+    plain(&other.join("folio"), &[("SKILL.md", OTHER)]);
+    fs::write(other.join("palette.md"), ON_DEMAND_COMMON_MD).unwrap();
+    // Where a skill is installed, where a note is, and where nothing is.
+    let installed = env.hermes_home.join("skills/folio");
+    let note = env.claude_work.join("skills/palette/SKILL.md");
+    let second = env.codex_home.join("skills/folio");
+    let away = env.hermes_home.join("skills/paper/palette/SKILL.md");
+    relink(&other.join("folio"), &installed);
+    relink(&other.join("palette.md"), &note);
+    relink(&other.join("folio"), &second);
+    relink(&other.join("palette.md"), &away);
+    let links = [&installed, &note, &second, &away];
+    let before = lab.machine();
+    let stopped = |lab: &Lab, links: &[&PathBuf]| {
+        let preview = lab.look();
+        assert!(!preview.ready && preview.plan.is_empty());
+        let mut named: Vec<&PathBuf> = preview.blockers.iter().flat_map(|b| &b.path).collect();
+        let mut links = links.to_vec();
+        named.sort();
+        links.sort();
+        assert_eq!(named, links, "{:#?}", preview.blockers);
+        for b in &preview.blockers {
+            assert_eq!(b.kind, BlockerKind::UnverifiedLink);
+            let to = fs::read_link(b.path.as_ref().unwrap()).unwrap();
+            assert_eq!(b.link.as_ref(), Some(&to));
+        }
+        assert_eq!(lab.machine(), before);
+        preview
+    };
+    // The note's text is the library's, but nobody let Continuo read there.
+    let preview = stopped(&lab, &links);
+    assert!(preview
+        .blockers
+        .iter()
+        .all(|b| b.detail.contains("没有批准读取")));
+    lab.approved.push(other.clone());
+    let preview = stopped(&lab, &[&installed, &second]);
+    assert!(preview.blockers.iter().all(|b| b.detail.contains("对不上")));
+
+    lab.approved.pop();
+    lab.chosen = links[1..].iter().map(|p| (*p).clone()).collect();
+    stopped(&lab, &[&installed]);
+    lab.chosen.insert(installed.clone());
+    let preview = lab.ready();
+    let going: Vec<&PathBuf> = preview.replaced_links.iter().map(|l| &l.path).collect();
+    assert_eq!(going.len(), 4);
+    assert!(links.iter().all(|link| going.contains(link)));
+    let batch = lab.take_over();
+    let now = lab.machine().0;
+    assert!(fs::symlink_metadata(&installed).unwrap().is_dir());
+    assert!(fs::symlink_metadata(&note).unwrap().is_file());
+    assert!(!now.contains_key(&second) && !now.contains_key(&away));
+    for (path, node) in before.0.iter().filter(|(p, _)| p.starts_with(&other)) {
+        assert_eq!(now.get(path), Some(node), "{path:?}");
+    }
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
 }

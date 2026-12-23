@@ -85,6 +85,9 @@ pub enum BlockerKind {
     UnknownEffect,
     PlannerConflict,
     HandEdit,
+    /// A link with the name of a skill or note of the library that could not be checked, or
+    /// that leads to something else. It may be named in `replace_links`.
+    UnverifiedLink,
     LegacyWriterUnverified,
     MergeDriverMismatch,
     AutoMemoryForbidden,
@@ -97,6 +100,9 @@ pub struct Blocker {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// Where the link at `path` points, as it is written: what it leads to was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<PathBuf>,
     pub detail: String,
 }
 
@@ -185,6 +191,12 @@ pub struct TakeoverPreview {
     pub targets: Vec<TargetPreview>,
     pub resources: Vec<ResourcePreview>,
     pub links: Vec<LinkPreview>,
+    /// Links of `replace_links` that go although nobody could check them.
+    #[serde(default)]
+    pub replaced_links: Vec<LinkPreview>,
+    /// Links that stay: only the folder or file they lead to has a name of the library.
+    #[serde(default)]
+    pub kept_links: Vec<LinkPreview>,
     pub ownership: Vec<OwnershipPreview>,
     pub legacy_entries: Vec<LegacyEntry>,
     pub drivers: Vec<DriverSnapshot>,
@@ -222,6 +234,7 @@ pub(super) fn blocker(
         kind,
         target: target.map(str::to_owned),
         path,
+        link: None,
         detail: redact(&detail.into()),
     }
 }
@@ -1118,10 +1131,13 @@ impl Takeover<'_> {
             &mut resolver,
             &real_owned,
             &commit,
+            &repo_id,
         )?;
+        let kept_links: Vec<LinkPreview> = found.kept.into_values().collect();
+        let mut replaced_links = found.replaced;
         if !found.blockers.is_empty() {
             blockers.extend(found.blockers);
-            return Ok(self.blocked_computed(
+            let mut blocked = self.blocked_computed(
                 layout,
                 commit,
                 repo_id,
@@ -1134,7 +1150,10 @@ impl Takeover<'_> {
                 reload_required,
                 unverified,
                 blockers,
-            ));
+            );
+            blocked.preview.replaced_links = replaced_links.into_values().collect();
+            blocked.preview.kept_links = kept_links;
+            return Ok(blocked);
         }
         let mut takeover_owned = real_owned.clone();
         for (path, claim) in found.claimed {
@@ -1638,6 +1657,9 @@ impl Takeover<'_> {
             if let Some(orig) = &orig_link {
                 original_links.insert(c.path.clone(), orig.clone());
             }
+            if let Some(replaced) = replaced_links.get_mut(&c.path) {
+                replaced.new_target = new_link.clone();
+            }
             if orig_link.is_some() || new_link.is_some() {
                 links.push(LinkPreview {
                     path: c.path.clone(),
@@ -1684,6 +1706,11 @@ impl Takeover<'_> {
                 .filter_map(|c| c.path.to_str().map(str::to_owned)),
         );
         scope.extend(legacy_entries.iter().map(|e| format!("legacy:{}", e.id)));
+        scope.extend(
+            replaced_links
+                .keys()
+                .map(|path| format!("replace_link:{}", path.display())),
+        );
 
         let before_nodes: Vec<(&Path, Option<String>)> = native_changeset
             .changes
@@ -1767,6 +1794,20 @@ impl Takeover<'_> {
         if !driver_snapshots.is_empty() {
             summary.push(format!("核对过 {} 个合并程序", driver_snapshots.len()));
         }
+        if !replaced_links.is_empty() {
+            summary.push(format!(
+                "按你的选择移走 {} 个没法核对的软链，用库里的；只移软链，它们指向的东西不动",
+                replaced_links.len()
+            ));
+        }
+        for (path, link) in &replaced_links {
+            let to = link.original_target.as_deref().unwrap_or(Path::new(""));
+            summary.push(redact(&format!(
+                "移走软链 {}（指向 {}）",
+                path.display(),
+                to.display()
+            )));
+        }
         for r in &resources {
             summary.push(redact(&format!(
                 "接管 {}（落点 {}）",
@@ -1788,6 +1829,8 @@ impl Takeover<'_> {
             targets: target_previews,
             resources,
             links,
+            replaced_links: replaced_links.into_values().collect(),
+            kept_links,
             ownership: ownership_preview,
             legacy_entries: legacy_entries.clone(),
             drivers: driver_snapshots.clone(),
@@ -1844,6 +1887,8 @@ impl Takeover<'_> {
             targets,
             resources: Vec::new(),
             links: Vec::new(),
+            replaced_links: Vec::new(),
+            kept_links: Vec::new(),
             ownership: Vec::new(),
             legacy_entries,
             drivers: drivers.clone(),

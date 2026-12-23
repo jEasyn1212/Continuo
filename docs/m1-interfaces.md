@@ -1540,7 +1540,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 | 操作 | 参数 | 返回 |
 |---|---|---|
-| `local.takeover_preview` | 无 | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root` |
+| `local.takeover_preview` | `replace_links?`（§12.18） | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root`、`replaced_links`、`kept_links` |
 | `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, legacy_entries_to_restore}` |
 | `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths` |
 
@@ -1608,7 +1608,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 ### 12.18 接管时已有的技能
 
-本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作，也没有新参数；`local.plan` 和 `local.apply` 在接管前仍然不碰没登记过的目录，返回 `blocked`。
+本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作；`local.takeover_preview` 和 `local.takeover` 多一个可选参数 `replace_links`，见下面的「链接」。`local.plan` 和 `local.apply` 在接管前仍然不碰没登记过的目录，返回 `blocked`。
 
 **要安装技能的位置上已经有东西**（`takeover::skills`）
 
@@ -1616,13 +1616,29 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 |---|---|
 | 普通目录，含子目录 | 每个文件和库里的一致才换成软链；安装方式是副本时，一致的文件原地认领，目录留着 |
 | 目录里的文件是软链（如只有 `SKILL.md`） | 按软链指向的内容核对，一致才换；软链指向的文件不动 |
-| 整个目录是软链 | 换掉软链，它指向的目录不动 |
+| 整个目录是软链 | 核对它指向的内容，一致才换；它指向的目录不动。核对不了的见「链接」 |
 
 - **一致**：文件一个不多、一个不少，字节和执行位都和库里这条技能的现在或历史上某个版本相同。导入不记来源位置，但原样存下每个文件，所以拿库的历史来认。导入之后在库里改过、改名导入的，也认得出来。空子目录和权限不影响判断，照样备份和恢复。
 - **不一致**：预览 `ready: false`，每个对不上的文件各是一条 `blockers`，`kind: "hand_edit"`，`path` 是那个文件，`detail` 说明属于哪条技能。多出来的、改过的、少了的、特殊文件、硬链接、超过 8 MiB 的，都算。什么都不写。
 - 目录没有属主写权限或带特殊权限位、目录名和技能 ID 只差大小写：同样停在预览，因为退回时恢复不成原样。
 
-**同一份技能还在别处**（Hermes 分类目录、`~/.codex/skills`、另一个名字的目录）：在同一个事务里移除，agent 不会读到两份同名技能（§6 的 L2）。同名但内容不同的，停在预览并逐个文件说明；和库无关的技能不动。来源是软链的只移除软链。移走技能后空下来的分类目录留着。
+**同一份技能还在别处**（Hermes 分类目录、`~/.codex/skills`、另一个名字的目录）：在同一个事务里移除，agent 不会读到两份同名技能（§6 的 L2）。同名但内容不同的，停在预览并逐个文件说明；和库无关的技能不动。来源是软链的只移除软链，条件见「链接」。移走技能后空下来的分类目录留着。
+
+**链接**（交叉审查第 5 项）
+
+以前只要链接指向的目录和库里的某个技能重名，就当成导入来源移走，可能移掉别的工具的入口。现在分三种，按需读取的文字（整个目录是软链，或只有 `SKILL.md` 是软链）和技能一样处理：
+
+| 链接 | 怎么办 |
+|---|---|
+| 指向的内容核对过，和库里现在或历史上的某个版本一致 | 自动换掉或移除，不用再问 |
+| 自己的名字和库里的技能或文字相同，但内容对不上，或者没法核对 | 停在预览，等人选。每个链接一条 `blockers`：`kind: "unverified_link"`，`path` 是链接的位置，`link` 是链接里写的目标原样（相对路径也不展开），`detail` 说明是没批准读、还是内容不同 |
+| 名字不同，只是它指向的目录或文件和库里的重名 | 保留，不拦接管，列在 `kept_links` 里 |
+
+- **可以读哪里**：这批落点各自的适配器读范围；为导入批准过的来源目录；Continuo 自己的工作树和 `out/held/`。每个链接都先解析到最终位置，在这几处之内才读，否则只看链接里写的目标。不会为了核对扩大范围。
+- **批准过的来源目录**：`import.batch_commit` 确认后，把这批真正存进库的第三方技能的来源目录（`vendors` 里点名、核对过的那个技能目录，不是整个检出）记到本机的 `import-sources-<repo_id>.json`，仅本人可读，不进同步仓。只有接管核对时用它。目前需要批准来源的只有第三方技能；自有技能本来就在适配器读范围内，将来有了单独的来源入口，也记在这里。以前导入的、在别的电脑上导入的没有这份记录，按「没法核对」处理。
+- **`replace_links`**：要移走的链接位置，取自 `blockers[].path`，可以给一部分，也可以全给；不选就不传（空数组按目录规则返回 `invalid_params`）。选中的链接只移链接本身，它指向的目录和文件不动，和其他节点一样记进这批备份，退回时原样恢复。列了不需要选的路径没有作用。
+- **返回**：`replaced_links` 是按选择移走的链接，`kept_links` 是保留的，每项都是 `{path, targets, original_target?, new_target?}`；`new_target` 只在原位换成指向库里的软链时才有。只要还有没选的，`ready` 仍是 `false`，两个列表照样返回。
+- **确认**：选择进入计划摘要和确认绑定，确认框写明移走几个、每个在哪、原来指向哪，验证方式不变。`local.takeover` 要带同一份 `replace_links`：确认前链接被删、改了目标，返回 `plan_changed`；没带或少带，返回 `blocked`。MCP 和后台带这个参数，两个操作都返回 `needs_local_confirmation`。
 
 **显示和确认**：换掉和移除的每个节点都在 `resources` 里。效果按实际写的算：换掉一个目录是 `deletion`，建软链是 `external_reference`，含脚本的技能是 `executable_content`。接管本来就要机主验证，没有变。`blockers[]` 有路径的都带 `path`，页面可以直接列出。
 
@@ -1634,10 +1650,10 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 **限制**
 
 - `~/.claude/skills` 这样的技能根目录**本身**是软链时，导入那一步就返回 `out_of_scope`（v2 不顺着没批准过的软链走），到不了接管。
-- 软链指向读范围之外、名字也和库里的技能对不上的，认不出来，留在原处。
+- 指向没批准过的位置、名字也和库里的对不上的软链，认不出来，留在原处；连它指向的名字都不同的，也不列进 `kept_links`。
 - 扩展属性不备份，和其他写入一样。
 
-**用例**：`v2_c5` 的 `c5_skills`（各种形态一起接管再退回；每一种写入步骤被杀后恢复；三家的互换逐个被杀、逐个写入失败；九种不一致各在三个位置上点名），`v2_sync_wiring` 的 `takeover_skills`（只走服务：批量导入 → 接管 → 再次应用零写入 → 换成副本 → 退回后逐字节、逐权限一致；改名导入又在库里改过的），`v2_writer` 的 `writer_swap::a_directory_that_stays_only_changes_its_permissions`。
+**用例**：`v2_c5` 的 `c5_skills`（各种形态一起接管再退回；每一种写入步骤被杀后恢复；三家的互换逐个被杀、逐个写入失败；九种不一致各在三个位置上点名），`v2_sync_wiring` 的 `takeover_skills`（只走服务：批量导入 → 接管 → 再次应用零写入 → 换成副本 → 退回后逐字节、逐权限一致；改名导入又在库里改过的；三家各 12 个指向同一个外部检出的软链，批准过来源的不用选，没批准的全选后接管，退回后逐个恢复，外部检出不变），`v2_writer` 的 `writer_swap::a_directory_that_stays_only_changes_its_permissions`。
 
 ### 12.19 几个落点共用一处内容：预览和实际一致
 
