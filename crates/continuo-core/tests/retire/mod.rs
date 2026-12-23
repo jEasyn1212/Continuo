@@ -1,4 +1,4 @@
-//! What a target no longer renders leaves the machine (docs/m1-interfaces.md §12.20): skills
+//! What a target no longer renders leaves the machine (docs/m1-interfaces.md §12.21): skills
 //! as links and as copies, a note on demand and an MCP connection, for all three agents. The
 //! preview lists it, one confirmation removes it, a rollback puts it back as it was, and
 //! nothing but a real removal ever deletes anything.

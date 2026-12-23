@@ -30,18 +30,19 @@ use crate::{
             digest_json,
             error::Code,
             node_sha256, Changeset, Confirmation, ConfirmationBinding, EffectKind, Effects,
-            FileChange, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
+            FileChange, Instance, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
             ResolvedTarget, ScopedView, SkillInstall,
         },
         diff::Differ,
         drift::Drift,
         effective::{self, exec, held, Ledger, RecordKind},
-        effects as fx,
+        effects::{self as fx, EntryKey},
         layout::single::{self, Expansion},
         secrets::{
             grants,
             sealed::{Confidential, Reach},
         },
+        sync::{fresh_effects, Engine},
         writer::Writer,
     },
     Result,
@@ -460,6 +461,8 @@ fn retired_steps(retired: &Retired) -> Vec<String> {
 /// and who owns those bytes.
 struct Materialized {
     plan: Plan,
+    /// What the adapter itself reported, before copies were expanded into their files.
+    reported: Effects,
     changes: Changeset,
     owned: Ownership,
     /// Effects of what this moves, before the landing itself is judged.
@@ -491,6 +494,7 @@ fn materialize(
     let mut plan = rendered.plan;
     // Everything the target renders, also what this machine keeps out of its hands.
     let rendered_plan = plan.clone();
+    let reported = plan.effects.clone();
     let mut skills = shown.skills.clone();
     exclude_unmanaged(ctx, resolved, &mut plan, &mut skills)?;
     let target = &resolved.target;
@@ -538,6 +542,7 @@ fn materialize(
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
+    keep_readers(&mut changes, &owned, &replaced);
     grants::preserve(ledger, &target.id, &plan, &mut changes, |_| false)?;
     // What this target rendered before and no longer does goes with the same confirmation,
     // unless another landing still uses it or the person edited it. So does what the landings
@@ -581,6 +586,7 @@ fn materialize(
     effects.extend(transforms::fragment_effects(&changes, &owned));
     Ok(Materialized {
         plan,
+        reported,
         changes,
         owned,
         effects,
@@ -591,9 +597,37 @@ fn materialize(
     })
 }
 
+/// Several landings may read one region (every Codex profile reads the shared `AGENTS.md`), and
+/// this plan is for one of them: the others stay on record. Without them the next round, which
+/// renders all of them together, would take them for new readers. The landings in `gone` leave
+/// with this plan.
+fn keep_readers(changes: &mut Changeset, owned: &Ownership, gone: &BTreeSet<String>) {
+    for c in &mut changes.changes {
+        let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or(&[]);
+        for f in c.fragments.iter_mut().filter(|f| f.sha256.is_some()) {
+            let Some(previous) = recorded
+                .iter()
+                .find(|p| p.locator == f.locator && p.sha256.is_some())
+            else {
+                continue;
+            };
+            let stay = |r: &&String| !gone.contains(*r);
+            if f.readers.iter().all(|r| previous.readers.contains(r)) {
+                f.readers = previous.readers.iter().filter(stay).cloned().collect();
+            } else {
+                f.readers
+                    .extend(previous.readers.iter().filter(stay).cloned());
+                f.readers.sort();
+                f.readers.dedup();
+            }
+        }
+    }
+}
+
 /// Native files one landing would change if this machine rendered `shown` now, for the impact
-/// of a library edit. The same render, scope, hand-edit, removal and size checks as
-/// `local.plan`.
+/// of a library edit: the same render, scope, hand-edit, removal and size checks as
+/// `local.plan`. Also what that native diff adds to the effects of the `moving` entries, judged
+/// as a round does against the `approved` landing.
 pub(super) fn impact(
     ctx: &Ctx,
     resolved: &targets::Resolved,
@@ -601,11 +635,23 @@ pub(super) fn impact(
     copies: &[FileChange],
     ledger: &Ledger,
     expansion: Option<&Expansion>,
-) -> Result<Vec<FileSummary>> {
+    approved: Option<&(Instance, ResolvedTarget)>,
+    moving: &BTreeSet<EntryKey>,
+) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
     let m = materialize(ctx, resolved, shown, copies, ledger, expansion)?;
+    let before = approved
+        .and_then(|(i, t)| AdapterHost::new(ctx.env.home()).render(i, t).ok())
+        .into_iter()
+        .flat_map(|r| r.plan.effects.0);
+    let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
+    let served = shown.skills.iter().map(|s| s.source.clone()).collect();
+    let mut effects = Engine::derived(&m.changes, &m.owned, &adapter, &served, moving);
+    for e in effects.values_mut() {
+        m.confidential.screen(e);
+    }
     let mut files = Differ::new(ctx.env.home(), m.confidential).files(&m.changes, &m.owned);
     files.retain(|f| f.change != Change::Unchanged);
-    Ok(files)
+    Ok((files, effects))
 }
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
@@ -640,6 +686,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         retired,
         replaced,
         confidential,
+        ..
     } = materialize(
         ctx,
         &resolved,

@@ -980,7 +980,7 @@ impl Impact<'_> {
         title: Option<&String>,
         read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
     ) -> Result<Option<Value>> {
-        let also = self.also(r, read)?;
+        let mut also = self.also(r, read)?;
         if !r.touched() && also.is_empty() {
             return Ok(None);
         }
@@ -1014,12 +1014,20 @@ impl Impact<'_> {
                 reasons.insert(Reason::Pinned);
             }
         }
+        let mut effects = Effects(r.effects.0.clone());
         let files = match &r.after {
-            None => self.leaving(&r.id),
-            Some(after) => self.files(r, after, &also),
+            None => self.leaving(&r.id).map(|files| (files, Effects::none())),
+            Some(after) => self.landed(r, after, &mut also),
         };
         let (files, error) = match files {
-            Ok(files) => (files, None),
+            Ok((files, derived)) => {
+                // An entry that waits for another reason is held before anything is rendered.
+                if class_of(&reasons) == Class::Auto {
+                    reasons.extend(derived.0.iter().map(|e| Reason::Effect { kind: e.kind }));
+                    effects.extend(derived);
+                }
+                (files, None)
+            }
             Err(e) => {
                 if e.code == Code::ExternalChange.as_str() {
                     reasons.insert(Reason::HandEdit);
@@ -1037,7 +1045,7 @@ impl Impact<'_> {
             "items": r.moved.iter().map(|k| key(k).to_string()).collect::<Vec<_>>(),
             "class": class_of(&reasons),
             "reasons": reasons,
-            "effects": r.effects,
+            "effects": effects.dedup(),
             "budget": {"before": budget(&r.before), "after": budget(&r.after)},
             "files": files,
         });
@@ -1062,31 +1070,65 @@ impl Impact<'_> {
         Ok(Some(out))
     }
 
+    /// The native files of a landing, and what writing them adds to the effects of the edit. As
+    /// in a round, an entry whose native change turns out to need a decision is left out and
+    /// the rest is rendered again.
+    fn landed(
+        &self,
+        r: &Reached,
+        after: &Resolved,
+        also: &mut BTreeMap<(Slot, String), BTreeSet<Reason>>,
+    ) -> Result<(Vec<FileSummary>, Effects)> {
+        loop {
+            let (files, derived) = self.files(r, after, also)?;
+            let mut effects = Effects::none();
+            let mut held = false;
+            for (key, found) in derived {
+                match also.get_mut(&(key.slot, key.id)) {
+                    Some(reasons) => {
+                        for e in found.0 {
+                            held |= reasons.insert(Reason::Effect { kind: e.kind });
+                        }
+                    }
+                    None => effects.extend(found),
+                }
+            }
+            if !held {
+                return Ok((files, effects));
+            }
+        }
+    }
+
     /// The landing with this edit accepted, what the round applies by itself in it, and
-    /// everything else left as it is live now.
+    /// everything else left as it is live now. A landing this machine has not applied yet, or
+    /// that is bound elsewhere now, is only ever accepted whole, so it is shown whole.
     fn files(
         &self,
         r: &Reached,
         after: &Resolved,
         also: &BTreeMap<(Slot, String), BTreeSet<Reason>>,
-    ) -> Result<Vec<FileSummary>> {
+    ) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
         let paths = self.ctx.env.paths();
         let live = match self.known(r)? {
             true => self
                 .ledger
                 .rendered(paths)?
                 .into_iter()
-                .map(|(_, t)| t)
-                .find(|t| t.id == r.id),
+                .find(|(_, t)| t.id == r.id),
             false => None,
         };
         let target = self.served(&after.target);
-        let mut chosen = live.as_ref().map(effective::items).unwrap_or_default();
+        let mut chosen = live
+            .as_ref()
+            .map(|(_, t)| effective::items(t))
+            .unwrap_or_default();
+        let taken = also
+            .iter()
+            .filter(|(_, reasons)| class_of(*reasons) == Class::Auto)
+            .map(|(key, _)| key);
+        let moving: BTreeSet<_> = r.moved.iter().chain(taken).cloned().collect();
         for (key, mut item) in effective::items(&target) {
-            let taken = also
-                .get(&key)
-                .is_some_and(|reasons| class_of(reasons) == Class::Auto);
-            if !r.moved.contains(&key) && !taken {
+            if live.is_some() && !moving.contains(&key) {
                 continue;
             }
             if let Item::Mcp(m) = &mut item {
@@ -1107,6 +1149,10 @@ impl Impact<'_> {
             instance: after.instance.clone(),
             target,
         };
+        let moving = moving
+            .iter()
+            .map(|(slot, id)| EntryKey::new(&r.id, *slot, id))
+            .collect();
         native_ops::impact(
             &self.ctx,
             &resolved,
@@ -1114,6 +1160,8 @@ impl Impact<'_> {
             &self.copies(&resolved.target)?,
             self.ledger,
             self.expansion,
+            live.as_ref(),
+            &moving,
         )
     }
 

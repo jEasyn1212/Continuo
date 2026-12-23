@@ -1,5 +1,5 @@
 //! What leaves this machine with a landing or with an entry, judged by files, links and keys,
-//! never by target IDs (docs/m1-interfaces.md §12.20). `local.apply` removes it with the
+//! never by target IDs (docs/m1-interfaces.md §12.21). `local.apply` removes it with the
 //! target it writes, `layout.preview_switch` lists it before anything is decided, and both ask
 //! the same rule as a round and `sync.decide` do (`planner::retire`).
 use super::{effective_ops, targets, Ctx};

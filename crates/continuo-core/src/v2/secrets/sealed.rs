@@ -245,6 +245,14 @@ impl Confidential {
         }
     }
 
+    #[cfg(test)]
+    pub fn of(entries: &[&str]) -> Self {
+        Self {
+            entries: entries.iter().map(|e| e.to_string()).collect(),
+            unknown: false,
+        }
+    }
+
     fn any(&self) -> bool {
         self.unknown || !self.entries.is_empty()
     }
