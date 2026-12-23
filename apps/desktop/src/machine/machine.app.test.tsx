@@ -203,6 +203,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       landing("old-tool"),
       landing("leaving"),
       landing("newer"),
+      landing("mine"),
     );
   const one = (target: string, state: string) => ({
     target,
@@ -218,12 +219,17 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       one("old-tool", "clean"),
       one("leaving", "remove"),
       one("newer", "something_new"),
+      one("mine", "edited"),
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
     ],
     held_back: { items: ["frozen:note:rules"] },
-    takeover: { alerts: [], paused_targets: ["old-tool"] },
+    takeover: {
+      alerts: [],
+      paused_targets: ["old-tool"],
+      given_back: [{ target: "mine", batch_id: "batch-1", at: 1 }],
+    },
   };
   await open();
   const rows = document.querySelectorAll(".machine-list li");
@@ -231,6 +237,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
     "⚠要先设置 desk",
+    "–已退回，先不自动写",
     "?状态看不懂",
     "✎本机改过",
     "❄冻结中",
@@ -625,6 +632,35 @@ test("A machine that was taken over can be taken over once more, for a later imp
   await click("再接管一次");
   expect((await region_("接管计划")).textContent).toContain("1 个链接会改指向");
   await screen.findByRole("button", { name: /^接管这/ });
+});
+
+test("What was given back says so, and is applied or taken over again from there", async () => {
+  const GIVEN = { target: "claude-code", batch_id: "batch-1", at: 1 };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  status.takeover = { alerts: [], active: null, given_back: [GIVEN] };
+  answers["local.plan"] = () => no("blocked");
+  answers["local.takeover_preview"] = () => no("internal_error");
+  await open();
+  const detail = await region_("claude-code");
+  await within(detail).findByText(/你退回了这里的接管/);
+  await within(detail).findByText(/多半是 agent 里原有的那份还在/);
+  expect((await region_("接管")).textContent).toContain("已退回");
+  expect(calls("local.takeover_preview")).toEqual([]);
+  await click("重新接管", detail);
+  await waitFor(() => expect(calls("local.takeover_preview")).toHaveLength(1));
+
+  // The files are the same already: it is still offered, or nothing would end the pause.
+  answers["local.plan"] = () => ok(plan([]));
+  answers["local.apply"] = () => needs("local.apply");
+  confirmed = () => ok({ receipt: null, writes: 0, files: [] });
+  await click("刷新");
+  await click("重新应用到这个 agent", detail);
+  status.takeover = { alerts: [], active: null, given_back: [] };
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText("本来就一致，没有写任何文件");
+  await waitFor(() => expect(text()).not.toContain("已退回"));
 });
 
 test("Reverting asks about each changed file; none is kept unless chosen", async () => {

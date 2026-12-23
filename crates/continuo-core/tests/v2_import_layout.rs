@@ -3,6 +3,7 @@
 //! against a temporary HOME with fictional configurations.
 #![cfg(unix)]
 
+mod given_back;
 mod grades;
 use continuo_core::{
     v2::{

@@ -20,6 +20,7 @@ use crate::{
         drift::{Action, Drift, Review},
         effective::Ledger,
         secrets::sealed::Confidential,
+        takeover::store::load_state,
         writer::Writer,
     },
     Result,
@@ -112,8 +113,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         .lock
         .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
+    let given_back = load_state(ctx.env.paths())?;
     let mut rows = Vec::new();
-    for (_, target) in &inputs.pairs {
+    for (instance, target) in &inputs.pairs {
         let mut reviews = inputs.with(ctx, lock, |d| d.inspect(&target.id))?;
         // The library's version of a waiting entry is decided elsewhere; `requested` only
         // restores the approved one.
@@ -122,7 +124,11 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
                 review.actions = vec![Action::Restore];
             }
         }
-        rows.push(json!({"target": target.id, "agent": target.agent, "regions": reviews}));
+        let mut row = json!({"target": target.id, "agent": target.agent, "regions": reviews});
+        if let Some(g) = given_back.given_back(&target.id, instance) {
+            row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
+        }
+        rows.push(row);
     }
     let mut out = json!({"targets": rows, "unavailable": inputs.unavailable});
     // Files that hold encrypted content and that another program opened to other users again.

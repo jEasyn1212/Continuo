@@ -22,7 +22,14 @@ import { useChange, type Change } from "./change";
 import { History } from "./History";
 import { LocalEdit } from "./LocalEdit";
 import { keyOf, Outcome, ReceiptId, WritesOff } from "./parts";
-import { editsOf, heldOf, regionsOf, UNREADABLE, type State } from "./states";
+import {
+  editsOf,
+  givenBack,
+  heldOf,
+  regionsOf,
+  UNREADABLE,
+  type State,
+} from "./states";
 import type { Applied, MachineStatus, Plan } from "./types";
 
 /** One landing: what is wrong, the real difference, writing it, and taking it back. */
@@ -32,6 +39,7 @@ export function LandingDetail({
   status,
   round,
   reread,
+  takeOver,
 }: {
   landing: Landing;
   state: State;
@@ -39,8 +47,11 @@ export function LandingDetail({
   /** Counts the page's reloads: previews are asked for again with each. */
   round: number;
   reread: () => void;
+  /** Opens the takeover plan below. */
+  takeOver: () => void;
 }) {
   const { openPage } = useShell();
+  const { can } = useConnection();
   const title = useTitle();
   const change = useChange(reread);
   const { id } = landing;
@@ -51,6 +62,7 @@ export function LandingDetail({
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
   const stuck = !!status?.takeover?.revert_incomplete;
+  const back = !stuck && givenBack(status, id);
   const writable =
     status &&
     !stuck &&
@@ -94,6 +106,16 @@ export function LandingDetail({
         {stuck && (
           <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
         )}
+        {back && can("local.takeover_preview") === "ready" && (
+          <div className="actions">
+            <button type="button" onClick={takeOver}>
+              重新接管
+            </button>
+            <span className="muted">
+              agent 里原有的那份会换成知识库里的，不会出现两遍。
+            </span>
+          </div>
+        )}
         {(stuck ? [] : edits).map((region) => (
           <LocalEdit
             key={`${region.region.path}\0${region.region.locator}`}
@@ -105,8 +127,11 @@ export function LandingDetail({
         {writable && (
           <WritePlan
             target={id}
+            back={back}
             settled={
-              regions.length > 0 && regions.every((r) => r.status === "clean")
+              !back &&
+              regions.length > 0 &&
+              regions.every((r) => r.status === "clean")
             }
             round={round}
             change={change}
@@ -139,12 +164,15 @@ export function LandingDetail({
 function WritePlan({
   target,
   settled,
+  back,
   round,
   change,
 }: {
   target: string;
   /** Every place is recorded and the same as the library already. */
   settled: boolean;
+  /** Given back: writing it is what has it written by itself again. */
+  back: boolean;
   round: number;
   change: Change;
 }) {
@@ -162,7 +190,13 @@ function WritePlan({
       Array.isArray(error.details.items);
     return (
       <>
+        {back && <h3>重新应用</h3>}
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+        {back && !waits && (
+          <p className="muted">
+            多半是 agent 里原有的那份还在。重新接管会替换它，并且先备份。
+          </p>
+        )}
         {waits && (
           <button type="button" onClick={() => openPage("sync")}>
             去同步页决定
@@ -178,6 +212,7 @@ function WritePlan({
   return (
     <section className="plan" aria-label="写入预览">
       <h3>
+        {back && "重新应用："}
         {changes ? "会改这些文件" : "内容已经一样，只登记由 Continuo 管理"}
       </h3>
       <Files files={data.files} empty="不会改动任何文件。" />
@@ -206,7 +241,7 @@ function WritePlan({
               )
             }
           >
-            写入到这个 agent
+            {back ? "重新应用到这个 agent" : "写入到这个 agent"}
           </button>
         </div>
       ) : (

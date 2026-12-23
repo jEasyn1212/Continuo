@@ -43,6 +43,7 @@ use crate::{
             sealed::{self, Confidential, Opener},
         },
         sync::{item_effects, note_effects},
+        takeover::store::load_state,
         vendor::{self, Import, Want},
         writer::Writer,
     },
@@ -1288,7 +1289,16 @@ impl Impact<'_> {
             }
         }
         let mut effects = Effects(r.effects.0.clone());
+        let at = r.after.as_ref().or(r.before.as_ref()).map(|r| &r.instance);
+        let taken = load_state(self.ctx.env.paths())?;
+        let given_back = at.is_some_and(|at| taken.given_back(&r.id, at).is_some());
         let files = match &r.after {
+            _ if given_back => {
+                // Whatever moves, a round leaves this landing alone.
+                reasons = BTreeSet::from([Reason::GivenBack]);
+                also.clear();
+                Ok((Vec::new(), Effects::none()))
+            }
             None => self.leaving(&r.id).map(|files| (files, Effects::none())),
             Some(after) => self.landed(r, after, &mut also),
         };

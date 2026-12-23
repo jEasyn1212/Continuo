@@ -585,6 +585,11 @@ impl Staging {
         Ok(())
     }
 
+    /// `main` was checked out here: it stays known as reviewed when the checkout goes back.
+    pub(crate) fn note_reviewed(&self, _: &TxLock, head: &str) -> Result<()> {
+        self.run(&["update-ref", REVIEWED, head], None).map(|_| ())
+    }
+
     pub(crate) fn reviewed(&self, head: &str) -> bool {
         self.resolve(REVIEWED).as_deref().ok() == Some(head)
     }

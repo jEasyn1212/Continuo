@@ -45,6 +45,7 @@ use crate::{
             sealed::{Confidential, Reach},
         },
         sync::{fresh_effects, Engine},
+        takeover::store::{load_state, resume},
         writer::Writer,
     },
     Result,
@@ -76,6 +77,8 @@ struct NativePlan {
     tightened: Vec<String>,
     /// Landings the layout no longer has whose place this target takes.
     replaced: BTreeSet<String>,
+    /// The person gave this landing back; applying it ends that.
+    given_back: bool,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -680,6 +683,15 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let (mut resolved, head) = (source.resolved, source.head);
     let ledger = effective_ops::ledger(env)?;
     let held_back = source.live.is_some();
+    // Applying is how the person has a landing they gave back written again. What the ledger
+    // records of it is from before the takeover, so it is not applied while the worktree waits.
+    let given_back = load_state(env.paths())?
+        .given_back(&resolved.target.id, &resolved.instance)
+        .is_some();
+    if held_back && given_back {
+        let waiting = targets::Live::load(env)?.map(|live| live.back.refusal());
+        return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
+    }
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
     if !held_back {
@@ -735,6 +747,16 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             ),
         );
     }
+    if given_back {
+        effects.push(
+            EffectKind::LayoutChange,
+            Some(target.home.display().to_string()),
+            format!(
+                "你退回过落点 {} 的接管：这次应用成功以后，它恢复自动写入",
+                target.id
+            ),
+        );
+    }
     let mut effects = effects.dedup();
     confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
@@ -783,6 +805,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         copies,
         held_back,
         replaced,
+        given_back,
     })
 }
 
@@ -796,6 +819,8 @@ struct WritePlan {
     /// Files a rollback leaves to the landings that came to read them since.
     kept: Vec<Kept>,
     reverts: Option<String>,
+    /// A landing given back that is written by itself again once this is applied.
+    resumes: Option<(String, Instance)>,
 }
 
 fn summary_lines(first: &str, files: &[FileSummary]) -> Vec<String> {
@@ -859,6 +884,8 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if let Some(ledger) = record {
         changes.changes.push(ledger);
     }
+    let resolved = planned.resolved;
+    let resumes = (planned.given_back).then(|| (resolved.target.id.clone(), resolved.instance));
     Ok(Prepared {
         binding: planned.binding,
         effects: planned.preview.effects,
@@ -869,6 +896,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             files: planned.preview.files,
             kept: Vec::new(),
             reverts: None,
+            resumes,
         }),
     })
 }
@@ -885,6 +913,9 @@ pub(super) fn apply_commit(
 ) -> Result<Value> {
     let plan: WritePlan = downcast(prepared)?;
     let receipt = writer(ctx).apply(&tx.lock, &plan.changes)?;
+    if let Some((target, at)) = &plan.resumes {
+        resume(&tx.lock, target, at)?;
+    }
     // Native files only: the ledger node and held copies are bookkeeping.
     let config = ctx.env.paths().config_dir();
     Ok(serde_json::to_value(Apply {
@@ -1256,6 +1287,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
             files,
             kept: settled.kept,
             reverts: Some(id.to_owned()),
+            resumes: None,
         }),
     })
 }

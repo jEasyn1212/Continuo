@@ -77,6 +77,15 @@ pub trait Hooks {
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
     }
+    /// The person gave this landing back with a takeover and did not apply it since: nothing
+    /// writes there by itself, and what is there is theirs.
+    fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
+        false
+    }
+    /// Held copies somebody besides the ledger still reads.
+    fn read_copies(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
+    }
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
@@ -140,6 +149,9 @@ pub struct Report {
     pub record: Option<String>,
     pub applied: Vec<EntryKey>,
     pub held: Vec<HeldView>,
+    /// Landings this round left alone because the person gave them back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub given_back: Vec<String>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,

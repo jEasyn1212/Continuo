@@ -317,11 +317,43 @@ pub(super) fn revert_commit(
     let Batch { id, keep } = downcast(prepared)?;
     let proof = confirmation
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("a revert is always confirmed locally"))?;
-    with_takeover(ctx.env, &tx.lock, |t| {
+    let mut out = with_takeover(ctx.env, &tx.lock, |t| {
         Ok(serde_json::to_value(
             t.revert(&tx.lock, &id, &keep, &proof)?,
         )?)
-    })
+    })?;
+    if let Some(round) = catch_up(ctx.env, &tx.lock)? {
+        out["apply"] = round;
+    }
+    Ok(out)
+}
+
+/// The one round after a revert: it took the active worktree back to before the takeover, and
+/// everything else on this machine reads the library's latest commit. The landings that were
+/// given back are not written. A round that fails does not undo the revert, and the next sync
+/// runs it again; `None` when no revert is waiting for one.
+pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
+    if !takeover::store::load_state(env.paths())?.catch_up {
+        return Ok(None);
+    }
+    let run = || -> Result<Value> {
+        let active = active(env)?;
+        let staging = trusted_staging(env, &active.state);
+        let head = staging
+            .head()?
+            .ok_or_else(|| Code::NotFound.err("no staging history"))?;
+        // Only what was live or reviewed here: another tip waits for the person, as in a sync.
+        if !staging.reviewed(&head) && !staging.is_trusted_tip(&head)? {
+            return Err(Code::Blocked
+                .err("review the unrecognized staging tip before syncing")
+                .details(json!({"commit": head, "next": "sync.repair"})));
+        }
+        env.probes().settle(env.guard(), false, Code::PlanChanged)?;
+        super::effective_ops::round(env, lock, &head, None)
+    };
+    let report = run().unwrap_or_else(|e| json!({"error": e}));
+    takeover::store::caught_up(lock)?;
+    Ok(Some(report))
 }
 
 /// Startup recovery under the service's lock: an interrupted takeover or revert journal is
@@ -365,6 +397,11 @@ pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
             "created_at": b.created_at,
             "backup_path": b.backup_path,
         })));
+    out["given_back"] = json!(state
+        .given_back
+        .iter()
+        .map(|g| json!({"target": g.target, "batch_id": g.batch_id, "at": g.at}))
+        .collect::<Vec<_>>());
     out["revert_incomplete"] = json!(state.revert_incomplete.as_ref().map(|r| json!({
         "batch_id": r.batch_id,
         "reason": r.reason,

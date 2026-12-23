@@ -12,8 +12,8 @@
 use super::legacy::LegacyEntry;
 use crate::{
     v2::contract::{
-        digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Code, LocalPaths,
-        NodeState, Ownership, TxLock,
+        digest_json, node_sha256, paths::physical_path, plan::dir_mode_changed, redact::redact,
+        Code, Instance, LocalPaths, NodeState, Ownership, TxLock,
     },
     Result,
 };
@@ -242,6 +242,34 @@ pub struct TakeoverJournal {
     /// For a revert: paths the confirmed plan leaves as they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keep: Vec<PathBuf>,
+    /// For a revert: landings it gives back that were not given back before. They are on record
+    /// before anything is written, and leave the record again when the attempt is undone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given_back: Vec<String>,
+}
+
+/// A landing the person gave back with a whole takeover batch: nothing is written there by
+/// itself until they apply it or take it over again and that succeeds. Known on this machine
+/// only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GivenBack {
+    pub target: String,
+    pub batch_id: String,
+    pub at: u64,
+    /// Where it was, so that the same place under another name in the layout is given back too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Instance>,
+}
+
+impl GivenBack {
+    fn is(&self, target: &str, at: &Instance) -> bool {
+        self.target == target
+            || self.instance.as_ref().is_some_and(|i| {
+                i.agent == at.agent
+                    && i.native_profile == at.native_profile
+                    && physical_path(&i.home) == physical_path(&at.home)
+            })
+    }
 }
 
 /// Recorded when rollback or explicit revert encounters external edits or verification failure.
@@ -294,6 +322,18 @@ pub struct TakeoverState {
     /// Recorded writeback alerts (observed states preserved).
     #[serde(default)]
     pub writeback_alerts: Vec<WritebackAlert>,
+    /// Landings given back and not written since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given_back: Vec<GivenBack>,
+    /// Links that led into the active worktree before a takeover and lead to a held copy since
+    /// the revert: link → copy. The copies stay: they are the person's content now, and a later
+    /// takeover's backup may lead there again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fixed_links: BTreeMap<PathBuf, PathBuf>,
+    /// A revert took the active worktree back; one round brings it to the library's latest
+    /// commit again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catch_up: bool,
     /// History of all takeover batches (oldest first).
     #[serde(default)]
     pub batches: Vec<BatchRecord>,
@@ -320,6 +360,49 @@ impl TakeoverState {
 
     pub fn is_target_paused(&self, target_id: &str) -> bool {
         self.paused_targets.contains(target_id)
+    }
+
+    /// The person gave back the landing `target` at `instance`.
+    pub fn given_back(&self, target: &str, instance: &Instance) -> Option<&GivenBack> {
+        self.given_back.iter().find(|g| g.is(target, instance))
+    }
+
+    /// The person applied these landings or took them over again.
+    pub(super) fn resume(&mut self, landings: &[(String, Instance)]) {
+        self.given_back
+            .retain(|g| !landings.iter().any(|(id, at)| g.is(id, at)));
+    }
+
+    /// Record that `landings` are given back with `batch_id`. Returns those that were not yet.
+    pub(super) fn give_back(
+        &mut self,
+        batch_id: &str,
+        at: u64,
+        landings: Vec<(String, Option<Instance>)>,
+    ) -> Vec<String> {
+        let mut added = Vec::new();
+        for (target, instance) in landings {
+            if self.given_back.iter().any(|g| g.target == target) {
+                continue;
+            }
+            added.push(target.clone());
+            self.given_back.push(GivenBack {
+                target,
+                batch_id: batch_id.to_owned(),
+                at,
+                instance,
+            });
+        }
+        added
+    }
+
+    /// The attempt that recorded `added` was undone.
+    pub(super) fn take_back(&mut self, added: &[String]) {
+        self.given_back.retain(|g| !added.contains(&g.target));
+    }
+
+    pub fn fixed_copies(&self) -> BTreeSet<PathBuf> {
+        self.fixed_links.values().cloned().collect()
     }
 }
 
@@ -424,4 +507,25 @@ pub fn save_backup(lock: &TxLock, backup: &TakeoverBackup) -> Result<PathBuf> {
     let path = backup_file(lock.paths(), &backup.batch_id)?;
     write_checked(lock, &path, backup, BACKUP_LIMIT)?;
     Ok(path)
+}
+
+/// The person applied the landing `target` at `instance` and that succeeded: it is written by
+/// itself again.
+pub fn resume(lock: &TxLock, target: &str, instance: &Instance) -> Result<()> {
+    let mut state = load_state(lock.paths())?;
+    if state.given_back(target, instance).is_none() {
+        return Ok(());
+    }
+    state.resume(&[(target.to_owned(), instance.clone())]);
+    save_state(lock, &state)
+}
+
+/// The round after a revert was tried ([`TakeoverState::catch_up`]).
+pub fn caught_up(lock: &TxLock) -> Result<()> {
+    let mut state = load_state(lock.paths())?;
+    if state.catch_up {
+        state.catch_up = false;
+        save_state(lock, &state)?;
+    }
+    Ok(())
 }

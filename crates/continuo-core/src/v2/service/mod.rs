@@ -644,6 +644,10 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     {
         effective_ops::with_engine(env, lock, |e| e.recover())?;
     }
+    // A revert that was interrupted before its round.
+    if paths.takeover_state().exists() {
+        takeover_ops::catch_up(env, lock)?;
+    }
     Ok(writer)
 }
 

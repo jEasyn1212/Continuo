@@ -51,8 +51,8 @@ use crate::{
         contract::{
             authorize, digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Caller,
             Changeset, Code, Confirm, Confirmation, ConfirmationBinding, Effect, EffectKind,
-            Effects, FileChange, LocalPaths, NodeState, Ownership, PathGuard, Receipt, Recovery,
-            TxLock,
+            Effects, FileChange, Instance, LocalPaths, NodeState, Ownership, PathGuard, Receipt,
+            Recovery, TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
@@ -168,6 +168,14 @@ pub struct RevertPreview {
     /// Entries only a person runs. Continuo never stopped them and does not start them.
     #[serde(default)]
     pub legacy_entries_manual: Vec<LegacyEntry>,
+    /// Landings nothing is written to by itself after this revert, until the person applies
+    /// them or takes them over again.
+    #[serde(default)]
+    pub gives_back: Vec<String>,
+    /// Links that led into the active worktree: put back leading to a held copy with the same
+    /// content, since the worktree follows the library again.
+    #[serde(default)]
+    pub fixed_links: Vec<PathBuf>,
     /// Where the files from before the takeover are kept, also afterwards.
     #[serde(default)]
     pub backup_path: PathBuf,
@@ -361,6 +369,7 @@ impl Takeover<'_> {
             backup_ready: false,
             switch_id: None,
             keep: Vec::new(),
+            given_back: Vec::new(),
         });
         store::save_state(lock, &state)?;
 
@@ -631,6 +640,7 @@ impl Takeover<'_> {
             .map(|c| c.path.clone())
             .collect();
 
+        state.resume(&landed(next_ledger, &targets.iter().collect()));
         state.writer_switched = true;
         state.active_batch = Some(batch_id.clone());
         state.background_paused = false;
@@ -940,6 +950,10 @@ impl Takeover<'_> {
                                 SwitchOutcome::Completed,
                                 self.now,
                             )?;
+                            let ledger = Ledger::load(self.paths, self.writer)?.ledger;
+                            let taken: BTreeSet<&String> =
+                                backup.nodes.iter().flat_map(|n| &n.targets).collect();
+                            state.resume(&landed(&ledger, &taken));
                             state.writer_switched = true;
                             state.active_batch = Some(journal.batch_id.clone());
                             state.background_paused = false;
@@ -1181,6 +1195,16 @@ impl Takeover<'_> {
         }
         Ok(alerts)
     }
+}
+
+/// Where the landings `targets` of a takeover are.
+fn landed(ledger: &Ledger, targets: &BTreeSet<&String>) -> Vec<(String, Instance)> {
+    ledger
+        .landings
+        .iter()
+        .filter(|(id, _)| targets.contains(id))
+        .map(|(id, l)| (id.clone(), l.instance.clone()))
+        .collect()
 }
 
 fn upsert_batch(

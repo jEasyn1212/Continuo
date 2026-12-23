@@ -1575,14 +1575,15 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   paused_targets: string[],
   active: { batch_id, layout, targets, created_at, backup_path } | null,
   revert_incomplete: { batch_id, reason, paths, recorded_at } | null,
+  given_back: { target, batch_id, at }[],   // 退回后先不自动写的落点，见 §12.29
 }
 ```
 
 | 操作 | 参数 | 返回 |
 |---|---|---|
 | `local.takeover_preview` | `replace_links?`（§12.18） | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root`、`replaced_links`、`kept_links` |
-| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual}` |
-| `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths` |
+| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual, gives_back, fixed_links}` |
+| `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths`、`apply`（退回后的那一轮，§12.29） |
 
 - 批次里每个文件按现在的内容分三类：
   - `restore_paths`：还是接管后的样子，或者接管后只由 Continuo 自己写过（同步轮次、`local.apply` 改写的，按回执逐次对得上），这次恢复；接管后 Continuo 新装的文件也在这里，会撤掉；
@@ -2224,3 +2225,34 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 | Tauri 命令 `last_check` | 最近一轮的结果：`null`（打开后还没跑过）或 `{at, error}`。`at` 是 1970 年起的秒数；`error` 是 `null` 或 `{code, message, details}`，内容和 `sync.run` 的错误一样，已经过滤 |
 
 后台失败不弹框，也不写进本机状态，关掉 App 就没有了；库里等人处理的事（冲突、冻结、汇总、通知）照旧在 `sync.status` 里。
+
+### 12.29 整批退回以后（`m1-after-revert`）
+
+以前退回以后，检出和生效清单停在接管前的提交，而库里可能已经有新提交：本机应用、接管预览、同步都报 `blocked`；就算检出跟上了，下一轮又会把纯文字和技能写进刚退回的文件，和原文重复。现在：
+
+**暂停自动写入**　退回成功后，这一批的落点由人自己管。
+
+- 记在 `state/takeover/state.json` 的 `given_back`（`target`、`batch_id`、`at`、`instance`），只在本机，不进库。它和退回的日志同一次存盘，早于写第一个文件；这次退回被整个复原时一起拿掉。所以任何一步崩溃，恢复后不是「还在接管、没有暂停」，就是「已退回、已暂停」。
+- 按落点编号认，也按 agent、目录和原生配置认：布局给同一个地方换了编号，照样暂停。
+- 接管过几次、只退最近一次时，仍归别的生效批次管的落点不暂停。
+- 同步照常取回、合并、推送。轮次跳过这些落点：不写、不冻结、不撤除，`sync.run.apply.given_back` 列出它们。纯文字、确认摘要（「知道了」）、撤除、换布局都一样。对它们 `sync.decide`、`sync.undo_apply` 返回 `blocked`。
+- 唯一的例外：退回后 agent 仍在用的连接，如果它运行的库内代码变了，照旧冻结，等人决定。跳过它等于放行没批准的代码。
+- 改动预览（`library.preview` 等）里，这些落点的 `reasons` 是 `given_back`，`class` 是 `pause`，没有 `files`。
+- `local.status`：`takeover.given_back` 列出全部，`targets[]` 对应的行带 `given_back: {batch_id, at}`。
+
+**怎么恢复**　只有两种，都要本机确认并且成功：
+
+- `local.apply` 这个落点。效果里多一条 `layout_change`，所以 MCP 和后台只会得到 `needs_local_confirmation`；内容已经一样、一个文件都不用写时也算成功。原文还在时照现有规则：技能目录被占就 `blocked`，文字会提示出现两遍。
+- 再接管一次（`local.takeover`），原文先备份再换掉。
+
+取消、失败、预览都不恢复。
+
+**检出跟上最新**　退回本身仍把检出和生效清单带回接管前，核对完再单独跑一轮，跟到库的最新提交，结果在返回值的 `apply`。这一轮失败不算退回失败（`apply.error`），下次同步会再试；崩在两者之间时，下一个会改动本机的操作先补上这一轮（`catch_up`）。暂停的落点不算检出的读者：之前由 Continuo 建的、指向检出的链接，在这一轮改指 `out/held` 里同一内容的副本。别的落点真在读旧内容的，照旧挡住检出。
+
+**原来就指向检出的链接**　人自己建的、直接或经别的链接指向知识库检出的链接（整个文件夹或单个文件都算），不能原样放回，否则检出一前进，内容就悄悄变了。退回时改为指向 `out/held` 里接管前那个提交的固定副本：内容、执行位一样，以后不变。预览的 `fixed_links` 和确认摘要逐个列出；副本记在 `fixed_links`，不清理。没有选「挡住」，因为挡住以后检出又会停在旧提交，回到以前的死结。接管前就指向空处的链接原样放回。
+
+**退回没做完时**（`revert_incomplete`）　轮次整个不应用，返回 `blocked`，指向 `local.takeover_revert`。以前只有提示说「两边自动写入都停着」，轮次其实没有读这个状态。取回、合并、推送不受影响。
+
+**界面**　本机应用页的落点标「已退回，先不自动写」，详情里有「重新应用到这个 agent」和「重新接管」；接管一栏写明哪些落点暂停。
+
+**用例**：`v2_import_layout` 的 `given_back`（退回后本机和别的设备都有新提交；取消、MCP、被挡住都不恢复，应用或接管成功才恢复；撤回、换编号、去掉落点都不写；指向检出的链接接管退回两次内容不变；进程死在检出退回之后），`v2_c5` 的 `c5_revert`（每一步失败或被杀，暂停记录和文件一致）。

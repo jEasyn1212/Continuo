@@ -29,6 +29,8 @@ export function MachinePage() {
   const [picked, setPicked] = useState<string | null>(null);
   const list = useRef<HTMLUListElement>(null);
   const detail = useRef<HTMLDivElement>(null);
+  // Counts the requests from a landing to show the takeover plan.
+  const [wanted, setWanted] = useState(0);
   const readable = can("local.status");
   const status = useLoad(
     layout && readable === "ready" ? layout.id : null,
@@ -135,6 +137,7 @@ export function MachinePage() {
                     status={status.data}
                     round={round}
                     reread={reread}
+                    takeOver={() => setWanted((n) => n + 1)}
                   />
                 )}
               </div>
@@ -157,7 +160,12 @@ export function MachinePage() {
             )
           )}
           {layout && readable === "ready" && (
-            <Takeover status={status.data} round={round} reread={reread} />
+            <Takeover
+              status={status.data}
+              round={round}
+              reread={reread}
+              wanted={wanted}
+            />
           )}
         </>
       )}

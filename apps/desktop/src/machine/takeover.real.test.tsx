@@ -85,7 +85,30 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     same(lab, original);
     // Tools a person runs by hand are never said to be started again.
     expect(page()).not.toContain("会重新启用");
-    await screen.findByRole("button", { name: "预览接管" }, LONG);
+    // Nothing is written there by itself; from each landing there are two ways back.
+    await screen.findByRole("button", { name: "预览重新接管" }, LONG);
+    expect(
+      await screen.findAllByText("已退回，先不自动写", {}, LONG),
+    ).toHaveLength(3);
+    await click(/^Hermes/);
+    const hermes = await region("Hermes");
+    await click("重新应用到这个 agent", hermes);
+    await answer("取消");
+    same(lab, original);
+    await click("重新应用到这个 agent", hermes);
+    await answer("去确认");
+    await says(/^已写入 1 个文件/);
+    await waitFor(
+      () => expect(screen.getAllByText("已退回，先不自动写")).toHaveLength(2),
+      LONG,
+    );
+    same(lab, { [CLAUDE]: original[CLAUDE], [CODEX]: original[CODEX] });
+    await click(/^Codex/);
+    await click("重新接管", await region("Codex"));
+    await click("接管这 3 个");
+    await answer("去确认");
+    await says(/^接管完成，写了 \d+ 个文件/);
+    await waitFor(() => expect(page()).not.toContain("已退回"), LONG);
   });
 
   test("A file changed since the takeover stays only when chosen, one by one", async () => {

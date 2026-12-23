@@ -15,6 +15,7 @@ use crate::{
         effective::Ledger,
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
+        takeover::store::load_state,
         writer::Writer,
     },
     Result,
@@ -128,8 +129,10 @@ pub(super) fn fates(
         fields.extend(scope.fields);
         Ok(())
     };
+    let given_back = load_state(env.paths())?;
     // Landings that keep their files although the layout drops them: they cannot be rendered
-    // now, this machine never approved them, or a landing that is not ready uses the same root.
+    // now, this machine never approved them, the person gave them back, or a landing that is not
+    // ready uses the same root.
     let mut stuck: BTreeSet<String> = leaving
         .iter()
         .filter(|id| !ledger.landings.contains_key(*id))
@@ -148,6 +151,7 @@ pub(super) fn fates(
                 })
             });
             if taken
+                || given_back.given_back(id, &landing.instance).is_some()
                 || host
                     .render(&landing.instance, &landing.target)?
                     .plan

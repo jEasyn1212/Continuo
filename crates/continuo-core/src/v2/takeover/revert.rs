@@ -7,7 +7,37 @@
 //! back, or names it in `keep` to leave it as it is and restore the rest. `keep` is part of
 //! what is confirmed. An attempt that fails is undone completely, so the batch stays what it
 //! was and can be tried again. The permanent backup is never removed.
+//!
+//! The landings it gives back are on record before anything is written ([`store::GivenBack`]):
+//! from then on only the person writes there again.
 use super::*;
+use crate::v2::effective::held;
+use std::{collections::BTreeMap, path::Component};
+
+/// A link of the person's own that led into the active worktree, and the held copy it is put
+/// back leading to: the worktree follows the library again after a revert, and the content must
+/// stay what it was before the takeover.
+struct Fixed {
+    link: PathBuf,
+    /// The link as it was before the takeover.
+    original: Option<NodeState>,
+    copy: held::Copy,
+}
+
+/// `path` without `.` and `..`, by its text alone.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
 
 /// What a revert would do to one batch now. Holds raw bytes: no `Debug`, never serialized.
 pub(super) struct RevertPlan {
@@ -91,7 +121,101 @@ impl Takeover<'_> {
         Err(Code::NotFound.err("the effective ledger before the takeover has no backup"))
     }
 
-    fn plan_revert(&self, backup: &store::TakeoverBackup, keep: &[PathBuf]) -> Result<RevertPlan> {
+    /// Landings that giving `backup` back takes out of Continuo's hands: those of the batch that
+    /// no other takeover in force covers.
+    fn gives_back(&self, state: &TakeoverState, backup: &store::TakeoverBackup) -> Vec<String> {
+        let mut targets: BTreeSet<&String> = match state.batch(&backup.batch_id) {
+            Some(batch) => batch.targets.iter().collect(),
+            None => backup.nodes.iter().flat_map(|n| &n.targets).collect(),
+        };
+        for other in &state.batches {
+            if other.batch_id != backup.batch_id && other.status == BatchStatus::Active {
+                for target in &other.targets {
+                    targets.remove(target);
+                }
+            }
+        }
+        targets.into_iter().cloned().collect()
+    }
+
+    /// The backup of a batch as a revert restores it: links that led into the active worktree
+    /// lead to held copies ([`Fixed`]). Never saved.
+    fn to_restore(&self, batch_id: &str) -> Result<(store::TakeoverBackup, Vec<Fixed>)> {
+        let mut backup = store::load_backup(self.paths, batch_id)?
+            .ok_or_else(|| Code::NotFound.err("permanent takeover backup not found"))?;
+        let Some(commit) = backup.worktree_commit_before.clone() else {
+            return Ok((backup, Vec::new()));
+        };
+        let before: BTreeMap<PathBuf, Option<PathBuf>> = backup
+            .nodes
+            .iter()
+            .map(|n| match &n.before {
+                Some(NodeState::Symlink { target }) => (n.path.clone(), Some(target.clone())),
+                _ => (n.path.clone(), None),
+            })
+            .collect();
+        let mut fixed = Vec::new();
+        for node in &mut backup.nodes {
+            // Continuo's own link follows the ledger, which the round after the revert serves.
+            let own = backup.ownership_before.get(&node.path);
+            if own.is_some_and(|f| !f.is_empty()) {
+                continue;
+            }
+            let Some(at) = self.in_worktree(&before, &node.path) else {
+                continue;
+            };
+            // A link that led nowhere had no content to keep.
+            let Some(copy) = held::anything(self.paths, self.staging, &commit, &at)? else {
+                continue;
+            };
+            let to = NodeState::Symlink {
+                target: copy.path.clone(),
+            };
+            fixed.push(Fixed {
+                link: node.path.clone(),
+                original: node.before.replace(to),
+                copy,
+            });
+        }
+        Ok((backup, fixed))
+    }
+
+    /// Where in the active worktree the link `path` led before the takeover, directly or through
+    /// links that are not of the batch (those of the batch are put back on their own).
+    fn in_worktree(
+        &self,
+        before: &BTreeMap<PathBuf, Option<PathBuf>>,
+        path: &Path,
+    ) -> Option<String> {
+        let real = std::fs::canonicalize(self.worktree).ok();
+        let first = before.get(path)?.as_ref()?;
+        let mut at = plain(&path.parent()?.join(first));
+        for _ in 0..40 {
+            for root in [Some(self.worktree), real.as_deref()].into_iter().flatten() {
+                if let Ok(rel) = at.strip_prefix(root) {
+                    return rel.to_str().map(str::to_owned);
+                }
+            }
+            let mut above: Vec<&Path> = at.ancestors().collect();
+            above.reverse();
+            let (link, to) = above.into_iter().find_map(|p| match before.get(p) {
+                Some(None) => None,
+                Some(Some(_)) => Some((p, None)),
+                None => std::fs::read_link(p).ok().map(|to| (p, Some(to))),
+            })?;
+            let rest = at.strip_prefix(link).ok()?;
+            let next = plain(&link.parent()?.join(to?).join(rest));
+            at = next;
+        }
+        None
+    }
+
+    fn plan_revert(
+        &self,
+        backup: &store::TakeoverBackup,
+        fixed: &[Fixed],
+        keep: &[PathBuf],
+    ) -> Result<RevertPlan> {
         let receipt = self.batch_receipt(backup)?;
         let owned = self.writer.ownership()?;
         let keep: BTreeSet<PathBuf> = keep.iter().cloned().collect();
@@ -180,7 +304,9 @@ impl Takeover<'_> {
                     restored.push(node.path.clone());
                 }
                 current.clone()
-            } else if as_left(node, &current) {
+            } else if as_left(node, &current)
+                || (fixed.iter()).any(|f| f.link == node.path && f.original == current)
+            {
                 node.before.clone()
             } else {
                 inconsistent.push(node.path.clone());
@@ -342,6 +468,7 @@ impl Takeover<'_> {
         &self,
         backup: &store::TakeoverBackup,
         plan: &RevertPlan,
+        gives_back: &[String],
     ) -> Result<ConfirmationBinding> {
         let ledger = Ledger::path(self.paths);
         let paths: BTreeSet<&PathBuf> = backup
@@ -357,6 +484,7 @@ impl Takeover<'_> {
             .collect();
         scope.push(format!("batch:{}", backup.batch_id));
         scope.extend(plan.left.iter().map(|p| format!("keep:{}", p.display())));
+        scope.extend(gives_back.iter().map(|t| format!("given_back:{t}")));
         let before = digest_json(&(
             plan.changes
                 .changes
@@ -379,10 +507,16 @@ impl Takeover<'_> {
     /// attempt that stopped. `keep` names inconsistent files to leave as they are. Never
     /// overwrites external edits; lists every one that is not kept.
     pub fn preview_revert(&self, batch_id: &str, keep: &[PathBuf]) -> Result<RevertPreview> {
-        self.check_revertible(&store::load_state(self.paths)?, batch_id)?;
-        let backup = store::load_backup(self.paths, batch_id)?
-            .ok_or_else(|| Code::NotFound.err("permanent takeover backup not found"))?;
-        let plan = self.plan_revert(&backup, keep)?;
+        let state = store::load_state(self.paths)?;
+        self.check_revertible(&state, batch_id)?;
+        let (backup, fixed) = self.to_restore(batch_id)?;
+        let plan = self.plan_revert(&backup, &fixed, keep)?;
+        let gives_back = self.gives_back(&state, &backup);
+        let fixed_links: Vec<PathBuf> = fixed
+            .into_iter()
+            .map(|f| f.link)
+            .filter(|link| !plan.left.contains(link))
+            .collect();
         let restore_paths: Vec<PathBuf> = plan
             .changes
             .effective()
@@ -414,6 +548,8 @@ impl Takeover<'_> {
             restore_paths,
             legacy_entries_to_restore: paused,
             legacy_entries_manual: manual,
+            gives_back,
+            fixed_links,
             backup_path: store::backup_file(self.paths, batch_id)?,
         };
         if !plan.open.is_empty() {
@@ -427,7 +563,7 @@ impl Takeover<'_> {
             None,
             "这些 agent 配置交还给原来的工具",
         );
-        let binding = self.revert_binding(&backup, &plan)?;
+        let binding = self.revert_binding(&backup, &plan, &preview.gives_back)?;
         preview.ready = true;
         preview.plan = binding.digest()?;
         preview.binding = Some(binding);
@@ -436,6 +572,18 @@ impl Takeover<'_> {
             "退回到接管之前：恢复 {} 个文件；已经导入知识库的内容不撤回",
             preview.restore_paths.len()
         )];
+        if !preview.gives_back.is_empty() {
+            preview.summary.push(format!(
+                "退回以后，这些落点先不自动写，同步照常；要恢复，重新应用或者重新接管：{}",
+                preview.gives_back.join("、")
+            ));
+        }
+        preview.summary.extend(preview.fixed_links.iter().map(|p| {
+            format!(
+                "原来的链接指向知识库检出，改为指向一份固定副本，内容和接管前一样，以后同步不会改变它：{}",
+                p.display()
+            )
+        }));
         let names = |entries: &[LegacyEntry]| -> String {
             let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
             names.join("、")
@@ -523,13 +671,13 @@ impl Takeover<'_> {
                 Code::JournalPending.err("an earlier transaction is still pending; recover first")
             );
         }
-        let backup = store::load_backup(self.paths, batch_id)?
-            .ok_or_else(|| Code::NotFound.err("permanent takeover backup not found"))?;
+        let (backup, fixed) = self.to_restore(batch_id)?;
         let backup_path = store::backup_file(self.paths, batch_id)?;
         let mut sync_status = Status::load(self.paths)?;
 
         // Re-check for external edits under the lock BEFORE writing anything.
-        let plan = self.plan_revert(&backup, keep)?;
+        let plan = self.plan_revert(&backup, &fixed, keep)?;
+        let gives_back = self.gives_back(&state, &backup);
         if !plan.open.is_empty() {
             return Err(self.mark_revert_incomplete(
                 lock,
@@ -540,10 +688,41 @@ impl Takeover<'_> {
                 plan.open,
             )?);
         }
-        if self.revert_binding(&backup, &plan)?.digest()? != proof.binding() {
+        if self.revert_binding(&backup, &plan, &gives_back)?.digest()? != proof.binding() {
             return Err(Code::ConfirmationStale
                 .err("the revert plan changed after confirmation; preview again"));
         }
+
+        // The library's latest commit was live here, so it stays reviewed while the active
+        // worktree is behind it.
+        if let Some(live) = &plan.from {
+            if self.staging.head()?.as_ref() == Some(live) {
+                self.staging.note_reviewed(lock, live)?;
+            }
+        }
+
+        // The landings are given back from here on, before the first byte is written: whatever
+        // happens next, a file that went back is never one that is written by itself.
+        let landings = Ledger::load(self.paths, self.writer)?.ledger.landings;
+        let gives_back = gives_back
+            .into_iter()
+            .map(|t| {
+                let instance = landings.get(&t).map(|l| l.instance.clone());
+                (t, instance)
+            })
+            .collect();
+        let given_back = state.give_back(batch_id, self.now, gives_back);
+        // Two links may lead to files of one directory: each file is written once.
+        let mut copies: BTreeMap<PathBuf, FileChange> = BTreeMap::new();
+        for f in fixed.iter().filter(|f| !plan.left.contains(&f.link)) {
+            let copy = f.copy.path.clone();
+            state.fixed_links.insert(f.link.clone(), copy);
+            copies.extend(f.copy.changes.iter().map(|c| (c.path.clone(), c.clone())));
+        }
+        let copies = Changeset {
+            changes: copies.into_values().collect(),
+            reverts: None,
+        };
 
         // Pause Continuo's own background writes while keeping controllable legacy entries paused.
         let earlier = (state.background_paused, state.legacy_paused);
@@ -561,6 +740,7 @@ impl Takeover<'_> {
             backup_ready: true,
             switch_id: Some(switch_id.clone()),
             keep: plan.left.iter().cloned().collect(),
+            given_back: given_back.clone(),
         });
         store::save_state(lock, &state)?;
         let shown = sync_status
@@ -580,6 +760,9 @@ impl Takeover<'_> {
         self.writer.begin_switch(lock, &switch)?;
         let written = (|| -> Result<Option<String>> {
             self.fault("before_revert_apply")?;
+            if !copies.changes.is_empty() {
+                self.writer.apply(lock, &copies)?;
+            }
             let receipt = self.writer.apply(lock, &plan.changes)?;
             self.fault("after_revert_apply")?;
             if let Some(to) = plan.to.as_ref().filter(|_| plan.to != plan.from) {
@@ -610,6 +793,7 @@ impl Takeover<'_> {
                 }
                 // Exactly what it was before this attempt, an earlier mark included.
                 (state.background_paused, state.legacy_paused) = earlier;
+                state.take_back(&given_back);
                 state.pending = None;
                 store::save_state(lock, &state)?;
                 sync_status.paused = shown;
@@ -862,6 +1046,7 @@ impl Takeover<'_> {
         state.legacy_paused = state.writer_switched;
         state.pending = None;
         state.revert_incomplete = None;
+        state.catch_up = true;
         state.writeback_alerts.retain(|a| a.batch_id != batch);
         state.paused_targets = paused_by(&state.writeback_alerts);
         store::save_state(lock, state)?;
@@ -877,8 +1062,7 @@ impl Takeover<'_> {
         sync_status: &mut Status,
         journal: &TakeoverJournal,
     ) -> Result<Option<RecoveryOutcome>> {
-        let backup = store::load_backup(self.paths, &journal.batch_id)?
-            .ok_or_else(|| Code::NotFound.err("permanent takeover backup not found"))?;
+        let (backup, _) = self.to_restore(&journal.batch_id)?;
         let left: BTreeSet<PathBuf> = journal.keep.iter().cloned().collect();
         let switch = self
             .writer
@@ -914,6 +1098,7 @@ impl Takeover<'_> {
         // Nothing of the attempt is left; an earlier mark stays.
         state.background_paused = journal.pre_background_paused;
         state.legacy_paused = true;
+        state.take_back(&journal.given_back);
         state.pending = None;
         store::save_state(lock, state)?;
         sync_status.paused = state

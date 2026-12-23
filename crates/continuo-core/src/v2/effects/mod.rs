@@ -180,6 +180,9 @@ pub enum Reason {
     /// The agent did not say its version this time, so nothing is written for it. The next round
     /// asks again.
     NoAnswer,
+    /// The person gave the landing back with a takeover: only they write there. A preview says
+    /// so; a round passes the landing over and holds nothing.
+    GivenBack,
     /// A reader of the active worktree cannot be redirected to the approved copy this round.
     Unisolated,
     /// Another target reads the same physical resource and holds it.
@@ -195,6 +198,7 @@ impl Reason {
                 kind: EffectKind::Unknown,
             }
             | Reason::NoAnswer
+            | Reason::GivenBack
             | Reason::Unisolated => Class::Pause,
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
             Reason::Effect { .. }
