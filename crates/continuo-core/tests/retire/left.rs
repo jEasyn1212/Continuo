@@ -18,11 +18,17 @@ fn leave(lab: &Lab) {
     round(lab);
     accept_all(lab);
 }
-/// Follow `default` again and accept everything that arrives.
+/// Follow `default` again and write the landings that are back: like new ones they start by hand.
 fn come_back(lab: &Lab) {
     switch(lab, "default");
     round(lab);
-    accept_all(lab);
+    write_back(lab);
+}
+fn write_back(lab: &Lab) {
+    assert_eq!(held(lab), Vec::<String>::new());
+    for target in ["codex", "hermes"] {
+        apply(lab, target);
+    }
     assert_eq!(rows(lab), Vec::<Value>::new());
 }
 /// `left` of `local.status`: nothing in it is also shown for a landing of the layout.
@@ -263,8 +269,7 @@ fn a_landing_comes_back_to_what_it_left_without_a_sync_in_between() {
     // Half of it is gone, the rest is as it was.
     fs::remove_dir_all(root.join("scripts")).unwrap();
     switch(&lab, "default");
-    accept_all(&lab);
-    assert_eq!(rows(&lab), Vec::<Value>::new());
+    write_back(&lab);
     assert_eq!(
         fs::read_to_string(root.join("scripts/run.sh")).unwrap(),
         RUN
@@ -316,11 +321,7 @@ fn an_edit_of_what_a_landing_left_is_settled_with_a_reclaim() {
     switch(&lab, "default");
     round(&lab);
     assert_eq!(actions(&place(&lab)), json!(["restore", "unmanage"]));
-    let item = held(&lab)
-        .into_iter()
-        .find(|i| i == "hermes:skill:fold")
-        .unwrap();
-    let (result, _) = lab.confirmed("sync.decide", json!({"item": item, "decision": "accept"}));
+    let (result, _) = lab.confirmed("local.apply", json!({"target": "hermes"}));
     let refused = result.unwrap_err();
     assert_eq!(refused.code, "external_change", "{refused}");
     let next = refused.details.unwrap()["next"]
@@ -333,9 +334,8 @@ fn an_edit_of_what_a_landing_left_is_settled_with_a_reclaim() {
     lab.fail("local.reclaim", with("restore"), "needs_local_confirmation");
     does(&lab, "local.reclaim", with("restore"));
     assert!(!doc.exists());
-    accept_all(&lab);
+    write_back(&lab);
     assert_eq!(fs::read_to_string(&doc).unwrap(), SKILL);
-    assert_eq!(rows(&lab), Vec::<Value>::new());
 
     // The other choice: the file is the person's own from then on.
     fs::write(root.join("user.txt"), "mine\n").unwrap();
@@ -536,7 +536,9 @@ fn only_the_last_landing_that_had_a_skill_leaves_it_behind() {
     round(&lab);
     switch(&lab, "both");
     round(&lab);
-    accept_all(&lab);
+    for target in ["codex", "two"] {
+        apply(&lab, target);
+    }
     let root = lab.home.join(".agents/skills/fold");
     let doc = root.join("SKILL.md");
     assert!(doc.exists());

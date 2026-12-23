@@ -769,10 +769,6 @@ fn files_with_encrypted_text_stay_private_and_commands_still_ask() {
     a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
     assert!(shown().contains("assurance: Owner"));
     assert_eq!((a.text(&run), a.mode(&run)), (changed, 0o700));
-    for other in &AGENTS[1..] {
-        let item = format!("{other}:skill:paper");
-        a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
-    }
 
     // A hand edit never goes back to the library as plain text; restoring closes the file.
     let written = a.text(file);

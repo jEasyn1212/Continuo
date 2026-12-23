@@ -12,7 +12,7 @@
 use super::item_effects;
 use crate::{
     v2::{
-        adapter::transforms::{marked, structured::get_pointer},
+        adapter::transforms::{marked, structured::get_pointer, swap},
         contract::{
             sha256_hex, Changeset, Code, Effect, EffectKind, Effects, EntryKind, Fragment, Layer,
             NodeState, Ownership, ResolvedMcp, ResolvedNote, ResolvedSkill, SkillFile,
@@ -159,7 +159,7 @@ pub(crate) fn native_effects(
         }
     };
     let mut packages: BTreeMap<PathBuf, Package> = BTreeMap::new();
-    for c in changes.effective() {
+    for c in changes.effective().filter(|c| !swap::swept(c)) {
         let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
         let mut regions: BTreeMap<Option<&str>, Vec<_>> = BTreeMap::new();
         for f in recorded.iter().chain(&c.fragments) {
