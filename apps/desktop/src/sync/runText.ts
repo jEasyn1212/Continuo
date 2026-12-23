@@ -1,3 +1,4 @@
+import { landingsOf } from "../common";
 import type { RunReport } from "./model";
 
 /**
@@ -32,6 +33,10 @@ export function runText({
   }
   if (apply?.applied?.length)
     said.push(`本机应用了 ${apply.applied.length} 项改动。`);
+  if (apply?.unreachable?.length)
+    said.push(
+      `有 ${landingsOf(apply.unreachable)} 个落点没有更新，原因写在上面，别的都正常。`,
+    );
   const stopped = new Set(apply?.stopped?.map((s) => s.what));
   for (const what of stopped)
     said.push(`${what}，这次没有写它，怎么处理见「等你处理」。`);

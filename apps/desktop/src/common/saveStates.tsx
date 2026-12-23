@@ -1,3 +1,4 @@
+import { landingsOf, type Unreached } from "./held";
 import type { Stopped } from "./stopped";
 
 /** `sync.status`. Times are seconds since 1970. */
@@ -17,6 +18,18 @@ export interface SyncStatus {
   summary: { offline: number; entries: string[]; at: number } | null;
   paused: string | null;
   failure: { count: number } | null;
+  /**
+   * What the last round could not write. With `landings` it is only these, and everything else
+   * is fine; without, the whole round stopped.
+   */
+  last_error?: {
+    /** Since when it is like this. */
+    at: number;
+    code: string;
+    message: string;
+    details?: Record<string, unknown> | null;
+    landings: Unreached[];
+  } | null;
   remote_configured?: boolean;
   /** What is applied without asking, until the person has acknowledged it once. */
   disclosure?: string[] | null;
@@ -173,6 +186,9 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
         ? "你退回了接管，先不自动写"
         : "还没有写进 agent，应用或接管以后才会自动更新",
     };
+  const barred = landingsOf(sync.last_error?.landings);
+  if (barred && !local.unavailable.length)
+    return { tone: "warn", text: `有 ${barred} 个落点停着，没有写` };
   const stopped = targets.filter((t) => t.stopped);
   const regions = targets
     .filter((t) => !t.stopped)

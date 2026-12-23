@@ -1,5 +1,5 @@
 import { PathText } from "./PathText";
-import { useNames } from "./agents";
+import { useNames, useTitle } from "./agents";
 import { visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
@@ -12,6 +12,11 @@ export interface HeldEntry {
   candidate: string | null;
   reasons: { reason: string; kind?: string }[];
   kept_packages?: KeptPackage[];
+  /**
+   * It waits for this place to be put right, not for a decision. `target` is the landing the place
+   * is of, which may be another one that shares it.
+   */
+  unreachable?: Unreached;
 }
 /** A skill folder that stays as a whole, because these files in it are not Continuo's to remove. */
 export interface KeptPackage {
@@ -70,4 +75,35 @@ export function KeptPackages({ items }: { items?: KeptPackage[] }) {
       </ul>
     </div>
   ));
+}
+
+/** A landing that was not written because of one place on this machine; `reason` says what helps. */
+export interface Unreached {
+  target: string;
+  agent: string;
+  path: string;
+  reason: string;
+}
+/** One landing may be listed for several places. */
+export const landingsOf = (items: { target: string }[] = []) =>
+  new Set(items.map((i) => i.target)).size;
+
+/** Only these stand still. Nothing has to be clicked once the place is right again. */
+export function UnreachedLandings({ items }: { items?: Unreached[] }) {
+  const title = useTitle();
+  if (!items?.length) return null;
+  return (
+    <div className="notice warn">
+      <strong>{landingsOf(items)} 个落点这次没有更新，别的都正常</strong>
+      <ul className="bullets">
+        {items.map(({ target, path, reason }) => (
+          <li key={`${target} ${path}`}>
+            {title(target)}：
+            <PathText path={path} /> {visible(reason)}。
+          </li>
+        ))}
+      </ul>
+      <p>处理好以后不用点什么，下一次同步会接着写。</p>
+    </div>
+  );
 }

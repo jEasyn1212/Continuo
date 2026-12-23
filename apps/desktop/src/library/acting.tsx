@@ -11,6 +11,7 @@ import {
   useTitle,
   type LocalOutcome,
   type Method,
+  oneLine,
 } from "../common";
 import type { Encrypted, Preview, Written } from "./types";
 import { landingName } from "./Impact";
@@ -119,10 +120,12 @@ function Permissions({ of }: { of: Encrypted }) {
             这些文件别的账户还能读。处理完原因，到「本机应用」里写入一次，就会改成只有你的账户能读：
           </p>
           <ul className="bullets" aria-label="别的账户还能读的文件">
-            {open.map(({ path, reason }) => (
+            {open.map(({ path, reason, why }) => (
               <li key={path}>
                 <PathText path={path} />{" "}
-                <small>{LEFT[reason] ?? "没有成功"}</small>
+                <small>
+                  {why ? oneLine(why) : (LEFT[reason] ?? "没有成功")}
+                </small>
               </li>
             ))}
           </ul>

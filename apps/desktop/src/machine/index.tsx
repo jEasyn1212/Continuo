@@ -67,6 +67,7 @@ export function MachinePage() {
         status.data,
         status.loading ? READING : UNREAD,
         sync?.held,
+        sync?.last_error?.landings,
       ),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);

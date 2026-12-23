@@ -789,10 +789,14 @@ test.each([
   },
 );
 
+const TWICE = "这个文件在别处还有一个硬链接";
 test("Files others may read are made private with the encryption, and one that was not says why", async () => {
   const at = (name: string) => `/Users/paper/.${name}/RULES.md`;
   answers["library.preview"] = sealing({
-    tightens: ["one", "two", "six"].map((n) => ({ path: at(n), from: "0644" })),
+    tightens: [
+      ...["one", "two", "six"].map((n) => ({ path: at(n), from: "0644" })),
+      { path: at("ten"), from: "0644", why: TWICE },
+    ],
   });
   answers["library.encrypt"] = () =>
     ok({
@@ -800,6 +804,7 @@ test("Files others may read are made private with the encryption, and one that w
       not_tightened: [
         { path: at("two"), reason: "edited" },
         { path: at("six"), reason: "something_new" },
+        { path: at("ten"), reason: "hard_link", why: TWICE },
       ],
     });
   await open();
@@ -807,6 +812,12 @@ test("Files others may read are made private with the encryption, and one that w
   const list = (name: string) => screen.findByRole("list", { name });
   expect((await list("会改成只有你能读的文件")).textContent).toContain(
     "~/.two/RULES.md",
+  );
+  expect((await list("会改成只有你能读的文件")).textContent).not.toContain(
+    "~/.ten",
+  );
+  expect((await list("收不紧的文件")).textContent).toBe(
+    `~/.ten/RULES.md ${TWICE}`,
   );
   // Nothing is left to do by hand any more.
   expect((await manage()).textContent).not.toContain("里写入一次");
@@ -817,6 +828,7 @@ test("Files others may read are made private with the encryption, and one that w
   const open_ = (await list("别的账户还能读的文件")).textContent;
   expect(open_).toContain("~/.two/RULES.md 确认以后它变了，所以没有动");
   expect(open_).toContain("~/.six/RULES.md 没有成功");
+  expect(open_).toContain(`~/.ten/RULES.md ${TWICE}`);
 });
 
 test("What became of the files is also said when only the plain text here could not be removed", async () => {

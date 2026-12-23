@@ -85,6 +85,7 @@ const TRIP = {
 let world: {
   /** What a scan finds; without it, `AGENTS`. */
   agents?: Json[];
+  unseen?: object[];
   /** Roots the preview refuses, and why. */
   refuses?: Record<string, { path: string; reason: string }>;
   library: boolean;
@@ -145,7 +146,11 @@ const service: Record<string, (params: Json) => Answer> = {
       })),
     }),
   "system.version": () => ok({ version: "0.7.0" }),
-  "local.scan": () => ok({ instances: world.agents ?? AGENTS }),
+  "local.scan": () =>
+    ok({
+      instances: world.agents ?? AGENTS,
+      ...(world.unseen && { unreachable: world.unseen }),
+    }),
   "sync.status": () =>
     world.library
       ? ok({
@@ -1672,4 +1677,19 @@ test("Another batch on a machine that was taken over says it is taken over once 
   await confirm();
   await step("收尾");
   expect(changes("local.takeover")).toHaveLength(1);
+});
+
+test("A place that cannot be looked at is named, and the agents elsewhere are listed", async () => {
+  world.unseen = [
+    {
+      agent: "hermes",
+      path: "~/.hermes",
+      reason: "没有权限读这个目录；改回权限就能继续",
+    },
+  ];
+  await connected();
+  await screen.findByText(`已勾选 ${AGENTS.length} 项`);
+  const found = screen.getByRole("region", { name: "这台电脑上的 agent" });
+  expect(found.textContent).toContain("这些位置这次没能看，别的照常列出");
+  expect(found.textContent).toContain("~/.hermes 没有权限读这个目录");
 });

@@ -1522,3 +1522,79 @@ test("Operations the service does not have yet are said, not offered", async () 
   expect(panel()).toContain("尚未提供填写密钥。");
   expect(screen.queryByRole("button", { name: "填写新密钥" })).toBeNull();
 });
+
+const AWAY = {
+  target: "claude-code",
+  agent: "claude-code",
+  path: "~/.claude/skills",
+  reason: "没有权限读这个目录；改回权限就能继续",
+};
+test("One landing that stands still is named with what helps, and the sync did not fail", async () => {
+  answers["sync.status"] = status({
+    held: [HELD.item, "codex:skill:git-flow"],
+    last_error: {
+      at: 1_797_000_000,
+      code: "blocked",
+      message: "raw",
+      landings: [AWAY, { ...AWAY, path: "~/.claude" }],
+    },
+  });
+  const paused: Held = { ...HELD, class: "pause", unreachable: AWAY };
+  answers["sync.held"] = lists({
+    held: [
+      paused,
+      {
+        ...paused,
+        item: "codex:skill:git-flow",
+        key: { ...HELD.key, target: "codex" },
+      },
+    ],
+  });
+  answers["sync.run"] = {
+    remote: "r",
+    pushed: true,
+    apply: {
+      applied: [HELD.key],
+      unreachable: [AWAY, { ...AWAY, path: "~/.claude" }],
+    },
+  };
+  await open();
+  expect(panel()).toContain("1 个落点这次没有更新，别的都正常");
+  expect(panel()).toContain(`~/.claude/skills ${AWAY.reason}。`);
+  expect(panel()).not.toMatch(/没有成功|没有写进这台电脑/);
+  await click("立即同步");
+  expect(panel()).toContain("有 1 个落点没有更新，原因写在上面");
+  await tab(/^等你处理/);
+  const [own, shared] = screen.getAllByRole("article");
+  for (const card of [own, shared]) {
+    expect(card.textContent).toContain("先停着，现在不用你决定");
+    expect(card.textContent).toContain(AWAY.reason);
+    expect(within(card).queryAllByRole("button")).toHaveLength(0);
+  }
+  expect(own.textContent).not.toContain("一起停着");
+  expect(shared.textContent).toMatch(/和 .+ 用同一个位置，一起停着/);
+});
+
+test("A round that wrote nothing at all says why, once", async () => {
+  answers["sync.status"] = status({
+    last_error: {
+      at: 1_797_000_000,
+      code: "io_error",
+      message: "raw",
+      landings: [],
+    },
+  });
+  await open();
+  screen.getByRole("region", { name: "上一轮没有写进 agent" });
+  expect(panel()).not.toContain("个落点这次没有更新");
+  // The answer of the round just run says the same.
+  answers["sync.run"] = {
+    remote: "r",
+    pushed: true,
+    apply: { error: { code: "io_error", message: "raw" } },
+  };
+  await click("立即同步");
+  expect(
+    screen.queryByRole("region", { name: "上一轮没有写进 agent" }),
+  ).toBeNull();
+});

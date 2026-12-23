@@ -81,6 +81,7 @@ export function LandingDetail({
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const paused = status?.takeover?.paused_targets?.includes(id);
+  const barred = sync?.last_error?.landings.some((l) => l.target === id);
   // Nothing else can be previewed or written before that is finished.
   const stuck = !!status?.takeover?.revert_incomplete;
   const back = !stuck && givenBack(status, id);
@@ -115,7 +116,7 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && !writable && !stopped && (
+        {held.length > 0 && !writable && !stopped && !barred && (
           <Waits items={held} round={round} />
         )}
         <KeptPackages items={kept} />

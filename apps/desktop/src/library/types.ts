@@ -105,12 +105,12 @@ export interface Preview {
   notice?: string;
   readers?: string[];
   /** Files other accounts may read now, which the encryption makes private; text unchanged. */
-  tightens?: { path: string; from: string }[];
+  tightens?: { path: string; from: string; why?: string }[];
 }
 /** `library.encrypt`. Both lists are absent where the service leaves the files as they are. */
 export interface Encrypted {
   tightened?: string[];
-  not_tightened?: { path: string; reason: string }[];
+  not_tightened?: { path: string; reason: string; why?: string }[];
   /** Where the plain text still is, and what could not be cleared. */
   notice?: string;
   /** The round on this machine right after it. */

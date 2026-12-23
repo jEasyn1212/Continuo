@@ -346,11 +346,23 @@ export function describeError(
       title: "没有可收回的，没有做任何改动",
       next: "这条连接现在没有放行，文件里也没有它的密钥。",
     };
+  // One place on this machine: which one and what helps is a sentence, not a code.
+  const place =
+    typeof details.path === "string" &&
+    /[\u4e00-\u9fff]/.test(String(details.reason))
+      ? `${details.path}：${plainText(String(details.reason))}。`
+      : "";
+  if (place && code === "blocked")
+    return {
+      title: `${details.target ? title(String(details.target)) : "这个落点"} 现在停着，没有写`,
+      next: place,
+      detail: detailOf(code, message, details),
+    };
   // The write itself went wrong; the files are fine again.
   if (details.rolled_back === true)
     return {
       title: "写到一半没有成功，已经全部退回原样",
-      next: ERRORS[code]?.[1] ?? RELOAD,
+      next: place || (ERRORS[code]?.[1] ?? RELOAD),
       detail: detailOf(code, message, details),
     };
   if (details.finished === true)

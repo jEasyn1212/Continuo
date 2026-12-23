@@ -248,6 +248,8 @@ function Encrypt({
       : undefined;
   const readers = preview?.readers ?? [];
   const changed = preview ? reached(preview).length : 0;
+  const closing = preview?.tightens?.filter((f) => !f.why) ?? [];
+  const open = preview?.tightens?.filter((f) => f.why) ?? [];
   return (
     <div className="inset library-proposal">
       <p>
@@ -296,15 +298,29 @@ function Encrypt({
               </p>
             )
           )}
-          {!!preview.tightens?.length && (
+          {closing.length > 0 && (
             <section>
               <p>
                 这些文件现在别的账户也能读，加密成功以后会一起改成只有你的账户能读：
               </p>
               <ul className="bullets" aria-label="会改成只有你能读的文件">
-                {preview.tightens.map(({ path }) => (
+                {closing.map(({ path }) => (
                   <li key={path}>
                     <PathText path={path} />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {open.length > 0 && (
+            <section>
+              <p className="warn-text">
+                这些文件收不紧，加密以后别的账户还是能读：
+              </p>
+              <ul className="bullets" aria-label="收不紧的文件">
+                {open.map(({ path, why = "" }) => (
+                  <li key={path}>
+                    <PathText path={path} /> <small>{oneLine(why)}</small>
                   </li>
                 ))}
               </ul>

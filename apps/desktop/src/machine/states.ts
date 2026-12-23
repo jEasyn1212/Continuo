@@ -1,4 +1,9 @@
-import { oneLine, type Landing, type RegionStatus } from "../common";
+import {
+  oneLine,
+  type Landing,
+  type RegionStatus,
+  type Unreached,
+} from "../common";
 import type { MachineStatus, Region } from "./types";
 
 export interface State {
@@ -152,6 +157,7 @@ export function stateOf(
   status: MachineStatus | undefined,
   otherwise: State,
   waiting: string[] = [],
+  unreached?: Unreached[],
 ): State {
   const { status: ready, id } = landing;
   if (ready.state === "disabled") return DISABLED;
@@ -178,6 +184,13 @@ export function stateOf(
       };
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
+  const barred = unreached?.find((l) => l.target === id);
+  if (barred)
+    return {
+      ...UNREADABLE,
+      text: "停着，没有写",
+      about: `上次同步没有更新这里。${oneLine(`${barred.path}：${barred.reason}`)}。处理好以后不用点什么，下一次同步会接着写。`,
+    };
   if (givenBack(status, id)) return GIVEN_BACK;
   if (stoppedOf(status, id)) return STOPPED;
   if (notStarted(status, id)) return NEVER;

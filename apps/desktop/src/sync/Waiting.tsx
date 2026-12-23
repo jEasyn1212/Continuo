@@ -644,7 +644,9 @@ function HeldCard({
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
-  const waits = waitsForAgent(item.reasons);
+  const { unreachable: barred } = item;
+  const waits = !!barred || waitsForAgent(item.reasons);
+  const title = useTitle();
   const itemName = useItemName();
   const { name } = itemName(item.item);
   // The folder stays, so nothing here may say that it goes.
@@ -681,12 +683,21 @@ function HeldCard({
       <div>
         <h3>{waits ? "为什么停着" : "为什么要你确认"}</h3>
         <ul className="sync-lines">
-          {reasons.map((reason, index) => (
-            <li key={index}>{reasonText(reason)}</li>
-          ))}
+          {barred ? (
+            <li>
+              {barred.target !== item.key.target &&
+                `和 ${title(barred.target)} 用同一个位置，一起停着：`}
+              <PathText path={barred.path} /> {visible(barred.reason)}。
+            </li>
+          ) : (
+            reasons.map((reason, index) => (
+              <li key={index}>{reasonText(reason)}</li>
+            ))
+          )}
         </ul>
+        {barred && <p>处理好以后不用点什么，下一次同步会接着写。</p>}
       </div>
-      {item.effects.length > 0 && (
+      {!barred && item.effects.length > 0 && (
         <details>
           <summary>具体影响 {item.effects.length} 处</summary>
           <ul className="sync-lines">

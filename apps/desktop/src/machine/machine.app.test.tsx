@@ -1758,3 +1758,29 @@ test("What a file needs by hand first is said with the landing", async () => {
   await screen.findByText(/先照上面写的手工改这个文件/);
   expect(text()).not.toContain("请到那个落点决定");
 });
+
+test("A landing that stands still says where and what helps, and asks for no decision", async () => {
+  sync = {
+    held: ["claude-code:skill:fold"],
+    last_error: {
+      at: 1,
+      code: "blocked",
+      message: "raw",
+      landings: [
+        {
+          target: "claude-code",
+          agent: "claude-code",
+          path: "~/.claude/skills",
+          reason: "这个目录现在不能写；改成可以写就能继续",
+        },
+      ],
+    },
+  };
+  await open();
+  await screen.findByText(
+    /^上次同步没有更新这里。~\/\.claude\/skills：这个目录/,
+  );
+  expect(text()).toContain("停着，没有写");
+  expect(text()).not.toMatch(/等你决定|去同步页/);
+  expect(calls("local.plan")).toHaveLength(0);
+});

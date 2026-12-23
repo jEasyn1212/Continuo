@@ -242,3 +242,25 @@ test("Why no system dialog appears is told apart, and nobody is sent to pass one
   const lock = { reason: "owner_count_unreadable", file: "~/x.lock" };
   expect(about(lock).next).toContain("~/x.lock");
 });
+
+test("One place that is in the way is named with what helps there", () => {
+  const details = {
+    target: "hermes",
+    path: "~/.hermes/skills",
+    reason: "没有权限读这个目录；改回权限就能继续",
+  };
+  const said = (code: string, more = {}) =>
+    describeError(new ServiceError(code, "raw", { ...details, ...more }));
+  expect(said("blocked")).toMatchObject({
+    title: "hermes 现在停着，没有写",
+    next: `${details.path}：${details.reason}。`,
+  });
+  expect(said("io_error", { rolled_back: true })).toMatchObject({
+    title: "写到一半没有成功，已经全部退回原样",
+    next: `${details.path}：${details.reason}。`,
+  });
+  // A code is nothing to show.
+  expect(said("blocked", { reason: "install_mode" }).next).not.toContain(
+    "install_mode",
+  );
+});

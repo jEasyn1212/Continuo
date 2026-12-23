@@ -8,6 +8,7 @@ import {
   type HeldEntry,
   type Stopped,
   type SyncStatus,
+  type Unreached,
 } from "../common";
 
 /*
@@ -110,6 +111,8 @@ export interface RunReport {
     held?: unknown[];
     /** Agents that were not written although there is something new for them. */
     stopped?: (Stopped & { target: string })[];
+    /** Landings left out because of one place; also `last_error.landings` of `sync.status`. */
+    unreachable?: Unreached[];
     /** Folders a landing left with something still in them. */
     left?: { target: string; home: string; removable: boolean }[];
     disclosure?: string[] | null;

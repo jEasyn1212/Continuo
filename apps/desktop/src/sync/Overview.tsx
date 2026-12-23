@@ -19,6 +19,7 @@ import {
   visible,
   type LastCheck,
   type LocalStatus,
+  UnreachedLandings,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
@@ -99,6 +100,12 @@ export function Overview({
         openTab={openTab}
         failure={failure}
       />
+      <UnreachedLandings items={status.last_error?.landings} />
+      {status.last_error &&
+        !status.last_error.landings.length &&
+        !failure &&
+        !last?.error &&
+        !report?.apply.error && <WholeRound error={status.last_error} />}
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
         {last?.error && !sync.result && (
@@ -519,6 +526,21 @@ function Unattended({
       ) : (
         <Stopped error={error} openTab={openTab} />
       )}
+    </section>
+  );
+}
+
+/** The last round wrote nothing here, for a reason that is not of one landing. */
+function WholeRound({ error }: { error: NonNullable<Status["last_error"]> }) {
+  return (
+    <section className="sync-last" aria-label="上一轮没有写进 agent">
+      <p>
+        <strong>上一轮同步没有写进这台电脑的 agent</strong>（{time(error.at)}{" "}
+        起）。处理好以后再同步一次。
+      </p>
+      <ErrorNotice
+        error={new ServiceError(error.code, error.message, error.details ?? {})}
+      />
     </section>
   );
 }
