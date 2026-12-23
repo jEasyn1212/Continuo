@@ -333,7 +333,11 @@ export class Lab {
       }
       return response;
     });
-    window.location.hash = new URL(server.launchUrl).hash;
+    this.launch();
+  }
+  /** Puts the one-time address the bridge printed into the address bar. */
+  launch() {
+    window.location.hash = new URL(this.server!.launchUrl).hash;
   }
   /**
    * What the App's two commands do, for a mocked `invoke`. The terminal of the CLI stands in

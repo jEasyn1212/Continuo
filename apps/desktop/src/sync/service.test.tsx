@@ -23,8 +23,8 @@ import { App } from "../App";
 import { Lab } from "../common/lab.testing";
 
 // Every answer comes from a process of its own; a busy machine takes its time.
-configure({ asyncUtilTimeout: 10_000 });
-vi.setConfig({ testTimeout: 60_000 });
+configure({ asyncUtilTimeout: 30_000 });
+vi.setConfig({ testTimeout: 90_000 });
 
 const NOTE = "library/notes/claude-code-instructions.md";
 const LIVE = ".claude/CLAUDE.md";

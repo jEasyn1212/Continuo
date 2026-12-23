@@ -598,6 +598,10 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                               </span>
                               {use.status === "granted" ? (
                                 <span className="tag done">已放行</span>
+                              ) : use.status === "unknown" ? (
+                                <span className="tag">
+                                  这条连接的改动还在等决定
+                                </span>
                               ) : (
                                 <button
                                   type="button"

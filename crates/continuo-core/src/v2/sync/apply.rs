@@ -254,8 +254,9 @@ impl Engine<'_> {
             status.save(self.lock)?;
             return Ok(Some(SwitchOutcome::Completed));
         }
+        let managed = sw.nodes.iter().map(|n| n.path.as_path()).collect();
         for node in &sw.nodes {
-            if self.writer.node_digest(&node.path)? != node.before {
+            if self.writer.digest_among(&managed, &node.path)? != node.before {
                 return Err(paused(
                     "a native file is neither at its old nor its new bytes",
                 ));

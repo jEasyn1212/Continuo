@@ -232,4 +232,16 @@ impl Writer {
     pub fn node_digest(&self, path: &std::path::Path) -> Result<Option<String>> {
         Ok(nodes::read(path)?.as_ref().map(NodeState::sha256))
     }
+
+    /// [`Self::node_digest`] of one of the nodes `managed` that were written together: absent
+    /// while one of them above it is a link, instead of being looked up through it.
+    pub fn digest_among(
+        &self,
+        managed: &std::collections::BTreeSet<&std::path::Path>,
+        path: &std::path::Path,
+    ) -> Result<Option<String>> {
+        Ok(nodes::read_among(managed, path)?
+            .as_ref()
+            .map(NodeState::sha256))
+    }
 }
