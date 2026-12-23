@@ -310,15 +310,14 @@ pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Res
 /// Before a round plans anything: find out what became of a publication that was interrupted
 /// (`Vault::settle`). `main` may hold its commit, which nothing else on this machine vouches for.
 pub(super) fn settle_publication(ctx: &Ctx, lock: &TxLock) -> Result<Option<Value>> {
-    let mut vault = Vault::open(ctx.env)?;
-    if vault.idle().is_ok() {
+    if !crate::v2::secrets::publish::interrupted(ctx.env)? {
         return Ok(None);
     }
     let active = active(ctx.env)?;
     if let Some(url) = trusted_staging(ctx.env, &active.state).remote()? {
         approved_remote(ctx, &active.state, &url)?;
     }
-    vault.settle(lock)
+    Vault::open(ctx.env)?.settle(lock)
 }
 
 pub(super) fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {

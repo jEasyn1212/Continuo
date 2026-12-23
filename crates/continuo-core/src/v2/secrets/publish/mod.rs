@@ -436,13 +436,23 @@ impl<'a> Vault<'a> {
     }
 }
 
-/// Refuse to build on `main` = `head` while it holds a publication whose outcome is not known.
-pub(crate) fn settled(env: &ServiceEnv, head: &str) -> Result<()> {
+/// The record of a publication whose outcome is not known. Reads nothing else.
+fn open_attempt(env: &ServiceEnv) -> Result<Option<transaction::Attempt>> {
     let Some(bytes) = identity::read(env.guard(), &state_path(env), true)? else {
-        return Ok(());
+        return Ok(None);
     };
     let state: State = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    match state.pending.filter(|open| open.holds(head)) {
+    Ok(state.pending)
+}
+
+/// Whether a round has a publication to [`settle`](Vault::settle).
+pub(crate) fn interrupted(env: &ServiceEnv) -> Result<bool> {
+    open_attempt(env).map(|open| open.is_some())
+}
+
+/// Refuse to build on `main` = `head` while it holds a publication whose outcome is not known.
+pub(crate) fn settled(env: &ServiceEnv, head: &str) -> Result<()> {
+    match open_attempt(env)?.filter(|open| open.holds(head)) {
         Some(open) => Err(open.unsettled()),
         None => Ok(()),
     }
