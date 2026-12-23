@@ -363,6 +363,16 @@ fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source
     let reads = || fs::read_to_string(installed.join("SKILL.md")).unwrap();
     assert_eq!(reads(), skill("Fold twice."));
 
+    // Where it comes from is in the library: shown without asking the source.
+    let pins = studio.ok("library.read", json!({"kind": "skill", "id": "fold"}))["pins"].clone();
+    assert_eq!(pins[0]["repo"], REPO);
+    assert_eq!(pins[0]["variant"], "default");
+    assert_eq!(pins[0]["subdir"], "claude/fold");
+    assert!(studio
+        .at_main("vendor/fold/lock.toml")
+        .unwrap()
+        .contains(pins[0]["commit"].as_str().unwrap()));
+
     // Nothing new: nothing to confirm.
     let same = studio.ok("vendor.preview_update", json!({"id": "fold"}));
     assert_eq!(same["unchanged"], true, "{same:#}");

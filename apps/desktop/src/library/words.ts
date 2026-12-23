@@ -65,26 +65,7 @@ export function join(text: string, meta: string, body: string): string {
 }
 const SETTINGS = /^(---\r?\n)([\s\S]*?)(\r?\n---(?:\r?\n|$))/;
 
-/**
- * A set file from its parsed fields. JSON strings and lists of strings are TOML too, and the
- * service stores a set in its own fixed form anyway.
- */
-export function setFile(fields: SetFields): string {
-  const lines = fields.title ? [`title = ${JSON.stringify(fields.title)}`] : [];
-  for (const key of ["always", "manual", "skills", "mcp"] as const)
-    if (fields[key]?.length)
-      lines.push(`${key} = ${JSON.stringify(fields[key])}`);
-  if (fields.on_demand?.length)
-    lines.push(
-      `on_demand = [${fields.on_demand
-        .map(
-          (d) =>
-            `{ note = ${JSON.stringify(d.note)}${d.when ? `, when = ${JSON.stringify(d.when)}` : ""} }`,
-        )
-        .join(", ")}]`,
-    );
-  return lines.join("\n") + "\n";
-}
+/** A set as `library.read` parses it and `library.write` takes it back. */
 export interface SetFields {
   title?: string;
   always?: string[];
@@ -92,8 +73,29 @@ export interface SetFields {
   manual?: string[];
   skills?: string[];
   mcp?: string[];
+  /** Entries that only these agents get, by kind. */
+  only?: Partial<Record<Limited, Record<string, string[]>>>;
 }
-/** The set without this entry. */
+type Limited = "notes" | "skills" | "mcp";
+const LIMITED: Record<Kind, Limited> = {
+  note: "notes",
+  skill: "skills",
+  mcp: "mcp",
+};
+/** The set with this entry only for these agents; `null`: for every agent. */
+export function limited(
+  set: SetFields,
+  kind: Kind,
+  id: string,
+  agents: string[] | null,
+): SetFields {
+  const key = LIMITED[kind];
+  const entries = { ...set.only?.[key] };
+  if (agents) entries[id] = agents;
+  else delete entries[id];
+  return { ...set, only: { ...set.only, [key]: entries } };
+}
+/** The set without this entry. The service drops the agents it was limited to. */
 export function without(set: SetFields, kind: Kind, id: string): SetFields {
   const drop = (list?: string[]) => list?.filter((other) => other !== id);
   if (kind === "skill") return { ...set, skills: drop(set.skills) };
