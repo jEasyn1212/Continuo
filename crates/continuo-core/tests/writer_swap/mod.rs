@@ -9,7 +9,7 @@ const TREE: &[(&str, u32, &str)] = &[
 ];
 
 /// `store` stands for the library a link points into; nothing may ever change there.
-fn store(root: &Path) -> PathBuf {
+pub(super) fn store(root: &Path) -> PathBuf {
     let store = root.join("store");
     fs::create_dir_all(store.join("scripts")).unwrap();
     fs::write(store.join("SKILL.md"), "In the library.\n").unwrap();
@@ -22,7 +22,7 @@ fn install(root: &Path) -> PathBuf {
     root.join("skills/fold")
 }
 
-fn as_dir(root: &Path) {
+pub(super) fn as_dir(root: &Path) {
     let dir = install(root);
     fs::create_dir_all(dir.join("scripts")).unwrap();
     for (name, mode, text) in TREE {
@@ -34,7 +34,7 @@ fn as_dir(root: &Path) {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn as_link(root: &Path) {
+pub(super) fn as_link(root: &Path) {
     symlink(root.join("store"), install(root)).unwrap();
 }
 
@@ -48,7 +48,7 @@ fn link(target: impl Into<PathBuf>) -> Option<NodeState> {
     })
 }
 
-fn to_link(root: &Path) -> Changeset {
+pub(super) fn to_link(root: &Path) -> Changeset {
     let dir = root.join("skills/fold");
     let mut changes = vec![
         change(dir.clone(), dir_mode(0o755), link(root.join("store"))),
@@ -65,7 +65,7 @@ fn to_link(root: &Path) -> Changeset {
     batch_of(changes)
 }
 
-fn to_dir(root: &Path) -> Changeset {
+pub(super) fn to_dir(root: &Path) -> Changeset {
     let dir = root.join("skills/fold");
     let mut changes = vec![
         change(dir.clone(), link(root.join("store")), dir_mode(0o700)),
@@ -88,7 +88,7 @@ const WAYS: [(&str, Way); 2] = [
 ];
 
 /// Every node below `root`: permissions, and bytes or link target. Links are not followed.
-fn state(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+pub(super) fn state(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     let mut out = BTreeMap::new();
     for entry in fs::read_dir(root).unwrap() {
         let path = entry.unwrap().path();
