@@ -25,6 +25,8 @@ export type RegionStatus =
   | "deleted"
   /** Gone from the library and still on this machine, until written or decided. */
   | "remove"
+  /** Gone from the library too, but its folder has files that are not Continuo's to remove. */
+  | "kept"
   | "pending_review"
   | "blocked";
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
@@ -41,6 +43,8 @@ export interface LocalStatus {
   }[];
   unavailable: { target: string; error: { code: string; message: string } }[];
   held_back?: { items: string[] };
+  /** Files with encrypted content that other accounts can read; the next write tightens them. */
+  readable_by_others?: { paths: string[] };
   /** Only on a machine where a takeover was made or tried. */
   takeover?: TakeoverStatus;
 }
@@ -145,6 +149,7 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     "update",
     "pending_review",
     "remove",
+    "kept",
   );
   if (known < regions.length)
     return {

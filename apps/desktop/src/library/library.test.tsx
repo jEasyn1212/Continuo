@@ -123,7 +123,7 @@ test("Everything is listed by set, also what nobody uses; search and kinds narro
       .map((b) => b.textContent),
   ).toEqual(["press"]);
   await click("press", nav);
-  await within(await panel("press")).findByText(
+  await within(await panel("press")).findByDisplayValue(
     "https://press.paper.invalid/mcp",
     {},
     LONG,

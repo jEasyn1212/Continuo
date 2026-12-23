@@ -309,9 +309,8 @@ function Revert({
       return preview;
     },
   );
-  const old = data?.legacy_entries_to_restore ?? [];
-  const stopped = old.filter((e) => e.disabled_by_continuo);
-  const byHand = old.filter((e) => !e.disabled_by_continuo);
+  const stopped = data?.legacy_entries_to_restore ?? [];
+  const byHand = data?.legacy_entries_manual ?? [];
   // Besides the chosen files: directories that something else has put files into.
   const stays = data?.kept.filter((path) => !kept.includes(path)) ?? [];
   return (

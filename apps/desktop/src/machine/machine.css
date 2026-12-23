@@ -60,6 +60,14 @@
   box-shadow: none;
   accent-color: var(--accent);
 }
+.machine-vars label {
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
 .machine-rollback {
   flex-basis: 100%;
 }

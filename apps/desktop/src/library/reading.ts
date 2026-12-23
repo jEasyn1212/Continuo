@@ -30,7 +30,7 @@ export function useKept<T>(
 
 /** Parameters of `library.preview`. */
 export type Edit = Record<string, unknown> & {
-  action: "write" | "delete" | "rename_id";
+  action: "write" | "delete" | "rename_id" | "encrypt";
   kind: string;
   id: string;
 };

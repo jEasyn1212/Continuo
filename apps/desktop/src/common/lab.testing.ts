@@ -3,7 +3,6 @@
 // cargo build -p continuo-cli
 import { execFile, execFileSync } from "node:child_process";
 import {
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -108,6 +107,24 @@ with open(sys.argv[2], "wb") as said:
         except OSError: break
         if not text: break
         said.write(text)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+
+// The same, and types the recovery passphrase it showed once more when asked for it.
+const REPEATS = `
+import os, pty, re, sys
+pid, fd = pty.fork()
+if pid == 0: os.execv(sys.argv[1], sys.argv[1:])
+said = ""
+while True:
+    try: text = os.read(fd, 4096)
+    except OSError: break
+    if not text: break
+    said += text.decode(errors="ignore")
+    shown = re.search(r"\\n  ([a-z-]{30,})\\r", said)
+    if shown and said.rstrip().endswith("：") and shown.end() < len(said) - 2:
+        os.write(fd, shown[1].encode() + b"\\n")
+        said = ""
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
@@ -222,6 +239,26 @@ export class Lab {
       stdio: "ignore",
     });
   }
+  /**
+   * `library()` with a private repository next to this HOME and this machine on its list of
+   * devices, with a key in a file: what encrypting needs. Only with the owner test double.
+   */
+  privateLibrary() {
+    const remote = path.join(this.dir, "remote.git");
+    const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
+    execFileSync("git", [...bare, remote], { env: this.env() });
+    const library = ["--repo", "~/library", "--device", "paper-desk"];
+    this.confirm("init", ...library, "--remote", remote);
+    this.import("claude-code", "~/.claude");
+    this.confirm("device", "setup", "--backend", "file");
+    this.cli("sync");
+    execFileSync(
+      "python3",
+      ["-c", REPEATS, binary, "call", "recovery.create"],
+      { env: this.env(), cwd: this.home, stdio: "ignore" },
+    );
+    this.cli("sync");
+  }
   /** Shared, work and personal texts, a skill that needs a third-party one, a connection. */
   shelves(sets: Record<string, string> = {}) {
     this.library();
@@ -253,11 +290,11 @@ export class Lab {
   }
   /** Codex, in a version Continuo may write. */
   codex() {
+    // What an npm install leaves; a program asked for its version is slow on a busy machine.
     this.put(
-      ".local/bin/codex",
-      "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+      ".local/lib/node_modules/@openai/codex/package.json",
+      '{"name":"@openai/codex","version":"0.177.4"}',
     );
-    chmodSync(path.join(this.home, ".local/bin/codex"), 0o700);
     this.put(".codex/AGENTS.md", "# Codex rules\n\nSmall diffs.\n");
   }
   /** Codex and Hermes next to Claude Code, all in one layout. */

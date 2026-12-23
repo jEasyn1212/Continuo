@@ -24,13 +24,14 @@ export function Proposal({
   danger?: boolean;
   onConfirm: (preview: Preview) => void;
   onCancel: () => void;
-  children?: ReactNode;
+  /** What is typed; a form marks what the service refused. */
+  children?: ReactNode | ((error: unknown) => ReactNode);
 }) {
   const impact = useImpact(edit, when, delay);
   const ready = impact.fresh && !acting.busy && !impact.data?.unchanged;
   return (
     <div className="inset library-proposal">
-      {children}
+      {typeof children === "function" ? children(impact.error) : children}
       {edit && <LiveImpact impact={impact} />}
       {impact.fresh && impact.data?.unchanged && (
         <p className="muted">和现在一样，没有要改的。</p>

@@ -11,6 +11,7 @@ import {
   ShellContext,
   type EntryId,
   type PageId,
+  type Part,
   type Shell,
 } from "./common/shell";
 import { Icon, useTheme } from "./common/ui";
@@ -85,6 +86,7 @@ function Pages({
   const leave = useLeave();
   const agents = useAgents();
   const [page, setPage] = useState<PageId>("library");
+  const [part, setPart] = useState<Part>();
   const [entry, setEntry] = useState<EntryId | null>(() =>
     unfinishedEntry(status.data ?? null),
   );
@@ -101,15 +103,17 @@ function Pages({
         reload();
         reloadAgents();
       },
-      openPage: (next) =>
+      part,
+      openPage: (next, part) =>
         void leave().then((go) => {
           if (!go) return;
           setEntry(null);
           setPage(next);
+          setPart(part);
         }),
       openEntry: (next) => void leave().then((go) => go && setEntry(next)),
     }),
-    [data, error, loading, reload, reloadAgents, leave],
+    [data, error, loading, reload, reloadAgents, leave, part],
   );
 
   // An entry stays open while it creates the library halfway; it says itself when it is done.

@@ -16,6 +16,11 @@ import {
   useLoad,
   useShell,
   useTitle,
+  itemName,
+  isMove,
+  isSameText,
+  KeptPackages,
+  type HeldEntry,
   type Landing,
 } from "../common";
 import { useChange, type Change } from "./change";
@@ -40,13 +45,20 @@ export function LandingDetail({
   round: number;
   reread: () => void;
 }) {
-  const { openPage } = useShell();
+  const { sync } = useShell();
   const title = useTitle();
   const change = useChange(reread);
   const { id } = landing;
   const regions = regionsOf(status, id);
-  const edits = editsOf(regions);
-  const held = heldOf(status, id);
+  const held = heldOf(status, id, sync?.held);
+  const edits = editsOf(regions, held);
+  // Never written: nothing here to protect, so all of it is previewed and confirmed at once.
+  const fresh = !!status && !regions.length;
+  const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
+  const exposed =
+    status?.readable_by_others?.paths.filter((path) =>
+      regions.some((r) => r.region.path === path),
+    ) ?? [];
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
@@ -58,7 +70,7 @@ export function LandingDetail({
     !unavailable &&
     !paused &&
     !edits.length &&
-    !held.length;
+    (fresh || !held.length);
 
   return (
     <>
@@ -78,17 +90,20 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && (
+        {held.length > 0 && !writable && <Waits items={held} round={round} />}
+        <KeptPackages items={kept} />
+        {exposed.length > 0 && (
           <div className="notice">
-            <strong>{held.length} 处改动在等你决定</strong>
+            <p>
+              这些文件里有加密条目的内容，但这台电脑上的其他账户也能读。写入一次，就会改成只有你的账户能读。
+            </p>
             <ul className="bullets">
-              {held.map((item) => (
-                <li key={item}>{oneLine(item.slice(id.length + 1))}</li>
+              {exposed.map((path) => (
+                <li key={path}>
+                  <PathText path={path} />
+                </li>
               ))}
             </ul>
-            <button type="button" onClick={() => openPage("sync")}>
-              去同步页
-            </button>
           </div>
         )}
         {stuck && (
@@ -106,7 +121,8 @@ export function LandingDetail({
           <WritePlan
             target={id}
             settled={
-              regions.length > 0 && regions.every((r) => r.status === "clean")
+              regions.length > 0 &&
+              regions.every((r) => ["clean", "kept"].includes(r.status))
             }
             round={round}
             change={change}
@@ -132,6 +148,49 @@ export function LandingDetail({
         <History target={id} round={round} change={change} />
       )}
     </>
+  );
+}
+
+/** What waits on the sync page. A landing that only got another folder says so. */
+function Waits({ items, round }: { items: string[]; round: number }) {
+  const { can } = useConnection();
+  const { openPage } = useShell();
+  const { data } = useLoad(
+    can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
+    () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
+  );
+  const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
+  return (
+    <div className="notice">
+      <strong>
+        {moves?.length
+          ? "这个落点换了目录，等你决定"
+          : `${items.length} 处改动在等你决定`}
+      </strong>
+      <ul className="bullets">
+        {items.map((item) => {
+          const { name, slot } = itemName(item);
+          const move = moves?.find((h) => h.item === item);
+          return (
+            <li key={item}>
+              {name} {slot && <span className="tag">{slot}</span>}
+              {move &&
+                (isSameText(move)
+                  ? " 换了位置，内容没变"
+                  : " 换了位置，内容也有新版本")}
+            </li>
+          );
+        })}
+      </ul>
+      {!!moves?.length && (
+        <p>
+          接受其中任何一项，就是接受整个落点：写到新的目录，原来那里的会移除。决定之前，原来的目录照旧在用。
+        </p>
+      )}
+      <button type="button" onClick={() => openPage("sync", "waiting")}>
+        去同步页
+      </button>
+    </div>
   );
 }
 
@@ -164,7 +223,7 @@ function WritePlan({
       <>
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
         {waits && (
-          <button type="button" onClick={() => openPage("sync")}>
+          <button type="button" onClick={() => openPage("sync", "waiting")}>
             去同步页决定
           </button>
         )}
@@ -173,8 +232,17 @@ function WritePlan({
   }
   if (!data) return null;
   const changes = data.files.some((f) => f.change !== "unchanged");
+  const steps = data.manual_steps.filter(
+    // The folders that stay are named above already.
+    (step) => !data.kept_packages?.some((k) => step.includes(k.path)),
+  );
   if (!changes && settled)
-    return <p className="muted">知识库里没有更新，不用写入。</p>;
+    return (
+      <>
+        <p className="muted">知识库里没有更新，不用写入。</p>
+        <Listed title="还要你自己做" items={steps} />
+      </>
+    );
   return (
     <section className="plan" aria-label="写入预览">
       <h3>
@@ -183,7 +251,7 @@ function WritePlan({
       <Files files={data.files} empty="不会改动任何文件。" />
       <Effects effects={data.effects} />
       <Degradations items={data.degradations} />
-      <Listed title="写入后要你自己做" items={data.manual_steps} />
+      <Listed title="写入后要你自己做" items={steps} />
       <p className="muted">
         写入后，这个 agent 每次开始都会读这些内容，大约{" "}
         {data.budget.estimated_tokens} 个 token。

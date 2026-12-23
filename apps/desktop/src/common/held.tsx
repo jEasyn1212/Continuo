@@ -1,0 +1,72 @@
+import { PathText } from "./PathText";
+import { visible } from "./visible";
+
+/** What both pages that name waiting entries read of `sync.held`. */
+export interface HeldEntry {
+  /** `target:slot:id`, what `sync.decide` takes. */
+  item: string;
+  /** The version in use here; `null`: not installed yet. */
+  base: string | null;
+  /** The version that would replace it; `null`: it would be removed here. */
+  candidate: string | null;
+  reasons: { reason: string; kind?: string }[];
+  kept_packages?: KeptPackage[];
+}
+/** A skill folder that stays as a whole, because these files in it are not Continuo's to remove. */
+export interface KeptPackage {
+  path: string;
+  entry: string;
+  targets: string[];
+  /** `foreign`: Continuo did not write it; `edited`: changed by hand since. */
+  files: { path: string; reason: "foreign" | "edited" }[];
+}
+
+/** The landing got another folder: the same entry is written there and removed here. */
+export const isMove = ({ base, candidate, reasons }: HeldEntry) =>
+  base !== null &&
+  candidate !== null &&
+  reasons.some((r) => r.reason === "effect" && r.kind === "layout_change");
+export const isSameText = (h: HeldEntry) => h.base === h.candidate;
+
+const SLOTS: Record<string, string> = {
+  always: "常驻内容",
+  on_demand: "按需内容",
+  skill: "技能",
+  mcp: "MCP",
+};
+/** `target:slot:id` or `slot:id` as people read it. */
+export function itemName(item: string): {
+  name: string;
+  slot: string;
+  target?: string;
+} {
+  const parts = item.split(":");
+  const at = SLOTS[parts[0]] && parts.length < 3 ? 0 : 1;
+  return {
+    target: at ? parts[0] : undefined,
+    slot: SLOTS[parts[at]] ?? "",
+    name: visible(parts.slice(at + 1).join(":") || item),
+  };
+}
+
+const KEPT = { foreign: "不是 Continuo 写的", edited: "被手改过" };
+/** Which folders stay on this machine, and the files that are the reason. */
+export function KeptPackages({ items }: { items?: KeptPackage[] }) {
+  return items?.map((kept) => (
+    <div key={kept.path} className="inset">
+      <strong>整个文件夹都会留下</strong>
+      <p>
+        <PathText path={kept.path} />
+      </p>
+      <p>里面有这些文件，Continuo 不会删。先把它们移走，才能一起移除。</p>
+      <ul className="bullets">
+        {kept.files.map((file) => (
+          <li key={file.path}>
+            <PathText path={file.path} />{" "}
+            <small>{KEPT[file.reason] ?? "现在不能删"}</small>
+          </li>
+        ))}
+      </ul>
+    </div>
+  ));
+}
