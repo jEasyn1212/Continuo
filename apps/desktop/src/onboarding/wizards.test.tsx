@@ -111,8 +111,8 @@ const CONFIRMED = new Set([
   "local.apply",
   "local.takeover",
   "secret.grant",
+  "recovery.create",
 ]);
-const TYPED = new Set(["recovery.create"]);
 const head = () => digest(world.commit);
 
 const service: Record<string, (params: Json) => Answer> = {
@@ -385,6 +385,10 @@ const service: Record<string, (params: Json) => Answer> = {
     });
   },
   "secret.grant": () => ok({ status: "已放行" }),
+  "recovery.create": () => {
+    world.recipients = ["studio-mac"];
+    return ok({});
+  },
 };
 
 beforeEach(() => {
@@ -417,8 +421,6 @@ beforeEach(() => {
       const answer = once.get(`${command} ${method}`)?.shift();
       if (answer instanceof Error) throw answer;
       if (answer) return answer;
-      if (command === "api_call" && TYPED.has(method))
-        return no("needs_local_confirmation", { method });
       if (command === "api_call" && CONFIRMED.has(method))
         return no("needs_local_confirmation", {
           method,
@@ -829,18 +831,19 @@ test("Encrypted content asks for the private repository, then for a passphrase, 
 
   await screen.findByText("先创建恢复口令");
   await click("创建恢复口令");
-  expect(screen.getByRole("dialog").textContent).toContain(
-    "continuo call recovery.create",
+  // Typed in the App's own window, never here. Closing that window changes nothing.
+  expect(now()).toContain("确认以后会弹出一个小窗口，口令在那里输入");
+  expect(document.body.textContent).not.toContain("只能在终端里输入");
+  next(
+    "api_confirm recovery.create",
+    no("confirmation_declined", { reason: "input_cancelled" }),
   );
-  await click("知道了");
+  await confirm();
+  await screen.findByText(/没有输入完/);
+  await click("关闭");
   expect(now()).toContain("还没有恢复口令，内容也还没有导入");
-  // Done in the terminal; the page finds out by looking again.
-  world.recipients = ["studio-mac"];
-  await act(async () =>
-    fireEvent.click(
-      screen.getAllByRole("button", { name: "做完了，重新检查" })[0],
-    ),
-  );
+  await click("创建恢复口令");
+  await confirm();
   await click("导入这 2 项");
   await confirm();
   await step("接管这台电脑上的 agent");
