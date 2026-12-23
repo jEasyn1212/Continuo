@@ -20,6 +20,7 @@ const failure = (code, message) => ({
   ok: false,
   error: { code, message },
 });
+const tool = (method) => `continuo_${method.replaceAll(".", "_")}`;
 const busy = () => failure("busy", "Too many calls at once; nothing was done");
 
 /**
@@ -126,7 +127,7 @@ export async function connectCore({ binary, writes, network, admin, env }) {
    * under the same id: the core refuses it while that id is still running.
    */
   function awaitEnd(id) {
-    const ask = () => send(id, "continuo_system_version", {});
+    const ask = () => send(id, tool("system.version"), {});
     let timer = setTimeout(ask, PROBE);
     const stop = () => clearTimeout(timer);
     pending.set(id, {
@@ -205,7 +206,7 @@ export async function connectCore({ binary, writes, network, admin, env }) {
       health: () => request("ping"),
       /** The envelope of one operation, or `undefined` when it was cancelled. */
       async call(method, params, signal) {
-        const name = `continuo_${method.replaceAll(".", "_")}`;
+        const name = tool(method);
         if (!enabled.has(name))
           return failure(
             "permission_denied",
