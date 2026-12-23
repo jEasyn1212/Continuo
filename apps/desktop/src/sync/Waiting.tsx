@@ -1,0 +1,469 @@
+import { useState } from "react";
+import {
+  AgentLabel,
+  DiffView,
+  Empty,
+  ErrorNotice,
+  Panel,
+  useAgents,
+  useShell,
+  type LocalOutcome,
+} from "../common";
+import { Can, Outcome, Unseen, useChange } from "./change";
+import {
+  CHANGES,
+  duration,
+  entryName,
+  itemName,
+  readHeld,
+  reasonText,
+  time,
+  UNAVAILABLE,
+  visible,
+  type Conflict,
+  type FileChange,
+  type Held,
+  type HeldList,
+  type RunReport,
+  type Side,
+  type Status,
+} from "./model";
+import { runText } from "./runText";
+
+export function Waiting({
+  status,
+  held,
+  error,
+  loading,
+  reread,
+}: {
+  status: Status;
+  held?: HeldList;
+  error: unknown;
+  loading: boolean;
+  reread: () => void;
+}) {
+  const nothing =
+    !status.summary && !status.conflicts.length && !held?.held.length;
+  return (
+    <>
+      <SummaryPanel status={status} reread={reread} />
+      <Conflicts status={status} contents={held?.conflicts} reread={reread} />
+      {error ? (
+        <ErrorNotice error={error} />
+      ) : (
+        <HeldPanel held={held} count={status.held.length} reread={reread} />
+      )}
+      {nothing && !error && !status.held.length && !loading && (
+        <Empty title="没有要你处理的改动">
+          <p>有改动需要确认，或者两台电脑改到同一处时，会出现在这里。</p>
+        </Empty>
+      )}
+    </>
+  );
+}
+
+/** `target:slot:id` on screen: what it is, and which agent it goes to. */
+export function ItemLabel({ item }: { item: string }) {
+  const { layout } = useAgents();
+  const { name, slot, target } = itemName(item);
+  const landing = layout?.targets.find((t) => t.id === target);
+  return (
+    <span className="sync-item">
+      <strong>{name}</strong>
+      <span className="tag">{slot}</span>
+      {landing ? (
+        <AgentLabel agent={landing.agent} landing={landing.id} />
+      ) : (
+        target && <span className="muted">{visible(target)}</span>
+      )}
+    </span>
+  );
+}
+
+function SummaryPanel({
+  status: { summary },
+  reread,
+}: {
+  status: Status;
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  if (!summary) return <Outcome of={change} />;
+  return (
+    <Panel
+      title="离线期间积下的改动"
+      aside={
+        <span className="muted">
+          离线 {duration(summary.offline)}，{time(summary.at)} 取回
+        </span>
+      }
+    >
+      <p>
+        一次来了 {summary.entries.length}{" "}
+        项，所以先不自动应用，等你看过。看过之后，下次同步会逐项判断：普通文字自动应用，其他的仍然逐项问你。
+      </p>
+      <ul className="sync-items">
+        {summary.entries.map((entry) => (
+          <li key={entry}>
+            <ItemLabel item={entry} />
+          </li>
+        ))}
+      </ul>
+      <Can method="sync.acknowledge">
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () => change.run("sync.acknowledge", { kind: "summary" }),
+                "记下了。点「立即同步」会重新判断这些改动。",
+              )
+            }
+          >
+            看过了
+          </button>
+        </div>
+      </Can>
+      <Outcome of={change} />
+    </Panel>
+  );
+}
+
+type Choice = "local" | "remote";
+
+/** Both sides of every entry that changed on both; nothing is sent until all are chosen. */
+function Conflicts({
+  status,
+  contents,
+  reread,
+}: {
+  status: Status;
+  contents?: Conflict[];
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  const [chosen, setChosen] = useState<
+    Record<string, { side: Choice; seen: string }>
+  >({});
+  const entries = status.conflicts;
+  if (!entries.length) return <Outcome of={change} />;
+  const stamp = JSON.stringify(status.source?.stamp ?? null);
+  // A choice only counts for exactly what was on screen when it was made.
+  const seenOf = (entry: string) =>
+    stamp + JSON.stringify(contents?.find((c) => c.entry === entry) ?? null);
+  const sideOf = (entry: string) =>
+    chosen[entry]?.seen === seenOf(entry) ? chosen[entry].side : undefined;
+  const left = entries.filter((entry) => !sideOf(entry)).length;
+  const submit = () => {
+    const [first, ...rest] = entries;
+    return change.change(
+      () =>
+        change.run<RunReport>("sync.resolve", {
+          entry: first,
+          choice: sideOf(first),
+          ...(rest.length && {
+            others: Object.fromEntries(rest.map((e) => [e, sideOf(e)])),
+          }),
+        }),
+      (report) => `按你选的合好了。${runText(report)}`,
+    );
+  };
+  return (
+    <Panel
+      title="两边都改了"
+      aside={<span className="tag warn">{entries.length} 项</span>}
+    >
+      <p>
+        这台电脑和私有仓里都改过同一项。逐项选好留哪一边，再一起提交；没选的那一边仍然留在
+        Git 历史里。
+      </p>
+      {entries.map((entry) => {
+        const conflict = contents?.find((c) => c.entry === entry);
+        const { name, layer } = entryName(entry);
+        return (
+          <fieldset key={entry} className="sync-conflict">
+            <legend>
+              {name} {layer && <span className="tag">{layer}</span>}
+            </legend>
+            {conflict ? (
+              <div className="sync-sides">
+                {(["local", "remote"] as const).map((side) => (
+                  <div key={side} className="inset">
+                    <label className="sync-radio">
+                      <input
+                        type="radio"
+                        name={`side-${entry}`}
+                        checked={sideOf(entry) === side}
+                        disabled={change.busy}
+                        onChange={() =>
+                          setChosen((old) => ({
+                            ...old,
+                            [entry]: { side, seen: seenOf(entry) },
+                          }))
+                        }
+                      />
+                      {side === "local" ? "留这台电脑的" : "留私有仓的"}
+                    </label>
+                    <SideView side={conflict[side]} />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <Unseen>两边各写了什么，</Unseen>
+            )}
+          </fieldset>
+        );
+      })}
+      {contents ? (
+        <Can method="sync.resolve">
+          <div className="actions">
+            {left > 0 && <span className="muted">还有 {left} 项没选</span>}
+            <button
+              type="button"
+              className="primary"
+              disabled={left > 0 || change.busy}
+              onClick={() => void submit()}
+            >
+              按选好的合并
+            </button>
+          </div>
+        </Can>
+      ) : (
+        <p className="muted">
+          看不到内容就不能放心选，所以先不提供选择。在这之前，这几项会停在原来的版本，不会丢。
+        </p>
+      )}
+      <Outcome of={change} />
+    </Panel>
+  );
+}
+
+function SideView({ side }: { side: Side }) {
+  if (side.deleted) return <p className="warn-text">这一边把它删掉了。</p>;
+  return side.files.map((file) => (
+    <div key={file.path} className="sync-file">
+      <code>{visible(file.path)}</code>
+      {file.text !== undefined && (
+        <pre className="sync-text" tabIndex={0}>
+          {visible(file.text)}
+        </pre>
+      )}
+      {file.unavailable && (
+        <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
+      )}
+    </div>
+  ));
+}
+
+const DECIDED = {
+  accept: "接受了，新版本已经写到本机。agent 里要开新会话才会用上。",
+  defer: "先放着。本机继续用原来的版本，它还会留在这里。",
+  revoke:
+    "不用这个候选了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
+};
+
+function HeldPanel({
+  held: list,
+  count,
+  reread,
+}: {
+  held?: HeldList;
+  count: number;
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  if (!list)
+    return count ? (
+      <Panel title="等你确认">
+        <p>有 {count} 项改动在等你确认，本机还在用原来的版本。</p>
+        <Can method="sync.held">
+          <p role="status">正在读取…</p>
+        </Can>
+      </Panel>
+    ) : null;
+  if (!list.held.length) return <Outcome of={change} />;
+
+  const decide = (item: Held, decision: keyof typeof DECIDED) =>
+    change.change(
+      async (): Promise<LocalOutcome<unknown>> => {
+        // Without a version the service cannot tell that it moved, so look again first.
+        if (!item.version) {
+          try {
+            const now = (await readHeld()).held.find(
+              (h) => h.item === item.item,
+            );
+            if (!now || fingerprint(now) !== fingerprint(item))
+              return { status: "stale" };
+          } catch (error) {
+            return { status: "failed", error };
+          }
+        }
+        return change.run("sync.decide", {
+          item: item.item,
+          decision,
+          ...(item.version && { version: item.version }),
+        });
+      },
+      (data) =>
+        decision === "accept" &&
+        !(data as { applied?: unknown[] })?.applied?.length
+          ? "接受了，本机的文件不用改。"
+          : DECIDED[decision],
+    );
+
+  return (
+    <Panel
+      title="等你确认"
+      aside={<span className="muted">{list.held.length} 项</span>}
+    >
+      <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
+      <Can method="sync.decide" />
+      <Outcome of={change} />
+      {list.held.map((item) => (
+        <HeldCard
+          key={item.item}
+          item={item}
+          busy={change.busy}
+          decide={(decision) => void decide(item, decision)}
+        />
+      ))}
+    </Panel>
+  );
+}
+const fingerprint = (h: Held) =>
+  JSON.stringify([h.base, h.candidate, h.commits, h.class, h.version]);
+
+function HeldCard({
+  item,
+  busy,
+  decide,
+}: {
+  item: Held;
+  busy: boolean;
+  decide: (decision: keyof typeof DECIDED) => void;
+}) {
+  const { openPage } = useShell();
+  const edited = item.reasons.some((r) => r.reason === "hand_edit");
+  const paused = item.class === "pause";
+  const { name } = itemName(item.item);
+  return (
+    <article className="sync-card" aria-label={name}>
+      <header>
+        <ItemLabel item={item.item} />
+        <span className="muted">{time(item.since)} 起</span>
+      </header>
+      <p>
+        <strong>
+          {item.candidate === null
+            ? "接受后会从本机删掉这一项。"
+            : item.base === null
+              ? "接受后会在本机新增这一项。"
+              : "接受后会换成新版本。"}
+        </strong>
+      </p>
+      <div>
+        <h3>为什么要你确认</h3>
+        <ul className="sync-lines">
+          {item.reasons.map((reason, index) => (
+            <li key={index}>{reasonText(reason)}</li>
+          ))}
+        </ul>
+      </div>
+      {item.effects.length > 0 && (
+        <details>
+          <summary>具体影响 {item.effects.length} 处</summary>
+          <ul className="sync-lines">
+            {item.effects.map((effect, index) => (
+              <li key={index}>
+                {visible(effect.detail)}
+                {(effect.path || effect.entry) && (
+                  <code>{visible(effect.path ?? effect.entry ?? "")}</code>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      <Changes
+        changes={item.changes}
+        missing="从现在的版本到新版本改了哪些字，"
+      />
+      {item.reasons.some((r) => r.reason === "layout") && (
+        <p className="muted">
+          这是布局变化。接受它，会把同一个落点里因为布局等着的改动一起接受。
+        </p>
+      )}
+      <Can method="sync.decide" quiet>
+        <div className="actions">
+          {edited ? (
+            <>
+              <span className="muted">先处理本机的手工改动，才能接受</span>
+              <button type="button" onClick={() => openPage("machine")}>
+                去本机应用
+              </button>
+            </>
+          ) : (
+            paused && (
+              <span className="muted">
+                现在判断不了安不安全，所以不能接受。等它有新版本再看。
+              </span>
+            )
+          )}
+          <button
+            type="button"
+            className="danger"
+            disabled={busy}
+            onClick={() => decide("revoke")}
+          >
+            不要这个候选
+          </button>
+          <button type="button" disabled={busy} onClick={() => decide("defer")}>
+            暂缓
+          </button>
+          {!edited && !paused && (
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() => decide("accept")}
+            >
+              接受
+            </button>
+          )}
+        </div>
+      </Can>
+    </article>
+  );
+}
+
+/** File by file, what a decision or an apply changes. */
+export function Changes({
+  changes,
+  missing,
+}: {
+  changes?: FileChange[];
+  missing: string;
+}) {
+  if (!changes) return <Unseen>{missing}</Unseen>;
+  return changes.map((file) => (
+    <div key={file.path} className="sync-file">
+      <p>
+        <span className={file.change === "remove" ? "tag warn" : "tag"}>
+          {CHANGES[file.change]}
+        </span>{" "}
+        <code>{visible(file.path)}</code>
+      </p>
+      {file.diff ? (
+        <DiffView diff={visible(file.diff)} />
+      ) : (
+        !file.unavailable && <p className="muted">这个文件的内容这里不显示。</p>
+      )}
+      {file.unavailable && (
+        <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
+      )}
+    </div>
+  ));
+}

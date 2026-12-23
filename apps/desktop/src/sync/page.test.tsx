@@ -1,0 +1,818 @@
+// The sync page in the App. Only the Tauri bridge is replaced; answers have the shapes the
+// service gives (docs/m1-interfaces.md). What a browser can do runs against the real service in
+// `service.test.tsx`.
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App";
+import { OPERATIONS } from "../operations";
+import type { Conflict, Held, Status } from "./model";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
+
+type Params = Record<string, unknown>;
+class No {
+  constructor(
+    readonly code: string,
+    readonly details: Params = {},
+  ) {}
+}
+/** The method asks for confirmation; `after` is the answer once the person confirmed. */
+class Ask {
+  constructor(readonly after: unknown = {}) {}
+}
+let answers: Record<string, unknown>;
+let calls: { command: string; method: string; params: Params }[];
+const made = (method: string) =>
+  calls.filter((c) => c.method === method && c.command === "api_call");
+const confirmed = (method: string) =>
+  calls.filter((c) => c.method === method && c.command === "api_confirm");
+
+const STATUS: Status = {
+  head: "a".repeat(40),
+  checkout: "a".repeat(40),
+  applied: "a".repeat(40),
+  remote: "a".repeat(40),
+  unpushed: 0,
+  oldest: null,
+  fetched_at: 1_797_000_000,
+  external_changes: 0,
+  held: [],
+  pins: [],
+  conflicts: [],
+  notices: [],
+  summary: null,
+  paused: null,
+  failure: null,
+};
+const status = (more: Partial<Status>) => ({ ...STATUS, ...more });
+const HELD: Held = {
+  item: "claude-code:skill:git-flow",
+  key: { target: "claude-code", slot: "skill", id: "git-flow" },
+  class: "confirm",
+  reasons: [{ reason: "effect", kind: "executable_content" }],
+  base: "b".repeat(64),
+  candidate: "c".repeat(64),
+  commits: ["d".repeat(40)],
+  since: 1_797_000_000,
+  effects: [
+    { kind: "executable_content", detail: "scripts/run.sh", path: "run.sh" },
+  ],
+};
+const lists = (more: object) => ({
+  held: [],
+  pins: [],
+  records: [],
+  summary: null,
+  notices: [],
+  ...more,
+});
+const recipients = (generation: number, ...ids: string[]) => ({
+  generation,
+  recovery: "age1recovery",
+  devices: ids.map((id) => ({
+    id,
+    public_key: `age1${id}`,
+    joined_at: "2026-05-01T08:00:00Z",
+    approved_by: "init",
+  })),
+});
+const REPORT = {
+  remote: "git@github.com:someone/library.git",
+  pushed: true,
+  apply: { applied: [], held: [], disclosure: null },
+};
+
+async function open() {
+  calls = [];
+  invoke.mockImplementation(
+    async (command: string, { method, params }: Record<string, never>) => {
+      calls.push({ command, method, params });
+      let answer = answers[method];
+      if (typeof answer === "function") answer = await answer(params, command);
+      if (answer === undefined) answer = new No("not_implemented");
+      if (answer instanceof Ask) {
+        if (command === "api_call")
+          answer = new No("needs_local_confirmation", {
+            method,
+            binding: "36769d7f" + "0".repeat(56),
+            code: "3676-9D7F",
+            assurance: "owner",
+            summary: ["what core computed"],
+            effects: [],
+          });
+        else answer = answer.after;
+      }
+      return answer instanceof No
+        ? {
+            api_version: "2",
+            ok: false,
+            error: {
+              code: answer.code,
+              message: "words of the service",
+              details: answer.details,
+            },
+          }
+        : { api_version: "2", ok: true, data: answer };
+    },
+  );
+  render(<App />);
+  const nav = await screen.findByRole("navigation");
+  await click("同步", within(nav));
+  // Every read has been answered.
+  await act(async () => {});
+}
+type Where = ReturnType<typeof within>;
+const click = (name: string | RegExp, where = screen as Where) =>
+  act(async () => fireEvent.click(where.getByRole("button", { name })));
+const tab = (name: RegExp) =>
+  act(async () => fireEvent.click(screen.getByRole("tab", { name })));
+const panel = () => screen.getByRole("tabpanel").textContent!;
+const type = (label: string, value: string) =>
+  act(async () =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } }),
+  );
+
+beforeEach(() => {
+  invoke.mockReset();
+  answers = {
+    "system.version": { version: "0.7.0" },
+    "system.describe": {
+      operations: Object.keys(OPERATIONS).map((method) => ({
+        method,
+        implemented: true,
+      })),
+    },
+    "sync.status": STATUS,
+    "sync.held": lists({}),
+    "layout.list": {
+      layouts: [
+        {
+          id: "default",
+          title: null,
+          description: null,
+          selected: true,
+          needs: [],
+          problem: null,
+          targets: [
+            {
+              id: "claude-code",
+              agent: "claude-code",
+              role: { kind: "whole" },
+              status: { state: "ready" },
+            },
+          ],
+        },
+      ],
+    },
+    "local.scan": { instances: [] },
+    "local.status": { targets: [], unavailable: [] },
+    "device.list": { recipients: null, review: null, paused: false },
+    "secret.list": {
+      published: [],
+      local_only: [],
+      drafts: [],
+      paused: false,
+    },
+  };
+});
+afterEach(cleanup);
+
+test("Pushed, applied and loaded are never told as one", async () => {
+  answers["sync.run"] = {
+    ...REPORT,
+    apply: { error: { code: "external_change", message: "edited" } },
+  };
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("已经推到私有仓。别的电脑要等它自己同步");
+  expect(panel()).toContain("写入本机的 agent 时停下了");
+  expect(panel()).toContain("文件被其他程序改过");
+  expect(panel()).not.toContain("两端");
+});
+
+test("No remote is only said when the service says so", async () => {
+  answers["sync.status"] = status({ remote: null, unpushed: 3 });
+  await open();
+  expect(panel()).toContain("还没有成功推送过");
+  expect(panel()).not.toContain("还没有备份");
+  cleanup();
+  answers["sync.status"] = status({
+    remote: null,
+    unpushed: 3,
+    remote_configured: false,
+  });
+  answers["repo.remote"] = new Ask();
+  await open();
+  expect(panel()).toContain("还没有备份：内容只在这台电脑上");
+  await type("私有仓地址", "git@github.com:someone/library.git");
+  await click("核对这个地址");
+  await click("去确认");
+  expect(confirmed("repo.remote")[0].params).toEqual({
+    remote: "git@github.com:someone/library.git",
+  });
+  expect(panel()).toContain("成功后才算有备份");
+});
+
+test.each([
+  ["connection_lost", {}],
+  ["git_failed", { publication: "unknown" }],
+])("An unknown result (%s) is said, not repeated", async (code, details) => {
+  answers["sync.run"] = new No(code, details);
+  await open();
+  const reads = made("sync.status").length;
+  await click("立即同步");
+  expect(panel()).toContain("结果未知");
+  expect(made("sync.run")).toHaveLength(1);
+  expect(made("sync.status").length).toBeGreaterThan(reads);
+});
+
+test("A push that certainly failed says the changes are still here", async () => {
+  answers["sync.run"] = new No("git_failed", { publication: "not_published" });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("没有推送上去，本机的改动都还在");
+  expect(panel()).not.toContain("结果未知");
+});
+
+test("Repairs only appear when the service asks for one", async () => {
+  await open();
+  expect(panel()).not.toContain("需要修复");
+  answers["sync.run"] = new No("blocked", {
+    commit: "e".repeat(40),
+    next: "sync.repair",
+  });
+  answers["sync.repair"] = new Ask({ commit: "f".repeat(40) });
+  await click("立即同步");
+  expect(panel()).toContain("有改动不是 Continuo 存的");
+  await click("放弃这些内容");
+  await click("取消");
+  expect(confirmed("sync.repair")).toHaveLength(0);
+  expect(panel()).toContain("需要修复");
+  await click("检查并收下");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({ action: "review_main" });
+  expect(panel()).toContain("收下了");
+  expect(panel()).not.toContain("需要修复");
+});
+
+test("A repair the service reports by itself keeps its result on screen", async () => {
+  answers["sync.status"] = status({ repair: { action: "normalize_paths" } });
+  answers["sync.repair"] = (_: Params, command: string) => {
+    if (command === "api_confirm")
+      answers["sync.status"] = status({ repair: null });
+    return new Ask({});
+  };
+  await open();
+  expect(panel()).toContain("有文件名在别的系统上会对不上");
+  expect(screen.queryByRole("button", { name: "放弃这些内容" })).toBeNull();
+  await click("统一文件名");
+  await click("去确认");
+  expect(panel()).toContain("文件名改好了");
+  expect(panel()).not.toContain("需要修复");
+});
+
+test("Rebuilding says what comes back", async () => {
+  answers["sync.status"] = status({ unpushed: 2 });
+  answers["sync.run"] = new No("scan_rejected", {
+    findings: [
+      { path: "notes/keys.md", rule: "secret_value", commit: "e".repeat(40) },
+    ],
+  });
+  answers["sync.rebuild"] = new Ask({});
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("里面像是有密钥或口令");
+  expect(panel()).toContain("不填就一个都不带回来");
+  await type("要带回来的文件，每行一个", "notes/a.md\n\n notes/b.md \n");
+  expect(panel()).toContain("会带回 2 个文件");
+  await click("从私有仓重建");
+  await click("去确认");
+  expect(confirmed("sync.rebuild")[0].params).toEqual({
+    paths: ["notes/a.md", "notes/b.md"],
+  });
+});
+
+test("A refusal without names is looked up, and told apart from fetched content", async () => {
+  answers["sync.run"] = new No("scan_rejected");
+  answers["sync.check"] = new No("scan_rejected", {
+    findings: [
+      { path: "notes/a.md", rule: "absolute_path", commit: "e".repeat(40) },
+    ],
+  });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("写了这台电脑上的完整路径");
+  expect(panel()).toContain("notes/a.md");
+  answers["sync.check"] = {};
+  await click("立即同步");
+  expect(panel()).toContain("从私有仓取回来的内容没有通过检查");
+  expect(made("sync.run")).toHaveLength(2);
+});
+
+test("A held change shows the difference with hidden characters spelled out", async () => {
+  answers["sync.held"] = lists({
+    held: [
+      {
+        ...HELD,
+        version: "v1",
+        changes: [
+          {
+            path: "skills/git-flow/run.sh",
+            change: "modify",
+            diff: "@@ -1 +1 @@\n-echo a\n+echo \u202eb\u200b\n",
+          },
+          {
+            path: "skills/git-flow/big.md",
+            change: "create",
+            unavailable: "too_large",
+          },
+        ],
+      },
+    ],
+  });
+  answers["sync.decide"] = new Ask({ applied: [HELD.key] });
+  await open();
+  await tab(/^等你处理 \(1\)/);
+  expect(panel()).toContain("改动里有脚本或程序");
+  expect(panel()).toContain("echo \\u{202e}b\\u{200b}");
+  expect(panel()).not.toMatch(/[\u202e\u200b]/);
+  expect(panel()).toContain("没有显示全");
+  const reads = made("sync.held").length;
+  await click("接受");
+  expect(made("sync.held")).toHaveLength(reads);
+  await click("去确认");
+  expect(confirmed("sync.decide")[0].params).toEqual({
+    item: HELD.item,
+    decision: "accept",
+    version: "v1",
+  });
+  expect(panel()).toContain("新版本已经写到本机");
+});
+
+test.each([
+  ["暂缓", "defer", "先放着"],
+  ["不要这个候选", "revoke", "恢复跟随"],
+])("%s keeps the old version", async (button, decision, text) => {
+  answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
+  answers["sync.decide"] = new Ask({});
+  await open();
+  await tab(/^等你处理/);
+  await click(button);
+  await click("去确认");
+  expect(confirmed("sync.decide")[0].params).toEqual({
+    item: HELD.item,
+    decision,
+    version: "v1",
+  });
+  expect(panel()).toContain(text);
+});
+
+test("Closing the confirmation decides nothing and keeps the page as it was", async () => {
+  answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
+  answers["sync.decide"] = new Ask({});
+  await open();
+  await tab(/^等你处理/);
+  const reads = made("sync.held").length;
+  await click("接受");
+  await click("取消");
+  expect(confirmed("sync.decide")).toHaveLength(0);
+  expect(made("sync.held")).toHaveLength(reads);
+  expect(screen.getByRole("button", { name: "接受" })).toBeTruthy();
+});
+
+test("Without a version a moved candidate is read again before anything is sent", async () => {
+  answers["sync.held"] = lists({ held: [HELD] });
+  answers["sync.decide"] = new Ask({});
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain("这一版还看不到");
+  answers["sync.held"] = lists({
+    held: [{ ...HELD, candidate: "9".repeat(64) }],
+  });
+  await click("接受");
+  expect(made("sync.decide")).toHaveLength(0);
+  expect(panel()).toContain("内容在你确认之前变了，没有做任何改动");
+  await click("接受");
+  expect(made("sync.decide")).toHaveLength(1);
+});
+
+test("What cannot be accepted offers no accept button", async () => {
+  answers["sync.held"] = lists({
+    held: [
+      { ...HELD, class: "ask", reasons: [{ reason: "hand_edit" }] },
+      {
+        ...HELD,
+        item: "claude-code:mcp:odd",
+        class: "pause",
+        reasons: [{ reason: "effect", kind: "unknown" }],
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(screen.queryByRole("button", { name: "接受" })).toBeNull();
+  expect(panel()).toContain("自动写入会盖掉那份改动");
+  expect(panel()).toContain("判断不了安不安全");
+  await click("去本机应用", within(screen.getAllByRole("article")[0]));
+  await screen.findByRole("heading", { level: 1, name: "本机应用" });
+});
+
+const side = (path: string, text: string) => ({
+  deleted: false,
+  files: [{ path, text }],
+});
+const CONFLICTS: Conflict[] = [
+  {
+    entry: "notes/identity",
+    local: side("notes/identity.md", "mine\u202e"),
+    remote: side("notes/identity.md", "theirs"),
+  },
+  {
+    entry: "skills/git-flow",
+    local: { deleted: true, files: [] },
+    remote: {
+      deleted: false,
+      files: [
+        { path: "skills/git-flow/x.bin", unavailable: "binary" },
+        {
+          path: "skills/git-flow/y.md",
+          text: "head",
+          unavailable: "too_large",
+        },
+      ],
+    },
+  },
+];
+const conflicted = (stamp: string) =>
+  status({
+    conflicts: ["notes/identity", "skills/git-flow"],
+    source: { stamp },
+  });
+
+test("Conflicts are shown side by side and sent together once all are chosen", async () => {
+  answers["sync.status"] = conflicted("s1");
+  answers["sync.held"] = lists({ conflicts: CONFLICTS });
+  answers["sync.resolve"] = new Ask(REPORT);
+  await open();
+  await tab(/^等你处理 \(2\)/);
+  expect(panel()).toContain("mine\\u{202e}");
+  expect(panel()).toContain("这一边把它删掉了");
+  expect(panel()).toContain("这不是文本文件");
+  expect(panel()).toContain("没有显示全");
+  const [first, second] = screen.getAllByRole("group");
+  const merge = () =>
+    screen.getByRole("button", {
+      name: "按选好的合并",
+    }) as HTMLButtonElement;
+  const pick = (where: HTMLElement, name: string) =>
+    act(async () =>
+      fireEvent.click(within(where).getByRole("radio", { name })),
+    );
+  await pick(first, "留这台电脑的");
+  expect(merge().disabled).toBe(true);
+  expect(panel()).toContain("还有 1 项没选");
+  await pick(second, "留私有仓的");
+  await click("按选好的合并");
+  await click("去确认");
+  expect(confirmed("sync.resolve")[0].params).toEqual({
+    entry: "notes/identity",
+    choice: "local",
+    others: { "skills/git-flow": "remote" },
+  });
+  expect(panel()).toContain("按你选的合好了。已经推到私有仓");
+});
+
+test("A choice made for other content does not count", async () => {
+  answers["sync.status"] = conflicted("s1");
+  answers["sync.held"] = lists({ conflicts: CONFLICTS });
+  answers["sync.resolve"] = () => {
+    answers["sync.status"] = conflicted("s2");
+    return new No("plan_changed");
+  };
+  await open();
+  await tab(/^等你处理/);
+  for (const radio of screen.getAllByRole("radio", { name: "留私有仓的" }))
+    await act(async () => fireEvent.click(radio));
+  await click("按选好的合并");
+  // The shared dialog tells it, and asking again would send the choices for the old content.
+  expect(screen.getByRole("alertdialog").textContent).toContain(
+    "内容和刚才预览的不一样了",
+  );
+  await click("关闭");
+  expect(made("sync.resolve")).toHaveLength(1);
+  expect(panel()).toContain("还有 2 项没选");
+});
+
+test("Conflicts nobody can see yet cannot be chosen blindly", async () => {
+  answers["sync.status"] = conflicted("s1");
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain("两边各写了什么，这一版还看不到");
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(screen.queryByRole("button", { name: "按选好的合并" })).toBeNull();
+});
+
+test("Summary, notices and disclosure stay until they are acknowledged", async () => {
+  const full = status({
+    summary: {
+      offline: 9 * 86_400,
+      entries: ["always:identity", "skill:git-flow"],
+      at: 1_797_000_000,
+    },
+    notices: [
+      { record: "r1", at: 1_797_000_000, entries: ["claude-code:always:x"] },
+    ],
+    disclosure: ["会话可能继续用旧内容"],
+  });
+  answers["sync.status"] = full;
+  await open();
+  expect(panel()).toContain("离线了 9 天，积下 2 项改动");
+  expect(panel()).toContain("会话可能继续用旧内容");
+
+  // Leaving the page, or closing the App, does not count as having seen it.
+  cleanup();
+  await open();
+  expect(panel()).toContain("离线了 9 天");
+  const kinds = async (name: string, next: Partial<Status>) => {
+    answers["sync.acknowledge"] = (_: Params, command: string) => {
+      if (command === "api_confirm")
+        answers["sync.status"] = {
+          ...(answers["sync.status"] as Status),
+          ...next,
+        };
+      return new Ask({});
+    };
+    await click(name);
+    await click("去确认");
+    return confirmed("sync.acknowledge").at(-1)!.params;
+  };
+  expect(await kinds("知道了", { disclosure: null })).toEqual({
+    kind: "disclosure",
+  });
+  expect(panel()).not.toContain("会话可能继续用旧内容");
+  await click("去看汇总");
+  expect(await kinds("看过了", { summary: null })).toEqual({ kind: "summary" });
+  expect(panel()).not.toContain("离线期间积下的改动");
+  await tab(/^记录/);
+  expect(await kinds("知道了", { notices: [] })).toEqual({ kind: "notices" });
+  expect(panel()).not.toContain("你还没看过");
+});
+
+test("A pinned entry follows again after confirming", async () => {
+  answers["sync.held"] = lists({
+    pins: [{ item: HELD.item, record: "", at: 1_797_000_000, undone: "" }],
+  });
+  answers["sync.unpin"] = new Ask({});
+  await open();
+  await tab(/^记录/);
+  expect(panel()).toContain("不要那个候选");
+  await click("恢复跟随");
+  await click("去确认");
+  expect(confirmed("sync.unpin")[0].params).toEqual({ item: HELD.item });
+  expect(panel()).toContain("恢复跟随了");
+});
+
+test("Undoing in the repository too is a choice of its own", async () => {
+  answers["sync.held"] = lists({
+    records: [
+      {
+        id: "r1",
+        kind: "auto",
+        at: 1_797_000_000,
+        commit: null,
+        entries: [HELD.item],
+        undo: null,
+      },
+    ],
+  });
+  answers["sync.undo_apply"] = new Ask({});
+  await open();
+  await tab(/^记录/);
+  await click("撤回…");
+  expect(made("sync.undo_apply")).toHaveLength(0);
+  await click("连仓库一起退回");
+  await click("去确认");
+  expect(confirmed("sync.undo_apply")[0].params).toEqual({
+    record: "r1",
+    revert_repository: true,
+  });
+  expect(panel()).toContain("推上去之后，别的电脑同步时才会跟着退回");
+});
+
+test("A pairing code is compared with the new device before approving", async () => {
+  answers["device.list"] = {
+    recipients: recipients(1, "desk"),
+    review: null,
+    paused: false,
+    this_device: { id: "desk", member: true, key: "keychain" },
+    pending: [
+      { device: "laptop", pairing_code: "AB12-CD34", fingerprint: "f" },
+    ],
+  };
+  answers["device.approve"] = new Ask({});
+  await open();
+  await click("去核对");
+  expect(panel()).toContain("AB12-CD34");
+  expect(panel()).toContain("先走到新设备跟前");
+  await click("新设备上也是这个码，批准");
+  await click("去确认");
+  expect(confirmed("device.approve")[0].params).toEqual({ device: "laptop" });
+});
+
+test("Without the list of requests the name is typed and the code checked later", async () => {
+  answers["device.list"] = {
+    recipients: recipients(1, "desk"),
+    review: null,
+    paused: false,
+  };
+  answers["device.approve"] = new Ask({});
+  await open();
+  await tab(/^设备与密钥/);
+  expect(panel()).toContain("有哪些设备在申请，这一版还看不到");
+  expect(panel()).toContain("配对码会显示在下一步的确认框里");
+  await type("新设备的名字", "laptop");
+  await click("去核对配对码");
+  await click("去确认");
+  expect(confirmed("device.approve")[0].params).toEqual({ device: "laptop" });
+});
+
+test("A changed recipient list is compared before it is confirmed", async () => {
+  answers["device.list"] = {
+    recipients: recipients(1, "desk", "old"),
+    review: recipients(2, "desk", "laptop"),
+    paused: true,
+  };
+  answers["device.confirm_recipient"] = new Ask({});
+  await open();
+  await click("去核对");
+  const review = screen
+    .getByRole("heading", { name: "核对能解开密钥的设备" })
+    .closest("section")!;
+  const row = (name: string) =>
+    within(review).getByText(name).closest("li")!.textContent;
+  expect(row("laptop")).toContain("新加入");
+  expect(row("old")).toContain("不在名单里了");
+  expect(row("desk")).not.toContain("新加入");
+  await click("核对并确认");
+  await click("去确认");
+  expect(confirmed("device.confirm_recipient")[0].params).toEqual({
+    generation: 2,
+  });
+});
+
+test("Revoking first says what it cannot do, and never offers this machine", async () => {
+  answers["device.list"] = {
+    recipients: recipients(1, "desk", "laptop"),
+    review: null,
+    paused: false,
+    pending: [],
+    this_device: { id: "desk", member: true, key: "file" },
+  };
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+  };
+  answers["device.revoke"] = new Ask({});
+  await open();
+  await tab(/^设备与密钥/);
+  await click("撤销…");
+  expect(made("device.revoke")).toHaveLength(0);
+  const group = screen.getByRole("group", { name: "撤销 laptop" });
+  expect(group.textContent).toContain("先去 GitHub 收回它的访问权");
+  expect(group.textContent).toContain("github-token");
+  await click("撤销这台设备");
+  await click("去确认");
+  expect(confirmed("device.revoke")[0].params).toEqual({ device: "laptop" });
+});
+
+test("A new machine makes its key, then shows the code it asked with", async () => {
+  answers["device.list"] = {
+    recipients: recipients(1, "desk"),
+    review: null,
+    paused: false,
+    pending: [],
+    this_device: { id: "laptop", member: false, key: null },
+  };
+  answers["device.setup"] = new Ask({});
+  answers["device.request"] = new Ask({ pairing_code: "AB12-CD34" });
+  await open();
+  await tab(/^设备与密钥/);
+  const ask = () =>
+    screen.getByRole("button", { name: "申请加入" }) as HTMLButtonElement;
+  expect(screen.queryByRole("button", { name: "申请加入" })).toBeNull();
+  await click("存进登录钥匙串");
+  answers["device.list"] = {
+    ...(answers["device.list"] as object),
+    this_device: { id: "laptop", member: false, key: "keychain" },
+  };
+  await click("去确认");
+  expect(confirmed("device.setup")[0].params).toEqual({ backend: "keychain" });
+  expect(ask().disabled).toBe(false);
+  await click("申请加入");
+  await click("去确认");
+  expect(panel()).toContain("AB12-CD34");
+});
+
+test("Typing a secret goes to the terminal until the App can take it", async () => {
+  answers["secret.set"] = new No("needs_local_confirmation", {
+    method: "secret.set",
+  });
+  await open();
+  await tab(/^设备与密钥/);
+  await type("新密钥的名字", "github-token");
+  await click("填写新密钥");
+  expect(screen.getByRole("dialog").textContent).toContain("要在终端里做");
+  await click("知道了");
+  expect(panel()).toContain("这里还没有做任何改动");
+
+  // Once the App has its input, the same button simply works.
+  answers["secret.set"] = new Ask({ draft: "github-token" });
+  await click("填写新密钥");
+  await click("去确认");
+  expect(panel()).toContain("github-token 填好了，只在这台电脑上");
+});
+
+test("Secrets are released where they are used, or to a chosen landing", async () => {
+  const secret = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: ["mail-token"],
+    paused: false,
+  };
+  answers["secret.list"] = secret;
+  answers["secret.grant"] = new Ask({});
+  answers["secret.publish"] = new Ask({});
+  await open();
+  await tab(/^设备与密钥/);
+  expect(panel()).toContain("哪些密钥已经放行给了谁，这一版还看不到");
+  await click("发布");
+  await click("去确认");
+  expect(confirmed("secret.publish")).toHaveLength(1);
+  await click(
+    "放行和移除",
+    within(screen.getByText("github-token").closest("li")!),
+  );
+  await type("放行给哪个落点", "claude-code");
+  await click("放行");
+  await click("去确认");
+  expect(confirmed("secret.grant")[0].params).toEqual({
+    id: "github-token",
+    target: "claude-code",
+  });
+
+  answers["secret.list"] = {
+    ...secret,
+    uses: [
+      {
+        id: "github-token",
+        target: "claude-code",
+        entry: "github",
+        status: "pending",
+      },
+    ],
+  };
+  await click("刷新");
+  expect(panel()).not.toContain("这一版还看不到哪些");
+  expect(screen.queryByLabelText("放行给哪个落点")).toBeNull();
+  await click("放行");
+  await click("去确认");
+  expect(confirmed("secret.grant")).toHaveLength(2);
+});
+
+test("A reading that waits for another one is tried again", async () => {
+  let first = true;
+  answers["sync.held"] = () => {
+    if (!first) return lists({ held: [HELD] });
+    first = false;
+    return new No("busy");
+  };
+  await open();
+  await tab(/^等你处理/);
+  await screen.findByRole("article", { name: "git-flow" });
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("Operations the service does not have yet are said, not offered", async () => {
+  answers["system.describe"] = {
+    operations: Object.keys(OPERATIONS).map((method) => ({
+      method,
+      implemented: !["secret.set", "sync.run"].includes(method),
+    })),
+  };
+  await open();
+  expect(panel()).toContain("尚未提供同步。");
+  expect(screen.queryByRole("button", { name: "立即同步" })).toBeNull();
+  await tab(/^设备与密钥/);
+  expect(panel()).toContain("尚未提供填写密钥。");
+  expect(screen.queryByRole("button", { name: "填写新密钥" })).toBeNull();
+});

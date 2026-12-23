@@ -1,0 +1,162 @@
+.sync-tab:not([hidden]) {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.page:has(> .sync-tab) > .ui-tabs {
+  margin-bottom: 0;
+}
+.sync-todo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+.sync-lines,
+.sync-findings {
+  display: grid;
+  gap: 6px;
+}
+.sync-lines li {
+  padding-left: 12px;
+  border-left: 2px solid var(--control-line);
+}
+.sync-lines code {
+  display: block;
+  color: var(--muted);
+}
+.sync-findings {
+  gap: 12px;
+}
+.sync-findings code,
+.sync-paths code {
+  color: var(--muted);
+}
+.sync-items {
+  display: grid;
+  gap: 8px;
+}
+.sync-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  overflow-wrap: anywhere;
+}
+.sync-card {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.sync-card > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
+}
+.sync-card h3 {
+  margin-bottom: 6px;
+}
+.sync-file {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+}
+details > .sync-file,
+details > .sync-lines,
+details > .muted {
+  margin-top: 8px;
+}
+.sync-conflict {
+  min-width: 0;
+  margin: 0;
+  padding: 12px 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.sync-conflict legend {
+  float: left;
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.sync-conflict legend + * {
+  clear: both;
+}
+.sync-sides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.sync-sides > .inset {
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+.sync-text {
+  max-height: 320px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.sync-radio {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sync-radio input {
+  width: 15px;
+  height: 15px;
+  min-height: 15px;
+  padding: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  box-shadow: none;
+}
+.sync-code {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  background: var(--hover);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.sync-wide {
+  flex-basis: 100%;
+}
+.sync-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sync-line input,
+.sync-line select {
+  flex: 1 1 220px;
+  width: auto;
+}
+.sync-tab label > input,
+.sync-tab label > textarea {
+  margin-top: 6px;
+}
+.sync-tab .sync-radio > input {
+  margin-top: 0;
+}
+
+@media (max-width: 720px) {
+  .sync-sides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
