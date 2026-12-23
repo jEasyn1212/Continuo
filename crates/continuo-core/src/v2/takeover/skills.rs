@@ -12,9 +12,14 @@
 //! * anything else is named file by file and stops the takeover.
 //!
 //! A link has no content of its own: it is replaced or removed, never followed for writing, and
-//! what it points at stays. Every node is backed up with its bytes and permissions first.
+//! what it points at stays. It goes without a question only when what it leads to could be read
+//! and is the library's. Reading ends where the person let Continuo read: the agents' own
+//! directories, the folders named for an import and the library itself. A link to anywhere else
+//! that stands under the name of a skill or note stops the takeover until the person chooses it;
+//! one that merely leads to a folder of such a name stays. Every node is backed up with its
+//! bytes and permissions first.
 use super::{
-    plan::{blocker, Blocker, BlockerKind},
+    plan::{blocker, Blocker, BlockerKind, LinkBehind, LinkPreview},
     verify::{is_link, read_node},
     Takeover,
 };
@@ -26,10 +31,11 @@ use crate::{
             transforms::swap,
         },
         contract::{
-            view, Code, EntryKind, FileChange, FileOp, Fragment, NodeState, Ownership, PlanOp,
-            RepoEntry, ResolvedSkill, ScopedView, SkillInstall, SkipReason,
+            sha256_hex, view, Code, EntryKind, FileChange, FileOp, Fragment, InstanceScope,
+            NodeState, Ownership, PathScope, PlanOp, RepoEntry, ResolvedOnDemand, ResolvedSkill,
+            ScopedView, SkillInstall, SkipReason,
         },
-        effective::Landing,
+        effective::{held, Landing},
     },
     Result,
 };
@@ -49,6 +55,22 @@ pub(super) struct Found {
     /// directory a copy is installed into.
     pub removed: BTreeMap<PathBuf, FileChange>,
     pub blockers: Vec<Blocker>,
+    /// Links that go because the person chose them: nobody could check what they lead to.
+    pub replaced: BTreeMap<PathBuf, LinkPreview>,
+    /// Links that stay although they lead to a folder or file with a name of the library.
+    pub kept: BTreeMap<PathBuf, LinkPreview>,
+    /// The person's choice, by path.
+    chosen: BTreeSet<PathBuf>,
+}
+
+/// What a link leads to, compared with what the library has under its name.
+#[derive(Clone, Copy, PartialEq)]
+enum Behind {
+    /// What the library has, or once had.
+    Same,
+    Different,
+    /// Nobody let Continuo read there, or there is nothing to read.
+    Unknown,
 }
 
 /// Files of a skill package by their path inside it.
@@ -60,7 +82,7 @@ struct Seen {
     /// `None` for a node that can be neither compared nor backed up (a special file, a hard
     /// link, a file over the read limit).
     node: Option<NodeState>,
-    /// What an agent reads there: the file, or the file a link leads to.
+    /// What an agent reads there: the file, or the file a link leads to, when that may be read.
     entry: Option<RepoEntry>,
 }
 
@@ -80,6 +102,8 @@ impl Seen {
 struct Shelf<'a> {
     takeover: &'a Takeover<'a>,
     commit: &'a str,
+    /// Everywhere the person let Continuo read, by the paths links resolve to.
+    reach: Vec<PathScope>,
     past: RefCell<BTreeMap<String, Vec<Package>>>,
 }
 
@@ -104,6 +128,18 @@ fn declared_name(tree: &[Seen], dir: &Path) -> Option<String> {
     fields["name"].as_str().map(str::to_owned)
 }
 
+fn mention(links: &mut BTreeMap<PathBuf, LinkPreview>, target: &str, path: &Path, to: &Path) {
+    let link = links
+        .entry(path.to_path_buf())
+        .or_insert_with(|| LinkPreview {
+            path: path.to_path_buf(),
+            targets: Vec::new(),
+            original_target: Some(to.to_path_buf()),
+            new_target: None,
+        });
+    reader(&mut link.targets, target);
+}
+
 fn reader(readers: &mut Vec<String>, target: &str) {
     if !readers.iter().any(|r| r == target) {
         readers.push(target.to_owned());
@@ -124,12 +160,73 @@ impl Found {
         ));
     }
 
+    /// Whether the link `path` that has the name of the library's `id` may go: it leads to the
+    /// library's own content, or the person chose it. Otherwise it stops the takeover.
+    fn link(&mut self, target: &str, path: &Path, to: &Path, id: &str, behind: Behind) -> bool {
+        let (behind, why) = match behind {
+            Behind::Same => return true,
+            Behind::Different => (LinkBehind::Different, "它指向的内容和库里的对不上"),
+            Behind::Unknown => (
+                LinkBehind::Unread,
+                "它指向的地方没有批准读取，或者读不到，没法核对是不是同一份",
+            ),
+        };
+        if self.chosen.contains(path) {
+            mention(&mut self.replaced, target, path, to);
+            return true;
+        }
+        if !self
+            .blockers
+            .iter()
+            .any(|b| b.path.as_deref() == Some(path))
+        {
+            self.blockers.push(Blocker {
+                link: Some(to.to_path_buf()),
+                behind: Some(behind),
+                ..blocker(
+                    BlockerKind::UnverifiedLink,
+                    Some(target),
+                    Some(path.to_path_buf()),
+                    format!(
+                        "{}：这个软链和库里的 `{id}` 同名，指向 {}；{why}。可以选择移走它、用库里的，只移链接，它指向的东西不动",
+                        path.display(),
+                        to.display()
+                    ),
+                )
+            });
+        }
+        false
+    }
+
+    /// [`Self::link`] for a link where nothing is installed. One whose own name says nothing
+    /// stays; it is mentioned when `leads_to`, the name it leads to, is in the library.
+    #[allow(clippy::too_many_arguments)]
+    fn goes(
+        &mut self,
+        target: &str,
+        path: &Path,
+        to: &Path,
+        name: &str,
+        leads_to: &str,
+        behind: Behind,
+        named: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        if behind == Behind::Same || named(name) {
+            return self.link(target, path, to, name, behind);
+        }
+        if named(leads_to) {
+            mention(&mut self.kept, target, path, to);
+        }
+        false
+    }
+
     fn claim(&mut self, target: &str, path: PathBuf, node: &NodeState) {
         let claim = self.claimed.entry(path).or_insert(Fragment {
             locator: None,
             sources: Vec::new(),
             readers: Vec::new(),
             sha256: Some(node.sha256()),
+            mode: None,
         });
         reader(&mut claim.readers, target);
     }
@@ -144,6 +241,7 @@ impl Found {
                 sources: Vec::new(),
                 readers: Vec::new(),
                 sha256: None,
+                mode: None,
             }],
         });
         reader(&mut gone.fragments[0].readers, target);
@@ -185,15 +283,32 @@ impl Takeover<'_> {
         resolver: &mut PhysicalPaths,
         owned: &Ownership,
         commit: &str,
+        repo_id: &str,
     ) -> Result<Found> {
+        let mut scopes = BTreeMap::new();
+        for (target, landing) in landings {
+            scopes.insert(target.as_str(), self.host.scope(&landing.instance)?);
+        }
+        let mut reach: Vec<PathScope> = scopes.values().flat_map(|s| s.read.clone()).collect();
+        let mut folders = self.hooks.approved_sources(repo_id)?;
+        folders.extend([self.worktree.to_path_buf(), held::root(self.paths)]);
+        reach.extend(folders.into_iter().map(|folder| {
+            let folder = fs::canonicalize(&folder).unwrap_or(folder);
+            PathScope::new(folder).tree("")
+        }));
         let shelf = Shelf {
             takeover: self,
             commit,
+            reach,
             past: RefCell::default(),
         };
-        let mut found = Found::default();
+        let mut found = Found {
+            chosen: self.hooks.replace_links(),
+            ..Found::default()
+        };
         let mut places = BTreeSet::new();
         for tp in plans.iter_mut() {
+            let landing = landings.get(&tp.target_id);
             let mut ops = Vec::with_capacity(tp.plan.ops.len());
             for planned in std::mem::take(&mut tp.plan.ops) {
                 let source = planned.sources.first();
@@ -208,12 +323,22 @@ impl Takeover<'_> {
                         }
                         places.insert(place);
                     }
-                    (FileOp::WholeFile { path, .. }, Some((EntryKind::Note, _)))
+                    (FileOp::WholeFile { path, .. }, Some((EntryKind::Note, id)))
                         if leaf(path) == "SKILL.md" =>
                     {
                         let dir = path.parent().unwrap_or(path);
                         let place = resolver.resolve(dir)?;
-                        if is_link(&place) {
+                        let whole = is_link(&place);
+                        let link = match whole {
+                            true => place.clone(),
+                            false => place.join("SKILL.md"),
+                        };
+                        if let Some(note) = landing
+                            .and_then(|l| l.target.on_demand.iter().find(|note| note.id == id))
+                        {
+                            shelf.note_link(&mut found, &tp.target_id, &link, note, owned)?;
+                        }
+                        if whole {
                             resolver.keep(place.clone());
                             let dir = FileOp::Dir {
                                 path: dir.to_path_buf(),
@@ -229,17 +354,23 @@ impl Takeover<'_> {
             tp.plan.ops = ops;
         }
         for tp in plans.iter() {
-            if let Some(landing) = landings.get(&tp.target_id) {
-                shelf.elsewhere(&mut found, tp, landing, resolver, &places, owned)?;
+            if let (Some(landing), Some(scope)) = (
+                landings.get(&tp.target_id),
+                scopes.get(tp.target_id.as_str()),
+            ) {
+                shelf.elsewhere(&mut found, tp, landing, scope, resolver, &places, owned)?;
             }
         }
+        // Another landing that loads the same directory may know the link.
+        let Found { kept, removed, .. } = &mut found;
+        kept.retain(|path, _| !removed.contains_key(path));
         Ok(found)
     }
 }
 
 impl Shelf<'_> {
-    /// What stands at `place`, where `skill` is installed. A link or a single file is left to
-    /// the planner; a directory must be the package.
+    /// What stands at `place`, where `skill` is installed. A link or a directory must be the
+    /// package; a single file is left to the planner.
     fn replace(
         &self,
         found: &mut Found,
@@ -263,7 +394,17 @@ impl Shelf<'_> {
             );
             return Ok(());
         }
-        if !node.is_dir() {
+        if let NodeState::Symlink { target: to } = &node {
+            if !swap::owns(owned, place, &node) {
+                let behind = self.behind(place, |real, tree| {
+                    Ok(self.differences(real, tree, skill)?.is_empty())
+                })?;
+                found.link(target, place, to, &skill.id, behind);
+            }
+            return Ok(());
+        }
+        // The planner refuses a place outside the agent's own directories.
+        if !node.is_dir() || !view::allowed(&self.reach, place) {
             return Ok(());
         }
         let tree = self.tree(place)?;
@@ -289,20 +430,34 @@ impl Shelf<'_> {
             }
             return Ok(());
         }
-        let wrong = self.differences(place, &tree, skill)?;
-        for path in &wrong {
-            found.block(
-                target,
-                path.clone(),
-                format!(
-                    "{}：和库里的技能 `{}` 对不上（多出、缺少、改过，或者读不了），不会替换 {}",
-                    path.display(),
-                    skill.id,
-                    place.display()
-                ),
-            );
+        let mut whole = true;
+        for path in self.differences(place, &tree, skill)? {
+            // Whatever a link in place of one of its files leads to, the person may let it go.
+            let link = tree
+                .iter()
+                .find(|seen| seen.path == path && kept(seen))
+                .and_then(|seen| match &seen.node {
+                    Some(NodeState::Symlink { target }) if seen.entry.is_some() => {
+                        Some((target, Behind::Different))
+                    }
+                    Some(NodeState::Symlink { target }) => Some((target, Behind::Unknown)),
+                    _ => None,
+                });
+            whole &= match link {
+                Some((to, behind)) => found.link(target, &path, to, &skill.id, behind),
+                None => {
+                    let detail = format!(
+                        "{}：和库里的技能 `{}` 对不上（多出、缺少、改过，或者读不了），不会替换 {}",
+                        path.display(),
+                        skill.id,
+                        place.display()
+                    );
+                    found.block(target, path, detail);
+                    false
+                }
+            };
         }
-        if !wrong.is_empty() || !found.restorable(target, &tree) {
+        if !whole || !found.restorable(target, &tree) {
             return Ok(());
         }
         for seen in tree.into_iter().filter(|seen| !seen.litter()) {
@@ -317,13 +472,34 @@ impl Shelf<'_> {
         Ok(())
     }
 
+    /// The link `at` where the on-demand `note` is installed, if there is one.
+    fn note_link(
+        &self,
+        found: &mut Found,
+        target: &str,
+        at: &Path,
+        note: &ResolvedOnDemand,
+        owned: &Ownership,
+    ) -> Result<()> {
+        let Ok(to) = fs::read_link(at) else {
+            return Ok(());
+        };
+        if !swap::owns(owned, at, &NodeState::Symlink { target: to.clone() }) {
+            let behind = self.behind(at, |real, tree| self.note(real, tree, note))?;
+            found.link(target, at, &to, &note.id, behind);
+        }
+        Ok(())
+    }
+
     /// The other skill directories the agent of `tp` loads: the package of one of its skills
     /// goes, one that only shares the name is in the way, everything else is left alone.
+    #[allow(clippy::too_many_arguments)]
     fn elsewhere(
         &self,
         found: &mut Found,
         tp: &TargetPlan,
         landing: &Landing,
+        scope: &InstanceScope,
         resolver: &PhysicalPaths,
         places: &BTreeSet<PathBuf>,
         owned: &Ownership,
@@ -336,7 +512,6 @@ impl Shelf<'_> {
             ..
         } = self.takeover;
         let target = tp.target_id.as_str();
-        let scope = host.scope(&landing.instance)?;
         let imported = HostView::open(&scope.read, &scope.fields)
             .and_then(|view| host.import(&landing.instance, &view));
         let imported = match imported {
@@ -362,11 +537,9 @@ impl Shelf<'_> {
             .iter()
             .filter(|s| s.reason == SkipReason::OutOfScope)
             .map(|s| &s.path);
-        let named = |name: &str| tp.skills.iter().find(|s| s.id == name);
-        let imported_as = |names: &[&str]| {
-            names.iter().any(|name| {
-                named(name).is_some() || landing.target.on_demand.iter().any(|n| n.id == *name)
-            })
+        let named = |name: &str| {
+            tp.skills.iter().any(|s| s.id == name)
+                || landing.target.on_demand.iter().any(|n| n.id == name)
         };
         for at in read.chain(outside) {
             let at = match leaf(at) {
@@ -389,19 +562,15 @@ impl Shelf<'_> {
             }
             match read_node(guard, &place)? {
                 Some(NodeState::Symlink { target: to }) => {
-                    let real = fs::canonicalize(&place)
-                        .ok()
-                        .filter(|real| view::allowed(&scope.read, real) && real.is_dir());
-                    let same = match real {
-                        Some(real) => self.package(tp, &real, &self.tree(&real)?)?,
-                        None => false,
-                    };
-                    if same || imported_as(&[leaf(&place), leaf(&to)]) {
+                    let behind = self.behind(&place, |real, tree| {
+                        Ok(self.package(tp, real, tree)? || self.any_note(landing, real, tree)?)
+                    })?;
+                    if found.goes(target, &place, &to, leaf(&place), leaf(&to), behind, &named) {
                         found.remove(target, place, NodeState::Symlink { target: to });
                     }
                 }
                 Some(node) if node.is_dir() => {
-                    self.directory(found, tp, place, node, &imported_as)?;
+                    self.directory(found, tp, landing, place, node, &named)?;
                 }
                 _ => {}
             }
@@ -414,9 +583,10 @@ impl Shelf<'_> {
         &self,
         found: &mut Found,
         tp: &TargetPlan,
+        landing: &Landing,
         place: PathBuf,
         node: NodeState,
-        imported_as: &dyn Fn(&[&str]) -> bool,
+        named: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
         let target = tp.target_id.as_str();
         let tree = self.tree(&place)?;
@@ -436,7 +606,10 @@ impl Shelf<'_> {
             // and stays.
             let stem = to.file_stem().and_then(|n| n.to_str()).unwrap_or("");
             let alone = tree.iter().filter(|seen| !seen.litter()).count() == 2;
-            if imported_as(&[leaf(&place), stem]) && (!alone || found.restorable(target, &tree)) {
+            let behind = self.behind(&file, |real, tree| self.any_note(landing, real, tree))?;
+            if found.goes(target, &file, &to, leaf(&place), stem, behind, named)
+                && (!alone || found.restorable(target, &tree))
+            {
                 found.remove(target, file, NodeState::Symlink { target: to });
                 if alone {
                     for seen in tree.into_iter().filter(Seen::litter) {
@@ -478,11 +651,76 @@ impl Shelf<'_> {
         Ok(false)
     }
 
+    /// Where the link `at` finally leads, when that may be read.
+    fn real(&self, at: &Path) -> Option<PathBuf> {
+        fs::canonicalize(at)
+            .ok()
+            .filter(|real| view::allowed(&self.reach, real))
+    }
+
+    /// What the link `at` leads to, by `same`. It is read only where Continuo may read.
+    fn behind(
+        &self,
+        at: &Path,
+        same: impl FnOnce(&Path, &[Seen]) -> Result<bool>,
+    ) -> Result<Behind> {
+        let Some(real) = self.real(at) else {
+            return Ok(Behind::Unknown);
+        };
+        // The history of a checkout is no part of the skill it holds.
+        let tree = self.walk(&real, Some(&real.join(".git")))?;
+        Ok(match same(&real, &tree)? {
+            true => Behind::Same,
+            false => Behind::Different,
+        })
+    }
+
+    /// `tree` is nothing but the text of `note` as the library has it, or once had it: the file
+    /// itself or a directory with only that `SKILL.md`.
+    fn note(&self, at: &Path, tree: &[Seen], note: &ResolvedOnDemand) -> Result<bool> {
+        let mut files = tree.iter().filter(|seen| !seen.is_dir());
+        let (Some(file), None) = (files.next(), files.next()) else {
+            return Ok(false);
+        };
+        let Some(entry) = &file.entry else {
+            return Ok(false);
+        };
+        if file.path != at && file.path != at.join("SKILL.md") {
+            return Ok(false);
+        }
+        if entry.sha256 == note.sha256 {
+            return Ok(true);
+        }
+        let staging = self.takeover.staging;
+        let past = staging.past_blobs(self.commit, &format!("notes/{}.md", note.id))?;
+        let ids: Vec<&str> = past.iter().map(|(_, id)| id.as_str()).collect();
+        let texts = staging.blobs(&ids, ScopedView::DEFAULT_LIMIT)?;
+        Ok(texts.values().any(|text| sha256_hex(text) == entry.sha256))
+    }
+
+    /// [`Self::note`] for one of the on-demand notes of `landing`.
+    fn any_note(&self, landing: &Landing, at: &Path, tree: &[Seen]) -> Result<bool> {
+        for note in &landing.target.on_demand {
+            if self.note(at, tree, note)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `dir` and everything below it, in path order. Links are not followed.
     fn tree(&self, dir: &Path) -> Result<Vec<Seen>> {
+        self.walk(dir, None)
+    }
+
+    /// [`Self::tree`] without what is below `except`.
+    fn walk(&self, dir: &Path, except: Option<&Path>) -> Result<Vec<Seen>> {
         let mut out = Vec::new();
         let mut open = vec![dir.to_path_buf()];
         while let Some(path) = open.pop() {
+            if except == Some(path.as_path()) {
+                continue;
+            }
             let node = self.node(&path)?;
             if matches!(&node, Some(node) if node.is_dir()) {
                 match fs::read_dir(&path) {
@@ -497,9 +735,9 @@ impl Shelf<'_> {
                 }
             }
             let entry = match &node {
-                Some(NodeState::Symlink { .. }) => match fs::canonicalize(&path) {
-                    Ok(real) => self.node(&real)?,
-                    Err(_) => None,
+                Some(NodeState::Symlink { .. }) => match self.real(&path) {
+                    Some(real) => self.node(&real)?,
+                    None => None,
                 },
                 _ => None,
             };

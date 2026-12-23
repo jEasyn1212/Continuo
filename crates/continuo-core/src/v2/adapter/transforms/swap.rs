@@ -11,6 +11,7 @@ use crate::{
         adapter::host::MaterializeView,
         contract::{
             api::{KeptFile, KeptReason},
+            plan::dir_mode_changed,
             Changeset, FileChange, Fragment, NodeState, Ownership,
         },
         secrets::sealed,
@@ -49,6 +50,16 @@ pub fn intact(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
         || whole(owned, path)
             .and_then(|f| f.sha256.as_deref())
             .is_some_and(|sha| sealed::widened(node, sha))
+}
+
+/// [`owns`], and nobody gave a directory other permissions since. Asked before one goes away:
+/// the permissions a person gave it are theirs, like an edit of a file.
+pub fn untouched(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
+    let whole = |f: &&Fragment| f.locator.is_none();
+    owns(owned, path, node)
+        && !(owned.get(path).into_iter().flatten())
+            .filter(whole)
+            .any(|f| dir_mode_changed(Some(node), f.mode))
 }
 
 /// What Finder leaves in every folder somebody opened: a regular file of exactly this name. It
@@ -129,6 +140,7 @@ pub fn gone(path: PathBuf, node: NodeState, readers: Vec<String>) -> FileChange 
             sources: Vec::new(),
             readers,
             sha256: None,
+            mode: None,
         }],
     }
 }
@@ -166,8 +178,9 @@ pub fn strangers(
 
 /// Complete every swap in `changes` that this machine may make, and return the nodes that stand
 /// in the way of the others: something in a directory to be replaced that Continuo did not
-/// write, or that changed since. When any is returned nothing may be written. A directory or
-/// link without a record is left as it is, for `check_owned` and the effects to refuse.
+/// write, or that changed since, or the directory itself when its permissions did. When any is
+/// returned nothing may be written. A directory or link without a record is left as it is, for
+/// `check_owned` and the effects to refuse.
 pub fn complete(
     changes: &mut Changeset,
     view: &MaterializeView<'_>,
@@ -187,6 +200,9 @@ pub fn complete(
             }
             (Some(before), Some(NodeState::Symlink { .. })) if before.is_dir() => {
                 c.before = view.node(&c.path)?;
+                if !(c.before.as_ref()).is_some_and(|dir| untouched(owned, &c.path, dir)) {
+                    blocking.push(c.path.clone());
+                }
                 empty(view, &c.path, owned, &mut removed, &mut blocking)?;
             }
             _ => {}
@@ -211,7 +227,7 @@ fn empty(
         let path = dir.join(name);
         // A special file, or one the view refuses to read, is not ours either.
         let node = match view.node(&path) {
-            Ok(Some(node)) if owns(owned, &path, &node) || litter(&path, &node) => node,
+            Ok(Some(node)) if untouched(owned, &path, &node) || litter(&path, &node) => node,
             Ok(None) => continue,
             _ => {
                 blocking.push(path);

@@ -282,6 +282,24 @@ pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
         })
 }
 
+/// What the library and the layout give landing `id` at `instance` now, whether or not it may be
+/// written: a paused agent still reads what is installed for it. Only for comparing.
+pub(super) fn wanted(
+    env: &ServiceEnv,
+    view: &Reviewed<'_>,
+    expansion: &Expansion,
+    id: &str,
+    instance: &Instance,
+) -> Result<ResolvedTarget> {
+    let landing = expansion.get(id).and_then(|l| Some((l, l.target.clone()?)));
+    let (landing, mut target) =
+        landing.ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
+    target.install = env
+        .adapters()
+        .skill_install(instance, landing.requested_install)?;
+    Ok(compose::resolve(view, target, None, &expansion.vars)?.target)
+}
+
 /// Every landing of the selected layout that resolves on this machine, and why the others do
 /// not (for status views).
 pub(super) fn resolve_all(

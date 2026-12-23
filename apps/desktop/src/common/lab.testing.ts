@@ -14,7 +14,7 @@ import {
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { vi } from "vitest";
+import { afterEach, vi } from "vitest";
 import { EFFECTS } from "./effects";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
@@ -134,6 +134,23 @@ type Answer = {
   data?: unknown;
   error?: { code: string; message: string; details?: Params };
 };
+
+/**
+ * Calls that have not answered yet. A page that is gone can leave some, and they go on writing to
+ * the HOME: each test waits for its own before the next one replaces it.
+ */
+const running = new Set<Promise<unknown>>();
+const tracked = <T>(call: Promise<T>) => {
+  const over: Promise<unknown> = call.then(
+    () => running.delete(over),
+    () => running.delete(over),
+  );
+  running.add(over);
+  return call;
+};
+afterEach(async () => {
+  while (running.size) await Promise.all(running);
+});
 
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
@@ -359,11 +376,13 @@ export class Lab {
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       const body = url === "/api/call" ? JSON.parse(String(init.body)) : null;
       if (body) this.sent.push(body);
-      const response = await fetch(server.url + url, {
-        ...init,
-        signal: undefined,
-        headers: { ...(init.headers as object), Origin: server.url },
-      });
+      const response = await tracked(
+        fetch(server.url + url, {
+          ...init,
+          signal: undefined,
+          headers: { ...(init.headers as object), Origin: server.url },
+        }),
+      );
       if (body && body.method === this.lose) {
         this.lose = null;
         await response.text();
@@ -449,7 +468,6 @@ export class Lab {
     };
   }
   private asked = 0;
-  private running = new Set<Promise<Answer>>();
   /** One operation; on a terminal when there is something to type. */
   private ask(method: string, params: Params, typed?: string) {
     const input = path.join(this.dir, `input-${this.asked++}.json`);
@@ -459,7 +477,7 @@ export class Lab {
     const [file, ...args] = typed
       ? ["python3", "-c", TERMINAL, typed, said, ...line]
       : line;
-    const answer = new Promise<Answer>((resolve, reject) => {
+    const call = new Promise<Answer>((resolve, reject) => {
       const child = execFile(
         file,
         args,
@@ -474,10 +492,7 @@ export class Lab {
       );
       child.stdin?.end();
     });
-    this.running.add(answer);
-    const over = () => this.running.delete(answer);
-    answer.then(over, over);
-    return answer;
+    return tracked(call);
   }
 
   /** One operation a person confirms, to prepare a state. */
@@ -523,7 +538,7 @@ export class Lab {
     vi.unstubAllGlobals();
     await this.server?.close();
     this.server = undefined;
-    while (this.running.size) await Promise.allSettled(this.running);
+    while (running.size) await Promise.all(running);
   }
   async close() {
     await this.stop();

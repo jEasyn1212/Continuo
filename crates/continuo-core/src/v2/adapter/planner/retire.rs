@@ -330,6 +330,7 @@ pub fn retire<'a>(
         sources: Vec::new(),
         readers: f.readers.clone(),
         sha256: None,
+        mode: None,
     };
     // Who stays on a region when some of its readers leave; `None` when none does.
     let using = |path: &Path, f: &Fragment| -> Option<BTreeSet<String>> {

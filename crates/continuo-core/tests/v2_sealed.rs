@@ -1776,3 +1776,87 @@ mod no_operation_returns_the_text_of_an_encrypted_entry {
         a.private();
     }
 }
+
+/// Three Codex landings read one link to a package that becomes encrypted: accepting it for one
+/// makes the owner-only copy for all of them, and taking it back brings the link back for all.
+#[test]
+fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
+    let a = Device::new();
+    for profile in ["work", "personal"] {
+        let file = format!(".codex/{profile}.config.toml");
+        a.write(&file, "model = \"fictional\"\n", 0o644);
+    }
+    a.publish();
+    a.natives(PLAIN);
+    a.enroll();
+    import(&a, false);
+    let layout = "[[targets]]\nid = \"codex\"\nagent = \"codex\"\nhome = \"~/.codex\"\nnative_profiles = { work = \"work\", personal = \"personal\" }\n";
+    a.edit(&[
+        ("sets/work.toml", Some("title = \"Work\"\n")),
+        ("sets/personal.toml", Some("title = \"Personal\"\n")),
+        ("layouts/default.toml", Some(layout)),
+    ]);
+    let codex = ["codex", "codex/personal", "codex/work"];
+    for target in codex {
+        a.apply(target);
+    }
+    a.timed();
+    let edge = a.home.join(SKILLS[1]);
+    assert!(edge.is_symlink());
+    a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
+    let waits = || {
+        a.timed();
+        let held = a.ok("sync.held", json!({}))["held"].clone();
+        let held = held.as_array().unwrap().iter();
+        held.map(|h| (h["item"].clone(), h["with"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let item = |target: &str| json!(format!("{target}:skill:paper"));
+    let accept = |target: &str| json!({"item": item(target), "decision": "accept"});
+    let all = codex.map(|id| {
+        let others = codex.iter().filter(|o| **o != id);
+        (item(id), json!(others.map(|o| item(o)).collect::<Vec<_>>()))
+    });
+    assert_eq!(waits(), all);
+    assert!(edge.is_symlink());
+
+    let done = a.ok("sync.decide", accept("codex/work"));
+    assert_eq!(done["with"], json!([item("codex"), item("codex/personal")]));
+    let private = || {
+        let file = |name: &str| format!("{}/{name}", SKILLS[1]);
+        assert_eq!(a.mode(SKILLS[1]), 0o700);
+        assert_eq!(a.mode(&file("SKILL.md")), 0o600);
+        assert_eq!(a.mode(&file("scripts/run.sh")), 0o700);
+        assert_eq!(a.text(&file("SKILL.md")), SKILL.replace(MARK, PLAIN));
+        for target in codex {
+            assert_eq!(a.apply(target)["writes"], 0, "{target}");
+        }
+        a.clean(&codex);
+    };
+    private();
+    assert_eq!(waits(), []);
+
+    a.ok("sync.undo_apply", json!({"record": done["record"]}));
+    assert_eq!(waits(), []);
+    assert_eq!(
+        a.text(&format!("{}/SKILL.md", SKILLS[1])),
+        SKILL.replace(MARK, PLAIN)
+    );
+    assert!(edge.is_symlink());
+    // Following the library again for one of them says which ones still keep the link.
+    a.ok("sync.unpin", json!({"item": item("codex")}));
+    assert_eq!(waits(), [(item("codex"), json!([]))]);
+    let e = a.blocked("sync.decide", accept("codex"));
+    let others = e.details.unwrap()["others"].clone();
+    let wants = json!({"install": "symlink", "same_content": true});
+    let kept = ["codex/personal", "codex/work"]
+        .map(|id| json!({"item": item(id), "target": id, "state": "kept", "wants": wants.clone()}));
+    assert_eq!(others, json!(kept));
+    assert!(edge.is_symlink());
+    for target in &codex[1..] {
+        a.ok("sync.unpin", json!({"item": item(target)}));
+    }
+    assert_eq!(waits(), all);
+    a.ok("sync.decide", accept("codex"));
+    private();
+}

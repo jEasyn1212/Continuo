@@ -26,6 +26,7 @@ pub mod grants;
 pub mod launchd;
 mod merge;
 pub mod readers;
+mod together;
 
 pub(crate) use compute::{fresh_effects, item_effects, note_effects};
 
@@ -201,6 +202,11 @@ impl Prepared {
     /// Native nodes this writes. Holds raw bytes: shown only through `v2::diff`.
     pub(crate) fn native(&self) -> &crate::v2::contract::Changeset {
         &self.planned.native
+    }
+
+    /// Skills nothing uses after this that stay as a whole.
+    pub(crate) fn kept_packages(&self) -> &[KeptPackage] {
+        &self.planned.packages
     }
 }
 
