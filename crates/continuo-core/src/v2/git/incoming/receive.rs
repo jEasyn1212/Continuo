@@ -350,6 +350,7 @@ impl Staging {
             &remote,
             drafts,
             check,
+            false,
         )?;
         if self.approved(lock, &url)?.0 != incoming.destination
             || self.head()? != local
@@ -374,7 +375,11 @@ impl Staging {
         remote: &str,
         drafts: &Drafts,
         check: &RecipientCheck<'_>,
+        unchanged: bool,
     ) -> Result<Incoming> {
+        // Both histories below are empty then, and what is left was checked: the tree of the one
+        // commit that is the head, the baseline and the remote.
+        let checked = unchanged && trusted.as_deref() == Some(remote) && local == Some(remote);
         if let Some(join) = self.remote_record()?.and_then(|state| state.joining) {
             if !full_oid(&join) || !self.ancestor(&join, remote)? {
                 return Err(
@@ -399,18 +404,23 @@ impl Staging {
                 );
             }
         }
-        self.validate_history(lock, &destination.repo_id, trusted.as_deref(), remote)?;
+        if !checked {
+            self.validate_history(lock, &destination.repo_id, trusted.as_deref(), remote)?;
+        }
         self.recipients(local, Some(remote), false, check)?;
         let base = local
             .map(|head| self.common_base(head, remote))
             .transpose()?;
         let mut merge = Merge::default();
         if let (Some(head), Some(base)) = (local, &base) {
-            if let Err(e) = self.validate_history(lock, &destination.repo_id, Some(base), head) {
-                if Code::ScanRejected.is(&e) {
-                    self.quarantine(head)?;
-                }
-                return Err(e);
+            if !checked {
+                self.validate_history(lock, &destination.repo_id, Some(base), head)
+                    .or_else(|e| {
+                        if Code::ScanRejected.is(&e) {
+                            self.quarantine(head)?;
+                        }
+                        Err(e)
+                    })?;
             }
             merge = self.compare_entries(
                 &self.entries(base)?,
@@ -775,7 +785,10 @@ impl Staging {
 
     /// The local half: judge what [`observe`](Self::observe) brought against the head, the
     /// approval and the baseline of this moment. Only the first publication may encounter an
-    /// empty, approved remote.
+    /// empty, approved remote. `unchanged`: this machine found all of it in order before, and
+    /// nothing those checks depend on has changed since (`service::unchanged`); it only counts
+    /// when the remote, the baseline and the head are the same commit.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn receive(
         &self,
         lock: &TxLock,
@@ -784,6 +797,7 @@ impl Staging {
         head: &str,
         drafts: &Drafts,
         check: &RecipientCheck<'_>,
+        unchanged: bool,
     ) -> Result<Option<Incoming>> {
         self.check_lock(lock)?;
         let url = &approval.url;
@@ -816,6 +830,7 @@ impl Staging {
             remote,
             drafts,
             check,
+            unchanged,
         )?;
         if self.head()?.as_deref() != Some(head) {
             return Err(Code::PlanChanged.err("history changed during incoming validation"));

@@ -33,6 +33,7 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod unchanged;
 mod vars_ops;
 mod vendor_ops;
 

@@ -457,6 +457,12 @@ pub fn outgoing_with(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whole trees checked on this thread.
+    pub(crate) static TREES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Export one commit's tree and run the whole-tree rules on it: no special entries,
 /// `format_v1::validate`, and the trusted `repo_id`.
 fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -> Result<()> {
@@ -469,6 +475,8 @@ fn whole_tree(git: &Git, repo: &Path, commit: &str, host: &Host, repair: bool) -
     if passed {
         return Ok(());
     }
+    #[cfg(test)]
+    TREES.set(TREES.get() + 1);
     let scratch = tempfile::tempdir()?;
     let mut entries = ls_tree(git, repo, commit)?;
     if repair {

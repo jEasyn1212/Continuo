@@ -16,6 +16,7 @@ use super::{
     recover,
     repo_ops::{applied, settled, sync_plan, SyncPlan},
     state::{active, trusted_staging},
+    unchanged::Unchanged,
     Ctx,
 };
 use crate::{
@@ -221,7 +222,9 @@ fn received(
     let vault = Vault::open(ctx.env)?;
     let check = |r: &RecipientReview<'_>| vault.check(lock, r);
     let before = head.clone();
-    if let Some(i) = s.receive(lock, approval, observed, &head, &drafts, &check)? {
+    let quiet = observed == Some(head.as_str()) && !approval.is_news(&head);
+    let unchanged = quiet && Unchanged::now(ctx, &head)?.is_some_and(|now| now.recorded(ctx));
+    if let Some(i) = s.receive(lock, approval, observed, &head, &drafts, &check, unchanged)? {
         if i.local() != i.base() {
             vault.require_member()?;
         }
@@ -247,6 +250,14 @@ fn received(
     let value = applied(ctx, lock, &head, Some(at));
     let vault = Vault::open(ctx.env)?;
     let out = s.outgoing(lock, &url, &head, &|r| vault.check(lock, r))?;
+    let failed = [&value["apply"], &value["takeover"]]
+        .iter()
+        .any(|part| part.get("error").is_some());
+    if quiet && !unchanged && out.is_none() && !failed {
+        if let Some(now) = Unchanged::now(ctx, &head)? {
+            now.record(ctx, lock);
+        }
+    }
     Ok(Received {
         value,
         out,
