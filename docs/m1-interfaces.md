@@ -885,7 +885,7 @@ scope  = "shared"
 
 1. **物理路径归并**：通过 `PhysicalPaths::from_fs()`（解析父目录软链，不解引用叶子本身）或 `PhysicalPaths::from_aliases(...)`（单测用）把多落点路径归一化为物理路径，同一物理文件最多写一次。
 2. **片段归并**：同一物理文件的不同 `locator`（多个 `MarkedBlock` 或多个 `StructKey`）折叠进同一条 `FileChange`；相同 `locator` 内容一致时合并 `readers` 和 `sources`，内容不同报 `PlanConflict::Content`（`Code::Blocked`）。
-3. **装法冲突阻断**：同一物理技能目录上同时出现 `Symlink` 与 `Copy`（含同路径 `Symlink` vs `Dir`/`WholeFile` 以及祖先 `Symlink` vs 子路径 `WholeFile`）→ `PlanConflict::InstallMode`（`Code::Blocked`）。本机登记过、没被手改的链接可以换成副本，反过来也行（§12.17）。
+3. **装法冲突阻断**：同一物理技能目录上同时出现 `Symlink` 与 `Copy`（含同路径 `Symlink` vs `Dir`/`WholeFile` 以及祖先 `Symlink` vs 子路径 `WholeFile`）→ `PlanConflict::InstallMode`（`Code::Blocked`）。本机登记过、没被手改的链接可以换成副本，反过来也行（§12.17）。单独应用一个落点时，和同一位置的其他生效落点一起查（§12.17）。
 4. **Copy 技能展开**：对 `SkillInstall::Copy` 的占位 `Dir` 操作，从已批准 `skill_sources` 逐文件读取并核对 `len` 和 `sha256` 后展开为 `Dir` + `WholeFile`（保留执行位并检测 `SKILL.md` 超出 `name`/`description` 的 frontmatter → `EffectKind::ToolPermission`）。
 5. **读者扩大须确认**：若某片段含 `Layer::Persona` / `Layer::Project` 来源，且该物理路径存在作者落点之外的其他读者（同布局其他落点的 `read_paths` 或 `KnownReader`），自动补充 `EffectKind::VisibilityExpansion`（`Tier::Confirm`），由 `Service::call` 强制本机确认。
 6. **最后读者删除与手改保护**：仍有其他启用落点需要的共享资源不会被单个落点的 `Remove` 删掉；无所有权的 `Remove` 报 `PlanConflict::UnownedRemoval`；合并后统一运行 `transforms::check_owned`、`derive_effects` 与 `fragment_effects`。
@@ -1609,6 +1609,12 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 目录留着、只有权限不同时，原地改权限，里面的东西不动。接管后换成 700 副本的目录，整批退回时靠它恢复原来的权限。
 
 **显示和确认**：文件列表里，互换的那个路径是一行 `modify`、没有 `diff`，目录里的文件各占一行 `create` 或 `remove`。确认规则没变，按实际效果算：换成链接是 `external_reference`，外加一条 `deletion`（换掉一个目录和里面的东西），要机主验证；换成副本看写了什么，含脚本是 `executable_content`，要机主验证。同步轮次里，装法变了本来就是 `layout_change`，不会自动应用。
+
+**几个落点共用一个安装位置**：Codex 的根落点和各个 profile 读同一个技能目录，装法必须一致。同步轮次把所有落点放在一起规划，本来就会查；`local.plan`、`local.apply` 只写一个落点，现在也查（`service/installs.rs`）。
+
+- 这次要在共用的位置上新装或换一种装法时，看本机已生效、还在用这个位置的其他落点。它们要的装法按知识库和布局现在的内容算，所以所有落点一起改成副本时，可以一个一个应用；工作树等决定期间没有布局可比，按已批准的算。暂停的落点也算在内，它的 agent 还在读那里。算不出来的，当作要保持原样。
+- 有矛盾就返回 `blocked`，不确认、不写入。`details.conflicts[]` 和同步轮次的格式相同：`kind: "install_mode"`、`path`、`targets`（两边的落点都列）、`detail`；`details.next` 说明先统一装法。
+- 库里已经不给这个技能的落点不算，它下次应用时自己退出。
 
 **给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
 

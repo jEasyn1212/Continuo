@@ -10,6 +10,7 @@
 use super::{
     effective_ops::{self, SwitchOwner},
     import_ops::check_scope,
+    installs::{self, Shared},
     leaving::{self, Applying},
     repo_ops::{downcast, text},
     shared::{self, Kept, Settled},
@@ -474,6 +475,8 @@ struct Materialized {
     retired: Retired,
     /// Landings the layout no longer has whose place this target takes.
     replaced: BTreeSet<String>,
+    /// What this installs anew or in another way at a place other landings read too.
+    installs: Vec<Shared>,
     confidential: Confidential,
 }
 
@@ -543,6 +546,7 @@ fn materialize(
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
+    let installs = installs::shared(&target.id, &plan, &changes, &users);
     keep_readers(&mut changes, &owned, &replaced);
     grants::preserve(ledger, &target.id, &plan, &mut changes, |_| false)?;
     // What this target rendered before and no longer does goes with the same confirmation,
@@ -594,6 +598,7 @@ fn materialize(
         tightened,
         retired,
         replaced,
+        installs,
         confidential,
     })
 }
@@ -686,6 +691,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         tightened,
         retired,
         replaced,
+        installs,
         confidential,
         ..
     } = materialize(
@@ -697,6 +703,13 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         source.expansion.as_ref(),
     )?;
     let target = resolved.target.clone();
+    installs::check(
+        ctx,
+        &target.id,
+        &installs,
+        &ledger,
+        source.expansion.as_ref(),
+    )?;
     if !approved_landing(&ledger, &resolved)? {
         effects.push(
             EffectKind::LayoutChange,

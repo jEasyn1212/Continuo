@@ -851,7 +851,7 @@ fn with_path(op: FileOp, path: PathBuf) -> FileOp {
     }
 }
 
-fn is_install_mode_mismatch(a: &FileOp, b: &FileOp) -> bool {
+pub(in crate::v2) fn is_install_mode_mismatch(a: &FileOp, b: &FileOp) -> bool {
     matches!(
         (a, b),
         (

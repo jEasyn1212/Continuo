@@ -4,6 +4,7 @@
 //! round does.
 use super::*;
 
+mod install;
 mod rollback;
 
 const HOUSE: &str = "Write the test first.\nLabel every folder.\n";
