@@ -21,6 +21,7 @@ export interface Plan {
     estimated_tokens: number;
   };
   manual_steps: string[];
+  kept_packages?: KeptPackage[];
   files: FileSummary[];
 }
 /** `local.apply`. No receipt: nothing changed, so nothing can be rolled back. */

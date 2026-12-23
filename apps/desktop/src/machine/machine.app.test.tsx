@@ -422,8 +422,16 @@ test("A skill folder with the person's files stays as a whole, and names them", 
       kept_packages: [KEPT],
     },
   ];
+  answers["local.plan"] = () =>
+    ok({
+      ...plan([file(".claude/CLAUDE.md")]),
+      kept_packages: [KEPT],
+      manual_steps: [`${KEPT.path} 会留下`, "重启 agent"],
+    });
   await open();
   await screen.findByText("整个文件夹都会留下");
+  await screen.findByText("重启 agent");
+  expect(text()).not.toContain("fold 会留下");
   expect(text()).toContain("~/.claude/skills/fold/mine.txt 不是 Continuo 写的");
   expect(text()).toContain("文件夹留着");
 });
