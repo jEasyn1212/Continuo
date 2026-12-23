@@ -889,6 +889,108 @@ fn damaged_or_replaced_ciphertext_keeps_the_approved_version() {
     a.private();
 }
 
+/// Encrypted entries leave the agents like any others, with their plain text, and only when
+/// they really were removed: while one of them does not open, the landing keeps everything.
+/// What the writer's backups still hold stays with the owner, and nothing shown quotes it.
+#[test]
+fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
+    let a = origin(SHARED);
+    for target in AGENTS {
+        a.apply(target);
+    }
+    a.timed();
+    let remote = a.remote();
+    let landed = |i: usize| {
+        landed(&a, i);
+        demanded(&a, i);
+    };
+
+    // The same sync takes the package out of the set and damages a note next to it.
+    let good = seal(
+        &remote,
+        format!("Paper rules of codex, {MARK}.\n").as_bytes(),
+    );
+    let note = "notes/codex.md.age";
+    push(&remote, &[(note, b"not a ciphertext".to_vec())], true);
+    let less = "always = [\"claude-code\", \"codex\"]\n\n[[on_demand]]\nnote = \"hermes\"\nwhen = \"packing paper\"\n";
+    commit(
+        &remote,
+        &[("sets/common.toml", Some(less.as_bytes().to_vec()))],
+    );
+    let _ = a.by(&Caller::background(Policy::FULL), "sync.run", json!({}));
+    for (i, target) in AGENTS.iter().enumerate() {
+        landed(i);
+        for item in a.held(target) {
+            let params = json!({"item":item,"decision":"accept"});
+            assert!(a.call("sync.decide", params).is_err(), "{item}");
+        }
+        assert!(a.call("local.apply", json!({"target":target})).is_err());
+        landed(i);
+    }
+
+    // It opens again: now the removal can be decided, and undone.
+    push(&remote, &[(note, good)], true);
+    a.timed();
+    a.timed();
+    let mut records = Vec::new();
+    for (i, target) in AGENTS.iter().enumerate() {
+        landed(i);
+        let item = format!("{target}:skill:paper");
+        assert_eq!(a.held(target), [item.clone()]);
+        let done = a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+        records.push(done["record"].clone());
+        assert!(!a.home.join(SKILLS[i]).exists(), "{target}");
+        demanded(&a, i);
+    }
+    a.ok("sync.undo_apply", json!({"record":records[0]}));
+    landed(0);
+    a.ok("sync.unpin", json!({"item":"claude-code:skill:paper"}));
+    a.timed();
+    let item = "claude-code:skill:paper";
+    a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+    assert!(!a.home.join(SKILLS[0]).exists());
+
+    // From this machine: the texts go too, in one confirmed apply per agent.
+    a.edit(&[
+        ("notes/open.md", Some("Open paper rules.\n")),
+        ("sets/common.toml", Some("always = [\"open\"]\n")),
+    ]);
+    for (i, target) in AGENTS.iter().enumerate() {
+        let plan = a.ok("local.plan", json!({"target":target}));
+        let removes = |v: &Value| {
+            let files = v["files"].as_array().unwrap();
+            let mut gone = files.iter().filter(|f| f["change"] == "remove");
+            gone.any(|f| f["path"].as_str().unwrap().ends_with("/hermes/SKILL.md"))
+        };
+        assert!(removes(&plan), "{plan}");
+        let done = a.ok(
+            "local.apply",
+            json!({"target":target,"plan":plan["binding"]}),
+        );
+        let receipts = a.ok("local.receipts", json!({"target":target}));
+        assert_eq!(receipts["receipts"][0]["id"], done["receipt"]);
+        assert!(removes(&receipts["receipts"][0]), "{receipts}");
+        a.ok("local.rollback_preview", json!({"receipt":done["receipt"]}));
+        let text = a.text(NATIVES[i]);
+        assert!(text.contains("Open paper rules."));
+        // Only the person's own original is left, which waits for a takeover. The permissions
+        // are not widened by themselves.
+        assert_eq!(text.matches(MARK).count(), 1, "{text}");
+        assert_eq!(a.mode(NATIVES[i]), 0o600);
+    }
+    assert_eq!(a.timed()["apply"]["held"], json!([]));
+    a.clean(&AGENTS);
+    a.private();
+    let left: Vec<String> = a.plain().into_iter().map(|(path, _)| path).collect();
+    assert!(
+        left.iter()
+            .all(|p| p.starts_with(".config/continuo/state/writer/")
+                || p == ".config/continuo/effective.json"
+                || NATIVES.contains(&p.as_str())),
+        "{left:?}"
+    );
+}
+
 const PLAIN: &str = "paper lamp";
 const CONNECTION: &str = r#"{"mcpServers":{"gallery":{"type":"http","url":"https://gallery.invalid","headers":{"Authorization":"Bearer fictional-value"}}}}"#;
 
@@ -1164,6 +1266,15 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
             })
             .collect::<Vec<_>>()
     };
+    // An edit of a set the landings with encrypted entries use: it takes the package out.
+    let dropped = || {
+        let set = json!({"kind":"set","id":"common"});
+        let read = d.ok("library.read", set);
+        let content = read["content"].as_str().unwrap();
+        assert!(content.contains("\"paper\""), "{content}");
+        let content = content.replace("\"paper\"", "");
+        json!({"kind":"set","id":"common","content":content,"expected":read["version"]})
+    };
     let import = json!({"agent":"claude-code","root":"~/.claude"});
     // A batch of whatever these roots still offer, or of nothing, which is refused.
     let batch = || {
@@ -1205,7 +1316,20 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         | "recovery.create" => vec![none],
         "library.list" => vec![none, json!({"kind":"note"}), json!({"kind":"skill"})],
         "library.read" | "library.encrypt" => entries(none),
-        "library.write" => entries(json!({"content":"Replaced.\n","expected":zero})),
+        "library.write" => {
+            let mut all = entries(json!({"content":"Replaced.\n","expected":zero}));
+            all.push(dropped());
+            all
+        }
+        "library.preview" => {
+            let mut all = entries(json!({"action":"write","content":"Replaced.\n"}));
+            all.extend(entries(json!({"action":"delete"})));
+            all.extend(entries(json!({"action":"rename_id","new_id":"renamed"})));
+            let mut set = dropped();
+            set["action"] = json!("write");
+            all.push(set);
+            all
+        }
         "library.delete" => entries(json!({"expected":zero})),
         "library.rename_id" => entries(json!({"new_id":"renamed"})),
         "compose.preview"
@@ -1214,16 +1338,22 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         | "local.rollback"
         | "local.receipts"
         | "local.rollback_preview" => targets(),
-        "local.reclaim" | "local.reclaim_preview" => ["reclaim", "restore", "unmanage"]
-            .iter()
-            .flat_map(|action| {
-                [0, 1].into_iter().flat_map(move |i| {
-                    [NATIVES[i].to_owned(), format!("{}/SKILL.md", SKILLS[i])].map(|path| {
-                        json!({"target":AGENTS[i],"path":format!("~/{path}"),"action":action})
-                    })
-                })
+        "local.reclaim" | "local.reclaim_preview" => [
+            json!("reclaim"),
+            json!("restore"),
+            json!("unmanage"),
+            // The edit alone.
+            Value::Null,
+        ]
+        .iter()
+        .flat_map(|action| {
+            [0, 1].into_iter().flat_map(move |i| {
+                [NATIVES[i].to_owned(), format!("{}/SKILL.md", SKILLS[i])].map(
+                    |path| json!({"target":AGENTS[i],"path":format!("~/{path}"),"action":action}),
+                )
             })
-            .collect(),
+        })
+        .collect(),
         "local.takeover" => {
             let plan = d.ok("local.takeover_preview", none)["plan"].clone();
             // Empty while something blocks the batch.
@@ -1381,6 +1511,9 @@ fn no_operation_returns_the_text_of_an_encrypted_entry() {
         .held("claude-code")
         .contains(&"claude-code:always:codex".to_owned()));
     let asked = sweep(&a, |_| true);
-    assert!(asked.contains("sync.decide"), "{asked:?}");
+    assert!(
+        asked.contains("sync.decide") && asked.contains("library.write"),
+        "{asked:?}"
+    );
     a.private();
 }
