@@ -164,6 +164,12 @@ export async function tellDrafts(count: number) {
   }
 }
 
+/** App only: `listener` hears of every look at the remote the App took by itself. */
+export function onChecked(listener: () => void): () => void {
+  window.addEventListener("continuo:checked", listener);
+  return () => window.removeEventListener("continuo:checked", listener);
+}
+
 async function send<T>(
   command: "api_call" | "api_confirm",
   method: Method,

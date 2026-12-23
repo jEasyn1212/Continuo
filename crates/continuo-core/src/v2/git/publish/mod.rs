@@ -7,7 +7,9 @@
 //! `scan::precommit`. Push runs `scan::outgoing` first, only fast-forwards `main`, never
 //! forces, and stops on a race (`push_rejected`). Remote approval and the trusted history anchor
 //! are checked independently. Receiving never switches a worktree.
-//! Every mutating method takes `&TxLock` and refuses one taken for other `LocalPaths`.
+//! Every mutating method takes `&TxLock` and refuses one taken for other `LocalPaths`. The
+//! network steps of a sync round (`observe`, `send`, `arrived`) take `&RoundLock` instead: they
+//! add objects and move `refs/continuo/fetched`, nothing any other operation reads.
 //! Bookkeeping lives under `LocalPaths::git_state()`; `recover` clears scratch files an
 //! interrupted call left there (each commit, checkout and push is otherwise atomic on its own).
 //!
@@ -22,8 +24,8 @@
 use crate::{
     v2::{
         contract::{
-            digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, LocalPaths,
-            PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, TxLock,
+            cancel, digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, LocalPaths,
+            PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, RoundLock, TxLock,
         },
         git::{
             control::{export_tree, failure, ls_tree, read_blobs, safe_relative, Entry, Git},
@@ -41,6 +43,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Largest blob read back from the staging repository (matches the scan limit).
@@ -79,6 +82,28 @@ pub struct Pushed {
     pub remote: String,
     /// False when the remote already had `head`.
     pub updated: bool,
+}
+
+/// What a sync round decided to publish: `head`, by its ID, onto `base` of one approved
+/// destination.
+#[derive(Debug)]
+pub(crate) struct Outgoing {
+    url: String,
+    destination: Destination,
+    base: Option<String>,
+    head: String,
+    count: usize,
+}
+
+impl Outgoing {
+    pub(crate) fn head(&self) -> &str {
+        &self.head
+    }
+
+    /// How many commits that is.
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
 }
 
 // These extensions share Staging's private index, scanner and transaction checks.
@@ -1348,12 +1373,11 @@ impl Staging {
     fn publication_plan(
         &self,
         lock: &TxLock,
-        url: &str,
+        (approval, trusted): (Destination, Option<String>),
         expected: &str,
         main: &str,
         check: &RecipientCheck<'_>,
     ) -> Result<(Destination, Option<String>, String)> {
-        let (approval, trusted) = self.approved(lock, url)?;
         let head = self.resolve(expected)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         if self.head()?.as_deref() != Some(main)
@@ -1412,7 +1436,9 @@ impl Staging {
                 Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
             );
         }
-        let (approval, trusted, head) = self.publication_plan(lock, &url, expected, main, check)?;
+        let approved = self.approved(lock, &url)?;
+        let (approval, trusted, head) =
+            self.publication_plan(lock, approved, expected, main, check)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         self.at("push:scanned");
         if self.head()?.as_deref() != Some(main) {
@@ -1428,19 +1454,10 @@ impl Staging {
         if self.approved(lock, &url)? != (approval, trusted.clone()) {
             return Err(moved());
         }
-        let actual = self.advertised(&url)?;
-        if let Some(base) = &trusted {
-            if actual.as_ref() != Some(base) || !self.ancestor(base, &head)? {
-                return Err(
-                    Code::PushRejected.err("the trusted remote changed; fetch before publishing")
-                );
-            }
-        } else if let Some(base) = actual {
-            if self.resolve(&base).ok().as_ref() != Some(&base) || !self.ancestor(&base, &head)? {
-                return Err(Code::PushRejected.err("fetch the remote before publishing"));
-            }
-        }
-        let updated = self.push_ref(&url, &head)?;
+        let actual = self.advertised(lock.round(), &url)?;
+        self.descends(actual.as_deref(), trusted.as_deref(), &head)?;
+        self.root_commit(&head)?;
+        let updated = self.push_ref(lock.round(), &url, actual.as_deref(), &head)?;
         self.record_trusted(lock, &url, &head)?;
         Ok(Pushed {
             remote: head,
@@ -1448,11 +1465,130 @@ impl Staging {
         })
     }
 
-    // Transport only. The caller validates history, recipients and the
-    // remote identity first, and decides when it may advance the anchor.
-    fn push_ref(&self, url: &str, head: &str) -> Result<bool> {
-        self.root_commit(head)?;
-        let refspec = format!("{head}:{MAIN}");
+    /// The remote's `main` is still what `head` was checked against.
+    fn descends(&self, actual: Option<&str>, trusted: Option<&str>, head: &str) -> Result<()> {
+        if let Some(base) = trusted {
+            if actual != Some(base) || !self.ancestor(base, head)? {
+                return Err(
+                    Code::PushRejected.err("the trusted remote changed; fetch before publishing")
+                );
+            }
+        } else if let Some(base) = actual {
+            if self.resolve(base).ok().as_deref() != Some(base) || !self.ancestor(base, head)? {
+                return Err(Code::PushRejected.err("fetch the remote before publishing"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide under the lock exactly what a sync round publishes: this `main`, checked like
+    /// every publication, onto the recorded baseline. `None`: the remote already has it.
+    pub(crate) fn outgoing(
+        &self,
+        lock: &TxLock,
+        url: &str,
+        head: &str,
+        check: &RecipientCheck<'_>,
+    ) -> Result<Option<Outgoing>> {
+        self.check_lock(lock)?;
+        let recorded = self.recorded(url)?;
+        if recorded.1.as_deref() == Some(head) {
+            return Ok(None);
+        }
+        let (destination, base, head) = self.publication_plan(lock, recorded, head, head, check)?;
+        self.at("push:scanned");
+        if self.head()?.as_ref() != Some(&head) || self.remote_url()?.as_deref() != Some(url) {
+            return Err(Code::PlanChanged
+                .err("main or the remote moved while publishing; nothing was sent"));
+        }
+        self.root_commit(&head)?;
+        let (count, _) = self.backlog(&head)?;
+        Ok(Some(Outgoing {
+            count,
+            url: url.to_owned(),
+            destination,
+            base,
+            head,
+        }))
+    }
+
+    /// Publish without the transaction lock. The remote is asked for its `main` first; its
+    /// identity is the last thing checked, right before the push. New commits on `main` are not
+    /// part of it: only `out.head` is sent, by its ID. `false`: the remote already had it.
+    pub(crate) fn send(&self, round: &RoundLock, out: &Outgoing) -> Result<bool> {
+        let actual = self.advertised(Some(round), &out.url)?;
+        self.descends(actual.as_deref(), out.base.as_deref(), &out.head)?;
+        self.recognize(round.guard(), &out.url, &out.destination)?;
+        self.push_ref(Some(round), &out.url, out.base.as_deref(), &out.head)
+    }
+
+    /// Whether a push without an answer arrived: only a look at the same remote, never a second
+    /// push. `false` when it did not until now, or that cannot be found out.
+    pub(crate) fn arrived(&self, round: &RoundLock, out: &Outgoing) -> bool {
+        let look = || -> Result<bool> {
+            self.recognize(round.guard(), &out.url, &out.destination)?;
+            let Some(tip) = self.advertised(Some(round), &out.url)? else {
+                return Ok(false);
+            };
+            if tip != out.head && self.resolve(&tip).ok().as_ref() != Some(&tip) {
+                self.fetch_into(Some(round), &out.url, FETCHED, &tip)?;
+            }
+            self.ancestor(&out.head, &tip)
+        };
+        look().unwrap_or(false)
+    }
+
+    /// Record what was sent. Whatever this machine did meanwhile stays: only the baseline
+    /// moves, only forward, and never past the commit that was sent.
+    pub(crate) fn record_sent(&self, lock: &TxLock, out: &Outgoing) -> Result<()> {
+        self.check_lock(lock)?;
+        let (destination, trusted) = self.recorded(&out.url)?;
+        if destination != out.destination {
+            return Err(Code::PlanChanged.err("remote changed while recording its head"));
+        }
+        if let Some(trusted) = trusted {
+            if self.ancestor(&out.head, &trusted)? {
+                return Ok(());
+            }
+        }
+        self.record_trusted(lock, &out.url, &out.head)
+    }
+
+    /// Move the remote's `main` from `base` to `head`, and only that. The caller validates
+    /// history, recipients and the remote identity first, and decides when it may advance the
+    /// anchor.
+    ///
+    /// Asking for `main` beforehand says nothing about the moment of the push: a plain push
+    /// creates a deleted branch again and fast-forwards one that was reset. The push therefore
+    /// names the value it replaces (nothing, for the first one), which Git compares with what
+    /// the remote announces in that very session and the remote again when it moves the ref.
+    /// `--force-with-lease` also drops Git's own check for a fast-forward, so that is made here:
+    /// with both, history is never rewritten.
+    ///
+    /// An error for which `unanswered` holds is no refusal: the commit may still arrive.
+    fn push_ref(
+        &self,
+        round: Option<&RoundLock>,
+        url: &str,
+        base: Option<&str>,
+        head: &str,
+    ) -> Result<bool> {
+        // As close to the push as possible: where it goes, and that it only adds.
+        self.check_transport(url)?;
+        if let Some(base) = base {
+            if !self.ancestor(base, head)? {
+                return Err(Code::PushRejected.err("fetch the remote before publishing"));
+            }
+        }
+        if cancel::cancelled() {
+            return Err(Code::Cancelled.err("cancelled before the push"));
+        }
+        if cancel::time_left(Duration::MAX).is_zero() {
+            return Err(Code::GitFailed.err("no network time was left for the push"));
+        }
+        let lease = format!("--force-with-lease={MAIN}:{}", base.unwrap_or_default());
+        // A bare ID would also match a branch or tag of that name, and Git would send that.
+        let refspec = format!("{head}^{{commit}}:{MAIN}");
         let args = [
             "-c",
             "push.followTags=false",
@@ -1463,40 +1599,132 @@ impl Staging {
             "--no-verify",
             "--no-follow-tags",
             "--recurse-submodules=no",
+            &lease,
             "--",
-            &url,
+            url,
             &refspec,
         ];
-        let out = self.git.output(&self.dir, &args, None, &transport_env())?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().find(|l| {
-            l.split('\t')
-                .nth(1)
-                .is_some_and(|spec| spec.ends_with(&format!(":{MAIN}")))
-        });
-        let updated = match line.and_then(|l| l.chars().next()) {
-            Some('=') => false,
-            Some(' ' | '*') => true,
-            Some('!') => {
-                return Err(
-                    Code::PushRejected.err("remote main moved; fetch and merge before publishing")
-                )
+        let out = self
+            .git
+            .transfer(&self.dir, &args, &transport_env(), round)
+            .map_err(no_answer)?;
+        let result = push_result(&String::from_utf8_lossy(&out.stdout), &refspec);
+        match result {
+            Some(PushResult::Refused) => {
+                Err(Code::PushRejected.err("remote main moved; fetch and merge before publishing"))
             }
-            Some(flag) => {
-                return Err(Code::Internal.err(format!("unexpected push result `{flag}`")))
-            }
-            None => return Err(Code::GitFailed.err("Git did not report a publication result")),
-        };
-        if !out.status.success() {
-            return Err(Code::GitFailed.err("Git could not complete publication"));
+            Some(result) if out.status.success() => Ok(result == PushResult::Updated),
+            _ => Err(no_answer(
+                Code::GitFailed.err("Git did not confirm the publication"),
+            )),
         }
-        Ok(updated)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PushResult {
+    Updated,
+    UpToDate,
+    Refused,
+}
+
+/// A push that was started and ended without the remote's answer. The remote may have all of it
+/// and move `main` later, so that nothing is there yet proves nothing.
+fn no_answer(e: crate::Error) -> crate::Error {
+    let error = match Code::Cancelled.is(&e) {
+        true => Code::Cancelled.err("已取消；还不能确定有没有推上去，下次同步会核对"),
+        false => Code::GitFailed.err("推送没有得到回答；还不能确定有没有推上去，下次同步会核对"),
+    };
+    let mut details = e.details.unwrap_or_else(|| json!({}));
+    details["publication"] = json!("unknown");
+    error.details(details)
+}
+
+/// Whether the push may still arrive.
+pub(crate) fn unanswered(e: &crate::Error) -> bool {
+    e.details
+        .as_ref()
+        .is_some_and(|d| d["publication"] == "unknown")
+}
+
+/// What `git push --porcelain` says about the one update it was asked for. `None` for
+/// everything else, also another source, another target or more than one update: then only the
+/// remote itself can tell what happened.
+fn push_result(stdout: &str, refspec: &str) -> Option<PushResult> {
+    let mut updates = stdout
+        .lines()
+        .filter(|line| line.get(1..2) == Some("\t"))
+        .map(|line| line.splitn(3, '\t').collect::<Vec<_>>());
+    let (Some(update), None) = (updates.next(), updates.next()) else {
+        return None;
+    };
+    let [flag, spec, summary] = update[..] else {
+        return None;
+    };
+    if spec != refspec || stdout.lines().filter(|l| l.starts_with("To ")).count() != 1 {
+        return None;
+    }
+    match flag {
+        " " | "*" => Some(PushResult::Updated),
+        "=" => Some(PushResult::UpToDate),
+        // The remote took the commits and never said what became of the ref.
+        "!" if summary.starts_with("[remote failure]") => None,
+        "!" => Some(PushResult::Refused),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_remote;
+    use super::{check_remote, push_result, PushResult};
+
+    /// The lines Git 2.39 and 2.45 print.
+    #[test]
+    fn only_the_requested_update_counts_as_an_answer() {
+        let spec = "1a0b^{commit}:refs/heads/main";
+        let line = |flag: &str, spec: &str, summary: &str| {
+            format!("To file:///paper.git\n{flag}\t{spec}\t{summary}\nDone\n")
+        };
+        for (text, expected) in [
+            (line(" ", spec, "1fd0..1a0b"), Some(PushResult::Updated)),
+            (line("*", spec, "[new branch]"), Some(PushResult::Updated)),
+            (line("=", spec, "[up to date]"), Some(PushResult::UpToDate)),
+            (
+                line("!", spec, "[rejected] (stale info)"),
+                Some(PushResult::Refused),
+            ),
+            (
+                line("!", spec, "[remote rejected] (hook declined)"),
+                Some(PushResult::Refused),
+            ),
+            (
+                line(
+                    "!",
+                    spec,
+                    "[remote failure] (remote failed to report status)",
+                ),
+                None,
+            ),
+            // Never asked for, so never taken for success.
+            (line("+", spec, "1fd0...1a0b (forced update)"), None),
+            (
+                line(" ", "refs/heads/1a0b:refs/heads/main", "1fd0..2b3c"),
+                None,
+            ),
+            (
+                line(" ", "1a0b^{commit}:refs/heads/other", "1fd0..1a0b"),
+                None,
+            ),
+            (line(" ", spec, "a..b") + &line(" ", spec, "a..b"), None),
+            (
+                format!("To file:///other.git\n{}", line(" ", spec, "a..b")),
+                None,
+            ),
+            (String::new(), None),
+        ] {
+            assert_eq!(push_result(&text, spec), expected, "{text}");
+        }
+    }
 
     #[test]
     fn remotes_without_credentials_only() {

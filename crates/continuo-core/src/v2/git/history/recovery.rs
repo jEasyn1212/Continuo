@@ -54,7 +54,7 @@ impl Staging {
             return Ok(None);
         };
         let (_, base) = self.approved(lock, &url)?;
-        if self.advertised(&url)? != base {
+        if self.advertised(lock.round(), &url)? != base {
             return Err(
                 Code::PushRejected.err("verify remote history before rebuilding local commits")
             );
@@ -225,7 +225,7 @@ impl Staging {
             .remote_url()?
             .ok_or_else(|| Code::Blocked.err("missing join remote"))?;
         if self.approved(lock, &url)? != (plan.destination.clone(), Some(plan.remote.clone()))
-            || self.advertised(&url)?.as_deref() != Some(plan.remote())
+            || self.advertised(lock.round(), &url)?.as_deref() != Some(plan.remote())
         {
             return Err(Code::PlanChanged.err("join remote changed"));
         }

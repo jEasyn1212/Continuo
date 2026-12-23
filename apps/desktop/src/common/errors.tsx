@@ -80,6 +80,7 @@ export const ERRORS: Record<string, [title: string, next: string]> = {
     "电脑忙的时候会这样，重新预览一次就好。一直这样的话，在终端里运行它看看能不能打开。",
   ],
   busy: ["另一个 Continuo 操作正在进行", "等它结束后再试。"],
+  syncing: ["正在同步", "这一轮取回或推送结束后再试。"],
   not_found: ["没有找到要看的内容", "它可能已被删除或改名，刷新后再看。"],
   already_exists: [
     "已经存在，没有重复创建",
@@ -129,6 +130,30 @@ const OWNER: Record<string, [title: string, next: string]> = {
   ],
 };
 
+/** Why the private repository was not reached or not trusted. Nothing was sent there. */
+const REMOTE: Record<string, [title: string, next: string]> = {
+  remote_unreachable: [
+    "连不上 GitHub，或者 GitHub 暂时不受理请求",
+    "检查网络，过几分钟再试一次。",
+  ],
+  remote_unverified: [
+    "没能核实私有仓：看不懂 GitHub 的回答",
+    "过一会儿再试。一直这样的话，更新 GitHub 命令行工具 gh 后再试。",
+  ],
+  github_login: [
+    "没有登录 GitHub，或者登录已经失效",
+    "在终端运行 gh auth login 登录后再试。没有 gh 的要先安装。",
+  ],
+  repository_not_visible: [
+    "私有仓不存在，或者现在登录的 GitHub 账号看不到它",
+    "确认仓库没有被删除或改名，再确认 gh 登录的账号有权限。",
+  ],
+  git_settings: [
+    "这台机器的 Git 设置会把内容送到别的地址，已经停下",
+    "按排查信息里的设置名找到那一条，删掉后再试。",
+  ],
+};
+
 interface Version {
   agent: string;
   before: string;
@@ -170,7 +195,8 @@ export function describeError(error: unknown): ErrorText {
       title: `${versions.map(versionText).join("，")}，没有做任何改动`,
       next: "写入的方式可能跟着变。重新预览，核对后再继续。",
     };
-  const [title, next] = ERRORS[code] ?? ["这一步没有完成", RELOAD];
+  const [title, next] = REMOTE[String(details.reason)] ??
+    ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {
       title: method ? `「${OPERATIONS[method]}」尚未提供` : title,

@@ -449,12 +449,13 @@ pub(super) enum Typed {
 /// Ask for the value or passphrase the confirmed plan needs. The lock is held only to check
 /// first, before anybody types, that the plan still stands (for a recovery passphrase with a
 /// fetch, so that nobody writes down one that cannot be used), never while the person types.
-/// Nothing is written. `commit` checks everything again.
+/// That fetch excludes a sync round like the transaction does. Nothing is written. `commit`
+/// checks everything again.
 fn ask(ctx: &Ctx, prepared: &Prepared) -> Result<Box<dyn Any>> {
     let plan: &Plan = prepared.state.downcast_ref().ok_or_else(invalid)?;
     let input = input()?;
     let list = {
-        let lock = ctx.env.lock()?;
+        let lock = ctx.env.lock_for(ctx.op)?;
         let v = Vault::open(ctx.env)?;
         if !v.unchanged(plan, &prepared.binding)? {
             return Err(

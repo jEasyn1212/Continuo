@@ -7,7 +7,7 @@
 use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
-    import_ops, library_ops, native_ops, repo_ops,
+    import_ops, library_ops, native_ops, repo_ops, round_ops,
     state::{active, read_state, trusted_staging},
     sync_ops, takeover_ops, targets, vars_ops, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
@@ -28,6 +28,9 @@ use std::{any::Any, collections::BTreeMap, rc::Rc};
 pub enum Handler {
     /// Isolated fetch, local remote approval, then a separate checked-out tree approval.
     Join,
+    /// `sync.run`: takes and releases the locks itself, so the network never holds the
+    /// transaction lock. Never confirms.
+    Round(fn(&Ctx, &Value) -> Result<Value>),
     /// No persistent side effects at all (no files, locks, Git or network writes).
     Read(fn(&Ctx, &Value) -> Result<Value>),
     /// A read that needs the transaction lock (receipts, the effective ledger, an export of
@@ -109,10 +112,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: effective_ops::release_prepare,
             commit: effective_ops::release_commit,
         },
-        "sync.run" => Handler::Mutate {
-            prepare: repo_ops::sync_prepare,
-            commit: repo_ops::sync_commit,
-        },
+        "sync.run" => Handler::Round(round_ops::run),
         "sync.held" => Handler::LockedRead(effective_ops::held),
         "sync.decide" => Handler::Mutate {
             prepare: effective_ops::decide_prepare,

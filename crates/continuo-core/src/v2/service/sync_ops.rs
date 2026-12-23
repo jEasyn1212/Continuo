@@ -78,7 +78,7 @@ fn save_remote(ctx: &Ctx, repo_id: &str, url: &str) -> Result<()> {
 
 fn join_lock(ctx: &Ctx) -> Result<TxLock> {
     ctx.caller.cancel().check()?;
-    let lock = ctx.env.lock()?;
+    let lock = ctx.env.lock_with_round()?;
     recover(ctx.env, &lock)?;
     if RepoState::load(ctx.env)?.is_some() {
         return Err(Code::AlreadyExists.err("this device already has a library"));

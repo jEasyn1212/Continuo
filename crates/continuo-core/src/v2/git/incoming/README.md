@@ -14,6 +14,7 @@
 1. 从本机保存记录取得 `Drafts`，键为仓内路径，值为当前版本摘要，包含防抖期草稿和待审源改动。调用 `fetch_incoming`。空远端首次发布走已批准的推送路径，不对缺失的既有分支做初始化。
 2. 若 `overlapping_drafts()` 非空，先在原基线上保全和处理草稿，再重新取计划。若 `conflicts()` 非空，根据 `base()`、`local()`、`remote()` 和 `logical_entry` 列出三方内容及引用者。展示前脱敏。每个冲突选择一个 `Side`，按 `resolution_binding` 取得本机授权。决议以完整逻辑条目为单位。
 3. 锁内重新读取当前草稿版本，调用 `integrate`。无冲突传空选择和空凭证。成功仅推进隔离区的 `main`。用返回的提交和生效清单生成真实渲染计划。C4 决定哪些资源继续冻结以及何时切换工作树，原生写入走 A3。常规同步不调用 `finish_join`。
+   `sync.run` 走拆开的版本，联网时不持 `TxLock`：`observe`（取到 `refs/continuo/fetched`）→ 锁内 `receive`、`integrate_fetched`、`outgoing` → `send`（没有回应时 `arrived` 查结果）→ 锁内 `record_sent`。顺序和理由见 `service/round_ops.rs`。
 4. `push_exact` 的默认名单策略阻止名单变化及任何未发布敏感历史。C2 可通过 `push_checked` 提供同一份宿主回调。发生竞推先重新取远端，发布结果未知时由 C3 复检。
 
 ## C2 回调
