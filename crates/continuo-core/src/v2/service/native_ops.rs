@@ -29,15 +29,15 @@ use crate::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
             digest_json,
             error::Code,
-            node_sha256, Changeset, Confirmation, ConfirmationBinding, EffectKind, FileChange,
-            NodeState, Ownership, Receipt, Recovery, ResolvedSkill, ResolvedTarget, ScopedView,
-            SkillInstall,
+            node_sha256, Changeset, Confirmation, ConfirmationBinding, EffectKind, Effects,
+            FileChange, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
+            ResolvedTarget, ScopedView, SkillInstall,
         },
         diff::Differ,
         drift::Drift,
         effective::{self, exec, held, Ledger, RecordKind},
         effects as fx,
-        layout::single,
+        layout::single::{self, Expansion},
         secrets::{
             grants,
             sealed::{Confidential, Reach},
@@ -364,7 +364,7 @@ fn bind_skill_dirs(
 fn exclude_unmanaged(
     ctx: &Ctx,
     resolved: &targets::Resolved,
-    plan: &mut crate::v2::contract::Plan,
+    plan: &mut Plan,
     skills: &mut [ResolvedSkill],
 ) -> Result<()> {
     let own;
@@ -452,38 +452,44 @@ fn retired_steps(retired: &Retired) -> Vec<String> {
     edited.chain(kept).collect()
 }
 
-fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
+/// The native side of one render: the adapter's plan, what it changes over the current bytes,
+/// and who owns those bytes.
+struct Materialized {
+    plan: Plan,
+    changes: Changeset,
+    owned: Ownership,
+    /// Effects of what this moves, before the landing itself is judged.
+    effects: Effects,
+    /// Files whose permissions this tightens because they hold encrypted content.
+    tightened: Vec<String>,
+    /// What the target rendered before and no longer does.
+    retired: Retired,
+    /// Landings the layout no longer has whose place this target takes.
+    replaced: BTreeSet<String>,
+    confidential: Confidential,
+}
+
+/// Render `shown` (sources served, `${skill_dir:}` expanded) for `resolved` and hold it against
+/// this machine's files. `copies` are held copies it reads that are not written yet, and
+/// `expansion` the layout it belongs to (`None` for what is approved). Writes nothing.
+fn materialize(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    shown: &ResolvedTarget,
+    copies: &[FileChange],
+    ledger: &Ledger,
+    expansion: Option<&Expansion>,
+) -> Result<Materialized> {
     let env = ctx.env;
-    let source = reviewed_target(ctx, params)?;
-    let (mut resolved, head) = (source.resolved, source.head);
-    let ledger = effective_ops::ledger(env)?;
-    let held_back = source.live.is_some();
-    // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
-    // render from `main` would overwrite them.
-    if !held_back {
-        refuse_waiting(&ledger, &writer(ctx), &resolved.target.id)?;
-    }
-    let (shown, bound, copies) = match source.live {
-        Some((shown, bound)) => (shown, bound, Vec::new()),
-        None => {
-            let mut copies = serve_copies(ctx, &mut resolved.target, &head)?;
-            let (shown, bound, more) = bind_skill_dirs(ctx, &resolved.target, &head)?;
-            // The same version may be installed as a copy and run by a connection.
-            copies.extend(more);
-            let mut seen = BTreeSet::new();
-            copies.retain(|c| seen.insert(c.path.clone()));
-            (shown, bound, copies)
-        }
-    };
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
-    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &shown)?;
+    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, shown)?;
     let mut plan = rendered.plan;
     // Everything the target renders, also what this machine keeps out of its hands.
     let rendered_plan = plan.clone();
     let mut skills = shown.skills.clone();
-    exclude_unmanaged(ctx, &resolved, &mut plan, &mut skills)?;
-    let target = resolved.target.clone();
+    exclude_unmanaged(ctx, resolved, &mut plan, &mut skills)?;
+    let target = &resolved.target;
     if plan.blocked() {
         let items: Vec<_> = plan
             .degradations
@@ -503,15 +509,15 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         &mut plan,
         &skills,
         &scope.write,
-        Some(&held::sources(&skills, &copies)?),
+        Some(&held::sources(&skills, copies)?),
     )?;
     let view = HostView::open(&scope.write, &scope.fields)?;
     let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     let owned = writer(ctx).ownership()?;
     let Applying { users, replaced } = leaving::applying(
         ctx,
-        &ledger,
-        source.expansion.as_ref(),
+        ledger,
+        expansion,
         &owned,
         &target.id,
         &rendered_plan,
@@ -528,7 +534,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
-    crate::v2::secrets::grants::preserve(&ledger, &target.id, &plan, &mut changes, |_| false)?;
+    grants::preserve(ledger, &target.id, &plan, &mut changes, |_| false)?;
     // What this target rendered before and no longer does goes with the same confirmation,
     // unless another landing still uses it or the person edited it. So does what the landings
     // it replaces had, and what it had at another root.
@@ -569,6 +575,76 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let mut effects = transforms::moving_effects(&plan.effects, &changes, &owned);
     effects.extend(transforms::derive_effects(&changes, &owned));
     effects.extend(transforms::fragment_effects(&changes, &owned));
+    Ok(Materialized {
+        plan,
+        changes,
+        owned,
+        effects,
+        tightened,
+        retired,
+        replaced,
+        confidential,
+    })
+}
+
+/// Native files one landing would change if this machine rendered `shown` now, for the impact
+/// of a library edit. The same render, scope, hand-edit, removal and size checks as
+/// `local.plan`.
+pub(super) fn impact(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    shown: &ResolvedTarget,
+    copies: &[FileChange],
+    ledger: &Ledger,
+    expansion: Option<&Expansion>,
+) -> Result<Vec<FileSummary>> {
+    let m = materialize(ctx, resolved, shown, copies, ledger, expansion)?;
+    let mut files = Differ::new(ctx.env.home(), m.confidential).files(&m.changes, &m.owned);
+    files.retain(|f| f.change != Change::Unchanged);
+    Ok(files)
+}
+
+fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
+    let env = ctx.env;
+    let source = reviewed_target(ctx, params)?;
+    let (mut resolved, head) = (source.resolved, source.head);
+    let ledger = effective_ops::ledger(env)?;
+    let held_back = source.live.is_some();
+    // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
+    // render from `main` would overwrite them.
+    if !held_back {
+        refuse_waiting(&ledger, &writer(ctx), &resolved.target.id)?;
+    }
+    let (shown, bound, copies) = match source.live {
+        Some((shown, bound)) => (shown, bound, Vec::new()),
+        None => {
+            let mut copies = serve_copies(ctx, &mut resolved.target, &head)?;
+            let (shown, bound, more) = bind_skill_dirs(ctx, &resolved.target, &head)?;
+            // The same version may be installed as a copy and run by a connection.
+            copies.extend(more);
+            let mut seen = BTreeSet::new();
+            copies.retain(|c| seen.insert(c.path.clone()));
+            (shown, bound, copies)
+        }
+    };
+    let Materialized {
+        plan,
+        changes,
+        owned,
+        mut effects,
+        tightened,
+        retired,
+        replaced,
+        confidential,
+    } = materialize(
+        ctx,
+        &resolved,
+        &shown,
+        &copies,
+        &ledger,
+        source.expansion.as_ref(),
+    )?;
+    let target = resolved.target.clone();
     if !approved_landing(&ledger, &resolved)? {
         effects.push(
             EffectKind::LayoutChange,

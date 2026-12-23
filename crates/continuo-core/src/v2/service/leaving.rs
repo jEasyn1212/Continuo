@@ -1,12 +1,8 @@
 //! What leaves this machine with a landing or with an entry, judged by files, links and keys,
-//! never by target IDs (docs/m1-interfaces.md §12.17). `local.apply` removes it with the
+//! never by target IDs (docs/m1-interfaces.md §12.20). `local.apply` removes it with the
 //! target it writes, `layout.preview_switch` lists it before anything is decided, and both ask
 //! the same rule as a round and `sync.decide` do (`planner::retire`).
-use super::{
-    effective_ops,
-    targets::{self, Approved},
-    Ctx,
-};
+use super::{effective_ops, targets, Ctx};
 use crate::{
     v2::{
         adapter::{
@@ -18,6 +14,7 @@ use crate::{
         },
         effective::Ledger,
         layout::single::{self, Expansion, Fate, Retire, Selection},
+        library::Reviewed,
         writer::Writer,
     },
     Result,
@@ -102,20 +99,26 @@ pub(super) fn applying(
     Ok(Applying { users, replaced })
 }
 
-/// What accepting the switch to layout `to` does to the files of the landings that leave
-/// (`leaving`, by ID) or move to another root: the same judgement as `sync.decide` makes.
+/// What becomes of the files of landings that leave, and the changes that carry it out.
+pub(super) struct Fates {
+    pub retire: Vec<Retire>,
+    pub changes: Changeset,
+}
+
+/// What accepting the layout of `selection` in `library` does to the files of the landings that
+/// leave (`leaving`, by ID) or move to another root: the same judgement as `sync.decide` makes.
+/// `library` has its encrypted entries opened.
 pub(super) fn fates(
     ctx: &Ctx,
-    approved_library: &Approved,
+    library: &Reviewed<'_>,
     selection: &Selection,
     owned: &Ownership,
     leaving: &BTreeSet<String>,
-) -> Result<Vec<Retire>> {
+) -> Result<Fates> {
     let env = ctx.env;
     let ledger = effective_ops::ledger(env)?;
-    let library = approved_library.opened(env)?;
-    let expansion = single::expand(&library, env.home(), selection, &targets::rules())?;
-    let (ready, absent) = targets::resolve_all(env, &library, &expansion);
+    let expansion = single::expand(library, env.home(), selection, &targets::rules())?;
+    let (ready, absent) = targets::resolve_all(env, library, &expansion);
     let host = AdapterHost::new(env.home());
     let mut users = Users::new(&Writer::new(env.paths()).receipts()?);
     let (mut write, mut fields) = (Vec::new(), Vec::new());
@@ -213,5 +216,8 @@ pub(super) fn fates(
             out.push(single::retiring(path, f, fate, going, remaining));
         }
     }
-    Ok(out)
+    Ok(Fates {
+        retire: out,
+        changes,
+    })
 }

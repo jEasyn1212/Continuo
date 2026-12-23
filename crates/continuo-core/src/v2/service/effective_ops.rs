@@ -8,6 +8,8 @@
 //! service pipeline: the engine's `ConfirmationBinding` is what the caller confirms, and the
 //! engine checks the proof again under the lock before anything moves.
 use super::{
+    file_view::FileView,
+    history_view::{version, History},
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -16,11 +18,16 @@ use crate::{
     v2::{
         adapter::host::AdapterHost,
         contract::{
-            digest_json, error::Code, Changeset, Confirmation, ConfirmationBinding, Effects,
-            Instance, ResolvedTarget, TxLock,
+            digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
+            Effects, Instance, ResolvedTarget, TxLock,
         },
-        effective::{exec, Ledger, Record},
+        effective::{
+            exec,
+            status::{SourceStop, Status},
+            Ledger, Record,
+        },
         effects::{AutoApply, EntryKey, Slot},
+        git::publish::Staging,
         layout::single::Selection,
         sync::{self, Absent, Engine, Hooks},
         writer::{SwitchReceipt, Writer},
@@ -28,7 +35,10 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// What C4 asks of the integrator, answered from this machine's approved state.
 struct ServiceHooks<'a> {
@@ -213,7 +223,10 @@ fn entry_key(item: &str) -> Result<EntryKey> {
     Ok(EntryKey::new(target, slot, id))
 }
 
-fn record_view(r: &Record) -> Value {
+/// Records that carry `changes`; older ones have `null`.
+const RECORDS_WITH_CHANGES: usize = 20;
+
+fn record_view(r: &Record, changes: Option<Vec<FileView>>) -> Value {
     json!({
         "id": r.id,
         "kind": r.kind,
@@ -221,42 +234,105 @@ fn record_view(r: &Record) -> Value {
         "commit": r.commit,
         "entries": r.changes.iter().map(|c| c.key.to_string()).collect::<Vec<_>>(),
         "files": r.files,
+        "changes": changes,
         "undo": r.undo,
     })
 }
 
+/// `None` when a version is no longer in the history of this machine.
+fn known<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if Code::NotFound.is(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// `sync.held`: frozen entries (approved version → latest candidate), pins left by undo,
-/// recent apply records (newest first) and the sync status this machine keeps.
+/// recent apply records (newest first), source conflicts and the sync status this machine
+/// keeps. The only listing that carries library text, which is why it needs admin.
 pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
+            let ledger = ledger(ctx.env)?;
             let mut records = e.records()?;
             records.reverse();
             let status = e.status()?;
-            // `item` is what `sync.decide` takes.
+            let mut history = History::new(e.staging, ctx.env.home())?;
+
+            // Files that differ, frozen entries first, then the newest records. Their text is
+            // read in one go afterwards.
+            let mut files = Vec::new();
+            for h in &ledger.held {
+                let moved = history.held(&ledger, h);
+                files.push(known(moved.and_then(|m| history.differs(&m)))?);
+            }
+            for r in records.iter().take(RECORDS_WITH_CHANGES) {
+                // Several targets move the same file: named once.
+                let mut all = history.of_record(r)?.map(|moves| (moves, BTreeSet::new()));
+                if let Some((moves, files)) = &mut all {
+                    for m in moves {
+                        files.extend(known(history.differs(m))?.unwrap_or_default());
+                    }
+                }
+                files.push(all.map(|(_, files)| files.into_iter().collect()));
+            }
+            let shown: Vec<bool> = files.iter().map(Option::is_some).collect();
+            let mut views = history
+                .views(files.into_iter().flatten().collect())?
+                .into_iter();
+            let mut changes = shown
+                .into_iter()
+                .map(|shown| shown.then(|| views.next()).flatten());
+
+            // `item` is what `sync.decide` takes, with `version` for what the person saw.
             let held = e
                 .held()?
                 .into_iter()
                 .map(|h| {
                     let mut v = serde_json::to_value(&h)?;
                     v["item"] = json!(h.key.to_string());
+                    v["version"] = json!(version(&ledger, &h.key)?);
+                    v["changes"] = json!(changes.next().flatten());
                     Ok(v)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let records: Vec<Value> = records
+                .iter()
+                .map(|r| record_view(r, changes.next().flatten()))
+                .collect();
+            let conflicts = match current_stop(e.staging, &status)? {
+                Some(stop) => history.conflicts(stop)?,
+                None => Vec::new(),
+            };
             Ok(json!({
                 "held": held,
+                "conflicts": conflicts,
                 "pins": e.pins()?.iter().map(|p| json!({
                     "item": p.key.to_string(),
                     "undone": p.undone,
                     "record": p.record,
                     "at": p.at,
                 })).collect::<Vec<_>>(),
-                "records": records.iter().map(record_view).collect::<Vec<_>>(),
+                "records": records,
                 "summary": status.summary,
                 "notices": status.notices,
             }))
         })
     })
+}
+
+/// The source conflict sync stopped at, while both tips are still the ones it was found on.
+pub(super) fn current_stop<'a>(
+    staging: &Staging,
+    status: &'a Status,
+) -> Result<Option<&'a SourceStop>> {
+    let Some(stop) = &status.source else {
+        return Ok(None);
+    };
+    let current = staging.head()?.as_ref() == Some(&stop.local)
+        && staging.anchor()?.as_ref() == Some(&stop.remote);
+    Ok(current.then_some(stop))
 }
 
 enum Decision {
@@ -290,11 +366,24 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let key = entry_key(item)?;
     let decision = text(params, "decision").unwrap_or_default();
     let out = locked(ctx, |lock| {
+        let ledger = ledger(ctx.env)?;
+        // What the person looked at, before anyone is asked: the candidate may have been
+        // replaced since, and the question would then be about something they never saw.
+        if let Some(seen) = text(params, "version") {
+            if ledger.held(&key).is_none() || version(&ledger, &key)? != seen {
+                return Err(Code::PlanChanged
+                    .err("this frozen change is not the one that was listed; list it again"));
+            }
+        }
         with_engine(ctx.env, lock, |e| match decision {
-            "accept" => Ok(prepared(
-                e.prepare_decide(std::slice::from_ref(&key))?,
-                Decision::Accept,
-            )),
+            "accept" => {
+                let mut out = prepared(
+                    e.prepare_decide(std::slice::from_ref(&key))?,
+                    Decision::Accept,
+                );
+                out.summary.extend(accepted_files(ctx, e, &ledger, &key)?);
+                Ok(out)
+            }
             "revoke" | "defer" => {
                 let held = e
                     .held()?
@@ -330,6 +419,26 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     })?;
     check_plan(params, &out.binding)?;
     Ok(out)
+}
+
+/// Files an acceptance brings in or takes away, for the person who confirms it.
+fn accepted_files(
+    ctx: &Ctx,
+    e: &Engine<'_>,
+    ledger: &Ledger,
+    key: &EntryKey,
+) -> Result<BTreeSet<String>> {
+    let mut history = History::new(e.staging, ctx.env.home())?;
+    let mut lines = BTreeSet::new();
+    for k in ledger.accepted_with(key) {
+        let Some(held) = ledger.held(&k) else {
+            continue;
+        };
+        let moved = history.held(ledger, held);
+        let files = known(moved.and_then(|m| history.differs(&m)))?.unwrap_or_default();
+        lines.extend(files.iter().map(|f| redact(&f.line())));
+    }
+    Ok(lines)
 }
 
 pub(super) fn decide_commit(

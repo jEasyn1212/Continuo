@@ -14,6 +14,7 @@ import path from "node:path";
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -24,6 +25,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { startWebServer } from "../web/server.mjs";
 import { App } from "./App";
 
+// Every answer comes from a real CLI process: the default second is too short on a busy machine.
+configure({ asyncUtilTimeout: 10_000 });
 const binary = path.resolve(
   import.meta.dirname,
   "../../../target/debug/continuo",
@@ -103,7 +106,7 @@ async function open(permissions: object = {}) {
   render(<App />);
 }
 const heading = (name: string) =>
-  screen.findByRole("heading", { level: 1, name }, { timeout: 10_000 });
+  screen.findByRole("heading", { level: 1, name });
 const click = (name: string, within_ = screen as ReturnType<typeof within>) =>
   act(async () => fireEvent.click(within_.getByRole("button", { name })));
 

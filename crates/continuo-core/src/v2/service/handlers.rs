@@ -5,8 +5,11 @@
 //! `local.reclaim`, and C2's secret and device operations. C3's `secret.grant` stays unregistered
 //! until C4 freezes executable changes in the active tree (docs/m1-interfaces.md §6, N1).
 use super::{
-    batch_ops, drift_ops, effective_ops, import_ops, library_ops, native_ops, repo_ops,
-    state::read_state, sync_ops, takeover_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
+    adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
+    history_view::connection,
+    import_ops, library_ops, native_ops, repo_ops,
+    state::{active, read_state, trusted_staging},
+    sync_ops, takeover_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -15,11 +18,12 @@ use crate::{
             api::{Describe, OperationView, Version, API_VERSION},
             Confirmation,
         },
+        effects::{self as fx, Slot},
         secrets::{grants, publish},
     },
     Result,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, rc::Rc};
 
 pub enum Handler {
@@ -107,6 +111,22 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: effective_ops::undo_prepare,
             commit: effective_ops::undo_commit,
         },
+        "library.list" => Handler::Read(entry_ops::list),
+        "library.read" => Handler::Read(entry_ops::read),
+        "library.preview" => Handler::Read(entry_ops::preview),
+        "library.write" => Handler::Mutate {
+            prepare: entry_ops::write_prepare,
+            commit: entry_ops::commit,
+        },
+        "library.delete" => Handler::Mutate {
+            prepare: entry_ops::delete_prepare,
+            commit: entry_ops::commit,
+        },
+        "library.rename_id" => Handler::Mutate {
+            prepare: entry_ops::rename_prepare,
+            commit: entry_ops::commit,
+        },
+        "adapter.list" => Handler::Read(adapter_ops::list),
         "compose.preview" => Handler::Read(library_ops::compose_preview),
         "layout.list" => Handler::Read(library_ops::layout_list),
         "layout.preview_switch" => Handler::Read(library_ops::preview_switch),
@@ -133,6 +153,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         // N1 is closed by C4: a connection that loads library code indirectly is frozen
         // whenever that code changes, until this machine confirms (docs/m1-interfaces.md §6).
         "secret.grant" => grants::handler(),
+        "secret.list" => Handler::Read(secret_list),
         other => return publish::handler(other),
     })
 }
@@ -141,7 +162,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
 /// adapters and the version probed for every target of the approved layout on this machine.
 /// Operations that read grants get it: `secret.grant`, `local.rollback` and the reads that show
 /// what it would do (`grants::rollback_plan`) and every C4 round (`sync.run`, `sync.decide`, `sync.undo_apply`
-/// ask `grants::inspect` before a connection with a credential moves). The host never comes
+/// and the library edits ask `grants::inspect` before a connection with a credential moves). The host never comes
 /// from request parameters or the synced repository.
 ///
 /// Programs and native variable names come from `<config>/programs.toml`, a machine-local file
@@ -163,6 +184,9 @@ pub(super) fn with_grant_host<T>(
             | "sync.resolve"
             | "sync.decide"
             | "sync.undo_apply"
+            | "library.write"
+            | "library.delete"
+            | "library.rename_id"
     ) {
         return Ok(call());
     }
@@ -229,6 +253,61 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables)> {
         }
     }
     Ok((programs, variables))
+}
+
+/// `secret.list` with `uses`: which connection of which target takes which secret, from what is
+/// live or frozen on this machine. IDs only.
+fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let mut out = publish::list(ctx, params)?;
+    let ledger = effective_ops::ledger(ctx.env)?;
+    let mut uses = BTreeMap::new();
+    for (target, landing) in &ledger.landings {
+        for m in &landing.target.mcp {
+            for id in fx::secret_ids(&m.fields) {
+                uses.insert((target.clone(), m.id.clone(), id), None);
+            }
+        }
+    }
+    if !uses.is_empty() {
+        let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env))
+            .and_then(|released| released)
+            .unwrap_or(None);
+        for (key, status) in &mut uses {
+            *status = match &released {
+                Some(released) => released.get(key).copied(),
+                None => Some(false),
+            };
+        }
+    }
+    // A frozen connection cannot take a secret before it is accepted.
+    if let Some(commit) = &ledger.applied {
+        let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
+        for h in ledger.held.iter().filter(|h| h.key.slot == Slot::Mcp) {
+            if h.candidate.is_none() {
+                continue;
+            }
+            for id in fx::secret_ids(&connection(&staging, commit, &h.key.id)?) {
+                uses.entry((h.key.target.clone(), h.key.id.clone(), id))
+                    .or_insert(Some(false));
+            }
+        }
+    }
+    out["uses"] = uses
+        .into_iter()
+        .map(|((target, entry, id), status)| {
+            json!({
+                "id": id,
+                "target": target,
+                "entry": entry,
+                "status": match status {
+                    Some(true) => "granted",
+                    Some(false) => "pending",
+                    None => "unknown",
+                },
+            })
+        })
+        .collect();
+    Ok(out)
 }
 
 fn probed_versions(env: &ServiceEnv) -> Result<BTreeMap<String, String>> {

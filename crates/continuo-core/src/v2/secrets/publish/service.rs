@@ -91,7 +91,78 @@ fn setup_commit(
     Ok(json!({"backend":backend.reference(), "fingerprint":review::fingerprint(&public)}))
 }
 
-fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
+/// Requests waiting for this library's approval, with codes and fingerprints computed from the
+/// key in each request. One that is malformed has neither, and cannot be approved.
+fn requests(v: &Vault<'_>, head: &str) -> Result<Vec<Value>> {
+    let mut out = vec![];
+    for path in v.s.files(head)?.keys() {
+        let Some(id) = path
+            .strip_prefix("secrets/pending/")
+            .and_then(|p| p.strip_suffix(".toml"))
+        else {
+            continue;
+        };
+        let request = checked(id)
+            .and_then(|_| v.bytes(head, path))
+            .and_then(|b| parse::<Pending>(&b))
+            .and_then(|p| Ok((p.code(&v.repo.repo_id)?, review::fingerprint(&p.public_key))))
+            .ok();
+        out.push(json!({
+            "device": id,
+            "pairing_code": request.as_ref().map(|r| &r.0),
+            "fingerprint": request.as_ref().map(|r| &r.1),
+        }));
+    }
+    Ok(out)
+}
+
+/// This device as the newest verified recipient list has it. Reads this machine's records
+/// only, never the private key: a keychain would ask.
+fn this_device(
+    v: &Vault<'_>,
+    head: &str,
+    current: Option<&List>,
+    review: Option<&List>,
+) -> Result<Value> {
+    let anchor = v.s.anchor()?;
+    let (newest, other);
+    let list = match (&v.state.hold, &anchor) {
+        (Some(hold), _) => {
+            newest = hold.as_str();
+            review
+        }
+        (None, Some(anchor)) if anchor != head => {
+            newest = anchor.as_str();
+            other = v.list(newest)?;
+            other.as_ref()
+        }
+        _ => {
+            newest = head;
+            current
+        }
+    };
+    let member = match (&v.state.approved, list) {
+        (Some(own), Some(list)) => list.member(&v.repo.device, &own.public),
+        _ => false,
+    };
+    // Without one of these records this device never made or used a key.
+    let state = &v.state;
+    let keyed = state.backend.is_some() || state.approved.is_some() || state.request.is_some();
+    let mut out = json!({
+        "id": v.repo.device,
+        "member": member,
+        "key": keyed.then_some(v.backend),
+    });
+    if let Some(request) = v.state.request.as_ref().filter(|_| !member) {
+        let path = format!("secrets/pending/{}.toml", v.repo.device);
+        if v.s.show(newest, &path)?.is_some() {
+            out["pairing_code"] = json!(request.code(&v.repo.repo_id)?);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
     let v = Vault::open(ctx.env)?;
     let head = v.head()?;
     let paused = v.state.hold.is_some() || v.state.pending.is_some();
@@ -103,7 +174,15 @@ fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
             .map(|oid| v.list(oid))
             .transpose()?
             .flatten();
-        return Ok(json!({"recipients":v.list(&head)?,"review":review,"paused":paused}));
+        let recipients = v.list(&head)?;
+        let this_device = this_device(&v, &head, recipients.as_ref(), review.as_ref())?;
+        return Ok(json!({
+            "recipients": recipients,
+            "review": review,
+            "paused": paused,
+            "pending": requests(&v, &head)?,
+            "this_device": this_device,
+        }));
     }
     let manifest = v.manifest(&head)?;
     let ids: Vec<_> = manifest

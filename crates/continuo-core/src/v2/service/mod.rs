@@ -13,10 +13,14 @@
 //!    otherwise), and only then calls `commit` with the lock and the confirmation proof.
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
+mod adapter_ops;
 mod batch_ops;
 mod drift_ops;
 mod effective_ops;
+mod entry_ops;
+mod file_view;
 mod handlers;
+mod history_view;
 mod import_ops;
 mod leaving;
 mod library_ops;

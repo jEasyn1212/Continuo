@@ -35,7 +35,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -409,6 +409,21 @@ impl Ledger {
 
     pub fn held(&self, key: &EntryKey) -> Option<&Held> {
         self.held.iter().find(|h| &h.key == key)
+    }
+
+    /// Everything accepting `key` accepts: a layout change goes for the whole landing at once.
+    pub fn accepted_with(&self, key: &EntryKey) -> BTreeSet<EntryKey> {
+        let layout = |h: &Held| h.reasons.contains(&Reason::Layout);
+        let mut keys = BTreeSet::from([key.clone()]);
+        if self.held(key).is_some_and(layout) {
+            keys.extend(
+                self.held
+                    .iter()
+                    .filter(|h| h.key.target == key.target && layout(h))
+                    .map(|h| h.key.clone()),
+            );
+        }
+        keys
     }
 
     pub fn pin(&self, key: &EntryKey) -> Option<&Pin> {

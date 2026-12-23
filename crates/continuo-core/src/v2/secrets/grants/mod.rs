@@ -137,6 +137,30 @@ pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Resul
     Ok(status)
 }
 
+/// (target, connection, secret ID) of every live use, and whether it is released on this
+/// machine. Unlike `inspect` it never writes. A use that is missing cannot be told right now:
+/// its connection has a change that waits for a decision, or the live library is not the
+/// published one. `None`: nothing is released, this device is not set up for it.
+pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, String), bool>>> {
+    let batch = match Batch::read(env) {
+        Ok(batch) => batch,
+        Err(e) if Code::PlanChanged.is(&e) => return Ok(Some(BTreeMap::new())),
+        // `inspect` drops every grant in this state.
+        Err(_) => return Ok(None),
+    };
+    let ledger = Ledger::load(env)?;
+    let mut out = BTreeMap::new();
+    for route in batch.routes.iter().filter(|r| r.active) {
+        for (n, slot) in route.slots.iter().enumerate() {
+            let key = (route.target.clone(), route.server.clone(), slot.id.clone());
+            // One secret may fill several places of a connection: all of them count.
+            let all = out.entry(key).or_insert(true);
+            *all &= ledger.approved(route, n)?;
+        }
+    }
+    Ok(Some(out))
+}
+
 pub fn handler() -> Handler {
     Handler::Mutate { prepare, commit }
 }

@@ -251,7 +251,12 @@ impl Confidential {
 
     /// Whether `kind`/`id` is, or ever was, an encrypted entry.
     pub fn holds(&self, kind: EntryKind, id: &str) -> bool {
-        self.unknown || self.entries.contains(&format!("{}/{id}", kind.dir()))
+        self.covers(&format!("{}/{id}", kind.dir()))
+    }
+
+    /// [`Self::holds`] for an entry by its logical name (`notes/<id>`, `skills/<id>`).
+    pub fn covers(&self, entry: &str) -> bool {
+        self.unknown || self.entries.contains(entry)
     }
 
     fn hides(&self, source: &FragmentSource) -> bool {

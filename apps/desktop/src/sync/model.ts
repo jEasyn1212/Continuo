@@ -1,0 +1,300 @@
+import {
+  call,
+  ServiceError,
+  type ConfirmationRequest,
+  type SyncStatus,
+} from "../common";
+
+/*
+ * What the service answers on this page. Fields marked `?` came later than the rest: without
+ * them the page says 「这一版还看不到」 and never guesses.
+ */
+
+export type Slot = "always" | "on_demand" | "skill" | "mcp";
+export interface FileChange {
+  path: string;
+  change: "create" | "modify" | "remove";
+  diff?: string;
+  unavailable?: Unavailable;
+}
+export type Unavailable = "encrypted" | "binary" | "too_large";
+export interface Held {
+  /** `target:slot:id`, what `sync.decide` takes. */
+  item: string;
+  key: { target: string; slot: Slot; id: string };
+  class: "auto" | "confirm" | "ask" | "pause";
+  reasons: { reason: string; kind?: string }[];
+  base: string | null;
+  /** `null`: the entry would be removed here. */
+  candidate: string | null;
+  commits: string[];
+  since: number;
+  effects: ConfirmationRequest["effects"];
+  changes?: FileChange[];
+  /** Digest of exactly what is shown; the decision is refused when it moved. */
+  version?: string;
+}
+export interface ApplyRecord {
+  id: string;
+  kind: "auto" | "confirmed" | "undo";
+  at: number;
+  commit: string | null;
+  entries: string[];
+  /** For an undo the record it undid, otherwise the undo that undid this one. */
+  undo?: string | null;
+  changes?: FileChange[];
+}
+export interface Pin {
+  item: string;
+  /** Empty when it was left by 「不要这个候选」 instead of an undo. */
+  record: string;
+  at: number;
+}
+export interface Side {
+  deleted: boolean;
+  files: { path: string; text?: string; unavailable?: Unavailable }[];
+}
+export interface Conflict {
+  entry: string;
+  local: Side;
+  remote: Side;
+}
+export interface HeldList {
+  held: Held[];
+  pins: Pin[];
+  records: ApplyRecord[];
+  conflicts?: Conflict[];
+}
+export type RepairAction =
+  "review_main" | "resume_import" | "abandon" | "normalize_paths";
+export type Status = SyncStatus & {
+  path_backups?: { commit: string; name: string; remove: string }[];
+  source?: { stamp?: unknown; drafts?: string[] } | null;
+  remote_configured?: boolean;
+  repair?: { action: RepairAction } | null;
+  disclosure?: string[] | null;
+  external_paths?: string[];
+};
+export interface RunReport {
+  /** `null`: no remote is configured. */
+  remote: string | null;
+  pushed: boolean;
+  takeover?: { alerts?: unknown[]; error?: unknown };
+  apply: {
+    applied?: unknown[];
+    held?: unknown[];
+    disclosure?: string[] | null;
+    error?: { code: string; message: string; details?: object };
+  };
+}
+export interface Finding {
+  path: string;
+  rule: string;
+  /** Already in history that was not pushed. */
+  commit?: string;
+}
+export interface DeviceList {
+  recipients: Recipients | null;
+  /** The list that arrived and was not confirmed on this machine yet. */
+  review: Recipients | null;
+  paused: boolean;
+  pending?: { device: string; pairing_code: string; fingerprint?: string }[];
+  this_device?: {
+    id: string;
+    member: boolean;
+    key: "file" | "keychain" | null;
+    pairing_code?: string;
+  };
+}
+export interface Recipients {
+  generation: number;
+  recovery: string | null;
+  devices: {
+    id: string;
+    public_key: string;
+    joined_at?: string | number;
+    approved_by?: string;
+  }[];
+}
+export interface SecretList {
+  published: string[];
+  local_only: string[];
+  drafts: string[];
+  paused: boolean;
+  uses?: {
+    id: string;
+    target: string;
+    entry?: string;
+    status: "granted" | "pending";
+  }[];
+}
+
+const SLOTS: Record<string, string> = {
+  always: "常驻内容",
+  on_demand: "按需内容",
+  skill: "技能",
+  mcp: "MCP",
+};
+/** `target:slot:id` or `slot:id` as people read it. */
+export function itemName(item: string): {
+  name: string;
+  slot: string;
+  target?: string;
+} {
+  const parts = item.split(":");
+  const at = SLOTS[parts[0]] && parts.length < 3 ? 0 : 1;
+  return {
+    target: at ? parts[0] : undefined,
+    slot: SLOTS[parts[at]] ?? "",
+    name: visible(parts.slice(at + 1).join(":") || item),
+  };
+}
+
+const LAYERS: Record<string, string> = {
+  notes: "文字",
+  skills: "技能",
+  "skills.d": "技能设置",
+  mcp: "MCP",
+  sets: "组合",
+  layouts: "布局",
+  secrets: "密钥",
+  vendor: "第三方技能",
+};
+/** `notes/x` as people read it. */
+export function entryName(entry: string): { name: string; layer: string } {
+  const [layer, ...rest] = entry.split("/");
+  return rest.length && LAYERS[layer]
+    ? { name: visible(rest.join("/")), layer: LAYERS[layer] }
+    : { name: visible(entry), layer: "" };
+}
+
+export const CHANGES = { create: "新增", modify: "修改", remove: "删除" };
+export const UNAVAILABLE: Record<Unavailable, string> = {
+  encrypted: "这个文件是加密的，这里不显示内容。",
+  binary: "这不是文本文件，这里不显示内容。",
+  too_large: "文件太大，没有显示全。请到知识库文件夹里看完整内容再决定。",
+};
+
+/** Same list as `contract/display.rs`: what a screen hides or lets reorder the text. */
+const HIDDEN =
+  /[\p{Cc}\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu;
+/** Spells out characters nobody can see, so that two texts that look alike are alike. */
+export const visible = (text: string) =>
+  text.replace(HIDDEN, (c) =>
+    c === "\n" || c === "\t"
+      ? c
+      : `\\u{${c.codePointAt(0)!.toString(16).padStart(4, "0")}}`,
+  );
+
+export const time = (seconds: number | null | undefined) =>
+  seconds
+    ? new Date(seconds * 1000).toLocaleString("zh-CN", {
+        dateStyle: "medium",
+        timeStyle: "short",
+      })
+    : "还没有过";
+export function duration(seconds: number): string {
+  const days = Math.floor(seconds / 86_400);
+  if (days) return `${days} 天`;
+  const hours = Math.floor(seconds / 3600);
+  return hours
+    ? `${hours} 小时`
+    : `${Math.max(1, Math.floor(seconds / 60))} 分钟`;
+}
+
+/** Why an entry waits, in the words of the person who has to decide. */
+export function reasonText({ reason, kind }: Held["reasons"][number]): string {
+  if (reason === "effect")
+    return (
+      EFFECT_REASONS[kind ?? ""] ??
+      "改动的影响判断不出来，所以先停在原来的版本。"
+    );
+  return REASONS[reason] ?? "这项改动需要你先看一遍。";
+}
+const EFFECT_REASONS: Record<string, string> = {
+  dynamic_command: "改动里有 agent 读取时会自动运行的命令。",
+  external_reference: "改动会引用库以外的文件。",
+  tool_permission: "改动会影响 agent 能用哪些工具。",
+  executable_bit: "有文件变成了可以直接运行的程序。",
+  executable_content: "改动里有脚本或程序。",
+  mcp_connection: "MCP 的连接方式变了，它会运行程序或连到别处。",
+  secret_destination: "密钥会被交给新的去处。",
+  deletion: "这一项会从本机删除。",
+  layout_change: "布局变了。",
+  visibility_expansion: "能看到这份内容的 agent 变多了。",
+};
+const REASONS: Record<string, string> = {
+  off: "你设置了不自动应用这类改动。",
+  pinned: "你在本机撤回过它，之后的改动都先问你。",
+  hand_edit: "本机的原生文件被手工改过，自动写入会盖掉那份改动。",
+  double_edit: "两台电脑都改过这一项。",
+  layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",
+  not_granted: "它要用的密钥还没有在这台电脑上放行。",
+  unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
+  shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
+  summary: "它是离线期间积下的改动，要先看过汇总。",
+};
+
+const RULES: Record<string, [what: string, fix: string]> = {
+  secret_value: [
+    "里面像是有密钥或口令",
+    "把它从文件里拿掉，改到「设备与密钥」里填写。已经泄露过的要去对方网站换一个。",
+  ],
+  absolute_path: [
+    "写了这台电脑上的完整路径",
+    "改成以 ~/ 开头的写法，换台电脑也能用。",
+  ],
+  symlink: ["是一个指向别处的链接", "换成真正的文件。"],
+  submodule: ["是嵌套的 Git 仓库", "移走它，只留需要的文件。"],
+  unreviewed_binary: [
+    "是没有审过的程序或二进制文件",
+    "移走它，或者重新导入并审一遍。",
+  ],
+  unexpected_executable: ["被标成了可以直接运行", "去掉可执行标记。"],
+  unknown_path: ["不是知识库认识的位置", "移到正确的文件夹，或者移出知识库。"],
+  git_metadata: ["是 Git 自己的文件", "移出知识库。"],
+  gitattributes: ["会改变 Git 处理文件的方式", "移走这个文件。"],
+  too_large: ["太大了", "拆小，或者移出知识库。"],
+  invalid_ciphertext: [
+    "应该是加密内容，但读出来不是",
+    "到「设备与密钥」里重新填写。",
+  ],
+  invalid_format_v1: ["格式不对", "按格式改正后再检查。"],
+  repo_mismatch: ["属于另一个知识库", "确认仓库没有被换掉。"],
+};
+export const ruleText = (rule: string) =>
+  RULES[rule] ?? ["没有通过检查", "打开这个文件看一下，处理后再检查。"];
+
+/** Findings of `scan_rejected`. */
+export function findingsOf(error: unknown): Finding[] {
+  const found = error instanceof ServiceError && error.details.findings;
+  return Array.isArray(found) ? (found as Finding[]) : [];
+}
+
+const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
+/** Nobody can tell whether the change happened: say so, read again, never repeat it. */
+export function outcomeUnknown(error: unknown): boolean {
+  return (
+    error instanceof ServiceError &&
+    (NO_ANSWER.includes(error.code) ||
+      error.details.publication === "unknown" ||
+      error.details.published === true)
+  );
+}
+
+/** Reads that need the machine's lock answer `busy` while another one runs: wait a little. */
+export async function patient<T>(read: () => Promise<T>): Promise<T> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (
+        !(error instanceof ServiceError && error.code === "busy") ||
+        tries > 7
+      )
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, 150 + tries * 100));
+    }
+  }
+}
+export const readHeld = () => patient(() => call<HeldList>("sync.held"));

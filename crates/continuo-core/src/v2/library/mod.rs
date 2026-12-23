@@ -292,6 +292,26 @@ pub fn materialize(root: &Path, changes: &RepoChangeset) -> Result<()> {
     Ok(())
 }
 
+/// How an entry is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    Plain,
+    /// Whole-file ciphertext (`.md.age`, `.tar.age`).
+    Encrypted,
+    /// A locked snapshot under `vendor/<id>/`.
+    ThirdParty,
+}
+
+/// One file `Reviewed::write` puts into an entry.
+#[derive(Debug, Clone, Copy)]
+pub struct Edit<'a> {
+    pub content: &'a str,
+    /// Package-relative file of a skill; `SKILL.md` when absent. Other kinds are one file.
+    pub path: Option<&'a str>,
+    /// Execute bit of a skill file; an existing file keeps its own when absent.
+    pub executable: Option<bool>,
+}
+
 /// Pinned to a host-provided approved inventory. Never derive this inventory
 /// from the active checkout. Recheck bytes again at use time.
 pub struct Reviewed<'a> {
@@ -374,7 +394,7 @@ impl Reviewed<'_> {
         self.entries.contains_key(path)
     }
 
-    fn read(&self, path: &str) -> Result<RepoBlob> {
+    pub(crate) fn read(&self, path: &str) -> Result<RepoBlob> {
         let expected = self
             .entries
             .get(path)
@@ -428,7 +448,7 @@ impl Reviewed<'_> {
 
     /// Files of the encrypted skill that owns `root` (`skills/<id>` or a variant below it), and
     /// the prefix of `root` inside the package.
-    fn package(&self, root: &str) -> Result<Option<(String, Arc<Clear>, String)>> {
+    fn sealed_package(&self, root: &str) -> Result<Option<(String, Arc<Clear>, String)>> {
         let Some(rest) = root.strip_prefix("skills/") else {
             return Ok(None);
         };
@@ -445,7 +465,7 @@ impl Reviewed<'_> {
     /// Version of a skill as composed. For an encrypted one it is the digest its files would
     /// have in plain text, so encrypting them again for a new recipient list changes nothing.
     pub(crate) fn version(&self, id: &str) -> Result<String> {
-        let Some((path, clear, _)) = self.package(&format!("skills/{id}"))? else {
+        let Some((path, clear, _)) = self.sealed_package(&format!("skills/{id}"))? else {
             return self.previous(EntryKind::Skill, id);
         };
         let files = package_files(&path, &clear)?;
@@ -550,6 +570,73 @@ impl Reviewed<'_> {
         )])))
     }
 
+    /// Every entry of the approved inventory with how it is stored: notes, skills (written here,
+    /// encrypted or third-party), connections, sets and layouts.
+    pub fn stored(&self) -> BTreeMap<(EntryKind, String), Storage> {
+        let mut out = BTreeMap::new();
+        for path in self.entries.keys() {
+            let Some((dir, rest)) = path.split_once('/') else {
+                continue;
+            };
+            let single = |suffix: &str| rest.strip_suffix(suffix).map(str::to_owned);
+            let found = match dir {
+                "notes" => match single(".md.age") {
+                    Some(id) => Some((EntryKind::Note, id, Storage::Encrypted)),
+                    None => single(".md").map(|id| (EntryKind::Note, id, Storage::Plain)),
+                },
+                "skills" => match (single(".tar.age"), rest.split_once('/')) {
+                    (_, Some((id, _))) => Some((EntryKind::Skill, id.to_owned(), Storage::Plain)),
+                    (Some(id), None) => Some((EntryKind::Skill, id, Storage::Encrypted)),
+                    _ => None,
+                },
+                "vendor" => rest
+                    .split_once('/')
+                    .map(|(id, _)| (EntryKind::Skill, id.to_owned(), Storage::ThirdParty)),
+                "mcp" => single(".toml").map(|id| (EntryKind::Mcp, id, Storage::Plain)),
+                "sets" => single(".toml").map(|id| (EntryKind::Set, id, Storage::Plain)),
+                "layouts" => single(".toml").map(|id| (EntryKind::Layout, id, Storage::Plain)),
+                _ => None,
+            };
+            if let Some((kind, id, storage)) = found.filter(|(_, id, _)| is_id(id)) {
+                out.insert((kind, id), storage);
+            }
+        }
+        out
+    }
+
+    /// Every file of an entry as the library sees it, relative to the entry: a package's own
+    /// files, a snapshot's files as `<variant>/<path>`. `None` for the kinds that are one file.
+    pub fn package(&self, id: &str) -> Vec<SkillFile> {
+        let own = format!("skills/{id}/");
+        let snapshot = format!("vendor/{id}/");
+        let mut files: Vec<SkillFile> = self
+            .entries
+            .iter()
+            .filter_map(|(path, entry)| {
+                Some(SkillFile {
+                    path: path.strip_prefix(&own)?.to_owned(),
+                    sha256: entry.sha256.clone(),
+                    len: self
+                        .library
+                        .root
+                        .join(path)
+                        .metadata()
+                        .map_or(0, |m| m.len()),
+                    executable: entry.executable,
+                })
+            })
+            .collect();
+        files.extend(self.vendor.iter().filter_map(|(path, file)| {
+            Some(SkillFile {
+                path: path.strip_prefix(&snapshot)?.to_owned(),
+                sha256: crate::v2::vendor::hex(&file.sha256),
+                len: file.len,
+                executable: file.executable,
+            })
+        }));
+        files
+    }
+
     /// Physical membership for rename/delete. Stored parts and locks move together.
     fn paths(&self, kind: EntryKind, id: &str) -> Vec<&str> {
         let stem = format!("{}/{id}", kind.dir());
@@ -616,7 +703,7 @@ impl Reviewed<'_> {
     pub fn skill_files(&self, root: &str) -> Result<Vec<SkillFile>> {
         let prefix = format!("{root}/");
         let mut files = Vec::new();
-        if let Some((path, clear, prefix)) = self.package(root)? {
+        if let Some((path, clear, prefix)) = self.sealed_package(root)? {
             for (name, blob) in package_files(&path, &clear)? {
                 if let Some(relative) = name.strip_prefix(&prefix) {
                     files.push(SkillFile {
@@ -684,7 +771,7 @@ impl Reviewed<'_> {
         if let Some(copy) = self.vendor_copy(root) {
             return crate::v2::vendor::copy_name(copy);
         }
-        if let Some((path, clear, prefix)) = self.package(root)? {
+        if let Some((path, clear, prefix)) = self.sealed_package(root)? {
             let text = package_files(&path, &clear)?
                 .get(&format!("{prefix}SKILL.md"))
                 .and_then(|blob| std::str::from_utf8(&blob.content).ok())
@@ -692,9 +779,14 @@ impl Reviewed<'_> {
             if redact::suspect(text.as_bytes()).is_some() {
                 return Err(sealed::credential(&path));
             }
-            return frontmatter_name(text).map_err(|_| sealed::malformed(&path));
+            return Ok(header(text).map_err(|_| sealed::malformed(&path))?.0);
         }
-        frontmatter_name(&self.text(&format!("{root}/SKILL.md"))?)
+        Ok(self.skill_header(root)?.0)
+    }
+
+    /// `name` and `description` of a plain package's `SKILL.md`; both are required.
+    pub fn skill_header(&self, root: &str) -> Result<(String, String)> {
+        header(&self.text(&format!("{root}/SKILL.md"))?)
     }
 }
 
@@ -705,8 +797,8 @@ fn package_files<'a>(path: &str, clear: &'a Clear) -> Result<&'a Skill> {
     }
 }
 
-/// Native name of a skill: `name` in the frontmatter of its `SKILL.md`.
-fn frontmatter_name(text: &str) -> Result<String> {
+/// `name` and `description` in the frontmatter of a `SKILL.md`.
+fn header(text: &str) -> Result<(String, String)> {
     let mut lines = text.lines();
     let malformed = || Code::InvalidFormat.err("invalid SKILL.md frontmatter");
     if lines.next() != Some("---") {
@@ -722,10 +814,11 @@ fn frontmatter_name(text: &str) -> Result<String> {
                     .get(key)
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
                     .ok_or_else(malformed)
             };
-            field("description")?;
-            return Ok(field("name")?.to_owned());
+            let description = field("description")?;
+            return Ok((field("name")?, description));
         }
         header.push_str(line);
         header.push('\n');
@@ -787,6 +880,83 @@ impl Reviewed<'_> {
             return Err(Code::PlanChanged.err("entry changed since preview"));
         }
         self.edit(parent, kind, id, None)
+    }
+
+    /// Write one file of an entry. A set is written in its canonical form (format v1 §3), every
+    /// other file byte for byte. `expected` is `previous` as the caller read it: an existing
+    /// entry is never replaced without it, and a changed one is `plan_changed`. Ciphertext goes
+    /// through the secrets transaction and a snapshot through its source.
+    pub fn write(
+        &self,
+        parent: &str,
+        kind: EntryKind,
+        id: &str,
+        edit: Edit<'_>,
+        expected: Option<&str>,
+    ) -> Result<RepoChangeset> {
+        check_id(id)?;
+        let dir = kind.dir();
+        match self.stored().get(&(kind, id.to_owned())) {
+            None if self.contains(&format!("deleted/{dir}/{id}.toml")) => {
+                return Err(Code::AlreadyExists
+                    .err("this ID was deleted and is never reused; choose another ID"))
+            }
+            None if expected.is_some() => {
+                return Err(Code::PlanChanged.err("the entry no longer exists; read it again"))
+            }
+            None => {}
+            Some(Storage::Encrypted) => {
+                return Err(Code::Blocked.err(
+                    "this entry is encrypted; ciphertext edits require the secrets transaction",
+                ))
+            }
+            Some(Storage::ThirdParty) => return Err(Code::Blocked.err(
+                "this skill is a locked third-party snapshot; update it from its source instead",
+            )),
+            Some(Storage::Plain) => match expected {
+                None => {
+                    return Err(Code::AlreadyExists.err(
+                        "this entry already exists; read it and pass its version as expected",
+                    ))
+                }
+                Some(e) if e != self.previous(kind, id)? => {
+                    return Err(
+                        Code::PlanChanged.err("the entry changed since it was read; read it again")
+                    )
+                }
+                Some(_) => {}
+            },
+        }
+        if kind != EntryKind::Skill && (edit.path.is_some() || edit.executable.is_some()) {
+            return Err(Code::InvalidParams.err("path and executable only address skill files"));
+        }
+        let path = match kind {
+            EntryKind::Note => format!("notes/{id}.md"),
+            EntryKind::Skill => format!("skills/{id}/{}", edit.path.unwrap_or("SKILL.md")),
+            _ => format!("{dir}/{id}.toml"),
+        };
+        // Refuses `..`, `.git`, links and a file used as a directory.
+        checked_file(&self.library.root, &path)?;
+        let before = self.entries.get(&path).cloned();
+        let content = match kind {
+            EntryKind::Set => format_v1::parse::<Set>(&path, edit.content)?.canonical_toml()?,
+            _ => edit.content.to_owned(),
+        };
+        let blob = RepoBlob {
+            content: content.into_bytes(),
+            executable: edit
+                .executable
+                .unwrap_or_else(|| before.as_ref().is_some_and(|b| b.executable)),
+        };
+        Ok(RepoChangeset {
+            message: format!("library: write {dir}/{id}"),
+            parent: Some(parent.to_owned()),
+            changes: vec![RepoFileChange {
+                path,
+                before,
+                after: Some(blob),
+            }],
+        })
     }
 
     fn move_file(&self, kind: EntryKind, id: &str, path: &str, to: &str) -> Result<RepoFileChange> {
