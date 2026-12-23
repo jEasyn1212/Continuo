@@ -31,9 +31,9 @@ use crate::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
             digest_json,
             error::Code,
-            node_sha256, Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects,
-            EntryKind, FileChange, Fragment, Instance, NodeState, Ownership, Plan, Receipt,
-            Recovery, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall,
+            node_sha256, Changeset, Confirmation, ConfirmationBinding, EffectKind, Effects,
+            FileChange, Instance, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedSkill,
+            ResolvedTarget, ScopedView, SkillInstall,
         },
         diff::Differ,
         drift::Drift,
@@ -44,7 +44,7 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{fresh_effects, Engine},
+        sync::{fresh_effects, native_effects, Engine},
         writer::Writer,
     },
     Result,
@@ -1131,9 +1131,18 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
     Ok(Chosen::Receipt(id.to_owned()))
 }
 
+/// An ordinary receipt taken back.
+struct Inverse {
+    settled: Settled,
+    owned: Ownership,
+    /// The effective ledger as it is, and as the rollback leaves it.
+    now: Ledger,
+    after: Ledger,
+}
+
 /// The inverse of an ordinary receipt as it can be applied now, with the recorded ownership.
 /// Places other landings came to read since stay with them (`shared`).
-fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)> {
+fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     // C3: a rollback never brings back an old native secret value; connections whose grant
     // changed are rebuilt from the verified earlier source, or the rollback pauses. Held copies
     // stay: they are content-addressed, may serve later landings, and a removed copy would
@@ -1179,57 +1188,73 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)>
     if changes.is_noop() && !changes.ownership_changed(&owned) {
         return Err(Code::NotFound.err("nothing to roll back"));
     }
-    Ok((settled, owned))
+    Ok(Inverse {
+        settled,
+        owned,
+        now: now.ledger,
+        after,
+    })
 }
 
 /// Files of the agents only: the ledger node an apply recorded is reverted with it, but it is
 /// bookkeeping.
-fn native_files(ctx: &Ctx, changes: &Changeset, owned: &Ownership) -> Result<Vec<FileSummary>> {
+fn native_files(
+    ctx: &Ctx,
+    changes: &Changeset,
+    owned: &Ownership,
+    confidential: Confidential,
+) -> Vec<FileSummary> {
     let config = ctx.env.paths().config_dir();
-    let mut files = Differ::new(ctx.env.home(), confidential(ctx)?).files(changes, owned);
+    let mut files = Differ::new(ctx.env.home(), confidential).files(changes, owned);
     files.retain(|f| !f.path.starts_with(config));
-    Ok(files)
+    files
 }
 
-/// Connections a rollback writes back that are not there now. To the agent each is a new
-/// program or address, whoever approved it once, so it is graded like one an apply adds.
-/// Going back to an earlier value of a connection that is there is not (§12.16).
-fn returning_connections(changes: &Changeset, owned: &Ownership) -> Effects {
-    let mut effects = Effects::none();
-    for change in changes.effective() {
-        let recorded = owned.get(&change.path).map(Vec::as_slice).unwrap_or(&[]);
-        let there = |f: &Fragment| {
-            recorded
-                .iter()
-                .any(|r| r.locator == f.locator && r.sha256.is_some())
-        };
-        let back = change
-            .fragments
+/// What a rollback brings back is new to the agent, whoever approved it once: commands, imports,
+/// permission fields, scripts and connections are graded as `sync.undo_apply` grades them, from
+/// the entries the landings go back to and from the bytes that will be there (§12.16).
+fn returning(ctx: &Ctx, inverse: &Inverse) -> Result<Effects> {
+    let Inverse {
+        settled,
+        owned,
+        now,
+        after,
+    } = inverse;
+    let mut effects = match now.landings == after.landings {
+        true => Effects::none(),
+        false => effective_ops::locked(ctx, |lock| {
+            effective_ops::with_engine(ctx.env, lock, |e| e.returning(now, after))
+        })?,
+    };
+    let config = ctx.env.paths().config_dir();
+    let native = Changeset {
+        changes: settled
+            .changes
+            .changes
             .iter()
-            .filter(|f| f.sha256.is_some() && !there(f));
-        for source in back.flat_map(|f| &f.sources) {
-            if source.kind == EntryKind::Mcp {
-                effects.0.push(Effect {
-                    kind: EffectKind::McpConnection,
-                    path: change.path.to_str().map(str::to_owned),
-                    entry: Some(source.id.clone()),
-                    detail: "把现在没有的 MCP 连接重新装上".into(),
-                });
-            }
-        }
-    }
-    effects
+            .filter(|c| !c.path.starts_with(config))
+            .cloned()
+            .collect(),
+        reverts: None,
+    };
+    effects.extend(native_effects(&native, owned, &effects)?);
+    Ok(effects)
 }
 
 fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
-    let (settled, owned) = inverse(ctx, writer, id)?;
+    let inverse = inverse(ctx, writer, id)?;
+    let returning = returning(ctx, &inverse)?;
+    let Inverse { settled, owned, .. } = inverse;
     let changes = settled.changes;
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
     let mut effects = transforms::derive_effects(&changes, &owned);
     effects.extend(settled.effects);
-    effects.extend(returning_connections(&changes, &owned));
-    let files = native_files(ctx, &changes, &owned)?;
+    effects.extend(returning);
+    let mut effects = effects.dedup();
+    let confidential = confidential(ctx)?;
+    confidential.screen(&mut effects);
+    let files = native_files(ctx, &changes, &owned, confidential);
     let mut details = vec![format!("那次写入的编号 {id}")];
     details.extend(settled.kept.iter().map(|k| {
         let targets: Vec<&str> = k.targets.iter().map(String::as_str).collect();
@@ -1289,7 +1314,7 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             let undo = effective_ops::undo_previews(ctx, std::slice::from_ref(record))?
                 .pop()
                 .ok_or_else(|| Code::Internal.err("one undo preview"))??;
-            let files = native_files(ctx, &undo.native, &owned)?;
+            let files = native_files(ctx, &undo.native, &owned, confidential(ctx)?);
             (undo.binding, undo.effects, files, Vec::new())
         }
         Chosen::Receipt(id) => {

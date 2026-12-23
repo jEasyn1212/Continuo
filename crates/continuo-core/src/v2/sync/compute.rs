@@ -487,6 +487,20 @@ impl Engine<'_> {
         Ok(effects)
     }
 
+    /// Effects of putting the landings of `now` back to those of `then` outside a round: every
+    /// entry that comes back or goes back to another version, graded as an undo grades it.
+    pub(crate) fn returning(&self, now: &Ledger, then: &Ledger) -> Result<Effects> {
+        let (now, then) = (self.approved(now), self.approved(then));
+        let mut effects = Effects::none();
+        for (key, back) in &then {
+            let current = now.get(key);
+            if current.map(Versioned::version).transpose()? != Some(back.version()?) {
+                effects.extend(self.content_effects(key, current, Some(back))?);
+            }
+        }
+        Ok(effects)
+    }
+
     /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to
     /// verified copies.
     fn approved_rendered(&self, l: &Ledger) -> Result<Vec<(Instance, ResolvedTarget)>> {

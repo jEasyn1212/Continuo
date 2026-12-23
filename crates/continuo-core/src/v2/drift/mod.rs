@@ -19,6 +19,7 @@ use super::{
     effective::held::read_node,
     git::publish::Staging,
     secrets::sealed::{Confidential, Reach},
+    sync::native_effects,
     writer::Writer,
 };
 use crate::Result;
@@ -623,12 +624,17 @@ impl Drift<'_> {
             reverts: None,
         };
         // A restored file is written like any other apply: private when it holds encrypted text.
-        let tightened =
-            Confidential::load(self.staging).tighten(&mut native, &owned, Reach::Written);
+        let confidential = Confidential::load(self.staging);
+        let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
+        if action == Action::Restore {
+            // What the hand edit took out comes back.
+            effects.extend(native_effects(&native, &owned, &effects)?);
+        }
         effects.extend(transforms::derive_effects(&native, &owned));
         if action != Action::Unmanage {
             effects.extend(transforms::fragment_effects(&native, &owned));
         }
+        confidential.screen(&mut effects);
         let mut scope = review.other_targets.clone();
         scope.push(region.target.clone());
         scope.push(region.path.display().to_string());

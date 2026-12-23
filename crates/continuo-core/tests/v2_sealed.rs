@@ -992,6 +992,66 @@ fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
     );
 }
 
+/// Taking a hand edit or a write back brings the commands and imports of an encrypted entry
+/// back: the kinds are named, what they run and load is not.
+#[test]
+fn what_an_encrypted_entry_imports_is_not_quoted_when_it_comes_back() {
+    // One word, so that no scanner cuts it short.
+    const WORD: &str = "wallaby-lantern";
+    let a = origin(SHARED);
+    let lines = format!("!`echo {WORD}`\n@~/{WORD}.md\n");
+    let text = format!("Paper rules.\n\n{lines}");
+    let sealed = seal(&a.remote(), text.as_bytes());
+    a.apply("claude-code");
+    push(&a.remote(), &[("notes/claude-code.md.age", sealed)], true);
+    a.timed();
+    let item = "claude-code:always:claude-code";
+    a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+    let with = a.text(NATIVES[0]);
+    assert!(with.contains(&lines), "{with}");
+    let named = |v: &Value| {
+        for kind in ["dynamic_command", "external_reference"] {
+            let mut found = v["effects"].as_array().unwrap().iter();
+            let entry = found.find(|e| e["kind"] == kind).map(|e| &e["entry"]);
+            assert_eq!(entry, Some(&json!("claude-code")), "{kind}: {v}");
+        }
+        assert!(!v["effects"].to_string().contains(WORD), "{v}");
+    };
+    let quiet = || {
+        let asked = shown();
+        assert!(asked.contains("assurance: Owner"), "{asked}");
+        assert!(!asked.contains(WORD), "{asked}");
+    };
+
+    let edited = with.replace(&lines, "");
+    fs::write(a.home.join(NATIVES[0]), edited).unwrap();
+    let place = format!("~/{}", NATIVES[0]);
+    let restore = json!({"target":"claude-code","path":place,"action":"restore"});
+    named(&a.ok("local.reclaim_preview", restore.clone()));
+    shown();
+    a.ok("local.reclaim", restore);
+    quiet();
+    assert_eq!(a.text(NATIVES[0]), with);
+
+    a.edit(&[
+        ("notes/open.md", Some("Open paper rules.\n")),
+        ("sets/common.toml", Some("always = [\"open\"]\n")),
+    ]);
+    let done = a.apply("claude-code");
+    assert!(!a.text(NATIVES[0]).contains(WORD));
+    let back = json!({"receipt":done["receipt"]});
+    named(&a.ok("local.rollback_preview", back.clone()));
+    for caller in [Caller::mcp(Policy::FULL), Caller::background(Policy::FULL)] {
+        let e = a.by(&caller, "local.rollback", back.clone()).unwrap_err();
+        assert_eq!(e.code, "needs_local_confirmation", "{e}");
+        assert!(!format!("{e} {:?}", e.details).contains(WORD), "{e}");
+    }
+    shown();
+    a.ok("local.rollback", back);
+    quiet();
+    assert_eq!(a.text(NATIVES[0]), with);
+}
+
 const PLAIN: &str = "paper lamp";
 const CONNECTION: &str = r#"{"mcpServers":{"gallery":{"type":"http","url":"https://gallery.invalid","headers":{"Authorization":"Bearer fictional-value"}}}}"#;
 
