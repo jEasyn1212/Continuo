@@ -255,7 +255,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✔一致",
   ]);
   await click(/Frozen/);
-  expect((await region_("frozen")).textContent).toContain("rules");
+  expect((await region_("Frozen")).textContent).toContain("rules");
   expect(calls("local.plan")).toHaveLength(0);
   await click("去同步页");
   expect(openPage).toHaveBeenCalledWith("sync", "waiting");
@@ -827,6 +827,60 @@ test("What a landing left is removed after its preview; cancelling and failing k
   expect(screen.queryByRole("region", { name: LEFT })).toBeNull();
 });
 
+test("What was removed is listed below, and comes back after a preview and a confirmation", async () => {
+  const receipt = (id: string, targets: string[], change: string) => ({
+    ...{ id, targets, kind: "apply", latest: false, at: 1_790_000_000 },
+    files: [{ path: `${HOME}/.hermes/${id}.md`, change }],
+  });
+  let removed = [
+    receipt("gone", ["hermes"], "remove"),
+    // Of a landing the layout has, and a write from before it left.
+    receipt("here", ["claude-code"], "remove"),
+    receipt("early", ["hermes"], "create"),
+    // Undone in the records of the sync page.
+    { ...receipt("round", ["hermes"], "remove"), kind: "round" },
+  ];
+  answers["local.receipts"] = ({ target }) =>
+    ok({ receipts: target ? [] : removed });
+  answers["local.rollback_preview"] = ({ receipt }) =>
+    ok({
+      ...{ receipt, binding: "back", effects: [] },
+      files: [file(".hermes/gone.md", "+kept text", "create")],
+    });
+  answers["local.rollback"] = () => needs("local.rollback");
+  await open();
+  // Nothing is left behind, and the panel is there for this alone.
+  const list = await region_("最近移除的");
+  expect(list.textContent).toContain("移除了 hermes 留下的内容");
+  expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+  await click("预览退回", list);
+  expect((await region_("退回预览")).textContent).toContain("gone.md");
+  await click("退回这次移除", list);
+  await click("取消", await screen.findByRole("dialog"));
+  expect(calls("local.rollback", "api_confirm")).toHaveLength(0);
+
+  confirmed = () => no("external_change");
+  await click("退回这次移除", list);
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByRole("alert");
+  expect(text()).not.toContain("已退回，");
+
+  confirmed = () => {
+    removed = [];
+    status.left = [behind({ removable: true })];
+    return ok({ receipt: "r", writes: 1, files: [] });
+  };
+  await click("退回这次移除", list);
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText("已退回，写回了 1 个文件");
+  expect(calls("local.rollback").at(-1)!.params).toEqual({
+    receipt: "gone",
+    plan: "back",
+  });
+  await region_("hermes 留下的内容");
+  expect(screen.queryByRole("region", { name: "最近移除的" })).toBeNull();
+});
+
 test("A removal whose answer was lost is not called done", async () => {
   status.left = [behind({ removable: true })];
   answers["local.plan"] = () =>
@@ -900,7 +954,20 @@ test("A hand edit a landing left is removed or kept by the person", async () => 
   });
 });
 
+test("A removal the person undid leads to the records, where it can be followed again", async () => {
+  sync = { held: ["claude-code:always:rules"] };
+  status.left = [
+    behind({ state: "waiting", waiting: ["hermes:always:rules"] }),
+  ];
+  await open();
+  const row = await region_("hermes 留下的内容");
+  expect(row.textContent).toContain("你撤销过这次移除");
+  await click("去同步页", row);
+  expect(openPage).toHaveBeenCalledWith("sync", undefined);
+});
+
 test("Nothing is removed while it waits, belongs to a landing, cannot be judged or a revert is open", async () => {
+  sync = { held: ["hermes:always:rules", "hermes:skills:fold"] };
   status.left = [
     behind({
       state: "waiting",
@@ -1252,7 +1319,7 @@ test("What was given back says so, and is applied or taken over again from there
   answers["local.plan"] = () => no("blocked");
   answers["local.takeover_preview"] = () => no("internal_error");
   await open();
-  const detail = await region_("claude-code");
+  const detail = await region_("Claude Code");
   await within(detail).findByText(/你退回了这里的接管/);
   await within(detail).findByText(/多半是 agent 里原有的那份还在/);
   expect((await region_("接管")).textContent).toContain("已退回");
@@ -1445,7 +1512,7 @@ test("A missing variable is filled in, previewed, confirmed, and nothing else mo
   expect(text()).toContain("请在下面的「布局变量」里填好");
   expect(panel.textContent).toContain("还没有值，用到它的落点写不了");
   expect(panel.textContent).toContain("现在是 ~/Code，用的是布局里的默认值");
-  expect(panel.textContent).toContain("MCP 连接 m");
+  expect(panel.textContent).toContain("MCP 连接「m」");
   expect(panel.textContent).toContain("现在没有落点用到它。清空就没有值了。");
   const ask = within(panel).getByRole("button", { name: "预览影响" });
   expect((ask as HTMLButtonElement).disabled).toBe(true);
@@ -1514,6 +1581,12 @@ test("A landing that would stop is named; a value that cannot be used is refused
         details: { status: { missing: ["desk"] } },
         stops: true,
       },
+      {
+        target: "codex",
+        title: "Codex",
+        code: "not_found",
+        message: "no configuration of this agent at that root",
+      },
     ],
   });
   await open();
@@ -1522,6 +1595,9 @@ test("A landing that would stop is named; a value that cannot be used is refused
   await click("预览影响", panel);
   await within(panel).findByText(
     "Claude Code会停下，已有的文件先留着：缺变量「desk」",
+  );
+  expect(panel.textContent).toContain(
+    "Codex现在写不了：那个位置没有这个 agent 的配置文件夹",
   );
   expect(panel.textContent).not.toContain("没有落点受影响");
 

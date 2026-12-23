@@ -181,8 +181,10 @@ test("Switching says what stays, what is left alone and why something is paused"
   await click("预览切换到 旅途轻装");
   const preview = await panel("切换预览");
   await within(preview).findByRole("button", { name: "切换到这个布局" }, LONG);
-  expect(preview.textContent).toContain("离开 1 个：claude-code");
-  expect(preview.textContent).toMatch(/暂时不写 1 个：road（要先设置 .*road/);
+  expect(preview.textContent).toContain("离开 1 个：Claude Code");
+  expect(preview.textContent).toMatch(
+    /暂时不写 1 个：Claude Code（road）（要先设置 .*road/,
+  );
   expect(preview.textContent).toContain("接受以后会移除 1 处");
   await click("取消", within(preview));
   expect(screen.queryByRole("region", { name: "切换预览" })).toBeNull();

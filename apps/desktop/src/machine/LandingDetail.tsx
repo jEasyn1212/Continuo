@@ -16,7 +16,8 @@ import {
   useLoad,
   useShell,
   useTitle,
-  itemName,
+  useItemName,
+  useNames,
   isMove,
   isSameText,
   KeptPackages,
@@ -59,6 +60,7 @@ export function LandingDetail({
   const { sync } = useShell();
   const { can } = useConnection();
   const title = useTitle();
+  const nameOf = useNames();
   const change = useChange(reread);
   const { id } = landing;
   // What others wrote to a file it shares is not its own yet.
@@ -162,7 +164,9 @@ export function LandingDetail({
                   <PathText path={region.path} />
                   <small>
                     {keyOf(region.locator)}
-                    来自 {candidates.map((c) => c.id).join("、") || "知识库"}
+                    来自{" "}
+                    {candidates.map((c) => nameOf(c.kind, c.id)).join("、") ||
+                      "知识库"}
                   </small>
                 </li>
               ))}
@@ -185,6 +189,7 @@ function Waits({ items, round }: { items: string[]; round: number }) {
     can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
     () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
   );
+  const itemName = useItemName();
   const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
   return (
     <div className="notice">

@@ -5,10 +5,12 @@ import {
   Unknown,
   useLocalAction,
   useShell,
+  PathText,
+  useTitle,
   type LocalOutcome,
   type Method,
 } from "../common";
-import type { Preview, Written } from "./types";
+import type { Encrypted, Preview, Written } from "./types";
 import { landingName } from "./Impact";
 
 type Result = { kind: "elsewhere" } | { kind: "failed"; error: unknown };
@@ -81,32 +83,75 @@ export interface Done {
   /** Absent for encryption, which publishes by itself. */
   written?: Written;
   note?: string;
+  /** Of an encryption: what became of the files other accounts could read. */
+  encrypted?: Encrypted;
   /** This machine follows only after a sync. */
   sync?: boolean;
   /** What the person had seen; names the landings. */
   preview?: Preview;
 }
+const LEFT: Record<string, string> = {
+  edited: "确认以后被改过，没有动它",
+  denied: "没有权限改它",
+};
+function Permissions({ of }: { of: Encrypted }) {
+  const { tightened = [], not_tightened: open = [] } = of;
+  return (
+    <>
+      {tightened.length > 0 && (
+        <>
+          <p>这些文件已经改成只有你的账户能读：</p>
+          <ul className="bullets" aria-label="已经改成只有你能读的文件">
+            {tightened.map((path) => (
+              <li key={path}>
+                <PathText path={path} />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {open.length > 0 && (
+        <>
+          <p className="warn-text">
+            这些文件别的账户还能读。处理完原因，到「本机应用」里写入一次，就会改成只有你的账户能读：
+          </p>
+          <ul className="bullets" aria-label="别的账户还能读的文件">
+            {open.map(({ path, reason }) => (
+              <li key={path}>
+                <PathText path={path} />{" "}
+                <small>{LEFT[reason] ?? "没有成功"}</small>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </>
+  );
+}
+
 /**
  * After a change: where it is now and where it is not yet, each from what the service reported.
  */
 export function Receipt({
-  done: { what, written, note, sync: behind, preview },
+  done: { what, written, note, encrypted, sync: behind, preview },
   onClose,
 }: {
   done: Done;
   onClose: () => void;
 }) {
   const { openPage, sync } = useShell();
+  const title = useTitle();
   const names = new Map(
     preview?.targets.map((t) => [t.target, landingName(t)]) ?? [],
   );
   const landings = (list: string[]) =>
-    [...new Set(list)].map((t) => names.get(t) ?? t).join("、");
+    [...new Set(list)].map((t) => names.get(t) ?? title(t)).join("、");
   if (!written)
     return (
       <div className="notice" role="status">
         <strong>{what}</strong>
         {note && <p>{note}</p>}
+        {encrypted && <Permissions of={encrypted} />}
         {behind && (
           <button
             type="button"

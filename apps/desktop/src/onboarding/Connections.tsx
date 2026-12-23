@@ -2,6 +2,7 @@ import {
   call,
   LandingLabel,
   useLocalAction,
+  useNames,
   useShell,
   useTitle,
 } from "../common";
@@ -23,6 +24,8 @@ export function Connections({
   unlock?: () => void;
 }) {
   const { sync } = useShell();
+  const nameOf = useNames();
+  const title = useTitle();
   const secrets = useFresh(sync ? `secrets@${sync.head}` : null, () =>
     call<{ published: string[]; uses?: Use[] }>("secret.list"),
   );
@@ -47,8 +50,8 @@ export function Connections({
         <ul className="rows" aria-label="暂时不能用的连接">
           {byConnection(waiting).map(([connection, agents]) => (
             <li key={connection}>
-              <strong>{connection}</strong>
-              <span className="muted">{agents.join("、")}</span>
+              <strong>{nameOf("mcp", connection)}</strong>
+              <span className="muted">{agents.map(title).join("、")}</span>
             </li>
           ))}
         </ul>
@@ -119,9 +122,11 @@ function Release({
   const run = useLocalAction();
   const change = useChange();
   const title = useTitle();
-  const { target, agent, connection, secret } = dependent;
+  const nameOf = useNames();
+  const { target, agent, secret } = dependent;
+  const connection = nameOf("mcp", dependent.connection);
   return (
-    <li aria-label={`${connection}，${target}`}>
+    <li aria-label={`${connection}，${title(target)}`}>
       <div className="ob-head">
         <span>
           <strong>{connection}</strong>{" "}
