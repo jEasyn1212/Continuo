@@ -33,6 +33,16 @@ const ROOTS: [&str; 3] = [".claude/skills", ".agents/skills", ".hermes/skills"];
 
 type Files = BTreeMap<PathBuf, (u32, Vec<u8>)>;
 
+/// What was read, or `None` when nothing is there. Any other error is a failure of the test,
+/// never "it is gone".
+fn found<T>(read: std::io::Result<T>) -> Option<T> {
+    match read {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// Files, links and folders the agents own: everything but Continuo's own directories.
 fn natives(lab: &Lab) -> Files {
     fn walk(dir: &Path, out: &mut Files) {
@@ -53,12 +63,12 @@ fn natives(lab: &Lab) -> Files {
     }
     let mut out = Files::new();
     for dir in [".claude", ".codex", ".agents", ".hermes"] {
-        if lab.home.join(dir).exists() {
+        if exists(lab, dir) {
             walk(&lab.home.join(dir), &mut out);
         }
     }
     let json = lab.home.join(".claude.json");
-    if let Ok(meta) = fs::metadata(&json) {
+    if let Some(meta) = found(fs::metadata(&json)) {
         let bytes = fs::read(&json).unwrap();
         out.insert(json, (meta.permissions().mode(), bytes));
     }
@@ -163,7 +173,7 @@ fn changed(lab: &Lab, out: &Value, change: &str) -> BTreeSet<String> {
         .collect()
 }
 fn exists(lab: &Lab, path: &str) -> bool {
-    fs::symlink_metadata(lab.home.join(path)).is_ok()
+    found(fs::symlink_metadata(lab.home.join(path))).is_some()
 }
 
 /// The regions each agent has for the skill, the note on demand and the connection.
@@ -314,7 +324,8 @@ fn files(all: &Files) -> Files {
         }
     }
     let mut out = Files::new();
-    for path in all.keys().filter(|p| fs::symlink_metadata(p).is_ok()) {
+    let there = |p: &&PathBuf| found(fs::symlink_metadata(p)).is_some();
+    for path in all.keys().filter(there) {
         read(path, &mut out);
     }
     out
@@ -474,7 +485,7 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     );
     assert_eq!(refused.code, "blocked");
     reclaim("~/.hermes/skills/fold/SKILL.md", None, "restore");
-    assert!(!doc.exists());
+    assert!(!exists(&lab, ".hermes/skills/fold/SKILL.md"));
     reclaim(
         "~/.hermes/config.yaml",
         Some("/mcp_servers/crane"),
@@ -738,6 +749,19 @@ fn a_connection_that_cannot_be_taken_out_alone_is_left_to_the_person() {
     lab.sentinel_intact();
 }
 
+/// What `furnished` gives a landing, as the entries that wait name it.
+fn entries(target: &str) -> BTreeSet<String> {
+    let parts = [
+        "always:claude-code-instructions",
+        "always:codex-instructions",
+        "always:hermes-soul",
+        "mcp:crane",
+        "on_demand:desk",
+        "skill:fold",
+    ];
+    parts.map(|p| format!("{target}:{p}")).into()
+}
+
 /// "Not in the plan" is not "removed": while an agent's version is unknown, or the library
 /// cannot be read, nothing goes, not even what a removal already asked for.
 #[test]
@@ -767,7 +791,17 @@ fn nothing_goes_while_it_cannot_be_judged() {
         assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{target}");
     }
     round(&lab);
-    for item in held(&lab).iter().filter(|i| !i.starts_with("claude-code:")) {
+    let stopped: BTreeSet<String> = held(&lab)
+        .into_iter()
+        .filter(|i| !i.starts_with("claude-code:"))
+        .collect();
+    // The notes that always apply did not change, so nothing about them waits.
+    let expected: BTreeSet<String> = (&entries("codex") | &entries("hermes"))
+        .into_iter()
+        .filter(|i| !i.contains(":always:"))
+        .collect();
+    assert_eq!(stopped, expected);
+    for item in &stopped {
         let params = json!({"item": item, "decision": "accept"});
         let (result, _) = lab.confirmed("sync.decide", params);
         assert_eq!(result.unwrap_err().code, "blocked", "{item}");
@@ -949,7 +983,7 @@ fn leaving_a_layout_removes_exactly_what_the_preview_listed() {
     }
     // The text these files had was imported, so nothing but the managed block was in them.
     for path in [".codex/AGENTS.md", ".hermes/SOUL.md"] {
-        let left = fs::read_to_string(lab.home.join(path)).unwrap_or_default();
+        let left = found(fs::read_to_string(lab.home.join(path))).unwrap_or_default();
         assert!(!left.contains("continuo"), "{path}: {left}");
     }
     assert_eq!(round(&lab)["apply"]["held"], json!([]));
@@ -1137,6 +1171,8 @@ fn a_landing_that_leaves_while_its_agent_is_gone_waits() {
     assert!(rows.iter().all(|r| r["fate"] == "keep"), "{preview}");
     round(&lab);
     let waiting = held(&lab);
+    let all: BTreeSet<String> = waiting.iter().cloned().collect();
+    assert_eq!(all, &entries("codex") | &entries("hermes"));
     for left in ["codex", "hermes"] {
         let mut items = waiting.iter().filter(|i| i.starts_with(left));
         let params = json!({"item": items.next().unwrap(), "decision": "accept"});
@@ -1237,7 +1273,9 @@ fn a_new_id_for_the_same_root_takes_its_files_over() {
 fn broken(lab: &Lab) -> Vec<PathBuf> {
     natives(lab)
         .into_keys()
-        .filter(|p| fs::symlink_metadata(p).unwrap().is_symlink() && !p.exists())
+        .filter(|p| {
+            fs::symlink_metadata(p).unwrap().is_symlink() && found(fs::metadata(p)).is_none()
+        })
         .collect()
 }
 /// Keys of the connections each agent would start.
@@ -1333,20 +1371,27 @@ fn edited_in_the_library(way: &str) {
                     "{way} {id}: {root}"
                 );
             }
+        } else {
+            for root in ROOTS {
+                let there = exists(&lab, &format!("{root}/fold"));
+                assert_eq!(there, kind == "mcp", "{way} {id}: {root}");
+            }
+        }
+        // Nothing is left to do for the entry, and applying again writes nothing.
+        assert_eq!(held(&lab), Vec::<String>::new(), "{way} {id}");
+        let now = natives(&lab);
+        for target in AGENTS {
+            for left in ["remove", "kept", "edited", "update"] {
+                assert_eq!(with_status(&lab, target, left), set(&[]), "{way} {id}");
+            }
+            let again = lab.ok("local.apply", json!({ "target": target }));
+            assert_eq!(again["writes"], 0, "{way} {id}: {again}");
+        }
+        assert_eq!(natives(&lab), now, "{way} {id}");
+        if way == "rename_id" {
             continue;
         }
-        for root in ROOTS {
-            let there = exists(&lab, &format!("{root}/fold"));
-            assert_eq!(there, kind == "mcp", "{way} {id}: {root}");
-        }
-        // Nothing is left to do for the entry, and nothing else moved.
-        for target in AGENTS {
-            assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{way} {id}");
-            assert_eq!(
-                lab.ok("local.apply", json!({ "target": target }))["writes"],
-                0
-            );
-        }
+        // Nothing else moved.
         for (path, text) in MINE {
             assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
         }
@@ -1437,7 +1482,7 @@ fn a_landing_that_was_taken_over_can_leave_and_the_batch_still_reverts() {
         let records = accept_all(&lab);
         assert_eq!(records.len(), 2);
         for path in [".codex/AGENTS.md", ".hermes/SOUL.md"] {
-            let text = fs::read_to_string(lab.home.join(path)).unwrap_or_default();
+            let text = found(fs::read_to_string(lab.home.join(path))).unwrap_or_default();
             assert!(!text.contains("continuo"), "{path}: {text}");
         }
         assert_eq!(lab.claude_md(), after[0]);
@@ -1479,8 +1524,9 @@ fn a_landing_that_is_switched_off_is_not_a_removal() {
     // Switched off in the layout this machine follows: nothing moves, and nobody can make it.
     off("\"codex\"");
     round(&lab);
-    for item in held(&lab) {
-        assert!(item.starts_with("codex:"), "{item}");
+    let waiting: BTreeSet<String> = held(&lab).into_iter().collect();
+    assert_eq!(waiting, entries("codex"));
+    for item in waiting {
         let params = json!({"item": item, "decision": "accept"});
         let (result, _) = lab.confirmed("sync.decide", params);
         let refused = result.unwrap_err();
@@ -1507,7 +1553,8 @@ fn a_landing_that_is_switched_off_is_not_a_removal() {
         .collect();
     assert!(!kept.is_empty(), "{preview}");
     round(&lab);
-    let waiting = held(&lab);
+    let waiting: BTreeSet<String> = held(&lab).into_iter().collect();
+    assert_eq!(waiting, &entries("codex") | &entries("hermes"));
     let item = waiting.iter().find(|i| i.starts_with("codex:")).unwrap();
     let params = json!({"item": item, "decision": "accept"});
     let (result, _) = lab.confirmed("sync.decide", params);
