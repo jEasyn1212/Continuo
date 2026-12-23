@@ -526,6 +526,18 @@ test.each([
   expect(panel()).toContain(text);
 });
 
+test("What a landing left behind is said after a sync, and leads to where it is removed", async () => {
+  answers["sync.run"] = {
+    ...REPORT,
+    apply: { left: [{ target: "hermes", home: "/x", removable: false }] },
+  };
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("有落点离开布局以后，还留着一些内容没有移除");
+  await click("去本机应用");
+  await screen.findByRole("heading", { level: 1, name: "本机应用" });
+});
+
 test("What is left to do by hand after a decision or a sync is said", async () => {
   const step = "请在 ~/.hermes/config.yaml 里手工删掉「press」";
   answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });

@@ -212,6 +212,13 @@ function After({
           onClick={() => openTab("waiting")}
         />
       )}
+      {!!apply.left?.length && (
+        <Todo
+          text="有落点离开布局以后，还留着一些内容没有移除"
+          action="去本机应用"
+          onClick={() => openPage("machine")}
+        />
+      )}
       {(!!takeover?.alerts?.length || !!takeover?.error) && (
         <Todo
           text={

@@ -87,6 +87,8 @@ export interface RunReport {
   apply: {
     applied?: unknown[];
     held?: unknown[];
+    /** Folders a landing left with something still in them. */
+    left?: { target: string; home: string; removable: boolean }[];
     disclosure?: string[] | null;
     error?: { code: string; message: string; details?: object };
   };
