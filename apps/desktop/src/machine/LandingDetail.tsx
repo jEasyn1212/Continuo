@@ -36,6 +36,7 @@ import {
   editsOf,
   stoppedOf,
   givenBack,
+  decidable,
   heldOf,
   notStarted,
   regionsOf,
@@ -49,6 +50,7 @@ export function LandingDetail({
   landing,
   state,
   status,
+  waits,
   round,
   reread,
   takeOver,
@@ -57,6 +59,8 @@ export function LandingDetail({
   state: State;
   status: MachineStatus | undefined;
   /** Counts the page's reloads: previews are asked for again with each. */
+  /** Until it is read, everything that waits is taken for a decision. */
+  waits?: Waiting;
   round: number;
   reread: () => void;
   /** Opens the takeover plan below. */
@@ -72,6 +76,7 @@ export function LandingDetail({
   const fresh = notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
+  const asked = decidable(held, waits?.held);
   const stopped = stoppedOf(status, id);
   // Nothing can be told or done about its files before that.
   const edits = stopped ? [] : editsOf(regions, held);
@@ -118,8 +123,8 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && !writable && !stopped && (
-          <Waits items={held} round={round} />
+        {asked.length > 0 && !writable && !stopped && (
+          <Waits items={asked} data={waits} />
         )}
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
@@ -198,16 +203,13 @@ export function LandingDetail({
   );
 }
 
+/** What this page reads of `sync.held`. */
+export interface Waiting {
+  held: HeldEntry[];
+  code_changes?: CodeChange[];
+}
 /** What waits on the sync page. A landing that only got another folder says so. */
-function Waits({ items, round }: { items: string[]; round: number }) {
-  const { can } = useConnection();
-  const { data } = useLoad(
-    can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
-    () =>
-      patient(() =>
-        call<{ held: HeldEntry[]; code_changes?: CodeChange[] }>("sync.held"),
-      ),
-  );
+function Waits({ items, data }: { items: string[]; data?: Waiting }) {
   const itemName = useItemName();
   const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
   const groups = changesOf(data?.code_changes, items);

@@ -19,7 +19,7 @@ import {
   useLoad,
   useShell,
 } from "../common";
-import { LandingDetail } from "./LandingDetail";
+import { LandingDetail, type Waiting } from "./LandingDetail";
 import { Layouts } from "./Layouts";
 import { Left } from "./Left";
 import "./machine.css";
@@ -59,6 +59,14 @@ export function MachinePage() {
     if (sync && head.current !== sync.head) again();
     head.current = sync?.head ?? head.current;
   }, [sync, again]);
+  const ids = [...(sync?.held ?? []), ...(status.data?.held_back?.items ?? [])];
+  // Why they wait, and which of them are one change.
+  const waits = useLoad(
+    ids.length && can("sync.held") === "ready"
+      ? `${ids.join()}#${round}`
+      : null,
+    () => patient(() => call<Waiting>("sync.held")),
+  );
   const rows = (layout?.targets ?? [])
     .map((landing) => ({
       landing,
@@ -67,6 +75,7 @@ export function MachinePage() {
         status.data,
         status.loading ? READING : UNREAD,
         sync?.held,
+        waits.data?.held,
       ),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);
@@ -149,6 +158,7 @@ export function MachinePage() {
                     landing={shown.landing}
                     state={shown.state}
                     status={status.data}
+                    waits={waits.data}
                     round={round}
                     reread={reread}
                     takeOver={() => setWanted((n) => n + 1)}

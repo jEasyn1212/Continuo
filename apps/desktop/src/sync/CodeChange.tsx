@@ -255,16 +255,18 @@ function Pick({
                 <strong>{kind}</strong>
               </label>
             </legend>
-            {some.map((item) => (
-              <label key={item}>
-                <input
-                  type="checkbox"
-                  checked={picked.has(item)}
-                  onChange={() => set([item], !picked.has(item))}
-                />{" "}
-                {title(itemName(item).target ?? "")}
-              </label>
-            ))}
+            <div>
+              {some.map((item) => (
+                <label key={item}>
+                  <input
+                    type="checkbox"
+                    checked={picked.has(item)}
+                    onChange={() => set([item], !picked.has(item))}
+                  />{" "}
+                  {title(itemName(item).target ?? "")}
+                </label>
+              ))}
+            </div>
           </fieldset>
         );
       })}

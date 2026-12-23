@@ -861,14 +861,21 @@ test("What one change of code stopped is one card and one answer", async () => {
   });
 });
 
-test("What was applied for one change is one row for each entry", async () => {
+test("Entries of the same landings are one row in the record, with the landings behind it", async () => {
+  const at = (entry: string, ...targets: string[]) =>
+    targets.map((target) => `${target}:${entry}`);
   answers["sync.held"] = lists({
     records: [
       {
         id: "r1",
         at: 1_797_000_000,
         kind: "confirmed",
-        entries: CODE_ROWS.map((h) => h.item),
+        entries: [
+          ...at("mcp:crane", "claude-code", "codex"),
+          // The order of the landings does not matter.
+          ...at("mcp:kite", "codex", "claude-code"),
+          ...at("skill:fold", "claude-code"),
+        ],
         changes: [],
         undo: null,
       },
@@ -877,10 +884,16 @@ test("What was applied for one change is one row for each entry", async () => {
   await open();
   await tab(/^记录/);
   const [card] = screen.getAllByRole("article");
-  const rows = within(card).getAllByRole("listitem");
-  expect(rows).toHaveLength(2);
-  expect(rows[0].textContent).toMatch(/crane.*Claude Code.*codex/i);
-  expect(rows[1].textContent).toMatch(/fold.*Claude Code/i);
+  const [both, one, ...more] = within(card).getAllByRole("listitem");
+  expect(more).toHaveLength(0);
+  const fold = both.querySelector("details")!;
+  expect(fold.open).toBe(false);
+  expect(fold.querySelector("summary")!.textContent).toMatch(
+    /crane.*kite.*2 个落点/,
+  );
+  expect(fold.textContent).toMatch(/Claude Code.*codex/i);
+  expect(one.querySelector("details")).toBeNull();
+  expect(one.textContent).toMatch(/fold.*Claude Code/i);
 });
 
 test.each([
@@ -919,6 +932,10 @@ test("Some of it is ticked apart, and what that leaves on the old code is said",
   await act(async () =>
     fireEvent.click(codeCard().getAllByRole("checkbox")[2]),
   );
+  const whole = codeCard().getByRole<HTMLInputElement>("checkbox", {
+    name: /crane/,
+  });
+  expect([whole.checked, whole.indeterminate]).toEqual([false, true]);
   expect(panel()).toContain("其余的还在用旧代码");
   expect(panel()).toContain("新代码才会在连接里生效");
   await click("接受选中的 1 项", codeCard());

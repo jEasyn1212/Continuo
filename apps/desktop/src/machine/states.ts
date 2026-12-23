@@ -1,4 +1,9 @@
-import type { Landing, RegionStatus } from "../common";
+import {
+  waitsForAgent,
+  type HeldEntry,
+  type Landing,
+  type RegionStatus,
+} from "../common";
 import type { MachineStatus, Region } from "./types";
 
 export interface State {
@@ -72,6 +77,18 @@ const REGIONS: Record<RegionStatus, State> = {
     text: "一致",
     about: "本机文件和知识库一样。",
   },
+};
+/** An entry of the landing waits, and the person is who it waits for. */
+const DECIDE: State = {
+  ...REGIONS.pending_review,
+  mark: "●",
+  text: "等你决定",
+};
+/** Everything that waits does so for the agent, whose version was not right at the last round. */
+const HELD_BACK: State = {
+  ...REGIONS.pending_review,
+  about:
+    "上次同步时 agent 的版本对不上，所以先停着，这里保持上次批准的样子。现在不用你决定，再同步一次就会重新看。",
 };
 /** `kept` for one key of a file, where a folder has no locator. */
 const BY_HAND: State = {
@@ -152,6 +169,7 @@ export function stateOf(
   status: MachineStatus | undefined,
   otherwise: State,
   waiting: string[] = [],
+  entries?: HeldEntry[],
 ): State {
   const { status: ready, id } = landing;
   if (ready.state === "disabled") return DISABLED;
@@ -181,7 +199,8 @@ export function stateOf(
         ? BY_HAND
         : (REGIONS[r.status] ?? UNKNOWN),
     );
-  if (held.length) states.push(REGIONS.pending_review);
+  if (held.length)
+    states.unshift(decidable(held, entries).length ? DECIDE : HELD_BACK);
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
@@ -221,6 +240,12 @@ export const heldOf = (
 ): string[] =>
   [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter((i) =>
     i.startsWith(`${target}:`),
+  );
+
+/** Those of `held` a person can decide, as far as `sync.held` was read. */
+export const decidable = (held: string[], entries: HeldEntry[] = []) =>
+  held.filter(
+    (item) => !entries.some((e) => e.item === item && waitsForAgent(e.reasons)),
   );
 
 /** Not readable where the layout points now: the landing moved, and that waits for a decision. */

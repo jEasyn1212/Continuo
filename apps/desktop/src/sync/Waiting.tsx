@@ -76,24 +76,13 @@ export function Waiting({
 }
 
 /** `target:slot:id` on screen: what it is, and which agent it goes to. */
-export function ItemLabel({
-  item,
-  also = [],
-}: {
-  item: string;
-  /** The same entry at other landings. */
-  also?: string[];
-}) {
-  const itemName = useItemName();
-  const { name, slot } = itemName(item);
-  const targets = [item, ...also].flatMap((i) => itemName(i).target ?? []);
+export function ItemLabel({ item }: { item: string }) {
+  const { name, slot, target } = useItemName()(item);
   return (
     <span className="sync-item">
       <strong>{name}</strong>
       <span className="tag">{slot}</span>
-      {targets.map((id) => (
-        <LandingName key={id} id={id} />
-      ))}
+      {target && <LandingName id={target} />}
     </span>
   );
 }

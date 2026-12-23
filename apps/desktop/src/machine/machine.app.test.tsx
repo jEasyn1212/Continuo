@@ -248,7 +248,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "–已退回接管",
     "?状态看不懂",
     "✎本机改过",
-    "❄冻结中",
+    "●等你决定",
     "−会移除",
     "○还没写入",
     "○还没写入",
@@ -446,7 +446,7 @@ test("A landing that got another folder waits for a decision, not for a hand edi
   await screen.findByText("这个落点换了目录，等你决定");
   expect(text()).toContain("rules 常驻内容 换了位置，内容没变");
   expect(text()).toContain("接受其中任何一项，就是接受整个落点");
-  expect(text()).toContain("冻结中");
+  expect(text()).toContain("●等你决定");
   expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
   expect(calls("local.plan")).toHaveLength(0);
   await click("去同步页决定");
@@ -505,6 +505,22 @@ test("One change of code is one thing to decide, with a button right to it", asy
     "waiting",
     "claude-code:always:rules",
   );
+});
+
+test("What waits for the version of its agent alone is not said to wait for a person", async () => {
+  sync = { held: ["claude-code:mcp:crane"] };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  answers["sync.held"] = () =>
+    ok({
+      held: [{ item: sync.held![0], reasons: [{ reason: "version_unknown" }] }],
+      code_changes: [],
+    });
+  await open();
+  await screen.findByText(/^上次同步时 agent 的版本对不上/);
+  expect(text()).toContain("❄冻结中");
+  expect(text()).not.toMatch(/等你决定|去同步页决定/);
 });
 
 test("A preview refused for a change of code leads to that change", async () => {
