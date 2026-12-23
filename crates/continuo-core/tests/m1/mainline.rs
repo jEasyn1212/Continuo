@@ -203,9 +203,7 @@ fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
     );
     case.fact("both see the same tip", json!(head(b)), json!(head(a)));
 
-    if TOGETHER {
-        script(&mut case, &pair, &mut now);
-    }
+    script(&mut case, &pair, &mut now);
     secrets::sweep(&pair);
 }
 
@@ -223,7 +221,8 @@ fn script(case: &mut Case, pair: &Pair, now: &mut Library) {
         &b.agents(),
     );
     a.alone();
-    case.tree("A: the script waits", &old, &a.agents());
+    let found = a.agents();
+    case.tree("A: the script waits", &from_a_copy(old, &found), &found);
     a.accept();
     case.tree("A: the script is accepted", &now.agents(DESK), &a.agents());
     still(case, "A", a);
@@ -233,6 +232,26 @@ fn script(case: &mut Case, pair: &Pair, now: &mut Library) {
         json!(head(a)),
         json!(pair.published()),
     );
+}
+
+/// The library has moved on, so whoever reads the skill through a link is given a private copy
+/// of what was approved.
+fn from_a_copy(mut tree: Tree, found: &Tree) -> Tree {
+    for place in [".claude", ".claude-personal", ".agents"] {
+        let link = format!("~/{place}/skills/fold");
+        let copy = match &found[&link] {
+            Node::Link(to) if to.starts_with("~/.config/continuo/out/held/skills-fold/") => to,
+            other => panic!("{link} is no copy: {}", Node::text(Some(other))),
+        };
+        for (path, node) in tree.iter_mut().filter(|(path, _)| path.starts_with(&link)) {
+            match node {
+                Node::Link(to) => *to = copy.clone(),
+                Node::File(_, mode) | Node::Dir(mode) => *mode &= 0o700,
+            }
+            assert!(found.contains_key(path), "{path}");
+        }
+    }
+    tree
 }
 
 const LANDINGS: [&str; 7] = [
@@ -345,10 +364,6 @@ const TRAVEL: u32 = 0o700;
 /// P11 in docs/acceptance-m1.md: releasing a credential spells the whole JSON file anew and
 /// sorts its keys. `false` is how it has to be; remove this with the fix.
 const P11: bool = true;
-
-/// Whether one answer settles a skill three landings of Codex read. It comes with
-/// `m1-files-fixes` (677e095); remove this with that merge.
-const TOGETHER: bool = false;
 
 /// What the library says, and from that every file of the three agents.
 struct Library {

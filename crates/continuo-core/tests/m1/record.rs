@@ -22,7 +22,7 @@ impl Node {
             Some(Node::Dir(mode)) => json!({"directory": format!("{mode:o}")}),
         }
     }
-    fn text(node: Option<&Node>) -> String {
+    pub fn text(node: Option<&Node>) -> String {
         match node {
             Some(Node::File(bytes, mode)) => {
                 format!("({mode:o})\n{}", String::from_utf8_lossy(bytes))
