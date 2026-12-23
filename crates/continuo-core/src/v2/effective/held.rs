@@ -131,6 +131,17 @@ fn tampered() -> crate::Error {
     )
 }
 
+/// Repository path of the file `rel` of `skill`.
+fn skill_repo_path(skill: &ResolvedSkill, rel: &str) -> String {
+    format!("{}/{}", skill.root.trim_end_matches('/'), rel)
+}
+
+/// [`skill_repo_path`] of every file of `skill`.
+pub fn skill_repo_paths(skill: &ResolvedSkill) -> Vec<String> {
+    let files = skill.files.iter();
+    files.map(|f| skill_repo_path(skill, &f.path)).collect()
+}
+
 /// Files of a copy as they must be on disk.
 fn expected_skill(
     staging: &Staging,
@@ -139,11 +150,11 @@ fn expected_skill(
     dir: &Path,
 ) -> Result<Vec<(PathBuf, NodeState)>> {
     let mut out = Vec::new();
+    let mut texts = staging.clear_all(commit, &skill_repo_paths(skill))?;
     for file in &skill.files {
         let rel = safe_rel(&file.path)?;
-        let repo = format!("{}/{}", skill.root.trim_end_matches('/'), rel);
-        let bytes = staging
-            .clear(commit, &repo)?
+        let bytes = texts
+            .remove(&skill_repo_path(skill, rel))
             .ok_or_else(|| Code::PlanChanged.err("an approved skill file is not in its commit"))?;
         if sha256_hex(&bytes) != file.sha256 || bytes.len() as u64 != file.len {
             return Err(Code::PlanChanged.err("an approved skill file does not match its digest"));

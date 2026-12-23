@@ -6,6 +6,7 @@ import {
   Files,
   NotYet,
   Panel,
+  PathText,
   patient,
   useConnection,
   useLoad,
@@ -110,6 +111,7 @@ function Rollback({
   change: Change;
 }) {
   const { can } = useConnection();
+  const title = useTitle();
   const { data, error, loading, reload } = useLoad(`${receipt}#${round}`, () =>
     patient(() => call<RollbackPreview>("local.rollback_preview", { receipt })),
   );
@@ -123,6 +125,12 @@ function Rollback({
         <>
           <h3>退回以后，文件会变成这样</h3>
           <Files files={data.files} />
+          {data.kept?.map(({ path, targets }) => (
+            <p key={path}>
+              <PathText path={path} /> 留着不动，
+              {targets.map(title).join("、")} 还在用。
+            </p>
+          ))}
           <Effects effects={data.effects} />
           {can("local.rollback") === "ready" ? (
             <div className="actions">

@@ -542,6 +542,7 @@ pub fn inspect<'a>(
                     sources: Vec::new(),
                     readers,
                     sha256: None,
+                    mode: None,
                 }],
             });
             continue;
@@ -648,6 +649,7 @@ pub fn inspect<'a>(
                     sources: merged_sources,
                     readers: all_targets.into_iter().collect(),
                     sha256: sha,
+                    mode: None,
                 }],
             });
         } else {
@@ -730,6 +732,7 @@ pub fn inspect<'a>(
                     sources,
                     readers: authors.into_iter().collect(),
                     sha256: sha,
+                    mode: None,
                 });
             }
             changeset.changes.push(FileChange {
@@ -848,7 +851,7 @@ fn with_path(op: FileOp, path: PathBuf) -> FileOp {
     }
 }
 
-fn is_install_mode_mismatch(a: &FileOp, b: &FileOp) -> bool {
+pub(in crate::v2) fn is_install_mode_mismatch(a: &FileOp, b: &FileOp) -> bool {
     matches!(
         (a, b),
         (

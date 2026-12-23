@@ -52,6 +52,46 @@ test("The service's own words are folded away, and an unknown code still reads w
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+test("A directory that was moved during a write is named", () => {
+  const pending = (moved: string[]) =>
+    describeError(
+      new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
+    );
+  expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
+  expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
+});
+
+test("Landings that want something else at one place are named with what they want", () => {
+  const conflicts = [
+    { kind: "install_mode", targets: ["codex", "codex/work"], path: "~/a" },
+  ];
+  const text = (details: object) =>
+    describeError(new ServiceError("blocked", "raw", { ...details }));
+  const link = { install: "symlink", same_content: true };
+  const others = [
+    { target: "codex/work", state: "unchanged", wants: link },
+    {
+      target: "codex/home",
+      state: "waiting",
+      wants: { install: "copy", same_content: false },
+    },
+    { target: "codex/trip", state: "kept", wants: { removed: true } },
+    { target: "codex/desk", state: "waiting", wants: null },
+  ];
+  const said = text({ conflicts, others });
+  expect(said.title).toContain("没有做任何改动");
+  expect(said.next).toContain("codex/work 要软链；");
+  expect(said.next).toContain(
+    "codex/home 要副本，要的内容是另一个版本，它自己也在等你决定；",
+  );
+  expect(said.next).toContain("codex/trip 要移除这一项，因为");
+  expect(said.next).toContain("codex/desk 要什么现在还判断不了，");
+  // One landing applied by itself has no `others`.
+  expect(text({ conflicts }).next).toContain("codex、codex/work");
+  const other = [{ kind: "content", targets: ["codex"], path: "~/a" }];
+  expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
+});
+
 test("Each reason a private repository could not be used has its own words", () => {
   const reasons = [
     ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(

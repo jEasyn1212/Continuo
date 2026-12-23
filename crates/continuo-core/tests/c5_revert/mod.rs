@@ -18,6 +18,10 @@ pub(super) struct Lab {
     pub env: ThreeAgentEnv,
     pub legacy: MockLegacy,
     pub writer: Writer,
+    /// Folders the person let the import read.
+    pub approved: Vec<PathBuf>,
+    /// Links the person chose to have moved away.
+    pub chosen: BTreeSet<PathBuf>,
 }
 
 /// Everything a takeover or a revert may change, permanent backups and journals aside.
@@ -33,6 +37,8 @@ impl Lab {
         let env = ThreeAgentEnv::new();
         let writer = env.writer();
         Self {
+            approved: env.approved(),
+            chosen: BTreeSet::new(),
             env,
             legacy: MockLegacy::with_controllable_auto(),
             writer,
@@ -47,6 +53,8 @@ impl Lab {
     ) -> T {
         let env = &self.env;
         let mut hooks = TestHooks::new(env, &self.legacy);
+        hooks.approved = self.approved.clone();
+        hooks.chosen = self.chosen.clone();
         hooks.on_fault = Some(Box::new(fault));
         let takeover = Takeover {
             paths: &env.paths,

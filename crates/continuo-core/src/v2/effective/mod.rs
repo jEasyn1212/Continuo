@@ -35,7 +35,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -240,7 +240,12 @@ impl Landing {
         ) != (&now.agent, &now.home, &now.native_profile)
     }
 
-    /// This landing without its entries: where it is, for [`Record::left`].
+    /// The same landing at the same directory.
+    pub fn same_place(&self, other: &Landing) -> bool {
+        self.target.id == other.target.id && !self.moved_to(&other.instance)
+    }
+
+    /// This landing without its entries: where it is, for [`Record::left`] and [`Ledger::left`].
     pub fn place(&self) -> Landing {
         let mut target = self.target.clone();
         target.always.clear();
@@ -360,6 +365,10 @@ pub struct Ledger {
     pub pins: Vec<Pin>,
     #[serde(default)]
     pub records: Vec<Record>,
+    /// Places a landing left while something of it stayed there, oldest first and without
+    /// entries (`drift::left`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Landing>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).
@@ -434,21 +443,6 @@ impl Ledger {
 
     pub fn held(&self, key: &EntryKey) -> Option<&Held> {
         self.held.iter().find(|h| &h.key == key)
-    }
-
-    /// Everything accepting `key` accepts: a layout change goes for the whole landing at once.
-    pub fn accepted_with(&self, key: &EntryKey) -> BTreeSet<EntryKey> {
-        let layout = |h: &Held| h.reasons.contains(&Reason::Layout);
-        let mut keys = BTreeSet::from([key.clone()]);
-        if self.held(key).is_some_and(layout) {
-            keys.extend(
-                self.held
-                    .iter()
-                    .filter(|h| h.key.target == key.target && layout(h))
-                    .map(|h| h.key.clone()),
-            );
-        }
-        keys
     }
 
     pub fn pin(&self, key: &EntryKey) -> Option<&Pin> {

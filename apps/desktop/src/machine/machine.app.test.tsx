@@ -602,6 +602,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
       binding,
       effects: [],
       files: [file("a.md", "@@ -1 +1 @@\n-new\n+old")],
+      kept: [{ path: "~/shared.md", targets: ["codex"] }],
     });
   answers["local.rollback"] = ({ plan }) =>
     plan === "b2"
@@ -614,7 +615,9 @@ test("Rolling back is previewed and bound to that preview", async () => {
   expect(history.textContent).toContain("要整批退回");
   expect(within(history).getAllByRole("button")).toHaveLength(1);
   await click("预览退回", history);
-  expect((await region_("退回预览")).textContent).toContain("+old");
+  const shown = (await region_("退回预览")).textContent;
+  expect(shown).toContain("+old");
+  expect(shown).toMatch(/shared\.md 留着不动，codex 还在用。/);
   expect(calls("local.rollback")).toHaveLength(0);
 
   binding = "b2";

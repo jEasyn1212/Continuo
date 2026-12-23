@@ -235,6 +235,7 @@ pub fn changeset<'a>(
                 sources: planned.sources.clone(),
                 readers: vec![plan.target.clone()],
                 sha256: fragment_sha256(&planned.op, after.as_ref())?,
+                mode: None,
             });
         }
         changes.changes.push(FileChange {
@@ -256,7 +257,7 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     let mut effects = Effects::none();
     for c in &changes.changes {
         let at = c.path.to_str().map(str::to_owned);
-        if swap::replaced_with(changes, &c.path) {
+        if swap::replaced_with(changes, &c.path) || swap::swept(c) {
             continue;
         }
         if !c.is_noop() {
@@ -290,29 +291,13 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                             "写入可执行的内容",
                         );
                     }
-                    if let Some(before_mode) = before_mode {
-                        let gained = mode & 0o077 & !before_mode;
-                        if gained != 0 {
-                            effects.push(
-                                EffectKind::VisibilityExpansion,
-                                at.clone(),
-                                "放宽了文件的权限",
-                            );
-                            // A file only its owner could read is where agents keep tokens and
-                            // auth (`~/.claude.json`, `auth.json`): opening it to other users
-                            // decides who can read those credentials, so the device owner
-                            // confirms it (review B M3 recheck F4). So does giving everybody a
-                            // read or write they did not have, whatever the group could do
-                            // (N2). Other widenings stay visibility changes.
-                            if before_mode & 0o077 == 0 || gained & 0o006 != 0 {
-                                effects.push(
-                                    EffectKind::SecretDestination,
-                                    at.clone(),
-                                    "这台电脑上的其他账户也能读到或改掉这个文件，里面可能有密钥",
-                                );
-                            }
-                        }
+                    if let Some(before) = before_mode {
+                        widened(&mut effects, &at, before, *mode, "文件");
                     }
+                }
+                // What is in a directory is behind its permissions too.
+                (Some(NodeState::DirMode { mode: before }), Some(NodeState::DirMode { mode })) => {
+                    widened(&mut effects, &at, *before, *mode, "目录")
                 }
                 _ => {}
             }
@@ -340,6 +325,34 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
     }
     effects
 }
+
+/// Permissions other users of this machine gain on a file or directory (`what`).
+///
+/// A file only its owner could read is where agents keep tokens and auth (`~/.claude.json`,
+/// `auth.json`): opening it to other users decides who can read those credentials, so the device
+/// owner confirms it (review B M3 recheck F4). So does giving everybody a read or write they did
+/// not have, whatever the group could do (N2). Other widenings stay visibility changes.
+fn widened(effects: &mut Effects, at: &Option<String>, before: u32, after: u32, what: &str) {
+    let gained = after & 0o077 & !before;
+    if gained == 0 {
+        return;
+    }
+    effects.push(
+        EffectKind::VisibilityExpansion,
+        at.clone(),
+        format!("放宽了{what}的权限"),
+    );
+    if before & 0o077 == 0 || gained & 0o006 != 0 {
+        effects.push(
+            EffectKind::SecretDestination,
+            at.clone(),
+            format!("这台电脑上的其他账户也能读到或改掉这个{what}，里面可能有密钥"),
+        );
+    }
+}
+
+/// How a hand edit that is in the way is settled.
+pub const BY_RECLAIM: &str = "local.status shows the edit and what can be done with it; settle it with local.reclaim, then try again";
 
 /// Every managed region the plan writes must still be what this machine last wrote there,
 /// judged per path and locator against the newest recorded fragment:
@@ -380,9 +393,11 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                         .as_ref()
                         .is_some_and(|node| sealed::widened(node, &recorded)) => {}
             (Some(_), Some(_)) => {
+                let mut details = at();
+                details["next"] = serde_json::json!(BY_RECLAIM);
                 return Err(Code::ExternalChange
                     .err("a managed region was edited by hand since Continuo wrote it; nothing was written")
-                    .details(at()))
+                    .details(details))
             }
             (Some(_), None) => {
                 return Err(Code::ExternalChange
