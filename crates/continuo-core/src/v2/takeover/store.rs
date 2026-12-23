@@ -228,6 +228,9 @@ pub struct TakeoverJournal {
     pub backup_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_id: Option<String>,
+    /// For a revert: paths the confirmed plan leaves as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<PathBuf>,
 }
 
 /// Recorded when rollback or explicit revert encounters external edits or verification failure.
@@ -283,6 +286,16 @@ pub struct TakeoverState {
     /// History of all takeover batches (oldest first).
     #[serde(default)]
     pub batches: Vec<BatchRecord>,
+}
+
+impl BatchRecord {
+    /// `local.takeover_revert` can give this batch back, or finish an earlier attempt to.
+    pub fn revertible(&self) -> bool {
+        matches!(
+            self.status,
+            BatchStatus::Active | BatchStatus::RevertIncomplete
+        )
+    }
 }
 
 impl TakeoverState {

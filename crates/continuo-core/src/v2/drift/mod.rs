@@ -13,7 +13,8 @@ use super::{
         host::{AdapterHost, AdapterStatus, HostView},
         transforms,
     },
-    contract::*,
+    contract::{api::FileSummary, *},
+    diff::{Differ, Shown, SourceDiff},
     git::publish::Staging,
     writer::Writer,
 };
@@ -94,6 +95,17 @@ pub struct Preview {
     pub binding: ConfirmationBinding,
     pub effects: Effects,
     pub summary: Vec<String>,
+}
+
+/// [`Preview`] with what it would write and what the hand edit was, as `v2::diff` shows them.
+#[derive(Debug, Serialize)]
+pub struct Shows {
+    pub preview: Preview,
+    pub native: Vec<FileSummary>,
+    /// Library files a reclaim would commit.
+    pub source: Vec<SourceDiff>,
+    /// From what Continuo last wrote in this fragment to what is there now.
+    pub edit: Shown,
 }
 
 #[derive(Debug, Serialize)]
@@ -177,8 +189,10 @@ impl Drift<'_> {
         let mut detached = BTreeSet::new();
         let mut previous = Ownership::new();
         for receipt in self.writer.receipts()? {
+            // Giving a write back is not opting out: what it no longer owns was not owned before.
+            let detaches = receipt.reverts.is_none();
             for entry in receipt.entries {
-                if !entry.written {
+                if !entry.written && detaches {
                     for old in previous.get(&entry.path).into_iter().flatten() {
                         if old.sha256.is_some()
                             && !entry.fragments.iter().any(|f| f.locator == old.locator)
@@ -430,6 +444,59 @@ impl Drift<'_> {
     /// action selects the preview, it does not authorize the change.
     pub fn prepare(&self, review: &Review, action: Action) -> Result<Preview> {
         Ok(self.build(review, action)?.preview)
+    }
+
+    /// [`Self::prepare`] with its diffs, for a person to read before choosing.
+    pub fn show(&self, review: &Review, action: Action, differ: &Differ) -> Result<Shows> {
+        let Prepared {
+            preview,
+            native,
+            source,
+        } = self.build(review, action)?;
+        let region = &preview.review.region;
+        // The recorded digest of an edited fragment is the one before the edit; compared with
+        // it, restoring a key would look like no change.
+        let mut owned = self.writer.ownership()?;
+        for f in owned.get_mut(&region.path).into_iter().flatten() {
+            if f.locator == region.locator {
+                f.sha256.clone_from(&preview.review.current);
+            }
+        }
+        let mut changed = Vec::new();
+        if let Some(repo) = &source {
+            for c in &repo.changes {
+                let before = match (&c.before, &repo.parent) {
+                    (Some(_), Some(parent)) => self.staging.show(parent, &c.path)?,
+                    _ => None,
+                }
+                .unwrap_or_default();
+                let after = c.after.as_ref().map_or(&[][..], |b| &b.content);
+                changed.push(differ.source(&preview.review.candidates, &c.path, &before, after));
+            }
+        }
+        let written = match self.latest()?.get(&region.path) {
+            Some(receipt) => self.writer.baseline(&receipt.id, &region.path)?,
+            None => None,
+        };
+        let now = native.changes.first().and_then(|c| c.before.as_ref());
+        // Without a stored copy of a file that was written there is nothing to compare with.
+        let edit = if written.is_some() || preview.review.base.is_none() {
+            differ.fragment(
+                &preview.review.candidates,
+                &region.path,
+                region.locator.as_deref(),
+                written.as_ref(),
+                now,
+            )
+        } else {
+            Shown::default()
+        };
+        Ok(Shows {
+            native: differ.files(&native, &owned),
+            source: changed,
+            edit,
+            preview,
+        })
     }
 
     fn build(&self, review: &Review, action: Action) -> Result<Prepared> {

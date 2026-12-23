@@ -8,6 +8,7 @@ use super::file_view::{self, compared, readable, FileView, Unavailable, TEXT_LIM
 use crate::{
     v2::{
         contract::error::Code,
+        diff::Differ,
         drift::connection_digest,
         effective::{self, status::SourceStop, Held, Item, Ledger, Record},
         effects::{self as fx, EntryKey, Slot},
@@ -22,7 +23,8 @@ use std::{
     path::Path,
 };
 
-/// All text one response carries. What comes after is marked, not shown.
+/// Text of conflicting files one response carries, next to the diffs `Differ` limits. What
+/// comes after is marked, not shown.
 const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 
 type Tree = BTreeMap<String, String>;
@@ -102,7 +104,7 @@ fn files_of<'t>(
 
 pub(super) struct History<'a> {
     staging: &'a Staging,
-    home: &'a Path,
+    differ: Differ,
     main: String,
     trees: BTreeMap<String, Tree>,
     /// Blob of every version of every connection file, by path and entry digest.
@@ -111,10 +113,10 @@ pub(super) struct History<'a> {
 }
 
 impl<'a> History<'a> {
-    pub fn new(staging: &'a Staging, home: &'a Path) -> Result<Self> {
+    pub fn new(staging: &'a Staging, home: &Path) -> Result<Self> {
         Ok(Self {
             staging,
-            home,
+            differ: Differ::new(home),
             main: staging
                 .head()?
                 .ok_or_else(|| Code::NotFound.err("no library commit"))?,
@@ -273,7 +275,7 @@ impl<'a> History<'a> {
     }
 
     /// The differences as the pages show them. Every blob is read at once.
-    pub fn views(&mut self, all: Vec<Vec<Differs>>) -> Result<Vec<Vec<FileView>>> {
+    pub fn views(&self, all: Vec<Vec<Differs>>) -> Result<Vec<Vec<FileView>>> {
         let wanted: BTreeSet<&str> = all
             .iter()
             .flatten()
@@ -294,20 +296,12 @@ impl<'a> History<'a> {
         self.staging.blobs(&ids, TEXT_LIMIT as u64)
     }
 
-    fn view(&mut self, d: &Differs, blobs: &BTreeMap<String, Vec<u8>>) -> FileView {
+    fn view(&self, d: &Differs, blobs: &BTreeMap<String, Vec<u8>>) -> FileView {
         let side = |id: &Option<String>| {
             id.as_ref()
                 .map(|id| text_of(&d.path, id, d.sealed, blobs).map(str::to_owned))
         };
-        let mut view = compared(&d.path, side(&d.before), side(&d.after), self.home);
-        if let Some(diff) = &view.diff {
-            if diff.len() > self.left {
-                (view.diff, view.truncated) = (None, true);
-            } else {
-                self.left -= diff.len();
-            }
-        }
-        view
+        compared(&d.path, side(&d.before), side(&d.after), &self.differ)
     }
 
     /// Both sides of every stopped source conflict, only the files that differ.
@@ -347,7 +341,7 @@ impl<'a> History<'a> {
             .map(|(_, id)| id.as_str())
             .collect();
         let blobs = self.read(wanted)?;
-        let (home, left) = (self.home, &mut self.left);
+        let (differ, left) = (&self.differ, &mut self.left);
         Ok(rows
             .iter()
             .map(|(entry, sealed, sides)| {
@@ -357,7 +351,7 @@ impl<'a> History<'a> {
                         .iter()
                         .map(|(path, id)| {
                             let text = text_of(path, id, *sealed, &blobs)
-                                .map(|t| file_view::shown(t, home))
+                                .map(|t| differ.screen(t))
                                 .and_then(|t| match t.len() <= *left {
                                     true => {
                                         *left -= t.len();
@@ -641,9 +635,6 @@ mod tests {
         assert_eq!(all[2]["unavailable"], "too_large", "{all}");
 
         history.left = 3;
-        let cut = shown(&mut history, &m);
-        assert_eq!(cut[0]["truncated"], true, "{cut}");
-        assert!(cut[0].get("diff").is_none(), "{cut}");
         let sides = json!(history.conflicts(&stop("skills/a", &one, &two)).unwrap());
         assert_eq!(sides[0]["local"]["files"][0]["unavailable"], "too_large");
         assert_eq!(sides[0]["remote"]["files"].as_array().unwrap().len(), 3);

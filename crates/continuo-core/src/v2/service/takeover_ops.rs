@@ -1,6 +1,7 @@
-//! C5 operations (D1): `local.takeover_preview`, `local.takeover`, `local.takeover_revert`, and
-//! the two places the service runs takeover under its lock: recovery of an interrupted takeover
-//! or revert journal, and legacy write-back detection on the sync and status paths.
+//! C5 operations (D1): `local.takeover_preview`, `local.takeover`, `local.takeover_revert_preview`,
+//! `local.takeover_revert`, and what the service asks takeover for elsewhere: recovery of an
+//! interrupted takeover or revert journal, recording legacy write-back during a sync, and the
+//! read-only takeover state in `local.status`.
 //!
 //! Every call builds one `takeover::Takeover` over this machine's trusted state: the approved
 //! `main` and layout (`targets::Approved`, so an unreviewed worktree never reaches C5), the
@@ -11,7 +12,7 @@
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
     repo_ops::{downcast, text},
-    state::{active, trusted_staging, RepoState},
+    state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
+use std::path::PathBuf;
 
 /// What C5 asks of the integrator, answered from this machine's approved state.
 /// Commit and layout are read when C5 asks for them: recovery and write-back detection never
@@ -172,31 +174,65 @@ pub(super) fn takeover_commit(
     })
 }
 
-struct Batch(String);
+/// The requested batch and the inconsistent files to leave as they are.
+fn revert_request(ctx: &Ctx, params: &Value) -> Result<(String, Vec<PathBuf>)> {
+    let keep = params["keep"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|p| expand_path(ctx.env, p))
+        .collect::<Result<_>>()?;
+    Ok((text(params, "batch").unwrap_or_default().to_owned(), keep))
+}
+
+/// `local.takeover_revert_preview`: what giving the batch back would do with that `keep`, or
+/// which files are in the way. Nothing is recorded, not even that they are.
+pub(super) fn revert_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let (batch, keep) = revert_request(ctx, params)?;
+    locked(ctx, |lock| {
+        with_takeover(ctx.env, lock, |t| {
+            Ok(serde_json::to_value(t.preview_revert(&batch, &keep)?)?)
+        })
+    })
+}
+
+struct Batch {
+    id: String,
+    keep: Vec<PathBuf>,
+}
 
 pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let batch = text(params, "batch").unwrap_or_default().to_owned();
+    let (batch, keep) = revert_request(ctx, params)?;
     let preview = locked(ctx, |lock| {
-        with_takeover(ctx.env, lock, |t| t.preview_revert(&batch))
+        with_takeover(ctx.env, lock, |t| t.preview_revert(&batch, &keep))
     })?;
     if !preview.ready {
         return Err(Code::ExternalChange
             .err("files changed since the takeover; nothing is overwritten, resolve them first")
             .details(json!({
                 "batch": batch,
-                "paths": preview.external_conflicts,
+                "paths": preview.external_conflicts.iter()
+                    .filter(|p| !preview.kept.contains(p))
+                    .collect::<Vec<_>>(),
                 "summary": preview.summary,
+                "next": "put each file back as it was before or right after the takeover, or name it in keep to leave it as it is; local.takeover_revert_preview shows the result",
             })));
     }
     let binding = preview
         .binding
         .clone()
         .ok_or_else(|| Code::Blocked.err("the revert preview has no binding to confirm"))?;
+    if text(params, "plan").is_some_and(|p| p != preview.plan) {
+        return Err(Code::PlanChanged
+            .err("the takeover revert changed since it was previewed; preview again")
+            .details(json!({"plan": preview.plan})));
+    }
     Ok(Prepared {
         binding,
         effects: preview.effects,
         summary: preview.summary,
-        state: Box::new(Batch(batch)),
+        state: Box::new(Batch { id: batch, keep }),
     })
 }
 
@@ -206,11 +242,13 @@ pub(super) fn revert_commit(
     prepared: Prepared,
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
-    let Batch(batch) = downcast(prepared)?;
+    let Batch { id, keep } = downcast(prepared)?;
     let proof = confirmation
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("a revert is always confirmed locally"))?;
     with_takeover(ctx.env, &tx.lock, |t| {
-        Ok(serde_json::to_value(t.revert(&tx.lock, &batch, &proof)?)?)
+        Ok(serde_json::to_value(
+            t.revert(&tx.lock, &id, &keep, &proof)?,
+        )?)
     })
 }
 
@@ -225,15 +263,41 @@ pub(super) fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> 
     Ok(outcome.map(|o| serde_json::to_value(o)).transpose()?)
 }
 
-/// Legacy write-back after a takeover (sync and status paths): alerts and paused landings.
+/// Record legacy write-back after a takeover (sync path): alerts and paused landings.
 /// `None` before any takeover on this machine.
 pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
-    if takeover::store::load_state(env.paths())?
-        .active_batch
-        .is_none()
-    {
+    let state = takeover::store::load_state(env.paths())?;
+    if state.active_batch.is_none() && state.writeback_alerts.is_empty() {
         return Ok(None);
     }
     let report = with_takeover(env, lock, |t| t.detect_writeback(lock))?;
     Ok(Some(serde_json::to_value(report)?))
+}
+
+/// The takeover part of `local.status`, read only: write-back as it stands now, the batch that
+/// is live and the one whose revert is unfinished. `None` before any takeover on this machine.
+pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
+    let state = takeover::store::load_state(env.paths())?;
+    if state.batches.is_empty() && state.revert_incomplete.is_none() {
+        return Ok(None);
+    }
+    let mut out = serde_json::to_value(with_takeover(env, lock, |t| t.writeback())?)?;
+    out["active"] = json!(state
+        .active_batch
+        .as_deref()
+        .and_then(|id| state.batch(id))
+        .map(|b| json!({
+            "batch_id": b.batch_id,
+            "layout": b.layout,
+            "targets": b.targets,
+            "created_at": b.created_at,
+            "backup_path": b.backup_path,
+        })));
+    out["revert_incomplete"] = json!(state.revert_incomplete.as_ref().map(|r| json!({
+        "batch_id": r.batch_id,
+        "reason": r.reason,
+        "paths": r.paths,
+        "recorded_at": r.recorded_at,
+    })));
+    Ok(Some(out))
 }

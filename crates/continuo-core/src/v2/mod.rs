@@ -20,6 +20,7 @@
 pub mod adapter;
 pub mod compose;
 pub mod contract;
+pub mod diff;
 pub mod drift;
 pub mod effective;
 pub mod effects;
