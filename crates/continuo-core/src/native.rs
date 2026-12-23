@@ -826,7 +826,15 @@ pub fn rollback_preview(store: &Store, registry: &Registry, target_id: &str) -> 
         json!({"target":t,"layout":l,"expected_revision":old.revision,"changes":changes.iter().filter(|c|c.purpose!="mcp_configuration").collect::<Vec<_>>(),"mcp_changes":changes.iter().filter(|c|c.purpose=="mcp_configuration").map(|c|json!({"path":c.path,"purpose":c.purpose,"restore":true})).collect::<Vec<_>>(),"reload":reload_for(&changes),"current_session_verified":false,"action":"rollback","restores_previous_application":old.previous.is_some()}),
     )
 }
-pub(crate) fn lock(store: &Store) -> Result<fs::File> {
+/// Unlocks explicitly: a child process another thread is just starting still shares the file
+/// until it runs, and closing alone would leave the lock held for that long.
+pub(crate) struct Lock(fs::File);
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+pub(crate) fn lock(store: &Store) -> Result<Lock> {
     let path = vault_path(store, "native-apply.lock")?;
     guard(&path)?;
     let file = fs::OpenOptions::new()
@@ -841,7 +849,7 @@ pub(crate) fn lock(store: &Store) -> Result<fs::File> {
             "Another native configuration update is running",
         )
     })?;
-    Ok(file)
+    Ok(Lock(file))
 }
 fn persist_selection(store: &Store, id: &str, value: &Option<Applied>) -> Result<()> {
     if let Some(version) = value {
