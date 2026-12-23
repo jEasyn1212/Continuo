@@ -1109,40 +1109,28 @@ fn copied(d: &Device) {
     d.clean(&["claude-code"]);
 }
 
-/// Until the writer can turn a link into a folder, the package that became encrypted stays as
-/// it was approved, the refusal says why, and nothing is half written: on the machine that
-/// encrypts, and on another one that receives it.
+/// The package becomes encrypted where it was linked: on the machine that encrypts, and on
+/// another one that receives it. It waits as it was, whole, until the person accepts it; then
+/// the link becomes an owner-only copy. The first machine takes that back and accepts it again.
 #[test]
-fn a_linked_package_that_becomes_encrypted_stays_whole() {
-    let (a, b) = linked();
-    a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
-    for d in [&a, &b] {
-        d.timed();
-        assert_eq!(d.held("claude-code"), [LINKED]);
-        still_linked(d);
-        let e = d.blocked("sync.decide", json!({"item":LINKED,"decision":"accept"}));
-        println!("{e} {:?}", e.details);
-        still_linked(d);
-        d.timed();
-        still_linked(d);
-    }
-}
-
-/// The complete transition, on both machines: accept, get an owner-only copy, roll it back to
-/// the link and accept it again.
-#[test]
-#[ignore = "needs the writer to replace a managed link with a folder (jEasyn1212/m1-local-ops)"]
 fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
     let (a, b) = linked();
     a.ok("library.encrypt", json!({"kind":"skill","id":"paper"}));
     for d in [&a, &b] {
         d.timed();
         still_linked(d);
+        assert_eq!(d.held("claude-code"), [LINKED]);
         d.ok("sync.decide", json!({"item":LINKED,"decision":"accept"}));
         copied(d);
         d.timed();
         copied(d);
     }
+    a.ok("local.rollback", json!({}));
+    still_linked(&a);
+    a.ok("sync.unpin", json!({"item":LINKED}));
+    a.timed();
+    a.ok("sync.decide", json!({"item":LINKED,"decision":"accept"}));
+    copied(&a);
 }
 
 /// Every operation in the catalog, called with parameters that reach an encrypted entry. An
