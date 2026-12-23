@@ -18,6 +18,7 @@ use crate::{
         contract::{error::Code, Confirmation, Instance, ResolvedTarget, TxLock},
         drift::{Action, Drift, Review},
         effective::Ledger,
+        secrets::sealed::Confidential,
         writer::Writer,
     },
     Result,
@@ -52,7 +53,7 @@ impl Inputs {
         }
         let approved = Approved::load(ctx.env)?;
         let (pairs, unavailable) = {
-            let view = approved.view()?;
+            let view = approved.opened(ctx.env)?;
             let expansion = approved.expansion(ctx.env, &view)?;
             let (resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
             (
@@ -62,7 +63,7 @@ impl Inputs {
                     .collect::<Vec<_>>(),
                 failed
                     .into_iter()
-                    .map(|(id, e)| json!({"target": id, "error": {"code": e.code, "message": e.message}}))
+                    .map(|(id, e)| json!({"target": id, "error": {"code": e.code, "message": e.message, "details": e.details}}))
                     .collect::<Vec<_>>(),
             )
         };
@@ -105,6 +106,16 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         rows.push(json!({"target": target.id, "agent": target.agent, "regions": reviews}));
     }
     let mut out = json!({"targets": rows, "unavailable": inputs.unavailable});
+    // Files that hold encrypted content and that another program opened to other users again.
+    // This is not a hand edit: the next write makes them private.
+    let staging = trusted_staging(ctx.env, &inputs.active.state);
+    let exposed = Confidential::load(&staging).exposed(&inputs.writer.ownership()?);
+    if !exposed.is_empty() {
+        out["readable_by_others"] = json!({
+            "paths": exposed,
+            "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
+        });
+    }
     if let Some(items) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,

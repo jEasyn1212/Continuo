@@ -1,7 +1,7 @@
 //! Invert only the single note whose replacement explains the whole fragment.
 //! No guessed splitting, imported file wrappers or expanded index lines.
 use super::*;
-use crate::format_v1;
+use crate::{format_v1, v2::secrets::sealed};
 use serde_json::Value;
 
 pub(super) struct Edit {
@@ -159,6 +159,7 @@ impl Drift<'_> {
     ) -> Result<(RepoChangeset, Effects)> {
         let parent = self.staging.head()?.ok_or_else(stale)?;
         let path = format!("notes/{}.md", edit.id);
+        sealed::refuse_reclaim(self.staging, &parent, &path)?;
         let bytes = self.staging.show(&parent, &path)?.ok_or_else(stale)?;
         let before = RepoEntry::of(&bytes, false);
         if before.sha256 != edit.sha256 {

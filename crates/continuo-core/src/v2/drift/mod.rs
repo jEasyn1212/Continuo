@@ -15,6 +15,7 @@ use super::{
     },
     contract::*,
     git::publish::Staging,
+    secrets::sealed::{Confidential, Reach},
     writer::Writer,
 };
 use crate::Result;
@@ -488,10 +489,13 @@ impl Drift<'_> {
             }
         }
         change.fragments = fragments;
-        let native = Changeset {
+        let mut native = Changeset {
             changes: vec![change],
             reverts: None,
         };
+        // A restored file is written like any other apply: private when it holds encrypted text.
+        let tightened =
+            Confidential::load(self.staging).tighten(&mut native, &owned, Reach::Written);
         effects.extend(transforms::derive_effects(&native, &owned));
         effects.extend(transforms::fragment_effects(&native, &owned));
         let mut scope = review.other_targets.clone();
@@ -504,7 +508,7 @@ impl Drift<'_> {
             digest_json(&self.targets)?,
             digest_json(&(action, &native, &source, &effects))?,
         );
-        let summary = vec![
+        let mut summary = vec![
             format!("{action:?} {} ({})", region.target, region.path.display()),
             format!(
                 "Region: {}",
@@ -521,6 +525,7 @@ impl Drift<'_> {
             ),
             format!("Other targets: {}", review.other_targets.join(", ")),
         ];
+        summary.extend(tightened);
         Ok(Prepared {
             preview: Preview {
                 review: review.clone(),

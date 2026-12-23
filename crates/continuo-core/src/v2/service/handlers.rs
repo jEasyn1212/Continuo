@@ -237,7 +237,7 @@ fn probed_versions(env: &ServiceEnv) -> Result<BTreeMap<String, String>> {
             .collect());
     }
     let approved = targets::Approved::load(env)?;
-    let view = approved.view()?;
+    let view = approved.opened(env)?;
     let expansion = approved.expansion(env, &view)?;
     let (resolved, _) = targets::resolve_all(env, &view, &expansion);
     Ok(resolved

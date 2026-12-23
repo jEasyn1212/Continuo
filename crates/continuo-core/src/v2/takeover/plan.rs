@@ -29,6 +29,7 @@ use crate::{
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
+        secrets::sealed::{Confidential, Reach},
     },
     Result,
 };
@@ -775,7 +776,7 @@ impl Takeover<'_> {
                             for f in &r_skill.files {
                                 let repo_path =
                                     format!("{}/{}", r_skill.root.trim_end_matches('/'), f.path);
-                                if let Some(bytes) = self.staging.show(&commit, &repo_path)? {
+                                if let Some(bytes) = self.staging.clear(&commit, &repo_path)? {
                                     let mode = if f.executable { 0o755 } else { 0o644 };
                                     mem_sources =
                                         mem_sources.file_mode(copy.path.join(&f.path), bytes, mode);
@@ -799,6 +800,32 @@ impl Takeover<'_> {
                     let expected_source = self.worktree.join(&r_skill.root);
                     r_skill.source = expected_source.clone();
                     l_skill.source = expected_source;
+                }
+            }
+            // The text of an encrypted on-demand note exists on disk only as a private held copy.
+            for (r_note, l_note) in rendered_target
+                .on_demand
+                .iter_mut()
+                .zip(logical_target.on_demand.iter_mut())
+                .filter(|(n, _)| n.path.starts_with(held::root(self.paths)))
+            {
+                match held::note(self.paths, self.staging, &commit, r_note) {
+                    Ok(copy) => {
+                        for c in copy.changes {
+                            held_copy_changes.insert(c.path.clone(), c);
+                        }
+                        r_note.path = copy.path.clone();
+                        l_note.path = copy.path;
+                    }
+                    Err(err) => {
+                        blockers.push(blocker(
+                            BlockerKind::IncompleteSnapshot,
+                            Some(&tid),
+                            None,
+                            format!("文字 `{}` 副本校验失败：{}", r_note.id, err.message),
+                        ));
+                        skill_ok = false;
+                    }
                 }
             }
             if !skill_ok {
@@ -1450,10 +1477,15 @@ impl Takeover<'_> {
 
         // Verify final changeset has no Unknown effects (e.g. Dir <-> Symlink swap) and obeys
         // read-back size limits (`ScopedView::DEFAULT_LIMIT`).
-        let native_changeset = Changeset {
+        let mut native_changeset = Changeset {
             changes,
             reverts: None,
         };
+        let confidential = Confidential::load(self.staging);
+        let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
+        let mut manual_steps = manual_steps;
+        manual_steps.extend(tightened.iter().cloned());
+        confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
         // The batch hands every agent's native configuration to Continuo at once (review B M3):
@@ -1708,6 +1740,7 @@ impl Takeover<'_> {
                 r.targets.join(", ")
             )));
         }
+        summary.extend(tightened);
 
         let preview = TakeoverPreview {
             ready: true,

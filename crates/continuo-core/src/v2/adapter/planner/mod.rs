@@ -847,6 +847,32 @@ fn find_copy_skill<'a>(
         .find(|s| s.id == skill_src.id && s.install == SkillInstall::Copy)
 }
 
+/// Replace every copy-installed skill directory of a single target's `plan` with its files, the
+/// same expansion [`inspect`] makes when it merges targets.
+pub(crate) fn expand_copies(
+    plan: &mut Plan,
+    skills: &[ResolvedSkill],
+    write_scope: &[PathScope],
+    skill_sources: &dyn ReadOnlyView,
+) -> Result<()> {
+    let mut ops = Vec::with_capacity(plan.ops.len());
+    for planned in std::mem::take(&mut plan.ops) {
+        match (&planned.op, find_copy_skill(&planned.sources, skills)) {
+            (FileOp::Dir { path }, Some(skill)) => ops.extend(expand_copy_skill(
+                path,
+                skill,
+                &planned.sources,
+                write_scope,
+                Some(skill_sources),
+                &mut plan.effects,
+            )?),
+            _ => ops.push(planned),
+        }
+    }
+    plan.ops = ops;
+    Ok(())
+}
+
 fn expand_copy_skill(
     dest_root: &Path,
     skill: &ResolvedSkill,

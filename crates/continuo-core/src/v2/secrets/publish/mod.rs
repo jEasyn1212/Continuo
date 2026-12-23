@@ -32,11 +32,13 @@ use std::{
 
 mod import;
 mod model;
+mod reader;
 mod restore;
 mod review;
 mod service;
 mod transaction;
 use model::*;
+pub(super) use reader::Reader;
 pub use service::{handler, with_local_input};
 
 #[derive(Deserialize)]
@@ -402,7 +404,10 @@ impl<'a> Vault<'a> {
             let mut latest = Self::open(self.env)?;
             latest.state.hold = Some(remote.to_owned());
             latest.save(lock)?;
-            if approved.is_none() {
+            let listed = self
+                .list(remote)?
+                .is_some_and(|l| l.devices.iter().any(|d| d.id == self.repo.device));
+            if approved.is_none() || listed {
                 if let Some(list) = &r.remote_list {
                     return Err(Code::Blocked.err("请在本机核对新收件人名单，确认后再次同步")
                         .details(json!({"reason":"recipient_confirmation","next":"device.confirm_recipient","generation":list.generation})));

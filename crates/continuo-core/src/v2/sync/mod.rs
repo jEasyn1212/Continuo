@@ -44,13 +44,22 @@ use crate::{
     Result,
 };
 use serde::Serialize;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// What the integrator supplies.
 pub trait Hooks {
     /// Every landing of this machine resolved at `commit`: library at that commit → layout →
     /// composition (D1). Worktree-backed sources point into the active worktree.
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>>;
+    /// Landings left out of `landings(commit)` because an encrypted entry they use cannot be
+    /// opened on this machine, with why. They keep what this machine approved and stay paused;
+    /// they are never taken for a landing the library removed.
+    fn unopened(&self, _commit: &str) -> Result<BTreeMap<String, String>> {
+        Ok(BTreeMap::new())
+    }
     /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;
     /// `[merge_drivers]` of `local.toml`.

@@ -28,6 +28,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
+use std::{cell::RefCell, collections::BTreeMap};
 
 /// What C4 asks of the integrator, answered from this machine's approved state.
 struct ServiceHooks<'a> {
@@ -36,6 +37,8 @@ struct ServiceHooks<'a> {
     state: &'a RepoState,
     selection: Option<Selection>,
     local: Option<String>,
+    /// Per commit already resolved, the landings an encrypted entry stopped and why.
+    unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl Hooks for ServiceHooks<'_> {
@@ -44,9 +47,31 @@ impl Hooks for ServiceHooks<'_> {
             // No layout selected yet: nothing lands on this machine.
             None => Ok(Vec::new()),
             Some(selection) => {
-                targets::landings_at(self.env, self.lock, self.state, selection, commit)
+                let landed =
+                    targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+                self.unopened.borrow_mut().insert(
+                    commit.to_owned(),
+                    landed
+                        .unopened
+                        .into_iter()
+                        .map(|u| (u.target.id, u.error.message))
+                        .collect(),
+                );
+                Ok(landed.ready)
             }
         }
+    }
+
+    fn unopened(&self, commit: &str) -> Result<BTreeMap<String, String>> {
+        if !self.unopened.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .unopened
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
@@ -91,6 +116,7 @@ pub(super) fn with_engine<T>(
         state: &active.state,
         selection,
         local,
+        unopened: RefCell::default(),
     };
     let engine = Engine {
         lock,

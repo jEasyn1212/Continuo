@@ -13,6 +13,7 @@ use crate::{
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
+        secrets::sealed::Opener,
     },
     Error, Result,
 };
@@ -23,6 +24,7 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 /// Largest local state file the service reads.
@@ -77,6 +79,7 @@ pub(super) fn trusted_staging(env: &ServiceEnv, state: &RepoState) -> Staging {
     Staging::new(env.paths(), Git::default())
         .with_guard(env.guard().clone())
         .with_host(Host::with_roots(&roots, Some(&state.repo_id)))
+        .with_opener(Arc::new(Opener::new(env)))
 }
 
 /// `repo_id` of `continuo.toml` in `commit`; `repo_mismatch` unless it is the trusted one.

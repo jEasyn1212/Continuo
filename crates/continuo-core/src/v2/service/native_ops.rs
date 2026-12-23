@@ -18,7 +18,7 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
-            transforms,
+            planner, transforms,
         },
         contract::{
             api::{Apply, Change, FileSummary, PlanPreview, Rollback},
@@ -27,12 +27,16 @@ use crate::{
             node_sha256,
             redact::redact,
             Changeset, Confirmation, ConfirmationBinding, EffectKind, FileChange, Fragment,
-            NodeState, Ownership, Receipt, Recovery, ResolvedTarget, ScopedView,
+            NodeState, Ownership, Receipt, Recovery, ResolvedSkill, ResolvedTarget, ScopedView,
+            SkillInstall,
         },
         drift::Drift,
         effective::{self, exec, held, Ledger, RecordKind},
         effects as fx,
-        secrets::grants,
+        secrets::{
+            grants,
+            sealed::{Confidential, Reach},
+        },
         writer::Writer,
     },
     Result,
@@ -60,10 +64,18 @@ struct NativePlan {
     /// Rendered from the effective landing while C4 holds the worktree back: the ledger
     /// already records it, and the checkout must stay where the round left it.
     held_back: bool,
+    /// Files whose permissions this apply tightens because they hold encrypted content.
+    tightened: Vec<String>,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
     Writer::new(ctx.env.paths())
+}
+
+/// What this library ever kept encrypted: never shown, and readable by the owner only.
+fn confidential(ctx: &Ctx) -> Result<Confidential> {
+    let state = active(ctx.env)?.state;
+    Ok(Confidential::load(&trusted_staging(ctx.env, &state)))
 }
 
 /// `before` of a native binding: each path's current node digest plus its recorded ownership.
@@ -92,7 +104,7 @@ fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
         return held_back_target(live, params);
     }
     let approved = targets::Approved::load(ctx.env)?;
-    let view = approved.view()?;
+    let view = approved.opened(ctx.env)?;
     let expansion = approved.expansion(ctx.env, &view)?;
     let id = targets::pick(&expansion, text(params, "target"))?;
     let resolved = targets::resolve(ctx.env, &view, &expansion, &id)?;
@@ -150,11 +162,26 @@ fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
     })
 }
 
+/// A target this machine never wrote: a sync round can only have listed its entries as
+/// waiting, there is no approved version to protect. One that was written and then rolled
+/// back, given up or undone has a receipt, a landing or a pin, and keeps asking entry by entry.
+fn never_written(ledger: &Ledger, receipts: &[Receipt], target: &str) -> bool {
+    !ledger.landings.contains_key(target)
+        && ledger.pins.iter().all(|p| p.key.target != target)
+        && ledger
+            .held
+            .iter()
+            .filter(|h| h.key.target == target)
+            .all(|h| h.base.is_none())
+        && !receipts.iter().any(|r| reads(r, target))
+}
+
 /// C4 keeps every entry of this target that waits for a decision, or that this machine undid;
-/// writing the target here would overwrite them.
-fn refuse_waiting(ledger: &Ledger, target: &str) -> Result<()> {
+/// writing the target here would overwrite them. The first write of a target is let through:
+/// `local.apply` confirms the whole target as a layout change, with every effect it has.
+fn refuse_waiting(ledger: &Ledger, writer: &Writer, target: &str) -> Result<()> {
     let waiting = ledger.waiting(Some(target));
-    if waiting.is_empty() {
+    if waiting.is_empty() || never_written(ledger, &writer.receipts()?, target) {
         return Ok(());
     }
     Err(Code::Blocked
@@ -203,10 +230,39 @@ fn recorded(
     );
     next.applied = Some(head.to_owned());
     next.checkout = Some(head.to_owned());
+    // Only the first write of a target gets here with entries still waiting (`refuse_waiting`):
+    // the person confirmed all of them with it.
+    next.held.retain(|h| h.key.target != resolved.target.id);
     if next == loaded.ledger {
         return Ok(None);
     }
     Ok(Some(next.change(paths, &loaded.node)?))
+}
+
+/// Entries that are never read from the worktree are served from verified local copies (C4
+/// `held`): skills installed as copies, and encrypted on-demand notes, whose text exists on
+/// disk only there. Points `target` at them and returns the copies still to write.
+fn serve_copies(ctx: &Ctx, target: &mut ResolvedTarget, head: &str) -> Result<Vec<FileChange>> {
+    let paths = ctx.env.paths();
+    let root = held::root(paths);
+    let state = active(ctx.env)?.state;
+    let staging = trusted_staging(ctx.env, &state);
+    let mut changes = Vec::new();
+    for skill in &mut target.skills {
+        if skill.install == SkillInstall::Copy {
+            let copy = held::skill(paths, &staging, head, skill)?;
+            skill.source = copy.path;
+            changes.extend(copy.changes);
+        }
+    }
+    for note in &mut target.on_demand {
+        if note.path.starts_with(&root) {
+            let copy = held::note(paths, &staging, head, note)?;
+            note.path = copy.path;
+            changes.extend(copy.changes);
+        }
+    }
+    Ok(changes)
 }
 
 /// `${skill_dir:ID}` in a connection runs the approved held copy of skill `ID` from `head`,
@@ -275,6 +331,7 @@ fn exclude_unmanaged(
     ctx: &Ctx,
     resolved: &targets::Resolved,
     plan: &mut crate::v2::contract::Plan,
+    copies: &mut [ResolvedSkill],
 ) -> Result<()> {
     let own;
     let lock = match ctx.lock {
@@ -296,8 +353,7 @@ fn exclude_unmanaged(
         targets: &pairs,
         lock,
     };
-    let mut copies = resolved.target.skills.clone();
-    drift.exclude_unmanaged(plan, &mut copies)
+    drift.exclude_unmanaged(plan, copies)
 }
 
 /// Every file the plan would write must still be readable by the next plan (the same limit as
@@ -348,23 +404,32 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
     let source = reviewed_target(ctx, params)?;
-    let (resolved, head) = (source.resolved, source.head);
+    let (mut resolved, head) = (source.resolved, source.head);
     let ledger = effective_ops::ledger(env)?;
     let held_back = source.live.is_some();
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.
     if !held_back {
-        refuse_waiting(&ledger, &resolved.target.id)?;
+        refuse_waiting(&ledger, &writer(ctx), &resolved.target.id)?;
     }
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),
-        None => bind_skill_dirs(ctx, &resolved.target, &head)?,
+        None => {
+            let mut copies = serve_copies(ctx, &mut resolved.target, &head)?;
+            let (shown, bound, more) = bind_skill_dirs(ctx, &resolved.target, &head)?;
+            // The same version may be installed as a copy and run by a connection.
+            copies.extend(more);
+            let mut seen = BTreeSet::new();
+            copies.retain(|c| seen.insert(c.path.clone()));
+            (shown, bound, copies)
+        }
     };
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
     let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &shown)?;
     let mut plan = rendered.plan;
-    exclude_unmanaged(ctx, &resolved, &mut plan)?;
+    let mut skills = shown.skills.clone();
+    exclude_unmanaged(ctx, &resolved, &mut plan, &mut skills)?;
     let target = resolved.target.clone();
     if plan.blocked() {
         let items: Vec<_> = plan
@@ -381,6 +446,12 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     for s in &scope.write {
         check_scope(env, s)?;
     }
+    planner::expand_copies(
+        &mut plan,
+        &skills,
+        &scope.write,
+        &held::sources(&skills, &copies)?,
+    )?;
     let view = HostView::open(&scope.write, &scope.fields)?;
     let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     check_nodes(ctx, &changes)?;
@@ -390,6 +461,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
     crate::v2::secrets::grants::preserve(&ledger, &target.id, &plan, &mut changes, |_| false)?;
+    let confidential = confidential(ctx)?;
+    let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
     // writes nothing and asks nothing (review B M4).
     let mut effects = transforms::moving_effects(&plan.effects, &changes, &owned);
@@ -405,8 +478,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             ),
         );
     }
-    let effects = effects.dedup();
+    let mut effects = effects.dedup();
+    confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
+    manual_steps.extend(tightened.iter().cloned());
     manual_steps.extend(duplicate_steps(&target, &changes));
     if held_back {
         manual_steps.push(
@@ -429,9 +504,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         degradations: plan.degradations,
         budget: plan.budget,
         manual_steps,
-        files: summaries(&changes, &owned),
+        files: summaries(&changes, &owned, &confidential),
     };
     Ok(NativePlan {
+        tightened,
         preview,
         binding,
         changes,
@@ -475,6 +551,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         return Err(Code::PlanChanged.err("the plan changed since it was previewed; preview again"));
     }
     let mut summary = summary_lines(&planned.preview.files);
+    summary.extend(planned.tightened);
     let live = effective_ops::ledger(ctx.env)?;
     let prior = live.landings.get(&planned.resolved.target.id);
     for m in &planned.resolved.target.mcp {
@@ -765,7 +842,7 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // The ledger node an apply recorded is reverted with it, but it is bookkeeping, not a file
     // of the agent's.
     let config = ctx.env.paths().config_dir();
-    let mut files = summaries(&changes, &owned);
+    let mut files = summaries(&changes, &owned, &confidential(ctx)?);
     files.retain(|f| !f.path.starts_with(config));
     Ok(Prepared {
         binding: ConfirmationBinding::new(
@@ -842,7 +919,11 @@ fn managed_keys(before: &[Fragment], after: &[Fragment]) -> Option<String> {
     (!lines.is_empty()).then_some(lines)
 }
 
-fn summaries(changes: &Changeset, owned: &Ownership) -> Vec<FileSummary> {
+fn summaries(
+    changes: &Changeset,
+    owned: &Ownership,
+    confidential: &Confidential,
+) -> Vec<FileSummary> {
     changes
         .changes
         .iter()
@@ -871,6 +952,8 @@ fn summaries(changes: &Changeset, owned: &Ownership) -> Vec<FileSummary> {
                     .any(|f| f.locator.as_deref().is_some_and(|p| p.starts_with('/')))
                 {
                     managed_keys(previous, &c.fragments)
+                } else if confidential.conceals(c, previous) {
+                    None
                 } else {
                     diff(c.before.as_ref(), c.after.as_ref(), &c.path)
                 }
@@ -1015,7 +1098,7 @@ mod tests {
         };
         let mut owned = Ownership::new();
         for sign in ["+", "~", "-"] {
-            let files = summaries(&changes, &owned);
+            let files = summaries(&changes, &owned, &Confidential::default());
             assert_eq!(
                 files[0].diff.as_deref().unwrap().trim(),
                 format!("{sign} /mcpServers/new")

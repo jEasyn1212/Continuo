@@ -22,8 +22,9 @@ use serde_json::{json, Value};
 /// servers it would receive, where each came from, and the resident and index budget.
 pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let approved = Approved::load(ctx.env)?;
-    let view = approved.view()?;
+    let view = approved.opened(ctx.env)?;
     let expansion = approved.expansion(ctx.env, &view)?;
+    let encrypted = |id: &str| approved.entries.contains_key(&format!("notes/{id}.md.age"));
     let ids: Vec<String> = match text(params, "target") {
         Some(id) => vec![targets::pick(&expansion, Some(id))?],
         None => expansion.landings.iter().map(|l| l.id.clone()).collect(),
@@ -51,7 +52,13 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                     "agent": t.agent,
                     "persona": t.persona,
                     "always": t.always.iter().map(|n| &n.id).collect::<Vec<_>>(),
-                    "on_demand": t.on_demand.iter().map(|n| json!({"id": n.id, "when": n.when, "paths": n.paths})).collect::<Vec<_>>(),
+                    "on_demand": t.on_demand.iter().map(|n| {
+                        // The path scope is part of the note's text: not shown when encrypted.
+                        match encrypted(&n.id) {
+                            true => json!({"id": n.id, "encrypted": true}),
+                            false => json!({"id": n.id, "when": n.when, "paths": n.paths}),
+                        }
+                    }).collect::<Vec<_>>(),
                     "manual": t.manual,
                     "skills": t.skills.iter().map(|s| json!({"id": s.id, "install": s.install})).collect::<Vec<_>>(),
                     "mcp": t.mcp.iter().map(|m| &m.id).collect::<Vec<_>>(),
@@ -59,7 +66,9 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                     "sources": sources,
                 })
             }
-            Err(e) => json!({"target": id, "error": {"code": e.code, "message": e.message}}),
+            Err(e) => {
+                json!({"target": id, "error": {"code": e.code, "message": e.message, "details": e.details}})
+            }
         };
         out.push(row);
     }

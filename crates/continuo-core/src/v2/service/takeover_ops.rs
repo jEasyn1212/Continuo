@@ -20,7 +20,9 @@ use crate::{
         contract::{error::Code, Confirmation, TxLock},
         effective::exec,
         layout::single::Selection,
-        takeover::{self, LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding},
+        takeover::{
+            self, LandingReadiness, LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding,
+        },
         writer::Writer,
     },
     Result,
@@ -53,12 +55,22 @@ impl takeover::Hooks for ServiceHooks<'_> {
         let Some(selection) = &self.selection else {
             return Ok(Vec::new());
         };
-        Ok(
-            targets::landings_at(self.env, self.lock, self.state, selection, commit)?
-                .into_iter()
-                .map(|(instance, target)| TakeoverLanding::ready(instance, target))
-                .collect(),
-        )
+        let landed = targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+        let mut out: Vec<TakeoverLanding> = landed
+            .ready
+            .into_iter()
+            .map(|(instance, target)| TakeoverLanding::ready(instance, target))
+            .collect();
+        // An encrypted entry this machine cannot open stops its landing with the reason,
+        // instead of the landing silently missing.
+        out.extend(landed.unopened.into_iter().map(|u| TakeoverLanding {
+            instance: u.instance,
+            target: u.target,
+            readiness: LandingReadiness::Blocked {
+                reason: u.error.message,
+            },
+        }));
+        Ok(out)
     }
 
     fn legacy(&self) -> &dyn LegacyController {

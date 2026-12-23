@@ -4,6 +4,7 @@ pub mod envelope;
 pub mod grants;
 pub mod identity;
 pub mod publish;
+pub mod sealed;
 
 use crate::{
     v2::contract::{is_id, Code},

@@ -29,6 +29,7 @@ use crate::{
             control::{export_tree, failure, ls_tree, read_blobs, safe_relative, Entry, Git},
             scan,
         },
+        secrets::sealed::{self, Opener},
     },
     Result,
 };
@@ -64,6 +65,8 @@ pub struct Staging {
     host: scan::Host,
     /// Physical check of the staging and state directories for calls without a lock.
     guard: Option<PathGuard>,
+    /// Opens encrypted entries in memory for `clear`; nothing else in here decrypts.
+    opener: Option<std::sync::Arc<Opener>>,
     /// Test synchronization point, called with the staging directory and a step name.
     hook: Option<fn(&Path, &str)>,
     visibility: fn(&str) -> Result<Visibility>,
@@ -211,6 +214,7 @@ impl Staging {
             git,
             host: scan::Host::default(),
             guard: None,
+            opener: None,
             hook: None,
             visibility: github_visibility,
         }
@@ -227,6 +231,12 @@ impl Staging {
     /// (calls with a lock use the lock's guard).
     pub fn with_guard(mut self, guard: PathGuard) -> Self {
         self.guard = Some(guard);
+        self
+    }
+
+    /// Let [`Self::clear`] open encrypted entries with this device's key.
+    pub(crate) fn with_opener(mut self, opener: std::sync::Arc<Opener>) -> Self {
+        self.opener = Some(opener);
         self
     }
 
@@ -687,6 +697,40 @@ impl Staging {
             return Ok(None);
         };
         Ok(read_blobs(&self.git, &self.dir, &[entry.oid.as_str()], MAX_BLOB)?.remove(&entry.oid))
+    }
+
+    /// [`Self::show`] for rendering on this machine: when `commit` holds the entry of `path`
+    /// as a whole-file ciphertext, its text opened in memory with this device's key. Never use
+    /// it for anything that is committed, pushed or returned to a caller.
+    pub(crate) fn clear(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        sealed::read(self.opener.as_deref(), path, &|p| self.show(commit, p))
+    }
+
+    /// Ciphertext paths of every note and skill encrypted in any commit this repository has.
+    pub(crate) fn ever_encrypted(&self) -> Result<BTreeSet<String>> {
+        self.require()?;
+        let out = self.run(
+            &[
+                "log",
+                "--all",
+                "--diff-merges=combined",
+                "--format=",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--",
+                ":(glob)notes/*.md.age",
+                ":(glob)skills/*.tar.age",
+            ],
+            None,
+        )?;
+        let out = String::from_utf8(out)
+            .map_err(|_| Code::GitFailed.err("unexpected non-UTF-8 Git output"))?;
+        Ok(out
+            .split(['\0', '\n'])
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 
     /// Parents of `commit`, in order (empty for a root commit).

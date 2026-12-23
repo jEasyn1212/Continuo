@@ -27,6 +27,7 @@ use crate::{
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
+        secrets::sealed::{self, Opener},
     },
     Result,
 };
@@ -34,6 +35,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// The library this machine trusts, pinned to the approved commit.
@@ -78,9 +80,16 @@ impl Approved {
         })
     }
 
-    /// B1's view of the approved inventory; refuses an untracked or edited file.
+    /// B1's view of the approved inventory; refuses an untracked or edited file. Encrypted
+    /// entries stay closed: this is the view for operations that return library text.
     pub fn view(&self) -> Result<Reviewed<'_>> {
         self.active.library.reviewed(&self.entries)
+    }
+
+    /// [`Self::view`] with encrypted entries opened in memory, for rendering on this machine.
+    /// What an operation returns from it goes through `secrets::sealed::Confidential`.
+    pub fn opened(&self, env: &ServiceEnv) -> Result<Reviewed<'_>> {
+        Ok(self.view()?.opened(Arc::new(Opener::new(env))))
     }
 
     /// The selected layout and this machine's choices; stops on settings not honoured yet.
@@ -277,6 +286,30 @@ pub(super) fn landings_at(
     selection: &Selection,
     commit: &str,
 ) -> Result<Vec<(Instance, ResolvedTarget)>> {
+    Ok(landed_at(env, lock, state, selection, commit)?.ready)
+}
+
+/// The landings of a commit, and those left out because an encrypted entry they use cannot be
+/// opened on this machine: never a layout change, only a pause with a reason.
+pub(super) struct Landed {
+    pub ready: Vec<(Instance, ResolvedTarget)>,
+    pub unopened: Vec<Unopened>,
+}
+
+pub(super) struct Unopened {
+    pub instance: Instance,
+    /// The landing's binding, without entries.
+    pub target: ResolvedTarget,
+    pub error: crate::Error,
+}
+
+pub(super) fn landed_at(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    state: &RepoState,
+    selection: &Selection,
+    commit: &str,
+) -> Result<Landed> {
     let staging = trusted_staging(env, state);
     let entries = staging.approved_entries(commit)?;
     let export = staging.export(lock, commit)?;
@@ -284,16 +317,37 @@ pub(super) fn landings_at(
     if library.repo_id() != state.repo_id {
         return Err(Code::RepoMismatch.err("that commit holds a different library"));
     }
-    let view = library.reviewed(&entries)?;
+    let view = library
+        .reviewed(&entries)?
+        .opened(Arc::new(Opener::new(env)));
     let expansion = single::expand(&view, env.home(), selection, &rules())?;
-    let (resolved, _) = resolve_all(env, &view, &expansion);
-    Ok(resolved
+    let (resolved, failed) = resolve_all(env, &view, &expansion);
+    let unopened = failed
+        .into_iter()
+        .filter(|(_, error)| sealed::refused(error))
+        .filter_map(|(id, error)| {
+            let target = expansion.get(&id)?.target.clone()?;
+            Some(Unopened {
+                instance: Instance {
+                    agent: target.agent.clone(),
+                    home: target.home.clone(),
+                    native_profile: target.native_profile.clone(),
+                    version: None,
+                    read_only: false,
+                },
+                target,
+                error,
+            })
+        })
+        .collect();
+    let ready = resolved
         .into_iter()
         .map(|r| {
             let target = rebase(r.target, export.path(), &state.repo);
             (r.instance, target)
         })
-        .collect())
+        .collect();
+    Ok(Landed { ready, unopened })
 }
 
 /// Paths under the export, moved to the same place in the active worktree.

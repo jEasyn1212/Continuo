@@ -22,6 +22,7 @@ use crate::{
             Ledger, Loaded, Pin, Record, RecordKind,
         },
         effects::{self as fx, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
+        secrets::sealed::{self, Confidential, Reach},
     },
     Result,
 };
@@ -112,6 +113,8 @@ struct Rendered {
     dropped: BTreeSet<(String, EntryKind, String)>,
     /// Link targets this plan serves (worktree sources and held copies).
     served: BTreeSet<PathBuf>,
+    /// Files whose permissions are tightened because they hold encrypted content.
+    tightened: Vec<String>,
 }
 
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
@@ -305,17 +308,32 @@ impl Engine<'_> {
                         Side::Desired => (&dc, &new),
                     };
                     let Some(skill) = skill else { return Ok(None) };
-                    staging.show(
-                        commit,
-                        &format!("{}/{}", skill.root.trim_end_matches('/'), path),
-                    )
+                    let repo = format!("{}/{}", skill.root.trim_end_matches('/'), path);
+                    match staging.clear(commit, &repo) {
+                        // An encrypted version approved under an older recipient list: this
+                        // machine still has its verified copy.
+                        Err(e) if sealed::refused(&e) => {
+                            let copy = held::skill_dir(self.lock.paths(), &skill.id, &skill.files)?
+                                .join(path);
+                            match held::read_node(&copy)? {
+                                Some(NodeState::File { content, .. }) => Ok(Some(content)),
+                                _ => Err(e),
+                            }
+                        }
+                        bytes => bytes,
+                    }
                 };
-                effects.extend(fx::skill_effects(
+                match fx::skill_effects(
                     &key.id,
                     old.as_ref().map(|s| s.files.as_slice()),
                     new.as_ref().map(|s| s.files.as_slice()),
                     &mut read,
-                )?);
+                ) {
+                    Err(e) if sealed::refused(&e) => {
+                        push(&mut effects, EffectKind::Unknown, &e.message)
+                    }
+                    found => effects.extend(found?),
+                }
             }
             Slot::Mcp => {
                 let mcp = |v: Option<&Versioned>| match v.map(|v| &v.item) {
@@ -468,7 +486,37 @@ impl Engine<'_> {
         Ok(out)
     }
 
+    /// Approved entries of landings that cannot be composed at `w` (an encrypted entry does
+    /// not open) still read the worktree where the switch to `w` leaves their files alone.
+    fn unopened_at(
+        &self,
+        w: &str,
+        unopened: &BTreeMap<String, String>,
+        approved: &Entries,
+    ) -> Result<Entries> {
+        let mut out = Entries::new();
+        for (key, v) in approved
+            .iter()
+            .filter(|(k, _)| unopened.contains_key(&k.target))
+        {
+            let source = match &v.item {
+                Item::Skill(s) => &s.source,
+                Item::OnDemand(n) => &n.path,
+                _ => continue,
+            };
+            let Some(rel) = under(source, self.worktree) else {
+                continue;
+            };
+            if v.commit == w || !touches(&self.staging.changed(&v.commit, w)?, &rel) {
+                out.insert(key.clone(), v.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// The source a worktree-backed item has in the worktree at `w`, if it is that version.
+    /// The private copy an encrypted entry is read from is not one: it may still have to be
+    /// written.
     fn worktree_source(&self, item: &Item, at_w: &Entries) -> Result<Option<PathBuf>> {
         for (key, v) in at_w {
             if key.slot != item.slot() || key.id != item.id() {
@@ -477,11 +525,14 @@ impl Engine<'_> {
             match (item, &v.item) {
                 (Item::Skill(a), Item::Skill(b))
                     if a.root == b.root
+                        && b.source.starts_with(self.worktree)
                         && held::skill_digest(&a.files)? == held::skill_digest(&b.files)? =>
                 {
                     return Ok(Some(b.source.clone()))
                 }
-                (Item::OnDemand(a), Item::OnDemand(b)) if a.sha256 == b.sha256 => {
+                (Item::OnDemand(a), Item::OnDemand(b))
+                    if a.sha256 == b.sha256 && b.path.starts_with(self.worktree) =>
+                {
                     return Ok(Some(b.path.clone()))
                 }
                 _ => {}
@@ -594,6 +645,7 @@ impl Engine<'_> {
         owned: &Ownership,
         ledger: &Ledger,
         moving: &BTreeSet<EntryKey>,
+        confidential: &Confidential,
     ) -> Result<Rendered> {
         let mut out = Rendered {
             native: Changeset::default(),
@@ -602,6 +654,7 @@ impl Engine<'_> {
             adapter: BTreeMap::new(),
             dropped: BTreeSet::new(),
             served: BTreeSet::new(),
+            tightened: Vec::new(),
         };
         let drift = Drift {
             host: self.host,
@@ -690,6 +743,7 @@ impl Engine<'_> {
                     |k| moving.contains(k),
                 )?;
             }
+            out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
         }
         Ok(out)
     }
@@ -870,6 +924,11 @@ impl Engine<'_> {
             }
             Request::Undo { .. } => (None, Vec::new()),
         };
+        let unopened = match &commit {
+            Some(c) => self.hooks.unopened(c)?,
+            None => BTreeMap::new(),
+        };
+        let confidential = Confidential::load(self.staging);
         let mut unbound = BTreeSet::new();
         let desired = match &commit {
             Some(c) => self.desired(&pairs, c, &mut unbound)?,
@@ -913,6 +972,26 @@ impl Engine<'_> {
                     let a = approved.get(k);
                     let d = desired.get(k);
                     let va = a.map(Versioned::version).transpose()?;
+                    if let Some(why) = unopened.get(&k.target) {
+                        // What arrived for this landing cannot be read here, so its effect is
+                        // unknown: the approved version stays and nothing can accept it. A
+                        // key that is only locked for now, with nothing new, freezes nothing.
+                        if l.applied.as_deref() == Some(c.as_str()) && l.held(k).is_none() {
+                            continue;
+                        }
+                        let mut ce = Effects::none();
+                        ce.push(EffectKind::Unknown, None, why.clone());
+                        tiers.add(
+                            k,
+                            Reason::Effect {
+                                kind: EffectKind::Unknown,
+                            },
+                        );
+                        content.insert(k.clone(), ce);
+                        let candidate = digest_json(&("unopened", c, k))?;
+                        changed.insert(k.clone(), (va, Some(candidate), None));
+                        continue;
+                    }
                     let mut vd = d.map(Versioned::version).transpose()?;
                     let code = match (a, d) {
                         (Some(a), Some(_)) => match &a.item {
@@ -1045,6 +1124,9 @@ impl Engine<'_> {
                             "the effect of this change could not be determined; it stays paused",
                         ));
                     }
+                    if let Some(why) = unopened.get(&k.target) {
+                        return Err(Code::Blocked.err(why.clone()));
+                    }
                     if hand.contains_key(k) {
                         return Err(Code::ExternalChange.err(
                             "the native file was edited by hand; resolve that edit before accepting",
@@ -1175,11 +1257,17 @@ impl Engine<'_> {
                 head.clone()
             };
             let at_w = match (&w, &commit) {
-                (Some(w), Some(c)) if w == c => desired.clone(),
+                (Some(w), Some(c)) if w == c => {
+                    let mut at_w = desired.clone();
+                    at_w.extend(self.unopened_at(w, &unopened, &approved)?);
+                    at_w
+                }
                 (Some(w), _) => {
                     let mut ignore = BTreeSet::new();
                     let pairs = self.hooks.landings(w)?;
-                    self.desired(&pairs, w, &mut ignore)?
+                    let mut at_w = self.desired(&pairs, w, &mut ignore)?;
+                    at_w.extend(self.unopened_at(w, &self.hooks.unopened(w)?, &approved)?);
+                    at_w
                 }
                 (None, _) => Entries::new(),
             };
@@ -1224,6 +1312,7 @@ impl Engine<'_> {
                     &owned,
                     &l,
                     &moving_keys,
+                    &confidential,
                 )?;
                 let derived = self.derived(&rendered, &owned, &moving_keys);
                 if let Request::Round { .. } = request {
@@ -1340,6 +1429,7 @@ impl Engine<'_> {
                 effects.extend(d.clone());
             }
         }
+        confidential.screen(&mut effects);
 
         // The next ledger.
         let mut next = l.clone();
@@ -1543,6 +1633,7 @@ impl Engine<'_> {
                 summary.push(format!("writes {}", path.display()));
             }
         }
+        summary.extend(rendered.tightened.iter().cloned());
         let _ = sha256_hex;
         Ok(Planned {
             inverse,
