@@ -197,7 +197,7 @@ test("Taking over is one page: why not yet, then the whole plan", async () => {
   await click("预览接管");
   const preview = await panel("接管计划");
   expect(preview.textContent).toContain("还不能接管");
-  expect(preview.textContent).toContain("缺少必需的 agent 落点");
+  expect(preview.textContent).toContain("布局里没有 codex，接管要有它");
   expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   // Old tools are named with how to stop them, and never said to be stopped.
   expect(preview.textContent).toContain("要你自己停用");

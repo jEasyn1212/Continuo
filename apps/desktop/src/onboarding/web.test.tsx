@@ -155,7 +155,7 @@ test("What the service refuses to take over is shown with its reasons", async ()
     patient,
   );
   expect(notice.parentElement!.textContent).toContain(
-    "缺少必需的 agent 落点：codex",
+    "布局里没有 codex，接管要有它",
   );
   await click("先不接管");
   await step("收尾");

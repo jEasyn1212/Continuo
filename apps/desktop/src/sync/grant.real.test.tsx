@@ -125,7 +125,8 @@ test.runIf(ownerDouble())(
     expect(back.textContent).toContain("重新放行");
 
     const second = await row();
-    expect(second.textContent).toMatch(/个人.*也读得到这个文件/);
+    // The names of the landings come with an answer of their own.
+    await within(second).findByText(/个人.*也读得到这个文件/, {}, LONG);
     await click("放行", second);
     await answer("去确认");
     await says(/用了，已经写进配置文件/);
