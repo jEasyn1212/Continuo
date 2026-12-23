@@ -297,7 +297,7 @@ pub(super) fn landings_at(
 }
 
 /// Paths under the export, moved to the same place in the active worktree.
-fn rebase(mut target: ResolvedTarget, from: &Path, to: &Path) -> ResolvedTarget {
+pub(super) fn rebase(mut target: ResolvedTarget, from: &Path, to: &Path) -> ResolvedTarget {
     let moved = |p: &Path| match p.strip_prefix(from) {
         Ok(rest) => to.join(rest),
         Err(_) => p.to_path_buf(),

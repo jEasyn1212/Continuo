@@ -148,6 +148,26 @@ fn the_double_is_gated_and_release_builds_refuse_it() {
     }
 }
 
+/// Operations that always ask on this machine but have no handler yet. Each needs a grade row
+/// when it lands (review B M3 recheck 2, N3).
+const NOT_YET: &[&str] = &["adapter.install", "adapter.trust", "merge_driver.register"];
+
+#[test]
+fn every_operation_that_always_asks_has_a_grade() {
+    use continuo_core::v2::{
+        contract::{catalog, Confirm},
+        service::Service,
+    };
+    for op in catalog().iter().filter(|o| o.confirm == Confirm::Always) {
+        let graded = grades::TABLE
+            .iter()
+            .any(|r| r.asks.iter().any(|(method, _)| *method == op.method));
+        let waiting = NOT_YET.contains(&op.method);
+        assert_eq!(Service::implemented(op.method), !waiting, "{}", op.method);
+        assert_eq!(graded, !waiting, "{} needs a grade row", op.method);
+    }
+}
+
 #[test]
 fn every_grade_row_is_checked_by_a_real_call() {
     let mut checked = std::collections::BTreeSet::new();
@@ -187,6 +207,14 @@ fn every_grade_row_is_checked_by_a_real_call() {
         "local.reclaim unmanage",
         "repo.init remote",
         "repo.join",
+        "import.commit",
+        "sync.undo_apply script",
+        "sync.undo_apply mcp",
+        "library.write mcp",
+        "library.write script",
+        "library.write layout",
+        "library.delete",
+        "library.rename_id",
     ] {
         assert!(rows.contains(required), "{required}");
     }

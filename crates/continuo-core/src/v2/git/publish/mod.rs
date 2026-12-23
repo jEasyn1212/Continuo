@@ -845,6 +845,18 @@ impl Staging {
         Ok(())
     }
 
+    /// The checks `commit` runs before anything is written, for a preview: content rules, the
+    /// resulting tree's format and, when given, that `local` still fits it. `base` holds the
+    /// parent's files (see `export`).
+    pub fn precheck(
+        &self,
+        changes: &RepoChangeset,
+        base: &Path,
+        local: Option<&str>,
+    ) -> Result<()> {
+        scan::precommit_with(changes, Some(base), &self.host, local)
+    }
+
     /// `commit`'s tree exported into a private scratch directory under the Git state, never
     /// the active worktree (D1: C4 resolves every landing of a commit on it). The directory
     /// is removed when the export is dropped.

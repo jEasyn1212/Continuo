@@ -31,6 +31,7 @@ pub const TABLE: &[Row] = &[
         "repo.join",
         &[("repo.join", Owner), ("repo.join", Presence)],
     ),
+    row("repo.remote", &[("repo.remote", Owner)]),
     // Device trust, pairing, recipients and recovery decide where ciphertext can be read.
     row("device.setup", &[("device.setup", Owner)]),
     row("recovery.create", &[("recovery.create", Owner)]),
@@ -49,17 +50,40 @@ pub const TABLE: &[Row] = &[
     row("library.encrypt", &[("library.encrypt", Owner)]),
     // Native configuration changing hands.
     row("import.batch_commit mcp", &[("import.batch_commit", Owner)]),
+    // One source: only plain text is imported this way, anything with an effect is refused.
+    row("import.commit", &[]),
     row("local.takeover", &[("local.takeover", Owner)]),
     row("local.takeover_revert", &[("local.takeover_revert", Owner)]),
     // Incoming changes held for review: accepting code needs the owner, holding it does not.
     row("sync.decide accept script", &[("sync.decide", Owner)]),
     row("sync.decide defer", &[("sync.decide", Presence)]),
     row("sync.decide revoke", &[("sync.decide", Presence)]),
+    // Undoing puts older content back: graded by that content, nothing asked for plain text.
+    row("sync.undo_apply text", &[]),
+    row("sync.undo_apply script", &[("sync.undo_apply", Owner)]),
+    row("sync.undo_apply mcp", &[("sync.undo_apply", Owner)]),
+    // Sync housekeeping on this machine and the repository.
+    row("sync.unpin", &[("sync.unpin", Presence)]),
+    row("sync.acknowledge", &[("sync.acknowledge", Presence)]),
+    row("sync.resolve", &[("sync.resolve", Presence)]),
+    row("sync.repair", &[("sync.repair", Presence)]),
+    row("sync.rebuild", &[("sync.rebuild", Presence)]),
+    row(
+        "sync.remove_path_backup",
+        &[("sync.remove_path_backup", Presence)],
+    ),
     // Hand edits: restoring an MCP connection needs the owner; text and unmanaging do not.
     row("local.reclaim restore mcp", &[("local.reclaim", Owner)]),
     row("local.reclaim restore text", &[("local.reclaim", Presence)]),
     row("local.reclaim unmanage", &[("local.reclaim", Presence)]),
     row("layout.select", &[("layout.select", Presence)]),
+    // Library edits: code and connections need the owner wherever they are used; removals,
+    // ID changes and bindings need the person's presence; plain text asks nothing.
+    row("library.write mcp", &[("library.write", Owner)]),
+    row("library.write script", &[("library.write", Owner)]),
+    row("library.write layout", &[("library.write", Presence)]),
+    row("library.delete", &[("library.delete", Presence)]),
+    row("library.rename_id", &[("library.rename_id", Presence)]),
 ];
 
 /// Runs `call` and checks it asked exactly the confirmations of row `case`, and that macOS was

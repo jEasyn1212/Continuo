@@ -189,10 +189,14 @@ fn join_resumes_between_local_reviews_and_rechecks_checkout_identity() {
         .call(&approve, "repo.join", params.clone())
         .unwrap_err();
     assert_eq!(next.code, "needs_local_confirmation");
-    let digest = next.details.unwrap()["binding"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    // The second review carries the same fields as the first.
+    let review = next.details.unwrap();
+    let digest = review["binding"].as_str().unwrap().to_owned();
+    assert_eq!(
+        review["code"],
+        continuo_core::v2::contract::confirm::short_code(&digest)
+    );
+    assert_eq!(review["assurance"], "presence");
     let checkout = Caller::app(Policy::FULL, Box::new(approved(digest)));
     let mut changed = params.clone();
     changed["device"] = json!("different");
@@ -238,7 +242,9 @@ fn interrupted_init_and_destination_change_require_real_local_review() {
     assert_eq!(out["commit"], head);
     assert_eq!(out["repo_id"], id);
     bare(&a.remote());
-    a.call("repo.remote", json!({"remote":a.remote()})).unwrap();
+    grades::check("repo.remote", || {
+        a.call("repo.remote", json!({"remote":a.remote()})).unwrap()
+    });
     a.call("sync.run", json!({})).unwrap();
     let other = a.home.join("new.git");
     bare(&other);
@@ -284,10 +290,14 @@ fn quarantine_then_rebuild_from_trusted_base_without_replaying_unselected_files(
     );
     assert_eq!(a.s.worktree_head(&a.root()).unwrap(), Some(base.clone()));
     assert!(!git(&a.remote(), &["rev-list", "--all"], None).contains(&bad));
-    a.call("sync.repair", json!({"action":"abandon"})).unwrap();
+    grades::check("sync.repair", || {
+        a.call("sync.repair", json!({"action":"abandon"})).unwrap()
+    });
     assert_eq!(a.head(), base);
     raw(a.s.dir(), "unexpected.txt", b"unreviewed", "100644");
-    a.call("sync.rebuild", json!({})).unwrap();
+    grades::check("sync.rebuild", || {
+        a.call("sync.rebuild", json!({})).unwrap()
+    });
     assert_eq!(a.head(), base);
 }
 
@@ -578,8 +588,10 @@ fn scheduled_receive_undo_pin_notices_and_rollback_refusal() {
     assert_eq!(status["last_remote_check"], got["fetched_at"]);
     assert_eq!(status["notices"][0]["record"], got["apply"]["record"]);
     b.deny("sync.acknowledge", json!({"kind":"notices"}));
-    b.call("sync.acknowledge", json!({"kind":"notices"}))
-        .unwrap();
+    grades::check("sync.acknowledge", || {
+        b.call("sync.acknowledge", json!({"kind":"notices"}))
+            .unwrap()
+    });
     assert_eq!(
         b.call("sync.status", json!({})).unwrap()["notices"],
         json!([])
@@ -591,7 +603,9 @@ fn scheduled_receive_undo_pin_notices_and_rollback_refusal() {
     assert!(b.instructions().contains("pencil"));
     let key = b.call("sync.held", json!({})).unwrap()["pins"][0]["item"].clone();
     b.deny("sync.unpin", json!({"item":key}));
-    b.call("sync.unpin", json!({"item":key})).unwrap();
+    grades::check("sync.unpin", || {
+        b.call("sync.unpin", json!({"item":key})).unwrap()
+    });
     b.timed().unwrap();
     assert!(b.instructions().contains("ink"));
     git(
@@ -647,7 +661,7 @@ fn source_resolution_stops_the_batch_rechecks_remote_and_reclassifies_mcp() {
     );
     assert_eq!(b.head(), left);
     assert_eq!(b.timed().unwrap_err().code, "blocked");
-    let merged = b.call("sync.resolve", params).unwrap();
+    let merged = grades::check("sync.resolve", || b.call("sync.resolve", params).unwrap());
     assert_eq!(merged["pushed"], true, "{merged}");
     assert_eq!(b.s.parents(&b.head()).unwrap(), [left, updated]);
     assert!(b.instructions().contains("ink"), "{merged}");
@@ -1625,7 +1639,9 @@ fn noncanonical_legacy_checkout_recovers_without_overwriting_local_edits() {
         fs::create_dir(backup.join("extra")).unwrap();
         assert!(a.call("sync.remove_path_backup", args.clone()).is_err());
         fs::remove_dir(backup.join("extra")).unwrap();
-        a.call("sync.remove_path_backup", args).unwrap();
+        grades::check("sync.remove_path_backup", || {
+            a.call("sync.remove_path_backup", args).unwrap()
+        });
         assert!(!backup.exists());
         assert_eq!(
             git(

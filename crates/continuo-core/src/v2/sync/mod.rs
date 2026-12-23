@@ -27,6 +27,8 @@ pub mod launchd;
 mod merge;
 pub mod readers;
 
+pub(crate) use compute::{item_effects, note_effects};
+
 use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::KnownReader},

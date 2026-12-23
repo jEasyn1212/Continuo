@@ -2,7 +2,7 @@
 use super::{
     state::{
         active, check_commit_identity, checked, expand_path, pending_import, remote_dir, staging,
-        trusted_staging, Pending, RemoteState, RepoState, DEFAULT_LAYOUT,
+        trusted_staging, Active, Pending, RemoteState, RepoState, DEFAULT_LAYOUT,
     },
     Ctx, Prepared, Tx,
 };
@@ -15,7 +15,7 @@ use crate::{
             Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         effective::status::{SourceStop, Status},
-        git::publish::{check_remote_url, Incoming, Side},
+        git::publish::{check_remote_url, Incoming, Side, Staging},
         library::Library,
         secrets::grants::{Publication, PublicationState},
         secrets::publish::Vault,
@@ -245,17 +245,18 @@ pub(super) fn approved_remote(ctx: &Ctx, state: &RepoState, url: &str) -> Result
     Ok(approved)
 }
 
-fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
-    let active = active(ctx.env)?;
-    let staging = trusted_staging(ctx.env, &active.state);
+/// `main`, once nothing on this machine is half done: it is the trusted library's, the checkout
+/// only lags behind a reviewed tip, and no import stopped between its commit and `local.toml`.
+/// Required before this machine syncs or commits on top of it.
+pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Result<String> {
     let head = staging
         .head()?
         .ok_or_else(|| Code::NotFound.err("no staging history"))?;
-    check_commit_identity(&staging, &head, &active.state)?;
+    check_commit_identity(staging, &head, &active.state)?;
     let live = staging
         .worktree_head(&active.state.repo)?
         .ok_or_else(|| Code::Blocked.err("missing active checkout"))?;
-    check_commit_identity(&staging, &live, &active.state)?;
+    check_commit_identity(staging, &live, &active.state)?;
     // A frozen checkout is allowed to lag. An arbitrary replacement of main
     // is not proof of review: only C1 integration/repair or a trusted tip is.
     if live != head && !staging.reviewed(&head) && !staging.is_trusted_tip(&head)? {
@@ -266,7 +267,7 @@ fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
     // An import that committed but has not finished (its record is still there) keeps sync
     // paused, whatever the worktree and local.toml look like.
     if !matches!(
-        pending_import(ctx.env, &active.state, &staging, &head)?,
+        pending_import(ctx.env, &active.state, staging, &head)?,
         Pending::None
     ) {
         return Err(Code::Blocked
@@ -286,6 +287,13 @@ fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
             .err("an earlier import was committed but not finished on this machine; run the same import command again to finish it")
             .details(json!({"commit": head})));
     }
+    Ok(head)
+}
+
+fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
+    let active = active(ctx.env)?;
+    let staging = trusted_staging(ctx.env, &active.state);
+    let head = settled_head(ctx, &active, &staging)?;
     let remote = staging.remote()?;
     if let Some(url) = &remote {
         approved_remote(ctx, &active.state, url)?;

@@ -123,20 +123,31 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         checked(ctx.env, &root)?;
         roots.push(root);
     }
-    let host = host(ctx.env, roots);
+    let instances = detected(ctx.env, roots)?;
+    Ok(serde_json::to_value(Scan { instances })?)
+}
+
+/// Every instance the built-in adapters detect at `roots`, or at their default roots when
+/// `roots` is empty.
+pub(super) fn detected(env: &ServiceEnv, roots: Vec<PathBuf>) -> Result<Vec<Instance>> {
     let mut instances = Vec::new();
     for id in adapter::builtin_ids() {
-        let adapter = adapter::builtin(id)?;
-        let scopes = adapter.detect_scope(&host)?;
-        let detect = view(ctx.env, &scopes, &[])?;
-        instances.extend(AdapterHost::new(ctx.env.home()).detect(
-            adapter.as_ref(),
-            &host,
-            &detect,
-            ctx.env.guard(),
-        )?);
+        instances.extend(detected_by(env, id, roots.clone())?);
     }
-    Ok(serde_json::to_value(Scan { instances })?)
+    Ok(instances)
+}
+
+/// What one built-in adapter detects at `roots`, or at its default roots when `roots` is empty.
+pub(super) fn detected_by(
+    env: &ServiceEnv,
+    id: &str,
+    roots: Vec<PathBuf>,
+) -> Result<Vec<Instance>> {
+    let host = host(env, roots);
+    let adapter = adapter::builtin(id)?;
+    let scopes = adapter.detect_scope(&host)?;
+    let detect = view(env, &scopes, &[])?;
+    AdapterHost::new(env.home()).detect(adapter.as_ref(), &host, &detect, env.guard())
 }
 
 /// Everything an import request borrows, owned in one place.

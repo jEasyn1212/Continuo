@@ -11,6 +11,7 @@ export const OPERATIONS = {
   "repo.remote": "更换私有仓",
   "library.list": "列出全部条目",
   "library.read": "读取条目",
+  "library.preview": "预览条目改动",
   "library.write": "保存条目",
   "library.delete": "删除条目",
   "library.rename_id": "修改条目名",

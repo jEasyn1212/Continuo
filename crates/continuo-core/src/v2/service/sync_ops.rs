@@ -166,9 +166,13 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
                 .iter()
                 .map(|line| crate::v2::contract::display_safe(line))
                 .collect();
+            // The same fields as the first review, so one dialog shows both.
+            let digest = binding.digest()?;
             let details = json!({
                 "method": "repo.join",
-                "binding": binding.digest()?,
+                "code": crate::v2::contract::confirm::short_code(&digest),
+                "assurance": effects.assurance(),
+                "binding": digest,
                 "summary": summary,
                 "effects": effects,
             });

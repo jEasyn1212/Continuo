@@ -1406,3 +1406,67 @@ fn approved(
 ) -> continuo_core::v2::contract::owner::testing::OwnerPresent<ApprovedBinding> {
     continuo_core::v2::contract::owner::testing::OwnerPresent(ApprovedBinding::new(binding))
 }
+
+/// `library.*` lists and describes encrypted entries, and never gives their text: not in the
+/// answers, not in a preview, not in a refusal.
+#[test]
+fn the_library_page_never_shows_what_is_encrypted() {
+    let a = Device::source();
+    private(
+        &a.env().paths().local_toml(),
+        "repo = '~/library'\ndevice = 'first'\nlayout = 'default'\nkey = '~/.config/continuo/keys/device.key'\n",
+    );
+    a.create();
+    fs::create_dir_all(a.active.join("skills/paper/scripts")).unwrap();
+    private(&a.active.join("skills/paper/SKILL.md"), SKILL);
+    private(
+        &a.active.join("skills/paper/scripts/fold.sh"),
+        "Private crease\n",
+    );
+    for kind in ["skill", "note"] {
+        a.run("library.encrypt", json!({"kind":kind,"id":"paper"}))
+            .unwrap();
+    }
+    let owner = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+    let call = |method: &str, params: Value| {
+        let answer = a.service.call(&owner, method, params);
+        let shown = match &answer {
+            Ok(value) => value.to_string(),
+            Err(e) => format!("{e:?} {e} {:?}", e.details),
+        };
+        for text in ["Private paper note", "test head", "fold a sheet", "crease"] {
+            assert!(!shown.contains(text), "{method}: {shown}");
+        }
+        answer
+    };
+    let head = a.head();
+    let rows = call("library.list", json!({})).unwrap();
+    for kind in ["note", "skill"] {
+        let row = rows["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == kind && r["id"] == "paper")
+            .unwrap();
+        assert_eq!(
+            (&row["encrypted"], &row["title"]),
+            (&json!(true), &json!("paper"))
+        );
+
+        let entry = json!({"kind":kind,"id":"paper"});
+        let read = call("library.read", entry.clone()).unwrap();
+        assert_eq!(read["content"], Value::Null);
+        assert_eq!(read["unavailable"], "encrypted");
+        assert_eq!(read["version"], row["version"]);
+
+        let mut edit = entry.clone();
+        edit["action"] = json!("write");
+        edit["content"] = json!("Private paper note, edited\n");
+        edit["expected"] = read["version"].clone();
+        let refused = call("library.preview", edit.clone()).unwrap_err();
+        assert_eq!(refused.code, "blocked");
+        edit.as_object_mut().unwrap().remove("action");
+        assert_eq!(call("library.write", edit).unwrap_err().code, "blocked");
+    }
+    assert_eq!(a.head(), head);
+}

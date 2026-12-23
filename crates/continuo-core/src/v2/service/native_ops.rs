@@ -26,8 +26,8 @@ use crate::{
             error::Code,
             node_sha256,
             redact::redact,
-            Changeset, Confirmation, ConfirmationBinding, EffectKind, FileChange, Fragment,
-            NodeState, Ownership, Receipt, Recovery, ResolvedTarget, ScopedView,
+            Changeset, Confirmation, ConfirmationBinding, EffectKind, Effects, FileChange,
+            Fragment, NodeState, Ownership, Plan, Receipt, Recovery, ResolvedTarget, ScopedView,
         },
         drift::Drift,
         effective::{self, exec, held, Ledger, RecordKind},
@@ -271,11 +271,7 @@ fn bind_skill_dirs(
 /// B8: a fragment or copy the person unmanaged on this machine stays out of every plan until
 /// rollback or a new approved takeover. Reads the writer's receipts under the transaction lock
 /// (the service's during the second `prepare`, a short one of its own otherwise).
-fn exclude_unmanaged(
-    ctx: &Ctx,
-    resolved: &targets::Resolved,
-    plan: &mut crate::v2::contract::Plan,
-) -> Result<()> {
+fn exclude_unmanaged(ctx: &Ctx, resolved: &targets::Resolved, plan: &mut Plan) -> Result<()> {
     let own;
     let lock = match ctx.lock {
         Some(lock) => lock,
@@ -345,27 +341,30 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
     steps
 }
 
-fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
+/// The native side of one render: the adapter's plan, what it changes over the current bytes,
+/// and who owns those bytes.
+struct Materialized {
+    plan: Plan,
+    changes: Changeset,
+    owned: Ownership,
+    /// Effects of what this moves, before the landing itself is judged.
+    effects: Effects,
+}
+
+/// Render `shown` (sources served, `${skill_dir:}` expanded) for `resolved` and hold it against
+/// this machine's files. Writes nothing.
+fn materialize(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    shown: &ResolvedTarget,
+    ledger: &Ledger,
+) -> Result<Materialized> {
     let env = ctx.env;
-    let source = reviewed_target(ctx, params)?;
-    let (resolved, head) = (source.resolved, source.head);
-    let ledger = effective_ops::ledger(env)?;
-    let held_back = source.live.is_some();
-    // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
-    // render from `main` would overwrite them.
-    if !held_back {
-        refuse_waiting(&ledger, &resolved.target.id)?;
-    }
-    let (shown, bound, copies) = match source.live {
-        Some((shown, bound)) => (shown, bound, Vec::new()),
-        None => bind_skill_dirs(ctx, &resolved.target, &head)?,
-    };
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
-    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, &shown)?;
+    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, shown)?;
     let mut plan = rendered.plan;
-    exclude_unmanaged(ctx, &resolved, &mut plan)?;
-    let target = resolved.target.clone();
+    exclude_unmanaged(ctx, resolved, &mut plan)?;
     if plan.blocked() {
         let items: Vec<_> = plan
             .degradations
@@ -389,12 +388,58 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
-    crate::v2::secrets::grants::preserve(&ledger, &target.id, &plan, &mut changes, |_| false)?;
+    crate::v2::secrets::grants::preserve(ledger, &resolved.target.id, &plan, &mut changes, |_| {
+        false
+    })?;
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
     // writes nothing and asks nothing (review B M4).
     let mut effects = transforms::moving_effects(&plan.effects, &changes, &owned);
     effects.extend(transforms::derive_effects(&changes, &owned));
     effects.extend(transforms::fragment_effects(&changes, &owned));
+    Ok(Materialized {
+        plan,
+        changes,
+        owned,
+        effects: effects.dedup(),
+    })
+}
+
+/// Native files one landing would change if this machine rendered `shown` now, for the impact
+/// of a library edit. The same render, scope, hand-edit and size checks as `local.plan`.
+pub(super) fn impact(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    shown: &ResolvedTarget,
+    ledger: &Ledger,
+) -> Result<Vec<FileSummary>> {
+    let m = materialize(ctx, resolved, shown, ledger)?;
+    let mut files = summaries(&m.changes, &m.owned);
+    files.retain(|f| f.change != Change::Unchanged);
+    Ok(files)
+}
+
+fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
+    let env = ctx.env;
+    let source = reviewed_target(ctx, params)?;
+    let (resolved, head) = (source.resolved, source.head);
+    let ledger = effective_ops::ledger(env)?;
+    let held_back = source.live.is_some();
+    // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
+    // render from `main` would overwrite them.
+    if !held_back {
+        refuse_waiting(&ledger, &resolved.target.id)?;
+    }
+    let (shown, bound, copies) = match source.live {
+        Some((shown, bound)) => (shown, bound, Vec::new()),
+        None => bind_skill_dirs(ctx, &resolved.target, &head)?,
+    };
+    let Materialized {
+        plan,
+        changes,
+        owned,
+        mut effects,
+    } = materialize(ctx, &resolved, &shown, &ledger)?;
+    let target = resolved.target.clone();
     if !approved_landing(&ledger, &resolved)? {
         effects.push(
             EffectKind::LayoutChange,
@@ -906,7 +951,18 @@ fn diff(
     after: Option<&NodeState>,
     path: &std::path::Path,
 ) -> Option<String> {
-    let (old, new) = (text_of(before)?, text_of(after)?);
+    line_diff(
+        text_of(before)?,
+        text_of(after)?,
+        &path.display().to_string(),
+    )
+}
+
+/// Unified diff of two texts, `None` when they are too large to compare. Each side is redacted
+/// before it is cut into hunks: a credential that spans lines is no longer recognizable once
+/// only part of it is shown.
+pub(super) fn line_diff(old: &str, new: &str, name: &str) -> Option<String> {
+    let (old, new) = (redact(old), redact(new));
     let a: Vec<&str> = old.split_inclusive('\n').collect();
     let b: Vec<&str> = new.split_inclusive('\n').collect();
     if (a.len() + 1).saturating_mul(b.len() + 1) > DIFF_CELLS {
@@ -941,7 +997,6 @@ fn diff(
             i += 1;
         }
     }
-    let name = path.display();
     let mut out = format!("--- a{name}\n+++ b{name}\n");
     let changed: Vec<usize> = (0..lines.len())
         .filter(|&k| !matches!(lines[k], Line::Same(..)))

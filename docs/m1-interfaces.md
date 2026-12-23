@@ -979,7 +979,7 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
 - App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。确认界面已由 D2a 落实（§12.13），安全输入对话框仍是待办。
-- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。仍返回 `not_implemented` 的有 `library.*` 读写（B1），以及 M2/M3 的 `adapter.*`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
+- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。`library.*` 读写和 `adapter.list` 后来也接上了（§12.14）。仍返回 `not_implemented` 的是 M2/M3 的 `adapter.install`、`adapter.trust`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
 
 ### 12.7 C4 接线（生效清单进服务）
 
@@ -1226,7 +1226,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `cancelled`、`stale`、`elsewhere` 都没有做任何改动。`failed` 不一定：例如同步可能已经存进本机、只是推送被拒；`connection_lost` 则是结果未知。所以失败后要重读状态，不要自己写「没有改动」。
 - 浏览器永远不能确认，只显示同一份摘要和确认码，引导到 App 或终端。终端命令由 `terminalCommand(method, params)` 生成，参数里有控制字符或不可见字符时不给命令。
 - 参数里不能放密钥或口令：命令会显示在屏幕上。
-- `plan`、`preview` 参数里的摘要过期时，`run` 不会自己重试，一定交回页面。
+- 参数里有 `plan`、`preview`、`version` 或 `expected`，说明人看过的是某一版。这一版过期时 `run` 不会拿同一个值重试，一定交回页面重新读。
 
 **草稿**
 
@@ -1249,13 +1249,144 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 **还没有的**
 
 - App 的安全输入框（`LocalInput`）仍是待办。`secret.set`、`recovery.create` 等要输入密钥或口令的操作，在 App 里会得到 `elsewhere`，引导到终端。
-- `library.list`、`library.read`、`library.write`、`library.delete`、`library.rename_id` 在服务里还是 `not_implemented`（B1），D2b 要等它接上才能做编辑。没被布局用到的条目现在也列不出来。
-- `adapter.list` 还没实现，服务也不给 agent 和落点的显示名。界面把 ID 拼成名字（`claude-code` → Claude Code）。
+- `library.*` 读写和 `adapter.list` 已经接上，用法见 §12.14。公共层 `useAgents()` 还是把 ID 拼成名字（`claude-code` → Claude Code），没有改用 `adapter.list` 的名字。
 - 确认摘要、效果说明是核心原文，现在多为英文。界面不翻译，免得和原生对话框里的不一致。
-- `repo.join` 第二道确认不带 `code` 和 `assurance`。界面取绑定摘要的前 8 位当确认码，按「不需要验证机主」显示（第二道本来就是 Presence，§12.12）。
+- `repo.join` 第二道确认现在和第一道一样带 `code` 和 `assurance`（§12.14）。界面取绑定摘要前 8 位的写法只是兜底，算出来是同一个码。
 - 没有浏览目录的操作，所以旧的目录选择器删了。选目录要等服务提供，或让人输入路径。
 - 直接关掉 App 窗口时，草稿提示（`beforeunload`）不一定出现，没有在真实 App 里验证过；要可靠拦住得改 `src-tauri/`。
 
 **测试**
 
 `App.test.tsx` 用真实 Web 桥接、真实 CLI 和临时 HOME 跑：没有库、三页、浏览器不能确认、只读网页、用过的启动地址。`common/` 里的测试覆盖草稿保护、陈旧请求、App 确认的取消、过期、验证失败和不可用（只替换 Tauri 的 `invoke`）、错误文案覆盖全部错误码、四种状态。先跑 `cargo build -p continuo-cli --locked`；跑过 `cargo test` 后要重新构建，否则网页测试会发现二进制带替身。
+
+### 12.14 知识库读写、`adapter.list`（D2b 只看这一节就能开工）
+
+实现在 `V/service/entry_ops.rs`、`adapter_ops.rs`、`file_view.rs`；端到端测试在 `tests/v2_library_ops.rs`，加密条目在 `tests/v2_c2.rs`。
+
+| 操作 | 权限 | 确认 | 做什么 |
+|---|---|---|---|
+| `library.list` | read | 不需要 | 列出 `main` 里的全部条目，没人用的也在内 |
+| `library.read` | read | 不需要 | 读一个条目，或技能里的一个文件 |
+| `library.preview`（新增） | read + admin | 不需要 | 预览写入、删除或改名：仓库文件、落点、原生文件 diff、字数预算 |
+| `library.write` / `delete` / `rename_id` | write | 按实际效果 | 提交到本机 `main`，再跑一轮 C4 |
+| `adapter.list` | read + admin | 不需要 | 适配器、本机找到的 agent、当前布局的落点和标题 |
+
+`library.preview` 要管理权限，因为它会给出原生文件的路径和内容。
+
+都读 `main`，不读工作树：工作树可能因为等待确认而落后，也可能有没审过的手改。另一个操作占着本机锁时返回 `busy`，稍后重试。
+
+**`library.list`** `{kind?}`，`kind` 是 `note`、`skill`、`mcp`、`set`、`layout`
+
+```json
+{"head": "44cb…", "entries": [
+  {"kind": "note", "id": "guardrails", "title": "护栏", "description": "…", "version": "e700…",
+   "sets": [{"id": "common", "use": "always"}], "layouts": ["default"],
+   "encrypted": false, "vendor": false}]}
+```
+
+- `title` 总有值：标题、技能名或 ID。`description` 没写就没有这个字段。
+- `sets[].use`：`always`、`on_demand`（另有 `when`）、`manual`、`skill`、`mcp`。`sets` 和 `layouts` 都是空的，就是没被用到。
+- 技能另有 `required_by`（因为依赖而被装上时）；公共集有 `common: true`。
+- 加密条目只有元数据：`encrypted: true`，标题就是 ID，没有描述。
+- `version` 是条目内容的摘要，编辑时原样传回 `expected`。
+
+**`library.read`** `{kind, id, path?}`：返回列表里的那一行，加上
+
+- `path`、`content`：原文。技能默认给 `SKILL.md`，用 `path` 读其他文件，路径相对技能目录。
+- `content` 为 `null` 时有 `unavailable`：`encrypted`、`binary`、`too_large`（超过 512 KiB）。
+- `fields`：解析好的字段。笔记是 frontmatter，技能是 `skills.d` 元数据，组合、连接、布局是整个文件。做表单用它。
+- `files`（技能）：`[{path, sha256, executable, len}]`。第三方快照的路径以变体名开头，如 `default/SKILL.md`。
+
+**`library.preview`** `{action, kind, id, …}`，`action` 是 `write`、`delete`、`rename_id`
+
+- 写：`content`；技能可加 `path`（默认 `SKILL.md`）和 `executable`。删除不用别的参数。改名加 `new_id`。
+- `expected` 可以不传，按当前版本预览；传了就要对得上，否则 `plan_changed`。
+
+```json
+{"action": "write", "kind": "note", "id": "guardrails", "new_id": null,
+ "head": "20a9…", "plan": "b65b…", "version": "e700…", "next_version": "36c5…", "unchanged": false,
+ "tier": "auto", "assurance": null, "effects": [],
+ "changes": [{"path": "notes/guardrails.md", "change": "modify", "diff": "--- a/…"}],
+ "sets": [{"id": "common", "use": "always"}], "layouts": ["default"],
+ "targets": [{"target": "claude-code", "title": "Claude Code", "agent": "claude-code", "persona": null,
+   "items": ["claude-code:always:guardrails"], "class": "auto", "reasons": [], "effects": [],
+   "budget": {"before": {"resident_chars": 37, "index_chars": 0, "estimated_tokens": 10},
+              "after": {"resident_chars": 50, "index_chars": 0, "estimated_tokens": 13}},
+   "files": [{"path": "/…/.claude/CLAUDE.md", "locator": "<!-- continuo:start -->", "change": "modify", "diff": "…"}]}]}
+```
+
+- `plan` 是这次预览的摘要，提交时原样传回。
+- `tier`、`assurance`：提交时要不要确认。`assurance` 是 `null`（不用）、`presence`（本机确认）、`owner`（macOS 验证机主）。
+- `changes` 是仓库里的文件。改名和删除会把引用它的组合、布局和删除标记一起列出来。不给 diff 时有 `unavailable`；diff 太长被截断时有 `truncated: true`。
+- `sets`、`layouts` 是改动前用到它的组合和布局，删除、改名前要显示给人看。
+- `targets` 只列本机会受影响的落点。`class` 是写入后怎样生效：`auto` 立即生效；`confirm` 冻结，等 `sync.decide`；`ask` 冻结，因为原生文件被手改过；`pause` 判断不了效果，不能接受。原因在 `reasons`。
+- `targets[].waiting`：本来就冻结或钉住的条目，这次写入不会让它生效。
+- `targets[].also`：`[{item, class, reasons}]`，这次没改到、但本机还没生效的条目，写入后那一轮会一起处理。刚导入、还没应用过时一定会有。`items` 为空的落点就是只因为它才列出来的。`files` 已经算上其中 `auto` 的部分。
+- `targets[].error`：这个落点算不出文件，附错误码和说明。
+
+**`library.write`** `{kind, id, content, path?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
+
+```json
+{"kind": "note", "id": "guardrails", "commit": "2ca0…", "written": true, "version": "36c5…",
+ "changes": [{"path": "notes/guardrails.md", "change": "modify"}],
+ "apply": {"applied": [{"target": "claude-code", "slot": "always", "id": "guardrails"}], "held": [], "record": "ac4b…"},
+ "next": "the commit stays on this machine until sync.run publishes it"}
+```
+
+- 只提交到本机，`sync.run` 才推送。内容没变时 `written: false`，没有新提交，`apply` 为 `null`。
+- 提交后在同一事务里跑一轮 C4：纯文字按现有规则自动生效，用 `apply.record` 可以 `sync.undo_apply`；其余冻结在 `apply.held`，到同步页处理。`apply.error` 表示已经提交、但那一轮没跑成，下次同步会补上。
+- 所以高风险改动要确认两次：先确认写进库，再用 `sync.decide` 确认在本机生效。
+
+| 错误码 | 什么时候 | 页面怎么办 |
+|---|---|---|
+| `plan_changed` | `expected` 或 `plan` 过期，没有写入 | 重新读，让人再看一遍 |
+| `already_exists` | 没传 `expected` 而条目已存在，或这个 ID 被删除过 | 换 ID，或先读再改 |
+| `external_change` | 工作树里同一个文件有没提交的手改（`details.paths`） | 先处理手改 |
+| `blocked` | 加密条目、第三方快照、本机正在用的布局、公共集、还有别处依赖它、改完后某个落点无法渲染（`details.targets`） | 说明原因 |
+| `scan_rejected` | 内容像密钥 | 改用 `secret.*` |
+| `invalid_format_v1` | 格式不对，或引用了不存在的条目 | 显示说明 |
+| `out_of_scope` | `path` 跑出技能目录 | 显示说明 |
+| `needs_local_confirmation` | 要确认；MCP、后台和浏览器不能自批 | `useLocalAction` 已处理 |
+
+**编辑一条笔记**
+
+```tsx
+const entry = await call<Entry>("library.read", { kind: "note", id });
+const edit = { kind: "note", id, content, expected: entry.version };
+const preview = await call<Preview>("library.preview", { action: "write", ...edit });
+// 给人看 preview.changes、preview.targets，再提交：
+const outcome = await run("library.write", { ...edit, plan: preview.plan });
+```
+
+- 新建：不传 `expected`。写一个没用过的 ID，再编辑组合把它加进去。
+- 编辑组合、连接、布局：`content` 是整个 TOML 文件。组合会按固定格式重新存一遍，注释不保留。JSON 的字符串和字符串数组就是合法的 TOML，可以直接用 `JSON.stringify` 拼。
+- 多行内容在浏览器里要确认时，给不出终端命令，因为命令里不放换行。这时请人到 App 里做。
+- 预算按 `targets[].budget` 显示；要看整个落点的组合仍用 `compose.preview`。
+
+**分档**：看实际效果，规则和收到远端改动时相同。纯文字笔记和组合里加减文字条目不用确认。动态命令、`@` 导入、技能脚本、可执行位、`SKILL.md` 里除 `name`、`description` 外的字段、MCP 连接都要确认；其中可执行内容、连接和密钥去向要机主验证。删除、改名和改布局的落点总要本机确认，只改布局的标题和说明不用。
+
+**`adapter.list`** `{}`
+
+```json
+{"layout": "default", "adapters": [
+  {"id": "claude-code", "name": "Claude Code", "api": 1, "source": "builtin", "trusted": true,
+   "supported_versions": ">=1.0, <3.0",
+   "instances": [{"home": "/…/.claude", "native_profile": null, "version": "2.1.0", "support": "supported", "writable": true}],
+   "landings": [{"id": "claude-code", "title": "Claude Code", "home": "/…/.claude",
+     "native_profile": null, "persona": null, "status": {"state": "ready"}}]}]}
+```
+
+- `name` 来自适配器清单。库里带的适配器 `source: "library"`、`trusted: false`，只列名字，不会运行。
+- `support`：`supported`、`unsupported`（能导入，不能写）、`unknown`（没读到版本号）。
+- `landings` 是当前布局里的落点。同一个 agent 只有一个落点时，标题就是 agent 名；有几个时加上组合标题或 profile，如「Claude Code · 工作」；还分不清再加 ID。
+- 没有库时也能用，`layout` 为 `null`，`landings` 为空。
+
+**`repo.join`**：第二道确认的 `details` 和第一道一样有 `code`、`assurance`。
+
+**档位表**（`tests/grades/mod.rs`，审查 B 复核 N3）：补了 `sync.undo_apply`、`import.commit`、`library.*` 三个写操作，以及原来漏掉的 `repo.remote`、`sync.unpin`、`sync.acknowledge`、`sync.resolve`、`sync.repair`、`sync.rebuild`、`sync.remove_path_backup`。守卫测试会检查目录里每个 `Always` 操作都有档位，没实现的三个单独列名。`local.apply` 归 `jEasyn1212/m1-local-ops`。
+
+**还没有的**
+
+- 技能的 `skills.d` 元数据（依赖、互斥、变体）不能在这里改；技能里的单个文件只能加和改，不能删。
+- 加密条目不能在这里改正文，第三方快照只读。
+- 恢复被删除的 ID 没有入口；同一个 ID 不能重新使用。

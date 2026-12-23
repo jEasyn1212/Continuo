@@ -5,8 +5,9 @@
 //! `local.reclaim`, and C2's secret and device operations. C3's `secret.grant` stays unregistered
 //! until C4 freezes executable changes in the active tree (docs/m1-interfaces.md §6, N1).
 use super::{
-    batch_ops, drift_ops, effective_ops, import_ops, library_ops, native_ops, repo_ops,
-    state::read_state, sync_ops, takeover_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
+    adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops, import_ops, library_ops,
+    native_ops, repo_ops, state::read_state, sync_ops, takeover_ops, targets, Ctx, Prepared,
+    Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -105,6 +106,22 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: effective_ops::undo_prepare,
             commit: effective_ops::undo_commit,
         },
+        "library.list" => Handler::Read(entry_ops::list),
+        "library.read" => Handler::Read(entry_ops::read),
+        "library.preview" => Handler::Read(entry_ops::preview),
+        "library.write" => Handler::Mutate {
+            prepare: entry_ops::write_prepare,
+            commit: entry_ops::commit,
+        },
+        "library.delete" => Handler::Mutate {
+            prepare: entry_ops::delete_prepare,
+            commit: entry_ops::commit,
+        },
+        "library.rename_id" => Handler::Mutate {
+            prepare: entry_ops::rename_prepare,
+            commit: entry_ops::commit,
+        },
+        "adapter.list" => Handler::Read(adapter_ops::list),
         "compose.preview" => Handler::Read(library_ops::compose_preview),
         "layout.list" => Handler::Read(library_ops::layout_list),
         "layout.preview_switch" => Handler::Read(library_ops::preview_switch),
@@ -137,7 +154,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
 /// adapters and the version probed for every target of the approved layout on this machine.
 /// Operations that read grants get it: `secret.grant`, `local.rollback`
 /// (`grants::rollback_plan`) and every C4 round (`sync.run`, `sync.decide`, `sync.undo_apply`
-/// ask `grants::inspect` before a connection with a credential moves). The host never comes
+/// and the library edits ask `grants::inspect` before a connection with a credential moves). The host never comes
 /// from request parameters or the synced repository.
 ///
 /// Programs and native variable names come from `<config>/programs.toml`, a machine-local file
@@ -157,6 +174,9 @@ pub(super) fn with_grant_host<T>(
             | "sync.resolve"
             | "sync.decide"
             | "sync.undo_apply"
+            | "library.write"
+            | "library.delete"
+            | "library.rename_id"
     ) {
         return Ok(call());
     }
