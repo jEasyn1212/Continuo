@@ -15,15 +15,20 @@ use crate::{
     v2::{
         contract::{
             api::{Describe, OperationView, Version, API_VERSION},
-            sha256_hex, Confirmation,
+            sha256_hex, Confirmation, EntryKind, FragmentSource,
         },
         effects::{self as fx, Slot},
         secrets::{grants, publish},
+        writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::{any::Any, collections::BTreeMap, rc::Rc};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 pub enum Handler {
     /// Isolated fetch, local remote approval, then a separate checked-out tree approval.
@@ -288,7 +293,8 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 }
 
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
-/// live or frozen on this machine. IDs only.
+/// live or frozen on this machine, and `with` which other landings read the same place: one
+/// release is for all of them. IDs only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
     let ledger = effective_ops::ledger(ctx.env)?;
@@ -324,11 +330,21 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
+    let owned = Writer::new(ctx.env.paths()).ownership()?;
+    let with = |target: &String, entry: &String| -> BTreeSet<&String> {
+        let written = owned.values().flatten().filter(|f| {
+            let of = |s: &FragmentSource| s.kind == EntryKind::Mcp && s.id == *entry;
+            f.sha256.is_some() && f.readers.contains(target) && f.sources.iter().any(of)
+        });
+        let readers = written.flat_map(|f| &f.readers);
+        readers.filter(|r| *r != target).collect()
+    };
     out["uses"] = uses
         .into_iter()
         .map(|((target, entry, id), status)| {
             json!({
                 "id": id,
+                "with": with(&target, &entry),
                 "target": target,
                 "entry": entry,
                 "status": match status {

@@ -1515,7 +1515,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 都不读私钥，不会触发钥匙串。
 - 这一版之前发出、还没批准的申请没有本机记录，不显示 `pairing_code`，用当时 `device.request` 返回的码核对。
 
-**`secret.list`** 的 `uses`：`[{id, target, entry, status}]`，`entry` 是连接的 ID，只有标识没有值。
+**`secret.list`** 的 `uses`：`[{id, target, entry, status, with}]`，`entry` 是连接的 ID，只有标识没有值。`with` 是和这个落点读同一处的其他落点（几个 Codex 落点共用 `config.toml`），没有就是空数组：放行其中一个就是放行全部，它们的 `status` 一起变（§12.32）。
 
 - `granted`：已放行。
 - `pending`：还没放行，或连接还没被接受。
@@ -2355,7 +2355,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 | 什么时候变 | 结果 |
 |---|---|
-| 确认期间 | `confirmation_stale`，什么都不写；重新发起，确认框里是现在的情况 |
+| 确认期间 | `confirmation_stale`，什么都不写；重新发起，确认框里是现在的情况。变了以后根本不能放行的（例如另一个读者的程序不一样了）也是这个码，原因在重新发起时说 |
 | 第二次核对以后、写入之前 | `plan_changed`，什么都不写。这一步核对两个本机文件、知识库和程序内容；agent 版本刚在同一把锁里问过，不再问 |
 | 平时 `programs.toml` 坏了或读不到 | 操作报错，已有的放行保留；修好以后照旧有效。agent 没答出版本时也一样保留（`probe_failed`） |
 
@@ -2376,8 +2376,43 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 **用例**：`v2_sync_wiring` 的 `grant_inputs`（变量名、程序、版本、`local.toml` 在确认期间变化）；`v2_c3` 的 `what_changes_right_before_the_write_stops_the_release` 和 `the_host_is_read_again_under_every_lock`。
 
+### 12.32 几个落点读同一处的带密钥连接（`m1-grant-shared`）
+
+Codex 的几个 profile（`codex`、`codex/work`、`codex/personal`）共用一个 `~/.codex/config.toml`。里面有带密钥的连接时，以前整台电脑一处都放行不了：归属记录里读者有三个，放行只认一个，一处不成立又会放弃整批。
+
+**一处**：同一个文件里的同一条连接算一处，不管几个落点读它。
+
+| 规则 | 说明 |
+|---|---|
+| 放行、收回都按一处算 | 放行其中一个落点，就是放行这一处；只确认一次，几个落点的状态一起变。回滚这次放行也一样 |
+| 读者 | 用这条连接的落点、归属记录里的读者，加上配置里包含这个文件的其他落点（停用的、正在离开的、没有这条连接的也算）。布局里有、但本机还没应用过的落点不算 |
+| 确认内容 | 读者多于一个时，摘要多一行「这几个落点都读 …，放行后都能用：…」。读者名单进确认绑定（`scope` 里的 `reader:<落点>`），也记进放行记录 |
+| 读者变多 | 新落点应用到这一处时，先把密钥收回，写回密钥名，重新放行一次以后大家才能用。应用前就说明：`local.plan` 的 `manual_steps`，`sync.decide` 的确认摘要和返回的 `manual_steps` |
+| 读者变少 | 不用重新放行，记录跟着缩小；以后再加回来按「变多」处理 |
+| 停用再启用 | 停用的落点仍读这个文件，不用重新放行 |
+| 要的内容不一样 | 地址、命令、变量名等任一项不同，只挡这一处 |
+| 判断不了 | 只挡这一处（落点整个判断不了时，挡它的每一处），其他照常放行。写进文件的密钥仍逐个核对：密文摘要、收件人名单、程序内容、只写那一项、写后能识别出每个密钥 |
+
+**接口变化**
+
+- `secret.list` 的 `uses[].with`，见 §12.15。
+- `secret.grant` 成功时多一个 `targets`：放行后都能用的落点。
+- `secret.grant` 返回 `blocked` 时，`details.reason` 除了原有的，还有：
+
+| `reason` | 其他字段 |
+|---|---|
+| `readers_differ` | `targets` 是共用这一处的落点；`differs` 是字符串数组，每项一个设置，例如「命令：codex 是 …，codex/work 是 …」，可以直接显示 |
+| `program_not_mapped` | `command` 是 `programs.toml` 里没有的命令名，`target` 是缺它的落点。每个落点各写一张表，例如 `[programs."codex/work"]` |
+| `native_changed` 等原有原因 | 共用的一处多一个 `targets`；是某个落点判断不了造成的，`target` 写明是哪个 |
+
+**放行记录**（`grants.json`，本机状态）：改成按「一处」记，每处有读者名单和已放行的密钥位置，都只有摘要。旧格式的记录不知道读者是谁，按没放行处理，升级后要重新放行一次；文件里已有的值不动。布局文件的改动只算和这个落点有关的部分，所以减掉一个 profile 不影响其他落点。换到另一个布局、改组合（`sets/`）或改连接本身，仍要重新放行，和以前一样。
+
+**其他操作**：接管、应用、换布局、撤除、回滚、退回接管都按读者名单处理，共用的连接只写一次、删一次。
+
+**用例**：`v2_sync_wiring` 的 `grant_shared`：七个落点、一条 HTTP 和一条本地命令的连接，都带密钥，导入、接管和放行走真实服务。
+
 ### 12.33 写配置只改那一项
 
 放行、放行后再次写入、回滚、收回，以前会把整个 `~/.claude.json` 重新排版、按字母重排键。现在所有写入都走 `transforms::structured::apply`，JSON 也只替换那一项的字节；agent 自己重排过文件、内容没变时，不写。TOML 和 YAML 本来就只改那一项，补了一处：TOML 文件里混用两种换行时，每行保留自己的换行。没改的一种情况：YAML 的键名用了 `?` 或转义写法，改它的值时找不到原来的位置，仍会重写 `mcp_servers` 这一张表，内容不丢；删除时照旧拒绝（§12.21）。
 
-**用例**：`v2_b5_structured` 的 `writing_a_connection_leaves_every_other_byte_alone`。
+**用例**：`v2_b5_structured` 的 `writing_a_connection_leaves_every_other_byte_alone`，`v2_sync_wiring` 的 `a_release_and_its_rollback_change_nothing_but_the_connection`。

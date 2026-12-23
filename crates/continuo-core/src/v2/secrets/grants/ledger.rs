@@ -1,9 +1,55 @@
-//! The only persistent grant data is a set of fingerprints bound to the
-//! actual installed entry. Use A3 for the ledger and native file together.
+//! The only persistent grant data is, per place, a set of fingerprints bound to the
+//! actual installed entry, and who was confirmed to read it. Digests only. Use A3 for the
+//! ledger and native file together.
 //! Restoring an old ledger file cannot grant access: the latest writer
 //! receipt must match and must not be a rollback.
 use super::*;
-type Records = BTreeMap<String, String>;
+
+/// What was confirmed for one place (`Route`).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    /// Landing → how it was bound. One that leaves is forgotten: it is confirmed anew when it
+    /// comes back.
+    readers: BTreeMap<String, String>,
+    /// Slot fingerprint → the entry that was there.
+    grants: BTreeMap<String, String>,
+}
+type Records = BTreeMap<String, Record>;
+
+fn place(r: &Route) -> Result<String> {
+    digest_json(&(&r.path, &r.pointer))
+}
+
+impl Record {
+    fn new(r: &Route) -> Result<Self> {
+        let mut readers = BTreeMap::new();
+        for id in r.readers() {
+            // Taking the connection later is more than reading the file.
+            let bound = match r.takers.get(id) {
+                Some(Some(bound)) => bound.clone(),
+                _ => digest_json(&"reads the file")?,
+            };
+            readers.insert(sha256_hex(id.as_bytes()), bound);
+        }
+        Ok(Self {
+            readers,
+            grants: BTreeMap::new(),
+        })
+    }
+
+    /// Everybody who reads the place now was confirmed, as it is bound now. One that is switched
+    /// off or leaves asks for nothing, so having been confirmed is enough.
+    fn knows(&self, r: &Route) -> bool {
+        r.readers().into_iter().all(|id| {
+            let confirmed = self.readers.get(&sha256_hex(id.as_bytes()));
+            match r.takers.get(id) {
+                Some(Some(bound)) => confirmed == Some(bound),
+                _ => confirmed.is_some(),
+            }
+        })
+    }
+}
 pub(super) struct Ledger {
     path: PathBuf,
     before: Option<NodeState>,
@@ -30,8 +76,16 @@ impl Ledger {
         let revision = digest_json(&(latest.map(|(r, _)| &r.id), actual))?;
         let grants = match (&before, latest) {
             (Some(NodeState::File { content, .. }), Some((r, _))) if r.reverts.is_none() => {
-                let map: Records = serde_json::from_slice(content).map_err(|_| pending())?;
-                if map.iter().any(|(k, v)| !is_sha256(k) || !is_sha256(v)) {
+                // Our own file, as the receipt says. What an earlier version wrote does not
+                // say who reads a place, so nothing of it counts.
+                let map: Records = serde_json::from_slice(content).unwrap_or_default();
+                let digests = |m: &BTreeMap<String, String>| {
+                    m.iter().all(|(k, v)| is_sha256(k) && is_sha256(v))
+                };
+                if map
+                    .iter()
+                    .any(|(k, r)| !is_sha256(k) || !digests(&r.readers) || !digests(&r.grants))
+                {
                     return Err(pending());
                 }
                 map
@@ -51,45 +105,76 @@ impl Ledger {
     pub fn clear(&mut self) {
         self.grants.clear();
     }
-    pub fn retain(&mut self, routes: &[Route]) -> Result<()> {
+    pub fn retain(&mut self, batch: &Batch) -> Result<()> {
         let mut live = Records::new();
-        for r in routes {
-            if !r.active
-                || r.before
-                    .as_ref()
-                    .and_then(NodeState::mode)
-                    .is_some_and(|m| m != 0o600)
-            {
+        for r in &batch.routes {
+            let at = place(r)?;
+            let private = r.before.as_ref().and_then(NodeState::mode);
+            let Some(mut record) = self.grants.remove(&at).filter(|record| {
+                r.active() && private.is_none_or(|mode| mode == 0o600) && record.knows(r)
+            }) else {
                 continue;
+            };
+            let readers: BTreeSet<String> = r
+                .readers()
+                .into_iter()
+                .map(|id| sha256_hex(id.as_bytes()))
+                .collect();
+            record.readers.retain(|id, _| readers.contains(id));
+            let keys = (0..r.asks.slots.len())
+                .map(|n| r.key(n))
+                .collect::<Result<BTreeSet<_>>>()?;
+            record
+                .grants
+                .retain(|key, now| keys.contains(key) && *now == r.current);
+            if !record.grants.is_empty() {
+                live.insert(at, record);
             }
-            for n in 0..r.slots.len() {
-                let key = r.key(n)?;
-                if self.grants.get(&key) == Some(&r.current) {
-                    live.insert(key, r.current.clone());
-                }
+        }
+        // A place that says nothing right now loses nothing.
+        for s in batch.stopped.iter().filter(|s| s.unsettled) {
+            let reader = sha256_hex(s.target.as_bytes());
+            let mut rest = Records::new();
+            for (at, record) in std::mem::take(&mut self.grants) {
+                match record.readers.contains_key(&reader) {
+                    true => live.insert(at, record),
+                    false => rest.insert(at, record),
+                };
             }
+            self.grants = rest;
         }
         self.grants = live;
         Ok(())
     }
     pub fn approve(&mut self, r: &Route, n: usize) -> Result<()> {
-        self.grants.insert(r.key(n)?, r.current.clone());
+        let at = place(r)?;
+        // What was confirmed for other readers does not count for these.
+        let mut record = match self.grants.remove(&at).filter(|record| record.knows(r)) {
+            Some(record) => record,
+            None => Record::new(r)?,
+        };
+        record.grants.insert(r.key(n)?, r.current.clone());
+        self.grants.insert(at, record);
         Ok(())
     }
     pub fn approved(&self, r: &Route, n: usize) -> Result<bool> {
-        Ok(self.grants.get(&r.key(n)?) == Some(&r.current))
+        let record = self.grants.get(&place(r)?).filter(|record| record.knows(r));
+        let key = r.key(n)?;
+        Ok(record.is_some_and(|record| record.grants.get(&key) == Some(&r.current)))
     }
     pub fn ready(&self, r: &Route) -> Result<bool> {
-        for n in 0..r.slots.len() {
+        for n in 0..r.asks.slots.len() {
             if !self.approved(r, n)? {
                 return Ok(false);
             }
         }
-        Ok(!r.slots.is_empty())
+        Ok(!r.asks.slots.is_empty())
     }
     pub fn installed(&mut self, r: &Route, after: String) -> Result<()> {
-        for n in 0..r.slots.len() {
-            self.grants.insert(r.key(n)?, after.clone());
+        if let Some(record) = self.grants.get_mut(&place(r)?) {
+            for n in 0..r.asks.slots.len() {
+                record.grants.insert(r.key(n)?, after.clone());
+            }
         }
         Ok(())
     }
@@ -190,19 +275,22 @@ pub fn rollback_plan_except(
                     },
                 )?);
             }
-            let route = batch
-                .as_ref()
-                .ok_or_else(pending)?
-                .routes
-                .iter()
-                .find(|r| {
-                    r.op.op.path() == change.path
-                        && Some(&r.pointer) == previous.locator.as_ref()
-                        && r.op.sources == previous.sources
-                        && previous.readers == [r.target.as_str()]
-                })
-                .ok_or_else(pending)?;
-            let op = &route.op.op;
+            let batch = batch.as_ref().ok_or_else(pending)?;
+            let reads = |id: &String| previous.readers.contains(id);
+            let route = batch.routes.iter().find(|r| {
+                r.path == change.path
+                    && Some(&r.pointer) == previous.locator.as_ref()
+                    && r.asks.op.sources == previous.sources
+                    && r.takers.keys().any(reads)
+            });
+            let Some(route) = route else {
+                let silent = batch.stopped.iter().find(|s| reads(&s.target));
+                return Err(match silent.map(|s| &s.error) {
+                    Some(e) if Code::ProbeFailed.is(e) => e.clone(),
+                    _ => pending(),
+                });
+            };
+            let op = &route.asks.op.op;
             change.after =
                 transforms::materialize(op, change.after.as_ref()).map_err(|_| pending())?;
             previous.sha256 =

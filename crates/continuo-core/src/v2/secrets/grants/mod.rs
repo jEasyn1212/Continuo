@@ -8,7 +8,7 @@ use super::{
 };
 use crate::v2::{
     compose, effective,
-    effects::{EntryKey, Slot as EntrySlot},
+    effects::{secret_ids, EntryKey, Slot as EntrySlot},
 };
 use crate::{
     v2::{
@@ -46,14 +46,16 @@ use std::{
 
 mod destination;
 mod ledger;
+mod place;
 mod private;
 mod program;
 mod publication;
 mod resolve;
 use ledger::Ledger;
 pub use ledger::{rollback_plan, rollback_plan_except};
+use place::Route;
 pub use publication::{Publication, PublicationState};
-use resolve::{Batch, Route};
+use resolve::Batch;
 
 const WAIT: &str = "待配置";
 fn pending() -> crate::Error {
@@ -62,11 +64,20 @@ fn pending() -> crate::Error {
 fn reason(code: &str) -> crate::Error {
     Code::Blocked.err(WAIT).details(json!({"reason":code}))
 }
+/// `e` with one more detail.
+fn about(mut e: crate::Error, key: &str, value: Value) -> crate::Error {
+    let mut details = e.details.take().unwrap_or_else(|| json!({}));
+    if let Some(details) = details.as_object_mut() {
+        details.insert(key.into(), value);
+    }
+    e.details(details)
+}
+/// `e` says why a secret cannot be released.
+pub(crate) fn refused(e: &crate::Error) -> bool {
+    e.message == WAIT && Code::Blocked.is(e)
+}
 fn diagnostic(e: crate::Error) -> crate::Error {
-    if Code::NeedsLocalConfirmation.is(&e)
-        || Code::ProbeFailed.is(&e)
-        || e.message == WAIT && Code::Blocked.is(&e)
-    {
+    if Code::NeedsLocalConfirmation.is(&e) || Code::ProbeFailed.is(&e) || refused(&e) {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {
         reason("worktree_dirty")
@@ -203,7 +214,7 @@ pub fn inspect(env: &ServiceEnv, lock: &TxLock, target: &str, id: &str) -> Resul
     let mut ledger = Ledger::load(env)?;
     let status = match Batch::read(env, host(env)?) {
         Ok(batch) => {
-            ledger.retain(&batch.routes)?;
+            ledger.retain(&batch)?;
             match batch.unique(target, id) {
                 Ok(i) if ledger.ready(&batch.routes[i])? => Status::Granted,
                 _ => Status::Pending,
@@ -232,12 +243,20 @@ pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, Str
     };
     let ledger = Ledger::load(env)?;
     let mut out = BTreeMap::new();
-    for route in batch.routes.iter().filter(|r| r.active) {
-        for (n, slot) in route.slots.iter().enumerate() {
-            let key = (route.target.clone(), route.server.clone(), slot.id.clone());
-            // One secret may fill several places of a connection: all of them count.
-            let all = out.entry(key).or_insert(true);
-            *all &= ledger.approved(route, n)?;
+    for route in &batch.routes {
+        for (n, slot) in route.asks.slots.iter().enumerate() {
+            let approved = ledger.approved(route, n)?;
+            for (target, _) in route.takers.iter().filter(|(_, bound)| bound.is_some()) {
+                let key = (target.clone(), route.server.clone(), slot.id.clone());
+                // One secret may fill several places of a connection: all of them count.
+                *out.entry(key).or_insert(true) &= approved;
+            }
+        }
+    }
+    // What was released where nothing can be judged for good is dropped with the next write.
+    for stopped in batch.stopped.iter().filter(|s| !s.unsettled) {
+        for (server, id) in &stopped.uses {
+            out.insert((stopped.target.clone(), server.clone(), id.clone()), false);
         }
     }
     Ok(Some(out))
@@ -260,20 +279,22 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let target = params["target"].as_str().ok_or_else(pending)?;
     let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
     let mut ledger = Ledger::load(ctx.env).map_err(|_| reason("grant_ledger"))?;
-    ledger.retain(&batch.routes)?;
+    ledger.retain(&batch)?;
     let index = batch.unique(target, id)?;
     let route = &batch.routes[index];
     let slot = route
+        .asks
         .slots
         .iter()
         .position(|s| s.id == id)
         .ok_or_else(pending)?;
-    let selected = &route.slots[slot];
-    let config = route.op.op.path().display();
+    let selected = &route.asks.slots[slot];
+    let config = route.path.display();
     let mode = match &selected.variable {
         Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
         None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
     };
+    let readers = route.readers();
     let before = digest_json(&(
         ledger.revision(),
         node_sha256(&batch.effective.node),
@@ -281,19 +302,21 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         node_sha256(&route.before),
         &route.owners,
     ))?;
-    let operations = digest_json(&(&route.fingerprint, slot, &route.entry))?;
-    let binding = ConfirmationBinding::new(
-        "secret.grant",
-        vec![
-            target.into(),
-            id.into(),
-            route.server.clone(),
-            selected.label(),
-        ],
-        before,
-        &batch.head,
-        operations,
-    );
+    let operations = digest_json(&(
+        &route.fingerprint,
+        slot,
+        &route.asks.entry,
+        &route.takers,
+        &readers,
+    ))?;
+    let mut scope = vec![
+        target.into(),
+        id.into(),
+        route.server.clone(),
+        selected.label(),
+    ];
+    scope.extend(readers.iter().map(|id| format!("reader:{id}")));
+    let binding = ConfirmationBinding::new("secret.grant", scope, before, &batch.head, operations);
     let mut effects = Effects::none();
     effects.push(
         EffectKind::SecretDestination,
@@ -313,15 +336,22 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         format!("去向：{}", route.display),
         format!("放在{}；{mode}", selected.words()),
     ];
+    if readers.len() > 1 {
+        let readers: Vec<&str> = readers.into_iter().collect();
+        summary.push(format!(
+            "这几个落点都读 {config}，放行后都能用：{}",
+            readers.join("、")
+        ));
+    }
     // The connection is released as a whole: what else it sends or is given is said too.
-    for (name, value) in settings(&route.entry) {
+    for (name, value) in settings(&route.asks.entry) {
         if !["命令", "地址", "工作目录"].contains(&name.as_str()) {
             summary.push(format!("这个连接的{name}：{value}"));
         }
     }
     // Only reviewed symbolic data. Never serialize a native before-image.
     let details = vec![
-        format!("连接写进配置后的全部设置 {}", route.entry),
+        format!("连接写进配置后的全部设置 {}", route.asks.entry),
         format!("在配置里的位置 {}", route.pointer),
         format!("设备名单第 {} 代", batch.generation),
         format!("放行指纹 {}", route.fingerprint),
@@ -361,7 +391,8 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         slot,
     } = *prepared.state.downcast::<Grant>().map_err(|_| pending())?;
     let route = &batch.routes[index];
-    batch.check_release(ctx.env).map_err(changed)?;
+    batch.check_release(ctx.env, route).map_err(changed)?;
+    let targets = json!(route.readers());
     ledger.approve(route, slot)?;
     let mut change = private::Writes::default();
     let status = if ledger.ready(route)? {
@@ -370,10 +401,13 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
             .map_err(diagnostic)?;
         ledger.installed(route, installed.clone())?;
         let live = &mut batch.effective;
-        live.ledger.released.insert(
-            EntryKey::new(&route.target, EntrySlot::Mcp, &route.server).to_string(),
-            digest_json(&(&route.op, installed))?,
-        );
+        let evidence = digest_json(&(&route.asks.op, installed))?;
+        for target in route.recorded() {
+            live.ledger.released.insert(
+                EntryKey::new(&target, EntrySlot::Mcp, &route.server).to_string(),
+                evidence.clone(),
+            );
+        }
         change
             .0
             .changes
@@ -385,7 +419,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         if let Some(NodeState::File { content, mode }) = &route.before {
             if *mode != 0o600 {
                 change.0.changes.push(FileChange {
-                    path: route.op.op.path().to_owned(),
+                    path: route.path.clone(),
                     before: route.before.clone(),
                     after: Some(NodeState::file_mode(content.clone(), 0o600)),
                     fragments: route.owners.clone(),
@@ -394,11 +428,11 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         }
         Status::Pending
     };
-    batch.check_release(ctx.env).map_err(changed)?;
+    batch.check_release(ctx.env, route).map_err(changed)?;
     let receipt = ledger
         .apply(ctx.env, &tx.lock, change)
         .map_err(|_| reason("write_failed"))?;
-    Ok(json!({"status":status,"receipt":receipt}))
+    Ok(json!({"status":status,"receipt":receipt,"targets":targets}))
 }
 
 /// A filtered adapter cannot attest to the bytes it never saw. The host
@@ -421,24 +455,23 @@ pub(crate) fn installed(
 
 /// Do not replace a live credential with its handle on unrelated applies.
 /// Run only on the host after shared planning and ownership checks. A
-/// moving connection always installs the symbolic version first.
+/// moving connection always installs the symbolic version first, and so does one that gets a
+/// reader nobody released it to. What is taken back that way is returned, in words.
 pub(crate) fn preserve(
     live: &effective::Ledger,
-    target: &str,
     plan: &crate::v2::contract::Plan,
     changes: &mut Changeset,
     moving: impl Fn(&EntryKey) -> bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut withdrawn = Vec::new();
     if live.released.is_empty() {
-        return Ok(());
+        return Ok(withdrawn);
     }
     for op in &plan.ops {
         let [source] = op.sources.as_slice() else {
             continue;
         };
-        if source.kind != crate::v2::contract::EntryKind::Mcp
-            || moving(&EntryKey::new(target, EntrySlot::Mcp, &source.id))
-        {
+        if source.kind != crate::v2::contract::EntryKind::Mcp {
             continue;
         }
         let FileOp::StructKey {
@@ -461,11 +494,32 @@ pub(crate) fn preserve(
             continue;
         };
         let raw = transforms::fragment_sha256(&op.op, c.before.as_ref())?;
-        if !installed(live, target, op, &raw)? {
+        let (mut has, mut lacks) = (Vec::new(), Vec::new());
+        for reader in &f.readers {
+            match installed(live, reader, op, &raw)? {
+                true => has.push(reader.as_str()),
+                false => lacks.push(reader.as_str()),
+            }
+        }
+        if has.is_empty() {
             continue;
         }
-        if f.readers != [target] || f.sources != op.sources {
+        if f.sources != op.sources {
             return Err(reason("shared_destination"));
+        }
+        let moves = |id: &String| moving(&EntryKey::new(id, EntrySlot::Mcp, &source.id));
+        if !lacks.is_empty() || f.readers.iter().any(moves) {
+            let new = match lacks.is_empty() {
+                true => String::new(),
+                false => format!("落点 {} 也要读它，放行密钥时还没有它；", lacks.join("、")),
+            };
+            withdrawn.push(format!(
+                "连接「{}」写在 {}，{new}密钥先收回，重新放行一次以后 {} 才能用",
+                source.id,
+                path.display(),
+                f.readers.join("、"),
+            ));
+            continue;
         }
         let Some(NodeState::File {
             content,
@@ -474,22 +528,23 @@ pub(crate) fn preserve(
         else {
             return Err(reason("native_mode"));
         };
+        let text = |content| std::str::from_utf8(content).map_err(|_| pending());
         let mut restore = private::Op(op.op.clone());
         if let FileOp::StructKey { value, .. } = &mut restore.0 {
-            *value = transforms::structured::extract(
-                *format,
-                std::str::from_utf8(content).map_err(|_| pending())?,
-                pointer,
-            )?;
+            *value = transforms::structured::extract(*format, text(content)?, pointer)?;
         }
         c.after = transforms::materialize(&restore.0, c.after.as_ref())?;
         f.sha256 = raw;
-        // Preserve the exact original bytes on a no-op, including JSON spacing.
-        if c.fragments.len() == 1 {
-            c.after.clone_from(&c.before);
+        // Nothing else changes in this file: keep the way the agent spells it.
+        if let Some(NodeState::File { content: after, .. }) = &c.after {
+            let parse =
+                |content| transforms::structured::parse_document(*format, Some(text(content)?));
+            if parse(after)? == parse(content)? {
+                c.after.clone_from(&c.before);
+            }
         }
     }
-    Ok(())
+    Ok(withdrawn)
 }
 
 /// A connection's settings one by one, every one of them, in the words of the summary.

@@ -128,8 +128,9 @@ struct Rendered {
     served: BTreeSet<PathBuf>,
     /// Files whose permissions are tightened because they hold encrypted content.
     tightened: Vec<String>,
-    /// What stays in a native file although no entry uses it any more, and what to do.
-    stays: Vec<String>,
+    /// What stays in a native file although no entry uses it any more, the secrets that have to
+    /// be released again, and what to do.
+    steps: Vec<String>,
     /// The skills among that, which stay as a whole.
     packages: Vec<KeptPackage>,
 }
@@ -843,7 +844,7 @@ impl Engine<'_> {
             dropped: BTreeSet::new(),
             served: BTreeSet::new(),
             tightened: Vec::new(),
-            stays: Vec::new(),
+            steps: Vec::new(),
             packages: Vec::new(),
         };
         let drift = Drift {
@@ -965,14 +966,15 @@ impl Engine<'_> {
         out.conflicts = outcome.conflicts;
         if let Some(merged) = outcome.merged {
             out.native = merged.changeset;
+            // Said once for all who read the place.
+            let mut withdrawn = BTreeSet::new();
             for p in &plans {
-                crate::v2::secrets::grants::preserve(
+                withdrawn.extend(crate::v2::secrets::grants::preserve(
                     ledger,
-                    &p.target_id,
                     &p.plan,
                     &mut out.native,
                     |k| moving.contains(k),
-                )?;
+                )?);
             }
             // What moves away takes its files, links and keys with it. Nothing else does: a
             // region no moving entry explains waits for a plan a person confirms.
@@ -994,7 +996,7 @@ impl Engine<'_> {
                             }))
                 },
             )?;
-            out.stays = retired.stays();
+            out.steps = withdrawn.into_iter().chain(retired.stays()).collect();
             out.packages = retired.kept;
             out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
         }
@@ -2005,7 +2007,7 @@ impl Engine<'_> {
             }
         }
         summary.extend(rendered.tightened.iter().cloned());
-        summary.extend(rendered.stays.iter().cloned());
+        summary.extend(rendered.steps.iter().cloned());
         let _ = sha256_hex;
         Ok(Planned {
             inverse,
@@ -2019,7 +2021,7 @@ impl Engine<'_> {
             effects,
             summary,
             details,
-            manual_steps: rendered.stays,
+            manual_steps: rendered.steps,
             packages: rendered.packages,
             binding,
             plan,

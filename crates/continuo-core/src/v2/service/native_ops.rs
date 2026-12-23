@@ -506,6 +506,8 @@ struct Materialized {
     replaced: BTreeSet<String>,
     /// What this installs anew or in another way at a place other landings read too.
     installs: Vec<Shared>,
+    /// Secrets that have to be released again: a landing reads them now that did not before.
+    withdrawn: Vec<String>,
     confidential: Confidential,
 }
 
@@ -588,7 +590,7 @@ fn materialize(
     transforms::check_owned(&plan, &changes, &owned)?;
     let installs = installs::shared(&target.id, &plan, &changes, &users);
     keep_readers(&mut changes, &owned, &replaced);
-    grants::preserve(ledger, &target.id, &plan, &mut changes, |_| false)?;
+    let withdrawn = grants::preserve(ledger, &plan, &mut changes, |_| false)?;
     // What this target rendered before and no longer does goes with the same confirmation,
     // unless another landing still uses it or the person edited it. So does what the landings
     // it replaces had, and what it had at another root.
@@ -644,6 +646,7 @@ fn materialize(
         retired,
         replaced,
         installs,
+        withdrawn,
         confidential,
     })
 }
@@ -747,6 +750,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         retired,
         replaced,
         installs,
+        withdrawn,
         confidential,
         ..
     } = materialize(
@@ -781,6 +785,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(tightened.iter().cloned());
+    manual_steps.extend(withdrawn);
     manual_steps.extend(duplicate_steps(&target, &changes));
     manual_steps.extend(retired_steps(&retired));
     if held_back {
