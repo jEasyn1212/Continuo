@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   describeError,
   ErrorNotice,
+  Listed,
   NotYet,
   OPERATIONS,
   ServiceError,
@@ -13,7 +14,15 @@ import {
 import { mergedText, outcomeUnknown } from "./model";
 
 type Result =
-  { kind: "done" | "note"; text: string } | { kind: "failed"; error: unknown };
+  | { kind: "done" | "note"; text: string; steps?: string[] }
+  | { kind: "failed"; error: unknown };
+
+/** What a round leaves for the person to do by hand; `sync.run` tells it with `apply`. */
+function stepsOf(data: unknown): string[] | undefined {
+  type Report = { manual_steps?: string[] } | null | undefined;
+  const report = data as (Report & { apply?: Report }) | null | undefined;
+  return report?.manual_steps ?? report?.apply?.manual_steps;
+}
 
 /**
  * One change at a time for one part of the page: runs it through the shared confirmation, keeps
@@ -44,6 +53,7 @@ export function useChange(reread: () => void) {
       setResult({
         kind: "done",
         text: typeof done === "string" ? done : done(outcome.data),
+        steps: stepsOf(outcome.data),
       });
     if (outcome.status === "stale")
       setResult({
@@ -78,9 +88,10 @@ export function Outcome({
   if (!result) return null;
   if (result.kind !== "failed")
     return (
-      <p className="notice" role="status">
-        {result.text}
-      </p>
+      <div className="notice" role="status">
+        <p>{result.text}</p>
+        <Listed title="还要你自己做" items={result.steps ?? []} />
+      </div>
     );
   if (outcomeUnknown(result.error)) return <Unknown error={result.error} />;
   return explain?.(result.error) ?? <ErrorNotice error={result.error} />;

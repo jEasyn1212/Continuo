@@ -1,5 +1,6 @@
 import { Icon, type EntryId } from "../common";
 import { ImportEntry } from "./ImportEntry";
+import { ImportMore } from "./ImportMore";
 import { RestoreEntry } from "./RestoreEntry";
 export { unfinishedEntry } from "./progress";
 
@@ -23,6 +24,7 @@ export function Onboarding({
 }) {
   const props = { onBack: () => onEntry(null), onDone };
   if (entry === "import") return <ImportEntry {...props} />;
+  if (entry === "import_more") return <ImportMore {...props} />;
   if (entry === "restore") return <RestoreEntry {...props} />;
   return (
     <div className="welcome">

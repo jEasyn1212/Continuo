@@ -833,14 +833,6 @@ impl Takeover<'_> {
         backup: &store::TakeoverBackup,
     ) -> Result<()> {
         let batch = backup.batch_id.as_str();
-        state.active_batch.take_if(|active| active == batch);
-        state.writer_switched = state.active_batch.is_some();
-        state.background_paused = false;
-        state.legacy_paused = state.writer_switched;
-        state.pending = None;
-        state.revert_incomplete = None;
-        state.writeback_alerts.retain(|a| a.batch_id != batch);
-        state.paused_targets = paused_by(&state.writeback_alerts);
         upsert_batch(
             state,
             backup,
@@ -848,6 +840,23 @@ impl Takeover<'_> {
             BatchStatus::Reverted,
             self.now,
         );
+        // Taken over more than once: the files are again as the takeover before left them, so
+        // that one is in force and can be given back next.
+        if state.active_batch.as_deref() == Some(batch) {
+            state.active_batch = state
+                .batches
+                .iter()
+                .rev()
+                .find(|b| b.status == BatchStatus::Active)
+                .map(|b| b.batch_id.clone());
+        }
+        state.writer_switched = state.active_batch.is_some();
+        state.background_paused = false;
+        state.legacy_paused = state.writer_switched;
+        state.pending = None;
+        state.revert_incomplete = None;
+        state.writeback_alerts.retain(|a| a.batch_id != batch);
+        state.paused_targets = paused_by(&state.writeback_alerts);
         store::save_state(lock, state)?;
         sync_status.paused = None;
         sync_status.save(lock)

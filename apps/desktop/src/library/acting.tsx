@@ -75,6 +75,8 @@ export interface Done {
   /** Absent for encryption, which publishes by itself. */
   written?: Written;
   note?: string;
+  /** This machine follows only after a sync. */
+  sync?: boolean;
   /** What the person had seen; names the landings. */
   preview?: Preview;
 }
@@ -82,7 +84,7 @@ export interface Done {
  * After a change: where it is now and where it is not yet, each from what the service reported.
  */
 export function Receipt({
-  done: { what, written, note, preview },
+  done: { what, written, note, sync: behind, preview },
   onClose,
 }: {
   done: Done;
@@ -99,6 +101,15 @@ export function Receipt({
       <div className="notice" role="status">
         <strong>{what}</strong>
         {note && <p>{note}</p>}
+        {behind && (
+          <button
+            type="button"
+            className="primary"
+            onClick={() => openPage("sync")}
+          >
+            去同步
+          </button>
+        )}
         <button type="button" onClick={onClose}>
           知道了
         </button>
@@ -109,9 +120,9 @@ export function Receipt({
   const mine = (key: { target: string; slot: string; id: string }) =>
     !items || items.has(`${key.target}:${key.slot}:${key.id}`);
   const wrote = written.apply?.applied ?? [];
-  const waiting = (written.apply?.held ?? []).map((h) => h.key);
+  const waiting = written.apply?.held ?? [];
   const applied = wrote.filter(mine);
-  const held = waiting.filter(mine);
+  const held = waiting.filter((h) => h.new ?? mine(h.key)).map((h) => h.key);
   const earlier = waiting.length - held.length;
   const caughtUp = wrote.length - applied.length;
   if (!written.written)
@@ -189,7 +200,11 @@ export function Receipt({
         {!applied.length && !held.length && !written.apply?.error && (
           <li>
             <span className="tag">没有写进 agent</span>
-            <span>这台电脑上没有落点因为这次改动要更新。</span>
+            <span>
+              {preview?.unresolved?.length
+                ? `有 ${preview.unresolved.length} 个落点暂时算不出影响，其他落点不用更新。`
+                : "这台电脑上没有落点因为这次改动要更新。"}
+            </span>
           </li>
         )}
         {sync?.unpushed !== 0 && (

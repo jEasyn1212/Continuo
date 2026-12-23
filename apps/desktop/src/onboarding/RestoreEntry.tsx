@@ -1,5 +1,6 @@
 import {
   call,
+  desktopAvailable,
   ErrorNotice,
   Page,
   useAgents,
@@ -198,7 +199,9 @@ export function RestoreEntry({ onBack, onDone }: EntryProps) {
       />
       <LeftOver
         missing={[
-          "在这个窗口里输入恢复口令。现在只能在终端里输入。",
+          ...(desktopAvailable
+            ? []
+            : ["在浏览器里输入恢复口令。请到 Continuo App 或终端里输入。"]),
           "浏览文件夹来选位置。现在要自己输入路径。",
         ]}
         manual={[

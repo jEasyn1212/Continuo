@@ -29,11 +29,16 @@ import "./sync.css";
  * mounted, so a half-made choice or the result of the last step survives looking elsewhere.
  */
 export function SyncPage() {
-  const { sync, syncError, refresh, refreshing } = useShell();
+  const { sync, syncError, refresh, refreshing, part } = useShell();
   const status: Status | null = sync;
   const { layout } = useAgents();
   const { can } = useConnection();
   const [tab, setTab] = useState<TabId>("overview");
+  const [openedFor, setOpenedFor] = useState<typeof part>();
+  if (part !== openedFor) {
+    setOpenedFor(part);
+    setTab(part?.id === "waiting" ? "waiting" : "overview");
+  }
   const local = useLoad(
     layout && can("local.status") === "ready"
       ? `${layout.id}@${sync?.head}`

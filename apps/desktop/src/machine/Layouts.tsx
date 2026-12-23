@@ -10,10 +10,12 @@ import {
   useAgents,
   useConnection,
   useLoad,
+  KeptPackages,
+  type KeptPackage,
   type Landing,
 } from "../common";
 import { useChange } from "./change";
-import { Outcome } from "./parts";
+import { keyOf, NextStep, Outcome, type Round } from "./parts";
 
 /** `layout.preview_switch`. `digest` is the `plan` that `layout.select` is bound to. */
 interface Switch {
@@ -22,9 +24,22 @@ interface Switch {
   kept: { id: string; changes: string[] }[];
   removed: string[];
   paused: { id: string; status: Landing["status"] }[];
-  /** Files the leaving landings used; `release`: nobody else uses it. */
-  retire: { path: string; fate: "release" | "drop_reader" }[];
+  /** What Continuo wrote for the leaving landings, and what accepting that they leave does. */
+  retire: { path: string; locator: string | null; fate: Fate }[];
+  kept_packages?: KeptPackage[];
   digest: string;
+}
+type Fate = "release" | "keep" | "drop_reader";
+const FATES: Record<Fate, string> = {
+  release: "接受以后会移除",
+  keep: "不会移除：被手改过、文件夹里有别人的文件，或者现在判断不了",
+  drop_reader: "别的 agent 还在用，留着",
+};
+const ORDER = Object.keys(FATES);
+
+/** `layout.select`. */
+interface Selected {
+  apply?: Round;
 }
 
 /** What differs for a landing that stays (`Kept.changes`). */
@@ -43,7 +58,10 @@ function why(status: Landing["status"]): string {
   return status.state === "blocked" ? oneLine(status.reason) : "";
 }
 
-/** Preview another layout, then follow it. Only the choice changes; no native file is written. */
+/**
+ * Preview another layout, then follow it. Only the choice changes; what that removes from the
+ * agents waits for a decision on the sync page.
+ */
 export function Layouts({
   round,
   reread,
@@ -130,7 +148,7 @@ export function Layouts({
                 }))}
               />
               <Group
-                name="不再管理"
+                name="离开"
                 items={preview.removed.map((id) => ({ id }))}
               />
               <Group
@@ -141,24 +159,28 @@ export function Layouts({
                 }))}
               />
               {preview.retire.length > 0 && (
-                <Fold title={`不再管理会涉及 ${preview.retire.length} 处`}>
+                <Fold open title={retiring(preview.retire)}>
                   <ul className="files">
-                    {preview.retire.map((r, index) => (
-                      <li key={index}>
-                        <PathText path={r.path} />
-                        <small>
-                          {r.fate === "release"
-                            ? "没有别的 agent 在用，内容原样留着"
-                            : "别的 agent 还在用，继续管理"}
-                        </small>
-                      </li>
-                    ))}
+                    {[...preview.retire]
+                      .sort(
+                        (a, b) => ORDER.indexOf(a.fate) - ORDER.indexOf(b.fate),
+                      )
+                      .map((r, index) => (
+                        <li key={index}>
+                          <PathText path={r.path} />
+                          <small>
+                            {keyOf(r.locator)}
+                            {FATES[r.fate] ?? "会怎么处理，要到同步页再看"}
+                          </small>
+                        </li>
+                      ))}
                   </ul>
                 </Fold>
               )}
+              <KeptPackages items={preview.kept_packages} />
               <p className="muted">
-                这一步只改本机的选择，不写 agent
-                的文件。不再管理的落点，文件会原样留着。
+                这一步只改本机的选择，agent
+                的文件先不动。切换以后，要移除和要改的内容会列出来，你接受了才会动。
               </p>
             </>
           )}
@@ -172,19 +194,16 @@ export function Layouts({
                 className="primary"
                 disabled={change.busy}
                 onClick={() =>
-                  void change.run(
+                  void change.run<Selected>(
                     "layout.select",
                     { layout: preview.to, plan: preview.digest },
-                    () => {
+                    (done) => {
                       setWanted(null);
                       return (
-                        <>
-                          <strong>已换成「{nameOf(preview.to)}」</strong>
-                          <p>
-                            agent
-                            的文件还没有动。请在上面逐个落点看过差异，再写入。
-                          </p>
-                        </>
+                        <NextStep
+                          title={`已换成「${nameOf(preview.to)}」，agent 的文件还没有动`}
+                          apply={done.apply}
+                        />
                       );
                     },
                   )
@@ -198,6 +217,17 @@ export function Layouts({
       )}
     </Panel>
   );
+}
+
+function retiring(retire: Switch["retire"]): string {
+  const going = retire.filter((r) => r.fate === "release").length;
+  const staying = retire.length - going;
+  return [
+    going && `接受以后会移除 ${going} 处`,
+    staying && `留下 ${staying} 处`,
+  ]
+    .filter(Boolean)
+    .join("，");
 }
 
 function Group({

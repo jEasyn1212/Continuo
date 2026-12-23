@@ -10,6 +10,8 @@ import {
   SaveStates,
   saveStates,
   ServiceError,
+  SYNCS_ITSELF,
+  useConnection,
   useShell,
   visible,
   type LocalStatus,
@@ -440,33 +442,37 @@ function Disclosure({
   reread: () => void;
 }) {
   const change = useChange(reread);
+  const { connection } = useConnection();
   if (!lines?.length || settled)
     return change.result ? <Outcome of={change} /> : null;
   return (
-    <Panel title="自动应用是怎么回事">
-      <ul className="sync-lines">
-        {lines.map((line) => (
-          <li key={line}>{line}</li>
-        ))}
-      </ul>
-      <Can method="sync.acknowledge">
-        <div className="actions">
-          <button
-            type="button"
-            disabled={change.busy}
-            onClick={() =>
-              void change.change(
-                () => change.run("sync.acknowledge", { kind: "disclosure" }),
-                "记下了，不会再提醒。",
-              )
-            }
-          >
-            知道了
-          </button>
-        </div>
-      </Can>
-      <Outcome of={change} />
-    </Panel>
+    <div data-part="disclosure" tabIndex={-1}>
+      <Panel title="自动应用是怎么回事">
+        <ul className="sync-lines">
+          {lines.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+        {connection.mode === "app" && <p className="muted">{SYNCS_ITSELF}</p>}
+        <Can method="sync.acknowledge">
+          <div className="actions">
+            <button
+              type="button"
+              disabled={change.busy}
+              onClick={() =>
+                void change.change(
+                  () => change.run("sync.acknowledge", { kind: "disclosure" }),
+                  "记下了，不会再提醒。",
+                )
+              }
+            >
+              知道了
+            </button>
+          </div>
+        </Can>
+        <Outcome of={change} />
+      </Panel>
+    </div>
   );
 }
 
@@ -731,7 +737,7 @@ function Repair({
                 </button>
               )}
               {action === "resume_import" && (
-                <button type="button" onClick={() => openEntry("import")}>
+                <button type="button" onClick={() => openEntry("import_more")}>
                   再导入一次
                 </button>
               )}
