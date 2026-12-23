@@ -387,7 +387,7 @@ function outcome(item: Held): string {
   if (item.candidate === null)
     return [
       stays
-        ? "接受后 Continuo 不再管这一项，文件夹留在本机。"
+        ? "这一项不再给这个 agent 用，但接受后文件夹整个留在本机，不会移除。"
         : leaves(item)
           ? "接受后会从这个 agent 里移除。"
           : "接受后会从本机删掉这一项。",
@@ -401,7 +401,7 @@ function accepted(item: Held): string {
   const what =
     item.candidate === null
       ? item.kept_packages?.length
-        ? "Continuo 不再管它，文件夹留在本机"
+        ? "文件夹整个留在本机，没有移除"
         : "已经从本机移除"
       : isMove(item)
         ? "已经写到新的目录"
@@ -434,6 +434,11 @@ function HeldCard({
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
   const { name } = itemName(item.item);
+  // The folder stays, so nothing here may say that it goes.
+  const stays = item.candidate === null && !!item.kept_packages?.length;
+  const reasons = item.reasons.filter(
+    (r) => !(stays && r.reason === "effect" && r.kind === "deletion"),
+  );
   return (
     <article className="sync-card" aria-label={name}>
       <header>
@@ -453,7 +458,7 @@ function HeldCard({
       <div>
         <h3>为什么要你确认</h3>
         <ul className="sync-lines">
-          {item.reasons.map((reason, index) => (
+          {reasons.map((reason, index) => (
             <li key={index}>{reasonText(reason)}</li>
           ))}
         </ul>
@@ -475,7 +480,7 @@ function HeldCard({
       )}
       {leaves(item) && item.changes ? (
         <details>
-          <summary>看看要移除的内容</summary>
+          <summary>{stays ? "看看里面的内容" : "看看要移除的内容"}</summary>
           <Changes changes={item.changes} missing="" />
         </details>
       ) : (

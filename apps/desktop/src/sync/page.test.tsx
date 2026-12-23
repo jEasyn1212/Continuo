@@ -519,12 +519,13 @@ test("A landing that left is removed from the agent only, and a folder with othe
   expect(text.textContent).toContain(
     "接受后会从这个 agent 里移除。知识库不受影响。",
   );
-  expect(skill.textContent).toContain("文件夹留在本机");
+  expect(skill.textContent).toContain("文件夹整个留在本机，不会移除");
+  expect(skill.textContent).not.toMatch(/会从本机删除|要移除的内容/);
   expect(skill.textContent).toContain("mine.txt 不是 Continuo 写的");
   expect(skill.textContent).toContain("SKILL.md 被手改过");
   await click("接受", within(skill));
   await click("去确认");
-  expect(panel()).toContain("Continuo 不再管它，文件夹留在本机");
+  expect(panel()).toContain("文件夹整个留在本机，没有移除");
 });
 
 test("A landing never written is not decided entry by entry", async () => {
