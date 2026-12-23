@@ -23,6 +23,7 @@ use crate::{
     Result,
 };
 use serde::{Deserialize, Serialize};
+use serde_yaml::{Mapping, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// `local.toml` `auto_apply`. There is no "everything automatic" mode.
@@ -248,6 +249,14 @@ impl Tiers {
     }
 }
 
+/// Whether `@` after `before` starts a word. White space is what Unicode or JavaScript takes for
+/// it: U+0085, U+2028 and U+2029 end a line, and a byte order mark counts as a space.
+pub fn starts_word(before: Option<char>) -> bool {
+    before.is_none_or(|c| {
+        c.is_whitespace() || matches!(c, '\u{feff}' | '(' | '[' | '{' | '"' | '\'' | '`' | '<')
+    })
+}
+
 /// `` !`…` `` spans and word-initial `@…` tokens of a text: what makes a note body executable
 /// or widen what the agent reads. Same recognition rules as the adapter detectors.
 pub fn note_tokens(text: &str) -> BTreeSet<String> {
@@ -268,10 +277,7 @@ pub fn note_tokens(text: &str) -> BTreeSet<String> {
     }
     let mut prev: Option<char> = None;
     for (i, c) in text.char_indices() {
-        let word_start = prev.is_none_or(|p| {
-            p.is_whitespace() || matches!(p, '(' | '[' | '{' | '"' | '\'' | '`' | '<')
-        });
-        if c == '@' && word_start {
+        if c == '@' && starts_word(prev) {
             let token: String = text[i + 1..]
                 .chars()
                 .take_while(|c| {
@@ -313,23 +319,39 @@ fn markdown(path: &str) -> bool {
 enum Head {
     /// No frontmatter, or one with nothing beyond `name` and `description`.
     Plain,
-    /// Every other line of the frontmatter, in order.
-    Keys(String),
+    /// Every other line of the frontmatter, in order, and every other setting a YAML reader
+    /// finds in it: an alias, for one, takes its value from a line that is not kept.
+    Keys(String, Mapping),
     /// Opens frontmatter that never closes. Readers differ on what that means, so moving to
     /// or from it is a permission change; between two unclosed heads only the key lines count
     /// (top-level `key:` lines other than `name` and `description`, with their nested lines),
     /// so editing the prose under it is not (review B N4).
     Unclosed(String),
-    /// Starts like frontmatter but cannot be read as one: treated as a permission change.
+    /// Starts like frontmatter, but readers would not all see the same settings in it, or none
+    /// at all: treated as a permission change, whatever it holds.
     Unreadable,
 }
 
-/// Frontmatter lines except `name` and `description`. A byte order mark is dropped and line
-/// endings are normalized first, so a CRLF or BOM file is read like any other (an agent that
-/// accepts them would honour its keys).
+/// Whether a YAML value uses what readers resolve differently: a merge key or a tag.
+fn unusual(value: &Value) -> bool {
+    match value {
+        Value::Tagged(_) => true,
+        Value::Sequence(items) => items.iter().any(unusual),
+        Value::Mapping(map) => map
+            .iter()
+            .any(|(key, value)| key.as_str() == Some("<<") || unusual(key) || unusual(value)),
+        _ => false,
+    }
+}
+
+/// Frontmatter except `name` and `description`. A byte order mark and space before it are
+/// dropped and line endings are normalized first, so a file written that way is read like any
+/// other (an agent that accepts them would honour its keys).
 fn skill_head(text: &str) -> Head {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text
+        .trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     if !text.starts_with("---") {
         return Head::Plain;
     }
@@ -337,6 +359,7 @@ fn skill_head(text: &str) -> Head {
     if lines.next().map(str::trim_end) != Some("---") {
         return Head::Unreadable;
     }
+    let mut head = String::new();
     let mut kept: Vec<&str> = Vec::new();
     // Only key blocks: what a reader that takes an unclosed head to the end of the file sees.
     let mut keys: Vec<&str> = Vec::new();
@@ -348,6 +371,8 @@ fn skill_head(text: &str) -> Head {
             closed = true;
             break;
         }
+        head.push_str(line);
+        head.push('\n');
         let nested = line.starts_with([' ', '\t', '-']);
         if !nested && line.contains(':') {
             let key = line.split(':').next().unwrap_or_default().trim();
@@ -363,14 +388,57 @@ fn skill_head(text: &str) -> Head {
             }
         }
     }
+    // To YAML 1.1 a line also ends here, so what follows one inside a description is a setting
+    // of its own to some readers and text to others.
+    if head.contains(['\u{85}', '\u{2028}', '\u{2029}']) {
+        return Head::Unreadable;
+    }
     if !closed {
         return Head::Unclosed(keys.join("\n"));
     }
+    // The parser drops `!!tag` and `!<tag>` without a word.
+    let tagged = ["!!", "!<"].iter().any(|tag| {
+        head.match_indices(tag)
+            .any(|(at, _)| starts_word(head[..at].chars().next_back()))
+    });
+    // Neither does it read a head in which a key comes twice.
+    let mut read = match serde_yaml::from_str(&head) {
+        Ok(Value::Null) => Mapping::new(),
+        Ok(Value::Mapping(map)) if !tagged && !unusual(&Value::Mapping(map.clone())) => map,
+        _ => return Head::Unreadable,
+    };
+    read.remove("name");
+    read.remove("description");
     let kept = kept.join("\n");
-    if kept.trim().is_empty() {
+    if kept.trim().is_empty() && read.is_empty() {
         Head::Plain
     } else {
-        Head::Keys(kept)
+        Head::Keys(kept, read)
+    }
+}
+
+/// What the head of a `SKILL.md` sets besides `name` and `description`, for whoever judges a
+/// skill by itself and not by what changed in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settings {
+    Plain,
+    /// The names of the settings.
+    Extra(Vec<String>),
+    /// Which settings it holds is not known.
+    Unreadable,
+}
+
+pub fn skill_settings(text: &str) -> Settings {
+    match skill_head(text) {
+        Head::Plain => Settings::Plain,
+        // Comments and the like.
+        Head::Keys(_, read) if read.is_empty() => Settings::Plain,
+        Head::Keys(_, read) => Settings::Extra(
+            read.keys()
+                .map(|key| key.as_str().unwrap_or("?").to_owned())
+                .collect(),
+        ),
+        Head::Unclosed(_) | Head::Unreadable => Settings::Unreadable,
     }
 }
 
@@ -710,6 +778,122 @@ mod tests {
             skill_md_effects("Fold once.\n", "---\nallowed-tools: Bash\n"),
             [EffectKind::ToolPermission]
         );
+    }
+
+    /// A head that YAML readers disagree on, or cannot read, is a permission change whatever is
+    /// edited: which settings it holds is not known.
+    #[test]
+    fn a_head_readers_disagree_on_is_always_a_permission_change() {
+        let with = |settings: &str, body: &str| {
+            format!("---\nname: paper\ndescription: fold\n{settings}---\nFold {body}.\n")
+        };
+        for odd in [
+            // One line to most readers, two to YAML 1.1.
+            "license: MIT\u{2028}allowed-tools: Bash\n",
+            "license: MIT\u{2029}allowed-tools: Bash\n",
+            "license: MIT\u{85}allowed-tools: Bash\n",
+            // A key twice, here and further in.
+            "allowed-tools: Read\nallowed-tools: Bash\n",
+            "metadata:\n  a: 1\n  a: 2\n",
+            "metadata: &m {a: 1}\n<<: *m\n",
+            "base: &m {a: 1}\nmetadata:\n  <<: *m\n",
+            "license: !mine MIT\n",
+            "license: !!python/name:os.system MIT\n",
+            "license: !<tag:example.org,2000:x> MIT\n",
+            // Not YAML, two documents, not settings.
+            "allowed-tools: [Bash\n",
+            "...\nallowed-tools: Bash\n",
+        ] {
+            let (once, twice) = (with(odd, "once"), with(odd, "twice"));
+            for (old, new) in [
+                (with("", "once"), &once),
+                (once.clone(), &twice),
+                (once.clone(), &with("", "once")),
+            ] {
+                assert_eq!(
+                    skill_md_effects(&old, new),
+                    [EffectKind::ToolPermission],
+                    "{odd:?}"
+                );
+            }
+        }
+        for hidden in ['\u{85}', '\u{2028}', '\u{2029}'] {
+            for key in ["name", "description"] {
+                let old = with("", "once");
+                let new = old.replace(
+                    &format!("{key}: "),
+                    &format!("{key}: a{hidden}allowed-tools: Bash "),
+                );
+                assert_ne!(old, new);
+                assert_eq!(skill_md_effects(&old, &new), [EffectKind::ToolPermission]);
+                // Also when nothing that looks like a setting follows it.
+                let new = old.replace(&format!("{key}: "), &format!("{key}: a{hidden}"));
+                assert_eq!(skill_md_effects(&old, &new), [EffectKind::ToolPermission]);
+            }
+            // Under the head it is text like any other.
+            let below = with("", &format!("once{hidden}allowed-tools: Bash"));
+            assert!(skill_md_effects(&with("", "once"), &below).is_empty());
+        }
+        // The value of a setting that is an alias is on a line that may otherwise change.
+        let alias = |tool: &str| {
+            format!("---\nname: paper\ndescription: &d {tool}\nallowed-tools: *d\n---\nFold.\n")
+        };
+        assert_eq!(
+            skill_md_effects(&alias("Read"), &alias("Bash")),
+            [EffectKind::ToolPermission]
+        );
+        // Exclamation marks in a sentence are no tags.
+        let loud = "---\nname: paper\ndescription: Fold it! Now!! And again!\n---\nFold.\n";
+        assert!(skill_md_effects(&with("", "once"), loud).is_empty());
+    }
+
+    /// What stands before the head does not hide it, and neither does how its lines end.
+    #[test]
+    fn a_head_is_found_however_it_is_written() {
+        let old = "---\nname: paper\ndescription: fold\n---\nFold.\n";
+        let new = "---\nname: paper\ndescription: fold\nallowed-tools: Bash\n---\nFold.\n";
+        for (from, to) in [
+            ("\n", "\r\n"),
+            ("\n", "\r"),
+            ("fold\n", "fold\r\n"),
+            ("fold\n", "fold\r"),
+            ("---\n", "---  \t\n"),
+        ] {
+            for before in ["", "\u{feff}", " ", "\n", "\u{feff}\n ", "\u{2028}"] {
+                let written = |text: &str| format!("{before}{}", text.replace(from, to));
+                assert_eq!(
+                    skill_md_effects(old, &written(new)),
+                    [EffectKind::ToolPermission],
+                    "{before:?} {to:?}"
+                );
+                assert!(skill_md_effects(old, &written(old)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_import_starts_a_word_after_any_white_space() {
+        for before in [
+            "",
+            "a\n",
+            "a\r",
+            "a ",
+            "a\u{85}",
+            "a\u{2028}",
+            "a\u{2029}",
+            "\u{feff}",
+            "a\u{a0}",
+            "a\u{b}",
+            "(",
+        ] {
+            let text = format!("{before}@~/extra.md");
+            assert_eq!(
+                note_tokens(&text).into_iter().collect::<Vec<_>>(),
+                ["@~/extra.md"],
+                "{before:?}"
+            );
+        }
+        assert!(note_tokens("a@example.org").is_empty());
     }
 
     /// Review B N4: under a head that never closes, editing the prose is text; a key line

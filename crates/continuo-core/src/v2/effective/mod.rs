@@ -35,6 +35,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     io::ErrorKind,
@@ -96,11 +97,12 @@ impl Item {
         matches!(self, Item::OnDemand(_) | Item::Skill(_))
     }
 
-    /// Text of a note item.
-    pub fn body(&self) -> Option<&str> {
+    /// What agents read of a note: an on-demand one is announced by its title and by when to
+    /// read it.
+    pub fn text(&self) -> Option<Cow<'_, str>> {
         match self {
-            Item::Always(n) => Some(&n.body),
-            Item::OnDemand(n) => Some(&n.body),
+            Item::Always(n) => Some(Cow::Borrowed(&n.body)),
+            Item::OnDemand(n) => Some(Cow::Owned(format!("{}\n{}\n{}", n.title, n.when, n.body))),
             _ => None,
         }
     }

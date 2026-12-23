@@ -5,7 +5,9 @@
 use super::*;
 
 mod decide;
+mod heads;
 mod install;
+mod returns;
 mod rollback;
 
 const HOUSE: &str = "Write the test first.\nLabel every folder.\n";

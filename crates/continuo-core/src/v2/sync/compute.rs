@@ -290,8 +290,8 @@ pub(crate) fn item_effects(
         Slot::Always | Slot::OnDemand => {
             effects.extend(note_effects(
                 id,
-                a.and_then(Item::body),
-                d.and_then(Item::body),
+                a.and_then(Item::text).as_deref(),
+                d.and_then(Item::text).as_deref(),
             ));
         }
         Slot::Skill => {
@@ -505,6 +505,20 @@ impl Engine<'_> {
                     entry: Some(key.id.clone()),
                     detail: "这个连接要运行的技能副本变了".into(),
                 });
+            }
+        }
+        Ok(effects)
+    }
+
+    /// Effects of putting the landings of `now` back to those of `then` outside a round: every
+    /// entry that comes back or goes back to another version, graded as an undo grades it.
+    pub(crate) fn returning(&self, now: &Ledger, then: &Ledger) -> Result<Effects> {
+        let (now, then) = (self.approved(now), self.approved(then));
+        let mut effects = Effects::none();
+        for (key, back) in &then {
+            let current = now.get(key);
+            if current.map(Versioned::version).transpose()? != Some(back.version()?) {
+                effects.extend(self.content_effects(key, current, Some(back))?);
             }
         }
         Ok(effects)
