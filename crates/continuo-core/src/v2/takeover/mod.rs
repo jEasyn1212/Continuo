@@ -49,9 +49,10 @@ use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::KnownReader, transforms},
         contract::{
-            authorize, digest_json, node_sha256, redact::redact, Caller, Changeset, Code, Confirm,
-            Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange, LocalPaths,
-            NodeState, Ownership, PathGuard, Receipt, Recovery, TxLock,
+            authorize, digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Caller,
+            Changeset, Code, Confirm, Confirmation, ConfirmationBinding, Effect, EffectKind,
+            Effects, FileChange, LocalPaths, NodeState, Ownership, PathGuard, Receipt, Recovery,
+            TxLock,
         },
         effective::{exec::MergeDriver, status::Status, Ledger},
         git::publish::Staging,
@@ -88,6 +89,16 @@ pub trait Hooks {
     /// Additional known readers of shared directories.
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
+    }
+    /// Folders the person let an import of this library read on this machine: what a link leads
+    /// to may be compared there too.
+    fn approved_sources(&self, _repo_id: &str) -> Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+    /// Links the person chose to have moved away although nobody could check them, as the
+    /// blockers of a preview name them.
+    fn replace_links(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
     }
     /// Agents required for a complete takeover (default: all three M1 first-party agents).
     fn required_agents(&self) -> Vec<String> {

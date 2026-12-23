@@ -52,6 +52,15 @@ test("The service's own words are folded away, and an unknown code still reads w
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+test("A directory that was moved during a write is named", () => {
+  const pending = (moved: string[]) =>
+    describeError(
+      new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
+    );
+  expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
+  expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
+});
+
 test("Each reason a private repository could not be used has its own words", () => {
   const reasons = [
     ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(

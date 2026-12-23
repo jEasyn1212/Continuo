@@ -1,7 +1,11 @@
 //! Local, immutable backups and receipts. The journal carries its own copies
 //! of both states, so a restart does not depend on a fresh render.
-use super::{changed, nodes, Code, NodeState, Receipt, Result, Writer};
-use crate::v2::contract::{digest_json, plan::node_sha256, Changeset, ReceiptEntry};
+use super::{changed, nodes, places::Places, Code, NodeState, Receipt, Result, Writer};
+use crate::v2::contract::{
+    digest_json,
+    plan::{dir_mode_changed, node_sha256},
+    Changeset, ReceiptEntry,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -35,6 +39,9 @@ pub(super) struct Journal {
     pub seq: u64,
     pub receipt: Receipt,
     pub changes: Changeset,
+    /// Where the nodes are. Journals of earlier versions do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub places: Option<Places>,
 }
 
 fn backup_name(id: &str, index: usize) -> String {
@@ -65,6 +72,8 @@ pub(super) fn make_receipt(
                 path: c.path.clone(),
                 before: node_sha256(&c.before),
                 after: node_sha256(&c.after),
+                before_mode: c.before.as_ref().and_then(NodeState::dir_mode),
+                after_mode: c.dir_mode(),
                 backup: (written && c.before.is_some()).then(|| backup_name(&id, index)),
                 baseline: matches!(c.after, Some(NodeState::File { .. }))
                     .then(|| baseline_name(&id, index)),
@@ -99,7 +108,14 @@ impl Writer {
 
     pub(super) fn save(&self, phase: &str, name: &str, data: &impl Serialize) -> Result<()> {
         let temp = format!(".continuo-{}.tmp", Uuid::new_v4());
-        self.replace(phase, &self.dir.join(name), &None, &encoded(data)?, &temp)
+        self.replace(
+            phase,
+            &self.dir.join(name),
+            &None,
+            &encoded(data)?,
+            &temp,
+            None,
+        )
     }
 
     pub(super) fn check_pending(&self) -> Result<()> {
@@ -114,17 +130,21 @@ impl Writer {
             return Ok(None);
         };
         let r = &j.receipt;
-        if !valid_id(&r.id)
-            || j.changes.is_noop()
-            || *r != make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?
-        {
+        let mut made = make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?;
+        // An earlier version kept no permissions of directories.
+        let silent = |e: &ReceiptEntry| e.before_mode.is_none() && e.after_mode.is_none();
+        if r.entries.iter().all(silent) {
+            for entry in &mut made.entries {
+                (entry.before_mode, entry.after_mode) = (None, None);
+            }
+        }
+        if !valid_id(&r.id) || j.changes.is_noop() || *r != made {
             return Err(corrupt());
         }
         Ok(Some(j))
     }
 
     pub(super) fn prepare(&self, j: &Journal) -> Result<()> {
-        nodes::private_dir(&self.dir)?;
         for (entry, change) in j.receipt.entries.iter().zip(&j.changes.changes) {
             if let (Some(name), Some(before)) = (&entry.backup, &change.before) {
                 self.save("backup", name, before)?;
@@ -187,7 +207,8 @@ impl Writer {
             Some(name) => self.load(&name)?,
             None => None,
         };
-        if node_sha256(&node) != entry.before {
+        if node_sha256(&node) != entry.before || dir_mode_changed(node.as_ref(), entry.before_mode)
+        {
             return Err(corrupt());
         }
         Ok(node)
@@ -200,6 +221,7 @@ impl Writer {
             &encoded(j)?,
             &None,
             "",
+            None,
         )
     }
 
@@ -241,7 +263,8 @@ impl Writer {
             if complete {
                 nodes::sync_parent(&self.dir.join(&name))?;
             } else {
-                self.replace("withdraw", &self.dir.join(name), &encoded(&r)?, &None, "")?;
+                let path = self.dir.join(name);
+                self.replace("withdraw", &path, &encoded(&r)?, &None, "", None)?;
             }
         } else if complete {
             self.save_baselines(&j.receipt, &j.changes)?;

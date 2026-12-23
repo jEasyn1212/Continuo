@@ -46,6 +46,8 @@ export interface RollbackPreview {
   binding: string;
   effects: Effect[];
   files: FileSummary[];
+  /** Files other landings came to use since: they stay as they are. */
+  kept?: { path: string; targets: string[] }[];
 }
 export interface RolledBack {
   receipt: string;

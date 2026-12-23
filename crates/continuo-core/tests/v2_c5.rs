@@ -34,7 +34,7 @@ use continuo_core::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
@@ -289,6 +289,15 @@ impl Drop for ThreeAgentEnv {
 }
 
 impl ThreeAgentEnv {
+    /// Where the links of the earlier tools lead: named for the import.
+    fn approved(&self) -> Vec<PathBuf> {
+        vec![
+            self.legacy_my_skills.join(".skills"),
+            self.legacy_my_core.join("refs"),
+            self.legacy_my_core.join("palette"),
+        ]
+    }
+
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap().join("home");
@@ -324,6 +333,12 @@ impl ThreeAgentEnv {
         fs::write(
             legacy_my_skills.join(".skills/swatches/SKILL.md"),
             VENDOR_SKILL_MD,
+        )
+        .unwrap();
+        fs::create_dir_all(legacy_my_skills.join(".skills/swatches/references")).unwrap();
+        fs::write(
+            legacy_my_skills.join(".skills/swatches/references/pairs.md"),
+            VENDOR_REF_MD,
         )
         .unwrap();
 
@@ -957,6 +972,10 @@ struct TestHooks<'a> {
     legacy: &'a dyn LegacyController,
     drivers: Vec<MergeDriver>,
     driver_checks: Vec<DriverCheck>,
+    /// Folders the person let the import read.
+    approved: Vec<PathBuf>,
+    /// Links the person chose to have moved away.
+    chosen: BTreeSet<PathBuf>,
     on_fault: Option<Box<dyn Fn(&str) -> bool + 'a>>,
 }
 
@@ -969,6 +988,8 @@ impl<'a> TestHooks<'a> {
             legacy,
             drivers: env.drivers(),
             driver_checks: env.driver_checks(),
+            approved: env.approved(),
+            chosen: BTreeSet::new(),
             on_fault: None,
         }
     }
@@ -992,6 +1013,12 @@ impl Hooks for TestHooks<'_> {
     }
     fn driver_checks(&self) -> Result<Vec<DriverCheck>> {
         Ok(self.driver_checks.clone())
+    }
+    fn approved_sources(&self, _repo_id: &str) -> Result<Vec<PathBuf>> {
+        Ok(self.approved.clone())
+    }
+    fn replace_links(&self) -> BTreeSet<PathBuf> {
+        self.chosen.clone()
     }
     fn fault(&self, step: &str) -> bool {
         self.on_fault.as_ref().is_some_and(|f| f(step))

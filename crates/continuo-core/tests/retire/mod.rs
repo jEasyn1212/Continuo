@@ -418,7 +418,10 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     apply(&lab, "codex-two");
     assert!(!exists(&lab, ".agents/skills/fold"));
 
-    // Hermes has a copy with a file and a connection the person changed.
+    // Hermes has a copy with a file and a connection the person changed. A folder other users
+    // may look into now is no such change.
+    let scripts = lab.home.join(".hermes/skills/fold/scripts");
+    fs::set_permissions(&scripts, fs::Permissions::from_mode(0o755)).unwrap();
     let doc = lab.home.join(".hermes/skills/fold/SKILL.md");
     fs::write(&doc, format!("{SKILL}My own line.\n")).unwrap();
     let config = lab.home.join(".hermes/config.yaml");
@@ -1266,4 +1269,51 @@ fn a_landing_that_moves_takes_everything_from_its_old_directory() {
     same(&back, &full);
     assert!(!exists(&lab, ".claude-two/skills/fold"));
     lab.sentinel_intact();
+}
+
+/// A connection that was taken away starts a program again when it comes back: that is a new
+/// connection, whatever receipt it comes from. One that only goes back to its earlier value is
+/// not (§12.16).
+#[test]
+fn a_connection_that_comes_back_with_a_rollback_is_a_new_one() {
+    let lab = Lab::new();
+    three_agents(&lab);
+    for (path, text) in MINE {
+        fs::write(lab.home.join(path), text).unwrap();
+        fs::set_permissions(lab.home.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    lab.reviewed_files(&[("mcp/crane.toml", CRANE.as_bytes(), false)]);
+    for (target, (path, mine)) in AGENTS.into_iter().zip(MINE) {
+        let read = || fs::read_to_string(lab.home.join(path)).unwrap();
+        uses(&lab, "mcp = [\"crane\"]\n");
+        apply(&lab, target);
+        let with = read();
+        assert!(with.contains("paper-crane"), "{target}");
+        uses(&lab, "");
+        let gone = apply(&lab, target);
+        assert_eq!(read(), mine, "{target}");
+
+        let preview = lab.ok(
+            "local.rollback_preview",
+            json!({ "receipt": gone["receipt"] }),
+        );
+        let effects = preview["effects"].as_array().unwrap();
+        let connects = |e: &&Value| e["kind"] == "mcp_connection" && e["entry"] == "crane";
+        assert_eq!(effects.iter().filter(connects).count(), 1, "{preview}");
+        let params = json!({"receipt": gone["receipt"], "plan": preview["binding"]});
+        for caller in [Caller::mcp(Policy::FULL), Caller::cli_batch(Policy::FULL)] {
+            let e = lab
+                .service
+                .call(&caller, "local.rollback", params.clone())
+                .unwrap_err();
+            assert_eq!(e.code, "needs_local_confirmation", "{target}");
+            assert_eq!(read(), mine, "{target}");
+        }
+        let (result, shown) = grades::check("local.rollback mcp", || {
+            lab.confirmed("local.rollback", params.clone())
+        });
+        result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert_eq!(shown[0].binding, preview["binding"].as_str().unwrap());
+        assert_eq!(read(), with, "{target}");
+    }
 }

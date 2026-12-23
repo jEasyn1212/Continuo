@@ -6,7 +6,10 @@ use super::{
     c5_revert::{Lab, Machine},
     *,
 };
-use continuo_core::v2::takeover::TakeoverPreview;
+use continuo_core::v2::{
+    contract::Changeset,
+    takeover::{BlockerKind, TakeoverPreview},
+};
 use std::{
     cell::Cell,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -467,4 +470,257 @@ fn a_directory_put_in_place_of_a_link_is_kept_whole() {
     then.0.retain(|p, _| !p.starts_with(&place));
     assert_eq!(now, then);
     lab.closed(&batch);
+}
+
+/// Permissions somebody gave a directory after the takeover are not undone unasked: one the
+/// takeover made, one Continuo installed later, and one it left alone.
+#[test]
+fn a_directory_whose_permissions_changed_after_the_takeover_is_the_persons_call() {
+    let (lab, _) = Lab::with_skills();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let made = lab.env.hermes_home.join("skills/folio");
+    let later = lab.env.claude_work.join("skills/folio");
+    let alone = lab.env.hermes_home.join("profiles/mambo/skills/swatches");
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!((mode(&made), mode(&alone)), (0o700, 0o711));
+    // A directory before the takeover, a link after it, and a directory again.
+    let mut fragments = lab.writer.ownership().unwrap()[&later].clone();
+    let copy = NodeState::DirMode { mode: 0o700 };
+    fragments[0].sha256 = Some(copy.sha256());
+    let change = FileChange {
+        path: later.clone(),
+        before: Some(NodeState::Symlink {
+            target: fs::read_link(&later).unwrap(),
+        }),
+        after: Some(copy),
+        fragments,
+    };
+    let changes = Changeset {
+        changes: vec![change],
+        reverts: None,
+    };
+    let written = lab.writer.apply(&lab.env.lock(), &changes).unwrap();
+    assert_eq!(written.unwrap().writes, 1);
+    assert!(lab.preview(&batch, &[]).unwrap().ready);
+
+    for dir in [&made, &later, &alone] {
+        chmod(dir, 0o750);
+    }
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert!(!preview.ready);
+    let mut changed = vec![made.clone(), later.clone()];
+    changed.sort();
+    assert_eq!(preview.external_conflicts, changed);
+
+    // Put back, one goes back with the rest; kept, only what is in the other does.
+    chmod(&made, 0o700);
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert_eq!(preview.external_conflicts, [later.clone()]);
+    lab.revert(&batch, std::slice::from_ref(&later), |_| false)
+        .unwrap();
+    for dir in [&later, &alone] {
+        assert_eq!(mode(dir), 0o750, "{dir:?}");
+        chmod(dir, 0o711);
+    }
+    assert_eq!(lab.machine(), before);
+    lab.closed(&batch);
+}
+
+/// Links of an earlier tool that only lead to a folder, or a text, called like something in the
+/// library: they are not the import, whatever stands behind them, and stay.
+#[test]
+fn a_link_that_only_leads_to_a_name_of_the_library_stays() {
+    let (lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    let tool = env.home.join("another-tool");
+    plain(&tool.join("folio"), &[("SKILL.md", OTHER)]);
+    plain(&tool.join("notes"), &[("palette.md", OTHER)]);
+    let whole = env.hermes_home.join("skills/paper/binding-two");
+    let single = env.hermes_home.join("skills/paper/sewing/SKILL.md");
+    relink(&tool.join("folio"), &whole);
+    relink(&tool.join("notes/palette.md"), &single);
+    let before = lab.machine();
+    let preview = lab.ready();
+    let kept: Vec<&PathBuf> = preview.kept_links.iter().map(|l| &l.path).collect();
+    assert_eq!(kept, [&whole, &single]);
+    assert_eq!(
+        preview.kept_links[0].original_target.as_ref(),
+        Some(&tool.join("folio"))
+    );
+    assert!(!preview
+        .resources
+        .iter()
+        .any(|r| r.path == whole || r.path == single));
+    let batch = lab.take_over();
+    for link in [&whole, &single] {
+        assert_eq!(lab.machine().0.get(link), before.0.get(link), "{link:?}");
+    }
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+}
+
+/// Links under a name of the library: outside what may be read they are only listed by where
+/// they point; inside, other content is no reason to let them go either. The person decides.
+#[test]
+fn a_link_with_a_name_of_the_library_goes_when_checked_or_chosen() {
+    let (mut lab, _) = Lab::with_skills();
+    lab.ready();
+    let env = &lab.env;
+    let other = env.home.join("another-tool");
+    plain(&other.join("folio"), &[("SKILL.md", OTHER)]);
+    fs::write(other.join("palette.md"), ON_DEMAND_COMMON_MD).unwrap();
+    // Where a skill is installed, where a note is, and where nothing is.
+    let installed = env.hermes_home.join("skills/folio");
+    let note = env.claude_work.join("skills/palette/SKILL.md");
+    let second = env.codex_home.join("skills/folio");
+    let away = env.hermes_home.join("skills/paper/palette/SKILL.md");
+    relink(&other.join("folio"), &installed);
+    relink(&other.join("palette.md"), &note);
+    relink(&other.join("folio"), &second);
+    relink(&other.join("palette.md"), &away);
+    let links = [&installed, &note, &second, &away];
+    let before = lab.machine();
+    let stopped = |lab: &Lab, links: &[&PathBuf]| {
+        let preview = lab.look();
+        assert!(!preview.ready && preview.plan.is_empty());
+        let mut named: Vec<&PathBuf> = preview.blockers.iter().flat_map(|b| &b.path).collect();
+        let mut links = links.to_vec();
+        named.sort();
+        links.sort();
+        assert_eq!(named, links, "{:#?}", preview.blockers);
+        for b in &preview.blockers {
+            assert_eq!(b.kind, BlockerKind::UnverifiedLink);
+            let to = fs::read_link(b.path.as_ref().unwrap()).unwrap();
+            assert_eq!(b.link.as_ref(), Some(&to));
+        }
+        assert_eq!(lab.machine(), before);
+        preview
+    };
+    // The note's text is the library's, but nobody let Continuo read there.
+    let preview = stopped(&lab, &links);
+    assert!(preview
+        .blockers
+        .iter()
+        .all(|b| b.detail.contains("没有批准读取")));
+    lab.approved.push(other.clone());
+    let preview = stopped(&lab, &[&installed, &second]);
+    assert!(preview.blockers.iter().all(|b| b.detail.contains("对不上")));
+
+    lab.approved.pop();
+    lab.chosen = links[1..].iter().map(|p| (*p).clone()).collect();
+    stopped(&lab, &[&installed]);
+    lab.chosen.insert(installed.clone());
+    let preview = lab.ready();
+    let going: Vec<&PathBuf> = preview.replaced_links.iter().map(|l| &l.path).collect();
+    assert_eq!(going.len(), 4);
+    assert!(links.iter().all(|link| going.contains(link)));
+    let batch = lab.take_over();
+    let now = lab.machine().0;
+    assert!(fs::symlink_metadata(&installed).unwrap().is_dir());
+    assert!(fs::symlink_metadata(&note).unwrap().is_file());
+    assert!(!now.contains_key(&second) && !now.contains_key(&away));
+    for (path, node) in before.0.iter().filter(|(p, _)| p.starts_with(&other)) {
+        assert_eq!(now.get(path), Some(node), "{path:?}");
+    }
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+}
+
+/// A file of a package may be a link. It is compared only when the place it finally leads to may
+/// be read; anywhere else it is named, even though the text behind it is the library's.
+#[test]
+fn a_link_inside_a_package_is_read_only_where_the_person_allowed_it() {
+    let (mut lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    let outside = env.home.join("private/pairs.md");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, VENDOR_REF_MD).unwrap();
+    // Straight out, and by way of a link the agent's own directory holds.
+    let installed = env.claude_work.join("skills/swatches/references/pairs.md");
+    let second = env
+        .hermes_home
+        .join("skills/paper/swatches/references/pairs.md");
+    let step = env.hermes_home.join("skills/paper/pairs.md");
+    relink(&outside, &installed);
+    relink(&outside, &step);
+    relink(Path::new("../../pairs.md"), &second);
+    let before = lab.machine();
+    let preview = lab.look();
+    assert!(!preview.ready);
+    let named: Vec<_> = preview
+        .blockers
+        .iter()
+        .map(|b| (b.kind, b.path.as_ref()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (BlockerKind::UnverifiedLink, Some(&installed)),
+            (BlockerKind::HandEdit, Some(&second)),
+        ]
+    );
+    assert_eq!(preview.blockers[0].link.as_ref(), Some(&outside));
+
+    // Where a skill is installed the person may let the link go, but nothing else that differs.
+    fs::remove_dir_all(env.hermes_home.join("skills/paper/swatches")).unwrap();
+    lab.chosen.insert(installed.clone());
+    assert_eq!(lab.ready().replaced_links[0].path, installed);
+    let extra = installed.with_file_name("mine.md");
+    relink(&outside, &extra);
+    lab.chosen.insert(extra.clone());
+    let preview = lab.look();
+    assert_eq!(preview.blockers.len(), 1);
+    assert_eq!(preview.blockers[0].kind, BlockerKind::HandEdit);
+    assert_eq!(preview.blockers[0].path.as_ref(), Some(&extra));
+    fs::remove_file(&extra).unwrap();
+
+    // The folder was named for the import: compared, and nobody is asked.
+    lab.chosen.clear();
+    lab.approved.push(outside.parent().unwrap().into());
+    assert!(lab.ready().replaced_links.is_empty());
+    assert_eq!(lab.machine().0.get(&outside), before.0.get(&outside));
+
+    // The directory that holds the skills is itself somewhere else: nothing there is looked at.
+    let shelf = env.claude_personal.join("skills");
+    fs::rename(&shelf, env.home.join("moved-skills")).unwrap();
+    relink(&env.home.join("moved-skills"), &shelf);
+    let preview = lab.look();
+    let kinds: Vec<_> = preview.blockers.iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [BlockerKind::PlannerConflict]);
+}
+
+/// The writer never writes set-ID and sticky bits, so a file that has one could not come back:
+/// the takeover stops at the preview, whether the file goes, is replaced or only gets a block.
+#[test]
+fn a_file_with_special_permission_bits_stops_the_preview() {
+    let (lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    lab.ready();
+    for path in [
+        env.claude_work.join("skills/folio/SKILL.md"),
+        env.hermes_home.join("skills/paper/swatches/SKILL.md"),
+        env.claude_work.join("CLAUDE.md"),
+        env.home.join(".claude.json"),
+    ] {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        chmod(&path, 0o1000 | mode);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o1000 | mode
+        );
+        let before = lab.machine();
+        let preview = lab.look();
+        assert!(!preview.ready && preview.plan.is_empty(), "{path:?}");
+        let named: Vec<_> = preview.blockers.iter().map(|b| b.path.as_ref()).collect();
+        assert_eq!(named, [Some(&path)], "{:#?}", preview.blockers);
+        assert!(preview.blockers[0].detail.contains("特殊权限位"));
+        assert_eq!(lab.machine(), before);
+        chmod(&path, mode);
+    }
+    // What can be taken over can be given back.
+    let before = lab.machine();
+    let batch = lab.take_over();
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
 }

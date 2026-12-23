@@ -1,0 +1,343 @@
+//! Somebody else is at work while a transaction runs. What they put where Continuo found
+//! nothing is never replaced, forwards or while going back; and once they moved a directory
+//! Continuo writes in, nothing is called finished or rolled back.
+use super::writer_swap::{as_dir, state, store, to_link, WAYS};
+use super::*;
+use std::cell::RefCell;
+
+type Act = Box<dyn FnOnce()>;
+
+thread_local! {
+    /// What another program does, at which write step, counting its repeats.
+    static OTHER: RefCell<Option<(&'static str, &'static str, usize, Act)>> = const { RefCell::new(None) };
+}
+
+const THEIRS: &[u8] = b"somebody else's";
+
+/// A writer during whose `hit`-th `step` of `phase` another program does `act`.
+fn meanwhile(
+    h: &Home,
+    (phase, step, hit): (&'static str, &'static str, usize),
+    act: impl FnOnce() + 'static,
+) -> Writer {
+    OTHER.set(Some((phase, step, hit, Box::new(act))));
+    h.writer.clone().with_fault(|phase, step| {
+        OTHER.with_borrow_mut(|other| match other {
+            Some((p, s, hit, _)) if (phase, step) == (*p, *s) && *hit > 1 => *hit -= 1,
+            Some((p, s, ..)) if (phase, step) == (*p, *s) => (other.take().unwrap().3)(),
+            _ => {}
+        });
+        false
+    })
+}
+
+fn while_creating(h: &Home, at: (&'static str, &'static str, usize), path: &Path) -> Writer {
+    let path = path.to_path_buf();
+    meanwhile(h, at, move || fs::write(path, THEIRS).unwrap())
+}
+
+/// `path` holds the other program's file, recovery says so and touches nothing, and once the
+/// file is out of the way the transaction goes back to `old`.
+fn kept(h: &Home, path: &Path, old: &BTreeMap<PathBuf, (u32, Vec<u8>)>, case: &str) {
+    assert_eq!(fs::read(path).unwrap(), THEIRS, "{case}");
+    assert!(h.journal().exists(), "{case}");
+    let now = state(&h.root);
+    for _ in 0..2 {
+        assert_eq!(
+            h.writer.recover(&h.lock).unwrap().action,
+            Recovery::Blocked {
+                paths: vec![path.to_path_buf()]
+            },
+            "{case}"
+        );
+    }
+    assert_eq!(state(&h.root), now, "{case}");
+    fs::remove_file(path).unwrap();
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack, "{case}");
+    assert_eq!(&state(&h.root), old, "{case}");
+}
+
+#[test]
+fn what_appears_between_the_halves_of_a_swap_stays() {
+    for (name, (before, plan)) in WAYS {
+        let h = Home::new();
+        store(&h.root);
+        before(&h.root);
+        let old = state(&h.root);
+        let fold = h.root.join("skills/fold");
+        let error = while_creating(&h, ("node", "swap", 1), &fold)
+            .apply(&h.lock, &plan(&h.root))
+            .unwrap_err();
+        assert_eq!(error.code, "external_change", "{name}");
+        assert_eq!(error.details.unwrap()["paths"][0], fold.to_str().unwrap());
+        kept(&h, &fold, &old, name);
+
+        // The same while going back.
+        interrupt(&h, "node", "swap", 1)
+            .apply(&h.lock, &plan(&h.root))
+            .unwrap_err();
+        let error = while_creating(&h, ("undo", "publish", 1), &fold)
+            .recover(&h.lock)
+            .unwrap_err();
+        assert_eq!(error.code, "external_change", "{name}");
+        kept(&h, &fold, &old, &format!("{name} undone"));
+    }
+}
+
+#[test]
+fn what_appears_where_a_new_node_goes_stays() {
+    let link = NodeState::Symlink {
+        target: "missing".into(),
+    };
+    // Directories are written first, everything else after the file of the batch.
+    for (name, node, hit) in [
+        ("file", NodeState::file("ours"), 2),
+        ("link", link, 2),
+        ("directory", NodeState::DirMode { mode: 0o700 }, 1),
+        ("plain directory", NodeState::Dir, 1),
+    ] {
+        let h = Home::new();
+        let batch = h.batch(1);
+        let old = state(&h.root);
+        let path = h.root.join("new");
+        let mut changes = batch.changes.clone();
+        changes.push(change(path.clone(), None, Some(node)));
+        let error = while_creating(&h, ("node", "publish", hit), &path)
+            .apply(&h.lock, &batch_of(changes))
+            .unwrap_err();
+        assert_eq!(error.code, "external_change", "{name}");
+        kept(&h, &path, &old, name);
+    }
+}
+
+/// Another program moves `dir` out of the agent's files and leaves an empty one in its place.
+fn move_away(dir: &Path) -> impl FnOnce() + 'static {
+    let (dir, to) = (dir.to_path_buf(), outside(dir));
+    move || {
+        fs::rename(&dir, to).unwrap();
+        fs::create_dir(dir).unwrap();
+    }
+}
+
+fn outside(dir: &Path) -> PathBuf {
+    let home = dir.ancestors().find(|p| p.ends_with("fake-agent"));
+    home.unwrap().parent().unwrap().join("unmanaged")
+}
+
+fn bring_back(dir: &Path) {
+    fs::remove_dir(dir).unwrap();
+    fs::rename(outside(dir), dir).unwrap();
+}
+
+/// Recovery names `dir` every time and touches nothing, wherever it is now.
+fn unconfirmed(h: &Home, dir: &Path, case: &str) {
+    assert!(h.journal().exists(), "{case}");
+    let now = (state(&h.root), state(&outside(dir)));
+    for _ in 0..2 {
+        let report = h.writer.recover(&h.lock).unwrap();
+        let paths = vec![dir.to_path_buf()];
+        assert_eq!(report.action, Recovery::Blocked { paths }, "{case}");
+        assert_eq!(h.writer.displaced().unwrap(), [dir], "{case}");
+    }
+    assert_eq!((state(&h.root), state(&outside(dir))), now, "{case}");
+}
+
+#[test]
+fn a_directory_moved_away_while_it_is_written_in_is_reported() {
+    for (name, (before, plan)) in WAYS {
+        let staged = if name == "to_link" { "link" } else { "chmod" };
+        let steps = ["publish", staged, "swap", "rename", "dirsync"];
+        let first = if name == "to_link" {
+            ("remove", 1)
+        } else {
+            ("fsync", 1)
+        };
+        let last = if name == "to_link" {
+            ("remove", 4)
+        } else {
+            ("fsync", 2)
+        };
+        for (step, hit) in steps.map(|s| (s, 1)).into_iter().chain([first, last]) {
+            let case = format!("{name} {step} #{hit}");
+            let h = Home::new();
+            store(&h.root);
+            before(&h.root);
+            let old = state(&h.root);
+            let skills = h.root.join("skills");
+            let error = meanwhile(&h, ("node", step, hit), move_away(&skills))
+                .apply(&h.lock, &plan(&h.root))
+                .unwrap_err();
+            assert_eq!(error.code, "external_change", "{case}");
+            unconfirmed(&h, &skills, &case);
+            // Nothing new was put where the directory went.
+            if [staged, "swap"].contains(&step) {
+                let there = fs::symlink_metadata(outside(&skills).join("fold"));
+                let link = there.is_ok_and(|meta| meta.is_symlink());
+                assert_eq!(link, name == "to_dir" && step == staged, "{case}");
+            }
+            bring_back(&skills);
+            match h.writer.recover(&h.lock).unwrap().action {
+                Recovery::RolledBack => assert_eq!(state(&h.root), old, "{case}"),
+                // The link was the last node and is in place.
+                Recovery::Completed { .. } => {
+                    assert!(name == "to_link" && ["rename", "dirsync"].contains(&step));
+                    let to = fs::read_link(skills.join("fold")).unwrap();
+                    assert_eq!(to, h.root.join("store"));
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_directory_moved_away_while_going_back_is_reported() {
+    for (name, (before, plan)) in WAYS {
+        let h = Home::new();
+        store(&h.root);
+        before(&h.root);
+        let old = state(&h.root);
+        let skills = h.root.join("skills");
+        interrupt(&h, "node", "swap", 1)
+            .apply(&h.lock, &plan(&h.root))
+            .unwrap_err();
+        let error = meanwhile(&h, ("undo", "publish", 1), move_away(&skills))
+            .recover(&h.lock)
+            .unwrap_err();
+        assert_eq!(error.code, "external_change", "{name}");
+        unconfirmed(&h, &skills, name);
+        bring_back(&skills);
+        let report = h.writer.recover(&h.lock).unwrap();
+        assert_eq!(report.action, Recovery::RolledBack, "{name}");
+        assert_eq!(state(&h.root), old, "{name}");
+    }
+}
+
+/// Between a crash and the next start the directory was replaced by one that looks the same, or
+/// that has nothing in it, as before.
+#[test]
+fn a_replaced_directory_is_not_taken_for_the_one_written_in() {
+    fn copy(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for (path, (mode, bytes)) in state(from) {
+            let to = to.join(path.strip_prefix(from).unwrap());
+            match bytes.strip_prefix(b"-> ") {
+                Some(target) => {
+                    let target = std::str::from_utf8(target).unwrap();
+                    symlink(target, &to).unwrap();
+                    continue;
+                }
+                None if path.is_dir() => fs::create_dir(&to).unwrap(),
+                None => fs::write(&to, bytes).unwrap(),
+            }
+            fs::set_permissions(&to, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+    let h = Home::new();
+    store(&h.root);
+    as_dir(&h.root);
+    let old = state(&h.root);
+    let skills = h.root.join("skills");
+    let looks = h.root.join("looks");
+    copy(&skills, &looks);
+    interrupt(&h, "node", "remove", 2)
+        .apply(&h.lock, &to_link(&h.root))
+        .unwrap_err();
+    fs::rename(&skills, outside(&skills)).unwrap();
+    fs::rename(&looks, &skills).unwrap();
+    assert_eq!(state(&h.root), old);
+    unconfirmed(&h, &skills, "same content");
+    // Gone altogether.
+    fs::rename(&skills, &looks).unwrap();
+    unconfirmed(&h, &skills, "gone");
+    fs::rename(outside(&skills), &skills).unwrap();
+    fs::remove_dir_all(&looks).unwrap();
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(state(&h.root), old);
+
+    // The parents of a new file were made on the way: what counts is where they were made.
+    let there = h.root.join("skills");
+    let new = change(there.join("a/b/new.md"), None, file("ours"));
+    let mut changes = h.batch(1);
+    changes.changes.insert(0, new);
+    let old = state(&h.root);
+    interrupt(&h, "node", "dirsync", 1)
+        .apply(&h.lock, &changes)
+        .unwrap_err();
+    move_away(&there)();
+    unconfirmed(&h, &there, "made on the way");
+    bring_back(&there);
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    let mut now = state(&h.root);
+    now.retain(|path, _| !path.starts_with(there.join("a")));
+    assert_eq!(now, old);
+}
+
+/// Rewrites where the journal says it wrote, as another version or another start of this computer
+/// left it.
+fn rewrite(h: &Home, edit: impl Fn(serde_json::Value) -> Option<serde_json::Value>) {
+    let journal = fs::read_to_string(h.journal()).unwrap();
+    let (_, data) = journal.split_once(r#","data":"#).unwrap();
+    let (rest, places) = data.rsplit_once(r#","places":"#).unwrap();
+    let places = places.strip_suffix("}}").unwrap();
+    let places = edit(serde_json::from_str(places).unwrap())
+        .map_or_else(String::new, |p| format!(r#","places":{p}"#));
+    let data = format!("{rest}{places}}}");
+    let digest = sha256_hex(data.as_bytes());
+    let journal = format!(r#"{{"digest":"{digest}","data":{data}}}"#);
+    fs::write(h.journal(), journal).unwrap();
+}
+
+#[test]
+fn a_journal_is_read_after_a_restart_and_from_an_earlier_version() {
+    let stopped = || {
+        let h = Home::new();
+        store(&h.root);
+        as_dir(&h.root);
+        let old = state(&h.root);
+        interrupt(&h, "node", "swap", 1)
+            .apply(&h.lock, &to_link(&h.root))
+            .unwrap_err();
+        (h, old)
+    };
+    let back = |h: &Home, old| {
+        let report = h.writer.recover(&h.lock).unwrap();
+        assert_eq!(report.action, Recovery::RolledBack);
+        assert_eq!(state(&h.root), old);
+    };
+    // The same volume may get another device number each time it is mounted.
+    let (h, old) = stopped();
+    let renumber = |places: &mut serde_json::Value, by: i64| {
+        for dir in places["dirs"].as_object_mut().unwrap().values_mut() {
+            dir["dev"] = (dir["dev"].as_i64().unwrap() + by).into();
+        }
+    };
+    rewrite(&h, |mut places| {
+        places["device"] = (places["device"].as_i64().unwrap() + 7).into();
+        renumber(&mut places, 7);
+        Some(places)
+    });
+    back(&h, old);
+    // Only that directory is on another one.
+    let (h, old) = stopped();
+    let move_dev = |by: i64| {
+        rewrite(&h, |mut places| {
+            renumber(&mut places, by);
+            Some(places)
+        })
+    };
+    move_dev(7);
+    let paths = vec![h.root.join("skills")];
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::Blocked { paths });
+    move_dev(-7);
+    back(&h, old);
+    // Journals of earlier versions do not say where they wrote.
+    let (h, old) = stopped();
+    rewrite(&h, |_| None);
+    assert!(h.writer.displaced().unwrap().is_empty());
+    back(&h, old);
+}

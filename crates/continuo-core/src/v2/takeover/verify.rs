@@ -166,13 +166,14 @@ pub fn verify_nodes_restored(guard: &PathGuard, nodes: &[BackedNode]) -> Result<
     Ok(mismatches)
 }
 
-/// Verify every backed node matches its expected post-takeover digest (`after_sha256`).
+/// Verify every backed node matches its expected post-takeover digest (`after_sha256`), and a
+/// directory its permissions.
 pub fn verify_nodes_applied(guard: &PathGuard, nodes: &[BackedNode]) -> Result<Vec<PathBuf>> {
     let mut mismatches = Vec::new();
     let managed = managed(nodes);
     for node in nodes {
         match read_among(guard, &managed, &node.path) {
-            Ok(actual) if node_sha256(&actual) == node.after_sha256 => {}
+            Ok(actual) if node.left(&actual) => {}
             _ => mismatches.push(node.path.clone()),
         }
     }

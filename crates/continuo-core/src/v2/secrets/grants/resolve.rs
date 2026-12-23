@@ -680,6 +680,7 @@ impl Batch {
             sources: route.op.sources.clone(),
             readers: vec![route.target.clone()],
             sha256: digest,
+            mode: None,
         });
         change.fragments = fragments;
         Ok(installed)

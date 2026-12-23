@@ -231,6 +231,7 @@ pub fn retire<'a>(
         sources: Vec::new(),
         readers: f.readers.clone(),
         sha256: None,
+        mode: None,
     };
     for (path, recorded) in owned {
         let at = changes.changes.iter().position(|c| &c.path == path);
