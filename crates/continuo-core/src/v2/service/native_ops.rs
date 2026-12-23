@@ -784,7 +784,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         scope,
         before_digest(&changes, &owned)?,
         target.digest()?,
-        changes.digest()?,
+        // The files may stay the same while the code a connection loads does not.
+        digest_json(&(changes.digest()?, &effects))?,
     );
     let preview = PlanPreview {
         layout: target.layout.clone(),

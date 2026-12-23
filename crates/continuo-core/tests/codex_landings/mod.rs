@@ -9,6 +9,7 @@ mod doors;
 mod halfway;
 mod heads;
 mod install;
+mod loads;
 mod returns;
 mod rollback;
 

@@ -1095,7 +1095,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 用例：`v2_c4_wiring::applying_what_is_already_live_needs_no_confirmation_and_writes_nothing`；`three_agents_are_taken_over_and_reverted_through_the_service` 在接管后逐个目标用批处理调用者应用，均为零写入。
 - **M5 间接加载按白名单判断**：
   - 只有同时满足以下条件的 stdio 连接才算直接：程序是固定的绝对路径（或 `${skill_dir:ID}/…` 的已核实副本），不是解释器或包装器（名单含 `env`、各类脚本语言、包管理器启动器、`exec`/`xargs`/`nohup`/`timeout`/`sudo`/`ssh`/`docker` 等）；没有 `cwd`；环境里没有以 `PATH`、`OPTIONS`、`PRELOAD`、`LIB`、`OPT` 结尾的键，没有 `DYLD_*`、`LD_*` 或已知加载键；参数和环境值里没有库路径（相对路径、`~`、`..`、带扩展名的裸文件名）。
-  - 其余一律按间接加载处理，库内代码一变就连同凭据冻结。
+  - 其余一律按间接加载处理，库内代码一变就连同凭据冻结。`local.apply`、回滚、接管也按同样的规则问（§12.16）。
   - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
 - **M6 SKILL.md 头部**：
   - 解析前去掉 BOM，`\r\n` 和 `\r` 归一成 `\n`。
@@ -1673,6 +1673,12 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 适配器和规划器另外报告的（布局、可见范围、删除、可执行标记等）接在后面，已经说过的不重复。
 - 会列出的：可能会运行的命令、可能会读入的文件、`SKILL.md` 名字和说明以外的设置（怎么认见 §12.9.1）、技能里的脚本和其他非文字文件、新增的 MCP 连接，以及**把连接改回以前的值**（命令、参数、环境变量、地址、认证）。MCP 和后台只会得到 `needs_local_confirmation`。
 - 首次应用、接管这些本来就要确认的，也照样列全。已经写进去、没有变的内容，再应用时不重复问。
+- **连接从知识库目录加载的代码**：间接加载的连接（§12.9 的 M5）运行的是知识库目录里的文件，所以生效清单给它记下批准时的提交号。它的定义没变、要写的文件也没变，但两个提交号之间有代码文件变了，就算这个连接变了：列一条 `executable_content`，写明是哪个连接、从哪个版本到哪个版本、哪些文件，要机主验证；带密钥的再列一条 `secret_destination`。没有这次确认，记下的提交号不动。
+  - 判断在 `sync::content_effects` 里，表里每个会改生效清单的入口都经过它，提交号往回走（回滚、撤回）也一样列。以前只有同步轮次会查：`local.apply` 不提这件事，却把提交号移到最新，之后的轮次就不再问。
+  - `layout.select` 和等待决定期间的 `local.apply` 不移动提交号；接受别的条目、换别的落点也不会带着它走。
+  - 不知道连接具体加载哪个文件，所以知识库里除 Markdown 和条目自己的 TOML 以外的文件都算。用裸名启动的连接（如 `npx`）也属于间接加载，改了任何一个技能脚本都会问到它们，和同步轮次一致。
+  - `local.apply` 的确认绑定了这些效果：预览以后代码又变了，返回 `plan_changed`。
+  - 用例：`codex_landings/loads.rs`。
 - 纯文字照旧不问。文字变少、整条拿走，照旧只看字节级的效果。
 - 读不出来的（文件不是文字、配置解析不了）记 `unknown`，暂停，不猜。
 - 加密条目只说种类和条目名，不引用原文；预览、确认框和报错都一样。

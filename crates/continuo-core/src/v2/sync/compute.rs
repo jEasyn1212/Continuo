@@ -20,10 +20,12 @@ use crate::{
             transforms,
         },
         contract::{
-            digest_json, paths::physical_path, sha256_hex, Changeset, Code, ConfirmationBinding,
-            Effect, EffectKind, Effects, EntryKind, FieldRule, FileChange, FileOp, Instance,
-            LocalPaths, NodeState, Ownership, PathScope, ReadOnlyView, ResolvedTarget, ScopedView,
-            SkillInstall,
+            digest_json,
+            display::{bounded, DETAIL_LIMIT},
+            paths::physical_path,
+            sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
+            EntryKind, FieldRule, FileChange, FileOp, Instance, LocalPaths, NodeState, Ownership,
+            PathScope, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
         },
         drift::{Drift, Status as DriftStatus},
         effective::{
@@ -408,8 +410,58 @@ fn content_effects(
                 detail: "这个连接要运行的技能副本变了".into(),
             });
         }
+        let code = loaded_code(staging, a, Some(d))?;
+        if !code.is_empty() {
+            let short = |v: &Versioned| v.commit.chars().take(12).collect::<String>();
+            let detail = format!(
+                "连接「{}」会从知识库目录加载代码，从版本 {} 到 {}，这些文件变了：{}",
+                key.id,
+                short(a),
+                short(d),
+                code.join("、")
+            );
+            effects.0.push(Effect {
+                kind: EffectKind::ExecutableContent,
+                path: None,
+                entry: Some(key.id.clone()),
+                detail: bounded(&detail, DETAIL_LIMIT),
+            });
+            let secret = |v: &Versioned| match &v.item {
+                Item::Mcp(m) => !fx::secret_ids(&m.fields).is_empty(),
+                _ => false,
+            };
+            if secret(d) {
+                effects.0.push(Effect {
+                    kind: EffectKind::SecretDestination,
+                    path: None,
+                    entry: Some(key.id.clone()),
+                    detail: "密钥会交给变过的代码".into(),
+                });
+            }
+        }
     }
     Ok(effects)
+}
+
+/// Code paths that differ between two commits (indirect loaders read them all).
+fn code_between(staging: &Staging, from: &str, to: &str) -> Result<Vec<String>> {
+    if from.is_empty() || from == to {
+        return Ok(Vec::new());
+    }
+    let mut changed: Vec<String> = staging.changed(from, to)?.into_iter().collect();
+    changed.retain(|p| readers::code_path(p));
+    Ok(changed)
+}
+
+/// Library code the connection `a` may load that is another at `d`. Its definition stays the
+/// same then, so this is part of what is approved with it.
+fn loaded_code(staging: &Staging, a: &Versioned, d: Option<&Versioned>) -> Result<Vec<String>> {
+    match (&a.item, d) {
+        (Item::Mcp(m), Some(d)) if readers::opaque(m) => {
+            code_between(staging, &a.commit, &d.commit)
+        }
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Effects of the landings going from those of `now` to those of `then` outside a round
@@ -425,7 +477,14 @@ pub(crate) fn between(
     let mut effects = Effects::none();
     for (key, next) in &then {
         let current = now.get(key);
-        if current.map(Versioned::version).transpose()? != Some(next.version()?) {
+        let other = match current {
+            Some(now) => {
+                now.version()? != next.version()?
+                    || !loaded_code(staging, now, Some(next))?.is_empty()
+            }
+            None => true,
+        };
+        if other {
             effects.extend(content_effects(staging, paths, key, current, Some(next))?);
         }
     }
@@ -476,16 +535,8 @@ impl Engine<'_> {
         Ok(out)
     }
 
-    /// Code paths that changed between two commits (indirect loaders read them all).
     fn code_changed(&self, from: &str, to: &str) -> Result<bool> {
-        if from.is_empty() || from == to {
-            return Ok(false);
-        }
-        Ok(self
-            .staging
-            .changed(from, to)?
-            .iter()
-            .any(|p| readers::code_path(p)))
+        Ok(!code_between(self.staging, from, to)?.is_empty())
     }
 
     fn content_effects(
@@ -1256,16 +1307,11 @@ impl Engine<'_> {
                         continue;
                     }
                     let mut vd = d.map(Versioned::version).transpose()?;
-                    let code = match (a, d) {
-                        (Some(a), Some(_)) => match &a.item {
-                            Item::Mcp(m) if readers::opaque(m) => {
-                                self.code_changed(&a.commit, c)?
-                            }
-                            _ => false,
-                        },
-                        _ => false,
+                    let code = match a {
+                        Some(a) => loaded_code(self.staging, a, d)?,
+                        None => Vec::new(),
                     };
-                    if code {
+                    if !code.is_empty() {
                         vd = Some(digest_json(&(vd, c))?);
                     }
                     // The same version at another directory still has files to write and remove.
@@ -1298,24 +1344,6 @@ impl Engine<'_> {
                     if moves {
                         ce.0.push(elsewhere(k));
                     }
-                    if code {
-                        ce.0.push(Effect {
-                            kind: EffectKind::ExecutableContent,
-                            path: None,
-                            entry: Some(k.id.clone()),
-                            detail: "这个连接从知识库加载的代码变了".into(),
-                        });
-                        if let Some(Item::Mcp(m)) = d.map(|v| &v.item) {
-                            if !fx::secret_ids(&m.fields).is_empty() {
-                                ce.0.push(Effect {
-                                    kind: EffectKind::SecretDestination,
-                                    path: None,
-                                    entry: Some(k.id.clone()),
-                                    detail: "密钥会交给变过的代码".into(),
-                                });
-                            }
-                        }
-                    }
                     if unbound.contains(k) {
                         ce.push(EffectKind::Unknown, None, "${skill_dir:} 写的技能不存在");
                     }
@@ -1337,7 +1365,7 @@ impl Engine<'_> {
                     }
                     content.insert(k.clone(), ce);
                     let mut target = d.cloned();
-                    if code {
+                    if !code.is_empty() {
                         // Connection approved to read the code of this commit.
                         if let Some(t) = &mut target {
                             t.commit = c.clone();
@@ -1410,28 +1438,16 @@ impl Engine<'_> {
                     }
                     let a = approved.get(k);
                     let d = desired.get(k);
-                    let mut target = d.cloned();
+                    let target = d.cloned();
                     let va = a.map(Versioned::version).transpose()?;
                     let mut vd = d.map(Versioned::version).transpose()?;
                     let mut ce = self.content_effects(k, a, d)?;
                     if moved(&k.target) {
                         ce.0.push(elsewhere(k));
                     }
-                    if let (Some(Item::Mcp(m)), Some(c)) = (a.map(|v| &v.item), &commit) {
-                        if readers::opaque(m)
-                            && self
-                                .code_changed(&a.map(|v| v.commit.clone()).unwrap_or_default(), c)?
-                        {
+                    if let (Some(a), Some(c)) = (a, &commit) {
+                        if !loaded_code(self.staging, a, d)?.is_empty() {
                             vd = Some(digest_json(&(vd, c))?);
-                            ce.0.push(Effect {
-                                kind: EffectKind::ExecutableContent,
-                                path: None,
-                                entry: Some(k.id.clone()),
-                                detail: "这个连接从知识库加载的代码变了".into(),
-                            });
-                            if let Some(t) = &mut target {
-                                t.commit = c.clone();
-                            }
                         }
                     }
                     if unbound.contains(k) {
