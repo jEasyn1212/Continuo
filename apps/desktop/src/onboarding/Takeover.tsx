@@ -1,10 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   call,
   ErrorNotice,
   nothingToTake,
   Reload,
   ServiceError,
+  skipParams,
   TakeoverPlan,
   useAgents,
   useLocalAction,
@@ -34,9 +35,14 @@ export function Takeover({
   const { layout } = useAgents();
   const run = useLocalAction();
   const change = useChange();
+  const [agents, setAgents] = useState<string[]>([]);
+  const skip = { agents, set: setAgents };
+  const params = skipParams(skip);
   const plan = useFresh(
-    sync && layout ? `${layout.id}@${sync.head}@${sync.checkout}` : null,
-    () => call<TakeoverPreview>("local.takeover_preview"),
+    sync && layout
+      ? `${layout.id}@${sync.head}@${sync.checkout}@${JSON.stringify(params)}`
+      : null,
+    () => call<TakeoverPreview>("local.takeover_preview", params),
   );
   const { data } = plan;
   const settled = !!again && !!data && nothingToTake(data);
@@ -59,7 +65,7 @@ export function Takeover({
 
   async function take(digest: string) {
     await change.go(
-      () => run<TakenOver>("local.takeover", { plan: digest }),
+      () => run<TakenOver>("local.takeover", { plan: digest, ...params }),
       onDone,
     );
   }
@@ -88,6 +94,7 @@ export function Takeover({
       ) : (
         <TakeoverPlan
           plan={data}
+          skip={skip}
           retry={<Reload loading={plan.loading} onClick={plan.reload} />}
           why={<Reasons />}
         />

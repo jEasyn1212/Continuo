@@ -824,6 +824,72 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
   await screen.findByRole("button", { name: "预览整批退回" });
 });
 
+test("An agent that does not work can be left out this time, and put back in", async () => {
+  const detail = "按你的选择这次先跳过 Codex";
+  answers["local.takeover_preview"] = ({ skip }) =>
+    ok({
+      ready: !!skip,
+      blockers: skip
+        ? []
+        : [
+            {
+              kind: "adapter_read_only",
+              target: "codex",
+              detail: "认不出 Codex 的版本",
+              may_skip: "codex",
+            },
+            { kind: "x", detail: "别的原因" },
+          ],
+      skipped: skip
+        ? [{ agent: "codex", targets: ["codex"], detail, chosen: true }]
+        : [],
+      plan: skip ? "t2" : "",
+      effects: [],
+      targets: [],
+      resources: [
+        {
+          path: `${HOME}/.claude/CLAUDE.md`,
+          targets: ["claude-code"],
+          before_sha256: "1",
+          after_sha256: "2",
+          legacy_blocks_replaced: [],
+          imported_duplicates_removed: 0,
+        },
+      ],
+      links: [],
+      legacy_entries: [],
+      manual_steps: [],
+      reload_required: [],
+      unverified_native_capabilities: [],
+    });
+  answers["local.takeover"] = () => needs("local.takeover", "owner");
+  await open();
+  await click("预览接管");
+  expect((await region_("接管计划")).textContent).toContain(
+    "它的文件一个字不动",
+  );
+  expect(screen.getAllByRole("button", { name: /^这次先跳过/ })).toHaveLength(
+    1,
+  );
+  await click("这次先跳过 Codex");
+  await screen.findByRole("button", { name: /^接管这/ });
+  expect((await region_("接管计划")).textContent).toContain(detail);
+  await click("不跳过 Codex");
+  await click("这次先跳过 Codex");
+  await click(/^接管这/);
+  await screen.findByRole("dialog");
+  expect(calls("local.takeover")[0].params).toEqual({
+    plan: "t2",
+    skip: ["codex"],
+  });
+  expect(calls("local.takeover_preview").map((c) => c.params)).toEqual([
+    {},
+    { skip: ["codex"] },
+    {},
+    { skip: ["codex"] },
+  ]);
+});
+
 test("A machine that was taken over can be taken over once more, for a later import", async () => {
   status.takeover = ACTIVE;
   answers["local.takeover_preview"] = () =>

@@ -102,6 +102,11 @@ pub trait Hooks {
     fn replace_links(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
     }
+    /// Agents the person goes on without this time. Counts only for one whose blocker has
+    /// [`Blocker::may_skip`]; nothing of it is written.
+    fn skip(&self) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
     /// Agents a complete takeover has to include when this machine has them (default: all three
     /// M1 first-party agents).
     fn required_agents(&self) -> Vec<String> {
@@ -114,6 +119,7 @@ pub trait Hooks {
         Ok(Without::Blocked {
             target: None,
             detail: format!("缺少必需的 agent 落点：{agent}"),
+            leftover: None,
         })
     }
     /// Deterministic test interruption points (`after_pause`, `after_wait_idle`, `after_backup`,

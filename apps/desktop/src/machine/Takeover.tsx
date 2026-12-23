@@ -13,6 +13,7 @@ import {
   Panel,
   PathText,
   patient,
+  skipParams,
   TakeoverPlan,
   useConnection,
   useLoad,
@@ -238,8 +239,13 @@ function Preview({
   change: Change;
 }) {
   const { can } = useConnection();
-  const { data, error, loading, reload } = useLoad(`takeover#${round}`, () =>
-    patient(() => call<TakeoverPreview>("local.takeover_preview")),
+  const [agents, setAgents] = useState<string[]>([]);
+  const skip = { agents, set: setAgents };
+  const params = skipParams(skip);
+  const { data, error, loading, reload } = useLoad(
+    `takeover#${round}#${JSON.stringify(params)}`,
+    () =>
+      patient(() => call<TakeoverPreview>("local.takeover_preview", params)),
   );
   if (loading) return <p role="status">正在核对所有 agent…</p>;
   if (error)
@@ -249,13 +255,14 @@ function Preview({
     return (
       <>
         <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>
-        <Skipped plan={data} />
+        <Skipped plan={data} skip={skip} />
       </>
     );
   return (
     <>
       <TakeoverPlan
         plan={data}
+        skip={skip}
         retry={
           <button type="button" onClick={reload}>
             重新预览
@@ -272,7 +279,7 @@ function Preview({
               onClick={() =>
                 void change.run<TakenOver>(
                   "local.takeover",
-                  { plan: data.plan },
+                  { plan: data.plan, ...params },
                   (done) => <TakenOverReceipt done={done} />,
                 )
               }

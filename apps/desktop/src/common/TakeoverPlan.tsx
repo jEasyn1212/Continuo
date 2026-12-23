@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AgentLabel, LandingLabel } from "./agents";
+import { AgentLabel, agentName, LandingLabel } from "./agents";
 import {
   Bullets,
   Degradations,
@@ -26,7 +26,14 @@ export interface LegacyEntry {
 /** `local.takeover_preview`. `plan` is what `local.takeover` is bound to. */
 export interface TakeoverPreview {
   ready: boolean;
-  blockers: { kind: string; target?: string; path?: string; detail: string }[];
+  blockers: {
+    kind: string;
+    target?: string;
+    path?: string;
+    detail: string;
+    /** The agent that may be left out of this takeover instead, by naming it in `skip`. */
+    may_skip?: string;
+  }[];
   plan: string;
   effects: Effect[];
   targets: {
@@ -40,8 +47,13 @@ export interface TakeoverPreview {
     mcp: string[];
     degradations: Degradation[];
   }[];
-  /** Agents this machine does not have: left out until they are installed. */
-  skipped?: { agent: string; targets: string[]; detail: string }[];
+  /** Left out: not on this machine, or `chosen` by the person this time. */
+  skipped?: {
+    agent: string;
+    targets: string[];
+    detail: string;
+    chosen?: boolean;
+  }[];
   resources: {
     path: string;
     targets: string[];
@@ -89,18 +101,37 @@ const LEGACY: Record<LegacyEntry["state"], string> = {
   unknown: "看不出停没停",
 };
 
-/** Agents the takeover leaves out because they are not on this machine, and how to add them. */
-export function Skipped({ plan }: { plan: TakeoverPreview }) {
+/** The agents the person leaves out of this one takeover, and how to change that. */
+export interface Skip {
+  agents: string[];
+  set: (agents: string[]) => void;
+}
+/** What `local.takeover_preview` and `local.takeover` take for it. */
+export const skipParams = ({ agents }: Skip) =>
+  agents.length ? { skip: [...agents].sort() } : {};
+
+/** Agents the takeover leaves out, why, and how to add them. */
+export function Skipped({ plan, skip }: { plan: TakeoverPreview; skip: Skip }) {
   if (!plan.skipped?.length) return null;
   return (
     <ul className="rows" aria-label="跳过的 agent">
-      {plan.skipped.map(({ agent, detail }) => (
+      {plan.skipped.map(({ agent, detail, chosen }) => (
         <li key={agent}>
           <span>
             <AgentLabel agent={agent} />
             <small>{oneLine(detail)}</small>
           </span>
-          <span className="tag">跳过</span>
+          {chosen ? (
+            <button
+              type="button"
+              aria-label={`不跳过 ${agentName(agent)}`}
+              onClick={() => skip.set(skip.agents.filter((a) => a !== agent))}
+            >
+              不跳过
+            </button>
+          ) : (
+            <span className="tag">跳过</span>
+          )}
         </li>
       ))}
     </ul>
@@ -123,10 +154,12 @@ const replacedIn = (r: TakeoverPreview["resources"][number]) =>
  */
 export function TakeoverPlan({
   plan,
+  skip,
   retry,
   why,
 }: {
   plan: TakeoverPreview;
+  skip: Skip;
   /** Shown with the blockers. */
   retry: ReactNode;
   /** More about the blockers. */
@@ -149,6 +182,9 @@ export function TakeoverPlan({
     (step) =>
       !plan.legacy_entries.some((e) => step.includes(e.stop_instructions)),
   );
+  const skippable = [
+    ...new Set(plan.blockers.flatMap((b) => (b.may_skip ? [b.may_skip] : []))),
+  ];
   const waiting = [
     ...new Set(
       plan.effects.flatMap((e) =>
@@ -169,6 +205,26 @@ export function TakeoverPlan({
               </>
             ))}
           />
+          {skippable.length > 0 && (
+            <>
+              <p>
+                也可以这次先跳过它：它的文件一个字不动，知识库也不写它，其他的照常接管。以后能用了，再接管一次。
+              </p>
+              <div className="actions">
+                {skippable.map((agent) => (
+                  <button
+                    key={agent}
+                    type="button"
+                    onClick={() =>
+                      skip.set([...new Set([...skip.agents, agent])])
+                    }
+                  >
+                    这次先跳过 {agentName(agent)}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
           {why}
           {retry}
         </div>
@@ -187,7 +243,7 @@ export function TakeoverPlan({
           </li>
         ))}
       </ul>
-      <Skipped plan={plan} />
+      <Skipped plan={plan} skip={skip} />
       <h3>会改这些文件</h3>
       <Files files={files} />
       {links.length > 0 && (

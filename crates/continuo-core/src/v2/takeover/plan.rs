@@ -125,6 +125,11 @@ pub struct Blocker {
     /// Only with `link`: whether what it leads to was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<LinkBehind>,
+    /// The agent this is about, where the person may leave it out of this takeover instead
+    /// ([`super::Hooks::skip`]): its program is gone, says no version Continuo can write for,
+    /// or does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_skip: Option<String>,
     pub detail: String,
 }
 
@@ -137,17 +142,50 @@ pub enum Without {
     Blocked {
         target: Option<String>,
         detail: String,
+        /// The landings the layout has for it, where only its configuration is left here and
+        /// the person may choose to pass it over.
+        leftover: Option<Vec<String>>,
     },
 }
 
-/// A required agent this takeover passes over because it is not on this machine. Once it is, a
-/// further takeover includes it.
+/// A required agent this takeover passes over: it is not on this machine, or the person chose
+/// to go on without it. Once it is there and works, a further takeover includes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skipped {
     pub agent: String,
     /// The landings the layout has for it; without one it has to be added to the layout too.
     pub targets: Vec<String>,
+    /// The person chose it for this takeover; nothing of the agent is written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
     pub detail: String,
+}
+
+impl Skipped {
+    fn chosen(agent: &str, targets: Vec<String>, why: &str) -> Self {
+        let next = match targets.is_empty() {
+            true => "以后能用了，先在知识库页「再导入」，把它接进布局，再接管一次",
+            false => "以后能用了，再接管一次",
+        };
+        Self {
+            agent: agent.to_owned(),
+            detail: format!(
+                "按你的选择这次先跳过 {}（{why}）：它的文件一个字不动，知识库也不写它；{next}",
+                agent_name(agent)
+            ),
+            targets,
+            chosen: true,
+        }
+    }
+}
+
+/// What is wrong with the program of an agent that nothing can be written for.
+struct Unwritable {
+    kind: BlockerKind,
+    /// In a few words, for somebody who goes on without the agent.
+    why: String,
+    /// And what to do about it.
+    detail: String,
 }
 
 /// The name people know a built-in agent by.
@@ -241,7 +279,7 @@ pub struct TakeoverPreview {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub targets: Vec<TargetPreview>,
-    /// Required agents that are not on this machine.
+    /// Required agents that are not on this machine, or that the person passes over.
     #[serde(default)]
     pub skipped: Vec<Skipped>,
     pub resources: Vec<ResourcePreview>,
@@ -291,6 +329,7 @@ pub(super) fn blocker(
         path,
         link: None,
         behind: None,
+        may_skip: None,
         detail: redact(&detail.into()),
     }
 }
@@ -562,12 +601,28 @@ impl Takeover<'_> {
             }
         }
 
-        let landings = self.hooks.landings(&commit)?;
+        let mut landings = self.hooks.landings(&commit)?;
         let required_agents = self.hooks.required_agents();
+        let chosen = self.hooks.skip();
         let mut skipped = Vec::new();
+        // Landings the person passes over. Only what stops the takeover for a reason of its own
+        // can be: an agent that works again since is part of it, and that is another plan.
+        let mut passed: Vec<TakeoverLanding> = Vec::new();
+        for agent in &chosen {
+            let mut own = landings.iter().filter(|l| l.instance.agent == *agent);
+            let Some(stop) = own.find_map(|l| self.unwritable(&l.instance)) else {
+                continue;
+            };
+            let from = passed.len();
+            passed.extend(landings.extract_if(.., |l| l.instance.agent == *agent));
+            let targets = passed[from..].iter().map(|l| l.target.id.clone()).collect();
+            skipped.push(Skipped::chosen(agent, targets, &stop.why));
+        }
         for agent in &required_agents {
             // A landing that is not ready names its own reason below.
-            if landings.iter().any(|l| l.instance.agent == *agent) {
+            if landings.iter().any(|l| l.instance.agent == *agent)
+                || skipped.iter().any(|s| s.agent == *agent)
+            {
                 continue;
             }
             match self.hooks.without(agent)? {
@@ -580,14 +635,28 @@ impl Takeover<'_> {
                         agent: agent.clone(),
                         detail: format!("这台电脑上没装 {}，跳过；{next}", agent_name(agent)),
                         targets,
+                        chosen: false,
                     });
                 }
-                Without::Blocked { target, detail } => blockers.push(blocker(
-                    BlockerKind::MissingRequiredResource,
-                    target.as_deref(),
-                    None,
+                Without::Blocked {
+                    leftover: Some(targets),
+                    ..
+                } if chosen.contains(agent) => {
+                    skipped.push(Skipped::chosen(agent, targets, "找不到它的程序"));
+                }
+                Without::Blocked {
+                    target,
                     detail,
-                )),
+                    leftover,
+                } => blockers.push(Blocker {
+                    may_skip: leftover.map(|_| agent.clone()),
+                    ..blocker(
+                        BlockerKind::MissingRequiredResource,
+                        target.as_deref(),
+                        None,
+                        detail,
+                    )
+                }),
             }
         }
         if landings.is_empty() {
@@ -775,26 +844,11 @@ impl Takeover<'_> {
                 }
             }
             let prepared_instance = self.host.prepare_instance(&landing.instance);
-            if self.host.silent(&landing.instance) {
-                blockers.push(blocker(
-                    BlockerKind::AgentSilent,
-                    Some(&tid),
-                    None,
-                    format!(
-                        "这次没有问到 `{}` 的版本，请稍后重新预览",
-                        landing.instance.agent
-                    ),
-                ));
-                target_previews.push(preview_entry);
-                continue;
-            }
-            if prepared_instance.read_only {
-                blockers.push(blocker(
-                    BlockerKind::AdapterReadOnly,
-                    Some(&tid),
-                    None,
-                    self.read_only(&landing.instance),
-                ));
+            if let Some(stop) = self.unwritable(&landing.instance) {
+                blockers.push(Blocker {
+                    may_skip: Some(landing.instance.agent.clone()),
+                    ..blocker(stop.kind, Some(&tid), None, stop.detail)
+                });
                 target_previews.push(preview_entry);
                 continue;
             }
@@ -1656,6 +1710,12 @@ impl Takeover<'_> {
                 "展开后的写入计划包含无法安全处理的变更（例如目录与文件/软链互换），整体停在预览",
             ));
         }
+        self.leave_alone(
+            &passed,
+            &native_changeset,
+            worktree_before.as_deref() != Some(&commit),
+            &mut blockers,
+        )?;
         for c in &native_changeset.changes {
             if let Some(NodeState::File { content, .. }) = &c.after {
                 if content.len() as u64 > ScopedView::DEFAULT_LIMIT {
@@ -1839,7 +1899,11 @@ impl Takeover<'_> {
                 .iter()
                 .filter_map(|c| c.path.to_str().map(str::to_owned)),
         );
-        scope.extend(skipped.iter().map(|s| format!("skipped:{}", s.agent)));
+        scope.extend(skipped.iter().map(|s| match s.chosen {
+            // For which reason, too: another one is another choice.
+            true => format!("skipped:{}:{}", s.agent, s.detail),
+            false => format!("skipped:{}", s.agent),
+        }));
         scope.extend(legacy_entries.iter().map(|e| format!("legacy:{}", e.id)));
         scope.extend(
             replaced_links
@@ -1994,6 +2058,91 @@ impl Takeover<'_> {
 
     /// Why nothing is written for an agent whose version is not known or not supported, and what
     /// to do about it.
+    /// Why nothing can be written for the agent of `instance`, where that is about its program.
+    fn unwritable(&self, instance: &Instance) -> Option<Unwritable> {
+        if !matches!(
+            self.host.resolve(&instance.agent),
+            AdapterStatus::Available(_)
+        ) {
+            return None;
+        }
+        if self.host.silent(instance) {
+            return Some(Unwritable {
+                kind: BlockerKind::AgentSilent,
+                why: "这次没有问到它的版本".into(),
+                detail: format!(
+                    "这次没有问到 {} 的版本。先重新预览，再问一次",
+                    agent_name(&instance.agent)
+                ),
+            });
+        }
+        let read_only = self.host.prepare_instance(instance).read_only;
+        read_only.then(|| Unwritable {
+            kind: BlockerKind::AdapterReadOnly,
+            why: match &instance.version {
+                Some(version) => format!("不支持它的版本 {version}"),
+                None => "认不出它的版本".into(),
+            },
+            detail: self.read_only(instance),
+        })
+    }
+
+    /// What was passed over by choice stays byte for byte: nothing it reads is written for
+    /// another agent, and what it has from an earlier takeover is not swapped by moving the
+    /// library's folder on.
+    fn leave_alone(
+        &self,
+        passed: &[TakeoverLanding],
+        changes: &Changeset,
+        moves: bool,
+        blockers: &mut Vec<Blocker>,
+    ) -> Result<()> {
+        let ledger = match passed.is_empty() {
+            true => return Ok(()),
+            false => Ledger::load(self.paths, self.writer)?.ledger,
+        };
+        for l in passed {
+            let name = agent_name(&l.instance.agent);
+            let scope = self.host.scope(&l.instance)?;
+            for c in changes.changes.iter().filter(|c| !c.is_noop()) {
+                if c.path.starts_with(&l.instance.home) || view::allowed(&scope.read, &c.path) {
+                    blockers.push(blocker(
+                        BlockerKind::PlannerConflict,
+                        Some(&l.target.id),
+                        Some(c.path.clone()),
+                        format!("{name} 也读这里，要改它就不能跳过 {name}"),
+                    ));
+                }
+            }
+            let Some(old) = ledger.landings.get(&l.target.id).filter(|_| moves) else {
+                continue;
+            };
+            let now = effective::items(&l.target);
+            for (key, item) in effective::items(&old.target) {
+                let linked = match &item {
+                    effective::Item::Skill(s) => s.install == SkillInstall::Symlink,
+                    item => item.worktree_backed(),
+                };
+                let same = match now.get(&key) {
+                    Some(new) => new.version()? == item.version()?,
+                    None => false,
+                };
+                if linked && !same {
+                    blockers.push(blocker(
+                        BlockerKind::PlannerConflict,
+                        Some(&l.target.id),
+                        None,
+                        format!(
+                            "{name} 直接读着知识库文件夹里的「{}」，现在接管会把它换成新版本。先在同步页处理等着的改动，再跳过 {name}",
+                            key.1
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn read_only(&self, instance: &Instance) -> String {
         let name = agent_name(&instance.agent);
         match &instance.version {
@@ -2021,7 +2170,7 @@ impl Takeover<'_> {
                         format!("主目录里装的那一份读不出版本。更新或重装 {name}，再重新预览")
                     }
                     _ => format!(
-                        "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；已经卸载的，把 {} 移走，就会按没装跳过",
+                        "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；已经卸载的，可以这次先跳过它；把 {} 移走，以后就按没装处理",
                         instance.home.display()
                     ),
                 };

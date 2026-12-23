@@ -47,7 +47,7 @@ struct ServiceHooks<'a> {
     state: &'a RepoState,
     selection: Option<Selection>,
     local: Option<String>,
-    replace_links: BTreeSet<PathBuf>,
+    chosen: Chosen,
     /// Landings of the commit last asked for that did not come out, with the reason.
     failed: RefCell<Vec<targets::Failed>>,
 }
@@ -182,17 +182,25 @@ impl takeover::Hooks for ServiceHooks<'_> {
             });
         }
         let name = takeover::agent_name(agent);
+        // Taken off this machine, and its configuration is what is left.
+        let leftover = self
+            .env
+            .adapters()
+            .not_here(agent)
+            .then(|| own.iter().map(|f| f.id.clone()).collect());
         let reasons: Vec<String> = own.iter().map(|f| stopped(f, &name)).collect();
         Ok(match &own[..] {
             [first, ..] => Without::Blocked {
                 target: Some(first.id.clone()),
                 detail: reasons.join("；"),
+                leftover,
             },
             [] => Without::Blocked {
                 target: None,
                 detail: format!(
                     "缺少必需的 agent 落点：{agent}。这台电脑上有 {name}，布局里还没有接它。先在知识库页「再导入」，把它接进布局，再重新预览"
                 ),
+                leftover,
             },
         })
     }
@@ -202,7 +210,11 @@ impl takeover::Hooks for ServiceHooks<'_> {
     }
 
     fn replace_links(&self) -> BTreeSet<PathBuf> {
-        self.replace_links.clone()
+        self.chosen.replace_links.clone()
+    }
+
+    fn skip(&self) -> BTreeSet<String> {
+        self.chosen.skip.clone()
     }
 
     fn legacy(&self) -> &dyn LegacyController {
@@ -229,14 +241,23 @@ fn with_takeover<T>(
     lock: &TxLock,
     f: impl FnOnce(&Takeover<'_>) -> Result<T>,
 ) -> Result<T> {
-    with_links(env, lock, &BTreeSet::new(), f)
+    with_chosen(env, lock, &Chosen::default(), f)
 }
 
-/// [`with_takeover`] with the links the person chose to have moved away.
-fn with_links<T>(
+/// What the person decided about the blockers of a preview.
+#[derive(Clone, Default)]
+struct Chosen {
+    /// Links to have moved away.
+    replace_links: BTreeSet<PathBuf>,
+    /// Agents to go on without.
+    skip: BTreeSet<String>,
+}
+
+/// [`with_takeover`] with what the person chose.
+fn with_chosen<T>(
     env: &ServiceEnv,
     lock: &TxLock,
-    replace_links: &BTreeSet<PathBuf>,
+    chosen: &Chosen,
     f: impl FnOnce(&Takeover<'_>) -> Result<T>,
 ) -> Result<T> {
     let active = active(env)?;
@@ -249,7 +270,7 @@ fn with_links<T>(
         state: &active.state,
         selection: active.local.as_ref().map(|l| l.selection.clone()),
         local: active.local.as_ref().map(|l| l.text.clone()),
-        replace_links: replace_links.clone(),
+        chosen: chosen.clone(),
         failed: RefCell::default(),
     };
     let takeover = Takeover {
@@ -279,21 +300,28 @@ fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Result<T> {
     }
 }
 
-/// `replace_links`: nobody but the person may let a link go that could not be checked.
-fn replace_links(ctx: &Ctx, params: &Value) -> Result<BTreeSet<PathBuf>> {
-    let links = paths(ctx, &params["replace_links"])?;
-    if !links.is_empty() && matches!(ctx.caller.origin(), Origin::Mcp | Origin::Background) {
-        return Err(Code::NeedsLocalConfirmation
-            .err("only the person at this machine can choose links to move away"));
+/// `replace_links` and `skip`: nobody but the person may let a link go that could not be
+/// checked, or go on without an agent.
+fn chosen(ctx: &Ctx, params: &Value) -> Result<Chosen> {
+    let skip = params["skip"].as_array().into_iter().flatten();
+    let chosen = Chosen {
+        replace_links: paths(ctx, &params["replace_links"])?.into_iter().collect(),
+        skip: skip.filter_map(Value::as_str).map(str::to_owned).collect(),
+    };
+    let any = !chosen.replace_links.is_empty() || !chosen.skip.is_empty();
+    if any && matches!(ctx.caller.origin(), Origin::Mcp | Origin::Background) {
+        return Err(Code::NeedsLocalConfirmation.err(
+            "only the person at this machine can choose links to move away or agents to skip",
+        ));
     }
-    Ok(links.into_iter().collect())
+    Ok(chosen)
 }
 
 /// `local.takeover_preview`: the single page to confirm, or what blocks it.
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
-    let links = replace_links(ctx, params)?;
+    let chosen = chosen(ctx, params)?;
     locked(ctx, |lock| {
-        with_links(ctx.env, lock, &links, |t| {
+        with_chosen(ctx.env, lock, &chosen, |t| {
             Ok(serde_json::to_value(t.preview()?)?)
         })
     })
@@ -302,13 +330,13 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
 /// The plan the person previewed; `execute` checks it against the proof again under the lock.
 struct Plan {
     digest: String,
-    links: BTreeSet<PathBuf>,
+    chosen: Chosen,
 }
 
 pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let links = replace_links(ctx, params)?;
+    let chosen = chosen(ctx, params)?;
     let preview = locked(ctx, |lock| {
-        with_links(ctx.env, lock, &links, |t| t.preview())
+        with_chosen(ctx.env, lock, &chosen, |t| t.preview())
     })?;
     if !preview.ready {
         let silent = |b: &Blocker| b.kind == BlockerKind::AgentSilent;
@@ -335,7 +363,7 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         details: vec![format!("接管用的提交 {}", preview.commit)],
         state: Box::new(Plan {
             digest: preview.plan,
-            links,
+            chosen,
         }),
     })
 }
@@ -346,11 +374,11 @@ pub(super) fn takeover_commit(
     prepared: Prepared,
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
-    let Plan { digest, links } = downcast(prepared)?;
+    let Plan { digest, chosen } = downcast(prepared)?;
     let proof = confirmation.ok_or_else(|| {
         Code::NeedsLocalConfirmation.err("a takeover is always confirmed locally")
     })?;
-    with_links(ctx.env, &tx.lock, &links, |t| {
+    with_chosen(ctx.env, &tx.lock, &chosen, |t| {
         Ok(serde_json::to_value(t.execute(&tx.lock, &digest, &proof)?)?)
     })
 }

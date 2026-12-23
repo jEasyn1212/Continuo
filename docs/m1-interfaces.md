@@ -2375,8 +2375,8 @@ Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { pa
 | 装着，布局里没有它的落点 | `missing_required_resource` | 到知识库页「再导入」，接进布局 |
 | 装着，落点目录里还没有配置 | `missing_required_resource` | 先运行一次 |
 | 另一个文件顶替了说明文件；变量没填；本机停用；其他原因 | `missing_required_resource` | 文件名、变量名，或原因 |
-| 版本没问到 | `agent_silent` | 稍后重新预览 |
-| 有配置，找不到程序 | `adapter_read_only` | 找了哪三处；装在别处的放一个链接；已经卸载的把配置移走 |
+| 版本没问到 | `agent_silent` | 重新预览，再问一次 |
+| 有配置，找不到程序 | `adapter_read_only` | 找了哪三处；装在别处的放一个链接；已经卸载的这次先跳过，或者把配置移走 |
 | 程序不能运行 | `adapter_read_only` | 哪一个、为什么：断掉的链接、别人能改、没有执行权限等 |
 | 答的不是版本号 | `adapter_read_only` | 哪一个；更新或重装 |
 | 版本不受支持 | `adapter_read_only` | 这台的版本和支持的范围 |
@@ -2386,7 +2386,7 @@ Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { pa
 **限制**
 
 - 装在三处以外、又从没运行过的 agent 会按没装跳过。它没有任何配置，跳过不会漏掉内容；运行过以后就会照上表停下。
-- 卸载后留下配置文件的，不算没装，要人移走。
+- 卸载后留下配置文件的，不算没装：人可以这次先跳过它（§12.33），或者把配置移走。
 - Claude Code 的版本还没有探测，它的程序不能运行或版本不对时不会停下。
 - 同一家有几个落点、只有一部分能用时，照旧只接能用的那些，没列出其余的。
 
@@ -2458,3 +2458,33 @@ Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { pa
 - 知识库页只说明原因，没有一键加引号，要自己改那一行。
 
 **用例**：`v2_import_layout` 的 `bad_head`（导入时漏掉一个或加上引号；装过旧版本的留着；没装过的不碰 agent 自己的那份；编辑被拒），`v2_c4_wiring` 的 `a_connection_keeps_the_copy_of_a_skill_that_became_unreadable`，`library::head` 单测。
+
+### 12.33 接管时由人选择跳过用不了的 agent（`m1-skill-head`）
+
+卸载了但配置还在的、找不到程序的、版本认不出的，以前会一直挡住整批接管，只能把配置目录移走。现在默认仍然整批停下并说明原因，但人可以逐个 agent 选「这次先跳过它」。
+
+**哪些能跳过**　问题出在程序上的。这时阻断项带 `may_skip: "<agent>"`：
+
+| `kind` | 情况 |
+|---|---|
+| `adapter_read_only` | 有配置、找不到程序；程序不能运行；答的不是版本号；版本不受支持 |
+| `agent_silent` | 这次没有问到版本。先提示重新预览，也可以跳过 |
+| `missing_required_resource` | 程序不在了，只剩默认目录里的配置，布局写的目录里没有它的配置，或者布局里没有它的落点 |
+
+程序能用、只是没运行过、没接进布局、缺变量或在本机停用的，没有 `may_skip`，照旧要先处理。
+
+**怎么选**　`local.takeover_preview` 和 `local.takeover` 多一个参数 `skip: ["codex"]`，两次要一样。
+
+- 选中的 agent 在这台电脑上的落点全部不参加。预览的 `skipped` 里有它，带 `chosen: true`；`detail` 写明是谁、为什么、以后怎么办，也写进确认框。
+- 选择和原因都进绑定的范围。只带 `plan` 不带 `skip`，或者原因变了，按 `blocked` 或 `plan_changed` 重新看。
+- 只对现在真的挡着的 agent 有效。它又能用了，这个选择不起作用，照常一起接管，那是另一份计划。
+- MCP 和后台带 `skip`，一律返回 `needs_local_confirmation`。
+- 几个都跳过、没有落点可接的，照旧不能接管。
+
+**跳过以后**
+
+- 它的文件一个字不动。别的 agent 要改的地方它也在读时，返回 `planner_conflict`，不能跳过。
+- 从没应用或接管过的落点，按「还没有写进这个 agent」处理（§12.31）：后台不写，以后能用了再接管一次。
+- 以前接管过、这次跳过的，已经写进去的内容和记录都留着，不变回「还没有写进」。它直接读着知识库文件夹里的内容、而接管会把那份换成新版本时，返回 `planner_conflict`，要先在同步页处理。
+
+**用例**：`v2_import_layout` 的 `not_installed`（`the_person_may_go_on_without_…`、`which_blockers_may_be_passed_over`、`what_an_agent_got_earlier_stays_…`）。

@@ -1,7 +1,10 @@
 //! Taking over a computer that has only some of the agents (core model 8.2): what is certainly
 //! not installed is passed over and said so; what is there but not reachable stops everything.
 use super::{given_back::furnished, *};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::{symlink, PermissionsExt},
+};
 
 const SOUL: &str = "Soul.\n";
 
@@ -248,4 +251,182 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
     assert_eq!(plan["skipped"].as_array().unwrap().len(), 3);
     let blockers = plan["blockers"].as_array().unwrap();
     assert_eq!(blockers.len(), 1, "{blockers:#?}");
+}
+
+impl House {
+    fn without(&self, agent: &str) -> Value {
+        self.ok("local.takeover_preview", json!({"skip": [agent]}))
+    }
+
+    /// Everything below the folder of Codex, links as they are written.
+    fn codex_files(&self) -> BTreeMap<PathBuf, String> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_symlink() {
+                    let to = fs::read_link(&path).unwrap();
+                    out.insert(path, to.to_str().unwrap().to_owned());
+                } else if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    let text = fs::read_to_string(&path).unwrap();
+                    out.insert(path, text);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.home.join("paper/cx"), &mut out);
+        out
+    }
+
+    /// Codex itself is off this computer, its configuration is not.
+    fn remove_codex_program(&self) {
+        fs::remove_dir_all(self.home.join(".local/lib/node_modules/@openai")).unwrap();
+    }
+
+    fn install_codex(&self, version: &str) {
+        self.put(
+            ".local/lib/node_modules/@openai/codex/package.json",
+            &format!(r#"{{"name":"@openai/codex","version":"{version}"}}"#),
+        );
+    }
+}
+
+/// What the program of an agent keeps from being taken over stops everything, until the person
+/// goes on without that agent. Nothing of it is written, then or by a later round.
+#[test]
+fn the_person_may_go_on_without_an_agent_that_does_not_work() {
+    let house = furnished();
+    let before = house.codex_files();
+    house.remove_codex_program();
+    let (blocker, _) = house.blocked();
+    assert_eq!(blocker["may_skip"], "codex");
+
+    // Nobody but the person at this machine.
+    let mcp = Caller::mcp(Policy::FULL);
+    for (method, params) in [
+        ("local.takeover_preview", json!({"skip": ["codex"]})),
+        (
+            "local.takeover",
+            json!({"skip": ["codex"], "plan": "0".repeat(64)}),
+        ),
+    ] {
+        let e = house.service.call(&mcp, method, params).unwrap_err();
+        assert_eq!(e.code, "needs_local_confirmation", "{method}");
+    }
+
+    let plan = house.without("codex");
+    assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+    assert_eq!(targets(&plan), ["claude-code", "hermes"]);
+    let skipped = &plan["skipped"][0];
+    assert_eq!(
+        (&skipped["agent"], &skipped["targets"], &skipped["chosen"]),
+        (&json!("codex"), &json!(["codex"]), &json!(true))
+    );
+    // The choice is part of what is confirmed: neither half goes without the other.
+    let digest = &plan["plan"];
+    let e = house.call("local.takeover", json!({ "plan": digest }));
+    assert_eq!(e.unwrap_err().code, "blocked");
+    let with = json!({"plan": digest, "skip": ["codex"]});
+    house.install_codex("9.9.9");
+    let e = house.call("local.takeover", with.clone()).unwrap_err();
+    assert_eq!(e.code, "plan_changed", "another reason");
+    house.remove_codex_program();
+    let (done, asked) = house.asked("local.takeover", with);
+    done.unwrap();
+    let detail = skipped["detail"].as_str().unwrap();
+    let shown = asked[0].summary.join("\n");
+    assert!(
+        shown.contains(detail) && detail.contains("跳过 Codex"),
+        "{shown}"
+    );
+    assert!(house.read("paper/cc/CLAUDE.md").contains("continuo:start"));
+    assert_eq!(house.codex_files(), before);
+
+    // Its landing is one nobody applied: rounds pass it over.
+    house.pushed_by_another("notes/codex-instructions.md", "New codex rules.\n");
+    house.follows();
+    assert_eq!(house.codex_files(), before);
+    let status = house.ok("local.status", json!({}));
+    let rows = status["targets"].as_array().unwrap().iter();
+    let left: Vec<_> = rows.filter(|r| r["not_started"] == true).collect();
+    assert_eq!(left.len(), 1, "{status:#}");
+    assert_eq!(left[0]["target"], "codex");
+    assert_eq!(house.ok("sync.held", json!({}))["held"], json!([]));
+
+    // It works again: the choice counts for nothing, and it is taken over with the others.
+    house.install_codex("0.177.4");
+    let plan = house.without("codex");
+    assert_eq!(plan["skipped"], json!([]));
+    assert_eq!(targets(&plan), ["claude-code", "codex", "hermes"]);
+    house.take_over();
+    assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 1);
+    house.follows();
+}
+
+/// Every reason that is about the program can be passed over, and no other.
+#[test]
+fn which_blockers_may_be_passed_over() {
+    let house = furnished();
+    let skips = |kind: &str| {
+        let (blocker, detail) = house.blocked();
+        assert_eq!(
+            (&blocker["kind"], &blocker["may_skip"]),
+            (&json!(kind), &json!("codex")),
+            "{detail}"
+        );
+        let plan = house.without("codex");
+        assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+        assert_eq!(targets(&plan), ["claude-code", "hermes"]);
+        plan["skipped"][0]["detail"].as_str().unwrap().to_owned()
+    };
+    house.install_codex("9.9.9");
+    assert!(skips("adapter_read_only").contains("9.9.9"));
+    house.remove_codex_program();
+    house.program(".local/bin/codex", "exit 3");
+    assert!(skips("agent_silent").contains("没有问到"));
+    let plan = house.without("codex");
+    let with = json!({"plan": plan["plan"], "skip": ["codex"]});
+    house.ok("local.takeover", with);
+    fs::remove_file(house.home.join(".local/bin/codex")).unwrap();
+
+    // Taken off, with something of it left at its usual place only.
+    fs::remove_dir_all(house.home.join("paper/cx")).unwrap();
+    house.put(".codex/config.toml", "model = \"paper-1\"\n");
+    assert!(skips("missing_required_resource").contains("找不到它的程序"));
+
+    // It is there and works: that it was never run, or is paused here, is not about that.
+    house.uninstall("codex");
+    house.install_codex("0.177.4");
+    let (blocker, _) = house.blocked();
+    assert_eq!(blocker["may_skip"], Value::Null);
+    assert_eq!(house.without("codex")["ready"], false);
+    // And none of the three is no takeover.
+    let all = json!({"skip": ["claude-code", "codex", "hermes"]});
+    assert_eq!(house.ok("local.takeover_preview", all)["ready"], false);
+}
+
+/// Taken over once, then its program goes: another takeover without it leaves what it has.
+#[test]
+fn what_an_agent_got_earlier_stays_when_it_is_passed_over() {
+    let house = furnished();
+    house.take_over();
+    let before = house.codex_files();
+    assert!(before.values().any(|text| text.contains("continuo:start")));
+    house.remove_codex_program();
+    let crane = "---\nname: crane\ndescription: Crane\n---\n\nTwice.\n";
+    house.put("paper/cc/skills/crane/SKILL.md", crane);
+    let desk = json!([{"agent": "claude-code", "root": "~/paper/cc"}]);
+    let found = house.ok("import.batch_preview", json!({"sources": desk}));
+    house.import(desk, house.suggested(&found));
+    assert_eq!(house.blocked().0["may_skip"], "codex");
+    let plan = house.without("codex");
+    assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+    house.ok(
+        "local.takeover",
+        json!({"plan": plan["plan"], "skip": ["codex"]}),
+    );
+    assert_eq!(house.codex_files(), before);
+    house.follows();
+    assert_eq!(house.codex_files(), before);
 }
