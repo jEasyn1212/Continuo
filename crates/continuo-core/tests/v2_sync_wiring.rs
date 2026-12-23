@@ -1074,11 +1074,10 @@ fn a_reclaimed_hand_edit_syncs_without_repair_or_holds() {
     a.quiet();
 }
 
-/// A connection waits for its confirmation, also when the person changed it in the agent's own
-/// file: until then the file keeps what they wrote and everything else goes on.
-#[test]
-fn a_reclaimed_connection_waits_without_stopping_the_rounds() {
-    let (a, _b) = Device::sync_pair();
+/// A connection the agent's file of `a` was changed for by hand, and the library with it. It
+/// waits for its confirmation; until then the file keeps what the person wrote and everything
+/// else goes on. Returns the file, what it said before and what it says now.
+fn reclaimed_connection(a: &Device) -> (PathBuf, String, String) {
     a.reviewed(
         SERVER,
         "transport = \"http\"\nurl = \"https://desk.invalid/old\"\n",
@@ -1088,38 +1087,87 @@ fn a_reclaimed_connection_waits_without_stopping_the_rounds() {
         "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\n",
     );
     a.timed().unwrap();
-    let accept = json!({"item": DESK, "decision": "accept"});
-    a.call("sync.decide", accept.clone()).unwrap();
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
     a.quiet();
 
     let file = a.home.join(".claude.json");
-    let mine = fs::read_to_string(&file)
-        .unwrap()
-        .replace("invalid/old", "invalid/new");
+    let old = fs::read_to_string(&file).unwrap();
+    let mine = old.replace("invalid/old", "invalid/new");
     fs::write(&file, &mine).unwrap();
-    let status = a.call("local.status", json!({})).unwrap();
-    let regions = status["targets"][0]["regions"].as_array().unwrap();
-    let region = regions.iter().find(|r| r["status"] == "edited").unwrap()["region"].clone();
-    let params = json!({
-        "target": "claude-code",
-        "path": region["path"],
-        "locator": region["locator"],
-        "action": "reclaim",
-    });
-    let done = a.call("local.reclaim", params).unwrap();
-    assert_eq!(done["apply"]["held"][0]["key"]["id"], "desk", "{done}");
+    a.call("local.reclaim", a.edited("reclaim")).unwrap();
     a.reviewed(PAPER, UPDATED);
-    for _ in 0..2 {
-        let got = a.timed().unwrap_or_else(|e| panic!("{e} {:?}", e.details));
-        assert_eq!(got["apply"]["held"][0]["key"]["id"], "desk", "{got}");
-        assert!(got["apply"]["error"].is_null(), "{got}");
-    }
+    a.goes_on(&json!([DESK]));
     assert!(a.instructions().contains("ink"));
     assert_eq!(fs::read_to_string(&file).unwrap(), mine);
-    let held = a.call("sync.held", json!({})).unwrap();
-    assert_eq!(held["held"].as_array().unwrap().len(), 1, "{held}");
-    a.call("sync.decide", accept).unwrap();
+    (file, old, mine)
+}
+
+impl Device {
+    /// To settle the one place on this machine that was edited by hand.
+    fn edited(&self, action: &str) -> Value {
+        let status = self.call("local.status", json!({})).unwrap();
+        let regions = status["targets"][0]["regions"].as_array().unwrap();
+        let mut edited = regions.iter().filter(|r| r["status"] != "clean");
+        let region = &edited.next().expect("nothing is edited")["region"];
+        assert!(edited.next().is_none(), "{status}");
+        json!({
+            "target": "claude-code",
+            "path": region["path"],
+            "locator": region["locator"],
+            "action": action,
+        })
+    }
+
+    /// Two scheduled rounds without an error, after which these wait.
+    fn goes_on(&self, waiting: &Value) {
+        for _ in 0..2 {
+            let got = self
+                .timed()
+                .unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+            assert!(got["apply"]["error"].is_null(), "{got}");
+        }
+        let held = self.call("sync.held", json!({})).unwrap();
+        let items = held["held"].as_array().unwrap().iter();
+        let items: Vec<_> = items.map(|h| h["item"].clone()).collect();
+        assert_eq!(&json!(items), waiting, "{held}");
+    }
+}
+
+#[test]
+fn a_reclaimed_connection_that_is_accepted_leaves_nothing_open() {
+    let (a, _b) = Device::sync_pair();
+    let (file, _, mine) = reclaimed_connection(&a);
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    a.goes_on(&json!([]));
+    a.quiet();
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+}
+
+/// Not wanted after all: what the library says stays, this machine keeps the approved version
+/// and the file goes back to it when the person says so.
+#[test]
+fn a_reclaimed_connection_that_is_turned_down_can_be_put_back() {
+    let (a, _b) = Device::sync_pair();
+    let (file, old, mine) = reclaimed_connection(&a);
+    a.call("sync.decide", json!({"item": DESK, "decision": "revoke"}))
+        .unwrap();
+    a.goes_on(&json!([]));
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    a.call("local.reclaim", a.edited("restore")).unwrap();
+    let says = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    let now = || says(&fs::read_to_string(&file).unwrap());
+    assert_eq!(now(), says(&old));
+    a.goes_on(&json!([]));
+    assert_eq!(now(), says(&old));
+    // Wanted again later, it is one answer away.
+    a.call("sync.unpin", json!({"item": DESK})).unwrap();
+    a.goes_on(&json!([DESK]));
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
+    assert_eq!(now(), says(&mine));
     a.quiet();
 }
 
