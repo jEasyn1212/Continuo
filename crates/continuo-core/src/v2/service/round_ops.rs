@@ -27,7 +27,10 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// All network time of a round. A remote that stops answering must not keep the operations that
 /// wait for the round (publishing a secret, revoking a device) for long, least of all when
@@ -42,14 +45,14 @@ const RECORD: Duration = Duration::from_secs(10);
 pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
     // Before anything is created on a machine without a library.
     active(ctx.env)?;
-    let round = ctx.env.round()?;
+    let round = Arc::new(ctx.env.round()?);
     let background = ctx.caller.origin() == Origin::Background;
     let mut left = ctx.env.network.unwrap_or(match background {
         true => NETWORK_BACKGROUND,
         false => NETWORK,
     });
     let (s, approval) = {
-        let lock = ctx.env.lock()?;
+        let lock = ctx.env.lock()?.with_round(round.clone());
         recover(ctx.env, &lock)?;
         let plan = sync_plan(ctx)?;
         let s = trusted_staging(ctx.env, &plan.state);

@@ -16,6 +16,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -514,6 +515,14 @@ impl RoundLock {
     pub fn guard(&self) -> &PathGuard {
         &self.guard
     }
+
+    /// The locked file, for the one kind of process that may keep it open: a transfer with the
+    /// remote. Should this process be killed, the round is not over before that transfer is.
+    /// Otherwise the lock ends here as always, by the explicit unlock once the process was
+    /// reaped, whoever still has the file open.
+    pub(crate) fn file(&self) -> &fs::File {
+        &self._held.file
+    }
 }
 
 /// Held for the duration of one mutating operation. The writer and Git publishing take
@@ -525,7 +534,7 @@ pub struct TxLock {
     guard: PathGuard,
     paths: LocalPaths,
     /// Released after the transaction lock, by an operation that needed both.
-    _round: Option<RoundLock>,
+    round: Option<Arc<RoundLock>>,
 }
 
 impl TxLock {
@@ -544,14 +553,18 @@ impl TxLock {
             _held: held,
             guard: guard.clone(),
             paths: paths.clone(),
-            _round: None,
+            round: None,
         })
     }
 
     /// Keep `round` until this lock is released.
-    pub fn with_round(mut self, round: RoundLock) -> Self {
-        self._round = Some(round);
+    pub fn with_round(mut self, round: impl Into<Arc<RoundLock>>) -> Self {
+        self.round = Some(round.into());
         self
+    }
+
+    pub(crate) fn round(&self) -> Option<&RoundLock> {
+        self.round.as_deref()
     }
 
     /// The guard the lock was taken under; packages use it for 0.7 refusal.

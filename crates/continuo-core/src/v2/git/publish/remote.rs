@@ -402,7 +402,7 @@ impl Staging {
         let head = self.head()?;
         let source = match &head {
             Some(oid) => oid.clone(),
-            None => self.fetch_ref(url)?,
+            None => self.fetch_ref(lock, url)?,
         };
         let repo_id = self.library_id(&source)?;
         let destination = self.remote_identity(lock, url, &repo_id)?;
@@ -534,13 +534,21 @@ impl Staging {
         Ok(())
     }
 
-    fn advertised(&self, url: &str) -> Result<Option<String>> {
+    /// A command that talks to the remote; it has to succeed.
+    fn transfer(&self, git: &Git, round: Option<&RoundLock>, args: &[&str]) -> Result<Vec<u8>> {
+        let out = git.transfer(&self.dir, args, &transport_env(), round)?;
+        match out.status.success() {
+            true => Ok(out.stdout),
+            false => Err(failure(args, &out)),
+        }
+    }
+
+    fn advertised(&self, round: Option<&RoundLock>, url: &str) -> Result<Option<String>> {
         self.check_transport(url)?;
         let output = self
-            .git
-            .brief()
-            .run_env(
-                &self.dir,
+            .transfer(
+                &self.git.brief(),
+                round,
                 &[
                     "-c",
                     "http.followRedirects=false",
@@ -550,8 +558,6 @@ impl Staging {
                     url,
                     MAIN,
                 ],
-                None,
-                &transport_env(),
             )
             .map_err(network_failed("could not verify remote main"))?;
         let line = trim(output)?;

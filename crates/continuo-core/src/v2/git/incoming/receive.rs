@@ -160,37 +160,38 @@ impl Staging {
 
     /// A bare, single-ref clone. No local branch, worktree, tags, tracking
     /// refs, submodules or FETCH_HEAD are touched by the fetch.
-    fn fetch_ref(&self, url: &str) -> Result<String> {
+    fn fetch_ref(&self, lock: &TxLock, url: &str) -> Result<String> {
         let expected = self
-            .advertised(url)?
+            .advertised(lock.round(), url)?
             .ok_or_else(missing_main)?;
-        self.fetch_into(url, INCOMING, &expected)?;
+        self.fetch_into(lock.round(), url, INCOMING, &expected)?;
         Ok(expected)
     }
 
-    fn fetch_into(&self, url: &str, into: &str, expected: &str) -> Result<()> {
+    fn fetch_into(
+        &self,
+        round: Option<&RoundLock>,
+        url: &str,
+        into: &str,
+        expected: &str,
+    ) -> Result<()> {
         let refspec = format!("+{MAIN}:{into}");
-        self.git
-            .run_env(
-                &self.dir,
-                &[
-                    "-c",
-                    "http.followRedirects=false",
-                    "-c",
-                    "fetch.fsckObjects=true",
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--no-write-fetch-head",
-                    "--refmap=",
-                    "--",
-                    url,
-                    &refspec,
-                ],
-                None,
-                &transport_env(),
-            )
+        let args = [
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "fetch.fsckObjects=true",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--",
+            url,
+            &refspec,
+        ];
+        self.transfer(&self.git, round, &args)
             .map_err(network_failed("could not fetch isolated remote main"))?;
         if self.resolve(into)? != expected {
             return Err(Code::PlanChanged.err("remote moved during fetch"));
@@ -338,7 +339,7 @@ impl Staging {
             .ok_or_else(|| Code::NotFound.err("configure a remote first"))?;
         let (destination, trusted) = self.approved(lock, &url)?;
         let local = self.head()?;
-        let remote = self.fetch_ref(&url)?;
+        let remote = self.fetch_ref(lock, &url)?;
         let incoming = self.verify_incoming(
             lock,
             destination,
@@ -351,7 +352,7 @@ impl Staging {
         if self.approved(lock, &url)?.0 != incoming.destination
             || self.head()? != local
             || self.resolve(INCOMING)? != remote
-            || self.advertised(&url)?.as_ref() != Some(&remote)
+            || self.advertised(lock.round(), &url)?.as_ref() != Some(&remote)
         {
             return Err(Code::PlanChanged.err("history changed during incoming validation"));
         }
@@ -434,7 +435,7 @@ impl Staging {
     fn recheck_incoming(&self, lock: &TxLock, plan: &Incoming) -> Result<()> {
         let url = self.recheck_recorded(plan)?;
         self.recognize(lock.guard(), &url, &plan.destination)?;
-        if self.advertised(&url)?.as_ref() != Some(&plan.remote) {
+        if self.advertised(lock.round(), &url)?.as_ref() != Some(&plan.remote) {
             return Err(parents_changed());
         }
         Ok(())
@@ -738,7 +739,7 @@ impl Staging {
         approval: &Approval,
     ) -> Result<Option<String>> {
         self.recognize(round.guard(), &approval.url, &approval.destination)?;
-        let Some(tip) = self.advertised(&approval.url)? else {
+        let Some(tip) = self.advertised(Some(round), &approval.url)? else {
             return Ok(None);
         };
         // A ref on it or above it means that the whole history below it is here. After this
@@ -748,7 +749,7 @@ impl Staging {
             .any(|name| self.resolve(name).ok().as_ref() == Some(&tip))
             || (self.resolve(&tip).is_ok() && self.ancestor(&tip, MAIN)?);
         if !here {
-            self.fetch_into(&approval.url, FETCHED, &tip)?;
+            self.fetch_into(Some(round), &approval.url, FETCHED, &tip)?;
         }
         Ok(Some(tip))
     }

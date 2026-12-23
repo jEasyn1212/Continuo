@@ -1377,10 +1377,10 @@ impl Staging {
         if self.approved(lock, &url)? != (approval, trusted.clone()) {
             return Err(moved());
         }
-        let actual = self.advertised(&url)?;
+        let actual = self.advertised(lock.round(), &url)?;
         self.descends(actual.as_deref(), trusted.as_deref(), &head)?;
         self.root_commit(&head)?;
-        let updated = self.push_ref(&url, actual.as_deref(), &head)?;
+        let updated = self.push_ref(lock.round(), &url, actual.as_deref(), &head)?;
         self.record_trusted(lock, &url, &head)?;
         Ok(Pushed {
             remote: head,
@@ -1437,10 +1437,10 @@ impl Staging {
     /// identity is the last thing checked, right before the push. New commits on `main` are not
     /// part of it: only `out.head` is sent, by its ID.
     pub(crate) fn send(&self, round: &RoundLock, out: &Outgoing) -> Result<Sent> {
-        let actual = self.advertised(&out.url)?;
+        let actual = self.advertised(Some(round), &out.url)?;
         self.descends(actual.as_deref(), out.base.as_deref(), &out.head)?;
         self.recognize(round.guard(), &out.url, &out.destination)?;
-        match self.push_ref(&out.url, out.base.as_deref(), &out.head) {
+        match self.push_ref(Some(round), &out.url, out.base.as_deref(), &out.head) {
             Ok(updated) => Ok(Sent::Done { updated }),
             Err(e) if Code::GitFailed.is(&e) => Ok(Sent::Unclear(e)),
             Err(e) => Err(e),
@@ -1452,11 +1452,11 @@ impl Staging {
     pub(crate) fn arrived(&self, round: &RoundLock, out: &Outgoing) -> Option<bool> {
         let look = || -> Result<bool> {
             self.recognize(round.guard(), &out.url, &out.destination)?;
-            let Some(tip) = self.advertised(&out.url)? else {
+            let Some(tip) = self.advertised(Some(round), &out.url)? else {
                 return Ok(false);
             };
             if tip != out.head && self.resolve(&tip).ok().as_ref() != Some(&tip) {
-                self.fetch_into(&out.url, FETCHED, &tip)?;
+                self.fetch_into(Some(round), &out.url, FETCHED, &tip)?;
             }
             self.ancestor(&out.head, &tip)
         };
@@ -1489,7 +1489,13 @@ impl Staging {
     /// the remote announces in that very session and the remote again when it moves the ref.
     /// `--force-with-lease` also drops Git's own check for a fast-forward, so that is made here:
     /// with both, history is never rewritten.
-    fn push_ref(&self, url: &str, base: Option<&str>, head: &str) -> Result<bool> {
+    fn push_ref(
+        &self,
+        round: Option<&RoundLock>,
+        url: &str,
+        base: Option<&str>,
+        head: &str,
+    ) -> Result<bool> {
         // As close to the push as possible: where it goes, and that it only adds.
         self.check_transport(url)?;
         if let Some(base) = base {
@@ -1515,7 +1521,9 @@ impl Staging {
             url,
             &refspec,
         ];
-        let out = self.git.output(&self.dir, &args, None, &transport_env())?;
+        let out = self
+            .git
+            .transfer(&self.dir, &args, &transport_env(), round)?;
         let result = push_result(&String::from_utf8_lossy(&out.stdout), &refspec);
         match result {
             Some(PushResult::Refused) => {

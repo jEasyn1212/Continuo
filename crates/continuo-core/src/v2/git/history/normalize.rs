@@ -51,7 +51,7 @@ impl Staging {
         let url = self.remote_url()?.ok_or_else(stale)?;
         let (destination, anchor) = self.approved(lock, &url)?;
         let anchor = anchor.ok_or_else(stale)?;
-        let remote = self.advertised(&url)?.ok_or_else(stale)?;
+        let remote = self.advertised(lock.round(), &url)?.ok_or_else(stale)?;
         // A previous release may already have accepted this tree. Otherwise
         // only consider the isolated, previously fetched remote object.
         let local_bad = ls_tree(&self.git, &self.dir, &main)?
@@ -277,7 +277,7 @@ impl Staging {
         } else {
             // A lost push acknowledgement or another device's successful
             // repair must not create another child or move a newer remote.
-            let tip = self.fetch_ref(&url)?;
+            let tip = self.fetch_ref(lock, &url)?;
             if tip != plan.remote || !self.ancestor(parent, &tip)? {
                 return Err(stale());
             }
@@ -299,7 +299,7 @@ impl Staging {
         self.quarantine(parent)?;
         if publish {
             self.root_commit(&child)?;
-            self.push_ref(&url, Some(&plan.remote), &child)?;
+            self.push_ref(lock.round(), &url, Some(&plan.remote), &child)?;
         }
         if self.head()?.as_ref() == Some(parent) {
             if plan.current {

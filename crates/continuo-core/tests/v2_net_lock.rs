@@ -1337,6 +1337,61 @@ fn settings_that_lead_away_from_the_approved_address_are_refused() {
     assert_eq!(lab.remote.main(), lab.head());
 }
 
+/// The service is killed while Git is still pushing. Nobody else talks to the remote before
+/// that push is over, and then it is looked up instead of repeated.
+#[test]
+fn a_push_that_outlives_its_service_keeps_the_round() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    let sent = lab.head();
+    let gate = lab.remote.stop("before", "receive", 1);
+    let mut child = lab.process(&json!([["sync.run", {}]]).to_string());
+    gate.reached();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let round = || lab.service(SHORT).env().round().map(drop);
+    assert_eq!(round().expect_err("the push goes on").code, "syncing");
+    // Only that one: everything on this machine goes on.
+    drop(lab.service(SHORT).env().lock().unwrap());
+    lab.with(SHORT, "library.list", json!({})).unwrap();
+    drop(gate);
+    let next = lab.ok("sync.run", json!({}));
+    assert_eq!(lab.remote.main(), sent);
+    assert_eq!(
+        (&next["pushed"], &next["unpushed"]),
+        (&json!(false), &json!(0)),
+        "{next}"
+    );
+    assert_eq!(lab.remote.calls("receive"), "1");
+    assert_eq!(lab.baseline(), sent);
+    round().unwrap();
+}
+
+/// The same for an operation that holds both locks while it pushes: the transaction lock goes
+/// with the service.
+#[test]
+fn a_push_that_outlives_its_service_never_keeps_the_transaction_lock() {
+    let lab = Lab::live();
+    let path = format!("notes/{RULES}.md");
+    lab.note(RULES, "# Paper rules\n\nFold mine.\n");
+    lab.remote.publish(&path, THEIRS);
+    assert_eq!(lab.call("sync.run", json!({})).unwrap_err().code, "blocked");
+    let version = lab.ok("sync.held", json!({}))["conflicts"][0]["version"].clone();
+    let choice = json!({"entry": format!("notes/{RULES}"), "choice": "local", "version": version});
+    let gate = lab.remote.stop("before", "receive", 1);
+    let mut child = lab.process(&json!([["sync.resolve", choice]]).to_string());
+    gate.reached();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(lab.service(SHORT).env().lock().unwrap());
+    let error = lab.service(SHORT).env().round().map(drop);
+    assert_eq!(error.expect_err("the push goes on").code, "syncing");
+    drop(gate);
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.remote.main(), lab.head());
+    assert!(lab.text(&lab.head(), &path).contains("mine"));
+}
+
 /// Two processes, not two threads: the second waits for the first, and is told what it did.
 #[test]
 fn rounds_of_two_processes_take_turns() {
