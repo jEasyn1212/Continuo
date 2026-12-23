@@ -1277,6 +1277,66 @@ fn a_ref_named_like_the_commit_does_not_change_what_is_sent() {
     }
 }
 
+/// This machine's Git settings may send a push somewhere else than the address that was
+/// approved. Nothing is sent anywhere then, also when the setting appears during the round.
+#[test]
+fn settings_that_lead_away_from_the_approved_address_are_refused() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    let before = lab.remote.main();
+    let other = lab.remote.copy("other.git");
+    let url = lab.remote.url();
+    let named = |key: &str| format!("remote.{url}.{key}");
+    let set = |key: &str, values: &[&str]| {
+        for value in values {
+            git(&lab.staging_dir(), &["config", "--add", key, value]);
+        }
+    };
+    let clear = |key: &str| git(&lab.staging_dir(), &["config", "--unset-all", key]);
+    let refused = |error: Error| {
+        assert_eq!(error.code, "blocked", "{error}");
+        assert_eq!(error.details.unwrap()["reason"], "git_settings");
+        assert_eq!(
+            (lab.remote.main(), other.main()),
+            (before.clone(), before.clone())
+        );
+        assert_eq!(lab.baseline(), before);
+    };
+    let elsewhere = other.url();
+    for (key, values) in [
+        (named("pushurl"), vec![elsewhere.as_str()]),
+        (named("pushurl"), vec![url.as_str(), elsewhere.as_str()]),
+        (named("pushurl"), vec![url.as_str(), url.as_str()]),
+        (named("url"), vec![elsewhere.as_str()]),
+        (named("vcs"), vec!["paper"]),
+        (named("proxy"), vec!["http://127.0.0.1:9"]),
+        (format!("url.{elsewhere}.insteadOf"), vec![url.as_str()]),
+        (format!("url.{elsewhere}.pushInsteadOf"), vec![url.as_str()]),
+        ("core.sshCommand".into(), vec!["/usr/bin/false"]),
+        ("http.proxy".into(), vec!["http://127.0.0.1:9"]),
+    ] {
+        set(&key, &values);
+        refused(lab.call("sync.run", json!({})).unwrap_err());
+        clear(&key);
+    }
+    // After the last question to the remote, before the push.
+    let key = named("pushurl");
+    let gate = lab.remote.stop("after", "upload", 2);
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        set(&key, &[&elsewhere]);
+        drop(gate);
+        round.join().unwrap().unwrap_err()
+    });
+    refused(error);
+    // The approved address, said once more, changes nothing.
+    clear(&key);
+    set(&key, &[&url]);
+    assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
+    assert_eq!(lab.remote.main(), lab.head());
+}
+
 /// Two processes, not two threads: the second waits for the first, and is told what it did.
 #[test]
 fn rounds_of_two_processes_take_turns() {

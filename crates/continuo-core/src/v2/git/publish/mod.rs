@@ -1490,6 +1490,8 @@ impl Staging {
     /// `--force-with-lease` also drops Git's own check for a fast-forward, so that is made here:
     /// with both, history is never rewritten.
     fn push_ref(&self, url: &str, base: Option<&str>, head: &str) -> Result<bool> {
+        // As close to the push as possible: where it goes, and that it only adds.
+        self.check_transport(url)?;
         if let Some(base) = base {
             if !self.ancestor(base, head)? {
                 return Err(Code::PushRejected.err("fetch the remote before publishing"));

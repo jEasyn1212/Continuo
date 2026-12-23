@@ -205,6 +205,46 @@ fn github_visibility(slug: &str) -> Result<Visibility> {
     }
 }
 
+/// The first setting that would make a transfer with `url` go somewhere else, without its
+/// subsection. `settings` is `git config --null --show-scope --get-regexp`.
+///
+/// Git treats the URL as the name of a remote, so `remote.<url>.*` applies to it. A push goes
+/// to every `pushurl` of it instead of the URL. How this machine reaches the network (proxy,
+/// `ssh` command) is the user's own business in their Git configuration, but nothing of that
+/// belongs into the repository only Continuo writes to.
+fn leads_away(url: &str, settings: &str) -> Option<String> {
+    let mut fields = settings.split_terminator('\0');
+    let (mut fetches, mut pushes) = (0, 0);
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        let ours = matches!(scope, "local" | "worktree");
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+        let (name, variable) = rest.rsplit_once('.').unwrap_or(("", rest));
+        let away = match (section, variable) {
+            ("core", "sshcommand") | ("http", _) => ours,
+            ("url", "insteadof" | "pushinsteadof") => url.starts_with(value),
+            ("remote", _) if name != url => false,
+            ("remote", "url") => {
+                fetches += 1;
+                value != url || fetches > 1
+            }
+            ("remote", "pushurl") => {
+                pushes += 1;
+                value != url || pushes > 1
+            }
+            ("remote", "vcs") => true,
+            ("remote", "proxy") => ours,
+            // The program to run at the other end; for a local repository that is this machine.
+            ("remote", "uploadpack" | "receivepack") => local_remote(url).is_none(),
+            _ => false,
+        };
+        if away {
+            return Some(format!("{section}.{variable}"));
+        }
+    }
+    None
+}
+
 fn unapproved() -> crate::Error {
     Code::Blocked.err("approve the current repository on this device before synchronizing")
 }
@@ -464,20 +504,32 @@ impl Staging {
         self.save_remote(lock, &state)
     }
 
-    // A rewritten URL can point at another transport or host even when the
-    // configured string still matches. Check both fetch and push rewrites.
+    /// Git's own settings may send a transfer to another address, host or program even when
+    /// the approved URL is what it is given. Every scope is read, with included files.
     fn check_transport(&self, url: &str) -> Result<()> {
-        let rewritten = trim(self.run(&["ls-remote", "--get-url", "--", url], None)?)?;
-        let args = ["config", "--get-regexp", r"^url\..*\.pushinsteadof$"];
+        let refused = |setting: &str| {
+            Code::Blocked
+                .err("这台机器的 Git 设置会把内容送到没有批准的地址，已经停下")
+                .details(json!({"reason": "git_settings", "setting": setting}))
+        };
+        let args = [
+            "config",
+            "--null",
+            "--show-scope",
+            "--get-regexp",
+            r"^(core\.sshcommand$|http\.|url\.|remote\.)",
+        ];
         let out = self.git.output(&self.dir, &args, None, &[])?;
-        if !matches!(out.status.code(), Some(0 | 1))
-            || rewritten != url
-            || String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-                line.split_once(' ')
-                    .is_none_or(|(_, prefix)| url.starts_with(prefix))
-            })
-        {
-            return Err(Code::Blocked.err("Git would rewrite the approved remote address"));
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(failure(&args, &out));
+        }
+        if let Some(setting) = leads_away(url, &String::from_utf8_lossy(&out.stdout)) {
+            return Err(refused(&setting));
+        }
+        // What Git makes of all that for reading.
+        let read = trim(self.run(&["ls-remote", "--get-url", "--", url], None)?)?;
+        if read != url {
+            return Err(refused("url"));
         }
         Ok(())
     }
@@ -523,7 +575,35 @@ fn network_failed(message: &'static str) -> impl FnOnce(crate::Error) -> crate::
 
 #[cfg(test)]
 mod visibility_tests {
-    use super::{github_answer, Visibility::*};
+    use super::{github_answer, leads_away, Visibility::*};
+
+    #[test]
+    fn settings_for_other_remotes_and_the_users_own_network_are_fine() {
+        let url = "ssh://git@github.com/acme/paper.git";
+        let named = |key: &str| format!("remote.{url}.{key}");
+        let one = |scope: &str, key: &str, value: &str| format!("{scope}\0{key}\n{value}\0");
+        for (settings, expected) in [
+            (String::new(), None),
+            (one("local", "remote.origin.url", "/elsewhere.git"), None),
+            (one("local", "remote.backup.pushurl", "/elsewhere.git"), None),
+            (one("global", "core.sshcommand", "ssh -F paper"), None),
+            (one("global", "http.proxy", "http://127.0.0.1:9"), None),
+            (one("global", "url.https://x/.insteadof", "gh:"), None),
+            (one("global", &named("pushurl"), url), None),
+            (one("local", "core.sshcommand", "ssh -F paper"), Some("core.sshcommand")),
+            (one("worktree", "http.https://github.com/.proxy", "x"), Some("http.proxy")),
+            (one("global", "url.https://x/.pushinsteadof", "ssh://git@"), Some("url.pushinsteadof")),
+            (one("system", "url.x.insteadof", ""), Some("url.insteadof")),
+            (one("global", &named("pushurl"), "/elsewhere.git"), Some("remote.pushurl")),
+            (one("global", &named("pushurl"), url).repeat(2), Some("remote.pushurl")),
+            (format!("global\0{}\0", named("vcs")), Some("remote.vcs")),
+            (one("global", &named("receivepack"), "/bin/paper"), Some("remote.receivepack")),
+        ] {
+            assert_eq!(leads_away(url, &settings).as_deref(), expected, "{settings:?}");
+        }
+        let local = one("local", "remote./srv/paper.git.receivepack", "/bin/paper");
+        assert_eq!(leads_away("/srv/paper.git", &local), None);
+    }
 
     /// Exit codes and messages as `gh` 2.91 prints them.
     #[test]
