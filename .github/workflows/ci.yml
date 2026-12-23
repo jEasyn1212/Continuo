@@ -34,6 +34,13 @@ jobs:
         working-directory: apps/desktop
       - run: npm run test:ui
         working-directory: apps/desktop
+      # Takeover and giving it back need the device owner: only a build with the test double,
+      # which no release build can contain, may be asked for that here.
+      - run: cargo build -p continuo-cli --locked --features continuo-core/test-owner-auth --target-dir target/owner-double
+      - run: npx vitest run src/machine/takeover.real.test.tsx
+        working-directory: apps/desktop
+        env:
+          CONTINUO_TEST_CLI: ${{ github.workspace }}/target/owner-double/debug/continuo
   desktop-native:
     runs-on: macos-latest
     steps:

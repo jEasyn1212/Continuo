@@ -249,6 +249,10 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .restore_paths
             .iter()
             .map(|p| format!("恢复 {}", p.display()))
+            .chain([
+                format!("接管批次 {batch}"),
+                format!("备份 {}", preview.backup_path.display()),
+            ])
             .collect(),
         state: Box::new(Batch { id: batch, keep }),
     })

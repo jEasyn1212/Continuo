@@ -9,7 +9,7 @@ use super::{
     history_view::connection,
     import_ops, library_ops, native_ops, repo_ops,
     state::{active, read_state, trusted_staging},
-    sync_ops, takeover_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
+    sync_ops, takeover_ops, targets, vars_ops, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -144,8 +144,14 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             commit: entry_ops::commit,
         },
         "adapter.list" => Handler::LockedRead(adapter_ops::list),
-        "compose.preview" => Handler::Read(library_ops::compose_preview),
+        "compose.preview" => Handler::LockedRead(library_ops::compose_preview),
         "layout.list" => Handler::Read(library_ops::layout_list),
+        "layout.vars" => Handler::Read(vars_ops::list),
+        "layout.preview_vars" => Handler::LockedRead(vars_ops::preview),
+        "layout.set_vars" => Handler::Mutate {
+            prepare: vars_ops::set_prepare,
+            commit: vars_ops::set_commit,
+        },
         "layout.preview_switch" => Handler::LockedRead(library_ops::preview_switch),
         "layout.select" => Handler::Mutate {
             prepare: library_ops::select_prepare,

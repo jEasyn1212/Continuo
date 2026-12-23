@@ -48,6 +48,7 @@ use crate::{
     },
     Error, Result,
 };
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -471,42 +472,55 @@ struct Planned {
     sets: Vec<Value>,
     layouts: BTreeSet<String>,
     reached: Vec<Value>,
+    unresolved: Vec<Unresolved>,
     /// Of an update: where the snapshot comes from and which commits it moves between.
     source: Option<Value>,
 }
 
+/// Reads a library file on either side of an edit.
+pub(super) type Read<'a> = &'a mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>;
+
 /// One landing of this machine, on both sides of an edit.
-struct Reached {
-    id: String,
-    before: Option<Resolved>,
-    after: Option<Resolved>,
+pub(super) struct Reached {
+    pub id: String,
+    pub before: Option<Resolved>,
+    pub after: Option<Resolved>,
     /// Entries whose version moves.
-    moved: BTreeSet<(Slot, String)>,
+    pub moved: BTreeSet<(Slot, String)>,
     /// New here, gone, or bound to another root, agent, profile, persona or option.
-    relocated: bool,
+    pub relocated: bool,
     effects: Effects,
 }
 
 impl Reached {
-    fn touched(&self) -> bool {
+    pub fn touched(&self) -> bool {
         self.relocated || !self.moved.is_empty()
     }
 }
 
 #[derive(Default)]
-struct Landings {
-    ready: Vec<Resolved>,
-    failed: Vec<(String, Error)>,
+pub(super) struct Landings {
+    pub ready: Vec<Resolved>,
+    pub failed: Vec<(String, Error)>,
     /// `None`: this machine follows no layout yet.
-    expansion: Option<Expansion>,
+    pub expansion: Option<Expansion>,
 }
 
 /// Every landing of the layout this machine follows, at one tree.
 fn landings(ctx: &Ctx, active: &Active, view: &Reviewed<'_>) -> Result<Landings> {
-    let Some(local) = &active.local else {
-        return Ok(Landings::default());
-    };
-    let expansion = single::expand(view, ctx.env.home(), &local.selection, &targets::rules())?;
+    match &active.local {
+        Some(local) => landings_of(ctx, &local.selection, view),
+        None => Ok(Landings::default()),
+    }
+}
+
+/// Every landing these choices of a machine give, at one tree.
+pub(super) fn landings_of(
+    ctx: &Ctx,
+    selection: &Selection,
+    view: &Reviewed<'_>,
+) -> Result<Landings> {
+    let expansion = single::expand(view, ctx.env.home(), selection, &targets::rules())?;
     let (ready, failed) = targets::resolve_all(ctx.env, view, &expansion);
     Ok(Landings {
         ready,
@@ -515,25 +529,57 @@ fn landings(ctx: &Ctx, active: &Active, view: &Reviewed<'_>) -> Result<Landings>
     })
 }
 
-/// Compare the landings of both trees entry by entry, with the effects of each move. An edit
-/// after which a landing no longer resolves (conflicting load modes, a missing trigger) is
-/// refused: this machine could not render it.
-fn reached(
-    before: Landings,
-    after: Landings,
-    read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
-) -> Result<Vec<Reached>> {
+/// A landing nothing can be said about now, and why: an entry it uses does not resolve, a
+/// variable is missing, the agent is not there. One the person paused is not among them.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct Unresolved {
+    pub target: String,
+    pub title: Option<String>,
+    pub agent: Option<String>,
+    pub code: String,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl Landings {
+    pub fn unresolved(&self, titles: &BTreeMap<String, String>) -> Vec<Unresolved> {
+        let landing = |id: &str| self.expansion.as_ref().and_then(|e| e.get(id));
+        self.failed
+            .iter()
+            .filter(|(id, _)| {
+                landing(id).is_none_or(|l| l.status != single::expand::Status::Disabled)
+            })
+            .map(|(id, e)| Unresolved {
+                target: id.clone(),
+                title: titles.get(id).cloned(),
+                agent: landing(id).map(|l| l.agent.clone()),
+                code: e.code.clone(),
+                message: e.message.clone(),
+                details: e.details.clone(),
+            })
+            .collect()
+    }
+}
+
+/// An edit after which a landing no longer resolves (conflicting load modes, a missing
+/// trigger) is refused: this machine could not render it.
+fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
     let broken: Vec<Value> = after
         .failed
         .iter()
         .filter(|(id, _)| before.ready.iter().any(|r| r.target.id == *id))
         .map(|(id, e)| json!({"target": id, "code": e.code, "message": e.message}))
         .collect();
-    if !broken.is_empty() {
-        return Err(Code::Blocked
-            .err("this machine could not render these targets after the edit; nothing was written")
-            .details(json!({"targets": broken})));
+    if broken.is_empty() {
+        return Ok(());
     }
+    Err(Code::Blocked
+        .err("this machine could not render these targets after the edit; nothing was written")
+        .details(json!({"targets": broken})))
+}
+
+/// Compare the landings of both sides entry by entry, with the effects of each move.
+pub(super) fn reached(before: Landings, after: Landings, read: Read<'_>) -> Result<Vec<Reached>> {
     let mut old: BTreeMap<String, Resolved> = before
         .ready
         .into_iter()
@@ -620,7 +666,7 @@ fn written_effects(
     id: &str,
     before: &Reviewed<'_>,
     after: &Reviewed<'_>,
-    read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
+    read: Read<'_>,
 ) -> Result<Effects> {
     Ok(match kind {
         EntryKind::Note => {
@@ -800,9 +846,20 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 detail: format!("知识库里不再有{}「{id}」", kind.label()),
             }]),
         };
+        let before_edit = landings(ctx, main.active, main.view)?;
         let mut landed = landings(ctx, main.active, &view)?;
+        refuse_broken(&before_edit, &landed)?;
+        let mut titles = BTreeMap::new();
+        if impact {
+            for (view, side) in [(main.view, &before_edit), (&view, &landed)] {
+                if let Some(expansion) = &side.expansion {
+                    titles.extend(adapter_ops::titles(view, expansion));
+                }
+            }
+        }
+        let unresolved = landed.unresolved(&titles);
         let expansion = landed.expansion.take();
-        let mut reached = reached(landings(ctx, main.active, main.view)?, landed, &mut read)?;
+        let mut reached = reached(before_edit, landed, &mut read)?;
         let confidential = Confidential::load(main.staging);
         for r in &mut reached {
             confidential.screen(&mut r.effects);
@@ -898,6 +955,10 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             true => "这台电脑上没有落点受影响".to_owned(),
             false => format!("这台电脑上受影响的落点：{}", touched.join("、")),
         });
+        if !unresolved.is_empty() {
+            let ids: Vec<&str> = unresolved.iter().map(|u| u.target.as_str()).collect();
+            summary.push(format!("暂时算不出影响的落点：{}", ids.join("、")));
+        }
         let after = match &new_id {
             Some(id) => Some(view.previous(kind, id)?),
             None => None,
@@ -912,52 +973,13 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         let rows = match impact {
             false => Vec::new(),
             true => {
-                let ledger = effective_ops::ledger(ctx.env)?;
-                let mut titles = BTreeMap::new();
-                if let Some(choice) = &main.active.local {
-                    for view in [main.view, &view] {
-                        titles.extend(adapter_ops::titles(
-                            view,
-                            &single::expand(
-                                view,
-                                ctx.env.home(),
-                                &choice.selection,
-                                &targets::rules(),
-                            )?,
-                        ));
-                    }
-                }
-                let mode = match local {
-                    Some(text) => AutoApply::from_local_toml(text)?,
-                    None => AutoApply::Text,
-                };
-                let gone = reached
-                    .iter()
-                    .filter(|r| r.after.is_none())
-                    .map(|r| r.id.clone())
-                    .collect();
-                let at = Impact {
-                    ctx: Ctx {
-                        env: ctx.env,
-                        caller: ctx.caller,
-                        op: ctx.op,
-                        lock: Some(main.lock),
-                    },
-                    main,
+                let edited = Edited {
                     view: &view,
+                    root: export.path(),
                     selection: main.active.local.as_ref().map(|l| &l.selection),
                     expansion: expansion.as_ref(),
-                    gone: &gone,
-                    ledger: &ledger,
-                    mode,
-                    from: export.path(),
-                    to: &main.active.state.repo,
                 };
-                let mut rows = Vec::new();
-                for r in &reached {
-                    rows.extend(at.row(r, titles.get(&r.id), &mut read)?);
-                }
-                rows
+                rows(ctx, main, &edited, &reached, &titles, &mut read)?
             }
         };
         Ok(Planned {
@@ -977,6 +999,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             sets,
             layouts,
             reached: rows,
+            unresolved,
             source,
         })
     })
@@ -999,6 +1022,58 @@ fn upstream(
     };
     let sources = vendor_ops::upstream(ctx.env, &pins, &want)?;
     Ok((pins, sources))
+}
+
+/// The other side of a comparison: the library and this machine's choices after the edit.
+pub(super) struct Edited<'a> {
+    pub view: &'a Reviewed<'a>,
+    /// Where that library is exported.
+    pub root: &'a Path,
+    pub selection: Option<&'a Selection>,
+    pub expansion: Option<&'a Expansion>,
+}
+
+/// One row per landing of this machine that the edit reaches ([`Impact::row`]).
+pub(super) fn rows(
+    ctx: &Ctx,
+    main: &Main,
+    edited: &Edited,
+    reached: &[Reached],
+    titles: &BTreeMap<String, String>,
+    read: Read<'_>,
+) -> Result<Vec<Value>> {
+    let ledger = effective_ops::ledger(ctx.env)?;
+    let mode = match &main.active.local {
+        Some(local) => AutoApply::from_local_toml(&local.text)?,
+        None => AutoApply::Text,
+    };
+    let gone = reached
+        .iter()
+        .filter(|r| r.after.is_none())
+        .map(|r| r.id.clone())
+        .collect();
+    let at = Impact {
+        ctx: Ctx {
+            env: ctx.env,
+            caller: ctx.caller,
+            op: ctx.op,
+            lock: Some(main.lock),
+        },
+        main,
+        view: edited.view,
+        selection: edited.selection,
+        expansion: edited.expansion,
+        gone: &gone,
+        ledger: &ledger,
+        mode,
+        from: edited.root,
+        to: &main.active.state.repo,
+    };
+    let mut rows = Vec::new();
+    for r in reached {
+        rows.extend(at.row(r, titles.get(&r.id), read)?);
+    }
+    Ok(rows)
 }
 
 /// What a round would do with an edit on this machine, without writing anything (a round
@@ -1036,7 +1111,7 @@ impl Impact<'_> {
     fn also(
         &self,
         r: &Reached,
-        read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
+        read: Read<'_>,
     ) -> Result<BTreeMap<(Slot, String), BTreeSet<Reason>>> {
         let mut out = BTreeMap::new();
         let Some(after) = &r.after else {
@@ -1078,12 +1153,7 @@ impl Impact<'_> {
 
     /// One landing: its entries that move, how a round would treat them, the budget and the
     /// native files. `None` when a round would do nothing there.
-    fn row(
-        &self,
-        r: &Reached,
-        title: Option<&String>,
-        read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
-    ) -> Result<Option<Value>> {
+    fn row(&self, r: &Reached, title: Option<&String>, read: Read<'_>) -> Result<Option<Value>> {
         let mut also = self.also(r, read)?;
         if !r.touched() && also.is_empty() {
             return Ok(None);
@@ -1356,6 +1426,7 @@ fn show(params: &Value, p: Planned) -> Result<Value> {
         "sets": p.sets,
         "layouts": p.layouts,
         "targets": p.reached,
+        "unresolved": p.unresolved,
     }))
 }
 
