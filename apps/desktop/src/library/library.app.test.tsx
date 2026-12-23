@@ -22,7 +22,15 @@ import {
 } from "../common";
 import { LibraryPage } from ".";
 import type { Row } from "./types";
-import { including, join, setFile, split, validId, without } from "./words";
+import {
+  including,
+  join,
+  limited,
+  split,
+  validId,
+  without,
+  type SetFields,
+} from "./words";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -533,7 +541,7 @@ test("One file read by several landings is one place; what waits says why", asyn
   expect(text()).toContain("还有 1 项以前的内容没写进去");
 });
 
-test("Settings and set files are kept as they are", () => {
+test("Settings and sets are kept as they are", () => {
   const source = "---\r\ntitle: a # mine\r\n---\r\nbody\r\n";
   const { meta, body } = split(source);
   expect([meta, body]).toEqual(["title: a # mine", "body\r\n"]);
@@ -546,11 +554,205 @@ test("Settings and set files are kept as they are", () => {
   for (const id of ["A", "-a", "a--b", "a-", "1a", "a".repeat(65)])
     expect(validId(id)).toBe(false);
 
-  const set = { title: 'a "b"', always: ["x"], on_demand: [{ note: "y" }] };
-  expect(setFile(including(set, "note", "x", "on_demand", " 用时 "))).toBe(
-    'title = "a \\"b\\""\non_demand = [{ note = "y" }, { note = "x", when = "用时" }]\n',
+  const set: SetFields = {
+    title: "a",
+    always: ["x"],
+    on_demand: [{ note: "y" }],
+    only: { notes: { x: ["desk"] }, skills: { x: ["lamp"] } },
+  };
+  // A set goes back with everything it had: who an entry is for survives a change of its use.
+  expect(including(set, "note", "x", "on_demand", " 用时 ")).toEqual({
+    ...set,
+    always: [],
+    on_demand: [{ note: "y" }, { note: "x", when: "用时" }],
+  });
+  expect(without(set, "note", "y")).toEqual({ ...set, on_demand: [] });
+  expect(limited(set, "note", "y", ["lamp"]).only).toEqual({
+    notes: { x: ["desk"], y: ["lamp"] },
+    skills: { x: ["lamp"] },
+  });
+  expect(limited(set, "note", "x", null).only).toEqual({
+    notes: {},
+    skills: { x: ["lamp"] },
+  });
+});
+
+test("Who a set gives an entry to is changed after its impact, and the rest of the set stays", async () => {
+  rows[1].sets = [{ id: "common", use: "always", only: ["desk"] }];
+  const fields = {
+    title: "共用",
+    always: ["rules"],
+    only: { notes: { rules: ["desk"] }, mcp: { press: ["lamp"] } },
+  };
+  answers["library.read"] = ({ kind, id }) =>
+    ok({
+      ...rows.find((r) => r.kind === kind && r.id === id),
+      content: texts[id as string] ?? null,
+      fields,
+    });
+  answers["local.scan"] = () =>
+    ok({ instances: [{ agent: "desk" }, { agent: "lamp" }] });
+  answers["library.write"] = () => written();
+  await open();
+  const uses = await screen.findByRole("region", { name: "用在哪" });
+  expect(uses.textContent).toContain("只给 Desk");
+  await click("改「共用」把它给哪些 agent");
+  await click("取消", uses);
+
+  await click("改「共用」把它给哪些 agent");
+  const box = (name: string | RegExp) =>
+    within(uses).getByLabelText(name) as HTMLInputElement;
+  expect(box(/只给选中的 agent/).checked).toBe(true);
+  expect(box("Desk").checked).toBe(true);
+  // Nobody at all is not a scope.
+  await act(async () => fireEvent.click(box("Desk")));
+  expect(uses.textContent).toContain("至少选一个");
+  const button = within(uses).getByRole("button", {
+    name: "保存范围",
+  }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  await act(async () => fireEvent.click(box("Lamp")));
+  expect(button.disabled).toBe(true);
+  await waitFor(() => expect(button.disabled).toBe(false));
+  expect(uses.textContent).toContain("影响 1 处");
+  await act(async () => fireEvent.click(button));
+  await toast("「共用」现在只把「规矩」给 Lamp");
+  expect(calls("library.write")[0].params).toEqual({
+    kind: "set",
+    id: "common",
+    fields: {
+      ...fields,
+      only: { notes: { rules: ["lamp"] }, mcp: { press: ["lamp"] } },
+    },
+    expected: "common-1",
+    plan: `plan-${plans}`,
+  });
+
+  await click("改「共用」把它给哪些 agent");
+  await act(async () => fireEvent.click(box(/所有 agent/)));
+  const again = within(uses).getByRole("button", {
+    name: "保存范围",
+  }) as HTMLButtonElement;
+  await waitFor(() => expect(again.disabled).toBe(false));
+  await act(async () => fireEvent.click(again));
+  await toast("「共用」现在把「规矩」给所有 agent");
+  expect(calls("library.write")[1].params.fields).toMatchObject({
+    only: { notes: {}, mcp: { press: ["lamp"] } },
+  });
+});
+
+const PIN = {
+  variant: "default",
+  repo: "https://source.invalid/paper-kit.git",
+  commit: "a".repeat(40),
+  subdir: "claude/fold",
+  license: "MIT",
+};
+const NEXT = "b".repeat(40);
+/** A third-party skill on screen, and what looking for a newer version answers. */
+async function skill(more: object = {}) {
+  rows = [
+    ...rows,
+    row("skill", "fold", {
+      vendor: true,
+      sets: [{ id: "common", use: "skill" }],
+      ...more,
+    }),
+  ];
+  texts.fold = "---\nname: fold\n---\nFold twice.\n";
+  const read = answers["library.read"];
+  answers["library.read"] = (params) => {
+    const answer = read(params);
+    return params.id === "fold"
+      ? ok({ ...(answer.data as object), pins: [PIN] })
+      : answer;
+  };
+  answers["vendor.preview_update"] = () => {
+    const { data } = answers["library.preview"]({});
+    return ok({
+      ...(data as object),
+      assurance: "presence",
+      source: {
+        repo: PIN.repo,
+        license: "MIT",
+        from_commit: PIN.commit,
+        commit: NEXT,
+        binaries: ["default/crease.png"],
+      },
+    });
+  };
+  await open();
+  await click(/^fold/);
+  return screen.findByRole("region", { name: "来源和更新" });
+}
+
+test("A third-party skill says where it comes from, and a newer version is looked at first", async () => {
+  answers["vendor.update"] = needs("vendor.update");
+  confirmed = () => written();
+  const source = await skill();
+  expect(source.textContent).toContain(PIN.repo);
+  expect(source.textContent).toContain("claude/fold");
+  expect(source.textContent).toContain("提交 aaaaaaaaaaaa");
+  expect(calls("vendor.preview_update")).toHaveLength(0);
+
+  await type("看哪个分支", " paper ");
+  await click("看有没有新版本", source);
+  await within(source).findByText(/来源的「paper」分支上有不一样的版本/);
+  expect(calls("vendor.preview_update")[0].params).toEqual({
+    id: "fold",
+    branch: "paper",
+  });
+  expect(source.textContent).toContain("default/crease.png");
+  expect(source.textContent).toContain("~/.one/RULES.md");
+  expect(calls("vendor.update")).toHaveLength(0);
+
+  await click("更新到这一版", source);
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
   );
-  expect(setFile(without(set, "note", "y"))).toBe(
-    'title = "a \\"b\\""\nalways = ["x"]\n',
+  await toast("「fold」换成了来源上的 bbbbbbbbbbbb");
+  // The commit that was shown, not whatever the branch holds by now.
+  expect(calls("vendor.update", "api_confirm")[0].params).toEqual({
+    id: "fold",
+    commit: NEXT,
+    plan: "plan-1",
+  });
+});
+
+test("A source that cannot be reached leaves the stored snapshot, and says so", async () => {
+  const source = await skill();
+  const newer = answers["vendor.preview_update"];
+  answers["vendor.preview_update"] = () => no("git_failed");
+  await click("看有没有新版本", source);
+  let notice = await within(source).findByRole("alert");
+  expect(notice.textContent).toContain("拉不到来源");
+  expect(notice.textContent).toContain("快照没有动，照常可用");
+  expect(calls("vendor.preview_update")[0].params).toEqual({ id: "fold" });
+  answers["vendor.preview_update"] = () => no("not_found");
+  await click("再试一次", notice);
+  notice = await within(source).findByText("来源上没有这个技能了");
+  expect(source.textContent).toContain("快照没有动，照常可用");
+
+  answers["vendor.preview_update"] = (params) =>
+    ok({ ...(newer(params).data as object), unchanged: true });
+  await click("再试一次", source);
+  await within(source).findByText(/默认分支上没有新内容/);
+  expect(
+    within(source).queryByRole("button", { name: "更新到这一版" }),
+  ).toBeNull();
+});
+
+test("An update that no longer matches what was shown has to be looked at again", async () => {
+  answers["vendor.update"] = () => no("plan_changed");
+  const source = await skill();
+  await click("看有没有新版本", source);
+  await click("更新到这一版", source);
+  await click("重新预览", await screen.findByRole("alertdialog"));
+  await waitFor(() =>
+    expect(
+      within(source).queryByRole("button", { name: "更新到这一版" }),
+    ).toBeNull(),
   );
 });

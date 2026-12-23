@@ -366,6 +366,9 @@ pub(super) fn read(ctx: &Ctx, params: &Value) -> Result<Value> {
         let index = Index::new(view)?;
         let mut out = row(view, &index, kind, id, storage)?;
         out.insert("head".into(), json!(main.head));
+        if storage == Storage::ThirdParty {
+            out.insert("pins".into(), json!(vendor::pins(view, id)?));
+        }
         let file = match (kind, storage) {
             (EntryKind::Note, Storage::Encrypted) => format!("notes/{id}.md.age"),
             (EntryKind::Skill, Storage::Encrypted) => format!("skills/{id}.tar.age"),

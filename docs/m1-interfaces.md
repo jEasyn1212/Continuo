@@ -1317,6 +1317,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `content` 为 `null` 时有 `unavailable`：`encrypted`、`binary`、`too_large`（超过 512 KiB）。
 - `fields`：解析好的字段。笔记是 frontmatter，技能是 `skills.d` 元数据，组合、连接、布局是整个文件。做表单用它。
 - `files`（技能）：`[{path, sha256, executable, len}]`。第三方快照的路径以变体名开头，如 `default/SKILL.md`。
+- `pins`（第三方技能）：`[{variant, repo, commit, subdir, license}]`，锁里记的来源，读它不联网。
 
 **`library.preview`** `{action, kind, id, …}`，`action` 是 `write`、`delete`、`rename_id`
 
@@ -1976,4 +1977,6 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 提交后和 `library.write` 一样跑一轮 C4：纯文字按规则自动生效，其余冻结等 `sync.decide`。
 - 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新。
 
-**还没做**　技能详情页里的更新入口（知识库页，D2b）；「本机改了第三方快照」时转成自有技能。
+**页面**（`library/Source.tsx`）　第三方技能的详情里有「来源和更新」：来源、文件夹、提交、许可来自 `library.read` 的 `pins`，不联网。点「看有没有新版本」才调 `vendor.preview_update`，可以填分支；看过差异再点更新，传的是看过的那个 `commit` 和 `plan`。`git_failed`、`not_found` 都写明「快照没有动，照常可用」。「用在哪」里每个组合都有「给谁用」，改的是组合的 `fields.only`；页面改组合一律原样传回 `fields`，不再自己拼 TOML。
+
+**还没做**　「本机改了第三方快照」时转成自有技能。
