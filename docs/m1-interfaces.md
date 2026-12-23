@@ -1884,7 +1884,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 - **一致**：文件一个不多、一个不少，字节和执行位都和库里这条技能的现在或历史上某个版本相同。导入不记来源位置，但原样存下每个文件，所以拿库的历史来认。导入之后在库里改过、改名导入的，也认得出来。空子目录和权限不影响判断，照样备份和恢复。
 - **Finder 留下的 `.DS_Store`**（§12.21）不算多出来的文件，也不在 `resources` 里。换成软链或移除目录时它一起删，退回时放回来；目录留着的（安装方式是副本），它也留在里面。
-- **不一致**：预览 `ready: false`，每个对不上的文件各是一条 `blockers`，`kind: "hand_edit"`，`path` 是那个文件，`detail` 说明属于哪条技能。多出来的、改过的、少了的、特殊文件、硬链接、超过 8 MiB 的，都算。什么都不写。
+- **不一致**：预览 `ready: false`，每个对不上的文件各是一条 `blockers`，`kind: "hand_edit"`，`path` 是那个文件，`detail` 说明属于哪条技能。多出来的、改过的、少了的、特殊文件、超过 8 MiB 的，都算。什么都不写。有硬链接的文件没法核对，也是一条，`detail` 说的是硬链接和怎么解开，见 §12.36。
 - 目录没有属主写权限或带特殊权限位、目录名和技能 ID 只差大小写：同样停在预览，因为退回时恢复不成原样。
 - 普通文件带特殊权限位（setuid、setgid、sticky）也停在预览（交叉审查第 6 项），每个文件一条 `hand_edit`。写入器不写这些位，以前接管能成功、整批退回却会卡住。凡是这批要改、要换、要删的文件都查，包括 `CLAUDE.md`、`.claude.json` 这类只改其中一段的。
 
@@ -2926,12 +2926,20 @@ agent 的目录随时可能换成软链、换成文件、没有权限，或者�
 | 目录没有读权限（配置根、`skills`、或里面装过内容的目录） | 没有权限读这个目录；改回权限就能继续 |
 | 要写的目录不能写 | 这个目录现在不能写；改成可以写就能继续 |
 | 文件或目录上了锁（访达的「已锁定」） | 它被锁定了，改不了；解除锁定就能继续 |
-| 要写的文件在别处还有一个硬链接 | 这个文件在别处还有一个硬链接，Continuo 不改这样的文件；只留一处就能继续 |
+| 要写的文件在别处还有一个硬链接 | 这个文件在别处还有一个硬链接，只改这里，那边会停在旧内容，所以 Continuo 不改；把它另存一份，再放回原处，就能继续 |
 | 事先看不出来，写的时候系统才拒绝 | 写到这里时失败了（系统给的原因）；处理好就能继续 |
 
 前六种在写之前查出来，这个落点什么都不写。最后一种是写到一半：这一次写过的全部退回，再不带这个落点重新写一遍，所以别的落点最后还是新内容。带共用技能目录链接的落点仍按 §12.34，`reason` 是那边的。
 
 「不能写」「上了锁」「有硬链接」只在这个落点有内容要更新时才算，没有新内容就不提。
+
+**接管**（`m1-hardlink-preview`）整批一起写，有一处写不了就整批停在预览，不用先确认再失败：
+
+- `local.takeover_preview` 是 `ready: false`，没有 `plan`，所以也没有东西可以确认。每一处一条 `blockers`：`kind` 是 `hand_edit`，`path` 是那个文件或目录，`detail` 是「位置：原因」，原因是上表第四到第六行里的话。只有一个落点读它时带 `target`。
+- 这次内容没有变化的文件有硬链接，也停下：写入器对一批里的每个文件都要核对，不读有硬链接的。和接管无关的文件不查。
+- 有技能对不上、同时又有硬链接的，同一个文件只有一条。
+- 带着这样的预览去接管，返回 `blocked`，`message` 是中文，写着每一处是哪里、为什么，`details.blockers` 照旧。
+- 预览以后才多出硬链接的：写之前复核出来的，返回 `blocked`，同上，什么都没写。复核以后才多出来、写入时被拒的，返回 `io_error`，整批已经恢复，`message` 里带位置和原因，`details` 除了原来的几项，多 `{target, path, reason}`。
 
 **在哪里看**
 
@@ -2962,4 +2970,4 @@ agent 的目录随时可能换成软链、换成文件、没有权限，或者�
 - `HostView::open_each`：几个落点一起读时，打不开的根只影响它自己下面的路径。
 - `sync::Hooks::unreachable`、`Report.unreachable`、`effective::status::{Unreachable, LastError}`。`last_error` 只描述上一轮，不算资料库有变化，不会让下一轮多查一遍。
 
-**用例**：`v2_c4_wiring` 的 `retire::alone`（每种情况各走一遍：来了新内容，别的落点更新，它不动；共用的一起停；修好后下一轮跟上；库里删掉的内容修好后也清掉；移出和换根时原来的位置读不了；扫描）、`v2_library_ops` 的 `codex_landings::halfway`（写到一半失败）、`v2_sealed` 的 `encrypting_an_entry_closes_the_files_that_hold_it::except_one_with_another_name_elsewhere`、`adapter::host::reach` 的单测。
+**用例**：`v2_c4_wiring` 的 `retire::alone`（每种情况各走一遍：来了新内容，别的落点更新，它不动；共用的一起停；修好后下一轮跟上；库里删掉的内容修好后也清掉；移出和换根时原来的位置读不了；扫描）、`v2_library_ops` 的 `codex_landings::halfway`（写到一半失败）、`v2_c5` 的 `c5_skills::a_file_with_another_name_stops_the_preview`（指令、连接、换掉的和移走的技能各一次，内容没有变化的一次；另存一份再放回去就能接管）和 `another_name_that_comes_later_stops_the_takeover_and_is_named`（复核时、写入时）、`v2_sealed` 的 `encrypting_an_entry_closes_the_files_that_hold_it::except_one_with_another_name_elsewhere`、`adapter::host::reach` 的单测。

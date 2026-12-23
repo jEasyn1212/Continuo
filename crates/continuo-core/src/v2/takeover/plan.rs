@@ -16,7 +16,7 @@ use crate::{
     format_v1,
     v2::{
         adapter::{
-            host::{AdapterStatus, HostView},
+            host::{read_by, AdapterStatus, HostView},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
             transforms::{self, marked, swap},
         },
@@ -259,6 +259,16 @@ pub struct TakeoverPreview {
     /// Where the permanent backup of every batch is kept.
     #[serde(default)]
     pub backup_root: PathBuf,
+}
+
+impl TakeoverPreview {
+    /// `what`, and each blocker in the words of the person.
+    pub(in crate::v2) fn refused(&self, what: &str) -> crate::Error {
+        let why: Vec<&str> = self.blockers.iter().map(|b| b.detail.as_str()).collect();
+        Code::Blocked
+            .err(format!("{what}：{}", why.join("；")))
+            .details(serde_json::json!({ "blockers": self.blockers }))
+    }
 }
 
 /// Internal computed plan ready for execution under `TxLock`. Never serialized or debug-dumped
@@ -1718,6 +1728,20 @@ impl Takeover<'_> {
                     ),
                 ));
             }
+        }
+        // What the writer would refuse is said now, not after the person confirmed.
+        for (change, o) in self.host.unwritable(&native_changeset) {
+            if blockers.iter().any(|b| b.path.as_ref() == Some(&o.at)) {
+                continue;
+            }
+            let readers = read_by(change, &real_owned);
+            let only = readers.first().filter(|_| readers.len() == 1);
+            blockers.push(blocker(
+                BlockerKind::HandEdit,
+                only.map(String::as_str),
+                Some(o.at.clone()),
+                format!("{}：{}", o.at.display(), o.why),
+            ));
         }
 
         if !blockers.is_empty() {
