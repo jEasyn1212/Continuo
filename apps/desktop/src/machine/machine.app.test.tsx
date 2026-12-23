@@ -52,6 +52,7 @@ const region = (path: string, status: string, more: object = {}) => ({
   actions: [],
   ...more,
 });
+const TWO = ["rules", "more"].map((id) => ({ id, kind: "note" }));
 const landing = (id: string, status: object = { state: "ready" }) => ({
   id,
   agent: id,
@@ -71,6 +72,7 @@ let status: {
   takeover?: object;
 };
 let landings: object[];
+let sync: Partial<SyncStatus>;
 let answers: Record<string, (params: Params) => Answer>;
 let confirmed: (method: string, params: Params) => Answer;
 let sent: { command: string; method: string; params: Params }[];
@@ -84,6 +86,7 @@ beforeEach(() => {
   refresh.mockReset();
   openPage.mockReset();
   landings = [landing("claude-code")];
+  sync = {};
   status = {
     targets: [
       {
@@ -168,7 +171,7 @@ async function open() {
         <AgentRegistry library>
           <ShellContext.Provider
             value={{
-              sync: { head: "h1" } as SyncStatus,
+              sync: { head: "h1", held: [], ...sync } as unknown as SyncStatus,
               syncError: null,
               refreshing: false,
               refresh,
@@ -239,10 +242,10 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✔一致",
   ]);
   await click(/Frozen/);
-  expect((await region_("frozen")).textContent).toContain("note:rules");
+  expect((await region_("frozen")).textContent).toContain("rules");
   expect(calls("local.plan")).toHaveLength(0);
   await click("去同步页");
-  expect(openPage).toHaveBeenCalledWith("sync");
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
 });
 
 test("Cancelling writes nothing and keeps the preview; confirming shows the receipt", async () => {
@@ -290,21 +293,214 @@ test("Cancelling writes nothing and keeps the preview; confirming shows the rece
   });
 });
 
-test("Several entries in one place cannot be told apart: no action, and what to do by hand", async () => {
+const PAPER = `${HOME}/.claude/skills/fold`;
+const KEPT = {
+  path: PAPER,
+  entry: "fold",
+  targets: ["claude-code"],
+  files: [{ path: `${PAPER}/mine.txt`, reason: "foreign" }],
+};
+
+test.each([
+  [
+    "several entries in one place",
+    { actions: ["restore", "unmanage"], candidates: TWO },
+    "认不出手改的是哪一条",
+    ["恢复成知识库的样子", "不再管理这一处"],
+  ],
+  [
+    "nothing wanted any more",
+    { actions: ["restore", "unmanage"], desired: null },
+    "不能直接收进知识库",
+    ["从本机移除", "不再管理这一处"],
+  ],
+  [
+    "a newer version waits",
+    { actions: ["restore"] },
+    "还有知识库的新版本在等你决定",
+    ["恢复成上次批准的样子"],
+  ],
+  [
+    "another landing uses it",
+    { actions: [], other_targets: ["codex"] },
+    "请到那个落点决定",
+    [],
+  ],
+])(
+  "A hand edit offers only what the service allows: %s",
+  async (_, more, why, choices) => {
+    status.targets = [
+      {
+        target: "claude-code",
+        agent: "claude-code",
+        regions: [region("a.md", "edited", more)],
+      },
+    ];
+    answers["local.reclaim_preview"] = ({ action }) =>
+      ok({
+        edit: { diff: "@@ -1 +1 @@\n-written\n+mine" },
+        ...(action !== undefined && {
+          binding: `for-${action}`,
+          effects: [],
+          other_targets: [],
+          native: [file("a.md", "@@ -1 +1 @@\n-mine\n+written")],
+          source: [],
+        }),
+      });
+    answers["local.reclaim"] = ({ action }) =>
+      ok({ action, commit: null, receipt: "r", apply: null });
+    await open();
+    const edit = await region_("处理 ~/a.md");
+    await within(edit).findByText("+mine");
+    expect(edit.textContent).toContain(why);
+    const offered = within(edit).queryAllByRole("radio");
+    expect(
+      offered.map((r) => r.closest("label")!.querySelector("strong")!),
+    ).toMatchObject(choices.map((textContent) => ({ textContent })));
+    if (!choices.length) return;
+    await pick("radio", new RegExp(choices[0]));
+    await within(edit).findByText("本机文件会改");
+    await click(/^(恢复这一处|从本机移除)$/, edit);
+    await screen.findByText(/^已(恢复成|从本机移除)/);
+    expect(calls("local.reclaim")[0].params).toMatchObject({
+      action: "restore",
+      plan: "for-restore",
+    });
+  },
+);
+
+test("A landing that got another folder waits for a decision, not for a hand edit", async () => {
+  const held = ["claude-code:always:rules", "claude-code:mcp:press"];
+  sync = { held };
   status.targets = [
     {
       target: "claude-code",
       agent: "claude-code",
-      regions: [region("a.md", "conflict")],
+      regions: [region("a.md", "blocked"), region("b.json", "blocked")],
+    },
+  ];
+  answers["sync.held"] = () =>
+    ok({
+      held: held.map((item) => ({
+        item,
+        base: "a",
+        candidate: "a",
+        reasons: [
+          { reason: "effect", kind: "layout_change" },
+          { reason: "layout" },
+        ],
+      })),
+    });
+  await open();
+  await screen.findByText("这个落点换了目录，等你决定");
+  expect(text()).toContain("rules 常驻内容 换了位置，内容没变");
+  expect(text()).toContain("接受其中任何一项，就是接受整个落点");
+  expect(text()).toContain("冻结中");
+  expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
+  expect(calls("local.plan")).toHaveLength(0);
+  await click("去同步页");
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+});
+
+test("A landing never written is written with one confirmation, whatever waits for it", async () => {
+  sync = { held: ["claude-code:always:rules"] };
+  status.targets = [{ target: "claude-code", agent: "x", regions: [] }];
+  answers["local.plan"] = () =>
+    ok(plan([file("a.md", "@@ -0,0 +1 @@\n+new", "create")]));
+  await open();
+  await region_("写入预览");
+  expect(text()).toContain("还没写入");
+  expect(text()).not.toContain("等你决定");
+});
+
+test("A skill folder with the person's files stays as a whole, and names them", async () => {
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region(".claude/skills/fold/SKILL.md", "kept")],
+      kept_packages: [KEPT],
     },
   ];
   await open();
-  expect((await region_("处理 ~/a.md")).textContent).toContain(
-    "请把要留的改动抄进知识库里对应的那一条",
+  await screen.findByText("整个文件夹都会留下");
+  expect(text()).toContain("~/.claude/skills/fold/mine.txt 不是 Continuo 写的");
+  expect(text()).toContain("文件夹留着");
+});
+
+const leaving = (more: object) => ({
+  from: "default",
+  to: "travel",
+  digest: "d0",
+  added: [],
+  kept: [],
+  removed: ["claude-code"],
+  paused: [],
+  effects: [],
+  retire: [
+    { path: `${HOME}/keep.md`, locator: null, fate: "keep" },
+    { path: `${HOME}/go.md`, locator: null, fate: "release" },
+    { path: `${HOME}/shared.md`, locator: null, fate: "drop_reader" },
+  ],
+  kept_packages: [KEPT],
+  ...more,
+});
+async function select(apply: object) {
+  const list = answers["layout.list"]({}).data as { layouts: object[] };
+  list.layouts.push({
+    ...list.layouts[0],
+    id: "travel",
+    title: "旅途",
+    selected: false,
+  });
+  answers["layout.list"] = () => ok(list);
+  answers["layout.preview_switch"] = () => ok(leaving({}));
+  answers["layout.select"] = () => ok({ layout: "travel", apply });
+  await open();
+  await click("预览切换到 旅途");
+  const preview = await region_("切换预览");
+  await within(preview).findByText("接受以后会移除 1 处，留下 2 处");
+  return preview;
+}
+
+test("A switch says what will go and what stays, then leads to deciding", async () => {
+  const preview = await select({
+    held: [
+      { base: "a", candidate: null },
+      { base: "a", candidate: "b" },
+      { base: null, candidate: "b" },
+    ],
+  });
+  expect(
+    [...preview.querySelectorAll(".files li")].map((li) => li.textContent),
+  ).toEqual([
+    "~/go.md接受以后会移除",
+    expect.stringMatching(/^~\/keep\.md不会移除：被手改过/),
+    "~/shared.md别的 agent 还在用，留着",
+  ]);
+  expect(preview.textContent).toContain("mine.txt");
+  expect(preview.textContent).not.toContain("原样留着");
+  await click("切换到这个布局", preview);
+  await screen.findByText(/已换成「旅途」，agent 的文件还没有动/);
+  expect(text()).toContain(
+    "有 2 项等你决定，其中 1 项接受以后会从 agent 里移除",
   );
-  expect(screen.queryAllByRole("radio")).toHaveLength(0);
-  for (const method of ["local.plan", "local.reclaim_preview"])
-    expect(calls(method)).toHaveLength(0);
+  expect(calls("layout.select")[0].params).toEqual({
+    layout: "travel",
+    plan: "d0",
+  });
+  await click("去决定");
+  expect(openPage).toHaveBeenCalledWith("sync", "waiting");
+});
+
+test("A switch whose removals are not known yet says so, and is no failure", async () => {
+  const preview = await select({ error: { code: "busy", message: "x" } });
+  await click("切换到这个布局", preview);
+  await screen.findByText(/要移除的内容还没算出来/);
+  expect(text()).toContain("已换成「旅途」");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await click("去同步");
+  expect(openPage).toHaveBeenCalledWith("sync");
 });
 
 test("A read that meets another one is asked again; a change is not", async () => {

@@ -425,6 +425,99 @@ test("What cannot be accepted offers no accept button", async () => {
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
+const LAYOUT = [{ reason: "layout" }];
+const layoutChange = (more: Partial<Held>): Held => ({
+  ...HELD,
+  version: "v1",
+  effects: [],
+  changes: [],
+  reasons: LAYOUT,
+  ...more,
+});
+
+test("A landing that got another folder is no empty difference, and is accepted whole", async () => {
+  const reasons = [{ reason: "effect", kind: "layout_change" }, ...LAYOUT];
+  const same = "b".repeat(64);
+  answers["sync.held"] = lists({
+    held: [
+      layoutChange({ reasons, candidate: same }),
+      layoutChange({
+        reasons,
+        item: "claude-code:always:rules",
+        changes: [{ path: "notes/rules.md", change: "modify", diff: "+new" }],
+      }),
+    ],
+  });
+  answers["sync.decide"] = new Ask({ applied: [HELD.key] });
+  await open();
+  await tab(/^等你处理/);
+  const [moved, both] = screen.getAllByRole("article");
+  expect(moved.textContent).toContain(
+    "换了位置，内容没变。接受后会写到新的目录，原来那里的会移除。",
+  );
+  expect(moved.textContent).toContain("一起等着的 2 项会同时生效");
+  expect(moved.textContent).not.toMatch(/看不到|不显示/);
+  expect(both.textContent).toContain("换了位置，内容也有新版本");
+  expect(both.textContent).toContain("+new");
+  await click("接受", within(moved));
+  await click("去确认");
+  expect(panel()).toContain("接受了，已经写到新的目录");
+});
+
+test("A landing that left is removed from the agent only, and a folder with other files stays", async () => {
+  answers["sync.held"] = lists({
+    held: [
+      layoutChange({
+        item: "claude-code:always:rules",
+        candidate: null,
+        changes: [{ path: "notes/rules.md", change: "remove", diff: "-old" }],
+      }),
+      layoutChange({
+        candidate: null,
+        kept_packages: [
+          {
+            path: "/Users/x/.claude/skills/git-flow",
+            entry: "git-flow",
+            targets: ["claude-code"],
+            files: [
+              {
+                path: "/Users/x/.claude/skills/git-flow/mine.txt",
+                reason: "foreign",
+              },
+              {
+                path: "/Users/x/.claude/skills/git-flow/SKILL.md",
+                reason: "edited",
+              },
+            ],
+          },
+        ],
+      }),
+    ],
+  });
+  answers["sync.decide"] = new Ask({ applied: [HELD.key] });
+  await open();
+  await tab(/^等你处理/);
+  const [text, skill] = screen.getAllByRole("article");
+  expect(text.textContent).toContain(
+    "接受后会从这个 agent 里移除。知识库不受影响。",
+  );
+  expect(skill.textContent).toContain("文件夹留在本机");
+  expect(skill.textContent).toContain("mine.txt 不是 Continuo 写的");
+  expect(skill.textContent).toContain("SKILL.md 被手改过");
+  await click("接受", within(skill));
+  await click("去确认");
+  expect(panel()).toContain("Continuo 不再管它，文件夹留在本机");
+});
+
+test("A landing never written is not decided entry by entry", async () => {
+  answers["sync.held"] = lists({ held: [layoutChange({ base: null })] });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain("确认一次就一起写入");
+  await click("去本机应用");
+  await screen.findByRole("heading", { level: 1, name: "本机应用" });
+});
+
 const side = (path: string, text: string) => ({
   deleted: false,
   files: [{ path, text }],

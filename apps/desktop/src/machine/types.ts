@@ -3,6 +3,7 @@ import type {
   Degradation,
   Effect,
   FileSummary,
+  KeptPackage,
   LegacyEntry,
   LocalStatus,
 } from "../common";
@@ -57,6 +58,8 @@ export type ReclaimAction = "reclaim" | "restore" | "unmanage";
 export type Region = LocalStatus["targets"][number]["regions"][number] & {
   /** Library entries this place is written from. */
   candidates: { id: string; kind: string }[];
+  /** What the library wants here now; `null`: nothing any more. */
+  desired?: string | null;
 };
 /** `local.reclaim_preview`. `binding` is the `plan` of `local.reclaim`. */
 export interface ReclaimPreview {
@@ -103,7 +106,12 @@ export interface MachineStatus extends Omit<
   LocalStatus,
   "targets" | "takeover"
 > {
-  targets: { target: string; agent: string; regions: Region[] }[];
+  targets: {
+    target: string;
+    agent: string;
+    regions: Region[];
+    kept_packages?: KeptPackage[];
+  }[];
   takeover?: Partial<TakeoverStatus>;
 }
 

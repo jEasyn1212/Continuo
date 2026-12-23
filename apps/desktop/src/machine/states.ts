@@ -47,6 +47,13 @@ const REGIONS: Record<RegionStatus, State> = {
     text: "会移除",
     about: "知识库里已经没有这处内容，本机还有。写入或决定以后，才会移除。",
   },
+  kept: {
+    rank: 19,
+    mark: "–",
+    text: "文件夹留着",
+    about:
+      "知识库里已经没有这个技能，但它的文件夹里有你自己放的或改过的文件，所以整个文件夹都留着。",
+  },
   update: {
     rank: 12,
     mark: "↓",
@@ -122,6 +129,7 @@ export function stateOf(
   landing: Landing,
   status: MachineStatus | undefined,
   otherwise: State,
+  waiting: string[] = [],
 ): State {
   const { status: ready, id } = landing;
   if (ready.state === "disabled") return DISABLED;
@@ -139,10 +147,14 @@ export function stateOf(
   const unavailable = status.unavailable.find((u) => u.target === id);
   if (unavailable)
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
-  const states = regionsOf(status, id).map(
-    (r): State => REGIONS[r.status] ?? UNKNOWN,
-  );
-  if (heldOf(status, id).length) states.push(REGIONS.pending_review);
+  const regions = regionsOf(status, id);
+  // What waits for a landing that was never written is the whole landing.
+  if (!regions.length && !status.held_back?.items.length) return NEVER;
+  const held = heldOf(status, id, waiting);
+  const states = regions
+    .filter((r) => !held.length || !undecided(r))
+    .map((r): State => REGIONS[r.status] ?? UNKNOWN);
+  if (held.length) states.push(REGIONS.pending_review);
   if (!states.length) return NEVER;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
@@ -152,15 +164,23 @@ export const regionsOf = (
   target: string,
 ): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
 
-/** Entries of a landing that wait for a decision (`target:slot:id`). */
+/** Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`. */
 export const heldOf = (
   status: MachineStatus | undefined,
   target: string,
+  waiting: string[] = [],
 ): string[] =>
-  (status?.held_back?.items ?? []).filter((i) => i.startsWith(`${target}:`));
+  [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter((i) =>
+    i.startsWith(`${target}:`),
+  );
+
+/** Not readable where the layout points now: the landing moved, and that waits for a decision. */
+const undecided = (r: Region) => r.status === "blocked" && !r.actions.length;
 
 /** Places that need a person before anything is written: changed by hand, deleted or unclear. */
-export const editsOf = (regions: Region[]) =>
-  regions.filter((r) =>
-    ["edited", "conflict", "deleted", "blocked"].includes(r.status),
+export const editsOf = (regions: Region[], held: string[]) =>
+  regions.filter(
+    (r) =>
+      ["edited", "conflict", "deleted", "blocked"].includes(r.status) &&
+      !(held.length && undecided(r)),
   );

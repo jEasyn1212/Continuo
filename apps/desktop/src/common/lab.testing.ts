@@ -3,7 +3,6 @@
 // cargo build -p continuo-cli
 import { execFile, execFileSync } from "node:child_process";
 import {
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -18,6 +17,7 @@ import path from "node:path";
 import { vi } from "vitest";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
+import { EFFECTS } from "./effects";
 
 /** `CONTINUO_TEST_CLI` names another build, such as one with the owner test double. */
 const binary =
@@ -252,11 +252,11 @@ export class Lab {
   }
   /** Codex, in a version Continuo may write. */
   codex() {
+    // What an npm install leaves; a program asked for its version is slow on a busy machine.
     this.put(
-      ".local/bin/codex",
-      "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+      ".local/lib/node_modules/@openai/codex/package.json",
+      '{"name":"@openai/codex","version":"0.177.4"}',
     );
-    chmodSync(path.join(this.home, ".local/bin/codex"), 0o700);
     this.put(".codex/AGENTS.md", "# Codex rules\n\nSmall diffs.\n");
   }
   /** Codex and Hermes next to Claude Code, all in one layout. */
@@ -380,18 +380,31 @@ export class Lab {
     this.owner = owner;
     if (answer.error?.code !== "confirmation_declined") return answer;
     const said = this.said();
-    const lines = said.split("\n").filter((line) => line.startsWith("  "));
-    const [, binding, code] = /binding (\S+) \(code (\S+)\)/.exec(said)!;
-    const effects = lines.flatMap((line) => {
-      const effect = /^  effect (\S+): (.*)$/.exec(line);
-      return effect ? [{ kind: effect[1], detail: effect[2] }] : [];
+    const [, title] = /「(.*?)」（/.exec(said)!;
+    const [, code] = /确认码 (\S+)\n/.exec(said)!;
+    const [, binding] = /绑定摘要 (\S+)/.exec(said)!;
+    // Two blocks of indented lines: the details, then what is done and `影响：` below it.
+    const blocks = said
+      .slice(said.indexOf("详情\n") + 3, said.indexOf("确认码 "))
+      .split("\n")
+      .map((line) => line.replace(/^ {2}/, ""));
+    const end = blocks.findIndex((line) => line.startsWith("绑定摘要"));
+    const body = blocks.slice(end + 1);
+    const affects = body.indexOf("影响：");
+    const effects = (affects < 0 ? [] : body.slice(affects)).flatMap((line) => {
+      const effect = /^· (.+?)：(.*)$/.exec(line);
+      if (!effect) return [];
+      const kind = Object.entries(EFFECTS).find(([, n]) => n === effect[1]);
+      return [{ kind: kind?.[0] ?? effect[1], detail: effect[2] }];
     });
     const details = {
-      ...{ method, binding, code, effects },
-      assurance: said.includes("device owner") ? "owner" : "presence",
-      summary: lines
-        .filter((line) => !/^  (effect|binding) /.test(line))
-        .map((line) => line.slice(2)),
+      ...{ method, title, binding, code, effects },
+      assurance: said.includes("macOS 会要求") ? "owner" : "presence",
+      summary: body
+        .slice(0, affects < 0 ? undefined : affects)
+        .filter((line) => line.trim()),
+      details: blocks.slice(0, end + 1),
+      overview: null,
     };
     return {
       ok: false,

@@ -17,6 +17,7 @@ export * from "./drafts";
 export * from "./effects";
 export * from "./errors";
 export * from "./Fold";
+export * from "./held";
 export * from "./Markdown";
 export * from "./Modal";
 export * from "./PathText";

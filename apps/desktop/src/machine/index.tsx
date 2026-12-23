@@ -52,7 +52,12 @@ export function MachinePage() {
   const rows = (layout?.targets ?? [])
     .map((landing) => ({
       landing,
-      state: stateOf(landing, status.data, status.loading ? READING : UNREAD),
+      state: stateOf(
+        landing,
+        status.data,
+        status.loading ? READING : UNREAD,
+        sync?.held,
+      ),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);
   // Nothing picked yet: the most urgent one, once the states are known.

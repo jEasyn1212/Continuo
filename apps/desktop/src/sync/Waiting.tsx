@@ -8,6 +8,10 @@ import {
   PathText,
   useAgents,
   useShell,
+  itemName,
+  isMove,
+  isSameText,
+  KeptPackages,
   visible,
   type LocalOutcome,
 } from "../common";
@@ -16,7 +20,6 @@ import {
   CHANGES,
   duration,
   entryName,
-  itemName,
   readHeld,
   reasonText,
   time,
@@ -262,7 +265,6 @@ function SideView({ side }: { side: Side }) {
 }
 
 const DECIDED = {
-  accept: "接受了，新版本已经写到本机。agent 里要开新会话才会用上。",
   defer: "先放着。本机继续用原来的版本，它还会留在这里。",
   revoke:
     "不用这个候选了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
@@ -278,6 +280,7 @@ function HeldPanel({
   reread: () => void;
 }) {
   const change = useChange(reread);
+  const { openPage } = useShell();
   if (!list)
     return count ? (
       <Panel title="等你确认">
@@ -289,7 +292,15 @@ function HeldPanel({
     ) : null;
   if (!list.held.length) return <Outcome of={change} />;
 
-  const decide = (item: Held, decision: keyof typeof DECIDED) =>
+  // Never written, so there is nothing to compare entry by entry.
+  const fresh = [
+    ...new Set(
+      list.held
+        .filter((h) => h.base === null && isLayout(h))
+        .map((h) => h.key.target),
+    ),
+  ];
+  const decide = (item: Held, decision: Decision) =>
     change.change(
       async (): Promise<LocalOutcome<unknown>> => {
         // Without a version the service cannot tell that it moved, so look again first.
@@ -311,10 +322,11 @@ function HeldPanel({
         });
       },
       (data) =>
-        decision === "accept" &&
-        !(data as { applied?: unknown[] })?.applied?.length
-          ? "接受了，本机的文件不用改。"
-          : DECIDED[decision],
+        decision !== "accept"
+          ? DECIDED[decision]
+          : (data as { applied?: unknown[] })?.applied?.length
+            ? accepted(item)
+            : "接受了，本机的文件不用改。",
     );
 
   return (
@@ -323,12 +335,31 @@ function HeldPanel({
       aside={<span className="muted">{list.held.length} 项</span>}
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
+      {fresh.length > 0 && (
+        <p>
+          有还没写过的落点：
+          {fresh.map((id) => (
+            <LandingName key={id} id={id} />
+          ))}
+          。不用逐项决定，到「本机应用」看一遍全部内容，确认一次就一起写入。{" "}
+          <button type="button" onClick={() => openPage("machine")}>
+            去本机应用
+          </button>
+        </p>
+      )}
       <Can method="sync.decide" />
       <Outcome of={change} />
       {list.held.map((item) => (
         <HeldCard
           key={item.item}
           item={item}
+          together={
+            isLayout(item)
+              ? list.held.filter(
+                  (h) => isLayout(h) && h.key.target === item.key.target,
+                ).length
+              : 1
+          }
           busy={change.busy}
           decide={(decision) => void decide(item, decision)}
         />
@@ -339,14 +370,65 @@ function HeldPanel({
 const fingerprint = (h: Held) =>
   JSON.stringify([h.base, h.candidate, h.commits, h.class, h.version]);
 
+type Decision = keyof typeof DECIDED | "accept";
+const isLayout = (h: Held) => h.reasons.some((r) => r.reason === "layout");
+/** The landing left the layout; the library still has the entry. */
+const leaves = (h: Held) => h.candidate === null && isLayout(h);
+
+/** What accepting does to the files here, in one sentence or two. */
+function outcome(item: Held): string {
+  const stays = !!item.kept_packages?.length;
+  if (isMove(item))
+    return [
+      isSameText(item) ? "换了位置，内容没变。" : "换了位置，内容也有新版本。",
+      "接受后会写到新的目录，",
+      stays ? "原来的文件夹留着。" : "原来那里的会移除。",
+    ].join("");
+  if (item.candidate === null)
+    return [
+      stays
+        ? "接受后 Continuo 不再管这一项，文件夹留在本机。"
+        : leaves(item)
+          ? "接受后会从这个 agent 里移除。"
+          : "接受后会从本机删掉这一项。",
+      leaves(item) ? "知识库不受影响。" : "",
+    ].join("");
+  return item.base === null
+    ? "接受后会在本机新增这一项。"
+    : "接受后会换成新版本。";
+}
+function accepted(item: Held): string {
+  const what =
+    item.candidate === null
+      ? item.kept_packages?.length
+        ? "Continuo 不再管它，文件夹留在本机"
+        : "已经从本机移除"
+      : isMove(item)
+        ? "已经写到新的目录"
+        : "新版本已经写到本机";
+  return `接受了，${what}。agent 里要开新会话才会用上。`;
+}
+
+function LandingName({ id }: { id: string }) {
+  const landing = useAgents().layout?.targets.find((t) => t.id === id);
+  return landing ? (
+    <LandingLabel agent={landing.agent} landing={id} />
+  ) : (
+    visible(id)
+  );
+}
+
 function HeldCard({
   item,
+  together,
   busy,
   decide,
 }: {
   item: Held;
+  /** How many entries accepting this one accepts, itself included. */
+  together: number;
   busy: boolean;
-  decide: (decision: keyof typeof DECIDED) => void;
+  decide: (decision: Decision) => void;
 }) {
   const { openPage } = useShell();
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
@@ -359,14 +441,15 @@ function HeldCard({
         <span className="muted">{time(item.since)} 起</span>
       </header>
       <p>
-        <strong>
-          {item.candidate === null
-            ? "接受后会从本机删掉这一项。"
-            : item.base === null
-              ? "接受后会在本机新增这一项。"
-              : "接受后会换成新版本。"}
-        </strong>
+        <strong>{outcome(item)}</strong>
       </p>
+      {together > 1 && (
+        <p>
+          接受其中任何一项，就是接受整个落点：一起等着的 {together}{" "}
+          项会同时生效。
+        </p>
+      )}
+      <KeptPackages items={item.kept_packages} />
       <div>
         <h3>为什么要你确认</h3>
         <ul className="sync-lines">
@@ -390,14 +473,18 @@ function HeldCard({
           </ul>
         </details>
       )}
-      <Changes
-        changes={item.changes}
-        missing="从现在的版本到新版本改了哪些字，"
-      />
-      {item.reasons.some((r) => r.reason === "layout") && (
-        <p className="muted">
-          这是布局变化。接受它，会把同一个落点里因为布局等着的改动一起接受。
-        </p>
+      {leaves(item) && item.changes ? (
+        <details>
+          <summary>看看要移除的内容</summary>
+          <Changes changes={item.changes} missing="" />
+        </details>
+      ) : (
+        !isSameText(item) && (
+          <Changes
+            changes={item.changes}
+            missing="从现在的版本到新版本改了哪些字，"
+          />
+        )
       )}
       <Can method="sync.decide" quiet>
         <div className="actions">
@@ -447,7 +534,7 @@ export function Changes({
   changes,
   missing,
 }: {
-  changes?: FileChange[];
+  changes?: FileChange[] | null;
   missing: string;
 }) {
   if (!changes) return <Unseen>{missing}</Unseen>;

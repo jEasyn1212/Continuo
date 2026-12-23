@@ -25,6 +25,8 @@ export type RegionStatus =
   | "deleted"
   /** Gone from the library and still on this machine, until written or decided. */
   | "remove"
+  /** Gone from the library too, but its folder has files that are not Continuo's to remove. */
+  | "kept"
   | "pending_review"
   | "blocked";
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
@@ -145,6 +147,7 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     "update",
     "pending_review",
     "remove",
+    "kept",
   );
   if (known < regions.length)
     return {

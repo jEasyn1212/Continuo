@@ -4,6 +4,7 @@ import {
   ServiceError,
   visible,
   type ConfirmationRequest,
+  type HeldEntry,
   type SyncStatus,
 } from "../common";
 
@@ -20,19 +21,13 @@ export interface FileChange {
   unavailable?: Unavailable;
 }
 export type Unavailable = "encrypted" | "binary" | "too_large";
-export interface Held {
-  /** `target:slot:id`, what `sync.decide` takes. */
-  item: string;
+export interface Held extends HeldEntry {
   key: { target: string; slot: Slot; id: string };
   class: "auto" | "confirm" | "ask" | "pause";
-  reasons: { reason: string; kind?: string }[];
-  base: string | null;
-  /** `null`: the entry would be removed here. */
-  candidate: string | null;
   commits: string[];
   since: number;
   effects: ConfirmationRequest["effects"];
-  changes?: FileChange[];
+  changes?: FileChange[] | null;
   /** Digest of exactly what is shown; the decision is refused when it moved. */
   version?: string;
 }
@@ -132,27 +127,6 @@ export interface SecretList {
     /** `unknown`: a change of this connection still waits for a decision. */
     status: "granted" | "pending" | "unknown";
   }[];
-}
-
-const SLOTS: Record<string, string> = {
-  always: "常驻内容",
-  on_demand: "按需内容",
-  skill: "技能",
-  mcp: "MCP",
-};
-/** `target:slot:id` or `slot:id` as people read it. */
-export function itemName(item: string): {
-  name: string;
-  slot: string;
-  target?: string;
-} {
-  const parts = item.split(":");
-  const at = SLOTS[parts[0]] && parts.length < 3 ? 0 : 1;
-  return {
-    target: at ? parts[0] : undefined,
-    slot: SLOTS[parts[at]] ?? "",
-    name: visible(parts.slice(at + 1).join(":") || item),
-  };
 }
 
 const LAYERS: Record<string, string> = {
