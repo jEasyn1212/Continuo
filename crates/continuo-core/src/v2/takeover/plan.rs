@@ -1797,8 +1797,8 @@ impl Takeover<'_> {
         let target_version = digest_json(&(&layout, &commit))?;
         let mut held_changes_vec: Vec<FileChange> = held_copy_changes.into_values().collect();
         // Include missing parent directories under `out/held/` as explicit `NodeState::Dir`
-        // changes so A3 removes them cleanly on rollback/revert (otherwise an empty held dir
-        // would fail `held::verify_dir` on retry).
+        // changes so A3 removes them cleanly on rollback/revert (otherwise empty held
+        // directories stay behind).
         let held_root = held::root(self.paths);
         let held_existing: BTreeSet<PathBuf> =
             held_changes_vec.iter().map(|c| c.path.clone()).collect();

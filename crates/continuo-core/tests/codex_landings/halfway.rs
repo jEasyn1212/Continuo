@@ -126,6 +126,23 @@ fn applying_and_rolling_back() {
     }
 }
 
+/// The approved copy the files are written from goes back with them, and the directories it leaves
+/// behind are not taken for a copy that somebody changed.
+#[test]
+fn a_copy_that_was_taken_back_is_written_again() {
+    let (lab, _) = folded();
+    install(&lab, &[(TARGET, "copy")]);
+    for dir in [".claude-desk/skills", ".config/continuo/out"] {
+        fs::create_dir_all(lab.home.join(dir)).unwrap();
+    }
+    let call = || lab.confirmed("local.apply", json!({ "target": TARGET }));
+    // The ledger comes last, after the copy.
+    let e = stopped(&lab, ".config/continuo", || refused(call()));
+    assert_eq!(e["code"], "io_error");
+    done(call());
+    assert!(text(&lab, ".claude-desk/skills/fold/SKILL.md").contains("once"));
+}
+
 #[test]
 fn a_round() {
     let lab = house();

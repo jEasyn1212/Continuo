@@ -1577,6 +1577,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
   - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。
   - 连退回也做不到（刚写的文件又被别的程序改了，或目录被挪走）：返回 `journal_pending`，`paths` 是卡住的文件，`moved` 是不在原处的目录，`next` 是处理办法，`cause: {code, message}` 是最初的原因。处理完之前，别的改动都会返回同样的错误。
+- **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`。
 - **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半进程被杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
 
 **回滚**

@@ -165,7 +165,8 @@ fn expected_skill(
 }
 
 /// Verify an existing copy. `Ok(true)` when complete and intact, `Ok(false)` when absent,
-/// `external_change` when anything there differs (extra, missing or changed files).
+/// `external_change` when anything there differs (extra, missing or changed files). Its
+/// directories with no file in them are what a write that was taken back leaves: absent.
 fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
     match read_node(dir)? {
         None => return Ok(false),
@@ -184,6 +185,9 @@ fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
         if !wanted.contains(path.as_path()) && !dirs.contains(path) {
             return Err(tampered());
         }
+    }
+    if !found.iter().any(|path| wanted.contains(path.as_path())) {
+        return Ok(false);
     }
     for (path, node) in expected {
         if read_node(path)?.as_ref() != Some(node) {
@@ -558,6 +562,14 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"tampered");
         fs::write(&file, b"hello").unwrap();
         fs::write(copy.join("extra.sh"), b"x").unwrap();
+        assert!(Code::ExternalChange.is(&verify_dir(&copy, &expected).unwrap_err()));
+        // Without its file, but not empty.
+        fs::remove_file(&file).unwrap();
+        assert!(Code::ExternalChange.is(&verify_dir(&copy, &expected).unwrap_err()));
+        fs::remove_file(copy.join("extra.sh")).unwrap();
+        assert!(!verify_dir(&copy, &expected).unwrap());
+        // A directory it does not have is somebody else's.
+        fs::create_dir(copy.join("theirs")).unwrap();
         assert!(Code::ExternalChange.is(&verify_dir(&copy, &expected).unwrap_err()));
     }
 }
