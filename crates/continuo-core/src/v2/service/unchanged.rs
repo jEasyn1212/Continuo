@@ -415,7 +415,9 @@ mod tests {
     #[test]
     fn a_short_round_still_finds_a_hand_edit() {
         let lab = Lab::new();
-        // The round applied the note to this file; it is not only what was imported.
+        // Imported is not applied: the note is written to this file first.
+        let plan = lab.ok("local.plan", json!({}));
+        lab.ok("local.apply", json!({"plan": plan["binding"]}));
         let native = lab.home.join(".claude/CLAUDE.md");
         let applied = fs::read_to_string(&native).unwrap();
         let managed = applied.find("<!-- continuo:start -->").expect(&applied);
