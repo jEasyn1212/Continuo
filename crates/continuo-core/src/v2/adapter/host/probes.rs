@@ -32,6 +32,7 @@ type Heard = BTreeMap<String, Answer>;
 #[derive(Debug, Clone)]
 pub struct Probes {
     want: Want,
+    patience: Duration,
     /// Other directories in the place of the shared ones ([`Programs`]).
     shared: Option<Vec<PathBuf>>,
     heard: Option<Arc<Mutex<Heard>>>,
@@ -41,6 +42,7 @@ impl Default for Probes {
     fn default() -> Self {
         Self {
             want: Want::Fresh,
+            patience: PATIENCE,
             shared: None,
             heard: None,
         }
@@ -57,6 +59,7 @@ impl Probes {
     pub(crate) fn next_operation(&self, want: Want) -> Self {
         Self {
             want,
+            patience: self.patience,
             shared: self.shared.clone(),
             heard: Some(Arc::default()),
         }
@@ -67,6 +70,13 @@ impl Probes {
     #[doc(hidden)]
     pub fn looking_in(mut self, shared: impl IntoIterator<Item = PathBuf>) -> Self {
         self.shared = Some(shared.into_iter().collect());
+        self
+    }
+
+    /// Test seam: another limit than [`PATIENCE`], for an agent that a test holds still.
+    #[doc(hidden)]
+    pub fn waiting(mut self, patience: Duration) -> Self {
+        self.patience = patience;
         self
     }
 
@@ -92,7 +102,7 @@ impl Probes {
         };
         Some(match source {
             Source::Said(answer) => answer,
-            Source::Ask(question) => asks::ask(question, PATIENCE, self.want),
+            Source::Ask(question) => asks::ask(question, self.patience, self.want),
         })
     }
 

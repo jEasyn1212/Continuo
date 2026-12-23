@@ -153,6 +153,14 @@ impl ServiceEnv {
         self
     }
 
+    /// Test seam: how long an agent may take to say its version. No environment variable,
+    /// setting or parameter does this.
+    #[doc(hidden)]
+    pub fn with_version_wait(mut self, patience: Duration) -> Self {
+        self.probes = self.probes.waiting(patience);
+        self
+    }
+
     /// The same machine for an interface that keeps running and reads again by itself (the App,
     /// the Web bridge). What it only shows never waits for an agent to say its version: the
     /// answer carries `asking`, the agents it still has to come from, and is asked for again.

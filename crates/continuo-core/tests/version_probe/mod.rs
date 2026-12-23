@@ -280,16 +280,15 @@ fn claude_code_is_written_in_the_versions_that_are_supported() {
 #[test]
 fn a_slow_agent_keeps_no_page_waiting() {
     const SAYS: &str = r#"#!/bin/sh
-d=${0%/*}
-echo x >> "$d/starts"
-until [ -e "$d/open" ]; do sleep 0.05; done
+echo x >> "ROOT/starts"
+until [ -e "ROOT/open" ]; do sleep 0.05; done
 cat <<'END'
-Hermes Agent v0.22.5+19732.ga428f53 (2026.9.24) Â· stable Â· local a428f5344f77
+Hermes Agent v0.22.5+19732.ga428f53 (2026.9.24) · stable · local a428f5344f77
 Install directory: /paper/hermes-agent
 Install method: git
 Python: 3.14.9
 OpenAI SDK: 2.54.0
-Update available â run 'hermes update'
+Update available — run 'hermes update'
 END
 "#;
     let lab = Lab::new();
@@ -300,7 +299,8 @@ END
     fs::write(root.join("VERSION"), "0.22.4\n").unwrap();
     fs::create_dir_all(root.join(".git")).unwrap();
     fs::write(root.join(".git/HEAD"), "a".repeat(40)).unwrap();
-    fs::write(root.join("hermes"), SAYS).unwrap();
+    let says = SAYS.replace("ROOT", root.to_str().unwrap());
+    fs::write(root.join("hermes"), says).unwrap();
     let mode = fs::Permissions::from_mode(0o700);
     fs::set_permissions(root.join("hermes"), mode).unwrap();
     fs::create_dir_all(lab.home.join(".local/bin")).unwrap();
@@ -313,7 +313,9 @@ END
             .count()
     };
 
-    let service = Service::new(lab.service.env().clone().for_page());
+    // The program answers when this test lets it, however long the pages take until then.
+    let env = lab.service.env().clone().for_page();
+    let service = Service::new(env.with_version_wait(std::time::Duration::from_secs(120)));
     let page = |method: &str| {
         let caller = Caller::web(Policy::FULL);
         service.call(&caller, method, json!({})).unwrap()
