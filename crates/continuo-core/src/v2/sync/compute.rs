@@ -132,6 +132,9 @@ struct Rendered {
     stays: Vec<String>,
     /// The skills among that, which stay as a whole.
     packages: Vec<KeptPackage>,
+    /// Where a landing's skills are behind a link it does not follow, and no other landing
+    /// writes: a link that was there may be read elsewhere now, and nobody re-points it.
+    out_of_reach: BTreeSet<PathBuf>,
 }
 
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
@@ -537,13 +540,18 @@ impl Engine<'_> {
             targets: candidate,
             ..drift
         };
-        for (_, t) in approved {
+        for (instance, t) in approved {
             let mut converged: Option<Converged> = None;
+            let left_skills = self.host.left_skills(instance)?;
             for review in drift.inspect(&t.id)? {
                 let region = (review.region.path.clone(), review.region.locator.clone());
                 let elsewhere =
                     |l: &left::Left| l.place.target.id == t.id && l.regions.contains(&region);
-                if behind.iter().any(elsewhere) {
+                if behind.iter().any(elsewhere)
+                    || left_skills
+                        .as_ref()
+                        .is_some_and(|d| region.0.starts_with(d))
+                {
                     continue;
                 }
                 let reason = match review.status {
@@ -845,6 +853,7 @@ impl Engine<'_> {
             tightened: Vec::new(),
             stays: Vec::new(),
             packages: Vec::new(),
+            out_of_reach: BTreeSet::new(),
         };
         let drift = Drift {
             host: self.host,
@@ -855,6 +864,7 @@ impl Engine<'_> {
         };
         let mut users = Users::new(&self.writer.receipts()?);
         let mut relocated: BTreeSet<String> = BTreeSet::new();
+        let mut left_skills = BTreeSet::new();
         let mut plans = Vec::new();
         let mut scopes: Vec<PathScope> = Vec::new();
         let mut fields: Vec<FieldRule> = Vec::new();
@@ -884,6 +894,19 @@ impl Engine<'_> {
             }
             let mut plan = r.plan;
             let mut skills = s.rendered.skills.clone();
+            // What it installed there stays on record; but it neither writes that directory now,
+            // nor keeps the landings that do at its version.
+            if let Some(dir) = self.host.left_skills(&s.instance)? {
+                plan.ops.retain(|p| {
+                    let left = p.op.path().starts_with(&dir);
+                    if left {
+                        out.out_of_reach.insert(p.op.path().to_path_buf());
+                    }
+                    !left
+                });
+                skills.clear();
+                left_skills.insert(s.id.as_str());
+            }
             drift.exclude_unmanaged(&mut plan, &mut skills)?;
             plan.ops.retain(|p| {
                 let hit = regions.contains(&(p.op.path().to_path_buf(), p.op.locator()));
@@ -933,6 +956,9 @@ impl Engine<'_> {
                 read_paths: Vec::new(),
                 skills,
             });
+        }
+        for p in plans.iter().flat_map(|t| &t.plan.ops) {
+            out.out_of_reach.remove(p.op.path());
         }
         if scopes.is_empty() {
             return Ok(out);
@@ -997,6 +1023,10 @@ impl Engine<'_> {
             out.stays = retired.stays();
             out.packages = retired.kept;
             out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
+            let here = served
+                .iter()
+                .filter(|s| !absent.contains_key(&s.id) && !left_skills.contains(s.id.as_str()));
+            out.native.links = self.host.links(here.map(|s| &s.instance), &out.native)?;
         }
         Ok(out)
     }
@@ -1136,10 +1166,12 @@ impl Engine<'_> {
         for c in &r.native.changes {
             links.insert(c.path.clone(), c.after.clone());
         }
-        for node in links.values() {
+        for (path, node) in &links {
             if let Some(NodeState::Symlink { target }) = node {
                 if let Some(rel) = under(target, self.worktree) {
-                    if touches(&changed, &rel) && !worktree_sources.contains(target) {
+                    let served =
+                        worktree_sources.contains(target) && !r.out_of_reach.contains(path);
+                    if touches(&changed, &rel) && !served {
                         return Ok(false);
                     }
                 }
@@ -2004,6 +2036,7 @@ impl Engine<'_> {
                 summary.push(format!("{verb} {}", path.display()));
             }
         }
+        summary.extend(rendered.native.linked(self.host.user_home()));
         summary.extend(rendered.tightened.iter().cloned());
         summary.extend(rendered.stays.iter().cloned());
         let _ = sha256_hex;
@@ -2116,6 +2149,7 @@ impl Engine<'_> {
             &Changeset {
                 changes,
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
         Ok(())

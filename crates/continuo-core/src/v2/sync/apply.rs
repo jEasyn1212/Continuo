@@ -60,6 +60,7 @@ impl Engine<'_> {
         let changeset = Changeset {
             changes,
             reverts: None,
+            links: p.native.links.clone(),
         };
         let moves_worktree = p.to.is_some() && p.to != p.from;
         let mut report = Report {

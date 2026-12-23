@@ -105,6 +105,8 @@ impl Museum {
                     .into(),
                 ),
                 read_only: false,
+                skills_home: None,
+                skills_with: Vec::new(),
             },
             persona: persona.map(String::from),
         });

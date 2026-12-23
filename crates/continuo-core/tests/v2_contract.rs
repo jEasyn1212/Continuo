@@ -1045,6 +1045,7 @@ fn changeset_materializes_plans_and_detects_noops() {
             })
             .collect(),
         reverts: None,
+        links: Vec::new(),
     };
     assert!(applied.is_noop());
     // Paths outside the write scope never reach the writer, even inside the read view.
@@ -1177,6 +1178,7 @@ fn link_targets_compare_by_raw_bytes_and_never_panic() {
             fragments: vec![],
         }],
         reverts: None,
+        links: Vec::new(),
     };
     assert!(bad.digest().is_err());
     // The materializer refuses such paths and targets up front.
@@ -1261,6 +1263,7 @@ fn host_derives_effects_from_the_final_diff() {
             },
         ],
         reverts: None,
+        links: Vec::new(),
     };
     let dir = |path: &str, before, after| FileChange {
         path: path.into(),
@@ -1316,6 +1319,7 @@ fn host_derives_effects_from_the_final_diff() {
                 .cloned()
                 .collect(),
             reverts: None,
+            links: Vec::new(),
         };
         transforms::derive_effects(&only, &Ownership::new()).assurance()
     };

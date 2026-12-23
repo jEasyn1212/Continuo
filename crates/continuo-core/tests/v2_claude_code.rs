@@ -81,6 +81,8 @@ fn instance(home: &Path, version: Option<&str>) -> Instance {
         native_profile: None,
         version: version.map(str::to_string),
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     }
 }
 

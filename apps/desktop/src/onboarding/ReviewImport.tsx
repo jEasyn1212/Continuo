@@ -18,8 +18,8 @@ import {
   useName,
 } from "./labels";
 import {
+  answered,
   choicesOf,
-  included,
   sourceKey,
   sourcesOf,
   unbound,
@@ -194,7 +194,7 @@ export function ReviewImport({
         s.root === conflict.home &&
         s.native_profile === conflict.native_profile,
     );
-    const instance = included(instances, progress)[at];
+    const instance = answered(instances, progress, preview!)[at];
     if (instance)
       update((old) => ({
         personas: {

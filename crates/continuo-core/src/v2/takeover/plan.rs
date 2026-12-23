@@ -1560,6 +1560,7 @@ impl Takeover<'_> {
         let mut native_changeset = Changeset {
             changes,
             reverts: None,
+            links: Vec::new(),
         };
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
@@ -1568,6 +1569,8 @@ impl Takeover<'_> {
         confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        let instances = logical_landings.values().map(|l| &l.instance);
+        native_changeset.links = self.host.links(instances, &native_changeset)?;
         // The batch hands every agent's native configuration to Continuo at once (review B M3):
         // whatever it renders, macOS verifies the device owner before it is confirmed.
         effects.push(
@@ -1877,6 +1880,7 @@ impl Takeover<'_> {
                 r.targets.join("、")
             )));
         }
+        summary.extend(native_changeset.linked(self.host.user_home()));
         summary.extend(tightened);
 
         let preview = TakeoverPreview {

@@ -74,6 +74,14 @@ impl takeover::Hooks for ServiceHooks<'_> {
                 reason: u.error.message,
             },
         }));
+        // Nor one whose skills directory cannot be written.
+        out.extend(landed.unplaced.into_iter().map(|u| TakeoverLanding {
+            readiness: LandingReadiness::Blocked {
+                reason: targets::unplaced(&u.error).unwrap_or(u.error.message),
+            },
+            instance: u.instance,
+            target: u.target,
+        }));
         Ok(out)
     }
 

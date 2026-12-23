@@ -70,12 +70,16 @@ impl Hooks for ServiceHooks<'_> {
             Some(selection) => {
                 let landed =
                     targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+                let unplaced = landed.unplaced.into_iter().map(|u| {
+                    let why = targets::unplaced(&u.error).unwrap_or(u.error.message);
+                    (u.target.id, why)
+                });
+                let unopened = landed.unopened.into_iter();
                 self.unopened.borrow_mut().insert(
                     commit.to_owned(),
-                    landed
-                        .unopened
-                        .into_iter()
+                    unopened
                         .map(|u| (u.target.id, u.error.message))
+                        .chain(unplaced)
                         .collect(),
                 );
                 self.absent

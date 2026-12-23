@@ -15,7 +15,7 @@ use super::{
     repo_ops::{downcast, text},
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
-    targets, Ctx, Prepared, Tx,
+    targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -73,6 +73,8 @@ struct NativePlan {
     /// Rendered from the effective landing while C4 holds the worktree back: the ledger
     /// already records it, and the checkout must stay where the round left it.
     held_back: bool,
+    /// What the person is told about links it writes behind.
+    linked: Vec<String>,
     /// Files whose permissions this apply tightens because they hold encrypted content.
     tightened: Vec<String>,
     /// What stays in the agent's files although the target no longer has it.
@@ -120,7 +122,7 @@ pub(super) fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
 /// against this machine's choices (see `targets`).
 fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
     if let Some(live) = targets::Live::load(ctx.env)? {
-        return held_back_target(live, params);
+        return held_back_target(ctx.env, live, params);
     }
     let approved = targets::Approved::load(ctx.env)?;
     let view = approved.opened(ctx.env)?;
@@ -160,7 +162,7 @@ struct Source {
 /// While C4 holds the active worktree back, a target is what this machine has live: its
 /// effective landing. The plan then only restores what is approved; a landing the ledger does
 /// not hold yet (new, or changed by a layout edit) waits for the decisions like the worktree.
-fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
+fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Result<Source> {
     let landings = &live.back.ledger.landings;
     let id = match text(params, "target") {
         Some(id) => id.to_owned(),
@@ -179,6 +181,7 @@ fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
     let Some(landing) = landings.get(&id) else {
         return Err(live.back.refusal());
     };
+    targets::still_there(env, &id, &landing.instance)?;
     let shown = live
         .pairs
         .iter()
@@ -629,6 +632,7 @@ fn materialize(
     forgotten.record(&mut changes, &owned)?;
     check_nodes(ctx, &changes)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
+    changes.links = host.links([&resolved.instance], &changes)?;
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
     // writes nothing and asks nothing (review B M4).
     let mut effects = transforms::moving_effects(&plan.effects, &changes, &owned);
@@ -780,6 +784,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let mut effects = effects.dedup();
     confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
+    let linked = changes.linked(env.home());
+    manual_steps.extend(linked.iter().cloned());
     manual_steps.extend(tightened.iter().cloned());
     manual_steps.extend(duplicate_steps(&target, &changes));
     manual_steps.extend(retired_steps(&retired));
@@ -817,6 +823,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     };
     Ok(NativePlan {
         recorded: left::after(&owned, &changes),
+        linked,
         tightened,
         stays: retired.stays(),
         preview,
@@ -902,7 +909,15 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             }),
         });
     }
-    let planned = native_plan(ctx, params)?;
+    let planned = native_plan(ctx, params).map_err(|e| {
+        // A skills directory that became another one since the person confirmed.
+        match targets::unplaced(&e).filter(|_| ctx.lock.is_some()) {
+            Some(_) => Code::PlanChanged
+                .err("a skills directory changed since this was confirmed; nothing was written")
+                .details(e.details.unwrap_or_default()),
+            None => e,
+        }
+    })?;
     check_shown(params, &planned.preview)?;
     let target = &planned.resolved.target.id;
     let mut summary = summary_lines(
@@ -910,6 +925,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         &planned.preview.files,
     );
     let mut details = Vec::new();
+    summary.extend(planned.linked);
     summary.extend(planned.tightened);
     summary.extend(planned.stays);
     let live = effective_ops::ledger(ctx.env)?;
@@ -1286,6 +1302,10 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)>
     let guard = ctx.env.guard();
     let read = |path: &Path| verify::read_node(guard, path);
     swap::sweep(&mut settled.changes.changes, read)?;
+    let instances = after.landings.values().map(|l| &l.instance);
+    settled.changes.links = (ctx.env.adapters())
+        .links(instances, &settled.changes)
+        .map_err(|e| targets::led_away(ctx.env, e))?;
     let changes = &settled.changes;
     check_nodes(ctx, changes)?;
     if changes.is_noop() && !changes.ownership_changed(&owned) {
@@ -1353,6 +1373,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
         )
     }));
     let mut summary = summary_lines("把 agent 的文件恢复成那次写入之前的样子", &files);
+    summary.extend(changes.linked(ctx.env.home()));
     summary.extend(settled.stays);
     Ok(Prepared {
         binding: ConfirmationBinding::new(

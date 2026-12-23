@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::HostView, manifest::Siblings},
+        adapter::{self, host::HostView},
         contract::{
             api::{ImportCommit, Scan},
             digest_json,
@@ -124,10 +124,22 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
     let instances = detected(ctx.env, roots)?;
     let host = ctx.env.adapters();
     let silent: Vec<bool> = instances.iter().map(|i| host.silent(i)).collect();
+    let refused: Vec<Option<Value>> = (instances.iter())
+        .map(|i| match host.own_skills(i, ctx.env.guard()) {
+            Err(e) if Code::OutOfScope.is(&e) => Ok(e.details),
+            other => other.map(|()| None),
+        })
+        .collect::<Result<_>>()?;
     let mut out = serde_json::to_value(Scan { instances })?;
     // Not the same as a version nobody can tell: looking again is all it takes.
     for (n, _) in silent.iter().enumerate().filter(|(_, silent)| **silent) {
         out["instances"][n]["no_answer"] = json!(true);
+    }
+    // An import leaves these out, so whoever ticks them can be told before.
+    for (n, why) in refused.into_iter().enumerate() {
+        if let Some(why) = why {
+            out["instances"][n]["refused"] = why;
+        }
     }
     for i in out["instances"].as_array_mut().into_iter().flatten() {
         if let Some(why) = i["home"].as_str().and_then(old_copy) {
@@ -145,34 +157,6 @@ pub(super) fn detected(env: &ServiceEnv, roots: Vec<PathBuf>) -> Result<Vec<Inst
         instances.extend(detected_by(env, id, roots.clone())?);
     }
     Ok(instances)
-}
-
-/// The default configuration root of an adapter and the others its manifest describes: real
-/// directories right below HOME, told by their name and by what lies in them. Nothing is opened.
-fn default_roots(env: &ServiceEnv, id: &str) -> Result<Vec<PathBuf>> {
-    let manifest = adapter::builtin_manifest(id)?;
-    let mut others = Vec::new();
-    if let Some(Siblings { prefix, marks }) = manifest.siblings {
-        for entry in std::fs::read_dir(env.home())? {
-            let entry = entry?;
-            let named = entry.file_name().to_str().is_some_and(|name| {
-                name.strip_prefix(&*prefix)
-                    .is_some_and(|rest| !rest.is_empty())
-            });
-            let root = entry.path();
-            if named
-                && entry.file_type()?.is_dir()
-                && marks
-                    .iter()
-                    .any(|m| root.join(m).symlink_metadata().is_ok())
-            {
-                others.push(root);
-            }
-        }
-    }
-    others.sort();
-    others.insert(0, env.home().join(manifest.home));
-    Ok(others)
 }
 
 /// Why the directory with this name is more likely a copy somebody put away than one in use.
@@ -203,7 +187,7 @@ pub(super) fn detected_by(
     roots: Vec<PathBuf>,
 ) -> Result<Vec<Instance>> {
     let roots = if roots.is_empty() {
-        default_roots(env, id)?
+        env.adapters().roots(id)?
     } else {
         roots
     };
@@ -241,6 +225,7 @@ impl Source {
         checked(ctx.env, &root)?;
         let adapter = adapter::builtin(text(params, "agent").unwrap_or_default())?;
         let instance = instance_at(ctx.env, adapter.as_ref(), &root)?;
+        ctx.env.adapters().own_skills(&instance, ctx.env.guard())?;
         let scope = adapter.scope(&instance)?;
         let view = view(ctx.env, &scope.read, &scope.fields)?;
         let staging = trusted_staging(ctx.env, &active.state);
@@ -315,7 +300,7 @@ impl Source {
 }
 
 /// `~/…` for paths under home, so a message never needs the absolute local path.
-fn portable(home: &Path, path: &Path) -> String {
+pub(super) fn portable(home: &Path, path: &Path) -> String {
     match path.strip_prefix(home) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
@@ -537,6 +522,7 @@ pub(super) fn approve_roots(
         &Changeset {
             changes: vec![next.change(paths, &loaded.node)?],
             reverts: None,
+            links: Vec::new(),
         },
     )?;
     Ok(())

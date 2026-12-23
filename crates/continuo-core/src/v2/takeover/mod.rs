@@ -472,6 +472,7 @@ impl Takeover<'_> {
         let unified = Changeset {
             changes: unified_changes,
             reverts: None,
+            links: computed.native_changeset.links.clone(),
         };
 
         let switch_id = uuid::Uuid::new_v4().to_string();

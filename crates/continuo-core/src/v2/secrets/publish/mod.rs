@@ -275,6 +275,7 @@ impl<'a> Vault<'a> {
                     &Changeset {
                         changes: vec![change],
                         reverts: None,
+                        links: Vec::new(),
                     },
                 )?;
             }

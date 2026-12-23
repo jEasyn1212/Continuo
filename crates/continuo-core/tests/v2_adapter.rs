@@ -43,6 +43,8 @@ fn instance(home: &Path) -> Instance {
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     }
 }
 

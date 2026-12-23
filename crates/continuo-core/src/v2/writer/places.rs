@@ -9,7 +9,7 @@
 //! Directories the transaction itself creates or removes have no lasting number: the one above
 //! them counts.
 use super::{is_dir, nodes, Result};
-use crate::v2::contract::Changeset;
+use crate::v2::contract::{Changeset, DirLink};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,6 +46,10 @@ impl Places {
             .map(|c| c.path.as_path())
             .collect();
         let mut dirs = BTreeMap::new();
+        for DirLink { dir, dev, ino, .. } in &changes.links {
+            let (dev, ino) = (*dev, *ino);
+            dirs.insert(dir.clone(), DirId { dev, ino });
+        }
         for change in changes.effective() {
             for dir in change.path.ancestors().skip(1) {
                 if passing.contains(dir) {

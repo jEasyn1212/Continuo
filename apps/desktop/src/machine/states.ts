@@ -1,4 +1,4 @@
-import type { Landing, RegionStatus } from "../common";
+import { oneLine, type Landing, type RegionStatus } from "../common";
 import type { MachineStatus, Region } from "./types";
 
 export interface State {
@@ -153,8 +153,17 @@ export function stateOf(
   if (!status) return otherwise;
   if (status.takeover?.paused_targets?.includes(id)) return PAUSED;
   const unavailable = status.unavailable.find((u) => u.target === id);
-  if (unavailable)
-    return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
+  if (unavailable) {
+    const { code, details } = unavailable.error;
+    // Without a place the reason is a code, not a sentence.
+    if (details?.path && details.reason)
+      return {
+        ...UNREADABLE,
+        text: "停着，没有写",
+        about: oneLine(`${details.path}：${details.reason}`),
+      };
+    return code === "not_found" ? ABSENT : UNREADABLE;
+  }
   const regions = regionsOf(status, id);
   // What waits for a landing that was never written is the whole landing.
   if (!regions.length && !status.held_back?.items.length) return NEVER;

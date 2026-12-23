@@ -39,10 +39,20 @@ export const sourceKey = (i: Instance) =>
   `${i.agent}#${i.home}#${i.native_profile ?? ""}`;
 /** An old copy is only read when the person says so, everything else unless they say no. */
 const reads = (i: Instance, { excluded, added }: Progress) =>
-  i.aside ? added.includes(sourceKey(i)) : !excluded.includes(sourceKey(i));
+  !i.refused &&
+  (i.aside ? added.includes(sourceKey(i)) : !excluded.includes(sourceKey(i)));
 /** The configurations to read, in the order the service answers about them. */
 export const included = (instances: Instance[], progress: Progress) =>
   instances.filter((i) => reads(i, progress));
+/** Those of them the service answers about in `sources`: without what it refused. */
+export const answered = (
+  instances: Instance[],
+  progress: Progress,
+  found: BatchPreview,
+) =>
+  included(instances, progress).filter(
+    (_, at) => !found.refused?.some((r) => r.source === at),
+  );
 export const sourcesOf = (instances: Instance[], progress: Progress) =>
   included(instances, progress).map((i) => ({
     agent: i.agent,
@@ -137,20 +147,23 @@ export const viewName = ({ agent, native_profile, root }: SourceView) =>
 export function FoundAgents({
   progress,
   update,
-  views,
+  found,
   onReload,
   more,
 }: {
   progress: Progress;
   update: Update;
   /** What the service takes each included configuration for; without it, no such choice. */
-  views?: SourceView[];
+  found?: BatchPreview;
   onReload?: () => void;
   /** A later batch: say which are new, and leave the others as the layout has them. */
   more?: boolean;
 }) {
   const { instances, loading, scanError, reload } = useAgents();
-  const read = included(instances, progress);
+  const read = found ? answered(instances, progress, found) : [];
+  const refusedNow = new Map(
+    found?.refused?.map((r) => [included(instances, progress)[r.source], r]),
+  );
   return (
     <section className="ob-block" aria-label="这台电脑上的 agent">
       <div className="ob-head">
@@ -171,13 +184,15 @@ export function FoundAgents({
             const key = sourceKey(instance);
             const on = reads(instance, progress);
             const list = instance.aside ? "added" : "excluded";
-            const view = views?.[read.indexOf(instance)];
+            const view = found?.sources[read.indexOf(instance)];
+            const refused = instance.refused ?? refusedNow.get(instance);
             return (
               <li key={key}>
                 <label className="ob-check">
                   <input
                     type="checkbox"
                     checked={on}
+                    disabled={!!instance.refused}
                     onChange={() =>
                       update({
                         [list]: progress[list].includes(key)
@@ -215,8 +230,22 @@ export function FoundAgents({
                             : "认不出版本，只能导入，不能写入"}
                       </span>
                     )}
+                    {refused && (
+                      <span className="tag warn">这份导入不了，其他的照常</span>
+                    )}
                   </span>
                 </label>
+                {refused ? (
+                  <small className="ob-more muted">
+                    <PathText path={refused.path} />：{refused.reason}
+                  </small>
+                ) : (
+                  <SharedSkills
+                    instance={instance}
+                    ticked={instances.filter((i) => reads(i, progress))}
+                    more={more}
+                  />
+                )}
                 {view && !(more && view.bound) && (
                   <Persona
                     name={instance.native_profile ?? instance.home}
@@ -238,6 +267,36 @@ export function FoundAgents({
         </p>
       )}
     </section>
+  );
+}
+
+/** Two configurations with one skills directory: whoever gives one of them a skill gives it to
+ * both, which the confirmation then asks about. Said here, before anything is ticked. */
+function SharedSkills({
+  instance,
+  ticked,
+  more,
+}: {
+  instance: Instance;
+  ticked: Instance[];
+  more?: boolean;
+}) {
+  if (!instance.skills_with?.length) return null;
+  const home = instance.skills_home;
+  const alone =
+    !more &&
+    home &&
+    ticked.includes(instance) &&
+    !ticked.some((i) => i.agent === instance.agent && i.home === home);
+  return (
+    <small className="ob-more muted">
+      和{" "}
+      {instance.skills_with.map((path) => (
+        <PathText key={path} path={path} />
+      ))}{" "}
+      共用技能目录：给其中一份的技能，另一份也会读到。
+      {alone && "只勾这一份时先不写进 agent，要把那一份也勾上。"}
+    </small>
   );
 }
 
@@ -341,7 +400,7 @@ export function PickItems({
       <FoundAgents
         progress={progress}
         update={update}
-        views={found.loading ? undefined : found.data?.sources}
+        found={found.loading ? undefined : found.data}
         onReload={found.reload}
         more={more}
       />

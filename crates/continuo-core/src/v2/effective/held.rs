@@ -452,6 +452,7 @@ fn sweep(
             &crate::v2::contract::Changeset {
                 changes,
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
     }
@@ -494,6 +495,7 @@ mod tests {
                 &Changeset {
                     changes,
                     reverts: None,
+                    links: Vec::new(),
                 },
             )
             .unwrap();
