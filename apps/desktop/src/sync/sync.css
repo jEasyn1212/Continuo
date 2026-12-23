@@ -107,7 +107,11 @@ details > .muted {
   border-radius: 6px;
   background: var(--surface);
 }
+.sync-sides + .sync-line {
+  margin-top: 12px;
+}
 .sync-compared {
+  max-height: 480px;
   padding: 8px 0;
 }
 .sync-compared > * {
