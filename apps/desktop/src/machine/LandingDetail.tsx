@@ -1,6 +1,7 @@
 import {
   AgentLogo,
   AgentStops,
+  byPlace,
   call,
   Degradations,
   Effects,
@@ -46,6 +47,7 @@ export function LandingDetail({
   landing,
   state,
   status,
+  barred = false,
   round,
   reread,
   takeOver,
@@ -53,6 +55,8 @@ export function LandingDetail({
   landing: Landing;
   state: State;
   status: MachineStatus | undefined;
+  /** One place keeps it from being written. */
+  barred?: boolean;
   /** Counts the page's reloads: previews are asked for again with each. */
   round: number;
   reread: () => void;
@@ -81,7 +85,6 @@ export function LandingDetail({
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const paused = status?.takeover?.paused_targets?.includes(id);
-  const barred = sync?.last_error?.landings.some((l) => l.target === id);
   // Nothing else can be previewed or written before that is finished.
   const stuck = !!status?.takeover?.revert_incomplete;
   const back = !stuck && givenBack(status, id);
@@ -116,8 +119,8 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && !writable && !stopped && !barred && (
-          <Waits items={held} round={round} />
+        {held.length > 0 && !writable && !stopped && (
+          <Waits items={held} barred={barred} round={round} />
         )}
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
@@ -197,14 +200,26 @@ export function LandingDetail({
 }
 
 /** What waits on the sync page. A landing that only got another folder says so. */
-function Waits({ items, round }: { items: string[]; round: number }) {
+function Waits({
+  items: all,
+  barred,
+  round,
+}: {
+  items: string[];
+  barred: boolean;
+  round: number;
+}) {
   const { can } = useConnection();
   const { openPage } = useShell();
   const { data } = useLoad(
-    can("sync.held") === "ready" ? `${items.join()}#${round}` : null,
+    can("sync.held") === "ready" ? `${all.join()}#${round}` : null,
     () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
   );
   const itemName = useItemName();
+  // What stands still because of a place is nobody's to decide; the state says where.
+  const parked = byPlace(data?.held).parked.map((h) => h.item);
+  const items = all.filter((item) => !parked.includes(item));
+  if (!items.length || (barred && !data)) return null;
   const moves = data?.held.filter((h) => items.includes(h.item) && isMove(h));
   return (
     <div className="notice">

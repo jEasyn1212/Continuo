@@ -1,6 +1,14 @@
 // One agent's folder cannot be read, in the App against the real service: only that landing stands
 // still, both pages say where and what helps, and the next sync goes on by itself.
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { chmodSync } from "node:fs";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
@@ -41,6 +49,21 @@ test.runIf(ownerDouble())(
     expect(page()).toContain("~/.hermes/profiles/mambo 没有权限读这个目录");
     expect(page()).not.toContain("没有成功");
     expect(lab.read(".claude/CLAUDE.md")).toContain("动手之前");
+
+    // The place is named once, however many of its parts could not be read.
+    const said = screen.getByText("1 个落点这次没有更新，别的都正常");
+    expect(within(said.parentElement!).getAllByRole("listitem")).toHaveLength(
+      1,
+    );
+    const tab = await screen.findByRole("tab", { name: "等你处理" }, LONG);
+    expect(page()).not.toMatch(/等你确认|去确认/);
+    await act(async () => fireEvent.click(tab));
+    const cards = await screen.findAllByRole("article", {}, LONG);
+    for (const card of cards) {
+      expect(card.textContent).toContain("先停着，现在不用你决定");
+      expect(card.textContent).toContain("~/.hermes/profiles/mambo 没有权限");
+      expect(within(card).queryAllByRole("button")).toHaveLength(0);
+    }
 
     await click("本机应用");
     await screen.findByText(/停着，没有写/, {}, LONG);

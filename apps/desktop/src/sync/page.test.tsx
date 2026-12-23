@@ -1571,16 +1571,28 @@ test("One landing that stands still is named with what helps, and the sync did n
     pushed: true,
     apply: {
       applied: [HELD.key],
+      held: [{ item: HELD.item }, { item: "codex:skill:git-flow" }],
       unreachable: [AWAY, { ...AWAY, path: "~/.claude" }],
     },
   };
   await open();
-  expect(panel()).toContain("1 个落点这次没有更新，别的都正常");
+  // The one that shares the place counts too.
+  expect(panel()).toContain("2 个落点这次没有更新，别的都正常");
+  expect(panel()).toContain("用的是同一个位置，一起停着");
   expect(panel()).toContain(`~/.claude/skills ${AWAY.reason}。`);
   expect(panel()).not.toMatch(/没有成功|没有写进这台电脑/);
+  // Nobody is asked about what goes on by itself, so no number says so.
+  const nobody = () => {
+    screen.getByRole("tab", { name: "等你处理" });
+    expect(panel()).not.toMatch(/等你确认|去确认/);
+  };
+  nobody();
   await click("立即同步");
-  expect(panel()).toContain("有 1 个落点没有更新，原因写在上面");
-  await tab(/^等你处理/);
+  expect(panel()).toContain("个落点没有更新，原因写在上面");
+  nobody();
+  await tab(/^等你处理$/);
+  expect(panel()).toContain("2 项，不用你确认");
+  expect(panel()).not.toContain("等你确认");
   const [own, shared] = screen.getAllByRole("article");
   for (const card of [own, shared]) {
     expect(card.textContent).toContain("先停着，现在不用你决定");
@@ -1589,6 +1601,29 @@ test("One landing that stands still is named with what helps, and the sync did n
   }
   expect(own.textContent).not.toContain("一起停着");
   expect(shared.textContent).toMatch(/和 .+ 用同一个位置，一起停着/);
+});
+
+test("What waits for a decision is counted without what stands still", async () => {
+  const other = { ...HELD, item: "codex:skill:git-flow" };
+  answers["sync.status"] = status({
+    held: [HELD.item, other.item],
+    last_error: {
+      at: 1_797_000_000,
+      code: "blocked",
+      message: "raw",
+      landings: [AWAY],
+    },
+  });
+  answers["sync.held"] = lists({
+    held: [{ ...HELD, class: "pause", unreachable: AWAY }, other],
+  });
+  await open();
+  expect(panel()).toContain("1 项改动等你确认");
+  await tab(/^等你处理 \(1\)$/);
+  const card = (name: string) =>
+    within(screen.getByRole("region", { name })).getAllByRole("article");
+  expect(card("等你确认")).toHaveLength(1);
+  expect(card("先停着")).toHaveLength(1);
 });
 
 test("A round that wrote nothing at all says why, once", async () => {

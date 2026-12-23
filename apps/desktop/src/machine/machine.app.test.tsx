@@ -1784,3 +1784,32 @@ test("A landing that stands still says where and what helps, and asks for no dec
   expect(text()).not.toMatch(/等你决定|去同步页/);
   expect(calls("local.plan")).toHaveLength(0);
 });
+
+test("A landing that shares the place of another one stands still with it", async () => {
+  const place = {
+    target: "elsewhere",
+    agent: "codex",
+    path: "~/.agents/skills",
+    reason: "没有权限读这个目录；改好权限就能继续",
+  };
+  const item = "claude-code:skill:fold";
+  sync = {
+    held: [item, "claude-code:note:rules"],
+    last_error: { at: 1, code: "blocked", message: "raw", landings: [place] },
+  };
+  const entry = { base: "a", candidate: "b", reasons: [] };
+  answers["sync.held"] = () =>
+    ok({
+      held: [
+        { ...entry, item, unreachable: place },
+        { ...entry, item: "claude-code:note:rules" },
+      ],
+    });
+  await open();
+  await screen.findByText(
+    /^上次同步没有更新这里。~\/\.agents\/skills：没有权限/,
+  );
+  // Only the other one is somebody's to decide.
+  await screen.findByText("1 处改动在等你决定");
+  expect(text()).toContain("停着，没有写");
+});

@@ -88,19 +88,53 @@ export interface Unreached {
 export const landingsOf = (items: { target: string }[] = []) =>
   new Set(items.map((i) => i.target)).size;
 
-/** Only these stand still. Nothing has to be clicked once the place is right again. */
-export function UnreachedLandings({ items }: { items?: Unreached[] }) {
+/** Entries somebody can decide now, and those that stand still because of a place. */
+export function byPlace<T extends { unreachable?: Unreached }>(
+  entries: T[] = [],
+) {
+  return {
+    decide: entries.filter((e) => !e.unreachable),
+    parked: entries.filter((e) => e.unreachable),
+  };
+}
+/** Landings that stand still only because they share the place of another one. */
+export const sharersOf = (entries: HeldEntry[] = []): Unreached[] =>
+  entries.flatMap(({ item, unreachable }) => {
+    const target = item.split(":")[0];
+    return unreachable && unreachable.target !== target
+      ? [{ ...unreachable, target }]
+      : [];
+  });
+
+/**
+ * Only these stand still. Nothing has to be clicked once the place is right again. `held`: what
+ * waits, for the landings that share such a place.
+ */
+export function UnreachedLandings({
+  items,
+  held,
+}: {
+  items?: Unreached[];
+  held?: HeldEntry[];
+}) {
   const title = useTitle();
   if (!items?.length) return null;
+  const sharers = new Set(sharersOf(held).map((s) => s.target));
+  for (const { target } of items) sharers.delete(target);
   return (
     <div className="notice warn">
-      <strong>{landingsOf(items)} 个落点这次没有更新，别的都正常</strong>
+      <strong>
+        {landingsOf(items) + sharers.size} 个落点这次没有更新，别的都正常
+      </strong>
       <ul className="bullets">
         {items.map(({ target, path, reason }) => (
           <li key={`${target} ${path}`}>
             {title(target)}：
             <PathText path={path} /> {visible(reason)}。
           </li>
+        ))}
+        {[...sharers].map((target) => (
+          <li key={target}>{title(target)}：用的是同一个位置，一起停着。</li>
         ))}
       </ul>
       <p>处理好以后不用点什么，下一次同步会接着写。</p>

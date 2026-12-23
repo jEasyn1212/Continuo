@@ -1,4 +1,5 @@
 import {
+  byPlace,
   call,
   patient,
   ServiceError,
@@ -108,7 +109,7 @@ export interface RunReport {
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
-    held?: unknown[];
+    held?: { item?: string }[];
     /** Agents that were not written although there is something new for them. */
     stopped?: (Stopped & { target: string })[];
     /** Landings left out because of one place; also `last_error.landings` of `sync.status`. */
@@ -285,6 +286,25 @@ export const ruleText = (rule: string) =>
 export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
+}
+
+/**
+ * How many entries wait for a decision, and how many stand still because of a place. Until the
+ * list is read, the latter are those of the landings the status names.
+ */
+export function waitingCounts(
+  status: Status,
+  held?: HeldList,
+): { decide: number; parked: number } {
+  if (held) {
+    const { decide, parked } = byPlace(held.held);
+    return { decide: decide.length, parked: parked.length };
+  }
+  const places = status.last_error?.landings ?? [];
+  const parked = status.held.filter((item) =>
+    places.some((l) => item.startsWith(`${l.target}:`)),
+  ).length;
+  return { decide: status.held.length - parked, parked };
 }
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

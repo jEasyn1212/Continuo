@@ -9,11 +9,13 @@ import {
   call,
   Empty,
   ErrorNotice,
+  type HeldEntry,
   LandingLabel,
   Page,
   Panel,
   patient,
   Reload,
+  sharersOf,
   useAgents,
   useConnection,
   useLoad,
@@ -53,6 +55,13 @@ export function MachinePage() {
     refresh();
     again();
   };
+  // Another landing may share the place that keeps one from being written: only the list says so.
+  const places = sync?.last_error?.landings;
+  const held = useLoad(
+    places?.length && can("sync.held") === "ready" ? `held#${round}` : null,
+    () => patient(() => call<{ held: HeldEntry[] }>("sync.held")),
+  );
+  const unreached = places && [...places, ...sharersOf(held.data?.held)];
   // A sync in the background moved the library: every preview here is out of date.
   const head = useRef(sync?.head);
   useEffect(() => {
@@ -67,7 +76,7 @@ export function MachinePage() {
         status.data,
         status.loading ? READING : UNREAD,
         sync?.held,
-        sync?.last_error?.landings,
+        unreached,
       ),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);
@@ -150,6 +159,9 @@ export function MachinePage() {
                     landing={shown.landing}
                     state={shown.state}
                     status={status.data}
+                    barred={unreached?.some(
+                      (l) => l.target === shown.landing.id,
+                    )}
                     round={round}
                     reread={reread}
                     takeOver={() => setWanted((n) => n + 1)}

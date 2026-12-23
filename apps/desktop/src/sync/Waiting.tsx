@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  byPlace,
   DiffView,
   Empty,
   ErrorNotice,
@@ -29,6 +30,7 @@ import {
   reasonText,
   time,
   UNAVAILABLE,
+  waitingCounts,
   type Conflict,
   type FileChange,
   type Held,
@@ -63,7 +65,14 @@ export function Waiting({
       {error ? (
         <ErrorNotice error={error} />
       ) : (
-        <HeldPanel held={held} count={status.held.length} reread={reread} />
+        <>
+          <HeldPanel
+            held={held}
+            count={waitingCounts(status, held).decide}
+            reread={reread}
+          />
+          <ParkedPanel held={held} />
+        </>
       )}
       {nothing && !error && !status.held.length && !loading && (
         <Empty title="没有要你处理的改动">
@@ -490,7 +499,8 @@ function HeldPanel({
         </Can>
       </Panel>
     ) : null;
-  if (!list.held.length) return <Outcome of={change} />;
+  const { decide: entries } = byPlace(list.held);
+  if (!entries.length) return <Outcome of={change} />;
 
   const decide = (item: Held, decision: Decision) =>
     change.change(
@@ -529,19 +539,19 @@ function HeldPanel({
   return (
     <Panel
       title="等你确认"
-      aside={<span className="muted">{list.held.length} 项</span>}
+      aside={<span className="muted">{entries.length} 项</span>}
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
       <AgentStops items={list.stopped} />
       <Can method="sync.decide" />
       <Outcome of={change} />
-      {list.held.map((item) => (
+      {entries.map((item) => (
         <HeldCard
           key={item.item}
           item={item}
           others={
             item.with ??
-            list.held
+            entries
               .filter(
                 (h) =>
                   h !== item &&
@@ -554,6 +564,21 @@ function HeldPanel({
           busy={change.busy}
           decide={(decision) => void decide(item, decision)}
         />
+      ))}
+    </Panel>
+  );
+}
+/** Nothing to decide: they go on by themselves once the place is right again. */
+function ParkedPanel({ held: list }: { held?: HeldList }) {
+  const { parked } = byPlace(list?.held);
+  if (!parked.length) return null;
+  return (
+    <Panel
+      title="先停着"
+      aside={<span className="muted">{parked.length} 项，不用你确认</span>}
+    >
+      {parked.map((item) => (
+        <HeldCard key={item.item} item={item} others={[]} busy />
       ))}
     </Panel>
   );
@@ -638,7 +663,8 @@ function HeldCard({
   /** The other items that accepting this one accepts. */
   others: string[];
   busy: boolean;
-  decide: (decision: Decision) => void;
+  /** Not for an entry that stands still. */
+  decide?: (decision: Decision) => void;
 }) {
   const { openPage } = useShell();
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
@@ -748,14 +774,14 @@ function HeldCard({
               type="button"
               className="danger"
               disabled={busy}
-              onClick={() => decide("revoke")}
+              onClick={() => decide?.("revoke")}
             >
               不要这个候选
             </button>
             <button
               type="button"
               disabled={busy}
-              onClick={() => decide("defer")}
+              onClick={() => decide?.("defer")}
             >
               暂缓
             </button>
@@ -764,7 +790,7 @@ function HeldCard({
                 type="button"
                 className="primary"
                 disabled={busy}
-                onClick={() => decide("accept")}
+                onClick={() => decide?.("accept")}
               >
                 接受
               </button>

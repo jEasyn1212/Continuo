@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import {
+  byPlace,
   call,
   describeError,
   ErrorNotice,
@@ -28,6 +29,7 @@ import {
   findingsOf,
   ruleText,
   time,
+  waitingCounts,
   type DeviceList,
   type Finding,
   type HeldList,
@@ -100,7 +102,10 @@ export function Overview({
         openTab={openTab}
         failure={failure}
       />
-      <UnreachedLandings items={status.last_error?.landings} />
+      <UnreachedLandings
+        items={status.last_error?.landings}
+        held={held?.held}
+      />
       {status.last_error &&
         !status.last_error.landings.length &&
         !failure &&
@@ -137,7 +142,7 @@ export function Overview({
           of={sync}
           explain={(error) => <Stopped error={error} openTab={openTab} />}
         />
-        {report && <After report={report} openTab={openTab} />}
+        {report && <After report={report} held={held} openTab={openTab} />}
         <Remote status={status} noRemote={noRemote} reread={reread} />
       </Panel>
       <Disclosure
@@ -188,12 +193,21 @@ async function located(error: unknown): Promise<unknown> {
 /** What a finished round left to do: pushing and applying succeed or fail separately. */
 function After({
   report: { apply, takeover },
+  held,
   openTab,
 }: {
   report: RunReport;
+  held?: HeldList;
   openTab: (tab: TabId) => void;
 }) {
   const { openPage } = useShell();
+  // What stands still because of a place is named above, and is nobody's to confirm.
+  const parked = new Set(byPlace(held?.held).parked.map((h) => h.item));
+  const waiting = apply.held?.filter(
+    ({ item = "" }) =>
+      !parked.has(item) &&
+      !apply.unreachable?.some((l) => item.startsWith(`${l.target}:`)),
+  );
   return (
     <>
       {apply.error && (
@@ -212,9 +226,9 @@ function After({
           />
         </>
       )}
-      {!!apply.held?.length && (
+      {!!waiting?.length && (
         <Todo
-          text={`${apply.held.length} 项改动没有自动应用，等你确认`}
+          text={`${waiting.length} 项改动没有自动应用，等你确认`}
           action="去看看"
           onClick={() => openTab("waiting")}
         />
@@ -275,7 +289,7 @@ function Todos({
   failure: unknown;
 }) {
   const { openPage } = useShell();
-  const waiting = held?.held.length ?? status.held.length;
+  const waiting = waitingCounts(status, held).decide;
   const rows: [text: string, action: string, go: () => void][] = [];
   if (status.conflicts.length)
     rows.push([

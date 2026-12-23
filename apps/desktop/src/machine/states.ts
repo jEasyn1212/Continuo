@@ -151,6 +151,8 @@ export const UNREAD: State = {
   about: "",
 };
 
+const GOES_ON = "处理好以后不用点什么，下一次同步会接着写。";
+
 /** The worst state among a landing's managed places. */
 export function stateOf(
   landing: Landing,
@@ -172,6 +174,8 @@ export function stateOf(
   if (ready.state === "blocked") return REGIONS.blocked;
   if (!status) return otherwise;
   if (status.takeover?.paused_targets?.includes(id)) return PAUSED;
+  // A round tried to write it, so the next one does too.
+  const barred = unreached?.find((l) => l.target === id);
   const unavailable = status.unavailable.find((u) => u.target === id);
   if (unavailable) {
     const { code, details } = unavailable.error;
@@ -180,16 +184,15 @@ export function stateOf(
       return {
         ...UNREADABLE,
         text: "停着，没有写",
-        about: oneLine(`${details.path}：${details.reason}`),
+        about: `${oneLine(`${details.path}：${details.reason}`)}。${barred ? GOES_ON : ""}`,
       };
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
-  const barred = unreached?.find((l) => l.target === id);
   if (barred)
     return {
       ...UNREADABLE,
       text: "停着，没有写",
-      about: `上次同步没有更新这里。${oneLine(`${barred.path}：${barred.reason}`)}。处理好以后不用点什么，下一次同步会接着写。`,
+      about: `上次同步没有更新这里。${oneLine(`${barred.path}：${barred.reason}`)}。${GOES_ON}`,
     };
   if (givenBack(status, id)) return GIVEN_BACK;
   if (stoppedOf(status, id)) return STOPPED;
