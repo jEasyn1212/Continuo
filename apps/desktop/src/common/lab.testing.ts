@@ -15,9 +15,9 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { vi } from "vitest";
+import { EFFECTS } from "./effects";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
-import { EFFECTS } from "./effects";
 
 /** `CONTINUO_TEST_CLI` names another build, such as one with the owner test double. */
 const binary =
@@ -417,36 +417,33 @@ export class Lab {
     const answer = await this.ask(method, params, "n");
     this.owner = owner;
     if (answer.error?.code !== "confirmation_declined") return answer;
+    // The CLI prints the details, then what is done and what it affects, then the code.
     const said = this.said();
-    const [, title] = /「(.*?)」（/.exec(said)!;
-    const [, code] = /确认码 (\S+)\n/.exec(said)!;
+    const [details, body] = said
+      .slice(said.indexOf("\n详情\n") + 4)
+      .split("\n\n")
+      .map((part) => part.split("\n").map((line) => line.slice(2)));
     const [, binding] = /绑定摘要 (\S+)/.exec(said)!;
-    // Two blocks of indented lines: the details, then what is done and `影响：` below it.
-    const blocks = said
-      .slice(said.indexOf("详情\n") + 3, said.indexOf("确认码 "))
-      .split("\n")
-      .map((line) => line.replace(/^ {2}/, ""));
-    const end = blocks.findIndex((line) => line.startsWith("绑定摘要"));
-    const body = blocks.slice(end + 1);
-    const affects = body.indexOf("影响：");
-    const effects = (affects < 0 ? [] : body.slice(affects)).flatMap((line) => {
-      const effect = /^· (.+?)：(.*)$/.exec(line);
-      if (!effect) return [];
-      const kind = Object.entries(EFFECTS).find(([, n]) => n === effect[1]);
-      return [{ kind: kind?.[0] ?? effect[1], detail: effect[2] }];
+    const [, code] = /\n确认码 (\S+)/.exec(said)!;
+    const effects = [...new Set(said.split("\n"))].flatMap((line) => {
+      const [, label, detail] = /^  · (.+?)：(.*)$/.exec(line) ?? [];
+      const kind = Object.keys(EFFECTS).find((k) => EFFECTS[k] === label);
+      return kind ? [{ kind, detail }] : [];
     });
-    const details = {
-      ...{ method, title, binding, code, effects },
-      assurance: said.includes("macOS 会要求") ? "owner" : "presence",
-      summary: body
-        .slice(0, affects < 0 ? undefined : affects)
-        .filter((line) => line.trim()),
-      details: blocks.slice(0, end + 1),
-      overview: null,
+    const asks = body.indexOf("影响：");
+    const request = {
+      ...{ method, binding, code, effects },
+      assurance: said.includes("Touch ID") ? "owner" : "presence",
+      summary: (asks < 0 ? body : body.slice(0, asks)).filter(Boolean),
+      details: details.filter((line) => !line.startsWith("绑定摘要 ")),
     };
     return {
       ok: false,
-      error: { code: "needs_local_confirmation", message: "", details },
+      error: {
+        code: "needs_local_confirmation",
+        message: "",
+        details: request,
+      },
     };
   }
   private asked = 0;
