@@ -789,98 +789,121 @@ fn connections(lab: &Lab) -> [bool; 3] {
 /// From the Library page: an entry taken out of a set, deleted or renamed. The preview lists
 /// what goes from every agent, the answer says it waits and not that it happened, and only
 /// accepting it on this machine takes the key and the link away.
-#[test]
-fn an_edit_in_the_library_lists_and_then_removes_it_from_every_agent() {
-    for way in ["set", "delete", "rename_id"] {
-        let lab = furnished();
-        for (kind, id) in [("mcp", "crane"), ("skill", "fold")] {
-            let full = files(&natives(&lab));
-            let (action, method, mut params) = match way {
-                "set" => {
-                    let set = lab.ok("library.read", json!({"kind": "set", "id": "common"}));
-                    let line = format!("  \"{id}\",\n");
-                    let content = set["content"].as_str().unwrap();
-                    assert!(content.contains(&line), "{content}");
-                    let content = content.replace(&line, "");
-                    let params = json!({"kind": "set", "id": "common", "content": content, "expected": set["version"]});
-                    ("write", "library.write", params)
+fn edited_in_the_library(way: &str) {
+    let lab = furnished();
+    for (kind, id) in [("mcp", "crane"), ("skill", "fold")] {
+        let full = files(&natives(&lab));
+        let linked = connections(&lab);
+        let (action, method, mut params) = match way {
+            "set" => {
+                let set = lab.ok("library.read", json!({"kind": "set", "id": "common"}));
+                let mut fields = set["fields"].clone();
+                let list = ["mcp", "skills"][(kind == "skill") as usize];
+                assert_eq!(fields[list], json!([id]));
+                fields[list] = json!([]);
+                let fields: toml::Table = serde_json::from_value(fields).unwrap();
+                let content = toml_edit::ser::to_string(&fields).unwrap();
+                let params = json!({"kind": "set", "id": "common", "content": content, "expected": set["version"]});
+                ("write", "library.write", params)
+            }
+            _ => {
+                let entry = lab.ok("library.read", json!({"kind": kind, "id": id}));
+                let mut params = json!({"kind": kind, "id": id, "expected": entry["version"]});
+                if way == "rename_id" {
+                    params["new_id"] = json!(format!("{id}-two"));
                 }
-                _ => {
-                    let entry = lab.ok("library.read", json!({"kind": kind, "id": id}));
-                    let mut params = json!({"kind": kind, "id": id, "expected": entry["version"]});
-                    if way == "rename_id" {
-                        params["new_id"] = json!(format!("{id}-two"));
-                    }
-                    (
-                        way,
-                        if way == "delete" {
-                            "library.delete"
-                        } else {
-                            "library.rename_id"
-                        },
-                        params,
-                    )
-                }
+                (
+                    way,
+                    if way == "delete" {
+                        "library.delete"
+                    } else {
+                        "library.rename_id"
+                    },
+                    params,
+                )
+            }
+        };
+        let mut asked = params.clone();
+        asked["action"] = json!(action);
+        let preview = lab.ok("library.preview", asked);
+        let rows = preview["targets"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{way} {id}: {preview}");
+        for (i, target) in AGENTS.iter().enumerate() {
+            let row = rows.iter().find(|r| r["target"] == *target).unwrap();
+            assert!(row.get("error").is_none(), "{way} {id}: {row}");
+            assert_eq!(row["class"], "confirm", "{way} {id}: {row}");
+            let listed = match (kind, way) {
+                ("mcp", _) => changed(&lab, row, "modify").contains(MINE[i].0),
+                // The same folder, now of the renamed entry.
+                (_, "rename_id") => true,
+                _ => changed(&lab, row, "remove").contains(&format!("{}/fold", ROOTS[i])),
             };
-            let mut asked = params.clone();
-            asked["action"] = json!(action);
-            let preview = lab.ok("library.preview", asked);
-            let rows = preview["targets"].as_array().unwrap();
-            assert_eq!(rows.len(), 3, "{way} {id}: {preview}");
-            for (i, target) in AGENTS.iter().enumerate() {
-                let row = rows.iter().find(|r| r["target"] == *target).unwrap();
-                assert!(row.get("error").is_none(), "{way} {id}: {row}");
-                assert_eq!(row["class"], "confirm", "{way} {id}: {row}");
-                let listed = match (kind, way) {
-                    ("mcp", _) => changed(&lab, row, "modify").contains(MINE[i].0),
-                    // The same folder, now of the renamed entry.
-                    (_, "rename_id") => true,
-                    _ => changed(&lab, row, "remove").contains(&format!("{}/fold", ROOTS[i])),
-                };
-                assert!(listed, "{way} {id}: {row}");
-            }
-            params["plan"] = preview["plan"].clone();
-            let done = does(&lab, method, params);
-            assert_eq!(done["apply"]["applied"], json!([]), "{way} {id}: {done}");
-            let waits = done["apply"]["held"].to_string();
-            assert!(waits.contains(id), "{way} {id}: {done}");
-            same(&files(&natives(&lab)), &full);
-            assert_eq!(connections(&lab), [true; 3], "{way} {id}");
+            assert!(listed, "{way} {id}: {row}");
+        }
+        params["plan"] = preview["plan"].clone();
+        let done = does(&lab, method, params);
+        assert_eq!(done["apply"]["applied"], json!([]), "{way} {id}: {done}");
+        let waits = done["apply"]["held"].to_string();
+        assert!(waits.contains(id), "{way} {id}: {done}");
+        same(&files(&natives(&lab)), &full);
+        assert_eq!(connections(&lab), linked, "{way} {id}");
 
-            // What goes is accepted before what takes its name.
-            let mut items = held(&lab);
-            items.sort_by_key(|i| i.ends_with("-two"));
-            for item in items {
-                accept(&lab, &item);
-            }
-            assert_eq!(broken(&lab), Vec::<PathBuf>::new(), "{way} {id}");
-            assert_eq!(connections(&lab), [way == "rename_id"; 3], "{way} {id}");
-            if way == "rename_id" {
-                for (path, _) in MINE {
-                    let text = fs::read_to_string(lab.home.join(path)).unwrap();
-                    assert_eq!(text.matches("paper-crane").count(), 1, "{way}: {text}");
-                    assert!(text.contains("crane-two"), "{way}: {text}");
-                }
-                break;
+        // What goes is accepted before what takes its name.
+        let mut items = held(&lab);
+        items.sort_by_key(|i| i.ends_with("-two"));
+        for item in items {
+            accept(&lab, &item);
+        }
+        assert_eq!(broken(&lab), Vec::<PathBuf>::new(), "{way} {id}");
+        assert_eq!(connections(&lab), [way == "rename_id"; 3], "{way} {id}");
+        if way == "rename_id" {
+            for (path, _) in MINE {
+                let text = fs::read_to_string(lab.home.join(path)).unwrap();
+                assert_eq!(text.matches("paper-crane").count(), 1, "{way}: {text}");
+                assert!(text.contains("crane-two"), "{way}: {text}");
             }
             for root in ROOTS {
-                let there = exists(&lab, &format!("{root}/fold"));
-                assert_eq!(there, kind == "mcp", "{way} {id}: {root}");
-            }
-            // Nothing is left to do for the entry, and nothing else moved.
-            for target in AGENTS {
-                assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{way} {id}");
+                let there = ["fold", "fold-two"].map(|n| exists(&lab, &format!("{root}/{n}")));
                 assert_eq!(
-                    lab.ok("local.apply", json!({ "target": target }))["writes"],
-                    0
+                    there,
+                    [kind == "mcp", kind == "skill"],
+                    "{way} {id}: {root}"
                 );
             }
-            for (path, text) in MINE {
-                assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
-            }
+            continue;
         }
-        lab.sentinel_intact();
+        for root in ROOTS {
+            let there = exists(&lab, &format!("{root}/fold"));
+            assert_eq!(there, kind == "mcp", "{way} {id}: {root}");
+        }
+        // Nothing is left to do for the entry, and nothing else moved.
+        for target in AGENTS {
+            assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{way} {id}");
+            assert_eq!(
+                lab.ok("local.apply", json!({ "target": target }))["writes"],
+                0
+            );
+        }
+        for (path, text) in MINE {
+            assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+        }
     }
+    lab.sentinel_intact();
+}
+
+#[test]
+fn an_entry_taken_out_of_a_set_leaves_every_agent() {
+    edited_in_the_library("set");
+}
+
+#[test]
+fn an_entry_deleted_in_the_library_leaves_every_agent() {
+    edited_in_the_library("delete");
+}
+
+#[test]
+fn an_entry_renamed_in_the_library_changes_its_name_in_every_agent() {
+    edited_in_the_library("rename_id");
 }
 
 /// Accepting a removal is one transaction: when one of its files cannot be written, everything
@@ -990,12 +1013,21 @@ fn a_landing_that_is_switched_off_is_not_a_removal() {
         let rest = rest.collect::<Vec<_>>().join("\n");
         fs::write(&local, format!("disabled = [{ids}]\n{rest}\n")).unwrap();
     };
-    // Switched off in the layout this machine follows: nothing moves.
+    // Switched off in the layout this machine follows: nothing moves, and nobody can make it.
     off("\"codex\"");
-    let done = round(&lab);
-    assert_eq!(done["apply"]["held"], json!([]), "{done}");
+    round(&lab);
+    for item in held(&lab) {
+        assert!(item.starts_with("codex:"), "{item}");
+        let params = json!({"item": item, "decision": "accept"});
+        let (result, _) = lab.confirmed("sync.decide", params);
+        let refused = result.unwrap_err();
+        assert_eq!(refused.code, "blocked", "{refused}");
+        assert_eq!(refused.details.unwrap()["waits_for"], "codex");
+    }
     same(&files(&natives(&lab)), &full);
     fs::write(&local, &text).unwrap();
+    round(&lab);
+    assert_eq!(held(&lab), Vec::<String>::new());
 
     // The new layout has another ID for the same Codex home, and that one is off.
     off("\"two\"");

@@ -804,6 +804,7 @@ impl Engine<'_> {
             lock: self.lock,
         };
         let mut users = Users::new(&self.writer.receipts()?);
+        let mut relocated: BTreeSet<String> = BTreeSet::new();
         let mut plans = Vec::new();
         let mut scopes: Vec<PathScope> = Vec::new();
         let mut fields: Vec<FieldRule> = Vec::new();
@@ -875,12 +876,12 @@ impl Engine<'_> {
             }
             scopes.extend(r.scope.write.iter().cloned());
             fields.extend(r.scope.fields.iter().cloned());
-            // A landing that moved to another root gives up what it had at the old one.
-            let old = ledger.landings.get(&s.id).map(|l| &l.instance);
-            if let Some(old) =
-                old.filter(|old| (&old.agent, &old.home) != (&s.instance.agent, &s.instance.home))
-            {
-                let scope = self.host.scope(old)?;
+            // A landing that moved to another root gives up what it had at the old one, also
+            // entries whose new version was undone here: they are written at the new root too.
+            let old = ledger.landings.get(&s.id);
+            if let Some(old) = old.filter(|old| old.moved_to(&s.instance)) {
+                relocated.insert(s.id.clone());
+                let scope = self.host.scope(&old.instance)?;
                 scopes.extend(scope.write);
                 fields.extend(scope.fields);
             }
@@ -945,9 +946,11 @@ impl Engine<'_> {
                     !absent.contains_key(reader)
                         && users.dropped(reader, path, &f.locator)
                         && !f.sources.is_empty()
-                        && f.sources.iter().all(|src| {
-                            !keys_for(reader, src.kind, &src.id, |k| moving.contains(k)).is_empty()
-                        })
+                        && (relocated.contains(reader)
+                            || f.sources.iter().all(|src| {
+                                !keys_for(reader, src.kind, &src.id, |k| moving.contains(k))
+                                    .is_empty()
+                            }))
                 },
             )?;
             out.tightened = confidential.tighten(&mut out.native, owned, Reach::Written);
@@ -1157,6 +1160,19 @@ impl Engine<'_> {
                 _ => None,
             })
         };
+        let moved = |tid: &str| -> bool {
+            let now = pairs.iter().find(|(_, t)| t.id == tid);
+            l.landings
+                .get(tid)
+                .zip(now)
+                .is_some_and(|(a, (i, _))| a.moved_to(i))
+        };
+        let elsewhere = |k: &EntryKey| Effect {
+            kind: EffectKind::LayoutChange,
+            path: None,
+            entry: Some(k.id.clone()),
+            detail: "this landing moves to another directory: written there, removed here".into(),
+        };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
         let (hand, regions, reclaimed) = self.hand_edits(&approved_rendered, &pairs, &known)?;
 
@@ -1219,7 +1235,9 @@ impl Engine<'_> {
                     if code {
                         vd = Some(digest_json(&(vd, c))?);
                     }
-                    if va == vd {
+                    // The same version at another directory still has files to write and remove.
+                    let moves = moved(&k.target);
+                    if va == vd && !moves {
                         continue;
                     }
                     if let Some(pin) = l.pin(k) {
@@ -1241,6 +1259,9 @@ impl Engine<'_> {
                         tiers.add(k, Reason::Off);
                     }
                     let mut ce = self.content_effects(k, a, d)?;
+                    if moves {
+                        ce.0.push(elsewhere(k));
+                    }
                     if code {
                         ce.0.push(Effect {
                             kind: EffectKind::ExecutableContent,
@@ -1345,6 +1366,9 @@ impl Engine<'_> {
                     let va = a.map(Versioned::version).transpose()?;
                     let mut vd = d.map(Versioned::version).transpose()?;
                     let mut ce = self.content_effects(k, a, d)?;
+                    if moved(&k.target) {
+                        ce.0.push(elsewhere(k));
+                    }
                     if let (Some(Item::Mcp(m)), Some(c)) = (a.map(|v| &v.item), &commit) {
                         if readers::opaque(m)
                             && self
@@ -1662,7 +1686,11 @@ impl Engine<'_> {
                 }
                 continue;
             }
-            next.landings.insert(s.id.clone(), landing);
+            if let Some(old) = next.landings.insert(s.id.clone(), landing) {
+                if old.moved_to(&s.instance) {
+                    left.push(old.place());
+                }
+            }
         }
         // Connections that read the worktree follow it while they stay.
         if let Some(w) = &w {
@@ -1894,7 +1922,9 @@ impl Engine<'_> {
             let landing = l.landings.get(&tid);
             let desired = pairs.iter().find(|(_, t)| t.id == tid);
             let moves = moving.keys().any(|k| k.target == tid);
-            let (instance, shape) = match (landing, desired) {
+            let back = returning.iter().find(|r| r.target.id == tid);
+            let (instance, shape) = match (back.or(landing), desired) {
+                (Some(r), _) if back.is_some() => (r.instance.clone(), r.target.clone()),
                 (Some(a), Some((i, t))) => {
                     let same = effective::identity(&a.instance, &a.target).ok()
                         == effective::identity(i, t).ok();
@@ -1906,10 +1936,6 @@ impl Engine<'_> {
                 }
                 (Some(a), None) => (a.instance.clone(), a.target.clone()),
                 (None, Some((i, t))) if moves => (i.clone(), t.clone()),
-                (None, None) => match returning.iter().find(|r| r.target.id == tid) {
-                    Some(r) => (r.instance.clone(), r.target.clone()),
-                    None => continue,
-                },
                 _ => continue,
             };
             let mut items = BTreeMap::new();
