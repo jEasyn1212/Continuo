@@ -22,14 +22,15 @@ use crate::{
             api::{Change, KeptPackage, PlanPreview},
             digest_json,
             paths::physical_path,
-            view, Changeset, Code, ConfirmationBinding, FileChange, Instance, Ownership, Plan,
-            ResolvedSkill,
+            view, Changeset, Code, ConfirmationBinding, Effects, FileChange, Instance, Ownership,
+            Plan, ResolvedSkill,
         },
         diff::Differ,
         drift::left::{self, Found, Left},
         effective::{Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
+        sync::graded,
         takeover::store::load_state,
         writer::Writer,
     },
@@ -449,10 +450,9 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
     }
     native_ops::check_nodes(ctx, &changes)?;
     let confidential = native_ops::confidential(ctx)?;
-    let mut effects = transforms::derive_effects(&changes, &owned);
-    effects.extend(transforms::fragment_effects(&changes, &owned));
-    let mut effects = effects.dedup();
-    confidential.screen(&mut effects);
+    let mut rest = transforms::derive_effects(&changes, &owned);
+    rest.extend(transforms::fragment_effects(&changes, &owned));
+    let effects = graded(&changes, &owned, Effects::none(), rest, &confidential)?;
     let at: Vec<_> = (places.iter())
         .map(|p| (&p.left.place, &p.left.regions))
         .collect();

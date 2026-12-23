@@ -29,8 +29,8 @@ mod native;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{fresh_effects, item_effects, note_effects};
-pub(crate) use native::native_effects;
+pub(crate) use compute::{between, fresh_effects, item_effects};
+pub(crate) use native::{graded, joined};
 
 use crate::{
     v2::{
@@ -52,6 +52,7 @@ use crate::{
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
+        secrets::sealed::Confidential,
         writer::{SwitchOutcome, Writer},
     },
     Result,
@@ -267,6 +268,13 @@ impl Engine<'_> {
 
     fn views(&self, l: &Ledger) -> Result<Vec<HeldView>> {
         let mut kept = self.kept_packages(l)?;
+        // What was an ordinary entry when it was held may be encrypted by now.
+        let confidential = Confidential::load(self.staging);
+        let said = |effects: &Effects| {
+            let mut effects = redacted(effects);
+            confidential.screen(&mut effects);
+            effects
+        };
         let shown = |h: &Held| HeldView {
             key: h.key.clone(),
             class: h.class,
@@ -276,7 +284,7 @@ impl Engine<'_> {
             candidate: h.candidate.clone(),
             commits: h.commits.clone(),
             since: h.since,
-            effects: redacted(&h.effects),
+            effects: said(&h.effects),
             kept_packages: kept.remove(&h.key).unwrap_or_default(),
         };
         Ok(l.held.iter().map(shown).collect())

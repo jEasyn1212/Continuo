@@ -1,7 +1,7 @@
 //! Never use a native link as a read capability. Check only the independently
 //! reviewed source root, rejecting new links, files, missing files and mode changes.
 use super::*;
-use crate::v2::{effects::skill_effects, secrets::sealed};
+use crate::v2::secrets::sealed;
 
 fn source(skill: &ResolvedSkill, guard: &PathGuard) -> Result<ScopedView> {
     guard.verify(&skill.source)?;
@@ -125,39 +125,6 @@ pub(super) fn operation(
         }
     }
     Ok(None)
-}
-
-/// What a text file of a copied package does where it is written back. The adapter reports the
-/// scripts of a package, and never reads its files.
-pub(super) fn written(rendered: &[PlanOp], op: &PlanOp) -> Result<Effects> {
-    let FileOp::WholeFile {
-        path,
-        content,
-        executable: false,
-        ..
-    } = &op.op
-    else {
-        return Ok(Effects::none());
-    };
-    let package = rendered.iter().find_map(|p| match &p.op {
-        FileOp::Dir { path: dir } if p.sources == op.sources => path.strip_prefix(dir).ok(),
-        _ => None,
-    });
-    let (Some(rel), [source]) = (package.and_then(Path::to_str), op.sources.as_slice()) else {
-        return Ok(Effects::none());
-    };
-    let file = SkillFile {
-        path: rel.to_owned(),
-        sha256: sha256_hex(content),
-        executable: false,
-        len: content.len() as u64,
-    };
-    let read = &mut |_, _: &str| Ok(Some(content.clone()));
-    let mut effects = skill_effects(&source.id, None, Some(&[file]), read)?;
-    for e in &mut effects.0 {
-        e.path = Some(path.display().to_string());
-    }
-    Ok(effects)
 }
 
 /// Copy sources are one-to-one only for our own package files. A vendor file

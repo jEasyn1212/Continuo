@@ -9,6 +9,7 @@
 mod codex_landings;
 mod grades;
 mod layout_vars;
+mod writings;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},

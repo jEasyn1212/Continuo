@@ -24,7 +24,6 @@ use crate::{
             EntryKind, FileChange, FileOp, Fragment, FragmentSource, Layer, Ownership, PathScope,
             Plan, PlanOp, ReadOnlyView, ResolvedSkill, SkillInstall, Support,
         },
-        effects::{skill_settings, Settings},
     },
     Result,
 };
@@ -417,7 +416,6 @@ pub fn inspect<'a>(
                         &planned.sources,
                         &tp.write_scope,
                         skill_sources,
-                        &mut effects,
                     )?;
                     let replaces_link = target_view.is_link(&physical)? && owned_link(&physical)?;
                     for exp in expanded {
@@ -929,7 +927,6 @@ pub fn expand_copies(
                 &planned.sources,
                 write_scope,
                 skill_sources,
-                &mut plan.effects,
             )?),
             None => ops.push(planned),
         }
@@ -944,7 +941,6 @@ fn expand_copy_skill(
     sources: &[FragmentSource],
     write_scope: &[PathScope],
     skill_sources: Option<&dyn ReadOnlyView>,
-    effects: &mut Effects,
 ) -> Result<Vec<PlanOp>> {
     let mut ops = Vec::new();
     ops.push(PlanOp::new(
@@ -1004,19 +1000,6 @@ fn expand_copy_skill(
                 .err("approved skill source bytes do not match the recorded digest"));
         }
 
-        if file.path == "SKILL.md" {
-            if let Ok(md) = std::str::from_utf8(&bytes) {
-                if let Some(detail) = check_skill_frontmatter_extra(md) {
-                    effects.0.push(Effect {
-                        kind: EffectKind::ToolPermission,
-                        path: Some(dest_path.display().to_string()),
-                        entry: Some(skill.id.clone()),
-                        detail,
-                    });
-                }
-            }
-        }
-
         ops.push(PlanOp::new(
             FileOp::WholeFile {
                 path: dest_path,
@@ -1028,17 +1011,6 @@ fn expand_copy_skill(
         ));
     }
     Ok(ops)
-}
-
-fn check_skill_frontmatter_extra(markdown: &str) -> Option<String> {
-    match skill_settings(markdown) {
-        Settings::Plain => None,
-        Settings::Extra(names) => Some(format!(
-            "SKILL.md declares frontmatter keys beyond name/description: {}",
-            names.join(", ")
-        )),
-        Settings::Unreadable => Some("SKILL.md 开头的设置读不懂，按改了权限处理".into()),
-    }
 }
 
 fn dedup_effects(effects: &mut Effects) {

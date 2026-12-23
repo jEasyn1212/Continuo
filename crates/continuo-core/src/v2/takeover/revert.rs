@@ -11,7 +11,7 @@
 //! The landings it gives back are on record before anything is written ([`store::GivenBack`]):
 //! from then on only the person writes there again.
 use super::*;
-use crate::v2::effective::held;
+use crate::v2::{effective::held, secrets::sealed::Confidential, sync::graded};
 use std::{collections::BTreeMap, path::Component};
 
 /// A link of the person's own that led into the active worktree, and the held copy it is put
@@ -559,7 +559,23 @@ impl Takeover<'_> {
             return Ok(preview);
         }
         let owned = self.writer.ownership()?;
-        let mut effects = redact_effects(&transforms::derive_effects(&plan.changes, &owned));
+        let native = Changeset {
+            changes: plan
+                .changes
+                .changes
+                .iter()
+                .filter(|c| c.path != Ledger::path(self.paths))
+                .cloned()
+                .collect(),
+            reverts: None,
+        };
+        let mut effects = redact_effects(&graded(
+            &native,
+            &owned,
+            Effects::none(),
+            transforms::derive_effects(&plan.changes, &owned),
+            &Confidential::load(self.staging),
+        )?);
         // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
         effects.push(
             EffectKind::Takeover,
