@@ -1,6 +1,6 @@
 //! The M1 writer needs pinned Unix directories and POSIX link and mode semantics.
 use super::{Code, NodeState, Result, Writer};
-use std::{ffi::OsString, path::Path};
+use std::{collections::BTreeSet, ffi::OsString, path::Path};
 
 fn unsupported<T>() -> Result<T> {
     Err(Code::Blocked.err("transactional native writes require Unix"))
@@ -13,6 +13,12 @@ pub(super) fn private_dir(_: &Path) -> Result<()> {
     unsupported()
 }
 pub(super) fn read(_: &Path) -> Result<Option<NodeState>> {
+    unsupported()
+}
+pub(super) fn detached(_: &BTreeSet<&Path>, _: &Path) -> bool {
+    false
+}
+pub(super) fn read_among(_: &BTreeSet<&Path>, _: &Path) -> Result<Option<NodeState>> {
     unsupported()
 }
 pub(super) fn names(_: &Path) -> Result<Vec<OsString>> {

@@ -158,6 +158,7 @@ const service: Record<string, (params: Json) => Answer> = {
         : [],
     }),
   "compose.preview": () => ok({ head: head(), layout: "default", targets: [] }),
+  "library.list": () => ok({ head: head(), entries: [] }),
   "repo.init": () => {
     if (world.library) return no("already_exists");
     world.library = true;
@@ -184,7 +185,7 @@ const service: Record<string, (params: Json) => Answer> = {
       ...(world.thisDevice && { this_device: { id: world.thisDevice } }),
     }),
   "secret.list": () =>
-    ok({ published: ["import-1"], local_only: [], drafts: [] }),
+    ok({ published: ["import-1"], local_only: [], drafts: [], paused: false }),
   "import.batch_preview": ({ choices, sources, vendors }) => {
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
     const views = ((vendors ?? []) as Json[]).map((grant) => ({

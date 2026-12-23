@@ -324,6 +324,12 @@ pub fn inspect<'a>(
         }
     }
 
+    // A link this machine wrote and nobody edited may give way to a copy (`transforms::swap`).
+    let owned_link = |path: &Path| -> Result<bool> {
+        Ok(target_view
+            .node(path)?
+            .is_some_and(|node| transforms::swap::owns(owned, path, &node)))
+    };
     let link_names: BTreeSet<_> = links.keys().filter_map(|p| p.file_name()).collect();
     let mut incompatible: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     for tp in targets {
@@ -349,7 +355,9 @@ pub fn inspect<'a>(
                 }
                 let physical = resolver.resolve(ancestor)?;
                 let authors = links.get(&physical);
-                if authors.is_some() || (copy && target_view.is_link(&physical)?) {
+                if authors.is_some()
+                    || (copy && target_view.is_link(&physical)? && !owned_link(&physical)?)
+                {
                     let group = incompatible.entry(physical).or_default();
                     group.extend(authors.into_iter().flatten().cloned());
                     group.insert(tp.target_id.clone());
@@ -388,6 +396,7 @@ pub fn inspect<'a>(
                         skill_sources,
                         &mut effects,
                     )?;
+                    let replaces_link = target_view.is_link(&physical)? && owned_link(&physical)?;
                     for exp in expanded {
                         let rel = exp.op.path().strip_prefix(path).map_err(|_| {
                             Code::OutOfScope.err("copy is outside the install path")
@@ -397,7 +406,10 @@ pub fn inspect<'a>(
                         } else {
                             physical.join(rel)
                         };
-                        if matches!(exp.op, FileOp::Dir { .. }) && target_view.is_link(&dest)? {
+                        if !replaces_link
+                            && matches!(exp.op, FileOp::Dir { .. })
+                            && target_view.is_link(&dest)?
+                        {
                             return Ok(MergeOutcome {
                                 merged: None,
                                 conflicts: vec![PlanConflict::InstallMode {
@@ -463,7 +475,7 @@ pub fn inspect<'a>(
         external_read_roots.push((kr.reader.clone(), dirs));
     }
 
-    let mut changes: Vec<FileChange> = Vec::new();
+    let mut changeset = Changeset::default();
     let mut readers_report: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     let mut merged_ops_for_check: Vec<PlanOp> = Vec::new();
 
@@ -499,7 +511,7 @@ pub fn inspect<'a>(
                 .collect();
             let after = target_view.apply(&op, before.as_ref())?;
             merged_ops_for_check.push(PlanOp::from(op));
-            changes.push(FileChange {
+            changeset.changes.push(FileChange {
                 path: path.clone(),
                 before,
                 after,
@@ -597,11 +609,15 @@ pub fn inspect<'a>(
                 &mut effects,
             );
 
-            let before = target_view.current(&first.op)?;
+            // Nothing is installed below a link a copy replaces, and the link is not followed.
+            let before = match changeset.below_link(&path) {
+                true => None,
+                false => target_view.current(&first.op)?,
+            };
             let after = target_view.apply(&first.op, before.as_ref())?;
             let sha = transforms::fragment_sha256(&first.op, after.as_ref())?;
             merged_ops_for_check.push(PlanOp::new(first.op.clone(), merged_sources.clone()));
-            changes.push(FileChange {
+            changeset.changes.push(FileChange {
                 path: path.clone(),
                 before,
                 after,
@@ -694,7 +710,7 @@ pub fn inspect<'a>(
                     sha256: sha,
                 });
             }
-            changes.push(FileChange {
+            changeset.changes.push(FileChange {
                 path: path.clone(),
                 before,
                 after,
@@ -710,10 +726,27 @@ pub fn inspect<'a>(
         });
     }
 
-    let changeset = Changeset {
-        changes,
-        reverts: None,
-    };
+    for path in transforms::swap::complete(&mut changeset, &target_view, owned)? {
+        let targets = changeset
+            .changes
+            .iter()
+            .filter(|c| path.starts_with(&c.path))
+            .flat_map(|c| c.fragments.iter().flat_map(|f| f.readers.iter().cloned()))
+            .collect::<BTreeSet<_>>();
+        conflicts.push(PlanConflict::UnownedRemoval {
+            path,
+            targets: targets.into_iter().collect(),
+            detail: "the directory a link would replace holds this, which Continuo did not write \
+                     or which changed since"
+                .into(),
+        });
+    }
+    if !conflicts.is_empty() {
+        return Ok(MergeOutcome {
+            merged: None,
+            conflicts,
+        });
+    }
 
     // Enforce hand-edit protection across every merged managed region.
     let synthetic_plan = Plan {

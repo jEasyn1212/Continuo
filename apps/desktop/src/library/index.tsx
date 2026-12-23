@@ -1,239 +1,388 @@
-import { useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
-  AgentLabel,
   call,
   Empty,
   ErrorNotice,
   Icon,
-  NotYet,
   Page,
-  Panel,
   Reload,
+  Tabs,
   useAgents,
-  useLoad,
+  useConnection,
+  useLeave,
   useShell,
-  type IconName,
 } from "../common";
+import { Receipt, type Done } from "./acting";
+import { EntryView, useEditable } from "./EntryView";
+import { Titles, Unknown } from "./Impact";
+import "./library.css";
+import { NewEntry } from "./New";
+import { useKept } from "./reading";
+import { Reads } from "./Reads";
+import type { Composition, Kind, Listing, Row } from "./types";
+import { oneLine } from "./visible";
+import { isEntry, KINDS } from "./words";
 
-type Kind = "note" | "skill" | "mcp";
-/** `compose.preview`: what each landing of the current layout receives. */
-interface Composition {
-  layout: string;
-  targets: ({ target: string } & (
-    | {
-        agent: string;
-        always: string[];
-        on_demand: { id: string; when?: string }[];
-        manual: string[];
-        budget: { resident_chars: number; index_chars: number };
-        sources: {
-          kind: Kind;
-          id: string;
-          set: string;
-          layer: "common" | "persona" | "project";
-        }[];
-        error?: undefined;
-      }
-    | { error: { code: string; message: string } }
-  ))[];
-}
-interface Entry {
-  key: string;
-  kind: Kind;
-  id: string;
-  landings: { target: string; agent: string; use: string }[];
-}
+type Item = Row & { kind: Kind };
 interface Group {
   key: string;
   title: string;
-  entries: Entry[];
+  /** No layout uses this set. */
+  idle?: boolean;
+  items: Item[];
+}
+/** By set, the shared one first, then what no set brings in. */
+function group(sets: Row[], items: Item[]): Group[] {
+  const groups: Group[] = sets.map((set) => ({
+    key: set.id,
+    title: oneLine(set.title),
+    idle: !set.layouts.length,
+    items: items.filter((item) => item.sets.some((s) => s.id === set.id)),
+  }));
+  const loose = items.filter((item) => !item.sets.length);
+  groups.push(
+    {
+      key: "+required",
+      title: "别的技能需要的",
+      items: loose.filter((item) => item.required_by?.length),
+    },
+    {
+      key: "+unused",
+      title: "没放进任何组合",
+      items: loose.filter((item) => !item.required_by?.length),
+    },
+  );
+  return groups.filter((g) => g.items.length);
 }
 
-const KINDS: Record<Kind, { name: string; icon: IconName }> = {
-  note: { name: "文字", icon: "note" },
-  skill: { name: "技能", icon: "skill" },
-  mcp: { name: "MCP 连接", icon: "mcp" },
-};
-const LAYERS = { common: "共用", persona: "人格", project: "项目补充" };
-
-/** Entries by the set that brings them in, shared ones first. */
-function group(composition: Composition): Group[] {
-  const groups = new Map<string, Group>();
-  for (const layer of ["common", "persona", "project"] as const)
-    for (const row of composition.targets) {
-      if (row.error) continue;
-      for (const source of row.sources.filter((s) => s.layer === layer)) {
-        const key = `${layer}/${source.set}`;
-        const set = groups.get(key) ?? {
-          key,
-          title:
-            layer === "common"
-              ? LAYERS.common
-              : `${LAYERS[layer]} · ${source.set}`,
-          entries: [],
-        };
-        groups.set(key, set);
-        const id = `${key}/${source.kind}/${source.id}`;
-        let entry = set.entries.find((e) => e.key === id);
-        if (!entry)
-          set.entries.push(
-            (entry = {
-              key: id,
-              kind: source.kind,
-              id: source.id,
-              landings: [],
-            }),
-          );
-        entry.landings.push({
-          target: row.target,
-          agent: row.agent,
-          use:
-            source.kind !== "note"
-              ? "已配置"
-              : row.always.includes(source.id)
-                ? "常驻"
-                : row.manual.includes(source.id)
-                  ? "手动"
-                  : "按需",
-        });
-      }
-    }
-  return [...groups.values()];
+const LAST = "continuo.library.open";
+function remembered(): string | null {
+  try {
+    return localStorage.getItem(LAST);
+  } catch {
+    return null;
+  }
 }
+const keyOf = (kind: string, id: string) => `${kind}/${id}`;
 
-/** 知识库. D2a shows what the current layout uses; editing and impact are D2b. */
+/** 知识库: find an entry, change it with its impact in view, save it. */
 export function LibraryPage() {
   const { sync, refresh, refreshing, openEntry, openPage } = useShell();
   const { layout, layouts, layoutsError, loading } = useAgents();
-  // Composed again whenever the library or the layout moves.
-  const composition = useLoad(
-    layout ? `${layout.id}@${sync?.head}` : null,
-    () => call<Composition>("compose.preview"),
-  );
-  const [selected, setSelected] = useState<string | null>(null);
+  const leave = useLeave();
+  const editable = useEditable();
+  const { can } = useConnection();
+  const [round, setRound] = useState(0);
+  const [tab, setTab] = useState<"entries" | "reads">("entries");
+  const [selected, setSelected] = useState(remembered);
+  const [target, setTarget] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [done, setDone] = useState<Done | null>(null);
+  /** Deleted or renamed here; the list may still name it until it is read again. */
+  const [removed, setRemoved] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState<Kind | "">("");
+  const detail = useRef<HTMLDivElement>(null);
 
-  const groups = composition.data ? group(composition.data) : [];
-  const entries = groups.flatMap((g) => g.entries);
-  const entry = entries.find((e) => e.key === selected) ?? entries[0];
-  const busy = refreshing || loading || composition.loading;
+  // Everything is read again when the library moves, or when a change may have moved it.
+  const when = `${sync?.head ?? ""}#${round}`;
+  const list = useKept("list", when, () => call<Listing>("library.list"));
+  const composition = useKept(layout?.id ?? null, when, () =>
+    call<Composition>("compose.preview"),
+  );
+  const named = useKept(
+    layout && can("adapter.list") === "ready" ? layout.id : null,
+    when,
+    () =>
+      call<{ adapters: { landings: { id: string; title: string }[] }[] }>(
+        "adapter.list",
+      ),
+  );
+  const titles = useMemo(
+    () =>
+      new Map(
+        named.data?.adapters.flatMap((a) =>
+          a.landings.map((l) => [l.id, l.title] as const),
+        ),
+      ),
+    [named.data],
+  );
+  const reread = useCallback(() => {
+    setRound((n) => n + 1);
+    refresh();
+  }, [refresh]);
+
+  const entries = list.data?.entries ?? [];
+  // The shared set first, then as the layout brings them in, then the rest.
+  const order = [
+    ...entries.filter((e) => e.common).map((e) => e.id),
+    ...(composition.data?.targets.flatMap((t) =>
+      t.error ? [] : t.sources.map((source) => source.set),
+    ) ?? []),
+  ];
+  const rank = (set: Row) => (order.indexOf(set.id) + 1 || Infinity) - 1;
+  const sets = entries
+    .filter((e) => e.kind === "set")
+    .sort((a, b) => (rank(a) === rank(b) ? 0 : rank(a) - rank(b)));
+  const items = entries
+    .filter(isEntry)
+    .filter((e) => keyOf(e.kind, e.id) !== removed);
+  const words = query.trim().toLowerCase();
+  const shown = items.filter(
+    (e) =>
+      (!kind || e.kind === kind) &&
+      [e.title, e.id, e.description ?? ""].some((text) =>
+        text.toLowerCase().includes(words),
+      ),
+  );
+  const groups = group(sets, shown);
+  const at = (key: string | null) =>
+    items.find((e) => keyOf(e.kind, e.id) === key);
+  // What is open stays open, also when it vanished: its text may still be being edited.
+  const open = useRef<Item | null>(null);
+  const openKey = open.current && keyOf(open.current.kind, open.current.id);
+  const kept =
+    openKey === removed ? null : (at(openKey) ?? open.current ?? null);
+  const found = at(selected);
+  // Just created or renamed: the list does not have it yet.
+  const awaited = !!done && !!selected && !found && openKey !== selected;
+  const entry = awaited
+    ? undefined
+    : (found ?? kept ?? group(sets, items)[0]?.items[0]);
+  open.current = entry ?? null;
+  const unknown = composition.data?.targets.filter((t) => t.error) ?? [];
+
+  function show(next: Kind, id: string) {
+    const key = keyOf(next, id);
+    setSelected(key);
+    setCreating(false);
+    try {
+      localStorage.setItem(LAST, key);
+    } catch {
+      /* App storage may be unavailable. */
+    }
+    detail.current?.scrollIntoView?.({ block: "nearest" });
+  }
+  const go = async (then: () => void) => {
+    if (!(await leave())) return;
+    setDone(null);
+    then();
+  };
+  const current = entry && keyOf(entry.kind, entry.id);
 
   return (
     <Page
       title="知识库"
-      help="你写给 agent 的规矩、资料、技能和 MCP 连接，都存在自己的私有仓库里。"
+      help="你写给 agent 的规矩、资料、技能和 MCP 连接，都存在自己的私有仓库里。改一条，会写到所有用它的地方。"
       actions={
-        <Reload
-          loading={busy}
-          onClick={() => {
-            refresh();
-            composition.reload();
-          }}
+        <>
+          {editable && (
+            <button
+              type="button"
+              disabled={creating}
+              onClick={() =>
+                void go(() => {
+                  setTab("entries");
+                  setCreating(true);
+                })
+              }
+            >
+              <Icon name="plus" size={14} />
+              新建
+            </button>
+          )}
+          <Reload
+            loading={refreshing || loading || list.loading}
+            onClick={reread}
+          />
+        </>
+      }
+      tabs={
+        <Tabs
+          label="知识库的两种看法"
+          items={[
+            { value: "entries", label: "内容" },
+            { value: "reads", label: "每个 agent 读到什么" },
+          ]}
+          value={tab}
+          onChange={(next) => next !== tab && void go(() => setTab(next))}
         />
       }
     >
-      {layoutsError || composition.error ? (
-        <ErrorNotice error={layoutsError ?? composition.error} />
-      ) : !layout ? (
-        loading ? (
-          <p role="status">正在读取…</p>
-        ) : layouts.length ? (
-          <Empty title="这台电脑还没选布局">
-            <p>选好布局以后，这里会列出它用到的内容。</p>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => openPage("machine")}
-            >
+      {list.error !== undefined && (
+        <ErrorNotice error={list.error} retry={reread} />
+      )}
+      {layoutsError ? (
+        <ErrorNotice error={layoutsError} />
+      ) : (
+        !loading &&
+        !layout &&
+        layouts.length > 0 && (
+          <div className="notice">
+            <p>
+              这台电脑还没选布局，所以这里的改动只进知识库，不会写给 agent。
+            </p>
+            <button type="button" onClick={() => openPage("machine")}>
               去选布局
             </button>
-          </Empty>
-        ) : (
-          <Empty title="知识库里还没有内容">
-            <p>可以把这台电脑上已有的 agent 配置收进来。</p>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => openEntry("import")}
-            >
-              从这台电脑导入
-            </button>
-          </Empty>
-        )
-      ) : !composition.data ? (
-        <p role="status">正在读取…</p>
-      ) : (
-        <div className="split">
-          <nav className="split-list" aria-label="条目">
-            {groups.map((g) => (
-              <section key={g.key} aria-label={g.title}>
-                <h2>{g.title}</h2>
-                {g.entries.map((e) => (
-                  <button
-                    key={e.key}
-                    type="button"
-                    className="row"
-                    aria-current={e === entry ? "true" : undefined}
-                    onClick={() => setSelected(e.key)}
-                  >
-                    <Icon name={KINDS[e.kind].icon} size={16} />
-                    <span>{e.id}</span>
-                  </button>
-                ))}
-              </section>
-            ))}
-            {!entries.length && <p className="muted">当前布局没有用到内容</p>}
-          </nav>
-          <div className="split-detail">
-            {entry && (
-              <Panel
-                title={entry.id}
-                aside={<span className="tag">{KINDS[entry.kind].name}</span>}
-              >
-                <p className="muted">
-                  这台电脑上有 {entry.landings.length} 个落点会用到它
-                </p>
-                <ul className="rows">
-                  {entry.landings.map((l) => (
-                    <li key={l.target}>
-                      <AgentLabel agent={l.agent} landing={l.target} />
-                      <span className="tag">{l.use}</span>
-                    </li>
-                  ))}
-                </ul>
-              </Panel>
-            )}
-            <Budget composition={composition.data} />
-            <NotYet>
-              查看和编辑正文、列出没被用到的条目、改动会影响哪些文件。
-            </NotYet>
           </div>
+        )
+      )}
+      {composition.error !== undefined && (
+        <ErrorNotice error={composition.error} retry={composition.reload} />
+      )}
+      {unknown.length > 0 && (
+        <div className="notice error" role="status">
+          <strong>
+            有 {unknown.length} 个落点现在算不出内容，先不会收到新的改动
+          </strong>
+          <p>
+            {unknown.map((t) => titles.get(t.target) ?? t.target).join("、")}
+            {items.some((e) => e.encrypted && e.sets.length)
+              ? "。组合里有加密的内容，现在的版本还不能把它交给 agent。把加密的条目移出组合，就能恢复。"
+              : "。原因在「每个 agent 读到什么」里。"}
+          </p>
         </div>
       )}
-    </Page>
-  );
-}
-
-function Budget({ composition }: { composition: Composition }) {
-  return (
-    <Panel title="每个落点要读多少字">
-      <ul className="rows">
-        {composition.targets.map((row) =>
-          row.error ? (
-            <li key={row.target}>
-              <span>{row.target}</span>
-              <span className="tag warn">暂时算不出来</span>
-            </li>
+      <Titles.Provider value={titles}>
+        <Unknown.Provider value={unknown.length}>
+          {tab === "reads" ? (
+            !layout ? (
+              <Empty title="选好布局以后，这里会列出每个 agent 读到的内容" />
+            ) : !composition.data ? (
+              composition.loading && <p role="status">正在读取…</p>
+            ) : (
+              <Reads
+                composition={composition.data}
+                entries={entries}
+                target={target}
+                when={when}
+                onTarget={setTarget}
+                onOpen={(next, id) => {
+                  setTab("entries");
+                  show(next, id);
+                }}
+              />
+            )
+          ) : !list.data ? (
+            list.loading && <p role="status">正在读取…</p>
+          ) : !items.length && !creating ? (
+            <>
+              {done && <Receipt done={done} onClose={() => setDone(null)} />}
+              <Empty title="知识库里还没有内容">
+                <p>可以把这台电脑上已有的 agent 配置收进来。</p>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => openEntry("import")}
+                >
+                  从这台电脑导入
+                </button>
+              </Empty>
+            </>
           ) : (
-            <li key={row.target}>
-              <AgentLabel agent={row.agent} landing={row.target} />
-              <span className="muted">
-                常驻 {row.budget.resident_chars} 字 · 索引{" "}
-                {row.budget.index_chars} 字
-              </span>
-            </li>
-          ),
-        )}
-      </ul>
-    </Panel>
+            <div className="split">
+              <div className="library-side">
+                <div className="library-find">
+                  <input
+                    type="search"
+                    aria-label="搜索条目"
+                    placeholder="搜索条目"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                  <select
+                    aria-label="只看哪一类"
+                    value={kind}
+                    onChange={(e) => setKind(e.target.value as Kind | "")}
+                  >
+                    <option value="">全部</option>
+                    {(Object.keys(KINDS) as Kind[]).map((k) => (
+                      <option key={k} value={k}>
+                        {KINDS[k].name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <nav className="split-list" aria-label="条目">
+                  {groups.map((g) => (
+                    <section key={g.key} aria-label={g.title}>
+                      <h2>
+                        {g.title}
+                        {g.idle && <span> · 没有布局在用</span>}
+                      </h2>
+                      {g.items.map((e) => {
+                        const key = keyOf(e.kind, e.id);
+                        const here = !creating && key === current;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            className="row"
+                            aria-current={here ? "true" : undefined}
+                            onClick={() =>
+                              !here && void go(() => show(e.kind, e.id))
+                            }
+                          >
+                            <Icon name={KINDS[e.kind].icon} size={16} />
+                            <span>{oneLine(e.title)}</span>
+                            {e.vendor && <span className="tag">第三方</span>}
+                            {e.encrypted && <span className="tag">加密</span>}
+                          </button>
+                        );
+                      })}
+                    </section>
+                  ))}
+                  {!groups.length && (
+                    <p className="muted">没有找到，换个词试试。</p>
+                  )}
+                </nav>
+              </div>
+              <div className="split-detail" ref={detail}>
+                {done && <Receipt done={done} onClose={() => setDone(null)} />}
+                {creating ? (
+                  <NewEntry
+                    entries={entries}
+                    when={when}
+                    reread={reread}
+                    onCancel={() => void go(() => setCreating(false))}
+                    onDone={(receipt, next, id) => {
+                      setDone(receipt);
+                      show(next, id);
+                    }}
+                  />
+                ) : awaited ? (
+                  <p role="status">正在读取…</p>
+                ) : (
+                  entry && (
+                    <EntryView
+                      key={current}
+                      row={entry}
+                      entries={entries}
+                      sets={sets}
+                      composition={composition.data}
+                      when={when}
+                      reread={reread}
+                      onRead={(next) =>
+                        void go(() => {
+                          setTarget(next);
+                          setTab("reads");
+                        })
+                      }
+                      onDone={(receipt, id) => {
+                        setDone(receipt);
+                        if (id !== entry.id) setRemoved(current!);
+                        if (id) show(entry.kind, id);
+                        else setSelected(null);
+                      }}
+                    />
+                  )
+                )}
+              </div>
+            </div>
+          )}
+        </Unknown.Provider>
+      </Titles.Provider>
+    </Page>
   );
 }

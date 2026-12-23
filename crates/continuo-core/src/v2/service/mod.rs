@@ -34,8 +34,8 @@ mod vendor_ops;
 use super::{
     contract::{
         authorize, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256, operation,
-        Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths, PathGuard,
-        Recovery, RecoveryReport, TxLock,
+        Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths, Origin,
+        PathGuard, Recovery, RecoveryReport, TxLock,
     },
     git::{control::Git, publish::Staging},
     writer::Writer,
@@ -46,6 +46,7 @@ use std::{
     any::Any,
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 pub use handlers::Handler;
@@ -58,6 +59,9 @@ pub enum HandlerKind {
 
 const INPUT_LIMIT: usize = 1024 * 1024;
 
+/// How long a call waits for the local transaction lock before it answers `busy`.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
 /// Paths the service works with. Construction refuses configuration roots that are, contain,
 /// or lie inside a 0.7 data directory, and only reads the file system to resolve HOME to its
 /// physical path: a home reached through a symbolic link (macOS `/var` → `/private/var`, an
@@ -69,6 +73,7 @@ pub struct ServiceEnv {
     paths: LocalPaths,
     guard: PathGuard,
     mirrors: BTreeMap<String, String>,
+    lock_wait: Duration,
 }
 
 impl ServiceEnv {
@@ -92,6 +97,7 @@ impl ServiceEnv {
             paths,
             guard,
             mirrors: BTreeMap::new(),
+            lock_wait: LOCK_WAIT,
         })
     }
 
@@ -105,6 +111,12 @@ impl ServiceEnv {
 
     fn upstream_url<'a>(&'a self, repo: &'a str) -> &'a str {
         self.mirrors.get(repo).map_or(repo, String::as_str)
+    }
+
+    /// The same machine with another limit on waiting for the transaction lock.
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     pub fn home(&self) -> &Path {
@@ -129,9 +141,9 @@ impl ServiceEnv {
         self.guard.verify(path)
     }
 
-    /// Take the one local transaction lock.
+    /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        TxLock::acquire(&self.guard, &self.paths)
+        TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
     }
 }
 
@@ -140,9 +152,9 @@ pub struct Ctx<'a> {
     pub env: &'a ServiceEnv,
     pub caller: &'a Caller,
     pub op: &'static Operation,
-    /// The service's transaction lock while the second `prepare` runs under it (D1). `None` in
-    /// read handlers and the first `prepare`; a handler that needs a lock there takes and drops
-    /// its own, never while this one is held.
+    /// The service's transaction lock, held around this handler: every locked read, the second
+    /// `prepare` (D1), and the first one on a machine with local state. `None` otherwise; a
+    /// handler that needs a lock there takes and drops its own.
     pub lock: Option<&'a TxLock>,
 }
 
@@ -188,7 +200,7 @@ impl Service {
     /// Kind of the registered handler, `None` when unregistered.
     pub fn handler_kind(method: &str) -> Option<HandlerKind> {
         handlers::handler(method).map(|h| match h {
-            Handler::Read(_) => HandlerKind::Read,
+            Handler::Read(_) | Handler::LockedRead(_) => HandlerKind::Read,
             Handler::Mutate { .. } | Handler::Join => HandlerKind::Mutate,
         })
     }
@@ -260,14 +272,39 @@ impl Service {
         }
         let handler =
             lookup(method).ok_or_else(|| super::contract::not_implemented(op.method, op.owner))?;
+        // A background round that finds another operation running gives way to it, as before;
+        // the next scheduled one catches up. Everyone else waits a moment.
+        let at_once;
+        let env = if caller.origin() == Origin::Background {
+            at_once = self.env.clone().with_lock_wait(Duration::ZERO);
+            &at_once
+        } else {
+            &self.env
+        };
         let ctx = Ctx {
-            env: &self.env,
+            env,
             caller,
             op,
             lock: None,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
+            Handler::LockedRead(read) => {
+                // Before a machine has a library there is nothing to read, and taking the lock
+                // would create state for it: the handler says so itself.
+                if state::RepoState::load(env)?.is_none() {
+                    return read(&ctx, &params);
+                }
+                // Everything is read under the lock, never a part of it before waiting.
+                let lock = env.lock()?;
+                read(
+                    &Ctx {
+                        lock: Some(&lock),
+                        ..ctx
+                    },
+                    &params,
+                )
+            }
             Handler::Join if op.method == "repo.join" && op.confirm == Confirm::Always => {
                 sync_ops::join(&ctx, &params)
             }
@@ -276,15 +313,26 @@ impl Service {
                 // An interrupted transaction is finished (or reported) before anything is
                 // planned, so no plan is ever judged against half-written bytes. Nothing is
                 // created on a machine without local state.
-                let early = if self.env.paths().writer_state().exists()
-                    || self.env.paths().git_state().exists()
-                {
-                    let lock = self.env.lock()?;
-                    Some(recover(&self.env, &lock)?)
-                } else {
-                    None
-                };
-                let prepared = prepare(&ctx, &params)?;
+                let early =
+                    if env.paths().writer_state().exists() || env.paths().git_state().exists() {
+                        let lock = env.lock()?;
+                        let report = recover(env, &lock)?;
+                        Some((lock, report))
+                    } else {
+                        None
+                    };
+                let prepared = prepare(
+                    &Ctx {
+                        lock: early.as_ref().map(|(lock, _)| lock),
+                        ..ctx
+                    },
+                    &params,
+                )?;
+                // Never held while a person reads and answers the confirmation.
+                let early = early.map(|(lock, report)| {
+                    drop(lock);
+                    report
+                });
                 let confirmation: Option<Confirmation> = authorize(
                     op.confirm,
                     caller,
@@ -293,8 +341,8 @@ impl Service {
                     &prepared.summary,
                 )?;
                 caller.cancel().check()?;
-                let lock = self.env.lock()?;
-                let mut writer = recover(&self.env, &lock)?;
+                let lock = env.lock()?;
+                let mut writer = recover(env, &lock)?;
                 if writer.action == Recovery::None {
                     if let Some(early) = early.filter(|r| r.action != Recovery::None) {
                         writer = early;
