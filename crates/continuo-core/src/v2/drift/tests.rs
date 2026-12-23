@@ -72,6 +72,8 @@ impl Fixture {
             native_profile: profile.clone(),
             version: Some(version.into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let target = ResolvedTarget {
             layout: "gallery".into(),

@@ -1,6 +1,7 @@
 //! A machine that already has skills is imported and taken over (docs/m1-interfaces.md §12.18):
 //! what was imported is replaced where it is, no second copy stays, whatever differs from the
 //! import stops the preview by name, and a revert brings back every byte and permission.
+mod shared;
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 

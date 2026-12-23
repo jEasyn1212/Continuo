@@ -12,6 +12,7 @@ pub mod display;
 pub mod effects;
 pub mod error;
 pub mod import;
+pub mod links;
 mod lock_line;
 pub mod overview;
 pub mod owner;
@@ -42,6 +43,7 @@ pub use import::{
     Column, EntryKind, ImportClass, ImportContent, ImportItem, ImportSet, LoadMode, SecretHandle,
     SkipReason, Skipped, SourceRef,
 };
+pub use links::DirLink;
 pub use paths::{LegacyDirs, LocalPaths, PathGuard, RoundLock, TxLock};
 pub use plan::{
     node_sha256, Budget, BundleFile, Changeset, Degradation, FileChange, FileOp, Fragment,
