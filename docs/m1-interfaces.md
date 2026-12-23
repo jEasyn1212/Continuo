@@ -1258,7 +1258,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - 原生文件、路径、名字里的字先过 `visible()`、`oneLine()`，看不见的字符会写出来。
 - `<TakeoverPlan />` 是完整的接管计划，首次使用向导和本机应用页用同一个；接管按钮由页面自己放。
 - 读数据时用 `patient(read)`，遇到 `busy` 会等一会儿再问；改动不能包在里面。
-- `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。
+- `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。CI 的 `desktop-renderer` 另编一个带替身的 CLI，专门跑 `takeover.real.test.tsx`；`test:ui` 里它是跳过的。确认内容是从终端文字里读出来的，改终端的确认文字（§12.22）要同时改 `lab.testing.ts` 的 `requested`。
 
 **其他公共组件**
 
@@ -1537,7 +1537,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | 操作 | 参数 | 返回 |
 |---|---|---|
 | `local.takeover_preview` | 无 | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root` |
-| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, legacy_entries_to_restore}` |
+| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual}` |
 | `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths` |
 
 - 批次里每个文件按现在的内容分三类：
@@ -1551,6 +1551,8 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **`退回未完成`**（`revert_incomplete` 不为空）可以重试，用的是同样两个操作和同一个 `batch`。没退完之前，新的接管会被挡住。成功后标记、报警和暂停一起清掉。
 - 中途失败会把这一次写的全部复原，返回 `external_change` 或 `io`，`details.rolled_back: true`；原来有标记的，标记保留。只有连复原也遇到外部改动时，才会新记一次 `退回未完成`。永久备份从不删除。
 - 整批退回一直是高风险，要 macOS 验证机主，有没有 `keep` 都一样。
+- `legacy_entries_to_restore` 只有接管时由 Continuo 停掉、退回后会重新启用的旧工具；只能手动运行的在 `legacy_entries_manual`，Continuo 没停过它们，也不会替人运行。批次编号和备份位置（`backup_path`）在确认框里收进「详情」。
+- `local.reclaim` 选 `unmanage` 时，效果只有一条 `layout_change`：以后不写这一处，文件里现有的内容不动。以前写成 `deletion`，会让人以为要删内容。档位没变，还是本机确认。
 
 **旧工具写回的报警**
 
