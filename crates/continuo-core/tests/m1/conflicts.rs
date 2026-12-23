@@ -74,10 +74,6 @@ fn text(tree: &Tree, path: &str) -> String {
     }
 }
 
-/// P12 in docs/acceptance-m1.md: keeping the edit leaves the note in no set, so no agent reads
-/// it any more. `false` is how it has to be; remove this with the fix.
-const P12: bool = true;
-
 /// The first machine deletes a note, the second one edits it.
 #[test]
 fn a_deletion_against_an_edit_goes_either_way() {
@@ -105,7 +101,7 @@ fn a_deletion_against_an_edit_goes_either_way() {
         for path in ["~/.claude/CLAUDE.md", "~/.hermes/SOUL.md"] {
             case.fact(
                 &format!("{choice}: {path} has it"),
-                json!(kept && !P12),
+                json!(kept),
                 json!(text(&agents, path).contains("Label every folder twice.")),
             );
         }
