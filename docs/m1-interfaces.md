@@ -2926,6 +2926,7 @@ agent 的目录随时可能换成软链、换成文件、没有权限，或者�
 
   `landings` 有内容时，只是这几个落点没更新。一个落点的一个位置只有一行，两处不同的位置各一行。`landings` 是空数组时，是整轮出错，`code`、`message`、`details` 就是那个错误。`at` 是从什么时候开始这样的，同样的问题一直在，时间不变。
 - `sync.held`：等着的条目是 `pause`，`effects` 里写着是哪里、为什么。共用同一位置、自己没问题的落点写「和 X 共用同一个位置，它现在停着：…」。不能接受，`sync.decide` 返回 `blocked`，`details.reason` 是同一句。
+  - 这样的条目带 `unreachable`：`{target, agent, path, reason}`，和 `last_error.landings` 里的一行相同。因为共用位置而等着的，`target` 是出问题的那个落点。带这一项的不用人决定，修好位置，下一次同步就继续；没有这一项的 `pause` 条目照旧。
 - `local.status`：读不了的落点在 `unavailable` 里，别的落点照常列出。
 - `local.plan`、`local.apply`：对停着的落点返回 `blocked`，`details` 是 `{target, path, reason}`，什么都不写；对别的落点照常。事先看不出来、写到一半才失败的，错误码还是 `io_error`，写过的已经退回（`rolled_back: true`），`details` 同样带这三项。
 - `local.scan` 的 `unreachable`：`[{agent, path, reason}]`，这次看不了的位置，别的 agent 照常列出。用 `roots` 指定的位置没有 `agent`。没有就不出现。不认的软链仍在实例的 `refused` 里（§12.34）。

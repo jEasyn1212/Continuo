@@ -324,6 +324,10 @@ pub struct Held {
     /// Effects that hold it (details redacted when shown).
     #[serde(default)]
     pub effects: Effects,
+    /// It only waits for this place to be mended: nobody has to decide. `target` is another
+    /// landing when that one has the place and this entry is shared with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<status::Unreachable>,
 }
 
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,

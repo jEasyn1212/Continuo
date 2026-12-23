@@ -1493,6 +1493,8 @@ impl Engine<'_> {
     /// `stuck` is what an attempt of this call could not write.
     pub(super) fn compute(&self, request: &Request, write: bool, stuck: Stuck) -> Result<Planned> {
         let mut stuck = stuck;
+        // Entries that wait with another landing they share a place with.
+        let mut waits_with: BTreeMap<EntryKey, String> = BTreeMap::new();
         let paths = self.lock.paths();
         let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
@@ -2193,13 +2195,14 @@ impl Engine<'_> {
                                 Some(o) => self.host.words(o),
                                 None => unopened.get(t)?.clone(),
                             };
-                            Some(format!("和 {t} 共用同一个位置，它现在停着：{why}"))
+                            Some((t, format!("和 {t} 共用同一个位置，它现在停着：{why}")))
                         });
                         for k in hit {
-                            let Some(why) = &waits else {
+                            let Some((with, why)) = &waits else {
                                 added |= tiers.add(k, reason.clone());
                                 continue;
                             };
+                            waits_with.insert(k.clone(), (*with).clone());
                             let kind = EffectKind::Unknown;
                             if tiers.add(k, Reason::Effect { kind }) {
                                 let effects = content.entry(k.clone()).or_default();
@@ -2478,6 +2481,9 @@ impl Engine<'_> {
                     // The ledger keeps them, and `sync.held` shows them.
                     let mut effects = content.get(k).cloned().unwrap_or_default();
                     confidential.screen(&mut effects);
+                    let paused = tiers.class(k) == Class::Pause;
+                    let of = |id: &String| places.iter().find(|u| &u.target == id);
+                    let place = || of(&k.target).or_else(|| of(waits_with.get(k)?));
                     held_list.push(Held {
                         key: k.clone(),
                         class: tiers.class(k),
@@ -2487,6 +2493,7 @@ impl Engine<'_> {
                         commits,
                         since: previous.map_or(self.now, |h| h.since),
                         effects,
+                        unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
                 next.held = held_list.clone();

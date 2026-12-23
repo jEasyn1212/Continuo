@@ -123,6 +123,10 @@ fn waits_alone(lab: &Lab, stopped: &[&str], place: [&str; 2]) {
         }
         assert_eq!(h["class"], "pause", "{h}");
         names(&h["effects"], place);
+        let why = &h["unreachable"];
+        assert!(stopped.contains(&why["target"].as_str().unwrap()), "{h}");
+        names(&why["path"], [place[0]; 2]);
+        names(&why["reason"], [place[1]; 2]);
         waiting.push(item.to_owned());
     }
     assert_eq!(held(lab), waiting);
