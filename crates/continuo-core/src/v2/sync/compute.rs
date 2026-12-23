@@ -1194,11 +1194,12 @@ impl Engine<'_> {
             Request::Round {
                 commit: c,
                 fetched_at,
+                later,
             } => {
                 method = "sync.run";
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
                 keys.extend(desired.keys().cloned());
-                for k in &keys {
+                for k in keys.difference(later) {
                     let a = approved.get(k);
                     let d = desired.get(k);
                     let va = a.map(Versioned::version).transpose()?;

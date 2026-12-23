@@ -106,6 +106,8 @@ pub(crate) enum Request {
     Round {
         commit: String,
         fetched_at: Option<u64>,
+        /// Entries this round leaves alone, as if they had not changed ([`Engine::list`]).
+        later: BTreeSet<EntryKey>,
     },
     Decide {
         keys: BTreeSet<EntryKey>,
@@ -238,11 +240,33 @@ impl Engine<'_> {
         let request = Request::Round {
             commit: commit.to_owned(),
             fetched_at,
+            later: BTreeSet::new(),
         };
         let planned = self.compute(&request, true)?;
         let mut report = self.execute(planned)?;
         report.recovered = recovered;
         Ok(report)
+    }
+
+    /// A round that leaves the agents' files alone: it records what waits for a decision. What
+    /// a round applies by itself is left for the next one.
+    pub fn list(&self, commit: &str) -> Result<Report> {
+        let recovered = self.recover()?;
+        let mut later = BTreeSet::new();
+        loop {
+            let request = Request::Round {
+                commit: commit.to_owned(),
+                fetched_at: None,
+                later: later.clone(),
+            };
+            let planned = self.compute(&request, true)?;
+            if planned.moved.is_empty() {
+                let mut report = self.execute(planned)?;
+                report.recovered = recovered;
+                return Ok(report);
+            }
+            later.extend(planned.moved.into_iter().map(|c| c.key));
+        }
     }
 
     /// Accept frozen entries (`sync.decide` accept). Nothing moves until `commit`.

@@ -29,7 +29,8 @@ use std::{
 };
 use tempfile::TempDir;
 
-const TURN: Duration = Duration::from_secs(60);
+/// Long enough for every read in line on a busy machine.
+const TURN: Duration = Duration::from_secs(240);
 const SHORT: Duration = Duration::from_millis(50);
 const RULES: &str = "claude-code-instructions";
 

@@ -207,6 +207,12 @@ pub(super) fn round(
     Ok(serde_json::to_value(report)?)
 }
 
+/// The same round when only the layout of this machine changed ([`Engine::list`]).
+pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Value> {
+    let report = with_engine(env, lock, |e| e.list(commit))?;
+    Ok(serde_json::to_value(report)?)
+}
+
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
 fn entry_key(item: &str) -> Result<EntryKey> {
     let mut parts = item.splitn(3, ':');

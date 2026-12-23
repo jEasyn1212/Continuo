@@ -582,8 +582,25 @@ fn switch(lab: &Lab, to: &str) -> (BTreeSet<String>, Value) {
         })
         .collect();
     let plan = preview["digest"].clone();
-    does(lab, "layout.select", json!({"layout": to, "plan": plan}));
+    let before = files(&natives(lab));
+    let done = does(lab, "layout.select", json!({"layout": to, "plan": plan}));
+    // The answer lists what waits, as the next sync does, and no agent file moved.
+    assert_eq!(done["layout"], to);
+    assert!(done["apply"]["error"].is_null(), "{done}");
+    assert_eq!(done["apply"]["applied"], json!([]), "{done}");
+    assert_eq!(waiting(&done), held(lab), "{done}");
+    same(&files(&natives(lab)), &before);
     (gone, preview)
+}
+/// `apply.held` of an answer, as `sync.held` names the entries.
+fn waiting(answer: &Value) -> Vec<String> {
+    let rows = answer["apply"]["held"].as_array().unwrap();
+    rows.iter()
+        .map(|h| {
+            let part = |name: &str| h["key"][name].as_str().unwrap().to_owned();
+            [part("target"), part("slot"), part("id")].join(":")
+        })
+        .collect()
 }
 /// Every region Continuo has on this machine now, `path#locator`, from its own records.
 fn regions(lab: &Lab) -> BTreeSet<String> {
@@ -697,6 +714,140 @@ fn leaving_a_layout_removes_exactly_what_the_preview_listed() {
         }
     }
     same(&files(&natives(&lab)), &full);
+    lab.sentinel_intact();
+}
+
+/// Straight after the switch, without a sync: a landing this machine never wrote is previewed
+/// and written at once, the one that left waits for its decision, and text a sync applies by
+/// itself still waits for a sync.
+#[test]
+fn after_a_switch_a_new_landing_is_written_and_a_leaving_one_is_decided() {
+    let lab = furnished();
+    fs::create_dir_all(lab.home.join(".claude-two")).unwrap();
+    layouts(
+        &lab,
+        "travel",
+        &(target("claude-code", "claude-code", ".claude")
+            + &target("spare", "claude-code", ".claude-two")
+            + &target("hermes", "hermes", ".hermes")
+            + "install = \"copy\"\n"),
+    );
+    round(&lab);
+    let (listed, _) = switch(&lab, "travel");
+    let items = held(&lab);
+    assert!(items.iter().any(|i| i.starts_with("codex:")), "{items:?}");
+    assert!(items.iter().any(|i| i.starts_with("spare:")), "{items:?}");
+    assert!(
+        !items
+            .iter()
+            .any(|i| i.starts_with("claude-code:") || i.starts_with("hermes:")),
+        "{items:?}"
+    );
+
+    assert!(status(&lab, "spare").is_empty(), "nothing was written yet");
+    let plan = lab.ok("local.plan", json!({"target": "spare"}));
+    assert_eq!(changed(&lab, &plan, "remove"), set(&[]), "{plan}");
+    assert_ne!(apply(&lab, "spare")["writes"], 0);
+    assert!(exists(&lab, ".claude-two/skills/fold"));
+    let before = regions(&lab);
+    let items = held(&lab);
+    assert!(items.iter().all(|i| i.starts_with("codex:")), "{items:?}");
+    assert_eq!(accept_all(&lab).len(), 1);
+    let gone: BTreeSet<String> = before.difference(&regions(&lab)).cloned().collect();
+    assert_eq!(gone, listed);
+
+    // Text that arrives while this layout is followed waits; back in the first layout a sync
+    // may apply it, and the switch itself does not.
+    lab.reviewed_files(&[("notes/desk.md", b"# Desk\n\nTwo lamps.\n", false)]);
+    round(&lab);
+    let desk = |lab: &Lab| fs::read_to_string(lab.home.join(".claude/skills/desk/SKILL.md"));
+    assert!(!desk(&lab).unwrap().contains("Two lamps."));
+    switch(&lab, "default");
+    assert!(!desk(&lab).unwrap().contains("Two lamps."));
+    round(&lab);
+    assert!(desk(&lab).unwrap().contains("Two lamps."));
+    lab.sentinel_intact();
+}
+
+/// Imported and not written yet: this machine approved where the landings are, and nothing in
+/// them. After a switch their first write is still one confirmed apply.
+#[test]
+fn an_imported_landing_is_still_written_for_the_first_time_after_a_switch() {
+    let lab = Lab::new();
+    three_agents(&lab);
+    fs::write(lab.home.join(MINE[0].0), MINE[0].1).unwrap();
+    lab.reviewed_files(&[
+        ("skills/fold/SKILL.md", SKILL.as_bytes(), false),
+        ("skills/fold/scripts/run.sh", RUN.as_bytes(), true),
+    ]);
+    uses(&lab, "skills = [\"fold\"]\n");
+    layouts(
+        &lab,
+        "travel",
+        &(target("claude-code", "claude-code", ".claude")
+            + &target("codex", "codex", ".codex")
+            + &target("hermes", "hermes", ".hermes")),
+    );
+    switch(&lab, "travel");
+    assert!(!held(&lab).is_empty());
+    for (target, root) in AGENTS.iter().zip(ROOTS) {
+        let plan = lab.ok("local.plan", json!({ "target": target }));
+        assert_eq!(plan["tier"], "confirm", "{plan}");
+        assert_ne!(apply(&lab, target)["writes"], 0);
+        assert!(exists(&lab, &format!("{root}/fold")));
+    }
+    assert_eq!(held(&lab), Vec::<String>::new());
+
+    // Once written it is no longer the first time: another switch is decided.
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    lab.reviewed_files(&[("skills/fold/scripts/run.sh", b"#!/bin/sh\necho two\n", true)]);
+    round(&lab);
+    lab.fail("local.plan", json!({"target": "claude-code"}), "blocked");
+    lab.sentinel_intact();
+}
+
+/// Working out what the new layout changes here can fail after the switch is done. The answer
+/// says so, and the next sync lists it.
+#[test]
+fn a_switch_stays_done_when_what_it_changes_cannot_be_worked_out() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    let before = files(&natives(&lab));
+    // This machine's list of programs has a typo.
+    let programs = lab.home.join(".config/continuo/programs.toml");
+    fs::write(&programs, "[programs.desk\n").unwrap();
+    fs::set_permissions(&programs, fs::Permissions::from_mode(0o600)).unwrap();
+    let params = json!({"layout": "desk", "plan": preview["digest"]});
+    let done = does(&lab, "layout.select", params);
+    fs::remove_file(&programs).unwrap();
+    assert_eq!(done["layout"], "desk");
+    assert!(done["apply"]["error"]["code"].is_string(), "{done}");
+    assert!(
+        done["next"].as_str().unwrap().contains("sync.run"),
+        "{done}"
+    );
+    let listed = lab.ok("layout.list", json!({}));
+    let rows = listed["layouts"].as_array().unwrap();
+    let selected = rows.iter().find(|l| l["selected"] == true).unwrap();
+    assert_eq!(selected["id"], "desk");
+    same(&files(&natives(&lab)), &before);
+    assert_eq!(held(&lab), Vec::<String>::new());
+
+    round(&lab);
+    let items = held(&lab);
+    for left in ["codex:", "hermes:"] {
+        assert!(items.iter().any(|i| i.starts_with(left)), "{items:?}");
+    }
     lab.sentinel_intact();
 }
 

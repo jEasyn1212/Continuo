@@ -178,10 +178,14 @@ fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
 }
 
 /// A target this machine never wrote: a sync round can only have listed its entries as
-/// waiting, there is no approved version to protect. One that was written and then rolled
-/// back, given up or undone has a receipt, a landing or a pin, and keeps asking entry by entry.
+/// waiting, there is no approved version to protect. An import approves where a landing is
+/// before anything is written there. One that was written and then rolled back, given up or
+/// undone has a receipt, approved entries or a pin, and keeps asking entry by entry.
 fn never_written(ledger: &Ledger, receipts: &[Receipt], target: &str) -> bool {
-    !ledger.landings.contains_key(target)
+    ledger
+        .landings
+        .get(target)
+        .map_or(true, |l| effective::items(&l.target).is_empty())
         && ledger.pins.iter().all(|p| p.key.target != target)
         && ledger
             .held
