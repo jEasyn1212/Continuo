@@ -14,6 +14,8 @@ import {
   useTitle,
   type Effect,
   type FileSummary,
+  type Unresolved,
+  UnresolvedList,
 } from "../common";
 import { useChange } from "./change";
 import { NextStep, Outcome, WritesOff, type Round } from "./parts";
@@ -40,14 +42,7 @@ interface Preview {
     files: FileSummary[];
     error?: { code: string; message: string };
   }[];
-  /** Cannot be written with these values; `stops`: it can be now. */
-  unresolved: {
-    target: string;
-    title: string | null;
-    message: string;
-    details?: { variable?: string; status?: { missing?: string[] } } | null;
-    stops: boolean;
-  }[];
+  unresolved: Unresolved[];
 }
 interface Done {
   written: boolean;
@@ -249,21 +244,7 @@ function Impact({ preview }: { preview: Preview }) {
           )}
         </section>
       ))}
-      {unresolved.length > 0 && (
-        <ul className="bullets warn-text">
-          {unresolved.map((u) => {
-            const lacks =
-              u.details?.variable ?? u.details?.status?.missing?.[0];
-            return (
-              <li key={u.target}>
-                {name(u)}
-                {u.stops ? "会停下，已有的文件先留着：" : "还是写不了："}
-                {lacks ? `缺变量「${oneLine(lacks)}」` : oneLine(u.message)}
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <UnresolvedList items={unresolved} />
       {!targets.length && !stops.length && (
         <p>
           {unresolved.length

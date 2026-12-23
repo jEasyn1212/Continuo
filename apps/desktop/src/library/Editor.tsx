@@ -9,7 +9,7 @@ import {
 } from "../common";
 import { ConnectionForm } from "./ConnectionForm";
 import { Receipt, Unfinished, useActing, type Done } from "./acting";
-import { LiveImpact, useImpactLine } from "./Impact";
+import { LiveImpact, impactLine } from "./Impact";
 import { useImpact } from "./reading";
 import type { Entry, Written } from "./types";
 import { join, split } from "./words";
@@ -89,7 +89,6 @@ export function Editor({
   reread: () => void;
 }) {
   const leave = useLeave();
-  const line = useImpactLine();
   const acting = useActing(reread);
   const [attempt, setAttempt] = useState<string | null>(null);
   const [done, setDone] = useState<Done | null>(null);
@@ -244,7 +243,7 @@ export function Editor({
                       ? "影响算不出来，现在不能保存"
                       : !impact.fresh
                         ? "还没保存 · 正在算影响，算好就能保存"
-                        : `还没保存 · ${line(impact.data!)}`}
+                        : `还没保存 · ${impactLine(impact.data!)}`}
           </span>
           <button
             type="button"

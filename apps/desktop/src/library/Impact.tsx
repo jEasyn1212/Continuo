@@ -1,4 +1,3 @@
-import { createContext, useContext } from "react";
 import {
   AgentLogo,
   CHANGES,
@@ -8,6 +7,7 @@ import {
   Fold,
   oneLine,
   PathText,
+  UnresolvedList,
   visible,
 } from "../common";
 import type { Impact } from "./reading";
@@ -41,16 +41,15 @@ export function spots(preview: Preview): Spot[] {
   return [...found.values()];
 }
 
-/** Landings whose content cannot be worked out now. A preview leaves them out without a word. */
-export const Unknown = createContext(0);
-
 /** The impact in one sentence, for the bar that stays on screen while editing. */
-export function useImpactLine(): (preview: Preview) => string {
-  const unknown = useContext(Unknown);
-  return (preview) =>
-    impactLine(preview) + (unknown ? `，另有 ${unknown} 个落点算不出来` : "");
+export function impactLine(preview: Preview): string {
+  const unknown = preview.unresolved?.length;
+  if (!unknown) return known(preview);
+  return reached(preview).length
+    ? `${known(preview)}，另有 ${unknown} 个落点暂时算不出`
+    : `有 ${unknown} 个落点暂时算不出影响`;
 }
-function impactLine(preview: Preview): string {
+function known(preview: Preview): string {
   const landings = reached(preview).length;
   if (!landings) return "这台电脑上没有落点会受影响";
   const places = new Set(
@@ -151,15 +150,15 @@ function Landing({ row }: { row: Reached }) {
 export function ImpactView({ preview }: { preview: Preview }) {
   const rows = reached(preview);
   const files = spots(preview);
-  const line = useImpactLine();
   const also = preview.targets.flatMap((t) =>
     (t.also ?? []).map((a) => ({ ...item(a.item), landing: landingName(t) })),
   );
   return (
     <div className="library-impact">
       <p>
-        <strong>{line(preview)}</strong>
+        <strong>{impactLine(preview)}</strong>
       </p>
+      <UnresolvedList items={preview.unresolved} />
       {preview.assurance && (
         <p className="warn-text">
           {preview.assurance === "owner"

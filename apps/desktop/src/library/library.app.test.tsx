@@ -83,6 +83,7 @@ let texts: Record<string, string | null>;
 let reaches: object[];
 let plans: number;
 let blocked: string[];
+let unresolved: object[];
 let answers: Record<string, (params: Params) => Answer>;
 let confirmed: (method: string, params: Params) => Answer;
 let sent: { command: string; method: string; params: Params }[];
@@ -105,6 +106,7 @@ beforeEach(() => {
   blocked = [];
   openPage.mockReset();
   reaches = [landing("one")];
+  unresolved = [];
   rows = [
     row("set", "common", { title: "共用", common: true, layouts: ["main"] }),
     row("note", "rules", {
@@ -155,6 +157,7 @@ beforeEach(() => {
         sets: [],
         layouts: [],
         targets: reaches,
+        unresolved,
       }),
     "compose.preview": () =>
       ok({
@@ -696,10 +699,46 @@ test("Landings that cannot be worked out are never counted as unaffected", async
   reaches = [];
   await open();
   await screen.findByText(/有 2 个落点现在算不出内容/);
+  unresolved = [
+    {
+      target: "two",
+      title: "Desk · two",
+      code: "blocked",
+      message: "words",
+      details: { variable: "desk" },
+    },
+    { target: "three", title: null, code: "not_found", message: "words" },
+  ];
   await type("「规矩」的正文", "new\n");
-  await screen.findByText(/没有落点会受影响，另有 2 个落点算不出来/, {
+  await screen.findByText(/有 2 个落点暂时算不出影响/, {
     selector: ".library-bar span",
   });
+  expect(text()).not.toContain("没有落点会受影响");
+  expect(text()).toContain("Desk · two现在写不了：缺变量「desk」");
+  answers["library.write"] = () =>
+    written({ apply: { applied: [], held: [] } });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("有 2 个落点暂时算不出影响");
+});
+
+test("What waits because of this save is told by the service", async () => {
+  await open();
+  await type("「规矩」的正文", "new\n");
+  const key = (id: string) => ({ target: "one", slot: "always", id });
+  answers["library.write"] = () =>
+    written({
+      apply: {
+        held: [
+          { key: key("rules"), new: false },
+          { key: key("moved"), new: true },
+        ],
+      },
+    });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("还没写进 Desk · one");
+  expect(receipt.textContent).toContain("还有 1 项在等你确认，和这次保存无关");
 });
 
 test("One file read by several landings is one place; what waits says why", async () => {
