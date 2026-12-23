@@ -13,6 +13,7 @@ use crate::{
     v2::{
         adapter,
         contract::{digest_json, Code, Confirmation, RepoBlob, RepoFileChange, TxLock},
+        git::publish::Staging,
         import::batch::{Batch, Destination, Preview, Selection, Source},
         layout::single::{self, bind, Conflict, Expansion, ImportedRoot, Role, Status},
         secrets::publish::Vault,
@@ -27,24 +28,45 @@ use std::{
     path::Path,
 };
 
-/// Where this machine's library can store a batch now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Store {
+/// Where this machine's library stores a batch. Judged once per plan and part of the context
+/// its digest and the confirmation are bound to: another way, another repository or another
+/// verified commit there is another plan, and the commit does only what was confirmed.
+#[derive(Debug, Clone, Serialize)]
+struct Store {
+    way: Way,
+    /// The approved repository, `None` before one is connected.
+    destination: Option<String>,
+    /// The last commit verified there.
+    base: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+enum Way {
     /// An approved remote that already holds this library: committed and pushed together.
-    Remote(String),
+    Push(String),
     /// No remote yet, or nothing pushed to it yet: a local commit. A later `sync.run` pushes it,
     /// with the same destination review and full history scan as every first push.
     Local { remote: bool },
 }
 
-fn store(ctx: &Ctx) -> Result<Store> {
-    let s = super::state::staging(ctx.env);
-    Ok(match (s.remote()?, s.anchor()?) {
-        (Some(url), Some(_)) => Store::Remote(url),
-        (remote, _) => Store::Local {
-            remote: remote.is_some(),
-        },
-    })
+impl Store {
+    fn of(s: &Staging) -> Result<Self> {
+        let base = s.anchor()?;
+        Ok(Self {
+            way: match s.remote()? {
+                Some(url) if base.is_some() => Way::Push(url),
+                remote => Way::Local {
+                    remote: remote.is_some(),
+                },
+            },
+            destination: s.destination()?,
+            base,
+        })
+    }
+
+    fn pushes(&self) -> bool {
+        matches!(self.way, Way::Push(_))
+    }
 }
 
 /// Chosen items this machine cannot store without a private repository, by why. A device-only
@@ -137,7 +159,7 @@ fn invalid() -> crate::Error {
 
 /// Review B M1: the layout this machine follows (or `default` on a machine that follows none)
 /// binds every imported root to the persona its content is filed under, in the same commit; a
-/// machine without `local.toml` then follows that layout.
+/// machine without `local.toml` then follows that layout. `store` is where all of it goes.
 #[derive(Debug, Clone)]
 struct Landings {
     layout: String,
@@ -151,6 +173,7 @@ struct Landings {
     conflicts: Vec<Conflict>,
     /// No `local.toml` yet: the batch selects `layout` on this machine.
     selects: bool,
+    store: Store,
     /// The layout as it will be on this machine.
     planned: Expansion,
     sources: Vec<SourceView>,
@@ -350,7 +373,8 @@ fn with_batch<T>(
     if let Some(url) = &remote {
         approved_remote(ctx, record, url)?;
     }
-    let context = digest_json(&(Vault::open(env)?.import_context()?, &live))?;
+    let store = Store::of(&s)?;
+    let context = digest_json(&(Vault::open(env)?.import_context()?, &live, &store))?;
     let bound = single::bind_roots(&layout, existing.as_deref(), env.home(), &machine, &roots)?;
     let text = bound.text.clone().or_else(|| existing.clone());
     let personas = match &text {
@@ -397,6 +421,7 @@ fn with_batch<T>(
         fresh: bound.landings,
         conflicts: bound.conflicts,
         selects: active.local.is_none(),
+        store,
         planned,
         sources: views,
         vendors: granted.views,
@@ -461,7 +486,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     out["layout"] = landing_view(&p, &landings);
     // Without a private repository the batch is stored on this machine only, and these items
     // keep it from being stored at all.
-    if let Store::Local { .. } = store(ctx)? {
+    if !landings.store.pushes() {
         out["local_only"] = json!({"needs_remote": NeedsRemote::of(&p)});
     }
     out["sources"] = serde_json::to_value(&landings.sources)?;
@@ -489,15 +514,15 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             )
             .details(json!({"layout": landings.layout, "conflicts": landings.conflicts})));
     }
-    let mut summary = vec![match store(ctx)? {
-        Store::Remote(url) => format!(
+    let mut summary = vec![match &landings.store.way {
+        Way::Push(url) => format!(
             "导入 {} 项到知识库，并推送到私有仓 {url}；agent 自己的文件不变",
             p.choices.len()
         ),
-        Store::Local { remote } => {
+        Way::Local { remote } => {
             let needs = NeedsRemote::of(&p);
             if !needs.is_empty() {
-                return Err(needs.refusal(remote));
+                return Err(needs.refusal(*remote));
             }
             format!(
                 "导入 {} 项到这台电脑上的知识库，先不推送，agent 自己的文件不变；连上私有仓后，下次同步再推送，推送前会照常核对私有仓并检查全部历史",
@@ -506,6 +531,9 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
     }];
     let mut details = Vec::new();
+    if let Some(base) = &landings.store.base {
+        details.push(format!("私有仓上核验过的提交 {base}"));
+    }
     let reach = landings.reach(&p, &common);
     for row in p.items.iter().filter(|r| p.choices.contains_key(&r.key)) {
         let choice = &p.choices[&row.key];
@@ -608,7 +636,8 @@ pub(super) fn commit(
     let proof =
         proof.ok_or_else(|| Code::NeedsLocalConfirmation.err("review this batch locally"))?;
     with_batch(ctx, &params, |batch, choices, context, live, landings| {
-        let pushes = matches!(store(ctx)?, Store::Remote(_));
+        // Of the context `store_for` compares with the confirmation before it stores anything.
+        let pushes = landings.store.pushes();
         let mut commit = None;
         let outcome = batch.store_for(
             &tx.lock,
