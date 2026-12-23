@@ -319,9 +319,9 @@ pub(super) fn set_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         text(params, "plan").ok_or_else(|| Code::InvalidParams.err("plan is required"))?;
     let p = planned(ctx, params, false)?;
     if p.binding.digest()? != expected {
-        return Err(Code::PlanChanged.err(
+        return Err(ctx.env.probes().or_silent(Code::PlanChanged.err(
             "what these variables change is no longer what was previewed; preview them again",
-        ));
+        )));
     }
     Ok(Prepared {
         binding: p.binding.clone(),

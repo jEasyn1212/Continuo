@@ -6,7 +6,7 @@ use super::{effective_ops, targets, Ctx};
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView},
+            host::HostView,
             planner::retire::{retire, Region, Users},
         },
         contract::{
@@ -29,7 +29,7 @@ fn same_root(a: &Instance, b: &Instance) -> bool {
 /// The landings of `ledger` as this machine approved them, without `skip`. One that cannot be
 /// rendered now counts as using whatever it was ever recorded as reading.
 fn approved(ctx: &Ctx, ledger: &Ledger, users: &mut Users, skip: &BTreeSet<String>) {
-    let host = AdapterHost::new(ctx.env.home());
+    let host = ctx.env.adapters();
     let rendered = ledger.rendered(ctx.env.paths()).unwrap_or_default();
     for id in ledger.landings.keys().filter(|id| !skip.contains(*id)) {
         let landing = rendered.iter().find(|(_, t)| &t.id == id);
@@ -119,7 +119,7 @@ pub(super) fn fates(
     let ledger = effective_ops::ledger(env)?;
     let expansion = single::expand(library, env.home(), selection, &targets::rules())?;
     let (ready, absent) = targets::resolve_all(env, library, &expansion);
-    let host = AdapterHost::new(env.home());
+    let host = env.adapters();
     let mut users = Users::new(&Writer::new(env.paths()).receipts()?);
     let (mut write, mut fields) = (Vec::new(), Vec::new());
     let mut add_scope = |instance: &Instance| -> Result<()> {

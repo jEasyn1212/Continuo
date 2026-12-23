@@ -1278,6 +1278,9 @@ impl Impact<'_> {
                 if e.code == Code::ExternalChange.as_str() {
                     reasons.insert(Reason::HandEdit);
                 }
+                if Code::ProbeFailed.is(&e) {
+                    reasons.insert(Reason::NoAnswer);
+                }
                 (Vec::new(), Some(e))
             }
         };
@@ -1519,8 +1522,10 @@ fn prepare(ctx: &Ctx, params: &Value, action: Action) -> Result<Prepared> {
     Vault::open(ctx.env)?.require_member()?;
     let p = planned(ctx, action, params, false)?;
     if text(params, "plan").is_some_and(|plan| Some(plan) != p.binding.digest().ok().as_deref()) {
-        return Err(Code::PlanChanged
-            .err("the library changed since this edit was previewed; preview it again"));
+        return Err(ctx.env.probes().or_silent(
+            Code::PlanChanged
+                .err("the library changed since this edit was previewed; preview it again"),
+        ));
     }
     let staging = trusted_staging(ctx.env, &p.state);
     let paths: Vec<String> = p.changes.paths().map(str::to_owned).collect();

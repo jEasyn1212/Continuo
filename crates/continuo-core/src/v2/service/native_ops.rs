@@ -18,7 +18,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView},
+            host::HostView,
             planner::{
                 self,
                 retire::{retire, Retired},
@@ -381,7 +381,7 @@ fn exclude_unmanaged(
         }
     };
     let state = active(ctx.env)?.state;
-    let host = AdapterHost::new(ctx.env.home());
+    let host = ctx.env.adapters();
     let writer = writer(ctx);
     let staging = trusted_staging(ctx.env, &state);
     let pairs = [(resolved.instance.clone(), resolved.target.clone())];
@@ -493,7 +493,7 @@ fn materialize(
     let env = ctx.env;
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
-    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, shown)?;
+    let rendered = env.adapters().render(&resolved.instance, shown)?;
     let mut plan = rendered.plan;
     // Everything the target renders, also what this machine keeps out of its hands.
     let rendered_plan = plan.clone();
@@ -502,6 +502,9 @@ fn materialize(
     exclude_unmanaged(ctx, resolved, &mut plan, &mut skills)?;
     let target = &resolved.target;
     if plan.blocked() {
+        if env.adapters().silent(&resolved.instance) {
+            return Err(env.probes().no_answer());
+        }
         let items: Vec<_> = plan
             .degradations
             .iter()
@@ -557,7 +560,7 @@ fn materialize(
                 continue;
             };
             if (&old.agent, &old.home) != (&resolved.instance.agent, &resolved.instance.home) {
-                let old = AdapterHost::new(env.home()).scope(old)?;
+                let old = env.adapters().scope(old)?;
                 for s in &old.write {
                     check_scope(env, s)?;
                 }
@@ -651,7 +654,7 @@ pub(super) fn impact(
         confidential,
     )?;
     let before = approved
-        .and_then(|(i, t)| AdapterHost::new(ctx.env.home()).render(i, t).ok())
+        .and_then(|(i, t)| ctx.env.adapters().render(i, t).ok())
         .into_iter()
         .flat_map(|r| r.plan.effects.0);
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
