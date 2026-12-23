@@ -98,6 +98,8 @@ impl Vault<'_> {
             };
             result["pairing_code"] = json!(request.code(&self.repo.repo_id)?);
             edits.insert(path, Some(encode(&request)?));
+            // Saved with the attempt below; shown only once the request is in the library.
+            self.state.request = Some(request);
             approval = None;
         } else {
             let mut list = old.clone().unwrap_or_else(|| List {

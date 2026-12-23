@@ -20,6 +20,7 @@ mod effective_ops;
 mod entry_ops;
 mod file_view;
 mod handlers;
+mod history_view;
 mod import_ops;
 mod library_ops;
 mod native_ops;

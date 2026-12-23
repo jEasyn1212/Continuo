@@ -991,12 +991,12 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 | 操作 | 种类 | 说明 |
 |---|---|---|
 | `sync.held` | 读 | 冻结项（已批准版本 → 最新候选、原因、效果）、撤回后的钉住项、应用记录（最新在前）、离线摘要和提示。每个冻结项带 `item`（`目标:槽位:ID`），可以直接交给 `sync.decide` |
-| `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed` |
+| `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed`。可选的 `version` 核对人看到的是不是这个候选（§12.15） |
 | `sync.undo_apply` | 变更，按风险确认 | 默认仅撤回本机并钉住。显式 `revert_repository = true` 还会生成还原提交，需本机确认（§6）。写入器先记录撤回和提交号，切换完成前按原父提交更新 `main`，中断时由切换日志续做 |
 | `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空 |
 | `sync.status` | 读 | 区分 `head`、`checkout`、`applied` 和上次可信 `remote`。报告未推数量、最早时间、最近成功收取、待审外改数、双改和冻结 |
 | `sync.check` | 读，管理权限 | 离线检查未发布历史及带工作树外改的候选快照。不会暂存、提交或更新远端 |
-| `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级 |
+| `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级。可选的 `version` 核对人看到的是不是这一批冲突（§12.15） |
 | `sync.unpin` | 变更，`Always` | `item` 来自 `sync.held.pins`。解除后留给下轮重新分级 |
 | `sync.acknowledge` | 变更，`Always` | `kind` 取 `notices`（默认，事后通知）、`summary`（离线或大批量摘要）、`disclosure`（首次告知）。确认摘要后下轮仍按风险分级 |
 
@@ -1013,7 +1013,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
   ```
 
   命令名不能带 `/`，路径必须是绝对路径，变量名只能用字母、数字和下划线，未知表一律拒绝。格式错误返回 `invalid_format_v1`，而且在弹出任何确认之前就返回。
-- **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--plan SHA256]`、`continuo undo --record ID [--revert-repository]`、`continuo sync status`、`continuo sync check`、`continuo sync resolve --entry 类别/ID --choice local|remote`、`continuo unpin --item 目标:槽位:ID`、`continuo acknowledge [--kind notices|summary|disclosure]`，以及 `sync --background`（后台调用者，从不确认）。
+- **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]`、`continuo undo --record ID [--revert-repository]`、`continuo sync status`、`continuo sync check`、`continuo sync resolve --entry 类别/ID --choice local|remote [--version SHA256]`、`continuo unpin --item 目标:槽位:ID`、`continuo acknowledge [--kind notices|summary|disclosure]`，以及 `sync --background`（后台调用者，从不确认）。
 - **验证**：
   - `crates/continuo-core/tests/v2_c4_wiring.rs`：apply 在同一事务里记落点，没有新变化的轮次不改清单，回滚时清单一起回退；动态命令被轮次冻结，`local.apply` 被挡住，`sync.decide` 只有能本机确认的调用者才能接受，`local.rollback` 把这轮转成撤回并留下钉住项，再回滚一次就回到 `local.apply` 之前的字节，清单只退回 apply 记的落点，钉住项和记录保留；`${skill_dir:}` 连接在 apply 时绑定到已核实副本，下一轮不再冻结；`revoke` 和过期的 `plan`；`programs.toml` 的格式检查。整个文件用经符号链接的临时 HOME。
   - `v2_smoke::secret_grant_and_held_through_the_binary`：真实二进制下，批处理得到 `needs_local_confirmation`，控制终端能走到 C3，`programs.toml` 格式错误时直接返回 `invalid_format_v1`，不弹确认；另测 `held`、`undo`。
@@ -1390,3 +1390,62 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 - 技能的 `skills.d` 元数据（依赖、互斥、变体）不能在这里改；技能里的单个文件只能加和改，不能删。
 - 加密条目不能在这里改正文，第三方快照只读。
 - 恢复被删除的 ID 没有入口；同一个 ID 不能重新使用。
+
+### 12.15 同步页的只读字段和 `version`（D2d、D2e 只看这一节就能用）
+
+只加了返回字段和两个可选参数，权限要求和确认规则都没变。带库内容的字段只在 `sync.held` 里，它要管理读权限，MCP 默认的只读权限读不到。
+
+**`FileChange`**：下面 `changes` 里的一项。
+
+```json
+{"path": "skills/tidy/SKILL.md", "change": "create|modify|remove", "diff": "@@ …", "truncated": true}
+{"path": "notes/diary.md.age", "change": "modify", "unavailable": "encrypted|binary|too_large"}
+```
+
+- `diff` 是统一 diff，两边都先脱敏再比较，本机家目录写成 `~`。没有 `diff` 时看 `unavailable`；`truncated: true` 表示没显示全，这时也可能没有 `diff`。
+- 上限：每边 512 KiB，每个 diff 64 KiB，一次返回合计 2 MiB。
+- 条目在比较的两个版本或现在的 `main` 里只要有一个是整文件加密的，就只给文件名，标 `encrypted`，以前的明文也不给。
+
+**`sync.held`**
+
+| 字段 | 内容 |
+|---|---|
+| `held[].version` | 这一项现在的摘要，由已批准版本、候选和是否删除算出，提交决定时带回去。布局改动是整个落点一起接受的，这时摘要包含同一落点的所有布局项 |
+| `held[].changes` | `FileChange[]`，从这个落点现在生效的版本到最新候选。从组合里移除时，文件还在库里，但对这个落点是 `remove`。条目自己的文件没变时，列出引起变化的组合、布局或代码文件。历史里已经找不到旧版本时是 `null` |
+| `conflicts` | `[{entry, version, local, remote}]`，`local`、`remote` 是 `{deleted, files: [{path, text?, unavailable?}]}`，只列两边不同的文件，`text` 是脱敏后的全文。同一批冲突要一起决定，所以 `version` 都一样。没有冲突，或冲突之后库又变了，就是空数组 |
+| `records[].changes` | `FileChange[]`，这次应用改了什么。只有最新 20 条有，更早的和找不到版本的是 `null` |
+
+**`sync.decide`、`sync.resolve` 的 `version`**：传 `sync.held` 里对应项的 `version`。现在的内容不是它，就返回 `plan_changed`，在问人之前就拒绝，没有写入；这一项已经不在了也一样。`accept`、`defer`、`revoke` 都支持。不传时行为和以前相同。`sync.decide` 接受时的确认摘要会列出 `create|modify|remove 文件`，在终端里确认的人也能看出改了什么。
+
+页面用法：
+
+```tsx
+const outcome = await run("sync.decide", { item: h.item, decision: "accept", version: h.version });
+if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看一遍
+```
+
+**`sync.status`**
+
+| 字段 | 内容 |
+|---|---|
+| `repo_id` | 这个库的 ID，和 `repo.join` 返回的相同 |
+| `remote_configured` | 有没有配置远端 |
+| `remote_url` | 给人看的远端地址，没有就是 `null`。去掉了用户名、口令、查询参数和片段；本机目录只写「本机目录」；认不出来的写「无法识别的地址」 |
+| `repair` | `null` 或 `{action}`，`action` 直接交给 `sync.repair`：`review_main`（本机历史有没审过的提交）、`resume_import`（导入记录和历史对不上，但能回到那次导入）、`abandon`（回不去，只能放弃）、`normalize_paths`（技能文件名要改成标准写法，能改才提示）。导入只是中断了、重跑同一次导入就能接上时是 `null` |
+| `disclosure` | `null` 或字符串数组：还没确认过的「自动应用」首次告知，确认用 `sync.acknowledge {kind: "disclosure"}` |
+| `external_paths` | 工作树里没审过的改动，最多列 200 个路径；总数看 `external_changes` |
+
+**`sync.run`** 因为本机历史没审过而返回 `blocked` 时，`details.findings` 和 `sync.check` 列的一样：`[{path, rule, commit}]`；检查没发现问题就是空数组。
+
+**`device.list`**
+
+- `pending`：`[{device, pairing_code, fingerprint}]`，等批准的申请。配对码和指纹用申请里的公钥现算，不看申请自称的值；申请格式不对时两个都是 `null`，也批准不了。
+- `this_device`：`{id, member, key, pairing_code?}`。`key` 是 `file`、`keychain`，还没有钥匙时是 `null`。`pairing_code` 只在申请已经进库、还没被批准时有，用本机记下的公钥算，所以仓库里的申请被人换过时，两台设备显示的码不一样。
+- 都不读私钥，不会触发钥匙串。
+- 这一版之前发出、还没批准的申请没有本机记录，不显示 `pairing_code`，用当时 `device.request` 返回的码核对。
+
+**`secret.list`** 的 `uses`：`[{id, target, entry, status}]`，`entry` 是连接的 ID，只有标识没有值。
+
+- `granted`：已放行。
+- `pending`：还没放行，或连接还没被接受。
+- `unknown`：现在说不准。这个连接有改动在等决定，或者本机的库和已发布的不一致，例如还没推送。原生文件里可能还留着以前放行的值，所以不写成 `pending`。

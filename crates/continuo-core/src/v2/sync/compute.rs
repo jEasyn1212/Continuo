@@ -1048,22 +1048,8 @@ impl Engine<'_> {
             }
             Request::Decide { keys } => {
                 method = "sync.decide";
-                let mut keys = keys.clone();
-                // A layout change is accepted for the whole landing at once.
-                for k in keys.clone() {
-                    if l.held(&k)
-                        .is_some_and(|h| h.reasons.contains(&Reason::Layout))
-                    {
-                        keys.extend(
-                            l.held
-                                .iter()
-                                .filter(|h| {
-                                    h.key.target == k.target && h.reasons.contains(&Reason::Layout)
-                                })
-                                .map(|h| h.key.clone()),
-                        );
-                    }
-                }
+                let keys: BTreeSet<EntryKey> =
+                    keys.iter().flat_map(|k| l.accepted_with(k)).collect();
                 for k in &keys {
                     let h = l
                         .held(k)

@@ -18,6 +18,7 @@ use super::{
     writer::Writer,
 };
 use crate::Result;
+pub(crate) use connection::digest as connection_digest;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},

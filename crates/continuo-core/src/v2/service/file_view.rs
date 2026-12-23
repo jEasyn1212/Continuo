@@ -69,11 +69,24 @@ pub(super) fn file_view(
     after: Option<&[u8]>,
     home: &Path,
 ) -> Option<FileView> {
-    let change = match (before, after) {
-        (None, None) => return None,
-        (None, Some(_)) => Change::Create,
-        (Some(_), None) => Change::Remove,
-        (Some(a), Some(b)) if a == b => return None,
+    if before == after {
+        return None;
+    }
+    let side = |bytes: Option<&[u8]>| bytes.map(|b| readable(path, b).map(str::to_owned));
+    Some(compared(path, side(before), side(after), home))
+}
+
+/// The same for sides already read: `None` when the file is not there, `Err` when its text is
+/// not shown.
+pub(super) fn compared(
+    path: &str,
+    before: Option<Result<String, Unavailable>>,
+    after: Option<Result<String, Unavailable>>,
+    home: &Path,
+) -> FileView {
+    let change = match (&before, &after) {
+        (None, _) => Change::Create,
+        (_, None) => Change::Remove,
         _ => Change::Modify,
     };
     let mut view = FileView {
@@ -83,9 +96,9 @@ pub(super) fn file_view(
         truncated: false,
         unavailable: None,
     };
-    let side = |bytes: Option<&[u8]>| match bytes {
+    let side = |text: Option<Result<String, Unavailable>>| match text {
         None => Ok(String::new()),
-        Some(b) => readable(path, b).map(|t| shown(t, home)),
+        Some(text) => text.map(|t| shown(&t, home)),
     };
     match (side(before), side(after)) {
         (Ok(a), Ok(b)) => match line_diff(&a, &b, &format!("/{path}")) {
@@ -94,7 +107,7 @@ pub(super) fn file_view(
         },
         (Err(why), _) | (_, Err(why)) => view.unavailable = Some(why),
     }
-    Some(view)
+    view
 }
 
 /// At most `DIFF_LIMIT` bytes, whole lines only.

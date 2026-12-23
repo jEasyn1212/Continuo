@@ -285,6 +285,12 @@ impl Staging {
         Ok(commit)
     }
 
+    /// Whether `resume_import` can go back to the commit this import record describes.
+    pub(crate) fn resumable(&self, record: &str, repo_id: &str, main: &str) -> bool {
+        self.pending_target(record.as_bytes(), repo_id, main)
+            .is_ok()
+    }
+
     pub fn preview_repair(
         &self,
         lock: &TxLock,

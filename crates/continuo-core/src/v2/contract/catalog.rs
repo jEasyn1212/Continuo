@@ -348,7 +348,7 @@ fn build() -> Vec<Operation> {
         // (ask-first and `off` entries); C4's `Prepared::confirm` is `Always` for it (D1).
         op("sync.decide", "C4", WA, Always,
             "Accept, defer or revoke one frozen change",
-            schema(&[("item", string()), ("decision", one_of(&["accept", "defer", "revoke"])), ("plan", sha256())], &["item", "decision"])),
+            schema(&[("item", string()), ("decision", one_of(&["accept", "defer", "revoke"])), ("version", sha256()), ("plan", sha256())], &["item", "decision"])),
         op("sync.undo_apply", "C4", WA, Risk,
             "Undo one automatic apply on this machine without touching later changes",
             schema(&[("record", string()), ("revert_repository", json!({"type": "boolean"}))], &["record"])),
@@ -361,6 +361,7 @@ fn build() -> Vec<Operation> {
         op("sync.resolve", "C1", WNA, Always,
             "Resolve source conflicts together against both reviewed parents, then apply by risk",
             schema(&[("entry", string()), ("choice", one_of(&["local", "remote", "merged"])), ("content", string()),
+                ("version", sha256()),
                 ("others",json!({"type":"object","propertyNames":string(),"additionalProperties":one_of(&["local","remote"])}))], &["entry", "choice"])),
         // Secrets and devices. Secret values and passphrases never travel as parameters; the
         // confirming interface collects them.

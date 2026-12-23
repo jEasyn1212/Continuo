@@ -12,6 +12,23 @@ pub(crate) struct PathRepair {
 }
 
 impl Staging {
+    /// `main`, or a fetched remote tip that is not merged yet, holds paths `normalize_paths`
+    /// can fix.
+    pub(crate) fn needs_path_repair(&self, main: &str) -> Result<bool> {
+        let bad = |commit: &str| -> Result<bool> {
+            let mut entries = ls_tree(&self.git, &self.dir, commit)?;
+            let names = crate::v2::git::control::project_paths(&mut entries);
+            Ok(names.is_ok_and(|names| !names.is_empty()))
+        };
+        if bad(main)? {
+            return Ok(true);
+        }
+        match self.resolve(INCOMING) {
+            Ok(tip) if tip != main && !self.ancestor(&tip, main)? => bad(&tip),
+            _ => Ok(false),
+        }
+    }
+
     pub(crate) fn path_repair_plan(
         &self,
         lock: &TxLock,

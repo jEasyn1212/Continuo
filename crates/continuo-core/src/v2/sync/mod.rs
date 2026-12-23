@@ -371,8 +371,13 @@ impl Engine<'_> {
     }
 
     fn disclosure(&self, status: &Status) -> Option<&'static [&'static str]> {
-        (self.mode == AutoApply::Text && !status.disclosed).then_some(&AUTO_APPLY_DISCLOSURE[..])
+        disclosure(self.mode, status)
     }
+}
+
+/// What `auto_apply = "text"` means, until the person has acknowledged it.
+pub(crate) fn disclosure(mode: AutoApply, status: &Status) -> Option<&'static [&'static str]> {
+    (mode == AutoApply::Text && !status.disclosed).then_some(&AUTO_APPLY_DISCLOSURE[..])
 }
 
 fn views(l: &Ledger) -> Vec<HeldView> {

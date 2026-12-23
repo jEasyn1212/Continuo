@@ -535,10 +535,11 @@ impl Staging {
             .collect()
     }
 
-    pub(crate) fn external_count(&self, worktree: &Path) -> Result<usize> {
+    /// Library paths with changes nobody reviewed, in the active worktree.
+    pub(crate) fn external_paths(&self, worktree: &Path) -> Result<BTreeSet<String>> {
         self.worktree_head(worktree)?
             .ok_or_else(|| Code::Blocked.err("missing active tree"))?;
-        Ok(self.dirty(worktree)?.len())
+        self.dirty(worktree)
     }
 
     fn external_changes(&self, worktree: &Path) -> Result<Vec<RepoFileChange>> {

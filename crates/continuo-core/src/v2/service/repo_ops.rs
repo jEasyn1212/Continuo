@@ -1,8 +1,9 @@
 //! `repo.init` and `sync.run` (A6).
 use super::{
     state::{
-        active, check_commit_identity, checked, expand_path, pending_import, remote_dir, staging,
-        trusted_staging, Active, Pending, RemoteState, RepoState, DEFAULT_LAYOUT,
+        active, check_commit_identity, checked, expand_path, pending_file, pending_import,
+        read_state, remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
+        DEFAULT_LAYOUT,
     },
     Ctx, Prepared, Tx,
 };
@@ -12,13 +13,16 @@ use crate::{
             api::{Init, SyncRun},
             digest_json,
             error::Code,
+            redact::redact,
             Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         effective::status::{SourceStop, Status},
-        git::publish::{check_remote_url, Incoming, Side, Staging},
+        effects::AutoApply,
+        git::publish::{check_remote_url, local_remote_path, Incoming, Side, Staging},
         library::Library,
         secrets::grants::{Publication, PublicationState},
         secrets::publish::Vault,
+        sync,
     },
     Result,
 };
@@ -260,9 +264,16 @@ pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Res
     // A frozen checkout is allowed to lag. An arbitrary replacement of main
     // is not proof of review: only C1 integration/repair or a trusted tip is.
     if live != head && !staging.reviewed(&head) && !staging.is_trusted_tip(&head)? {
+        // What `sync.check` finds in it, when that is why nobody reviewed it.
+        let findings = staging
+            .check_sync(&head, None, None)
+            .err()
+            .and_then(|e| e.details)
+            .and_then(|mut d| d.get_mut("findings").map(Value::take))
+            .unwrap_or_else(|| json!([]));
         return Err(Code::Blocked
             .err("review the unrecognized staging tip before syncing")
-            .details(json!({"commit":head,"next":"sync.repair"})));
+            .details(json!({"commit":head,"next":"sync.repair","findings":findings})));
     }
     // An import that committed but has not finished (its record is still there) keeps sync
     // paused, whatever the worktree and local.toml look like.
@@ -497,6 +508,60 @@ fn finish(
     Ok(value)
 }
 
+/// Names of unreviewed worktree files one status lists; `external_changes` counts them all.
+const EXTERNAL_PATHS: usize = 200;
+
+/// The remote as a person recognizes it: no user name, credential or query, and a local
+/// directory only as such.
+fn shown_remote(url: &str) -> String {
+    if local_remote_path(url).is_some() {
+        return "本机目录".into();
+    }
+    let shown = match url::Url::parse(url) {
+        Ok(u) => u.host_str().map(|host| {
+            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{}://{host}{port}{}", u.scheme(), u.path())
+        }),
+        // `user@host:path`
+        Err(_) => url
+            .rsplit_once('@')
+            .map(|(_, rest)| rest)
+            .filter(|rest| rest.contains(':'))
+            .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest).to_owned()),
+    };
+    shown.map_or_else(|| "无法识别的地址".into(), |s| redact(&s))
+}
+
+/// The `sync.repair` action that gets this machine out of what `sync.run` stops at, if one
+/// does. An import that only has to be run again is not one of them.
+fn repair_needed(
+    ctx: &Ctx,
+    active: &Active,
+    staging: &Staging,
+    head: &str,
+) -> Result<Option<&'static str>> {
+    match pending_import(ctx.env, &active.state, staging, head)? {
+        Pending::Resumable(_) => return Ok(None),
+        Pending::Foreign => {
+            let record = read_state(ctx.env, &pending_file(ctx.env))?.unwrap_or_default();
+            return Ok(Some(
+                match staging.resumable(&record, &active.state.repo_id, head) {
+                    true => "resume_import",
+                    false => "abandon",
+                },
+            ));
+        }
+        Pending::None => {}
+    }
+    if staging.needs_path_repair(head)? {
+        return Ok(Some("normalize_paths"));
+    }
+    let live = staging.worktree_head(&active.state.repo)?;
+    let known =
+        live.as_deref() == Some(head) || staging.reviewed(head) || staging.is_trusted_tip(head)?;
+    Ok((!known).then_some("review_main"))
+}
+
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let active = active(ctx.env)?;
     let s = trusted_staging(ctx.env, &active.state);
@@ -508,10 +573,20 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let status = Status::load(ctx.env.paths())?;
     let ledger = super::effective_ops::ledger(ctx.env)?;
     let remote = s.anchor()?;
-    let source = status
-        .source
-        .filter(|c| c.local == head && remote.as_ref() == Some(&c.remote));
+    let source = super::effective_ops::current_stop(&s, &status)?;
+    let url = s.remote()?;
+    let external = s.external_paths(&active.state.repo)?;
+    let mode = match &active.local {
+        Some(local) => AutoApply::from_local_toml(&local.text)?,
+        None => AutoApply::Text,
+    };
     Ok(json!({
+        "repo_id": active.state.repo_id,
+        "remote_configured": url.is_some(),
+        "remote_url": url.as_deref().map(shown_remote),
+        "repair": repair_needed(ctx, &active, &s, &head)?.map(|action| json!({"action": action})),
+        "disclosure": sync::disclosure(mode, &status),
+        "external_paths": external.iter().take(EXTERNAL_PATHS).collect::<Vec<_>>(),
         "head": head,
         "checkout": s.worktree_head(&active.state.repo)?,
         "path_backups":s.path_backups(&active.state.repo)?.into_iter()
@@ -526,8 +601,8 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "applied": ledger.applied,
         "held": ledger.held.iter().map(|h| h.key.to_string()).collect::<Vec<_>>(),
         "pins": ledger.pins.iter().map(|p| p.key.to_string()).collect::<Vec<_>>(),
-        "external_changes": s.external_count(&active.state.repo)?,
-        "conflicts": source.as_ref().map(|s| s.conflicts.clone()).unwrap_or_default(),
+        "external_changes": external.len(),
+        "conflicts": source.map(|s| s.conflicts.clone()).unwrap_or_default(),
         "source": source,
         "summary": status.summary,
         "notices": status.notices,
@@ -569,9 +644,16 @@ pub(super) fn resolve_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .as_deref()
             .ok_or_else(|| Code::NotFound.err("configure a remote first"))?;
         let s = trusted_staging(ctx.env, &plan.state);
-        let stop = Status::load(ctx.env.paths())?
-            .source
-            .ok_or_else(|| Code::NotFound.err("no source conflicts"))?;
+        let source = Status::load(ctx.env.paths())?.source;
+        // The conflicts the person looked at, before anyone is asked: a later sync may have
+        // stopped at other content since.
+        if let Some(seen) = text(params, "version") {
+            if source.as_ref().is_none_or(|s| s.stamp != seen) {
+                return Err(Code::PlanChanged
+                    .err("the conflicts are not the ones that were listed; list them again"));
+            }
+        }
+        let stop = source.ok_or_else(|| Code::NotFound.err("no source conflicts"))?;
         let mut incoming =
             s.stopped(lock, url, &s.source_drafts(&plan.state.repo)?, &stop.stamp)?;
         let entry = text(params, "entry").unwrap_or_default();
@@ -647,4 +729,43 @@ pub(super) fn resolve_commit(
 ) -> Result<Value> {
     let Resolution(plan, incoming, choices) = downcast(p)?;
     integrate(ctx, tx, plan, Some(incoming), choices, proof)
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::shown_remote;
+
+    #[test]
+    fn a_shown_remote_carries_no_user_credential_query_or_local_path() {
+        for (url, shown) in [
+            ("/Users/fictional/library.git", "本机目录"),
+            ("file:///Users/fictional/library.git", "本机目录"),
+            (
+                "https://github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "https://user:pw@example.invalid:8443/org/repo.git?token=abc#frag",
+                "https://example.invalid:8443/org/repo.git",
+            ),
+            (
+                "https://ghp_token@github.com/org/repo.git",
+                "https://github.com/org/repo.git",
+            ),
+            (
+                "ssh://git:pw@github.com:22/org/repo.git",
+                "ssh://github.com:22/org/repo.git",
+            ),
+            ("git@github.com:org/repo.git", "github.com:org/repo.git"),
+            ("token:pw@github.com:org/repo.git", "无法识别的地址"),
+            ("not a remote", "无法识别的地址"),
+        ] {
+            assert_eq!(shown_remote(url), shown, "{url}");
+        }
+        let token = format!("https://example.invalid/ghp_{}/repo.git", "a".repeat(36));
+        assert_eq!(
+            shown_remote(&token),
+            "https://example.invalid/[redacted]/repo.git"
+        );
+    }
 }
