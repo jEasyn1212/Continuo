@@ -220,7 +220,9 @@ export function useTitleIn() {
   return (landing: string, of: Layout | undefined) => {
     const find = (layout?: Layout) =>
       layout?.targets.find((t) => t.id === landing);
-    const found = find(of);
+    // One that left the layout may still be in another.
+    const found =
+      find(of) ?? registry?.layouts.map(find).find((t) => t !== undefined);
     const title = registry?.titles.get(landing);
     if (title && (!found || find(registry?.layout)?.agent === found.agent))
       return oneLine(title);
