@@ -532,6 +532,7 @@ impl Drift<'_> {
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
         snapshot.effects = effects_at(plan.effects, &op);
+        snapshot.effects.extend(skills::written(&plan.ops, &op)?);
         Ok(())
     }
 

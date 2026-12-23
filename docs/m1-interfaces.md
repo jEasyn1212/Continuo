@@ -1716,7 +1716,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `local.plan`、`local.apply` | 用 | 换布局（`layout.select`）之后的应用也一样 |
 | `local.rollback` | 用 | 选中同步轮次时走 `sync.undo_apply` |
 | 已离开布局的落点的 `local.apply`、`sync.decide` | 用 | 只撤除（§12.21），所以只有删除，没有新内容可列 |
-| `local.reclaim` 的 `restore` | 用 | 只列这一处的效果，同一落点别处的不列。一直要本机确认，MCP 和后台做不了 |
+| `local.reclaim` 的 `restore` | 用 | 只列这一处的效果，同一落点别处的不列。放回一个技能文件时，文件里有的命令、引用和设置都列，不管这次手改有没有碰到。一直要本机确认，MCP 和后台做不了 |
 | `local.reclaim` 的 `reclaim` | 用 | 收回笔记按改了什么列；收回技能副本另外照旧，只要文件里有命令或 `@` 就问 |
 | `local.takeover_preview`、`local.takeover` | 用 | 一直要机主验证 |
 | `local.takeover_revert` | 用 | 整批退回固定带 `takeover`，一直要机主验证；写回去的原文、技能和连接里比现在多出来的也列出来，说不出是哪一条的写文件名 |
