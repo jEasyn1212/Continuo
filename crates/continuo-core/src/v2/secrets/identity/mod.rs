@@ -253,14 +253,6 @@ pub(super) fn store_local(lock: &TxLock, account: &str, value: &[u8]) -> Result<
 }
 
 #[cfg(target_os = "macos")]
-fn login_home(home: &Path) -> bool {
-    !cfg!(test)
-        && std::env::var_os("CONTINUO_TEST").is_none()
-        && std::env::var_os("HOME").as_deref() == Some(home.as_os_str())
-        && crate::v2::contract::paths::account_home().as_deref() == Some(home)
-}
-
-#[cfg(target_os = "macos")]
 fn quiet_keychain<T>(
     guard: &PathGuard,
     action: impl FnOnce(&security_framework::os::macos::keychain::SecKeychain) -> Result<T>,
@@ -269,7 +261,7 @@ fn quiet_keychain<T>(
     use std::sync::Mutex;
     // The login keychain is process-global, independent of HOME. Never open
     // it for a test, a redirected HOME or a service scoped to another user.
-    if !login_home(guard.home()) {
+    if !crate::v2::contract::paths::login_home(guard.home()) {
         return Err(unavailable_keychain());
     }
     static SERIAL: Mutex<()> = Mutex::new(());

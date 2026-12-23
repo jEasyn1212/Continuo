@@ -1083,3 +1083,13 @@ button.help-tip-trigger[aria-expanded="true"] {
     transition: none !important;
   }
 }
+
+/* The values a layout leaves to each machine: 「本机应用」 and the wizards. */
+.layout-vars label {
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}

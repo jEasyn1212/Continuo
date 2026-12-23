@@ -1,18 +1,24 @@
+import { useRef, useState } from "react";
 import {
+  call,
   ErrorNotice,
   KeptPackages,
   LandingLabel,
   Listed,
   Panel,
   PathText,
+  patient,
   ServiceError,
+  useConnection,
+  useLoad,
   useShell,
 } from "../common";
 import { useChange } from "./change";
+import { Receipts } from "./History";
 import { WritePlan } from "./LandingDetail";
 import { LocalEdit } from "./LocalEdit";
 import { keyOf, Outcome } from "./parts";
-import type { LeftBehind, MachineStatus } from "./types";
+import type { LeftBehind, MachineStatus, Receipt } from "./types";
 
 /** What stayed in the agents after a landing left the layout or got another folder. */
 export function Left({
@@ -33,7 +39,32 @@ export function Left({
   const targets = [...new Set(rows.map((row) => row.target))];
   // Nothing can be written before an unfinished revert is done.
   const stuck = !!status?.takeover?.revert_incomplete;
-  if (!rows.length && !change.busy && !change.result) return null;
+  // Of landings the layout still has, the writes are listed with the landing.
+  const { can } = useConnection();
+  const picked = useState<string | null>(null);
+  const past = useLoad(
+    status &&
+      !stuck &&
+      can("local.receipts") === "ready" &&
+      can("local.rollback_preview") === "ready"
+      ? `removed#${round}`
+      : null,
+    () => patient(() => call<{ receipts: Receipt[] }>("local.receipts")),
+  );
+  // The last answer stays while it is read again: with nothing left, the whole panel would go.
+  const last = useRef<Receipt[]>([]);
+  if (past.data) last.current = past.data.receipts;
+  const removed = (stuck ? [] : last.current).filter(
+    ({ kind, targets, files }) =>
+      // Agreeing that a landing leaves is a round, and undone in the records of the sync page.
+      kind === "apply" &&
+      targets.length > 0 &&
+      !targets.some((t) => present.includes(t)) &&
+      files.some((f) => f.change !== "unchanged") &&
+      !files.some((f) => f.change === "create"),
+  );
+  if (!rows.length && !removed.length && !change.busy && !change.result)
+    return null;
   return (
     <Panel title="离开布局后留下的内容">
       <Outcome change={change} />
@@ -85,6 +116,19 @@ export function Left({
           </section>
         );
       })}
+      {!!past.error && <ErrorNotice error={past.error} retry={past.reload} />}
+      {removed.length > 0 && (
+        <section className="machine-left" aria-label="最近移除的">
+          <h3>最近移除的</h3>
+          <Receipts
+            receipts={removed}
+            removed
+            picked={picked}
+            round={round}
+            change={change}
+          />
+        </section>
+      )}
     </Panel>
   );
 }
@@ -101,7 +145,12 @@ function Place({
   change: ReturnType<typeof useChange>;
   stuck: boolean;
 }) {
-  const { openPage } = useShell();
+  const { openPage, sync } = useShell();
+  // Undone by the person: it waits in the records, not among what is to decide.
+  const undone =
+    !!sync &&
+    row.waiting.length > 0 &&
+    !row.waiting.some((item) => sync.held?.includes(item));
   const edits = row.regions.filter((r) => r.actions.length > 0);
   const unclear = row.regions.filter(
     (r) => r.status === "blocked" && !r.actions.length,
@@ -127,12 +176,15 @@ function Place({
       {row.state === "waiting" && (
         <div className="notice">
           <p>
-            布局里已经没有它了，但移除还在等你决定
-            {row.waiting.length > 0 && `，一共 ${row.waiting.length} 项`}
-            。决定之前，内容都还在用。
+            {undone
+              ? "布局里已经没有它了，不过你撤销过这次移除，所以内容都还在用。想移除，到同步页的「记录」里点「恢复跟随」。"
+              : `布局里已经没有它了，但移除还在等你决定，一共 ${row.waiting.length} 项。决定之前，内容都还在用。`}
           </p>
-          <button type="button" onClick={() => openPage("sync", "waiting")}>
-            去同步页决定
+          <button
+            type="button"
+            onClick={() => openPage("sync", undone ? undefined : "waiting")}
+          >
+            {undone ? "去同步页" : "去同步页决定"}
           </button>
         </div>
       )}

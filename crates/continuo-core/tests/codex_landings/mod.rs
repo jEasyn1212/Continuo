@@ -5,7 +5,9 @@
 use super::*;
 
 mod decide;
+mod heads;
 mod install;
+mod returns;
 mod rollback;
 
 const HOUSE: &str = "Write the test first.\nLabel every folder.\n";
@@ -151,6 +153,10 @@ fn agrees(preview: &Value, written: &Value, waiting: &[String]) {
     let said = |auto: bool| -> Vec<String> {
         let mut keys: Vec<String> = Vec::new();
         for t in preview["targets"].as_array().unwrap() {
+            // A round passes these over: nothing of them is written, and nothing waits.
+            if t["reasons"] == json!([{"reason": "not_started"}]) {
+                continue;
+            }
             if (t["class"] == "auto") == auto {
                 keys.extend(
                     t["items"]
@@ -234,7 +240,7 @@ fn shared_text_reaches_every_landing_without_another_click() {
 /// A profile that is not applied yet is accepted whole, so its preview keeps the shared text its
 /// sibling landings hold in the same file.
 #[test]
-fn a_landing_not_applied_yet_is_shown_whole() {
+fn a_landing_not_applied_yet_is_left_out() {
     let lab = house();
     for target in ["codex", "codex/work"] {
         apply(&lab, target);
@@ -242,10 +248,8 @@ fn a_landing_not_applied_yet_is_shown_whole() {
     let agents = text(&lab, ".codex/AGENTS.md");
     let (preview, _) = edit(&lab, "note", "trip", &note("Trip", "Sort by country.\n"));
     let personal = row(&preview, "codex/personal");
-    assert_eq!(personal["reasons"], json!([{"reason": "layout"}]));
-    let files = personal["files"].as_array().unwrap();
-    assert_eq!(files.len(), 1, "{preview:#}");
-    assert_eq!(files[0]["locator"], "/developer_instructions");
+    assert_eq!(personal["reasons"], json!([{"reason": "not_started"}]));
+    assert_eq!(personal["files"], json!([]));
     assert_eq!(text(&lab, ".codex/AGENTS.md"), agents);
 
     let new = format!("{HOUSE}Fold before you cut.\n");
@@ -264,11 +268,13 @@ fn a_landing_not_applied_yet_is_shown_whole() {
         .unwrap()
         .contains("+Fold before you cut."));
     assert_eq!(shared("codex/work"), shared("codex"));
-    assert_eq!(shared("codex/personal"), shared("codex"));
+    assert_eq!(row(&preview, "codex/personal")["files"], json!([]));
 
-    // Accepting the landing does what the preview showed.
+    // Nothing of it waits for a decision: applying it is what writes it.
     let decision = json!({"item": "codex/personal:always:trip", "decision": "accept"});
-    done(lab.confirmed("sync.decide", decision));
+    let (refused, _) = lab.confirmed("sync.decide", decision);
+    assert_eq!(refused.unwrap_err().code, "not_found");
+    apply(&lab, "codex/personal");
     assert!(text(&lab, ".codex/personal.config.toml").contains("Sort by country."));
     assert!(text(&lab, ".codex/AGENTS.md").contains("Fold before you cut."));
     let (_, written) = edit(&lab, "note", "house", &note("House rules", HOUSE));

@@ -124,6 +124,7 @@ beforeEach(() => {
       layouts: ["main"],
     }),
     row("note", "spare", { title: "备用" }),
+    row("layout", "main", { title: "书桌" }),
   ];
   texts = {
     rules: "---\ntitle: 规矩\n---\nold\n",
@@ -722,6 +723,7 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(readers.textContent).toContain("one");
   const form = await manage();
   expect(form.textContent).toContain("加密以后照样能读到");
+  expect(form.textContent).toContain("用布局「书桌」的其他电脑");
   expect(form.textContent).toContain("历史里的明文仍然看得到");
   expect(form.textContent).toContain("写给 agent 的内容不变");
   expect(calls("library.preview").at(-1)!.params).toEqual({
@@ -769,6 +771,36 @@ test.each([
     expect(calls("library.encrypt")).toHaveLength(1);
   },
 );
+
+test("Files others may read are made private with the encryption, and one that was not says why", async () => {
+  const at = (name: string) => `/Users/paper/.${name}/RULES.md`;
+  answers["library.preview"] = sealing({
+    tightens: ["one", "two", "six"].map((n) => ({ path: at(n), from: "0644" })),
+  });
+  answers["library.encrypt"] = () =>
+    ok({
+      tightened: [at("one")],
+      not_tightened: [
+        { path: at("two"), reason: "edited" },
+        { path: at("six"), reason: "something_new" },
+      ],
+    });
+  await open();
+  await click("加密", await manage());
+  const list = (name: string) => screen.findByRole("list", { name });
+  expect((await list("会改成只有你能读的文件")).textContent).toContain(
+    "~/.two/RULES.md",
+  );
+  // Nothing is left to do by hand any more.
+  expect((await manage()).textContent).not.toContain("里写入一次");
+  await click("看确认内容，然后加密", await manage());
+  expect((await list("已经改成只有你能读的文件")).textContent).toBe(
+    "~/.one/RULES.md",
+  );
+  const open_ = (await list("别的账户还能读的文件")).textContent;
+  expect(open_).toContain("~/.two/RULES.md 确认以后被改过，没有动它");
+  expect(open_).toContain("~/.six/RULES.md 没有成功");
+});
 
 test("Encryption says which files are replaced, and that this waits for a decision", async () => {
   answers["library.preview"] = sealing({
@@ -1023,7 +1055,7 @@ const PIN = {
 };
 const NEXT = "b".repeat(40);
 /** A third-party skill on screen, and what looking for a newer version answers. */
-async function skill(more: object = {}) {
+async function skill(more: object = {}, pin: object = PIN) {
   rows = [
     ...rows,
     row("skill", "fold", {
@@ -1037,7 +1069,7 @@ async function skill(more: object = {}) {
   answers["library.read"] = (params) => {
     const answer = read(params);
     return params.id === "fold"
-      ? ok({ ...(answer.data as object), pins: [PIN] })
+      ? ok({ ...(answer.data as object), pins: [pin] })
       : answer;
   };
   answers["vendor.preview_update"] = () => {
@@ -1090,7 +1122,46 @@ test("A third-party skill says where it comes from, and a newer version is looke
   expect(calls("vendor.update", "api_confirm")[0].params).toEqual({
     id: "fold",
     commit: NEXT,
+    branch: "paper",
     plan: "plan-1",
+  });
+});
+
+test("The recorded branch is looked at without typing it, and leaving it is confirmed alone", async () => {
+  answers["vendor.update"] = needs("vendor.update");
+  confirmed = () => written();
+  const source = await skill({}, { ...PIN, branch: "next" });
+  expect(source.textContent).toContain("跟哪个分支next");
+  const input = within(source).getByLabelText<HTMLInputElement>("看哪个分支");
+  expect(input.value).toBe("next");
+  const newer = answers["vendor.preview_update"];
+  answers["vendor.preview_update"] = (params) => {
+    const data = newer(params).data as { source: object };
+    return ok({ ...data, source: { ...data.source, commit: PIN.commit } });
+  };
+  await click("看有没有新版本", source);
+  expect(calls("vendor.preview_update")[0].params).toEqual({ id: "fold" });
+
+  await type("看哪个分支", "");
+  await click("看有没有新版本", source);
+  await within(source).findByText(/原来跟的是「next」分支/);
+  expect(source.textContent).toContain("版本没有变");
+  expect(calls("vendor.preview_update")[1].params).toEqual({
+    id: "fold",
+    branch: "",
+  });
+  await click("以后跟这个分支", source);
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
+  );
+  await toast("「fold」以后跟来源的默认分支");
+  expect(calls("vendor.update", "api_confirm")[0].params).toEqual({
+    id: "fold",
+    commit: PIN.commit,
+    branch: "",
+    plan: "plan-2",
   });
 });
 

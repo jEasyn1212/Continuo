@@ -1,4 +1,4 @@
-import { effectName, type IconName } from "../common";
+import { BY_HAND, effectName, type IconName } from "../common";
 import type { Class, Kind, Reason, Row, Use } from "./types";
 
 export const KINDS: Record<Kind, { name: string; icon: IconName }> = {
@@ -29,6 +29,7 @@ const REASONS: Record<string, string> = {
   layout: "这个落点还没应用过，或者刚变过",
   not_granted: "用到的密钥还没放行",
   no_answer: "这次没有问到 agent 的版本，再同步一次就好",
+  ...BY_HAND,
   unisolated: "现在没法单独留住旧版本",
   shared: "别的落点也在用同一份，要一起确认",
   summary: "有一批离线改动等你先看",

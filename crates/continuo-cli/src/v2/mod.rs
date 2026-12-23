@@ -43,7 +43,7 @@ continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo layout vars [--layout ID]
 continuo layout set [NAME=VALUE]... [--unset NAME]... [--plan SHA256]
 continuo encrypt notes/ID.md | skills/ID
-continuo vendor update ID [--branch NAME] | ID --commit OID [--plan SHA256]
+continuo vendor update ID [--branch NAME] [--commit OID [--plan SHA256]]
 continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
@@ -345,10 +345,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
             )?;
             params.insert("id".into(), json!(id));
             let update = params.contains_key("commit");
-            if params.contains_key(if update { "branch" } else { "plan" }) {
-                return Err(usage(
-                    "vendor update takes --branch, or --commit and --plan",
-                ));
+            if !update && params.contains_key("plan") {
+                return Err(usage("vendor update takes --plan only with --commit"));
             }
             let method = if update {
                 "vendor.update"
@@ -623,12 +621,12 @@ mod tests {
         let update = parse(&args("vendor update fold --commit abc")).unwrap();
         assert_eq!(update.method, "vendor.update");
         assert_eq!(update.params, json!({"id": "fold", "commit": "abc"}));
-        for bad in [
-            "",
-            " --commit abc",
-            " fold --plan x",
-            " fold --commit a --branch b",
-        ] {
+        let follow = parse(&args("vendor update fold --commit abc --branch next")).unwrap();
+        assert_eq!(
+            follow.params,
+            json!({"id": "fold", "commit": "abc", "branch": "next"})
+        );
+        for bad in ["", " --commit abc", " fold --plan x"] {
             assert!(parse(&args(&format!("vendor update{bad}"))).is_err());
         }
         let rebuild = parse(&args("sync rebuild --path notes/a.md --path notes/b.md")).unwrap();

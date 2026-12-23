@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   DiffView,
   Empty,
@@ -9,7 +9,8 @@ import {
   useAgents,
   useShell,
   useTitle,
-  itemName,
+  useItemName,
+  useNames,
   isMove,
   isSameText,
   KeptPackages,
@@ -20,7 +21,7 @@ import { Can, Outcome, Unseen, useChange } from "./change";
 import {
   CHANGES,
   duration,
-  entryName,
+  useEntryName,
   readHeld,
   reasonText,
   time,
@@ -30,9 +31,11 @@ import {
   type Held,
   type HeldList,
   type RunReport,
+  type SetName,
   type Side,
   type Status,
 } from "./model";
+import { compare } from "./compare";
 import { runText } from "./runText";
 
 export function Waiting({
@@ -70,8 +73,9 @@ export function Waiting({
 
 /** `target:slot:id` on screen: what it is, and which agent it goes to. */
 export function ItemLabel({ item }: { item: string }) {
+  const title = useTitle();
   const { layout } = useAgents();
-  const { name, slot, target } = itemName(item);
+  const { name, slot, target } = useItemName()(item);
   const landing = layout?.targets.find((t) => t.id === target);
   return (
     <span className="sync-item">
@@ -80,7 +84,7 @@ export function ItemLabel({ item }: { item: string }) {
       {landing ? (
         <LandingLabel agent={landing.agent} landing={landing.id} />
       ) : (
-        target && <span className="muted">{visible(target)}</span>
+        target && <span className="muted">{title(target)}</span>
       )}
     </span>
   );
@@ -150,9 +154,12 @@ function Conflicts({
   reread: () => void;
 }) {
   const change = useChange(reread);
+  const entryName = useEntryName();
   const [chosen, setChosen] = useState<
     Record<string, { side: Choice; seen: string }>
   >({});
+  /** Entries shown in full. */
+  const [whole, setWhole] = useState<ReadonlySet<string>>(new Set());
   const entries = status.conflicts;
   if (!entries.length) return <Outcome of={change} />;
   const stamp = JSON.stringify(status.source?.stamp ?? null);
@@ -196,28 +203,66 @@ function Conflicts({
               {name} {layer && <span className="tag">{layer}</span>}
             </legend>
             {conflict ? (
-              <div className="sync-sides">
-                {(["local", "remote"] as const).map((side) => (
-                  <div key={side} className="inset">
-                    <label className="sync-radio">
-                      <input
-                        type="radio"
-                        name={`side-${entry}`}
-                        checked={sideOf(entry) === side}
-                        disabled={change.busy}
-                        onChange={() =>
-                          setChosen((old) => ({
-                            ...old,
-                            [entry]: { side, seen: seenOf(entry) },
-                          }))
-                        }
+              <>
+                <div className="sync-sides">
+                  {(["local", "remote"] as const).map((side) => (
+                    <div key={side} className="inset">
+                      <label className="sync-radio">
+                        <input
+                          type="radio"
+                          name={`side-${entry}`}
+                          checked={sideOf(entry) === side}
+                          disabled={change.busy}
+                          onChange={() =>
+                            setChosen((old) => ({
+                              ...old,
+                              [entry]: { side, seen: seenOf(entry) },
+                            }))
+                          }
+                        />
+                        {side === "local" ? "留这台电脑的" : "留私有仓的"}
+                      </label>
+                      <SideView
+                        conflict={conflict}
+                        side={side}
+                        whole={whole.has(entry)}
                       />
-                      {side === "local" ? "留这台电脑的" : "留私有仓的"}
-                    </label>
-                    <SideView side={conflict[side]} />
+                      <Sets
+                        conflict={conflict}
+                        side={side}
+                        stays={(set) => sideOf(`sets/${set}`) === side}
+                      />
+                    </div>
+                  ))}
+                </div>
+                {conflict.local.files.some((f) =>
+                  comparable(
+                    f,
+                    conflict.remote.files.find((r) => r.path === f.path),
+                  ),
+                ) && (
+                  <div className="sync-line">
+                    <span className="muted">
+                      {whole.has(entry)
+                        ? "不同的行标了颜色。"
+                        : "只列出不同的地方，不同的行标了颜色。"}
+                    </span>
+                    <button
+                      type="button"
+                      aria-expanded={whole.has(entry)}
+                      onClick={() =>
+                        setWhole((old) => {
+                          const next = new Set(old);
+                          if (!next.delete(entry)) next.add(entry);
+                          return next;
+                        })
+                      }
+                    >
+                      {whole.has(entry) ? "只看不同的地方" : "展开看全文"}
+                    </button>
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             ) : (
               <Unseen>两边各写了什么，</Unseen>
             )}
@@ -248,21 +293,170 @@ function Conflicts({
   );
 }
 
-function SideView({ side }: { side: Side }) {
-  if (side.deleted) return <p className="warn-text">这一边把它删掉了。</p>;
-  return side.files.map((file) => (
-    <div key={file.path} className="sync-file">
-      <PathText path={file.path} />
-      {file.text !== undefined && (
-        <pre className="sync-text" tabIndex={0}>
-          {visible(file.text)}
-        </pre>
-      )}
-      {file.unavailable && (
-        <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
-      )}
-    </div>
-  ));
+/** Lines around a difference that tell where it is. */
+const AROUND = 2;
+
+type SideFile = Side["files"][number];
+const other = (side: Choice): Choice => (side === "local" ? "remote" : "local");
+/** Whether both sides have this text, so that only what differs needs to be shown. */
+const comparable = (mine: SideFile, theirs?: SideFile) =>
+  mine.text !== undefined && theirs?.text !== undefined;
+
+function SideView({
+  conflict,
+  side,
+  whole,
+}: {
+  conflict: Conflict;
+  side: Choice;
+  whole: boolean;
+}) {
+  if (conflict[side].deleted)
+    return <p className="warn-text">这一边把它删掉了。</p>;
+  const against = conflict[other(side)];
+  return conflict[side].files.map((file) => {
+    const theirs = against.files.find((f) => f.path === file.path);
+    return (
+      <div key={file.path} className="sync-file">
+        <PathText path={file.path} />
+        {!theirs && !against.deleted && (
+          <p className="warn-text">只有这一边有这个文件。</p>
+        )}
+        {file.text !== undefined &&
+          (!comparable(file, theirs) ? (
+            <pre className="sync-text" tabIndex={0}>
+              {visible(file.text)}
+            </pre>
+          ) : file.text === theirs!.text && !whole ? (
+            <p className="muted">这个文件两边一样。</p>
+          ) : (
+            <Compared
+              local={(side === "local" ? file : theirs!).text!}
+              remote={(side === "local" ? theirs! : file).text!}
+              side={side}
+              whole={whole}
+            />
+          ))}
+        {file.unavailable && (
+          <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
+        )}
+      </div>
+    );
+  });
+}
+
+/** One side of a text, with the lines the other side does not have marked. */
+function Compared({
+  local,
+  remote,
+  side,
+  whole,
+}: {
+  local: string;
+  remote: string;
+  side: Choice;
+  whole: boolean;
+}) {
+  const blocks = useMemo(() => compare(local, remote), [local, remote]);
+  const line = (text: string, key: string) => (
+    <span key={key}>{visible(text) || " "}</span>
+  );
+  return (
+    <pre className="sync-text sync-compared" tabIndex={0}>
+      {blocks.map((block, index) => {
+        if ("local" in block)
+          return block[side].length ? (
+            block[side].map((text, at) => (
+              <mark key={`${index}.${at}`}>{visible(text) || " "}</mark>
+            ))
+          ) : (
+            <span key={index} className="sync-gap">
+              {`这里比另一边少 ${block[other(side)].length} 行`}
+            </span>
+          );
+        const { same } = block;
+        const head = index ? AROUND : 0;
+        const tail = index < blocks.length - 1 ? AROUND : 0;
+        const hidden = same.length - head - tail;
+        // One line takes no more room than saying that it is left out.
+        if (whole || hidden < 2)
+          return same.map((text, at) => line(text, `${index}.${at}`));
+        return [
+          ...same
+            .slice(0, head)
+            .map((text, at) => line(text, `${index}.${at}`)),
+          <span key={index} className="sync-gap">
+            {`⋯ ${hidden} 行两边一样`}
+          </span>,
+          ...same
+            .slice(same.length - tail)
+            .map((text, at) => line(text, `${index}.-${at}`)),
+        ];
+      })}
+    </pre>
+  );
+}
+
+const named = (sets: SetName[]) =>
+  sets.map(({ title }) => `「${visible(title)}」`).join("、");
+/**
+ * The sets that use an entry on one side. Where the other side deleted it, what choosing this
+ * one does to them, by the rules the confirmation is written with.
+ */
+function Sets({
+  conflict: { entry, keep, ...sides },
+  side,
+  stays,
+}: {
+  conflict: Conflict;
+  side: Choice;
+  /** Whether a set only this side has is kept by another choice on this page. */
+  stays: (set: string) => boolean;
+}) {
+  const nameOf = useNames();
+  const { sets } = sides[side];
+  // An older service does not tell; sets and layouts are not in a set themselves.
+  if (!sets || !/^(notes|skills|mcp)\//.test(entry)) return null;
+  const using = sets.length
+    ? `现在用在这些组合里：${named(sets)}。`
+    : "现在没有组合在用它。";
+  if (!keep) return <p className="muted">{using}</p>;
+  if (sides[side].deleted) {
+    const out = sides[side === "local" ? "remote" : "local"].sets ?? [];
+    return (
+      <p>
+        选这一边：删掉它
+        {out.length > 0 && `，并从这些组合里去掉：${named(out)}`}。
+      </p>
+    );
+  }
+  const gone = keep.gone.filter((set) => !stays(set.id));
+  const none = !keep.back.length && !keep.gone.length && !keep.replaced.length;
+  return (
+    <>
+      <p className="muted">{using}</p>
+      <div>
+        选这一边：留下它。
+        <ul className="bullets">
+          {keep.back.length > 0 && <li>放回这些组合：{named(keep.back)}</li>}
+          {gone.length > 0 && (
+            <li>
+              原来还在这些组合里，组合现在没有了，要用就自己加到别的组合：
+              {named(gone)}
+            </li>
+          )}
+          {keep.replaced.map((set) => (
+            <li key={set.id}>
+              组合{named([set])}里已经改用「
+              {nameOf(entry.split("/")[0], set.by)}
+              」，这一条不放回去
+            </li>
+          ))}
+          {none && <li>没有组合用过它，要用就自己加到组合里</li>}
+        </ul>
+      </div>
+    </>
+  );
 }
 
 const DECIDED = {
@@ -283,6 +477,7 @@ function HeldPanel({
   const change = useChange(reread);
   const { openPage } = useShell();
   const title = useTitle();
+  const itemName = useItemName();
   if (!list)
     return count ? (
       <Panel title="等你确认">
@@ -294,14 +489,6 @@ function HeldPanel({
     ) : null;
   if (!list.held.length) return <Outcome of={change} />;
 
-  // Never written, so there is nothing to compare entry by entry.
-  const fresh = [
-    ...new Set(
-      list.held
-        .filter((h) => h.base === null && isLayout(h))
-        .map((h) => h.key.target),
-    ),
-  ];
   const decide = (item: Held, decision: Decision) =>
     change.change(
       async (): Promise<LocalOutcome<unknown>> => {
@@ -326,7 +513,7 @@ function HeldPanel({
       (data) => {
         if (decision !== "accept") return DECIDED[decision];
         const done = data as { applied?: unknown[]; with?: string[] } | null;
-        const others = byLanding(done?.with ?? []).map(
+        const others = byLanding(done?.with ?? [], itemName).map(
           ([id, names]) => `${title(id)} 的${brief(names)}`,
         );
         return [
@@ -342,18 +529,6 @@ function HeldPanel({
       aside={<span className="muted">{list.held.length} 项</span>}
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
-      {fresh.length > 0 && (
-        <p>
-          有还没写过的落点：
-          {fresh.map((id) => (
-            <LandingName key={id} id={id} />
-          ))}
-          。不用逐项决定，到「本机应用」看一遍全部内容，确认一次就一起写入。{" "}
-          <button type="button" onClick={() => openPage("machine")}>
-            去本机应用
-          </button>
-        </p>
-      )}
       <Can method="sync.decide" />
       <Outcome of={change} />
       {list.held.map((item) => (
@@ -422,7 +597,10 @@ function accepted(item: Held): string {
 }
 
 /** What `with` names, landing by landing. */
-function byLanding(items: string[]): [landing: string, names: string[]][] {
+function byLanding(
+  items: string[],
+  itemName: ReturnType<typeof useItemName>,
+): [landing: string, names: string[]][] {
   const found = new Map<string, string[]>();
   for (const item of items) {
     const { target = "", name } = itemName(item);
@@ -438,10 +616,11 @@ const brief = (names: string[]) =>
 
 function LandingName({ id }: { id: string }) {
   const landing = useAgents().layout?.targets.find((t) => t.id === id);
+  const title = useTitle();
   return landing ? (
     <LandingLabel agent={landing.agent} landing={id} />
   ) : (
-    visible(id)
+    title(id)
   );
 }
 
@@ -460,6 +639,7 @@ function HeldCard({
   const { openPage } = useShell();
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
+  const itemName = useItemName();
   const { name } = itemName(item.item);
   // The folder stays, so nothing here may say that it goes.
   const stays = item.candidate === null && !!item.kept_packages?.length;
@@ -479,7 +659,7 @@ function HeldCard({
         <div className="inset">
           <strong>接受这一项，会一起接受另外 {others.length} 项</strong>
           <ul className="sync-items">
-            {byLanding(others).map(([id, names]) => (
+            {byLanding(others, itemName).map(([id, names]) => (
               <li key={id} className="sync-item">
                 <LandingName id={id} />
                 <span>{brief(names)}</span>

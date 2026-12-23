@@ -24,6 +24,7 @@ use crate::{
             EntryKind, FileChange, FileOp, Fragment, FragmentSource, Layer, Ownership, PathScope,
             Plan, PlanOp, ReadOnlyView, ResolvedSkill, SkillInstall, Support,
         },
+        effects::{skill_settings, Settings},
     },
     Result,
 };
@@ -1030,36 +1031,14 @@ fn expand_copy_skill(
 }
 
 fn check_skill_frontmatter_extra(markdown: &str) -> Option<String> {
-    let mut lines = markdown.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    let mut yaml = String::new();
-    let mut closed = false;
-    for line in lines {
-        if line.trim() == "---" {
-            closed = true;
-            break;
-        }
-        yaml.push_str(line);
-        yaml.push('\n');
-    }
-    if !closed || yaml.trim().is_empty() {
-        return None;
-    }
-    let val = serde_yaml::from_str::<serde_json::Value>(&yaml).ok()?;
-    let map = val.as_object()?;
-    let extra: Vec<&str> = map
-        .keys()
-        .map(String::as_str)
-        .filter(|k| *k != "name" && *k != "description")
-        .collect();
-    (!extra.is_empty()).then(|| {
-        format!(
+    match skill_settings(markdown) {
+        Settings::Plain => None,
+        Settings::Extra(names) => Some(format!(
             "SKILL.md declares frontmatter keys beyond name/description: {}",
-            extra.join(", ")
-        )
-    })
+            names.join(", ")
+        )),
+        Settings::Unreadable => Some("SKILL.md 开头的设置读不懂，按改了权限处理".into()),
+    }
 }
 
 fn dedup_effects(effects: &mut Effects) {

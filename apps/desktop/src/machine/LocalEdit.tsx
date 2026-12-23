@@ -12,6 +12,7 @@ import {
   ServiceError,
   useConnection,
   useLoad,
+  useNames,
   useTitle,
   visible,
 } from "../common";
@@ -114,6 +115,7 @@ export function LocalEdit({
 }) {
   const { can } = useConnection();
   const title = useTitle();
+  const nameOf = useNames();
   const [chosen, setChosen] = useState<ReclaimAction | null>(null);
   const address = {
     target: region.target,
@@ -162,7 +164,8 @@ export function LocalEdit({
       </h3>
       <p className="muted">
         {keyOf(region.locator)}
-        来自 {candidates.map((c) => c.id).join("、") || "知识库"}
+        来自{" "}
+        {candidates.map((c) => nameOf(c.kind, c.id)).join("、") || "知识库"}
         {/* Nobody uses what a landing left; there it names who has the same entry elsewhere. */}
         {left !== "left" &&
           other_targets.length > 0 &&

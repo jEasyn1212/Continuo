@@ -96,8 +96,8 @@ fn a_missing_variable_is_named_and_setting_it_makes_its_landing_ready() {
     );
     assert_eq!(preview["targets"].as_array().unwrap().len(), 1);
     let trip = row(&preview["targets"], "target", "trip");
-    assert_eq!(trip["class"], "confirm");
-    assert!(trip["files"].to_string().contains("away/.claude/CLAUDE.md"));
+    // Nobody wrote it yet: the value only says where the first apply goes.
+    assert_eq!(trip["reasons"], json!([{"reason": "not_started"}]));
     assert_eq!(preview["unresolved"], json!([]));
 
     // Only the person at this machine sets it, and only what was previewed.
@@ -120,9 +120,7 @@ fn a_missing_variable_is_named_and_setting_it_makes_its_landing_ready() {
     assert!(local(&lab).starts_with("# This desk\n"));
     assert!(local(&lab).ends_with("[vars]\ntrip = \"~/away\"\n"));
     assert!(!lab.home.join("away/.claude/CLAUDE.md").exists());
-    assert!(result["apply"]["held"]
-        .to_string()
-        .contains("\"target\":\"trip\""));
+    assert_eq!(result["apply"]["not_started"], json!(["trip"]));
     accept(&lab, "trip");
     let text = fs::read_to_string(lab.home.join("away/.claude/CLAUDE.md")).unwrap();
     assert!(text.contains("Write the test first."));

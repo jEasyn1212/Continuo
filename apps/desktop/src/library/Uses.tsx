@@ -7,6 +7,7 @@ import {
   oneLine,
   Panel,
   useAgents,
+  useNames,
   useTitle,
 } from "../common";
 import { Receipt, useActing, type Done } from "./acting";
@@ -75,6 +76,7 @@ export function Uses({
   const idle = editable && !change && scope === null;
   const [done, setDone] = useState<Done | null>(null);
   const landingTitle = useTitle();
+  const nameOf = useNames();
   const title = (id: string) => sets.find((s) => s.id === id)?.title ?? id;
   const landings = composition ? readers(composition, row.kind, row.id) : [];
   const close = () => {
@@ -160,7 +162,7 @@ export function Uses({
       ) : (
         <p className="muted">
           {row.required_by?.length
-            ? `没有直接放进组合，因为技能 ${row.required_by.join("、")} 需要它才装上。`
+            ? `没有直接放进组合，因为技能 ${row.required_by.map((id) => nameOf("skill", id)).join("、")} 需要它才装上。`
             : "没有放进任何组合，所以没有 agent 会读到它。"}
         </p>
       )}

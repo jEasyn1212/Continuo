@@ -200,6 +200,16 @@ impl LegacyDirs {
     }
 }
 
+/// Whether `home` is the home directory of the account this process runs as, and nobody said
+/// otherwise. What belongs to the machine and not to HOME (the login keychain, programs every
+/// account shares) is out of reach for a test, a redirected HOME or another user's home.
+pub(crate) fn login_home(home: &Path) -> bool {
+    !cfg!(test)
+        && std::env::var_os("CONTINUO_TEST").is_none()
+        && std::env::var_os("HOME").as_deref() == Some(home.as_os_str())
+        && account_home().as_deref() == Some(home)
+}
+
 /// `path` with every symbolic link in its deepest existing prefix resolved (macOS `/var` →
 /// `/private/var`, an automounted home); the part that does not exist yet is kept as written.
 /// Relative paths are returned unchanged. Read-only I/O.
