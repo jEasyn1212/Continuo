@@ -5,6 +5,7 @@
 use super::*;
 
 mod decide;
+mod doors;
 mod halfway;
 mod heads;
 mod install;

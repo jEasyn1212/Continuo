@@ -10,8 +10,8 @@ use super::{encrypt, publish::Reader, LIST};
 use crate::{
     v2::{
         contract::{
-            sha256_hex, Changeset, Code, EffectKind, Effects, EntryKind, FileChange, Fragment,
-            FragmentSource, NodeState, Ownership, RepoBlob,
+            sha256_hex, Changeset, Code, Effect, EffectKind, Effects, EntryKind, FileChange,
+            Fragment, FragmentSource, NodeState, Ownership, RepoBlob,
         },
         git::publish::Staging,
         service::ServiceEnv,
@@ -246,6 +246,16 @@ const TIGHTENED: &str = "因为含加密内容，权限会收紧为仅本人可�
 /// Permission bits of everyone but the owner.
 const OTHERS: u32 = 0o077;
 
+/// `effect` without the text it may quote.
+pub fn hide(effect: &mut Effect) {
+    if matches!(
+        effect.kind,
+        EffectKind::DynamicCommand | EffectKind::ExternalReference | EffectKind::ToolPermission
+    ) {
+        effect.detail = "来自整份加密的条目，内容不显示".into();
+    }
+}
+
 impl Confidential {
     pub fn load(staging: &Staging) -> Self {
         match staging.ever_encrypted() {
@@ -344,20 +354,16 @@ impl Confidential {
         false
     }
 
-    /// Effects as they may be shown: what an encrypted entry imports or declares is not quoted.
+    /// Effects as they may be shown: what an encrypted entry runs, imports or sets is not quoted.
     pub fn screen(&self, effects: &mut Effects) {
         for e in &mut effects.0 {
-            let quotes = matches!(
-                e.kind,
-                EffectKind::ExternalReference | EffectKind::ToolPermission
-            );
             let hidden = e.entry.as_ref().is_some_and(|id| {
                 [EntryKind::Note, EntryKind::Skill]
                     .iter()
                     .any(|kind| self.holds(*kind, id))
             });
-            if quotes && hidden {
-                e.detail = "来自整份加密的条目，内容不显示".into();
+            if hidden {
+                hide(e);
             }
         }
     }

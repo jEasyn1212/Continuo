@@ -1,7 +1,7 @@
 use super::*;
 use crate::v2::{
     adapter::{host::AdapterStatus, transforms::marked},
-    effects::{note_tokens, skill_effects},
+    effects::{note_effects, same_lines, skill_effects},
 };
 
 const TAKEOVER: &str = "这段原文在接管时会换成受管块，导入不会改写原生文件。";
@@ -450,12 +450,11 @@ impl Inventory {
         if text.trim().is_empty() {
             return Ok(());
         }
-        if text.contains("!\u{60}") {
-            effects.push(EffectKind::DynamicCommand, None, "文字里有会运行的命令");
-        }
-        if note_tokens(&text).iter().any(|t| t.starts_with('@')) {
-            effects.push(EffectKind::ExternalReference, None, "文字里引用了外部文件");
-        }
+        let mut lines = note_effects(id, None, Some(&text));
+        lines
+            .0
+            .retain(|e| !effects.0.iter().any(|f| same_lines(e, f)));
+        effects.extend(lines);
         let real = loc
             .source
             .link

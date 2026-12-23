@@ -31,6 +31,7 @@ use crate::{
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
         secrets::sealed::{Confidential, Reach},
+        sync::{between, graded},
     },
     Result,
 };
@@ -1565,9 +1566,19 @@ impl Takeover<'_> {
         let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
         let mut manual_steps = manual_steps;
         manual_steps.extend(tightened.iter().cloned());
-        confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
+        let mut taken = loaded_ledger.ledger.clone();
+        taken.landings.extend(logical_landings.clone());
+        let entries = between(self.staging, self.paths, &loaded_ledger.ledger, &taken)?;
+        let mut effects = graded(
+            &native_changeset,
+            &real_owned,
+            entries,
+            effects,
+            &confidential,
+        )?;
         // The batch hands every agent's native configuration to Continuo at once (review B M3):
         // whatever it renders, macOS verifies the device owner before it is confirmed.
         effects.push(
@@ -1634,7 +1645,6 @@ impl Takeover<'_> {
         }
 
         // Load and compute next C4 `effective::Ledger`.
-        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
         let mut next_ledger = loaded_ledger.ledger.clone();
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());

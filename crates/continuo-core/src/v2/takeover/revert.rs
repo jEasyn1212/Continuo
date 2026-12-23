@@ -8,6 +8,7 @@
 //! what is confirmed. An attempt that fails is undone completely, so the batch stays what it
 //! was and can be tried again. The permanent backup is never removed.
 use super::*;
+use crate::v2::{secrets::sealed::Confidential, sync::graded};
 
 /// What a revert would do to one batch now. Holds raw bytes: no `Debug`, never serialized.
 pub(super) struct RevertPlan {
@@ -420,7 +421,23 @@ impl Takeover<'_> {
             return Ok(preview);
         }
         let owned = self.writer.ownership()?;
-        let mut effects = redact_effects(&transforms::derive_effects(&plan.changes, &owned));
+        let native = Changeset {
+            changes: plan
+                .changes
+                .changes
+                .iter()
+                .filter(|c| c.path != Ledger::path(self.paths))
+                .cloned()
+                .collect(),
+            reverts: None,
+        };
+        let mut effects = redact_effects(&graded(
+            &native,
+            &owned,
+            Effects::none(),
+            transforms::derive_effects(&plan.changes, &owned),
+            &Confidential::load(self.staging),
+        )?);
         // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
         effects.push(
             EffectKind::Takeover,

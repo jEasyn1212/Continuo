@@ -22,7 +22,7 @@ use crate::{
         contract::{
             digest_json, paths::physical_path, sha256_hex, Changeset, Code, ConfirmationBinding,
             Effect, EffectKind, Effects, EntryKind, FieldRule, FileChange, FileOp, Instance,
-            NodeState, Ownership, PathScope, ReadOnlyView, ResolvedTarget, ScopedView,
+            LocalPaths, NodeState, Ownership, PathScope, ReadOnlyView, ResolvedTarget, ScopedView,
             SkillInstall,
         },
         drift::{Drift, Status as DriftStatus},
@@ -31,6 +31,7 @@ use crate::{
             Ledger, Loaded, Pin, Record, RecordKind,
         },
         effects::{self as fx, AutoApply, Class, EntryKey, Reason, Side, Slot, Tiers},
+        git::publish::Staging,
         secrets::sealed::{self, Confidential, Reach},
     },
     Result,
@@ -225,34 +226,6 @@ fn touches(changed: &BTreeSet<String>, rel: &str) -> bool {
             .any(|p| p == rel || p.starts_with(&format!("{rel}/")))
 }
 
-/// Effects of a note's text changing: the dynamic commands and imports it adds, changes or
-/// removes, or the note going away.
-pub(crate) fn note_effects(id: &str, old: Option<&str>, new: Option<&str>) -> Effects {
-    let mut effects = Effects::none();
-    let mut push = |kind, detail: &str| {
-        effects.0.push(Effect {
-            kind,
-            path: None,
-            entry: Some(id.to_owned()),
-            detail: detail.into(),
-        })
-    };
-    if old.is_some() && new.is_none() {
-        push(EffectKind::Deletion, "移除一段文字");
-    } else {
-        let before = old.map(fx::note_tokens).unwrap_or_default();
-        let after = new.map(fx::note_tokens).unwrap_or_default();
-        let diff: Vec<&String> = before.symmetric_difference(&after).collect();
-        if diff.iter().any(|t| t.starts_with('!')) {
-            push(EffectKind::DynamicCommand, "新增、改动或去掉会运行的命令");
-        }
-        if diff.iter().any(|t| t.starts_with('@')) {
-            push(EffectKind::ExternalReference, "新增、改动或去掉引用的文件");
-        }
-    }
-    effects
-}
-
 /// Effects of moving one entry of a landing from `a` to `d`, judged from content. `read` gives
 /// a repository file of either side. Shared by a round and by the impact of a library edit.
 pub(crate) fn item_effects(
@@ -265,11 +238,18 @@ pub(crate) fn item_effects(
     let mut effects = Effects::none();
     match slot {
         Slot::Always | Slot::OnDemand => {
-            effects.extend(note_effects(
+            effects.extend(fx::note_effects(
                 id,
                 a.and_then(Item::text).as_deref(),
                 d.and_then(Item::text).as_deref(),
             ));
+            let when = |v: Option<&Item>| match v {
+                Some(Item::OnDemand(note)) => Some(note.when.clone()),
+                _ => None,
+            };
+            if let Some(new) = when(d) {
+                effects.extend(fx::when_effects(id, when(a).as_deref(), &new));
+            }
         }
         Slot::Skill => {
             let skill = |v: Option<&Item>| match v {
@@ -337,34 +317,122 @@ pub(crate) fn fresh_effects(
         .collect()
 }
 
-impl Engine<'_> {
-    fn approved(&self, l: &Ledger) -> Entries {
-        let mut out = Entries::new();
-        for (tid, landing) in &l.landings {
-            for ((slot, id), item) in effective::items(&landing.target) {
-                let commit = landing
-                    .commit_of(slot, &id)
-                    .map(str::to_owned)
-                    .or_else(|| l.applied.clone())
-                    .unwrap_or_default();
-                let bound = if slot == Slot::Mcp {
-                    landing.bound.get(&id).cloned().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                out.insert(
-                    key_of(tid, slot, &id),
-                    Versioned {
-                        item,
-                        commit,
-                        bound,
-                    },
-                );
-            }
+/// What the landings of `l` hold, entry by entry.
+fn approved(l: &Ledger) -> Entries {
+    let mut out = Entries::new();
+    for (tid, landing) in &l.landings {
+        for ((slot, id), item) in effective::items(&landing.target) {
+            let commit = landing
+                .commit_of(slot, &id)
+                .map(str::to_owned)
+                .or_else(|| l.applied.clone())
+                .unwrap_or_default();
+            let bound = if slot == Slot::Mcp {
+                landing.bound.get(&id).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            out.insert(
+                key_of(tid, slot, &id),
+                Versioned {
+                    item,
+                    commit,
+                    bound,
+                },
+            );
         }
-        out
     }
+    out
+}
 
+/// Effects of moving one entry from `a` to `d`, judged from content.
+fn content_effects(
+    staging: &Staging,
+    paths: &LocalPaths,
+    key: &EntryKey,
+    a: Option<&Versioned>,
+    d: Option<&Versioned>,
+) -> Result<Effects> {
+    let judged = item_effects(
+        key.slot,
+        &key.id,
+        a.map(|v| &v.item),
+        d.map(|v| &v.item),
+        &mut |side, path| {
+            let version = match side {
+                Side::Approved => a,
+                Side::Desired => d,
+            };
+            let Some(version) = version else {
+                return Ok(None);
+            };
+            match (staging.clear(&version.commit, path), &version.item) {
+                // An encrypted version approved under an older recipient list: this
+                // machine still has its verified copy.
+                (Err(e), Item::Skill(s)) if sealed::refused(&e) => {
+                    let file = path
+                        .strip_prefix(s.root.trim_end_matches('/'))
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .unwrap_or(path);
+                    let copy = held::skill_dir(paths, &s.id, &s.files)?.join(file);
+                    match held::read_node(&copy)? {
+                        Some(NodeState::File { content, .. }) => Ok(Some(content)),
+                        _ => Err(e),
+                    }
+                }
+                (bytes, _) => bytes,
+            }
+        },
+    );
+    let mut effects = match judged {
+        Err(e) if sealed::refused(&e) => Effects(vec![Effect {
+            kind: EffectKind::Unknown,
+            path: None,
+            entry: Some(key.id.clone()),
+            detail: e.message,
+        }]),
+        judged => judged?,
+    };
+    if let (Slot::Mcp, Some(a), Some(d)) = (key.slot, a, d) {
+        let digests = |v: &Versioned| {
+            v.bound
+                .iter()
+                .map(|b| Ok((b.skill.id.clone(), held::skill_digest(&b.skill.files)?)))
+                .collect::<Result<Vec<_>>>()
+        };
+        if a.item == d.item && digests(a)? != digests(d)? {
+            effects.0.push(Effect {
+                kind: EffectKind::ExecutableContent,
+                path: None,
+                entry: Some(key.id.clone()),
+                detail: "这个连接要运行的技能副本变了".into(),
+            });
+        }
+    }
+    Ok(effects)
+}
+
+/// Effects of the landings going from those of `now` to those of `then` outside a round
+/// (`local.apply`, a rollback, a takeover): every entry that arrives or gets another version,
+/// graded as a round grades it.
+pub(crate) fn between(
+    staging: &Staging,
+    paths: &LocalPaths,
+    now: &Ledger,
+    then: &Ledger,
+) -> Result<Effects> {
+    let (now, then) = (approved(now), approved(then));
+    let mut effects = Effects::none();
+    for (key, next) in &then {
+        let current = now.get(key);
+        if current.map(Versioned::version).transpose()? != Some(next.version()?) {
+            effects.extend(content_effects(staging, paths, key, current, Some(next))?);
+        }
+    }
+    Ok(effects.dedup())
+}
+
+impl Engine<'_> {
     /// Desired entries of `commit`; a `${skill_dir:}` that names no skill of that commit
     /// leaves the connection unbound (`unknown`).
     fn desired(
@@ -420,85 +488,13 @@ impl Engine<'_> {
             .any(|p| readers::code_path(p)))
     }
 
-    /// Effects of moving one entry from `a` to `d`, judged from content.
     fn content_effects(
         &self,
         key: &EntryKey,
         a: Option<&Versioned>,
         d: Option<&Versioned>,
     ) -> Result<Effects> {
-        let staging = self.staging;
-        let judged = item_effects(
-            key.slot,
-            &key.id,
-            a.map(|v| &v.item),
-            d.map(|v| &v.item),
-            &mut |side, path| {
-                let version = match side {
-                    Side::Approved => a,
-                    Side::Desired => d,
-                };
-                let Some(version) = version else {
-                    return Ok(None);
-                };
-                match (staging.clear(&version.commit, path), &version.item) {
-                    // An encrypted version approved under an older recipient list: this
-                    // machine still has its verified copy.
-                    (Err(e), Item::Skill(s)) if sealed::refused(&e) => {
-                        let file = path
-                            .strip_prefix(s.root.trim_end_matches('/'))
-                            .and_then(|rest| rest.strip_prefix('/'))
-                            .unwrap_or(path);
-                        let copy = held::skill_dir(self.lock.paths(), &s.id, &s.files)?.join(file);
-                        match held::read_node(&copy)? {
-                            Some(NodeState::File { content, .. }) => Ok(Some(content)),
-                            _ => Err(e),
-                        }
-                    }
-                    (bytes, _) => bytes,
-                }
-            },
-        );
-        let mut effects = match judged {
-            Err(e) if sealed::refused(&e) => Effects(vec![Effect {
-                kind: EffectKind::Unknown,
-                path: None,
-                entry: Some(key.id.clone()),
-                detail: e.message,
-            }]),
-            judged => judged?,
-        };
-        if let (Slot::Mcp, Some(a), Some(d)) = (key.slot, a, d) {
-            let digests = |v: &Versioned| {
-                v.bound
-                    .iter()
-                    .map(|b| Ok((b.skill.id.clone(), held::skill_digest(&b.skill.files)?)))
-                    .collect::<Result<Vec<_>>>()
-            };
-            if a.item == d.item && digests(a)? != digests(d)? {
-                effects.0.push(Effect {
-                    kind: EffectKind::ExecutableContent,
-                    path: None,
-                    entry: Some(key.id.clone()),
-                    detail: "这个连接要运行的技能副本变了".into(),
-                });
-            }
-        }
-        Ok(effects)
-    }
-
-    /// Effects of putting the landings of `now` back to those of `then` outside a round: every
-    /// entry that comes back or goes back to another version, graded as an undo grades it.
-    pub(crate) fn returning(&self, now: &Ledger, then: &Ledger) -> Result<Effects> {
-        let (now, then) = (self.approved(now), self.approved(then));
-        let mut effects = Effects::none();
-        for (key, back) in &then {
-            let current = now.get(key);
-            if current.map(Versioned::version).transpose()? != Some(back.version()?) {
-                effects.extend(self.content_effects(key, current, Some(back))?);
-            }
-        }
-        Ok(effects)
+        content_effects(self.staging, self.lock.paths(), key, a, d)
     }
 
     /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to
@@ -1149,7 +1145,7 @@ impl Engine<'_> {
         let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
         let head = self.staging.worktree_head(self.worktree)?;
-        let approved = self.approved(&l);
+        let approved = approved(&l);
         let approved_rendered = self.approved_rendered(&l)?;
         let owned = self.writer.ownership()?;
 
@@ -1730,15 +1726,12 @@ impl Engine<'_> {
         let _ = copies;
 
         // Effects of what moves (shown for a decide or an undo).
-        let mut effects = Effects::none();
+        let (mut said, mut rest) = (Effects::none(), Effects::none());
         for k in moving.keys() {
-            if let Some(ce) = content.get(k) {
-                effects.extend(ce.clone());
-            }
-            if let Some(d) = derived.get(k) {
-                effects.extend(d.clone());
-            }
+            said.extend(content.get(k).cloned().unwrap_or_default());
+            rest.extend(derived.get(k).cloned().unwrap_or_default());
         }
+        let mut effects = super::joined(said, rest);
         confidential.screen(&mut effects);
 
         // The next ledger.
@@ -1818,6 +1811,9 @@ impl Engine<'_> {
                     if commits.last() != Some(c) {
                         commits.push(c.clone());
                     }
+                    // The ledger keeps them, and `sync.held` shows them.
+                    let mut effects = content.get(k).cloned().unwrap_or_default();
+                    confidential.screen(&mut effects);
                     held_list.push(Held {
                         key: k.clone(),
                         class: tiers.class(k),
@@ -1826,7 +1822,7 @@ impl Engine<'_> {
                         candidate: vd.clone(),
                         commits,
                         since: previous.map_or(self.now, |h| h.since),
-                        effects: content.get(k).cloned().unwrap_or_default(),
+                        effects,
                     });
                 }
                 next.held = held_list.clone();

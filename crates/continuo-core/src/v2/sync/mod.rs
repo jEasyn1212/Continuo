@@ -29,8 +29,8 @@ mod native;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{fresh_effects, item_effects, note_effects};
-pub(crate) use native::native_effects;
+pub(crate) use compute::{between, fresh_effects, item_effects};
+pub(crate) use native::{graded, joined};
 
 use crate::{
     v2::{
@@ -44,6 +44,7 @@ use crate::{
         },
         effects::{AutoApply, Class, EntryKey, Reason, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
+        secrets::sealed::Confidential,
         writer::{SwitchOutcome, Writer},
     },
     Result,
@@ -220,7 +221,7 @@ impl Engine<'_> {
     /// Frozen entries, approved version → latest candidate.
     pub fn held(&self) -> Result<Vec<HeldView>> {
         let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
-        Ok(views(&l))
+        Ok(self.views(&l))
     }
 
     /// Apply records, oldest first.
@@ -445,6 +446,30 @@ impl Engine<'_> {
         status.save(self.lock)
     }
 
+    fn views(&self, l: &Ledger) -> Vec<HeldView> {
+        // What was an ordinary entry when it was held may be encrypted by now.
+        let confidential = Confidential::load(self.staging);
+        let shown = |effects: &Effects| {
+            let mut effects = redacted(effects);
+            confidential.screen(&mut effects);
+            effects
+        };
+        l.held
+            .iter()
+            .map(|h| HeldView {
+                key: h.key.clone(),
+                class: h.class,
+                state: l.state(&h.key),
+                reasons: h.reasons.clone(),
+                base: h.base.clone(),
+                candidate: h.candidate.clone(),
+                commits: h.commits.clone(),
+                since: h.since,
+                effects: shown(&h.effects),
+            })
+            .collect()
+    }
+
     fn disclosure(&self, status: &Status) -> Option<&'static [&'static str]> {
         disclosure(self.mode, status)
     }
@@ -453,21 +478,4 @@ impl Engine<'_> {
 /// What `auto_apply = "text"` means, until the person has acknowledged it.
 pub(crate) fn disclosure(mode: AutoApply, status: &Status) -> Option<&'static [&'static str]> {
     (mode == AutoApply::Text && !status.disclosed).then_some(&AUTO_APPLY_DISCLOSURE[..])
-}
-
-fn views(l: &Ledger) -> Vec<HeldView> {
-    l.held
-        .iter()
-        .map(|h| HeldView {
-            key: h.key.clone(),
-            class: h.class,
-            state: l.state(&h.key),
-            reasons: h.reasons.clone(),
-            base: h.base.clone(),
-            candidate: h.candidate.clone(),
-            commits: h.commits.clone(),
-            since: h.since,
-            effects: redacted(&h.effects),
-        })
-        .collect()
 }
