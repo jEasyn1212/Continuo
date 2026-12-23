@@ -56,7 +56,7 @@
 | `Plan.effects` | `#[serde(default)]`，缺了算无效果 | **必填**，缺字段解码失败 |
 | `FileOp::WholeFile` | `{path, content, executable}` | 新增 `private: bool`（去掉组和其他人的权限位，0600 / 0700） |
 | `NodeState::File` | `{content, executable: bool}` | `{content, mode: u32}`；新增 `file_mode(content, mode)`、`mode()`、`executable()`；`file(content)` = 0644 |
-| `NodeState::sha256()` | `SHA256("F" ‖ 00/01 ‖ 字节)` | `SHA256("F" ‖ mode 的 4 字节大端 ‖ 字节)`；软链 `SHA256("L" ‖ 目标原始字节)`；目录 `SHA256("D")`，不含权限（`DirMode` 也一样，§12.15） |
+| `NodeState::sha256()` | `SHA256("F" ‖ 00/01 ‖ 字节)` | `SHA256("F" ‖ mode 的 4 字节大端 ‖ 字节)`；软链 `SHA256("L" ‖ 目标原始字节)`；目录 `SHA256("D")`，不含权限（`DirMode` 也一样，§12.17） |
 | `NodeState` 相等 | 派生（软链按 `PathBuf` 比较，`demo` == `demo/`） | 手写：文件比 mode 和字节，软链比**目标原始字节**；`Dir` 和任何 `DirMode` 相等，两个 `DirMode` 才比权限位 |
 | 新类型 | — | `FragmentSource { kind, id, layer, sha256 }`、`Fragment { locator, sources, readers, sha256 }`、`type Ownership = BTreeMap<PathBuf, Vec<Fragment>>` |
 | `FileChange` | `{path, locator, readers, before, after}` | `{path, before, after, fragments: Vec<Fragment>}`：每个物理文件仍只写一次，但可挂多条片段 |
@@ -76,7 +76,7 @@
 | 合并 | 同路径重复 → `blocked` | 整节点操作（文件、目录、链接、删除、插件包）必须独占路径；片段操作（标记块、结构化键）按计划顺序折叠，同一 `locator` 出现两次 → `blocked`；每个操作留一条 `Fragment`，`readers = [plan.target]`，`sources` 取自 `PlanOp.sources` |
 | 模式 | 只有执行位，其余权限由写入器自定 | 新文件 0644（可执行 0755）；已有文件保留原权限，只增减执行位；`private` 去掉组和其他人位。标记块保留原模式，新建时 0644 |
 | 新函数 | — | `materialize(op, current)` 公开；`fragment_sha256(op, after) -> Result<Option<String>>`；`current_node(view, path)` 读 `Stat.mode` |
-| 新函数 | — | `derive_effects(&Changeset, &Ownership) -> Effects`：宿主从最终差异补算删除（`Deletion`）、链接（`ExternalReference`）、执行位与可执行内容（`ExecutableBit`、`ExecutableContent`）、权限放宽或片段新增读者（`VisibilityExpansion`）、目录和文件互换（`Unknown`；登记过的技能目录和软链互换除外，§12.15） |
+| 新函数 | — | `derive_effects(&Changeset, &Ownership) -> Effects`：宿主从最终差异补算删除（`Deletion`）、链接（`ExternalReference`）、执行位与可执行内容（`ExecutableBit`、`ExecutableContent`）、权限放宽或片段新增读者（`VisibilityExpansion`）、目录和文件互换（`Unknown`；登记过的技能目录和软链互换除外，§12.17） |
 
 ### 0.6 数据仓变更集（`V/contract/repo.rs`、`V/import/mod.rs`、`api.rs`，审查第 8 项）
 
@@ -435,7 +435,7 @@ sequenceDiagram
 | 零写入 | 字节和所有权都没变（`changes.is_noop() && !changes.ownership_changed(&self.ownership()?)`）→ 返回 `None`，不建日志、不备份、不存回执、不建目录 |
 | 只改所有权 | 字节不变但片段变了 → 不碰原生文件，只存一份 `writes: 0`、每条 `written: false` 的回执 |
 | `rollback_plan(id) -> Changeset` | 只读。回执 `id` 里每个写过的节点：当前字节必须仍是它记录的 `after`（否则 `external_change`），`before` = 当前节点，`after` = 备份的 `before`；没写过的节点只回退所有权（片段没变就跳过）；`fragments` 一律取该回执之前该路径的所有权；`reverts = Some(id)`。服务层授权后用 `apply` 写，锁内复核不符时 `apply` 报 `external_change` |
-| `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`（目录和软链互换时还可以是「旧的已移走、新的还没放上」，§12.15），否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
+| `recover(&TxLock) -> RecoveryReport` | 无日志 → `Recovery::None`。每个节点要么等于 `before` 要么等于 `after`（目录和软链互换时还可以是「旧的已移走、新的还没放上」，§12.17），否则 `Blocked { paths }`、日志保留、什么都不动。全部是 `after` → 补写回执，`Completed`；否则把已是 `after` 的退回 `before`，`RolledBack` |
 | `receipt(id)` / `receipts()` / `ownership()` | 读已存回执；`receipts()` 从旧到新；`ownership()` 每个路径取最新一份列出它的回执里的片段 |
 
 - 状态只写在 `LocalPaths::writer_state()` 下，目录 0700、状态文件（回执、日志、备份、基线）0600；序列化格式归 A3。原生文件的权限按 `NodeState.mode`，不要统一成 0600。保留期（50 次、30 天）第二批 C4 再加，第一批全留。
@@ -511,7 +511,7 @@ sequenceDiagram
 3. **适配器接口**：trait 加 `detect_scope`，`read_scope` 换成 `scope() -> InstanceScope{read, write, fields}`；`Capabilities::get(scope, resource)`；`ResolvedOnDemand.path`、`ResolvedSkill.source / files`。
 4. **片段**：`FileChange` / `ReceiptEntry` 挂多条 `Fragment{locator, sources, readers, sha256}`，回执带 `baseline`；`OwnedRegion` 的 `recorded`/`current` 都是片段摘要；`ownership_changed` 把只改读者和原生零写分开。
 5. **回滚与模式**：`rollback` 换成只读 `rollback_plan`，走授权和锁内复核的同一个 `apply`；`NodeState::File` 带完整 `mode`；`WholeFile.private`；写入器和 Git 各有 `recover`，服务层在锁内先恢复再重算。
-6. **效果**：`Plan.effects`、`ImportItem.effects` 必填；`derive_effects` 从最终差异补算删除、链接、执行位、权限和读者变化，目录与文件互换算 `Unknown`（登记过的技能目录和软链互换除外，§12.15）；A6 导入和应用都拦非空效果。
+6. **效果**：`Plan.effects`、`ImportItem.effects` 必填；`derive_effects` 从最终差异补算删除、链接、执行位、权限和读者变化，目录与文件互换算 `Unknown`（登记过的技能目录和软链互换除外，§12.17）；A6 导入和应用都拦非空效果。
 7. **编码**：`digest_json` 及所有 `digest()` 返回 `Result`；链接目标按原始字节比较和摘要（`demo` ≠ `demo/`）；物化拒绝非 UTF-8 路径和目标。
 8. **仓内前态与锁内复核**：`RepoChangeset.parent`、`RepoFileChange.before: RepoEntry{sha256, executable}`；`Staging::commit` 在 `parent` 上提交、`update-ref` 带旧值；服务层锁内恢复后重算，`binding`（范围、目标、操作、前态）或效果不同 → `confirmation_stale` / `plan_changed`。
 
@@ -592,8 +592,8 @@ sequenceDiagram
 | C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，限时 2 秒。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
 | 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
-| 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.16）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
-| 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | 已落实（§12.16）：来源位置的同一份技能在同一个事务里移除，退回时放回；同名但内容不同的停在预览 |
+| 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.18）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
+| 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | 已落实（§12.18）：来源位置的同一份技能在同一个事务里移除，退回时放回；同名但内容不同的停在预览 |
 | 第二批审查 B L3 | 第三方技能不能经服务导入：`batch_ops` 的 `vendors` 固定为空，`discover` 把外部技能标成不可选，`vendor.update` 未实现。没有降级，但退出条件 ① 的「第三方快照」在服务层不可达 | B9、D1，M1 退出评审单列 |
 | 第二批审查 B L4 | `reclaim` 确认框和 `local.plan` 的效果带出整个目标的全部效果，并按落点重复 | 已落实（§12.9，随 M4） |
 | 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | C1（审查 A 的 L5 是 `sync.resolve` 的 `others` 校验，已在 `m1-review-a-fixes` 修，和这一条无关） |
@@ -641,7 +641,7 @@ sequenceDiagram
 
 - **契约仍可能要改**（例如 `ResolvedMcp` 字段、结构化键的 Set/Remove），按规矩走集成人。
 - **未持锁的外部写入者**：写入器在锁内复核 `before` 到 rename 之间，没拿锁的外部程序（agent 自己、编辑器）仍可能插进来写，只能事后由回读和漂移检测发现（A3）。
-- **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.15），接管时和库里一致的现有技能也可以（§12.16）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
+- **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.17），接管时和库里一致的现有技能也可以（§12.18）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
 - **非 Unix 平台**：直接阻断（A3、`ScopedView`）。
 - **软链配置**：`CLAUDE.md` 是软链（my-hub、my-core 常见布置）时导入跳过、物化 `blocked`；`~/.config/continuo` 被 dotfiles 链出去时 `PathGuard` 拒绝。认链接和接管归 C5。
 - **凭据规则既会漏也会误伤**：`redact` 和 A5 的扫描都按形状匹配，示例令牌、文档里的样例串会被拦；没覆盖到的格式会漏。用户手工 `git push` 不受这些保护。
@@ -878,7 +878,7 @@ scope  = "shared"
 
 1. **物理路径归并**：通过 `PhysicalPaths::from_fs()`（解析父目录软链，不解引用叶子本身）或 `PhysicalPaths::from_aliases(...)`（单测用）把多落点路径归一化为物理路径，同一物理文件最多写一次。
 2. **片段归并**：同一物理文件的不同 `locator`（多个 `MarkedBlock` 或多个 `StructKey`）折叠进同一条 `FileChange`；相同 `locator` 内容一致时合并 `readers` 和 `sources`，内容不同报 `PlanConflict::Content`（`Code::Blocked`）。
-3. **装法冲突阻断**：同一物理技能目录上同时出现 `Symlink` 与 `Copy`（含同路径 `Symlink` vs `Dir`/`WholeFile` 以及祖先 `Symlink` vs 子路径 `WholeFile`）→ `PlanConflict::InstallMode`（`Code::Blocked`）。本机登记过、没被手改的链接可以换成副本，反过来也行（§12.15）。
+3. **装法冲突阻断**：同一物理技能目录上同时出现 `Symlink` 与 `Copy`（含同路径 `Symlink` vs `Dir`/`WholeFile` 以及祖先 `Symlink` vs 子路径 `WholeFile`）→ `PlanConflict::InstallMode`（`Code::Blocked`）。本机登记过、没被手改的链接可以换成副本，反过来也行（§12.17）。
 4. **Copy 技能展开**：对 `SkillInstall::Copy` 的占位 `Dir` 操作，从已批准 `skill_sources` 逐文件读取并核对 `len` 和 `sha256` 后展开为 `Dir` + `WholeFile`（保留执行位并检测 `SKILL.md` 超出 `name`/`description` 的 frontmatter → `EffectKind::ToolPermission`）。
 5. **读者扩大须确认**：若某片段含 `Layer::Persona` / `Layer::Project` 来源，且该物理路径存在作者落点之外的其他读者（同布局其他落点的 `read_paths` 或 `KnownReader`），自动补充 `EffectKind::VisibilityExpansion`（`Tier::Confirm`），由 `Service::call` 强制本机确认。
 6. **最后读者删除与手改保护**：仍有其他启用落点需要的共享资源不会被单个落点的 `Remove` 删掉；无所有权的 `Remove` 报 `PlanConflict::UnownedRemoval`；合并后统一运行 `transforms::check_owned`、`derive_effects` 与 `fragment_effects`。
@@ -982,7 +982,7 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
 - App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。确认界面已由 D2a 落实（§12.13），安全输入对话框仍是待办。
-- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。`library.*` 读写和 `adapter.list` 后来也接上了（§12.16）。仍返回 `not_implemented` 的是 M2/M3 的 `adapter.install`、`adapter.trust`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
+- 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。`library.*` 读写和 `adapter.list` 后来也接上了（§12.14）。仍返回 `not_implemented` 的是 M2/M3 的 `adapter.install`、`adapter.trust`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
 
 ### 12.7 C4 接线（生效清单进服务）
 
@@ -1091,7 +1091,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **N2 冻结只挡被冻结的条目**（中）：
   - 「冻结」指 C4 有意把活动工作树留在本机批准过的提交，没有跟到 `main`：有条目等本机决定、被本机撤销，或者某个目标渲染不了。判断条件是三条同时成立：工作树的 HEAD 等于生效清单的 `checkout`；`main` 等于生效清单的 `applied`；两者不同（`state::HeldBack`）。
   - `local.status`、`local.reclaim`：冻结时按生效清单的落点判断（`Ledger::rendered`：来源按上轮实际服务的路径，`${skill_dir}` 展开到已核实的副本），和 C4 判断手改用的是同一份。工作树照旧按它被留住的那个提交核对，有未审的改动仍然 `blocked`。`local.status` 另外返回 `held_back.items`，列出等待决定的条目。`local.reclaim` 收回提交以 `main` 为父，再跑一轮 C4，工作树仍留在原处。
-  - 被冻结或被撤销的条目本身不能 reclaim，提示先 `sync.held` / `sync.decide`（冻结与否都这样）。手改还在时 `sync.decide` 也不肯决定，所以 `restore` 后来放开了，只恢复本机批准的版本（§12.14）。
+  - 被冻结或被撤销的条目本身不能 reclaim，提示先 `sync.held` / `sync.decide`（冻结与否都这样）。手改还在时 `sync.decide` 也不肯决定，所以 `restore` 后来放开了，只恢复本机批准的版本（§12.16）。
   - `local.plan`、`local.apply`：冻结时按该目标在生效清单里的落点渲染。等待中的条目保持批准版本，和 C4 一致，所以有等待条目的目标也能出计划。`manual_steps` 说明当前渲染的是本机批准的版本。应用不改生效清单，也不移动 `checkout`。生效清单里还没有的落点（新目标，或布局改了），返回和下一条相同的提示。
   - 其余要求工作树在 `main` 的操作（`layout.preview_switch`、`layout.select`、`compose`、`import.*`、接管等；`layout.list` 后来改成照常可读，§12.16）：冻结时 `reviewed_head` 返回 `blocked`，提示「有改动等本机决定，先决定」，附 `items` 和 `next: sync.held / sync.decide`，不再提示「再导入一次」。冻结时，C3 的 `grants::Host` 取各落点探测到的版本，改从生效清单的落点读。
   - 用例：`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。B 批准一个间接加载的连接后，A 改库内代码并改一条笔记。B 的工作树被留住，连接等待决定，笔记新文字已生效。此时 `local.status` 全部干净并列出等待项；`local.plan` 全部 unchanged，`local.apply` 零写入；`layout.preview_switch` 给出先决定的提示，`layout.list` 照常可读。手改笔记后 reclaim 成功，工作树仍留在原处；`sync.decide` 之后工作树跟到 reclaim 的提交，收回的文字还在。
@@ -1323,6 +1323,8 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `changes` 是仓库里的文件。改名和删除会把引用它的组合、布局和删除标记一起列出来。不给 diff 时有 `unavailable`；diff 太长被截断时有 `truncated: true` 和 `unavailable: "too_large"`。
 - `sets`、`layouts` 是改动前用到它的组合和布局，删除、改名前要显示给人看。
 - `targets` 只列本机会受影响的落点。`class` 是写入后怎样生效：`auto` 立即生效；`confirm` 冻结，等 `sync.decide`；`ask` 冻结，因为原生文件被手改过；`pause` 判断不了效果，不能接受。原因在 `reasons`。
+- `class` 和 `reasons` 已经算上写原生文件带来的效果（新建链接、共用内容多了读者），和写入后那一轮用的是同一段判断（§12.19）。一个落点里几条结果不同时，`class` 取最严的；轮次按条目处理，其中的纯文字仍会先生效。
+- `files` 是接受这次改动以后的样子。落点还没应用过，或换了位置，只能整个接受，所以显示整个落点，不只是这次改到的条目。
 - `targets[].waiting`：本来就冻结或钉住的条目，这次写入不会让它生效。
 - `targets[].also`：`[{item, class, reasons}]`，这次没改到、但本机还没生效的条目，写入后那一轮会一起处理。刚导入、还没应用过时一定会有。`items` 为空的落点就是只因为它才列出来的。`files` 已经算上其中 `auto` 的部分。
 - `targets[].error`：这个落点算不出文件，附错误码和说明。
@@ -1463,6 +1465,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **先预览，再执行**：预览返回的摘要原样作为 `plan` 传回，内容、落点、参数有任何变化都返回 `plan_changed`，什么都不写。`plan` 都是可选的，不传就按执行时的真实状态确认，和以前一样。确认规则没有放宽：效果和档位由真实计划决定，`plan`、`keep` 不影响档位。
 - **`FileSummary`**：`{path, locator?, change: create|modify|remove|unchanged, before, after, diff?, truncated?}`。`before`、`after` 是摘要。
 - **`diff`**：文字文件是统一 diff；JSON、TOML、YAML 只列变了的键名，一行一个，`+` 新增、`-` 删除、`~` 改动，例如 `~ /mcpServers/press`，不带任何值。链接、目录、二进制没有 `diff`，看 `change`。
+- 例外：整个值都是 Continuo 写入的说明文字的键（现在只有 Codex 的 `developer_instructions`）给文字 diff，键名写在 hunk 头后面：`@@ -1,2 +1,3 @@ /developer_instructions`。同一个文件里其他键照旧只有键名，排在后面。`edit` 也一样。
 - 所有 diff 出自同一处（`v2::diff::Differ::show`）：两边先遮掉凭据再逐行比较；主目录写成 `~`，其他本机路径写成 `[local path]`；两边只差被遮掉的内容时，diff 只写一行 `\ Only screened content … differs`。
 - **大小上限**：单个文件 64 KiB，一次返回合计 512 KiB，按行截断。`truncated: true` 表示截断了，或太大没有生成 diff。
 
@@ -1550,7 +1553,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 **用例**：`v2_c4_wiring` 的 `local_ops`（服务层）、`v2_sync_wiring::a_round_is_previewed_without_writing_the_copy_its_undo_needs`（两台设备的轮次）、`v2_c5` 的 `c5_revert`（故障、进程被杀、重试）、`v2::diff` 单测、`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。
 
-### 12.15 技能目录和软链互换
+### 12.17 技能目录和软链互换
 
 技能先用软链装好，后来要换成副本（布局改了 `install`，或整文件加密后必须是权限 700 的副本），或者反过来，都是一次普通的写入。以前这里一律阻断，`sync.decide` 会一直报「a symlink and a copy cannot share the same install path」。`local.apply`、`sync.run`、`sync.decide`、`sync.undo_apply`、`local.rollback` 现在都能用，没有新参数。
 
@@ -1574,7 +1577,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 **用例**：`v2_writer` 的 `writer_swap`（两个方向，在每个写入步骤真实退出进程再恢复，恢复过程也逐步中断）、`v2_c4` 的 `c4_swap`（轮次、决定、撤销、中断）、`v2_c4_wiring` 的 `local_ops::an_apply_swaps_a_linked_skill_and_a_copy_both_ways`。
 
-### 12.16 接管时已有的技能
+### 12.18 接管时已有的技能
 
 本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作，也没有新参数；`local.plan` 和 `local.apply` 在接管前仍然不碰没登记过的目录，返回 `blocked`。
 
@@ -1606,3 +1609,27 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 扩展属性不备份，和其他写入一样。
 
 **用例**：`v2_c5` 的 `c5_skills`（各种形态一起接管再退回；每一种写入步骤被杀后恢复；三家的互换逐个被杀、逐个写入失败；九种不一致各在三个位置上点名），`v2_sync_wiring` 的 `takeover_skills`（只走服务：批量导入 → 接管 → 再次应用零写入 → 换成副本 → 退回后逐字节、逐权限一致；改名导入又在库里改过的），`v2_writer` 的 `writer_swap::a_directory_that_stays_only_changes_its_permissions`。
+
+### 12.19 几个落点共用一处内容：预览和实际一致
+
+Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能目录。知识库页用七个落点（Claude Code 两个，Codex 根加两个 profile，Hermes 两个，原生文件五处）测出三个问题，都已修。没有新操作，也没有新参数。
+
+**改一次共用文字，Codex 三个落点被冻结**
+
+- 原因是首次应用留下的基线不对，不是判断错。`local.apply` 一次只算一个落点，回执里共用片段的读者（`Fragment.readers`）每次都被最后应用的那个覆盖。下一轮把三个落点合在一起算，另外两个就成了「新增的读者」，得到 `visibility_expansion`。
+- 现在应用一个落点时，保留这处内容上已经登记的其他读者。五处都自动更新，再应用一次是零写入、不用确认。
+- 判断规则没有动。真的多了读者照旧要确认：新落点第一次应用；某个 profile 开始用另一个 profile 已经装在共用目录里的技能。
+- 用旧版本逐个应用过的电脑，回执还是旧的，下一次改共用文字会再问一次。接受以后就正常，或者先把每个 Codex 落点再应用一次。
+
+**预览说自动、实际被冻结**
+
+- `library.preview` 以前只看库里内容的效果，不看写原生文件带来的效果。把技能加进一个组合，预览说 `auto`，那一轮却因为新建链接或多了读者而冻结。现在两边都用 `sync::Engine::derived`，`targets[].class`、`reasons`、`effects` 和 `also[]` 都算上。
+- 仍可能不同的：离线太久后第一轮的汇总确认、还没授权的密钥、几个落点写同一处但内容冲突。这些只有轮次里才知道，碰上时那一条会冻结等决定，不会悄悄写进去。
+
+**还没应用的 Codex profile，预览说 `AGENTS.md` 受管段被删除**
+
+预览以前只渲染这次改到的条目，共用文字没算进去，那一段就成了空的。现在显示整个落点（§12.14）：改人格文字只列这个 profile 的配置文件，改共用文字时三个落点给出同一份差异。用 `sync.decide` 接受其中一条，整个落点一起生效，和预览一样。
+
+**`developer_instructions` 只有键名**：见 §12.16 的 `diff`。只有这个键的来源全部是笔记、值是文字时才显示；来源里有连接，或没有来源记录的，照旧只给键名。出口仍是 `Differ::show`，它按来源拦下的内容会退回成一行键名，所以加密条目不会漏出原文。
+
+**用例**：`v2_library_ops` 的 `codex_landings`（七个落点；每次改动都把预览和轮次的结果逐条对照），`v2::diff` 单测。

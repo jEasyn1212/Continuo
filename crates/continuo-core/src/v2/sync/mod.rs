@@ -27,7 +27,7 @@ pub mod launchd;
 mod merge;
 pub mod readers;
 
-pub(crate) use compute::{item_effects, note_effects};
+pub(crate) use compute::{fresh_effects, item_effects, note_effects};
 
 use crate::{
     v2::{

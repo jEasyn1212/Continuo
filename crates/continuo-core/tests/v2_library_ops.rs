@@ -6,6 +6,7 @@
 //! sentinel that must stay untouched.
 #![cfg(unix)]
 
+mod codex_landings;
 mod grades;
 use continuo_core::{
     v2::{

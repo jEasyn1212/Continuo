@@ -248,6 +248,23 @@ pub(crate) fn item_effects(
     Ok(effects)
 }
 
+/// Effects an adapter reports for this render and did not report for the approved one.
+pub(crate) fn fresh_effects(
+    rendered: &Effects,
+    approved: impl IntoIterator<Item = Effect>,
+) -> Vec<Effect> {
+    let before: BTreeSet<(EffectKind, Option<String>, Option<String>)> = approved
+        .into_iter()
+        .map(|e| (e.kind, e.path, e.entry))
+        .collect();
+    rendered
+        .0
+        .iter()
+        .filter(|e| !before.contains(&(e.kind, e.path.clone(), e.entry.clone())))
+        .cloned()
+        .collect()
+}
+
 impl Engine<'_> {
     fn approved(&self, l: &Ledger) -> Entries {
         let mut out = Entries::new();
@@ -652,21 +669,12 @@ impl Engine<'_> {
                 out.blocked.insert(s.id.clone());
                 continue;
             }
-            let before: BTreeSet<(EffectKind, Option<String>, Option<String>)> = approved
+            let before = approved
                 .iter()
                 .filter(|(_, t)| t.id == s.id)
                 .filter_map(|(i, t)| self.host.render(i, t).ok())
-                .flat_map(|r| r.plan.effects.0)
-                .map(|e| (e.kind, e.path, e.entry))
-                .collect();
-            let fresh: Vec<Effect> = r
-                .plan
-                .effects
-                .0
-                .iter()
-                .filter(|e| !before.contains(&(e.kind, e.path.clone(), e.entry.clone())))
-                .cloned()
-                .collect();
+                .flat_map(|r| r.plan.effects.0);
+            let fresh = fresh_effects(&r.plan.effects, before);
             out.adapter.insert(s.id.clone(), fresh);
             let mut plan = r.plan;
             let mut skills = s.rendered.skills.clone();
@@ -731,19 +739,20 @@ impl Engine<'_> {
     }
 
     /// Derived effects of the native diff, per entry that moves. `None` for an effect no moving
-    /// entry explains (reported against every moving entry of the readers).
-    fn derived(
-        &self,
-        r: &Rendered,
+    /// entry explains (reported against every moving entry of the readers). `adapter` holds the
+    /// new effects each target's adapter reports, `served` the link targets this render uses.
+    pub(crate) fn derived(
+        native: &Changeset,
         owned: &Ownership,
+        adapter: &BTreeMap<String, Vec<Effect>>,
+        served: &BTreeSet<PathBuf>,
         moving: &BTreeSet<EntryKey>,
     ) -> BTreeMap<EntryKey, Effects> {
         let mut out: BTreeMap<EntryKey, Effects> = BTreeMap::new();
-        let mut effects = transforms::derive_effects(&r.native, owned);
-        effects.extend(transforms::fragment_effects(&r.native, owned));
+        let mut effects = transforms::derive_effects(native, owned);
+        effects.extend(transforms::fragment_effects(native, owned));
         for e in effects.0 {
-            let Some(c) = r
-                .native
+            let Some(c) = native
                 .changes
                 .iter()
                 .find(|c| e.path.as_deref() == c.path.to_str())
@@ -756,7 +765,7 @@ impl Engine<'_> {
                 if let (Some(NodeState::Symlink { .. }), Some(NodeState::Symlink { target })) =
                     (&c.before, &c.after)
                 {
-                    if r.served.contains(target) {
+                    if served.contains(target) {
                         continue;
                     }
                 }
@@ -790,7 +799,7 @@ impl Engine<'_> {
                 out.entry(k).or_default().0.push(e.clone());
             }
         }
-        for (tid, list) in &r.adapter {
+        for (tid, list) in adapter {
             for e in list {
                 let keys: Vec<EntryKey> = match &e.entry {
                     Some(id) => moving
@@ -1255,7 +1264,13 @@ impl Engine<'_> {
                     &moving_keys,
                     &exports,
                 )?;
-                let derived = self.derived(&rendered, &owned, &moving_keys);
+                let derived = Self::derived(
+                    &rendered.native,
+                    &owned,
+                    &rendered.adapter,
+                    &rendered.served,
+                    &moving_keys,
+                );
                 if let Request::Round { .. } = request {
                     let mut added = false;
                     for (tid, kind, id) in &rendered.dropped {
