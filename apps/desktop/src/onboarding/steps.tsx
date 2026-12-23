@@ -7,6 +7,7 @@ import {
   Panel,
   patient,
   ServiceError,
+  SYNCS_ITSELF,
   useConnection,
   useLoad,
   useLocalAction,
@@ -255,6 +256,7 @@ export function ReadFirst({ children }: { children: ReactNode }) {
             <li key={line}>{line}</li>
           ))}
         </ul>
+        {asks && <p className="muted">{SYNCS_ITSELF}</p>}
         <Ended change={change} now="还没有同步。" />
         {asks && (
           <div className="actions">

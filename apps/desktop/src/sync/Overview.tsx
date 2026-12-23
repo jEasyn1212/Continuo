@@ -10,6 +10,8 @@ import {
   SaveStates,
   saveStates,
   ServiceError,
+  SYNCS_ITSELF,
+  useConnection,
   useShell,
   visible,
   type LocalStatus,
@@ -440,6 +442,7 @@ function Disclosure({
   reread: () => void;
 }) {
   const change = useChange(reread);
+  const { connection } = useConnection();
   if (!lines?.length || settled)
     return change.result ? <Outcome of={change} /> : null;
   return (
@@ -450,6 +453,7 @@ function Disclosure({
             <li key={line}>{line}</li>
           ))}
         </ul>
+        {connection.mode === "app" && <p className="muted">{SYNCS_ITSELF}</p>}
         <Can method="sync.acknowledge">
           <div className="actions">
             <button

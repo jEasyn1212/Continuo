@@ -811,6 +811,7 @@ test("Every page says that syncing by itself waits for the text, and leads to it
       });
     return new Ask({});
   };
+  expect(panel()).toContain("App 会自己同步");
   await click("知道了");
   await click("去确认");
   expect(note()).toBeNull();
