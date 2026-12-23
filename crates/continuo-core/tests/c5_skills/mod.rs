@@ -631,3 +631,38 @@ fn a_link_inside_a_package_is_read_only_where_the_person_allowed_it() {
     let kinds: Vec<_> = preview.blockers.iter().map(|b| b.kind).collect();
     assert_eq!(kinds, [BlockerKind::PlannerConflict]);
 }
+
+/// The writer never writes set-ID and sticky bits, so a file that has one could not come back:
+/// the takeover stops at the preview, whether the file goes, is replaced or only gets a block.
+#[test]
+fn a_file_with_special_permission_bits_stops_the_preview() {
+    let (lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    lab.ready();
+    for path in [
+        env.claude_work.join("skills/folio/SKILL.md"),
+        env.hermes_home.join("skills/paper/swatches/SKILL.md"),
+        env.claude_work.join("CLAUDE.md"),
+        env.home.join(".claude.json"),
+    ] {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        chmod(&path, 0o1000 | mode);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o1000 | mode
+        );
+        let before = lab.machine();
+        let preview = lab.look();
+        assert!(!preview.ready && preview.plan.is_empty(), "{path:?}");
+        let named: Vec<_> = preview.blockers.iter().map(|b| b.path.as_ref()).collect();
+        assert_eq!(named, [Some(&path)], "{:#?}", preview.blockers);
+        assert!(preview.blockers[0].detail.contains("特殊权限位"));
+        assert_eq!(lab.machine(), before);
+        chmod(&path, mode);
+    }
+    // What can be taken over can be given back.
+    let before = lab.machine();
+    let batch = lab.take_over();
+    lab.revert(&batch, &[], |_| false).unwrap();
+    assert_eq!(lab.machine(), before);
+}

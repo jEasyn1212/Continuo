@@ -1556,6 +1556,26 @@ impl Takeover<'_> {
                     ));
                 }
             }
+            // The writer never writes set-ID and sticky bits, nor a directory its owner cannot
+            // write into: what has them now could not come back.
+            let stuck = match c.before {
+                Some(NodeState::File { mode, .. }) => mode & 0o7000 != 0,
+                Some(NodeState::DirMode { mode }) => {
+                    !c.is_noop() && (mode & 0o700 != 0o700 || mode & 0o7000 != 0)
+                }
+                _ => false,
+            };
+            if stuck {
+                blockers.push(blocker(
+                    BlockerKind::HandEdit,
+                    None,
+                    Some(c.path.clone()),
+                    format!(
+                        "{}：带特殊权限位（setuid、setgid 或 sticky），或不允许属主写入，接管后没法原样恢复，请先改权限",
+                        c.path.display()
+                    ),
+                ));
+            }
         }
 
         if !blockers.is_empty() {
