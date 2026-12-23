@@ -18,6 +18,9 @@ pub(super) fn private_dir(_: &Path) -> Result<()> {
 pub(super) fn read(_: &Path) -> Result<Option<NodeState>> {
     unsupported()
 }
+pub(super) fn unfinished(_: &Path, _: usize) -> Result<bool> {
+    unsupported()
+}
 pub(super) fn detached(_: &BTreeSet<&Path>, _: &Path) -> bool {
     false
 }
@@ -35,6 +38,10 @@ pub(super) fn sync_parent(_: &Path) -> Result<()> {
 }
 
 impl Writer {
+    pub(super) fn discard(&self, _: &Path, _: usize, _: &Places) -> Result<()> {
+        unsupported()
+    }
+
     pub(super) fn replace(
         &self,
         _: &str,

@@ -444,6 +444,13 @@ impl Writer {
             }
             if !c.is_noop() && !nodes::detached(&managed, &c.path) {
                 let tmp = temp_path(&j, i);
+                if let Some(most) = size(&c.before).max(size(&c.after)) {
+                    if nodes::unfinished(&tmp, most).unwrap_or(false) {
+                        temps.push((tmp, Left::Unfinished(most)));
+                        continue;
+                    }
+                }
+                // One that cannot be read is as unknown as one with other bytes.
                 match nodes::read(&tmp) {
                     Ok(None) => {}
                     Ok(node)
@@ -452,9 +459,8 @@ impl Writer {
                             || partial(&node, &c.before)
                             || partial(&node, &c.after) =>
                     {
-                        temps.push((tmp, node))
+                        temps.push((tmp, Left::Known(node)))
                     }
-                    Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
                     _ => paths.push(tmp),
                 }
             }
@@ -484,8 +490,13 @@ impl Writer {
             });
         }
         self.checkpoint("recover", "verified")?;
-        for (tmp, node) in temps {
-            self.replace("cleanup", &tmp, &node, &None, "", Some(&places))?;
+        for (tmp, left) in temps {
+            match left {
+                Left::Known(node) => {
+                    self.replace("cleanup", &tmp, &node, &None, "", Some(&places))?
+                }
+                Left::Unfinished(most) => self.discard(&tmp, most, &places)?,
+            }
         }
         let action = if complete {
             self.verify_backups(&j)?;
@@ -533,16 +544,24 @@ impl Writer {
     }
 }
 
-/// The beginning of `full`, then only zeros: a process killed while it writes leaves room that
-/// the kernel had made for the rest and not filled yet (macOS), as a power failure does.
-fn unfinished(content: &[u8], full: &[u8]) -> bool {
-    let pairs = content.iter().zip(full);
-    let written = pairs.take_while(|(have, want)| have == want).count();
-    content.len() <= full.len() && content[written..].iter().all(|byte| *byte == 0)
+/// What an interrupted write left at the name of a temporary file.
+enum Left {
+    /// A node of the journal.
+    Known(Option<NodeState>),
+    /// Something nobody could open so far ([`nodes::unfinished`]), of at most this many bytes.
+    Unfinished(usize),
 }
 
-/// A temporary file this transaction was still filling when the process ended: created
-/// private (at most 0600) or already at the final mode, holding the [`unfinished`] journaled
+/// How much a file is to hold; `None` for anything else.
+fn size(node: &Option<NodeState>) -> Option<usize> {
+    match node {
+        Some(NodeState::File { content, .. }) => Some(content.len()),
+        _ => None,
+    }
+}
+
+/// A temporary file an earlier version was still filling when the process ended: created
+/// private (at most 0600) or already at the final mode, holding a prefix of the journaled
 /// bytes. Its bytes are known, so recovery may remove it; anything else stays and blocks.
 fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
     match (temp, journaled) {
@@ -552,7 +571,7 @@ fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
                 content: full,
                 mode: target,
             }),
-        ) => unfinished(content, full) && (mode == target || mode & !0o600 == 0),
+        ) => full.starts_with(content) && (mode == target || mode & !0o600 == 0),
         // Created private, not yet at the final permissions, and nothing is put in it.
         (Some(NodeState::DirMode { mode }), Some(NodeState::DirMode { .. })) => mode & !0o700 == 0,
         _ => false,
