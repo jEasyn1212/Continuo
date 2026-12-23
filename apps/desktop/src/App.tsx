@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { call, connect, ServiceError } from "./api";
+import { call, connect, onChecked, ServiceError } from "./api";
 import { AgentRegistry, useAgents } from "./common/agents";
 import { LocalConfirmation } from "./common/confirm";
 import { ConnectionProvider, useConnection } from "./common/connection";
@@ -55,6 +55,8 @@ type Theme = ReturnType<typeof useTheme>;
 /** Reads whether a library exists, then shows the two entries or the three pages. */
 function Workspace({ theme }: { theme: Theme }) {
   const status = useLoad("sync", () => call<SyncStatus>("sync.status"));
+  const { reload } = status;
+  useEffect(() => onChecked(reload), [reload]);
   // Only this answer means there is no library; any other failure is shown by the pages.
   const missing =
     status.error instanceof ServiceError && status.error.code === "not_found";

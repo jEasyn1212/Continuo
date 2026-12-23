@@ -36,10 +36,12 @@ mod model;
 mod reader;
 mod restore;
 mod review;
+mod sealing;
 mod service;
 mod transaction;
 use model::*;
 pub(super) use reader::Reader;
+pub(crate) use sealing::Sealing;
 pub(crate) use service::list;
 pub use service::{handler, with_local_input};
 

@@ -31,11 +31,13 @@ use tempfile::TempDir;
 
 /// Long enough for every read in line on a busy machine.
 const TURN: Duration = Duration::from_secs(240);
+/// For the calls that all start together: the last one's turn takes all of them.
+const LINE: Duration = Duration::from_secs(2400);
 const SHORT: Duration = Duration::from_millis(50);
 const RULES: &str = "claude-code-instructions";
 
-/// Every read that needs the transaction lock.
-fn locked_reads() -> Vec<(&'static str, Value)> {
+/// Reads that need the transaction lock and succeed on a machine nobody edited by hand.
+fn answered_reads() -> Vec<(&'static str, Value)> {
     vec![
         ("library.list", json!({})),
         ("library.read", json!({"kind": "note", "id": RULES})),
@@ -47,21 +49,41 @@ fn locked_reads() -> Vec<(&'static str, Value)> {
         ("sync.held", json!({})),
         // What leaves with the old layout comes from the receipts.
         ("layout.preview_switch", json!({"layout": "default"})),
+        ("compose.preview", json!({})),
+        ("layout.preview_vars", json!({"vars": {"desk": "~/desk"}})),
         ("local.plan", json!({})),
         ("local.status", json!({})),
         ("local.takeover_preview", json!({})),
         ("local.receipts", json!({})),
-        ("local.rollback_preview", json!({})),
+    ]
+}
+
+/// Previews that answer by what they find: as everything was applied, and after a hand edit.
+fn previews() -> Vec<(&'static str, Value, &'static str, &'static str)> {
+    vec![
+        ("local.rollback_preview", json!({}), "ok", "external_change"),
         (
             "local.reclaim_preview",
             json!({"target": "claude-code", "path": "~/.claude/CLAUDE.md", "action": "reclaim"}),
+            "blocked",
+            "ok",
         ),
         // No takeover happened here: found under the lock, like everything else.
         (
             "local.takeover_revert_preview",
             json!({"batch": "00000000-0000-0000-0000-000000000000"}),
+            "not_found",
+            "not_found",
         ),
     ]
+}
+
+/// Every read that needs the transaction lock.
+fn locked_reads() -> Vec<(&'static str, Value)> {
+    let previews = previews()
+        .into_iter()
+        .map(|(method, params, ..)| (method, params));
+    answered_reads().into_iter().chain(previews).collect()
 }
 
 struct Yes;
@@ -201,47 +223,61 @@ impl Drop for Holder {
     }
 }
 
-/// Once with everything as it was applied and once with a hand edit to preview.
+/// Every call twice at the same time; each has to answer `ok` or its error code.
+fn all_at_once(service: &Service, reads: &[(&str, Value, &str)]) {
+    let start = Barrier::new(reads.len() * 2);
+    thread::scope(|s| {
+        for (method, params, expected) in reads.iter().chain(reads) {
+            let start = &start;
+            s.spawn(move || {
+                start.wait();
+                let answer = match call(service, method, params.clone()) {
+                    Ok(_) => "ok".to_owned(),
+                    Err(e) => e.code,
+                };
+                assert_eq!(&answer, expected, "{method}");
+            });
+        }
+    });
+}
+
 #[test]
-fn reads_at_the_same_time_answer_as_they_do_alone() {
+fn reads_at_the_same_time_all_succeed() {
     let lab = Lab::live();
-    // Twenty-four calls wait for each other here: the last one's turn takes all of them.
-    let service = lab.service(TURN * 10);
-    let answer = |method: &str, params: &Value| match call(&service, method, params.clone()) {
-        Ok(_) => "ok".to_owned(),
-        Err(e) => e.code,
-    };
-    let mut never: Vec<_> = locked_reads()
+    let reads: Vec<_> = answered_reads()
         .into_iter()
-        .map(|(method, _)| method)
+        .map(|(method, params)| (method, params, "ok"))
         .collect();
+    all_at_once(&lab.service(LINE), &reads);
+}
+
+/// The lock changes none of these answers: beside each other they are what each is alone.
+#[test]
+fn previews_at_the_same_time_answer_by_what_they_find() {
+    let lab = Lab::live();
+    let service = lab.service(LINE);
     for edited in [false, true] {
         if edited {
             let native = lab.home.join(".claude/CLAUDE.md");
             let text = fs::read_to_string(&native).unwrap();
             fs::write(&native, text.replace("Fold", "Cut")).unwrap();
         }
-        let reads: Vec<_> = locked_reads()
-            .into_iter()
-            .map(|(method, params)| {
-                let alone = answer(method, &params);
-                (method, params, alone)
-            })
-            .collect();
-        let start = Barrier::new(reads.len() * 2);
-        thread::scope(|s| {
-            for (method, params, alone) in reads.iter().chain(&reads) {
-                let (answer, start) = (&answer, &start);
-                s.spawn(move || {
-                    start.wait();
-                    assert_eq!(&answer(method, params), alone, "{method}");
-                });
-            }
+        // A hand edit is never planned over; everything else is still read.
+        let reads = answered_reads().into_iter().map(|(method, params)| {
+            let blocked = edited && method == "local.plan";
+            (
+                method,
+                params,
+                if blocked { "external_change" } else { "ok" },
+            )
         });
-        never.retain(|m| !reads.iter().any(|(method, _, a)| method == m && a == "ok"));
+        let previews = previews()
+            .into_iter()
+            .map(|(method, params, clean, by_hand)| {
+                (method, params, if edited { by_hand } else { clean })
+            });
+        all_at_once(&service, &reads.chain(previews).collect::<Vec<_>>());
     }
-    // Nothing was taken over here, so that one has nothing to show.
-    assert_eq!(never, ["local.takeover_revert_preview"]);
 }
 
 #[test]
@@ -377,8 +413,8 @@ fn only_locked_calls_run_out_and_only_after_their_limit() {
         ("system.version", json!({})),
         ("sync.status", json!({})),
         ("sync.check", json!({})),
-        ("compose.preview", json!({})),
         ("layout.list", json!({})),
+        ("layout.vars", json!({})),
         ("local.scan", json!({})),
         ("device.list", json!({})),
         ("secret.list", json!({})),

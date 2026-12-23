@@ -9,6 +9,7 @@
 //!   machine meets: priorities, missing variables, a layout that was deleted.
 //! * [`bind`]: the bindings an import adds or completes for the roots it read, and what it
 //!   refuses to change.
+//! * [`vars`]: the variables of a layout, their values here and who needs them.
 //! * [`switch`]: preview of switching layouts (added, kept, removed) and the rule that a
 //!   resource is only cleaned up when its last reader leaves.
 //!
@@ -34,17 +35,19 @@ pub mod bind;
 pub mod expand;
 pub mod local;
 pub mod switch;
+pub mod vars;
 
 pub use bind::{bind_roots, Bound, Conflict, ConflictKind, ImportedRoot};
 pub use expand::{
     expand, expand_layout, increment, list, Expansion, Landing, LayoutState, LayoutSummary, Notice,
     Role, Rules, Status,
 };
-pub use local::{select_in_local, Selection};
+pub use local::{select_in_local, set_vars_in_local, Selection};
 pub use switch::{
     can_release, preview_switch, preview_switch_with, readers, retire, retiring, select, Fate,
     Kept, Paused, Retire, SwitchPreview, TargetRef,
 };
+pub use vars::{variables, Variable};
 
 /// The one binding of a generated layout.
 #[derive(Debug, Clone, PartialEq, Eq)]

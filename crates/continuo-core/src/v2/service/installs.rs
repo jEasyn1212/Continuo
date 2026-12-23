@@ -6,10 +6,7 @@
 use super::{targets, Ctx};
 use crate::{
     v2::{
-        adapter::{
-            host::AdapterHost,
-            planner::{self, retire::Users, PhysicalPaths, PlanConflict},
-        },
+        adapter::planner::{self, retire::Users, PhysicalPaths, PlanConflict},
         contract::{Changeset, Code, FileOp, Plan},
         effective::Ledger,
         layout::single::Expansion,
@@ -60,7 +57,7 @@ pub(super) fn check(
     if shared.is_empty() {
         return Ok(());
     }
-    let host = AdapterHost::new(ctx.env.home());
+    let host = ctx.env.adapters();
     let library = match expansion {
         Some(_) => Some(targets::Approved::load(ctx.env)?),
         None => None,

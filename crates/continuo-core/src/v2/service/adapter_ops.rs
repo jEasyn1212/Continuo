@@ -134,9 +134,11 @@ fn from_library(ctx: &Ctx) -> Result<FromLibrary> {
 
 /// `supported`: the detected version is one the manifest writes for. `unsupported`: it is not,
 /// so the configuration can be imported but not written. `unknown`: no version was found.
+/// `no_answer`: it did not say this time, which is neither.
 fn instance_view(host: &AdapterHost, instance: &Instance) -> Value {
     let read_only = host.prepare_instance(instance).read_only;
     let support = match (&instance.version, read_only) {
+        (None, _) if host.silent(instance) => "no_answer",
         (None, _) => "unknown",
         (Some(_), true) => "unsupported",
         (Some(_), false) => "supported",
@@ -173,7 +175,7 @@ fn instances(ctx: &Ctx, agent: &str, homes: &[(String, PathBuf)]) -> Result<Vec<
 
 pub(super) fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
     let library = from_library(ctx)?;
-    let host = AdapterHost::new(ctx.env.home());
+    let host = ctx.env.adapters();
     let landings = |agent: &str| -> Vec<&Value> {
         library
             .landings

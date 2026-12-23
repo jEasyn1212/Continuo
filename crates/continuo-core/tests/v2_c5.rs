@@ -1674,6 +1674,15 @@ fn explicit_revert_restores_all_and_external_edit_marks_revert_incomplete_keepin
 
         let rev_preview = takeover.preview_revert(&report.batch_id, &[]).unwrap();
         assert!(rev_preview.ready);
+        // What the takeover paused starts again; what only a person runs is listed apart.
+        let [paused] = rev_preview.legacy_entries_to_restore.as_slice() else {
+            panic!("{:?}", rev_preview.legacy_entries_to_restore);
+        };
+        assert_eq!(paused.id, "fake-launchd-sync");
+        assert!(paused.disabled_by_continuo);
+        let manual = &rev_preview.legacy_entries_manual;
+        assert_eq!(manual.len(), default_manual_entries().len());
+        assert!(manual.iter().all(|e| e.kind == LegacyEntryKind::Manual));
         // Non-interactive caller cannot revert.
         assert!(Code::NeedsLocalConfirmation.is(&takeover
             .authorize_revert(&Caller::mcp(Policy::FULL), &rev_preview)

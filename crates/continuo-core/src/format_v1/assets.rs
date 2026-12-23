@@ -1,6 +1,7 @@
 //! Cross-file checks for skill packages, snapshots, secrets and MCP.
-use super::{id, invalid, Map, Names, Result, SkillMetadata, Tree};
+use super::{id, invalid, Error, Map, Names, Result, SkillMetadata, Tree};
 use super::{SnapshotFile, SnapshotVerifier};
+use crate::v2::contract::redact;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -302,105 +303,152 @@ fn valid_query(url: &url::Url, secrets: &Names) -> bool {
     })
 }
 
+/// A rejected field of a connection: which one, for the page to mark, and what it has to be.
+/// Never what it holds.
+fn wrong(path: &str, field: &str, reason: &str) -> Error {
+    invalid(path, format!("{field}：{reason}"))
+        .details(serde_json::json!({ "path": path, "field": field }))
+}
+
+/// `headers.Authorization`: the name of a value, unless something else was put there.
+fn entry(table: &str, key: &str) -> String {
+    let name = key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && redact::suspect(key.as_bytes()).is_none();
+    match name {
+        true => format!("{table}.{key}"),
+        false => table.to_owned(),
+    }
+}
+
+const MCP_FIELDS: [&str; 10] = [
+    "description",
+    "transport",
+    "url",
+    "headers",
+    "command",
+    "args",
+    "env",
+    "cwd",
+    "targets",
+    "x",
+];
+
 fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
-    if mcp.keys().any(|k| {
-        !matches!(
-            k.as_str(),
-            "description"
-                | "transport"
-                | "url"
-                | "headers"
-                | "command"
-                | "args"
-                | "env"
-                | "cwd"
-                | "targets"
-                | "x"
+    if mcp.keys().any(|k| !MCP_FIELDS.contains(&k.as_str())) {
+        return Err(invalid(
+            path,
+            format!("有不认识的字段，可以用的是 {}", MCP_FIELDS.join("、")),
         )
-    }) {
-        return Err(invalid(path, "unknown MCP field"));
+        .details(serde_json::json!({ "path": path })));
     }
     if let Some(targets) = mcp.get("targets") {
         let fields = targets
             .as_table()
-            .ok_or_else(|| invalid(path, "invalid targets"))?;
+            .ok_or_else(|| wrong(path, "targets", "要写成一张表"))?;
         if fields.keys().any(|k| k != "exclude")
             || fields.get("exclude").is_some_and(|v| {
                 v.as_array()
                     .is_none_or(|a| a.iter().any(|v| !v.as_str().is_some_and(id)))
             })
         {
-            return Err(invalid(path, "invalid targets.exclude"));
+            return Err(wrong(
+                path,
+                "targets.exclude",
+                "targets 里只能有 exclude，内容是 agent 的 ID",
+            ));
         }
     }
     if mcp.get("x").is_some_and(|v| {
         v.as_table()
             .is_none_or(|t| t.iter().any(|(k, v)| !id(k) || !v.is_table()))
     }) {
-        return Err(invalid(path, "invalid MCP extension namespace"));
+        return Err(wrong(path, "x", "每一项的名字是 agent 的 ID，内容是一张表"));
     }
     if mcp.get("args").is_some_and(|v| {
         v.as_array().is_none_or(|a| {
             a.iter()
                 .any(|v| v.as_str().is_none_or(|s| s.contains("${secret:")))
         })
-    }) || ["command", "cwd"].iter().any(|k| {
-        mcp.get(*k).is_some_and(|v| {
+    }) {
+        return Err(wrong(
+            path,
+            "args",
+            "每一项都是文字，不能引用密钥；密钥放在 env 里",
+        ));
+    }
+    for field in ["command", "cwd"] {
+        if mcp.get(field).is_some_and(|v| {
             v.as_str()
                 .is_none_or(|s| s.contains("${secret:") || s.contains(['\r', '\n']))
-        })
-    }) {
-        return Err(invalid(path, "invalid command, args or cwd"));
+        }) {
+            return Err(wrong(
+                path,
+                field,
+                "是一行文字，不能引用密钥；密钥放在 env 里",
+            ));
+        }
     }
-    let url = mcp
-        .get("url")
+    let (unwanted, kind): (&[&str], _) = match mcp.get("transport").and_then(|s| s.as_str()) {
+        Some("http") => (&["command", "args", "env", "cwd"], "http"),
+        Some("stdio") => (&["url", "headers"], "stdio"),
+        _ => return Err(wrong(path, "transport", "要写 http 或 stdio")),
+    };
+    if let Some(field) = unwanted.iter().find(|k| mcp.contains_key(**k)) {
+        return Err(wrong(
+            path,
+            field,
+            &format!("transport 是 {kind} 时不能有这个字段"),
+        ));
+    }
+    if kind == "http" {
+        let url = mcp
+            .get("url")
+            .and_then(|s| s.as_str())
+            .filter(|s| {
+                !s.split('?')
+                    .next()
+                    .unwrap_or_default()
+                    .contains("${secret:")
+            })
+            .and_then(|s| url::Url::parse(s).ok());
+        if !url.is_some_and(|u| {
+            matches!(u.scheme(), "http" | "https") && uncredentialed(&u) && valid_query(&u, secrets)
+        }) {
+            return Err(wrong(
+                path,
+                "url",
+                "要写完整的 http 或 https 地址（URL），不能直接带账号、密码或密钥；查询参数里的密钥只能写成引用",
+            ));
+        }
+    } else if !mcp
+        .get("command")
         .and_then(|s| s.as_str())
-        .filter(|s| {
-            !s.split('?')
-                .next()
-                .unwrap_or_default()
-                .contains("${secret:")
-        })
-        .and_then(|s| url::Url::parse(s).ok());
-    match mcp.get("transport").and_then(|s| s.as_str()) {
-        Some("http")
-            if url.is_some_and(|u| {
-                matches!(u.scheme(), "http" | "https")
-                    && uncredentialed(&u)
-                    && valid_query(&u, secrets)
-            }) && !["command", "args", "env", "cwd"]
-                .iter()
-                .any(|k| mcp.contains_key(*k)) =>
-        {
-            ()
-        }
-        Some("stdio")
-            if mcp
-                .get("command")
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| !s.trim().is_empty())
-                && !mcp.contains_key("url")
-                && !mcp.contains_key("headers") =>
-        {
-            ()
-        }
-        _ => return Err(invalid(path, "invalid transport, URL or command")),
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(wrong(path, "command", "transport 是 stdio 时必须填"));
     }
     for field in ["headers", "env"] {
         let Some(values) = mcp.get(field) else {
             continue;
         };
         let mut headers = Names::new();
-        for (key, value) in values.as_table().ok_or_else(|| invalid(path, field))? {
+        let table = values
+            .as_table()
+            .ok_or_else(|| wrong(path, field, "要写成一张表"))?;
+        for (key, value) in table {
+            let at = entry(field, key);
             let raw = value
                 .as_str()
-                .ok_or_else(|| invalid(path, "expected string value"))?;
+                .ok_or_else(|| wrong(path, &at, "要写成文字"))?;
             if field == "headers"
                 && (raw.contains(['\r', '\n'])
                     || key.contains(['\r', '\n'])
                     || !headers.insert(key.to_ascii_lowercase()))
             {
-                return Err(invalid(path, "duplicate or invalid header"));
+                return Err(wrong(path, &at, "不能换行，名字也不能重复（不分大小写）"));
             }
             let value = raw.strip_prefix("Bearer ").unwrap_or(raw);
             if sensitive(key)
@@ -409,19 +457,18 @@ fn check_mcp(path: &str, mcp: toml::Table, secrets: &Names) -> Result<()> {
                     .and_then(|v| v.strip_suffix('}'))
                     .is_some_and(id)
             {
-                let hint = if key.eq_ignore_ascii_case("Authorization") {
-                    "Authorization"
-                } else {
-                    "sensitive field"
-                };
-                return Err(invalid(path, format!("{hint} requires a secret reference")));
+                return Err(wrong(
+                    path,
+                    &at,
+                    "这里放的是密钥，要写成引用 ${secret:名字}，不能直接写值",
+                ));
             }
             for part in raw.split("${secret:").skip(1) {
                 let (name, _) = part
                     .split_once('}')
-                    .ok_or_else(|| invalid(path, "unclosed secret reference"))?;
+                    .ok_or_else(|| wrong(path, &at, "引用密钥时少了右边的 }"))?;
                 if !secrets.contains(name) {
-                    return Err(invalid(path, "unknown secret reference"));
+                    return Err(wrong(path, &at, "引用的密钥不在知识库里，先添加这个密钥"));
                 }
             }
         }

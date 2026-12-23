@@ -110,15 +110,7 @@ impl Approved {
 
     /// The selected layout and this machine's choices; stops on settings not honoured yet.
     pub fn local(&self) -> Result<&LocalChoice> {
-        let local = self.active.local.as_ref().ok_or_else(|| {
-            Code::NotFound.err("no layout is selected on this machine yet; import first")
-        })?;
-        if local.unsupported {
-            return Err(Code::Blocked.err(
-                "local.toml uses a setting this release cannot honour yet; nothing is rendered",
-            ));
-        }
-        Ok(local)
+        self.active.choice()
     }
 
     /// This machine's choices, or none yet (a machine that has not picked a layout).
@@ -249,7 +241,7 @@ pub(super) fn resolve(
         .into_iter()
         .find(|i| i.native_profile == target.native_profile)
         .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))?;
-    let host = AdapterHost::new(env.home());
+    let host = env.adapters();
     let shadowed = host.shadowed(&instance)?;
     if !shadowed.is_empty() {
         let shown: Vec<String> = shadowed
@@ -283,8 +275,9 @@ pub(super) fn wanted(
     let landing = expansion.get(id).and_then(|l| Some((l, l.target.clone()?)));
     let (landing, mut target) =
         landing.ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
-    target.install =
-        AdapterHost::new(env.home()).skill_install(instance, landing.requested_install)?;
+    target.install = env
+        .adapters()
+        .skill_install(instance, landing.requested_install)?;
     Ok(compose::resolve(view, target, None, &expansion.vars)?.target)
 }
 

@@ -73,7 +73,7 @@ fn rejects_broken_references_and_shapes_with_file_context() {
             "missing common set",
         ),
         ("sets/common.toml", "labels", "lost", "missing note lost"),
-        ("sets/personal.toml", "manual", "extends", "unknown field"),
+        ("sets/personal.toml", "manual", "extends", "不认识的字段"),
         ("sets/common.toml", "palette", "catalog", "requires when"),
         ("sets/common.toml", "folio", "lost", "missing skill"),
         (
@@ -83,7 +83,7 @@ fn rejects_broken_references_and_shapes_with_file_context() {
             "missing MCP",
         ),
         ("skills.d/folio.toml", "swatches", "lost", "requires"),
-        ("skills.d/folio.toml", "requires", "needs", "unknown field"),
+        ("skills.d/folio.toml", "requires", "needs", "不认识的字段"),
         (
             "notes/palette.md",
             "name: palette",
@@ -114,7 +114,7 @@ fn rejects_broken_references_and_shapes_with_file_context() {
             "set = \"work\"\ninstall =",
             "exclusive",
         ),
-        ("mcp/archive.toml", "archive-pass", "lost", "unknown secret"),
+        ("mcp/archive.toml", "archive-pass", "lost", "不在知识库里"),
         (
             "mcp/archive.toml",
             "Bearer ${secret:archive-pass}",
@@ -233,7 +233,7 @@ fn shared_profile_root_cannot_be_replaced_and_layout_cannot_supply_a_driver_comm
     let file = "layouts/air-light.toml";
     let text = fs::read_to_string(root.join(file)).unwrap();
     fs::write(root.join(file), format!("{text}\n[[companions]]\nid = 'demo'\npath = '~/demo'\nremote = 'https://paper.invalid/demo.git'\ncommand = ['unexpected']\n")).unwrap();
-    rejects(root, LOCAL, file, "unknown field");
+    rejects(root, LOCAL, file, "不认识的字段");
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn format_dispatch_precedes_strict_schema_checks() {
     replace(root, header, "format = 1", "format = 2\nfuture = true");
     rejects(root, LOCAL, header, "unsupported format 2");
     replace(root, header, "format = 2", "format = 1");
-    rejects(root, LOCAL, header, "unknown field");
+    rejects(root, LOCAL, header, "不认识的字段");
 }
 
 #[test]

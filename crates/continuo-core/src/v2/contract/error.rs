@@ -33,6 +33,11 @@ pub enum Code {
     JournalPending,
     /// The local transaction lock is held by another process.
     Busy,
+    /// Another sync round, or an operation that publishes or changes the remote, is running.
+    Syncing,
+    /// An agent that is installed did not say its version (too slow, failed). Not a version
+    /// change and not a missing agent: nothing was written, and trying again is right.
+    ProbeFailed,
     NotFound,
     AlreadyExists,
     /// The data repository fails format-1 validation (same code as `format_v1`).
@@ -62,7 +67,7 @@ pub enum Code {
 }
 
 impl Code {
-    pub const ALL: [Code; 26] = [
+    pub const ALL: [Code; 28] = [
         Code::UnknownMethod,
         Code::InvalidParams,
         Code::InputTooLarge,
@@ -76,6 +81,8 @@ impl Code {
         Code::ExternalChange,
         Code::JournalPending,
         Code::Busy,
+        Code::Syncing,
+        Code::ProbeFailed,
         Code::NotFound,
         Code::AlreadyExists,
         Code::InvalidFormat,
@@ -106,6 +113,8 @@ impl Code {
             Code::ExternalChange => "external_change",
             Code::JournalPending => "journal_pending",
             Code::Busy => "busy",
+            Code::Syncing => "syncing",
+            Code::ProbeFailed => "probe_failed",
             Code::NotFound => "not_found",
             Code::AlreadyExists => "already_exists",
             Code::InvalidFormat => "invalid_format_v1",

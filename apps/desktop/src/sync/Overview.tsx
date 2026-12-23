@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import {
   call,
+  describeError,
   ErrorNotice,
   NotYet,
   Panel,
@@ -18,6 +19,7 @@ import {
   duration,
   entryName,
   findingsOf,
+  mergedText,
   ruleText,
   time,
   type DeviceList,
@@ -548,6 +550,33 @@ function Stopped({
         </button>
       </div>
     );
+  // The part that did happen comes first: the reason alone would read as if nothing had.
+  const { publication, sent } = details;
+  const { detail } = describeError(error);
+  const merged = mergedText(details);
+  if (publication === "published")
+    return (
+      <div className="notice error" role="alert">
+        <strong>
+          已经推到私有仓{sent ? `，推了 ${sent} 次提交` : ""}，但本机没能记下来
+        </strong>
+        <p>
+          {merged}
+          不用重新推送。先按排查信息里的原因处理，再同步一次就会补记，在那之前页面上没推的次数会偏多。
+        </p>
+        <details>
+          <summary>排查信息</summary>
+          <pre>{detail}</pre>
+        </details>
+      </div>
+    );
+  if (code === "cancelled" && publication === "not_published")
+    return (
+      <div className="notice error" role="alert">
+        <strong>已取消，没有推送</strong>
+        <p>{merged}本机的改动都还在，需要时再同步一次。</p>
+      </div>
+    );
   return (
     <>
       <ErrorNotice error={error} />
@@ -557,9 +586,11 @@ function Stopped({
           GitHub 上确认，不要强行推送。
         </p>
       )}
-      {code === "git_failed" && (
-        <p className="muted">没有推送上去，本机的改动都还在。</p>
-      )}
+      {code !== "push_rejected" &&
+        (code === "git_failed" || publication === "not_published") && (
+          <p className="muted">没有推送上去，本机的改动都还在。</p>
+        )}
+      {merged && <p className="muted">{merged}</p>}
     </>
   );
 }

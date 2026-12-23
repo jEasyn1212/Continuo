@@ -8,9 +8,11 @@
 //! 5. no registered handler → `not_implemented`;
 //! 6. read handlers run. Mutating handlers `prepare` (no side effects) and `authorize` decides
 //!    from the real plan; then the service takes the one `TxLock`, recovers any unfinished
-//!    writer or Git transaction, runs `prepare` again under the lock and requires the same
-//!    binding and effects (`confirmation_stale` when a confirmation was given, `plan_changed`
-//!    otherwise), and only then calls `commit` with the lock and the confirmation proof.
+//!    writer or Git transaction, asks the agents once more whether they still have the versions
+//!    the plan was made for (each was asked only once until then, see `adapter::host::probes`),
+//!    runs `prepare` again under the lock and requires the same binding and effects
+//!    (`confirmation_stale` when a confirmation was given, `plan_changed` otherwise), and only
+//!    then calls `commit` with the lock and the confirmation proof.
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod adapter_ops;
@@ -27,25 +29,28 @@ mod leaving;
 mod library_ops;
 mod native_ops;
 mod repo_ops;
+mod round_ops;
 mod shared;
 mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod vars_ops;
 mod vendor_ops;
 
 use super::{
+    adapter::host::{AdapterHost, Probes},
     contract::{
         authorize_with, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256,
         operation, Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths,
-        Origin, PathGuard, Recovery, RecoveryReport, TxLock,
+        Origin, PathGuard, Recovery, RecoveryReport, RoundLock, TxLock,
     },
     diff::Differ,
     git::{control::Git, publish::Staging},
     secrets::sealed::Confidential,
     writer::Writer,
 };
-use crate::Result;
+use crate::{Error, Result};
 use serde_json::{json, Value};
 use std::{
     any::Any,
@@ -67,6 +72,11 @@ const INPUT_LIMIT: usize = 1024 * 1024;
 /// How long a call waits for the local transaction lock before it answers `busy`.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a person's call waits for another sync round or publication before it answers
+/// `syncing`: longer than a whole background round, so approving or revoking a device beside
+/// one gets its turn. Nothing else is held while waiting.
+const ROUND_WAIT: Duration = Duration::from_secs(60);
+
 /// Paths the service works with. Construction refuses configuration roots that are, contain,
 /// or lie inside a 0.7 data directory, and only reads the file system to resolve HOME to its
 /// physical path: a home reached through a symbolic link (macOS `/var` → `/private/var`, an
@@ -79,6 +89,9 @@ pub struct ServiceEnv {
     guard: PathGuard,
     mirrors: BTreeMap<String, String>,
     lock_wait: Duration,
+    round_wait: Duration,
+    network: Option<Duration>,
+    probes: Probes,
 }
 
 impl ServiceEnv {
@@ -103,6 +116,9 @@ impl ServiceEnv {
             guard,
             mirrors: BTreeMap::new(),
             lock_wait: LOCK_WAIT,
+            round_wait: ROUND_WAIT,
+            network: None,
+            probes: Probes::default(),
         })
     }
 
@@ -118,10 +134,45 @@ impl ServiceEnv {
         self.mirrors.get(repo).map_or(repo, String::as_str)
     }
 
-    /// The same machine with another limit on waiting for the transaction lock.
+    /// The same machine with another limit on waiting, for either lock.
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;
+        self.round_wait = wait;
         self
+    }
+
+    /// The same machine with one limit for the network time of a sync round and for each Git
+    /// command, whoever asks. For tests that hold the remote still.
+    pub fn with_network_limit(mut self, limit: Duration) -> Self {
+        self.network = Some(limit);
+        self
+    }
+
+    fn git(&self) -> Git {
+        let git = Git::default();
+        match self.network {
+            Some(limit) => Git::new(limit, git.output_limit()),
+            None => git,
+        }
+    }
+
+    /// The same machine for one operation: agents are asked for their versions once.
+    fn for_operation(&self, method: &str) -> Self {
+        let writes = Service::handler_kind(method) == Some(HandlerKind::Mutate);
+        Self {
+            probes: Probes::for_operation(writes),
+            ..self.clone()
+        }
+    }
+
+    /// What this operation heard from the agents about their versions.
+    pub fn probes(&self) -> &Probes {
+        &self.probes
+    }
+
+    /// The trusted adapter host of this machine, with the versions this operation heard.
+    pub(super) fn adapters(&self) -> AdapterHost {
+        AdapterHost::new(&self.home).with_probes(self.probes.clone())
     }
 
     pub fn home(&self) -> &Path {
@@ -149,6 +200,25 @@ impl ServiceEnv {
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
         TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
+    }
+
+    /// Become the one operation that talks to the remote. Never while holding `lock()`.
+    pub fn round(&self) -> Result<RoundLock> {
+        RoundLock::acquire_within(&self.guard, &self.paths, self.round_wait)
+    }
+
+    /// Both locks, in their order, released together.
+    fn lock_with_round(&self) -> Result<TxLock> {
+        let round = self.round()?;
+        Ok(self.lock()?.with_round(round))
+    }
+
+    /// The lock a change needs: with the round for one that must not run beside a sync.
+    pub(crate) fn lock_for(&self, op: &Operation) -> Result<TxLock> {
+        match excludes_rounds(op) {
+            true => self.lock_with_round(),
+            false => self.lock(),
+        }
     }
 }
 
@@ -217,7 +287,9 @@ impl Service {
     pub fn handler_kind(method: &str) -> Option<HandlerKind> {
         handlers::handler(method).map(|h| match h {
             Handler::Read(_) | Handler::LockedRead(_) => HandlerKind::Read,
-            Handler::Mutate { .. } | Handler::Typed { .. } | Handler::Join => HandlerKind::Mutate,
+            Handler::Mutate { .. } | Handler::Typed { .. } | Handler::Join | Handler::Round(_) => {
+                HandlerKind::Mutate
+            }
         })
     }
 
@@ -235,10 +307,11 @@ impl Service {
     /// host that secret grants resolve destinations with.
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
         caller.cancel().check()?;
+        let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                handlers::with_grant_host(&self.env, method, || {
-                    self.run(caller, method, params, |m| handlers::handler(m))
+                handlers::with_grant_host(&env, method, || {
+                    Self::run(&env, caller, method, params, |m| handlers::handler(m))
                 })?
             })
         })
@@ -256,15 +329,16 @@ impl Service {
     ) -> Result<Value> {
         let mut handler = Some(handler);
         caller.cancel().check()?;
+        let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                self.run(caller, method, params, move |_| handler.take())
+                Self::run(&env, caller, method, params, move |_| handler.take())
             })
         })
     }
 
     fn run(
-        &self,
+        own: &ServiceEnv,
         caller: &Caller,
         method: &str,
         params: Value,
@@ -292,10 +366,10 @@ impl Service {
         // the next scheduled one catches up. Everyone else waits a moment.
         let at_once;
         let env = if caller.origin() == Origin::Background {
-            at_once = self.env.clone().with_lock_wait(Duration::ZERO);
+            at_once = own.clone().with_lock_wait(Duration::ZERO);
             &at_once
         } else {
-            &self.env
+            own
         };
         let ctx = Ctx {
             env,
@@ -325,6 +399,8 @@ impl Service {
                 sync_ops::join(&ctx, &params)
             }
             Handler::Join => Err(Code::Internal.err("wrong join operation")),
+            Handler::Round(run) if op.method == "sync.run" => run(&ctx, &params),
+            Handler::Round(_) => Err(Code::Internal.err("wrong round operation")),
             Handler::Mutate { prepare, commit } => change(
                 &ctx,
                 &params,
@@ -351,6 +427,16 @@ impl Service {
     }
 }
 
+/// Operations that must not run beside a sync round: they publish, rewrite unpublished history,
+/// or change the remote or the confirmed recipients. They still hold the transaction lock for
+/// their network part, because their steps (record, commit, push, finish) may not be entered by
+/// another commit. An update of a third-party skill only reads from the network, and from
+/// somewhere else: its commit stays here like any other edit.
+fn excludes_rounds(op: &Operation) -> bool {
+    (op.access.write && op.access.network && op.method != "vendor.update")
+        || op.method == "device.confirm_recipient"
+}
+
 /// Prepare, confirm, ask for what has to be typed, then prepare again under the lock and commit.
 fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let Change {
@@ -365,7 +451,7 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // planned, so no plan is ever judged against half-written bytes. Nothing is
     // created on a machine without local state.
     let early = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-        let lock = env.lock()?;
+        let lock = env.lock_for(op)?;
         let report = recover(env, &lock)?;
         Some((lock, report))
     } else {
@@ -391,19 +477,41 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         &effects,
         &summary,
         &prepared.details,
-    )?;
+    )
+    // The App asked for this plan in an earlier call. With an agent that does not answer now,
+    // the plan is another one without anything having changed.
+    .map_err(|e| env.probes().or_silent(e))?;
     caller.cancel().check()?;
     // Typed after the confirmation and, like it, without the lock: nothing else on this machine
     // waits for a person. Checked again below like the confirmation itself.
     let typed = ask.map(|ask| ask(ctx, &prepared)).transpose()?;
     caller.cancel().check()?;
-    let lock = env.lock()?;
+    let lock = env.lock_for(op)?;
     let mut writer = recover(env, &lock)?;
     if writer.action == Recovery::None {
         if let Some(early) = early.filter(|r| r.action != Recovery::None) {
             writer = early;
         }
     }
+    // What refuses the plan after this point also throws away what was typed for it.
+    let discarded = |e: Error| match (&typed, e.details.clone()) {
+        (None, _) => e,
+        (Some(_), details) => {
+            let mut details = details.unwrap_or_else(|| json!({}));
+            details["typed"] = json!("discarded");
+            e.details(details)
+        }
+    };
+    // The plan was made for the versions the agents said then. Another version now stops here,
+    // also when the plan would come out the same: nobody confirmed it for that version.
+    let changed = match confirmation.is_some() && typed.is_none() {
+        true => Code::ConfirmationStale,
+        false => Code::PlanChanged,
+    };
+    let silenced = env
+        .probes()
+        .settle(env.guard(), confirmation.is_some(), changed)
+        .map_err(discarded)?;
     let again = prepare(
         &Ctx {
             lock: Some(&lock),
@@ -412,17 +520,17 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         params,
     )?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
-        return Err(if typed.is_some() {
-            Code::PlanChanged
-                .err(
-                    "the plan changed while something was being typed; what was typed is discarded",
-                )
-                .details(json!({"typed": "discarded"}))
+        let message = if typed.is_some() {
+            "the plan changed while something was being typed; what was typed is discarded"
         } else if confirmation.is_some() {
-            Code::ConfirmationStale.err("the plan changed after it was confirmed; preview again")
+            "the plan changed after it was confirmed; preview again"
         } else {
-            Code::PlanChanged.err("the plan changed while waiting; preview again")
-        });
+            "the plan changed while waiting; preview again"
+        };
+        return Err(discarded(match silenced {
+            true => env.probes().no_answer(),
+            false => changed.err(message),
+        }));
     }
     // Last point a cancellation is honoured. From here the transaction runs to its
     // end (or to recovery), never cut in half.
@@ -599,7 +707,7 @@ fn refuse_confirmation_params(value: &Value) -> Result<()> {
 /// Validator for the catalog's schema subset: object with `properties`, `required`,
 /// `additionalProperties: false`; strings (`minLength`, `enum`, `format: id | sha256`),
 /// integers (`minimum`, `maximum`), booleans, nested closed objects, typed maps, and arrays
-/// (`minItems`, `uniqueItems`, item `format`). Adapted from the 0.7 `api::validate`.
+/// (`minItems`, `uniqueItems`, item `format`); `type: ["string", "null"]`. Adapted from the 0.7 `api::validate`.
 /// Errors name only schema fields, never a caller-supplied name or value.
 pub fn validate(schema: &Value, params: &Value) -> Result<()> {
     let object = params
@@ -644,6 +752,14 @@ fn string_ok(spec: &Value, value: &str) -> bool {
 }
 
 fn value_ok(spec: &Value, value: &Value) -> bool {
+    if let Some(types) = spec["type"].as_array() {
+        // `["string", "null"]`: a value, or none.
+        return types.iter().any(|t| match t.as_str() {
+            Some("null") => value.is_null(),
+            Some("string") => value.as_str().is_some_and(|s| string_ok(spec, s)),
+            _ => false,
+        });
+    }
     match spec["type"].as_str() {
         Some("string") => value.as_str().is_some_and(|s| string_ok(spec, s)),
         Some("integer") => value.as_u64().is_some_and(|n| {
@@ -670,5 +786,41 @@ fn value_ok(spec: &Value, value: &Value) -> bool {
             items.len() >= min && unique && items.iter().all(|item| value_ok(&spec["items"], item))
         }),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything that writes and uses the network is listed, so a new operation has to be
+    /// judged: does it publish, or touch what a sync round relies on?
+    #[test]
+    fn who_may_not_run_beside_a_sync_round() {
+        let excluded: Vec<_> = super::super::contract::catalog::catalog()
+            .iter()
+            .filter(|op| excludes_rounds(op))
+            .map(|op| op.method)
+            .collect();
+        assert_eq!(
+            excluded,
+            [
+                "repo.join",
+                "repo.remote",
+                "library.encrypt",
+                "import.batch_commit",
+                "sync.repair",
+                "sync.rebuild",
+                "sync.run",
+                "sync.resolve",
+                "secret.forget",
+                "secret.publish",
+                "device.request",
+                "device.approve",
+                "device.confirm_recipient",
+                "device.revoke",
+                "recovery.create"
+            ]
+        );
     }
 }

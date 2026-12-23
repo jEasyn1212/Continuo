@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { vi } from "vitest";
+import { EFFECTS } from "./effects";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
 
@@ -340,13 +341,15 @@ export class Lab {
     window.location.hash = new URL(this.server!.launchUrl).hash;
   }
   /**
-   * What the App's two commands do, for a mocked `invoke`. The terminal of the CLI stands in
+   * What the App's two service commands do, for a mocked `invoke`. The terminal of the CLI stands in
    * for the native dialog: the request, its binding and the decision are the service's own.
    */
   invoke = async (
     command: string,
     args: { method: string; params: Params; binding?: string },
   ): Promise<Answer> => {
+    // The App's own window, not the service.
+    if (command === "drafts") return { ok: true };
     const { method, params, binding } = args;
     this.sent.push({ method, params });
     let answer = await this.ask(method, params);
@@ -379,23 +382,33 @@ export class Lab {
     const answer = await this.ask(method, params, "n");
     this.owner = owner;
     if (answer.error?.code !== "confirmation_declined") return answer;
+    // The CLI prints the details, then what is done and what it affects, then the code.
     const said = this.said();
-    const lines = said.split("\n").filter((line) => line.startsWith("  "));
-    const [, binding, code] = /binding (\S+) \(code (\S+)\)/.exec(said)!;
-    const effects = lines.flatMap((line) => {
-      const effect = /^  effect (\S+): (.*)$/.exec(line);
-      return effect ? [{ kind: effect[1], detail: effect[2] }] : [];
+    const [details, body] = said
+      .slice(said.indexOf("\n详情\n") + 4)
+      .split("\n\n")
+      .map((part) => part.split("\n").map((line) => line.slice(2)));
+    const [, binding] = /绑定摘要 (\S+)/.exec(said)!;
+    const [, code] = /\n确认码 (\S+)/.exec(said)!;
+    const effects = [...new Set(said.split("\n"))].flatMap((line) => {
+      const [, label, detail] = /^  · (.+?)：(.*)$/.exec(line) ?? [];
+      const kind = Object.keys(EFFECTS).find((k) => EFFECTS[k] === label);
+      return kind ? [{ kind, detail }] : [];
     });
-    const details = {
+    const asks = body.indexOf("影响：");
+    const request = {
       ...{ method, binding, code, effects },
-      assurance: said.includes("device owner") ? "owner" : "presence",
-      summary: lines
-        .filter((line) => !/^  (effect|binding) /.test(line))
-        .map((line) => line.slice(2)),
+      assurance: said.includes("Touch ID") ? "owner" : "presence",
+      summary: (asks < 0 ? body : body.slice(0, asks)).filter(Boolean),
+      details: details.filter((line) => !line.startsWith("绑定摘要 ")),
     };
     return {
       ok: false,
-      error: { code: "needs_local_confirmation", message: "", details },
+      error: {
+        code: "needs_local_confirmation",
+        message: "",
+        details: request,
+      },
     };
   }
   private asked = 0;

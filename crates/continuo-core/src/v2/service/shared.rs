@@ -9,7 +9,7 @@ use super::{leaving, Ctx};
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView},
+            host::HostView,
             planner::retire::{removal, retire, Region, Users},
             transforms,
         },
@@ -156,7 +156,7 @@ impl Uses {
     fn new(ctx: &Ctx, now: &Ledger, after: &Ledger, back: &Names) -> Result<Self> {
         let mut users = Users::new(&Writer::new(ctx.env.paths()).receipts()?);
         leaving::approved(ctx, after, &mut users, &BTreeSet::new());
-        let host = AdapterHost::new(ctx.env.home());
+        let host = ctx.env.adapters();
         let (mut write, mut fields) = (Vec::new(), Vec::new());
         for ledger in [now, after] {
             for (id, landing) in &ledger.landings {

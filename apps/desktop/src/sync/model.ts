@@ -83,6 +83,11 @@ export interface RunReport {
   /** `null`: no remote is configured. */
   remote: string | null;
   pushed: boolean;
+  /** Commits this round pushed, and commits that are still only here. */
+  sent?: number;
+  unpushed?: number | null;
+  /** `false`: pushed, but this machine could not write that down; the next round does. */
+  recorded?: boolean;
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
@@ -224,6 +229,8 @@ const REASONS: Record<string, string> = {
   double_edit: "两台电脑都改过这一项。",
   layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",
   not_granted: "它要用的密钥还没有在这台电脑上放行。",
+  no_answer:
+    "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
@@ -264,6 +271,15 @@ export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
 }
+
+/** The part of a round that did happen here, whatever became of its push. */
+export const mergedText = ({
+  received,
+  applied,
+}: ServiceError["details"]): string =>
+  received === true
+    ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
+    : "";
 
 const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
 /** Nobody can tell whether the change happened: say so, read again, never repeat it. */

@@ -2,6 +2,9 @@
 // failed push. Keep its exact OID independently of the detached checkout.
 const REVIEWED: &str = "refs/continuo/reviewed";
 const INCOMING: &str = "refs/continuo/incoming";
+// Where a sync round fetches while it does not hold the transaction lock: nothing else reads
+// it, so a stopped merge or a repair that relies on INCOMING is not disturbed.
+const FETCHED: &str = "refs/continuo/fetched";
 const RECIPIENTS: &str = "secrets/recipients.toml";
 
 fn full_oid(oid: &str) -> bool {
@@ -54,6 +57,29 @@ pub struct Incoming {
     note: Option<(String, RepoBlob)>,
     conflicts: BTreeSet<String>,
     overlapping_drafts: BTreeSet<String>,
+}
+
+/// The destination this device approved and the last commit it verified there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Approval {
+    url: String,
+    destination: Destination,
+    trusted: Option<String>,
+}
+
+impl Approval {
+    /// `tip` is not the baseline yet: receiving it moves the baseline and may apply it here.
+    pub(crate) fn is_news(&self, tip: &str) -> bool {
+        self.trusted.as_deref() != Some(tip)
+    }
+}
+
+fn missing_main() -> crate::Error {
+    Code::PushRejected.err("remote main is missing")
+}
+
+fn parents_changed() -> crate::Error {
+    Code::PlanChanged.err("one of the parents changed; fetch again")
 }
 
 impl Incoming {
@@ -141,37 +167,43 @@ impl Staging {
 
     /// A bare, single-ref clone. No local branch, worktree, tags, tracking
     /// refs, submodules or FETCH_HEAD are touched by the fetch.
-    fn fetch_ref(&self, url: &str) -> Result<String> {
+    fn fetch_ref(&self, lock: &TxLock, url: &str) -> Result<String> {
         let expected = self
-            .advertised(url)?
-            .ok_or_else(|| Code::PushRejected.err("remote main is missing"))?;
-        let refspec = format!("+{MAIN}:{INCOMING}");
-        self.git
-            .run_env(
-                &self.dir,
-                &[
-                    "-c",
-                    "http.followRedirects=false",
-                    "-c",
-                    "fetch.fsckObjects=true",
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--no-write-fetch-head",
-                    "--refmap=",
-                    "--",
-                    url,
-                    &refspec,
-                ],
-                None,
-                &transport_env(),
-            )
-            .map_err(|_| Code::GitFailed.err("could not fetch isolated remote main"))?;
-        if self.resolve(INCOMING)? != expected {
+            .advertised(lock.round(), url)?
+            .ok_or_else(missing_main)?;
+        self.fetch_into(lock.round(), url, INCOMING, &expected)?;
+        Ok(expected)
+    }
+
+    fn fetch_into(
+        &self,
+        round: Option<&RoundLock>,
+        url: &str,
+        into: &str,
+        expected: &str,
+    ) -> Result<()> {
+        let refspec = format!("+{MAIN}:{into}");
+        let args = [
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "fetch.fsckObjects=true",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--refmap=",
+            "--",
+            url,
+            &refspec,
+        ];
+        self.transfer(&self.git, round, &args)
+            .map_err(network_failed("could not fetch isolated remote main"))?;
+        if self.resolve(into)? != expected {
             return Err(Code::PlanChanged.err("remote moved during fetch"));
         }
-        Ok(expected)
+        Ok(())
     }
 
     fn recipient_version(&self, oid: Option<&str>) -> Result<Option<RecipientVersion>> {
@@ -314,23 +346,56 @@ impl Staging {
             .ok_or_else(|| Code::NotFound.err("configure a remote first"))?;
         let (destination, trusted) = self.approved(lock, &url)?;
         let local = self.head()?;
-        let remote = self.fetch_ref(&url)?;
+        let remote = self.fetch_ref(lock, &url)?;
+        let incoming = self.verify_incoming(
+            lock,
+            destination,
+            trusted,
+            local.as_deref(),
+            &remote,
+            drafts,
+            check,
+        )?;
+        if self.approved(lock, &url)?.0 != incoming.destination
+            || self.head()? != local
+            || self.resolve(INCOMING)? != remote
+            || self.advertised(lock.round(), &url)?.as_ref() != Some(&remote)
+        {
+            return Err(Code::PlanChanged.err("history changed during incoming validation"));
+        }
+        self.record_trusted(lock, &url, &remote)?;
+        Ok(incoming)
+    }
+
+    /// Every check of a fetched tip, on local objects only, against the baseline and the head
+    /// read under this lock.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_incoming(
+        &self,
+        lock: &TxLock,
+        destination: Destination,
+        trusted: Option<String>,
+        local: Option<&str>,
+        remote: &str,
+        drafts: &Drafts,
+        check: &RecipientCheck<'_>,
+    ) -> Result<Incoming> {
         if let Some(join) = self.remote_record()?.and_then(|state| state.joining) {
-            if !full_oid(&join) || !self.ancestor(&join, &remote)? {
+            if !full_oid(&join) || !self.ancestor(&join, remote)? {
                 return Err(
                     Code::PushRejected.err("remote no longer contains the reviewed join tip")
                 );
             }
         }
         if let Some(previous) = trusted.as_deref() {
-            if !self.ancestor(previous, &remote)? {
+            if !self.ancestor(previous, remote)? {
                 return Err(
                     Code::PushRejected.err("remote main is not a descendant of the trusted commit")
                 );
             }
         }
-        let remote_root = self.root_commit(&remote)?;
-        if let (None, Some(head)) = (&trusted, &local) {
+        let remote_root = self.root_commit(remote)?;
+        if let (None, Some(head)) = (&trusted, local) {
             // A previously empty destination may have received its own
             // unrelated first publication. Never adopt it as our baseline.
             if self.root_commit(head)? != remote_root {
@@ -339,14 +404,13 @@ impl Staging {
                 );
             }
         }
-        self.validate_history(lock, &destination.repo_id, trusted.as_deref(), &remote)?;
-        self.recipients(local.as_deref(), Some(&remote), false, check)?;
+        self.validate_history(lock, &destination.repo_id, trusted.as_deref(), remote)?;
+        self.recipients(local, Some(remote), false, check)?;
         let base = local
-            .as_deref()
-            .map(|head| self.common_base(head, &remote))
+            .map(|head| self.common_base(head, remote))
             .transpose()?;
         let mut merge = Merge::default();
-        if let (Some(head), Some(base)) = (&local, &base) {
+        if let (Some(head), Some(base)) = (local, &base) {
             if let Err(e) = self.validate_history(lock, &destination.repo_id, Some(base), head) {
                 if Code::ScanRejected.is(&e) {
                     self.quarantine(head)?;
@@ -356,25 +420,17 @@ impl Staging {
             merge = self.compare_entries(
                 &self.entries(base)?,
                 &self.entries(head)?,
-                &self.entries(&remote)?,
+                &self.entries(remote)?,
                 drafts,
             )?;
         } else if !drafts.is_empty() {
             return Err(Code::Blocked.err("preserve local drafts before joining"));
         }
-        if self.approved(lock, &url)?.0 != destination
-            || self.head()? != local
-            || self.resolve(INCOMING)? != remote
-            || self.advertised(&url)?.as_ref() != Some(&remote)
-        {
-            return Err(Code::PlanChanged.err("history changed during incoming validation"));
-        }
-        self.record_trusted(lock, &url, &remote)?;
         Ok(Incoming {
             destination,
             join_device: None,
-            local,
-            remote,
+            local: local.map(str::to_owned),
+            remote: remote.to_owned(),
             base,
             revisions: digest_json(drafts)?,
             note: None,
@@ -384,18 +440,26 @@ impl Staging {
     }
 
     fn recheck_incoming(&self, lock: &TxLock, plan: &Incoming) -> Result<()> {
-        let changed = || Code::PlanChanged.err("one of the parents changed; fetch again");
-        let url = self.remote_url()?.ok_or_else(changed)?;
-        let (destination, trusted) = self.approved(lock, &url)?;
+        let url = self.recheck_recorded(plan)?;
+        self.recognize(lock.guard(), &url, &plan.destination)?;
+        if self.advertised(lock.round(), &url)?.as_ref() != Some(&plan.remote) {
+            return Err(parents_changed());
+        }
+        Ok(())
+    }
+
+    /// The local half: both parents, the approval and the baseline are still the plan's.
+    fn recheck_recorded(&self, plan: &Incoming) -> Result<String> {
+        let url = self.remote_url()?.ok_or_else(parents_changed)?;
+        let (destination, trusted) = self.recorded(&url)?;
         if destination != plan.destination
             || trusted.as_ref() != Some(&plan.remote)
             || self.head()? != plan.local
             || self.resolve(INCOMING).ok().as_ref() != Some(&plan.remote)
-            || self.advertised(&url)?.as_ref() != Some(&plan.remote)
         {
-            return Err(changed());
+            return Err(parents_changed());
         }
-        Ok(())
+        Ok(url)
     }
 
     /// Advance staging only. Service must supply the current draft revisions
@@ -409,11 +473,39 @@ impl Staging {
         proof: Option<&Confirmation>,
         check: &RecipientCheck<'_>,
     ) -> Result<String> {
+        let recheck = || self.recheck_incoming(lock, plan);
+        self.integrate_with(lock, plan, drafts, choices, proof, check, &recheck)
+    }
+
+    /// [`integrate`](Self::integrate) of what a sync round fetched, without the network. The
+    /// remote may have moved on: publishing notices, and the next round takes it from there.
+    pub(crate) fn integrate_fetched(
+        &self,
+        lock: &TxLock,
+        plan: &Incoming,
+        drafts: &Drafts,
+        check: &RecipientCheck<'_>,
+    ) -> Result<String> {
+        let recheck = || self.recheck_recorded(plan).map(|_| ());
+        self.integrate_with(lock, plan, drafts, &BTreeMap::new(), None, check, &recheck)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_with(
+        &self,
+        lock: &TxLock,
+        plan: &Incoming,
+        drafts: &Drafts,
+        choices: &BTreeMap<String, Side>,
+        proof: Option<&Confirmation>,
+        check: &RecipientCheck<'_>,
+        recheck: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
         self.check_lock(lock)?;
         if digest_json(drafts)? != plan.revisions {
             return Err(Code::PlanChanged.err("draft revisions changed; fetch again"));
         }
-        self.recheck_incoming(lock, plan)?;
+        recheck()?;
         self.recipients(plan.local(), Some(plan.remote()), false, check)?;
         let binding = plan.resolution_binding(choices)?;
         if !choices.is_empty() {
@@ -444,7 +536,7 @@ impl Staging {
                     change.after = Some(blob.clone());
                 }
                 self.at("merge:prepared");
-                self.recheck_incoming(lock, plan)?;
+                recheck()?;
                 self.build_commit(lock, &changes, None, Some(&plan.remote))?
             }
             _ => return Err(Code::Internal.err("incomplete incoming preview")),
@@ -456,7 +548,7 @@ impl Staging {
             &candidate,
         )?;
         self.at("merge:validated");
-        self.recheck_incoming(lock, plan)?;
+        recheck()?;
         let old = plan
             .local()
             .map(str::to_owned)
@@ -508,6 +600,15 @@ impl Staging {
             return Err(Code::Blocked.err("trusted remote commit is missing"));
         }
         Ok(Some(s.commit))
+    }
+
+    /// How many commits of `head` the remote does not have at `remote`.
+    pub(crate) fn ahead(&self, remote: &str, head: &str) -> Result<usize> {
+        let range = format!("{remote}..{head}");
+        let count = trim(self.run(&["rev-list", "--count", &range, "--"], None)?)?;
+        count
+            .parse()
+            .map_err(|_| Code::GitFailed.err("unexpected commit count"))
     }
 
     pub(crate) fn backlog(&self, head: &str) -> Result<(usize, Option<u64>)> {
@@ -626,30 +727,106 @@ impl Staging {
         Ok(count)
     }
 
-    /// Only the first publication may encounter an empty, approved remote.
+    /// The approved destination and its baseline as a round starts. Local only.
+    pub(crate) fn approval(&self, url: &str) -> Result<Approval> {
+        let (destination, trusted) = self.recorded(url)?;
+        Ok(Approval {
+            url: url.to_owned(),
+            destination,
+            trusted,
+        })
+    }
+
+    /// The network half of receiving, without the transaction lock: recognize the remote, ask
+    /// for its `main` and fetch that commit to a ref of its own. It decides nothing; what comes
+    /// back is only which commit was there. `None`: the remote has no `main`. A commit that is
+    /// news was [`confirm`](Self::confirm)ed after it arrived.
+    pub(crate) fn observe(
+        &self,
+        round: &RoundLock,
+        approval: &Approval,
+    ) -> Result<Option<String>> {
+        self.recognize(round.guard(), &approval.url, &approval.destination)?;
+        let Some(tip) = self.advertised(Some(round), &approval.url)? else {
+            return Ok(None);
+        };
+        // A ref on it or above it means that the whole history below it is here. After this
+        // machine's own push that ref is `main`.
+        let here = [FETCHED, INCOMING]
+            .iter()
+            .any(|name| self.resolve(name).ok().as_ref() == Some(&tip))
+            || (self.resolve(&tip).is_ok() && self.ancestor(&tip, MAIN)?);
+        if !here {
+            self.fetch_into(Some(round), &approval.url, FETCHED, &tip)?;
+        }
+        if approval.is_news(&tip) {
+            self.confirm(round, approval, &tip)?;
+        }
+        Ok(Some(tip))
+    }
+
+    /// The approved repository still has `tip` as its `main`. What was fetched meanwhile from a
+    /// remote that was replaced, reset or moved on is dropped.
+    pub(crate) fn confirm(&self, round: &RoundLock, approval: &Approval, tip: &str) -> Result<()> {
+        let still = || {
+            self.recognize(round.guard(), &approval.url, &approval.destination)?;
+            match self.advertised(Some(round), &approval.url)?.as_deref() {
+                Some(now) if now == tip => Ok(()),
+                Some(_) => Err(Code::PlanChanged.err("the remote moved during the fetch")),
+                None => Err(missing_main()),
+            }
+        };
+        still().inspect_err(|_| {
+            let _ = self.run(&["update-ref", "-d", FETCHED], None);
+        })
+    }
+
+    /// The local half: judge what [`observe`](Self::observe) brought against the head, the
+    /// approval and the baseline of this moment. Only the first publication may encounter an
+    /// empty, approved remote.
     pub(crate) fn receive(
         &self,
         lock: &TxLock,
-        url: &str,
-        expected: &str,
+        approval: &Approval,
+        observed: Option<&str>,
+        head: &str,
         drafts: &Drafts,
         check: &RecipientCheck<'_>,
     ) -> Result<Option<Incoming>> {
         self.check_lock(lock)?;
-        if self.remote_url()?.as_deref() != Some(url) || self.head()?.as_deref() != Some(expected) {
-            return Err(Code::PlanChanged.err("sync destination or head changed"));
+        let url = &approval.url;
+        // Another baseline than the one the fetch started from says nothing about the remote
+        // going back: start over instead of raising that alarm.
+        if self.remote_url()?.as_ref() != Some(url)
+            || self.head()?.as_deref() != Some(head)
+            || self.approval(url)? != *approval
+        {
+            return Err(Code::PlanChanged.err("the remote record changed during the fetch"));
         }
-        let (destination, trusted) = self.approved(lock, url)?;
-        if trusted.is_none() && self.advertised(url)?.is_none() {
+        let Some(remote) = observed else {
+            if approval.trusted.is_some() {
+                return Err(missing_main());
+            }
             // No incoming commit to validate the local side against. Run the
             // full publication checks before C4 considers it for activation.
-            self.publication_plan(lock, url, expected, expected, check)?;
+            let recorded = (approval.destination.clone(), None);
+            self.publication_plan(lock, recorded, head, head, check)?;
             return Ok(None);
+        };
+        self.run(&["update-ref", INCOMING, remote], None)?;
+        let incoming = self.verify_incoming(
+            lock,
+            approval.destination.clone(),
+            approval.trusted.clone(),
+            Some(head),
+            remote,
+            drafts,
+            check,
+        )?;
+        if self.head()?.as_deref() != Some(head) {
+            return Err(Code::PlanChanged.err("history changed during incoming validation"));
         }
-        let incoming = self.fetch_incoming(lock, drafts, check)?;
-        if incoming.local() != Some(expected) || incoming.destination != destination {
-            return Err(Code::PlanChanged.err("sync destination or head changed during fetch"));
-        }
+        self.record_trusted(lock, url, remote)?;
         Ok(Some(incoming))
     }
 

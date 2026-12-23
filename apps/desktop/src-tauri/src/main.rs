@@ -11,8 +11,11 @@
 //! password for that one binding (`continuo_core::v2::contract::owner`). The 0.7 execution
 //! manager and SSH hosts are gone.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod checking;
 mod dialog;
+mod leaving;
 
+use checking::Checks;
 use continuo_core::{
     v2::{
         contract::{
@@ -69,6 +72,7 @@ impl LocalConfirmer for Native {
 struct App {
     env: ServiceEnv,
     dialog: Arc<dyn Dialog>,
+    checks: Arc<Checks>,
 }
 
 fn env() -> Result<ServiceEnv> {
@@ -124,11 +128,14 @@ async fn api_call(
     params: Value,
 ) -> std::result::Result<Value, ()> {
     let env = app.env.clone();
-    Ok(
-        tauri::async_runtime::spawn_blocking(move || present(env, &method, params))
-            .await
-            .unwrap_or_else(|_| unavailable()),
-    )
+    let checks = app.checks.clone();
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        let answer = present(env, &method, params);
+        checks.after(&method, &answer);
+        answer
+    })
+    .await
+    .unwrap_or_else(|_| unavailable()))
 }
 
 /// The webview asks to confirm the preview it showed (`binding`). Nothing is approved until the
@@ -142,11 +149,21 @@ async fn api_confirm(
 ) -> std::result::Result<Value, ()> {
     let env = app.env.clone();
     let dialog = app.dialog.clone();
+    let checks = app.checks.clone();
     Ok(tauri::async_runtime::spawn_blocking(move || {
-        confirmed(env, dialog, &method, params, binding)
+        let answer = confirmed(env, dialog, &method, params, binding);
+        checks.after(&method, &answer);
+        answer
     })
     .await
     .unwrap_or_else(|_| unavailable()))
+}
+
+/// How the App's own last look at the remote ended. The page reads it again when the event
+/// `continuo:checked` says there was another one.
+#[tauri::command]
+fn last_check(app: tauri::State<'_, App>) -> Value {
+    app.checks.last()
 }
 
 fn main() {
@@ -157,13 +174,36 @@ fn main() {
             let dialog: Arc<dyn Dialog> = Arc::new(Alert(app.handle().clone()));
             #[cfg(not(target_os = "macos"))]
             let dialog: Arc<dyn Dialog> = Arc::new(Alert);
-            app.manage(App {
-                env: env()?,
-                dialog,
+            let env = env()?;
+            let checks = Checks::new();
+            let window = app.handle().clone();
+            checks.clone().start(env.clone(), move || {
+                for page in window.webview_windows().into_values() {
+                    let _ = page.eval("dispatchEvent(new Event('continuo:checked'))");
+                }
             });
+            app.manage(App {
+                env,
+                dialog,
+                checks,
+            });
+            #[cfg(target_os = "macos")]
+            leaving::guard_quit();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api_call, api_confirm])
+        .on_window_event(|_, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !leaving::may_leave() {
+                    api.prevent_close();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            api_call,
+            api_confirm,
+            last_check,
+            leaving::drafts
+        ])
         .run(tauri::generate_context!())
         .expect("Continuo desktop failed to start");
 }
@@ -455,6 +495,80 @@ mod tests {
         let shown = typist.shown.lock().unwrap().join("\n");
         assert!(shown.contains("还没有输入") && shown.contains("只能是一行"));
         assert!(!shown.contains(VALUE) && !shown.contains(WRONG));
+    }
+
+    /// The App's own look at the remote waits until the person has read what is applied without
+    /// asking, starts right after that and stays allowed when the App is opened again. Nobody
+    /// is ever asked anything.
+    #[test]
+    fn the_app_syncs_by_itself_only_after_the_first_use_text_was_read() {
+        let lab = Lab::new();
+        let remote = PathBuf::from(lab.params["remote"].as_str().unwrap());
+        let pushed = || remote.join("refs/heads/main").exists();
+        assert!(checking::look(&lab.env()).is_none(), "no library yet");
+        assert!(!lab.created());
+        let person = dialog(true);
+        let binding = lab.preview()["binding"].as_str().unwrap().to_owned();
+        script([Outcome::Pass]);
+        assert_eq!(lab.confirm(&person, &binding)["ok"], true);
+        assert!(checking::look(&lab.env()).is_none() && !pushed());
+
+        // `off` applies nothing without asking, so there is nothing to read first.
+        std::fs::create_dir_all(lab.home.join(".claude")).unwrap();
+        std::fs::write(lab.home.join(".claude/CLAUDE.md"), "Fold on paper lines.\n").unwrap();
+        let mut params = json!({"agent": "claude-code", "root": "~/.claude"});
+        let preview = present(lab.env(), "import.preview", params.clone());
+        params["preview"] = preview["data"]["digest"].clone();
+        let imported = present(lab.env(), "import.commit", params);
+        assert_eq!(imported["ok"], true, "{imported}");
+        let local = lab.home.join(".config/continuo/local.toml");
+        let text = std::fs::read_to_string(&local).unwrap();
+        assert!(!text.contains("auto_apply"));
+        assert!(checking::look(&lab.env()).is_none() && !pushed());
+        std::fs::write(&local, format!("auto_apply = \"off\"\n{text}")).unwrap();
+        let round = checking::look(&lab.env()).unwrap().unwrap();
+        assert!(round["pushed"] == true && pushed(), "{round}");
+        std::fs::write(&local, &text).unwrap();
+        assert!(checking::look(&lab.env()).is_none());
+
+        let checks = Checks::new();
+        let (tell, told) = std::sync::mpsc::channel();
+        checks.clone().start(lab.env(), move || {
+            let _ = tell.send(());
+        });
+        while !checks.waiting() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let params = json!({"kind": "disclosure"});
+        let asked = present(lab.env(), "sync.acknowledge", params.clone());
+        checks.after("sync.acknowledge", &asked);
+        let binding = asked["error"]["details"]["binding"].as_str().unwrap();
+        let read = confirmed(
+            lab.env(),
+            person.clone(),
+            "sync.acknowledge",
+            params,
+            binding.to_owned(),
+        );
+        assert_eq!(read["ok"], true, "{read}");
+        assert!(told.try_recv().is_err());
+        checks.after("sync.acknowledge", &read);
+        told.recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+        assert!(checks.last()["error"].is_null(), "{}", checks.last());
+        let _ = take_shown();
+        let shown = person.1.load(Ordering::SeqCst);
+
+        // Opened again: a new process has only what is on disk.
+        let round = checking::look(&lab.env()).unwrap().unwrap();
+        assert_eq!(round["remote"], round["head"], "{round}");
+        let busy = lab.env().round().unwrap();
+        assert!(checking::look(&lab.env()).is_none(), "another round runs");
+        drop(busy);
+        std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+        assert!(checking::look(&lab.env()).unwrap().is_err());
+        assert_eq!(person.1.load(Ordering::SeqCst), shown);
+        assert!(take_shown().is_empty());
     }
 
     /// Review B M3 recheck F1: the MCP server name from the report (screen clear, colour, a

@@ -16,7 +16,6 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::host::AdapterHost,
         contract::{
             digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
             Effects, Instance, ResolvedTarget, TxLock,
@@ -150,7 +149,7 @@ fn engine<T>(
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
-    let host = AdapterHost::new(env.home());
+    let host = env.adapters();
     let (selection, local) = match &active.local {
         Some(l) => (Some(l.selection.clone()), Some(l.text.clone())),
         None => (None, None),
@@ -203,14 +202,37 @@ pub(super) fn round(
     commit: &str,
     fetched_at: Option<u64>,
 ) -> Result<Value> {
-    let report = with_engine(env, lock, |e| e.round(commit, fetched_at))?;
-    Ok(serde_json::to_value(report)?)
+    reported(env, lock, |e| e.round(commit, fetched_at))
 }
 
 /// The same round when only the layout of this machine changed ([`Engine::list`]).
 pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Value> {
-    let report = with_engine(env, lock, |e| e.list(commit))?;
-    Ok(serde_json::to_value(report)?)
+    reported(env, lock, |e| e.list(commit))
+}
+
+/// A round's report. `held` is everything that waits on this machine, so each row says whether
+/// it is `new`: not waiting before this round, or waiting for another version.
+fn reported(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    run: impl FnOnce(&Engine) -> Result<sync::Report>,
+) -> Result<Value> {
+    let before = ledger(env)?;
+    let report = with_engine(env, lock, run)?;
+    let mut out = serde_json::to_value(&report)?;
+    for (row, h) in out["held"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&report.held)
+    {
+        let same = before
+            .held(&h.key)
+            .is_some_and(|b| (&b.base, &b.candidate) == (&h.base, &h.candidate));
+        row["item"] = json!(h.key.to_string());
+        row["new"] = json!(!same);
+    }
+    Ok(out)
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
@@ -479,7 +501,7 @@ pub(super) fn undo_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 Code::NeedsLocalConfirmation.err("confirm the repository revert on this machine")
             );
         }
-        super::repo_ops::sync_prepare(ctx, &Value::Null)?;
+        super::repo_ops::sync_plan(ctx)?;
     }
     prepare_undo(ctx, text(params, "record").unwrap_or_default(), repository)
 }

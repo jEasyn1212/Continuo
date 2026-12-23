@@ -165,17 +165,32 @@ impl Opener {
                 ),
             });
         };
-        let clear = Arc::new(if package {
-            Clear::Skill(encrypt::unpack(&plain).map_err(|_| damaged())?)
-        } else {
-            // A package put where a note belongs is valid text too, apart from its padding.
-            let text = std::str::from_utf8(&plain)
-                .ok()
-                .filter(|t| !t.contains('\0'));
-            Clear::Note(text.ok_or_else(damaged)?.to_owned())
-        });
+        let clear = Arc::new(Clear::of(package, &plain).ok_or_else(damaged)?);
         cache().insert(digest, clear.clone());
         Ok(clear)
+    }
+
+    /// Take `cipher` for `plain` in this call without the device key: a preview has just made
+    /// one from the other.
+    pub fn assume(&self, path: &str, cipher: &[u8], plain: &[u8]) -> Result<()> {
+        let package = path.ends_with(".tar.age");
+        let clear = Clear::of(package, plain).ok_or_else(|| malformed(path))?;
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.insert((package, sha256_hex(cipher)), Arc::new(clear));
+        Ok(())
+    }
+}
+
+impl Clear {
+    fn of(package: bool, plain: &[u8]) -> Option<Self> {
+        if package {
+            return encrypt::unpack(plain).ok().map(Clear::Skill);
+        }
+        // A package put where a note belongs is valid text too, apart from its padding.
+        let text = std::str::from_utf8(plain)
+            .ok()
+            .filter(|t| !t.contains('\0'))?;
+        Some(Clear::Note(text.to_owned()))
     }
 }
 
@@ -243,6 +258,12 @@ impl Confidential {
                 unknown: true,
             },
         }
+    }
+
+    /// Also treat `entry` (`notes/<id>`, `skills/<id>`) as encrypted: a preview is about to.
+    pub fn with(mut self, entry: Option<&str>) -> Self {
+        self.entries.extend(entry.map(str::to_owned));
+        self
     }
 
     #[cfg(test)]

@@ -75,7 +75,12 @@ export const ERRORS: Record<string, [title: string, next: string]> = {
     "上一次写入中断了，有文件要先处理",
     "按下面列出的文件逐个核对，处理完再试。",
   ],
+  probe_failed: [
+    "有 agent 没有回答自己的版本，没有做任何改动",
+    "电脑忙的时候会这样，重新预览一次就好。一直这样的话，在终端里运行它看看能不能打开。",
+  ],
   busy: ["另一个 Continuo 操作正在进行", "等它结束后再试。"],
+  syncing: ["正在同步", "这一轮取回或推送结束后再试。"],
   not_found: ["没有找到要看的内容", "它可能已被删除或改名，刷新后再看。"],
   already_exists: [
     "已经存在，没有重复创建",
@@ -125,6 +130,40 @@ const OWNER: Record<string, [title: string, next: string]> = {
   ],
 };
 
+/** Why the private repository was not reached or not trusted. Nothing was sent there. */
+const REMOTE: Record<string, [title: string, next: string]> = {
+  remote_unreachable: [
+    "连不上 GitHub，或者 GitHub 暂时不受理请求",
+    "检查网络，过几分钟再试一次。",
+  ],
+  remote_unverified: [
+    "没能核实私有仓：看不懂 GitHub 的回答",
+    "过一会儿再试。一直这样的话，更新 GitHub 命令行工具 gh 后再试。",
+  ],
+  github_login: [
+    "没有登录 GitHub，或者登录已经失效",
+    "在终端运行 gh auth login 登录后再试。没有 gh 的要先安装。",
+  ],
+  repository_not_visible: [
+    "私有仓不存在，或者现在登录的 GitHub 账号看不到它",
+    "确认仓库没有被删除或改名，再确认 gh 登录的账号有权限。",
+  ],
+  git_settings: [
+    "这台机器的 Git 设置会把内容送到别的地址，已经停下",
+    "按排查信息里的设置名找到那一条，删掉后再试。",
+  ],
+};
+
+interface Version {
+  agent: string;
+  before: string;
+  now: string | null;
+}
+const versionText = ({ agent, before, now }: Version) =>
+  now
+    ? `${agent} 的版本从 ${before} 变成了 ${now}`
+    : `${agent} 的版本原来是 ${before}，现在认不出了`;
+
 export function describeError(error: unknown): ErrorText {
   if (!(error instanceof ServiceError))
     return {
@@ -142,9 +181,12 @@ export function describeError(error: unknown): ErrorText {
       title: "没有输入完，没有做任何改动",
       next: "准备好密钥或口令后，再来一次。",
     };
-  if (code === "plan_changed" && details.typed === "discarded")
+  if (details.typed === "discarded")
     return {
-      title: "输入的时候内容变了，没有做任何改动",
+      title:
+        code === "probe_failed"
+          ? ERRORS.probe_failed[0]
+          : "输入的时候内容变了，没有做任何改动",
       next: "刚才输入的没有保存；如果那时显示过新的恢复口令，它也作废了。请重新来一次。",
     };
   if (
@@ -157,7 +199,14 @@ export function describeError(error: unknown): ErrorText {
       next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
-  const [title, next] = ERRORS[code] ?? ["这一步没有完成", RELOAD];
+  const versions = details.versions as Version[] | undefined;
+  if (code !== "probe_failed" && Array.isArray(versions) && versions.length)
+    return {
+      title: `${versions.map(versionText).join("，")}，没有做任何改动`,
+      next: "写入的方式可能跟着变。重新预览，核对后再继续。",
+    };
+  const [title, next] = REMOTE[String(details.reason)] ??
+    ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {
       title: method ? `「${OPERATIONS[method]}」尚未提供` : title,

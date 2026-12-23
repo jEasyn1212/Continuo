@@ -387,3 +387,68 @@ test("Deleting and renaming say first who uses the entry", async () => {
     ).disabled,
   ).toBe(true);
 });
+
+test("A set keeps an entry for some agents: the impact first, and nothing else of it is lost", async () => {
+  lab.codex();
+  // Neither a title nor a hint: what is not there does not come back as something else.
+  lab.shelves({
+    "notes/spare.md":
+      "---\ntitle: 备用纸\ndescription: 折纸时用\n---\n还没想好放哪。\n",
+    "sets/common.toml":
+      'always = ["guardrails"]\non_demand = [{ note = "spare" }]\n\n[only.notes]\nspare = ["codex"]\n',
+  });
+  await open();
+  await click("备用纸", await list());
+  expect((await panel("用在哪")).textContent).toContain("只给 Codex");
+  await click("护栏", await list());
+  const uses = await panel("用在哪");
+  const scope = "改「common」把它给哪些 agent";
+  await click(scope, uses);
+  const box = (name: string | RegExp) => within(uses).getByLabelText(name);
+  const save = () =>
+    within(uses).getByRole("button", { name: "保存范围" }) as HTMLButtonElement;
+  await act(async () => fireEvent.click(box(/只给选中的 agent/)));
+  await act(async () => fireEvent.click(box("Codex")));
+  // Claude Code would lose it, which is for the person at this machine to confirm.
+  await within(uses).findByText(/涉及 1 个落点/, {}, LONG);
+  expect(uses.textContent).toContain("Claude Code");
+  expect(uses.textContent).toContain("这一步要在本机确认");
+
+  await act(async () => fireEvent.click(box("Claude Code")));
+  await act(async () => fireEvent.click(box("Codex")));
+  await within(uses).findByText(/没有落点会受影响/, {}, LONG);
+  await waitFor(() => expect(save().disabled).toBe(false), LONG);
+  await act(async () => fireEvent.click(save()));
+  await screen.findByText("「common」现在只把「护栏」给 Claude Code", {}, LONG);
+  const saved = lab.read("library/sets/common.toml");
+  expect(saved).toMatch(/guardrails = \[\s*"claude-code",?\s*\]/);
+  expect(saved).toMatch(/spare = \[\s*"codex",?\s*\]/);
+  expect(saved).not.toMatch(/title|when/);
+  await waitFor(
+    () => expect(uses.textContent).toContain("只给 Claude Code"),
+    LONG,
+  );
+});
+
+test("A third-party skill shows its source without a network, and a source out of reach harms nothing", async () => {
+  lab.shelves();
+  await open({ admin: true, writes: true, network: true });
+  await click("swatches第三方", await list());
+  const source = await panel("来源和更新");
+  expect(source.textContent).toContain(
+    "https://press.paper.invalid/color-kit.git",
+  );
+  expect(source.textContent).toContain("提交 4fd7dc1342c2");
+  expect(source.textContent).toContain("来源没有写明");
+  const stored = lab.read("library/vendor/swatches/lock.toml");
+  await type("看哪个分支", () => "paper");
+  await click("看有没有新版本", source);
+  const notice = await within(source).findByRole("alert", {}, LONG);
+  expect(notice.textContent).toContain("或者来源没有「paper」分支");
+  expect(notice.textContent).toContain("快照没有动，照常可用");
+  expect(calls("vendor.preview_update")[0].params).toEqual({
+    id: "swatches",
+    branch: "paper",
+  });
+  expect(lab.read("library/vendor/swatches/lock.toml")).toBe(stored);
+});
