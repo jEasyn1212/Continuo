@@ -172,6 +172,10 @@ impl Machine {
         };
         // Versions are read from what an installation leaves behind: no program is started.
         machine.put(
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        );
+        machine.put(
             ".local/lib/node_modules/@openai/codex/package.json",
             r#"{"name":"@openai/codex","version":"0.177.4"}"#,
         );
