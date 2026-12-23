@@ -194,6 +194,31 @@ fn effects_of(rendered: Effects, id: &str) -> Effects {
     Effects(rendered.0.into_iter().filter(its).collect())
 }
 
+/// What a person took out of Continuo's hands on this machine, with its last record.
+pub(crate) fn unmanaged(receipts: &[Receipt]) -> BTreeMap<(PathBuf, Option<String>), Fragment> {
+    let mut detached = BTreeMap::new();
+    let mut previous: BTreeMap<&PathBuf, &[Fragment]> = BTreeMap::new();
+    for receipt in receipts {
+        // Giving a write back is not opting out: what it no longer owns was not owned before.
+        let detaches = receipt.reverts.is_none();
+        for entry in &receipt.entries {
+            let now = &entry.fragments;
+            if !entry.written && detaches {
+                for old in previous.get(&entry.path).copied().unwrap_or_default() {
+                    if old.sha256.is_some() && !now.iter().any(|f| f.locator == old.locator) {
+                        detached.insert((entry.path.clone(), old.locator.clone()), old.clone());
+                    }
+                }
+            }
+            for f in now {
+                detached.remove(&(entry.path.clone(), f.locator.clone()));
+            }
+            previous.insert(&entry.path, now);
+        }
+    }
+    detached
+}
+
 fn stale() -> crate::Error {
     Code::PlanChanged.err("the managed fragment or its inputs changed; preview again")
 }
@@ -235,27 +260,8 @@ impl Drift<'_> {
     /// A zero-write removal of ownership is an explicit local opt-out. It survives
     /// even a missing native file, until rollback or a new approved takeover.
     pub fn exclude_unmanaged(&self, plan: &mut Plan, copies: &mut [ResolvedSkill]) -> Result<()> {
-        let mut detached = BTreeSet::new();
-        let mut previous = Ownership::new();
-        for receipt in self.writer.receipts()? {
-            // Giving a write back is not opting out: what it no longer owns was not owned before.
-            let detaches = receipt.reverts.is_none();
-            for entry in receipt.entries {
-                if !entry.written && detaches {
-                    for old in previous.get(&entry.path).into_iter().flatten() {
-                        if old.sha256.is_some()
-                            && !entry.fragments.iter().any(|f| f.locator == old.locator)
-                        {
-                            detached.insert((entry.path.clone(), old.locator.clone()));
-                        }
-                    }
-                }
-                for f in &entry.fragments {
-                    detached.remove(&(entry.path.clone(), f.locator.clone()));
-                }
-                previous.insert(entry.path, entry.fragments);
-            }
-        }
+        let detached = unmanaged(&self.writer.receipts()?);
+        let detached: BTreeSet<_> = detached.into_keys().collect();
         // The planner expands copy directories after render, using its own
         // copy of the approved file list. Filter those child operations too.
         for op in &plan.ops {

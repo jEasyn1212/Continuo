@@ -1307,6 +1307,10 @@ impl Takeover<'_> {
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
+                let ledger = Ledger::load(self.paths, self.writer)?.ledger;
+                let released = grants::Released::new(&ledger, self.host, self.paths);
+                let read = |path: &Path| read_node(self.guard, path);
+                let err = released.edited(&real_owned, &read, err);
                 let kind = if Code::ExternalChange.is(&err) {
                     BlockerKind::HandEdit
                 } else {
@@ -1626,13 +1630,10 @@ impl Takeover<'_> {
             .collect();
         there.extend(logical_landings.iter().map(|(id, l)| (id, &l.instance)));
         let keep = grants::Keep {
-            released: grants::Released {
-                live,
-                host: self.host,
-                paths: self.paths,
-            },
+            released: grants::Released::new(live, self.host, self.paths),
             owned: &real_owned,
             readers: grants::Readers::new(self.host, there),
+            pins: live.pins.iter().map(|p| p.key.clone()).collect(),
             read: &|path| read_node(self.guard, path),
         };
         let all: Vec<_> = target_plans.iter().map(|p| &p.plan).collect();

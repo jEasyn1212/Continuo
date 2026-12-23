@@ -28,6 +28,7 @@ mod installs;
 mod leaving;
 mod library_ops;
 mod native_ops;
+mod releases;
 mod repo_ops;
 mod round_ops;
 mod shared;
