@@ -3,7 +3,6 @@
 // cargo build -p continuo-cli
 import { execFile, execFileSync } from "node:child_process";
 import {
-  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -15,7 +14,7 @@ import {
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, vi } from "vitest";
+import { vi } from "vitest";
 import { EFFECTS } from "./effects";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
@@ -111,29 +110,30 @@ with open(sys.argv[2], "wb") as said:
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
+// The same, and types the recovery passphrase it showed once more when asked for it.
+const REPEATS = `
+import os, pty, re, sys
+pid, fd = pty.fork()
+if pid == 0: os.execv(sys.argv[1], sys.argv[1:])
+said = ""
+while True:
+    try: text = os.read(fd, 4096)
+    except OSError: break
+    if not text: break
+    said += text.decode(errors="ignore")
+    shown = re.search(r"\\n  ([a-z-]{30,})\\r", said)
+    if shown and said.rstrip().endswith("：") and shown.end() < len(said) - 2:
+        os.write(fd, shown[1].encode() + b"\\n")
+        said = ""
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+
 type Params = Record<string, unknown>;
 type Answer = {
   ok: boolean;
   data?: unknown;
   error?: { code: string; message: string; details?: Params };
 };
-
-/**
- * Calls that have not answered yet. A page that is gone can leave some, and they go on writing to
- * the HOME: each test waits for its own before the next one replaces it.
- */
-const running = new Set<Promise<unknown>>();
-const tracked = <T>(call: Promise<T>) => {
-  const over: Promise<unknown> = call.then(
-    () => running.delete(over),
-    () => running.delete(over),
-  );
-  running.add(over);
-  return call;
-};
-afterEach(async () => {
-  while (running.size) await Promise.all(running);
-});
 
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
@@ -239,6 +239,26 @@ export class Lab {
       stdio: "ignore",
     });
   }
+  /**
+   * `library()` with a private repository next to this HOME and this machine on its list of
+   * devices, with a key in a file: what encrypting needs. Only with the owner test double.
+   */
+  privateLibrary() {
+    const remote = path.join(this.dir, "remote.git");
+    const bare = ["init", "--quiet", "--bare", "--initial-branch=main"];
+    execFileSync("git", [...bare, remote], { env: this.env() });
+    const library = ["--repo", "~/library", "--device", "paper-desk"];
+    this.confirm("init", ...library, "--remote", remote);
+    this.import("claude-code", "~/.claude");
+    this.confirm("device", "setup", "--backend", "file");
+    this.cli("sync");
+    execFileSync(
+      "python3",
+      ["-c", REPEATS, binary, "call", "recovery.create"],
+      { env: this.env(), cwd: this.home, stdio: "ignore" },
+    );
+    this.cli("sync");
+  }
   /** Shared, work and personal texts, a skill that needs a third-party one, a connection. */
   shelves(sets: Record<string, string> = {}) {
     this.library();
@@ -270,11 +290,11 @@ export class Lab {
   }
   /** Codex, in a version Continuo may write. */
   codex() {
+    // What an npm install leaves; a program asked for its version is slow on a busy machine.
     this.put(
-      ".local/bin/codex",
-      "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+      ".local/lib/node_modules/@openai/codex/package.json",
+      '{"name":"@openai/codex","version":"0.177.4"}',
     );
-    chmodSync(path.join(this.home, ".local/bin/codex"), 0o700);
     this.put(".codex/AGENTS.md", "# Codex rules\n\nSmall diffs.\n");
   }
   /** Codex and Hermes next to Claude Code, all in one layout. */
@@ -339,13 +359,11 @@ export class Lab {
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       const body = url === "/api/call" ? JSON.parse(String(init.body)) : null;
       if (body) this.sent.push(body);
-      const response = await tracked(
-        fetch(server.url + url, {
-          ...init,
-          signal: undefined,
-          headers: { ...(init.headers as object), Origin: server.url },
-        }),
-      );
+      const response = await fetch(server.url + url, {
+        ...init,
+        signal: undefined,
+        headers: { ...(init.headers as object), Origin: server.url },
+      });
       if (body && body.method === this.lose) {
         this.lose = null;
         await response.text();
@@ -431,6 +449,7 @@ export class Lab {
     };
   }
   private asked = 0;
+  private running = new Set<Promise<Answer>>();
   /** One operation; on a terminal when there is something to type. */
   private ask(method: string, params: Params, typed?: string) {
     const input = path.join(this.dir, `input-${this.asked++}.json`);
@@ -440,7 +459,7 @@ export class Lab {
     const [file, ...args] = typed
       ? ["python3", "-c", TERMINAL, typed, said, ...line]
       : line;
-    const call = new Promise<Answer>((resolve, reject) => {
+    const answer = new Promise<Answer>((resolve, reject) => {
       const child = execFile(
         file,
         args,
@@ -455,7 +474,10 @@ export class Lab {
       );
       child.stdin?.end();
     });
-    return tracked(call);
+    this.running.add(answer);
+    const over = () => this.running.delete(answer);
+    answer.then(over, over);
+    return answer;
   }
 
   /** One operation a person confirms, to prepare a state. */
@@ -496,11 +518,12 @@ export class Lab {
     this.sent = [];
     this.lose = null;
   }
-  /** Stops the bridge and leaves the files. */
+  /** Stops the bridge, lets what the page still asked for end, and leaves the files. */
   async stop() {
     vi.unstubAllGlobals();
     await this.server?.close();
     this.server = undefined;
+    while (this.running.size) await Promise.allSettled(this.running);
   }
   async close() {
     await this.stop();

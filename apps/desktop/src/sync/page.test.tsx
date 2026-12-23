@@ -469,6 +469,24 @@ test.each([
   expect(panel()).toContain(text);
 });
 
+test("What is left to do by hand after a decision or a sync is said", async () => {
+  const step = "请在 ~/.hermes/config.yaml 里手工删掉「press」";
+  answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
+  answers["sync.decide"] = new Ask({ applied: [], manual_steps: [step] });
+  answers["sync.run"] = {
+    remote: null,
+    pushed: false,
+    apply: { manual_steps: [step] },
+  };
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain(`还要你自己做${step}`);
+  await tab(/^等你处理/);
+  await click("接受");
+  await click("去确认");
+  expect(panel()).toContain(`还要你自己做${step}`);
+});
+
 test("Closing the confirmation decides nothing and keeps the page as it was", async () => {
   answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
   answers["sync.decide"] = new Ask({});
@@ -516,6 +534,100 @@ test("What cannot be accepted offers no accept button", async () => {
   expect(panel()).toContain("自动写入会盖掉那份改动");
   expect(panel()).toContain("判断不了安不安全");
   await click("去本机应用", within(screen.getAllByRole("article")[0]));
+  await screen.findByRole("heading", { level: 1, name: "本机应用" });
+});
+
+const LAYOUT = [{ reason: "layout" }];
+const layoutChange = (more: Partial<Held>): Held => ({
+  ...HELD,
+  version: "v1",
+  effects: [],
+  changes: [],
+  reasons: LAYOUT,
+  ...more,
+});
+
+test("A landing that got another folder is no empty difference, and is accepted whole", async () => {
+  const reasons = [{ reason: "effect", kind: "layout_change" }, ...LAYOUT];
+  const same = "b".repeat(64);
+  answers["sync.held"] = lists({
+    held: [
+      layoutChange({ reasons, candidate: same }),
+      layoutChange({
+        reasons,
+        item: "claude-code:always:rules",
+        changes: [{ path: "notes/rules.md", change: "modify", diff: "+new" }],
+      }),
+    ],
+  });
+  answers["sync.decide"] = new Ask({ applied: [HELD.key] });
+  await open();
+  await tab(/^等你处理/);
+  const [moved, both] = screen.getAllByRole("article");
+  expect(moved.textContent).toContain(
+    "换了位置，内容没变。接受后会写到新的目录，原来那里的会移除。",
+  );
+  expect(moved.textContent).toContain("一起等着的 2 项会同时生效");
+  expect(moved.textContent).not.toMatch(/看不到|不显示/);
+  expect(both.textContent).toContain("换了位置，内容也有新版本");
+  expect(both.textContent).toContain("+new");
+  await click("接受", within(moved));
+  await click("去确认");
+  expect(panel()).toContain("接受了，已经写到新的目录");
+});
+
+test("A landing that left is removed from the agent only, and a folder with other files stays", async () => {
+  answers["sync.held"] = lists({
+    held: [
+      layoutChange({
+        item: "claude-code:always:rules",
+        candidate: null,
+        changes: [{ path: "notes/rules.md", change: "remove", diff: "-old" }],
+      }),
+      layoutChange({
+        candidate: null,
+        kept_packages: [
+          {
+            path: "/Users/x/.claude/skills/git-flow",
+            entry: "git-flow",
+            targets: ["claude-code"],
+            files: [
+              {
+                path: "/Users/x/.claude/skills/git-flow/mine.txt",
+                reason: "foreign",
+              },
+              {
+                path: "/Users/x/.claude/skills/git-flow/SKILL.md",
+                reason: "edited",
+              },
+            ],
+          },
+        ],
+      }),
+    ],
+  });
+  answers["sync.decide"] = new Ask({ applied: [HELD.key] });
+  await open();
+  await tab(/^等你处理/);
+  const [text, skill] = screen.getAllByRole("article");
+  expect(text.textContent).toContain(
+    "接受后会从这个 agent 里移除。知识库不受影响。",
+  );
+  expect(skill.textContent).toContain("文件夹整个留在本机，不会移除");
+  expect(skill.textContent).not.toMatch(/会从本机删除|要移除的内容/);
+  expect(skill.textContent).toContain("mine.txt 不是 Continuo 写的");
+  expect(skill.textContent).toContain("SKILL.md 被手改过");
+  await click("接受", within(skill));
+  await click("去确认");
+  expect(panel()).toContain("文件夹整个留在本机，没有移除");
+});
+
+test("A landing never written is not decided entry by entry", async () => {
+  answers["sync.held"] = lists({ held: [layoutChange({ base: null })] });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain("确认一次就一起写入");
+  await click("去本机应用");
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
@@ -661,6 +773,48 @@ test("Summary, notices and disclosure stay until they are acknowledged", async (
   await tab(/^记录/);
   expect(await kinds("知道了", { notices: [] })).toEqual({ kind: "notices" });
   expect(panel()).not.toContain("你还没看过");
+});
+
+test("Every page says that syncing by itself waits for the text, and leads to it", async () => {
+  const lines = { disclosure: ["会话可能继续用旧内容"] };
+  const note = () => screen.queryByText(/自动同步还没开始/);
+  // Without a remote there is nothing to start.
+  answers["sync.status"] = status({ ...lines, remote_configured: false });
+  await open();
+  expect(note()).toBeNull();
+  cleanup();
+
+  answers["sync.status"] = status({ ...lines, remote_configured: true });
+  await open();
+  const nav = screen.getByRole("navigation");
+  for (const page of ["知识库", "本机应用"]) {
+    await click(page, within(nav));
+    expect(note()).toBeTruthy();
+    await click("看说明");
+    await screen.findByRole("heading", { level: 1, name: "同步" });
+    expect(document.activeElement!.textContent).toContain(lines.disclosure[0]);
+  }
+  // On this very page too, from another tab, more than once.
+  for (const _ of [1, 2]) {
+    await tab(/^记录/);
+    await click("看说明");
+    expect(panel()).toContain(lines.disclosure[0]);
+    expect(document.activeElement!.textContent).toContain(lines.disclosure[0]);
+  }
+  expect(made("sync.run")).toHaveLength(0);
+
+  answers["sync.acknowledge"] = (_: Params, command: string) => {
+    if (command === "api_confirm")
+      answers["sync.status"] = status({
+        disclosure: null,
+        remote_configured: true,
+      });
+    return new Ask({});
+  };
+  expect(panel()).toContain("App 会自己同步");
+  await click("知道了");
+  await click("去确认");
+  expect(note()).toBeNull();
 });
 
 test("A pinned entry follows again after confirming", async () => {

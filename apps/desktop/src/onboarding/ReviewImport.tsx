@@ -21,7 +21,9 @@ import {
   included,
   sourceKey,
   sourcesOf,
+  unbound,
   vendorsOf,
+  viewName,
 } from "./PickItems";
 import type { Pick, Progress, Update } from "./progress";
 import { RecoveryKey } from "./RecoveryKey";
@@ -42,9 +44,12 @@ const wants = (choice: Choice, where: string) =>
 export function ReviewImport({
   progress,
   update,
+  more,
 }: {
   progress: Progress;
   update: Update;
+  /** A later batch, which may also only connect new agents. */
+  more?: boolean;
 }) {
   const { instances, loading } = useAgents();
   const { sync } = useShell();
@@ -81,15 +86,16 @@ export function ReviewImport({
         vendors,
       });
       const choices = choicesOf(found.items, progress.picks);
-      if (!Object.keys(choices).length) return { choices, preview: null };
-      return {
+      const none = !Object.keys(choices).length;
+      if (none && !(more && unbound(found.sources).length))
+        return { choices, preview: null };
+      const preview = await call<BatchPreview>("import.batch_preview", {
+        sources,
+        vendors,
         choices,
-        preview: await call<BatchPreview>("import.batch_preview", {
-          sources,
-          vendors,
-          choices,
-        }),
-      };
+        ...(none && { connect: true }),
+      });
+      return { choices, preview: preview.changes.length ? preview : null };
     },
   );
   const back = () => update({ reviewing: false });
@@ -139,6 +145,7 @@ export function ReviewImport({
       </>
     );
 
+  const joining = more ? unbound(preview.sources) : [];
   const picked = preview.items.filter((item) => choices[item.key]);
   const encrypted = picked.filter((item) => choices[item.key].encrypt);
   const synced = picked.filter((item) => wants(choices[item.key], "encrypted"));
@@ -205,6 +212,7 @@ export function ReviewImport({
           sources,
           vendors,
           choices,
+          ...(!picked.length && { connect: true }),
           preview: preview!.digest,
         }),
       (result) =>
@@ -225,6 +233,7 @@ export function ReviewImport({
 
   return (
     <Needs methods={["import.batch_commit"]}>
+      {!picked.length && <p>这次不导入内容。</p>}
       <ul className="ob-list" aria-label="将要导入">
         {picked.map((item) => {
           const choice = choices[item.key];
@@ -260,6 +269,12 @@ export function ReviewImport({
           );
         })}
       </ul>
+      {joining.length > 0 && (
+        <p>
+          布局里会接上：{joining.map(viewName).join("、")}
+          。原来的落点和分组都不动。
+        </p>
+      )}
       <p>
         会在知识库里新增或更新 {preview.changes.length} 个文件
         {preview.layout.selects &&
@@ -403,7 +418,9 @@ export function ReviewImport({
             disabled={plan.loading || devices.loading || change.busy}
             onClick={() => void commit()}
           >
-            导入这 {picked.length} 项
+            {picked.length
+              ? `导入这 ${picked.length} 项`
+              : "只接上，不导入内容"}
           </button>
         </div>
       )}

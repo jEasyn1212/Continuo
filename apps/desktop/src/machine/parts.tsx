@@ -1,4 +1,4 @@
-import { ErrorNotice, Fold, oneLine } from "../common";
+import { ErrorNotice, Fold, oneLine, useShell } from "../common";
 import type { Change } from "./change";
 
 export const time = (seconds: number) =>
@@ -35,6 +35,57 @@ export function Outcome({ change }: { change: Change }) {
         知道了
       </button>
     </div>
+  );
+}
+
+/** `apply` after this machine's choices changed: what waits now; no file was written yet. */
+export interface Round {
+  held?: { base: string | null; candidate: string | null; new?: boolean }[];
+  error?: { code: string; message: string };
+}
+/** The choice is made; what it changes in the agents is decided next, and nothing is yet. */
+export function NextStep({
+  title,
+  apply,
+}: {
+  title: string;
+  apply: Round | null | undefined;
+}) {
+  const { openPage } = useShell();
+  // What was waiting before is not of this change.
+  const held = apply?.held?.filter((h) => h.new !== false) ?? [];
+  // A landing that was never written has nothing to protect: it is previewed and written whole.
+  const waiting = held.filter((h) => h.base !== null);
+  const going = waiting.filter((h) => h.candidate === null).length;
+  return (
+    <>
+      <strong>{title}</strong>
+      {apply?.error && (
+        <p>
+          会改哪些内容还没算出来。同步一次就会列出来，在那之前什么都不会移除。
+        </p>
+      )}
+      {waiting.length > 0 && (
+        <p>
+          有 {waiting.length} 项等你决定
+          {going > 0 && `，其中 ${going} 项接受以后会从 agent 里移除`}。
+        </p>
+      )}
+      {held.length > waiting.length && (
+        <p>新的落点请在上面看过差异，再写入。</p>
+      )}
+      {(waiting.length > 0 || apply?.error) && (
+        <button
+          type="button"
+          className="primary"
+          onClick={() =>
+            waiting.length ? openPage("sync", "waiting") : openPage("sync")
+          }
+        >
+          {waiting.length ? "去决定" : "去同步"}
+        </button>
+      )}
+    </>
   );
 }
 

@@ -22,6 +22,7 @@ export interface Item {
   sources: {
     agent: string;
     profile: string | null;
+    persona?: string | null;
     source: { path: string; locator?: string | null };
     origin: string;
     takeover: string | null;
@@ -42,6 +43,32 @@ export interface Item {
   encryption_prompt: string | null;
   warnings: string[];
   selectable: boolean;
+}
+/** Something found here that the library has already. */
+export interface Existing {
+  kind: Kind;
+  /** Its name in the library, and the one it was found with. */
+  id: string;
+  found_as: string;
+  sources: Item["sources"];
+  compared: "same" | "except_secrets" | "name_only";
+  sets: { set: string; only: string[] }[];
+}
+/** One file (or setting) that is not the same in the library and here. */
+export interface Difference {
+  path: string;
+  library: string | null;
+  found: string | null;
+  omitted:
+    | "encrypted"
+    | "third_party"
+    | "deleted"
+    | "secret"
+    | "binary"
+    | "large"
+    | "permission"
+    | "setting"
+    | null;
 }
 export interface Choice {
   id: string;
@@ -74,6 +101,8 @@ export interface SourceView {
   from: "chosen" | "layout" | "profile" | "none";
   /** Every profile of the agent reads it, so it cannot belong to one persona. */
   shared: boolean;
+  /** The layout has a landing for it already. */
+  bound?: boolean;
 }
 export interface Landing {
   id: string;
@@ -94,6 +123,9 @@ export interface BatchPreview {
   digest: string;
   items: Item[];
   skipped: { path: string; reason: string }[];
+  existing?: Existing[];
+  /** Both contents of a name the library uses for something else, by `Item.key`. */
+  differences?: Record<string, Difference[]>;
   effects: Effect[];
   changes: { path: string }[];
   incomplete: string[];

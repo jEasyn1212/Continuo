@@ -1208,7 +1208,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 - 主导航只有「知识库、本机应用、同步」（`Navigation.tsx` 的 `PAGES`），不能加第四页。页内分区用 `Tabs`。
 - 外壳启动时读 `sync.status`：返回 `not_found` 就是没有库，只显示「从这台电脑导入」「从私有仓恢复」；其他错误照样进三页，由页面显示错误。
-- `useShell()` 给出 `sync`、`syncError`、`refresh()`（重读状态、agent 和布局）、`refreshing`、`openPage(page)`、`openEntry(entry)`。后两个会先问没保存的草稿。
+- `useShell()` 给出 `sync`、`syncError`、`refresh()`（重读状态、agent 和布局）、`refreshing`、`openPage(page, part?)`、`openEntry(entry)`。后两个会先问没保存的草稿。
 - 入口组件收 `EntryProps`：`onBack()` 返回，`onDone()` 表示库已建好、去知识库。库在入口中途建好时入口不会自己消失，由入口决定何时 `onDone()`。
 - 换页后焦点落到新页的 `h1`，所以每页都要用 `Page`（或自己放一个 `<h1 tabIndex={-1}>`）。
 
@@ -1275,7 +1275,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - 原生文件、路径、名字里的字先过 `visible()`、`oneLine()`，看不见的字符会写出来。
 - `<TakeoverPlan />` 是完整的接管计划，首次使用向导和本机应用页用同一个；接管按钮由页面自己放。
 - 读数据时用 `patient(read)`，遇到 `busy` 会等一会儿再问；改动不能包在里面。
-- `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。CI 的 `desktop-renderer` 另编一个带替身的 CLI，专门跑 `takeover.real.test.tsx`；`test:ui` 里它是跳过的。确认内容是从终端文字里读出来的，改终端的确认文字（§12.22）要同时改 `lab.testing.ts` 的 `requested`。
+- `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。要机主验证的用例写在 `*.real.test.tsx` 里，用 `test.runIf(ownerDouble())`；CI 的 `desktop-renderer` 另编一个带替身的 CLI，按这个文件名跑全部，有一条被跳过就算失败，`test:ui` 里没有替身才跳过。`desktop-native` 检查编出来的 App 和发布版 CLI 里没有替身。确认内容是从终端文字里读出来的，改终端的确认文字（§12.22）要同时改 `lab.testing.ts` 的 `requested`。
 
 **其他公共组件**
 
@@ -1962,17 +1962,17 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 **来源属于哪个人格**　`sources[]` 的 `persona` 可以不传，按这个顺序定：
 
 1. 调用者传的 `persona`；传公共集的 ID（一般是 `common`）就是明确不属于任何人格。
-2. 本机布局已给这个根绑定的组合（含 `set_override`）。
+2. 本机布局已给这个根绑定的组合（含 `set_override`）。布局里已经有这个根、但没写组合的，就是没有人格，不再按 profile 的名字猜。
 3. 原生 profile 的名字。
 
 `import.batch_preview` 返回 `sources`，和传入的顺序一致：
 
 ```json
 {"agent": "codex", "root": "~/.codex", "native_profile": "work",
- "persona": "work", "from": "profile", "shared": false}
+ "persona": "work", "from": "profile", "shared": false, "bound": false}
 ```
 
-`from` 是 `chosen`、`layout`、`profile` 或 `none`。`shared: true` 表示这家的每个 profile 都读这个根（Codex 默认根），不能归给一个人格，界面不要给它选人格。
+`from` 是 `chosen`、`layout`、`profile` 或 `none`。`shared: true` 表示这家的每个 profile 都读这个根（Codex 默认根），不能归给一个人格，界面不要给它选人格。`bound` 说布局里有没有接上这个根；没有人格的 profile，共用根接上了就算接上。
 
 **归组建议**　每条可选内容带 `suggestion`，只是建议，`choices` 说了算：
 
@@ -2018,6 +2018,38 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - `targets` 是空的，就是选了却在这台电脑上哪儿都装不到，只存进知识库；界面要标出来。本机停用或缺变量的落点不算去处。
 - 有 `only` 又有去处的，写「只给 X」，不算装不到。
 - 确认摘要里逐条写同样的话。
+
+**再导入一批**　知识库用起来以后，这台电脑上新装的技能、新接的 agent 走同一对操作。库里的内容、分组和 `only` 都不动，布局只加缺的落点。实现在 `V/import/batch/held.rs`。
+
+已经在库里的按内容认，不看名字，列在 `existing`，不出现在 `items`：
+
+```json
+{"kind": "skill", "id": "fold", "found_as": "fold", "sources": ["…"],
+ "compared": "same", "sets": [{"set": "common", "only": ["claude-code"]}]}
+```
+
+- `found_as` 和 `id` 不同，是上次导入时改过名。
+- `compared`：`same`；`except_secrets` 是连接的设置一样，密钥没有比（上次不带密钥导入的也认得出）；`name_only` 是链接到第三方技能、库里有它的快照，只比了名字。
+- Continuo 自己装到 agent 里的技能链接在 `skipped`，原因 `managed`。
+
+名字被别的内容占用的，留在 `items` 里（`attention`，默认不勾），要换名字才能导入，不能覆盖。`differences[<key>]` 给两边的内容：
+
+```json
+{"path": "SKILL.md", "library": "…", "found": "…", "omitted": null}
+```
+
+- `path` 对文字是空串，对技能是文件，对连接是设置名。一边是 `null` 就是那边没有。
+- `omitted` 有值时不给内容：`encrypted`、`third_party`、`deleted`、`secret`、`binary`、`large`（超过 256 KB）、`permission`、`setting`。连接只列哪几项设置不同，从不给值。
+- 只给本机的人看；MCP 和后台拿到的是空对象，`digest` 不受影响。
+
+**只接新的 agent**　没有选内容时，预览和提交都传 `connect: true`，这一批只在布局里加落点，确认摘要写「不导入内容，只在…的布局里接上新的 agent 配置」。没有新落点就是 `invalid_params`。不传 `connect`、`choices` 又是空的，和以前一样不算一批。
+
+**接着怎么写进 agent**　新收进来的，原文还在 agent 自己的文件夹里，应用不会盖掉它（技能目录会让这个 agent 的 `local.plan` 整个 `blocked`）。两条路：
+
+- 再接管一次：`local.takeover_preview`、`local.takeover` 在已经接管的电脑上照样能用，每次是单独一批，各有备份。退回时先退最近一次，上一次随即重新成为生效的那一批，可以接着退。
+- 自己移走原文，再到「本机应用」里写入。
+
+界面：知识库页头「再导入」、同步页「再导入一次」都进 `import_more`（`ImportMore.tsx`）；第一次用的向导（`import`）不变。本机应用页在接管过的电脑上有「再接管一次」。`local.takeover_preview` 的 `resources`、`links` 也列出已经一致的，界面只显示有变化的；一项变化都没有就说「没有要换的」，不给按钮。
 
 **顺带改的**　导入登记新落点时，仓库只导出一次、落点只解析一次（`approve_roots`）。逐个落点应用时保留共用文件的其他读者，见 §12.19。
 
@@ -2185,9 +2217,18 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 探测本身还修了两处：启动器已经成功退出，但管道的另一端还被别的进程拿着时，已经读到的版本不再丢掉；启动器正在被写入（Linux 的 `ETXTBSY`，更新时会这样）时，在时限内等它写完。
 
+**版本不进确认绑定**
+
+绑定里放的是会写什么：计划、效果、范围。版本不放。
+
+- 看预览和点确认之间版本变了，计划有任何不同（文件内容、路径、效果、能不能写），绑定就不同，会拦住并要求重新看。
+- 计划一个字都没变，就照写：写下去的和人看到、确认的完全一样，多拦一次只会让人再点一遍同样的内容。
+- 新版本认不出、不受支持，或这时没答上来，不会当成「计划没变」：前两种这个 agent 只读不写，没答上来报 `probe_failed`。
+- 一次调用之内更严：确认之后、拿到锁再问一遍，版本变了就停，即使计划一样。因为那时适配器是按旧版本翻译的，而人已经不在看了。
+
 **限制**
 
-- App 里「看预览」和「点确认」是两次调用。这两次之间版本变了，只有计划跟着变才会报过期；计划没变就照新版本写，写的就是确认过的内容。要连「计划一样」也拦住，得把版本放进绑定，这次没有做。
+- 上面说的「再问一遍」只管一次 `Service::call` 之内。App 里「看预览」和「点确认」是两次调用，这之间版本变了怎么办，见上面的口径。
 - 有连接用到密钥的 agent 没答上来的那一轮，其他 agent 里用到密钥的连接改动也会先冻结为「待配置」，下一轮恢复。
 
 **用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 的单测。
@@ -2198,10 +2239,11 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 **什么时候跑**
 
-- 节奏用核心已有的 `sync::cadence::Cadence`：打开时一次，每轮结束后 5 分钟再来一次，失败后逐次拉长到最多 60 分钟。同一时间只有一个线程在跑，不会叠起来。
+- 节奏都在核心的 `sync::cadence::Cadence` 里，用例用它自己的时钟：打开时一次，每轮结束后 5 分钟再来一次，失败后逐次拉长到最多 60 分钟。同一时间只有一个线程在跑，不会叠起来。
 - 每次先读 `sync.status`，`remote_configured` 是 `true` 并且 `disclosure` 是 `null` 才跑。没有库、没连远端、说明没看过，都不跑，也不算失败，5 分钟后再看一次。
-- 跑的就是 `sync.run`，身份是 `Caller::background`：没有确认者，不等锁，联网最多 30 秒。`busy`、`syncing` 算「这次不合适」，不算失败。源冲突（`details.source`）照常 5 分钟再取。
-- 人在 App 里 `sync.acknowledge` 成功后立刻跑一轮；`sync.run` 成功后重新计 5 分钟，并清掉之前的失败。
+- 跑的就是 `sync.run`，身份是 `Caller::background`：没有确认者，不等锁，联网最多 30 秒。`busy`、`syncing` 是让开，不算失败。源冲突（`details.source`）照常 5 分钟再取。
+- **保存后**：经 App 成功执行的任何写操作（目录里 `access.write`）之后 30 秒没有新的写操作，就提前跑一轮，还要 `sync.status` 的 `unpushed` 大于 0，否则不跑，也不影响 5 分钟的节奏。让开了就隔 30 秒再试，最多 3 次。正在失败后拉长的间隔里时不提前。退出 App 不等它。在 CLI 或网页版里保存的，等下一个 5 分钟。
+- 人在 App 里确认「首次说明」（`sync.acknowledge {kind: "disclosure"}`）成功后立刻跑一轮；`sync.run` 成功后重新计 5 分钟，并清掉之前的失败。
 
 **界面怎么知道**
 
@@ -2209,6 +2251,12 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 |---|---|
 | 窗口事件 `continuo:checked` | 真的跑过一轮之后发出，不带数据。收到后重新读 `sync.status` 和下面这个命令 |
 | Tauri 命令 `last_check` | 最近一轮的结果：`null`（打开后还没跑过）或 `{at, error}`。`at` 是 1970 年起的秒数；`error` 是 `null` 或 `{code, message, details}`，内容和 `sync.run` 的错误一样，已经过滤 |
+
+**还没看过说明时**（`remote_configured` 是 `true`，`disclosure` 不是 `null`）
+
+- 外壳在三页顶上都显示「自动同步还没开始，要先看一下说明」，「看说明」调 `openPage("sync", "disclosure")`，到同步页概览并把焦点放到那段说明。只有 App 显示，网页版本来就不自己跑。
+- `useShell().part` 现在是 `{id}`，每次打开都是新对象，人已经在同步页上时再点也有反应。页面里给目标元素写 `data-part="<id>"` 和 `tabIndex={-1}`，外壳会把焦点放过去；没有就放到标题上。
+- 同步页的「立即同步」照旧能用。向导里会同步的地方（连上私有仓、`CatchUp`）用 `ReadFirst` 包着：就地显示同一段说明，点了「知道了」才出现按钮，不离开向导。网页版只显示说明，不拦。
 
 后台失败不弹框，也不写进本机状态，关掉 App 就没有了；库里等人处理的事（冲突、冻结、汇总、通知）照旧在 `sync.status` 里。
 

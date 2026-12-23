@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   call,
+  desktopAvailable,
   Page,
   useAgents,
   useConnection,
@@ -191,7 +192,9 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
       <LeftOver
         missing={[
           "浏览文件夹来选位置。现在要自己输入路径。",
-          "在这个窗口里输入恢复口令。现在只能在终端里输入。",
+          ...(desktopAvailable
+            ? []
+            : ["在浏览器里输入恢复口令。请到 Continuo App 或终端里输入。"]),
           ...(progress.incomplete.length
             ? [
                 `取全这些第三方技能：${progress.incomplete.join("、")}。它们保持原样，没有导入。`,

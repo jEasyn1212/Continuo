@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   call,
   Empty,
@@ -19,6 +25,7 @@ import "./machine.css";
 import { READING, stateOf, UNREAD } from "./states";
 import { Alerts, Takeover } from "./Takeover";
 import type { MachineStatus } from "./types";
+import { Variables } from "./Variables";
 
 /** 本机应用: what each landing looks like now, and every change to the native files. */
 export function MachinePage() {
@@ -52,7 +59,12 @@ export function MachinePage() {
   const rows = (layout?.targets ?? [])
     .map((landing) => ({
       landing,
-      state: stateOf(landing, status.data, status.loading ? READING : UNREAD),
+      state: stateOf(
+        landing,
+        status.data,
+        status.loading ? READING : UNREAD,
+        sync?.held,
+      ),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);
   // Nothing picked yet: the most urgent one, once the states are known.
@@ -61,7 +73,8 @@ export function MachinePage() {
     (status.loading ? undefined : rows[0]);
   // It stays while its state changes, or its receipt would go with it.
   const shownId = shown?.landing.id;
-  useEffect(() => {
+  // Before another one can be clicked.
+  useLayoutEffect(() => {
     if (shownId) setPicked(shownId);
   }, [shownId]);
 
@@ -140,6 +153,7 @@ export function MachinePage() {
               </div>
             </div>
           )}
+          <Variables round={round} reread={reread} />
           {layouts.length > 0 ? (
             <Layouts round={round} reread={reread} />
           ) : (

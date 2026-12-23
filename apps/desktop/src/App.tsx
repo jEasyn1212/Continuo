@@ -9,8 +9,10 @@ import { useLoad } from "./common/requests";
 import type { SyncStatus } from "./common/saveStates";
 import {
   ShellContext,
+  useShell,
   type EntryId,
   type PageId,
+  type Part,
   type Shell,
 } from "./common/shell";
 import { Icon, useTheme } from "./common/ui";
@@ -85,6 +87,7 @@ function Pages({
   const leave = useLeave();
   const agents = useAgents();
   const [page, setPage] = useState<PageId>("library");
+  const [part, setPart] = useState<{ id: Part }>();
   const [entry, setEntry] = useState<EntryId | null>(() =>
     unfinishedEntry(status.data ?? null),
   );
@@ -101,28 +104,36 @@ function Pages({
         reload();
         reloadAgents();
       },
-      openPage: (next) =>
+      part,
+      openPage: (next, part) =>
         void leave().then((go) => {
           if (!go) return;
           setEntry(null);
           setPage(next);
+          setPart(part && { id: part });
         }),
       openEntry: (next) => void leave().then((go) => go && setEntry(next)),
     }),
-    [data, error, loading, reload, reloadAgents, leave],
+    [data, error, loading, reload, reloadAgents, leave, part],
   );
 
   // An entry stays open while it creates the library halfway; it says itself when it is done.
   const onboarding = missing || entry !== null;
   const place = onboarding ? `entry:${entry}` : page;
-  const first = useRef(place);
+  const first = useRef({ place, part });
   useEffect(() => {
     document.title = `${onboarding ? "开始使用" : PAGES.find((p) => p.id === page)!.title} · Continuo`;
-    if (first.current === place) return;
-    first.current = place;
+    const last = first.current;
+    if (last.place === place && last.part === part) return;
+    first.current = { place, part };
     main.current?.scrollTo?.(0, 0);
-    main.current?.querySelector<HTMLElement>("h1")?.focus();
-  }, [place, onboarding, page]);
+    // Where the page was opened for, if the page has marked it, or its heading.
+    const at = part && `[data-part="${part.id}"]`;
+    const target =
+      (at && main.current?.querySelector<HTMLElement>(at)) ||
+      main.current?.querySelector<HTMLElement>("h1");
+    target?.focus();
+  }, [place, part, onboarding, page]);
 
   const Content = CONTENT[page];
   return (
@@ -150,10 +161,31 @@ function Pages({
             />
           }
         >
+          <NotSyncingYet />
           <Content />
         </Frame>
       )}
     </ShellContext.Provider>
+  );
+}
+
+/** The App syncs by itself only after the person has read what that applies without asking. */
+function NotSyncingYet() {
+  const { sync, openPage } = useShell();
+  const { connection } = useConnection();
+  if (
+    connection.mode !== "app" ||
+    !sync?.remote_configured ||
+    !sync.disclosure?.length
+  )
+    return null;
+  return (
+    <div className="notice shell-note" role="status">
+      自动同步还没开始，要先看一下说明。
+      <button type="button" onClick={() => openPage("sync", "disclosure")}>
+        看说明
+      </button>
+    </div>
   );
 }
 
