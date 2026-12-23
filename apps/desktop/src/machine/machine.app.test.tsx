@@ -149,7 +149,9 @@ const LATER = [
   "local.takeover_revert_preview",
 ];
 async function open(later = true) {
-  const names = [...Object.keys(OPERATIONS), ...(later ? LATER : [])];
+  const names = Object.keys(OPERATIONS).filter(
+    (method) => later || !LATER.includes(method),
+  );
   render(
     <ConnectionProvider
       connection={{

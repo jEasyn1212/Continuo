@@ -199,7 +199,7 @@ test("Taking over is one page: why not yet, then the whole plan", async () => {
   expect(within(preview).queryByRole("button", { name: /^接管这/ })).toBeNull();
   // Old tools are named with how to stop them, and never said to be stopped.
   expect(preview.textContent).toContain("要你自己停用");
-  expect(preview.textContent).toContain("确认后显示具体位置");
+  expect(preview.textContent).toContain("原来的文件会先备份到");
 });
 
 test("Three agents are taken over with one complete plan, confirmed outside the browser", async () => {
