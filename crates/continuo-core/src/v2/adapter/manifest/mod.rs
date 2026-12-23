@@ -1123,7 +1123,7 @@ impl Adapter for DeclarativeAdapter {
                         path: Some(dest.display().to_string()),
                         entry: Some(od.id.clone()),
                         detail: format!(
-                            "persona on-demand note `{}` placed in shared skills directory",
+                            "按需文字「{}」只给一个人格用，却要放进大家共用的技能目录",
                             od.id
                         ),
                     });
@@ -1163,10 +1163,7 @@ impl Adapter for DeclarativeAdapter {
                             kind: EffectKind::ExecutableBit,
                             path: Some(fpath.clone()),
                             entry: Some(skill.id.clone()),
-                            detail: format!(
-                                "skill `{}` contains executable file {}",
-                                skill.id, file.path
-                            ),
+                            detail: format!("技能「{}」里的 {} 带可执行标记", skill.id, file.path),
                         });
                     }
                     if file.executable || scan::is_script_path(&file.path) {
@@ -1174,10 +1171,7 @@ impl Adapter for DeclarativeAdapter {
                             kind: EffectKind::ExecutableContent,
                             path: Some(fpath),
                             entry: Some(skill.id.clone()),
-                            detail: format!(
-                                "skill `{}` contains script or binary {}",
-                                skill.id, file.path
-                            ),
+                            detail: format!("技能「{}」里有脚本或程序 {}", skill.id, file.path),
                         });
                     }
                 }
@@ -1187,7 +1181,7 @@ impl Adapter for DeclarativeAdapter {
                         path: Some(dest.display().to_string()),
                         entry: Some(skill.id.clone()),
                         detail: format!(
-                            "persona skill `{}` placed in shared skills directory",
+                            "技能「{}」只给一个人格用，却要放进大家共用的技能目录",
                             skill.id
                         ),
                     });
@@ -1979,7 +1973,7 @@ where
                 path: Some(mcp_path.display().to_string()),
                 entry: Some(mcp.id.clone()),
                 detail: format!(
-                    "persona MCP server `{}` placed in shared configuration",
+                    "MCP 连接「{}」只给一个人格用，却要写进大家共用的配置",
                     mcp.id
                 ),
             });

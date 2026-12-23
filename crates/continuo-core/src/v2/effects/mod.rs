@@ -136,6 +136,19 @@ impl std::fmt::Display for EntryKey {
     }
 }
 
+impl EntryKey {
+    /// The entry and where it lands, for a person: `落点 claude-code 的技能「tidy」`.
+    pub fn words(&self) -> String {
+        let slot = match self.slot {
+            Slot::Always => "常驻文字",
+            Slot::OnDemand => "按需文字",
+            Slot::Skill => "技能",
+            Slot::Mcp => " MCP 连接",
+        };
+        format!("落点 {} 的{slot}「{}」", self.target, self.id)
+    }
+}
+
 /// Apply class, ordered by severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -372,7 +385,7 @@ pub fn skill_effects(
                 kind: EffectKind::Deletion,
                 path: None,
                 entry: Some(id.to_owned()),
-                detail: "removes an installed skill".into(),
+                detail: "移除装好的技能".into(),
             });
         }
         return Ok(effects);
@@ -388,15 +401,13 @@ pub fn skill_effects(
             effects.0.push(entry(
                 EffectKind::ExecutableContent,
                 path,
-                "removes a non-Markdown file from the skill",
+                "从技能里删掉脚本、程序或其他非文字文件",
             ));
         }
         if !next.contains_key(path) && before.executable {
-            effects.0.push(entry(
-                EffectKind::ExecutableBit,
-                path,
-                "removes an executable file",
-            ));
+            effects
+                .0
+                .push(entry(EffectKind::ExecutableBit, path, "删掉一个可执行文件"));
         }
     }
     for (path, file) in &next {
@@ -412,14 +423,14 @@ pub fn skill_effects(
             effects.0.push(entry(
                 EffectKind::ExecutableBit,
                 path,
-                "new or changed execute bit",
+                "可执行标记是新加的或变了",
             ));
         }
         if file.executable || !markdown(path) {
             effects.0.push(entry(
                 EffectKind::ExecutableContent,
                 path,
-                "new or changed script, binary or other non-Markdown file",
+                "新增或改动了脚本、程序或其他非文字文件",
             ));
             continue;
         }
@@ -447,7 +458,7 @@ pub fn skill_effects(
             effects.0.push(entry(
                 EffectKind::DynamicCommand,
                 path,
-                "new or changed dynamic command or import in skill text",
+                "技能文字里新增或改动了会运行的命令、引用的文件",
             ));
         }
         if path.eq_ignore_ascii_case("SKILL.md") {
@@ -462,7 +473,7 @@ pub fn skill_effects(
                 effects.0.push(entry(
                     EffectKind::ToolPermission,
                     path,
-                    "SKILL.md frontmatter beyond name and description changed",
+                    "SKILL.md 开头除名字和说明外的设置变了",
                 ));
             }
         }
@@ -480,27 +491,27 @@ pub fn mcp_effects(old: Option<&ResolvedMcp>, new: Option<&ResolvedMcp>) -> Effe
             kind: EffectKind::Deletion,
             path: None,
             entry: id,
-            detail: "removes an MCP connection".into(),
+            detail: "移除一个 MCP 连接".into(),
         }),
         (None, Some(_)) => effects.0.push(Effect {
             kind: EffectKind::McpConnection,
             path: None,
             entry: id,
-            detail: "adds an MCP connection".into(),
+            detail: "新增一个 MCP 连接".into(),
         }),
         (Some(a), Some(b)) if a.fields != b.fields || a.transport != b.transport => {
             effects.0.push(Effect {
                 kind: EffectKind::McpConnection,
                 path: None,
                 entry: id.clone(),
-                detail: "changes an MCP command, argument, environment, URL or auth field".into(),
+                detail: "改了 MCP 连接的命令、参数、环境变量、地址或认证".into(),
             });
             if secret_ids(&a.fields) != secret_ids(&b.fields) {
                 effects.0.push(Effect {
                     kind: EffectKind::SecretDestination,
                     path: None,
                     entry: id,
-                    detail: "changes which secrets the connection uses".into(),
+                    detail: "连接用到的密钥变了".into(),
                 });
             }
         }

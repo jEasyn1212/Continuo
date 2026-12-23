@@ -4,7 +4,7 @@ use super::{
     envelope,
     identity::{self, Backend},
     publish::Vault,
-    LIST, MANIFEST,
+    sealed, LIST, MANIFEST,
 };
 use crate::v2::{
     compose, effective,
@@ -187,11 +187,11 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         .position(|s| s.id == id)
         .ok_or_else(pending)?;
     let selected = &route.slots[slot];
-    let mode = selected
-        .variable
-        .as_ref()
-        .map(|k| format!("原生环境变量 {k}"))
-        .unwrap_or_else(|| "仅写入权限 0600 的本机配置".into());
+    let config = route.op.op.path().display();
+    let mode = match &selected.variable {
+        Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
+        None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
+    };
     let before = digest_json(&(
         ledger.revision(),
         node_sha256(&batch.effective.node),
@@ -216,41 +216,47 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     effects.push(
         EffectKind::SecretDestination,
         None,
-        "向核对过的 MCP 字段放行密钥",
+        format!("密钥「{id}」会交给上面这个程序或地址"),
     );
     effects.push(
         EffectKind::McpConnection,
         None,
-        "全部字段获准后写入这一个连接",
+        "连接用到的密钥都放行以后，才写进 agent 的配置",
     );
     let mut summary = vec![
         format!(
-            "设备名单第 {} 代，落点 {target}，连接 {}",
-            batch.generation, route.server
+            "把密钥「{id}」交给落点 {target} 的 MCP 连接「{}」使用",
+            route.server
         ),
-        format!("去向 {}", route.display),
-        format!("{id} → {}，{mode}", selected.label()),
-        format!(
-            "配置 {}，字段 {}",
-            route.op.op.path().display(),
-            route.pointer
-        ),
+        format!("去向：{}", route.display),
+        format!("放在{}；{mode}", selected.words()),
+    ];
+    // The connection is released as a whole: what else it sends or is given is said too.
+    for (name, value) in settings(&route.entry) {
+        if !["命令", "地址", "工作目录"].contains(&name.as_str()) {
+            summary.push(format!("这个连接的{name}：{value}"));
+        }
+    }
+    // Only reviewed symbolic data. Never serialize a native before-image.
+    let details = vec![
+        format!("连接写进配置后的全部设置 {}", route.entry),
+        format!("在配置里的位置 {}", route.pointer),
+        format!("设备名单第 {} 代", batch.generation),
         format!("放行指纹 {}", route.fingerprint),
     ];
-    // Only reviewed symbolic data. Never serialize a native before-image.
-    summary.push(format!("连接的全部目标字段 {}", route.entry));
     if let Some(mode) = route
         .before
         .as_ref()
         .and_then(NodeState::mode)
         .filter(|m| *m != 0o600)
     {
-        summary.push(format!("写入时将本机配置权限从 {mode:04o} 收紧到 0600"));
+        summary.push(format!("写入时把这个文件的权限从 {mode:04o} 收紧到 0600"));
     }
     Ok(Prepared {
         binding,
         effects,
         summary,
+        details,
         state: Box::new(Grant {
             ledger,
             batch,
@@ -404,16 +410,180 @@ pub(crate) fn preserve(
     Ok(())
 }
 
-/// Render both complete symbolic snapshots, including removed fields.
-/// No native before-image or decrypted material can enter this review.
+/// A connection's settings one by one, every one of them, in the words of the summary.
+fn settings(fields: &Value) -> Vec<(String, String)> {
+    let plain = |v: &Value| match v {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    // An argument with a space must not look like two.
+    let word = |v: &Value| match v {
+        Value::String(text)
+            if !text.is_empty()
+                && !text.contains(|c: char| c.is_whitespace() || "\"'\\".contains(c)) =>
+        {
+            text.clone()
+        }
+        other => other.to_string(),
+    };
+    let mut out = Vec::new();
+    let Some(fields) = fields.as_object() else {
+        return vec![("设置".into(), fields.to_string())];
+    };
+    if let Some(command) = fields.get("command") {
+        let mut line = word(command);
+        match fields.get("args") {
+            Some(Value::Array(args)) => {
+                for arg in args {
+                    line.push(' ');
+                    line.push_str(&word(arg));
+                }
+            }
+            Some(other) => line.push_str(&format!(" {other}")),
+            None => {}
+        }
+        out.push(("命令".into(), line));
+    }
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("command", _) => {}
+            ("args", _) if fields.contains_key("command") => {}
+            ("url", value) => out.push(("地址".into(), plain(value))),
+            ("cwd", value) => out.push(("工作目录".into(), plain(value))),
+            ("headers", Value::Object(map)) => {
+                out.extend(map.iter().map(|(k, v)| (format!("请求头 {k}"), plain(v))))
+            }
+            ("env", Value::Object(map)) => {
+                out.extend(map.iter().map(|(k, v)| (format!("环境变量 {k}"), plain(v))))
+            }
+            (key, value) => out.push((format!("设置 {key}"), value.to_string())),
+        }
+    }
+    out
+}
+
+/// What a connection does before and after: the command or address it uses, the secrets it is
+/// given, everything that changes and everything that goes away in the summary, both complete
+/// symbolic snapshots in the details. No native before-image or decrypted material can enter this review.
 pub(crate) fn describe(
     summary: &mut Vec<String>,
+    details: &mut Vec<String>,
     before: Option<&ResolvedMcp>,
     after: Option<&ResolvedMcp>,
 ) {
-    for (label, item) in [("原连接", before), ("目标连接", after)] {
-        if let Some(m) = item {
-            summary.push(format!("{label} {} {} {}", m.id, m.transport, m.fields));
+    let Some(id) = after.or(before).map(|m| &m.id) else {
+        return;
+    };
+    let old = before.map(|m| settings(&m.fields)).unwrap_or_default();
+    let new = after.map(|m| settings(&m.fields)).unwrap_or_default();
+    let of = |all: &[(String, String)], name: &str| {
+        all.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+    };
+    for (name, value) in &new {
+        match of(&old, name) {
+            Some(was) if was != *value => {
+                summary.push(format!("「{id}」的{name}：{was} → {value}"))
+            }
+            // A secret that stays goes to whatever the command or address is now.
+            Some(_) if name == "命令" || name == "地址" || value.contains("${secret:") => {
+                summary.push(format!("「{id}」的{name}（不变）：{value}"))
+            }
+            Some(_) => {}
+            None => summary.push(format!("「{id}」的{name}：{value}")),
         }
+    }
+    for (name, was) in &old {
+        if of(&new, name).is_none() {
+            summary.push(format!("「{id}」去掉{name}，原来是：{was}"));
+        }
+    }
+    for (label, item) in [("原来", before), ("之后", after)] {
+        if let Some(m) = item {
+            details.push(format!(
+                "「{}」{label}的全部设置 {} {}",
+                m.id, m.transport, m.fields
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(transport: &str, fields: Value) -> ResolvedMcp {
+        ResolvedMcp {
+            id: "press".into(),
+            layer: crate::v2::contract::Layer::Common,
+            transport: transport.into(),
+            fields,
+            sha256: String::new(),
+        }
+    }
+
+    fn words(before: Option<&ResolvedMcp>, after: Option<&ResolvedMcp>) -> Vec<String> {
+        let (mut summary, mut details) = (Vec::new(), Vec::new());
+        describe(&mut summary, &mut details, before, after);
+        for m in [before, after].into_iter().flatten() {
+            let whole = m.fields.to_string();
+            assert!(details.iter().any(|d| d.ends_with(&whole)), "{details:?}");
+        }
+        summary
+    }
+
+    #[test]
+    fn a_connection_is_told_setting_by_setting() {
+        let old = connection(
+            "stdio",
+            json!({"command": "npx", "args": ["-y", "paper server"], "cwd": "desk",
+                   "env": {"TOKEN": "${secret:press}"}}),
+        );
+        assert_eq!(
+            words(None, Some(&old)),
+            [
+                "「press」的命令：npx -y \"paper server\"",
+                "「press」的工作目录：desk",
+                "「press」的环境变量 TOKEN：${secret:press}",
+            ]
+        );
+        // One variable changes and one goes away: what runs is still said.
+        let mut new = old.clone();
+        new.fields = json!({"command": "npx", "args": ["-y", "paper server"],
+                            "env": {"TOKEN": "${secret:other}"}, "x": {"codex": {"tools": 3}}});
+        assert_eq!(
+            words(Some(&old), Some(&new)),
+            [
+                "「press」的命令（不变）：npx -y \"paper server\"",
+                "「press」的环境变量 TOKEN：${secret:press} → ${secret:other}",
+                "「press」的设置 x：{\"codex\":{\"tools\":3}}",
+                "「press」去掉工作目录，原来是：desk",
+            ]
+        );
+        // The address changes and the secret stays: it goes to the new one.
+        let http = |url: &str| {
+            let headers = json!({"Authorization": "Bearer ${secret:press}", "X-Desk": "a"});
+            connection("http", json!({"url": url, "headers": headers}))
+        };
+        assert_eq!(
+            words(
+                Some(&http("https://press.invalid/")),
+                Some(&http("https://other.invalid/"))
+            ),
+            [
+                "「press」的请求头 Authorization（不变）：Bearer ${secret:press}",
+                "「press」的地址：https://press.invalid/ → https://other.invalid/",
+            ]
+        );
+        let http = connection(
+            "http",
+            json!({"url": "https://press.invalid/", "headers": {"X-Desk": "a"}}),
+        );
+        assert_eq!(
+            words(Some(&http), None),
+            [
+                "「press」去掉请求头 X-Desk，原来是：a",
+                "「press」去掉地址，原来是：https://press.invalid/",
+            ]
+        );
     }
 }

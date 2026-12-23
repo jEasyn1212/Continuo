@@ -81,6 +81,55 @@ pub fn operation(method: &str) -> Option<&'static Operation> {
     catalog().iter().find(|o| o.method == method)
 }
 
+/// What people see an operation as when it asks them something: the same words as in the App
+/// (`apps/desktop/src/operations.ts`), checked by a test.
+pub fn title(method: &str) -> &str {
+    match method {
+        "repo.init" => "建立知识库",
+        "repo.join" => "从私有仓恢复",
+        "repo.remote" => "更换私有仓",
+        "library.write" => "保存条目",
+        "library.delete" => "删除条目",
+        "library.rename_id" => "修改条目名",
+        "library.encrypt" => "整份加密",
+        "vendor.update" => "更新第三方技能",
+        "local.apply" => "应用到本机",
+        "local.rollback" => "回滚",
+        "local.reclaim" => "处理本机改动",
+        "local.takeover" => "接管",
+        "local.takeover_revert" => "退回接管前",
+        "import.commit" => "导入",
+        "import.batch_commit" => "批量导入",
+        "layout.select" => "切换布局",
+        "layout.set_vars" => "设置布局变量",
+        "layout.save_from_local" => "另存为布局",
+        "sync.remove_path_backup" => "删除修复备份",
+        "sync.repair" => "修复同步",
+        "sync.rebuild" => "从私有仓重建",
+        "sync.run" => "同步",
+        "sync.decide" => "决定一项改动",
+        "sync.undo_apply" => "撤回自动应用",
+        "sync.unpin" => "恢复跟随",
+        "sync.acknowledge" => "标为已看",
+        "sync.resolve" => "解决冲突",
+        "secret.set" => "填写密钥",
+        "secret.forget" => "移除密钥",
+        "secret.publish" => "发布密钥",
+        "secret.grant" => "放行密钥",
+        "device.setup" => "设置本机钥匙",
+        "device.request" => "申请加入",
+        "device.approve" => "批准设备",
+        "device.confirm_recipient" => "确认设备名单",
+        "device.revoke" => "撤销设备",
+        "recovery.create" => "创建恢复口令",
+        "merge_driver.register" => "登记合并程序",
+        "adapter.install" => "安装适配器",
+        "adapter.trust" => "信任适配器",
+        "migrate07.commit" => "迁移旧库",
+        other => other,
+    }
+}
+
 // Access shorthands.
 const R: Access = Access {
     write: false,
@@ -91,6 +140,11 @@ const RA: Access = Access {
     write: false,
     network: false,
     admin: true,
+};
+const RN: Access = Access {
+    write: false,
+    network: true,
+    admin: false,
 };
 const W: Access = Access {
     write: true,
@@ -135,6 +189,12 @@ fn kind() -> Value {
     one_of(&["note", "skill", "mcp", "set", "layout"])
 }
 
+/// Variable name → value on this machine; `null` takes it away.
+fn vars() -> Value {
+    let value = json!({"type": ["string", "null"], "minLength": 1});
+    json!({"type": "object", "propertyNames": string(), "additionalProperties": value})
+}
+
 fn schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
     let properties: Map<String, Value> = properties
         .iter()
@@ -166,6 +226,31 @@ fn op(
     }
 }
 
+/// A persona set as `library.read` returns it (format v1 section 3).
+fn set_fields() -> Value {
+    let ids = || json!({"type":"array","uniqueItems":true,"items":id()});
+    let limits = || json!({"type":"object","propertyNames":id(),"additionalProperties":ids()});
+    let demand = schema(&[("note", id()), ("when", string())], &["note"]);
+    schema(
+        &[
+            ("title", string()),
+            ("always", ids()),
+            ("on_demand", json!({"type":"array","items":demand})),
+            ("manual", ids()),
+            ("skills", ids()),
+            ("mcp", ids()),
+            (
+                "only",
+                schema(
+                    &[("notes", limits()), ("skills", limits()), ("mcp", limits())],
+                    &[],
+                ),
+            ),
+        ],
+        &[],
+    )
+}
+
 fn batch(commit: bool) -> Value {
     let source = schema(
         &[
@@ -181,6 +266,10 @@ fn batch(commit: bool) -> Value {
         &[
             ("id", id()),
             ("set", id()),
+            (
+                "only",
+                json!({"type":"array","uniqueItems":true,"items":id()}),
+            ),
             ("encrypt", json!({"type":"boolean"})),
             ("secrets", routes),
         ],
@@ -196,6 +285,24 @@ fn batch(commit: bool) -> Value {
             json!({"type":"object","propertyNames":sha256(),"additionalProperties":choice}),
         ),
     ];
+    let place = schema(&[("agent", id()), ("path", string())], &["agent", "path"]);
+    let vendor = schema(
+        &[
+            ("id", id()),
+            (
+                "sources",
+                json!({"type":"array","minItems":1,"uniqueItems":true,"items":place}),
+            ),
+            ("manifest", string()),
+            ("repo", string()),
+            ("license", string()),
+        ],
+        &["id", "sources"],
+    );
+    fields.push((
+        "vendors",
+        json!({"type":"array","uniqueItems":true,"items":vendor}),
+    ));
     if commit {
         fields.push(("preview", sha256()));
         schema(&fields, &["sources", "choices", "preview"])
@@ -239,22 +346,24 @@ fn build() -> Vec<Operation> {
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),
+                ("fields", set_fields()),
                 ("path", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("new_id", id()),
                 ("expected", sha256()),
             ], &["action", "kind", "id"])),
         op("library.write", "B1", W, Risk,
-            "Write one library entry against its expected digest and commit it",
+            "Write one library entry against its expected digest and commit it; a set takes `content` or its `fields`",
             schema(&[
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),
+                ("fields", set_fields()),
                 ("path", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("expected", sha256()),
                 ("plan", sha256()),
-            ], &["kind", "id", "content"])),
+            ], &["kind", "id"])),
         op("library.delete", "B1", W, Risk,
             "Delete one entry with a deletion marker; removing an in-use resource needs confirmation",
             schema(&[("kind", kind()), ("id", id()), ("expected", sha256()), ("plan", sha256())], &["kind", "id", "expected"])),
@@ -267,9 +376,12 @@ fn build() -> Vec<Operation> {
         op("compose.preview", "B1", R, Never,
             "Resolve the composition of a target with impact, sources and budget",
             schema(&[("target", string())], &[])),
-        op("vendor.update", "M2", WN, Risk,
-            "Fetch a third-party skill from its source and preview the snapshot change",
-            schema(&[("id", id()), ("commit", string())], &["id"])),
+        op("vendor.preview_update", "M2", RN, Never,
+            "Fetch a third-party skill from its recorded source into isolation and show what the stored snapshot would become; stores nothing",
+            schema(&[("id", id()), ("commit", string()), ("branch", string())], &["id"])),
+        op("vendor.update", "M2", WN, Always,
+            "Replace the stored snapshot of a third-party skill with the previewed commit; always confirmed on this machine",
+            schema(&[("id", id()), ("commit", string()), ("plan", sha256())], &["id", "commit"])),
         // This machine
         op("local.scan", "A6", RA, Never,
             "Detect agent configuration roots on this machine; reads nothing outside declared paths",
@@ -293,8 +405,8 @@ fn build() -> Vec<Operation> {
             "Restore native files from a receipt; external edits are kept and block the rollback",
             schema(&[("target", string()), ("receipt", string()), ("plan", sha256())], &[])),
         op("local.reclaim_preview", "B8", RA, Never,
-            "Preview resolving a native hand edit: the edit itself, what the native file and the library would become, and the binding to pass to local.reclaim as plan",
-            schema(&[("target", string()), ("path", string()), ("locator", string()), ("action", one_of(&["reclaim", "restore", "unmanage"]))], &["target", "path", "action"])),
+            "Preview resolving a native hand edit: the edit itself, what the native file and the library would become, and the binding to pass to local.reclaim as plan. Without an action, the edit alone",
+            schema(&[("target", string()), ("path", string()), ("locator", string()), ("action", one_of(&["reclaim", "restore", "unmanage"]))], &["target", "path"])),
         op("local.reclaim", "B8", WA, Always,
             "Resolve a native hand edit: reclaim into the library, restore the library version, or unmanage; always confirmed on this machine. `locator` selects one fragment (an MCP server, a marked block) when a file holds several",
             schema(&[("target", string()), ("path", string()), ("locator", string()), ("action", one_of(&["reclaim", "restore", "unmanage"])), ("plan", sha256())], &["target", "path", "action"])),
@@ -331,6 +443,15 @@ fn build() -> Vec<Operation> {
         op("layout.select", "B2", WA, Risk,
             "Switch this machine to a layout from an exact preview",
             schema(&[("layout", id()), ("plan", sha256())], &["layout", "plan"])),
+        op("layout.vars", "B2", RA, Never,
+            "List the variables of a layout: its defaults, this machine's values and who needs them",
+            schema(&[("layout", id())], &[])),
+        op("layout.preview_vars", "B2", RA, Never,
+            "Preview giving layout variables a value on this machine: targets, connections and files that change",
+            schema(&[("vars", vars())], &["vars"])),
+        op("layout.set_vars", "B2", WA, Risk,
+            "Set or remove this machine's values of layout variables from an exact preview",
+            schema(&[("vars", vars()), ("plan", sha256())], &["vars", "plan"])),
         op("layout.save_from_local", "M2", WA, Risk,
             "Save this machine's differences as a new layout",
             schema(&[("layout", id())], &["layout"])),

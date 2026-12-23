@@ -1,4 +1,4 @@
-import { AgentLabel, call, useLocalAction, useShell } from "../common";
+import { call, LandingLabel, useLocalAction, useShell } from "../common";
 import { dependentKey } from "./labels";
 import type { Dependent, Progress, Update } from "./progress";
 import { Ended, Needs, useChange, useFresh } from "./steps";
@@ -99,7 +99,7 @@ function Release({
       <div className="ob-head">
         <span>
           <strong>{connection}</strong>{" "}
-          <AgentLabel agent={agent} landing={target} />
+          <LandingLabel agent={agent} landing={target} />
         </span>
         {granted ? (
           <span className="tag done">上次在这里放行过</span>

@@ -29,7 +29,7 @@ use crate::{
         effects::{AutoApply, EntryKey, Slot},
         git::publish::Staging,
         layout::single::Selection,
-        sync::{self, Engine, Hooks},
+        sync::{self, Absent, Engine, Hooks},
         writer::{SwitchReceipt, Writer},
     },
     Result,
@@ -47,6 +47,10 @@ struct ServiceHooks<'a> {
     state: &'a RepoState,
     selection: Option<Selection>,
     local: Option<String>,
+    /// Per commit already resolved, the landings an encrypted entry stopped and why.
+    unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
+    /// Per commit already resolved, the landings its layout has that are not rendered here.
+    absent: RefCell<BTreeMap<String, Absent>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -64,13 +68,50 @@ impl Hooks for ServiceHooks<'_> {
             // No layout selected yet: nothing lands on this machine.
             None => Vec::new(),
             Some(selection) => {
-                targets::landings_at(self.env, self.lock, self.state, selection, commit)?
+                let landed =
+                    targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+                self.unopened.borrow_mut().insert(
+                    commit.to_owned(),
+                    landed
+                        .unopened
+                        .into_iter()
+                        .map(|u| (u.target.id, u.error.message))
+                        .collect(),
+                );
+                self.absent
+                    .borrow_mut()
+                    .insert(commit.to_owned(), landed.absent);
+                landed.ready
             }
         };
         if let Some(known) = known {
             known.borrow_mut().insert(commit.to_owned(), pairs.clone());
         }
         Ok(pairs)
+    }
+
+    fn unopened(&self, commit: &str) -> Result<BTreeMap<String, String>> {
+        if !self.unopened.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .unopened
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn absent(&self, commit: &str) -> Result<Absent> {
+        if !self.absent.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .absent
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
     }
 
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
@@ -124,6 +165,8 @@ fn engine<T>(
         state: &active.state,
         selection,
         local,
+        unopened: RefCell::default(),
+        absent: RefCell::default(),
         resolved,
     };
     let engine = Engine {
@@ -160,8 +203,37 @@ pub(super) fn round(
     commit: &str,
     fetched_at: Option<u64>,
 ) -> Result<Value> {
-    let report = with_engine(env, lock, |e| e.round(commit, fetched_at))?;
-    Ok(serde_json::to_value(report)?)
+    reported(env, lock, |e| e.round(commit, fetched_at))
+}
+
+/// The same round when only the layout of this machine changed ([`Engine::list`]).
+pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Value> {
+    reported(env, lock, |e| e.list(commit))
+}
+
+/// A round's report. `held` is everything that waits on this machine, so each row says whether
+/// it is `new`: not waiting before this round, or waiting for another version.
+fn reported(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    run: impl FnOnce(&Engine) -> Result<sync::Report>,
+) -> Result<Value> {
+    let before = ledger(env)?;
+    let report = with_engine(env, lock, run)?;
+    let mut out = serde_json::to_value(&report)?;
+    for (row, h) in out["held"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&report.held)
+    {
+        let same = before
+            .held(&h.key)
+            .is_some_and(|b| (&b.base, &b.candidate) == (&h.base, &h.candidate));
+        row["item"] = json!(h.key.to_string());
+        row["new"] = json!(!same);
+    }
+    Ok(out)
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
@@ -304,6 +376,7 @@ fn prepared(p: sync::Prepared, wrap: impl FnOnce(sync::Prepared) -> Decision) ->
         binding: p.confirmation_binding().clone(),
         effects: p.effects.clone(),
         summary: p.summary.clone(),
+        details: p.details.clone(),
         state: Box::new(wrap(p)),
     }
 }
@@ -356,14 +429,18 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                     digest_json(&(decision, &held.candidate))?,
                 );
                 let summary = vec![if decision == "revoke" {
-                    format!("keep the approved version of {key}; do not offer this candidate again")
+                    format!(
+                        "不要这次改动，{}保持现在的版本，这份改动以后不再问",
+                        key.words()
+                    )
                 } else {
-                    format!("leave {key} frozen for now")
+                    format!("{}先不决定，继续用现在的版本", key.words())
                 }];
                 Ok(Prepared {
                     binding,
                     effects: Effects::none(),
                     summary,
+                    details: Vec::new(),
                     state: Box::new(if decision == "revoke" {
                         Decision::Revoke(key.clone())
                     } else {
@@ -447,6 +524,7 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
                 binding: p.confirmation_binding().clone(),
                 effects: p.effects.clone(),
                 summary: p.summary.clone(),
+                details: p.details.clone(),
                 state: Box::new(Undo(p)),
             })
         })
@@ -540,14 +618,14 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let status = e.status()?;
-            let (release, scope, before, description) = if ctx.op.method == "sync.unpin" {
+            let (release, scope, before, summary, details) = if ctx.op.method == "sync.unpin" {
                 let key = entry_key(text(params, "item").unwrap_or_default())?;
                 let pin = e
                     .pins()?
                     .into_iter()
                     .find(|p| p.key == key)
                     .ok_or_else(|| Code::NotFound.err("this entry is not pinned"))?;
-                let name = key.to_string();
+                let (name, words) = (key.to_string(), key.words());
                 (
                     Release::Pin(key),
                     name.clone(),
@@ -556,11 +634,15 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         e.staging.head()?,
                         e.held()?.into_iter().find(|h| h.key == pin.key),
                     ))?,
-                    format!("解除 {name} 的钉住，下一轮重新按风险分级"),
+                    vec![format!(
+                        "{}恢复跟随知识库，下次同步时重新判断要不要先问你",
+                        words
+                    )],
+                    Vec::new(),
                 )
             } else {
                 let kind = text(params, "kind").unwrap_or("notices");
-                let (release, before, line) = match kind {
+                let (release, before, summary, details) = match kind {
                     "summary" => {
                         let s = status
                             .summary
@@ -568,37 +650,45 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         (
                             Release::Summary,
                             digest_json(&s)?,
-                            format!(
-                                "提交 {} 影响 {} 项，确认读过摘要后下一轮重新分级。涉及 {}",
-                                s.commit,
-                                s.entries.len(),
-                                s.entries.join("、")
-                            ),
+                            vec![
+                                format!(
+                                    "看过离线期间的 {} 项改动，下次同步时重新判断要不要先问你",
+                                    s.entries.len()
+                                ),
+                                format!("涉及：{}", s.entries.join("、")),
+                            ],
+                            vec![format!("改动所在的提交 {}", s.commit)],
                         )
                     }
                     "disclosure" => (
                         Release::Disclosure,
                         digest_json(&status.disclosed)?,
-                        crate::v2::effects::AUTO_APPLY_DISCLOSURE.join(" "),
+                        crate::v2::effects::AUTO_APPLY_DISCLOSURE
+                            .map(str::to_owned)
+                            .to_vec(),
+                        Vec::new(),
                     ),
                     _ => (
                         Release::Notices,
                         digest_json(&status.notices)?,
-                        format!(
-                            "标记 {} 条自动应用通知为已读。涉及 {}",
-                            status.notices.len(),
-                            status
-                                .notices
-                                .iter()
-                                .flat_map(|notice| notice.entries.iter().map(String::as_str))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter()
-                                .collect::<Vec<_>>()
-                                .join("、")
-                        ),
+                        vec![
+                            format!("把 {} 条自动写入的通知标为已看", status.notices.len()),
+                            format!(
+                                "涉及：{}",
+                                status
+                                    .notices
+                                    .iter()
+                                    .flat_map(|notice| notice.entries.iter().map(String::as_str))
+                                    .collect::<BTreeSet<_>>()
+                                    .into_iter()
+                                    .collect::<Vec<_>>()
+                                    .join("、")
+                            ),
+                        ],
+                        Vec::new(),
                     ),
                 };
-                (release, kind.to_owned(), before, line)
+                (release, kind.to_owned(), before, summary, details)
             };
             let binding = ConfirmationBinding::new(
                 ctx.op.method,
@@ -611,7 +701,8 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             Ok(Prepared {
                 binding,
                 effects: Effects::none(),
-                summary: vec![description],
+                summary,
+                details,
                 state: Box::new(release),
             })
         })

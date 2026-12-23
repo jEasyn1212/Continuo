@@ -1,6 +1,6 @@
-// The App's side of 本机应用: confirming, cancelling, and the previews whose operations are
-// agreed (docs of the task) but not merged yet. Only the Tauri bridge is replaced; answers have
-// the shape core gives. What the service has today runs for real in `machine.test.tsx`.
+// The App's side of 本机应用: states and answers that are hard to bring about for real. Only the
+// Tauri bridge is replaced; answers have the shape core gives. The same steps run against the
+// real service in `machine.test.tsx` (browser) and `machine.real.test.tsx` (App).
 import {
   act,
   cleanup,
@@ -18,9 +18,9 @@ import {
   OPERATIONS,
   ShellContext,
   type SyncStatus,
+  visible,
 } from "../common";
 import { MachinePage } from ".";
-import { visible } from "./visible";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -142,16 +142,7 @@ const plan = (files: object[], more: object = {}) => ({
   ...more,
 });
 
-const LATER = [
-  "local.receipts",
-  "local.rollback_preview",
-  "local.reclaim_preview",
-  "local.takeover_revert_preview",
-];
-async function open(later = true) {
-  const names = Object.keys(OPERATIONS).filter(
-    (method) => later || !LATER.includes(method),
-  );
+async function open() {
   render(
     <ConnectionProvider
       connection={{
@@ -159,7 +150,7 @@ async function open(later = true) {
         version: "0",
         permissions: { write: true, network: true, admin: true },
         operations: new Map(
-          names.map((method) => [
+          Object.keys(OPERATIONS).map((method) => [
             method,
             {
               method,
@@ -210,6 +201,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     .concat(
       landing("unset", { state: "pending", missing: ["desk"] }),
       landing("old-tool"),
+      landing("leaving"),
+      landing("newer"),
     );
   const one = (target: string, state: string) => ({
     target,
@@ -223,6 +216,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       one("edited", "edited"),
       one("frozen", "clean"),
       one("old-tool", "clean"),
+      one("leaving", "remove"),
+      one("newer", "something_new"),
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
@@ -236,8 +231,10 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
     "⚠要先设置 desk",
+    "?状态看不懂",
     "✎本机改过",
     "❄冻结中",
+    "−会移除",
     "○还没写入",
     "✔一致",
   ]);
@@ -429,7 +426,7 @@ test("A hand edit is shown first, settled only by a choice, and its receipt tell
         action === "reclaim"
           ? [{ path: "notes/rules.md", diff: "@@ -1 +1 @@\n-a\n+mine" }]
           : [],
-      edit: "@@ -1 +1 @@\n-written\n+mine",
+      edit: { diff: "@@ -1 +1 @@\n-written\n+mine" },
     });
   answers["local.reclaim"] = () => needs("local.reclaim");
   confirmed = () =>
@@ -480,7 +477,12 @@ const revert = (conflicts: string[], keep: string[] = []) => ({
   plan: `with-${keep.length}`,
   effects: [],
   restore_paths: [`${HOME}/.codex/AGENTS.md`],
-  legacy_entries_to_restore: [],
+  already_restored: [],
+  kept: keep,
+  legacy_entries_to_restore: [
+    { id: "a", name: "定时同步", disabled_by_continuo: true },
+    { id: "b", name: "me sync", disabled_by_continuo: false },
+  ],
 });
 
 test("A takeover is confirmed as one plan, and the receipt says where the backup is", async () => {
@@ -535,7 +537,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
     });
   await open();
   await click("预览接管");
-  const shown = (await region_("接管预览")).textContent!;
+  const shown = (await region_("接管计划")).textContent!;
   for (const part of [
     "+new block",
     "会替换掉：my-hub 写的一段、1 段已经导入知识库的原文",
@@ -564,6 +566,7 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   confirmed = () =>
     ok({
       restored_paths: ["x"],
+      kept_paths: changed,
       legacy_restored: true,
       backup_preserved: `${HOME}/.config/continuo/backups/t1`,
     });
@@ -577,6 +580,9 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   expect(preview.textContent).toContain(
     "保留现状的文件以后不归 Continuo 管，备份仍然留着",
   );
+  // Only what Continuo stopped is started again; the rest was never stopped.
+  expect(preview.textContent).toContain("会重新启用：定时同步");
+  expect(preview.textContent).toContain("me sync 要你自己运行");
   const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
   expect(go()).toBeNull();
 
@@ -591,8 +597,13 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   expect(go()).toBeNull();
   await pick("checkbox", /SOUL/);
   await click("整批退回接管前");
-  await click("去确认", await screen.findByRole("dialog"));
+  const dialog = await screen.findByRole("dialog");
+  // The service keeps the record of the batch, but none is in force any more.
+  status.takeover = { ...ACTIVE, active: null };
+  await click("去确认", dialog);
   await screen.findByText(/已整批退回/);
+  await screen.findByRole("button", { name: "预览接管" });
+  expect(text()).not.toContain("已接管");
   expect(calls("local.takeover_revert")[0].params).toEqual({
     batch: "batch-1",
     keep: changed,
@@ -619,6 +630,10 @@ test("An unfinished revert says what happened and opens the way to finish it", a
   const takeover = await region_("接管");
   expect(takeover.textContent).toContain("退回没有做完");
   expect(takeover.textContent).toContain("逐个决定以后");
+  // Everything else would only answer that this comes first, so it is said once.
+  expect(text()).toContain("先在下面的「接管」里做完，再处理这里");
+  for (const method of ["local.plan", "local.receipts"])
+    expect(calls(method)).toHaveLength(0);
   await within(takeover).findByRole("checkbox");
   // Put back by hand: checked again, nothing is left to choose.
   conflicts = [];
@@ -649,19 +664,4 @@ test("An old tool writing again is said once per file", async () => {
   expect(notice.textContent).toContain("又出现了 my-hub:identity先停掉");
   expect(notice.textContent).toContain("已经暂停写入：codex");
   expect(notice.textContent).toContain("先停掉写它的旧工具");
-});
-
-test("What the service cannot do yet is said plainly, without a button", async () => {
-  status.targets = [
-    {
-      target: "claude-code",
-      agent: "claude-code",
-      regions: [region("a.md", "edited", { actions: ["restore"] })],
-    },
-  ];
-  status.takeover = { alerts: [], paused_targets: [] };
-  await open(false);
-  expect(screen.getAllByText("尚未提供")).toHaveLength(3);
-  expect(screen.queryByRole("button", { name: /退回|恢复|收进/ })).toBeNull();
-  for (const method of LATER) expect(calls(method)).toHaveLength(0);
 });

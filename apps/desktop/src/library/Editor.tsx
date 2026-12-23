@@ -1,10 +1,16 @@
 import { useEffect, useState } from "react";
-import { HelpTip, MarkdownEditor, useDraft, useLeave } from "../common";
+import {
+  Fold,
+  HelpTip,
+  MarkdownEditor,
+  useDraft,
+  useLeave,
+  visible,
+} from "../common";
 import { Receipt, Unfinished, useActing, type Done } from "./acting";
-import { Fold, LiveImpact, useImpactLine } from "./Impact";
+import { LiveImpact, useImpactLine } from "./Impact";
 import { useImpact } from "./reading";
 import type { Entry, Written } from "./types";
-import { visible } from "./visible";
 import { join, split } from "./words";
 
 export interface Draft {

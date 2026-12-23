@@ -1,16 +1,5 @@
 // The shell against the real service: the Web bridge, the CLI and a temporary HOME with
 // fictional agents. Needs the CLI: cargo build -p continuo-cli
-import { execFileSync } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import {
   act,
   cleanup,
@@ -20,89 +9,24 @@ import {
   screen,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
-// @ts-expect-error plain JavaScript without types
-import { startWebServer } from "../web/server.mjs";
+import { afterEach, beforeEach, expect, test } from "vitest";
 import { App } from "./App";
+import { Lab } from "./common/lab.testing";
 
 // Every answer comes from a real CLI process: the default second is too short on a busy machine.
 configure({ asyncUtilTimeout: 30_000 });
-const binary = path.resolve(
-  import.meta.dirname,
-  "../../../target/debug/continuo",
-);
-let dir: string, home: string;
-let server: { url: string; launchUrl: string; close: () => Promise<void> };
-let sent: string[];
-const env = () => ({
-  HOME: home,
-  PATH: process.env.PATH,
-  GIT_ASKPASS: "/usr/bin/true",
-  GIT_TERMINAL_PROMPT: "0",
-  GIT_CONFIG_NOSYSTEM: "1",
-});
-const put = (file: string, text: string) => {
-  mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
-  writeFileSync(path.join(home, file), text);
-};
-const cli = (...args: string[]) =>
-  JSON.parse(
-    execFileSync(binary, args, {
-      env: env(),
-      cwd: home,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }),
-  ).data;
-const git = (cwd: string, ...args: string[]) =>
-  execFileSync(
-    "git",
-    [
-      ...["core.hooksPath=/dev/null", "core.autocrlf=false"],
-      ...["user.name=T", "user.email=t@example.invalid"],
-    ]
-      .flatMap((setting) => ["-c", setting])
-      .concat(args),
-    { env: env(), cwd: path.join(home, cwd), encoding: "utf8" },
-  ).trim();
+let lab: Lab;
 
 /** A library with the imported layout and a second one, the way a reviewed edit lands. */
 function library() {
-  cli("init", "--repo", "~/library", "--device", "paper-desk");
-  const root = ["import", "--agent", "claude-code", "--root", "~/.claude"];
-  cli(...root, "--digest", cli(...root, "--preview").digest);
-  put(
-    "library/layouts/travel.toml",
-    'title = "旅途轻装"\n\n[[targets]]\nid = "claude-code"\nagent = "claude-code"\nhome = "~/.claude"\n',
-  );
-  git("library", "add", "--", "layouts/travel.toml");
-  git("library", "commit", "--quiet", "-m", "edit: reviewed");
-  git(
-    ".config/continuo/staging",
-    "update-ref",
-    "refs/heads/main",
-    git("library", "rev-parse", "HEAD"),
-  );
+  lab.library();
+  lab.reviewed({
+    "layouts/travel.toml":
+      'title = "旅途轻装"\n\n[[targets]]\nid = "claude-code"\nagent = "claude-code"\nhome = "~/.claude"\n',
+  });
 }
 async function open(permissions: object = {}) {
-  server = await startWebServer({
-    binary,
-    assets: path.join(dir, "assets"),
-    port: 0,
-    env: env(),
-    ...permissions,
-  });
-  // Node's fetch wants an absolute URL and its own AbortSignal; a browser adds the Origin.
-  const { fetch } = globalThis;
-  vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
-    if (url === "/api/call") sent.push(JSON.parse(String(init.body)).method);
-    return fetch(server.url + url, {
-      ...init,
-      signal: undefined,
-      headers: { ...(init.headers as object), Origin: server.url },
-    });
-  });
-  window.location.hash = new URL(server.launchUrl).hash;
+  await lab.open(permissions);
   render(<App />);
 }
 const heading = (name: string) =>
@@ -111,18 +35,12 @@ const click = (name: string, within_ = screen as ReturnType<typeof within>) =>
   act(async () => fireEvent.click(within_.getByRole("button", { name })));
 
 beforeEach(() => {
-  dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-shell-")));
-  home = path.join(dir, "home");
-  put(".claude/CLAUDE.md", "# Paper rules\n\nWrite the test first.\n");
-  put("../assets/index.html", "<!doctype html><title>Continuo</title>");
-  sent = [];
+  lab = new Lab();
   sessionStorage.clear();
 });
 afterEach(async () => {
   cleanup();
-  vi.unstubAllGlobals();
-  await server.close();
-  rmSync(dir, { recursive: true, force: true });
+  await lab.close();
 });
 
 test("Without a library there are only the two entries, and no navigation", async () => {
@@ -202,14 +120,12 @@ test("A browser sees the request but can never confirm it", async () => {
       .map((b) => b.textContent),
   ).toEqual(["复制", "知道了"]);
   await click("知道了");
-  expect(sent.filter((m) => m === "layout.select")).toHaveLength(1);
-  const { layouts } = cli("call", "layout.list");
+  expect(lab.sent.filter((s) => s.method === "layout.select")).toHaveLength(1);
+  const { layouts } = lab.cli("call", "layout.list");
   expect(layouts.find((l: { selected: boolean }) => l.selected).id).not.toBe(
     "travel",
   );
-  expect(readFileSync(path.join(home, ".claude/CLAUDE.md"), "utf8")).toContain(
-    "Paper rules",
-  );
+  expect(lab.read(".claude/CLAUDE.md")).toContain("Paper rules");
 });
 
 test("Read-only Web says what is off and offers no switch", async () => {
@@ -220,7 +136,7 @@ test("Read-only Web says what is off and offers no switch", async () => {
   await click("本机应用");
   await screen.findByText(/加上 --allow-admin 就能看到/);
   expect(screen.queryByRole("button", { name: /预览切换/ })).toBeNull();
-  expect(sent).not.toContain("local.status");
+  expect(lab.sent.map((s) => s.method)).not.toContain("local.status");
 });
 
 test("A used launch address leads back to the terminal", async () => {
@@ -228,7 +144,7 @@ test("A used launch address leads back to the terminal", async () => {
   await heading("开始使用 Continuo");
   cleanup();
   sessionStorage.clear();
-  window.location.hash = new URL(server.launchUrl).hash;
+  lab.launch();
   render(<App />);
   const notice = await screen.findByRole("alert");
   expect(notice.textContent).toContain("还没有连上本机服务");

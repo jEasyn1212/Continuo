@@ -1,4 +1,4 @@
-import type { IconName } from "../common";
+import { effectName, type IconName } from "../common";
 import type { Class, Kind, Reason, Row, Use } from "./types";
 
 export const KINDS: Record<Kind, { name: string; icon: IconName }> = {
@@ -21,20 +21,6 @@ export const CLASSES: Record<Class, string> = {
   pause: "暂时不会写入",
 };
 
-/** Effect kinds as core names them (`EffectKind::label`). */
-export const EFFECTS: Record<string, string> = {
-  dynamic_command: "会运行的命令",
-  external_reference: "引用外部文件",
-  tool_permission: "工具权限",
-  executable_bit: "可执行标记",
-  executable_content: "可执行内容",
-  mcp_connection: "MCP 连接",
-  secret_destination: "凭据去向",
-  deletion: "删除",
-  layout_change: "布局",
-  visibility_expansion: "可见范围",
-  takeover: "接管",
-};
 const REASONS: Record<string, string> = {
   off: "这台电脑关掉了自动写入",
   pinned: "这台电脑上撤回过它",
@@ -48,7 +34,7 @@ const REASONS: Record<string, string> = {
 };
 export const reasonText = ({ reason, kind }: Reason) =>
   reason === "effect"
-    ? `涉及${EFFECTS[kind ?? ""] ?? "判断不了的影响"}`
+    ? `涉及${effectName(kind ?? "")}`
     : (REASONS[reason] ?? "需要你看一眼");
 
 /** `target:slot:id`, where a target may hold `/` but never `:`. */

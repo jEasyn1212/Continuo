@@ -1,12 +1,14 @@
-// A temporary HOME with fictional agents, the real CLI and the real Web bridge, for the tests
-// of this page. Needs the CLI: cargo build -p continuo-cli
-import { execFileSync } from "node:child_process";
+// A temporary HOME with fictional agents and the real CLI, reached through the real Web bridge
+// or in place of the App's commands, for the tests of every page. Needs the CLI:
+// cargo build -p continuo-cli
+import { execFile, execFileSync } from "node:child_process";
 import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -14,13 +16,23 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { vi } from "vitest";
+import { EFFECTS } from "./effects";
 // @ts-expect-error plain JavaScript without types
 import { startWebServer } from "../../web/server.mjs";
 
-const binary = path.resolve(
-  import.meta.dirname,
-  "../../../../target/debug/continuo",
-);
+/** `CONTINUO_TEST_CLI` names another build, such as one with the owner test double. */
+const binary =
+  process.env.CONTINUO_TEST_CLI ??
+  path.resolve(import.meta.dirname, "../../../../target/debug/continuo");
+/** Whether this CLI has the test double for the device owner (`test-owner-auth`). */
+export const ownerDouble = () =>
+  JSON.parse(execFileSync(binary, ["version"], { encoding: "utf8" })).data
+    .owner_auth === "test-double";
+/**
+ * Whether the tests may confirm as a person here. On a Mac without the double, a confirmation
+ * that needs the owner would show the real macOS dialog, so none is ever started.
+ */
+export const mayConfirm = () => process.platform !== "darwin" || ownerDouble();
 
 const sample = (file: string) =>
   path.resolve(
@@ -80,26 +92,41 @@ const SEVEN = [
     'set = "personal"\nnative_profile = "mambo"',
   ),
 ].join("");
+// Runs a program on a terminal of its own and types one answer. What it says there goes to a
+// file; its own output stays apart.
 const TERMINAL = `
 import os, pty, sys
+out = os.dup(1)
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[1], sys.argv[1:])
-os.write(fd, b"y\\n")
-while True:
-    try:
-        if not os.read(fd, 4096): break
-    except OSError: break
+    os.dup2(out, 1)
+    os.execv(sys.argv[3], sys.argv[3:])
+os.write(fd, sys.argv[1].encode() + b"\\n")
+with open(sys.argv[2], "wb") as said:
+    while True:
+        try: text = os.read(fd, 4096)
+        except OSError: break
+        if not text: break
+        said.write(text)
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
+type Params = Record<string, unknown>;
+type Answer = {
+  ok: boolean;
+  data?: unknown;
+  error?: { code: string; message: string; details?: Params };
+};
+
 export class Lab {
-  dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-library-")));
+  dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
   home = path.join(this.dir, "home");
   /** Every call the page made, in order. */
-  sent: { method: string; params: Record<string, unknown> }[] = [];
+  sent: { method: string; params: Params }[] = [];
   /** Set to lose the answer of the next call of a method after the service did it. */
   lose: string | null = null;
+  /** What the owner test double answers: `pass`, `fail` or `cancel`. */
+  owner = "pass";
   private server?: {
     url: string;
     launchUrl: string;
@@ -116,6 +143,7 @@ export class Lab {
     GIT_ASKPASS: "/usr/bin/true",
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
+    CONTINUO_TEST_OWNER_AUTH: this.owner,
   });
   put(file: string, text: string | Buffer) {
     const to = path.join(this.home, file);
@@ -186,8 +214,9 @@ export class Lab {
     );
   }
   /** The CLI on a terminal of its own, where a person answers `y`. */
-  private confirm(...args: string[]) {
-    execFileSync("python3", ["-c", TERMINAL, binary, ...args], {
+  confirm(...args: string[]) {
+    const said = path.join(this.dir, "said.txt");
+    execFileSync("python3", ["-c", TERMINAL, "y", said, binary, ...args], {
       env: this.env(),
       cwd: this.home,
       stdio: "ignore",
@@ -222,18 +251,41 @@ export class Lab {
       ),
     });
   }
-  /**
-   * The seven landings of the daily layout, all applied: two Claude Code homes, Codex with a
-   * work and a personal profile, and two Hermes homes.
-   */
-  sevenLandings() {
+  /** Codex, in a version Continuo may write. */
+  codex() {
     this.put(
       ".local/bin/codex",
       "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
     );
     chmodSync(path.join(this.home, ".local/bin/codex"), 0o700);
+    this.put(".codex/AGENTS.md", "# Codex rules\n\nSmall diffs.\n");
+  }
+  /** Codex and Hermes next to Claude Code, all in one layout. */
+  threeAgents() {
+    this.codex();
+    this.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
+    this.put(".hermes/SOUL.md", "# Soul\n\nBe calm.\n");
+    this.library();
+    this.import("codex", "~/.codex");
+    this.import("hermes", "~/.hermes");
+    this.reviewed({
+      "layouts/default.toml":
+        this.read("library/layouts/default.toml") +
+        ["codex", "hermes"]
+          .map(
+            (a) =>
+              `\n[[targets]]\nid = "${a}"\nagent = "${a}"\nhome = "~/.${a}"\n`,
+          )
+          .join(""),
+    });
+  }
+  /**
+   * The seven landings of the daily layout, all applied: two Claude Code homes, Codex with a
+   * work and a personal profile, and two Hermes homes.
+   */
+  sevenLandings() {
+    this.codex();
     this.put(".claude-personal/CLAUDE.md", "# Home\n");
-    this.put(".codex/AGENTS.md", "# Desk\n");
     for (const profile of ["work", "personal"])
       this.put(`.codex/${profile}.config.toml`, 'model = "x"\n');
     this.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
@@ -282,11 +334,154 @@ export class Lab {
       }
       return response;
     });
-    window.location.hash = new URL(server.launchUrl).hash;
+    this.launch();
   }
-  async close() {
+  /** Puts the one-time address the bridge printed into the address bar. */
+  launch() {
+    window.location.hash = new URL(this.server!.launchUrl).hash;
+  }
+  /**
+   * What the App's two commands do, for a mocked `invoke`. The terminal of the CLI stands in
+   * for the native dialog: the request, its binding and the decision are the service's own.
+   */
+  invoke = async (
+    command: string,
+    args: { method: string; params: Params; binding?: string },
+  ): Promise<Answer> => {
+    const { method, params, binding } = args;
+    this.sent.push({ method, params });
+    let answer = await this.ask(method, params);
+    if (answer.error?.code === "needs_local_confirmation") {
+      answer = await this.requested(method, params);
+      const asked = answer.error;
+      if (
+        command === "api_confirm" &&
+        asked?.code === "needs_local_confirmation"
+      )
+        answer =
+          asked.details!.binding === binding
+            ? await this.ask(method, params, "y")
+            : { ok: false, error: { code: "confirmation_stale", message: "" } };
+    }
+    if (method === this.lose) {
+      this.lose = null;
+      throw new Error("no answer");
+    }
+    return answer;
+  };
+  private said = () =>
+    readFileSync(path.join(this.dir, "said.txt"), "utf8").replaceAll("\r", "");
+  /** Declines once to learn what would be confirmed, as the App does before its dialog. */
+  private async requested(method: string, params: Params): Promise<Answer> {
+    if (!mayConfirm())
+      throw new Error(`${method} needs a CLI with the owner test double`);
+    const { owner } = this;
+    this.owner = "cancel";
+    const answer = await this.ask(method, params, "n");
+    this.owner = owner;
+    if (answer.error?.code !== "confirmation_declined") return answer;
+    // The CLI prints the details, then what is done and what it affects, then the code.
+    const said = this.said();
+    const [details, body] = said
+      .slice(said.indexOf("\n详情\n") + 4)
+      .split("\n\n")
+      .map((part) => part.split("\n").map((line) => line.slice(2)));
+    const [, binding] = /绑定摘要 (\S+)/.exec(said)!;
+    const [, code] = /\n确认码 (\S+)/.exec(said)!;
+    const effects = [...new Set(said.split("\n"))].flatMap((line) => {
+      const [, label, detail] = /^  · (.+?)：(.*)$/.exec(line) ?? [];
+      const kind = Object.keys(EFFECTS).find((k) => EFFECTS[k] === label);
+      return kind ? [{ kind, detail }] : [];
+    });
+    const asks = body.indexOf("影响：");
+    const request = {
+      ...{ method, binding, code, effects },
+      assurance: said.includes("Touch ID") ? "owner" : "presence",
+      summary: (asks < 0 ? body : body.slice(0, asks)).filter(Boolean),
+      details: details.filter((line) => !line.startsWith("绑定摘要 ")),
+    };
+    return {
+      ok: false,
+      error: {
+        code: "needs_local_confirmation",
+        message: "",
+        details: request,
+      },
+    };
+  }
+  private asked = 0;
+  /** One operation; on a terminal when there is something to type. */
+  private ask(method: string, params: Params, typed?: string) {
+    const input = path.join(this.dir, `input-${this.asked++}.json`);
+    writeFileSync(input, JSON.stringify(params));
+    const line = [binary, "call", method, "--input", input];
+    const said = path.join(this.dir, "said.txt");
+    const [file, ...args] = typed
+      ? ["python3", "-c", TERMINAL, typed, said, ...line]
+      : line;
+    return new Promise<Answer>((resolve, reject) => {
+      const child = execFile(
+        file,
+        args,
+        { env: this.env(), cwd: this.home, maxBuffer: 1 << 26 },
+        (failure, out) => {
+          try {
+            resolve(JSON.parse(out));
+          } catch {
+            reject(failure ?? new Error(`no answer to ${method}`));
+          }
+        },
+      );
+      child.stdin?.end();
+    });
+  }
+
+  /** One operation a person confirms, to prepare a state. */
+  async confirmed(method: string, params: Params) {
+    if (!mayConfirm())
+      throw new Error(`${method} needs a CLI with the owner test double`);
+    const answer = await this.ask(method, params, "y");
+    if (!answer.ok)
+      throw new Error(`${method}: ${JSON.stringify(answer.error)}`);
+    return answer.data;
+  }
+
+  /**
+   * Another program changes `file` while a takeover or its revert is writing: waits for the
+   * journal of the transaction, so the change lands after the last check and before the write.
+   */
+  midway(file: string, text: string) {
+    const state = ".config/continuo/state/takeover/state.json";
+    const timer = setInterval(() => {
+      try {
+        if (!JSON.parse(this.read(state)).data.pending) return;
+      } catch {
+        return;
+      }
+      clearInterval(timer);
+      this.put(file, text);
+    }, 1);
+  }
+
+  /** Keeps this HOME under a name; it records absolute paths, so it only works in its place. */
+  keep(name: string) {
+    renameSync(this.home, path.join(this.dir, name));
+  }
+  /** Puts a copy of a kept HOME in place. */
+  use(name: string) {
+    rmSync(this.home, { recursive: true, force: true });
+    execFileSync("cp", ["-Rp", path.join(this.dir, name), this.home]);
+    this.sent = [];
+    this.lose = null;
+  }
+  /** Stops the bridge and leaves the files. */
+  async stop() {
     vi.unstubAllGlobals();
     await this.server?.close();
+    this.server = undefined;
+  }
+  async close() {
+    await this.stop();
     rmSync(this.dir, { recursive: true, force: true });
   }
 }

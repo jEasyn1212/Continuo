@@ -1,0 +1,470 @@
+//! Skills this machine had before the takeover (docs/m1-interfaces.md §12.18): each shape an
+//! imported skill may have is replaced where it is, the same package elsewhere goes, anything
+//! that differs from the library stops the preview by name, and an interruption or a revert
+//! brings back every byte, link and permission.
+use super::{
+    c5_revert::{Lab, Machine},
+    *,
+};
+use continuo_core::v2::takeover::TakeoverPreview;
+use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
+};
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A plain skill directory with permissions of its own.
+fn plain(dir: &Path, files: &[(&str, &str)]) {
+    let _ = fs::remove_file(dir);
+    for (path, text) in files {
+        let file = dir.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, text).unwrap();
+        chmod(&file, 0o640);
+    }
+    chmod(dir, 0o711);
+}
+
+fn relink(target: &Path, link: &Path) {
+    let _ = fs::remove_file(link);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(target, link).unwrap();
+}
+
+const FOLIO: [(&str, &str); 1] = [("SKILL.md", OWN_SKILL_MD)];
+const SWATCHES: [(&str, &str); 2] = [
+    ("SKILL.md", VENDOR_SKILL_MD),
+    ("references/pairs.md", VENDOR_REF_MD),
+];
+const OTHER: &str = "---\nname: binding\ndescription: Sew a book\n---\nThread the needle.\n";
+
+/// Where each shape stands.
+struct Places {
+    /// Installed as links.
+    links: Vec<PathBuf>,
+    /// Installed as copies.
+    copies: Vec<PathBuf>,
+    /// Import sources elsewhere.
+    gone: Vec<PathBuf>,
+    /// Nothing of the library.
+    kept: Vec<PathBuf>,
+}
+
+impl Lab {
+    /// Every shape at once, on all three agents.
+    fn with_skills() -> (Self, Places) {
+        let lab = Self::new();
+        let env = &lab.env;
+        let (work, personal) = (&env.claude_work, &env.claude_personal);
+        let (shared, codex) = (&env.shared_skills, &env.codex_home);
+        let hermes = &env.hermes_home;
+        let mambo = hermes.join("profiles/mambo");
+        // Plain directories, one of them with a subdirectory.
+        plain(&work.join("skills/folio"), &FOLIO);
+        plain(&mambo.join("skills/swatches"), &SWATCHES);
+        chmod(&mambo.join("skills/swatches/references"), 0o750);
+        // An empty directory is no difference, and comes back too.
+        for dir in [work.join("skills/folio"), mambo.join("skills/swatches")] {
+            fs::create_dir(dir.join("drafts")).unwrap();
+            chmod(&dir.join("drafts"), 0o755);
+        }
+        // Only `SKILL.md` is a link.
+        plain(&work.join("skills/swatches"), &SWATCHES[1..]);
+        relink(
+            &env.legacy_my_skills.join(".skills/swatches/SKILL.md"),
+            &work.join("skills/swatches/SKILL.md"),
+        );
+        // One copy, loaded by all three.
+        plain(&shared.join("folio"), &FOLIO);
+        relink(&shared.join("folio"), &personal.join("skills/folio"));
+        relink(&shared.join("folio"), &hermes.join("skills/folio"));
+        // The whole directory of an on-demand note is a link.
+        let notes = env.home.join("fake-my-core/palette");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("SKILL.md"), ON_DEMAND_COMMON_MD).unwrap();
+        relink(&notes, &personal.join("skills/palette"));
+        // The same packages where nothing is installed: a category, a second root, a link.
+        plain(&hermes.join("skills/paper/swatches"), &SWATCHES);
+        plain(&codex.join("skills/colours"), &SWATCHES);
+        relink(
+            &env.legacy_my_skills.join(".skills/folio"),
+            &mambo.join("skills/paper/folio"),
+        );
+        relink(
+            &env.legacy_my_core.join("refs/palette.md"),
+            &hermes.join("skills/paper/colour/SKILL.md"),
+        );
+        // Somebody else's.
+        plain(&hermes.join("skills/paper/binding"), &[("SKILL.md", OTHER)]);
+        fs::write(hermes.join("skills/paper/DESCRIPTION.md"), "Paper\n").unwrap();
+        fs::write(mambo.join("skills/paper/DESCRIPTION.md"), "Paper\n").unwrap();
+        let places = Places {
+            links: vec![
+                work.join("skills/folio"),
+                work.join("skills/swatches"),
+                personal.join("skills/folio"),
+                personal.join("skills/swatches"),
+                shared.join("folio"),
+                shared.join("swatches"),
+            ],
+            copies: vec![
+                hermes.join("skills/folio"),
+                hermes.join("skills/swatches"),
+                mambo.join("skills/folio"),
+                mambo.join("skills/swatches"),
+            ],
+            gone: vec![
+                hermes.join("skills/paper/swatches"),
+                codex.join("skills/colours"),
+                mambo.join("skills/paper/folio"),
+                hermes.join("skills/paper/colour"),
+            ],
+            kept: vec![
+                hermes.join("skills/paper/binding/SKILL.md"),
+                hermes.join("skills/paper/DESCRIPTION.md"),
+                mambo.join("skills/paper/DESCRIPTION.md"),
+                env.orca_skill_file.clone(),
+                notes.join("SKILL.md"),
+                env.legacy_my_skills.join(".skills/folio/SKILL.md"),
+                env.legacy_my_skills.join(".skills/swatches/SKILL.md"),
+                env.legacy_my_core.join("refs/palette.md"),
+            ],
+        };
+        (lab, places)
+    }
+
+    fn look(&self) -> TakeoverPreview {
+        self.with(|_| false, |t, _| t.preview().unwrap())
+    }
+
+    fn ready(&self) -> TakeoverPreview {
+        let preview = self.look();
+        assert!(preview.ready, "{:#?}", preview.blockers);
+        preview
+    }
+
+    fn execute(&self, preview: &TakeoverPreview) -> Result<String> {
+        self.with(
+            |_| false,
+            |t, lock| {
+                let binding = preview.binding.as_ref().unwrap();
+                let proof = t.authorize_takeover(&app_confirm(binding), preview)?;
+                Ok(t.execute(lock, &preview.plan, &proof)?.batch_id)
+            },
+        )
+    }
+}
+
+#[test]
+fn every_shape_an_imported_skill_has_is_taken_over_and_given_back() {
+    let (lab, places) = Lab::with_skills();
+    let before = lab.machine();
+    let kept: Vec<Vec<u8>> = places.kept.iter().map(|p| fs::read(p).unwrap()).collect();
+    let preview = lab.ready();
+    assert_eq!(lab.machine(), before, "a preview writes nothing");
+    // Every directory that goes is on the page.
+    for path in places
+        .links
+        .iter()
+        .chain(&places.copies)
+        .chain(&places.gone)
+    {
+        assert!(
+            preview.resources.iter().any(|r| r.path == *path),
+            "{path:?} is not on the page"
+        );
+    }
+    for kind in [
+        continuo_core::v2::contract::EffectKind::Deletion,
+        continuo_core::v2::contract::EffectKind::ExternalReference,
+    ] {
+        assert!(preview.effects.0.iter().any(|e| e.kind == kind
+            && e.path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("skills/folio"))));
+    }
+
+    let batch = lab.take_over();
+    let library = &lab.env.worktree;
+    for path in &places.links {
+        let to = fs::read_link(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        assert!(to.starts_with(library), "{path:?} -> {to:?}");
+        assert!(path.join("SKILL.md").is_file());
+    }
+    for path in &places.copies {
+        assert!(fs::symlink_metadata(path).unwrap().is_dir(), "{path:?}");
+        assert!(fs::symlink_metadata(path.join("SKILL.md"))
+            .unwrap()
+            .is_file());
+    }
+    for path in &places.gone {
+        assert!(fs::symlink_metadata(path).is_err(), "{path:?} stayed");
+    }
+    let note = lab.env.claude_personal.join("skills/palette");
+    assert!(fs::symlink_metadata(&note).unwrap().is_dir());
+    assert!(fs::read_to_string(note.join("SKILL.md"))
+        .unwrap()
+        .contains(ON_DEMAND_COMMON_BODY));
+    for (path, bytes) in places.kept.iter().zip(&kept) {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{path:?}");
+    }
+    // Looking for write-back and at the status never goes through a link into the library.
+    let seen = lab.with(|_| false, |t, _| t.writeback().unwrap());
+    assert!(seen.alerts.is_empty(), "{:?}", seen.alerts);
+
+    lab.revert(&batch, &[], |_| false).unwrap();
+    let after = lab.machine();
+    for (path, node) in &before.0 {
+        assert_eq!(after.0.get(path), Some(node), "{path:?}");
+    }
+    assert_eq!(after, before);
+    lab.closed(&batch);
+    // The backup stays, and the machine can be taken over again.
+    assert!(lab.state().batch(&batch).unwrap().backup_path.is_file());
+    lab.ready();
+}
+
+thread_local! {
+    /// The kind of node step to stop at, and how many of them pass first.
+    static STOP: Cell<(&'static str, Option<usize>)> = const { Cell::new(("", None)) };
+    static DIES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The process dies, or the write fails, at one step.
+fn stop(phase: &str, step: &str) -> bool {
+    let (wanted, Some(left)) = STOP.get() else {
+        return false;
+    };
+    if phase != "node" || step != wanted {
+        return false;
+    }
+    STOP.set((wanted, left.checked_sub(1)));
+    assert!(left > 0 || !DIES.get(), "the process dies here");
+    left == 0
+}
+
+/// A machine with every shape, about to be taken over by a writer that can be stopped.
+struct Stopped {
+    lab: Lab,
+    places: Places,
+    before: Machine,
+    preview: TakeoverPreview,
+}
+
+impl Stopped {
+    fn new() -> Self {
+        let (mut lab, places) = Lab::with_skills();
+        lab.writer = Writer::new(&lab.env.paths).with_fault(stop);
+        Self {
+            places,
+            before: lab.machine(),
+            preview: lab.ready(),
+            lab,
+        }
+    }
+
+    /// Stop at the `n`th `kind`: a failed takeover is undone at once, a killed one by recovery.
+    /// What was undone is exactly what was there, so the plan read first stays good. Returns
+    /// what was missing at that moment, `None` when the takeover never came that far.
+    fn at(&self, kind: &'static str, n: usize, dies: bool) -> Option<Vec<PathBuf>> {
+        let at = format!("{kind} #{n}, dies: {dies}");
+        STOP.set((kind, Some(n)));
+        DIES.set(dies);
+        let run = catch_unwind(AssertUnwindSafe(|| self.lab.execute(&self.preview)));
+        if STOP.replace(("", None)).1.is_some() {
+            run.unwrap().unwrap();
+            return None;
+        }
+        assert_eq!(run.is_err(), dies, "{at}");
+        let mut missing = Vec::new();
+        if let Ok(result) = run {
+            let details = result.unwrap_err().details.unwrap();
+            assert_eq!(details["rolled_back"], true, "{at}");
+        } else {
+            let now = self.lab.machine();
+            let gone =
+                |p: &&PathBuf| !now.0.contains_key(*p) && now.0.contains_key(p.parent().unwrap());
+            missing.extend(self.before.0.keys().filter(gone).cloned());
+            let done = self.lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
+            assert!(
+                matches!(done, Some(RecoveryOutcome::RolledBack { .. })),
+                "{at}: {done:?}"
+            );
+        }
+        assert_eq!(self.lab.machine(), self.before, "{at}");
+        Some(missing)
+    }
+}
+
+/// The writer's own tests stop at every single step; here it is each kind of step.
+#[test]
+fn a_takeover_killed_at_any_kind_of_step_is_recovered() {
+    let m = Stopped::new();
+    for kind in [
+        "temp", "link", "tempdir", "chmod", "rename", "remove", "readback",
+    ] {
+        assert!(m.at(kind, 0, true).is_some(), "no `{kind}`");
+    }
+    m.lab.execute(&m.preview).unwrap();
+}
+
+/// The old directory or link is gone and the new one is not there yet, for each of the agents.
+#[test]
+fn a_takeover_killed_while_a_skill_changes_places_is_recovered() {
+    let m = Stopped::new();
+    let (mut swaps, mut missing) = (0, Vec::new());
+    while let Some(gone) = m.at("swap", swaps, true) {
+        swaps += 1;
+        // Only of what has a skill installed again in the end.
+        missing.extend(gone.into_iter().filter(|p| !m.places.gone.contains(p)));
+    }
+    let env = &m.lab.env;
+    for root in [&env.claude_work, &env.shared_skills, &env.hermes_home] {
+        assert!(missing.iter().any(|p| p.starts_with(root)), "{missing:?}");
+    }
+}
+
+#[test]
+fn a_takeover_that_fails_while_a_skill_changes_places_is_undone_at_once() {
+    let m = Stopped::new();
+    let mut swaps = 0;
+    while m.at("swap", swaps, false).is_some() {
+        swaps += 1;
+    }
+    assert!(swaps > 0);
+}
+
+/// One difference at a time: the preview names the file, nothing can be confirmed, and nothing
+/// is written.
+#[test]
+fn whatever_differs_from_the_library_is_named_and_stops_the_takeover() {
+    let (lab, _) = Lab::with_skills();
+    let env = &lab.env;
+    let link = env.claude_work.join("skills/swatches");
+    let copy = env.hermes_home.join("profiles/mambo/skills/swatches");
+    let other = env.hermes_home.join("skills/paper/swatches");
+    lab.ready();
+    type Change = Box<dyn Fn(&Path)>;
+    let cases: Vec<(&str, &str, Change)> = vec![
+        (
+            "an extra file",
+            "mine.md",
+            Box::new(|p| fs::write(p, "mine").unwrap()),
+        ),
+        (
+            "an extra file in a subdirectory",
+            "references/mine.md",
+            Box::new(|p| fs::write(p, "mine").unwrap()),
+        ),
+        (
+            "changed bytes",
+            "references/pairs.md",
+            Box::new(|p| fs::write(p, "mine").unwrap()),
+        ),
+        (
+            "an execute bit",
+            "references/pairs.md",
+            Box::new(|p| chmod(p, 0o750)),
+        ),
+        (
+            "a missing file",
+            "references/pairs.md",
+            Box::new(|p| fs::remove_file(p).unwrap()),
+        ),
+        (
+            "a link to other text",
+            "references/pairs.md",
+            Box::new(|p| {
+                let to = p.with_file_name("elsewhere");
+                relink(&to, p);
+            }),
+        ),
+        (
+            "a second name",
+            "references/pairs.md",
+            Box::new(|p| {
+                let kept = p.ancestors().nth(3).unwrap().join("same.md");
+                let _ = fs::remove_file(&kept);
+                fs::hard_link(p, kept).unwrap();
+            }),
+        ),
+        (
+            "a special file",
+            "pipe",
+            Box::new(|p| {
+                let made = std::process::Command::new("mkfifo").arg(p).status();
+                assert!(made.unwrap().success());
+            }),
+        ),
+        (
+            "a closed directory",
+            "references",
+            Box::new(|p| chmod(p, 0o550)),
+        ),
+    ];
+    for (what, file, change) in &cases {
+        for dir in [&link, &copy, &other] {
+            let saved = dir.with_file_name("saved");
+            let status = std::process::Command::new("cp")
+                .args(["-Rp", dir.to_str().unwrap(), saved.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            fs::rename(&saved, env.home.join("saved")).unwrap();
+            let path = dir.join(file);
+            change(&path);
+            let before = lab.machine();
+            let preview = lab.look();
+            assert!(!preview.ready, "{what} in {dir:?}");
+            assert!(preview.plan.is_empty() && preview.binding.is_none());
+            assert_eq!(
+                preview
+                    .blockers
+                    .iter()
+                    .map(|b| b.path.clone().unwrap())
+                    .collect::<Vec<_>>(),
+                [path.clone()],
+                "{what} in {dir:?}: {:#?}",
+                preview.blockers
+            );
+            assert!(preview.blockers[0].detail.contains("swatches"));
+            assert_eq!(lab.machine(), before);
+            if path.is_dir() {
+                chmod(&path, 0o750);
+            }
+            fs::remove_dir_all(dir).unwrap();
+            fs::rename(env.home.join("saved"), dir).unwrap();
+        }
+    }
+    lab.ready();
+}
+
+/// After the takeover somebody puts a directory of their own where a link was: it is one
+/// decision, and nothing of the earlier directory is mixed into it.
+#[test]
+fn a_directory_put_in_place_of_a_link_is_kept_whole() {
+    let (lab, _) = Lab::with_skills();
+    let before = lab.machine();
+    let batch = lab.take_over();
+    let place = lab.env.claude_work.join("skills/swatches");
+    fs::remove_file(&place).unwrap();
+    plain(&place, &[("SKILL.md", OTHER)]);
+    chmod(&place, 0o700);
+    let preview = lab.preview(&batch, &[]).unwrap();
+    assert!(!preview.ready);
+    assert_eq!(preview.external_conflicts, [place.clone()]);
+    let report = lab
+        .revert(&batch, std::slice::from_ref(&place), |_| false)
+        .unwrap();
+    assert!(report.kept_paths.contains(&place));
+    let (mut now, mut then) = (lab.machine(), before);
+    assert_eq!(fs::read_to_string(place.join("SKILL.md")).unwrap(), OTHER);
+    assert!(!place.join("references").exists());
+    now.0.retain(|p, _| !p.starts_with(&place));
+    then.0.retain(|p, _| !p.starts_with(&place));
+    assert_eq!(now, then);
+    lab.closed(&batch);
+}

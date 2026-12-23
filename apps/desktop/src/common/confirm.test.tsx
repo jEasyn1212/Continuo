@@ -14,6 +14,7 @@ import {
   useLocalAction,
   type LocalOutcome,
 } from "./confirm";
+import type { Method } from "../operations";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -31,7 +32,8 @@ const needs = (more: object = {}) =>
     binding: BINDING,
     code: "3676-9D7F",
     assurance: "presence",
-    summary: ["follow layout travel instead of default"],
+    summary: ["这台电脑改用布局「travel」，原来用「default」"],
+    details: ["预览的摘要 c0"],
     effects: [
       { kind: "layout_change", detail: "travel" },
       { kind: "brand_new_kind", detail: "something", path: "notes/a.md" },
@@ -40,14 +42,11 @@ const needs = (more: object = {}) =>
   });
 
 let outcome: Promise<LocalOutcome<unknown>>;
+let method: Method;
 let params: Record<string, unknown>;
 function Page() {
   const run = useLocalAction();
-  return (
-    <button onClick={() => (outcome = run("layout.select", params))}>
-      切换
-    </button>
-  );
+  return <button onClick={() => (outcome = run(method, params))}>切换</button>;
 }
 const click = (name: string) =>
   act(async () => fireEvent.click(screen.getByRole("button", { name })));
@@ -55,6 +54,7 @@ const commands = () => invoke.mock.calls.map(([command]) => command);
 
 beforeEach(() => {
   invoke.mockReset();
+  method = "layout.select";
   params = { layout: "travel", plan: "c0" };
   render(
     <LocalConfirmation>
@@ -71,12 +71,17 @@ test("The person sees what core computed first, then the App confirms that very 
     .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
   await click("切换");
   const text = screen.getByRole("dialog").textContent!;
-  expect(text).toContain("follow layout travel instead of default");
+  expect(text).toContain("这台电脑改用布局「travel」，原来用「default」");
   expect(text).toContain("布局");
   expect(text).toContain("未知影响");
   expect(text).toContain("notes/a.md");
   expect(text).toContain("3676-9D7F");
   expect(text).toContain("Touch ID");
+  // What only serves to compare is folded away, whole.
+  const folded = screen.getByRole("group");
+  expect(folded.hasAttribute("open")).toBe(false);
+  expect(folded.textContent).toContain("预览的摘要 c0");
+  expect(folded.textContent).toContain(BINDING);
   expect(document.activeElement?.textContent).toBe("取消");
   expect(commands()).toEqual(["api_call"]);
 
@@ -93,6 +98,66 @@ test("The person sees what core computed first, then the App confirms that very 
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+test("A long request starts with core's overview and keeps every line in the details", async () => {
+  const effects = Array.from({ length: 300 }, (_, n) => ({
+    kind: "mcp_connection",
+    entry: `m${n}`,
+    detail: `新增 MCP 连接「m${n}」`,
+  }));
+  invoke.mockResolvedValueOnce(
+    needs({
+      summary: effects.map((effect) => `导入 ${effect.entry}`),
+      effects,
+      overview: {
+        summary: ["导入 m0"],
+        summary_more: "还有 299 行，全部见「详情」",
+        totals: "共 300 项：MCP 连接 300",
+        effects: [{ kind: "mcp_connection", text: "新增 MCP 连接「m0」" }],
+        effects_more: "还有 299 项（其中高风险 299 项），全部见「详情」",
+      },
+    }),
+  );
+  await click("切换");
+  const folded = screen.getByRole("group");
+  expect(folded.textContent).toContain("导入 m299");
+  expect(folded.textContent).toContain("新增 MCP 连接「m299」");
+  const whole = folded.textContent!;
+  const first = screen.getByRole("dialog").textContent!.replace(whole, "");
+  for (const line of [
+    "导入 m0",
+    "还有 299 行，全部见「详情」",
+    "共 300 项：MCP 连接 300",
+    "新增 MCP 连接「m0」",
+    "其中高风险 299 项",
+    "3676-9D7F",
+  ])
+    expect(first).toContain(line);
+  expect(first).not.toContain("m1」");
+  await click("取消");
+});
+
+test("What has to be typed is typed in the App's own window, and the page says so", async () => {
+  let answer!: (value: unknown) => void;
+  method = "secret.set";
+  invoke
+    .mockResolvedValueOnce(needs())
+    .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  await click("切换");
+  const review = screen.getByRole("dialog");
+  expect(review.textContent).toContain("在那里输入密钥的值");
+  expect(review.querySelector("input, textarea")).toBeNull();
+  await click("去确认");
+  const waiting = screen.getByRole("dialog");
+  expect(waiting.textContent).toContain("小窗口里输入密钥的值");
+  // The plan changed meanwhile: what was typed is gone, and that is said.
+  await act(async () => answer(no("plan_changed", { typed: "discarded" })));
+  expect(screen.getByRole("alertdialog").textContent).toContain(
+    "刚才输入的没有保存",
+  );
+  await click("关闭");
+  expect(await outcome).toEqual({ status: "stale" });
+});
+
 test("Closing the review confirms nothing", async () => {
   invoke.mockResolvedValueOnce(needs());
   await click("切换");
@@ -106,6 +171,7 @@ test.each([
   [{ assurance: "owner", reason: "failed" }, "macOS 没有验证通过"],
   [{ assurance: "owner", reason: "cancelled" }, "macOS 验证被取消或超时"],
   [{ assurance: "owner", reason: "unavailable" }, "现在不能做系统验证"],
+  [{ reason: "input_cancelled" }, "没有输入完"],
 ])(
   "A refusal %j is told apart and leaves things alone",
   async (details, text) => {
@@ -165,11 +231,10 @@ test.each(["version", "expected"])(
 );
 
 test("Two confirmations in a row are both shown", async () => {
-  // An answer without a code still gets one, from its binding.
   invoke
     .mockResolvedValueOnce(needs())
     .mockResolvedValueOnce(
-      needs({ binding: "abcd1234" + "0".repeat(56), code: undefined }),
+      needs({ binding: "abcd1234" + "0".repeat(56), code: "ABCD-1234" }),
     )
     .mockResolvedValueOnce(ok(null));
   await click("切换");

@@ -819,3 +819,168 @@ fn malformed_metadata_and_missing_variant_are_never_installed() {
     );
     assert!(resolve(root, None).is_err());
 }
+
+#[test]
+fn only_is_checked_against_the_references_of_its_own_set() {
+    let dir = sample();
+    let root = dir.path();
+    let good = "always=['labels']\nskills=['folio']\nmcp=['archive']\n\
+        [only.notes]\nlabels=['hermes','codex']\n[only.skills]\nfolio=['codex']\n[only.mcp]\narchive=['someone-new']";
+    put(root, "sets/work.toml", good);
+    let lib = Library::open(root).unwrap();
+    // An agent without an adapter on this device is not a mistake.
+    lib.validate().unwrap();
+    let text = lib.set("work").unwrap().unwrap().canonical_toml().unwrap();
+    let again: Set = toml::from_str(&text).unwrap();
+    assert_eq!(again.only.notes["labels"], ["codex", "hermes"]);
+    assert_eq!(again.canonical_toml().unwrap(), text);
+    assert!(!toml::from_str::<Set>("always=['labels']")
+        .unwrap()
+        .canonical_toml()
+        .unwrap()
+        .contains("only"));
+    for bad in [
+        "[only.notes]\nlabels=['codex']",
+        "always=['labels']\n[only.skills]\nlabels=['codex']",
+        "always=['labels']\n[only.notes]\nlabels=[]",
+        "always=['labels']\n[only.notes]\nlabels=['codex','codex']",
+        "always=['labels']\n[only.notes]\nlabels=['Not An Id']",
+        "always=['labels']\n[only.sets]\nlabels=['codex']",
+    ] {
+        put(root, "sets/work.toml", bad);
+        assert!(
+            Library::open(root).and_then(|l| l.validate()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_merge_never_widens_who_gets_an_entry() {
+    let path = "sets/work.toml";
+    let all = "always=['a']\nskills=['s']\nmcp=['m']\n";
+    let limits = |agent: &str| {
+        format!("{all}[only.notes]\na=['{agent}']\n[only.skills]\ns=['{agent}']\n[only.mcp]\nm=['{agent}']\n")
+    };
+    let merge = |base: &str, left: &str, right: &str| {
+        let merged = merge_list(path, base, left, right);
+        assert_eq!(
+            merged.as_ref().ok(),
+            merge_list(path, base, right, left).as_ref().ok()
+        );
+        merged.map(|text| toml::from_str::<Set>(&text).unwrap())
+    };
+    // An unrelated change on the other side keeps every limit.
+    let other = format!(
+        "title='Desk'\n{}",
+        limits("codex").replace("['a']\n", "['a','b']\n")
+    );
+    let set = merge(&limits("codex"), &limits("codex"), &other).unwrap();
+    assert_eq!(set.always, ["a", "b"]);
+    for only in [
+        &set.only.notes["a"],
+        &set.only.skills["s"],
+        &set.only.mcp["m"],
+    ] {
+        assert_eq!(only, &["codex"]);
+    }
+    // One side sets, changes or lifts a limit: that decision stands.
+    assert_eq!(
+        merge(all, all, &limits("codex")).unwrap().only.mcp["m"],
+        ["codex"]
+    );
+    assert!(merge(&limits("codex"), all, &limits("codex"))
+        .unwrap()
+        .only
+        .is_empty());
+    // Both sides touched the same entry: a person decides, whatever the kind.
+    assert!(merge(all, &limits("codex"), &limits("hermes")).is_err());
+    assert!(merge(&limits("codex"), all, &limits("hermes")).is_err());
+    for (kind, id) in [("notes", "a"), ("skills", "s"), ("mcp", "m")] {
+        let list = if kind == "notes" { "always" } else { kind };
+        let base = format!("{list}=['{id}']\n[only.{kind}]\n{id}=['codex']\n");
+        let wider = format!("{list}=['{id}']\n[only.{kind}]\n{id}=['codex','hermes']\n");
+        assert!(
+            merge(&base, "", &wider).is_err(),
+            "removed here, widened there"
+        );
+        assert!(merge(&base, "", &base).unwrap().only.is_empty());
+        // Added on both sides, once without a limit.
+        assert!(merge("", &format!("{list}=['{id}']\n"), &base).is_err());
+    }
+    // How a note loads and who gets it are one decision.
+    assert!(merge(
+        all,
+        &limits("codex"),
+        "manual=['a']\nskills=['s']\nmcp=['m']\n"
+    )
+    .is_err());
+}
+
+#[test]
+fn only_installs_for_the_listed_agents_and_any_set_can_let_an_entry_through() {
+    let dir = sample();
+    let root = dir.path();
+    let limited = |agent: &str| {
+        format!(
+            "always=['labels']\nskills=['swatches']\nmcp=['archive']\n[only.notes]\nlabels=['{agent}']\n\
+             [only.skills]\nswatches=['{agent}']\n[only.mcp]\narchive=['{agent}']"
+        )
+    };
+    let count = |c: &compose::Composition| {
+        (
+            c.target.always.len(),
+            c.target.skills.len(),
+            c.target.mcp.len(),
+        )
+    };
+    put(root, "sets/work.toml", "");
+    put(root, "sets/common.toml", limited("codex"));
+    assert_eq!(count(&resolve(root, None).unwrap()), (1, 1, 1));
+    put(root, "sets/common.toml", limited("hermes"));
+    assert_eq!(count(&resolve(root, None).unwrap()), (0, 0, 0));
+    // The persona set names them without a limit.
+    put(
+        root,
+        "sets/work.toml",
+        "always=['labels']\nskills=['swatches']\nmcp=['archive']",
+    );
+    assert_eq!(count(&resolve(root, None).unwrap()), (1, 1, 1));
+    // Kept from this agent, so not pulled in by a skill that needs it either.
+    put(root, "sets/work.toml", "skills=['folio']");
+    assert_eq!(resolve(root, None).unwrap_err().code, "blocked");
+    // The limit applies first and the skill's own exclusion after it.
+    put(root, "sets/work.toml", "");
+    put(root, "sets/common.toml", limited("codex"));
+    put(root, "skills.d/swatches.toml", "exclude=['codex']");
+    assert_eq!(count(&resolve(root, None).unwrap()), (1, 0, 1));
+}
+
+#[test]
+fn a_limit_follows_a_rename_and_leaves_with_its_entry() {
+    let dir = sample();
+    let root = dir.path();
+    let text =
+        "always=['labels']\nskills=['folio']\nmcp=['archive']\n[only.notes]\nlabels=['codex']\n\
+        [only.skills]\nfolio=['codex']\n[only.mcp]\narchive=['codex']";
+    put(root, "sets/work.toml", text);
+    rename(root, EntryKind::Note, "labels", "tags");
+    rename(root, EntryKind::Skill, "folio", "book");
+    rename(root, EntryKind::Mcp, "archive", "vault");
+    let lib = Library::open(root).unwrap();
+    let only = lib.set("work").unwrap().unwrap().only;
+    assert_eq!(only.notes.keys().collect::<Vec<_>>(), ["tags"]);
+    assert_eq!(only.skills.keys().collect::<Vec<_>>(), ["book"]);
+    assert_eq!(only.mcp.keys().collect::<Vec<_>>(), ["vault"]);
+
+    let entries = inventory(root);
+    let view = lib.reviewed(&entries).unwrap();
+    let version = view.previous(EntryKind::Note, "tags").unwrap();
+    let plan = view
+        .delete("base", EntryKind::Note, "tags", &version)
+        .unwrap();
+    apply(root, &plan);
+    let set = Library::open(root).unwrap().set("work").unwrap().unwrap();
+    assert!(set.always.is_empty() && set.only.notes.is_empty());
+    assert_eq!(set.only.skills.len(), 1);
+}

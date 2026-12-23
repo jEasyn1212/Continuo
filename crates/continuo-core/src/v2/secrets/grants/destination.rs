@@ -219,6 +219,15 @@ impl Slot {
         }
     }
 
+    /// Where the value goes, for a person.
+    pub fn words(&self) -> String {
+        match &self.field {
+            Field::Header(name, _) => format!("请求头 {name}"),
+            Field::Environment(name) => format!("环境变量 {name}"),
+            Field::Query(name, _) => format!("地址里的参数 {name}"),
+        }
+    }
+
     /// Only explicitly provisioned names from the local host. Never read
     /// the process environment or derive a variable from the repository.
     pub fn prefer_reference(

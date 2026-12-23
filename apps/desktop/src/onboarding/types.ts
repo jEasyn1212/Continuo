@@ -1,13 +1,8 @@
 // Answers of the service, as far as the wizards read them (docs/m1-interfaces.md §12).
+import type { Effect, FileSummary } from "../common";
 
 export type Destination = "encrypted" | "local_only" | "discard";
 export type Kind = "note" | "skill" | "mcp";
-export interface Effect {
-  kind: string;
-  detail: string;
-  path?: string;
-  entry?: string;
-}
 export interface Item {
   key: string;
   id: string;
@@ -17,12 +12,29 @@ export interface Item {
     set?: string;
     reason?: string;
   };
+  /** The service's advice, with what it rests on; not for what stays on this machine. */
+  suggestion?: {
+    set: string;
+    /** Agents to limit it to; empty means every agent. */
+    only: string[];
+    basis: "shared" | "persona" | "one_agent";
+  } | null;
   sources: {
     agent: string;
     profile: string | null;
     source: { path: string; locator?: string | null };
     origin: string;
     takeover: string | null;
+  }[];
+  /** A skill link that leads elsewhere: its text only, nothing there was read. */
+  external?: { path: string; manifest: string | null } | null;
+  /** Of a third-party skill: what the lock will record, by variant. */
+  pins?: {
+    variant: string;
+    repo: string;
+    commit: string;
+    subdir: string;
+    license: string;
   }[];
   effects: Effect[];
   secrets: { key: string; field: string; options: Destination[] }[];
@@ -34,8 +46,49 @@ export interface Item {
 export interface Choice {
   id: string;
   set: string;
+  only?: string[];
   encrypt?: boolean;
   secrets?: Record<string, Destination>;
+}
+/** Folders the person named for one third-party skill, and what they filled in. */
+export interface VendorGrant {
+  sources: { agent: string; path: string }[];
+  manifest?: string;
+  repo?: string;
+  license?: string;
+}
+/** What the service found for one grant. */
+export interface VendorView {
+  id: string;
+  repo: string | null;
+  missing: ("checkout" | "repo")[];
+  problem: string | null;
+  warnings: string[];
+}
+/** One ticked configuration, in the order it was asked for. */
+export interface SourceView {
+  agent: string;
+  root: string;
+  native_profile: string | null;
+  persona: string | null;
+  from: "chosen" | "layout" | "profile" | "none";
+  /** Every profile of the agent reads it, so it cannot belong to one persona. */
+  shared: boolean;
+}
+export interface Landing {
+  id: string;
+  agent: string;
+  native_profile: string | null;
+  persona: string | null;
+}
+export interface LayoutConflict {
+  kind: "other_set" | "shared_root";
+  target: string | null;
+  agent: string;
+  home: string;
+  native_profile: string | null;
+  bound: string | null;
+  wanted: string | null;
 }
 export interface BatchPreview {
   digest: string;
@@ -44,7 +97,18 @@ export interface BatchPreview {
   effects: Effect[];
   changes: { path: string }[];
   incomplete: string[];
-  layout: { layout: string; targets: string[]; selects: boolean };
+  sources: SourceView[];
+  vendors: VendorView[];
+  /** Where each chosen entry lands on this machine; no targets: nowhere. */
+  reach: { key: string; targets: string[] }[];
+  layout: {
+    layout: string;
+    targets: string[];
+    filled: string[];
+    selects: boolean;
+    conflicts: LayoutConflict[];
+    landings: Landing[];
+  };
 }
 export interface BatchResult {
   commit: string;
@@ -85,52 +149,5 @@ export interface Plan {
   effects: Effect[];
   degradations: unknown[];
   manual_steps: string[];
-  files: {
-    path: string;
-    locator?: string | null;
-    change: "create" | "modify" | "remove" | "unchanged";
-    diff?: string;
-  }[];
-}
-
-export interface Unverified {
-  agent: string;
-  capability: string;
-  reason: string;
-}
-export interface TakeoverPlan {
-  ready: boolean;
-  blockers: { kind: string; target?: string; path?: string; detail: string }[];
-  layout: string;
-  plan: string;
-  effects: Effect[];
-  targets: {
-    id: string;
-    agent: string;
-    home: string;
-    always_notes: string[];
-    on_demand_notes: string[];
-    skills: string[];
-    vendor_skills: string[];
-    mcp: string[];
-  }[];
-  resources: {
-    path: string;
-    targets: string[];
-    before_sha256: string | null;
-    after_sha256: string | null;
-    legacy_blocks_replaced?: unknown;
-    imported_duplicates_removed?: unknown;
-  }[];
-  links: { path: string; new_target: string }[];
-  legacy_entries: { id: string; name: string; stop_instructions: string }[];
-  manual_steps: string[];
-  reload_required: string[];
-  unverified_native_capabilities: Unverified[];
-}
-export interface TakeoverResult {
-  written_paths: string[];
-  manual_steps: string[];
-  reload_required: string[];
-  unverified_native_capabilities: Unverified[];
+  files: FileSummary[];
 }

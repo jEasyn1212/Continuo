@@ -8,3 +8,4 @@ on_demand = [
 mcp = [
   "archive",
 ]
+only = { mcp = { archive = ["codex", "hermes"] } }

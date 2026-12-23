@@ -314,7 +314,11 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 digest_json(&("finish", &head, &record.root, &record.layout))?,
             ),
             effects: Effects::none(),
-            summary: vec![format!("finish the import committed as {head}")],
+            summary: vec![format!(
+                "接着做完上次中断的导入（{agent} 的 {}）",
+                record.root.display()
+            )],
+            details: vec![format!("那次导入的提交 {head}")],
             state: Box::new(ImportPlan {
                 changes: None,
                 head,
@@ -340,11 +344,12 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .err("the active worktree has local changes in files this import writes; nothing was committed")
             .details(json!({"paths": conflicts})));
     }
-    let summary = vec![format!(
-        "commit {} file(s) to the library: {}",
-        paths.len(),
-        paths.join(", ")
+    let mut summary = vec![format!(
+        "从 {agent} 的 {} 导入 {} 个文件到知识库，agent 自己的文件不变",
+        source.instance.home.display(),
+        paths.len()
     )];
+    summary.extend(paths.iter().cloned());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "import.commit",
@@ -355,6 +360,7 @@ pub(super) fn commit_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         ),
         effects: Effects::none(),
         summary,
+        details: Vec::new(),
         state: Box::new(ImportPlan {
             head: changes.parent.clone().unwrap_or_default(),
             record: PendingImport::new(
@@ -413,19 +419,19 @@ fn finish_local(
         ));
     }
     let selection = single::Selection::from_local(&crate::format_v1::parse("local.toml", &text)?)?;
-    approve_root(ctx, tx, &selection, commit, &target.id)?;
+    approve_roots(ctx, tx, &selection, commit, &[target.id])?;
     write_private(ctx.env, &ctx.env.paths().local_toml(), &text)
 }
 
-/// Record `id`'s landing identity in the effective ledger unless the ledger already holds that
-/// target. A landing that does not resolve here (agent not found) is left unapproved; applying
-/// it then needs a local confirmation.
-pub(super) fn approve_root(
+/// Record the landing identity of `ids` in the effective ledger, except those it already holds.
+/// A landing that does not resolve here (agent not found) is left unapproved; applying it then
+/// needs a local confirmation.
+pub(super) fn approve_roots(
     ctx: &Ctx,
     tx: &Tx,
     selection: &single::Selection,
     commit: &str,
-    id: &str,
+    ids: &[String],
 ) -> Result<()> {
     use crate::v2::{
         contract::Changeset,
@@ -433,33 +439,33 @@ pub(super) fn approve_root(
         writer::Writer,
     };
     let state = &active(ctx.env)?.state;
-    let Some((instance, mut shape)) =
-        targets::landings_at(ctx.env, &tx.lock, state, selection, commit)?
-            .into_iter()
-            .find(|(_, t)| t.id == id)
-    else {
-        return Ok(());
-    };
     let paths = ctx.env.paths();
     let writer = Writer::new(paths);
     let loaded = Ledger::load(paths, &writer)?;
-    if loaded.ledger.landings.contains_key(id) {
+    let mut next = loaded.ledger.clone();
+    // One export and one resolution of the layout, however many landings are new.
+    for (instance, mut shape) in targets::landings_at(ctx.env, &tx.lock, state, selection, commit)?
+    {
+        if !ids.contains(&shape.id) || next.landings.contains_key(&shape.id) {
+            continue;
+        }
+        shape.always.clear();
+        shape.on_demand.clear();
+        shape.skills.clear();
+        shape.mcp.clear();
+        next.landings.insert(
+            shape.id.clone(),
+            Landing {
+                instance,
+                target: shape,
+                commits: Default::default(),
+                bound: Default::default(),
+            },
+        );
+    }
+    if next.landings.len() == loaded.ledger.landings.len() {
         return Ok(());
     }
-    shape.always.clear();
-    shape.on_demand.clear();
-    shape.skills.clear();
-    shape.mcp.clear();
-    let mut next = loaded.ledger.clone();
-    next.landings.insert(
-        id.to_owned(),
-        Landing {
-            instance,
-            target: shape,
-            commits: Default::default(),
-            bound: Default::default(),
-        },
-    );
     writer.apply(
         &tx.lock,
         &Changeset {

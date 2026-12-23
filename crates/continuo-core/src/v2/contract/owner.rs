@@ -29,10 +29,9 @@
 //! registered finger) can pass the verification. It proves the device owner, not intent.
 //!
 //! [`Assurance::Owner`]: super::effects::Assurance::Owner
-use super::{confirm::ConfirmationRequest, display, error::Code};
+use super::{confirm::ConfirmationRequest, display, effects::counts, error::Code};
 use crate::{Error, Result};
 use serde_json::json;
-use std::collections::BTreeMap;
 
 #[cfg(all(feature = "test-owner-auth", not(debug_assertions)))]
 compile_error!(
@@ -93,11 +92,11 @@ pub(super) fn verify(request: &ConfirmationRequest) -> Result<()> {
 }
 
 /// What the macOS dialog says Continuo is trying to do: the operation, the short code, the
-/// first summary line and the high-risk effects by kind, e.g. `确认 local.takeover（确认码
+/// first summary line and the high-risk effects by kind, e.g. `确认「接管」（确认码
 /// 3F9A-1C2E）：三家整批接管…；需要机主验证：可执行内容 5、MCP 连接 4、接管`. Built only from
 /// the request `authorize` made, whose lines are already display-safe.
 pub fn reason(request: &ConfirmationRequest) -> String {
-    let mut text = format!("确认 {}（确认码 {}）", request.method, request.code());
+    let mut text = format!("确认「{}」（确认码 {}）", request.title, request.code());
     if let Some(line) = request.summary.first() {
         let line = display::bounded(line.trim(), EXCERPT);
         if !line.is_empty() {
@@ -105,20 +104,11 @@ pub fn reason(request: &ConfirmationRequest) -> String {
             text.push_str(&line);
         }
     }
-    let mut kinds = BTreeMap::new();
-    for effect in request.effects.0.iter().filter(|e| e.kind.needs_owner()) {
-        *kinds.entry(effect.kind).or_insert(0usize) += 1;
-    }
+    let kinds = request.effects.0.iter().map(|e| e.kind);
+    let kinds = counts(kinds.filter(|kind| kind.needs_owner()));
     if !kinds.is_empty() {
-        let counts: Vec<String> = kinds
-            .into_iter()
-            .map(|(kind, n)| match n {
-                1 => kind.label().to_owned(),
-                n => format!("{} {n}", kind.label()),
-            })
-            .collect();
         text.push_str("；需要机主验证：");
-        text.push_str(&counts.join("、"));
+        text.push_str(&kinds);
     }
     text
 }
@@ -335,6 +325,8 @@ mod tests {
         effects.push(EffectKind::LayoutChange, None, "layout");
         let request = ConfirmationRequest {
             method: "local.takeover".into(),
+            title: "接管".into(),
+            details: Vec::new(),
             binding: "3f9a1c2e".to_owned() + &"0".repeat(56),
             summary: vec!["接管 3 个 agent".into(), "second".into()],
             effects,
@@ -342,7 +334,7 @@ mod tests {
         };
         assert_eq!(
             reason(&request),
-            "确认 local.takeover（确认码 3F9A-1C2E）：接管 3 个 agent；需要机主验证：可执行内容 5、MCP 连接 4、接管"
+            "确认「接管」（确认码 3F9A-1C2E）：接管 3 个 agent；需要机主验证：可执行内容 5、MCP 连接 4、接管"
         );
         let long = ConfirmationRequest {
             summary: vec!["x".repeat(500)],

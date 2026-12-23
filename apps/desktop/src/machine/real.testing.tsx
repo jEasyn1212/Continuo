@@ -1,0 +1,56 @@
+// 本机应用 in the App against the real service: `invoke` reaches the real CLI in a temporary
+// HOME, and the CLI's terminal stands in for the native dialog.
+import {
+  act,
+  cleanup,
+  configure,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { expect, vi } from "vitest";
+import { App } from "../App";
+import type { Lab } from "../common/lab.testing";
+
+// Every step starts real processes and Git; a busy machine takes several times as long.
+export const LONG = { timeout: 90_000 };
+// What the page says tells more than its markup.
+configure({
+  getElementError: (message) => new Error(`${message}\n${page()}`),
+});
+vi.setConfig({ testTimeout: 400_000, hookTimeout: 300_000 });
+
+export const region = (name: string | RegExp, where?: HTMLElement) =>
+  (where ? within(where) : screen).findByRole("region", { name }, LONG);
+export async function click(name: string | RegExp, where?: HTMLElement) {
+  const button = await (where ? within(where) : screen).findByRole(
+    "button",
+    { name },
+    LONG,
+  );
+  await act(async () => fireEvent.click(button));
+}
+/** Answers the page's own dialog, which leads to the confirmation outside the page. */
+export async function answer(name: "去确认" | "取消") {
+  await click(name, await screen.findByRole("dialog", {}, LONG));
+}
+export const choose = async (role: "radio" | "checkbox", name: RegExp) => {
+  const box = await screen.findByRole(role, { name }, LONG);
+  await act(async () => fireEvent.click(box));
+};
+export const says = (text: string | RegExp) =>
+  screen.findByText(text, {}, LONG);
+export const page = () => document.body.textContent!;
+
+export async function machine() {
+  cleanup();
+  render(<App />);
+  await click("本机应用");
+  await screen.findByRole("heading", { level: 1, name: "本机应用" }, LONG);
+}
+/** Nothing of these files changed. */
+export function same(lab: Lab, before: Record<string, string>) {
+  for (const [file, text] of Object.entries(before))
+    expect(lab.read(file), file).toBe(text);
+}

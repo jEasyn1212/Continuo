@@ -9,7 +9,7 @@ use super::{
     history_view::connection,
     import_ops, library_ops, native_ops, repo_ops, round_ops,
     state::{active, read_state, trusted_staging},
-    sync_ops, takeover_ops, targets, Ctx, Prepared, Service, ServiceEnv, Tx,
+    sync_ops, takeover_ops, targets, vars_ops, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -24,7 +24,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{any::Any, collections::BTreeMap, rc::Rc};
 
 pub enum Handler {
     /// Isolated fetch, local remote approval, then a separate checked-out tree approval.
@@ -43,6 +43,15 @@ pub enum Handler {
     /// receives the second result and the held lock, and must not take the lock again.
     Mutate {
         prepare: fn(&Ctx, &Value) -> Result<Prepared>,
+        commit: fn(&Ctx, Tx, Prepared, Option<Confirmation>) -> Result<Value>,
+    },
+    /// A `Mutate` whose plan also needs something typed on this machine (a secret value, a
+    /// recovery passphrase). `ask` runs after the confirmation, without the lock, because a
+    /// person may take minutes; what it returns reaches `commit` as `Tx::typed`, in memory only,
+    /// and is dropped (zeroed) when anything changed meanwhile.
+    Typed {
+        prepare: fn(&Ctx, &Value) -> Result<Prepared>,
+        ask: fn(&Ctx, &Prepared) -> Result<Box<dyn Any>>,
         commit: fn(&Ctx, Tx, Prepared, Option<Confirmation>) -> Result<Value>,
     },
 }
@@ -129,10 +138,21 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: entry_ops::rename_prepare,
             commit: entry_ops::commit,
         },
+        "vendor.preview_update" => Handler::Read(entry_ops::update_preview),
+        "vendor.update" => Handler::Mutate {
+            prepare: entry_ops::update_prepare,
+            commit: entry_ops::commit,
+        },
         "adapter.list" => Handler::LockedRead(adapter_ops::list),
-        "compose.preview" => Handler::Read(library_ops::compose_preview),
+        "compose.preview" => Handler::LockedRead(library_ops::compose_preview),
         "layout.list" => Handler::Read(library_ops::layout_list),
-        "layout.preview_switch" => Handler::Read(library_ops::preview_switch),
+        "layout.vars" => Handler::Read(vars_ops::list),
+        "layout.preview_vars" => Handler::LockedRead(vars_ops::preview),
+        "layout.set_vars" => Handler::Mutate {
+            prepare: vars_ops::set_prepare,
+            commit: vars_ops::set_commit,
+        },
+        "layout.preview_switch" => Handler::LockedRead(library_ops::preview_switch),
         "layout.select" => Handler::Mutate {
             prepare: library_ops::select_prepare,
             commit: library_ops::select_commit,
@@ -190,6 +210,7 @@ pub(super) fn with_grant_host<T>(
             | "library.write"
             | "library.delete"
             | "library.rename_id"
+            | "vendor.update"
     ) {
         return Ok(call());
     }
@@ -325,7 +346,7 @@ fn probed_versions(env: &ServiceEnv) -> Result<BTreeMap<String, String>> {
             .collect());
     }
     let approved = targets::Approved::load(env)?;
-    let view = approved.view()?;
+    let view = approved.opened(env)?;
     let expansion = approved.expansion(env, &view)?;
     let (resolved, _) = targets::resolve_all(env, &view, &expansion);
     Ok(resolved

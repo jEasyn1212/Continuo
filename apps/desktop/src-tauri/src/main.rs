@@ -11,16 +11,19 @@
 //! password for that one binding (`continuo_core::v2::contract::owner`). The 0.7 execution
 //! manager and SSH hosts are gone.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod dialog;
+
 use continuo_core::{
     v2::{
         contract::{
-            Assurance, Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy,
+            Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, LocalInput, Policy,
         },
         service::{envelope, Service, ServiceEnv},
     },
     Error, Result,
 };
-use serde_json::{json, Value};
+use dialog::{Alert, Dialog, Typed};
+use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -36,12 +39,6 @@ impl LocalConfirmer for Present {
         }
         Decision::Decline
     }
-}
-
-/// A window drawn by the App itself, outside the webview.
-trait Dialog: Send + Sync {
-    /// Show `request`; true only when the person pressed confirm in it.
-    fn ask(&self, request: &ConfirmationRequest) -> bool;
 }
 
 /// `api_confirm`'s confirmer. The webview's binding only says which preview it showed; the
@@ -62,80 +59,10 @@ impl LocalConfirmer for Native {
             Decision::Decline
         }
     }
-}
 
-/// Title and text of the native dialog, from core's request only.
-fn dialog_text(request: &ConfirmationRequest) -> (String, String) {
-    let title = format!("确认 {}？", request.method);
-    let mut text = String::new();
-    for line in &request.summary {
-        text.push_str(line);
-        text.push('\n');
-    }
-    for effect in &request.effects.0 {
-        let kind = serde_json::to_value(effect.kind).unwrap_or_default();
-        text.push_str(&format!(
-            "· {}：{}\n",
-            kind.as_str().unwrap_or("?"),
-            effect.detail
-        ));
-    }
-    text.push_str(&format!(
-        "\n确认码 {}（绑定摘要 {}）",
-        request.code(),
-        request.binding
-    ));
-    if request.assurance == Assurance::Owner {
-        text.push_str(
-            "\n\n点「确认」后 macOS 会要求 Touch ID 或登录密码；系统框里应显示同一个确认码，否则请取消。",
-        );
-    }
-    (title, text)
-}
-
-/// `NSAlert` on the main thread; the calling worker waits for the answer.
-#[cfg(target_os = "macos")]
-struct Alert(tauri::AppHandle);
-
-#[cfg(target_os = "macos")]
-impl Dialog for Alert {
-    fn ask(&self, request: &ConfirmationRequest) -> bool {
-        let (title, text) = dialog_text(request);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let shown = self.0.run_on_main_thread(move || {
-            let _ = tx.send(alert(&title, &text));
-        });
-        shown.is_ok() && rx.recv().unwrap_or(false)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn alert(title: &str, text: &str) -> bool {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSAlertStyle};
-    use objc2_foundation::NSString;
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(text));
-    // "取消" comes first, so Return cancels; confirming takes a click on "确认".
-    alert.addButtonWithTitle(&NSString::from_str("取消"));
-    alert.addButtonWithTitle(&NSString::from_str("确认"));
-    alert.runModal() == NSAlertSecondButtonReturn
-}
-
-/// Outside macOS the App has no native dialog yet, so it never confirms (the CLI can, for
-/// plans that only need presence).
-#[cfg(not(target_os = "macos"))]
-struct Alert;
-
-#[cfg(not(target_os = "macos"))]
-impl Dialog for Alert {
-    fn ask(&self, _: &ConfirmationRequest) -> bool {
-        false
+    /// Asked for by core only after the confirmation (and macOS) approved this binding.
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        Some(Arc::new(Typed(self.dialog.clone())))
     }
 }
 
@@ -163,14 +90,7 @@ fn present(env: ServiceEnv, method: &str, params: Value) -> Value {
             "needs_local_confirmation",
             "confirm this change in the Continuo App",
         )
-        .details(json!({
-            "method": request.method,
-            "binding": request.binding,
-            "summary": request.summary,
-            "effects": request.effects,
-            "assurance": request.assurance,
-            "code": request.code(),
-        })))),
+        .details(request.fields()))),
         (result, _) => envelope(result),
     }
 }
@@ -254,8 +174,18 @@ mod tests {
     //! same functions as the two commands against a temporary HOME and bare repository, with a
     //! scripted dialog and the core test double for the macOS verification.
     use super::*;
-    use continuo_core::v2::contract::owner::testing::{script, take_shown, Outcome};
-    use std::{path::Path, process::Command, sync::atomic::AtomicUsize, sync::atomic::Ordering};
+    use continuo_core::v2::contract::{
+        owner::testing::{script, take_shown, Outcome},
+        Assurance, ExposeSecret, Secret,
+    };
+    use dialog::{dialog_text, DialogText, Question};
+    use serde_json::json;
+    use std::{
+        collections::VecDeque,
+        path::Path,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     /// The person's answer in the native dialog, and how often it was shown.
     struct Scripted(bool, AtomicUsize, Mutex<Vec<String>>);
@@ -263,8 +193,45 @@ mod tests {
     impl Dialog for Scripted {
         fn ask(&self, request: &ConfirmationRequest) -> bool {
             self.1.fetch_add(1, Ordering::SeqCst);
-            self.2.lock().unwrap().push(dialog_text(request).1);
+            self.2.lock().unwrap().push(dialog_text(request).text);
             self.0
+        }
+
+        fn read(&self, _: Question) -> Option<Secret> {
+            panic!("nothing to type here")
+        }
+    }
+
+    /// Confirms everything and types what the script says; keeps what the fields said.
+    #[derive(Default)]
+    struct Typist {
+        script: Mutex<VecDeque<Box<dyn Fn(&Question) -> Option<String> + Send>>>,
+        shown: Mutex<Vec<String>>,
+        phrase: Mutex<Option<String>>,
+    }
+
+    impl Typist {
+        fn will(&self, answers: Vec<Box<dyn Fn(&Question) -> Option<String> + Send>>) {
+            assert!(self.script.lock().unwrap().is_empty());
+            self.script.lock().unwrap().extend(answers);
+        }
+    }
+
+    impl Dialog for Typist {
+        fn ask(&self, _: &ConfirmationRequest) -> bool {
+            script([Outcome::Pass]);
+            true
+        }
+
+        fn read(&self, question: Question) -> Option<Secret> {
+            let next = self.script.lock().unwrap().pop_front();
+            let typed = next.expect("asked once too often")(&question);
+            if let Some(shown) = &question.shown {
+                *self.phrase.lock().unwrap() = Some(shown.expose_secret().to_owned());
+            }
+            let said = format!("{}\n{}", question.title, question.text);
+            self.shown.lock().unwrap().push(said);
+            typed.map(|t| Secret::new(t.into_bytes()))
         }
     }
 
@@ -406,6 +373,90 @@ mod tests {
         assert!(prompts.iter().all(|p| p.contains(code)), "{prompts:?}");
     }
 
+    /// The files below `dir` that have `text` in them.
+    fn holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(holding(&path, text));
+            } else if let Ok(all) = std::fs::read(&path) {
+                if all.windows(text.len()).any(|w| w == text.as_bytes()) {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// The recovery passphrase and a secret value are typed in native fields: a wrong or empty
+    /// answer is asked for again, closing the window changes nothing, and what was typed is in
+    /// no answer and in no file.
+    #[test]
+    fn what_is_typed_in_the_app_reaches_neither_the_webview_nor_a_file() {
+        const VALUE: &str = "mock-paper-value-7731";
+        const WRONG: &str = "mock-not-the-passphrase";
+        let lab = Lab::new();
+        let typist = Arc::new(Typist::default());
+        let run = |method: &str, params: Value| {
+            let asked = present(lab.env(), method, params.clone());
+            assert_eq!(
+                asked["error"]["code"], "needs_local_confirmation",
+                "{asked}"
+            );
+            let binding = asked["error"]["details"]["binding"].as_str().unwrap();
+            let answer = confirmed(
+                lab.env(),
+                typist.clone(),
+                method,
+                params,
+                binding.to_owned(),
+            );
+            assert!(typist.script.lock().unwrap().is_empty(), "{answer}");
+            for typed in [Some(VALUE.to_owned()), Some(WRONG.to_owned())]
+                .into_iter()
+                .chain([typist.phrase.lock().unwrap().clone()])
+                .flatten()
+            {
+                assert!(!answer.to_string().contains(&typed), "{method}");
+                assert_eq!(holding(lab._tmp.path(), &typed), Vec::<PathBuf>::new());
+            }
+            answer
+        };
+        assert_eq!(run("repo.init", lab.params.clone())["ok"], true);
+        let first = present(lab.env(), "sync.run", json!({}));
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(run("device.setup", json!({"backend": "file"}))["ok"], true);
+
+        typist.will(vec![Box::new(|_| None)]);
+        let closed = run("recovery.create", json!({}));
+        assert_eq!(closed["error"]["code"], "confirmation_declined", "{closed}");
+        assert_eq!(closed["error"]["details"]["reason"], "input_cancelled");
+        typist.will(vec![
+            Box::new(|_| Some(WRONG.into())),
+            Box::new(|q| {
+                assert!(q.text.starts_with("和显示的口令不一样"), "{}", q.text);
+                Some(q.shown.as_ref().unwrap().expose_secret().to_owned())
+            }),
+        ]);
+        let created = run("recovery.create", json!({}));
+        assert_eq!(created["ok"], true, "{created}");
+
+        typist.will(vec![
+            Box::new(|q| {
+                assert!(q.title.contains("「paper」") && q.shown.is_none());
+                Some(String::new())
+            }),
+            Box::new(|_| Some(format!("{VALUE}\nsecond line"))),
+            Box::new(|_| Some(format!("{VALUE}\n"))),
+        ]);
+        let saved = run("secret.set", json!({"id": "paper"}));
+        assert_eq!(saved["data"], json!({"draft": "paper"}), "{saved}");
+        let shown = typist.shown.lock().unwrap().join("\n");
+        assert!(shown.contains("还没有输入") && shown.contains("只能是一行"));
+        assert!(!shown.contains(VALUE) && !shown.contains(WRONG));
+    }
+
     /// Review B M3 recheck F1: the MCP server name from the report (screen clear, colour, a
     /// line that looks like another confirmation, a right-to-left override) reaches the native
     /// dialog and the macOS prompt only escaped, from the request `authorize` builds.
@@ -449,9 +500,13 @@ mod tests {
         let _ = authorize(Confirm::Always, &caller, &binding, &effects, &summary);
         let request = seen.0.lock().unwrap().pop().unwrap();
         assert_eq!(request.assurance, Assurance::Owner);
-        let (title, text) = dialog_text(&request);
+        let DialogText {
+            title,
+            text,
+            details,
+        } = dialog_text(&request);
         let reason = owner::reason(&request);
-        for shown in [&title, &text, &reason] {
+        for shown in [&title, &text, &details, &reason] {
             for line in shown.split('\n') {
                 assert!(!line.chars().any(is_unsafe), "{line:?}");
                 assert!(!line.starts_with("确认 repo.init"), "{line:?}");

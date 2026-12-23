@@ -136,14 +136,14 @@ fn review(request: &ImportRequest) -> Result<(ImportPreview, RepoChangeset)> {
                 kind: EffectKind::ExecutableBit,
                 path: Some(item.source.path.display().to_string()),
                 entry: Some(item.id.clone()),
-                detail: "the source file is executable".into(),
+                detail: "源文件带可执行标记".into(),
             });
         }
         sources.push(item.source.clone());
         preview.effects.extend(item.effects.clone());
         let skip = match item.class {
-            ImportClass::Managed => Some((SkipReason::Managed, "already managed by Continuo")),
-            ImportClass::OtherTool => Some((SkipReason::OtherTool, "managed by another tool")),
+            ImportClass::Managed => Some((SkipReason::Managed, "已经由 Continuo 管理")),
+            ImportClass::OtherTool => Some((SkipReason::OtherTool, "由别的工具管理")),
             ImportClass::External => None,
         };
         if let Some((reason, detail)) = skip {
@@ -208,7 +208,7 @@ fn review_note(
     if !item.secrets.is_empty() || !item.effects.is_empty() {
         if !matches!(row.column, Column::Attention { .. }) {
             row.column = Column::Attention {
-                reason: "contains secrets or unsupported effects".into(),
+                reason: "里面有密钥，或有这一步导入不了的内容".into(),
             };
         }
         preview.items.push(row);
@@ -220,11 +220,11 @@ fn review_note(
             preview.skipped.push(Skipped {
                 path: row.source.path,
                 reason: SkipReason::Existing,
-                detail: "identical note already present".into(),
+                detail: "知识库里已有相同的内容".into(),
             });
         } else {
             row.column = Column::Attention {
-                reason: "note ID already has different content".into(),
+                reason: "知识库里已有同名但内容不同的笔记".into(),
             };
             preview.items.push(row);
         }

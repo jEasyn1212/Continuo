@@ -229,6 +229,31 @@ impl Landing {
     pub fn commit_of(&self, slot: Slot, id: &str) -> Option<&str> {
         self.commits.get(&slot_key(slot, id)).map(String::as_str)
     }
+
+    /// Whether `now` is this landing at another directory: its entries may be the same, but
+    /// every file is written there and removed here.
+    pub fn moved_to(&self, now: &Instance) -> bool {
+        (
+            &self.instance.agent,
+            &self.instance.home,
+            &self.instance.native_profile,
+        ) != (&now.agent, &now.home, &now.native_profile)
+    }
+
+    /// This landing without its entries: where it is, for [`Record::left`].
+    pub fn place(&self) -> Landing {
+        let mut target = self.target.clone();
+        target.always.clear();
+        target.on_demand.clear();
+        target.skills.clear();
+        target.mcp.clear();
+        Landing {
+            instance: self.instance.clone(),
+            target,
+            commits: BTreeMap::new(),
+            bound: BTreeMap::new(),
+        }
+    }
 }
 
 /// A frozen entry. `base` is what was live when it was first frozen (A); `candidate` follows
@@ -303,6 +328,10 @@ pub struct Record {
     /// For `Undo`, the record it undid; for others, the undo that undid them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<String>,
+    /// Landings that left this machine or their directory with it, as they were and without
+    /// entries: an undo finds here where their entries go back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Landing>,
 }
 
 /// Records and backups are kept for at least the 50 newest and at least 30 days.

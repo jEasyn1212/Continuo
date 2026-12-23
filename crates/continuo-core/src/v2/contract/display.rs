@@ -12,6 +12,10 @@
 /// Longest line a confirmation shows, in characters after escaping.
 pub const LINE_LIMIT: usize = 400;
 
+/// Longest line of its details, where a line too long for the summary is shown again. The
+/// request itself is larger than this only for a value nobody could check by eye.
+pub const DETAIL_LIMIT: usize = 16 * 1024;
+
 /// `text` with control, direction and invisible characters escaped (`\x1b`, `\n`,
 /// `\u{202e}`), cut to [`LINE_LIMIT`] characters with a final `…`. Applying it again changes
 /// nothing.
@@ -55,23 +59,48 @@ pub fn bounded(text: &str, limit: usize) -> String {
     out
 }
 
-/// Whether `c` would act on the display instead of being shown.
+/// `text`, display-safe, in at most `limit` characters; when that leaves something out, the end
+/// says so and where the whole line is.
+pub fn cut(text: &str, limit: usize) -> String {
+    const CUT: &str = "（太长，全文见详情）";
+    let whole = bounded(text, DETAIL_LIMIT);
+    if whole.chars().count() <= limit {
+        return whole;
+    }
+    bounded(text, limit.saturating_sub(CUT.chars().count())) + CUT
+}
+
+/// Whether `c` would act on the display instead of being shown: controls, every format
+/// character and line or paragraph separator of Unicode (`Cc`, `Cf`, `Zl`, `Zp`), and the
+/// characters outside those that still draw nothing (review B M3 recheck N1). Spaces that look
+/// like spaces stay as they are.
 pub fn is_unsafe(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            // Soft hyphen, combining grapheme joiner, Arabic letter mark, Mongolian vowel
-            // separator, Hangul fillers.
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{115f}' | '\u{1160}'
-                | '\u{3164}' | '\u{ffa0}'
+            // Soft hyphen, combining grapheme joiner.
+            '\u{ad}' | '\u{34f}'
+                // Arabic and Syriac signs, Arabic letter mark.
+                | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+                | '\u{890}' | '\u{891}' | '\u{8e2}'
+                // Hangul fillers, Khmer inherent vowels.
+                | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+                | '\u{17b4}' | '\u{17b5}'
+                // Mongolian variation selectors and vowel separator.
+                | '\u{180b}'..='\u{180f}'
                 // Zero-width characters and left-to-right / right-to-left marks.
                 | '\u{200b}'..='\u{200f}'
                 // Line and paragraph separators, embeddings and overrides.
                 | '\u{2028}'..='\u{202e}'
                 // Word joiner, invisible operators, isolates and deprecated format characters.
                 | '\u{2060}'..='\u{206f}'
-                // Byte order mark, interlinear annotation.
-                | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+                // Braille blank, variation selectors.
+                | '\u{2800}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+                // Byte order mark, interlinear annotation, object replacement.
+                | '\u{feff}' | '\u{fff9}'..='\u{fffc}'
+                // Kaithi signs, hieroglyph and shorthand format controls, musical formatting.
+                | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
                 // Tags.
                 | '\u{e0000}'..='\u{e007f}'
         )
@@ -115,12 +144,22 @@ mod tests {
             '\u{2029}',
             '\u{feff}',
             '\u{e0041}',
+            // Recheck N1: drawn as nothing, but not in the first list.
+            '\u{600}',
+            '\u{17b4}',
+            '\u{180b}',
+            '\u{2800}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{110bd}',
+            '\u{1d173}',
+            '\u{e0100}',
         ] {
             assert!(is_unsafe(c), "{c:?}");
             assert!(!display_safe(&c.to_string()).chars().any(is_unsafe));
         }
         // Ordinary text, including CJK, emoji and paths, is unchanged.
-        let plain = "接管 3 个 agent：~/.claude/CLAUDE.md 🙂 C:\\Users\\x";
+        let plain = "接管 3 个 agent：~/.claude/CLAUDE.md 🙂 C:\\Users\\x\u{3000}\u{a0}é";
         assert_eq!(display_safe(plain), plain);
     }
 

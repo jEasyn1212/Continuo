@@ -14,10 +14,11 @@ use super::Item;
 use crate::{
     v2::{
         contract::{
-            digest_json, sha256_hex, Code, FileChange, LocalPaths, NodeState, ResolvedOnDemand,
-            ResolvedSkill, SkillFile,
+            digest_json, sha256_hex, Code, FileChange, LocalPaths, MemoryView, NodeState,
+            ResolvedOnDemand, ResolvedSkill, SkillFile, SkillInstall,
         },
         git::publish::Staging,
+        secrets::sealed,
     },
     Result,
 };
@@ -142,7 +143,7 @@ fn expected_skill(
         let rel = safe_rel(&file.path)?;
         let repo = format!("{}/{}", skill.root.trim_end_matches('/'), rel);
         let bytes = staging
-            .show(commit, &repo)?
+            .clear(commit, &repo)?
             .ok_or_else(|| Code::PlanChanged.err("an approved skill file is not in its commit"))?;
         if sha256_hex(&bytes) != file.sha256 || bytes.len() as u64 != file.len {
             return Err(Code::PlanChanged.err("an approved skill file does not match its digest"));
@@ -220,7 +221,17 @@ pub fn skill(
     skill: &ResolvedSkill,
 ) -> Result<Copy> {
     let dir = skill_dir(paths, &skill.id, &skill.files)?;
-    let expected = expected_skill(staging, commit, skill, &dir)?;
+    let expected = match expected_skill(staging, commit, skill, &dir) {
+        // An encrypted version this machine approved stays usable from its own copy when its
+        // ciphertext cannot be opened now.
+        Err(e) if sealed::refused(&e) && verify_skill(paths, skill).is_ok() => {
+            return Ok(Copy {
+                path: dir,
+                changes: Vec::new(),
+            })
+        }
+        expected => expected?,
+    };
     let changes = if verify_dir(&dir, &expected)? {
         Vec::new()
     } else {
@@ -252,12 +263,16 @@ pub fn note(
     note: &ResolvedOnDemand,
 ) -> Result<Copy> {
     let path = note_path(paths, &note.id, &note.sha256)?;
-    let bytes = staging
-        .show(commit, &note_repo_path(&note.id)?)?
-        .ok_or_else(|| {
+    let bytes = match staging.clear(commit, &note_repo_path(&note.id)?) {
+        Err(e) if sealed::refused(&e) => match read_node(&path)? {
+            Some(NodeState::File { content, .. }) if sha256_hex(&content) == note.sha256 => content,
+            _ => return Err(e),
+        },
+        bytes => bytes?.ok_or_else(|| {
             Code::Blocked
                 .err("this note cannot be held as plain text; the worktree stays where it is")
-        })?;
+        })?,
+    };
     if sha256_hex(&bytes) != note.sha256 {
         return Err(Code::PlanChanged.err("an approved note does not match its digest"));
     }
@@ -269,6 +284,25 @@ pub fn note(
         create(vec![(path.clone(), node)])
     };
     Ok(Copy { path, changes })
+}
+
+/// Files of the copy-installed `skills`, for the planner to expand without writing anything:
+/// from the copies still to be written (`pending`), or from the verified ones on disk.
+pub fn sources(skills: &[ResolvedSkill], pending: &[FileChange]) -> Result<MemoryView> {
+    let mut view = MemoryView::new();
+    for skill in skills.iter().filter(|s| s.install == SkillInstall::Copy) {
+        for file in &skill.files {
+            let path = skill.source.join(safe_rel(&file.path)?);
+            let node = match pending.iter().find(|c| c.path == path) {
+                Some(c) => c.after.clone(),
+                None => read_node(&path)?,
+            };
+            if let Some(NodeState::File { content, mode }) = node {
+                view = view.file_mode(path, content, mode);
+            }
+        }
+    }
+    Ok(view)
 }
 
 /// Point a worktree-backed item at its held copy.

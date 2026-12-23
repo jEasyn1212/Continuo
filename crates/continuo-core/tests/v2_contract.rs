@@ -185,6 +185,8 @@ fn catalog_is_complete_and_consistent() {
         "sync.unpin",
         "sync.acknowledge",
         "sync.resolve",
+        // Someone else's text and code replaces what is stored: never without the person.
+        "vendor.update",
     ];
     for op in ops {
         assert!(OWNERS.contains(&op.owner), "{} owner", op.method);
@@ -1241,7 +1243,19 @@ fn host_derives_effects_from_the_final_diff() {
             FileChange {
                 path: "/h/shared".into(),
                 before: Some(NodeState::file_mode(b"x".to_vec(), 0o640)),
+                after: Some(NodeState::file_mode(b"y".to_vec(), 0o660)),
+                fragments: vec![],
+            },
+            FileChange {
+                path: "/h/group".into(),
+                before: Some(NodeState::file_mode(b"x".to_vec(), 0o640)),
                 after: Some(NodeState::file_mode(b"y".to_vec(), 0o644)),
+                fragments: vec![],
+            },
+            FileChange {
+                path: "/h/open".into(),
+                before: file(0o644),
+                after: Some(NodeState::file_mode(b"y".to_vec(), 0o666)),
                 fragments: vec![],
             },
         ],
@@ -1262,8 +1276,11 @@ fn host_derives_effects_from_the_final_diff() {
         (EffectKind::VisibilityExpansion, "/h/CLAUDE.md"),
         (EffectKind::VisibilityExpansion, "/h/shared"),
         // Review B M3 recheck F4: opening a file only its owner could read (where credentials
-        // live) needs the device owner; widening an already shared file only needs presence.
+        // live) needs the device owner, and so does letting everybody read or change one the
+        // group already shared (N2); widening it for that group only needs presence.
         (EffectKind::SecretDestination, "/h/token"),
+        (EffectKind::SecretDestination, "/h/group"),
+        (EffectKind::SecretDestination, "/h/open"),
     ] {
         assert!(
             kinds.contains(&(expected.0, expected.1.to_string())),
@@ -1283,6 +1300,8 @@ fn host_derives_effects_from_the_final_diff() {
         transforms::derive_effects(&only, &Ownership::new()).assurance()
     };
     assert_eq!(graded("/h/token"), Assurance::Owner);
+    assert_eq!(graded("/h/group"), Assurance::Owner);
+    assert_eq!(graded("/h/open"), Assurance::Owner);
     assert_eq!(graded("/h/shared"), Assurance::Presence);
     // Ownership-only change: bytes equal, readers differ.
     assert!(set.changes[3].is_noop());
@@ -1323,6 +1342,7 @@ fn stable_prepare(_: &Ctx, _: &Value) -> continuo_core::Result<Prepared> {
         binding: ConfirmationBinding::new("local.apply", vec!["t".into()], "b", "v", "o"),
         effects,
         summary: vec!["1 file".into()],
+        details: Vec::new(),
         state: Box::new(7u32),
     })
 }
@@ -1339,6 +1359,7 @@ fn drifting_prepare(_: &Ctx, _: &Value) -> continuo_core::Result<Prepared> {
         ),
         effects: Effects::none(),
         summary: vec![],
+        details: Vec::new(),
         state: Box::new(()),
     })
 }

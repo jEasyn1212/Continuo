@@ -28,13 +28,14 @@ use continuo_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fs,
     io::Read,
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     rc::Rc,
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -52,9 +53,25 @@ struct Input {
     phrase: RefCell<Option<SecretString>>,
     wrong: bool,
     at_create: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// Run while the person is asked, whatever for.
+    at_ask: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// Refuse with this code.
+    fails: Cell<Option<&'static str>>,
+}
+impl Input {
+    fn asked(&self) -> Result<()> {
+        if let Some(hook) = self.at_ask.take() {
+            hook();
+        }
+        match self.fails.get() {
+            Some(code) => Err(continuo_core::Error::new(code, "host words")),
+            None => Ok(()),
+        }
+    }
 }
 impl LocalInput for Input {
     fn retype(&self, shown: &SecretString) -> Result<SecretString> {
+        self.asked()?;
         assert_eq!(shown.expose_secret().split('-').count(), 6);
         if let Some(hook) = self.at_create.take() {
             hook();
@@ -66,9 +83,11 @@ impl LocalInput for Input {
         Ok(shown.clone())
     }
     fn passphrase(&self) -> Result<SecretString> {
+        self.asked()?;
         Ok(self.phrase.borrow().clone().unwrap())
     }
     fn value(&self, _: &str) -> Result<Secret> {
+        self.asked()?;
         Ok(Secret::new(VALUE.as_bytes().to_vec()))
     }
 }
@@ -457,10 +476,96 @@ fn interactive_secret_input_and_passphrase_reentry_precede_all_writes_to_git() {
     );
     assert_eq!(a.head(), before);
     assert!(!a.s.files(&before).unwrap().contains_key(WRAP));
-    assert_eq!(fs::metadata(a.key()).unwrap().mode() & 0o777, 0o600);
+    assert!(
+        !a.key().exists(),
+        "nothing is made before the passphrase is typed"
+    );
     a.input = Rc::new(Input::default());
     a.create();
     assert_ne!(a.head(), before);
+    assert_eq!(fs::metadata(a.key()).unwrap().mode() & 0o777, 0o600);
+}
+/// A person typing holds up nothing else on this machine, and what they typed is only used for
+/// the plan they confirmed.
+#[test]
+fn typing_holds_no_lock_and_is_discarded_when_the_plan_changed() {
+    let a = Device::source();
+    let now = a.env().clone().with_lock_wait(Duration::ZERO);
+    let free = Rc::new(Cell::new(0));
+    let during = |act: Box<dyn FnOnce()>| {
+        let (now, free) = (now.clone(), free.clone());
+        a.input.at_ask.replace(Some(Box::new(move || {
+            drop(now.lock().expect("the lock is free while a person types"));
+            drop(now.round().expect("and a sync may run"));
+            free.set(free.get() + 1);
+            act();
+        })));
+    };
+    during(Box::new(|| ()));
+    a.create();
+    during(Box::new(|| ()));
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    assert_eq!(free.get(), 2);
+
+    // Another value is saved meanwhile: this one belongs to a plan that is gone.
+    let env = a.env().clone();
+    let kept = |a: &Device| a.run("secret.list", json!({})).unwrap()["drafts"].clone();
+    during(Box::new(move || {
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+        with_local_input(Rc::new(Input::default()), || {
+            Service::new(env).call_with(
+                &caller,
+                "secret.set",
+                json!({"id":"other"}),
+                handler("secret.set").unwrap(),
+            )
+        })
+        .unwrap();
+    }));
+    let state = a.env().paths().state();
+    let e = a.run("secret.set", json!({"id":"third"})).unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), &e.details.unwrap()["typed"]),
+        ("plan_changed", &json!("discarded"))
+    );
+    assert_eq!(kept(&a), json!(["other", "paper"]));
+    nowhere(&state, VALUE.as_bytes());
+
+    // Closing the input changes nothing, and is told apart from a failure. What the host said
+    // stays with the host.
+    for (code, answer) in [
+        ("confirmation_declined", "confirmation_declined"),
+        ("io_error", "blocked"),
+    ] {
+        a.input.fails.replace(Some(code));
+        for (method, params) in [
+            ("secret.set", json!({"id":"third"})),
+            ("recovery.create", json!({})),
+        ] {
+            let e = a.run(method, params).unwrap_err();
+            assert_eq!(e.code, answer, "{method}");
+            assert_eq!(
+                e.details
+                    .as_ref()
+                    .is_some_and(|d| d["reason"] == "input_cancelled"),
+                answer != "blocked"
+            );
+            assert!(!format!("{e:?}").contains("host words"));
+        }
+    }
+    a.input.fails.replace(None);
+    assert_eq!(kept(&a), json!(["other", "paper"]));
+}
+/// No file below `dir` has `bytes` in it.
+fn nowhere(dir: &Path, bytes: &[u8]) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            nowhere(&path, bytes);
+        } else if let Ok(all) = fs::read(&path) {
+            assert!(!all.windows(bytes.len()).any(|w| w == bytes), "{path:?}");
+        }
+    }
 }
 #[test]
 fn refuses_hand_edits_and_skill_symlinks_without_writing() {
@@ -798,12 +903,17 @@ fn encrypted_package() -> Device {
 fn interrupted_publication_preserves_the_original_and_blocks_install_until_reconciled() {
     let a = encrypted_package();
     let before = a.head();
-    let remote = a.remote.clone();
-    let offline = remote.with_extension("away");
-    let other = offline.clone();
-    a.input
-        .at_create
-        .replace(Some(Box::new(move || fs::rename(remote, other).unwrap())));
+    // The connection is lost while the commit is on its way: nobody can say whether it arrived.
+    let offline = a.remote.with_extension("away");
+    let hook = a.remote.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let lose = format!(
+        "#!/bin/sh\nmv '{}' '{}'\nexit 1\n",
+        a.remote.display(),
+        offline.display()
+    );
+    fs::write(&hook, lose).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(a.run("recovery.create", json!({})).is_err());
     assert_ne!(a.head(), before);
     let destination = a.env().home().join("interrupted");
@@ -819,6 +929,7 @@ fn interrupted_publication_preserves_the_original_and_blocks_install_until_recon
         SKILL
     );
     fs::rename(offline, &a.remote).unwrap();
+    fs::remove_file(hook).unwrap();
     a.vault().reconcile(&a.lock()).unwrap();
     assert_eq!(a.head(), before);
     assert_eq!(git(&a.remote, &["rev-parse", "main"]), before);
@@ -1009,14 +1120,14 @@ fn review_sync_before_pairing_or_recovery_does_not_stick() {
         json!({"generation":2}),
     )
     .unwrap();
-    assert!(seen.text().contains("新增 second"));
+    assert!(seen.text().contains("新增设备「second」"));
     b.pull().unwrap();
     let c = Device::new("third", Some(&a.remote), a.input.clone());
     c.pull().unwrap();
     let seen = Record::default();
     c.as_caller(&seen.caller(), "recovery.create", json!({}))
         .unwrap();
-    assert!(seen.text().contains("4 个收件人"));
+    assert!(seen.text().contains("共 4 方"));
     assert!(seen.text().contains("另一台可信设备"));
     assert!(c.text(LIST).contains("third"));
 }
@@ -1070,7 +1181,7 @@ fn review_offline_third_device_never_encrypts_to_revoked_device() {
         json!({"generation":g}),
     )
     .unwrap();
-    assert!(seen.text().contains("移除 second"));
+    assert!(seen.text().contains("移除设备「second」"));
     c.pull().unwrap();
     c.run("secret.publish", json!({})).unwrap();
     let bkey: Identity = fs::read_to_string(b.key()).unwrap().parse().unwrap();
@@ -1298,7 +1409,7 @@ fn review_first_encrypt_removes_untracked_plaintext_from_active_tree() {
             json!({"kind":"note","id":"fresh"}),
         )
         .unwrap();
-    assert!(seen.text().contains("删除本机明文 notes/fresh.md"));
+    assert!(seen.text().contains("删除本机的明文 notes/fresh.md"));
     assert!(result["notice"].as_str().unwrap().contains("删除"));
     assert!(!path.exists());
     assert!(!git(
@@ -1432,7 +1543,9 @@ fn confirmation_highlights_changed_device_and_recovery_keys_before_approval() {
     impl LocalConfirmer for Decline {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
             // Records what it was shown without approving (no verification is scripted).
-            self.0 .0.lock().unwrap().extend(r.summary.clone());
+            let mut shown = self.0 .0.lock().unwrap();
+            shown.extend(r.summary.clone());
+            shown.extend(r.details.clone());
             Decision::Decline
         }
     }
@@ -1441,8 +1554,15 @@ fn confirmation_highlights_changed_device_and_recovery_keys_before_approval() {
     assert!(b
         .as_caller(&caller, "device.confirm_recipient", json!({"generation":3}))
         .is_err());
-    assert!(seen.text().contains("换钥 first"));
-    assert!(seen.text().contains("恢复公钥变更"));
+    let text = seen.text();
+    assert!(text.contains("设备「first」换了钥匙"), "{text}");
+    assert!(text.contains("恢复口令换过了"), "{text}");
+    // Both keys can be compared, before and after.
+    for line in ["first 的公钥指纹 ", "恢复公钥指纹 "] {
+        let line = text.lines().find(|l| l.starts_with(line)).unwrap();
+        let (before, after) = line.split_once(" → ").unwrap();
+        assert!(!before.ends_with(after), "{line}");
+    }
     assert_eq!(b.run("device.list", json!({})).unwrap()["paused"], true);
 }
 

@@ -1,0 +1,272 @@
+import type { ReactNode } from "react";
+import { LandingLabel } from "./agents";
+import {
+  Bullets,
+  Degradations,
+  Effects,
+  Files,
+  Listed,
+  type Degradation,
+  type Effect,
+} from "./changes";
+import { Fold } from "./Fold";
+import { PathText } from "./PathText";
+import { oneLine } from "./visible";
+
+export interface LegacyEntry {
+  id: string;
+  name: string;
+  kind: string;
+  state: "manual_only" | "active" | "writing" | "paused" | "unknown";
+  /** Whether Continuo stopped it; what a person runs by hand is never stopped or started. */
+  disabled_by_continuo: boolean;
+  stop_instructions: string;
+  note: string;
+}
+/** `local.takeover_preview`. `plan` is what `local.takeover` is bound to. */
+export interface TakeoverPreview {
+  ready: boolean;
+  blockers: { kind: string; target?: string; path?: string; detail: string }[];
+  plan: string;
+  effects: Effect[];
+  targets: {
+    id: string;
+    agent: string;
+    home: string;
+    always_notes: string[];
+    on_demand_notes: string[];
+    skills: string[];
+    vendor_skills: string[];
+    mcp: string[];
+    degradations: Degradation[];
+  }[];
+  resources: {
+    path: string;
+    targets: string[];
+    before_sha256: string | null;
+    after_sha256: string | null;
+    legacy_blocks_replaced: { tool: string }[];
+    imported_duplicates_removed: number;
+    diff?: string;
+    truncated?: boolean;
+  }[];
+  links: {
+    path: string;
+    original_target?: string;
+    new_target?: string;
+  }[];
+  legacy_entries: LegacyEntry[];
+  manual_steps: string[];
+  reload_required: string[];
+  unverified_native_capabilities: { agent: string; reason: string }[];
+  backup_root?: string;
+}
+/** `local.takeover`. */
+export interface TakenOver {
+  batch_id: string;
+  backup_path: string;
+  written_paths: string[];
+  reload_required: string[];
+  manual_steps: string[];
+  unverified_native_capabilities: { agent: string; reason: string }[];
+}
+
+const LEGACY: Record<LegacyEntry["state"], string> = {
+  manual_only: "要你自己停用",
+  active: "接管时会暂停",
+  writing: "正在写，等它结束",
+  paused: "已经停了",
+  unknown: "看不出停没停",
+};
+
+/** Which old content of a file the managed text takes the place of. */
+const replacedIn = (r: TakeoverPreview["resources"][number]) =>
+  [
+    ...r.legacy_blocks_replaced.map((b) => `${oneLine(b.tool)} 写的一段`),
+    ...(r.imported_duplicates_removed
+      ? [`${r.imported_duplicates_removed} 段已经导入知识库的原文`]
+      : []),
+  ].join("、");
+
+/**
+ * The whole plan of a takeover, the same in the first-start wizard and on 本机应用: why not
+ * yet, or what every agent gets, each file, the backup, and what is left to the person. The
+ * button that takes over belongs to the page.
+ */
+export function TakeoverPlan({
+  plan,
+  retry,
+  why,
+}: {
+  plan: TakeoverPreview;
+  /** Shown with the blockers. */
+  retry: ReactNode;
+  /** More about the blockers. */
+  why?: ReactNode;
+}) {
+  const files = plan.resources
+    .filter((r) => r.before_sha256 !== r.after_sha256)
+    .map((r) => ({
+      ...r,
+      change: !r.before_sha256
+        ? ("create" as const)
+        : !r.after_sha256
+          ? ("remove" as const)
+          : ("modify" as const),
+      note: replacedIn(r),
+    }));
+  // The same instructions come again among the steps; they belong to the tool.
+  const steps = plan.manual_steps.filter(
+    (step) =>
+      !plan.legacy_entries.some((e) => step.includes(e.stop_instructions)),
+  );
+  const waiting = [
+    ...new Set(
+      plan.effects.flatMap((e) =>
+        e.kind === "secret_destination" && e.entry ? [oneLine(e.entry)] : [],
+      ),
+    ),
+  ];
+  return (
+    <section className="plan" aria-label="接管计划">
+      {!plan.ready && (
+        <div className="notice error" role="alert">
+          <strong>还不能接管，先解决这 {plan.blockers.length} 处</strong>
+          <Bullets
+            items={plan.blockers.map((blocker) => (
+              <>
+                {oneLine(blocker.detail)}
+                {blocker.path && <PathText path={blocker.path} />}
+              </>
+            ))}
+          />
+          {why}
+          {retry}
+        </div>
+      )}
+      <h3>一起接管 {plan.targets.length} 个</h3>
+      <ul className="rows">
+        {plan.targets.map((target) => (
+          <li key={target.id}>
+            <span>
+              <LandingLabel agent={target.agent} landing={target.id} />
+              <small>
+                <PathText path={target.home} />
+              </small>
+            </span>
+            <Contents target={target} />
+          </li>
+        ))}
+      </ul>
+      <h3>会改这些文件</h3>
+      <Files files={files} />
+      {plan.links.length > 0 && (
+        <Fold title={`${plan.links.length} 个链接会改指向`}>
+          <ul className="files">
+            {plan.links.map((link) => (
+              <li key={link.path}>
+                <PathText path={link.path} />
+                <small>
+                  {link.original_target ? (
+                    <>
+                      原来指向 <PathText path={link.original_target} />
+                    </>
+                  ) : (
+                    "原来没有"
+                  )}
+                  {link.new_target ? (
+                    <>
+                      ，以后指向 <PathText path={link.new_target} />
+                    </>
+                  ) : (
+                    "，以后是普通文件"
+                  )}
+                </small>
+              </li>
+            ))}
+          </ul>
+        </Fold>
+      )}
+      <p className="muted">
+        文件里不归 Continuo
+        管的设置原样保留。已经导入的原文会换成受管的那一份，不会出现两遍。
+      </p>
+      <Effects effects={plan.effects} />
+      {waiting.length > 0 && (
+        <p className="warn-text">
+          接管后，{waiting.join("、")}{" "}
+          会先断开：原来写在文件里的密钥会被换掉，要逐个放行才能再用。
+        </p>
+      )}
+      <Degradations items={plan.targets.flatMap((t) => t.degradations)} />
+      <h3>备份在哪</h3>
+      <p>
+        {plan.backup_root ? (
+          <>
+            原来的文件会先备份到 <PathText path={plan.backup_root} />
+          </>
+        ) : (
+          "原来的文件会先备份，确认后显示具体位置。"
+        )}
+      </p>
+      {plan.legacy_entries.length > 0 && (
+        <>
+          <h3>哪些旧工具要停用</h3>
+          <p className="muted">
+            Continuo 不会动旧工具的仓库和服务。它们再写回来时，这里会报警。
+          </p>
+          <ul className="rows">
+            {plan.legacy_entries.map((entry) => (
+              <li key={entry.id}>
+                <span>
+                  <strong>{oneLine(entry.name)}</strong>
+                  <small>{oneLine(entry.stop_instructions)}</small>
+                </span>
+                <span
+                  className={entry.state === "paused" ? "tag done" : "tag warn"}
+                >
+                  {LEGACY[entry.state]}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      <Listed title="要你自己做的" items={steps} />
+      <Listed title="接管后要重新加载" items={plan.reload_required} />
+      {plan.unverified_native_capabilities.length > 0 && (
+        <Fold title="还没有在真实 agent 上验证过的地方">
+          <Bullets
+            items={plan.unverified_native_capabilities.map((u) =>
+              oneLine(u.reason),
+            )}
+          />
+        </Fold>
+      )}
+    </section>
+  );
+}
+
+/** What one agent gets: how much, and on request which. */
+function Contents({ target }: { target: TakeoverPreview["targets"][number] }) {
+  const parts = (
+    [
+      ["条常驻", target.always_notes],
+      ["条按需", target.on_demand_notes],
+      ["个技能", [...target.skills, ...target.vendor_skills]],
+      ["个 MCP 连接", target.mcp],
+    ] as const
+  ).filter(([, ids]) => ids.length);
+  if (!parts.length) return <span className="muted">没有内容</span>;
+  return (
+    <Fold
+      title={parts.map(([unit, ids]) => `${ids.length} ${unit}`).join(" · ")}
+    >
+      <Bullets
+        items={parts.map(
+          ([unit, ids]) => `${unit.slice(1).trim()}：${ids.join("、")}`,
+        )}
+      />
+    </Fold>
+  );
+}

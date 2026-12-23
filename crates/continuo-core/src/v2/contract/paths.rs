@@ -99,6 +99,11 @@ impl LocalPaths {
         self.config.join("out")
     }
 
+    /// Isolated checkouts of third-party sources; a cache, safe to delete.
+    pub fn vendor_cache(&self) -> PathBuf {
+        self.config.join("cache").join("vendor")
+    }
+
     /// Locally installed adapters.
     pub fn adapters(&self) -> PathBuf {
         self.config.join("adapters")

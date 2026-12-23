@@ -27,13 +27,13 @@ pub mod launchd;
 mod merge;
 pub mod readers;
 
-pub(crate) use compute::{item_effects, note_effects};
+pub(crate) use compute::{fresh_effects, item_effects, note_effects};
 
 use crate::{
     v2::{
         adapter::{host::AdapterHost, planner::KnownReader},
         contract::{
-            authorize, redact::redact, Caller, Code, Confirm, Confirmation, Effect, Effects,
+            authorize_with, redact::redact, Caller, Code, Confirm, Confirmation, Effect, Effects,
             Instance, ResolvedTarget, TxLock,
         },
         effective::{
@@ -46,13 +46,31 @@ use crate::{
     Result,
 };
 use serde::Serialize;
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+/// Landings a layout has that are not rendered here → their root, when it is known.
+pub type Absent = BTreeMap<String, Option<PathBuf>>;
 
 /// What the integrator supplies.
 pub trait Hooks {
     /// Every landing of this machine resolved at `commit`: library at that commit → layout →
     /// composition (D1). Worktree-backed sources point into the active worktree.
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>>;
+    /// Landings left out of `landings(commit)` because an encrypted entry they use cannot be
+    /// opened on this machine, with why. They keep what this machine approved and stay paused;
+    /// they are never taken for a landing the library removed.
+    fn unopened(&self, _commit: &str) -> Result<BTreeMap<String, String>> {
+        Ok(BTreeMap::new())
+    }
+    /// Landings the layout of `commit` has that are not rendered on this machine (paused, agent
+    /// missing, shadowed, unopened), with their root when that is known. What they installed is
+    /// theirs: leaving them out is never a request to delete.
+    fn absent(&self, _commit: &str) -> Result<Absent> {
+        Ok(Absent::new())
+    }
     /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;
     /// `[merge_drivers]` of `local.toml`.
@@ -88,6 +106,8 @@ pub(crate) enum Request {
     Round {
         commit: String,
         fetched_at: Option<u64>,
+        /// Entries this round leaves alone, as if they had not changed ([`Engine::list`]).
+        later: BTreeSet<EntryKey>,
     },
     Decide {
         keys: BTreeSet<EntryKey>,
@@ -137,6 +157,7 @@ pub struct Prepared {
     pub binding: String,
     pub effects: Effects,
     pub summary: Vec<String>,
+    pub details: Vec<String>,
     confirm: Confirm,
     request: Request,
     planned: compute::Planned,
@@ -220,11 +241,33 @@ impl Engine<'_> {
         let request = Request::Round {
             commit: commit.to_owned(),
             fetched_at,
+            later: BTreeSet::new(),
         };
         let planned = self.compute(&request, true)?;
         let mut report = self.execute(planned)?;
         report.recovered = recovered;
         Ok(report)
+    }
+
+    /// A round that leaves the agents' files alone: it records what waits for a decision. What
+    /// a round applies by itself is left for the next one.
+    pub fn list(&self, commit: &str) -> Result<Report> {
+        let recovered = self.recover()?;
+        let mut later = BTreeSet::new();
+        loop {
+            let request = Request::Round {
+                commit: commit.to_owned(),
+                fetched_at: None,
+                later: later.clone(),
+            };
+            let planned = self.compute(&request, true)?;
+            if planned.moved.is_empty() {
+                let mut report = self.execute(planned)?;
+                report.recovered = recovered;
+                return Ok(report);
+            }
+            later.extend(planned.moved.into_iter().map(|c| c.key));
+        }
     }
 
     /// Accept frozen entries (`sync.decide` accept). Nothing moves until `commit`.
@@ -289,6 +332,7 @@ impl Engine<'_> {
             binding: planned.binding.digest()?,
             effects: redacted(&planned.effects),
             summary: planned.summary.iter().map(|s| redact(s)).collect(),
+            details: planned.details.iter().map(|s| redact(s)).collect(),
             confirm,
             request,
             planned,
@@ -298,12 +342,13 @@ impl Engine<'_> {
     /// Ask the caller's local confirmer about exactly this plan. Callers without one (MCP,
     /// background, batch CLI) get `needs_local_confirmation`.
     pub fn authorize(&self, caller: &Caller, prepared: &Prepared) -> Result<Option<Confirmation>> {
-        authorize(
+        authorize_with(
             prepared.confirm,
             caller,
             &prepared.planned.binding,
             &prepared.planned.effects,
             &prepared.summary,
+            &prepared.details,
         )
     }
 

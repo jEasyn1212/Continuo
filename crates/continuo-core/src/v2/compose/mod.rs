@@ -11,11 +11,8 @@ use crate::{
     },
     Result,
 };
-use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
 pub struct Origin {
@@ -88,6 +85,7 @@ pub fn resolve(
     let persona = target.persona.clone();
     let mut state = State::default();
     let mut on_demand_paths = BTreeMap::new();
+    let mut layers = Vec::new();
     for (layer, name) in [
         (Layer::Common, Some(common)),
         (Layer::Persona, persona.as_deref()),
@@ -100,6 +98,22 @@ pub fn resolve(
             return Err(Code::InvalidFormat.err("invalid set ID"));
         }
         let set: Set = view.parse(&format!("sets/{set_id}.toml"))?;
+        layers.push((layer, set_id, set));
+    }
+    // An entry reaches this agent when any set that names it lets it through. A skill that every
+    // set keeps from this agent must not come back in as the dependency of another one.
+    let agent = target.agent.clone();
+    let named = |allowed: bool| -> BTreeSet<String> {
+        layers
+            .iter()
+            .flat_map(|(_, _, set)| set.skills.iter().map(move |id| (set, id)))
+            .filter(|(set, id)| set.only.allows(EntryKind::Skill, id, &agent) == allowed)
+            .map(|(_, id)| id.clone())
+            .collect()
+    };
+    state.denied = &named(false) - &named(true);
+    for (layer, set_id, set) in layers {
+        let allowed = |kind, id: &str| set.only.allows(kind, id, &agent);
         let scope = Scope {
             layer,
             set: set_id,
@@ -115,6 +129,7 @@ pub fn resolve(
                     .map(|d| (&d.note, LoadMode::OnDemand, d.when.clone())),
             )
             .chain(set.manual.iter().map(|id| (id, LoadMode::Manual, None)))
+            .filter(|(id, ..)| allowed(EntryKind::Note, id))
         {
             let (meta, body, sha256) = view.note(id)?;
             let when = if mode == LoadMode::OnDemand {
@@ -164,18 +179,18 @@ pub fn resolve(
                     layer,
                     title,
                     body,
+                    path: view.note_source(id, &sha256)?,
                     sha256,
                     when: when.unwrap_or_default(),
-                    path: view.library().root().join(format!("notes/{id}.md")),
                     paths,
                 }),
             }
         }
-        for id in set.skills {
-            state.skill(view, &scope, &mut target, id)?;
+        for id in set.skills.iter().filter(|id| allowed(EntryKind::Skill, id)) {
+            state.skill(view, &scope, &mut target, id.clone())?;
         }
-        for id in set.mcp {
-            state.connection(view, &scope, &mut target, &id, vars)?;
+        for id in set.mcp.iter().filter(|id| allowed(EntryKind::Mcp, id)) {
+            state.connection(view, &scope, &mut target, id, vars)?;
         }
     }
     view.recheck()?;
@@ -220,6 +235,8 @@ struct State {
     // One approved tree, agent and install mode per resolution. An ID has
     // exactly one variant here. Distinct IDs may still collide by native name.
     installed: BTreeMap<String, String>,
+    /// Skills the sets of this target keep from its agent.
+    denied: BTreeSet<String>,
     names: BTreeMap<String, Vec<SkillFile>>,
     connections: BTreeMap<String, Value>,
     accounts: BTreeMap<String, Vec<(String, String)>>,
@@ -246,6 +263,9 @@ impl State {
                         self.origins
                             .push(scope.origin(EntryKind::Skill, &id, sha, parent));
                         continue;
+                    }
+                    if self.denied.contains(&id) {
+                        return Err(Code::Blocked.err("required skill excluded for target"));
                     }
                     if !visiting.insert(id.clone()) {
                         return Err(Code::Blocked.err("cyclic skill dependency"));
@@ -274,7 +294,7 @@ impl State {
                     } else {
                         format!("skills/{id}")
                     };
-                    let sha = view.previous(EntryKind::Skill, &id)?;
+                    let sha = view.version(&id)?;
                     self.origins
                         .push(scope.origin(EntryKind::Skill, &id, &sha, parent));
                     stack.push(Visit::Emit(id.clone(), root, sha));
@@ -292,18 +312,13 @@ impl State {
                     self.names.insert(name, files.clone());
                     self.installed.insert(id.clone(), sha256.clone());
                     if scope.emit {
+                        let (source, install) =
+                            view.skill_source(&id, &root, &files, target.install)?;
                         target.skills.push(ResolvedSkill {
                             id,
                             layer: scope.layer,
-                            source: view
-                                .vendor_copy(&root)
-                                .map(Path::to_owned)
-                                .unwrap_or_else(|| view.library().root().join(&root)),
-                            install: if view.vendor_copy(&root).is_some() {
-                                crate::v2::contract::SkillInstall::Copy
-                            } else {
-                                target.install
-                            },
+                            source,
+                            install,
                             root,
                             sha256,
                             files,
@@ -325,11 +340,7 @@ impl State {
     ) -> Result<()> {
         let path = format!("mcp/{id}.toml");
         let mut fields: Value = view.parse(&path)?;
-        if fields
-            .pointer("/targets/exclude")
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(&target.agent)))
-        {
+        if excluded(&fields, &target.agent) {
             return Ok(());
         }
         let object = fields
@@ -348,9 +359,14 @@ impl State {
             .remove("transport")
             .and_then(|v| v.as_str().map(str::to_owned))
             .ok_or_else(|| Code::InvalidFormat.err("missing transport"))?;
-        for key in ["cwd", "command", "args", "env", "headers", "url"] {
+        for key in EXPANDED {
             if let Some(v) = object.get_mut(key) {
-                expand(v, vars)?;
+                expand(v, vars).map_err(|mut e| {
+                    if let Some(details) = &mut e.details {
+                        details["entry"] = json!(id);
+                    }
+                    e
+                })?;
             }
         }
         let (service, accounts) = account_key(&transport, &fields)?;
@@ -381,6 +397,63 @@ impl State {
     }
 }
 
+/// Fields of a connection that may name layout variables.
+const EXPANDED: [&str; 6] = ["cwd", "command", "args", "env", "headers", "url"];
+
+fn excluded(fields: &Value, agent: &str) -> bool {
+    fields
+        .pointer("/targets/exclude")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(agent)))
+}
+
+/// Variables the connections of one landing name, by connection: what this machine needs a
+/// value for before [`resolve`] succeeds. Only the binding of `target` (agent, persona) counts.
+pub fn variables(
+    view: &Reviewed<'_>,
+    target: &ResolvedTarget,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    fn names(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Array(values) => values.iter().for_each(|v| names(v, out)),
+            Value::Object(fields) => fields.values().for_each(|v| names(v, out)),
+            Value::String(s) => out.extend(references(s).map(str::to_owned)),
+            _ => (),
+        }
+    }
+    let mut out = BTreeMap::new();
+    for set_id in [Some(view.library().common()), target.persona.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let set: Set = view.parse(&format!("sets/{set_id}.toml"))?;
+        for id in &set.mcp {
+            if !set.only.allows(EntryKind::Mcp, id, &target.agent) {
+                continue;
+            }
+            let fields: Value = view.parse(&format!("mcp/{id}.toml"))?;
+            if excluded(&fields, &target.agent) {
+                continue;
+            }
+            let mut found = BTreeSet::new();
+            for key in EXPANDED {
+                names(&fields[key], &mut found);
+            }
+            if !found.is_empty() {
+                out.insert(id.clone(), found);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Names of the layout variables a text refers to.
+pub fn references(text: &str) -> impl Iterator<Item = &str> {
+    text.split("${var:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
+}
+
 // Only expand pre-resolved, non-sensitive layout variables. Never evaluate
 // shell syntax, environment or secret references.
 fn expand(v: &mut Value, vars: &BTreeMap<String, String>) -> Result<()> {
@@ -405,7 +478,11 @@ fn expand(v: &mut Value, vars: &BTreeMap<String, String>) -> Result<()> {
                 let value = vars
                     .get(name)
                     .filter(|v| !v.is_empty() && !v.contains("${") && !v.contains(['\r', '\n']))
-                    .ok_or_else(|| Code::Blocked.err("missing or unresolved variable"))?;
+                    .ok_or_else(|| {
+                        Code::Blocked
+                            .err("missing or unresolved variable")
+                            .details(json!({ "variable": name }))
+                    })?;
                 text.push_str(prefix);
                 text.push_str(value);
                 rest = suffix;

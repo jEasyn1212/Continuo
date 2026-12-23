@@ -4,12 +4,14 @@ pub mod envelope;
 pub mod grants;
 pub mod identity;
 pub mod publish;
+pub mod sealed;
 
 use crate::{
     v2::contract::{is_id, Code},
     Error, Result,
 };
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::json;
 const MAX: usize = 50 * 1024 * 1024;
 const LIST: &str = "secrets/recipients.toml";
 const MANIFEST: &str = "secrets/manifest.toml";
@@ -22,6 +24,16 @@ fn blocked() -> Error {
 fn invalid() -> Error {
     Code::InvalidFormat.err("invalid encrypted entry or recipient metadata")
 }
+/// Why nothing was typed. A host's own error is never passed on, only that the person stopped.
+fn refused(e: Error) -> Error {
+    match e.code == Code::ConfirmationDeclined.as_str() {
+        true => Code::ConfirmationDeclined
+            .err("没有输入完，什么都没有改")
+            .details(json!({"reason": "input_cancelled"})),
+        false => blocked(),
+    }
+}
+
 fn checked(s: &str) -> Result<&str> {
     if is_id(s) {
         Ok(s)

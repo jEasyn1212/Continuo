@@ -24,6 +24,7 @@
 pub mod legacy;
 pub mod plan;
 mod revert;
+mod skills;
 pub mod store;
 pub mod verify;
 
@@ -151,7 +152,14 @@ pub struct RevertPreview {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub restore_paths: Vec<PathBuf>,
+    /// Automatic entries the takeover paused; giving the batch back starts them again.
     pub legacy_entries_to_restore: Vec<LegacyEntry>,
+    /// Entries only a person runs. Continuo never stopped them and does not start them.
+    #[serde(default)]
+    pub legacy_entries_manual: Vec<LegacyEntry>,
+    /// Where the files from before the takeover are kept, also afterwards.
+    #[serde(default)]
+    pub backup_path: PathBuf,
 }
 
 /// Result of a completed, verified explicit revert.
@@ -1118,6 +1126,7 @@ impl Takeover<'_> {
             }));
         };
         let mut checked_skill_parents = BTreeSet::new();
+        let managed = verify::managed(&backup.nodes);
         for node in &backup.nodes {
             // Defense in depth: never read auto-memory paths.
             if node.path.components().any(|c| {
@@ -1127,7 +1136,7 @@ impl Takeover<'_> {
             }) {
                 continue;
             }
-            let current = verify::read_node(self.guard, &node.path)?;
+            let current = verify::read_among(self.guard, &managed, &node.path)?;
             let observed_digest = node_sha256(&current);
             match &current {
                 Some(NodeState::File { content, .. }) => {

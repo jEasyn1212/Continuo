@@ -726,8 +726,12 @@ fn relative_stdio_cwd_is_absolute_in_confirmation_and_native_config_only() {
     impl LocalConfirmer for Check {
         fn confirm(&self, r: &ConfirmationRequest) -> Decision {
             clean(&format!("{r:?}"));
-            let cwd = format!("工作目录 {}", self.0.display());
-            assert!(r.summary.iter().any(|line| line.contains(&cwd)));
+            // Under the home directory the summary writes `~/`; the details keep the whole path.
+            let whole = self.0.to_str().unwrap();
+            let rest = whole.split_once("/home/").unwrap().1;
+            let cwd = format!("工作目录 ~/{rest}");
+            assert!(r.summary.iter().any(|line| line.contains(&cwd)), "{r:#?}");
+            assert!(r.details.iter().any(|line| line.contains(whole)), "{r:#?}");
             continuo_core::v2::contract::owner::testing::approve(r)
         }
     }

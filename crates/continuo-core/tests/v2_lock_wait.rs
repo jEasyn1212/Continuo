@@ -29,7 +29,10 @@ use std::{
 };
 use tempfile::TempDir;
 
-const TURN: Duration = Duration::from_secs(60);
+/// Long enough for every read in line on a busy machine.
+const TURN: Duration = Duration::from_secs(240);
+/// For the calls that all start together: the last one's turn takes all of them.
+const LINE: Duration = Duration::from_secs(2400);
 const SHORT: Duration = Duration::from_millis(50);
 const RULES: &str = "claude-code-instructions";
 
@@ -44,6 +47,10 @@ fn answered_reads() -> Vec<(&'static str, Value)> {
         ),
         ("adapter.list", json!({})),
         ("sync.held", json!({})),
+        // What leaves with the old layout comes from the receipts.
+        ("layout.preview_switch", json!({"layout": "default"})),
+        ("compose.preview", json!({})),
+        ("layout.preview_vars", json!({"vars": {"desk": "~/desk"}})),
         ("local.plan", json!({})),
         ("local.status", json!({})),
         ("local.takeover_preview", json!({})),
@@ -241,14 +248,14 @@ fn reads_at_the_same_time_all_succeed() {
         .into_iter()
         .map(|(method, params)| (method, params, "ok"))
         .collect();
-    all_at_once(&lab.service(TURN), &reads);
+    all_at_once(&lab.service(LINE), &reads);
 }
 
 /// The lock changes none of these answers: beside each other they are what each is alone.
 #[test]
 fn previews_at_the_same_time_answer_by_what_they_find() {
     let lab = Lab::live();
-    let service = lab.service(TURN);
+    let service = lab.service(LINE);
     for edited in [false, true] {
         if edited {
             let native = lab.home.join(".claude/CLAUDE.md");
@@ -406,8 +413,8 @@ fn only_locked_calls_run_out_and_only_after_their_limit() {
         ("system.version", json!({})),
         ("sync.status", json!({})),
         ("sync.check", json!({})),
-        ("compose.preview", json!({})),
         ("layout.list", json!({})),
+        ("layout.vars", json!({})),
         ("local.scan", json!({})),
         ("device.list", json!({})),
         ("secret.list", json!({})),

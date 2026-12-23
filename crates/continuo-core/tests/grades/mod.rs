@@ -9,6 +9,7 @@
 //! Presence shows up as an extra dialog here. `tests/v2_owner_guard.rs` checks every row is used.
 #![allow(dead_code)]
 use continuo_core::v2::contract::{
+    catalog,
     owner::testing::{take_approved, take_shown},
     Assurance::{self, Owner, Presence},
 };
@@ -90,6 +91,7 @@ pub const TABLE: &[Row] = &[
     row("local.reclaim restore text", &[("local.reclaim", Presence)]),
     row("local.reclaim unmanage", &[("local.reclaim", Presence)]),
     row("layout.select", &[("layout.select", Presence)]),
+    row("layout.set_vars", &[("layout.set_vars", Presence)]),
     // Library edits: code and connections need the owner wherever they are used; removals,
     // ID changes and bindings need the person's presence; plain text asks nothing.
     row("library.write mcp", &[("library.write", Owner)]),
@@ -97,6 +99,9 @@ pub const TABLE: &[Row] = &[
     row("library.write layout", &[("library.write", Presence)]),
     row("library.delete", &[("library.delete", Presence)]),
     row("library.rename_id", &[("library.rename_id", Presence)]),
+    // A third-party snapshot is replaced only when the person says so, even if only words change.
+    row("vendor.update text", &[("vendor.update", Presence)]),
+    row("vendor.update script", &[("vendor.update", Owner)]),
 ];
 
 /// Runs `call` and checks it asked exactly the confirmations of row `case`, and that macOS was
@@ -123,7 +128,7 @@ pub fn check<T>(case: &str, call: impl FnOnce() -> T) -> T {
     assert_eq!(shown.len(), owners.len(), "{case}: macOS dialogs {shown:?}");
     for (reason, method) in shown.iter().zip(owners) {
         assert!(
-            reason.starts_with(&format!("确认 {method}（确认码 ")),
+            reason.starts_with(&format!("确认「{}」（确认码 ", catalog::title(method))),
             "{case}: {reason}"
         );
     }

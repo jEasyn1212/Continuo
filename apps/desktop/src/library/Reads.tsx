@@ -3,14 +3,17 @@ import {
   call,
   Empty,
   ErrorNotice,
+  LandingLabel,
   MarkdownView,
+  oneLine,
   Panel,
   useShell,
+  useTitle,
+  visible,
 } from "../common";
-import { budgetText, LandingLabel, useTitle } from "./Impact";
+import { budgetText } from "./Impact";
 import { useKept } from "./reading";
 import type { Composed, Composition, Entry, Kind, Row } from "./types";
-import { oneLine, visible } from "./visible";
 import { split } from "./words";
 
 /** Copies a text of several lines; says whether it worked. */
@@ -74,7 +77,7 @@ export function Reads({
               {t.error ? (
                 <span>{title(t.target)}</span>
               ) : (
-                <LandingLabel agent={t.agent} target={t.target} />
+                <LandingLabel agent={t.agent} landing={t.target} />
               )}
             </button>
           ))}

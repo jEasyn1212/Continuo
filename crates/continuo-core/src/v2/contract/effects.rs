@@ -64,27 +64,44 @@ impl EffectKind {
         }
     }
 
-    /// Short name the confirmation surfaces use when they count effects by kind (the macOS
-    /// verification dialog: `MCP 连接 4、可执行内容 5、接管`).
+    /// Short name every confirmation surface shows for the kind, alone (`MCP 连接：…`) or with
+    /// a count (`MCP 连接 4、可执行内容 5、接管`). The App uses the same words.
     pub fn label(self) -> &'static str {
         use EffectKind::*;
         match self {
-            DynamicCommand => "动态命令",
-            ExternalReference => "外部引用",
+            DynamicCommand => "会运行的命令",
+            ExternalReference => "引用外部文件",
             ToolPermission => "工具权限",
-            ExecutableBit => "执行位",
+            ExecutableBit => "可执行标记",
             ExecutableContent => "可执行内容",
             McpConnection => "MCP 连接",
             SecretDestination => "凭据去向",
             Deletion => "删除",
             LayoutChange => "布局",
             VisibilityExpansion => "可见范围",
-            RemoteChange => "远端变更",
+            RemoteChange => "私有仓地址",
             RepositoryRevert => "仓库还原",
             Takeover => "接管",
-            Unknown => "未知",
+            Unknown => "未知影响",
         }
     }
+}
+
+/// `MCP 连接 4、可执行内容 5、接管`: how many there are of each kind, the ones that need the
+/// device owner first.
+pub fn counts(kinds: impl Iterator<Item = EffectKind>) -> String {
+    let mut found = std::collections::BTreeMap::new();
+    for kind in kinds {
+        *found.entry((!kind.needs_owner(), kind)).or_insert(0usize) += 1;
+    }
+    let counts: Vec<String> = found
+        .into_iter()
+        .map(|((_, kind), n)| match n {
+            1 => kind.label().to_owned(),
+            n => format!("{} {n}", kind.label()),
+        })
+        .collect();
+    counts.join("、")
 }
 
 /// What a local confirmation must prove, derived from the effects it confirms (review B M3).

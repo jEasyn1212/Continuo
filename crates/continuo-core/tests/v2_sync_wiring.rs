@@ -1,6 +1,7 @@
 //! Real local service and two isolated homes. No system identity or keychain.
 #![cfg(unix)]
 mod grades;
+mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{
     v2::{
@@ -1110,10 +1111,15 @@ fn three_agents_import_select_apply_and_preview_takeover_through_the_service() {
     assert_eq!(choices.as_object().unwrap().len(), 3, "{found}");
     params["choices"] = choices;
     let preview = a.call("import.batch_preview", params.clone()).unwrap();
-    assert_eq!(
-        preview["layout"],
-        json!({"layout":"default","targets":AGENTS,"selects":true})
-    );
+    let layout = &preview["layout"];
+    assert_eq!(layout["layout"], "default");
+    assert_eq!(layout["targets"], json!(AGENTS));
+    assert_eq!(layout["selects"], true);
+    assert_eq!(layout["conflicts"], json!([]));
+    // Chosen for everyone here, against the suggestion: each one then lands three times.
+    for reach in preview["reach"].as_array().unwrap() {
+        assert_eq!(reach["targets"], json!(AGENTS), "{preview}");
+    }
     assert!(
         preview["changes"]
             .as_array()
@@ -1408,11 +1414,12 @@ fn nonmember_existing_commit_can_pair_even_with_a_source_conflict() {
 }
 
 #[derive(Clone, Default)]
-struct Review(Arc<Mutex<Vec<String>>>);
+struct Review(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>);
 impl LocalConfirmer for Review {
     fn confirm(&self, r: &ConfirmationRequest) -> Decision {
         assert!(!format!("{r:?}").contains(PRIVATE));
         *self.0.lock().unwrap() = r.summary.clone();
+        *self.1.lock().unwrap() = r.details.clone();
         continuo_core::v2::contract::owner::testing::approve(r)
     }
 }
@@ -1734,7 +1741,9 @@ fn noncanonical_legacy_checkout_recovers_without_overwriting_local_edits() {
         let review = Review::default();
         let caller = Caller::app(Policy::FULL, Box::new(review.clone()));
         let result = a.svc.call(&caller, "sync.repair", repair).unwrap();
-        assert!(review.0.lock().unwrap().join(" ").contains("NFD → NFC"));
+        let shown = review.0.lock().unwrap().join(" ");
+        assert!(shown.contains("文件名改成统一的存法"), "{shown}");
+        assert!(review.1.lock().unwrap().join(" ").contains("NFD → NFC"));
         assert_eq!(result["active_changed"], true);
         assert_eq!(a.s.worktree_head(&a.root()).unwrap().unwrap(), a.head());
         let backup = Path::new(result["backup"].as_str().unwrap());
@@ -2058,7 +2067,7 @@ fn a_decision_is_only_about_the_version_that_was_listed() {
     assert_eq!(done["applied"][0]["id"], "desk", "{done}");
     let summary = review.0.lock().unwrap().clone();
     assert!(
-        summary.contains(&"remove mcp/desk.toml".to_owned()),
+        summary.contains(&"删除 mcp/desk.toml".to_owned()),
         "{summary:?}"
     );
     let held = b.call("sync.held", json!({})).unwrap();

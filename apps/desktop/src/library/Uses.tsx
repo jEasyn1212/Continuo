@@ -1,11 +1,16 @@
 import { useState } from "react";
-import { call, ErrorNotice, Panel } from "../common";
+import {
+  call,
+  ErrorNotice,
+  LandingLabel,
+  oneLine,
+  Panel,
+  useTitle,
+} from "../common";
 import { Receipt, useActing, type Done } from "./acting";
-import { LandingLabel, useTitle } from "./Impact";
 import { Proposal } from "./Proposal";
 import { useKept } from "./reading";
 import type { Composition, Entry, Kind, Row, Use, Written } from "./types";
-import { oneLine } from "./visible";
 import { including, setFile, USES, without, type SetFields } from "./words";
 
 /** How each landing of this machine gets one entry. */
@@ -116,7 +121,7 @@ export function Uses({
         <ul className="rows" aria-label="会读到它的落点">
           {landings.map((landing) => (
             <li key={landing.target}>
-              <LandingLabel agent={landing.agent} target={landing.target} />
+              <LandingLabel agent={landing.agent} landing={landing.target} />
               <span className="library-row-end">
                 <span className="tag">{USES[landing.use]}</span>
                 {landing.use !== "manual" && (

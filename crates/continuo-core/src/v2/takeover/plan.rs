@@ -9,7 +9,7 @@
 use super::{
     legacy::{strip_legacy_and_imported, LegacyBlock, LegacyEntry},
     store::{load_state, root, BackedNode, DriverSnapshot, TakeoverState},
-    verify::{read_node, snapshot_drivers},
+    verify::{is_link, read_node, snapshot_drivers},
     Takeover,
 };
 use crate::{
@@ -30,6 +30,7 @@ use crate::{
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
+        secrets::sealed::{Confidential, Reach},
     },
     Result,
 };
@@ -211,7 +212,7 @@ pub(super) struct Computed {
     pub drivers: Vec<DriverSnapshot>,
 }
 
-fn blocker(
+pub(super) fn blocker(
     kind: BlockerKind,
     target: Option<&str>,
     path: Option<PathBuf>,
@@ -580,7 +581,7 @@ impl Takeover<'_> {
         }
 
         let real_owned = self.writer.ownership()?;
-        let resolver = PhysicalPaths::from_fs();
+        let mut resolver = PhysicalPaths::from_fs();
 
         // Validate and render every landing.
         for landing in &landings {
@@ -785,7 +786,7 @@ impl Takeover<'_> {
                             for f in &r_skill.files {
                                 let repo_path =
                                     format!("{}/{}", r_skill.root.trim_end_matches('/'), f.path);
-                                if let Some(bytes) = self.staging.show(&commit, &repo_path)? {
+                                if let Some(bytes) = self.staging.clear(&commit, &repo_path)? {
                                     let mode = if f.executable { 0o755 } else { 0o644 };
                                     mem_sources =
                                         mem_sources.file_mode(copy.path.join(&f.path), bytes, mode);
@@ -809,6 +810,32 @@ impl Takeover<'_> {
                     let expected_source = self.worktree.join(&r_skill.root);
                     r_skill.source = expected_source.clone();
                     l_skill.source = expected_source;
+                }
+            }
+            // The text of an encrypted on-demand note exists on disk only as a private held copy.
+            for (r_note, l_note) in rendered_target
+                .on_demand
+                .iter_mut()
+                .zip(logical_target.on_demand.iter_mut())
+                .filter(|(n, _)| n.path.starts_with(held::root(self.paths)))
+            {
+                match held::note(self.paths, self.staging, &commit, r_note) {
+                    Ok(copy) => {
+                        for c in copy.changes {
+                            held_copy_changes.insert(c.path.clone(), c);
+                        }
+                        r_note.path = copy.path.clone();
+                        l_note.path = copy.path;
+                    }
+                    Err(err) => {
+                        blockers.push(blocker(
+                            BlockerKind::IncompleteSnapshot,
+                            Some(&tid),
+                            None,
+                            format!("文字 `{}` 副本校验失败：{}", r_note.id, err.message),
+                        ));
+                        skill_ok = false;
+                    }
                 }
             }
             if !skill_ok {
@@ -1058,6 +1085,8 @@ impl Takeover<'_> {
         //   legacy MCP keys, legacy Codex `developer_instructions` keys) that have NO prior
         //   Continuo ownership record, while NEVER pre-claiming an unrecorded `<!-- continuo:start -->`
         //   block.
+        // * Pre-claim an existing skill directory only when every node in it is what the library
+        //   holds for that skill (`takeover::skills`); the same package elsewhere goes away.
         let view = match HostView::open(&write_scopes, &field_rules) {
             Ok(v) => v,
             Err(err) => {
@@ -1083,7 +1112,37 @@ impl Takeover<'_> {
                 ));
             }
         };
+        let found = self.find_skills(
+            &mut target_plans,
+            &logical_landings,
+            &mut resolver,
+            &real_owned,
+            &commit,
+        )?;
+        if !found.blockers.is_empty() {
+            blockers.extend(found.blockers);
+            return Ok(self.blocked_computed(
+                layout,
+                commit,
+                repo_id,
+                worktree_before,
+                real_owned,
+                legacy_entries,
+                driver_snapshots,
+                target_previews,
+                manual_steps,
+                reload_required,
+                unverified,
+                blockers,
+            ));
+        }
         let mut takeover_owned = real_owned.clone();
+        for (path, claim) in found.claimed {
+            let list = takeover_owned.entry(path).or_default();
+            if !list.iter().any(|f| f.locator.is_none()) {
+                list.push(claim);
+            }
+        }
         for tp in &target_plans {
             for planned_op in &tp.plan.ops {
                 let phys = resolver.resolve(planned_op.op.path())?;
@@ -1101,7 +1160,11 @@ impl Takeover<'_> {
                 // Inspect current node on disk; if a legacy node/key exists at this exact path
                 // & locator, record its current digest in `takeover_owned` so `planner::inspect`
                 // allows taking it over (and records its exact `before` for backup & rollback).
-                let current_node = read_node(self.guard, &phys)?;
+                // Nothing is below a link that a directory replaces.
+                let current_node = match phys.parent().is_some_and(is_link) {
+                    true => None,
+                    false => read_node(self.guard, &phys)?,
+                };
                 let curr_sha =
                     match transforms::fragment_sha256(&planned_op.op, current_node.as_ref()) {
                         Ok(sha) => sha,
@@ -1126,33 +1189,6 @@ impl Takeover<'_> {
                         });
                     }
                 }
-                // Also for Copy skill dirs, pre-claim existing files inside the skill dir if any
-                // (none of which have `<!-- continuo:start -->`).
-                if let FileOp::Dir { .. } = &planned_op.op {
-                    for skill in &tp.skills {
-                        if skill.install == SkillInstall::Copy {
-                            for sf in &skill.files {
-                                let child = phys.join(&sf.path);
-                                if let Some(child_node) = read_node(self.guard, &child)? {
-                                    let child_already = real_owned.get(&child).is_some_and(|fs| {
-                                        fs.iter().any(|f| f.locator.is_none() && f.sha256.is_some())
-                                    });
-                                    if !child_already {
-                                        let list = takeover_owned.entry(child).or_default();
-                                        if !list.iter().any(|f| f.locator.is_none()) {
-                                            list.push(Fragment {
-                                                locator: None,
-                                                sources: Vec::new(),
-                                                readers: vec![tp.target_id.clone()],
-                                                sha256: Some(child_node.sha256()),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -1172,7 +1208,8 @@ impl Takeover<'_> {
                 } else {
                     BlockerKind::PlannerConflict
                 };
-                blockers.push(blocker(kind, None, None, err.message));
+                let path = err.details.as_ref().and_then(|d| d["path"].as_str());
+                blockers.push(blocker(kind, None, path.map(PathBuf::from), err.message));
                 return Ok(self.blocked_computed(
                     layout,
                     commit,
@@ -1304,9 +1341,12 @@ impl Takeover<'_> {
             effects.push(
                 EffectKind::ExternalReference,
                 phys.to_str().map(str::to_owned),
-                "replaces a legacy symlinked instruction file with a managed file",
+                "把旧工具的链接换成 Continuo 管理的文件",
             );
         }
+
+        // Import sources that would stay next to what is installed now.
+        changes.extend(found.removed.into_values());
 
         // Post-process MarkedBlock regular files: strip legacy `my-hub` / `my-skills` blocks and
         // exact verbatim duplicates of imported always notes outside the managed block (so the
@@ -1460,10 +1500,15 @@ impl Takeover<'_> {
 
         // Verify final changeset has no Unknown effects (e.g. Dir <-> Symlink swap) and obeys
         // read-back size limits (`ScopedView::DEFAULT_LIMIT`).
-        let native_changeset = Changeset {
+        let mut native_changeset = Changeset {
             changes,
             reverts: None,
         };
+        let confidential = Confidential::load(self.staging);
+        let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
+        let mut manual_steps = manual_steps;
+        manual_steps.extend(tightened.iter().cloned());
+        confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
         // The batch hands every agent's native configuration to Continuo at once (review B M3):
@@ -1471,7 +1516,7 @@ impl Takeover<'_> {
         effects.push(
             EffectKind::Takeover,
             None,
-            "接管本机 agent 的原生配置：受管资源、所有权记录与旧入口一起交给 Continuo",
+            "这台电脑上的 agent 配置以后由 Continuo 写",
         );
         if effects.tier() == Tier::Pause {
             blockers.push(blocker(
@@ -1558,6 +1603,7 @@ impl Takeover<'_> {
                 .map(|c| c.path.clone())
                 .collect(),
             undo: None,
+            left: Vec::new(),
         });
         next_ledger.prune(self.now);
 
@@ -1567,7 +1613,8 @@ impl Takeover<'_> {
         let mut ownership_preview = Vec::new();
         let mut backed_nodes = Vec::with_capacity(native_changeset.changes.len());
         let mut original_links = BTreeMap::new();
-        let diffs = Differ::new(self.host.user_home()).files(&native_changeset, &real_owned);
+        let diffs =
+            Differ::new(self.host.user_home(), confidential).files(&native_changeset, &real_owned);
 
         for (c, shown) in native_changeset.changes.iter().zip(diffs) {
             let targets: Vec<String> = c
@@ -1703,24 +1750,31 @@ impl Takeover<'_> {
 
         let mut summary = vec![
             format!(
-                "三家整批接管：布局 `{layout}`，共 {} 个落点、{} 个受管资源、{} 条链接",
+                "把这台电脑上的 agent 配置一次交给 Continuo 管理：布局「{layout}」，{} 个落点、{} 处内容、{} 条链接",
                 target_previews.len(),
                 resources.len(),
                 links.len()
             ),
+            format!("涉及的落点：{}", {
+                let ids: Vec<&str> = target_previews.iter().map(|t| t.id.as_str()).collect();
+                ids.join("、")
+            }),
             format!(
-                "旧入口：{} 项（手动入口不宣称禁用，不修改旧仓，不停止服务）",
+                "旧工具的入口有 {} 项：不改旧仓库，不停旧服务，要手动停用的照步骤自己来",
                 legacy_entries.len()
             ),
-            format!("合并驱动核验：{} 项", driver_snapshots.len()),
         ];
+        if !driver_snapshots.is_empty() {
+            summary.push(format!("核对过 {} 个合并程序", driver_snapshots.len()));
+        }
         for r in &resources {
             summary.push(redact(&format!(
-                "受管资源 {}（落点：{}）",
+                "接管 {}（落点 {}）",
                 r.path.display(),
-                r.targets.join(", ")
+                r.targets.join("、")
             )));
         }
+        summary.extend(tightened);
 
         let preview = TakeoverPreview {
             ready: true,

@@ -40,6 +40,7 @@ struct Museum {
     trusted: Vec<PathScope>,
     vendors: BTreeMap<String, Vec<Checkout>>,
     owned: Ownership,
+    personas: BTreeSet<String>,
 }
 impl Museum {
     fn new() -> Self {
@@ -81,6 +82,7 @@ impl Museum {
             trusted: vec![],
             vendors: BTreeMap::new(),
             owned: Ownership::new(),
+            personas: BTreeSet::new(),
         };
         m.source("claude-code", "desk", None, Some("work"));
         m
@@ -123,6 +125,7 @@ impl Museum {
             ownership: &self.owned,
             capacity: u64::MAX,
             layout: None,
+            personas: &self.personas,
         }
     }
     fn write(&self, name: &str, content: &str) {
@@ -195,17 +198,25 @@ fn seven_landings_old_blocks_and_profiles_do_not_collapse_by_name() {
         .iter()
         .flat_map(|r| &r.sources)
         .all(|s| s.takeover.unwrap().contains("接管")));
+    // Two profiles call their own text by the same name: told apart by persona, not left open.
     let profiles = all
         .items
         .iter()
-        .filter(|r| r.id == "codex-persona")
+        .filter(|r| r.id.starts_with("codex-persona"))
         .collect::<Vec<_>>();
     assert_eq!(profiles.len(), 2);
     assert_ne!(profiles[0].key, profiles[1].key);
     let mut selection = choose(shared, "shared", "common");
     for r in profiles {
-        assert!(matches!(r.column, Column::Attention { .. }));
         let profile = r.sources[0].profile.as_ref().unwrap();
+        assert_eq!(
+            r.column,
+            Column::Persona {
+                set: profile.clone()
+            }
+        );
+        assert_eq!(r.id, format!("codex-persona-{profile}"));
+        assert_eq!(r.suggestion.as_ref().unwrap().basis, Basis::Persona);
         selection.extend(choose(r, profile, profile));
     }
     let reviewed = b.preview(&selection).unwrap();

@@ -16,6 +16,7 @@ import {
 } from "../api";
 import { OPERATIONS, terminalCommand, type Method } from "../operations";
 import { CopyLine } from "./CopyLine";
+import { effectName } from "./effects";
 import { describeError } from "./errors";
 import { Modal } from "./Modal";
 
@@ -39,29 +40,20 @@ type RunLocal = <T>(
 ) => Promise<LocalOutcome<T>>;
 const ConfirmContext = createContext<RunLocal | null>(null);
 
-/** Effect kinds as core names them (`EffectKind::label`). */
-const EFFECTS: Record<string, string> = {
-  dynamic_command: "会运行的命令",
-  external_reference: "引用外部文件",
-  tool_permission: "工具权限",
-  executable_bit: "可执行标记",
-  executable_content: "可执行内容",
-  mcp_connection: "MCP 连接",
-  secret_destination: "凭据去向",
-  deletion: "删除",
-  layout_change: "布局",
-  visibility_expansion: "可见范围",
-  remote_change: "私有仓地址",
-  repository_revert: "仓库还原",
-  takeover: "接管",
-  unknown: "未知影响",
-};
-
 /**
  * Parameters that say which preview or version the person looked at. Sending the same one again
  * can only fail again: the page has to read anew.
  */
 const SEEN = ["plan", "preview", "version", "expected"];
+
+/**
+ * Operations core asks a value for after the confirmation, in the App's own native window: a
+ * secret or a passphrase never goes through this page.
+ */
+const TYPED: Partial<Record<Method, string>> = {
+  "secret.set": "密钥的值",
+  "recovery.create": "恢复口令",
+};
 
 type View = { step: number } & (
   | { kind: "review"; request: ConfirmationRequest }
@@ -204,6 +196,7 @@ function ConfirmDialog({
   }
   const { request } = view;
   const name = OPERATIONS[request.method];
+  const typed = TYPED[request.method];
   if (view.kind === "waiting")
     return (
       <Modal
@@ -217,6 +210,7 @@ function ConfirmDialog({
           ，一致再点「确认」。
           {request.assurance === "owner" &&
             "随后 macOS 会要求 Touch ID 或登录密码，那里也应显示同一个确认码。"}
+          {typed && `最后在 Continuo 弹出的小窗口里输入${typed}。`}
         </p>
       </Modal>
     );
@@ -236,7 +230,7 @@ function ConfirmDialog({
         <p>
           <strong>还没有做任何改动。</strong>
           {desktopAvailable
-            ? "这一步要输入口令或密钥，App 里的安全输入框尚未提供。请把下面这行粘贴到终端运行。"
+            ? "这一步现在只能在终端里做。请把下面这行粘贴到终端运行。"
             : command
               ? "请打开 Continuo App 做同样的操作，或者把下面这行粘贴到终端运行，在那里核对确认。"
               : "请打开 Continuo App 做同样的操作。"}
@@ -267,6 +261,8 @@ function ConfirmDialog({
         点「去确认」后会弹出系统对话框，在那里点「确认」才会执行。
         {request.assurance === "owner" &&
           "这次改动风险较高，还需要 Touch ID 或这台 Mac 的登录密码。"}
+        {typed &&
+          `确认之后会再弹出一个小窗口，在那里输入${typed}。输入的内容不经过这个页面，也不显示出来。`}
       </p>
     </Modal>
   );
@@ -276,41 +272,91 @@ function Code({ request }: { request: ConfirmationRequest }) {
   return <code className="confirm-code">{request.code}</code>;
 }
 
-/** Core's own request, as text: summary, effects and code. */
+/**
+ * Core's own request, as text: summary, effects, details and code. A long one starts with core's
+ * overview (totals, high-risk effects first, how many are left); the details hold all of it.
+ */
 function Request({ request }: { request: ConfirmationRequest }) {
   if (!request.binding) return null;
+  const { overview } = request;
+  const effects = (overview?.effects ?? request.effects).map((effect) =>
+    "text" in effect ? { kind: effect.kind, detail: effect.text } : effect,
+  );
   return (
     <>
-      {request.summary.length > 0 && (
-        <ul className="confirm-summary" aria-label="要做的事">
-          {request.summary.map((line, index) => (
-            <li key={index}>{line}</li>
-          ))}
-        </ul>
-      )}
-      {request.effects.length > 0 && (
+      <Lines
+        lines={overview?.summary ?? request.summary}
+        more={overview?.summary_more}
+      />
+      {effects.length > 0 && (
         <section aria-label="影响">
           <h3>影响</h3>
-          <ul className="confirm-effects">
-            {request.effects.map((effect, index) => (
-              <li key={index}>
-                <span className="tag warn">
-                  {EFFECTS[effect.kind] ?? EFFECTS.unknown}
-                </span>
-                <span>
-                  {effect.detail}
-                  {(effect.path || effect.entry) && (
-                    <code>{effect.path ?? effect.entry}</code>
-                  )}
-                </span>
-              </li>
-            ))}
-          </ul>
+          {overview?.totals && <p>{overview.totals}</p>}
+          <EffectList effects={effects} />
+          {overview?.effects_more && (
+            <p className="muted">{overview.effects_more}</p>
+          )}
         </section>
       )}
+      <details className="confirm-details">
+        <summary>详情</summary>
+        {overview && (
+          <>
+            <Lines lines={request.summary} label="全部要做的事" />
+            <section aria-label="全部影响">
+              <h3>全部影响</h3>
+              <EffectList effects={request.effects} />
+            </section>
+          </>
+        )}
+        <ul>
+          {request.details.map((line, index) => (
+            <li key={index}>{line}</li>
+          ))}
+          <li>绑定摘要 {request.binding}</li>
+        </ul>
+      </details>
       <p>
         确认码 <Code request={request} />
       </p>
     </>
+  );
+}
+
+function Lines({
+  lines,
+  more,
+  label = "要做的事",
+}: {
+  lines: string[];
+  more?: string | null;
+  label?: string;
+}) {
+  if (lines.length === 0) return null;
+  return (
+    <ul className="confirm-summary" aria-label={label}>
+      {lines.map((line, index) => (
+        <li key={index}>{line}</li>
+      ))}
+      {more && <li className="muted">{more}</li>}
+    </ul>
+  );
+}
+
+function EffectList({ effects }: { effects: ConfirmationRequest["effects"] }) {
+  return (
+    <ul className="confirm-effects">
+      {effects.map((effect, index) => (
+        <li key={index}>
+          <span className="tag warn">{effectName(effect.kind)}</span>
+          <span>
+            {effect.detail}
+            {(effect.path || effect.entry) && (
+              <code>{effect.path ?? effect.entry}</code>
+            )}
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }

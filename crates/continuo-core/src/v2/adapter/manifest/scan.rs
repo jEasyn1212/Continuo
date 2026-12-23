@@ -35,7 +35,7 @@ impl Detector {
                 (count > 0).then(|| Finding {
                     kind: EffectKind::DynamicCommand,
                     // Command text may carry credentials, so only the count is reported.
-                    detail: format!("{count} dynamic command(s) (!`…`) run when the text loads"),
+                    detail: format!("读到这段文字时会运行 {count} 条命令（!`…`）"),
                 })
             }
             Detector::AtImport => {
@@ -53,7 +53,7 @@ impl Detector {
                     };
                     Finding {
                         kind: EffectKind::ExternalReference,
-                        detail: format!("imports other files: {}{more}", shown.join(", ")),
+                        detail: format!("引用别的文件：{}{more}", shown.join("、")),
                     }
                 })
             }
@@ -124,13 +124,13 @@ pub fn scan_skill_frontmatter(markdown: &str) -> Option<Finding> {
     let Ok(val) = serde_yaml::from_str::<serde_json::Value>(&yaml) else {
         return Some(Finding {
             kind: EffectKind::Unknown,
-            detail: "SKILL.md frontmatter could not be parsed".into(),
+            detail: "SKILL.md 开头的设置读不懂".into(),
         });
     };
     let Some(map) = val.as_object() else {
         return Some(Finding {
             kind: EffectKind::Unknown,
-            detail: "SKILL.md frontmatter is not a YAML mapping".into(),
+            detail: "SKILL.md 开头的设置不是键值格式".into(),
         });
     };
     let extra: Vec<&str> = map
@@ -141,8 +141,8 @@ pub fn scan_skill_frontmatter(markdown: &str) -> Option<Finding> {
     (!extra.is_empty()).then(|| Finding {
         kind: EffectKind::ToolPermission,
         detail: format!(
-            "SKILL.md declares frontmatter keys beyond name/description: {}",
-            extra.join(", ")
+            "SKILL.md 开头除了名字和说明，还设置了：{}",
+            extra.join("、")
         ),
     })
 }

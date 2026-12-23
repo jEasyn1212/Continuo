@@ -6,6 +6,8 @@ use crate::v2::{
 };
 use destination::Slot;
 use program::Program;
+use sealed::Opener;
+use std::sync::Arc;
 
 // Read-only projections of the C1 anchor and C2 approval. Never deserialize
 // drafts, private keys or passphrases as part of plan preparation.
@@ -257,7 +259,8 @@ impl Batch {
         };
         let view = library
             .reviewed(&result.inventory)
-            .map_err(|_| reason("worktree_dirty"))?;
+            .map_err(|_| reason("worktree_dirty"))?
+            .opened(Arc::new(Opener::new(env)));
         let selection = single::Selection::from_local(&cfg)?;
         let rules = single::Rules {
             options: Some(options),
@@ -284,8 +287,13 @@ impl Batch {
             };
             // Composition already narrows `x` to the selected agent's flat options (B5), the
             // only members B3's codec accepts.
-            let mut resolved =
-                compose::resolve(&view, target.clone(), None, &expansion.vars)?.target;
+            let mut resolved = match compose::resolve(&view, target.clone(), None, &expansion.vars)
+            {
+                // A landing stopped by an encrypted entry has nothing to release; the
+                // others do not wait for it.
+                Err(e) if sealed::refused(&e) => continue,
+                composed => composed?.target,
+            };
             if resolved.mcp.is_empty() {
                 continue;
             }

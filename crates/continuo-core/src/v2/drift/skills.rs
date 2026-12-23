@@ -1,6 +1,7 @@
 //! Never use a native link as a read capability. Check only the independently
 //! reviewed source root, rejecting new links, files, missing files and mode changes.
 use super::*;
+use crate::v2::secrets::sealed;
 
 fn source(skill: &ResolvedSkill, guard: &PathGuard) -> Result<ScopedView> {
     guard.verify(&skill.source)?;
@@ -190,6 +191,7 @@ impl Drift<'_> {
         effects: &mut Effects,
     ) -> Result<RepoChangeset> {
         let parent = self.staging.head()?.ok_or_else(stale)?;
+        sealed::refuse_reclaim(self.staging, &parent, &file.path)?;
         let existing = self.staging.show(&parent, &file.path)?.ok_or_else(stale)?;
         let entry = file.before.as_ref().ok_or_else(stale)?;
         let after = file.after.as_ref().ok_or_else(stale)?;
@@ -203,14 +205,14 @@ impl Drift<'_> {
             effects.push(
                 EffectKind::ExecutableBit,
                 path.clone(),
-                "changes a skill file's executable bit",
+                "改了技能文件的可执行标记",
             );
         }
         if after.executable || !file.path.ends_with(".md") {
             effects.push(
                 EffectKind::ExecutableContent,
                 path.clone(),
-                "changes a script or skill resource",
+                "改了技能里的脚本或资源",
             );
         }
         if file.path.ends_with("/SKILL.md") {
@@ -222,7 +224,7 @@ impl Drift<'_> {
                 effects.push(
                     EffectKind::ToolPermission,
                     path.clone(),
-                    "changes skill frontmatter",
+                    "改了技能开头的设置",
                 );
             }
         }
@@ -230,14 +232,14 @@ impl Drift<'_> {
             effects.push(
                 EffectKind::DynamicCommand,
                 path.clone(),
-                "skill contains a dynamic command",
+                "技能里有会运行的命令",
             );
         }
         if text.contains('@') {
             effects.push(
                 EffectKind::ExternalReference,
                 path,
-                "skill may reference an external file",
+                "技能里可能引用了外部文件",
             );
         }
         Ok(RepoChangeset {

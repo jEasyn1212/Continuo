@@ -39,6 +39,6 @@ High-risk confirmations ask macOS LocalAuthentication to verify the device owner
 - [block2 0.6.2](https://github.com/madsmtm/objc2) (MIT): Objective-C blocks, for the LocalAuthentication reply.
 - [objc2-foundation 0.3.2](https://github.com/madsmtm/objc2) (MIT): `NSString` and `NSError`.
 - [objc2-local-authentication 0.3.2](https://github.com/madsmtm/objc2) (Zlib OR Apache-2.0 OR MIT): `LAContext` and `deviceOwnerAuthentication`.
-- [objc2-app-kit 0.3.2](https://github.com/madsmtm/objc2) (Zlib OR Apache-2.0 OR MIT), desktop App only: `NSAlert`. It and `objc2`/`objc2-foundation` were already in Tauri's dependency tree.
+- [objc2-app-kit 0.3.2](https://github.com/madsmtm/objc2) (Zlib OR Apache-2.0 OR MIT), desktop App only: `NSAlert` and its text fields. It and `objc2`/`objc2-foundation` were already in Tauri's dependency tree.
 
 No source is copied. Retain their upstream license texts when distributing the application.

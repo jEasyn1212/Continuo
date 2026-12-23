@@ -86,7 +86,13 @@ let world: {
   items: ReturnType<typeof item>[];
   written: string[];
   taken: boolean;
+  /** Taken over before and taken back: the record stays, without a batch in force. */
+  takenBack?: boolean;
   ready: boolean;
+  /** What naming the folder of a third-party skill leads to. */
+  vendor?: (grant: Json) => { view: Json };
+  /** The set the layout already gives every configuration. */
+  bound?: string;
   /** What a newer service adds. */
   facts: Json;
   thisDevice?: string;
@@ -154,7 +160,6 @@ const service: Record<string, (params: Json) => Answer> = {
         : [],
     }),
   "compose.preview": () => ok({ head: head(), layout: "default", targets: [] }),
-  "library.list": () => ok({ head: head(), entries: [] }),
   "repo.init": () => {
     if (world.library) return no("already_exists");
     world.library = true;
@@ -181,12 +186,47 @@ const service: Record<string, (params: Json) => Answer> = {
       ...(world.thisDevice && { this_device: { id: world.thisDevice } }),
     }),
   "secret.list": () =>
-    ok({ published: ["import-1"], local_only: [], drafts: [], paused: false }),
-  "import.batch_preview": ({ choices }) => {
+    ok({
+      published: ["import-1"],
+      local_only: [],
+      drafts: [],
+      paused: false,
+    }),
+  // Nothing in it yet, so 知识库 offers the import.
+  "library.list": () => ok({ head: head(), entries: [] }),
+  "import.batch_preview": ({ choices, sources, vendors }) => {
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
+    const views = ((vendors ?? []) as Json[]).map((grant) => ({
+      id: grant.id,
+      warnings: [],
+      ...world.vendor!(grant).view,
+    })) as Json[];
+    const ready = (id: string) => views.find((v) => v.id === id && v.repo);
     return ok({
       digest: digest(1000 + world.commit),
-      items: world.items.filter((i) => !world.imported.includes(i.key)),
+      vendors: views,
+      items: world.items
+        .filter((i) => !world.imported.includes(i.key))
+        .map((i) =>
+          ready(i.id)
+            ? {
+                ...i,
+                external: null,
+                selectable: true,
+                column: { column: "attention", reason: "需确认" },
+                sources: i.sources.map((s) => ({ ...s, origin: "vendor" })),
+                pins: [
+                  {
+                    variant: "default",
+                    repo: ready(i.id)!.repo,
+                    commit: digest(9),
+                    subdir: "fold",
+                    license: "UNKNOWN",
+                  },
+                ],
+              }
+            : i,
+        ),
       skipped: [
         { path: `${HOME}/.claude/history.jsonl`, reason: "not_read" },
         ...world.imported.map((path) => ({ path, reason: "existing" })),
@@ -194,10 +234,47 @@ const service: Record<string, (params: Json) => Answer> = {
       effects: [],
       changes: picked.map((c) => ({ path: `notes/${c.id}.md` })),
       incomplete: [],
+      sources: (sources as Json[]).map((s) => ({
+        native_profile: null,
+        persona: null,
+        shared: false,
+        from: s.persona ? "chosen" : "none",
+        ...s,
+      })),
+      reach: Object.entries((choices ?? {}) as Record<string, Json>).map(
+        ([key, c]) => ({
+          key,
+          targets: TARGETS.map((t) => t.id).filter(
+            (id) =>
+              c.set === "common" &&
+              (!c.only || (c.only as string[]).includes(id)),
+          ),
+        }),
+      ),
       layout: {
         layout: "default",
         targets: picked.length ? TARGETS.map((t) => t.id) : [],
+        filled: [],
         selects: picked.length > 0,
+        conflicts: world.bound
+          ? (sources as Json[])
+              .filter((s) => s.persona && s.persona !== world.bound)
+              .map((s) => ({
+                kind: "other_set",
+                target: s.agent,
+                agent: s.agent,
+                home: s.root,
+                native_profile: null,
+                bound: world.bound,
+                wanted: s.persona,
+              }))
+          : [],
+        landings: TARGETS.map(({ id, agent }) => ({
+          id,
+          agent,
+          native_profile: null,
+          persona: null,
+        })),
       },
     });
   },
@@ -228,7 +305,12 @@ const service: Record<string, (params: Json) => Answer> = {
               error: { code: "blocked", message: "encrypted note" },
             },
           ],
-      ...(world.taken && { takeover: { alerts: [] } }),
+      ...((world.taken || world.takenBack) && {
+        takeover: {
+          alerts: [],
+          active: world.taken ? { batch_id: "batch-1" } : null,
+        },
+      }),
     }),
   "local.plan": ({ target }) => {
     const path = `${HOME}/${target}.json`;
@@ -272,6 +354,7 @@ const service: Record<string, (params: Json) => Answer> = {
           skills: [],
           vendor_skills: [],
           mcp: ["gallery"],
+          degradations: [],
         },
       ],
       resources: [
@@ -280,6 +363,8 @@ const service: Record<string, (params: Json) => Answer> = {
           targets: ["claude-code"],
           before_sha256: digest(1),
           after_sha256: digest(2),
+          legacy_blocks_replaced: [],
+          imported_duplicates_removed: 0,
         },
       ],
       links: [],
@@ -441,7 +526,8 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
     "停止手动运行旧的同步命令",
   );
   expect(
-    screen.getByLabelText("还没有在真实环境里验证过的").textContent,
+    screen.getByText("还没有在真实 agent 上验证过的地方").closest("details")!
+      .textContent,
   ).toContain("没有在真实会话里试过");
   await click("按这份计划接管");
   await confirm();
@@ -539,9 +625,7 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
   await connected();
   await screen.findByText("已勾选 1 项");
   expect(screen.getByText("2 处内容相同，合成一份")).toBeTruthy();
-  expect(screen.getByLabelText("rules 的来源").textContent).toContain(
-    `${HOME}/copy`,
-  );
+  expect(screen.getByLabelText("rules 的来源").textContent).toContain("~/copy");
   expect(now()).toContain("历史里仍然有明文");
   expect(now()).toContain("账号、会话、记忆这类内容，从来不读");
   expect(now()).toContain("需提供来源锁");
@@ -585,6 +669,145 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
       secrets: { "import-1": "discard" },
     },
   });
+});
+
+test("Each item says why it goes where, can be changed, and shows where it lands", async () => {
+  const one = {
+    column: { column: "common" },
+    suggestion: { set: "common", only: ["codex"], basis: "one_agent" },
+  };
+  const codex = item("x").sources.map((s) => ({ ...s, agent: "codex" }));
+  world.items = [
+    item("rules", {
+      suggestion: { set: "common", only: [], basis: "shared" },
+      sources: [...item("rules").sources, ...codex],
+    }),
+    item("press", { ...one, kind: "skill", sources: codex }),
+    item("clock", { ...one, kind: "skill", sources: codex }),
+    item("desk", {
+      column: { column: "persona", set: "work" },
+      suggestion: { set: "work", only: [], basis: "persona" },
+    }),
+  ];
+  world.bound = "work";
+  await connected();
+  await screen.findByText("已勾选 4 项");
+  const group = (name: string) =>
+    screen.getByRole("region", { name }).textContent;
+  expect(group("建议共用")).toContain("Claude Code、Codex 里内容相同");
+  expect(group("建议只给原来的 agent")).toContain(
+    "只在 Codex 里有，建议只给 Codex",
+  );
+  expect(group("建议只给某一种用途")).toContain("「工作」配置");
+  expect(now()).not.toContain("还要在布局里指定");
+
+  // Opened to every agent, and to one more: the last one cannot be taken away.
+  const agents = (id: string) =>
+    within(
+      screen.getByRole("group", { name: `${id} 给哪些 agent`, hidden: true }),
+    );
+  const tick = (id: string, name: RegExp) =>
+    act(async () =>
+      fireEvent.click(agents(id).getByRole("checkbox", { name, hidden: true })),
+    );
+  await tick("press", /所有 agent/);
+  expect(
+    agents("clock").getByRole<HTMLInputElement>("checkbox", {
+      name: "Codex",
+      hidden: true,
+    }).disabled,
+  ).toBe(true);
+  await tick("clock", /Claude Code/);
+
+  // What a configuration is used for is asked, and never overrides the layout.
+  await act(async () =>
+    fireEvent.change(
+      await screen.findByLabelText(`Codex ${HOME}/.codex 的用途`),
+      { target: { value: "personal" } },
+    ),
+  );
+  await screen.findByText("已勾选 4 项");
+  await click("核对要导入的内容");
+  const conflict = await screen.findByRole("region", {
+    name: "和现在的布局对不上",
+  });
+  expect(conflict.textContent).toContain(
+    "布局里是只给工作用，这次选的是只给个人用",
+  );
+  expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
+  await click(`${HOME}/.codex 照现在的布局`);
+
+  await button("导入这 4 项");
+  const list = within(screen.getByLabelText("将要导入"));
+  const row = (id: string) => list.getByText(id).closest("li")!.textContent;
+  expect(row("rules")).toContain("会装到 Claude Code、Codex");
+  expect(row("desk")).toContain("哪儿都装不到");
+  await click("导入这 4 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  const { choices, sources } = changes("import.batch_commit")[0].params;
+  expect(choices).toEqual({
+    "key-rules": { id: "rules", set: "common" },
+    "key-press": { id: "press", set: "common" },
+    "key-clock": { id: "clock", set: "common", only: ["codex", "claude-code"] },
+    "key-desk": { id: "desk", set: "work" },
+  });
+  expect((sources as Json[])[1].persona).toBe("work");
+});
+
+test("A third-party skill is read only when asked, says what is missing, and is then chosen", async () => {
+  const path = `${HOME}/hub/.skills-vendor/kit/fold`;
+  const manifest = `${HOME}/hub/skills.external.json`;
+  const link = {
+    kind: "skill",
+    column: { column: "local" },
+    selectable: false,
+    encryption_prompt: null,
+    external: { path, manifest },
+  };
+  // Two configurations of one agent link to the same folder; it is sent once.
+  const [place] = item("fold").sources;
+  const both = [place, { ...place, profile: "work" }];
+  world.items = [item("rules"), item("fold", { ...link, sources: both })];
+  world.vendor = (grant) =>
+    grant.repo
+      ? { view: { repo: grant.repo, missing: [], problem: null } }
+      : { view: { repo: null, missing: ["repo"], problem: null } };
+  await connected();
+  await screen.findByText("已勾选 1 项");
+  const last = () =>
+    sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+      .vendors;
+  expect(last()).toEqual([]);
+  await click("读取 fold 的来源");
+  await screen.findByText("检出里没有写来源，或者写的地址不能用。");
+  const sources = [{ agent: "claude-code", path }];
+  expect(last()).toEqual([{ id: "fold", sources, manifest }]);
+
+  await type("fold 的来源清单", "hub/list.json");
+  expect(now()).toContain("请写完整路径");
+  await type("fold 的来源清单", "");
+  const repo = "https://source.invalid/kit.git";
+  await type("fold 的来源地址", repo);
+  await click("读取 fold 的来源");
+  // Now it can be chosen, one by one, and keeps the name its source knows.
+  await screen.findByText(/第三方技能，Claude Code 在用/);
+  expect(now()).toContain("许可不明");
+  expect(screen.queryByLabelText("从别处链接来的技能")).toBeNull();
+  await screen.findByText("已勾选 1 项");
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^fold/ })),
+  );
+  expect(screen.getByLabelText<HTMLInputElement>("fold 的名字").disabled).toBe(
+    true,
+  );
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.vendors).toEqual([
+    { id: "fold", sources, repo },
+  ]);
 });
 
 test("Encrypted content asks for the private repository, then for a passphrase, then goes", async () => {
@@ -762,6 +985,7 @@ test("A takeover that is refused shows every reason and can wait", async () => {
     layouts: true,
     selected: true,
     ready: false,
+    takenBack: true,
   });
   localStorage.setItem(
     "continuo.onboarding",
@@ -822,7 +1046,9 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
 
   await step("预览并写入这台电脑");
   const row = within(await screen.findByLabelText("claude-code"));
-  await row.findByText(/新建 .*claude-code\.json/);
+  expect((await row.findByText("新建")).closest("li")!.textContent).toContain(
+    "~/claude-code.json",
+  );
   expect(row.getByText(/原文仍在/).textContent).not.toContain("original:");
   await act(async () =>
     fireEvent.click(row.getByRole("button", { name: "写入 1 个文件" })),

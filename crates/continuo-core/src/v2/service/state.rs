@@ -13,6 +13,7 @@ use crate::{
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
+        secrets::sealed::Opener,
     },
     Error, Result,
 };
@@ -23,6 +24,7 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 /// Largest local state file the service reads.
@@ -77,6 +79,7 @@ pub(super) fn trusted_staging(env: &ServiceEnv, state: &RepoState) -> Staging {
     Staging::new(env.paths(), env.git())
         .with_guard(env.guard().clone())
         .with_host(Host::with_roots(&roots, Some(&state.repo_id)))
+        .with_opener(Arc::new(Opener::new(env)))
 }
 
 /// `repo_id` of `continuo.toml` in `commit`; `repo_mismatch` unless it is the trusted one.
@@ -557,6 +560,21 @@ pub(super) struct Active {
     pub library: Library,
     /// `None` until the first layout exists.
     pub local: Option<LocalChoice>,
+}
+
+impl Active {
+    /// The selected layout and this machine's choices; stops on settings not honoured yet.
+    pub fn choice(&self) -> Result<&LocalChoice> {
+        let local = self.local.as_ref().ok_or_else(|| {
+            Code::NotFound.err("no layout is selected on this machine yet; import first")
+        })?;
+        if local.unsupported {
+            return Err(Code::Blocked.err(
+                "local.toml uses a setting this release cannot honour yet; nothing is rendered",
+            ));
+        }
+        Ok(local)
+    }
 }
 
 pub(super) fn active(env: &ServiceEnv) -> Result<Active> {

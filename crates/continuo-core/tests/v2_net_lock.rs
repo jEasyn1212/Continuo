@@ -29,7 +29,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -952,6 +955,79 @@ fn changing_the_remote_waits_for_the_round() {
     lab.ok("sync.run", json!({}));
     assert_eq!(other.main(), lab.head());
     assert_eq!(lab.remote.main(), first);
+}
+
+/// Confirms once a sync round of somebody else has started, and notes what is asked after that.
+struct Meanwhile {
+    env: ServiceEnv,
+    round: Mutex<Option<(mpsc::Sender<()>, thread::JoinHandle<()>)>>,
+    asked: Arc<AtomicBool>,
+}
+impl LocalConfirmer for Meanwhile {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        let env = self.env.clone();
+        let (finish, wait) = mpsc::channel();
+        let (started, held) = mpsc::channel();
+        let round = thread::spawn(move || {
+            let _round = env.round().unwrap();
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        held.recv().unwrap();
+        *self.round.lock().unwrap() = Some((finish, round));
+        Yes.confirm(request)
+    }
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        Some(Arc::new(Asked(self.asked.clone())))
+    }
+}
+struct Asked(Arc<AtomicBool>);
+impl LocalInput for Asked {
+    fn retype(&self, shown: &SecretString) -> continuo_core::Result<SecretString> {
+        self.0.store(true, Ordering::SeqCst);
+        Yes.retype(shown)
+    }
+    fn passphrase(&self) -> continuo_core::Result<SecretString> {
+        Yes.passphrase()
+    }
+    fn value(&self, id: &str) -> continuo_core::Result<Secret> {
+        Yes.value(id)
+    }
+}
+
+/// Creating a recovery passphrase fetches before it asks for one. That fetch waits for a round
+/// like the publication itself, so nobody writes down a passphrase that is then refused.
+#[test]
+fn a_recovery_passphrase_is_not_asked_for_beside_a_round() {
+    let lab = Lab::live();
+    lab.ok("device.setup", json!({"backend": "file"}));
+    let asked = Arc::new(AtomicBool::new(false));
+    let person = Arc::new(Meanwhile {
+        env: lab.service(TURN).env().clone(),
+        round: Mutex::new(None),
+        asked: asked.clone(),
+    });
+    struct Shared(Arc<Meanwhile>);
+    impl LocalConfirmer for Shared {
+        fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+            self.0.confirm(request)
+        }
+        fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+            self.0.local_input()
+        }
+    }
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(Shared(person.clone())));
+    let service = lab.service(Duration::from_secs(2));
+    let refused = service
+        .call(&caller, "recovery.create", json!({}))
+        .unwrap_err();
+    let (finish, round) = person.round.lock().unwrap().take().unwrap();
+    drop(finish);
+    round.join().unwrap();
+    assert_eq!(refused.code, "syncing", "{refused}");
+    assert!(!asked.load(Ordering::SeqCst), "asked for a passphrase");
+    // Alone it goes through.
+    lab.ok("recovery.create", json!({}));
 }
 
 /// Revoking a device during a fetch waits as well, and is planned on what the round merged.

@@ -2,20 +2,21 @@ import { useState } from "react";
 import {
   call,
   ErrorNotice,
+  Fold,
   MarkdownView,
+  oneLine,
   Panel,
   ServiceError,
   useConnection,
+  visible,
 } from "../common";
 import { Editor, useText } from "./Editor";
-import { Fold } from "./Impact";
 import { Manage } from "./Manage";
 import { useKept } from "./reading";
 import { CopyText } from "./Reads";
 import type { Composition, Entry, Kind, Row } from "./types";
 import type { Done } from "./acting";
 import { Uses } from "./Uses";
-import { oneLine, visible } from "./visible";
 import { KINDS, split } from "./words";
 
 export function useEditable() {

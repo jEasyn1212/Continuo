@@ -96,13 +96,19 @@ pub(super) fn compared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v2::diff::FILE_LIMIT;
+    use crate::v2::{diff::FILE_LIMIT, secrets::sealed::Confidential};
     use std::path::Path;
 
     const HOME: &str = "/Users/fictional";
 
     fn view(path: &str, a: Option<&[u8]>, b: Option<&[u8]>) -> FileView {
-        file_view(path, a, b, &Differ::new(Path::new(HOME))).unwrap()
+        file_view(
+            path,
+            a,
+            b,
+            &Differ::new(Path::new(HOME), Confidential::default()),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -158,7 +164,7 @@ mod tests {
             "notes/a.md",
             Some(b"x"),
             Some(b"x"),
-            &Differ::new(Path::new(HOME))
+            &Differ::new(Path::new(HOME), Confidential::default())
         )
         .is_none());
     }

@@ -6,7 +6,9 @@
 //! sentinel that must stay untouched.
 #![cfg(unix)]
 
+mod codex_landings;
 mod grades;
+mod layout_vars;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -580,14 +582,22 @@ fn connections_and_scripts_need_the_owner_and_wait_on_this_machine() {
         lab.confirmed("library.write", write)
     }));
     // Committed, but frozen on this machine until it is decided.
-    assert_eq!(out["apply"]["held"].as_array().unwrap().len(), 1, "{out}");
+    let frozen = |out: &Value| {
+        let held = out["apply"]["held"].as_array().unwrap();
+        assert_eq!(held.len(), 1, "{out}");
+        assert_eq!(held[0]["item"], "claude-code:mcp:press", "{out}");
+        held[0]["new"].clone()
+    };
+    assert_eq!(frozen(&out), true);
     assert_eq!(fs::read(lab.home.join(".claude.json")).ok(), native);
-    // The library stays readable and writable meanwhile.
+    // The library stays readable and writable meanwhile. The next edit reports the frozen
+    // entry too, as one that was already waiting.
     lab.ok("library.list", json!({}));
-    lab.ok(
+    let spare = lab.ok(
         "library.write",
         json!({"kind": "note", "id": "spare", "content": "A spare sheet.\n"}),
     );
+    assert_eq!(frozen(&spare), false);
     lab.accept();
     let native = fs::read_to_string(lab.home.join(".claude.json")).unwrap();
     assert!(native.contains("press.paper.invalid"), "{native}");
@@ -664,8 +674,11 @@ fn deleting_and_renaming_follow_every_reference() {
     let renamed = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     assert_eq!(renamed["id"], "paper-rules");
     let summary = shown[0].summary.join("\n");
-    assert!(summary.contains("used by sets common, work"), "{summary}");
-    assert!(summary.contains("reaches target claude-code"), "{summary}");
+    assert!(
+        summary.contains("这些组合在用它，会一起改：common、work"),
+        "{summary}"
+    );
+    assert!(summary.contains("受影响的落点：claude-code"), "{summary}");
     assert!(lab.at_main("sets/work.toml").contains("paper-rules"));
     lab.fail(
         "library.read",
@@ -963,4 +976,74 @@ fn adapters_are_listed_with_versions_and_landing_titles() {
         (&json!("library"), &json!(false))
     );
     assert_eq!(carried["landings"][0]["title"], "Pressroom");
+}
+
+/// Who gets an entry is read next to its sets and written as the set's fields.
+#[test]
+fn a_set_shows_and_changes_which_agents_get_an_entry() {
+    let lab = Lab::live();
+    let listed = |lab: &Lab| entry(&lab.ok("library.list", json!({})), "note", RULES).clone();
+    assert!(listed(&lab)["sets"][0].get("only").is_none());
+    let write = |fields: &Value| {
+        let (preview, params) = lab.previewed(
+            "write",
+            json!({"kind": "set", "id": "common", "fields": fields}),
+        );
+        (preview, params)
+    };
+    let mut fields = lab.read("set", "common")["fields"].clone();
+
+    // Kept from every agent but one this machine does not have: this machine loses it.
+    fields["only"] = json!({"notes": {RULES: ["codex"]}});
+    let (preview, params) = write(&fields);
+    assert_eq!(
+        preview["targets"][0]["target"], "claude-code",
+        "{preview:#}"
+    );
+    assert_ne!(preview["tier"], "auto", "leaving an agent is a removal");
+    let result = done(lab.confirmed("library.write", params));
+    assert_eq!(result["written"], true);
+    let row = listed(&lab);
+    assert_eq!(row["sets"][0]["only"], json!(["codex"]));
+    assert_eq!(
+        row["layouts"],
+        json!([]),
+        "no target of this layout takes it"
+    );
+    assert_eq!(
+        lab.read("set", "common")["fields"]["only"]["notes"][RULES],
+        json!(["codex"])
+    );
+
+    // Out of the set, its limit goes with it; a limit on something unused is refused.
+    let mut gone = lab.read("set", "common")["fields"].clone();
+    gone["always"] = json!([]);
+    let (preview, _) = write(&gone);
+    assert!(!preview["changes"][0]["diff"].to_string().contains("+[only"));
+    let mut wrong = fields.clone();
+    wrong["only"]["skills"] = json!({"fold": ["codex"]});
+    lab.fail(
+        "library.preview",
+        json!({"action": "write", "kind": "set", "id": "common", "fields": wrong}),
+        "invalid_format_v1",
+    );
+    for bad in [
+        json!({"kind": "set", "id": "common", "action": "write"}),
+        json!({"kind": "set", "id": "common", "action": "write", "fields": {"unknown": 1}}),
+        json!({"kind": "note", "id": RULES, "action": "write", "fields": {"title": "x"}}),
+        json!({"kind": "set", "id": "common", "action": "write", "content": "", "fields": {}}),
+    ] {
+        lab.fail("library.preview", bad, "invalid_params");
+    }
+
+    // Wider again: judged by the landings it newly reaches, like any other set edit.
+    fields["only"] = json!({});
+    let (preview, params) = write(&fields);
+    assert_eq!(
+        preview["targets"][0]["target"], "claude-code",
+        "{preview:#}"
+    );
+    done(lab.confirmed("library.write", params));
+    assert!(listed(&lab)["sets"][0].get("only").is_none());
+    assert!(!lab.at_main("sets/common.toml").contains("only"));
 }

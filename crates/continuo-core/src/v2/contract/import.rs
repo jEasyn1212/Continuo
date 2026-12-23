@@ -38,6 +38,17 @@ impl EntryKind {
             EntryKind::Layout => "layouts",
         }
     }
+
+    /// What people call the kind.
+    pub fn label(self) -> &'static str {
+        match self {
+            EntryKind::Note => "文字",
+            EntryKind::Skill => "技能",
+            EntryKind::Mcp => "MCP 连接",
+            EntryKind::Set => "组合",
+            EntryKind::Layout => "布局",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

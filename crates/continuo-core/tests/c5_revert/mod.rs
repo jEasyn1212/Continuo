@@ -14,14 +14,14 @@ const STEPS: [&str; 3] = [
 ];
 const EDIT: &str = "Hand edit made after takeover!\n";
 
-struct Lab {
-    env: ThreeAgentEnv,
-    legacy: MockLegacy,
-    writer: Writer,
+pub(super) struct Lab {
+    pub env: ThreeAgentEnv,
+    pub legacy: MockLegacy,
+    pub writer: Writer,
 }
 
 /// Everything a takeover or a revert may change, permanent backups and journals aside.
-type Machine = (
+pub(super) type Machine = (
     BTreeMap<PathBuf, Option<NodeState>>,
     continuo_core::v2::contract::Ownership,
     Option<Vec<u8>>,
@@ -29,7 +29,7 @@ type Machine = (
 );
 
 impl Lab {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let env = ThreeAgentEnv::new();
         let writer = env.writer();
         Self {
@@ -40,7 +40,7 @@ impl Lab {
     }
 
     /// Run `f` with a fresh coordinator, as a new process would; `fault` answers its steps.
-    fn with<T>(
+    pub fn with<T>(
         &self,
         fault: impl Fn(&str) -> bool,
         f: impl FnOnce(&Takeover<'_>, &TxLock) -> T,
@@ -62,7 +62,7 @@ impl Lab {
         f(&takeover, &lock)
     }
 
-    fn take_over(&self) -> String {
+    pub fn take_over(&self) -> String {
         self.with(
             |_| false,
             |t, lock| {
@@ -75,11 +75,11 @@ impl Lab {
         )
     }
 
-    fn preview(&self, batch: &str, keep: &[PathBuf]) -> Result<RevertPreview> {
+    pub fn preview(&self, batch: &str, keep: &[PathBuf]) -> Result<RevertPreview> {
         self.with(|_| false, |t, _| t.preview_revert(batch, keep))
     }
 
-    fn revert(
+    pub fn revert(
         &self,
         batch: &str,
         keep: &[PathBuf],
@@ -94,11 +94,11 @@ impl Lab {
         })
     }
 
-    fn state(&self) -> continuo_core::v2::takeover::TakeoverState {
+    pub fn state(&self) -> continuo_core::v2::takeover::TakeoverState {
         self.with(|_| false, |t, _| t.state().unwrap())
     }
 
-    fn machine(&self) -> Machine {
+    pub fn machine(&self) -> Machine {
         let env = &self.env;
         let mut files = snapshot_tree(&env.home);
         files
@@ -116,12 +116,12 @@ impl Lab {
         )
     }
 
-    fn claude_md(&self) -> PathBuf {
+    pub fn claude_md(&self) -> PathBuf {
         self.env.claude_work.join("CLAUDE.md")
     }
 
     /// A revert whose undo meets an external edit: some files are back, one is neither.
-    fn incomplete(&self, batch: &str) {
+    pub fn incomplete(&self, batch: &str) {
         let edited = self.claude_md();
         let err = self
             .revert(batch, &[], |step| {
@@ -145,7 +145,7 @@ impl Lab {
     }
 
     /// The batch is given back and nothing of the attempts is left.
-    fn closed(&self, batch: &str) {
+    pub fn closed(&self, batch: &str) {
         let state = self.state();
         assert!(state.revert_incomplete.is_none() && state.pending.is_none());
         assert!(state.active_batch.is_none() && !state.writer_switched);

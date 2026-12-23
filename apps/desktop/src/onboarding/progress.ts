@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useShell, type EntryId, type SyncStatus } from "../common";
-import type { Choice, LibraryFacts } from "./types";
+import type { Choice, LibraryFacts, VendorGrant } from "./types";
 
 const KEY = "continuo.onboarding";
 
@@ -30,7 +30,12 @@ export interface Progress {
   remote: string;
   /** Agent configurations left out, and the choices by item. */
   excluded: string[];
-  picks: Record<string, Pick>;
+  /** What each configuration is used for, where the person said so. */
+  personas: Record<string, string>;
+  /** Only what the person changed; the rest follows the service's suggestion. */
+  picks: Record<string, Partial<Pick>>;
+  /** Third-party skills whose folder may be read, by name. */
+  vendors: Record<string, VendorGrant>;
   reviewing: boolean;
   remoteLater: boolean;
   imported: boolean;
@@ -50,7 +55,9 @@ const fresh = (entry: EntryId): Progress => ({
   device: "",
   remote: "",
   excluded: [],
+  personas: {},
   picks: {},
+  vendors: {},
   reviewing: false,
   remoteLater: false,
   imported: false,

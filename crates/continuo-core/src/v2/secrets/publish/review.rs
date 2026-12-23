@@ -41,51 +41,67 @@ impl Vault<'_> {
         Ok(())
     }
 
-    pub(super) fn describe_review(&self, new: &List, summary: &mut Vec<String>) -> Result<()> {
+    /// What the new list changes: who is on it in the summary, every fingerprint to compare in
+    /// the details.
+    pub(super) fn describe_review(
+        &self,
+        new: &List,
+        summary: &mut Vec<String>,
+        details: &mut Vec<String>,
+    ) -> Result<()> {
         self.check_attribution(new)?;
         let previous = self.baseline()?;
         if let Some(old) = &previous {
-            summary.push(format!(
-                "收件人名单第 {} 代 → 第 {} 代",
+            details.push(format!(
+                "名单从第 {} 代换成第 {} 代",
                 old.generation, new.generation
             ));
             if old.recovery != new.recovery {
-                summary.push(format!(
-                    "恢复公钥变更 {} → {}",
+                summary.push("恢复口令换过了".into());
+                details.push(format!(
+                    "恢复公钥指纹 {} → {}",
                     fingerprint(&old.recovery),
                     fingerprint(&new.recovery)
                 ));
             }
             for before in &old.devices {
                 if !new.devices.iter().any(|d| d.id == before.id) {
-                    summary.push(format!(
-                        "移除 {}，原指纹 {}",
+                    summary.push(format!("移除设备「{}」", before.id));
+                    details.push(format!(
+                        "{} 原来的公钥指纹 {}",
                         before.id,
                         fingerprint(&before.public_key)
                     ));
                 }
             }
         } else {
-            summary.push("本机无已确认名单，请与可信设备逐项核对公钥指纹。".into());
+            summary
+                .push("这台电脑还没有确认过名单，请和一台可信设备逐个核对详情里的公钥指纹".into());
         }
         for d in &new.devices {
             match previous
                 .as_ref()
                 .and_then(|l| l.devices.iter().find(|p| p.id == d.id))
             {
-                None => summary.push(format!(
-                    "新增 {}，指纹 {}",
-                    d.id,
-                    fingerprint(&d.public_key)
-                )),
-                Some(before) if before.public_key != d.public_key => summary.push(format!(
-                    "换钥 {}，{} → {}",
-                    d.id,
-                    fingerprint(&before.public_key),
-                    fingerprint(&d.public_key)
-                )),
+                None => {
+                    summary.push(format!("新增设备「{}」", d.id));
+                    details.push(format!(
+                        "{} 的公钥指纹 {}",
+                        d.id,
+                        fingerprint(&d.public_key)
+                    ));
+                }
+                Some(before) if before.public_key != d.public_key => {
+                    summary.push(format!("设备「{}」换了钥匙", d.id));
+                    details.push(format!(
+                        "{} 的公钥指纹 {} → {}",
+                        d.id,
+                        fingerprint(&before.public_key),
+                        fingerprint(&d.public_key)
+                    ));
+                }
                 Some(before) if before != d => summary.push(format!(
-                    "批准信息变更 {}，{} → {}",
+                    "设备「{}」的批准信息变了：原来由 {} 批准，现在写着由 {} 批准",
                     d.id, before.approved_by, d.approved_by
                 )),
                 _ => {}

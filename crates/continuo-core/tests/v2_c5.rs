@@ -6,6 +6,7 @@
 #![cfg(unix)]
 
 mod c5_revert;
+mod c5_skills;
 use continuo_core::{
     format_v1::{Demand, Set},
     v2::{
@@ -116,7 +117,8 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<NodeState>> {
                     }),
                 );
             } else if ft.is_dir() {
-                out.insert(p.clone(), Some(NodeState::Dir));
+                let mode = meta.permissions().mode() & 0o7777;
+                out.insert(p.clone(), Some(NodeState::DirMode { mode }));
                 walk(&p, out);
             } else if ft.is_file() {
                 let mode = meta.permissions().mode() & 0o7777;
@@ -486,6 +488,7 @@ impl ThreeAgentEnv {
             manual: Vec::new(),
             skills: vec!["folio".into(), "swatches".into()],
             mcp: Vec::new(),
+            only: Default::default(),
         }
         .canonical_toml()
         .unwrap();
@@ -499,6 +502,7 @@ impl ThreeAgentEnv {
             manual: Vec::new(),
             skills: Vec::new(),
             mcp: vec!["archive".into()],
+            only: Default::default(),
         }
         .canonical_toml()
         .unwrap();
@@ -509,6 +513,7 @@ impl ThreeAgentEnv {
             manual: vec![ON_DEMAND_WORK_ID.into()],
             skills: Vec::new(),
             mcp: Vec::new(),
+            only: Default::default(),
         }
         .canonical_toml()
         .unwrap();
@@ -1642,6 +1647,15 @@ fn explicit_revert_restores_all_and_external_edit_marks_revert_incomplete_keepin
 
         let rev_preview = takeover.preview_revert(&report.batch_id, &[]).unwrap();
         assert!(rev_preview.ready);
+        // What the takeover paused starts again; what only a person runs is listed apart.
+        let [paused] = rev_preview.legacy_entries_to_restore.as_slice() else {
+            panic!("{:?}", rev_preview.legacy_entries_to_restore);
+        };
+        assert_eq!(paused.id, "fake-launchd-sync");
+        assert!(paused.disabled_by_continuo);
+        let manual = &rev_preview.legacy_entries_manual;
+        assert_eq!(manual.len(), default_manual_entries().len());
+        assert!(manual.iter().all(|e| e.kind == LegacyEntryKind::Manual));
         // Non-interactive caller cannot revert.
         assert!(Code::NeedsLocalConfirmation.is(&takeover
             .authorize_revert(&Caller::mcp(Policy::FULL), &rev_preview)

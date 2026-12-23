@@ -215,7 +215,30 @@ pub fn expand_layout(
         });
     }
     let spec: Layout = view.parse(&path)?;
-    let common = view.library().common();
+    let known = |set: &str| view.contains(&format!("sets/{set}.toml"));
+    let expansion = expand_spec(
+        &spec,
+        layout,
+        (view.library().common(), &known),
+        home,
+        selection,
+        rules,
+    )?;
+    view.recheck()?;
+    Ok(expansion)
+}
+
+/// Expand a parsed layout, including one that is only planned (an import previews where its
+/// entries will land before the layout is written). `sets` is the common set and whether a set
+/// exists.
+pub(crate) fn expand_spec(
+    spec: &Layout,
+    layout: &str,
+    (common, known): (&str, &dyn Fn(&str) -> bool),
+    home: &Path,
+    selection: &Selection,
+    rules: &Rules,
+) -> Result<Expansion> {
     let (vars, unresolved) = resolve_vars(&spec.vars, &selection.vars, home);
 
     let defaults = spec.skills.as_ref();
@@ -270,10 +293,7 @@ pub fn expand_layout(
             } else {
                 match selection.set_override.get(&id) {
                     Some(name) => {
-                        if !is_id(name)
-                            || name == common
-                            || !view.contains(&format!("sets/{name}.toml"))
-                        {
+                        if !is_id(name) || name == common || !known(name) {
                             return Err(Code::InvalidFormat
                                 .err("local.toml: a persona override names no persona set"));
                         }
@@ -342,21 +362,20 @@ pub fn expand_layout(
             )
             .details(serde_json::json!({"target": id})));
     }
-    let known: BTreeSet<&str> = landings.iter().map(|l| l.id.as_str()).collect();
+    let ids: BTreeSet<&str> = landings.iter().map(|l| l.id.as_str()).collect();
     let mut notices = Vec::new();
-    for (setting, ids) in [
+    for (setting, named) in [
         ("disabled", selection.disabled.iter().collect::<Vec<_>>()),
         ("set_override", selection.set_override.keys().collect()),
         ("skills.per_target", selection.install.keys().collect()),
     ] {
-        for id in ids.into_iter().filter(|id| !known.contains(id.as_str())) {
+        for id in named.into_iter().filter(|id| !ids.contains(id.as_str())) {
             notices.push(Notice::StaleLocal {
                 setting: setting.into(),
                 id: id.clone(),
             });
         }
     }
-    view.recheck()?;
     Ok(Expansion {
         layout: layout.into(),
         state: LayoutState::Active,
