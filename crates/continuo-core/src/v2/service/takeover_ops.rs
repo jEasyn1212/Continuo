@@ -11,15 +11,18 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
-    handlers, import_ops,
+    handlers, import_ops, onlookers,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
-        contract::{caller::Origin, error::Code, Changeset, Confirmation, TxLock},
-        effective::exec,
+        adapter::onlookers::Onlooker,
+        contract::{
+            caller::Origin, error::Code, Changeset, Confirmation, Instance, Ownership, TxLock,
+        },
+        effective::{exec, Ledger},
         import::batch,
         layout::single::Selection,
         secrets::grants,
@@ -51,6 +54,8 @@ struct ServiceHooks<'a> {
     chosen: Chosen,
     /// Landings of the commit last asked for that did not come out, with the reason.
     failed: RefCell<Vec<targets::Failed>>,
+    /// Every landing the layout of that commit has.
+    listed: RefCell<BTreeMap<String, Instance>>,
 }
 
 /// What the person chose for places the preview could not decide by itself.
@@ -162,6 +167,7 @@ impl takeover::Hooks for ServiceHooks<'_> {
             kept: BTreeMap::new(),
         }));
         // A folder alone is not an agent: its landing is not one to take over.
+        self.listed.replace(landed.listed);
         let mut failed = landed.failed;
         for agent in self.required_agents() {
             let own = |l: &&TakeoverLanding| l.instance.agent == agent;
@@ -214,6 +220,16 @@ impl takeover::Hooks for ServiceHooks<'_> {
                 leftover,
             },
         })
+    }
+
+    fn onlookers(
+        &self,
+        taken: &BTreeSet<String>,
+        ledger: &Ledger,
+        owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        let places = onlookers::places(&self.listed.borrow(), ledger, |id| taken.contains(id));
+        onlookers::onlookers(self.env, places, owned)
     }
 
     fn approved_sources(&self, repo_id: &str) -> Result<Vec<PathBuf>> {
@@ -288,6 +304,7 @@ fn with_choices<T>(
         local: active.local.as_ref().map(|l| l.text.clone()),
         chosen,
         failed: RefCell::default(),
+        listed: RefCell::default(),
     };
     let takeover = Takeover {
         paths: env.paths(),

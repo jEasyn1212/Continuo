@@ -15,6 +15,7 @@
 use super::{
     effective_ops,
     import_ops::instances_at,
+    onlookers,
     state::{
         active, checked, held_back, reviewed_head, trusted_staging, Active, HeldBack, LocalChoice,
         RepoState,
@@ -403,6 +404,8 @@ pub(super) struct Landed {
     pub absent: BTreeMap<String, Option<PathBuf>>,
     /// Those of `absent` that are not `unopened`, with the reason.
     pub failed: Vec<Failed>,
+    /// Every landing of the layout, whatever became of it.
+    pub listed: BTreeMap<String, Instance>,
 }
 
 pub(super) struct Failed {
@@ -498,6 +501,7 @@ pub(super) fn landed_at(
         unopened,
         absent,
         failed,
+        listed: onlookers::listed(&expansion),
     })
 }
 

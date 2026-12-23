@@ -20,7 +20,9 @@ use super::{
 use crate::{
     v2::{
         adapter::host::AdapterHost,
-        contract::{error::Code, Changeset, Confirmation, Instance, ResolvedTarget, TxLock},
+        contract::{
+            error::Code, Changeset, Confirmation, EffectKind, Instance, ResolvedTarget, TxLock,
+        },
         diff::{Differ, Shown},
         drift::{
             left::{self, Left},
@@ -53,6 +55,18 @@ struct Inputs {
     held_back: Option<Vec<String>>,
 }
 
+/// The skills no version of the library can be read of, as the last round left them waiting:
+/// by landing, like [`Inputs::unreadable`].
+fn waiting_unread(ledger: &Ledger) -> BTreeMap<String, Vec<Value>> {
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for h in ledger.held.iter().filter(|h| h.unreadable()) {
+        let why = h.effects.0.iter().find(|e| e.kind == EffectKind::Unknown);
+        let skill = json!({"id": h.key.id, "why": why.map(|e| &e.detail)});
+        out.entry(h.key.target.clone()).or_default().push(skill);
+    }
+    out
+}
+
 impl Inputs {
     fn load(ctx: &Ctx) -> Result<Self> {
         let host = ctx.env.adapters();
@@ -60,7 +74,7 @@ impl Inputs {
         if let Some(live) = Live::load(ctx.env)? {
             return Ok(Self {
                 held_back: Some(live.back.ledger.waiting(None)),
-                unreadable: BTreeMap::new(),
+                unreadable: waiting_unread(&live.back.ledger),
                 active: live.active,
                 host,
                 writer,

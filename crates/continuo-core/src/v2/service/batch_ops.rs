@@ -617,6 +617,9 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         } else {
             format!("「{}」会装到 {targets}", choice.id)
         });
+        if choice.quote_description {
+            summary.push(format!("「{}」的说明会加上引号，只改知识库那份", choice.id));
+        }
         for pin in &row.pins {
             summary.push(format!(
                 "「{}」是第三方技能，来自 {} 的 {}（{}），许可 {}",

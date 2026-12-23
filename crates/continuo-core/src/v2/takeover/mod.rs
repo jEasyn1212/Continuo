@@ -51,6 +51,7 @@ use crate::{
     v2::{
         adapter::{
             host::AdapterHost,
+            onlookers::Onlooker,
             planner::KnownReader,
             transforms::{self, swap},
         },
@@ -96,6 +97,16 @@ pub trait Hooks {
     /// Additional known readers of shared directories.
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
+    }
+    /// Agents of this machine that are not taken over with `taken`, with what they read. Asked
+    /// after [`Self::landings`].
+    fn onlookers(
+        &self,
+        _taken: &BTreeSet<String>,
+        _ledger: &Ledger,
+        _owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        Ok(Vec::new())
     }
     /// Folders the person let an import of this library read on this machine: what a link leads
     /// to may be compared there too.

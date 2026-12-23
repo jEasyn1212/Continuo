@@ -14,6 +14,7 @@ use super::{
     import_ops::check_scope,
     installs::{self, Shared},
     leaving::{self, Applying},
+    onlookers,
     repo_ops::{downcast, text},
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
@@ -23,6 +24,7 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
+            onlookers::{alters, effect, names_at, Onlooker, Told},
             planner::{
                 self,
                 retire::{retire, Retired},
@@ -52,8 +54,9 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{between, fresh_effects, graded, Engine},
+        sync::{between, fresh_effects, graded, noticed, Engine},
         takeover::{
+            agent_name,
             legacy::{places, too_short},
             store::load_state,
             verify,
@@ -260,10 +263,12 @@ fn recorded(
     bound: &BTreeMap<String, Vec<effective::Bound>>,
     replaced: &BTreeSet<String>,
     owned: &Ownership,
+    told: impl IntoIterator<Item = Told>,
 ) -> Result<Option<FileChange>> {
     let paths = ctx.env.paths();
     let loaded = Ledger::load(paths, &writer(ctx))?;
     let mut next = loaded.ledger.clone();
+    next.told.extend(told);
     let commits = effective::items(&resolved.target)
         .keys()
         .map(|(slot, id)| {
@@ -816,6 +821,15 @@ pub(super) fn impact(
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
     let served = shown.skills.iter().map(|s| s.source.clone()).collect();
     let mut effects = Engine::derived(&m.changes, &m.owned, &adapter, &served, moving);
+    if m.changes.changes.iter().any(alters) {
+        let found = beside(ctx, resolved, ledger, expansion, &m.owned)?;
+        let agent = |_: &str| Some(resolved.instance.agent.clone());
+        for (k, list) in noticed(&m.changes, &m.owned, moving, &agent, &found) {
+            let new = list.into_iter().filter(|n| !ledger.told.contains(&n.told));
+            let of = effects.entry(k).or_default();
+            of.0.extend(new.map(|n| n.effect));
+        }
+    }
     for e in effects.values_mut() {
         m.confidential.screen(e);
     }
@@ -851,6 +865,58 @@ fn arriving(
     rest.extend(transforms::fragment_effects(&m.changes, &m.owned));
     let entries = entries(ctx, ledger, next.unwrap_or(ledger))?;
     graded(&m.changes, &m.owned, entries, rest, &m.confidential)
+}
+
+/// Agents nothing is written for now that read what `m` writes, where the person was not told.
+fn looking(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    ledger: &Ledger,
+    expansion: Option<&Expansion>,
+    m: &Materialized,
+) -> Result<Vec<(Effect, Told)>> {
+    let mut out: Vec<(Effect, Told)> = Vec::new();
+    let written: Vec<_> = m.changes.changes.iter().filter(|c| alters(c)).collect();
+    if written.is_empty() {
+        return Ok(out);
+    }
+    let found = beside(ctx, resolved, ledger, expansion, &m.owned)?;
+    let writers = BTreeSet::from([resolved.instance.agent.as_str()]);
+    for c in written {
+        for o in &found {
+            let Some(seen) = o.meets(&c.path, &writers) else {
+                continue;
+            };
+            let effect = effect(&c.path, &agent_name(&o.agent), &seen, None);
+            let told = o.told(seen);
+            if !ledger.told.contains(&told) && out.iter().all(|(_, known)| known != &told) {
+                out.push((effect, told));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The agents that only look on while the landing `resolved` is written.
+fn beside(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    ledger: &Ledger,
+    expansion: Option<&Expansion>,
+    owned: &Ownership,
+) -> Result<Vec<Onlooker>> {
+    let takeover = load_state(ctx.env.paths())?;
+    let mut listed = expansion.map(onlookers::listed).unwrap_or_default();
+    listed.insert(resolved.target.id.clone(), resolved.instance.clone());
+    let open = |id: &str| {
+        let at = ledger.landings.get(id).map(|l| &l.instance);
+        at.is_some_and(|at| {
+            Standing::of(ledger, &takeover, id, at) == Standing::Open
+                && targets::stopped(ctx.env, at).is_none()
+        })
+    };
+    let written = |id: &str| id == resolved.target.id || open(id);
+    onlookers::onlookers(ctx.env, onlookers::places(&listed, ledger, written), owned)
 }
 
 /// Effects of the entries that arrive when the ledger goes from `now` to `then`.
@@ -919,15 +985,28 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         !held_back,
         confidential(ctx)?,
     )?;
+    let two_names = |c: &&FileChange| alters(c) && names_at(&c.path) > 1;
+    if let Some(c) = m.changes.changes.iter().find(two_names) {
+        return Err(Code::Blocked
+            .err("a file this writes has another name (a hard link), which would keep the old content; make it a file of its own first")
+            .details(json!({ "path": c.path })));
+    }
     // Held back: the landing is the ledger's own, and the checkout stays where the round left it.
     let after = left::after(&m.owned, &m.changes);
+    let looking = looking(ctx, &resolved, &ledger, source.expansion.as_ref(), &m)?;
     let record = match held_back {
         true => None,
-        false => recorded(ctx, &resolved, &head, &bound, &m.replaced, &after)?,
+        false => {
+            let told = looking.iter().map(|(_, told)| told.clone());
+            recorded(ctx, &resolved, &head, &bound, &m.replaced, &after, told)?
+        }
     };
     let next = record.as_ref().map(|c| Ledger::parse(&c.after));
     let next = next.transpose()?;
     let mut effects = arriving(ctx, &ledger, next.as_ref(), &resolved.target.id, &m)?;
+    effects
+        .0
+        .extend(looking.into_iter().map(|(effect, _)| effect));
     let Materialized {
         plan,
         changes,

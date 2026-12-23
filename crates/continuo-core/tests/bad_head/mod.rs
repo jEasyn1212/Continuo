@@ -88,12 +88,18 @@ fn an_import_leaves_out_one_skill_or_quotes_its_description() {
         .unwrap_err();
     assert!(e.message.contains("「fold」"), "{e}");
     let mut chosen = choices.as_object_mut().unwrap().remove(key).unwrap();
-    house.import(desk(), choices);
+    let quoting = |asked: &[ConfirmationRequest]| {
+        let line = "「fold」的说明会加上引号，只改知识库那份";
+        asked[0].summary.iter().any(|said| said == line)
+    };
+    let (_, asked) = house.import(desk(), choices);
+    assert!(!quoting(&asked), "{:#?}", asked[0].summary);
     assert!(house.at_main("skills/crane/SKILL.md").is_some());
     assert_eq!(house.at_main("skills/fold/SKILL.md"), None);
 
     chosen["quote_description"] = json!(true);
-    house.import(desk(), json!({key: chosen}));
+    let (_, asked) = house.import(desk(), json!({key: chosen}));
+    assert!(quoting(&asked), "{:#?}", asked[0].summary);
     assert_eq!(house.at_main("skills/fold/SKILL.md").unwrap(), QUOTED);
     assert_eq!(house.read(AT), ORIGINAL);
 

@@ -30,6 +30,7 @@ mod interrupted;
 mod leaving;
 mod library_ops;
 mod native_ops;
+mod onlookers;
 mod repo_ops;
 mod round_ops;
 mod shared;

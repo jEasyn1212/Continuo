@@ -2164,6 +2164,30 @@ fn a_held_back_worktree_freezes_only_the_waiting_entries() {
     assert!(layouts.get("held_back").is_none(), "{layouts}");
 }
 
+/// The status is judged from what is live then, and still says which skill cannot be read.
+#[test]
+fn a_held_back_worktree_does_not_hide_an_unreadable_skill() {
+    let (a, b) = Device::held_back_pair();
+    let head = "---\nname: tool\ndescription: Use when: folding\n---\nRun it.\n";
+    a.reviewed("skills/tool/SKILL.md", head);
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\nskills = [\"tool\"]\n",
+    );
+    a.timed().unwrap();
+    b.timed().unwrap();
+    let status = b.call("local.status", json!({})).unwrap();
+    assert!(status["held_back"]["items"].is_array(), "{status:#}");
+    let rows = status["targets"].as_array().unwrap().iter();
+    let mut skills = rows.filter_map(|row| row["unreadable"][0].as_object());
+    let skill = skills.next().unwrap_or_else(|| panic!("{status:#}"));
+    assert_eq!(skill["id"], "tool");
+    assert!(
+        skill["why"].as_str().unwrap().contains("第 3 行"),
+        "{skill:?}"
+    );
+}
+
 /// Review B N3: the round a reclaim runs moves the reclaimed entry without recording it as an
 /// apply, since the person wrote that text: no undo on this machine takes it back. The other
 /// device receives the same commit as an ordinary automatic apply, which it can undo.

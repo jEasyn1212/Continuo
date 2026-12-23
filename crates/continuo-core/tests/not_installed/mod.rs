@@ -26,7 +26,7 @@ impl House {
     }
 
     /// Why nothing can be taken over; a blocked plan is never confirmable.
-    fn blocked(&self) -> (Value, String) {
+    pub(super) fn blocked(&self) -> (Value, String) {
         let plan = self.preview();
         assert_eq!(
             (&plan["ready"], &plan["plan"]),
@@ -307,7 +307,7 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
 }
 
 impl House {
-    fn without(&self, agent: &str) -> Value {
+    pub(super) fn without(&self, agent: &str) -> Value {
         self.ok("local.takeover_preview", json!({"skip": [agent]}))
     }
 
@@ -333,7 +333,7 @@ impl House {
     }
 
     /// Codex itself is off this computer, its configuration is not.
-    fn remove_codex_program(&self) {
+    pub(super) fn remove_codex_program(&self) {
         fs::remove_dir_all(self.home.join(".local/lib/node_modules/@openai")).unwrap();
     }
 
