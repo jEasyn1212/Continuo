@@ -138,6 +138,8 @@ pub struct Drift<'a> {
 // These internal values can contain unfiltered bytes. No Debug or Serialize.
 struct Snapshot {
     review: Review,
+    /// Why it is blocked, when the person can do something about it.
+    obstacle: Option<crate::Error>,
     change: Option<FileChange>,
     effects: Effects,
     candidate: Option<Candidate>,
@@ -332,6 +334,15 @@ impl Drift<'_> {
         Ok(out)
     }
 
+    /// What the person has to change in the file before anything can be written to a blocked
+    /// region.
+    pub fn obstacle(&self, review: &Review) -> Result<Option<crate::Error>> {
+        if review.status != Status::Blocked {
+            return Ok(None);
+        }
+        Ok(self.snapshot(&review.region, &self.latest()?)?.obstacle)
+    }
+
     /// No other of `readers` renders this region any more.
     fn alone(&self, readers: &[String], region: &Region) -> bool {
         let mut others = readers.iter().filter(|id| *id != &region.target);
@@ -400,15 +411,17 @@ impl Drift<'_> {
                 other_targets: vec![],
                 actions: vec![],
             },
+            obstacle: None,
             change: None,
             effects: Effects::none(),
             candidate: None,
         };
         // Fail closed per fragment. A malformed or credential-bearing file does
         // not hide other targets, and adapter errors never carry native text out.
-        if self.compare_region(&receipt, &mut snapshot).is_err() {
+        if let Err(e) = self.compare_region(&receipt, &mut snapshot) {
             snapshot.review.status = Status::Blocked;
             snapshot.review.actions.clear();
+            snapshot.obstacle = Some(e).filter(transforms::in_their_hands);
         }
         snapshot.review.other_targets = self.impacts(region, &snapshot.review.candidates, latest);
         Ok(snapshot)

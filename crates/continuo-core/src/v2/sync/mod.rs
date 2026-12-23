@@ -215,6 +215,11 @@ impl Prepared {
     pub(crate) fn kept_packages(&self) -> &[KeptPackage] {
         &self.planned.packages
     }
+
+    /// Left to the person after this: see `Report::manual_steps`.
+    pub(crate) fn manual_steps(&self) -> &[String] {
+        &self.planned.manual_steps
+    }
 }
 
 fn redacted(effects: &Effects) -> Effects {

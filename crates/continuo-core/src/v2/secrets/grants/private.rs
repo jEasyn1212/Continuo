@@ -34,6 +34,20 @@ impl Drop for Op {
     }
 }
 
+pub(super) struct Node(pub Option<NodeState>);
+impl Drop for Node {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+pub(super) struct Json(pub Value);
+impl Drop for Json {
+    fn drop(&mut self) {
+        wipe_json(&mut self.0);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Writes(pub Changeset);
 impl Drop for Writes {

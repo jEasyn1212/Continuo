@@ -291,28 +291,13 @@ impl Batch {
                 }
             }
         }
-        let files: Vec<_> = result
-            .effective
-            .ledger
-            .landings
-            .iter()
-            .filter_map(|(id, l)| Some((id.clone(), host.adapters.scope(&l.instance).ok()?.fields)))
-            .collect();
+        let readers = Readers::live(&host.adapters, &result.effective.ledger);
         let dir = result.staging.dir().to_path_buf();
         let commit = result.head.clone();
         let mut layouts = Layouts::new(&dir, &commit);
         for ((path, pointer), takers) in places {
             let owners = owned.get(&path).cloned().unwrap_or_default();
-            let mut others: BTreeSet<String> = files
-                .iter()
-                .filter(|(_, fields)| fields.iter().any(|f| f.path == path))
-                .map(|(id, _)| id.clone())
-                .collect();
-            others.extend(
-                recorded(&owners, &pointer)
-                    .into_iter()
-                    .flat_map(|f| f.readers.iter().cloned()),
-            );
+            let others = readers.of(&path, recorded(&owners, &pointer));
             let server = takers[0].asks.mcp.id.clone();
             let everybody: BTreeSet<String> = takers
                 .iter()
@@ -574,6 +559,7 @@ impl Batch {
         // Landings whose live version is another one have no say in what is there.
         let index = takers.iter().position(|t| t.active).unwrap_or(0);
         let Taker { display, asks, .. } = takers.into_iter().nth(index).ok_or_else(pending)?;
+        transforms::unambiguous(&asks.op.op, before.as_ref())?;
         let current = transforms::fragment_sha256(&asks.op.op, before.as_ref())
             .map_err(|_| reason("native_format"))?;
         let owner = owners.iter().find(|f| f.locator.as_ref() == Some(&pointer));

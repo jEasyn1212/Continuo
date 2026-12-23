@@ -31,6 +31,7 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 type Pairs = Vec<(Instance, ResolvedTarget)>;
 
@@ -155,11 +156,17 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             }
         }
         let kept = inputs.with(ctx, lock, |d| d.kept_packages(&target.id, &mut reviews))?;
+        let mut steps = BTreeSet::new();
+        for review in &reviews {
+            let obstacle = inputs.with(ctx, lock, |d| d.obstacle(review))?;
+            steps.extend(obstacle.map(|e| e.message));
+        }
         rows.push(json!({
             "target": target.id,
             "agent": target.agent,
             "regions": reviews,
             "kept_packages": kept,
+            "manual_steps": steps,
         }));
     }
     let unavailable: Vec<Value> = (inputs.unavailable.iter())

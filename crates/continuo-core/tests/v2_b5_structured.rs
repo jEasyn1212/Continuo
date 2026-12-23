@@ -237,12 +237,100 @@ fn a_connection_that_cannot_be_taken_out_alone_is_refused() {
     for text in [
         "mcp_servers: {? archive : {url: p}, mine: {command: 'q'}} # m\n",
         "mcp_servers: &all {archive: {url: p}, mine: {command: 'q'}} # m\n",
-        "mcp_servers:\n  \"arch\\u0069ve\": {url: p}\n  mine: {command: 'q'} # m\n",
+        "mcp_servers:\n  ? archive\n  : {url: p}\n  mine: {command: 'q'} # m\n",
     ] {
         let refused = structured::apply(Yaml, Some(text), SERVER, None).unwrap_err();
         assert_eq!(refused.code, "blocked", "{text}");
         assert!(!refused.message.contains("mine"), "{refused}");
     }
+}
+
+/// A name may be spelled in more than one way. The member that has it is the one that changes:
+/// a second one beside it would leave what stood there in the file.
+#[test]
+fn a_yaml_name_is_found_however_it_is_spelled() {
+    let new = json!({"url": "https://a.invalid", "headers": {"A": "NEW"}});
+    let blocks = " # c\n    url: p\n    headers:\n      A: OLD\n";
+    for name in [
+        "archive",
+        "archive ",
+        "'archive' ",
+        "\"\\x61rchive\"",
+        "\"arch\\u0069ve\" ",
+        "&a archive",
+        "!!str archive",
+        "? archive\n  ",
+    ] {
+        for body in [blocks, " {url: p, headers: {A: OLD}} # c\n"] {
+            for top in ["mcp_servers", "\"mcp\\x5fservers\" "] {
+                let around = |member: &str| {
+                    format!("k:   1\n{top}:\n  mine: {{command:   'q'}} # m\n{member}z:   'z'\n")
+                };
+                let text = around(&format!("  {name}:{body}"));
+                let out = structured::apply(Yaml, Some(&text), SERVER, Some(&new));
+                let out = out.unwrap().unwrap();
+                assert!(!out.contains("OLD"), "{text}\n{out}");
+                assert_eq!(
+                    structured::extract(Yaml, &out, SERVER).unwrap().as_ref(),
+                    Some(&new)
+                );
+                let (head, tail) = ("k:   1\n", "z:   'z'\n");
+                assert!(out.starts_with(head) && out.ends_with(tail), "{out}");
+                // Only the long form is written anew with the table around it.
+                if !name.starts_with('?') {
+                    assert!(out.contains("  mine: {command:   'q'} # m\n"), "{out}");
+                    let gone = structured::apply(Yaml, Some(&text), SERVER, None);
+                    let gone = gone.unwrap().unwrap();
+                    assert!(!gone.contains("OLD") && !gone.contains("rchive"), "{gone}");
+                    assert!(gone.contains("  mine: {command:   'q'} # m\n"), "{gone}");
+                }
+            }
+        }
+    }
+}
+
+/// Where one name stands twice the file is left alone, and the person is told where to look.
+#[test]
+fn a_yaml_table_with_one_name_twice_is_not_written() {
+    let new = json!({"url": "https://a.invalid"});
+    for (text, says) in [
+        (
+            "mcp_servers:\n  archive: {url: OLD}\n  archive : {url: p}\n",
+            "「mcp_servers」里有两条「archive」",
+        ),
+        (
+            "mcp_servers: {archive: {url: OLD}, \"\\x61rchive\": {url: p}}\n",
+            "「mcp_servers」里有两条「archive」",
+        ),
+        (
+            "mcp_servers:\n  mine: 1\n  archive: {url: p}\n  mine: 2\n",
+            "「mcp_servers」里有两条「mine」",
+        ),
+        (
+            "mcp_servers:\n  archive: {url: OLD}\nk: 1\nmcp_servers:\n  archive: {url: p}\n",
+            "最外层有两个「mcp_servers」",
+        ),
+        (
+            "? mcp_servers\n: archive: {url: OLD}\nk: 1\n",
+            "改成「mcp_servers:」开头",
+        ),
+    ] {
+        for value in [Some(&new), None] {
+            let e = structured::apply(Yaml, Some(text), SERVER, value).unwrap_err();
+            assert_eq!(e.code, "blocked");
+            assert!(e.message.contains(says), "{e}");
+            assert!(!format!("{e:?}").contains("OLD"), "{e:?}");
+        }
+        // What it holds already is not written.
+        let held = structured::extract(Yaml, text, SERVER).unwrap();
+        let left = structured::apply(Yaml, Some(text), SERVER, held.as_ref()).unwrap();
+        assert_eq!(left.as_deref(), Some(text));
+    }
+    // Elsewhere it is none of our business.
+    let text = "d: {a: 1, a: 2}\nq: 1\nq: 2\nmcp_servers: {archive: {url: OLD}}\n";
+    let out = structured::apply(Yaml, Some(text), SERVER, Some(&new)).unwrap();
+    let out = out.unwrap();
+    assert!(out.starts_with("d: {a: 1, a: 2}\nq: 1\nq: 2\n") && !out.contains("OLD"));
 }
 
 /// Whatever way a member is taken out, the result is held against the file: a line break, a

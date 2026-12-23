@@ -19,7 +19,7 @@ use crate::{
         contract::{
             error::Code, not_implemented, sha256_hex, view, Changeset, EffectKind, Effects,
             FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan, PlanOp,
-            ReadOnlyView,
+            ReadOnlyView, StructFormat,
         },
         secrets::sealed,
     },
@@ -43,6 +43,45 @@ fn file_mode(current: Option<&NodeState>, executable: bool, private: bool) -> u3
         mode &= 0o700;
     }
     mode
+}
+
+/// `e` says what a person has to change in a file themselves.
+pub(crate) fn in_their_hands(e: &crate::Error) -> bool {
+    let details = e.details.as_ref();
+    details.is_some_and(|d| {
+        [structured::TWICE, structured::HIDDEN]
+            .iter()
+            .any(|r| d["reason"] == *r)
+    })
+}
+
+/// The file says once what the member of `op` is; see [`structured::apply`].
+pub(crate) fn unambiguous(op: &FileOp, node: Option<&NodeState>) -> Result<()> {
+    let FileOp::StructKey {
+        format: StructFormat::Yaml,
+        path,
+        pointer,
+        ..
+    } = op
+    else {
+        return Ok(());
+    };
+    let Some(NodeState::File { content, .. }) = node else {
+        return Ok(());
+    };
+    let text = String::from_utf8_lossy(content);
+    let twice = structured::yaml_twice(&text, &structured::parse_pointer(pointer)?);
+    twice.map_or(Ok(()), |e| Err(in_file(e, path)))
+}
+
+fn in_file(mut e: crate::Error, path: &Path) -> crate::Error {
+    if in_their_hands(&e) {
+        e.message = format!("{} 的{}", path.display(), e.message);
+        if let Some(details) = e.details.as_mut() {
+            details["path"] = serde_json::json!(path);
+        }
+    }
+    e
 }
 
 /// What `op` leaves at its path, given the node currently there. `None` = absent.
@@ -93,10 +132,10 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
             })
         }
         FileOp::StructKey {
+            path,
             format,
             pointer,
             value,
-            ..
         } => {
             let (text, mode) = match current {
                 None => (None, 0o644),
@@ -110,7 +149,8 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                     return Err(Code::Blocked.err("structured key target is not a regular file"))
                 }
             };
-            let Some(next) = structured::apply(*format, text, pointer, value.as_ref())? else {
+            let next = structured::apply(*format, text, pointer, value.as_ref());
+            let Some(next) = next.map_err(|e| in_file(e, path))? else {
                 return Ok(None);
             };
             Some(NodeState::File {

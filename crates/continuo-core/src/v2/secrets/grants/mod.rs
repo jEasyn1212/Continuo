@@ -45,12 +45,15 @@ use std::{
 };
 
 mod destination;
+mod keep;
 mod ledger;
 mod place;
 mod private;
 mod program;
 mod publication;
 mod resolve;
+pub(crate) mod revoke;
+pub(crate) use keep::{server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
 pub use ledger::{rollback_plan, rollback_plan_except};
 use place::Route;
@@ -76,8 +79,19 @@ fn about(mut e: crate::Error, key: &str, value: Value) -> crate::Error {
 pub(crate) fn refused(e: &crate::Error) -> bool {
     e.message == WAIT && Code::Blocked.is(e)
 }
+/// What a person has to change in a file first is said as it is; everything else is `other`.
+fn theirs(e: crate::Error, other: impl FnOnce() -> crate::Error) -> crate::Error {
+    match transforms::in_their_hands(&e) {
+        true => e,
+        false => other(),
+    }
+}
 fn diagnostic(e: crate::Error) -> crate::Error {
-    if Code::NeedsLocalConfirmation.is(&e) || Code::ProbeFailed.is(&e) || refused(&e) {
+    if Code::NeedsLocalConfirmation.is(&e)
+        || Code::ProbeFailed.is(&e)
+        || refused(&e)
+        || transforms::in_their_hands(&e)
+    {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {
         reason("worktree_dirty")
@@ -241,7 +255,9 @@ pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, Str
         // `inspect` drops every grant in this state.
         Err(_) => return Ok(None),
     };
-    let ledger = Ledger::load(env)?;
+    let mut ledger = Ledger::load(env)?;
+    // What the next write would drop does not count now either.
+    ledger.retain(&batch)?;
     let mut out = BTreeMap::new();
     for route in &batch.routes {
         for (n, slot) in route.asks.slots.iter().enumerate() {
@@ -402,9 +418,9 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         ledger.installed(route, installed.clone())?;
         let live = &mut batch.effective;
         let evidence = digest_json(&(&route.asks.op, installed))?;
-        for target in route.recorded() {
+        for target in route.readers() {
             live.ledger.released.insert(
-                EntryKey::new(&target, EntrySlot::Mcp, &route.server).to_string(),
+                EntryKey::new(target, EntrySlot::Mcp, &route.server).to_string(),
                 evidence.clone(),
             );
         }
@@ -451,100 +467,6 @@ pub(crate) fn installed(
     }
     let key = EntryKey::new(target, EntrySlot::Mcp, &source.id);
     Ok(live.released.get(&key.to_string()) == Some(&digest_json(&(op, digest_json(raw)?))?))
-}
-
-/// Do not replace a live credential with its handle on unrelated applies.
-/// Run only on the host after shared planning and ownership checks. A
-/// moving connection always installs the symbolic version first, and so does one that gets a
-/// reader nobody released it to. What is taken back that way is returned, in words.
-pub(crate) fn preserve(
-    live: &effective::Ledger,
-    plan: &crate::v2::contract::Plan,
-    changes: &mut Changeset,
-    moving: impl Fn(&EntryKey) -> bool,
-) -> Result<Vec<String>> {
-    let mut withdrawn = Vec::new();
-    if live.released.is_empty() {
-        return Ok(withdrawn);
-    }
-    for op in &plan.ops {
-        let [source] = op.sources.as_slice() else {
-            continue;
-        };
-        if source.kind != crate::v2::contract::EntryKind::Mcp {
-            continue;
-        }
-        let FileOp::StructKey {
-            format,
-            path,
-            pointer,
-            ..
-        } = &op.op
-        else {
-            continue;
-        };
-        let Some(c) = changes.changes.iter_mut().find(|c| &c.path == path) else {
-            continue;
-        };
-        let Some(f) = c
-            .fragments
-            .iter_mut()
-            .find(|f| f.locator.as_ref() == Some(pointer))
-        else {
-            continue;
-        };
-        let raw = transforms::fragment_sha256(&op.op, c.before.as_ref())?;
-        let (mut has, mut lacks) = (Vec::new(), Vec::new());
-        for reader in &f.readers {
-            match installed(live, reader, op, &raw)? {
-                true => has.push(reader.as_str()),
-                false => lacks.push(reader.as_str()),
-            }
-        }
-        if has.is_empty() {
-            continue;
-        }
-        if f.sources != op.sources {
-            return Err(reason("shared_destination"));
-        }
-        let moves = |id: &String| moving(&EntryKey::new(id, EntrySlot::Mcp, &source.id));
-        if !lacks.is_empty() || f.readers.iter().any(moves) {
-            let new = match lacks.is_empty() {
-                true => String::new(),
-                false => format!("落点 {} 也要读它，放行密钥时还没有它；", lacks.join("、")),
-            };
-            withdrawn.push(format!(
-                "连接「{}」写在 {}，{new}密钥先收回，重新放行一次以后 {} 才能用",
-                source.id,
-                path.display(),
-                f.readers.join("、"),
-            ));
-            continue;
-        }
-        let Some(NodeState::File {
-            content,
-            mode: 0o600,
-        }) = &c.before
-        else {
-            return Err(reason("native_mode"));
-        };
-        let text = |content| std::str::from_utf8(content).map_err(|_| pending());
-        let mut restore = private::Op(op.op.clone());
-        if let FileOp::StructKey { value, .. } = &mut restore.0 {
-            *value = transforms::structured::extract(*format, text(content)?, pointer)?;
-        }
-        c.after = transforms::materialize(&restore.0, c.after.as_ref())?;
-        f.sha256 = raw;
-        // Nothing else changes in this file: keep the way the agent spells it.
-        if let Some(NodeState::File { content: after, .. }) = &c.after {
-            let parse =
-                |content| transforms::structured::parse_document(*format, Some(text(content)?));
-            if parse(after)? == parse(content)? {
-                c.after.clone_from(&c.before);
-            }
-        }
-    }
-    Ok(withdrawn)
 }
 
 /// A connection's settings one by one, every one of them, in the words of the summary.
