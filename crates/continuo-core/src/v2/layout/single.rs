@@ -7,6 +7,8 @@
 //!   install overrides) and the comment-preserving edit that selects another layout.
 //! * [`expand`]: every binding of the selected layout into its landings, with the three cases a
 //!   machine meets: priorities, missing variables, a layout that was deleted.
+//! * [`bind`]: the bindings an import adds or completes for the roots it read, and what it
+//!   refuses to change.
 //! * [`switch`]: preview of switching layouts (added, kept, removed) and the rule that a
 //!   resource is only cleaned up when its last reader leaves.
 //!
@@ -28,10 +30,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod bind;
 pub mod expand;
 pub mod local;
 pub mod switch;
 
+pub use bind::{bind_roots, Bound, Conflict, ConflictKind, ImportedRoot};
 pub use expand::{
     expand, expand_layout, increment, list, Expansion, Landing, LayoutState, LayoutSummary, Notice,
     Role, Rules, Status,
@@ -70,92 +74,6 @@ pub fn generate(layout: &str, target: &TargetSpec) -> Result<RepoFileChange> {
         before: None,
         after: Some(RepoBlob::text(text)),
     })
-}
-
-/// A root an import read, as a layout target: adapter ID, portable home and native profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportedRoot {
-    pub agent: String,
-    /// Portable root: `~/…`, never absolute.
-    pub home: String,
-    pub native_profile: Option<String>,
-}
-
-/// Review B M1: `layouts/<layout>.toml` with one more `[[targets]]` per imported root the
-/// layout does not bind yet (same agent, home and native profile), comments and order of the
-/// existing text kept. A new target is named after its agent, then `<agent>-2`, `<agent>-3`, …
-/// Returns the new text and the IDs added, or `None` when every root is bound already.
-pub fn add_targets(
-    layout: &str,
-    existing: Option<&str>,
-    roots: &[ImportedRoot],
-) -> Result<Option<(String, Vec<String>)>> {
-    check_id(layout)?;
-    let path = format!("layouts/{layout}.toml");
-    let mut ids = BTreeSet::new();
-    let mut bound = BTreeSet::new();
-    if let Some(text) = existing {
-        let spec: format_v1::Layout = format_v1::parse(&path, text)?;
-        for t in spec.targets {
-            bound.insert((t.agent.clone(), t.home.clone(), t.native_profile.clone()));
-            ids.insert(t.id);
-        }
-    }
-    let mut doc: toml_edit::DocumentMut = existing
-        .unwrap_or_default()
-        .parse()
-        .map_err(|_| Code::InvalidFormat.err(format!("{path}: invalid TOML")))?;
-    let mut added = Vec::new();
-    for root in roots {
-        check_id(&root.agent)?;
-        check_portable(&root.home, false)?;
-        if let Some(profile) = &root.native_profile {
-            check_id(profile)?;
-        }
-        let key = (
-            root.agent.clone(),
-            root.home.clone(),
-            root.native_profile.clone(),
-        );
-        if !bound.insert(key) {
-            continue;
-        }
-        let id = (1..)
-            .map(|n| match n {
-                1 => root.agent.clone(),
-                n => format!("{}-{n}", root.agent),
-            })
-            .find(|id| !ids.contains(id))
-            .expect("an unused ID");
-        check_id(&id)?;
-        ids.insert(id.clone());
-        let mut table = toml_edit::Table::new();
-        table.insert("id", toml_edit::value(id.as_str()));
-        table.insert("agent", toml_edit::value(root.agent.as_str()));
-        table.insert("home", toml_edit::value(root.home.as_str()));
-        if let Some(profile) = &root.native_profile {
-            table.insert("native_profile", toml_edit::value(profile.as_str()));
-        }
-        match doc.get_mut("targets") {
-            None => {
-                let mut array = toml_edit::ArrayOfTables::new();
-                array.push(table);
-                doc.insert("targets", toml_edit::Item::ArrayOfTables(array));
-            }
-            Some(toml_edit::Item::ArrayOfTables(array)) => array.push(table),
-            Some(toml_edit::Item::Value(toml_edit::Value::Array(array))) => {
-                array.push(table.into_inline_table());
-            }
-            Some(_) => return Err(Code::InvalidFormat.err(format!("{path}: targets"))),
-        }
-        added.push(id);
-    }
-    if added.is_empty() {
-        return Ok(None);
-    }
-    let text = doc.to_string();
-    let _: format_v1::Layout = format_v1::parse(&path, &text)?;
-    Ok(Some((text, added)))
 }
 
 /// Expand the only target of `layouts/<layout>.toml` with the common set.
@@ -351,53 +269,4 @@ pub(crate) fn expand_path(
         ));
     }
     Ok(resolved)
-}
-
-#[cfg(test)]
-mod import_targets {
-    use super::*;
-
-    fn root(agent: &str, home: &str) -> ImportedRoot {
-        ImportedRoot {
-            agent: agent.into(),
-            home: home.into(),
-            native_profile: None,
-        }
-    }
-
-    #[test]
-    fn imported_roots_become_targets_once_and_keep_the_existing_text() {
-        let (text, ids) = add_targets(
-            "default",
-            None,
-            &[root("claude-code", "~/.claude"), root("codex", "~/.codex")],
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(ids, ["claude-code", "codex"]);
-        let spec: format_v1::Layout = format_v1::parse("layouts/default.toml", &text).unwrap();
-        assert_eq!(spec.targets.len(), 2);
-
-        let existing = "# chosen by hand\n[[targets]]\nid = \"codex\"\nagent = \"codex\"\nhome = \"~/work/.codex\" # work\n";
-        let (text, ids) = add_targets(
-            "default",
-            Some(existing),
-            &[
-                root("codex", "~/work/.codex"),
-                root("codex", "~/.codex"),
-                root("hermes", "~/.hermes"),
-                root("hermes", "~/.hermes"),
-            ],
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(ids, ["codex-2", "hermes"]);
-        assert!(text.starts_with(existing), "{text}");
-        assert!(
-            add_targets("default", Some(&text), &[root("hermes", "~/.hermes")])
-                .unwrap()
-                .is_none()
-        );
-        assert!(add_targets("default", None, &[root("codex", "/abs/.codex")]).is_err());
-    }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::v2::adapter::transforms::marked;
+use crate::v2::adapter::{host::AdapterStatus, transforms::marked};
 
 const TAKEOVER: &str = "这段原文在接管时会换成受管块，导入不会改写原生文件。";
 
@@ -44,6 +44,7 @@ fn candidate(
         pins: vec![],
         warnings: vec![],
         selectable: true,
+        suggestion: None,
     })
 }
 
@@ -134,6 +135,16 @@ impl Batch<'_> {
             for rule in &scope.fields {
                 self.guard.verify(&rule.path)?
             }
+            let AdapterStatus::Available(adapter) = self.host.resolve(&instance.agent) else {
+                return Err(blocked());
+            };
+            // Every persona of the agent reads a shared resource, so it belongs to none.
+            let capabilities = adapter.capabilities(instance);
+            let shared = |resource| {
+                capabilities
+                    .of(resource)
+                    .any(|capability| capability.scope == "shared")
+            };
             let view = HostView::open(&scope.read, &scope.fields)?;
             let imported = self.host.import(instance, &view)?;
             inventory
@@ -207,6 +218,21 @@ impl Batch<'_> {
                     });
                     continue;
                 }
+                let resource = match &item.content {
+                    ImportContent::Note { .. } => Resource::Instructions,
+                    ImportContent::Skill { .. } => Resource::Skills,
+                    ImportContent::Mcp { .. } => Resource::Mcp,
+                };
+                let source = &Source {
+                    instance: instance.clone(),
+                    persona: match &item.column {
+                        Column::Persona { set } => {
+                            Some(source.persona.as_ref().unwrap_or(set).clone())
+                        }
+                        _ if shared(resource) => None,
+                        _ => source.persona.clone(),
+                    },
+                };
                 match &item.content {
                     ImportContent::Note { markdown } => {
                         inventory.notes(self, source, &view, &item, markdown, &real)?
@@ -331,15 +357,7 @@ impl Inventory {
         text: &str,
         real: &Path,
     ) -> Result<()> {
-        let mut column = item.column.clone();
-        if let Some(set) = &source.persona {
-            if source.instance.native_profile.is_none()
-                || matches!(item.column, Column::Persona { .. })
-                || item.source.path.parent() != Some(source.instance.home.as_path())
-            {
-                column = Column::Persona { set: set.clone() };
-            }
-        }
+        let column = item.column.clone();
         let mut rest = text.to_owned();
         for (name, origin, id) in [
             ("my-hub:identity", Origin::Identity, "identity"),
@@ -439,15 +457,13 @@ impl Inventory {
                 view.stat(&real)?,
                 sha256_hex(&bytes),
             ))?);
-            let target = if real.components().any(|s| s.as_os_str() == "core") {
-                Column::Common
-            } else {
-                column.clone()
-            };
+            if real.components().any(|s| s.as_os_str() == "core") {
+                imported.persona = None;
+            }
             self.note(
                 &native_id(&real),
                 imported,
-                target,
+                column.clone(),
                 String::from_utf8(bytes).map_err(|_| blocked())?,
                 LoadMode::Always,
                 risk,

@@ -181,6 +181,10 @@ fn batch(commit: bool) -> Value {
         &[
             ("id", id()),
             ("set", id()),
+            (
+                "only",
+                json!({"type":"array","uniqueItems":true,"items":id()}),
+            ),
             ("encrypt", json!({"type":"boolean"})),
             ("secrets", routes),
         ],

@@ -485,6 +485,7 @@ impl ThreeAgentEnv {
             manual: Vec::new(),
             skills: vec!["folio".into(), "swatches".into()],
             mcp: Vec::new(),
+            only: Default::default(),
         }
         .canonical_toml()
         .unwrap();
@@ -498,6 +499,7 @@ impl ThreeAgentEnv {
             manual: Vec::new(),
             skills: Vec::new(),
             mcp: vec!["archive".into()],
+            only: Default::default(),
         }
         .canonical_toml()
         .unwrap();
@@ -508,6 +510,7 @@ impl ThreeAgentEnv {
             manual: vec![ON_DEMAND_WORK_ID.into()],
             skills: Vec::new(),
             mcp: Vec::new(),
+            only: Default::default(),
         }
         .canonical_toml()
         .unwrap();

@@ -7,6 +7,7 @@ pub use external::external_sources;
 mod plan;
 mod private;
 mod state;
+mod suggest;
 
 use crate::{
     format_v1::{Demand, Set},
@@ -29,6 +30,7 @@ use std::{
 
 pub use private::PrivateInputs;
 pub use state::incomplete;
+pub use suggest::{Basis, Suggestion};
 
 /// One selected instance. A persona is the host's proposed set for an
 /// instance-specific instruction, not permission to widen its readership.
@@ -54,6 +56,8 @@ pub struct Batch<'a> {
     /// layout targets of the imported roots (review B M1). It is part of the previewed
     /// changes and of the binding the person confirms.
     pub layout: Option<&'a RepoFileChange>,
+    /// Persona sets that layout binds: a missing one is created empty in the same commit.
+    pub personas: &'a BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -75,6 +79,7 @@ pub struct Location {
     pub profile: Option<String>,
     pub source: SourceRef,
     pub origin: Origin,
+    /// The persona this place belongs to; `None` where every persona of the agent reads it.
     pub persona: Option<String>,
     pub takeover: Option<&'static str>,
 }
@@ -100,6 +105,9 @@ pub struct Choice {
     /// Explicit destination, never guessed from an ambiguous proposed name.
     pub id: String,
     pub set: String,
+    /// Agents to limit it to (`only` of the set); empty: every agent the set reaches.
+    #[serde(default)]
+    pub only: Vec<String>,
     #[serde(default)]
     pub secrets: BTreeMap<String, Destination>,
     /// Encrypt an entire note or own skill before its first commit.
@@ -134,6 +142,8 @@ pub struct Candidate {
     pub pins: Vec<VendorPin>,
     pub warnings: Vec<String>,
     pub selectable: bool,
+    /// Where to put it and why; `None` for something that stays on this machine.
+    pub suggestion: Option<Suggestion>,
 }
 
 #[derive(Debug, Serialize)]
@@ -222,6 +232,7 @@ impl Batch<'_> {
         self.library.recheck()?;
         let mut inventory = self.discover()?;
         inventory.deduplicate()?;
+        inventory.suggest(self.library.library().common());
         let mut plan = self.plan(inventory, choices)?;
         if let Some(context) = context {
             let binding = &mut plan.preview.binding;
@@ -343,8 +354,12 @@ impl Inventory {
                     return Err(stale());
                 }
                 existing.row.effects.extend(item.row.effects);
-                if existing.row.column != item.row.column {
-                    existing.row.column = attention("多个来源建议不同组合，请确认归属");
+                if !matches!(
+                    existing.row.column,
+                    Column::Attention { .. } | Column::Local
+                ) && matches!(item.row.column, Column::Attention { .. })
+                {
+                    existing.row.column = item.row.column.clone();
                 }
                 if existing.row.load != item.row.load {
                     existing.row.column = attention("相同内容有不同加载方式，需确认");
@@ -357,15 +372,6 @@ impl Inventory {
                 existing.row.sources.extend(item.row.sources);
             } else {
                 rows.push(item);
-            }
-        }
-        let mut ids = BTreeMap::new();
-        for item in &rows {
-            *ids.entry((item.row.kind, item.row.id.clone())).or_insert(0) += 1;
-        }
-        for item in &mut rows {
-            if item.row.column != Column::Local && ids[&(item.row.kind, item.row.id.clone())] > 1 {
-                item.row.column = attention("同名但内容不同，请分别选择 ID");
             }
         }
         self.found = rows;

@@ -1,6 +1,15 @@
 use super::*;
 
-fn add_reference(set: &mut Set, row: &Candidate, id: &str) -> Result<()> {
+fn add_reference(set: &mut Set, row: &Candidate, choice: &Choice) -> Result<()> {
+    let id = choice.id.as_str();
+    if !choice.only.is_empty() {
+        let mut agents = choice.only.clone();
+        agents.sort();
+        set.only
+            .of_mut(row.kind)
+            .ok_or_else(invalid)?
+            .insert(id.into(), agents);
+    }
     let list = match row.kind {
         EntryKind::Mcp => &mut set.mcp,
         EntryKind::Skill => &mut set.skills,
@@ -149,6 +158,8 @@ impl Batch<'_> {
                 if !row.selectable
                     || !is_id(id)
                     || !is_id(&choice.set)
+                    || !choice.only.iter().all(|agent| is_id(agent))
+                    || choice.only.iter().collect::<BTreeSet<_>>().len() != choice.only.len()
                     || !used.insert((row.kind, id.clone()))
                     || self.occupied(row.kind, id)
                     || (row.kind != EntryKind::Mcp && !choice.secrets.is_empty())
@@ -161,7 +172,7 @@ impl Batch<'_> {
                 if !sets.contains_key(name) {
                     sets.insert(name.clone(), library.set(name)?.unwrap_or_default());
                 }
-                add_reference(sets.get_mut(name).ok_or_else(invalid)?, &row, id)?;
+                add_reference(sets.get_mut(name).ok_or_else(invalid)?, &row, choice)?;
                 effects.extend(row.effects.clone());
                 if !choice.secrets.is_empty() || choice.encrypt {
                     effects.push(
@@ -170,11 +181,17 @@ impl Batch<'_> {
                         "review secret storage and encryption",
                     );
                 }
-                if name == library.common() && row.column != Column::Common {
+                let undecided = matches!(row.column, Column::Attention { .. });
+                if (undecided && name == library.common())
+                    || row
+                        .suggestion
+                        .as_ref()
+                        .is_some_and(|s| s.widened_by(choice, library.common()))
+                {
                     effects.push(
                         EffectKind::VisibilityExpansion,
                         None,
-                        "placement in common set needs review",
+                        "more agents or personas get this than had it before",
                     );
                 }
                 match content {
@@ -250,6 +267,13 @@ impl Batch<'_> {
         }
         if choices.len() != used.len() {
             return Err(invalid());
+        }
+        if !choices.is_empty() {
+            for name in self.personas {
+                if !sets.contains_key(name) && library.set(name)?.is_none() {
+                    sets.insert(name.clone(), Set::default());
+                }
+            }
         }
         for (name, set) in sets {
             changes.changes.push(library.put_set(&name, &set)?);

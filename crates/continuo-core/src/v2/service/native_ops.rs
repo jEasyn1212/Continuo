@@ -341,6 +341,25 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
     steps
 }
 
+/// One landing is rendered at a time, but a region several landings read (Codex `AGENTS.md`)
+/// keeps every reader this machine already recorded and still has. Otherwise each apply would
+/// forget the others, and the next plain edit would look like new readers joining.
+fn keep_readers(changes: &mut Changeset, owned: &Ownership, ledger: &Ledger) {
+    for change in &mut changes.changes {
+        let recorded = owned.get(&change.path).map(Vec::as_slice).unwrap_or(&[]);
+        for fragment in &mut change.fragments {
+            let known = recorded
+                .iter()
+                .filter(|r| r.locator == fragment.locator)
+                .flat_map(|r| &r.readers)
+                .filter(|reader| ledger.landings.contains_key(*reader));
+            fragment.readers.extend(known.cloned());
+            fragment.readers.sort();
+            fragment.readers.dedup();
+        }
+    }
+}
+
 /// The native side of one render: the adapter's plan, what it changes over the current bytes,
 /// and who owns those bytes.
 struct Materialized {
@@ -385,6 +404,7 @@ fn materialize(
     check_nodes(ctx, &changes)?;
     check_readable(&changes)?;
     let owned = writer(ctx).ownership()?;
+    keep_readers(&mut changes, &owned, ledger);
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
