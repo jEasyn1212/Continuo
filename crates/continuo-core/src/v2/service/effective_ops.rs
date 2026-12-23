@@ -10,6 +10,7 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    leaving,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -17,14 +18,14 @@ use super::{
 use crate::{
     v2::{
         contract::{
-            digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
-            Effects, Instance, ResolvedTarget, TxLock,
+            api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
+            ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
             standing::Standing,
             status::{SourceStop, Status},
-            Ledger, Record,
+            Landing, Ledger, Record,
         },
         effects::{AutoApply, EntryKey, Slot},
         git::publish::Staging,
@@ -121,6 +122,10 @@ impl Hooks for ServiceHooks<'_> {
             .unwrap_or_default())
     }
 
+    fn judged(&self, place: &Landing) -> bool {
+        targets::tellable(self.env, place)
+    }
+
     fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing {
         Standing::of(ledger, &self.takeover, target, instance)
     }
@@ -162,6 +167,8 @@ fn engine<T>(
     resolved: Option<RefCell<Resolved>>,
     f: impl FnOnce(&Engine<'_>) -> Result<T>,
 ) -> Result<T> {
+    // A round may follow a slow remote under the same lock.
+    crate::v2::secrets::grants::refresh();
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
@@ -228,7 +235,8 @@ pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Va
 }
 
 /// A round's report. `held` is everything that waits on this machine, so each row says whether
-/// it is `new`: not waiting before this round, or waiting for another version.
+/// it is `new`: not waiting before this round, or waiting for another version. `left` is what
+/// landings that are gone left behind and nobody took away yet.
 fn reported(
     env: &ServiceEnv,
     lock: &TxLock,
@@ -246,7 +254,7 @@ fn reported(
             })));
     }
     let before = ledger(env)?;
-    let report = with_engine(env, lock, run)?;
+    let report = with_engine(env, lock, run).map_err(|cause| super::put_back(env, lock, cause))?;
     let mut out = serde_json::to_value(&report)?;
     for (row, h) in out["held"]
         .as_array_mut()
@@ -260,6 +268,7 @@ fn reported(
         row["item"] = json!(h.key.to_string());
         row["new"] = json!(!same);
     }
+    out["left"] = json!(leaving::summary(env, &ledger(env)?)?);
     Ok(out)
 }
 
@@ -323,7 +332,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             let mut records = e.records()?;
             records.reverse();
             let status = e.status()?;
-            let mut history = History::new(e.staging, ctx.env.home())?;
+            let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
 
             // Files that differ, frozen entries first, then the newest records. Their text is
             // read in one go afterwards.
@@ -512,7 +521,7 @@ fn accepted_files(
     ledger: &Ledger,
     accepted: &BTreeSet<EntryKey>,
 ) -> Result<BTreeSet<String>> {
-    let mut history = History::new(e.staging, ctx.env.home())?;
+    let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
     let mut lines = BTreeSet::new();
     for k in accepted {
         let Some(held) = ledger.held(k) else {
@@ -613,6 +622,7 @@ pub(super) struct UndoPreview {
     pub binding: String,
     pub effects: Effects,
     pub native: Changeset,
+    pub packages: Vec<KeptPackage>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -627,6 +637,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         binding: p.binding.clone(),
                         effects: p.effects.clone(),
                         native: p.native().clone(),
+                        packages: p.kept_packages().to_vec(),
                     })
                 })
                 .collect())

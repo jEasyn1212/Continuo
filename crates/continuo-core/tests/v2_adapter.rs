@@ -708,12 +708,8 @@ fn render_reports_effects_and_blocks_what_the_manifest_does_not_declare() {
             (EffectKind::DynamicCommand, Some("status".into())),
         ]
     );
-    assert!(plan
-        .effects
-        .0
-        .iter()
-        .all(|e| !e.detail.contains("git branch")));
     assert!(plan.effects.0[0].detail.contains("@~/notes/extra.md"));
+    assert!(plan.effects.0[1].detail.contains("git branch"));
     assert_eq!(plan.effects.tier(), Tier::Confirm);
     assert!(!plan.blocked());
 

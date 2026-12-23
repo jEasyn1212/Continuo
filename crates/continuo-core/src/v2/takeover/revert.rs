@@ -11,7 +11,7 @@
 //! The landings it gives back are on record before anything is written ([`store::GivenBack`]):
 //! from then on only the person writes there again.
 use super::*;
-use crate::v2::{effective::held, writer::Found};
+use crate::v2::{effective::held, secrets::sealed::Confidential, sync::graded, writer::Found};
 use std::{collections::BTreeMap, path::Component};
 
 /// A link of the person's own that led into the active worktree, and the held copy it is put
@@ -486,11 +486,13 @@ impl Takeover<'_> {
                 });
             }
         }
-        // A directory Continuo created goes away only when nothing stays in it.
+        // A directory Continuo created goes away only when nothing stays in it but what Finder
+        // left.
         let children = |path: &Path| match &halfway {
             Some(halfway) => halfway.children(path),
             None => names(path),
         };
+        swap::sweep_among(&mut changes, &children, |path| read(&managed, path))?;
         while let Some(at) = occupied(&changes, &children)? {
             let path = changes[at].path.clone();
             let stays = changes[at].before.clone();
@@ -649,6 +651,7 @@ impl Takeover<'_> {
         let restore_paths: Vec<PathBuf> = plan
             .changes
             .effective()
+            .filter(|c| !swap::swept(c))
             .map(|c| c.path.clone())
             .filter(|p| *p != Ledger::path(self.paths) && !back.contains(p))
             .collect();
@@ -694,7 +697,23 @@ impl Takeover<'_> {
             return Ok(preview);
         }
         let owned = self.writer.ownership()?;
-        let mut effects = redact_effects(&transforms::derive_effects(&plan.changes, &owned));
+        let native = Changeset {
+            changes: plan
+                .changes
+                .changes
+                .iter()
+                .filter(|c| c.path != Ledger::path(self.paths))
+                .cloned()
+                .collect(),
+            reverts: None,
+        };
+        let mut effects = redact_effects(&graded(
+            &native,
+            &owned,
+            Effects::none(),
+            transforms::derive_effects(&plan.changes, &owned),
+            &Confidential::load(self.staging),
+        )?);
         // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
         effects.push(
             EffectKind::Takeover,

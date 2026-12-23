@@ -59,11 +59,11 @@ fn an_entry_that_was_taken_away_comes_back_like_a_new_one() {
         let effects = asks(&lab, &gone["receipt"], &[kind], || {
             text(&lab, DESK_MD) == with
         });
-        // Once, and by the entry's name: the text itself is in the diff.
+        // Once, by the entry's name and with the line itself.
         let named: Vec<&Value> = effects.as_array().unwrap().iter().collect();
         assert_eq!(named.len(), 1, "{effects}");
         assert_eq!(named[0]["entry"], "house");
-        assert!(!effects.to_string().contains("paper-"), "{effects}");
+        assert!(effects.to_string().contains("paper-"), "{effects}");
     }
 }
 
@@ -236,8 +236,9 @@ fn a_rollback_asks_about_everything_an_undo_asks_about() {
     };
 
     let lab = start();
-    lab.ok("sync.run", json!({}));
-    let mut records = Vec::new();
+    // The note only lost its command and its import, so the round applied it by itself.
+    let mut records = vec![lab.ok("sync.run", json!({}))["apply"]["record"].clone()];
+    assert!(records[0].is_string(), "{records:?}");
     loop {
         // The other landings of the layout were never applied here.
         let held = lab.ok("sync.held", json!({}));
@@ -251,7 +252,9 @@ fn a_rollback_asks_about_everything_an_undo_asks_about() {
     }
     let mut undone = BTreeSet::new();
     for record in records.iter().rev() {
-        let (result, shown) = lab.confirmed("sync.undo_apply", json!({ "record": record }));
+        let (result, shown) = grades::check("sync.undo_apply script", || {
+            lab.confirmed("sync.undo_apply", json!({ "record": record }))
+        });
         done((result, shown.clone()));
         undone.extend(asked(&serde_json::to_value(&shown[0].effects).unwrap()));
     }

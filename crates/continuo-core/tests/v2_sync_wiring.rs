@@ -1,6 +1,7 @@
 //! Real local service and two isolated homes. No system identity or keychain.
 #![cfg(unix)]
 mod grades;
+mod grant_inputs;
 mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{
@@ -554,7 +555,8 @@ impl Device {
         head
     }
 
-    fn sync_pair() -> (Device, Device) {
+    /// One device whose Claude Code text was imported, applied and published.
+    fn imported() -> Device {
         let a = Device::new();
         a.publish();
         fs::create_dir(a.home.join(".claude")).unwrap();
@@ -564,6 +566,11 @@ impl Device {
         a.call("import.commit", params).unwrap();
         a.call("local.apply", json!({})).unwrap();
         a.timed().unwrap();
+        a
+    }
+
+    fn sync_pair() -> (Device, Device) {
+        let a = Device::imported();
         let b = Device::new();
         b.call(
             "repo.join",
@@ -795,6 +802,68 @@ fn source_resolution_stops_the_batch_rechecks_remote_and_reclassifies_mcp() {
         .contains("paper-tool"));
 }
 
+/// One machine deletes a skill, the other one edits its script. Whoever keeps it gets it back in
+/// the sets it was in, is told so before and by the page, and is asked like for any script.
+#[test]
+fn a_skill_kept_against_its_deletion_goes_back_into_its_sets_and_still_asks() {
+    let script = "#!/bin/sh\necho fictional\n";
+    let edited = "#!/bin/sh\necho edited\n";
+    let skill = "---\nname: tool\ndescription: A fictional tool.\n---\nRun it.\n";
+    let common =
+        "title = \"Common\"\nalways = [\"claude-code-instructions\"]\nskills = [\"tool\"]\n";
+    let (a, b) = Device::sync_pair();
+    a.reviewed("skills/tool/SKILL.md", skill);
+    a.reviewed("skills/tool/run", script);
+    a.reviewed("sets/common.toml", common);
+    let accept = |d: &Device| {
+        let item = json!({"item": "claude-code:skill:tool", "decision": "accept"});
+        d.call("sync.decide", item).unwrap();
+    };
+    for d in [&a, &b] {
+        d.timed().unwrap();
+        accept(d);
+    }
+    let read = |d: &Device| fs::read_to_string(d.home.join(".claude/skills/tool/run")).unwrap();
+    assert_eq!(read(&a), script);
+
+    b.reviewed("skills/tool/run", edited);
+    b.timed().unwrap();
+    accept(&b);
+    let tool = json!({"kind": "skill", "id": "tool"});
+    let mut delete = tool.clone();
+    delete["expected"] = a.call("library.read", tool).unwrap()["version"].clone();
+    a.call("library.delete", delete).unwrap();
+    assert_eq!(a.timed().unwrap_err().code, "blocked");
+    let held = a.call("sync.held", json!({})).unwrap();
+    let row = &held["conflicts"][0];
+    let sets = json!([{"id": "common", "title": "Common"}]);
+    assert_eq!(
+        json!([
+            row["entry"],
+            row["local"]["sets"],
+            row["remote"]["sets"],
+            row["keep"]
+        ]),
+        json!(["skills/tool", [], sets, {"back": sets, "gone": [], "replaced": []}]),
+        "{held:#}"
+    );
+
+    let review = Review::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(review.clone()));
+    let params = json!({"entry": "skills/tool", "choice": "remote", "version": row["version"]});
+    a.svc.call(&caller, "sync.resolve", params).unwrap();
+    let told = review.0.lock().unwrap().clone();
+    let back = "放回这些组合：「Common」".to_owned();
+    assert!(told.contains(&back), "{told:?}");
+    // It is a script, so it does not arrive here before somebody agrees.
+    accept(&a);
+    assert_eq!(read(&a), edited);
+    b.timed().unwrap();
+    assert_eq!(b.head(), a.head());
+    assert_eq!(read(&b), edited);
+    assert_eq!(b.call("sync.held", json!({})).unwrap()["held"], json!([]));
+}
+
 #[test]
 fn drafts_hold_the_whole_batch_and_a_failed_check_never_publishes() {
     let (a, b) = Device::sync_pair();
@@ -1001,6 +1070,103 @@ fn a_reclaimed_hand_edit_syncs_without_repair_or_holds() {
     // A second round changes nothing and still asks for nothing.
     let again = a.timed().unwrap();
     assert_eq!(again["apply"]["held"], json!([]), "{again}");
+    a.quiet();
+}
+
+/// A connection the agent's file of `a` was changed for by hand, and the library with it. It
+/// waits for its confirmation; until then the file keeps what the person wrote and everything
+/// else goes on. Returns the file, what it said before and what it says now.
+fn reclaimed_connection(a: &Device) -> (PathBuf, String, String) {
+    a.reviewed(
+        SERVER,
+        "transport = \"http\"\nurl = \"https://desk.invalid/old\"\n",
+    );
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\n",
+    );
+    a.timed().unwrap();
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
+    a.quiet();
+
+    let file = a.home.join(".claude.json");
+    let old = fs::read_to_string(&file).unwrap();
+    let mine = old.replace("invalid/old", "invalid/new");
+    fs::write(&file, &mine).unwrap();
+    a.call("local.reclaim", a.edited("reclaim")).unwrap();
+    a.reviewed(PAPER, UPDATED);
+    a.goes_on(&json!([DESK]));
+    assert!(a.instructions().contains("ink"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    (file, old, mine)
+}
+
+impl Device {
+    /// To settle the one place on this machine that was edited by hand.
+    fn edited(&self, action: &str) -> Value {
+        let status = self.call("local.status", json!({})).unwrap();
+        let regions = status["targets"][0]["regions"].as_array().unwrap();
+        let mut edited = regions.iter().filter(|r| r["status"] != "clean");
+        let region = &edited.next().expect("nothing is edited")["region"];
+        assert!(edited.next().is_none(), "{status}");
+        json!({
+            "target": "claude-code",
+            "path": region["path"],
+            "locator": region["locator"],
+            "action": action,
+        })
+    }
+
+    /// Two scheduled rounds without an error, after which these wait.
+    fn goes_on(&self, waiting: &Value) {
+        for _ in 0..2 {
+            let got = self
+                .timed()
+                .unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+            assert!(got["apply"]["error"].is_null(), "{got}");
+        }
+        let held = self.call("sync.held", json!({})).unwrap();
+        let items = held["held"].as_array().unwrap().iter();
+        let items: Vec<_> = items.map(|h| h["item"].clone()).collect();
+        assert_eq!(&json!(items), waiting, "{held}");
+    }
+}
+
+#[test]
+fn a_reclaimed_connection_that_is_accepted_leaves_nothing_open() {
+    let (a, _b) = Device::sync_pair();
+    let (file, _, mine) = reclaimed_connection(&a);
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    a.goes_on(&json!([]));
+    a.quiet();
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+}
+
+/// Not wanted after all: what the library says stays, this machine keeps the approved version
+/// and the file goes back to it when the person says so.
+#[test]
+fn a_reclaimed_connection_that_is_turned_down_can_be_put_back() {
+    let (a, _b) = Device::sync_pair();
+    let (file, old, mine) = reclaimed_connection(&a);
+    a.call("sync.decide", json!({"item": DESK, "decision": "revoke"}))
+        .unwrap();
+    a.goes_on(&json!([]));
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    a.call("local.reclaim", a.edited("restore")).unwrap();
+    let says = |text: &str| -> Value { serde_json::from_str(text).unwrap() };
+    let now = || says(&fs::read_to_string(&file).unwrap());
+    assert_eq!(now(), says(&old));
+    a.goes_on(&json!([]));
+    assert_eq!(now(), says(&old));
+    // Wanted again later, it is one answer away.
+    a.call("sync.unpin", json!({"item": DESK})).unwrap();
+    a.goes_on(&json!([DESK]));
+    a.call("sync.decide", json!({"item": DESK, "decision": "accept"}))
+        .unwrap();
+    assert_eq!(now(), says(&mine));
     a.quiet();
 }
 
@@ -2215,7 +2381,9 @@ fn the_sync_page_reads_changes_and_conflicts_without_leaking_or_writing() {
         json!([c["entry"], conflicts[1]["entry"]]),
         status["conflicts"]
     );
-    let side = |text: &str| json!({"deleted":false,"files":[{"path":PAPER,"text":text}]});
+    let common = json!([{"id": "common", "title": "common"}]);
+    let side =
+        |text: &str| json!({"deleted":false,"files":[{"path":PAPER,"text":text}],"sets":common});
     assert_eq!(c["local"], side("local text\n"), "{held}");
     assert_eq!(c["remote"], side("remote text\n"), "{held}");
     assert_eq!(
@@ -2223,8 +2391,9 @@ fn the_sync_page_reads_changes_and_conflicts_without_leaking_or_writing() {
         json!({
             "entry": "notes/second",
             "version": c["version"],
-            "local": {"deleted":false,"files":[{"path":"notes/second.md","text":"changed second\n"}]},
-            "remote": {"deleted":true,"files":[]},
+            "local": {"deleted":false,"files":[{"path":"notes/second.md","text":"changed second\n"}],"sets":[]},
+            "remote": {"deleted":true,"files":[],"sets":[]},
+            "keep": {"back":[],"gone":[],"replaced":[]},
         })
     );
 

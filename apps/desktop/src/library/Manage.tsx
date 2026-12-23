@@ -4,17 +4,19 @@ import {
   LandingLabel,
   oneLine,
   Panel,
+  PathText,
   ServiceError,
   UnresolvedList,
   useAgents,
   useConnection,
+  useNames,
   useShell,
 } from "../common";
 import { Unfinished, useActing, type Acting, type Done } from "./acting";
 import { reached, SealedFiles } from "./Impact";
 import { Proposal } from "./Proposal";
 import { useImpact } from "./reading";
-import type { Kind, Row, Written } from "./types";
+import type { Encrypted, Kind, Row, Written } from "./types";
 import { KINDS, validId } from "./words";
 
 type Task = "rename" | "encrypt" | "delete";
@@ -41,6 +43,7 @@ export function Manage({
   const [task, setTask] = useState<Task | null>(null);
   const [newId, setNewId] = useState("");
   const acting = useActing(reread);
+  const nameOf = useNames();
   const { kind, id } = row;
   const name = `「${oneLine(row.title)}」`;
   const taken = entries.some((e) => e.kind === kind && e.id === newId);
@@ -177,13 +180,14 @@ export function Manage({
           </p>
           {!!row.layouts.length && (
             <p>
-              受影响的布局：{row.layouts.join("、")}
+              受影响的布局：
+              {row.layouts.map((l) => `「${nameOf("layout", l)}」`).join("、")}
               。用这些布局的其他设备，同步以后也不会再有它。
             </p>
           )}
           {!!row.required_by?.length && (
             <p className="warn-text">
-              技能 {row.required_by.join("、")}{" "}
+              技能 {row.required_by.map((s) => nameOf("skill", s)).join("、")}{" "}
               还需要它，要先去掉那边的依赖才能删。
             </p>
           )}
@@ -224,6 +228,7 @@ function Encrypt({
 }) {
   const { can } = useConnection();
   const { openPage } = useShell();
+  const nameOf = useNames();
   const may = can("library.encrypt");
   const { kind, id, version } = row;
   const impact = useImpact(
@@ -289,10 +294,25 @@ function Encrypt({
           ) : (
             readers.length > 0 && (
               <p>
-                写给 agent
-                的内容不变。文件原来别的账户也能读的话，到「本机应用」里写入一次，就会改成只有你的账户能读。
+                写给 agent 的内容不变。
+                {!preview.tightens &&
+                  "文件原来别的账户也能读的话，到「本机应用」里写入一次，就会改成只有你的账户能读。"}
               </p>
             )
+          )}
+          {!!preview.tightens?.length && (
+            <section>
+              <p>
+                这些文件现在别的账户也能读，加密成功以后会一起改成只有你的账户能读：
+              </p>
+              <ul className="bullets" aria-label="会改成只有你能读的文件">
+                {preview.tightens.map(({ path }) => (
+                  <li key={path}>
+                    <PathText path={path} />
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
           <UnresolvedList items={preview.unresolved} />
         </>
@@ -305,7 +325,8 @@ function Encrypt({
         )}
         {row.layouts.length > 0 && (
           <li>
-            用布局 {row.layouts.join("、")}{" "}
+            用布局
+            {row.layouts.map((l) => `「${nameOf("layout", l)}」`).join("、")}
             的其他电脑，要先在设备名单里，才能继续收到它的更新。
           </li>
         )}
@@ -333,10 +354,13 @@ function Encrypt({
             className="primary"
             disabled={acting.busy || !preview}
             onClick={async () => {
-              const outcome = await acting.run<unknown>("library.encrypt", {
-                kind,
-                id,
-              });
+              const outcome = await acting.run<Encrypted | null>(
+                "library.encrypt",
+                {
+                  kind,
+                  id,
+                },
+              );
               if (outcome.status === "done")
                 onDone({
                   what: `${name}已经加密，并推送到私有仓`,
@@ -348,6 +372,7 @@ function Encrypt({
                     (changed
                       ? `同步以后有 ${changed} 个落点的文件要换，先等你在那里确认。`
                       : ""),
+                  encrypted: outcome.data ?? undefined,
                   sync: readers.length > 0,
                 });
             }}

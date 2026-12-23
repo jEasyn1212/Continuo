@@ -42,7 +42,7 @@ use crate::{
             publish::{Sealing, Vault},
             sealed::{self, Confidential, Opener},
         },
-        sync::{item_effects, note_effects},
+        sync::item_effects,
         takeover::store::load_state,
         vendor::{self, Import, Want},
         writer::Writer,
@@ -691,7 +691,7 @@ fn written_effects(
                     shown.into_iter().flatten().collect::<Vec<_>>().join("\n"),
                 ))
             };
-            note_effects(id, text(before)?.as_deref(), text(after)?.as_deref())
+            fx::note_effects(id, text(before)?.as_deref(), text(after)?.as_deref())
         }
         EntryKind::Skill => {
             let old = before.package(id);

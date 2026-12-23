@@ -18,7 +18,7 @@ use crate::{
         adapter::{
             host::{AdapterStatus, HostView, Program},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
-            transforms::{self, marked},
+            transforms::{self, marked, swap},
         },
         contract::{
             digest_json, is_id, node_sha256, redact::redact, view, Changeset, Code,
@@ -31,6 +31,7 @@ use crate::{
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
         secrets::sealed::{Confidential, Reach},
+        sync::{between, graded},
     },
     Result,
 };
@@ -1645,9 +1646,25 @@ impl Takeover<'_> {
                 )
             }));
         }
-        confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
+        let mut taken = loaded_ledger.ledger.clone();
+        taken.landings.extend(logical_landings.clone());
+        let entries = between(
+            self.staging,
+            self.worktree,
+            self.paths,
+            &loaded_ledger.ledger,
+            &taken,
+        )?;
+        let mut effects = graded(
+            &native_changeset,
+            &real_owned,
+            entries,
+            effects,
+            &confidential,
+        )?;
         // The batch hands every agent's native configuration to Continuo at once (review B M3):
         // whatever it renders, macOS verifies the device owner before it is confirmed.
         effects.push(
@@ -1715,7 +1732,6 @@ impl Takeover<'_> {
         }
 
         // Load and compute next C4 `effective::Ledger`.
-        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
         let mut next_ledger = loaded_ledger.ledger.clone();
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());
@@ -1772,10 +1788,9 @@ impl Takeover<'_> {
         let mut ownership_preview = Vec::new();
         let mut backed_nodes = Vec::with_capacity(native_changeset.changes.len());
         let mut original_links = BTreeMap::new();
-        let diffs =
-            Differ::new(self.host.user_home(), confidential).files(&native_changeset, &real_owned);
+        let differ = Differ::new(self.host.user_home(), confidential);
 
-        for (c, shown) in native_changeset.changes.iter().zip(diffs) {
+        for c in &native_changeset.changes {
             let targets: Vec<String> = c
                 .fragments
                 .iter()
@@ -1823,6 +1838,10 @@ impl Takeover<'_> {
                 targets: targets.clone(),
             });
 
+            if swap::swept(c) {
+                continue;
+            }
+            let shown = differ.file(c, &real_owned);
             let imported_duplicates = repeats_by_path
                 .remove(&c.path)
                 .map_or_else(Vec::new, |(removed, _)| removed);
@@ -1874,8 +1893,8 @@ impl Takeover<'_> {
         let target_version = digest_json(&(&layout, &commit))?;
         let mut held_changes_vec: Vec<FileChange> = held_copy_changes.into_values().collect();
         // Include missing parent directories under `out/held/` as explicit `NodeState::Dir`
-        // changes so A3 removes them cleanly on rollback/revert (otherwise an empty held dir
-        // would fail `held::verify_dir` on retry).
+        // changes so A3 removes them cleanly on rollback/revert (otherwise empty held
+        // directories stay behind).
         let held_root = held::root(self.paths);
         let held_existing: BTreeSet<PathBuf> =
             held_changes_vec.iter().map(|c| c.path.clone()).collect();

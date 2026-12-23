@@ -1,12 +1,10 @@
 //! Host-only installation discovery. No Python imports, PATH lookup, or commands
 //! supplied by a manifest, the data repository or a selected profile.
-use super::{
-    programs::{Program, Programs},
-    HostView,
-};
+use super::HostView;
 use crate::v2::{
     adapter::manifest::version::Version,
     contract::{NodeKind, PathGuard, PathScope, ReadOnlyView},
+    programs::{Program, Programs},
 };
 use std::{
     path::{Path, PathBuf},

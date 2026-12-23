@@ -124,6 +124,7 @@ beforeEach(() => {
       layouts: ["main"],
     }),
     row("note", "spare", { title: "备用" }),
+    row("layout", "main", { title: "书桌" }),
   ];
   texts = {
     rules: "---\ntitle: 规矩\n---\nold\n",
@@ -722,6 +723,7 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(readers.textContent).toContain("one");
   const form = await manage();
   expect(form.textContent).toContain("加密以后照样能读到");
+  expect(form.textContent).toContain("用布局「书桌」的其他电脑");
   expect(form.textContent).toContain("历史里的明文仍然看得到");
   expect(form.textContent).toContain("写给 agent 的内容不变");
   expect(calls("library.preview").at(-1)!.params).toEqual({
@@ -748,6 +750,56 @@ test("Encryption names who reads it and warns about history, then hides the text
     expect(within(await manage()).queryByRole("button", { name })).toBeNull();
   await click("去同步");
   expect(openPage).toHaveBeenCalledWith("sync");
+});
+
+test.each([
+  ["git_failed", { publication: "unknown" }, "还不能确定有没有推上去"],
+  ["cancelled", { publication: "unknown" }, "已取消；还不能确定有没有推上去"],
+  ["connection_lost", {}, "结果未知"],
+  // It is encrypted there; only the rest of it here is not known.
+  ["external_change", { published: true }, "结果未知"],
+])(
+  "An encryption nobody knows the end of (%s) is not called undone",
+  async (code, details, says) => {
+    answers["library.preview"] = sealing();
+    answers["library.encrypt"] = () => no(code, details);
+    await open();
+    await click("加密", await manage());
+    await click("看确认内容，然后加密", await manage());
+    await screen.findByText(new RegExp(says));
+    expect(text()).not.toMatch(/没有提交改动|已经加密|没有覆盖它/);
+    expect(calls("library.encrypt")).toHaveLength(1);
+  },
+);
+
+test("Files others may read are made private with the encryption, and one that was not says why", async () => {
+  const at = (name: string) => `/Users/paper/.${name}/RULES.md`;
+  answers["library.preview"] = sealing({
+    tightens: ["one", "two", "six"].map((n) => ({ path: at(n), from: "0644" })),
+  });
+  answers["library.encrypt"] = () =>
+    ok({
+      tightened: [at("one")],
+      not_tightened: [
+        { path: at("two"), reason: "edited" },
+        { path: at("six"), reason: "something_new" },
+      ],
+    });
+  await open();
+  await click("加密", await manage());
+  const list = (name: string) => screen.findByRole("list", { name });
+  expect((await list("会改成只有你能读的文件")).textContent).toContain(
+    "~/.two/RULES.md",
+  );
+  // Nothing is left to do by hand any more.
+  expect((await manage()).textContent).not.toContain("里写入一次");
+  await click("看确认内容，然后加密", await manage());
+  expect((await list("已经改成只有你能读的文件")).textContent).toBe(
+    "~/.one/RULES.md",
+  );
+  const open_ = (await list("别的账户还能读的文件")).textContent;
+  expect(open_).toContain("~/.two/RULES.md 确认以后被改过，没有动它");
+  expect(open_).toContain("~/.six/RULES.md 没有成功");
 });
 
 test("Encryption says which files are replaced, and that this waits for a decision", async () => {

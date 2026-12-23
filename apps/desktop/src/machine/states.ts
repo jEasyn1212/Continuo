@@ -192,6 +192,14 @@ export const regionsOf = (
 ): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
 
 /** The person gave this landing back and did not have it written since. */
+/** What has to be finished before anything else can be previewed or written, and where. */
+export const unfinished = (status?: MachineStatus) =>
+  status?.interrupted
+    ? "上次的写入中断了。先在最上面把它处理好，再处理这里。"
+    : status?.takeover?.revert_incomplete
+      ? "上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。"
+      : null;
+
 export const givenBack = (
   status: MachineStatus | undefined,
   target: string,

@@ -19,6 +19,12 @@ export interface SyncStatus {
   /** What is applied without asking, until the person has acknowledged it once. */
   disclosure?: string[] | null;
 }
+/** Why no sync writes a landing, by the reason a preview gives: the person starts it. */
+export const BY_HAND: Record<string, string> = {
+  given_back: "你退回了它的接管，重新应用或重新接管以后才写",
+  not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
+  takeover_lost: "这台电脑的接管记录不见了，先不写任何落点",
+};
 export type RegionStatus =
   | "clean"
   | "update"

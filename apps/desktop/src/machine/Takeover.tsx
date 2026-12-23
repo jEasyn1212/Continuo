@@ -3,11 +3,12 @@ import {
   call,
   Effects,
   ErrorNotice,
-  nothingToTake,
   Files,
   Fold,
   Listed,
   NotYet,
+  nothingToTake,
+  OldLinks,
   oneLine,
   Skipped,
   Panel,
@@ -15,6 +16,7 @@ import {
   patient,
   TakeoverPlan,
   useConnection,
+  useLinkChoice,
   useLoad,
   useTitle,
   type EditedCopy,
@@ -263,12 +265,30 @@ function Preview({
   change: Change;
 }) {
   const { can } = useConnection();
-  const { data, error, loading, reload } = useLoad(`takeover#${round}`, () =>
-    patient(() => call<TakeoverPreview>("local.takeover_preview")),
+  const choice = useLinkChoice();
+  const { params } = choice;
+  const { data, error, loading, reload } = useLoad(
+    `takeover#${round}#${JSON.stringify(params)}`,
+    () =>
+      patient(() => call<TakeoverPreview>("local.takeover_preview", params)),
   );
-  if (loading) return <p role="status">正在核对所有 agent…</p>;
+  const links = (
+    <OldLinks choice={choice} plan={data} busy={change.busy} again={reload} />
+  );
+  if (loading || !choice.settled)
+    return (
+      <>
+        {links}
+        <p role="status">正在核对所有 agent…</p>
+      </>
+    );
   if (error)
-    return <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />;
+    return (
+      <>
+        {links}
+        <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+      </>
+    );
   if (!data) return null;
   if (again && nothingToTake(data))
     return (
@@ -279,6 +299,7 @@ function Preview({
     );
   return (
     <>
+      {links}
       <TakeoverPlan
         plan={data}
         retry={
@@ -297,7 +318,7 @@ function Preview({
               onClick={() =>
                 void change.run<TakenOver>(
                   "local.takeover",
-                  { plan: data.plan },
+                  { ...params, plan: data.plan },
                   (done) => <TakenOverReceipt done={done} />,
                 )
               }
