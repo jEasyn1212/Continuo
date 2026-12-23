@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod conflicts;
+mod connections;
 mod freeze;
 mod lab;
 mod mainline;
