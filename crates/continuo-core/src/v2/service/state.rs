@@ -4,7 +4,7 @@
 //!
 //! Nothing here is a cache: the repository record is what `repo_mismatch` is judged against,
 //! and `local.toml` is only written once the first layout exists (format v1 section 4).
-use super::ServiceEnv;
+use super::{leaving, ServiceEnv};
 use crate::{
     format_v1,
     v2::{
@@ -146,14 +146,13 @@ impl HeldBack {
             "items": items,
             "next": format!("{}; local.status, local.plan and local.reclaim keep working on everything else", self.ledger.settle(None)),
         });
-        let links = super::leaving::holding(env, self).unwrap_or_default();
+        let links = leaving::holding(env, self).unwrap_or_default();
         let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
         if !links.is_empty() {
             details["links"] = json!(links);
             if items.is_empty() {
-                details["next"] =
-                    json!("deal with each of `links` as it says, then run sync.run again");
-                message = super::leaving::held_by(env, &links);
+                details["next"] = json!(leaving::BY_LINKS);
+                message = leaving::held_by(env, &links);
             }
         }
         Code::Blocked.err(message).details(details)

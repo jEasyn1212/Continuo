@@ -459,6 +459,10 @@ pub(super) struct Holding {
     pub next: String,
 }
 
+/// What the person does when no entry waits for a decision, only links do.
+pub(super) const BY_LINKS: &str =
+    "没有要决定的条目：照 `links` 里每一条的 `next` 处理好，再同步一次";
+
 pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>> {
     let state = active(env)?.state;
     let changed = trusted_staging(env, &state).changed(&back.checkout, &back.head)?;

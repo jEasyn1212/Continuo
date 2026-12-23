@@ -51,6 +51,35 @@ fn a_change_that_was_kept_out_points_to_following_again() {
     assert!(text(&lab, ".claude-desk/CLAUDE.md").contains("!`paper-date`"));
 }
 
+/// Something Continuo wrote is gone: the refusal names the place, and what it points to is there.
+#[test]
+fn what_somebody_deleted_is_named_and_can_be_put_back() {
+    let (lab, _) = folded();
+    install(&lab, &[(TARGET, "copy")]);
+    apply(&lab, TARGET);
+    let skill = lab.home.join(".claude-desk/skills/fold");
+    let rules = lab.home.join(".claude-desk/CLAUDE.md");
+    for path in [&skill.join("SKILL.md"), &rules] {
+        let written = fs::read(path).unwrap();
+        fs::remove_file(path).unwrap();
+        let e = lab.fail("local.apply", json!({"target": TARGET}), "external_change");
+        assert!(e.message.contains(path.to_str().unwrap()), "{e}");
+        assert!(next(&e.details.unwrap()).contains("local.reclaim"));
+        let status = lab.ok("local.status", json!({}));
+        let targets = status["targets"].as_array().unwrap().iter();
+        let mut rows = targets.flat_map(|t| t["regions"].as_array().unwrap());
+        let gone = rows.find(|r| r["status"] == "deleted").expect("a region");
+        let mut params = gone["region"].clone();
+        params.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        params["action"] = json!("restore");
+        done(lab.confirmed("local.reclaim", params));
+        // All of a file of Continuo's own, its part of one that had a heading by hand.
+        let back = fs::read(path).unwrap();
+        assert!(!back.is_empty() && written.ends_with(&back));
+        lab.ok("local.plan", json!({"target": TARGET}));
+    }
+}
+
 /// Putting back plain words of a text that also has a reference and a command: those are in the
 /// file already, so nothing about them is new.
 #[test]

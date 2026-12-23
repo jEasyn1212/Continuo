@@ -307,6 +307,12 @@ fn a_link_the_person_put_on_the_way_is_named_until_it_is_dealt_with() {
     let links = &status["held_back"]["links"];
     assert_eq!(links.as_array().unwrap().len(), 1, "{status:#}");
     assert_eq!(links[0]["path"], json!(a.at(LINK).join("crane")));
+    // Nothing waits for a decision, so nobody is sent to look for one.
+    let layouts = a.call("layout.list", json!({})).unwrap();
+    for back in [&status["held_back"], &layouts["held_back"]] {
+        assert_eq!((&back["items"], &back["links"]), (&json!([]), links));
+        assert!(back["next"].as_str().unwrap().contains("`links`"), "{back}");
+    }
     let e = a.call("local.apply", json!({ "target": a.first }));
     let e = e.unwrap_err();
     assert_eq!(e.code, "blocked");

@@ -208,6 +208,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         });
         if !links.is_empty() {
             out["held_back"]["links"] = json!(links);
+            if items.is_empty() {
+                out["held_back"]["next"] = json!(leaving::BY_LINKS);
+            }
         }
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records

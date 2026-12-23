@@ -92,10 +92,18 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     )?;
     let mut out = json!({"layouts": layouts});
     if let Some(back) = held_back {
+        let items = back.ledger.waiting(None);
+        let links = leaving::holding(ctx.env, &back)?;
         out["held_back"] = json!({
-            "items": back.ledger.waiting(None),
+            "items": items,
             "next": format!("layouts are listed as this machine approved them; before switching, {}", back.ledger.settle(None)),
         });
+        if !links.is_empty() {
+            out["held_back"]["links"] = json!(links);
+            if items.is_empty() {
+                out["held_back"]["next"] = json!(leaving::BY_LINKS);
+            }
+        }
     }
     Ok(out)
 }
