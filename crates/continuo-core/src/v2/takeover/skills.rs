@@ -19,7 +19,7 @@
 //! one that merely leads to a folder of such a name stays. Every node is backed up with its
 //! bytes and permissions first.
 use super::{
-    plan::{blocker, Blocker, BlockerKind, LinkPreview},
+    plan::{blocker, Blocker, BlockerKind, LinkBehind, LinkPreview},
     verify::{is_link, read_node},
     Takeover,
 };
@@ -157,10 +157,13 @@ impl Found {
     /// Whether the link `path` that has the name of the library's `id` may go: it leads to the
     /// library's own content, or the person chose it. Otherwise it stops the takeover.
     fn link(&mut self, target: &str, path: &Path, to: &Path, id: &str, behind: Behind) -> bool {
-        let why = match behind {
+        let (behind, why) = match behind {
             Behind::Same => return true,
-            Behind::Different => "它指向的内容和库里的对不上",
-            Behind::Unknown => "它指向的地方没有批准读取，或者读不到，没法核对是不是同一份",
+            Behind::Different => (LinkBehind::Different, "它指向的内容和库里的对不上"),
+            Behind::Unknown => (
+                LinkBehind::Unread,
+                "它指向的地方没有批准读取，或者读不到，没法核对是不是同一份",
+            ),
         };
         if self.chosen.contains(path) {
             mention(&mut self.replaced, target, path, to);
@@ -173,6 +176,7 @@ impl Found {
         {
             self.blockers.push(Blocker {
                 link: Some(to.to_path_buf()),
+                behind: Some(behind),
                 ..blocker(
                     BlockerKind::UnverifiedLink,
                     Some(target),

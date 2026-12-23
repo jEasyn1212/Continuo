@@ -34,8 +34,8 @@ pub use legacy::{
     MY_SKILLS_END, MY_SKILLS_START,
 };
 pub use plan::{
-    Blocker, BlockerKind, LandingReadiness, LinkPreview, OwnershipPreview, ResourcePreview,
-    TakeoverLanding, TakeoverPreview, TargetPreview, UnverifiedCapability,
+    Blocker, BlockerKind, LandingReadiness, LinkBehind, LinkPreview, OwnershipPreview,
+    ResourcePreview, TakeoverLanding, TakeoverPreview, TargetPreview, UnverifiedCapability,
 };
 pub use store::{
     BatchRecord, BatchStatus, DriverSnapshot, JournalKind, RevertIncomplete, TakeoverBackupMeta,

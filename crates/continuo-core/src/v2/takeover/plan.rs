@@ -95,6 +95,16 @@ pub enum BlockerKind {
     AutoMemoryForbidden,
 }
 
+/// Why nobody can say that a link leads to what the library has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkBehind {
+    /// Nobody let Continuo read there, or there is nothing to read.
+    Unread,
+    /// It was read, and it is something else.
+    Different,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocker {
     pub kind: BlockerKind,
@@ -105,6 +115,9 @@ pub struct Blocker {
     /// Where the link at `path` points, as it is written: what it leads to was not read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<PathBuf>,
+    /// Only with `link`: whether what it leads to was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<LinkBehind>,
     pub detail: String,
 }
 
@@ -237,6 +250,7 @@ pub(super) fn blocker(
         target: target.map(str::to_owned),
         path,
         link: None,
+        behind: None,
         detail: redact(&detail.into()),
     }
 }
