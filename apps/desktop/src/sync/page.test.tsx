@@ -1337,7 +1337,7 @@ test("A connection whose change still waits is not offered a release", async () 
     within(screen.getByText("github-token").closest("li")!),
   );
   const row = (name: string) => screen.getByText(name).closest("li")!;
-  expect(row("github").textContent).toContain("这条连接的改动还在等决定");
+  expect(row("github").textContent).toContain("这条连接有改动在等决定");
   expect(row("mirror").textContent).toContain("已放行");
   expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
 });
@@ -1378,7 +1378,71 @@ test("Landings that read one place are one row, and one release is for all of th
   await click("去确认");
   expect(confirmed("secret.grant")).toHaveLength(1);
   expect(confirmed("secret.grant")[0].params.target).toBe("codex");
-  expect(panel()).toMatch(/可以在这台电脑上给 .*work.*personal.* 用了/);
+  expect(panel()).toMatch(
+    /可以在这台电脑上给 .*work.*personal.* 用了，已经写进配置文件/,
+  );
+});
+
+test("A release that no longer holds is told apart, and can be renewed or taken back", async () => {
+  const use = (entry: string, status: string, more: object = {}) => ({
+    ...{ id: "github-token", target: "codex", entry, status, with: [] },
+    ...more,
+  });
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [
+      // Personal reads the file and does not have the connection.
+      use("press", "lapsed", { with: ["codex/personal"] }),
+      use("mirror", "pending"),
+      use("github", "granted"),
+      use("mail", "unknown"),
+    ],
+  };
+  answers["secret.grant"] = new Ask({ targets: ["codex"] });
+  // Both read the file; only one of them had the connection.
+  answers["secret.revoke"] = new Ask({ targets: ["codex", "codex/personal"] });
+  await open();
+  await tab(/^设备与密钥/);
+  await click(
+    "放行和移除",
+    within(screen.getByText("github-token").closest("li")!),
+  );
+  const row = (name: string) => screen.getByText(name).closest("li")!;
+  const buttons = (name: string) =>
+    within(row(name))
+      .queryAllByRole("button")
+      .map((b) => b.textContent);
+  expect(row("press").textContent).toContain("放行已失效，文件里还留着密钥");
+  expect(row("press").textContent).toMatch(/personal.* 也读得到这个文件/);
+  expect(row("press").textContent).not.toContain("放行一次就都能用");
+  expect(row("mirror").textContent).not.toContain("还留着");
+  expect(row("mail").textContent).toContain("可能还留着");
+  expect(buttons("press")).toEqual(["重新放行", "现在就收回"]);
+  expect(buttons("mirror")).toEqual(["放行"]);
+  expect(buttons("github")).toEqual(["收回"]);
+  expect(buttons("mail")).toEqual(["收回"]);
+
+  await click("现在就收回");
+  await click("去确认");
+  expect(confirmed("secret.revoke")[0].params).toEqual({
+    ...{ id: "github-token", target: "codex", entry: "press" },
+  });
+  expect(panel()).toMatch(
+    /配置文件里不再有它的密钥。[^、]*codex 用不了 press 了/i,
+  );
+  expect(panel()).toContain("要再用就重新放行");
+  await click("重新放行");
+  await click("去确认");
+  expect(confirmed("secret.grant")[0].params).toEqual({
+    ...{ id: "github-token", target: "codex" },
+  });
+
+  answers["secret.revoke"] = new No("not_found", {});
+  await click("收回", within(row("mail")));
+  expect(panel()).toContain("没有可收回的");
 });
 
 test("A reading that waits for another one is tried again", async () => {

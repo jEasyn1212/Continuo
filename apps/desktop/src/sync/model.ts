@@ -149,9 +149,11 @@ export interface SecretList {
     id: string;
     target: string;
     entry?: string;
-    /** `unknown`: a change of this connection still waits for a decision. */
-    status: "granted" | "pending" | "unknown";
-    /** Other landings that read the very same place: releasing one releases all of them. */
+    /** `lapsed`: the release no longer holds, and the value still stands in the file.
+     * `unknown`: cannot be told now, a change waits; an earlier value may still stand there. */
+    status: "granted" | "pending" | "lapsed" | "unknown";
+    /** Other landings that read the same file, also those without this connection. The ones with
+     * it have their own row, and are released and taken back together with this one. */
     with?: string[];
   }[];
 }

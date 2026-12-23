@@ -104,12 +104,15 @@ function limits(
 export function LocalEdit({
   region: { region, actions, other_targets, candidates, desired },
   left,
+  byHand,
   round,
   change,
 }: {
   region: Region;
   /** The layout no longer has this landing here: what became of the rest of it. */
   left?: LeftBehind["state"];
+  /** The file has to be put right by hand first; the landing says how. */
+  byHand?: boolean;
   round: number;
   change: Change;
 }) {
@@ -155,7 +158,9 @@ export function LocalEdit({
   );
   const limit = left
     ? LEFT[left]
-    : limits(actions, candidates.length, other_targets.length > 0);
+    : byHand
+      ? "先照上面写的手工改这个文件，再点「刷新」。"
+      : limits(actions, candidates.length, other_targets.length > 0);
   const name = `处理 ${place(region.path)}`;
   return (
     <section className="inset" aria-label={name}>

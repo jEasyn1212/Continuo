@@ -1293,7 +1293,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   expect(others).toHaveLength(1);
   // Both read one place here, so one answer is for both.
   expect(
-    await screen.findAllByText(/读的是同一个文件，会一起放行/),
+    await screen.findAllByText(/也读得到这个文件，其中用这条连接的会一起放行/),
   ).toHaveLength(2);
   next(
     "api_confirm secret.grant",

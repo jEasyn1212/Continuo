@@ -606,10 +606,16 @@ test("Rolling back is previewed and bound to that preview", async () => {
       effects: [],
       files: [file("a.md", "@@ -1 +1 @@\n-new\n+old")],
       kept: [{ path: "~/shared.md", targets: ["codex"] }],
+      manual_steps: ["对落点 codex 的连接「press」重新放行一次"],
     });
   answers["local.rollback"] = ({ plan }) =>
     plan === "b2"
-      ? ok({ receipt: "r-4", writes: 1, files: [] })
+      ? ok({
+          receipt: "r-4",
+          writes: 1,
+          files: [],
+          manual_steps: ["放行 press"],
+        })
       : no("plan_changed");
   await open();
   const history = await region_("回滚");
@@ -621,6 +627,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
   const shown = (await region_("退回预览")).textContent;
   expect(shown).toContain("+old");
   expect(shown).toMatch(/shared\.md 留着不动，codex 还在用。/);
+  expect(shown).toContain("对落点 codex 的连接「press」重新放行一次");
   expect(calls("local.rollback")).toHaveLength(0);
 
   binding = "b2";
@@ -632,6 +639,7 @@ test("Rolling back is previewed and bound to that preview", async () => {
   expect(text()).not.toContain("已退回，");
   await click("退回这次写入");
   await screen.findByText(/已退回，写回了 1 个文件/);
+  expect(text()).toContain("放行 press");
   // Only the receipt: with a target too, core wants the receipt to belong to it alone.
   expect(calls("local.rollback").map((c) => c.params)).toEqual([
     { receipt: "r-3", plan: "b1" },
@@ -1551,4 +1559,20 @@ test("A landing that would stop is named; a value that cannot be used is refused
 test("A layout without variables shows no panel for them", async () => {
   await open();
   expect(screen.queryByRole("region", { name: "布局变量" })).toBeNull();
+});
+
+test("What a file needs by hand first is said with the landing", async () => {
+  const step = `${HOME}/config.yaml 的「mcp_servers」里有两条「press」，只留下一条`;
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("config.yaml", "blocked", { other_targets: ["codex"] })],
+      manual_steps: [step],
+    },
+  ];
+  await open();
+  expect((await region_("要先手工改")).textContent).toContain(step);
+  await screen.findByText(/先照上面写的手工改这个文件/);
+  expect(text()).not.toContain("请到那个落点决定");
 });

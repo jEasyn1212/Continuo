@@ -481,6 +481,68 @@ function ThisDevice({
   );
 }
 
+type Use = NonNullable<SecretList["uses"]>[number];
+const sameConnection = (use: Use) => (other: Use) =>
+  other.id === use.id && other.entry === use.entry;
+
+/** One connection in one file: who has it, who else reads the file, and what can be done. */
+function Release({
+  use,
+  all,
+  busy,
+  grant,
+  revoke,
+}: {
+  use: Use;
+  all: Use[];
+  busy: boolean;
+  grant: () => void;
+  revoke: () => void;
+}) {
+  const title = useTitle();
+  const nameOf = useNames();
+  const { can } = useConnection();
+  const having = all.filter(sameConnection(use));
+  const takes = (target: string) => having.some((u) => u.target === target);
+  const shared = (use.with ?? []).filter(takes);
+  const readers = (use.with ?? []).filter((target) => !takes(target));
+  const { status } = use;
+  return (
+    <li>
+      <span>
+        {[use.target, ...shared].map(title).join("、")}
+        {use.entry && <small>{nameOf("mcp", use.entry)}</small>}
+        {shared.length > 0 && <small>读的是同一个文件，放行一次就都能用</small>}
+        {readers.length > 0 && (
+          <small>{readers.map(title).join("、")} 也读得到这个文件</small>
+        )}
+        {status === "lapsed" && (
+          <small className="warn-text">放行已失效，文件里还留着密钥</small>
+        )}
+        {status === "unknown" && (
+          <small>
+            这条连接有改动在等决定，或者还没推送。文件里可能还留着以前放行的密钥
+          </small>
+        )}
+      </span>
+      <span className="actions">
+        {status === "granted" && <span className="tag done">已放行</span>}
+        {status === "unknown" && <span className="tag">现在说不准</span>}
+        {(status === "pending" || status === "lapsed") && (
+          <button type="button" disabled={busy} onClick={grant}>
+            {status === "lapsed" ? "重新放行" : "放行"}
+          </button>
+        )}
+        {status !== "pending" && can("secret.revoke") === "ready" && (
+          <button type="button" disabled={busy} onClick={revoke}>
+            {status === "lapsed" ? "现在就收回" : "收回"}
+          </button>
+        )}
+      </span>
+    </li>
+  );
+}
+
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const change = useChange(reread);
   const { layout } = useAgents();
@@ -499,15 +561,32 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
       () => change.run("secret.set", { id }),
       `${visible(id)} 填好了，只在这台电脑上。点「发布」才会加密后存进私有仓。`,
     );
-  const grant = (id: string, to: string) =>
+  /** The landings that have the connection. The answer also names those that only read the file. */
+  const users = (use: Use, targets: string[] = []) => {
+    const all = list.uses?.filter(sameConnection(use)).map((u) => u.target);
+    const named = targets.filter((t) => all?.includes(t));
+    return (named.length ? named : [use.target]).map(title).join("、");
+  };
+  const grant = (use: Use | { id: string; target: string }) =>
     void change.change(
       () =>
         change.run<{ targets?: string[] } | null>("secret.grant", {
-          id,
-          target: to,
+          id: use.id,
+          target: use.target,
         }),
-      (done: { targets?: string[] } | null) =>
-        `${visible(id)} 可以在这台电脑上给 ${(done?.targets?.length ? done.targets : [to]).map(title).join("、")} 用了。到「本机应用」写入后生效。`,
+      (done) =>
+        `${visible(use.id)} 可以在这台电脑上给 ${"status" in use ? users(use, done?.targets) : title(use.target)} 用了，已经写进配置文件。在 agent 里开一个新会话就能用。`,
+    );
+  const revoke = (use: Use) =>
+    void change.change(
+      () =>
+        change.run<{ targets?: string[] } | null>("secret.revoke", {
+          id: use.id,
+          target: use.target,
+          ...(use.entry && { entry: use.entry }),
+        }),
+      (done) =>
+        `收回了，配置文件里不再有它的密钥。${users(use, done?.targets)} 用不了${use.entry ? ` ${nameOf("mcp", use.entry)} ` : "这条连接"}了，要再用就重新放行。`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>
@@ -594,41 +673,22 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                     <p>
                       放行之后，这台电脑会把它写进那个 agent
                       的配置文件。确认框里会写明交给哪个程序、连到哪里。
+                      {can("secret.revoke") === "ready" &&
+                        uses?.some((use) => use.status !== "pending") &&
+                        "收回就是把密钥从文件里拿掉，那条连接就用不了了；收回不能回滚，要用就重新放行。"}
                     </p>
                     {uses ? (
                       uses.length ? (
                         <ul className="rows">
                           {uses.map((use) => (
-                            <li key={`${use.target}:${use.entry}`}>
-                              <span>
-                                {[use.target, ...(use.with ?? [])]
-                                  .map(title)
-                                  .join("、")}
-                                {use.entry && (
-                                  <small>{nameOf("mcp", use.entry)}</small>
-                                )}
-                                {!!use.with?.length && (
-                                  <small>
-                                    读的是同一个文件，放行一次就都能用
-                                  </small>
-                                )}
-                              </span>
-                              {use.status === "granted" ? (
-                                <span className="tag done">已放行</span>
-                              ) : use.status === "unknown" ? (
-                                <span className="tag">
-                                  这条连接的改动还在等决定
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={change.busy}
-                                  onClick={() => grant(id, use.target)}
-                                >
-                                  放行
-                                </button>
-                              )}
-                            </li>
+                            <Release
+                              key={`${use.target}:${use.entry}`}
+                              use={use}
+                              all={list.uses ?? []}
+                              busy={change.busy}
+                              grant={() => grant(use)}
+                              revoke={() => revoke(use)}
+                            />
                           ))}
                         </ul>
                       ) : (
@@ -651,7 +711,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                         <button
                           type="button"
                           disabled={!target || change.busy}
-                          onClick={() => grant(id, target)}
+                          onClick={() => grant({ id, target })}
                         >
                           放行
                         </button>

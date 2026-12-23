@@ -62,6 +62,8 @@ export function LandingDetail({
       regions.some((r) => r.region.path === path),
     ) ?? [];
   const unavailable = status?.unavailable.find((u) => u.target === id);
+  const steps =
+    status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
   const stuck = !!status?.takeover?.revert_incomplete;
@@ -94,6 +96,7 @@ export function LandingDetail({
         )}
         {held.length > 0 && !writable && <Waits items={held} round={round} />}
         <KeptPackages items={kept} />
+        <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
           <div className="notice">
             <p>
@@ -115,6 +118,7 @@ export function LandingDetail({
           <LocalEdit
             key={`${region.region.path}\0${region.region.locator}`}
             region={region}
+            byHand={steps.some((step) => step.includes(region.region.path))}
             round={round}
             change={change}
           />
