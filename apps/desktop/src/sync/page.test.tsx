@@ -801,9 +801,94 @@ test("Conflicts are shown side by side and sent together once all are chosen", a
   expect(panel()).toContain("按你选的合好了。已经推到私有仓");
 });
 
+test("Long texts show where they differ, and all of it when asked", async () => {
+  const text = (change: string) =>
+    [
+      ...Array.from({ length: 12 }, (_, n) => `第 ${n} 行`),
+      change,
+      "最后",
+    ].join("\n");
+  const same = { path: "skills/fold/SKILL.md", text: "一样的" };
+  answers["sync.status"] = status({ conflicts: ["skills/fold"] });
+  answers["sync.held"] = lists({
+    conflicts: [
+      {
+        entry: "skills/fold",
+        local: {
+          deleted: false,
+          files: [same, { path: "skills/fold/a.md", text: text("先写测试") }],
+        },
+        remote: {
+          deleted: false,
+          files: [
+            same,
+            { path: "skills/fold/a.md", text: text("先写\n文档") },
+            { path: "skills/fold/b.md", text: "多出来的" },
+          ],
+        },
+      },
+    ],
+  });
+  answers["library.list"] = {
+    entries: [
+      { kind: "skill", id: "fold", title: "折页", sets: [], layouts: [] },
+    ],
+  };
+  await open();
+  await tab(/^等你处理/);
+  const mine = () => sideText(/^折页/, "留这台电脑的")!;
+  const marked = () =>
+    [...group(/^折页/).querySelectorAll("mark")].map((m) => m.textContent);
+  expect(marked()).toEqual(["先写测试", "先写", "文档"]);
+  expect(mine()).toContain("⋯ 10 行两边一样");
+  expect(mine()).toContain("第 10 行");
+  expect(mine()).not.toContain("第 3 行");
+  expect(mine()).toContain("这个文件两边一样");
+  expect(sideText(/^折页/, "留私有仓的")).toContain("只有这一边有这个文件");
+
+  await click("展开看全文");
+  expect(mine()).toContain("第 3 行");
+  expect(mine()).toContain("一样的");
+  expect(marked()).toEqual(["先写测试", "先写", "文档"]);
+  await click("只看不同的地方");
+  expect(mine()).not.toContain("第 3 行");
+});
+
+test("What waits and what conflicts is called by its name; two of one name keep the ID", async () => {
+  answers["sync.status"] = status({
+    held: [HELD.item],
+    conflicts: ["notes/identity"],
+  });
+  answers["sync.held"] = lists({ held: [HELD], conflicts: [CONFLICTS[0]] });
+  answers["library.list"] = {
+    entries: [
+      {
+        kind: "skill",
+        id: "git-flow",
+        title: "提交流程",
+        sets: [],
+        layouts: [],
+      },
+      { kind: "note", id: "identity", title: "身份", sets: [], layouts: [] },
+      {
+        kind: "note",
+        id: "identity-old",
+        title: "身份",
+        sets: [],
+        layouts: [],
+      },
+    ],
+  };
+  await open();
+  await tab(/^等你处理/);
+  screen.getByRole("article", { name: "提交流程" });
+  group(/^身份（identity）/);
+  expect(panel()).not.toContain("git-flow");
+});
+
 const set = (id: string, title: string) => ({ id, title });
-const group = (name: string) => screen.getByRole("group", { name });
-const sideText = (name: string, side: string) =>
+const group = (name: string | RegExp) => screen.getByRole("group", { name });
+const sideText = (name: string | RegExp, side: string) =>
   within(group(name)).getByRole("radio", { name: side }).closest(".inset")!
     .textContent;
 

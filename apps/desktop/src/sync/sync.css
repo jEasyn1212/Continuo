@@ -107,6 +107,22 @@ details > .muted {
   border-radius: 6px;
   background: var(--surface);
 }
+.sync-compared {
+  padding: 8px 0;
+}
+.sync-compared > * {
+  display: block;
+  padding: 0 12px;
+  border-left: 3px solid transparent;
+}
+.sync-compared > mark {
+  border-left-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: inherit;
+}
+.sync-gap {
+  color: var(--faint);
+}
 .sync-radio {
   display: flex;
   align-items: center;

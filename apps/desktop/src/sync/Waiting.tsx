@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   DiffView,
   Empty,
@@ -35,6 +35,7 @@ import {
   type Side,
   type Status,
 } from "./model";
+import { compare } from "./compare";
 import { runText } from "./runText";
 
 export function Waiting({
@@ -157,6 +158,8 @@ function Conflicts({
   const [chosen, setChosen] = useState<
     Record<string, { side: Choice; seen: string }>
   >({});
+  /** Entries shown in full. */
+  const [whole, setWhole] = useState<ReadonlySet<string>>(new Set());
   const entries = status.conflicts;
   if (!entries.length) return <Outcome of={change} />;
   const stamp = JSON.stringify(status.source?.stamp ?? null);
@@ -200,33 +203,66 @@ function Conflicts({
               {name} {layer && <span className="tag">{layer}</span>}
             </legend>
             {conflict ? (
-              <div className="sync-sides">
-                {(["local", "remote"] as const).map((side) => (
-                  <div key={side} className="inset">
-                    <label className="sync-radio">
-                      <input
-                        type="radio"
-                        name={`side-${entry}`}
-                        checked={sideOf(entry) === side}
-                        disabled={change.busy}
-                        onChange={() =>
-                          setChosen((old) => ({
-                            ...old,
-                            [entry]: { side, seen: seenOf(entry) },
-                          }))
-                        }
+              <>
+                <div className="sync-sides">
+                  {(["local", "remote"] as const).map((side) => (
+                    <div key={side} className="inset">
+                      <label className="sync-radio">
+                        <input
+                          type="radio"
+                          name={`side-${entry}`}
+                          checked={sideOf(entry) === side}
+                          disabled={change.busy}
+                          onChange={() =>
+                            setChosen((old) => ({
+                              ...old,
+                              [entry]: { side, seen: seenOf(entry) },
+                            }))
+                          }
+                        />
+                        {side === "local" ? "留这台电脑的" : "留私有仓的"}
+                      </label>
+                      <SideView
+                        conflict={conflict}
+                        side={side}
+                        whole={whole.has(entry)}
                       />
-                      {side === "local" ? "留这台电脑的" : "留私有仓的"}
-                    </label>
-                    <SideView side={conflict[side]} />
-                    <Sets
-                      conflict={conflict}
-                      side={side}
-                      stays={(set) => sideOf(`sets/${set}`) === side}
-                    />
+                      <Sets
+                        conflict={conflict}
+                        side={side}
+                        stays={(set) => sideOf(`sets/${set}`) === side}
+                      />
+                    </div>
+                  ))}
+                </div>
+                {conflict.local.files.some((f) =>
+                  comparable(
+                    f,
+                    conflict.remote.files.find((r) => r.path === f.path),
+                  ),
+                ) && (
+                  <div className="sync-line">
+                    <span className="muted">
+                      {whole.has(entry)
+                        ? "不同的行标了颜色。"
+                        : "只列出不同的地方，不同的行标了颜色。"}
+                    </span>
+                    <button
+                      type="button"
+                      aria-expanded={whole.has(entry)}
+                      onClick={() =>
+                        setWhole((old) => {
+                          const next = new Set(old);
+                          if (!next.delete(entry)) next.add(entry);
+                          return next;
+                        })
+                      }
+                    >
+                      {whole.has(entry) ? "只看不同的地方" : "展开看全文"}
+                    </button>
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             ) : (
               <Unseen>两边各写了什么，</Unseen>
             )}
@@ -257,21 +293,108 @@ function Conflicts({
   );
 }
 
-function SideView({ side }: { side: Side }) {
-  if (side.deleted) return <p className="warn-text">这一边把它删掉了。</p>;
-  return side.files.map((file) => (
-    <div key={file.path} className="sync-file">
-      <PathText path={file.path} />
-      {file.text !== undefined && (
-        <pre className="sync-text" tabIndex={0}>
-          {visible(file.text)}
-        </pre>
-      )}
-      {file.unavailable && (
-        <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
-      )}
-    </div>
-  ));
+/** Lines around a difference that tell where it is. */
+const AROUND = 2;
+
+type SideFile = Side["files"][number];
+const other = (side: Choice): Choice => (side === "local" ? "remote" : "local");
+/** Whether both sides have this text, so that only what differs needs to be shown. */
+const comparable = (mine: SideFile, theirs?: SideFile) =>
+  mine.text !== undefined && theirs?.text !== undefined;
+
+function SideView({
+  conflict,
+  side,
+  whole,
+}: {
+  conflict: Conflict;
+  side: Choice;
+  whole: boolean;
+}) {
+  if (conflict[side].deleted)
+    return <p className="warn-text">这一边把它删掉了。</p>;
+  const against = conflict[other(side)];
+  return conflict[side].files.map((file) => {
+    const theirs = against.files.find((f) => f.path === file.path);
+    return (
+      <div key={file.path} className="sync-file">
+        <PathText path={file.path} />
+        {!theirs && !against.deleted && (
+          <p className="warn-text">只有这一边有这个文件。</p>
+        )}
+        {file.text !== undefined &&
+          (!comparable(file, theirs) ? (
+            <pre className="sync-text" tabIndex={0}>
+              {visible(file.text)}
+            </pre>
+          ) : file.text === theirs!.text && !whole ? (
+            <p className="muted">这个文件两边一样。</p>
+          ) : (
+            <Compared
+              local={(side === "local" ? file : theirs!).text!}
+              remote={(side === "local" ? theirs! : file).text!}
+              side={side}
+              whole={whole}
+            />
+          ))}
+        {file.unavailable && (
+          <p className="warn-text">{UNAVAILABLE[file.unavailable]}</p>
+        )}
+      </div>
+    );
+  });
+}
+
+/** One side of a text, with the lines the other side does not have marked. */
+function Compared({
+  local,
+  remote,
+  side,
+  whole,
+}: {
+  local: string;
+  remote: string;
+  side: Choice;
+  whole: boolean;
+}) {
+  const blocks = useMemo(() => compare(local, remote), [local, remote]);
+  const line = (text: string, key: string) => (
+    <span key={key}>{visible(text) || " "}</span>
+  );
+  return (
+    <pre className="sync-text sync-compared" tabIndex={0}>
+      {blocks.map((block, index) => {
+        if ("local" in block)
+          return block[side].length ? (
+            block[side].map((text, at) => (
+              <mark key={`${index}.${at}`}>{visible(text) || " "}</mark>
+            ))
+          ) : (
+            <span key={index} className="sync-gap">
+              {`这里比另一边少 ${block[other(side)].length} 行`}
+            </span>
+          );
+        const { same } = block;
+        const head = index ? AROUND : 0;
+        const tail = index < blocks.length - 1 ? AROUND : 0;
+        const hidden = same.length - head - tail;
+        // One line takes no more room than saying that it is left out.
+        if (whole || hidden < 2)
+          return same.map((text, at) => line(text, `${index}.${at}`));
+        return [
+          ...same
+            .slice(0, head)
+            .map((text, at) => line(text, `${index}.${at}`)),
+          <span key={index} className="sync-gap">
+            {`⋯ ${hidden} 行两边一样`}
+          </span>,
+          ...same
+            .slice(same.length - tail)
+            .map((text, at) => line(text, `${index}.-${at}`)),
+        ];
+      })}
+    </pre>
+  );
 }
 
 const named = (sets: SetName[]) =>
