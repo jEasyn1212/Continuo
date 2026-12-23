@@ -1574,6 +1574,7 @@ impl Takeover<'_> {
         let entries = between(
             self.staging,
             self.worktree,
+            self.guard.home(),
             self.paths,
             &loaded_ledger.ledger,
             &taken,

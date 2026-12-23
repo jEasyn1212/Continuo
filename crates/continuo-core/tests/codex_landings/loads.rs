@@ -186,10 +186,12 @@ fn words_do_not_count() {
 }
 
 /// Landing [`TARGET`] with these connections, by ID and the fields of each. `HOME` in `vars` is
-/// the home directory, and `way` in there is a link to the library.
+/// the home directory, `way` in there is a link to the library and `words` one to a file of it.
 fn connected(all: &[(&str, &str)], vars: &str, files: &[(&str, &[u8], bool)]) -> Lab {
     let lab = house();
-    std::os::unix::fs::symlink(lab.library(), lab.home.join("way")).unwrap();
+    for (name, to) in [("way", ""), ("words", "skills/tool/run.md")] {
+        std::os::unix::fs::symlink(lab.library().join(to), lab.home.join(name)).unwrap();
+    }
     let local = lab.home.join(".config/continuo/local.toml");
     let text = fs::read_to_string(&local).unwrap();
     let vars = vars.replace("HOME", lab.home.to_str().unwrap());
@@ -263,6 +265,8 @@ fn a_path_that_leads_into_the_library() {
         ("link", run("${var:link}/skills/tool/serve.py")),
         ("flag", run("--code=${var:lib}/skills/tool/serve.py")),
         ("unnamed", run("${home}/library/skills/tool/serve.py")),
+        ("others", run("${var:up}/lib*/skills/tool/serve.py")),
+        ("part", run("${var:lib}#tool")),
         (
             "program",
             "command = \"${var:lib}/skills/tool/serve.py\"".to_owned(),
@@ -276,29 +280,31 @@ fn a_path_that_leads_into_the_library() {
         ("outside", run("${var:other}/serve.py")),
     ];
     let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
-    let vars = "lib = \"HOME/library\"\ntilde = \"~/library\"\nhome = \"${home}/library\"\nlink = \"HOME/way\"\nother = \"HOME/elsewhere\"";
+    let vars = "lib = \"HOME/library\"\ntilde = \"~/library\"\nhome = \"${home}/library\"\nlink = \"HOME/way\"\nup = \"HOME\"\nother = \"HOME/elsewhere\"";
     let lab = connected(&all, vars, &[(FILE, b"one = 1\n", false)]);
     let mut wanted: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
     wanted.pop();
     assert_eq!(asked(&lab, FILE), ids(&wanted));
 }
 
-/// Markdown is words, but not when a connection names the file: `sh` runs that too.
+/// Markdown is words, but not to a connection that may run it: one that names such a file, or
+/// where nobody can tell what it reads. Then it does not matter which file it is.
 #[test]
-fn a_file_that_is_named_counts_whatever_it_is_called() {
+fn words_count_for_a_connection_that_may_run_them() {
     let run = |command: &str, arg: &str| format!("command = \"{command}\"\nargs = [\"{arg}\"]");
+    let line = |line: &str| format!("command = \"sh\"\nargs = [\"-c\", \"{line}\"]");
     let all = [
         ("shell", run("sh", "skills/tool/run.md")),
         ("inside", run("python3", "skills/tool/RUN.md")),
-        (
-            "line",
-            "command = \"sh\"\nargs = [\"-c\", \"cd skills/tool; sh ./run.md\"]".to_owned(),
-        ),
+        ("line", line("cd skills/tool; sh ./run.md")),
+        ("others", line("cat ${var:link}/skills/tool/*.md | sh")),
+        ("variable", line("f=run; sh skills/tool/$f.md")),
+        ("link", run("python3", "~/words")),
         (
             "path",
             run("/opt/bin/serve", "${var:link}/skills/tool/run.md"),
         ),
-        ("other", run("python3", "skills/tool/server.py")),
+        ("script", run("python3", "skills/tool/server.py")),
         ("package", run("npx", "paper-crane")),
     ];
     let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
@@ -310,7 +316,7 @@ fn a_file_that_is_named_counts_whatever_it_is_called() {
             ("skills/tool/more.md", b"Fold.\n", false),
         ],
     );
-    assert_eq!(asked(&lab, "skills/tool/more.md"), ids(&[]));
-    let named = ["shell", "inside", "line", "path"];
-    assert_eq!(asked(&lab, "skills/tool/run.md"), ids(&named));
+    let mut any: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
+    any.truncate(all.len() - 2);
+    assert_eq!(asked(&lab, "skills/tool/more.md"), ids(&any));
 }

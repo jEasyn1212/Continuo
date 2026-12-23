@@ -104,6 +104,7 @@ pub(super) struct History<'a> {
     differ: Differ,
     confidential: Confidential,
     worktree: PathBuf,
+    home: PathBuf,
     main: String,
     trees: BTreeMap<String, Tree>,
     /// Blob of every version of every connection file, by path and entry digest.
@@ -119,6 +120,7 @@ impl<'a> History<'a> {
             differ: Differ::new(home, Confidential::default()),
             confidential: Confidential::load(staging),
             worktree: worktree.to_path_buf(),
+            home: home.to_path_buf(),
             main: staging
                 .head()?
                 .ok_or_else(|| Code::NotFound.err("no library commit"))?,
@@ -159,7 +161,7 @@ impl<'a> History<'a> {
 
     fn reads(&self, item: Option<&Item>) -> Option<Reads> {
         match item {
-            Some(Item::Mcp(m)) => readers::reads(m, &self.worktree),
+            Some(Item::Mcp(m)) => readers::reads(m, &self.worktree, &self.home),
             _ => None,
         }
     }

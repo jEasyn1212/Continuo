@@ -66,9 +66,9 @@ impl Versioned {
         digest_json(&(self.item.version()?, bound))
     }
 
-    fn reads(&self, worktree: &Path) -> Option<Reads> {
+    fn reads(&self, worktree: &Path, home: &Path) -> Option<Reads> {
         match &self.item {
-            Item::Mcp(m) => readers::reads(m, worktree),
+            Item::Mcp(m) => readers::reads(m, worktree, home),
             _ => None,
         }
     }
@@ -359,6 +359,7 @@ fn approved(l: &Ledger) -> Entries {
 fn content_effects(
     staging: &Staging,
     worktree: &Path,
+    home: &Path,
     paths: &LocalPaths,
     key: &EntryKey,
     a: Option<&Versioned>,
@@ -419,7 +420,7 @@ fn content_effects(
                 detail: "这个连接要运行的技能副本变了".into(),
             });
         }
-        let code = loaded_code(staging, worktree, a, Some(d))?;
+        let code = loaded_code(staging, worktree, home, a, Some(d))?;
         if !code.is_empty() {
             let short = |v: &Versioned| v.commit.chars().take(12).collect::<String>();
             let detail = format!(
@@ -467,10 +468,11 @@ fn code_between(staging: &Staging, reads: &Reads, from: &str, to: &str) -> Resul
 fn loaded_code(
     staging: &Staging,
     worktree: &Path,
+    home: &Path,
     a: &Versioned,
     d: Option<&Versioned>,
 ) -> Result<Vec<String>> {
-    match (a.reads(worktree), d) {
+    match (a.reads(worktree, home), d) {
         (Some(reads), Some(d)) => code_between(staging, &reads, &a.commit, &d.commit),
         _ => Ok(Vec::new()),
     }
@@ -482,6 +484,7 @@ fn loaded_code(
 pub(crate) fn between(
     staging: &Staging,
     worktree: &Path,
+    home: &Path,
     paths: &LocalPaths,
     now: &Ledger,
     then: &Ledger,
@@ -493,7 +496,7 @@ pub(crate) fn between(
         let other = match current {
             Some(now) => {
                 now.version()? != next.version()?
-                    || !loaded_code(staging, worktree, now, Some(next))?.is_empty()
+                    || !loaded_code(staging, worktree, home, now, Some(next))?.is_empty()
             }
             None => true,
         };
@@ -501,6 +504,7 @@ pub(crate) fn between(
             effects.extend(content_effects(
                 staging,
                 worktree,
+                home,
                 paths,
                 key,
                 current,
@@ -559,13 +563,25 @@ impl Engine<'_> {
         Ok(!code_between(self.staging, reads, from, to)?.is_empty())
     }
 
+    fn home(&self) -> &Path {
+        self.lock.guard().home()
+    }
+
     fn content_effects(
         &self,
         key: &EntryKey,
         a: Option<&Versioned>,
         d: Option<&Versioned>,
     ) -> Result<Effects> {
-        content_effects(self.staging, self.worktree, self.lock.paths(), key, a, d)
+        content_effects(
+            self.staging,
+            self.worktree,
+            self.home(),
+            self.lock.paths(),
+            key,
+            a,
+            d,
+        )
     }
 
     /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to
@@ -1331,7 +1347,7 @@ impl Engine<'_> {
                     }
                     let mut vd = d.map(Versioned::version).transpose()?;
                     let code = match a {
-                        Some(a) => loaded_code(self.staging, self.worktree, a, d)?,
+                        Some(a) => loaded_code(self.staging, self.worktree, self.home(), a, d)?,
                         None => Vec::new(),
                     };
                     if !code.is_empty() {
@@ -1469,7 +1485,8 @@ impl Engine<'_> {
                         ce.0.push(elsewhere(k));
                     }
                     if let (Some(a), Some(c)) = (a, &commit) {
-                        if !loaded_code(self.staging, self.worktree, a, d)?.is_empty() {
+                        if !loaded_code(self.staging, self.worktree, self.home(), a, d)?.is_empty()
+                        {
                             vd = Some(digest_json(&(vd, c))?);
                         }
                     }
@@ -1782,7 +1799,7 @@ impl Engine<'_> {
                     let staying: Vec<Reads> = approved
                         .iter()
                         .filter(|(k, _)| !moving.contains_key(k))
-                        .filter_map(|(_, v)| Some((v, v.reads(self.worktree)?)))
+                        .filter_map(|(_, v)| Some((v, v.reads(self.worktree, self.home())?)))
                         .filter(|(v, reads)| self.code_changed(reads, &v.commit, c).unwrap_or(true))
                         .map(|(_, reads)| reads)
                         .collect();
@@ -1880,7 +1897,7 @@ impl Engine<'_> {
                 for m in landing.target.mcp.clone() {
                     let key = effective::slot_key(Slot::Mcp, &m.id);
                     let approved_at = landing.commits.get(&key).cloned().unwrap_or_default();
-                    if let Some(reads) = readers::reads(&m, self.worktree) {
+                    if let Some(reads) = readers::reads(&m, self.worktree, self.home()) {
                         if !self.code_changed(&reads, &approved_at, w)? {
                             landing.commits.insert(key, w.clone());
                         }

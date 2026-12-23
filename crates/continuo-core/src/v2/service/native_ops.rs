@@ -697,7 +697,14 @@ fn entries(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<Effects> {
     }
     let state = active(ctx.env)?.state;
     let staging = trusted_staging(ctx.env, &state);
-    between(&staging, &state.repo, ctx.env.paths(), now, then)
+    between(
+        &staging,
+        &state.repo,
+        ctx.env.home(),
+        ctx.env.paths(),
+        now,
+        then,
+    )
 }
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
