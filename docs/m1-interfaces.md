@@ -610,6 +610,7 @@ sequenceDiagram
 | 审查 B 复核 M3 F5 | `sync.decide revoke`、`defer` 和 `sync.repair review_main` 这类低风险确认仍可由自开伪终端回 `y`（§9 的取舍）。`revoke` 等于「不再提供这个候选」，agent 能用它压住合法更新（可用性问题，不是越权） | C4：`revoke` 的摘要写明「这个候选不会再提供，要用户重新发起才能恢复」，并给出恢复入口，M1 退出前 |
 | 审查 B 复核 M3 说明 | `repo.join` 分两道确认：第一道批准远端（`RemoteChange`，要机主），第二道核对首次检出（`LayoutChange`，Presence）。第二道被拒、过期或中断时，第一道的远端批准会保留，下次 `repo.join` 用同一个远端从第二道继续，不再问远端；换远端会被拒绝 | 记录在案，不改。C1 若要「第二道失败就撤销远端批准」另议 |
 | 审查 B 复核 M3 F6 | CI 对发布产物加一条检查：`strings` 里不能出现 `CONTINUO_TEST_OWNER_AUTH` | 打包方，签名构建验收前 |
+| m1-ui 集成（§12.14） | 新建一条 MCP 连接并放进组合，现在要两步：先 `library.write` 连接，再改组合。一步完成的操作 M1 不做，编辑表单按两步走 | 以后；M1 只做编辑表单 |
 | m1-ui 集成（§12.14） | **移除连接或技能后，原生文件没有清掉**：从组合里拿掉、`library.delete`、或接受远端的删除之后，服务报已生效，但 agent 配置里的连接键和技能链接还在。这个缺口在 a671698 就有 | 已落实（§12.21）：三个入口和离开布局的落点都走同一套撤除规则，核对所有权账本后删除，按 `Deletion` 确认 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
@@ -1371,9 +1372,21 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 | `external_change` | 工作树里同一个文件有没提交的手改（`details.paths`） | 先处理手改 |
 | `blocked` | 加密条目、第三方快照、本机正在用的布局、公共集、还有别处依赖它、改完后某个落点无法渲染（`details.targets`） | 说明原因 |
 | `scan_rejected` | 内容像密钥 | 改用 `secret.*` |
-| `invalid_format_v1` | 格式不对，或引用了不存在的条目 | 显示说明 |
+| `invalid_format_v1` | 格式不对，或引用了不存在的条目 | 显示说明；`details.field` 有值时标出那个字段（见下） |
 | `out_of_scope` | `path` 跑出技能目录 | 显示说明 |
 | `needs_local_confirmation` | 要确认；MCP、后台和浏览器不能自批 | `useLocalAction` 已处理 |
+
+**哪个字段不对**：`invalid_format_v1` 的 `details` 是 `{path, field?, line?}`，`message` 是中文说明，都不含填写的值。
+
+- 连接（`mcp`）给 `field`：`transport`、`url`、`command`、`args`、`cwd`、`targets`、`targets.exclude`、`x`，或者 `headers.<名字>`、`env.<名字>`。名字不像普通的变量名、或者像密钥时，只写到 `headers`、`env`。
+- TOML 本身写错时给 `line`；少了必填字段时另有 `field`。有不认识的字段时不重复那个名字，只列出可以用的。
+- 其他种类的格式错误大多没有 `details`，照常显示 `message`。
+
+```json
+{"code": "invalid_format_v1",
+ "message": "mcp/press.toml: headers.Authorization：这里放的是密钥，要写成引用 ${secret:名字}，不能直接写值",
+ "details": {"path": "mcp/press.toml", "field": "headers.Authorization"}}
+```
 
 **编辑一条笔记**
 
