@@ -496,15 +496,40 @@ pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<Stri
         .map_err(|_| Code::InvalidFormat.err("a local state file is not UTF-8 text"))
 }
 
+/// Letters or digits at the end of the name of a temporary file.
+const RANDOM: usize = 6;
+
+/// Take away the files in `dir` that a killed [`write_private`] with this `unfinished` left.
+/// Only under its lock. What does not go stays for the next time.
+pub(crate) fn sweep(dir: &Path, unfinished: &str) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = (name.to_str().and_then(|n| n.strip_prefix(unfinished)))
+            .is_some_and(|n| n.len() == RANDOM && n.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Write `text` to `path` as a private file (0600) in a private directory (0700): same-directory
-/// temporary file, fsync, rename, directory fsync. Only under a lock.
-pub(crate) fn write_private(guard: &PathGuard, path: &Path, text: &str) -> Result<()> {
+/// temporary file, fsync, rename, directory fsync. Only under a lock; `unfinished` begins the
+/// name of the temporary file, another one for every lock, so that who holds it can [`sweep`].
+pub(crate) fn write_private(
+    guard: &PathGuard,
+    path: &Path,
+    text: &str,
+    unfinished: &str,
+) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
     guard.create_dir_all(dir)?;
     guard.verify_node(path)?;
-    let mut file = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(unfinished)
+        .rand_bytes(RANDOM)
+        .tempfile_in(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

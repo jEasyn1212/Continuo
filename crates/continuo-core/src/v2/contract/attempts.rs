@@ -20,7 +20,7 @@
 //! this user and edits the record.
 use super::{
     error::Code,
-    paths::{read_private, write_private, Held, LocalPaths, PathGuard},
+    paths::{read_private, sweep, write_private, Held, LocalPaths, PathGuard},
 };
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,10 @@ pub(super) const LIMIT: u32 = 3;
 pub(super) const PAUSE: Duration = Duration::from_secs(5 * 60);
 /// Only for reading and writing the record; no dialog is ever open meanwhile.
 const TURN: Duration = Duration::from_secs(5);
+
+/// Not what the transaction lock calls its files: whoever takes that one clears those away,
+/// and this record is written without it.
+const UNFINISHED: &str = ".owner-checks.tmp-";
 
 /// The record of this account.
 pub(super) struct Attempts {
@@ -175,7 +179,8 @@ impl Attempts {
     }
 
     fn write(&self, record: &Record) -> Result<()> {
-        write_private(&self.guard, &self.file(), &serde_json::to_string(record)?)
+        let text = serde_json::to_string(record)?;
+        write_private(&self.guard, &self.file(), &text, UNFINISHED)
     }
 
     /// One process at a time. What goes wrong with the files is a refusal that says so.
@@ -184,6 +189,7 @@ impl Attempts {
         let busy = || Code::Busy.err("the record of earlier verifications is in use");
         let run = || {
             let _held = Held::take(&self.guard, &self.paths, &lock, TURN, busy)?;
+            sweep(&self.paths.state(), UNFINISHED);
             call()
         };
         run().map_err(|e| {
@@ -332,6 +338,20 @@ mod tests {
         let shown = attempts.show().unwrap();
         attempts.never_shown(shown);
         assert_eq!(attempts.read().unwrap().flatten().unwrap().failures, 1);
+    }
+
+    #[test]
+    fn what_a_killed_write_left_goes_with_the_next_one() {
+        let (_tmp, attempts) = lab();
+        attempts.show().unwrap();
+        let state = attempts.paths.state();
+        let left = state.join(format!("{UNFINISHED}aB3xYz"));
+        let other = state.join(".tmp-aB3xYz");
+        for path in [&left, &other] {
+            fs::write(path, "left").unwrap();
+        }
+        attempts.show().unwrap();
+        assert!(!left.exists() && other.exists());
     }
 
     #[test]

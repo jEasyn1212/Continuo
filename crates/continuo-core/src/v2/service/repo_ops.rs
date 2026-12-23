@@ -1,6 +1,6 @@
 //! `repo.init`, and the parts of a sync that `sync.run` (`round_ops`) and `sync.resolve` share.
 use super::{
-    round_ops::UNANSWERED,
+    round_ops::{with, UNANSWERED},
     state::{
         active, check_commit_identity, checked, expand_path, pending_file, pending_import,
         read_state, remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
@@ -331,15 +331,27 @@ pub(super) fn settled(ctx: &Ctx, lock: &TxLock, at: u64) -> Result<()> {
     status.save(lock)
 }
 
-/// The effective round of the integrated `head`: the report every sync starts with.
-pub(super) fn applied(ctx: &Ctx, lock: &TxLock, head: &str, fetched_at: Option<u64>) -> Value {
+/// The effective round of the integrated `head`: the report every sync starts with. What stops
+/// an agent's part is said in the report; `Err` when the local Git repository did not give what
+/// it should have, a missing or damaged object for one. Then nothing that depends on it counts,
+/// and nothing is sent.
+pub(super) fn applied(
+    ctx: &Ctx,
+    lock: &TxLock,
+    head: &str,
+    fetched_at: Option<u64>,
+) -> Result<Value> {
+    let local = |e: crate::Error| match Code::GitFailed.is(&e) {
+        true => Err(with(e, &json!({"reason": "local_git"}))),
+        false => Ok(json!({"error":e})),
+    };
     let mut value = json!({"fetched_at":fetched_at});
     // C5 writeback detection precedes C4. This round never accepts a frozen
     // change, even when the user has just confirmed a source merge.
     match super::takeover_ops::writeback(ctx.env, lock) {
         Ok(Some(report)) => value["takeover"] = report,
         Ok(None) => {}
-        Err(e) => value["takeover"] = json!({"error":e}),
+        Err(e) => value["takeover"] = local(e)?,
     }
     // The remote may have kept this round waiting; an agent that did not answer in time only
     // holds back its own targets.
@@ -347,9 +359,9 @@ pub(super) fn applied(ctx: &Ctx, lock: &TxLock, head: &str, fetched_at: Option<u
     let round = settled.and_then(|_| super::effective_ops::round(ctx.env, lock, head, fetched_at));
     value["apply"] = match round {
         Ok(report) => report,
-        Err(e) => json!({"error":e}),
+        Err(e) => local(e)?,
     };
-    value
+    Ok(value)
 }
 
 /// Integrate, apply and publish a confirmed resolution, all under the one lock.
@@ -375,7 +387,10 @@ fn resolve(
     }
     let at = super::effective_ops::now();
     settled(ctx, &tx.lock, at)?;
-    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at));
+    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at)).map_err(|e| {
+        let facts = json!({"received": true, "publication": "not_published"});
+        with(e, &facts)
+    })?;
     let result = if plan.head == incoming.remote() {
         SyncRun {
             head: plan.head.clone(),
