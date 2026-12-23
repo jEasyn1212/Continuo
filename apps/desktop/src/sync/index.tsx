@@ -3,6 +3,7 @@ import {
   call,
   ErrorNotice,
   Page,
+  patient,
   Reload,
   Tabs,
   useAgents,
@@ -13,7 +14,6 @@ import {
 } from "../common";
 import { Devices } from "./Devices";
 import {
-  patient,
   readHeld,
   type DeviceList,
   type SecretList,

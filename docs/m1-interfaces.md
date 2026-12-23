@@ -1251,6 +1251,17 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 `useAgents()` 给出 `agents`、`instances`、`layouts`、`layout`（本机在用的布局）、`loading`、`layoutsError`、`scanError`、`reload()`，都来自 `local.scan` 和 `layout.list`。显示用 `<AgentLabel agent landing />`，不认识的 agent 用通用图标，功能一样。不要写死 agent 名字或数量。
 
+落点的名字用 `<LandingLabel agent landing />`，只要文字用 `useTitle()`：服务给了标题就显示标题，没有才退回上面的写法。
+
+**四处页面共用的显示**（`common/`，不要在页面里再写一份）
+
+- 路径一律 `<PathText path />`：主目录写成 `~`，太长时省掉中间，悬停或点一下看全。确认框里仍是完整路径。
+- `<Files />` 列文件和差异，`<Effects />` 列影响（中文名在 `effects.ts`，不认识的写「未知影响」），`<Degradations />`、`<Listed />`、`<Bullets />`、`<Fold />` 列其他内容。`<Said />` 只把「中文: english」的前半句放在外面。
+- 原生文件、路径、名字里的字先过 `visible()`、`oneLine()`，看不见的字符会写出来。
+- `<TakeoverPlan />` 是完整的接管计划，首次使用向导和本机应用页用同一个；接管按钮由页面自己放。
+- 读数据时用 `patient(read)`，遇到 `busy` 会等一会儿再问；改动不能包在里面。
+- `lab.testing.ts` 的 `Lab` 是测试夹具：临时 HOME、真实 CLI、真实 Web 桥接。`lab.invoke` 顶替 App 的两个命令，确认内容和结果都来自真实服务。在 Mac 上要做确认，CLI 必须带机主验证替身（用 `CONTINUO_TEST_CLI` 指定），否则直接报错，不会弹出系统验证框。
+
 **其他公共组件**
 
 `Page`、`Panel`、`Reload`、`NotYet`、`Empty`、`Tabs`、`HelpTip`、`Icon`；`Modal`（原生 `<dialog>`，把安全的按钮标上 `data-autofocus`）；`CopyLine`（可复制的一行命令）；`DiffView`（显示服务给的统一 diff）；`MarkdownView`、`MarkdownEditor`（不渲染 HTML，不加载远程图片）。

@@ -4,10 +4,13 @@ import {
   ErrorNotice,
   NotYet,
   Panel,
+  PathText,
+  patient,
   SaveStates,
   saveStates,
   ServiceError,
   useShell,
+  visible,
   type LocalStatus,
 } from "../common";
 import { Can, Outcome, useChange, type Change } from "./change";
@@ -15,10 +18,8 @@ import {
   duration,
   entryName,
   findingsOf,
-  patient,
   ruleText,
   time,
-  visible,
   type DeviceList,
   type Finding,
   type HeldList,
@@ -307,7 +308,7 @@ function Todos({
             <ul className="sync-paths">
               {status.external_paths.map((path) => (
                 <li key={path}>
-                  <code>{visible(path)}</code>
+                  <PathText path={path} />
                 </li>
               ))}
             </ul>
@@ -593,7 +594,7 @@ function Findings({ findings }: { findings: Finding[] }) {
               )}
               ：{what}。
             </p>
-            {!message && <code>{visible(path)}</code>}
+            {!message && <PathText path={path} />}
             <p>
               {commit
                 ? "它已经存进还没推送的历史里，光改文件不够，要用下面的「从私有仓重建」。"

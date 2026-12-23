@@ -2,16 +2,18 @@ import { useState } from "react";
 import {
   call,
   ErrorNotice,
+  Fold,
+  oneLine,
   Panel,
+  PathText,
+  patient,
   useAgents,
   useConnection,
   useLoad,
   type Landing,
 } from "../common";
 import { useChange } from "./change";
-import { Fold, Outcome } from "./parts";
-import { patient } from "./patient";
-import { oneLine, place } from "./visible";
+import { Outcome } from "./parts";
 
 /** `layout.preview_switch`. `digest` is the `plan` that `layout.select` is bound to. */
 interface Switch {
@@ -140,10 +142,10 @@ export function Layouts({
               />
               {preview.retire.length > 0 && (
                 <Fold title={`不再管理会涉及 ${preview.retire.length} 处`}>
-                  <ul className="machine-files">
+                  <ul className="files">
                     {preview.retire.map((r, index) => (
                       <li key={index}>
-                        <code>{place(r.path)}</code>
+                        <PathText path={r.path} />
                         <small>
                           {r.fate === "release"
                             ? "没有别的 agent 在用，内容原样留着"

@@ -1,5 +1,10 @@
-import { agentName } from "../common";
-import type { Effect, Item, Kind, Landing, TakeoverPlan } from "./types";
+import {
+  agentName,
+  effectName,
+  type Effect,
+  type TakeoverPreview,
+} from "../common";
+import type { Item, Kind, Landing } from "./types";
 import type { Dependent } from "./progress";
 
 export const KINDS: Record<Kind, string> = {
@@ -55,15 +60,17 @@ export const SKIPS: Record<string, string> = {
   existing: "库里已经有一样的，不会重复导入",
 };
 /** Effects that deserve a look before they are let in. */
-const EFFECTS: Record<string, string> = {
-  dynamic_command: "会运行命令",
-  external_reference: "引用外部文件",
-  tool_permission: "改工具权限",
-  executable_bit: "带可执行文件",
-  executable_content: "带可执行内容",
-};
+const LOOK = [
+  "dynamic_command",
+  "external_reference",
+  "tool_permission",
+  "executable_bit",
+  "executable_content",
+];
 export const effectNames = (effects: Effect[]) => [
-  ...new Set(effects.flatMap((e) => EFFECTS[e.kind] ?? [])),
+  ...new Set(
+    effects.filter((e) => LOOK.includes(e.kind)).map((e) => effectName(e.kind)),
+  ),
 ];
 export const plural = (n: number, what: string) => `${n} ${what}`;
 
@@ -94,7 +101,7 @@ export function dependents(
         ),
     );
 }
-export const takeoverDependents = (plan: TakeoverPlan) =>
+export const takeoverDependents = (plan: TakeoverPreview) =>
   merge(
     [],
     dependents(plan.effects, (path) =>

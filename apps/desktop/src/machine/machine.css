@@ -19,69 +19,13 @@
   text-align: left;
 }
 .machine-landings small,
-.machine-files small,
-.machine-choices small,
-.confirm-effects small {
+.machine-choices small {
   display: block;
 }
 
-.machine-plan {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-}
-.machine-landings h4,
-.machine-plan h4 {
+.machine-landings h4 {
   margin: 4px 0;
   font-size: 12px;
-}
-.machine-files {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-}
-.machine-files > li {
-  min-width: 0;
-}
-.machine-files code,
-.machine-plan code {
-  overflow-wrap: anywhere;
-}
-.machine-file {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-.machine-steps {
-  display: grid;
-  gap: 5px;
-  padding-left: 18px;
-  list-style: disc;
-}
-.machine-steps code {
-  display: block;
-}
-
-.machine-fold > summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 0;
-  color: var(--text);
-  font-size: 12px;
-}
-.machine-fold > summary::before {
-  content: "";
-  flex-shrink: 0;
-  border: solid var(--muted);
-  border-width: 0 1.5px 1.5px 0;
-  transform: rotate(-45deg);
-}
-.machine-fold[open] > summary::before {
-  transform: rotate(45deg);
-}
-.machine-fold > div {
-  padding-top: 6px;
 }
 
 .machine-choices {

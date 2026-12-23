@@ -86,6 +86,8 @@ let world: {
   items: ReturnType<typeof item>[];
   written: string[];
   taken: boolean;
+  /** Taken over before and taken back: the record stays, without a batch in force. */
+  takenBack?: boolean;
   ready: boolean;
   /** What naming the folder of a third-party skill leads to. */
   vendor?: (grant: Json) => { view: Json };
@@ -158,7 +160,6 @@ const service: Record<string, (params: Json) => Answer> = {
         : [],
     }),
   "compose.preview": () => ok({ head: head(), layout: "default", targets: [] }),
-  "library.list": () => ok({ head: head(), entries: [] }),
   "repo.init": () => {
     if (world.library) return no("already_exists");
     world.library = true;
@@ -185,7 +186,14 @@ const service: Record<string, (params: Json) => Answer> = {
       ...(world.thisDevice && { this_device: { id: world.thisDevice } }),
     }),
   "secret.list": () =>
-    ok({ published: ["import-1"], local_only: [], drafts: [], paused: false }),
+    ok({
+      published: ["import-1"],
+      local_only: [],
+      drafts: [],
+      paused: false,
+    }),
+  // Nothing in it yet, so 知识库 offers the import.
+  "library.list": () => ok({ head: head(), entries: [] }),
   "import.batch_preview": ({ choices, sources, vendors }) => {
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
     const views = ((vendors ?? []) as Json[]).map((grant) => ({
@@ -297,7 +305,12 @@ const service: Record<string, (params: Json) => Answer> = {
               error: { code: "blocked", message: "encrypted note" },
             },
           ],
-      ...(world.taken && { takeover: { alerts: [] } }),
+      ...((world.taken || world.takenBack) && {
+        takeover: {
+          alerts: [],
+          active: world.taken ? { batch_id: "batch-1" } : null,
+        },
+      }),
     }),
   "local.plan": ({ target }) => {
     const path = `${HOME}/${target}.json`;
@@ -341,6 +354,7 @@ const service: Record<string, (params: Json) => Answer> = {
           skills: [],
           vendor_skills: [],
           mcp: ["gallery"],
+          degradations: [],
         },
       ],
       resources: [
@@ -349,6 +363,8 @@ const service: Record<string, (params: Json) => Answer> = {
           targets: ["claude-code"],
           before_sha256: digest(1),
           after_sha256: digest(2),
+          legacy_blocks_replaced: [],
+          imported_duplicates_removed: 0,
         },
       ],
       links: [],
@@ -510,7 +526,8 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
     "停止手动运行旧的同步命令",
   );
   expect(
-    screen.getByLabelText("还没有在真实环境里验证过的").textContent,
+    screen.getByText("还没有在真实 agent 上验证过的地方").closest("details")!
+      .textContent,
   ).toContain("没有在真实会话里试过");
   await click("按这份计划接管");
   await confirm();
@@ -608,9 +625,7 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
   await connected();
   await screen.findByText("已勾选 1 项");
   expect(screen.getByText("2 处内容相同，合成一份")).toBeTruthy();
-  expect(screen.getByLabelText("rules 的来源").textContent).toContain(
-    `${HOME}/copy`,
-  );
+  expect(screen.getByLabelText("rules 的来源").textContent).toContain("~/copy");
   expect(now()).toContain("历史里仍然有明文");
   expect(now()).toContain("账号、会话、记忆这类内容，从来不读");
   expect(now()).toContain("需提供来源锁");
@@ -970,6 +985,7 @@ test("A takeover that is refused shows every reason and can wait", async () => {
     layouts: true,
     selected: true,
     ready: false,
+    takenBack: true,
   });
   localStorage.setItem(
     "continuo.onboarding",
@@ -1030,7 +1046,9 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
 
   await step("预览并写入这台电脑");
   const row = within(await screen.findByLabelText("claude-code"));
-  await row.findByText(/新建 .*claude-code\.json/);
+  expect((await row.findByText("新建")).closest("li")!.textContent).toContain(
+    "~/claude-code.json",
+  );
   expect(row.getByText(/原文仍在/).textContent).not.toContain("original:");
   await act(async () =>
     fireEvent.click(row.getByRole("button", { name: "写入 1 个文件" })),

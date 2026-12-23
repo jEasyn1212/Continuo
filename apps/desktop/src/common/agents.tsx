@@ -8,6 +8,8 @@ import {
 import { call } from "../api";
 import { useLoad } from "./requests";
 import { useConnection } from "./connection";
+import { patient } from "./patient";
+import { oneLine } from "./visible";
 import { Icon } from "./ui";
 import claude from "../assets/agent-logos/claude-code.svg?url";
 import codex from "../assets/agent-logos/codex.svg?url";
@@ -51,6 +53,8 @@ export interface Registry {
   layouts: Layout[];
   /** The layout this machine follows. */
   layout: Layout | undefined;
+  /** What the service calls each landing of it, by ID; empty where it may not be asked. */
+  titles: ReadonlyMap<string, string>;
   loading: boolean;
   /** Why the layouts, or the search on this machine, could not be read. */
   layoutsError: unknown;
@@ -78,13 +82,33 @@ export function AgentRegistry({
   const list = useLoad(library ? "layouts" : null, () =>
     call<{ layouts: Layout[] }>("layout.list"),
   );
+  const names = useLoad(
+    library && can("adapter.list") === "ready" ? "titles" : null,
+    () =>
+      patient(() =>
+        call<{ adapters: { landings: { id: string; title: string }[] }[] }>(
+          "adapter.list",
+        ),
+      ),
+  );
+  const { data: named, reload: nameAgain } = names;
   const { data: found, error: scanError, reload: scanAgain } = scan;
   const { data: listed, error: layoutsError, reload: listAgain } = list;
   const loading = scan.loading || list.loading;
   const reload = useCallback(() => {
     scanAgain();
     listAgain();
-  }, [scanAgain, listAgain]);
+    nameAgain();
+  }, [scanAgain, listAgain, nameAgain]);
+  const titles = useMemo(
+    () =>
+      new Map(
+        named?.adapters.flatMap((a) =>
+          a.landings.map((l) => [l.id, l.title] as const),
+        ),
+      ),
+    [named],
+  );
   const value = useMemo<Registry>(() => {
     const instances = found?.instances ?? [];
     const layouts = listed?.layouts ?? [];
@@ -98,12 +122,13 @@ export function AgentRegistry({
       instances,
       layouts,
       layout: layouts.find((l) => l.selected),
+      titles,
       loading,
       layoutsError,
       scanError,
       reload,
     };
-  }, [found, listed, loading, layoutsError, scanError, reload]);
+  }, [found, listed, titles, loading, layoutsError, scanError, reload]);
   return (
     <RegistryContext.Provider value={value}>
       {children}
@@ -162,5 +187,29 @@ export function AgentLabel({
         {landing && landing !== agent && <small>{landing}</small>}
       </span>
     </span>
+  );
+}
+
+/** What people call a landing: the service's title, or its ID where that is not known. */
+export function useTitle() {
+  const { titles } = useAgents();
+  return (landing: string) => oneLine(titles.get(landing) ?? landing);
+}
+/** Logo and name of one landing of this machine's layout. */
+export function LandingLabel({
+  agent,
+  landing,
+}: {
+  agent: string;
+  landing: string;
+}) {
+  const title = useAgents().titles.get(landing);
+  return title ? (
+    <span className="agent-label">
+      <AgentLogo agent={agent} />
+      <strong>{oneLine(title)}</strong>
+    </span>
+  ) : (
+    <AgentLabel agent={agent} landing={landing} />
   );
 }

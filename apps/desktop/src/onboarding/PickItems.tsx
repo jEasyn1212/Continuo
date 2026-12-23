@@ -5,6 +5,7 @@ import {
   call,
   ErrorNotice,
   Reload,
+  PathText,
   useAgents,
   useShell,
   type Instance,
@@ -167,7 +168,7 @@ export function FoundAgents({
                       landing={instance.native_profile}
                     />
                     <small>
-                      <code>{instance.home}</code>
+                      <PathText path={instance.home} />
                     </small>
                     {instance.read_only && (
                       <span className="tag warn">
@@ -464,7 +465,7 @@ function Row({
               <small>
                 来自 {agentName(s.agent)}
                 {s.profile && ` · ${s.profile}`}
-                <code> {s.source.path}</code>
+                <PathText path={s.source.path} />
               </small>
             </li>
           ))}

@@ -1,17 +1,5 @@
 // The sync page in a browser against the real service: Web bridge, CLI, temporary HOME and a
 // fictional agent. Needs the CLI: cargo build -p continuo-cli
-import { execFileSync } from "node:child_process";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import {
   act,
   cleanup,
@@ -31,92 +19,22 @@ import {
   test,
   vi,
 } from "vitest";
-// @ts-expect-error plain JavaScript without types
-import { startWebServer } from "../../web/server.mjs";
 import { App } from "../App";
+import { Lab } from "../common/lab.testing";
 
 // Every answer comes from a process of its own; a busy machine takes its time.
 configure({ asyncUtilTimeout: 30_000 });
 vi.setConfig({ testTimeout: 90_000 });
 
-const binary = path.resolve(
-  import.meta.dirname,
-  "../../../../target/debug/continuo",
-);
 const NOTE = "library/notes/claude-code-instructions.md";
 const LIVE = ".claude/CLAUDE.md";
-let dir: string, home: string;
-let server: { url: string; launchUrl: string; close: () => Promise<void> };
-let sent: { method: string; params: Record<string, unknown> }[];
-/** Loses the answer to this method, the way a stopped service does. */
-let lose: string | null;
-
-const env = () => ({
-  HOME: home,
-  PATH: process.env.PATH,
-  GIT_ASKPASS: "/usr/bin/true",
-  GIT_TERMINAL_PROMPT: "0",
-  GIT_CONFIG_NOSYSTEM: "1",
-});
-const put = (file: string, text: string) => {
-  mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
-  writeFileSync(path.join(home, file), text);
-};
-const read = (file: string) => readFileSync(path.join(home, file), "utf8");
-const cli = (...args: string[]) =>
-  JSON.parse(
-    execFileSync(binary, args, {
-      env: env(),
-      cwd: home,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }),
-  ).data;
-const git = (cwd: string, ...args: string[]) =>
-  execFileSync(
-    "git",
-    [
-      ...["core.hooksPath=/dev/null", "core.autocrlf=false"],
-      ...["user.name=T", "user.email=t@example.invalid"],
-    ]
-      .flatMap((setting) => ["-c", setting])
-      .concat(args),
-    { env: env(), cwd: path.join(home, cwd), encoding: "utf8" },
-  ).trim();
+let lab: Lab;
 
 /** Saves one file of the library the way a reviewed edit lands. */
-function save(file: string, text: string) {
-  put(file, text);
-  git("library", "add", "--", file.replace("library/", ""));
-  git("library", "commit", "--quiet", "-m", "edit: reviewed");
-  git(
-    ".config/continuo/staging",
-    "update-ref",
-    "refs/heads/main",
-    git("library", "rev-parse", "HEAD"),
-  );
-}
+const save = (file: string, text: string) =>
+  lab.reviewed({ [file.replace("library/", "")]: text });
 async function open(permissions: object = ALL) {
-  server = await startWebServer({
-    binary,
-    assets: path.join(dir, "assets"),
-    port: 0,
-    env: env(),
-    ...permissions,
-  });
-  const { fetch } = globalThis;
-  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    const call = url === "/api/call" ? JSON.parse(String(init.body)) : null;
-    if (call) sent.push(call);
-    const answer = await fetch(server.url + url, {
-      ...init,
-      signal: undefined,
-      headers: { ...(init.headers as object), Origin: server.url },
-    });
-    if (call && call.method === lose) throw new TypeError("connection reset");
-    return answer;
-  });
-  window.location.hash = new URL(server.launchUrl).hash;
+  await lab.open(permissions);
   render(<App />);
   const nav = await screen.findByRole("navigation");
   await click("同步", within(nav));
@@ -133,38 +51,26 @@ const tab = (name: RegExp) =>
   act(async () => fireEvent.click(screen.getByRole("tab", { name })));
 const wait = (text: string | RegExp) => screen.findByText(text);
 const count = (method: string) =>
-  sent.filter((call) => call.method === method).length;
+  lab.sent.filter((call) => call.method === method).length;
 
-// The library records absolute paths, so every test gets its own copy at the same place.
-const copy = (from: string, to: string) =>
-  execFileSync("cp", ["-Rp", path.join(dir, from), path.join(dir, to)]);
+// Making a library takes a while, so it is made once and every test gets its own copy.
 beforeAll(() => {
-  dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-sync-")));
-  home = path.join(dir, "home");
-  put(LIVE, "# Paper rules\n\nWrite the test first.\n");
-  put("../assets/index.html", "<!doctype html><title>Continuo</title>");
-  cli("init", "--repo", "~/library", "--device", "paper-desk");
-  const root = ["import", "--agent", "claude-code", "--root", "~/.claude"];
-  cli(...root, "--digest", cli(...root, "--preview").digest);
-  copy("home", "imported");
-  cli("sync");
-  renameSync(home, path.join(dir, "synced"));
+  lab = new Lab();
+  lab.library();
+  lab.keep("imported");
+  lab.use("imported");
+  lab.cli("sync");
+  lab.keep("synced");
 }, 60_000);
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
-beforeEach(() => {
-  sent = [];
-  lose = null;
-  sessionStorage.clear();
-});
+afterAll(() => lab.close());
+beforeEach(() => sessionStorage.clear());
 afterEach(async () => {
   cleanup();
-  vi.unstubAllGlobals();
-  await server.close();
-  rmSync(home, { recursive: true, force: true });
+  await lab.stop();
 });
 
 test("Without a remote a sync applies here and says there is no backup", async () => {
-  copy("imported", "home");
+  lab.use("imported");
   await open();
   expect(screen.getByText("还没有备份：内容只在这台电脑上")).toBeTruthy();
   await click("立即同步");
@@ -182,17 +88,17 @@ test("Without a remote a sync applies here and says there is no backup", async (
   const dialog = await screen.findByRole("dialog");
   expect(dialog.textContent).toContain("还没有做任何改动");
   await dismiss();
-  expect(sent.find((c) => c.method === "repo.remote")!.params).toEqual({
+  expect(lab.sent.find((c) => c.method === "repo.remote")!.params).toEqual({
     remote: "git@github.com:someone/library.git",
   });
   expect(screen.getByText(/做完后，点右上角「刷新」看结果/)).toBeTruthy();
 });
 
 test("An automatic apply is undone here only, after saying what that means", async () => {
-  copy("synced", "home");
+  lab.use("synced");
   save(NOTE, "# Paper rules\n\nWrite the test last.\n");
-  cli("sync");
-  expect(read(LIVE)).toContain("test last");
+  lab.cli("sync");
+  expect(lab.read(LIVE)).toContain("test last");
   await open();
   await tab(/^记录/);
   await screen.findByText("自动应用了，你还没看过");
@@ -205,9 +111,9 @@ test("An automatic apply is undone here only, after saying what that means", asy
   await click("撤回…", within(newest));
   await click("只撤回本机", within(newest));
   await wait(/本机退回到应用之前的内容了/);
-  expect(read(LIVE)).toContain("test first");
-  expect(read(NOTE)).toContain("test last");
-  expect(sent.find((c) => c.method === "sync.undo_apply")!.params).toEqual({
+  expect(lab.read(LIVE)).toContain("test first");
+  expect(lab.read(NOTE)).toContain("test last");
+  expect(lab.sent.find((c) => c.method === "sync.undo_apply")!.params).toEqual({
     record: expect.any(String),
   });
   await screen.findByText("已撤回");
@@ -222,24 +128,24 @@ test("An automatic apply is undone here only, after saying what that means", asy
 });
 
 test("Undoing in the repository too is left to the App", async () => {
-  copy("synced", "home");
+  lab.use("synced");
   await open();
   await tab(/^记录/);
   await click("撤回…", within(await screen.findByRole("article")));
   await click("连仓库一起退回");
   await screen.findByRole("dialog");
   await dismiss();
-  expect(sent.find((c) => c.method === "sync.undo_apply")!.params).toEqual({
+  expect(lab.sent.find((c) => c.method === "sync.undo_apply")!.params).toEqual({
     record: expect.any(String),
     revert_repository: true,
   });
-  expect(read(LIVE)).toContain("Paper rules");
+  expect(lab.read(LIVE)).toContain("Paper rules");
 });
 
 test("A held change says why, keeps the old version and is looked at again before deciding", async () => {
-  copy("synced", "home");
+  lab.use("synced");
   save(NOTE, "# Paper rules\n\nWrite the test first.\n\n@~/other/rules.md\n");
-  cli("sync");
+  lab.cli("sync");
   await open();
   expect(await screen.findByText(/1 项改动等你确认/)).toBeTruthy();
   await click("去确认");
@@ -256,23 +162,23 @@ test("A held change says why, keeps the old version and is looked at again befor
   expect(dialog.textContent).toContain(
     "claude-code:always:claude-code-instructions",
   );
-  const decided = sent.find((c) => c.method === "sync.decide")!.params;
+  const decided = lab.sent.find((c) => c.method === "sync.decide")!.params;
   expect(decided.decision).toBe("accept");
   if (!decided.version) expect(count("sync.held")).toBe(reads + 1);
   await dismiss();
-  expect(read(LIVE)).not.toContain("other/rules");
+  expect(lab.read(LIVE)).not.toContain("other/rules");
 
   // Someone else moved it meanwhile: the old card decides nothing.
   if (decided.version) return;
   save(NOTE, "# Paper rules\n\nWrite no test.\n\n@~/other/rules.md\n");
-  cli("sync");
+  lab.cli("sync");
   await click("接受", within(card));
   await wait(/内容在你确认之前变了，没有做任何改动/);
   expect(count("sync.decide")).toBe(1);
 });
 
 test("A check names the entry, the reason and the way out", async () => {
-  copy("imported", "home");
+  lab.use("imported");
   save(
     "library/notes/paths.md",
     "Look in /Users/somebody/secret-place/notes.txt first.\n",
@@ -291,9 +197,9 @@ test("A check names the entry, the reason and the way out", async () => {
 });
 
 test("A lost answer is told as unknown and nothing is repeated", async () => {
-  copy("imported", "home");
+  lab.use("imported");
   await open();
-  lose = "sync.run";
+  lab.lose = "sync.run";
   await click("立即同步");
   await wait("结果未知：不知道这次改动有没有生效");
   expect(count("sync.run")).toBe(1);
@@ -304,14 +210,14 @@ test("A lost answer is told as unknown and nothing is repeated", async () => {
 });
 
 test("Changes made outside are listed as not backed up", async () => {
-  copy("imported", "home");
-  put(NOTE, "# Paper rules\n\nSomeone else wrote here.\n");
+  lab.use("imported");
+  lab.put(NOTE, "# Paper rules\n\nSomeone else wrote here.\n");
   await open();
   await wait(/1 处改动不是从这里保存的/);
 });
 
 test("Secrets are named here and typed elsewhere", async () => {
-  copy("imported", "home");
+  lab.use("imported");
   await open();
   await tab(/^设备与密钥/);
   await screen.findByText(/还没有启用密钥/);
@@ -326,11 +232,11 @@ test("Secrets are named here and typed elsewhere", async () => {
     "continuo call secret.set",
   );
   await dismiss();
-  expect(cli("call", "secret.list").drafts).toEqual([]);
+  expect(lab.cli("call", "secret.list").drafts).toEqual([]);
 });
 
 test("Read-only Web explains what is off and offers no dead button", async () => {
-  copy("synced", "home");
+  lab.use("synced");
   await open({});
   await screen.findByText(/网页没有开启「同步」需要的权限/);
   expect(screen.queryByRole("button", { name: "立即同步" })).toBeNull();
@@ -341,7 +247,7 @@ test("Read-only Web explains what is off and offers no dead button", async () =>
   expect(screen.queryByRole("button", { name: "填写新密钥" })).toBeNull();
   const allowed = ["system.describe", "system.version", "sync.status"];
   expect(
-    sent
+    lab.sent
       .map((c) => c.method)
       .filter((m) => !allowed.includes(m) && !/list/.test(m)),
   ).toEqual([]);

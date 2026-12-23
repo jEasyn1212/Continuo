@@ -345,7 +345,7 @@ main > * {
   justify-content: flex-end;
   gap: 8px;
 }
-.rows li {
+.rows > li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -354,10 +354,10 @@ main > * {
   min-height: 44px;
   padding: 8px 0;
 }
-.rows li + li {
+.rows > li + li {
   border-top: 1px solid var(--line);
 }
-.rows li > span:first-child {
+.rows > li > span:first-child {
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -678,6 +678,86 @@ button.row[aria-current="true"] {
 .markdown ol {
   padding-left: 22px;
   list-style: revert;
+}
+/* What a preview or a receipt names: files with their difference, steps, a whole plan. */
+.plan {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.plan h4 {
+  margin: 4px 0;
+  font-size: 12px;
+}
+.files {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.files > li {
+  min-width: 0;
+}
+.files small,
+.confirm-effects small {
+  display: block;
+}
+.file {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.bullets {
+  display: grid;
+  gap: 5px;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+  list-style: disc;
+}
+.path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+button.path {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+button.path:hover code {
+  text-decoration: underline;
+}
+
+.fold {
+  min-width: 0;
+}
+.fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.fold > summary > :last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fold > summary::before {
+  content: "";
+  flex-shrink: 0;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.fold[open] > summary::before {
+  transform: rotate(45deg);
+}
+.fold > div {
+  padding-top: 6px;
 }
 .diff {
   max-height: 420px;

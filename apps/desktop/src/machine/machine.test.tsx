@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { Lab } from "./lab.testing";
+import { Lab } from "../common/lab.testing";
 
 let lab: Lab;
 beforeEach(() => {
@@ -52,7 +52,7 @@ test("An update is previewed as a real difference, written with that plan, and r
   lab.cli("apply");
   edited();
   await machine();
-  const detail = await panel("claude-code");
+  const detail = await panel("Claude Code");
   const plan = await within(detail).findByRole(
     "region",
     { name: "写入预览" },
@@ -82,7 +82,7 @@ test("A plan that is out of date is not written; the new one has to be looked at
   lab.cli("apply");
   edited();
   await machine();
-  const detail = await panel("claude-code");
+  const detail = await panel("Claude Code");
   await within(detail).findByRole("button", { name: "写入到这个 agent" }, LONG);
   lab.put(
     ".claude/CLAUDE.md",
@@ -110,7 +110,7 @@ test("A lost answer is never called unchanged: the page reads again and shows wh
   lab.cli("apply");
   edited();
   await machine();
-  const detail = await panel("claude-code");
+  const detail = await panel("Claude Code");
   await within(detail).findByRole("button", { name: "写入到这个 agent" }, LONG);
   lab.lose = "local.apply";
   await click("写入到这个 agent", within(detail));
@@ -132,7 +132,7 @@ test("A new landing needs a confirmation a browser cannot give, and says so", as
   });
   await machine();
   // Codex never got anything, so it comes before Claude Code and is shown first.
-  const detail = await panel("codex");
+  const detail = await panel("Codex");
   expect(
     screen.getAllByRole("button", { name: /Claude Code|Codex/ })[0].textContent,
   ).toContain("Codex");
@@ -152,7 +152,7 @@ test("A hand edit comes first and stops the write", async () => {
     lab.read(".claude/CLAUDE.md").replaceAll("Write the test", "Skip the test"),
   );
   await machine();
-  const detail = await panel("claude-code");
+  const detail = await panel("Claude Code");
   await screen.findByText("本机改过", {}, LONG);
   expect(within(detail).queryByRole("button", { name: /写入到/ })).toBeNull();
   expect(calls("local.plan")).toHaveLength(0);
@@ -164,7 +164,7 @@ test("Read-only admin sees the difference but gets no button", async () => {
   lab.cli("apply");
   edited();
   await machine({ admin: true });
-  const detail = await panel("claude-code");
+  const detail = await panel("Claude Code");
   await within(detail).findByLabelText("文件差异", {}, LONG);
   expect(within(detail).queryByRole("button", { name: /写入到/ })).toBeNull();
   expect(detail.textContent).toContain("--allow-writes");
@@ -193,10 +193,10 @@ test("Taking over is one page: why not yet, then the whole plan", async () => {
   lab.library();
   await machine();
   await click("预览接管");
-  const preview = await panel("接管预览");
+  const preview = await panel("接管计划");
   expect(preview.textContent).toContain("还不能接管");
   expect(preview.textContent).toContain("缺少必需的 agent 落点");
-  expect(within(preview).queryByRole("button", { name: /^接管这/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   // Old tools are named with how to stop them, and never said to be stopped.
   expect(preview.textContent).toContain("要你自己停用");
   expect(preview.textContent).toContain("原来的文件会先备份到");
@@ -206,12 +206,8 @@ test("Three agents are taken over with one complete plan, confirmed outside the 
   lab.threeAgents();
   await machine();
   await click("预览接管");
-  const preview = await panel("接管预览");
-  const go = await within(preview).findByRole(
-    "button",
-    { name: "接管这 3 个" },
-    LONG,
-  );
+  const preview = await panel("接管计划");
+  const go = await screen.findByRole("button", { name: "接管这 3 个" }, LONG);
   const text = preview.textContent!;
   for (const file of [".claude/CLAUDE.md", ".codex/AGENTS.md", "SOUL.md"])
     expect(text).toContain(file);

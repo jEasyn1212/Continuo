@@ -1,12 +1,14 @@
 import { useState } from "react";
 import {
-  AgentLabel,
   DiffView,
   Empty,
   ErrorNotice,
+  LandingLabel,
   Panel,
+  PathText,
   useAgents,
   useShell,
+  visible,
   type LocalOutcome,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
@@ -19,7 +21,6 @@ import {
   reasonText,
   time,
   UNAVAILABLE,
-  visible,
   type Conflict,
   type FileChange,
   type Held,
@@ -73,7 +74,7 @@ export function ItemLabel({ item }: { item: string }) {
       <strong>{name}</strong>
       <span className="tag">{slot}</span>
       {landing ? (
-        <AgentLabel agent={landing.agent} landing={landing.id} />
+        <LandingLabel agent={landing.agent} landing={landing.id} />
       ) : (
         target && <span className="muted">{visible(target)}</span>
       )}
@@ -247,7 +248,7 @@ function SideView({ side }: { side: Side }) {
   if (side.deleted) return <p className="warn-text">这一边把它删掉了。</p>;
   return side.files.map((file) => (
     <div key={file.path} className="sync-file">
-      <code>{visible(file.path)}</code>
+      <PathText path={file.path} />
       {file.text !== undefined && (
         <pre className="sync-text" tabIndex={0}>
           {visible(file.text)}
@@ -382,7 +383,7 @@ function HeldCard({
               <li key={index}>
                 {visible(effect.detail)}
                 {(effect.path || effect.entry) && (
-                  <code>{visible(effect.path ?? effect.entry ?? "")}</code>
+                  <PathText path={effect.path ?? effect.entry ?? ""} />
                 )}
               </li>
             ))}
@@ -456,7 +457,7 @@ export function Changes({
         <span className={file.change === "remove" ? "tag warn" : "tag"}>
           {CHANGES[file.change]}
         </span>{" "}
-        <code>{visible(file.path)}</code>
+        <PathText path={file.path} />
       </p>
       {file.diff ? (
         <DiffView diff={visible(file.diff)} />

@@ -25,3 +25,25 @@ export const oneLine = (text: string) =>
 /** An absolute path the way people write it: agents only live under the home directory. */
 export const place = (path: string) =>
   oneLine(path).replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+
+const LONG = 56;
+/**
+ * A path that would take several lines, with its middle left out: where it starts and what the
+ * file is stay readable. `PathText` shows the whole one on request.
+ */
+export function shorten(path: string, limit = LONG): string {
+  if ([...path].length <= limit) return path;
+  const parts = path.split("/");
+  const head = parts.slice(0, 2).join("/");
+  let tail = parts.at(-1)!;
+  for (let at = parts.length - 2; at >= 2; at--) {
+    const more = `${parts[at]}/${tail}`;
+    if ([...head, ...more].length + 3 > limit) break;
+    tail = more;
+  }
+  const brief = [...`${head}/…/${tail}`];
+  const half = Math.floor((limit - 1) / 2);
+  return parts.length > 2 && brief.length <= limit
+    ? brief.join("")
+    : `${brief.slice(0, half).join("")}…${brief.slice(-half).join("")}`;
+}
