@@ -242,13 +242,13 @@ fn legacy_refused() -> crate::Error {
 
 /// Physical identity of a directory.
 #[cfg(unix)]
-fn identity(meta: &fs::Metadata) -> (u64, u64) {
+pub(crate) fn identity(meta: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
 
 #[cfg(not(unix))]
-fn identity(_: &fs::Metadata) -> (u64, u64) {
+pub(crate) fn identity(_: &fs::Metadata) -> (u64, u64) {
     (0, 0)
 }
 
@@ -491,7 +491,7 @@ pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<Stri
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut bytes = Vec::new();
     options
@@ -563,9 +563,10 @@ pub(super) struct Held {
 
 impl Held {
     /// Verifies the configuration root through `guard`, creates `state/` (0700) when missing,
-    /// repairs its mode only when it differs, opens the lock file without following a link
-    /// (created 0600) and waits at most `wait` for another holder. Callers of this process are
-    /// served in order; a thread that already holds the file is refused at once.
+    /// repairs its mode only when it differs, opens the lock file (created 0600) without
+    /// following a link or waiting for a reader, and waits at most `wait` for another holder.
+    /// Callers of this process are served in order; a thread that already holds the file is
+    /// refused at once.
     pub(super) fn take(
         guard: &PathGuard,
         paths: &LocalPaths,
@@ -588,7 +589,9 @@ impl Held {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            // Opening a pipe would wait for whoever reads it.
+            let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            options.mode(0o600).custom_flags(flags);
         }
         let file = options.open(path).map_err(|e| {
             if is_loop(&e) {
@@ -597,6 +600,9 @@ impl Held {
                 crate::Error::from(e)
             }
         })?;
+        if !file.metadata()?.is_file() {
+            return Err(Code::OutOfScope.err("the lock file is not a regular file"));
+        }
         let place = lock_line::take(path, wait, cancel::cancelled, || {
             file.try_lock_exclusive().is_ok()
         })

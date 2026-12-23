@@ -1326,8 +1326,8 @@ impl Impact<'_> {
                 if e.code == Code::ExternalChange.as_str() {
                     reasons.insert(Reason::HandEdit);
                 }
-                if Code::ProbeFailed.is(&e) {
-                    reasons.insert(Reason::NoAnswer);
+                if let Some(stopped) = at.and_then(|at| self.ctx.env.adapters().stopped(at)) {
+                    reasons.insert(stopped.reason);
                 }
                 (Vec::new(), Some(e))
             }

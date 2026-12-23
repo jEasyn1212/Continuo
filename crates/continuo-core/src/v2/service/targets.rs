@@ -23,7 +23,10 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::AdapterHost},
+        adapter::{
+            self,
+            host::{AdapterHost, Answer, Stopped},
+        },
         compose::{self, Composition},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
         drift::left::missing,
@@ -264,6 +267,20 @@ pub(super) fn resolve(
         instance,
         target: composed.target,
     })
+}
+
+/// Why nothing is written for the agent of `instance` now, whatever version `instance` was
+/// recorded with; `None` when it may be written, and when its whole directory is gone: that is
+/// not about its version.
+pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> {
+    let mut now = instance.clone();
+    match env.probes().ask(&instance.agent, env.guard()) {
+        None => {}
+        Some(Answer::Version(version)) => now.version = Some(version),
+        Some(Answer::Unknown) if missing(&now.home, &now.home) => return None,
+        Some(Answer::Unknown | Answer::Silent(_)) => now.version = None,
+    }
+    env.adapters().stopped(&now)
 }
 
 /// Whether this machine can tell what the agent of an approved landing reads now. The ledger

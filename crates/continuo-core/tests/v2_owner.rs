@@ -327,6 +327,30 @@ fn service_calls_grade_the_actual_plan() {
     assert_eq!(take_shown().len(), 2);
 }
 
+/// Only macOS saying that there was no dialog takes one back; anything else it says after it was
+/// asked may have been on the screen.
+#[test]
+fn a_dialog_counts_unless_macos_says_there_was_none() {
+    let _ = take_shown();
+    let lab = Lab::new();
+    let (cli, _) = yes();
+    let ask = |outcome| {
+        script([outcome]);
+        let e = lab.service().call(&cli, "repo.init", lab.init());
+        let details = e.unwrap_err().details.unwrap();
+        assert_eq!(details["reason"], "unavailable", "{details}");
+        assert_eq!(take_shown().len(), 1);
+    };
+    for _ in 0..4 {
+        ask(Outcome::NotShown);
+    }
+    for _ in 0..3 {
+        ask(Outcome::Unclear);
+    }
+    let e = lab.service().call(&cli, "repo.init", lab.init());
+    assert_eq!(e.unwrap_err().details.unwrap()["reason"], "owner_paused");
+}
+
 /// Review B recheck M3 F7: nobody is asked again and again until they give in. The count is the
 /// computer's, whichever process, interface or operation asks.
 #[test]

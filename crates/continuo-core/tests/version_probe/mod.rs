@@ -3,6 +3,8 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+mod stopped;
+
 const FAKE: &str = r#"#!/bin/sh
 d=${0%/*}/fake
 n=$(($(cat "$d/count") + 1))
@@ -47,12 +49,12 @@ fn agents_md(lab: &Lab) -> String {
     fs::read_to_string(lab.home.join(".codex/AGENTS.md")).unwrap()
 }
 
-/// What the effective ledger has on record about the Codex landing.
-fn recorded(lab: &Lab) -> Value {
+/// What the effective ledger has on record about the landing of `agent`.
+fn recorded(lab: &Lab, agent: &str) -> Value {
     let home = lab.home.canonicalize().unwrap();
     let path = home.join(".config/continuo/effective.json");
     let ledger: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    ledger["landings"]["codex"]["instance"].clone()
+    ledger["landings"][agent]["instance"].clone()
 }
 
 fn accept(lab: &Lab, target: &str) -> (Result<Value, Error>, usize) {
@@ -80,12 +82,12 @@ fn waiting() -> Lab {
 #[test]
 fn an_accepted_change_rests_on_one_answer_and_a_check_before_writing() {
     let lab = waiting();
-    let (claude, codex, on_record) = (lab.claude_md(), agents_md(&lab), recorded(&lab));
+    let (claude, codex, on_record) = (lab.claude_md(), agents_md(&lab), recorded(&lab, "codex"));
     assert_eq!(on_record["version"], "0.177.4");
     let untouched = || {
         assert_eq!(lab.claude_md(), claude);
         assert_eq!(agents_md(&lab), codex);
-        assert_eq!(recorded(&lab), on_record);
+        assert_eq!(recorded(&lab, "codex"), on_record);
     };
 
     // It stops answering after the person confirmed. Whether the plan still holds is not known,
@@ -127,7 +129,7 @@ fn an_accepted_change_rests_on_one_answer_and_a_check_before_writing() {
     assert_eq!(asked, 1);
     assert!(lab.claude_md().contains("make check"));
     assert_eq!(agents_md(&lab), codex);
-    assert_eq!(recorded(&lab), on_record);
+    assert_eq!(recorded(&lab, "codex"), on_record);
 
     // A process that outlives the launcher holds its output open: the answer counts.
     script(&lab, "pipe", 1, "pipe");
@@ -144,7 +146,7 @@ fn a_round_without_an_answer_holds_that_agent_only_and_heals() {
     let lab = Lab::new();
     faked(&lab);
     lab.take_over();
-    let (codex, on_record) = (agents_md(&lab), recorded(&lab));
+    let (codex, on_record) = (agents_md(&lab), recorded(&lab, "codex"));
     lab.note("Plain words.\n");
     script(&lab, "fail", 1, "fail");
     let apply = lab.ok("sync.run", json!({}))["apply"].clone();
@@ -155,7 +157,11 @@ fn a_round_without_an_answer_holds_that_agent_only_and_heals() {
     assert_eq!(held[0]["reasons"], json!([{"reason": "no_answer"}]));
     assert!(lab.claude_md().contains("Plain words."));
     assert_eq!(agents_md(&lab), codex);
-    assert_eq!(recorded(&lab), on_record, "nothing is recorded as unknown");
+    assert_eq!(
+        recorded(&lab, "codex"),
+        on_record,
+        "nothing is recorded as unknown"
+    );
 
     // Accepting it now is not an answer to the question either.
     let e = accept(&lab, "codex").0.unwrap_err();

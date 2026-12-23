@@ -5,6 +5,7 @@ use super::{
     decide::{round, waiting, LEDGER},
     *,
 };
+use std::collections::BTreeSet;
 
 const TARGET: &str = "claude-desk";
 const CRANE: &str = "claude-desk:mcp:crane";
@@ -182,4 +183,134 @@ fn words_do_not_count() {
     let mcp = Caller::mcp(Policy::FULL);
     lab.service.call(&mcp, "local.apply", params).unwrap();
     assert_eq!(approved(&lab, TARGET), head);
+}
+
+/// Landing [`TARGET`] with these connections, by ID and the fields of each. `HOME` in `vars` is
+/// the home directory, and `way` in there is a link to the library.
+fn connected(all: &[(&str, &str)], vars: &str, files: &[(&str, &[u8], bool)]) -> Lab {
+    let lab = house();
+    std::os::unix::fs::symlink(lab.library(), lab.home.join("way")).unwrap();
+    let local = lab.home.join(".config/continuo/local.toml");
+    let text = fs::read_to_string(&local).unwrap();
+    let vars = vars.replace("HOME", lab.home.to_str().unwrap());
+    fs::write(&local, format!("{text}\n[vars]\n{vars}\n")).unwrap();
+    let ids: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
+    let common = format!("title = \"Shared\"\nalways = [\"house\"]\nmcp = {ids:?}\n");
+    let connections: Vec<(String, String)> = all
+        .iter()
+        .map(|(id, fields)| {
+            let text = format!("transport = \"stdio\"\n{fields}\n");
+            (format!("mcp/{id}.toml"), text)
+        })
+        .collect();
+    let mut put = files.to_vec();
+    put.push(("skills/tool/SKILL.md", FOLD.as_bytes(), false));
+    put.push(("sets/common.toml", common.as_bytes(), false));
+    for (path, text) in &connections {
+        put.push((path, text.as_bytes(), false));
+    }
+    lab.reviewed(&put);
+    apply(&lab, TARGET);
+    lab
+}
+
+/// The library file `file` gets other text: the connections that is said about, which is the
+/// same before a round and by it. An agent cannot apply it.
+fn asked(lab: &Lab, file: &str) -> BTreeSet<String> {
+    lab.reviewed(&[(file, b"other = 2\n", false)]);
+    let params = json!({ "target": TARGET });
+    let effects = lab.ok("local.plan", params.clone())["effects"].clone();
+    let said: BTreeSet<String> = effects
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert_eq!(e["kind"], "executable_content", "{e:#}");
+            assert!(e["detail"].as_str().unwrap().contains(file), "{e:#}");
+            e["entry"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let mcp = lab
+        .service
+        .call(&Caller::mcp(Policy::FULL), "local.apply", params);
+    if !said.is_empty() {
+        assert_eq!(mcp.unwrap_err().code, "needs_local_confirmation");
+    }
+    round(lab);
+    let prefix = format!("{TARGET}:mcp:");
+    let held = waiting(lab).into_keys();
+    let held: BTreeSet<String> = held
+        .filter_map(|k| k.strip_prefix(&prefix).map(str::to_owned))
+        .collect();
+    assert_eq!(held, said);
+    said
+}
+
+fn ids(all: &[&str]) -> BTreeSet<String> {
+    all.iter().map(|id| (*id).to_owned()).collect()
+}
+
+/// A program at a fixed place may be given code out of the library, or be part of it. A
+/// variable says where that is, in any of the ways `local.toml` can.
+#[test]
+fn a_path_that_leads_into_the_library() {
+    const FILE: &str = "skills/tool/serve.py";
+    let run = |arg: &str| format!("command = \"/opt/bin/serve\"\nargs = [\"{arg}\"]");
+    let all = [
+        ("absolute", run("${var:lib}/skills/tool/serve.py")),
+        ("tilde", run("${var:tilde}/skills/tool/serve.py")),
+        ("home", run("${var:home}/skills/tool/serve.py")),
+        ("link", run("${var:link}/skills/tool/serve.py")),
+        ("flag", run("--code=${var:lib}/skills/tool/serve.py")),
+        ("unnamed", run("${home}/library/skills/tool/serve.py")),
+        (
+            "program",
+            "command = \"${var:lib}/skills/tool/serve.py\"".to_owned(),
+        ),
+        (
+            "settings",
+            "command = \"/opt/bin/serve\"\nenv = { TOOL_DIR = \"${var:link}/skills/tool\" }"
+                .to_owned(),
+        ),
+        // This one has nothing to do with the library.
+        ("outside", run("${var:other}/serve.py")),
+    ];
+    let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
+    let vars = "lib = \"HOME/library\"\ntilde = \"~/library\"\nhome = \"${home}/library\"\nlink = \"HOME/way\"\nother = \"HOME/elsewhere\"";
+    let lab = connected(&all, vars, &[(FILE, b"one = 1\n", false)]);
+    let mut wanted: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
+    wanted.pop();
+    assert_eq!(asked(&lab, FILE), ids(&wanted));
+}
+
+/// Markdown is words, but not when a connection names the file: `sh` runs that too.
+#[test]
+fn a_file_that_is_named_counts_whatever_it_is_called() {
+    let run = |command: &str, arg: &str| format!("command = \"{command}\"\nargs = [\"{arg}\"]");
+    let all = [
+        ("shell", run("sh", "skills/tool/run.md")),
+        ("inside", run("python3", "skills/tool/RUN.md")),
+        (
+            "line",
+            "command = \"sh\"\nargs = [\"-c\", \"cd skills/tool; sh ./run.md\"]".to_owned(),
+        ),
+        (
+            "path",
+            run("/opt/bin/serve", "${var:link}/skills/tool/run.md"),
+        ),
+        ("other", run("python3", "skills/tool/server.py")),
+        ("package", run("npx", "paper-crane")),
+    ];
+    let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
+    let lab = connected(
+        &all,
+        "link = \"HOME/way\"",
+        &[
+            ("skills/tool/run.md", b"echo one\n", false),
+            ("skills/tool/more.md", b"Fold.\n", false),
+        ],
+    );
+    assert_eq!(asked(&lab, "skills/tool/more.md"), ids(&[]));
+    let named = ["shell", "inside", "line", "path"];
+    assert_eq!(asked(&lab, "skills/tool/run.md"), ids(&named));
 }
