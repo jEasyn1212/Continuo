@@ -316,19 +316,3 @@ function Listed({ title, items }: { title: string; items: ReactNode[] }) {
     </section>
   );
 }
-
-/** Core writes `说法: english detail`; the first part is for people, the rest is folded away. */
-export function Said({ text }: { text: string }) {
-  const [, head, rest] =
-    /^([^:]*[\u4e00-\u9fff][^:]*): (.+)$/s.exec(text) ?? [];
-  if (!head) return <>{text}</>;
-  return (
-    <>
-      {head}
-      <details>
-        <summary>详细</summary>
-        {rest}
-      </details>
-    </>
-  );
-}

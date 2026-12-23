@@ -26,7 +26,7 @@ const REGIONS: Record<RegionStatus, State> = {
   deleted: {
     rank: 3,
     mark: "⚠",
-    text: "文件被删了",
+    text: "内容不见了",
     about: "Continuo 写过的内容在本机不见了。可以恢复，也可以不再管理。",
   },
   edited: {

@@ -473,7 +473,10 @@ const revert = (conflicts: string[], keep: string[] = []) => ({
   restore_paths: [`${HOME}/.codex/AGENTS.md`],
   already_restored: [],
   kept: keep,
-  legacy_entries_to_restore: [],
+  legacy_entries_to_restore: [
+    { id: "a", name: "定时同步", disabled_by_continuo: true },
+    { id: "b", name: "me sync", disabled_by_continuo: false },
+  ],
 });
 
 test("A takeover is confirmed as one plan, and the receipt says where the backup is", async () => {
@@ -571,6 +574,9 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   expect(preview.textContent).toContain(
     "保留现状的文件以后不归 Continuo 管，备份仍然留着",
   );
+  // Only what Continuo stopped is started again; the rest was never stopped.
+  expect(preview.textContent).toContain("会重新启用：定时同步");
+  expect(preview.textContent).toContain("me sync 要你自己运行");
   const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
   expect(go()).toBeNull();
 
@@ -613,6 +619,10 @@ test("An unfinished revert says what happened and opens the way to finish it", a
   const takeover = await region_("接管");
   expect(takeover.textContent).toContain("退回没有做完");
   expect(takeover.textContent).toContain("逐个决定以后");
+  // Everything else would only answer that this comes first, so it is said once.
+  expect(text()).toContain("先在下面的「接管」里做完，再处理这里");
+  for (const method of ["local.plan", "local.receipts"])
+    expect(calls(method)).toHaveLength(0);
   await within(takeover).findByRole("checkbox");
   // Put back by hand: checked again, nothing is left to choose.
   conflicts = [];

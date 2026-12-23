@@ -49,8 +49,11 @@ export function LandingDetail({
   const held = heldOf(status, id);
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const paused = status?.takeover?.paused_targets?.includes(id);
+  // Nothing else can be previewed or written before that is finished.
+  const stuck = !!status?.takeover?.revert_incomplete;
   const writable =
     status &&
+    !stuck &&
     landing.status.state === "ready" &&
     !unavailable &&
     !paused &&
@@ -88,7 +91,10 @@ export function LandingDetail({
             </button>
           </div>
         )}
-        {edits.map((region) => (
+        {stuck && (
+          <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
+        )}
+        {(stuck ? [] : edits).map((region) => (
           <LocalEdit
             key={`${region.region.path}\0${region.region.locator}`}
             region={region}
@@ -122,7 +128,9 @@ export function LandingDetail({
           </Fold>
         )}
       </Panel>
-      {status && <History target={id} round={round} change={change} />}
+      {status && !stuck && (
+        <History target={id} round={round} change={change} />
+      )}
     </>
   );
 }

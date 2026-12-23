@@ -23,13 +23,15 @@ import { startWebServer } from "../../web/server.mjs";
 const binary =
   process.env.CONTINUO_TEST_CLI ??
   path.resolve(import.meta.dirname, "../../../../target/debug/continuo");
-/**
- * Whether this CLI has the test double for the device owner (`--features test-owner-auth`).
- * Without it nothing here may ask for the owner: macOS would show its real dialog.
- */
+/** Whether this CLI has the test double for the device owner (`test-owner-auth`). */
 export const ownerDouble = () =>
   JSON.parse(execFileSync(binary, ["version"], { encoding: "utf8" })).data
     .owner_auth === "test-double";
+/**
+ * Whether the tests may confirm as a person here. On a Mac without the double, a confirmation
+ * that needs the owner would show the real macOS dialog, so none is ever started.
+ */
+export const mayConfirm = () => process.platform !== "darwin" || ownerDouble();
 
 const sample = (file: string) =>
   path.resolve(
@@ -89,19 +91,22 @@ const SEVEN = [
     'set = "personal"\nnative_profile = "mambo"',
   ),
 ].join("");
-// The program's own output stays apart from what it says on the terminal.
+// Runs a program on a terminal of its own and types one answer. What it says there goes to a
+// file; its own output stays apart.
 const TERMINAL = `
 import os, pty, sys
 out = os.dup(1)
 pid, fd = pty.fork()
 if pid == 0:
     os.dup2(out, 1)
-    os.execv(sys.argv[1], sys.argv[1:])
-os.write(fd, b"y\\n")
-while True:
-    try:
-        if not os.read(fd, 4096): break
-    except OSError: break
+    os.execv(sys.argv[3], sys.argv[3:])
+os.write(fd, sys.argv[1].encode() + b"\\n")
+with open(sys.argv[2], "wb") as said:
+    while True:
+        try: text = os.read(fd, 4096)
+        except OSError: break
+        if not text: break
+        said.write(text)
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 
@@ -209,7 +214,8 @@ export class Lab {
   }
   /** The CLI on a terminal of its own, where a person answers `y`. */
   confirm(...args: string[]) {
-    execFileSync("python3", ["-c", TERMINAL, binary, ...args], {
+    const said = path.join(this.dir, "said.txt");
+    execFileSync("python3", ["-c", TERMINAL, "y", said, binary, ...args], {
       env: this.env(),
       cwd: this.home,
       stdio: "ignore",
@@ -330,29 +336,27 @@ export class Lab {
     window.location.hash = new URL(server.launchUrl).hash;
   }
   /**
-   * What the App's two commands do, for a mocked `invoke`. The CLI on a terminal stands in for
-   * the native dialog, so the service decides and confirms as it really does.
+   * What the App's two commands do, for a mocked `invoke`. The terminal of the CLI stands in
+   * for the native dialog: the request, its binding and the decision are the service's own.
    */
   invoke = async (
     command: string,
     args: { method: string; params: Params; binding?: string },
-  ) => {
+  ): Promise<Answer> => {
     const { method, params, binding } = args;
     this.sent.push({ method, params });
     let answer = await this.ask(method, params);
-    const asked = answer.error;
-    if (
-      command === "api_confirm" &&
-      asked?.code === "needs_local_confirmation"
-    ) {
-      if (asked.details?.binding !== binding)
-        return {
-          ok: false,
-          error: { code: "confirmation_stale", message: "" },
-        };
-      if (asked.details?.assurance === "owner" && !ownerDouble())
-        throw new Error(`${method} needs the owner test double`);
-      answer = await this.ask(method, params, true);
+    if (answer.error?.code === "needs_local_confirmation") {
+      answer = await this.requested(method, params);
+      const asked = answer.error;
+      if (
+        command === "api_confirm" &&
+        asked?.code === "needs_local_confirmation"
+      )
+        answer =
+          asked.details!.binding === binding
+            ? await this.ask(method, params, "y")
+            : { ok: false, error: { code: "confirmation_stale", message: "" } };
     }
     if (method === this.lose) {
       this.lose = null;
@@ -360,13 +364,45 @@ export class Lab {
     }
     return answer;
   };
+  private said = () =>
+    readFileSync(path.join(this.dir, "said.txt"), "utf8").replaceAll("\r", "");
+  /** Declines once to learn what would be confirmed, as the App does before its dialog. */
+  private async requested(method: string, params: Params): Promise<Answer> {
+    if (!mayConfirm())
+      throw new Error(`${method} needs a CLI with the owner test double`);
+    const { owner } = this;
+    this.owner = "cancel";
+    const answer = await this.ask(method, params, "n");
+    this.owner = owner;
+    if (answer.error?.code !== "confirmation_declined") return answer;
+    const said = this.said();
+    const lines = said.split("\n").filter((line) => line.startsWith("  "));
+    const [, binding, code] = /binding (\S+) \(code (\S+)\)/.exec(said)!;
+    const effects = lines.flatMap((line) => {
+      const effect = /^  effect (\S+): (.*)$/.exec(line);
+      return effect ? [{ kind: effect[1], detail: effect[2] }] : [];
+    });
+    const details = {
+      ...{ method, binding, code, effects },
+      assurance: said.includes("device owner") ? "owner" : "presence",
+      summary: lines
+        .filter((line) => !/^  (effect|binding) /.test(line))
+        .map((line) => line.slice(2)),
+    };
+    return {
+      ok: false,
+      error: { code: "needs_local_confirmation", message: "", details },
+    };
+  }
   private asked = 0;
-  private ask(method: string, params: Params, person = false) {
+  /** One operation; on a terminal when there is something to type. */
+  private ask(method: string, params: Params, typed?: string) {
     const input = path.join(this.dir, `input-${this.asked++}.json`);
     writeFileSync(input, JSON.stringify(params));
     const line = [binary, "call", method, "--input", input];
-    const [file, ...args] = person
-      ? ["python3", "-c", TERMINAL, ...line]
+    const said = path.join(this.dir, "said.txt");
+    const [file, ...args] = typed
+      ? ["python3", "-c", TERMINAL, typed, said, ...line]
       : line;
     return new Promise<Answer>((resolve, reject) => {
       const child = execFile(
@@ -383,6 +419,33 @@ export class Lab {
       );
       child.stdin?.end();
     });
+  }
+
+  /** One operation a person confirms, to prepare a state. */
+  async confirmed(method: string, params: Params) {
+    if (!mayConfirm())
+      throw new Error(`${method} needs a CLI with the owner test double`);
+    const answer = await this.ask(method, params, "y");
+    if (!answer.ok)
+      throw new Error(`${method}: ${JSON.stringify(answer.error)}`);
+    return answer.data;
+  }
+
+  /**
+   * Another program changes `file` while a takeover or its revert is writing: waits for the
+   * journal of the transaction, so the change lands after the last check and before the write.
+   */
+  midway(file: string, text: string) {
+    const state = ".config/continuo/state/takeover/state.json";
+    const timer = setInterval(() => {
+      try {
+        if (!JSON.parse(this.read(state)).data.pending) return;
+      } catch {
+        return;
+      }
+      clearInterval(timer);
+      this.put(file, text);
+    }, 1);
   }
 
   /** Keeps this HOME under a name; it records absolute paths, so it only works in its place. */

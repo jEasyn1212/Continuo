@@ -18,6 +18,8 @@ export interface LegacyEntry {
   name: string;
   kind: string;
   state: "manual_only" | "active" | "writing" | "paused" | "unknown";
+  /** Whether Continuo stopped it; what a person runs by hand is never stopped or started. */
+  disabled_by_continuo: boolean;
   stop_instructions: string;
   note: string;
 }

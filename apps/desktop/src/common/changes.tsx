@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { DiffView } from "./DiffView";
 import { effectName } from "./effects";
 import { Fold } from "./Fold";
-import { FullPath, PathText } from "./PathText";
+import { PathText } from "./PathText";
 import { oneLine, visible } from "./visible";
 
 export interface Effect {
@@ -64,12 +64,11 @@ export function Files({
                 title={
                   <>
                     {tag}
-                    <PathText path={file.path} still />
+                    <PathText path={file.path} />
                   </>
                 }
                 open={changed.length <= 3}
               >
-                <FullPath path={file.path} />
                 <DiffView diff={visible(file.diff)} />
               </Fold>
             ) : (
@@ -140,7 +139,11 @@ export function Listed({ title, items }: { title: string; items: string[] }) {
   return (
     <section aria-label={title}>
       <h4>{title}</h4>
-      <Bullets items={items.map(oneLine)} />
+      <Bullets
+        items={items.map((text) => (
+          <Said text={text} />
+        ))}
+      />
     </section>
   );
 }
@@ -151,3 +154,16 @@ export const Bullets = ({ items }: { items: ReactNode[] }) => (
     ))}
   </ul>
 );
+
+/** Core writes `说法: english detail`; the first part is for people, the rest is folded away. */
+export function Said({ text }: { text: string }) {
+  const [, head, rest] =
+    /^([^:]*[\u4e00-\u9fff][^:]*): (.+)$/s.exec(oneLine(text)) ?? [];
+  if (!head) return <>{oneLine(text)}</>;
+  return (
+    <>
+      {head}
+      <Fold title="详细">{rest}</Fold>
+    </>
+  );
+}

@@ -279,6 +279,9 @@ function Revert({
       return preview;
     },
   );
+  const old = data?.legacy_entries_to_restore ?? [];
+  const stopped = old.filter((e) => e.disabled_by_continuo);
+  const byHand = old.filter((e) => !e.disabled_by_continuo);
   // Besides the chosen files: directories that something else has put files into.
   const stays = data?.kept.filter((path) => !kept.includes(path)) ?? [];
   return (
@@ -342,12 +345,12 @@ function Revert({
               <Paths paths={stays} />
             </>
           )}
-          {data.legacy_entries_to_restore.length > 0 && (
-            <p>
-              会重新启用：
-              {data.legacy_entries_to_restore
-                .map((e) => oneLine(e.name))
-                .join("、")}
+          {stopped.length > 0 && (
+            <p>会重新启用：{stopped.map((e) => oneLine(e.name)).join("、")}</p>
+          )}
+          {byHand.length > 0 && (
+            <p className="muted">
+              {`${byHand.map((e) => oneLine(e.name)).join("、")} 要你自己运行，Continuo 不会替你运行它们。`}
             </p>
           )}
           <Effects effects={data.effects} />

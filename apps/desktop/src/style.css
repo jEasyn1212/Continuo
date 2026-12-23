@@ -345,7 +345,7 @@ main > * {
   justify-content: flex-end;
   gap: 8px;
 }
-.rows li {
+.rows > li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -354,10 +354,10 @@ main > * {
   min-height: 44px;
   padding: 8px 0;
 }
-.rows li + li {
+.rows > li + li {
   border-top: 1px solid var(--line);
 }
-.rows li > span:first-child {
+.rows > li > span:first-child {
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -703,6 +703,7 @@ button.row[aria-current="true"] {
   display: grid;
   gap: 5px;
   padding-left: 18px;
+  overflow-wrap: anywhere;
   list-style: disc;
 }
 .path {

@@ -6,7 +6,6 @@ import {
   Effects,
   ErrorNotice,
   Fold,
-  FullPath,
   oneLine,
   PathText,
   visible,
@@ -78,7 +77,7 @@ function File({ file, open }: { file: Spot | FileChange; open?: boolean }) {
         {CHANGES[file.change]}
       </span>
       <span>
-        <PathText path={file.path} still />
+        <PathText path={file.path} />
         {readers.length > 0 && <small>读它的落点：{readers.join("、")}</small>}
       </span>
     </>
@@ -86,7 +85,6 @@ function File({ file, open }: { file: Spot | FileChange; open?: boolean }) {
   return (
     <li>
       <Fold title={title} open={open}>
-        <FullPath path={file.path} />
         {file.diff && !key ? (
           <DiffView diff={visible(file.diff)} />
         ) : (

@@ -43,9 +43,6 @@ test("The whole path shows on hover and on a click; a short one is only text", (
   cleanup();
   render(<PathText path="/Users/paper/a\u202e.md" />);
   expect(screen.queryByRole("button")).toBeNull();
-  cleanup();
-  render(<PathText path={LONG} still />);
-  expect(screen.queryByRole("button")).toBeNull();
 });
 
 test("An effect this version does not know is still named", () => {

@@ -128,7 +128,7 @@ export function FoundAgents({
                       landing={instance.native_profile}
                     />
                     <small>
-                      <PathText path={instance.home} still />
+                      <PathText path={instance.home} />
                     </small>
                     {instance.read_only && (
                       <span className="tag warn">
