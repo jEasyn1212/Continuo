@@ -1,5 +1,6 @@
 //! `local.scan`, `import.preview` and `import.commit` (A6 wiring around A4).
 use super::{
+    effective_ops,
     repo_ops::{downcast, text},
     state::{
         active, check_commit_identity, checked, expand_path, local_toml, pending_import,
@@ -132,11 +133,39 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         false => host.silent(i).then_some("no_answer"),
     };
     let silent: Vec<_> = instances.iter().map(says).collect();
+    let refused: Vec<Option<Value>> = (instances.iter())
+        .map(|i| match host.own_skills(i, ctx.env.guard()) {
+            Err(e) if Code::OutOfScope.is(&e) => Ok(e.details),
+            other => other.map(|()| None),
+        })
+        .collect::<Result<_>>()?;
+    // What a landing here already uses was the person's choice.
+    let ledger = effective_ops::ledger(ctx.env).unwrap_or_default();
+    let landed = |i: &Instance| {
+        let mut all = ledger.landings.values().map(|l| &l.instance);
+        all.any(|l| {
+            (&l.agent, &l.home, &l.native_profile) == (&i.agent, &i.home, &i.native_profile)
+        })
+    };
+    let doubts: Vec<Option<&str>> = (instances.iter())
+        .map(|i| if landed(i) { Ok(None) } else { host.doubt(i) })
+        .collect::<Result<_>>()?;
     let mut out = serde_json::to_value(Scan { instances })?;
     // Not the same as a version nobody can tell: looking again is all it takes.
     for (n, why) in silent.iter().enumerate() {
         if let Some(why) = why {
             out["instances"][n][*why] = json!(true);
+        }
+    }
+    // An import leaves these out, so whoever ticks them can be told before.
+    for (n, why) in refused.into_iter().enumerate() {
+        if let Some(why) = why {
+            out["instances"][n]["refused"] = why;
+        }
+    }
+    for (n, why) in doubts.into_iter().enumerate() {
+        if let Some(why) = why {
+            out["instances"][n]["aside"] = json!(why);
         }
     }
     Ok(out)
@@ -158,6 +187,11 @@ pub(super) fn detected_by(
     id: &str,
     roots: Vec<PathBuf>,
 ) -> Result<Vec<Instance>> {
+    let roots = if roots.is_empty() {
+        env.adapters().roots(id)?
+    } else {
+        roots
+    };
     let host = host(env, roots);
     let adapter = adapter::builtin(id)?;
     let scopes = adapter.detect_scope(&host)?;
@@ -182,6 +216,8 @@ pub(super) fn configured(env: &ServiceEnv, agent: &str, roots: Vec<PathBuf>) -> 
             native_profile: None,
             version: None,
             read_only: true,
+            skills_home: None,
+            skills_with: Vec::new(),
         });
         for instance in &instances {
             for scope in env.adapters().scope(instance)?.read {
@@ -229,6 +265,7 @@ impl Source {
         checked(ctx.env, &root)?;
         let adapter = adapter::builtin(text(params, "agent").unwrap_or_default())?;
         let instance = instance_at(ctx.env, adapter.as_ref(), &root)?;
+        ctx.env.adapters().own_skills(&instance, ctx.env.guard())?;
         let scope = adapter.scope(&instance)?;
         let view = view(ctx.env, &scope.read, &scope.fields)?;
         let staging = trusted_staging(ctx.env, &active.state);
@@ -303,7 +340,7 @@ impl Source {
 }
 
 /// `~/…` for paths under home, so a message never needs the absolute local path.
-fn portable(home: &Path, path: &Path) -> String {
+pub(super) fn portable(home: &Path, path: &Path) -> String {
     match path.strip_prefix(home) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
@@ -525,6 +562,7 @@ pub(super) fn approve_roots(
         &Changeset {
             changes: vec![next.change(paths, &loaded.node)?],
             reverts: None,
+            links: Vec::new(),
         },
     )?;
     Ok(())

@@ -29,7 +29,7 @@ mod native;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{between, fresh_effects, item_effects};
+pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
 pub(crate) use native::{graded, joined};
 
 use crate::{
@@ -72,7 +72,8 @@ pub trait Hooks {
     /// composition (D1). Worktree-backed sources point into the active worktree.
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>>;
     /// Landings left out of `landings(commit)` because an encrypted entry they use cannot be
-    /// opened on this machine, with why. They keep what this machine approved and stay paused;
+    /// opened on this machine, or because their skills are behind a link that is not followed,
+    /// with why. They keep what this machine approved and stay paused;
     /// they are never taken for a landing the library removed.
     fn unopened(&self, _commit: &str) -> Result<BTreeMap<String, String>> {
         Ok(BTreeMap::new())
@@ -319,7 +320,12 @@ impl Engine<'_> {
             };
             let scope = self.host.scope(&landing.instance)?;
             let view = HostView::open(&scope.write, &scope.fields)?;
-            for path in owned.keys().filter(|p| view::allowed(&scope.write, p)) {
+            // Nobody looks through a link that took the place of the directory it wrote.
+            let left = self.host.left_skills(&landing.instance)?;
+            let its_place = |p: &&PathBuf| {
+                view::allowed(&scope.write, p) && !left.as_ref().is_some_and(|l| p.starts_with(l))
+            };
+            for path in owned.keys().filter(its_place) {
                 let Some(f) = swap::whole(&owned, path).filter(its) else {
                     continue;
                 };
@@ -550,6 +556,7 @@ impl Engine<'_> {
             &crate::v2::contract::Changeset {
                 changes: vec![change],
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
         Ok(())

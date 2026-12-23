@@ -568,6 +568,7 @@ fn a_directory_whose_permissions_changed_after_the_takeover_is_the_persons_call(
     let changes = Changeset {
         changes: vec![change],
         reverts: None,
+        links: Vec::new(),
     };
     let written = lab.writer.apply(&lab.env.lock(), &changes).unwrap();
     assert_eq!(written.unwrap().writes, 1);

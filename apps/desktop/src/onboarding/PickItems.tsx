@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import {
   AgentLabel,
   agentName,
@@ -6,6 +6,7 @@ import {
   ErrorNotice,
   type Instance,
   PathText,
+  place,
   Reload,
   Said,
   useAgents,
@@ -39,27 +40,42 @@ import { isId } from "./validate";
 
 export const sourceKey = (i: Instance) =>
   `${i.agent}#${i.home}#${i.native_profile ?? ""}`;
+const ASIDE: Record<NonNullable<Instance["aside"]>, string> = {
+  backup: "名字像备份或副本",
+  dated: "名字带日期，像备份",
+  other_tool: "名字像别的工具的文件夹",
+  unclear: "看不出是不是在用",
+};
+/** What may not be in use is only read when the person says so, the rest unless they say no. */
+const reads = (i: Instance, { excluded, added }: Progress) =>
+  !i.refused &&
+  (i.aside ? added.includes(sourceKey(i)) : !excluded.includes(sourceKey(i)));
 /** The configurations to read, in the order the service answers about them. */
-export const included = (instances: Instance[], excluded: string[]) =>
-  instances.filter((i) => !excluded.includes(sourceKey(i)));
-export const sourcesOf = (
+export const included = (instances: Instance[], progress: Progress) =>
+  instances.filter((i) => reads(i, progress));
+/** Those of them the service answers about in `sources`: without what it refused. */
+export const answered = (
   instances: Instance[],
-  { excluded, personas }: Progress,
+  progress: Progress,
+  found: BatchPreview,
 ) =>
-  included(instances, excluded).map((i) => ({
+  included(instances, progress).filter(
+    (_, at) => !found.refused?.some((r) => r.source === at),
+  );
+export const sourcesOf = (instances: Instance[], progress: Progress) =>
+  included(instances, progress).map((i) => ({
     agent: i.agent,
     root: i.home,
     ...(i.native_profile && { native_profile: i.native_profile }),
-    ...(personas[sourceKey(i)] && { persona: personas[sourceKey(i)] }),
+    ...(progress.personas[sourceKey(i)] && {
+      persona: progress.personas[sourceKey(i)],
+    }),
   }));
 
 /** The folders of third-party skills the person opened, for the configurations still read. */
-export function vendorsOf(
-  instances: Instance[],
-  { excluded, vendors }: Progress,
-) {
-  const agents = new Set(included(instances, excluded).map((i) => i.agent));
-  return Object.entries(vendors)
+export function vendorsOf(instances: Instance[], progress: Progress) {
+  const agents = new Set(included(instances, progress).map((i) => i.agent));
+  return Object.entries(progress.vendors)
     .map(([id, grant]) => ({
       id,
       ...grant,
@@ -134,26 +150,29 @@ export function nameProblems(
 export const unbound = (views: SourceView[]) =>
   views.filter((view) => view.bound === false);
 export const viewName = ({ agent, native_profile, root }: SourceView) =>
-  `${agentName(agent)}（${native_profile ?? root}）`;
+  `${agentName(agent)}（${native_profile ?? place(root)}）`;
 
 /** The agents found on this machine, and which of them to take content from. */
 export function FoundAgents({
   progress,
   update,
-  views,
+  found,
   onReload,
   more,
 }: {
   progress: Progress;
   update: Update;
   /** What the service takes each included configuration for; without it, no such choice. */
-  views?: SourceView[];
+  found?: BatchPreview;
   onReload?: () => void;
   /** A later batch: say which are new, and leave the others as the layout has them. */
   more?: boolean;
 }) {
   const { instances, loading, scanError, reload } = useAgents();
-  const read = included(instances, progress.excluded);
+  const read = found ? answered(instances, progress, found) : [];
+  const refusedNow = new Map(
+    found?.refused?.map((r) => [included(instances, progress)[r.source], r]),
+  );
   return (
     <section className="ob-block" aria-label="这台电脑上的 agent">
       <div className="ob-head">
@@ -172,19 +191,22 @@ export function FoundAgents({
         <ul className="ob-group">
           {instances.map((instance) => {
             const key = sourceKey(instance);
-            const on = !progress.excluded.includes(key);
-            const view = views?.[read.indexOf(instance)];
+            const on = reads(instance, progress);
+            const list = instance.aside ? "added" : "excluded";
+            const view = found?.sources[read.indexOf(instance)];
+            const refused = instance.refused ?? refusedNow.get(instance);
             return (
               <li key={key}>
                 <label className="ob-check">
                   <input
                     type="checkbox"
                     checked={on}
+                    disabled={!!instance.refused}
                     onChange={() =>
                       update({
-                        excluded: on
-                          ? [...progress.excluded, key]
-                          : progress.excluded.filter((k) => k !== key),
+                        [list]: progress[list].includes(key)
+                          ? progress[list].filter((k) => k !== key)
+                          : [...progress[list], key],
                       })
                     }
                   />
@@ -201,6 +223,11 @@ export function FoundAgents({
                         {view.bound ? "已经在布局里" : "新的，会接上"}
                       </span>
                     )}
+                    {instance.aside && (
+                      <span className="tag">
+                        {ASIDE[instance.aside]}，默认不勾
+                      </span>
+                    )}
                     {instance.asking ? (
                       <span className="tag">正在问版本</span>
                     ) : instance.read_only ? (
@@ -212,11 +239,25 @@ export function FoundAgents({
                             : "认不出版本，只能导入，不能写入"}
                       </span>
                     ) : null}
+                    {refused && (
+                      <span className="tag warn">这份导入不了，其他的照常</span>
+                    )}
                   </span>
                 </label>
+                {refused ? (
+                  <small className="ob-more muted">
+                    <PathText path={refused.path} />：{refused.reason}
+                  </small>
+                ) : (
+                  <SharedSkills
+                    instance={instance}
+                    ticked={instances.filter((i) => reads(i, progress))}
+                    more={more}
+                  />
+                )}
                 {view && !(more && view.bound) && (
                   <Persona
-                    name={instance.native_profile ?? instance.home}
+                    name={instance.native_profile ?? place(instance.home)}
                     view={view}
                     onChange={(persona) =>
                       update((old) => ({
@@ -235,6 +276,39 @@ export function FoundAgents({
         </p>
       )}
     </section>
+  );
+}
+
+/** Two configurations with one skills directory: whoever gives one of them a skill gives it to
+ * both, which the confirmation then asks about. Said here, before anything is ticked. */
+function SharedSkills({
+  instance,
+  ticked,
+  more,
+}: {
+  instance: Instance;
+  ticked: Instance[];
+  more?: boolean;
+}) {
+  if (!instance.skills_with?.length) return null;
+  const home = instance.skills_home;
+  const alone =
+    !more &&
+    home &&
+    ticked.includes(instance) &&
+    !ticked.some((i) => i.agent === instance.agent && i.home === home);
+  return (
+    <small className="ob-more muted">
+      和{" "}
+      {instance.skills_with.map((path, at) => (
+        <Fragment key={path}>
+          {at > 0 && "、"}
+          <PathText path={path} />
+        </Fragment>
+      ))}{" "}
+      共用技能目录：给其中一份的技能，另一份也会读到。
+      {alone && "只勾这一份时先不写进 agent，要把那一份也勾上。"}
+    </small>
   );
 }
 
@@ -289,11 +363,11 @@ export function PickItems({
   const { sync } = useShell();
   const sources = useMemo(
     () => sourcesOf(instances, progress),
-    [instances, progress.excluded, progress.personas],
+    [instances, progress.excluded, progress.added, progress.personas],
   );
   const vendors = useMemo(
     () => vendorsOf(instances, progress),
-    [instances, progress.excluded, progress.vendors],
+    [instances, progress.excluded, progress.added, progress.vendors],
   );
   const found = useFresh(
     sources.length && sync
@@ -338,7 +412,7 @@ export function PickItems({
       <FoundAgents
         progress={progress}
         update={update}
-        views={found.loading ? undefined : found.data?.sources}
+        found={found.loading ? undefined : found.data}
         onReload={found.reload}
         more={more}
       />

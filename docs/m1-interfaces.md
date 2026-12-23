@@ -494,13 +494,31 @@ sequenceDiagram
 | 操作 | 种类 | 做法 |
 |---|---|---|
 | `repo.init` | 修改 | `prepare`：`check_path(repo)`，`remote` 不是本地 bare 仓 → `blocked`，有远端时效果报 `RemoteChange`。`commit`：`Staging::init` → 新 UUIDv4 → `Library::init_changeset` → `Staging::commit` → `checkout(repo)` → 有 `remote` 就 `set_remote` → 写 `repo_state()`（仓路径和可信 `repo_id`）。**不写 `local.toml`**：首个布局由 `import.commit` 建好并通过校验后再写（格式 v1 第 4 节）。返回 `api::Init` |
-| `local.scan` | 读 | 对 `adapter::builtin_ids()` 逐个 `detect_scope(host)` → `ScopedView::new(&scopes)` → `detect(host, view)`。返回 `api::Scan` |
+| `local.scan` | 读 | 对 `adapter::builtin_ids()` 逐个 `detect_scope(host)` → `ScopedView::new(&scopes)` → `detect(host, view)`。返回 `api::Scan`。不带 `roots` 时，除清单的默认根，还看 HOME 第一层里名字以 `detect.siblings.prefix` 开头的真实目录（不跟软链），里面有 `marks` 之一才列；只看名字和在不在，不打开。没有把握在用的，实例带 `aside`，页面默认不勾，见下面「`local.scan` 默认勾哪些」。共用技能目录和读不了的根见 §12.34 |
 | `import.preview` | 读 | 从 `repo_state()`/`local.toml` 找活跃工作树，`Library::open` 后核对 `repo_id`；`builtin(agent)`；按 `root` 找 `Instance`；`ScopedView::new(&scope(instance).read)`；`import::preview`（`parent = Staging::head()`） |
 | `import.commit` | 修改 | `prepare`：同上核对身份，`import::commit(request, preview)` 得变更集，绑定 `scope = 仓内路径`、`before = parent`、`target_version = preview`、`operations = RepoChangeset::digest()?`。`commit`：`Staging::commit` → `checkout`；首个布局成功后写 `local.toml`。返回 `api::ImportCommit` |
 | `local.plan` | 读 | `Library::open`（核对 `repo_id`）→ `layout::single::resolve` → `builtin(agent).render` → `scope(instance)` → `transforms::changeset(plan, &scope.write, ScopedView::new(&scope.write))` → `derive_effects(changes, Writer::ownership())` 并入 `plan.effects` → 按第 3 节约定算 `binding`（`method = "local.apply"`）。返回 `api::PlanPreview`（含脱敏的文本 diff） |
 | `local.apply` | 修改 | `prepare` 与 `local.plan` 同算法，参数 `plan` 给了却不等于 `binding` → `plan_changed`；`commit`：`Writer::apply(&tx.lock, changes)`。返回 `api::Apply`（`receipt: Option`） |
 | `local.rollback` | 修改 | `prepare`：取参数 `receipt`，或该落点最近一份 `writes > 0` 的回执 → `Writer::rollback_plan(id)` → `derive_effects`，按真实效果授权。`commit`：`Writer::apply(&tx.lock, plan)`。返回 `api::Rollback` |
 | `sync.run` | 修改 | `prepare`：`Staging::remote()` 为 `None` → 直接返回 `remote: None, pushed: false`。`commit`：`Staging::push(&tx.lock)`。返回 `api::SyncRun` |
+
+**`local.scan` 默认勾哪些**（`adapter::host::usage`）　只勾有把握在用的，其余照样列出，带 `aside` 写明原因，人可以自己勾。只看目录、profile 和文件的名字，以及在不在，不读内容。按下面的顺序，先中先算：
+
+| 顺序 | 条件 | `aside` | 页面 |
+|---|---|---|---|
+| 1 | 本机的落点已经在用这个配置 | 没有 | 勾 |
+| 2 | 标准位置：`~/.claude`、`~/.codex`、`~/.hermes` | 没有 | 勾 |
+| 3 | 名字里有 `bak`、`old`、`copy`、`orig`、`save`、`saved`、`archive`、`archived`、`tmp`、`temp`、`prev`、`previous`、`trash`、`conflicted`（整个词，后面可以跟数字），或含 `backup`、「备份」「副本」「拷贝」，或以空格加数字、`(1)`、`~` 结尾 | `backup` | 不勾，「名字像备份或副本」 |
+| 4 | 名字里有日期：`20261223`、`2026-12-23` 这类 | `dated` | 不勾，「名字带日期，像备份」 |
+| 5 | `.claude-` 后面有一个词在清单的 `others` 里：`mem`、`flow`、`server`、`router`、`proxy`、`squad`、`swarm`、`monitor`、`trace`、`mcp`、`worktrees`、`templates`、`plugins`、`cache`、`logs` | `other_tool` | 不勾，「名字像别的工具的文件夹」 |
+| 6 | 里面有 `.claude.json`（Claude Code 用这个目录启动时自己写的），或者有 `CLAUDE.md` 并且和 `~/.claude` 共用技能目录（§12.34） | 没有 | 勾 |
+| 7 | 其余，例如只有 `settings.json`、只有 `CLAUDE.md`、只有 `skills` | `unclear` | 不勾，「看不出是不是在用」 |
+
+- Codex 和 Hermes 只有标准位置一个根，`~/.codex-…`、`~/.hermes-…` 不列。它们的具名 profile 按第 1、3、4 条看名字，例如 `work-old.config.toml`、`profiles/work-bak`。Hermes 的 profile 目录里 `SOUL.md`、`config.yaml` 都没有，是 `unclear`。
+- 不列出的和以前一样：名字不以 `.claude-` 开头的（`.claude copy`、`.claude.bak`），软链，里面没有 `CLAUDE.md`、`settings.json`、`skills`、`.claude.json` 任何一个的，不是合法 ID 的 profile（`work copy.config.toml`）。
+- `-2` 这样的结尾不算副本，可能是第二个账号。
+
+**用例**：`v2_import_layout` 的 `only_what_is_surely_in_use_is_ticked_from_the_start`（每种名字一行）、`a_profile_that_is_a_copy_is_not_ticked_from_the_start`、`what_the_layout_here_already_has_is_not_doubted`，页面在 `wizards.test.tsx`，真实服务在 `web.test.tsx`。
 
 - **第一批的临时规则**：计划要求第一批遇到脚本、外部引用、未知效果直接阻断，所以补算后的非空 `Effects` 一律转成 `blocked`：导入由 A4 在 `import::commit` 里转，应用由 A6 在 `local.apply` 的 `prepare` 里转；回滚按真实效果授权（见 0.12）。C4 接入分级后撤掉这条。确认关口本身在 A0 已测。
 - **CLI**：`continuo-v2 init / scan / import [--preview] / plan / apply / rollback / sync`，全部经 `Service::call`；标准输入是终端用 `Caller::cli_interactive`（终端提示确认），否则 `Caller::cli_batch`；输出 `envelope` JSON；任何错误非零退出；协议和日志不出现密钥原文。
@@ -688,6 +706,9 @@ sequenceDiagram
 - **对象文件里装着另一个合法对象**：有人把 A 的对象文件换成 B 的内容，`git cat-file` 会把 B 当作 A 交出来，Git 读的时候不重算哈希，Continuo 也发现不了。直接跑 `git cat-file` 也一样。要防就得读到内容后自己算一次对象哈希，M1 不做。
 - **原地改写 `packed-refs`**：一次调用进行中，有人不换文件、直接改写它，大小不变、又在同一秒内，这次调用可能读到旧的 `main`，下一次调用就读到新的。Git 自己总是写新文件再改名，不会碰到。
 - **不拿锁的读操作**（`sync.status`、`layout.list`、`layout.vars` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
+- **共用技能目录只看权限位**（§12.34）：真实目录用访问控制列表（ACL）放开给别人写，或上层的 `~/.claude` 是 0777，仍然会认。
+- **停用真实目录那个落点，共用它的另一个也停**（§12.34）：停用的落点不写，那个目录就没有落点在写。启用后恢复。
+- **退回和回滚不还原修改时间**：内容、权限和链接文字都还原，重写过的文件和目录的修改时间、文件号是新的。
 
 ## 10. B1 格式与组合
 
@@ -757,6 +778,9 @@ exclude            = ["auth.json", "sessions", "memories", ".env"]  # 自动加�
 home                = "~/.codex"      # 必填，必须以 ~/ 开头
 profiles_dir        = "profiles"      # 可选（Hermes）：扫描 <root>/profiles/<id>/ 作为具名 profile
 profile_file_suffix = ".config.toml"  # 可选（Codex）：扫描 <root>/<id>.config.toml 作为具名 profile
+# 可选（Claude Code）：默认扫描时，HOME 第一层里还有哪些目录是配置根。marks 有一个才列；
+# used 是 agent 用这个根启动时自己写的文件，有一个才算在用；others 是别的工具常用的名字（单个小写词）
+siblings = { prefix = ".claude-", marks = ["CLAUDE.md", ".claude.json"], used = [".claude.json"], others = ["mem"] }
 
 [profiles]                      # 可选（Hermes 等目录式 profile）
 dir = "profiles/{native_profile}"     # 必填含 {native_profile}；缺 profile 时 {profile_root} = {home}
@@ -2065,6 +2089,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | 现在看不到（见下表） | 留着，记录也留着，等看得到了再判断 |
 | agent 不在、版本不认识或没答上来 | 留着，记录也留着 |
 | 现在有别的落点在用 | 不算留下的，由那个落点管 |
+| 整批退回时没动、记录还留着的（§12.34） | 落点还在布局里也列出来，`target` 就是它。`removable` 是 `false`，`manual_steps` 说怎么办：自己删掉，下一次同步去掉记录；或者重新应用、重新接管，同样的内容直接认领。落点移出布局以后，照上面几行处理 |
 
 「不在了」要能列出它所在的目录、确认里面没有它。Continuo 自己建的目录（技能目录和它的子目录）连同内容一起没了也算；装着它们的 `skills`、agent 自己的目录不在，就不算。
 
@@ -2080,6 +2105,18 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 `local.reclaim` 的 `unmanage` 在这里只去掉记录。`path` 可以是 `regions` 里的一处，也可以是那个链接、不在的目录或空文件，后者把它挡住的几处一起去掉；确认摘要逐条列出。agent 不在时也能用。落点以后换回来，不再写这些地方，和别的 `unmanage` 一样，回滚那张回执或重新接管才恢复。返回里 `commit` 是 `null`，`local.reclaim_preview` 的 `native`、`source` 是空的。
 
 一处判断不了只影响这一处：同步照常进行，别的 agent 照样收到新内容，布局也照样能换。
+
+**留下的链接还指着知识库的检出**　检出一前进，那里读到的内容就跟着变，而那里已经没有落点在管。所以：
+
+- 链接还是 Continuo 当时写的那样、同步的那一轮又没有落点在写它（离开以后留下的、退回后没恢复的、选过「不再管理」的），检出前进之前先把它改指 `out/held` 里的一份副本。副本就是它现在读到的内容，以后不变，`steps` 里写一行。副本在链接还指着它的时候不清理。
+- 改不了的才留住检出：链接被人改过、要经过人自己建的链接才到得了（Continuo 不顺着链接写）、那里的 agent 现在判断不了。这时没有条目在等决定，`local.status.held_back.links` 和各个 `blocked` 的 `details.links` 逐个列出 `path`、`reason`、`next`（中文，可以直接显示），报错正文也写明。照 `next` 做完再同步一次就恢复。`links` 只在有的时候才出现。
+
+```json
+{"held_back": {"items": [], "next": "…",
+  "links": [{"path": "/…/.claude-personal/skills/crane",
+             "reason": "~/.claude-personal/skills 现在是一个链接，Continuo 不顺着它改里面的东西",
+             "next": "把 ~/.claude-personal/skills 移走、原来的目录放回来，或者删掉 ~/.claude-personal/skills/crane"}]}}
+```
 
 - 参数没有变：`local.plan`、`local.apply` 的 `target` 写已离开的落点编号，就是移除它留下的内容，不写入任何东西。预览里 `files` 是要移除的，`manual_steps`、`kept_packages` 说明还留着什么。没有东西能移除时写入 0 处。`local.rollback` 放回来以后，它仍然算离开以后留下的。
 - 落点还在布局里、只是换了目录时，旧目录留下的内容随它自己的下一次 `local.apply` 移除，同样要确认。
@@ -2226,6 +2263,8 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 ```
 
 `from` 是 `chosen`、`layout`、`profile` 或 `none`。`shared: true` 表示这家的每个 profile 都读这个根（Codex 默认根），不能归给一个人格，界面不要给它选人格。`bound` 说布局里有没有接上这个根；没有人格的 profile，共用根接上了就算接上。
+
+读不了的根不在 `sources` 里，单独列在 `refused`；共用技能目录的根多带 `shares_skills`、`skills_of`。两样都见 §12.34。
 
 **归组建议**　每条可选内容带 `suggestion`，只是建议，`choices` 说了算：
 
@@ -2576,6 +2615,8 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 - 改动预览（`library.preview` 等）里，这些落点的 `reasons` 是 `given_back`，`class` 是 `pause`，没有 `files`。
 - `local.status`：`takeover.given_back` 列出全部，`targets[]` 对应的行带 `given_back: {batch_id, at}`。
 
+- 布局去掉这样的落点，它就从生效清单里拿掉，不问；还有没退干净的，照 §12.21 列在 `left`。
+
 **怎么恢复**　只有两种，都要本机确认并且成功：
 
 - `local.apply` 这个落点。效果里多一条 `layout_change`，所以 MCP 和后台只会得到 `needs_local_confirmation`；内容已经一样、一个文件都不用写时也算成功。原文还在时照现有规则：技能目录被占就 `blocked`，文字会提示出现两遍。
@@ -2732,6 +2773,96 @@ Codex 的几个 profile（`codex`、`codex/work`、`codex/personal`）共用一�
 YAML 写之前和写之后都重新解析：同一张表里有两个同样的名字（不管怎么写，也不管是不是要改的那一条），就不写，返回 `blocked`、`reason: duplicate_key`，说明打开哪个文件、只留下哪一条；写完以后目标那一条不是新内容（例如表名本身写成 `? mcp_servers`），也不写，`reason: unusual_format`，说明把哪一段改成普通写法。放行、收回、撤除、应用和接管都走这个检查，一个文件不行不影响别的文件。收回以后还要在要写的内容里找一遍密钥，找得到就不写（`value_remains`）；写入器写完再读回来核对字节。
 
 **用例**：`v2_b5_structured` 的 `writing_a_connection_leaves_every_other_byte_alone`、`a_yaml_name_is_found_however_it_is_spelled`、`a_yaml_table_with_one_name_twice_is_not_written`，`v2_sync_wiring` 的 `a_release_and_its_rollback_change_nothing_but_the_connection`。
+
+### 12.34 两个配置根共用一个技能目录（`m1-shared-skills`）
+
+`~/.claude-personal/skills -> ~/.claude/skills` 这样的链接，现在当成同一个目录处理（core-model 6.4）。写到链接后面的内容，一律走真实目录那条路径，「不顺着链接写」的检查没有放松。没有新操作、新参数。
+
+**只认这一种**，差一条都不认：
+
+- 链接就是技能目录本身，属于当前用户，直接指向同一家 agent 另一个配置根的技能目录。
+- 那个目录是真目录，属于当前用户，别的用户不能写，上层也没有别的链接。
+- 两个根都在家目录第一层，是清单认得的配置根（默认根和 `detect.siblings`，也就是 `local.scan` 会列的那些）。放在别处的根不认。
+
+链接的链接、指到根以外、指到技能目录下级，都拒绝。写法绕经别的链接的（`../hop/../.claude/skills`，而 `hop` 是链接）、经过不存在的目录的，也不认，两种的 `reason` 分开说：认不认和写入前的核对用同一个判断（`DirLink::of`），写入会拒绝的一开始就不认。技能目录里面的单个链接、指令和 MCP 配置文件的链接，规则没变。Codex 的 `~/.agents/skills` 和 profile 也没变。
+
+**`local.scan`** 的实例多三个字段，没有就不出现：
+
+```json
+{"agent": "claude-code", "home": "/Users/me/.claude-personal",
+ "skills_home": "/Users/me/.claude", "skills_with": ["/Users/me/.claude"],
+ "refused": {"path": "~/.claude-odd/skills", "reason": "它指向的目录不存在"}}
+```
+
+- `skills_with`：还有哪些根读同一个技能目录，两边都有这一项。
+- `skills_home`：技能目录真正在哪个根里，只有带链接的那个有。
+- `refused`：这个根现在导入不了，和上面两项不会同时出现。
+
+**一个来源不认，只挡它自己**　`import.batch_preview` 遇到 `out_of_scope` 不再整批失败（不只是链接，超出允许范围的都这样）：
+
+```json
+{"sources": [{"agent": "claude-code", "root": "~/.claude", "shares_skills": ["~/.claude-personal"], "...": "..."},
+             {"agent": "claude-code", "root": "~/.claude-personal", "shares_skills": ["~/.claude"], "skills_of": "~/.claude", "...": "..."}],
+ "refused": [{"source": 2, "agent": "claude-code", "root": "~/.claude-odd", "native_profile": null,
+              "path": "~/.claude-odd/skills", "reason": "它指向的目录不存在"}]}
+```
+
+- `source` 是它在请求里排第几个，从 0 数。`sources` 只有读了的，顺序不变，所以要先去掉 `refused` 再按位置对应。
+- `refused` 进预览摘要；确认框里每个写一行。全部都不认时，整个操作报第一个的 `out_of_scope`。
+- 指到旧 `~/.continuo` 的 `legacy_path_refused` 不算在内，照旧整批拒绝。
+- 只勾带链接的那个根、布局里又没有真实目录那个根时，可以导入，确认框里说明要把那个也加进来才会写。
+
+**归属和读者**　真实目录里的每个技能只登记一次，路径是真实路径，读它的落点都在 `readers` 里。一个落点离开布局、退回接管或回滚，另一个还在读的就留着，只从读者里去掉自己。只给一个人格的技能会被另一个根读到，走现有的「可见范围会扩大」确认。
+
+**预览和确认**　变更集多一个 `links`，只在真的往链接后面写时才有。每条记着链接的路径和文字、真实目录的路径、设备号和文件号。它是预览摘要和确认绑定的一部分，回执和写入日志里也有。`local.plan` 的 `manual_steps` 和各个确认框会说「…是指向…的链接：技能写在…里，两边都会读到，链接本身不动」。
+
+**核对**　写入器拿到锁以后、写第一个文件之前，再看一遍每条链接和目录：
+
+| 情况 | 结果 |
+|---|---|
+| 确认后、写入前，链接改了、换成了目录，或真实目录换成了另一个 | `plan_changed`，什么都不写。接管和整批退回有自己的核对，先报 `blocked` 或 `confirmation_stale`，也什么都不写 |
+| 写到一半中断，恢复时链接已经指向别处，或真实目录换了 | 恢复停住（`blocked`），列出路径，不碰里面的文件。改回来再恢复就能完成 |
+| 要回滚的那次写入经过一条链接，现在它不指向那里了 | `blocked`，`reason` 说先改回原来的样子 |
+| 整批退回时链接已经不在，或指到别处 | 照常退回：文件都在真实目录里，用不到链接 |
+| 要回滚的那次写入经过一个目录，现在它是一个链接 | `out_of_scope`，正文和 `details` 的 `path`、`reason` 写明是哪个目录：「把原来的目录放回来，再恢复一次」 |
+| 整批退回时，一个落点自己的技能目录已经换成链接，不管那个目录原来是谁建的、链接指到哪里 | 看不到的都列进 `external_conflicts`：链接、它后面的每个技能（副本装的是每个文件）、接管以后才装的技能。放进 `keep` 就能退：它们不读不写，归属记录留着，其余照常还原；不会算成「已经是接管前的样子」。留着的记录在 `local.status.left` 里列出，不挡别的落点（§12.21） |
+| 整批退回时，一个技能目录已经换成别的内容 | 只列这个目录，放进 `keep` 就整个留着，接管前的文件不会补进去。里面和接管前逐项一样的，算已经还原 |
+
+**之后链接变了**　落点认的是批准时的那个技能目录。变了就停下这个落点，不跟过去，也不动原来那边：
+
+- `local.plan`、`local.apply` 报错，`local.status` 把它放进 `unavailable`，`error.details` 带 `path` 和 `reason`（中文，可以直接显示）。链接不认了是 `out_of_scope`；认，但不是批准时那个目录，是 `blocked`。
+- `sync.run` 和知识库提交后的那一轮跳过整个落点，别的落点照常。它不再算那个目录的写者和读者，所以别的落点更新时不用等它。这期间来的改动在 `sync.held` 里是 `pause`，`effects` 写着原因，不能接受，也不会列成「移除」。
+- 恢复原样，下一轮就继续。这期间共用的技能要是改过，会再问一次「可见范围会扩大」。共用的技能以真实目录那个落点批准的版本为准，因为目录里就是那一份（`Ledger::share_skills`）。
+- 要换成现在这样，把它移出布局，再加回来，再应用一次。共用变独立、独立变共用，都这样走：
+
+  | 变化 | 移出时 | 加回并应用以后 |
+  |---|---|---|
+  | 原来共用，链接变成真目录或没有了 | `CLAUDE.md` 等照常清掉。只属于它的技能从真实目录里删掉，和另一个落点共用的留着，只去掉它这个读者。这一步用不到链接，所以链接变了也不挡 | 技能装进它自己的目录 |
+  | 原来共用，链接指到别处 | 同上，链接指到的地方不看也不动 | 还是不认，`local.apply` 报 `out_of_scope` 和原因；删掉链接或改对以后就能应用 |
+  | 原来独立，自己的目录换成了指向另一个根的链接 | `CLAUDE.md` 等照常清掉。原来装的技能现在看不到，不碰，记录留着，在 `local.status.left` 里是 `blocked`，可以选「不再管理这一处」（§12.21） | 成为真实目录的读者。留着的记录不挡任何一步；原来的目录换回来以后，又看得到、能清理，再加回来时同样的内容直接认领 |
+
+- 从没应用过的落点，和整批退回以后还没恢复的落点，本来就要人点一次才写，技能目录换了也不停，直接应用或接管就行。它在原来那个目录里还有记录的，看得到的随这次应用一起移除，看不到的留着，进 `local.status.left`。
+- 真实目录自己被换成了链接，也一样停；这时共用它的几个落点都停。被挪走的目录里可能还有指向知识库检出的链接，而且没人会去改它。检出要是会让它读到没批准的内容，就先不前进，别的落点改读 `out/held` 里的副本。
+
+**布局里只有带链接的那个根**　不写，`blocked`，`details` 带 `target`、`path`、`shares` 和 `reason`：「它和 ~/.claude 共用技能目录，把那个也加进布局；停用了的话先启用」。已经两个都在布局里时，先把真实目录那个移出会被拒绝，`details.reason` 在这句后面加上「要把那个移出布局，先移出这个」。
+
+**改接口的地方**
+
+- `Instance` 多 `skills_home`、`skills_with`，由宿主在 `detect` 之后填。适配器用 `Instance::skills_root()` 得到技能要写在哪个根，清单里技能的路径模板也按它展开。
+- `Changeset` 多 `links: Vec<DirLink>`，空的不写出来，以前的回执和日志照样能读。自己拼 `Changeset` 的地方，用 `AdapterHost::links(实例, &changes)` 填。
+- `AdapterHost::own_skills(&instance, guard)` 判断一个实例的技能目录认不认。
+- `AdapterHost::left_skills(&批准时的实例)`：它批准时用的技能目录现在不是那一个了，就返回那个目录，否则是 `None`。不往里读。
+- `AdapterHost::links` 用在要写入的落点上，链接变了报 `plan_changed`。离开的落点用 `links_left`：链接还在就一样绑定和核对，已经指到别处就不带，因为要清理的都在真实目录里。同步里接受移除和整批退回用的是它。
+- 服务层只有两处判断：`targets::skills_place`（能不能写，不能就带 `path` 和 `reason` 报错）和 `targets::unplaced`（从错误里取出给人看的那一句）。别的「技能目录现在写不了」也从这两处走，报错带上这两个字段，就会只停那一个落点，进 `local.status.unavailable` 和 `sync.held` 的 `pause`。
+- `Landing::moved_to` 把 `skills_home` 算进去：技能目录换了就是换了地方，原来那个地方照 §12.21 留在生效清单的 `left` 里。同一个根先后用过两个技能目录，记成两处，各管各的路径。
+- `takeover::verify::read_among` 读到链接后面的路径时报 `out_of_scope`，不再当成「不在」。`local.status` 查旧工具写回时跳过读不到的那一个文件，已有的报警留着。
+
+**要知道的**
+
+- 备份目录（例如 `~/.claude-old`）里如果也有这样的链接，它也算读者，第一次会多问一次「可见范围会扩大」。
+- 先只导入带链接的那个根，技能会归到它那个人格；以后再加 `~/.claude`，不会自动变成共用。
+
+**用例**：`v2_sync_wiring` 的 `takeover_skills::shared`（仿 Mini 目录走完扫描、导入、接管、修改、换布局、整批退回，逐字节比对；一个来源不认；确认期间换了目录；只有带链接的根；之后改了链接；共用变独立的三种和独立变共用，都走到加回后应用成功，再整批退回；带 `keep` 的整批退回。`shared::behind`：Continuo 建的目录换成链接后整批退回，软链装和副本装，指到共用目录和指到根以外，放回来以后改技能、删掉、重新应用；「不再管理」以后放回来，再重新接管；后来才装的技能；人自己建的链接挡在中间；`keep` 的技能目录不多出旧文件；回滚的报错。每一步都把不带参数的读操作调一遍，没有一个因为这个落点整个报错）、`v2_writer` 的 `writer_links`（写入前核对和中断恢复）、`adapter::host::shared` 的单测（认和不认的每一种）；页面在 `wizards.test.tsx` 和 `machine.app.test.tsx`。
 
 ### 12.35 确认期间本机的密钥映射或程序变了
 

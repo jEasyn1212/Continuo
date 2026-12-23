@@ -33,7 +33,7 @@ use crate::{
     },
     Result,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Component, Path},
@@ -97,6 +97,23 @@ struct RawDetect {
     profiles_dir: Option<String>,
     #[serde(default)]
     profile_file_suffix: Option<String>,
+    #[serde(default)]
+    siblings: Option<Siblings>,
+}
+
+/// More configuration roots than the default one: directories right below HOME whose name starts
+/// with `prefix` and which hold one of `marks`. One is taken to be in use when it also holds one
+/// of `used`, which the agent writes when it runs with that root, and no word of its name is one
+/// of `others`, the names other programs give their own directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Siblings {
+    pub prefix: String,
+    pub marks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,6 +301,7 @@ pub(super) struct Spec {
     pub default_home: String,
     pub profiles_dir: Option<String>,
     pub profile_file_suffix: Option<String>,
+    pub siblings: Option<Siblings>,
     pub profile_dir_template: Option<String>,
     pub base: VariantBody,
     pub variants: Vec<Variant>,
@@ -795,6 +813,39 @@ pub(super) fn parse(text: &str) -> Result<Spec> {
             ));
         }
     }
+    if let Some(siblings) = &raw.detect.siblings {
+        let Siblings {
+            prefix,
+            marks,
+            used,
+            others,
+        } = siblings;
+        relative("detect.siblings.prefix", prefix)?;
+        for mark in marks.iter().chain(used) {
+            relative("detect.siblings.marks", mark)?;
+        }
+        let word = |w: &String| {
+            w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        };
+        if others.iter().any(|w| w.is_empty() || !word(w)) {
+            return Err(invalid(
+                "manifest detect.siblings.others must be single lowercase words",
+            ));
+        }
+        if prefix.len() < 2
+            || marks.is_empty()
+            || [prefix]
+                .into_iter()
+                .chain(marks)
+                .chain(used)
+                .any(|n| n.contains('/'))
+        {
+            return Err(invalid(
+                "manifest detect.siblings needs a name prefix and the names to look for",
+            ));
+        }
+    }
     let profile_dir_template = match raw.profiles {
         Some(p) => {
             if !p.dir.contains("{native_profile}") {
@@ -851,6 +902,7 @@ pub(super) fn parse(text: &str) -> Result<Spec> {
         default_home,
         profiles_dir: raw.detect.profiles_dir,
         profile_file_suffix: raw.detect.profile_file_suffix,
+        siblings: raw.detect.siblings,
         profile_dir_template,
         base: VariantBody {
             instructions,

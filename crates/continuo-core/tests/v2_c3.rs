@@ -275,6 +275,8 @@ impl Rig {
             native_profile: None,
             version: None,
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         loaded.ledger.landings.insert(
             target.id.clone(),
@@ -451,6 +453,8 @@ fn credential_free_plans_and_plugin_import_after_a_native_write() {
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let view = a.host.adapters.open_read_view(&instance).unwrap();
     let visible = view.read(&a.file()).unwrap().unwrap();

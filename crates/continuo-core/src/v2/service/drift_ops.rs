@@ -10,7 +10,7 @@
 //! one that is still approved although the layout dropped it, at its approved entries.
 use super::{
     effective_ops,
-    leaving::{self, Release},
+    leaving::{self, Holding, Release},
     native_ops,
     repo_ops::{downcast, text},
     state::{expand_path, trusted_staging, Active},
@@ -46,9 +46,10 @@ struct Inputs {
     pairs: Pairs,
     /// Landings of the layout that cannot be judged now, with why.
     unavailable: Vec<(String, Error)>,
-    /// While C4 holds the active worktree back, the entries it waits on: the fragments are
-    /// judged against what this machine has live, the effective ledger's landings (review B N2).
-    held_back: Option<Vec<String>>,
+    /// While C4 holds the active worktree back, the entries and the links it waits on: the
+    /// fragments are judged against what this machine has live, the effective ledger's landings
+    /// (review B N2).
+    held_back: Option<(Vec<String>, Vec<Holding>)>,
 }
 
 impl Inputs {
@@ -57,7 +58,10 @@ impl Inputs {
         let writer = Writer::new(ctx.env.paths());
         if let Some(live) = Live::load(ctx.env)? {
             return Ok(Self {
-                held_back: Some(live.back.ledger.waiting(None)),
+                held_back: Some((
+                    live.back.ledger.waiting(None),
+                    leaving::holding(ctx.env, &live.back)?,
+                )),
                 active: live.active,
                 host,
                 writer,
@@ -197,11 +201,14 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
         });
     }
-    if let Some(items) = &inputs.held_back {
+    if let Some((items, links)) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,
             "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
         });
+        if !links.is_empty() {
+            out["held_back"]["links"] = json!(links);
+        }
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records
     // write-back; this only looks.
