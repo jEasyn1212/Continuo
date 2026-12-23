@@ -150,12 +150,7 @@ pub(super) fn fates(
                     physical_path(&t.home) == physical_path(&landing.instance.home)
                 })
             });
-            if taken
-                || host
-                    .render(&landing.instance, &landing.target)?
-                    .plan
-                    .blocked()
-            {
+            if taken || !targets::judged(env, landing) {
                 stuck.insert(id.clone());
             }
         } else if next.is_some_and(|r| !same_root(&r.instance, &landing.instance)) {

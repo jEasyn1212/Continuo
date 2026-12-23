@@ -1106,6 +1106,63 @@ fn a_switch_stays_done_when_what_it_changes_cannot_be_worked_out() {
     lab.sentinel_intact();
 }
 
+/// A landing leaves the layout while its agent was just uninstalled, or nobody can tell its
+/// version any more: that it left is known, what is in its files now is not. The preview does
+/// not promise a removal, no decision makes one, and the same decision works once the agent
+/// can be judged again.
+#[test]
+fn a_landing_that_leaves_while_its_agent_is_gone_waits() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    // Codex is uninstalled, Hermes lost the file that says its version.
+    let codex = lab.home.join(".local/lib/node_modules/@openai");
+    let away = lab.home.join("uninstalled");
+    fs::rename(&codex, &away).unwrap();
+    let version = lab.home.join(".hermes/hermes-agent/VERSION");
+    let known = fs::read(&version).unwrap();
+    fs::remove_file(&version).unwrap();
+    let full = files(&natives(&lab));
+    let before = regions(&lab);
+
+    let (listed, preview) = switch(&lab, "desk");
+    assert_eq!(preview["removed"], json!(["codex", "hermes"]), "{preview}");
+    assert_eq!(listed, set(&[]), "{preview}");
+    let rows = preview["retire"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r["fate"] == "keep"), "{preview}");
+    round(&lab);
+    let waiting = held(&lab);
+    for left in ["codex", "hermes"] {
+        let mut items = waiting.iter().filter(|i| i.starts_with(left));
+        let params = json!({"item": items.next().unwrap(), "decision": "accept"});
+        let (result, shown) = lab.confirmed("sync.decide", params);
+        let refused = result.unwrap_err();
+        assert_eq!(refused.code, "blocked", "{refused}");
+        assert_eq!(refused.details.unwrap()["waits_for"], left);
+        assert!(shown.is_empty(), "nobody is asked");
+    }
+    same(&files(&natives(&lab)), &full);
+    assert_eq!(regions(&lab), before);
+    assert_eq!(held(&lab), waiting);
+
+    fs::rename(&away, &codex).unwrap();
+    fs::write(&version, known).unwrap();
+    round(&lab);
+    assert_eq!(held(&lab), waiting, "still the same decisions");
+    assert_eq!(accept_all(&lab).len(), 2);
+    for i in [1, 2] {
+        assert!(!exists(&lab, &format!("{}/fold", ROOTS[i])));
+        let (path, text) = MINE[i];
+        assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+    }
+    lab.sentinel_intact();
+}
+
 /// The same directories under other IDs: nothing is removed and installed again. Accepting one
 /// side accepts the other, what both have is rewritten in place, and only what the new landing
 /// does not have goes.

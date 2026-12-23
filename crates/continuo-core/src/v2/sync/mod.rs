@@ -73,7 +73,8 @@ pub trait Hooks {
         Ok(BTreeMap::new())
     }
     /// Landings the layout of `commit` has that are not rendered on this machine (paused, agent
-    /// missing, shadowed, unopened), with their root when that is known. What they installed is
+    /// missing, shadowed, unopened), and those it dropped whose agent cannot be judged now, with
+    /// their root when that is known. What they installed is
     /// theirs: leaving them out is never a request to delete.
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())

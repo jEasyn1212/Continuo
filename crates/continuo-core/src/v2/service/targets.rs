@@ -13,6 +13,7 @@
 //!    ledger's business (C4): a landing it does not hold is a layout change for the caller.
 //! 4. `landings_at` does the same for any commit of `main` on an isolated export (C4 hooks).
 use super::{
+    effective_ops,
     import_ops::instances_at,
     state::{
         active, checked, held_back, reviewed_head, trusted_staging, Active, HeldBack, LocalChoice,
@@ -25,6 +26,7 @@ use crate::{
         adapter::{self, host::AdapterHost},
         compose::{self, Composition},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
+        effective,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
         secrets::sealed::{self, Opener},
@@ -271,6 +273,23 @@ pub(super) fn resolve(
     })
 }
 
+/// Whether this machine can tell what the agent of an approved landing reads now. The ledger
+/// keeps the version it was approved with; while the agent is gone or its version cannot be
+/// told, nothing it had is taken away, also when the layout drops the landing.
+pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
+    let approved = &landing.instance;
+    let now = adapter::builtin(&approved.agent)
+        .and_then(|adapter| instances_at(env, adapter.as_ref(), &approved.home));
+    let host = AdapterHost::new(env.home());
+    now.unwrap_or_default()
+        .iter()
+        .filter(|i| i.native_profile == approved.native_profile)
+        .any(|i| {
+            host.render(i, &landing.target)
+                .is_ok_and(|r| !r.plan.blocked())
+        })
+}
+
 /// Every landing of the selected layout that resolves on this machine, and why the others do
 /// not (for status views).
 pub(super) fn resolve_all(
@@ -311,7 +330,8 @@ pub(super) struct Landed {
     pub ready: Vec<(Instance, ResolvedTarget)>,
     pub unopened: Vec<Unopened>,
     /// Every landing the layout has that is not in `ready`, with its root when that is known:
-    /// paused, agent missing, shadowed or unopened.
+    /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent
+    /// cannot be judged now.
     pub absent: BTreeMap<String, Option<PathBuf>>,
 }
 
@@ -341,13 +361,18 @@ pub(super) fn landed_at(
         .opened(Arc::new(Opener::new(env)));
     let expansion = single::expand(&view, env.home(), selection, &rules())?;
     let (resolved, failed) = resolve_all(env, &view, &expansion);
-    let absent = failed
+    let mut absent: BTreeMap<_, _> = failed
         .iter()
         .map(|(id, _)| {
             let target = expansion.get(id).and_then(|l| l.target.as_ref());
             (id.clone(), target.map(|t| t.home.clone()))
         })
         .collect();
+    for (id, landing) in &effective_ops::ledger(env)?.landings {
+        if expansion.get(id).is_none() && !judged(env, landing) {
+            absent.insert(id.clone(), Some(landing.instance.home.clone()));
+        }
+    }
     let unopened = failed
         .into_iter()
         .filter(|(_, error)| sealed::refused(error))

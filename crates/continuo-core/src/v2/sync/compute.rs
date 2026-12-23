@@ -772,13 +772,22 @@ impl Engine<'_> {
                 .iter()
                 .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
             {
-                return Err(Code::Blocked
-                    .err("a landing of this layout uses the same directory and is not ready on this machine; the files stay as they are")
-                    .details(serde_json::json!({
-                        "target": id,
-                        "waits_for": by,
-                        "next": "enable that landing, or fix what stops it (layout.list says what), then decide again",
-                    })));
+                let (message, next) = if by == id {
+                    (
+                        "this landing cannot be judged on this machine now; its files stay as they are",
+                        "bring its agent back or enable the landing (adapter.list and layout.list say what is missing), run sync.run, then decide again",
+                    )
+                } else {
+                    (
+                        "a landing of this layout uses the same directory and is not ready on this machine; the files stay as they are",
+                        "enable that landing, or fix what stops it (layout.list says what), then decide again",
+                    )
+                };
+                return Err(Code::Blocked.err(message).details(serde_json::json!({
+                    "target": id,
+                    "waits_for": by,
+                    "next": next,
+                })));
             }
         }
         let mut out = keys.clone();
