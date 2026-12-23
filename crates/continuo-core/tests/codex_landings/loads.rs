@@ -379,3 +379,38 @@ fn words_count_for_a_connection_that_may_run_them() {
     any.truncate(all.len() - 2);
     assert_eq!(asked(&lab, "skills/tool/more.md"), ids(&any));
 }
+
+/// What is started from a package gets a pattern or a variable as it is written, so another note
+/// is nothing to it. Code still is, and so is a note where a shell, a path or Markdown is meant.
+#[test]
+fn a_note_is_nothing_to_a_package_that_gets_a_pattern() {
+    let run = |command: &str, args: &str| format!("command = \"{command}\"\nargs = [{args}]");
+    let all = [
+        (
+            "variable",
+            run("npx", "\"-y\", \"remote\", \"--header\", \"${env:AUTH}\""),
+        ),
+        ("extra", run("uvx", "\"paper-server[cli]>=1.2\"")),
+        ("star", run("npx", "\"paper\", \"--allow\", \"*\"")),
+        ("path", run("npx", "\"paper\", \"skills/*\"")),
+        ("markdown", run("uvx", "\"paper\", \"*.md\"")),
+        ("line", run("npx", "\"-c\", \"paper *\"")),
+        (
+            "part",
+            run("npx", "\"remote\", \"Authorization:${env:AUTH}\""),
+        ),
+    ];
+    let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
+    let files: [(&str, &[u8], bool); 2] = [
+        ("skills/tool/more.md", b"Fold.\n", false),
+        ("skills/tool/serve.py", b"one = 1\n", false),
+    ];
+    let every: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
+    for (file, stopped) in [
+        ("skills/tool/more.md", &every[3..]),
+        ("skills/tool/serve.py", &every),
+    ] {
+        let lab = connected(&all, "link = \"HOME/way\"", &files);
+        assert_eq!(asked(&lab, file), ids(stopped), "{file}");
+    }
+}

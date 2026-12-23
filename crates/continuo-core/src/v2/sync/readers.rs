@@ -147,6 +147,12 @@ const SHELLS: &[&str] = &[
     "yarn",
 ];
 
+/// Programs that fetch and start a package or a container. What else is said to them goes to it
+/// as it is: they make no names of a pattern, and run no Markdown.
+const PACKAGES: &[&str] = &[
+    "npx", "npm", "pnpm", "pnpx", "yarn", "bunx", "uvx", "pipx", "docker", "podman", "nerdctl",
+];
+
 /// Environment keys that load code without naming it, beyond the patterns in `loader_key`.
 const LOADER_ENV: &[&str] = &[
     "PYTHONSTARTUP",
@@ -500,6 +506,9 @@ const SHELL: &str = ";&|$`'\"<>()*?[]{}!\\";
 /// What makes a name stand for others, or for something nobody here knows.
 const WILD: &str = "*?[]{}$`\\";
 
+/// Of [`SHELL`], what is left to stand for itself in `paper[cli]>=1.2` or `*`.
+const PATTERN: &str = "*?[]<>!";
+
 /// Whitespace, control characters or a [`SHELL`] character.
 fn command_line(text: &str) -> bool {
     text.chars()
@@ -586,12 +595,32 @@ fn runs_anything(fields: &Value, library: &Checkout) -> bool {
         None => library.root.join(c),
     });
     let start = start.as_deref();
+    // Without a shell or an interpreter, and started somewhere else, an argument is only words to
+    // whatever is started: all of it one variable, or a pattern with neither a directory in it
+    // nor Markdown.
+    let outside = |at: &Path| {
+        let places = library.places(&at.to_string_lossy());
+        places.iter().all(|place| matches!(place, Place::Outside))
+    };
+    let packaged = command.iter().any(|c| one_of(PACKAGES, c))
+        && all.iter().all(|a| !interpreter(a) || one_of(PACKAGES, a))
+        && start.is_none_or(outside);
+    let plain: String = SHELL.chars().filter(|c| !PATTERN.contains(*c)).collect();
+    let mut args = args.into_iter().filter(|a| !(packaged && one_variable(a)));
+    let pattern = |a: &str| packaged && !a.contains(|c: char| c == '/' || c.is_whitespace());
     // A variable that is all of a setting says as little about a file as a secret does.
     let mut env = env.into_iter().filter(|v| masked(v) != "$");
-    all.iter()
-        .chain(&cwd)
-        .any(|text| library.words(text, SHELL, start))
+    (command.iter().chain(&cwd)).any(|text| library.words(text, SHELL, start))
+        || args.any(|a| library.words(a, if pattern(a) { &plain } else { SHELL }, start))
         || env.any(|text| library.words(text, WILD, start))
+}
+
+/// Whether all of `text` is one `${env:NAME}`.
+fn one_variable(text: &str) -> bool {
+    let name = text
+        .strip_prefix("${env:")
+        .and_then(|t| t.strip_suffix('}'));
+    name.is_some_and(|name| !name.contains(['$', '{', '}']))
 }
 
 /// What a connection that loads code indirectly may read of the library.
@@ -1003,6 +1032,31 @@ mod tests {
             .map(env),
         );
         any.push(python(&"/nope".repeat(3000)));
+        // To a package, a pattern that is a path or Markdown, and what a shell or an interpreter
+        // gets after all.
+        any.extend([
+            json!({"command": "npx", "args": ["paper", "skills/*"]}),
+            json!({"command": "npx", "args": ["paper", "*.md"]}),
+            json!({"command": "npx", "args": ["paper", "run.md[x]"]}),
+            json!({"command": "uvx", "args": ["paper", "r*.markdown"]}),
+            json!({"command": "npx", "args": ["paper", "--run", "sh run*"]}),
+            json!({"command": "npx", "args": ["paper", "{run,x}"]}),
+            json!({"command": "npx", "args": ["paper", "$NAME"]}),
+            json!({"command": "npx", "args": ["paper", "${home}"]}),
+            json!({"command": "npx", "args": ["paper", "${env:A}${env:B}"]}),
+            json!({"command": "npx", "args": ["paper", "Authorization:${env:TOKEN}"]}),
+            json!({"command": "npx", "args": ["paper", "run"]}),
+            json!({"command": "npx", "args": ["-c", "paper *"]}),
+            json!({"command": "npx", "args": ["-c", "${env:NAME}"]}),
+            json!({"command": "npx", "args": ["tsx", "${env:NAME}"]}),
+            json!({"command": "uv", "args": ["run", "python", "*"]}),
+            json!({"command": "docker", "args": ["exec", "paper", "sh", "${env:NAME}"]}),
+            json!({"command": "sh", "args": ["${env:NAME}"]}),
+            json!({"command": "watch", "args": ["npx", "run*"]}),
+            json!({"command": "wrap", "args": ["npx", "run*"]}),
+            json!({"command": "npx", "args": ["paper", "*"], "cwd": "skills/tool"}),
+            json!({"command": "npx", "args": ["paper", "${env:NAME}"], "cwd": "~/way"}),
+        ]);
         for fields in any {
             let short: String = fields.to_string().chars().take(200).collect();
             let reads = paths.reads(fields).unwrap();
@@ -1022,6 +1076,11 @@ mod tests {
                 "--header", "Authorization: Bearer ${secret:token}",
             ]}),
             json!({"command": "docker", "args": ["exec", "-i", "-e", "TOKEN", "paper/server"]}),
+            json!({"command": "uvx", "args": ["paper-server[cli]>=1.2"]}),
+            json!({"command": "uvx", "args": ["--from", "paper[cli,web]!=1.3,<2", "paper"]}),
+            json!({"command": "npx", "args": ["-y", "paper@1.*", "--allow", "*"]}),
+            json!({"command": "/opt/bin/npx", "args": ["-y", "remote", "--header", "${env:AUTH}"]}),
+            json!({"command": "npx", "args": ["paper", "${env:A}"], "cwd": paths.at("@/other")}),
             json!({"command": "java", "args": ["-cp", paths.at("@/other/paper.jar"), "Main"]}),
             json!({"command": "/opt/bin/server", "args": [paths.at("@/tool")]}),
             json!({"command": "/opt/bin/server", "args": ["--config", "skills/tool/conf.toml"]}),
