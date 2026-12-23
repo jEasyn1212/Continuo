@@ -378,13 +378,15 @@ export class Lab {
     window.location.hash = new URL(this.server!.launchUrl).hash;
   }
   /**
-   * What the App's two commands do, for a mocked `invoke`. The terminal of the CLI stands in
+   * What the App's two service commands do, for a mocked `invoke`. The terminal of the CLI stands in
    * for the native dialog: the request, its binding and the decision are the service's own.
    */
   invoke = async (
     command: string,
     args: { method: string; params: Params; binding?: string },
   ): Promise<Answer> => {
+    // The App's own window, not the service.
+    if (command === "drafts") return { ok: true };
     const { method, params, binding } = args;
     this.sent.push({ method, params });
     let answer = await this.ask(method, params);

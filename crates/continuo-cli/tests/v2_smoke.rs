@@ -886,7 +886,7 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
     let text = fs::read_to_string(&local).unwrap();
     fs::write(&local, format!("{text}{} = 1\n", fake_token())).unwrap();
     let error = lab.fail(&["plan"], "invalid_format_v1");
-    assert!(error["message"].as_str().unwrap().contains("unknown field"));
+    assert!(error["message"].as_str().unwrap().contains("不认识的字段"));
     fs::write(&local, &text).unwrap();
     assert_eq!(lab.ok(&["apply"])["writes"], 0);
     lab.assert_clean(&legacy);

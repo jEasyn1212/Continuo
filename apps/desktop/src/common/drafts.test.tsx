@@ -6,8 +6,11 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { DraftGuard, useDraft, useLeave } from "./drafts";
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 afterEach(cleanup);
 
 function Editor({ id }: { id: string }) {
@@ -86,4 +89,21 @@ test("A saved draft no longer asks", async () => {
   expect(closing()).toBe(false);
   await click("下一条");
   expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+test("The App hears how many drafts there are, and nothing about them", async () => {
+  invoke.mockClear();
+  const { unmount } = open();
+  const told = () =>
+    invoke.mock.calls.map(([command, args]) => [command, args]);
+  await act(async () => {});
+  expect(told()).toEqual([["drafts", { count: 0 }]]);
+  await act(async () => type("护栏", "还没"));
+  await act(async () => type("护栏", "还没写完"));
+  expect(told().slice(1)).toEqual([["drafts", { count: 1 }]]);
+  await act(async () => type("护栏", ""));
+  expect(told().slice(2)).toEqual([["drafts", { count: 0 }]]);
+  await act(async () => type("护栏", "又写"));
+  await act(async () => unmount());
+  expect(told().at(-1)).toEqual(["drafts", { count: 0 }]);
 });
