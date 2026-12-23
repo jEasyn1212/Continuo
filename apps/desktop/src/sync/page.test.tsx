@@ -624,13 +624,45 @@ test("A landing that got another folder is no empty difference, and is accepted 
   expect(moved.textContent).toContain(
     "换了位置，内容没变。接受后会写到新的目录，原来那里的会移除。",
   );
-  expect(moved.textContent).toContain("一起等着的 2 项会同时生效");
+  // A service that does not say `with` yet: the changes of the layout go together.
+  expect(moved.textContent).toContain("会一起接受另外 1 项");
+  expect(moved.textContent).toContain("「rules」");
   expect(moved.textContent).not.toMatch(/看不到|不显示/);
   expect(both.textContent).toContain("换了位置，内容也有新版本");
   expect(both.textContent).toContain("+new");
   await click("接受", within(moved));
   await click("去确认");
   expect(panel()).toContain("接受了，已经写到新的目录");
+});
+
+test("What several landings share is accepted together, and named before and after", async () => {
+  const item = "codex:skill:fold";
+  const own = ["a", "b", "c", "d", "e"].map((id) => `codex:skill:${id}`);
+  const shared = ["codex/work:skill:fold", "codex/home:skill:fold"];
+  const key = { target: "codex", slot: "skill" as const, id: "fold" };
+  answers["sync.held"] = lists({
+    held: [
+      layoutChange({ item, key, with: [...own, ...shared] }),
+      layoutChange({ with: [] }),
+    ],
+  });
+  // What was really accepted is what is said afterwards.
+  answers["sync.decide"] = new Ask({ applied: [key], with: [shared[0]] });
+  await open();
+  await tab(/^等你处理/);
+  const [card, alone] = screen.getAllByRole("article");
+  expect(card.textContent).toContain("会一起接受另外 7 项");
+  const rows = within(card)
+    .getAllByRole("listitem")
+    .map((row) => row.textContent);
+  expect(rows).toContainEqual(expect.stringMatching(/「a」「b」「c」等 5 项$/));
+  expect(rows).toContainEqual(expect.stringMatching(/^codex\/work「fold」$/));
+  expect(rows).toContainEqual(expect.stringMatching(/^codex\/home「fold」$/));
+  // An empty list is an answer: nothing else goes with it.
+  expect(alone.textContent).not.toContain("一起接受");
+  await click("接受", within(card));
+  await click("去确认");
+  expect(panel()).toContain("一起接受的还有：codex/work 的「fold」。");
 });
 
 test("A landing that left is removed from the agent only, and a folder with other files stays", async () => {

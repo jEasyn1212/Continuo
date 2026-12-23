@@ -30,6 +30,8 @@ export interface Held extends HeldEntry {
   changes?: FileChange[] | null;
   /** Digest of exactly what is shown; the decision is refused when it moved. */
   version?: string;
+  /** The other items that accepting this one accepts too: `target:slot:id`. */
+  with?: string[];
 }
 export interface ApplyRecord {
   id: string;
