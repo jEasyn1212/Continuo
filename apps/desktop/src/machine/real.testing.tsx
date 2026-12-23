@@ -3,6 +3,7 @@
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
@@ -14,6 +15,10 @@ import type { Lab } from "../common/lab.testing";
 
 // Every step starts real processes and Git; a busy machine takes several times as long.
 export const LONG = { timeout: 90_000 };
+// What the page says tells more than its markup.
+configure({
+  getElementError: (message) => new Error(`${message}\n${page()}`),
+});
 vi.setConfig({ testTimeout: 400_000, hookTimeout: 300_000 });
 
 export const region = (name: string | RegExp, where?: HTMLElement) =>

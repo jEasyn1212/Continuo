@@ -64,10 +64,9 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     lab.owner = "fail";
     await click("接管这 3 个");
     await answer("去确认");
-    await click(
-      "关闭",
-      await screen.findByRole("alertdialog", { name: /macOS/ }, LONG),
-    );
+    const refused = await screen.findByRole("alertdialog", {}, LONG);
+    expect(refused.textContent).toContain("macOS 没有验证通过");
+    await click("关闭", refused);
     same(lab, original);
     lab.owner = "pass";
     await click("接管这 3 个");
