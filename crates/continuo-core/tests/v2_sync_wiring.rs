@@ -1074,6 +1074,55 @@ fn a_reclaimed_hand_edit_syncs_without_repair_or_holds() {
     a.quiet();
 }
 
+/// A connection waits for its confirmation, also when the person changed it in the agent's own
+/// file: until then the file keeps what they wrote and everything else goes on.
+#[test]
+fn a_reclaimed_connection_waits_without_stopping_the_rounds() {
+    let (a, _b) = Device::sync_pair();
+    a.reviewed(
+        SERVER,
+        "transport = \"http\"\nurl = \"https://desk.invalid/old\"\n",
+    );
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\n",
+    );
+    a.timed().unwrap();
+    let accept = json!({"item": DESK, "decision": "accept"});
+    a.call("sync.decide", accept.clone()).unwrap();
+    a.quiet();
+
+    let file = a.home.join(".claude.json");
+    let mine = fs::read_to_string(&file)
+        .unwrap()
+        .replace("invalid/old", "invalid/new");
+    fs::write(&file, &mine).unwrap();
+    let status = a.call("local.status", json!({})).unwrap();
+    let regions = status["targets"][0]["regions"].as_array().unwrap();
+    let region = regions.iter().find(|r| r["status"] == "edited").unwrap()["region"].clone();
+    let params = json!({
+        "target": "claude-code",
+        "path": region["path"],
+        "locator": region["locator"],
+        "action": "reclaim",
+    });
+    let done = a.call("local.reclaim", params).unwrap();
+    assert_eq!(done["apply"]["held"][0]["key"]["id"], "desk", "{done}");
+    a.reviewed(PAPER, UPDATED);
+    for _ in 0..2 {
+        let got = a.timed().unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert_eq!(got["apply"]["held"][0]["key"]["id"], "desk", "{got}");
+        assert!(got["apply"]["error"].is_null(), "{got}");
+    }
+    assert!(a.instructions().contains("ink"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    let held = a.call("sync.held", json!({})).unwrap();
+    assert_eq!(held["held"].as_array().unwrap().len(), 1, "{held}");
+    a.call("sync.decide", accept).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), mine);
+    a.quiet();
+}
+
 /// Review A M2 (the other path): A reclaims a native edit and syncs; B receives it as plain text
 /// and applies it automatically.
 #[test]
