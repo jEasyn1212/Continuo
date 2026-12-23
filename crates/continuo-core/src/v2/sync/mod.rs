@@ -29,7 +29,7 @@ mod native;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{fresh_effects, item_effects, note_effects};
+pub(crate) use compute::{fresh_effects, item_effects, links_into, note_effects};
 pub(crate) use native::native_effects;
 
 use crate::{

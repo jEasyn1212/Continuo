@@ -20,10 +20,12 @@ use crate::{
             transforms,
         },
         contract::{
-            api::KeptPackage, digest_json, paths::physical_path, sha256_hex, Changeset, Code,
-            ConfirmationBinding, Effect, EffectKind, Effects, EntryKind, FieldRule, FileChange,
-            FileOp, Instance, NodeState, Ownership, PathScope, ReadOnlyView, ResolvedTarget,
-            ScopedView, SkillInstall,
+            api::KeptPackage,
+            digest_json,
+            paths::{link_on_the_way, physical_path},
+            sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
+            EntryKind, FieldRule, FileChange, FileOp, Fragment, Instance, NodeState, Ownership,
+            PathScope, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
         },
         drift::{left, Drift, Status as DriftStatus},
         effective::{
@@ -265,6 +267,49 @@ fn touches(changed: &BTreeSet<String>, rel: &str) -> bool {
         || changed
             .iter()
             .any(|p| p == rel || p.starts_with(&format!("{rel}/")))
+}
+
+/// Whatever is on record and may be a link into `worktree` at something `changed` names, by its
+/// path: where it leads there, or `None` when it cannot be read. One seen through another link
+/// is judged where it really is, if that is on record too.
+pub(crate) fn links_into(
+    worktree: &Path,
+    changed: &BTreeSet<String>,
+    owned: &Ownership,
+    home: &Path,
+) -> BTreeMap<PathBuf, Option<String>> {
+    let elsewhere = |path: &Path| {
+        let behind = link_on_the_way(home, path).is_some_and(|link| link != path);
+        let real = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
+        behind && real().is_some_and(|real| owned.contains_key(&real))
+    };
+    let mut out = BTreeMap::new();
+    for path in owned.keys() {
+        let leads = match held::read_node(path) {
+            Ok(node) => match leads_into(worktree, changed, &node) {
+                Some(rel) => Some(rel),
+                None => continue,
+            },
+            // What cannot be read stops nobody else, but it may be such a link.
+            Err(_) if transforms::swap::linked(owned, path) => None,
+            Err(_) => continue,
+        };
+        if !elsewhere(path) {
+            out.insert(path.clone(), leads);
+        }
+    }
+    out
+}
+
+fn leads_into(
+    worktree: &Path,
+    changed: &BTreeSet<String>,
+    node: &Option<NodeState>,
+) -> Option<String> {
+    let Some(NodeState::Symlink { target }) = node else {
+        return None;
+    };
+    under(target, worktree).filter(|rel| touches(changed, rel))
 }
 
 /// Effects of a note's text changing: the dynamic commands and imports it adds, changes or
@@ -1186,6 +1231,82 @@ impl Engine<'_> {
         out
     }
 
+    /// Points the links Continuo made that nobody writes any more, and that read what the switch
+    /// from `h` to `c` changes, at copies of what they read now: neither does it change under
+    /// whoever still reads there, nor do they keep the worktree where it is for everybody else.
+    /// The rest is left to [`Self::isolated`]. Returns the copies.
+    fn detach(
+        &self,
+        h: &str,
+        c: &str,
+        r: &mut Rendered,
+        owned: &Ownership,
+        idle: &dyn Fn(&Path, &[Fragment]) -> bool,
+    ) -> Result<Vec<FileChange>> {
+        let (home, paths) = (self.lock.guard().home(), self.lock.paths());
+        let changed = self.staging.changed(h, c)?;
+        // Two links may lead to files of one folder: each is written once.
+        let mut copies = BTreeMap::new();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut receipts = None;
+        for (path, rel) in links_into(self.worktree, &changed, owned, home) {
+            let planned = r.native.changes.iter().position(|c| c.path == path);
+            let settled = planned.is_some_and(|at| !r.native.changes[at].is_noop());
+            let (Some(rel), Some(link)) = (rel, link_on_the_way(home, &path)) else {
+                continue;
+            };
+            let mut fragments = owned.get(&path).cloned().unwrap_or_default();
+            if settled || link != path || !idle(&path, &fragments) {
+                continue;
+            }
+            let Some(node) = held::read_node(&path)? else {
+                continue;
+            };
+            // As Continuo made it, also where the person no longer has it managed.
+            let sha256 = node.sha256();
+            let live = fragments.iter_mut().find(|f| f.sha256.is_some());
+            let ours = match &live {
+                Some(f) => f.sha256.as_ref() == Some(&sha256),
+                None => {
+                    if receipts.is_none() {
+                        receipts = Some(self.writer.receipts()?);
+                    }
+                    let mut all = receipts.iter().flatten().flat_map(|r| &r.entries);
+                    all.any(|e| e.written && e.path == path && e.after.as_ref() == Some(&sha256))
+                }
+            };
+            let copy = match ours {
+                true => held::anything(paths, self.staging, h, &rel)?,
+                false => None,
+            };
+            let Some(copy) = copy else {
+                continue;
+            };
+            let after = NodeState::Symlink { target: copy.path };
+            if let Some(f) = live {
+                f.sha256 = Some(after.sha256());
+            }
+            r.steps.push(format!(
+                "{} 没有落点在用了，它指向知识库的检出；现在改为指向一份固定副本，读到的内容不变，以后同步也不会改变它",
+                path.display()
+            ));
+            let change = FileChange {
+                path,
+                before: Some(node),
+                after: Some(after),
+                fragments,
+            };
+            match planned {
+                Some(at) => r.native.changes[at] = change,
+                None => r.native.changes.push(change),
+            }
+            copies.extend(copy.changes.into_iter().map(|c| (c.path.clone(), c)));
+        }
+        Ok(copies.into_values().collect())
+    }
+
     /// Readers of paths the switch from `h` to `c` changes stay on the approved version.
     fn isolated(
         &self,
@@ -1231,30 +1352,19 @@ impl Engine<'_> {
             }
         }
         // Every managed link into the worktree after the switch must be one this plan serves.
-        let mut links: BTreeMap<PathBuf, Option<NodeState>> = BTreeMap::new();
-        for path in owned.keys() {
-            match held::read_node(path) {
-                Ok(node) => {
-                    links.insert(path.clone(), node);
-                }
-                // What cannot be read stops nobody else, but it may be such a link.
-                Err(_) if transforms::swap::linked(owned, path) => return Ok(false),
-                Err(_) => {}
-            }
-        }
+        let mut links = links_into(self.worktree, &changed, owned, self.lock.guard().home());
         for c in &r.native.changes {
-            links.insert(c.path.clone(), c.after.clone());
+            match leads_into(self.worktree, &changed, &c.after) {
+                Some(rel) => links.insert(c.path.clone(), Some(rel)),
+                None => links.remove(&c.path),
+            };
         }
-        for (path, node) in &links {
-            if let Some(NodeState::Symlink { target }) = node {
-                if let Some(rel) = under(target, self.worktree) {
-                    let served =
-                        worktree_sources.contains(target) && !r.out_of_reach.contains(path);
-                    if touches(&changed, &rel) && !served {
-                        return Ok(false);
-                    }
-                }
-            }
+        let served = |path: &Path, rel: &str| {
+            worktree_sources.contains(&self.worktree.join(rel)) && !r.out_of_reach.contains(path)
+        };
+        let mut links = links.iter();
+        if !links.all(|(path, rel)| rel.as_ref().is_some_and(|rel| served(path, rel))) {
+            return Ok(false);
         }
         for driver in self.hooks.drivers()? {
             for arg in &driver.command {
@@ -1744,6 +1854,19 @@ impl Engine<'_> {
             }
         }
 
+        // No round writes `path` for any of its `readers`, and the agents that may still read it
+        // can be told.
+        let idle = |path: &Path, recorded: &[Fragment]| {
+            let region = (path.to_path_buf(), None);
+            let place = behind.iter().find(|b| b.regions.contains(&region));
+            let readers = || recorded.iter().flat_map(|f| &f.readers);
+            let managed = recorded.iter().any(|f| f.sha256.is_some());
+            let mut rest = readers().map(|id| by_hand.contains(id) || !l.landings.contains_key(id));
+            let mut agents = (place.iter().map(|b| &b.place))
+                .chain(readers().filter_map(|id| l.landings.get(id)));
+            (place.is_some() || !managed || rest.all(|rests| rests))
+                && agents.all(|landing| self.hooks.judged(landing))
+        };
         // Render the mixed state until no new entry is frozen, then check the worktree.
         let want = match (&commit, &head) {
             (Some(c), Some(h)) => c != h,
@@ -1930,7 +2053,7 @@ impl Engine<'_> {
                 }
                 break Some((served, rendered, moving, derived, copies));
             };
-            let Some((served, rendered, moving, derived, copies)) = result else {
+            let Some((served, mut rendered, moving, derived, copies)) = result else {
                 advance = false;
                 continue;
             };
@@ -1941,6 +2064,10 @@ impl Engine<'_> {
                             && !moving.contains_key(k)
                             && self.code_changed(&v.commit, c).unwrap_or(true)
                     });
+                    let copies = self.detach(h, c, &mut rendered, &owned, &idle)?;
+                    if write && !copies.is_empty() {
+                        self.write_copies(copies)?;
+                    }
                     if !self.isolated(
                         h,
                         c,
@@ -2007,12 +2134,17 @@ impl Engine<'_> {
                 }
             }
         }
-        // One nobody applied that the layout dropped leaves nothing behind.
-        next.landings.retain(|id, _| {
-            commit.is_none()
-                || !not_started.contains(id)
+        // One nobody writes that the layout dropped goes; something is behind only when a
+        // takeover was given back without it.
+        next.landings.retain(|id, landing| {
+            let stays = commit.is_none()
+                || !by_hand.contains(id)
                 || desired_ids.contains(id.as_str())
-                || missing.contains(id)
+                || missing.contains(id);
+            if !stays {
+                left.push(landing.place());
+            }
+            stays
         });
         // Whoever was written here goes on being written, under the name and at the place it has
         // now; one that is only missing for the moment keeps its place.

@@ -8,6 +8,8 @@ use continuo_core::v2::{
     writer::Writer,
 };
 
+mod behind;
+
 const LINK: &str = ".claude-personal/skills";
 const DIR: &str = ".claude/skills";
 const PRESS: &str = "---\nname: press\ndescription: Presses flowers flat\n---\nFor a day.\n";
@@ -336,6 +338,10 @@ impl Device {
     fn taken(&self) -> (Value, [String; 2]) {
         self.import_found(self.batch(&FOUR));
         let batch = self.take()["batch_id"].clone();
+        (batch, self.claude_roots())
+    }
+
+    fn claude_roots(&self) -> [String; 2] {
         let landings = self.call("local.status", json!({})).unwrap()["targets"].clone();
         let mut ids: Vec<String> = landings
             .as_array()
@@ -345,7 +351,7 @@ impl Device {
             .map(|t| t["target"].as_str().unwrap().to_owned())
             .collect();
         ids.sort_by_key(|id| id.contains("personal"));
-        (batch, ids.try_into().unwrap())
+        ids.try_into().unwrap()
     }
 }
 

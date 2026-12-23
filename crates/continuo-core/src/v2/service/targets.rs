@@ -25,7 +25,10 @@ use crate::{
     v2::{
         adapter::{self, host::AdapterHost},
         compose::{self, Composition},
-        contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
+        contract::{
+            error::Code, paths::link_on_the_way, Instance, Receipt, RepoEntry, ResolvedTarget,
+            TxLock,
+        },
         effective,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
@@ -368,6 +371,23 @@ pub(super) fn led_away(env: &ServiceEnv, e: crate::Error) -> crate::Error {
             "path": portable(env.home(), Path::new(link)),
             "reason": "那次写入时它指向另一个配置目录的技能目录，现在不是了；先改回原来的样子，再恢复",
         }))
+}
+
+/// For a rollback of `receipt` that `e` refuses: which directory it wrote in is a link now, if
+/// one is.
+pub(super) fn veiled(env: &ServiceEnv, receipt: &Receipt, e: crate::Error) -> crate::Error {
+    let on_the_way = |path: &Path| link_on_the_way(env.home(), path).filter(|link| link != path);
+    let paths = receipt.entries.iter().map(|entry| entry.path.as_path());
+    let Some(link) = paths.filter_map(on_the_way).next() else {
+        return e;
+    };
+    let shown = portable(env.home(), &link);
+    let reason = "它现在是一个链接，那次写入时还是目录；Continuo 不顺着链接改";
+    crate::Error {
+        message: format!("不能恢复：{shown} {reason}。把原来的目录放回来，再恢复一次"),
+        details: Some(json!({ "path": shown, "reason": reason })),
+        ..e
+    }
 }
 
 /// Whether this machine can tell what the agent of an approved landing reads now. The ledger

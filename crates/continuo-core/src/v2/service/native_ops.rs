@@ -190,7 +190,7 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
         }
     };
     let Some(landing) = landings.get(&id) else {
-        return Err(live.back.refusal());
+        return Err(live.back.refusal(env));
     };
     targets::still_there(env, &id, &landing.instance)?;
     let shown = live
@@ -858,7 +858,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         .is_some();
     let started = ledger.started(&resolved.target.id, &resolved.instance);
     if held_back && (given_back || !started) {
-        let waiting = targets::Live::load(env)?.map(|live| live.back.refusal());
+        let waiting = targets::Live::load(env)?.map(|live| live.back.refusal(env));
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
     }
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
@@ -1446,16 +1446,23 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     // stay: they are content-addressed, may serve later landings, and a removed copy would
     // leave its directory behind for the next verification to refuse.
     let copies = held::root(ctx.env.paths());
+    let unseen = |e: crate::Error| match writer.receipt(id) {
+        Ok(Some(receipt)) if Code::OutOfScope.is(&e) || Code::ExternalChange.is(&e) => {
+            targets::veiled(ctx.env, &receipt, e)
+        }
+        _ => e,
+    };
     let changes = match rebased_ledger(ctx, writer, id)? {
-        None => grants::rollback_plan_except(ctx.env, id, &|p| p.starts_with(&copies))?,
+        None => grants::rollback_plan_except(ctx.env, id, &|p| p.starts_with(&copies))
+            .map_err(unseen)?,
         // Later C4 rounds, decisions or undos rewrote the ledger since this apply: its node
         // stays too, and only the landings this apply recorded go back to what they were
         // before it.
         Some(ledger) => {
             let path = effective::ledger_path(ctx.env.paths());
-            let mut plan = grants::rollback_plan_except(ctx.env, id, &|p| {
-                p == path || p.starts_with(&copies)
-            })?;
+            let mut plan =
+                grants::rollback_plan_except(ctx.env, id, &|p| p == path || p.starts_with(&copies))
+                    .map_err(unseen)?;
             plan.changes.extend(ledger);
             plan
         }

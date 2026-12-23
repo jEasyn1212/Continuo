@@ -31,6 +31,7 @@ const SECOND_LINK: &str = "它指向的地方又是一个链接，只认一层";
 const NOT_A_DIRECTORY: &str = "它指向的不是目录";
 const BEHIND_A_LINK: &str = "它指向的目录，上层还有别的链接";
 const DETOUR: &str = "它的写法绕过了别的链接，实际通到的不是写的那个目录";
+const BROKEN: &str = "它的写法经过一个不存在的目录，实际通不到写的那个目录";
 const FOREIGN: &str = "它指向的目录不是当前用户的";
 const OPEN: &str = "它指向的目录别的用户也能写";
 
@@ -69,6 +70,23 @@ fn led(link: &Path) -> Result<PathBuf> {
         }
     }
     Ok(out)
+}
+
+/// Why the link at `link`, right by its text, leads elsewhere.
+fn astray(link: &Path) -> Result<&'static str> {
+    let mut at = link.parent().unwrap_or(link).to_path_buf();
+    for c in fs::read_link(link)?.components() {
+        if c != Component::ParentDir {
+            at.push(c);
+            continue;
+        }
+        match node(&at)? {
+            Some(meta) if meta.file_type().is_symlink() => return Ok(DETOUR),
+            None => return Ok(BROKEN),
+            Some(_) => at.pop(),
+        };
+    }
+    Ok(DETOUR)
 }
 
 impl AdapterHost {
@@ -220,7 +238,7 @@ impl AdapterHost {
         }
         // Nothing is accepted here that the check before a write refuses.
         match DirLink::of(&link, &dir) {
-            Err(e) if Code::PlanChanged.is(&e) => Err(refused(DETOUR)),
+            Err(e) if Code::PlanChanged.is(&e) => Err(refused(astray(&link)?)),
             Err(e) => Err(e),
             Ok(_) => Ok(other.clone()),
         }
@@ -426,6 +444,21 @@ mod tests {
         fs::rename(home.at(".claude"), home.at("away")).unwrap();
         home.link(".claude", home.at("away"));
         assert_eq!(home.why(), BEHIND_A_LINK);
+    }
+
+    /// Right by its text, but the way there goes by another link, or by nothing.
+    #[test]
+    fn a_link_that_does_not_get_where_it_says_tells_what_is_on_the_way() {
+        let home = Home::new();
+        fs::create_dir_all(home.at("shelf/skills")).unwrap();
+        home.link("hop", home.at("shelf/skills"));
+        for (to, why) in [
+            ("../hop/../.claude/skills", DETOUR),
+            ("../gap/../.claude/skills", BROKEN),
+        ] {
+            home.link(".claude-play/skills", to);
+            assert_eq!(home.why(), why, "{to}");
+        }
     }
 
     #[test]
