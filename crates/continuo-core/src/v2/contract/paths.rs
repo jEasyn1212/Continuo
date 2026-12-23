@@ -14,7 +14,7 @@ use crate::Result;
 use fs2::FileExt;
 use std::{
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -428,10 +428,100 @@ impl PathGuard {
     }
 }
 
+/// The home directory of the account this process runs as, whatever HOME says.
+#[cfg(unix)]
+pub(crate) fn account_home() -> Option<PathBuf> {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+    let mut buffer = vec![0; 16384];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    // SAFETY: getpwuid_r stores the returned strings in our live buffer.
+    let home = unsafe {
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            pwd.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        ) != 0
+            || found.is_null()
+            || (*found).pw_dir.is_null()
+        {
+            return None;
+        }
+        PathBuf::from(OsStr::from_bytes(
+            CStr::from_ptr((*found).pw_dir).to_bytes(),
+        ))
+    };
+    home.is_absolute().then_some(home)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn account_home() -> Option<PathBuf> {
+    None
+}
+
+/// Largest local state file read in one piece.
+const STATE_LIMIT: u64 = 64 * 1024;
+
+/// A private state file as text, `None` when there is none. Never through a link.
+pub(crate) fn read_private(guard: &PathGuard, path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(Code::OutOfScope.err("a local state file is not a regular file")),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    guard.verify_node(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut bytes = Vec::new();
+    options
+        .open(path)?
+        .take(STATE_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > STATE_LIMIT {
+        return Err(Code::TooLarge.err("a local state file is too large"));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| Code::InvalidFormat.err("a local state file is not UTF-8 text"))
+}
+
+/// Write `text` to `path` as a private file (0600) in a private directory (0700): same-directory
+/// temporary file, fsync, rename, directory fsync. Only under a lock.
+pub(crate) fn write_private(guard: &PathGuard, path: &Path, text: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| Code::Internal.err("a state file needs a directory"))?;
+    guard.create_dir_all(dir)?;
+    guard.verify_node(path)?;
+    let mut file = tempfile::Builder::new().prefix(".tmp-").tempfile_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .map_err(|e| crate::Error::from(e.error))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// One exclusively locked file. Released on drop, before the place in line is given up, so the
 /// next in line finds the file free.
 #[derive(Debug)]
-struct Held {
+pub(super) struct Held {
     file: fs::File,
     _place: Place,
 }
@@ -441,7 +531,7 @@ impl Held {
     /// repairs its mode only when it differs, opens the lock file without following a link
     /// (created 0600) and waits at most `wait` for another holder. Callers of this process are
     /// served in order; a thread that already holds the file is refused at once.
-    fn take(
+    pub(super) fn take(
         guard: &PathGuard,
         paths: &LocalPaths,
         path: &Path,

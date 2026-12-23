@@ -9,7 +9,7 @@
 use continuo_core::v2::{
     contract::{
         authorize,
-        owner::testing::{script, take_shown, Outcome},
+        owner::testing::{later, script, take_shown, Outcome},
         ApprovedBinding, Assurance, Caller, Confirm, ConfirmationBinding, ConfirmationRequest,
         Decision, EffectKind, Effects, LegacyDirs, LocalConfirmer, Policy,
     },
@@ -20,6 +20,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -278,7 +279,8 @@ impl Lab {
     }
 
     fn created(&self) -> bool {
-        self.home.join(".config").exists()
+        self.home.join(".config/continuo/state/repo.toml").exists()
+            || self.home.join("library").exists()
     }
 }
 
@@ -323,6 +325,102 @@ fn service_calls_grade_the_actual_plan() {
         .iter()
         .any(|e| e.kind == EffectKind::RemoteChange)));
     assert_eq!(take_shown().len(), 2);
+}
+
+/// Review B recheck M3 F7: nobody is asked again and again until they give in. The count is the
+/// computer's, whichever process, interface or operation asks.
+#[test]
+fn three_dialogs_in_a_row_that_do_not_pass_are_followed_by_a_pause() {
+    let _ = take_shown();
+    let lab = Lab::new();
+    let ask = |caller: &Caller| lab.service().call(caller, "repo.init", lab.init());
+    let (cli, seen) = yes();
+    let app = Caller::app(Policy::FULL, Box::new(Yes(seen.clone())));
+    let paused = |caller: &Caller| {
+        let asked = seen.lock().unwrap().len();
+        let e = ask(caller).unwrap_err();
+        assert_eq!(e.code, "needs_local_confirmation", "{e}");
+        assert!(e.message.contains("再等"), "{e}");
+        let details = e.details.unwrap();
+        assert_eq!(details["reason"], "owner_paused");
+        assert_eq!(details["assurance"], "owner");
+        assert_eq!(details["method"], "repo.init");
+        assert!(take_shown().is_empty(), "no dialog");
+        assert_eq!(seen.lock().unwrap().len(), asked, "nobody is asked");
+        details["wait_seconds"].as_u64().unwrap()
+    };
+    let declined = |caller: &Caller, outcome| {
+        script([outcome]);
+        let e = ask(caller).unwrap_err();
+        assert_eq!(e.code, "confirmation_declined", "{e}");
+        assert_eq!(take_shown().len(), 1);
+    };
+    declined(&cli, Outcome::Fail);
+    declined(&app, Outcome::Cancel);
+    declined(&cli, Outcome::Cancel);
+    assert!((290..=300).contains(&paused(&app)));
+    assert!((290..=300).contains(&paused(&cli)));
+    later(Duration::from_secs(240));
+    assert!((50..=60).contains(&paused(&cli)));
+    // Another reason to refuse stays the same: automation has no dialog to wait for.
+    let e = ask(&Caller::mcp(Policy::FULL)).unwrap_err();
+    assert_eq!(e.details.unwrap().get("reason"), None);
+
+    // One dialog after the pause, and one more pause unless it passes.
+    later(Duration::from_secs(60));
+    declined(&cli, Outcome::Fail);
+    assert!((290..=300).contains(&paused(&cli)));
+    assert!(!lab.created());
+    later(Duration::from_secs(300));
+    script([Outcome::Pass]);
+    ask(&cli).unwrap();
+    assert_eq!(take_shown().len(), 1);
+    // It counts from the beginning again.
+    let remote = json!({"remote": lab.remote.to_str().unwrap()});
+    for outcome in [Outcome::Fail, Outcome::Cancel, Outcome::Pass] {
+        script([outcome]);
+        let done = lab.service().call(&cli, "repo.remote", remote.clone());
+        assert_eq!(done.is_ok(), outcome == Outcome::Pass, "{done:?}");
+    }
+}
+
+/// Only a dialog that was on the screen counts, and only dialogs wait.
+#[test]
+fn what_never_became_a_dialog_does_not_count() {
+    struct Says(Decision);
+    impl LocalConfirmer for Says {
+        fn confirm(&self, _: &ConfirmationRequest) -> Decision {
+            self.0
+        }
+    }
+    let _ = take_shown();
+    let lab = Lab::new();
+    let ask = |caller: &Caller| lab.service().call(caller, "repo.init", lab.init());
+    let (cli, _) = yes();
+    for _ in 0..4 {
+        for (answer, code) in [
+            (Decision::Decline, "confirmation_declined"),
+            (Decision::Stale, "confirmation_stale"),
+        ] {
+            let caller = Caller::cli_interactive(Policy::FULL, Box::new(Says(answer)));
+            assert_eq!(ask(&caller).unwrap_err().code, code);
+        }
+        assert!(take_shown().is_empty());
+        script([Outcome::Unavailable]);
+        let e = ask(&cli).unwrap_err();
+        assert_eq!(e.details.unwrap()["reason"], "unavailable");
+        let _ = take_shown();
+    }
+    assert!(!lab.home.join(".config").exists());
+
+    // A change that needs no dialog is made during the pause as well.
+    for _ in 0..3 {
+        script([Outcome::Cancel]);
+        assert_eq!(ask(&cli).unwrap_err().code, "confirmation_declined");
+    }
+    assert_eq!(ask(&cli).unwrap_err().code, "needs_local_confirmation");
+    let local = json!({"repo": "~/library", "device": "paper-desk"});
+    lab.service().call(&cli, "repo.init", local).unwrap();
 }
 
 /// Review B M3 recheck F1: an MCP server whose name carries terminal controls (the report's

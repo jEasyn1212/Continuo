@@ -130,6 +130,9 @@ const OWNER: Record<string, [title: string, next: string]> = {
   ],
 };
 
+const minutes = (seconds: number) =>
+  seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
+
 /** Why the private repository was not reached or not trusted. Nothing was sent there. */
 const REMOTE: Record<string, [title: string, next: string]> = {
   remote_unreachable: [
@@ -209,6 +212,16 @@ export function describeError(error: unknown): ErrorText {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  if (details.reason === "owner_paused")
+    return {
+      title: "系统验证连续几次没有通过，暂时不再弹出，没有做任何改动",
+      next: `再等 ${minutes(Number(details.wait_seconds) || 300)}后重试。如果刚才那几次不是你点出来的，先查一下是哪个程序在请求。`,
+    };
+  if (details.reason === "owner_count_unreadable")
+    return {
+      title: "读写不了系统验证的次数记录，没有做任何改动",
+      next: `检查 ${String(details.file)} 和它所在文件夹的权限，或者把这个文件移走，再试一次。`,
+    };
   if (code === "confirmation_declined" && details.reason === "input_cancelled")
     return {
       title: "没有输入完，没有做任何改动",

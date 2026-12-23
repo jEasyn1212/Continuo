@@ -254,35 +254,10 @@ pub(super) fn store_local(lock: &TxLock, account: &str, value: &[u8]) -> Result<
 
 #[cfg(target_os = "macos")]
 fn login_home(home: &Path) -> bool {
-    use std::{
-        ffi::{CStr, OsStr},
-        os::unix::ffi::OsStrExt,
-    };
-    if cfg!(test)
-        || std::env::var_os("CONTINUO_TEST").is_some()
-        || std::env::var_os("HOME").as_deref() != Some(home.as_os_str())
-    {
-        return false;
-    }
-    let mut buffer = vec![0; 16384];
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut found = std::ptr::null_mut();
-    // SAFETY: getpwuid_r stores the returned strings in our live buffer.
-    unsafe {
-        if libc::getpwuid_r(
-            libc::geteuid(),
-            pwd.as_mut_ptr(),
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut found,
-        ) != 0
-            || found.is_null()
-            || (*found).pw_dir.is_null()
-        {
-            return false;
-        }
-        home.as_os_str() == OsStr::from_bytes(CStr::from_ptr((*found).pw_dir).to_bytes())
-    }
+    !cfg!(test)
+        && std::env::var_os("CONTINUO_TEST").is_none()
+        && std::env::var_os("HOME").as_deref() == Some(home.as_os_str())
+        && crate::v2::contract::paths::account_home().as_deref() == Some(home)
 }
 
 #[cfg(target_os = "macos")]

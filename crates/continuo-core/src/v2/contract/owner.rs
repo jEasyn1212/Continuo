@@ -25,13 +25,25 @@
 //!   `[dev-dependencies]` enable and which a release build refuses to compile. A build that
 //!   has it says so ([`mode`], `system.version`).
 //!
+//! * After several dialogs in a row that did not end in a verification, none comes up for a
+//!   while (`contract::attempts`): the call is refused with `needs_local_confirmation` and how
+//!   long to wait, before the interface asks anything.
+//!
 //! Remaining risk: whoever controls this Mac's desktop and knows the login password (or has a
 //! registered finger) can pass the verification. It proves the device owner, not intent.
 //!
 //! [`Assurance::Owner`]: super::effects::Assurance::Owner
-use super::{confirm::ConfirmationRequest, display, effects::counts, error::Code};
+use super::{
+    attempts::{self, Attempts},
+    confirm::ConfirmationRequest,
+    display,
+    effects::counts,
+    error::Code,
+    paths::{LegacyDirs, PathGuard},
+};
 use crate::{Error, Result};
 use serde_json::json;
+use std::path::Path;
 
 #[cfg(all(feature = "test-owner-auth", not(debug_assertions)))]
 compile_error!(
@@ -60,14 +72,41 @@ enum Outcome {
     Verified,
     Failed,
     Cancelled,
-    /// The verification cannot run here; the text says why.
+    /// The verification cannot run here, so no dialog appeared; the text says why.
     Unavailable(&'static str),
+}
+
+/// Whether a dialog may appear at all. Asked before the interface shows `request`, so nobody
+/// reads and confirms something that cannot go on.
+pub(super) fn open(request: &ConfirmationRequest) -> Result<()> {
+    attempts()
+        .and_then(|attempts| match attempts {
+            Some(attempts) => attempts.open(),
+            None => Ok(()),
+        })
+        .map_err(|e| about(request, e))
 }
 
 /// Ask macOS to verify the device owner for `request`. `Ok` only when it did, for this call.
 pub(super) fn verify(request: &ConfirmationRequest) -> Result<()> {
     let code = request.code();
-    match evaluate(&reason(request)) {
+    let attempts = attempts().map_err(|e| about(request, e))?;
+    let mut shown = None;
+    let outcome = evaluate(&reason(request), &mut || {
+        if let Some(attempts) = &attempts {
+            shown = Some(attempts.show()?);
+        }
+        Ok(())
+    })
+    .map_err(|e| about(request, e))?;
+    if let (Some(attempts), Some(shown)) = (&attempts, shown) {
+        match outcome {
+            Outcome::Verified => attempts.passed(),
+            Outcome::Failed | Outcome::Cancelled => attempts.refused(),
+            Outcome::Unavailable(_) => attempts.never_shown(shown),
+        }
+    }
+    match outcome {
         Outcome::Verified => Ok(()),
         Outcome::Failed => Err(refused(
             &code,
@@ -124,14 +163,66 @@ fn refused(code: &str, reason: &str, why: Option<&str>, message: &str) -> Error 
     }))
 }
 
+/// A refusal of the count, with the request it stopped.
+fn about(request: &ConfirmationRequest, error: Error) -> Error {
+    let mut details = request.fields();
+    if let (Some(all), Some(serde_json::Value::Object(own))) =
+        (details.as_object_mut(), error.details.clone())
+    {
+        all.extend(own);
+    }
+    error.details(details)
+}
+
+/// The count of this account. HOME may say something else; that would be another count.
 #[cfg(not(any(test, feature = "test-owner-auth")))]
-fn evaluate(reason: &str) -> Outcome {
-    system(reason)
+fn attempts() -> Result<Option<Attempts>> {
+    let guard = super::paths::account_home()
+        .ok_or_else(|| Code::Internal.err("this account has no home directory"))
+        .and_then(guard);
+    Ok(Some(Attempts::new(guard.map_err(attempts::unreadable)?)))
+}
+
+/// The account of a test is the HOME it calls the service for.
+#[cfg(any(test, feature = "test-owner-auth"))]
+fn attempts() -> Result<Option<Attempts>> {
+    let guard = testing::home().map(guard).transpose();
+    Ok(guard.map_err(attempts::unreadable)?.map(Attempts::new))
+}
+
+fn guard(home: std::path::PathBuf) -> Result<PathGuard> {
+    let legacy = LegacyDirs::from_env(&home);
+    PathGuard::new(home, legacy)
+}
+
+/// Run `call` of the service that works in `home`. Only the test double needs to know.
+#[cfg(not(any(test, feature = "test-owner-auth")))]
+pub(crate) fn within<T>(_: &Path, call: impl FnOnce() -> T) -> T {
+    call()
 }
 
 #[cfg(any(test, feature = "test-owner-auth"))]
-fn evaluate(reason: &str) -> Outcome {
-    testing::evaluate(reason)
+pub(crate) fn within<T>(home: &Path, call: impl FnOnce() -> T) -> T {
+    testing::within(home, call)
+}
+
+/// Seconds a test lets pass.
+pub(super) fn skew() -> u64 {
+    #[cfg(any(test, feature = "test-owner-auth"))]
+    return testing::skew();
+    #[cfg(not(any(test, feature = "test-owner-auth")))]
+    0
+}
+
+/// `show` runs right before the dialog appears, and not at all when there is none.
+#[cfg(not(any(test, feature = "test-owner-auth")))]
+fn evaluate(reason: &str, show: &mut dyn FnMut() -> Result<()>) -> Result<Outcome> {
+    system(reason, show)
+}
+
+#[cfg(any(test, feature = "test-owner-auth"))]
+fn evaluate(reason: &str, show: &mut dyn FnMut() -> Result<()>) -> Result<Outcome> {
+    testing::evaluate(reason, show)
 }
 
 /// LocalAuthentication `deviceOwnerAuthentication`, blocking this thread until the person
@@ -139,7 +230,7 @@ fn evaluate(reason: &str) -> Outcome {
 /// calling thread (the CLI's main thread, the App's worker) only waits.
 #[cfg(target_os = "macos")]
 #[cfg_attr(any(test, feature = "test-owner-auth"), allow(dead_code))]
-fn system(reason: &str) -> Outcome {
+fn system(reason: &str, show: &mut dyn FnMut() -> Result<()>) -> Result<Outcome> {
     use block2::RcBlock;
     use objc2::runtime::Bool;
     use objc2_foundation::{NSError, NSString};
@@ -154,8 +245,12 @@ fn system(reason: &str) -> Outcome {
     // thread-safe and the reply block only sends on a channel.
     let context = unsafe { LAContext::new() };
     if let Err(error) = unsafe { context.canEvaluatePolicy_error(policy) } {
-        return classify(error.code());
+        return Ok(match classify(error.code()) {
+            unavailable @ Outcome::Unavailable(_) => unavailable,
+            _ => Outcome::Unavailable("macOS cannot verify the device owner now"),
+        });
     }
+    show()?;
     let (tx, rx) = mpsc::sync_channel::<isize>(1);
     let reply = RcBlock::new(move |ok: Bool, error: *mut NSError| {
         // SAFETY: LocalAuthentication passes a valid error, or null, for the call.
@@ -172,11 +267,11 @@ fn system(reason: &str) -> Outcome {
     let code = rx.recv_timeout(TIMEOUT);
     // SAFETY: invalidating closes the dialog if it is still open (its reply is ignored).
     unsafe { context.invalidate() };
-    match code {
+    Ok(match code {
         Ok(0) => Outcome::Verified,
         Ok(code) => classify(code),
         Err(_) => Outcome::Cancelled,
-    }
+    })
 }
 
 /// `LAErrorAuthenticationFailed`.
@@ -204,8 +299,10 @@ fn classify(code: isize) -> Outcome {
 
 #[cfg(not(target_os = "macos"))]
 #[cfg_attr(any(test, feature = "test-owner-auth"), allow(dead_code))]
-fn system(_: &str) -> Outcome {
-    Outcome::Unavailable("device-owner verification needs macOS")
+fn system(_: &str, _: &mut dyn FnMut() -> Result<()>) -> Result<Outcome> {
+    Ok(Outcome::Unavailable(
+        "device-owner verification needs macOS",
+    ))
 }
 
 /// Test double for the macOS verification. It exists only in `cfg(test)` builds and with the
@@ -221,7 +318,14 @@ pub mod testing {
         confirm::ConfirmationRequest,
         effects::Assurance,
     };
-    use std::{cell::RefCell, collections::VecDeque, sync::Arc};
+    use crate::Result;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
 
     /// What the simulated person does in the system dialog.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +340,32 @@ pub mod testing {
         static SCRIPT: RefCell<VecDeque<Outcome>> = const { RefCell::new(VecDeque::new()) };
         static SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static APPROVED: RefCell<Vec<(String, Assurance)>> = const { RefCell::new(Vec::new()) };
+        static HOME: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static SKEW: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Let `time` pass on this thread, for the pause after declined dialogs only.
+    pub fn later(time: Duration) {
+        SKEW.set(SKEW.get() + time.as_secs());
+    }
+
+    pub(super) fn skew() -> u64 {
+        SKEW.get()
+    }
+
+    pub(super) fn home() -> Option<PathBuf> {
+        HOME.with_borrow(Clone::clone)
+    }
+
+    pub(super) fn within<T>(home: &Path, call: impl FnOnce() -> T) -> T {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HOME.set(self.0.take());
+            }
+        }
+        let _restore = Restore(HOME.replace(Some(home.to_owned())));
+        call()
     }
 
     /// A test confirmer approves `request`: it is logged ([`take_approved`]) and, only when the
@@ -293,17 +423,23 @@ pub mod testing {
         }
     }
 
-    pub(super) fn evaluate(reason: &str) -> super::Outcome {
+    pub(super) fn evaluate(
+        reason: &str,
+        show: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::Outcome> {
         SHOWN.with(|s| s.borrow_mut().push(reason.to_owned()));
         let outcome = SCRIPT
             .with(|s| s.borrow_mut().pop_front())
             .unwrap_or_else(unscripted);
-        match outcome {
+        if outcome != Outcome::Unavailable {
+            show()?;
+        }
+        Ok(match outcome {
             Outcome::Pass => super::Outcome::Verified,
             Outcome::Fail => super::Outcome::Failed,
             Outcome::Cancel => super::Outcome::Cancelled,
             Outcome::Unavailable => super::Outcome::Unavailable("the test double has no answer"),
-        }
+        })
     }
 }
 
