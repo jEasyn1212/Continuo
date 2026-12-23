@@ -21,7 +21,7 @@ use crate::{
             transforms::{self, marked},
         },
         contract::{
-            digest_json, is_id, node_sha256, redact::redact, sha256_hex, view, Changeset, Code,
+            digest_json, is_id, node_sha256, redact::redact, view, Changeset, Code,
             ConfirmationBinding, Degradation, Effect, EffectKind, Effects, FieldRule, FileChange,
             FileOp, Fragment, Instance, MemoryView, NodeState, Ownership, PathScope, ReadOnlyView,
             ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
@@ -551,7 +551,9 @@ impl Takeover<'_> {
         let mut logical_landings: BTreeMap<String, Landing> = BTreeMap::new();
         let mut resolved_skills_index: BTreeMap<String, ResolvedSkill> = BTreeMap::new();
 
-        let commit_files = self.staging.files(&commit)?;
+        let commit_files = self.staging.approved_entries(&commit)?;
+        // Several landings of one agent install the same copy: it is read once.
+        let mut copies: BTreeSet<PathBuf> = BTreeSet::new();
 
         // First collect all skills across landings so `${skill_dir:ID}` can resolve them.
         for l in &landings {
@@ -762,14 +764,12 @@ impl Takeover<'_> {
                         skill_ok = false;
                         continue;
                     }
-                    // Verify every declared file exists in the commit with matching digest/len.
+                    // Verify every declared file exists in the commit with matching digest.
                     for sf in &r_skill.files {
                         let repo_path =
                             format!("{}/{}", r_skill.root.trim_end_matches('/'), sf.path);
-                        match self.staging.show(&commit, &repo_path)? {
-                            Some(bytes)
-                                if sha256_hex(&bytes) == sf.sha256
-                                    && bytes.len() as u64 == sf.len => {}
+                        match commit_files.get(&repo_path) {
+                            Some(entry) if entry.sha256 == sf.sha256 => {}
                             _ => {
                                 blockers.push(blocker(
                                     BlockerKind::IncompleteSnapshot,
@@ -791,15 +791,22 @@ impl Takeover<'_> {
                 if r_skill.install == SkillInstall::Copy {
                     // Populate MemoryView with verified files from `commit` so pure read-only
                     // preview can expand Copy skills without writing to disk!
+                    let dir = held::skill_dir(self.paths, &r_skill.id, &r_skill.files)?;
+                    if copies.contains(&dir) {
+                        r_skill.source = dir.clone();
+                        l_skill.source = dir;
+                        continue;
+                    }
                     match held::skill(self.paths, self.staging, &commit, r_skill) {
                         Ok(copy) => {
+                            copies.insert(dir);
                             for c in &copy.changes {
                                 held_copy_changes.insert(c.path.clone(), c.clone());
                             }
-                            for f in &r_skill.files {
-                                let repo_path =
-                                    format!("{}/{}", r_skill.root.trim_end_matches('/'), f.path);
-                                if let Some(bytes) = self.staging.clear(&commit, &repo_path)? {
+                            let repo_paths = held::skill_repo_paths(r_skill);
+                            let mut texts = self.staging.clear_all(&commit, &repo_paths)?;
+                            for (f, repo_path) in r_skill.files.iter().zip(&repo_paths) {
+                                if let Some(bytes) = texts.remove(repo_path) {
                                     let mode = if f.executable { 0o755 } else { 0o644 };
                                     mem_sources =
                                         mem_sources.file_mode(copy.path.join(&f.path), bytes, mode);
