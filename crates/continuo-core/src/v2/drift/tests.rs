@@ -290,13 +290,15 @@ fn ambiguity(mut f: Fixture) {
         .always
         .push(note("other", "Separate text.\n"));
     f.install();
+    let written = f.native();
     f.edit("<!-- continuo:note other -->", "boundary gone");
     let row = f.row();
     assert_eq!(row.candidates.len(), 2);
-    assert!(row.actions.is_empty());
-    assert!(!row.actions.contains(&Action::Reclaim));
+    assert_eq!(row.actions, [Action::Restore, Action::Unmanage]);
     assert!(f.drift().prepare(&row, Action::Reclaim).is_err());
     assert!(f.native().contains("boundary gone"));
+    f.resolve(&row, Action::Restore);
+    assert_eq!(f.native(), written);
     assert!(f.staging.head().unwrap().is_none());
 }
 
