@@ -32,6 +32,16 @@ impl Home {
         self.writer.dir().join(name.as_ref().unwrap())
     }
 
+    /// Files of the writer with `part` in their name were written `days` ago.
+    fn dated(&self, part: &str, days: u64) {
+        let at = SystemTime::now() - Duration::from_secs(days * DAY);
+        for path in self.names() {
+            if path.file_name().unwrap().to_str().unwrap().contains(part) {
+                fs::File::open(path).unwrap().set_modified(at).unwrap();
+            }
+        }
+    }
+
     fn names(&self) -> BTreeSet<PathBuf> {
         snapshot(self.writer.dir()).into_keys().collect()
     }
@@ -45,43 +55,32 @@ fn both(receipts: &[Receipt]) -> Vec<(&Receipt, usize, Side)> {
 }
 
 #[test]
-fn a_receipt_is_aged_only_past_fifty_others_and_thirty_days() {
+fn a_receipt_is_aged_after_thirty_days_by_the_date_of_its_file() {
     let h = Home::new();
-    let texts: Vec<String> = (0..51).map(|n| format!("v{n}")).collect();
-    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-    let receipts = h.versions("note", &texts);
+    let receipts = h.versions("note", &["one", "two"]);
+    let ids =
+        |n: usize| -> BTreeSet<String> { receipts[..n].iter().map(|r| r.id.clone()).collect() };
     let later = |days: u64| {
         let aged = h.writer.aged(now() + days * DAY).unwrap();
         let any = h.writer.any_aged(now() + days * DAY).unwrap();
         assert_eq!(any, !aged.is_empty(), "both have copies here");
         aged
     };
-    assert!(later(0).is_empty());
-    assert!(later(29).is_empty());
-    assert_eq!(later(31), BTreeSet::from([receipts[0].id.clone()]));
+    assert_eq!((later(0), later(29), later(31)), (ids(0), ids(0), ids(2)));
     // A clock that went back is no reason to clear anything.
     assert!(h.writer.aged(0).unwrap().is_empty());
     // The date is the receipt file's: one that was restored or touched since counts as younger.
-    let dated = |only: &str, days: u64| {
-        let at = SystemTime::now() - Duration::from_secs(days * DAY);
-        for path in h.names().iter().filter(|p| {
-            let name = p.file_name().unwrap().to_str().unwrap();
-            name.starts_with("receipt-") && name.contains(only)
-        }) {
-            fs::File::open(path).unwrap().set_modified(at).unwrap();
-        }
-    };
-    dated("", 40);
-    assert_eq!(later(0), BTreeSet::from([receipts[0].id.clone()]));
-    dated(&receipts[0].id, 0);
-    assert!(later(0).is_empty());
+    h.dated("", 40);
+    assert_eq!(later(0), ids(2));
+    h.dated(&receipts[1].id, 0);
+    assert_eq!(later(0), ids(1));
     // Nothing left to clear: the receipt is old, but there is nothing to look at.
     let gone = h
         .writer
         .discard(&h.lock, both(&receipts[..1]), usize::MAX)
         .unwrap();
     assert_eq!(gone, 1, "the first write replaced nothing");
-    assert!(!h.writer.any_aged(now() + 31 * DAY).unwrap());
+    assert!(!h.writer.any_aged(now()).unwrap());
     assert_eq!(h.writer.receipts().unwrap(), receipts);
 }
 
@@ -202,15 +201,69 @@ fn nothing_is_removed_while_a_write_is_unfinished_or_under_another_lock() {
         .unwrap_err();
     assert_eq!(e.code, "journal_pending");
     assert_eq!(h.names(), before);
-    // The transaction that was taken back leaves its backup: no receipt lists it.
     h.writer.recover(&h.lock).unwrap();
-    let left: BTreeSet<_> = h.names();
+    let left = h.names().len();
     h.writer
         .discard(&h.lock, both(&receipts), usize::MAX)
         .unwrap();
-    assert_eq!(left.len() - h.names().len(), 3);
-    assert!(h.names().iter().any(|path| {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        name.starts_with("backup-") && !receipts.iter().any(|r| name.contains(&r.id))
-    }));
+    assert_eq!(left - h.names().len(), 3);
+}
+
+/// A write that got no receipt leaves files nothing lists. After 30 days they go, and nothing
+/// else does: not while the journal may still need them, and never what a receipt lists, what
+/// has another name or what is no plain file.
+#[test]
+fn files_of_writes_without_a_receipt_go_after_thirty_days() {
+    let h = Home::new();
+    let receipts = h.versions("note", &["one", "two"]);
+    let next = batch_of(vec![change(
+        h.root.join("note"),
+        file("two"),
+        file("three"),
+    )]);
+    let start = h.names();
+    let since = || -> BTreeSet<PathBuf> { h.names().difference(&start).cloned().collect() };
+    // Killed before the journal: the backup is there, and nothing knows of it.
+    interrupt(&h, "journal", "temp", 1)
+        .apply(&h.lock, &next)
+        .unwrap_err();
+    assert_eq!(h.writer.recover(&h.lock).unwrap().action, Recovery::None);
+    let early = since();
+    assert!(!early.is_empty());
+    // Killed after it, and taken back.
+    interrupt(&h, "node", "temp", 1)
+        .apply(&h.lock, &next)
+        .unwrap_err();
+    h.dated("", 40);
+    let all = h.names();
+    let e = h.writer.discard_leftovers(&h.lock, now(), 9).unwrap_err();
+    assert_eq!((e.code.as_str(), h.names()), ("journal_pending", all));
+    h.writer.recover(&h.lock).unwrap();
+    let both = since();
+    assert!(both.len() > early.len());
+
+    // Names that only look like them, and one that leads elsewhere.
+    let (id, dir) = (Uuid::new_v4(), h.writer.dir().to_path_buf());
+    let outside = h.root.join("outside");
+    fs::write(&outside, b"mine").unwrap();
+    symlink(&outside, dir.join(format!("backup-{id}-0.json"))).unwrap();
+    for name in ["backup-mine-0.json", ".continuo-mine.tmp", "notes.txt"] {
+        fs::write(dir.join(name), b"mine").unwrap();
+    }
+    let mine: BTreeSet<PathBuf> = since().difference(&both).cloned().collect();
+    assert_eq!(mine.len(), 4);
+    let clear = |limit| h.writer.discard_leftovers(&h.lock, now(), limit).unwrap();
+
+    h.dated("", 29);
+    assert!(!h.writer.any_aged(now()).unwrap());
+    assert_eq!(clear(usize::MAX), 0);
+    h.dated("", 30);
+    assert!(h.writer.any_aged(now()).unwrap());
+    assert_eq!(clear(1), 1);
+    assert_eq!(clear(usize::MAX), both.len() - 1);
+    assert_eq!(since(), mine);
+    assert_eq!(fs::read(&outside).unwrap(), b"mine");
+    assert_eq!(h.writer.receipts().unwrap(), receipts);
+    h.rollback(&receipts[1].id).unwrap();
+    assert_eq!(fs::read(h.root.join("note")).unwrap(), b"one");
 }

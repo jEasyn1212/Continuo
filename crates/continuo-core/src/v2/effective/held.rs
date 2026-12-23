@@ -87,6 +87,13 @@ pub fn note_path(paths: &LocalPaths, id: &str, sha256: &str) -> Result<PathBuf> 
         .join(format!("{id}.md")))
 }
 
+/// The entry (`notes/<id>`, `skills/<id>`) that a path below [`root`] is a copy of.
+pub fn entry_of(paths: &LocalPaths, path: &Path) -> Option<String> {
+    let copy = path.strip_prefix(root(paths)).ok()?.iter().next()?;
+    let (kind, id) = copy.to_str()?.split_once('-')?;
+    Some(format!("{kind}/{id}"))
+}
+
 /// Repository path of an on-demand note's file (format v1: `notes/<id>.md`).
 pub fn note_repo_path(id: &str) -> Result<String> {
     Ok(format!("notes/{}.md", safe_id(id)?))

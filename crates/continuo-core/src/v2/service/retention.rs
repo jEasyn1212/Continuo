@@ -6,19 +6,23 @@
 //! * what `local.takeover_revert` reads while its batch has not been given back;
 //! * the copy a hand edit is compared with now.
 //!
+//! One with text of an encrypted entry goes after 30 days: neither the count nor a rollback
+//! keeps it, only the other two do.
+//!
 //! It runs after an operation that writes, after every sync round whatever came of it, and
 //! after the first operation of an opened App. The operation is over by then: a failure, or
 //! another holder of the lock, only means that the next one looks again.
 use super::{
     effective_ops::{now, switch_owner},
-    native_ops::candidates,
-    state::RepoState,
+    native_ops::{candidates, undoable},
+    state::{trusted_staging, RepoState},
     ServiceEnv,
 };
 use crate::{
     v2::{
-        contract::{Caller, Origin, Receipt},
-        effective::{self, KEEP_RECORDS},
+        contract::{Caller, FragmentSource, LocalPaths, Origin, Receipt},
+        effective::{self, held, Ledger, KEEP_RECORDS},
+        secrets::sealed::Confidential,
         takeover::store,
         writer::{Side, Writer},
     },
@@ -65,6 +69,7 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     if takeovers.pending.is_some() {
         return Ok(0);
     }
+    let left = writer.discard_leftovers(&lock, now, limit)?;
     let aged = writer.aged(now)?;
     let receipts = writer.receipts()?;
     let mut batches = Vec::new();
@@ -72,30 +77,49 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
         let at = |id: &String| receipts.iter().position(|r| &r.id == id);
         match batch.receipt_id.as_ref().and_then(at) {
             Some(at) => batches.push(at),
-            None => return Ok(0),
+            None => return Ok(left),
         }
     }
     let switches = writer.switch_receipts()?;
+    let ledger = effective::ledger_path(paths);
     let ordinary: BTreeSet<&str> = candidates(&receipts, &library.repo, paths.config_dir())
-        .filter(|r| switch_owner(&switches, &r.changeset).is_none() && writer.restorable(r))
+        .filter(|r| switch_owner(&switches, &r.changeset).is_none())
+        .filter(|r| undoable(&writer, &receipts, r, &ledger))
         .map(|r| r.id.as_str())
         .collect();
+    let stored = writer.copies()?;
     let history = History {
         receipts: &receipts,
         aged: &aged,
+        stored: &stored,
         library: &library.repo,
-        config: paths.config_dir(),
-        ledger: effective::ledger_path(paths),
+        paths,
+        ledger,
     };
-    writer.discard(&lock, history.unneeded(&ordinary, &batches), limit)
+    let (mut out, old) = history.unneeded(&ordinary, &batches);
+    if !old.is_empty() {
+        let confidential = Confidential::load(&trusted_staging(env, &library));
+        // Not known now: the next operation asks again.
+        if !confidential.unknown() {
+            let mut first = history.encrypted(&writer, old, &confidential);
+            first.append(&mut out);
+            out = first;
+        }
+    }
+    Ok(left + writer.discard(&lock, out, limit - left)?)
 }
+
+/// One stored copy: its receipt, the entry in it, and which of the two.
+type Stored<'a> = (&'a Receipt, usize, Side);
 
 struct History<'a> {
     /// Oldest first.
     receipts: &'a [Receipt],
     aged: &'a BTreeSet<String>,
+    /// Names of the copies that are left.
+    stored: &'a BTreeSet<String>,
     library: &'a Path,
-    config: &'a Path,
+    paths: &'a LocalPaths,
     ledger: PathBuf,
 }
 
@@ -105,12 +129,11 @@ impl<'a> History<'a> {
     /// machine whose agent files rarely change would keep every version of the effective ledger.
     fn expired(&self) -> Vec<bool> {
         let mut applies = 0;
+        let config = self.paths.config_dir();
         let mut out: Vec<bool> = (self.receipts.iter().rev().enumerate())
             .map(|(later, r)| {
                 let own = !r.entries.iter().any(|e| {
-                    e.written
-                        && !e.path.starts_with(self.config)
-                        && !e.path.starts_with(self.library)
+                    e.written && !e.path.starts_with(config) && !e.path.starts_with(self.library)
                 });
                 let followed = if own { later } else { applies };
                 applies += usize::from(!own);
@@ -121,13 +144,15 @@ impl<'a> History<'a> {
         out
     }
 
-    /// Copies to remove, oldest first. `ordinary` are the receipts `local.rollback` would undo
-    /// from their own copies, `batches` the receipts of takeovers that can still be given back.
+    /// Copies nothing needs, oldest first, and those of receipts 30 days old that stay for now
+    /// unless they hold encrypted text. `ordinary` are the receipts `local.rollback` would undo
+    /// from their own copies, `batches` the receipts of takeovers that can still be given back:
+    /// what a revert reads is in neither list, and neither is what drift compares.
     fn unneeded(
         &self,
         ordinary: &BTreeSet<&str>,
         batches: &[usize],
-    ) -> Vec<(&'a Receipt, usize, Side)> {
+    ) -> (Vec<Stored<'a>>, Vec<Stored<'a>>) {
         let expired = self.expired();
         // For each path, the newest receipt that lists it: its owner and what drift compares.
         let mut newest: BTreeMap<&Path, (usize, usize)> = BTreeMap::new();
@@ -141,54 +166,229 @@ impl<'a> History<'a> {
             }
         }
         let entry = |(at, index): (usize, usize)| &self.receipts[at].entries[index];
-        let mut whole: BTreeSet<usize> = batches.iter().copied().collect();
+        let config = self.paths.config_dir();
+        // Receipts and single backups a rollback reads.
+        let mut whole: BTreeSet<usize> = BTreeSet::new();
         let mut backups: BTreeSet<(usize, usize)> = BTreeSet::new();
         for (at, r) in self.receipts.iter().enumerate() {
             // Its files are as it left them, whatever a later write that was undone did.
             let stands = || {
                 r.entries
                     .iter()
-                    .filter(|e| e.written && !e.path.starts_with(self.config))
+                    .filter(|e| e.written && !e.path.starts_with(config))
                     .all(|e| entry(newest[e.path.as_path()]).after == e.after)
             };
             if ordinary.contains(r.id.as_str()) && (!expired[at] || stands()) {
                 whole.insert(at);
-                // What it did to the effective ledger is read from the next ledger write.
-                if ledgers.iter().any(|l| l.0 == at) {
-                    backups.extend(ledgers.iter().find(|l| l.0 > at));
-                }
+                // The effective ledger as it left it is read from the next ledger write.
+                backups.extend(ledgers.iter().find(|l| l.0 > at));
             }
         }
-        for &taken in batches {
+        // The same for the revert of a takeover.
+        let mut taken: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for &batch in batches {
             // The revert puts back what each file was when Continuo first wrote it after the
             // takeover, and the ledger from any write that replaced the same one.
             let mut seen = BTreeSet::new();
-            for (at, r) in self.receipts.iter().enumerate().skip(taken + 1) {
+            for (at, r) in self.receipts.iter().enumerate().skip(batch + 1) {
                 for (index, e) in r.entries.iter().enumerate() {
                     if seen.insert(e.path.as_path()) {
-                        backups.insert((at, index));
+                        taken.insert((at, index));
                     }
                 }
             }
-            if let Some(own) = ledgers.iter().find(|l| l.0 == taken) {
+            if let Some(own) = ledgers.iter().find(|l| l.0 == batch) {
                 let replaced = &entry(*own).before;
-                backups.extend(ledgers.iter().filter(|l| &entry(**l).before == replaced));
+                taken.extend(ledgers.iter().filter(|l| &entry(**l).before == replaced));
             }
         }
-        let mut out = Vec::new();
+        let left = |name: &Option<String>| name.as_ref().is_some_and(|n| self.stored.contains(n));
+        let (mut out, mut old) = (Vec::new(), Vec::new());
         for (at, r) in self.receipts.iter().enumerate() {
-            if !expired[at] || whole.contains(&at) {
+            if !self.aged.contains(&r.id) || batches.contains(&at) {
                 continue;
             }
+            let spent = expired[at] && !whole.contains(&at);
             for (index, e) in r.entries.iter().enumerate() {
-                if e.backup.is_some() && !backups.contains(&(at, index)) {
-                    out.push((r, index, Side::Before));
+                let here = (at, index);
+                if left(&e.backup) && !taken.contains(&here) {
+                    let list = match spent && !backups.contains(&here) {
+                        true => &mut out,
+                        false => &mut old,
+                    };
+                    list.push((r, index, Side::Before));
                 }
-                if e.baseline.is_some() && newest[e.path.as_path()] != (at, index) {
-                    out.push((r, index, Side::After));
+                if left(&e.baseline) && newest[e.path.as_path()] != here {
+                    let list = if spent { &mut out } else { &mut old };
+                    list.push((r, index, Side::After));
+                }
+            }
+        }
+        (out, old)
+    }
+
+    /// Those of `copies` that hold text of an entry encrypted now or at any time before. A copy
+    /// is one file: what else is in it goes with it.
+    fn encrypted(
+        &self,
+        writer: &Writer,
+        copies: Vec<Stored<'a>>,
+        confidential: &Confidential,
+    ) -> Vec<Stored<'a>> {
+        let rendered = self.rendered(confidential);
+        // The ledger one write left is the one the next replaced.
+        let mut ledgers: BTreeMap<&str, bool> = BTreeMap::new();
+        let mut holds = |(r, index, side): &Stored<'a>| {
+            let e = &r.entries[*index];
+            let digest = match side {
+                Side::Before => &e.before,
+                Side::After => &e.after,
+            };
+            if e.path == self.ledger {
+                let quotes = || {
+                    let node = writer.copy(r, *index, *side);
+                    node.is_some_and(|n| match Ledger::parse(&Some(n)) {
+                        Ok(l) => l.quotes().iter().any(|(k, id)| confidential.holds(*k, id)),
+                        // Of no use to anyone, and nobody can tell what is in it.
+                        Err(_) => true,
+                    })
+                };
+                return *ledgers
+                    .entry(digest.as_deref().unwrap_or_default())
+                    .or_insert_with(quotes);
+            }
+            if let Some(entry) = held::entry_of(self.paths, &e.path) {
+                return confidential.covers(&entry);
+            }
+            // The first encryption of an entry removes its plain files from the library.
+            if let Ok(file) = e.path.strip_prefix(self.library) {
+                return file.to_str().is_none_or(|f| confidential.covers_file(f));
+            }
+            rendered.contains(&(r.id.as_str(), *index, *side))
+        };
+        copies.into_iter().filter(|copy| holds(copy)).collect()
+    }
+
+    /// Copies of agents' files with text Continuo wrote there from an encrypted entry. A region
+    /// nobody manages any more still has its text until a write replaces it or the file goes.
+    fn rendered(&self, confidential: &Confidential) -> BTreeSet<(&'a str, usize, Side)> {
+        let mut there: BTreeMap<&Path, BTreeSet<Option<&str>>> = BTreeMap::new();
+        let mut out = BTreeSet::new();
+        for r in self.receipts {
+            for (index, e) in r.entries.iter().enumerate() {
+                let regions = there.entry(&e.path).or_default();
+                if !regions.is_empty() {
+                    out.insert((r.id.as_str(), index, Side::Before));
+                }
+                for f in &e.fragments {
+                    let from = |s: &FragmentSource| confidential.holds(s.kind, &s.id);
+                    match f.sha256.is_some() && f.sources.iter().any(from) {
+                        true => regions.insert(f.locator.as_deref()),
+                        false => regions.remove(&f.locator.as_deref()),
+                    };
+                }
+                if e.after.is_none() {
+                    regions.clear();
+                }
+                if !regions.is_empty() {
+                    out.insert((r.id.as_str(), index, Side::After));
                 }
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::contract::{EntryKind, Fragment, Layer, ReceiptEntry};
+
+    fn region(locator: Option<&str>, id: &str, there: bool) -> Fragment {
+        Fragment {
+            locator: locator.map(str::to_owned),
+            sources: vec![FragmentSource {
+                kind: EntryKind::Note,
+                id: id.into(),
+                layer: Layer::Common,
+                sha256: String::new(),
+            }],
+            readers: vec![],
+            sha256: there.then(String::new),
+            mode: None,
+        }
+    }
+
+    /// Which copies of one file hold encrypted text, write by write: `(before, after)`.
+    fn marks(writes: Vec<(bool, Vec<Fragment>)>) -> Vec<(bool, bool)> {
+        let receipts: Vec<Receipt> = (writes.into_iter().enumerate())
+            .map(|(n, (there, fragments))| Receipt {
+                id: n.to_string(),
+                changeset: String::new(),
+                writes: 1,
+                entries: vec![ReceiptEntry {
+                    path: "/agent/AGENTS.md".into(),
+                    before: None,
+                    after: there.then(String::new),
+                    before_mode: None,
+                    after_mode: None,
+                    backup: None,
+                    baseline: None,
+                    written: true,
+                    fragments,
+                }],
+                reverts: None,
+            })
+            .collect();
+        let (none, paths) = (BTreeSet::new(), LocalPaths::for_home(Path::new("/home")));
+        let history = History {
+            receipts: &receipts,
+            aged: &none,
+            stored: &none,
+            library: Path::new("/library"),
+            paths: &paths,
+            ledger: "/ledger".into(),
+        };
+        let found = history.rendered(&Confidential::of(&["notes/lamp"]));
+        let has = |r: &Receipt, side| found.contains(&(r.id.as_str(), 0, side));
+        (receipts.iter())
+            .map(|r| (has(r, Side::Before), has(r, Side::After)))
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_counts_from_the_write_that_put_encrypted_text_there_to_the_one_that_took_it() {
+        let (at, key) = (Some("block"), Some("/key"));
+        let lamp = |there| region(at, "lamp", there);
+        let open = || region(key, "open", true);
+        // Put there, next to plain text, and removed.
+        assert_eq!(
+            marks(vec![
+                (true, vec![open()]),
+                (true, vec![open(), lamp(true)]),
+                (true, vec![open(), lamp(false)]),
+                (true, vec![open()]),
+            ]),
+            [(false, false), (false, true), (true, false), (false, false)]
+        );
+        // Not managed any more: the text is still in the file when another region is written.
+        assert_eq!(
+            marks(vec![
+                (true, vec![lamp(true)]),
+                (true, vec![]),
+                (true, vec![open()]),
+                (true, vec![open(), region(at, "open", true)]),
+            ]),
+            [(false, true), (true, true), (true, true), (true, false)]
+        );
+        // The file went.
+        assert_eq!(
+            marks(vec![
+                (true, vec![region(None, "lamp", true)]),
+                (false, vec![]),
+                (true, vec![]),
+            ]),
+            [(false, true), (true, false), (false, false)]
+        );
     }
 }

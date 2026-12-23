@@ -916,6 +916,27 @@ fn ledger_after(
     }
 }
 
+/// Whether what undoing `receipt` reads is still stored: its backups and, when it wrote the
+/// effective ledger, the one of the next ledger write ([`ledger_after`]).
+pub(super) fn undoable(
+    writer: &Writer,
+    receipts: &[Receipt],
+    receipt: &Receipt,
+    ledger: &Path,
+) -> bool {
+    // This receipt's own ledger entry first, when it has one, then the next one.
+    let mut writes = receipts
+        .iter()
+        .skip_while(|r| r.id != receipt.id)
+        .filter_map(|r| Some((r, r.entries.iter().find(|e| e.written && e.path == ledger)?)));
+    let own = writes.next().is_some_and(|(r, _)| r.id == receipt.id);
+    writer.restorable(receipt)
+        && (!own
+            || writes
+                .next()
+                .is_none_or(|(_, next)| writer.has_backup(next)))
+}
+
 /// When receipt `id` recorded landings in the effective ledger and a later write rewrote the
 /// ledger since, the ledger as it is now with only those landings back at their state before
 /// `id` (`Some(None)` when that is already the case). Held entries, pins, records and the
@@ -1081,7 +1102,9 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
                 }
                 // One whose backups were cleared can no longer be undone.
                 None => {
-                    if target.is_none_or(|t| reads(r, t)) && writer.restorable(r) {
+                    let ledger = effective::ledger_path(ctx.env.paths());
+                    if target.is_none_or(|t| reads(r, t)) && undoable(writer, &receipts, r, &ledger)
+                    {
                         return Ok(Chosen::Receipt(r.id.clone()));
                     }
                 }

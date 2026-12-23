@@ -29,6 +29,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod sealed_retention;
+
 /// In every encrypted entry, and in nothing else. No operation may return it, and nothing but
 /// owner-only native files and local copies may hold it.
 const MARK: &str = "quokka lantern";

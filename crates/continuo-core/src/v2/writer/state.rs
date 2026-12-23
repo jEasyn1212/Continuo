@@ -61,6 +61,18 @@ pub(super) fn copy_of(name: &str) -> Option<&str> {
     rest.strip_suffix(".json")?
         .rsplit_once('-')
         .map(|(id, _)| id)
+        .filter(|id| valid_id(id))
+}
+
+/// The name [`Writer::save`] gives a file before it is moved into place.
+fn staging_name() -> String {
+    format!(".continuo-{}.tmp", Uuid::new_v4())
+}
+
+pub(super) fn staged(name: &str) -> bool {
+    name.strip_prefix(".continuo-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(valid_id)
 }
 
 /// The ID in a name [`receipt_name`] made.
@@ -127,7 +139,7 @@ impl Writer {
     }
 
     pub(super) fn save(&self, phase: &str, name: &str, data: &impl Serialize) -> Result<()> {
-        let temp = format!(".continuo-{}.tmp", Uuid::new_v4());
+        let temp = staging_name();
         self.replace(
             phase,
             &self.dir.join(name),
