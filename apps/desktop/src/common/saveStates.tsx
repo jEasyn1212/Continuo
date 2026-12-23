@@ -43,6 +43,8 @@ export interface LocalStatus {
   }[];
   unavailable: { target: string; error: { code: string; message: string } }[];
   held_back?: { items: string[] };
+  /** Files with encrypted content that other accounts can read; the next write tightens them. */
+  readable_by_others?: { paths: string[] };
   /** Only on a machine where a takeover was made or tried. */
   takeover?: TakeoverStatus;
 }

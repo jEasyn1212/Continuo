@@ -428,6 +428,17 @@ test("A skill folder with the person's files stays as a whole, and names them", 
   expect(text()).toContain("文件夹留着");
 });
 
+test("Encrypted content other accounts can read is said, and a write tightens it", async () => {
+  Object.assign(status, {
+    readable_by_others: { paths: [`${HOME}/.claude/CLAUDE.md`, "/other"] },
+  });
+  answers["local.plan"] = () => ok(plan([file(".claude/CLAUDE.md")]));
+  await open();
+  await screen.findByText(/这台电脑上的其他账户也能读/);
+  expect(text()).not.toContain("/other");
+  await screen.findByRole("button", { name: "写入到这个 agent" });
+});
+
 const leaving = (more: object) => ({
   from: "default",
   to: "travel",

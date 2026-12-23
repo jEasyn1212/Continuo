@@ -121,7 +121,16 @@ beforeEach(() => {
   answers = {
     "local.scan": () => ok({ instances: [] }),
     "layout.list": () =>
-      ok({ layouts: [{ id: "main", selected: true, targets: [], needs: [] }] }),
+      ok({
+        layouts: [
+          {
+            id: "main",
+            selected: true,
+            targets: [{ id: "one", agent: "desk", status: { state: "ready" } }],
+            needs: [],
+          },
+        ],
+      }),
     "library.list": () => ok({ head: "h1", entries: rows }),
     "library.read": ({ kind, id }) => {
       const found = rows.find((r) => r.kind === kind && r.id === id);
@@ -462,34 +471,60 @@ test("Deleting and renaming go through the confirmation and show what is left", 
   });
 });
 
-test("Encryption warns about history, is refused while in use, and hides the text afterwards", async () => {
+test("Encryption names who reads it and warns about history, then hides the text", async () => {
   answers["library.encrypt"] = needs("library.encrypt");
   confirmed = () => {
     rows = rows.map((r) =>
-      r.id === "spare" ? { ...r, encrypted: true, title: "spare" } : r,
+      r.id === "rules" ? { ...r, encrypted: true, title: "rules" } : r,
     );
-    texts.spare = null;
+    texts.rules = null;
     return ok({ commit: "c" });
   };
   await open();
   await click("加密", await manage());
-  expect((await manage()).textContent).toContain("还在组合「共用」里");
+  const form = await manage();
   expect(
-    within(await manage()).queryByRole("button", { name: /然后加密/ }),
-  ).toBeNull();
-
-  await click("备用");
-  await click("加密", await manage());
-  expect((await manage()).textContent).toContain("明文留在 Git 历史里");
-  await click("看确认内容，然后加密", await manage());
+    within(form).getByRole("list", { name: "受影响的落点" }).textContent,
+  ).toContain("one");
+  expect(form.textContent).toContain("加密以后照样能读到");
+  expect(form.textContent).toContain("明文留在 Git 历史里");
+  await click("看确认内容，然后加密", form);
   await act(async () =>
     fireEvent.click(
       within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
     ),
   );
-  await toast("「备用」已经加密，并推送到私有仓");
+  await toast("「规矩」已经加密，并推送到私有仓");
   await screen.findByText(/整份加密了/);
   expect(document.querySelector("textarea")).toBeNull();
+  // Neither works on an encrypted entry, so neither is offered.
+  for (const name of ["改编号", "删除", "加密"])
+    expect(within(await manage()).queryByRole("button", { name })).toBeNull();
+  await click("去同步");
+  expect(openPage).toHaveBeenCalledWith("sync");
+});
+
+test("Encryption of a text no landing reads says so, and one that cannot be told says that", async () => {
+  await open();
+  await click("备用");
+  await click("加密", await manage());
+  expect((await manage()).textContent).toContain("没有落点在用它");
+  cleanup();
+  blocked = ["two"];
+  await open();
+  await click("加密", await manage());
+  expect((await manage()).textContent).toContain("还有 1 个落点现在算不出内容");
+});
+
+test("A machine outside the list of devices is led there instead of failing", async () => {
+  answers["device.list"] = () =>
+    ok({ recipients: null, this_device: { member: false } });
+  await open();
+  await click("加密", await manage());
+  await screen.findByText(/还不在设备名单里/);
+  expect(screen.queryByRole("button", { name: /然后加密/ })).toBeNull();
+  await click("去同步页", await manage());
+  expect(openPage).toHaveBeenCalledWith("sync");
 });
 
 test("Encryption that is not provided has no button", async () => {

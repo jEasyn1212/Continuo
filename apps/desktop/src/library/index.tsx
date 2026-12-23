@@ -221,9 +221,7 @@ export function LibraryPage() {
           </strong>
           <p>
             {unknown.map((t) => title(t.target)).join("、")}
-            {items.some((e) => e.encrypted && e.sets.length)
-              ? "。组合里有加密的内容，现在的版本还不能把它交给 agent。把加密的条目移出组合，就能恢复。"
-              : "。原因在「每个 agent 读到什么」里。"}
+            。原因在「每个 agent 读到什么」里。
           </p>
         </div>
       )}

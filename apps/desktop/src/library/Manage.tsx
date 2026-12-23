@@ -1,9 +1,19 @@
 import { useState } from "react";
-import { oneLine, Panel, useConnection } from "../common";
-import { Unfinished, useActing, type Done } from "./acting";
+import {
+  call,
+  LandingLabel,
+  oneLine,
+  Panel,
+  patient,
+  useConnection,
+  useLoad,
+  useShell,
+} from "../common";
+import { Unfinished, useActing, type Acting, type Done } from "./acting";
 import { Proposal } from "./Proposal";
-import type { Kind, Row, Written } from "./types";
-import { KINDS, validId } from "./words";
+import type { Composition, Kind, Row, Written } from "./types";
+import { readers } from "./Uses";
+import { KINDS, USES, validId } from "./words";
 
 type Task = "rename" | "encrypt" | "delete";
 
@@ -12,6 +22,7 @@ export function Manage({
   row,
   entries,
   sets,
+  composition,
   when,
   locked,
   reread,
@@ -20,13 +31,13 @@ export function Manage({
   row: Row & { kind: Kind };
   entries: Row[];
   sets: Row[];
+  composition: Composition | undefined;
   when: string;
   locked: boolean;
   reread: () => void;
   /** `id`: what to show next; `null` when the entry is gone. */
   onDone: (done: Done, id: string | null) => void;
 }) {
-  const { can } = useConnection();
   const [task, setTask] = useState<Task | null>(null);
   const [newId, setNewId] = useState("");
   const acting = useActing(reread);
@@ -51,12 +62,14 @@ export function Manage({
     (s) => `「${oneLine(sets.find((x) => x.id === s.id)?.title ?? s.id)}」`,
   );
   const encryptable = kind !== "mcp" && !row.encrypted && !row.vendor;
-  // Core cannot give an encrypted entry to an agent yet: every landing using it would stop.
-  const inUse = row.sets.length > 0 || !!row.required_by?.length;
-  const mayEncrypt = can("library.encrypt");
   return (
     <Panel title="管理">
-      {locked ? (
+      {row.encrypted ? (
+        <p className="muted">
+          加密的条目不能改编号，也不能删除。不想再给 agent
+          用，就在上面把它从组合里移出。
+        </p>
+      ) : locked ? (
         <p className="muted">先保存或放弃正在改的内容，再来改编号或删除。</p>
       ) : !task ? (
         <div className="actions library-start">
@@ -180,70 +193,151 @@ export function Manage({
           </p>
         </Proposal>
       ) : (
-        <div className="inset library-proposal">
-          <p>
-            <strong>
-              加密以后，私有仓里的{KINDS[kind].name}只有你批准过的设备能打开。
-            </strong>
-          </p>
-          <ul className="bullets">
-            <li>
-              以前的内容还是明文留在 Git 历史里，加密藏不住已经提交过的版本。
-            </li>
-            <li>
-              加密后这里只显示编号，不显示标题和正文，也不能在这里改或改回明文。
-            </li>
-            <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
-            <li>要连上私有仓，加密后的文件会马上推送上去。</li>
-          </ul>
-          {inUse ? (
-            <p className="warn-text">
-              {usedBy.length
-                ? `${name}还在组合${usedBy.join("、")}里。`
-                : `还有技能需要${name}。`}
-              现在的版本还不能把加密的内容交给
-              agent，加密以后，用到它的落点会全部停止更新。要加密的话，先把它从这些地方移出。
-            </p>
-          ) : (
-            mayEncrypt !== "ready" && (
-              <p className="muted">
-                {mayEncrypt === "off"
-                  ? "这个网页没有开启需要的权限。请到 App 里做，或者重启 Continuo Web 并加上 --allow-writes --allow-admin --allow-network。"
-                  : "这个功能尚未提供。"}
-              </p>
-            )
-          )}
-          <Unfinished acting={acting} />
-          <div className="actions">
-            <button type="button" disabled={acting.busy} onClick={close}>
-              取消
-            </button>
-            {mayEncrypt === "ready" && !inUse && (
-              <button
-                type="button"
-                className="primary"
-                disabled={acting.busy}
-                onClick={async () => {
-                  const outcome = await acting.run<unknown>("library.encrypt", {
-                    kind,
-                    id,
-                  });
-                  if (outcome.status === "done")
-                    onDone(
-                      {
-                        what: `${name}已经加密，并推送到私有仓`,
-                        note: "以前的明文还留在 Git 历史里。",
-                      },
-                      id,
-                    );
-                }}
-              >
-                {acting.busy ? "正在处理…" : "看确认内容，然后加密"}
-              </button>
-            )}
-          </div>
-        </div>
+        <Encrypt
+          row={row}
+          name={name}
+          landings={composition && readers(composition, kind, id)}
+          unknown={composition?.targets.filter((t) => t.error).length ?? 0}
+          acting={acting}
+          onCancel={close}
+          onDone={(done) => onDone(done, id)}
+        />
       )}
     </Panel>
+  );
+}
+
+/** Encrypts the whole entry: who reads it now goes on reading it, and what stays readable. */
+function Encrypt({
+  row,
+  name,
+  landings,
+  unknown,
+  acting,
+  onCancel,
+  onDone,
+}: {
+  row: Row & { kind: Kind };
+  name: string;
+  /** Absent while nobody can tell which landings read it. */
+  landings?: ReturnType<typeof readers>;
+  unknown: number;
+  acting: Acting;
+  onCancel: () => void;
+  onDone: (done: Done) => void;
+}) {
+  const { can } = useConnection();
+  const { openPage } = useShell();
+  const may = can("library.encrypt");
+  // Without a confirmed list of devices there is nobody to encrypt for.
+  const devices = useLoad(
+    may === "ready" && can("device.list") === "ready" ? "devices" : null,
+    () =>
+      patient(() => call<{ this_device?: { member: boolean } }>("device.list")),
+  );
+  const outside = devices.data?.this_device?.member === false;
+  const written = landings?.filter((l) => l.use !== "manual") ?? [];
+  const { kind, id } = row;
+  return (
+    <div className="inset library-proposal">
+      <p>
+        <strong>
+          加密以后，私有仓里的{KINDS[kind].name}只有你批准过的设备能打开。
+        </strong>
+      </p>
+      {written.length > 0 ? (
+        <>
+          <p>
+            这台电脑上有 {written.length} 个落点在用它，加密以后照样能读到：
+          </p>
+          <ul className="rows" aria-label="受影响的落点">
+            {written.map((l) => (
+              <li key={l.target}>
+                <LandingLabel agent={l.agent} landing={l.target} />
+                <span className="tag">{USES[l.use]}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        landings &&
+        !unknown && <p>这台电脑上没有落点在用它，不影响任何 agent。</p>
+      )}
+      {(!landings || unknown > 0) && (
+        <p className="warn-text">
+          {landings
+            ? `还有 ${unknown} 个落点现在算不出内容，不知道有没有在用它。`
+            : "现在算不出有哪些落点在用它。"}
+        </p>
+      )}
+      <ul className="bullets">
+        <li>以前的内容还是明文留在 Git 历史里，加密藏不住已经提交过的版本。</li>
+        {written.length > 0 && (
+          <li>
+            写给 agent 的文件必须是明文，agent
+            才读得懂。这些文件会改成只有你的账户能读，备份里也可能留着明文。
+          </li>
+        )}
+        {row.layouts.length > 0 && (
+          <li>
+            用布局 {row.layouts.join("、")}{" "}
+            的其他电脑，要先在设备名单里，才能继续收到它的更新。
+          </li>
+        )}
+        <li>
+          加密后这里只显示编号，不显示标题和正文，也不能在这里改、改编号、删除，或者改回明文。
+        </li>
+        <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
+        <li>要连上私有仓，加密后的文件会马上推送上去。</li>
+      </ul>
+      {outside && (
+        <div className="notice">
+          <p>
+            这台电脑还不在设备名单里，现在加密不了。先到「设备与密钥」里建好恢复口令，或者申请加入。
+          </p>
+          <button type="button" onClick={() => openPage("sync")}>
+            去同步页
+          </button>
+        </div>
+      )}
+      {may !== "ready" && (
+        <p className="muted">
+          {may === "off"
+            ? "这个网页没有开启需要的权限。请到 App 里做，或者重启 Continuo Web 并加上 --allow-writes --allow-admin --allow-network。"
+            : "这个功能尚未提供。"}
+        </p>
+      )}
+      <Unfinished acting={acting} />
+      <div className="actions">
+        <button type="button" disabled={acting.busy} onClick={onCancel}>
+          取消
+        </button>
+        {may === "ready" && !outside && (
+          <button
+            type="button"
+            className="primary"
+            disabled={acting.busy || devices.loading}
+            onClick={async () => {
+              const outcome = await acting.run<unknown>("library.encrypt", {
+                kind,
+                id,
+              });
+              if (outcome.status === "done")
+                onDone({
+                  what: `${name}已经加密，并推送到私有仓`,
+                  note:
+                    "以前的明文还留在 Git 历史里。" +
+                    (written.length
+                      ? "还差一步：到同步页同步一次，这台电脑才会换成加密后的版本。"
+                      : ""),
+                  sync: written.length > 0,
+                });
+            }}
+          >
+            {acting.busy ? "正在处理…" : "看确认内容，然后加密"}
+          </button>
+        )}
+      </div>
+    </div>
   );
 }

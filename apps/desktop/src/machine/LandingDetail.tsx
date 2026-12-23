@@ -55,6 +55,10 @@ export function LandingDetail({
   // Never written: nothing here to protect, so all of it is previewed and confirmed at once.
   const fresh = !!status && !regions.length;
   const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
+  const exposed =
+    status?.readable_by_others?.paths.filter((path) =>
+      regions.some((r) => r.region.path === path),
+    ) ?? [];
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
@@ -88,6 +92,20 @@ export function LandingDetail({
         )}
         {held.length > 0 && !writable && <Waits items={held} round={round} />}
         <KeptPackages items={kept} />
+        {exposed.length > 0 && (
+          <div className="notice">
+            <p>
+              这些文件里有加密条目的内容，但这台电脑上的其他账户也能读。写入一次，就会改成只有你的账户能读。
+            </p>
+            <ul className="bullets">
+              {exposed.map((path) => (
+                <li key={path}>
+                  <PathText path={path} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {stuck && (
           <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
         )}

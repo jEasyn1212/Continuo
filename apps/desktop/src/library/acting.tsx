@@ -75,6 +75,8 @@ export interface Done {
   /** Absent for encryption, which publishes by itself. */
   written?: Written;
   note?: string;
+  /** This machine follows only after a sync. */
+  sync?: boolean;
   /** What the person had seen; names the landings. */
   preview?: Preview;
 }
@@ -82,7 +84,7 @@ export interface Done {
  * After a change: where it is now and where it is not yet, each from what the service reported.
  */
 export function Receipt({
-  done: { what, written, note, preview },
+  done: { what, written, note, sync: behind, preview },
   onClose,
 }: {
   done: Done;
@@ -99,6 +101,15 @@ export function Receipt({
       <div className="notice" role="status">
         <strong>{what}</strong>
         {note && <p>{note}</p>}
+        {behind && (
+          <button
+            type="button"
+            className="primary"
+            onClick={() => openPage("sync")}
+          >
+            去同步
+          </button>
+        )}
         <button type="button" onClick={onClose}>
           知道了
         </button>
