@@ -993,7 +993,7 @@ fn reads(receipt: &Receipt, target: &str) -> bool {
 
 /// Receipts a rollback may revert, newest first: they wrote native bytes, are not themselves
 /// rollbacks, were not rolled back, and are neither library nor bookkeeping writes.
-fn candidates<'a>(
+pub(super) fn candidates<'a>(
     receipts: &'a [Receipt],
     repo: &'a Path,
     config: &'a Path,
@@ -1079,8 +1079,9 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
                         });
                     }
                 }
+                // One whose backups were cleared can no longer be undone.
                 None => {
-                    if target.is_none_or(|t| reads(r, t)) {
+                    if target.is_none_or(|t| reads(r, t)) && writer.restorable(r) {
                         return Ok(Chosen::Receipt(r.id.clone()));
                     }
                 }

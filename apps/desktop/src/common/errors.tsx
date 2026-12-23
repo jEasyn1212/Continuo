@@ -205,6 +205,12 @@ export function describeError(error: unknown): ErrorText {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  if (code === "out_of_scope" && typeof details.link === "string")
+    return {
+      title: `${details.link} 是一个链接，Continuo 不会顺着它读写`,
+      next: "把它换成普通目录，里面放链接指向的内容，再试一次。",
+      detail: detailOf(code, message, details),
+    };
   if (code === "confirmation_declined" && details.reason === "input_cancelled")
     return {
       title: "没有输入完，没有做任何改动",

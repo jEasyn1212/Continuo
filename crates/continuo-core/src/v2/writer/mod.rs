@@ -26,9 +26,11 @@ mod nodes;
 #[path = "unsupported.rs"]
 mod nodes;
 mod places;
+mod retain;
 mod state;
 mod switch;
 
+pub use retain::Side;
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
@@ -306,18 +308,22 @@ impl Writer {
         Ok(())
     }
 
-    /// When receipt `id` was stored, in seconds since the epoch, for display only.
+    /// When receipt `id` was stored, in seconds since the epoch.
     pub fn stored_at(&self, id: &str) -> Result<Option<u64>> {
         for (_, name) in self.receipt_files()? {
             if name.ends_with(&format!("-{id}.json")) {
-                let written = std::fs::symlink_metadata(self.dir.join(&name))?.modified();
-                return Ok(written
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()));
+                return self.written_at(&name);
             }
         }
         Ok(None)
+    }
+
+    fn written_at(&self, name: &str) -> Result<Option<u64>> {
+        let written = std::fs::symlink_metadata(self.dir.join(name))?.modified();
+        Ok(written
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()))
     }
 
     /// The node receipt `id` left at `path`, as stored when it was written: what a later hand
@@ -508,10 +514,7 @@ impl Writer {
 
     /// All stored receipts, oldest first.
     pub fn receipts(&self) -> Result<Vec<Receipt>> {
-        self.receipt_files()?
-            .into_iter()
-            .map(|(_, name)| self.stored(&name))
-            .collect()
+        self.all_stored()
     }
 }
 

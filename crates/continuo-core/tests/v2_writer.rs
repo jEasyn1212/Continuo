@@ -25,6 +25,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 mod writer_races;
+mod writer_retain;
 mod writer_swap;
 
 struct Home {

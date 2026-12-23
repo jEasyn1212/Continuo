@@ -44,13 +44,29 @@ pub(super) struct Journal {
     pub places: Option<Places>,
 }
 
-fn backup_name(id: &str, index: usize) -> String {
+pub(super) fn backup_name(id: &str, index: usize) -> String {
     format!("backup-{id}-{index}.json")
 }
 
 /// Stored copy of the `after` node of a file: the baseline B8 compares hand edits against.
-fn baseline_name(id: &str, index: usize) -> String {
+pub(super) fn baseline_name(id: &str, index: usize) -> String {
     format!("baseline-{id}-{index}.json")
+}
+
+/// The receipt a stored copy belongs to, by its file name.
+pub(super) fn copy_of(name: &str) -> Option<&str> {
+    let rest = name
+        .strip_prefix("backup-")
+        .or_else(|| name.strip_prefix("baseline-"))?;
+    rest.strip_suffix(".json")?
+        .rsplit_once('-')
+        .map(|(id, _)| id)
+}
+
+/// The ID in a name [`receipt_name`] made.
+pub(super) fn receipt_id(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("receipt-")?.strip_suffix(".json")?;
+    rest.split_once('-').map(|(_, id)| id)
 }
 
 pub(super) fn receipt_name(seq: u64, id: &str) -> String {
@@ -91,19 +107,23 @@ pub(super) fn make_receipt(
     })
 }
 
-impl Writer {
-    fn load<T: DeserializeOwned + Serialize>(&self, name: &str) -> Result<Option<T>> {
-        match nodes::read(&self.dir.join(name))? {
-            None => Ok(None),
-            Some(NodeState::File { content, mode }) if mode & 0o111 == 0 => {
-                let record: Checked<T> = serde_json::from_slice(&content).map_err(|_| corrupt())?;
-                if record.digest != digest_json(&record.data)? {
-                    return Err(corrupt());
-                }
-                Ok(Some(record.data))
+fn decoded<T: DeserializeOwned + Serialize>(node: Option<NodeState>) -> Result<Option<T>> {
+    match node {
+        None => Ok(None),
+        Some(NodeState::File { content, mode }) if mode & 0o111 == 0 => {
+            let record: Checked<T> = serde_json::from_slice(&content).map_err(|_| corrupt())?;
+            if record.digest != digest_json(&record.data)? {
+                return Err(corrupt());
             }
-            _ => Err(corrupt()),
+            Ok(Some(record.data))
         }
+        _ => Err(corrupt()),
+    }
+}
+
+impl Writer {
+    pub(super) fn load<T: DeserializeOwned + Serialize>(&self, name: &str) -> Result<Option<T>> {
+        decoded(nodes::read(&self.dir.join(name))?)
     }
 
     pub(super) fn save(&self, phase: &str, name: &str, data: &impl Serialize) -> Result<()> {
@@ -204,7 +224,12 @@ impl Writer {
             return Err(corrupt());
         }
         let node = match expected {
-            Some(name) => self.load(&name)?,
+            Some(name) => Some(self.load(&name)?.ok_or_else(|| {
+                Code::NotFound.err(
+                    "the backup this needs is no longer stored: it was cleared after its \
+                     retention, and that write can no longer be rolled back",
+                )
+            })?),
             None => None,
         };
         if node_sha256(&node) != entry.before || dir_mode_changed(node.as_ref(), entry.before_mode)
@@ -246,11 +271,20 @@ impl Writer {
     }
 
     pub(super) fn stored(&self, name: &str) -> Result<Receipt> {
-        let receipt: Receipt = self.load(name)?.ok_or_else(corrupt)?;
-        if !valid_id(&receipt.id) || !name.ends_with(&format!("-{}.json", receipt.id)) {
-            return Err(corrupt());
-        }
-        Ok(receipt)
+        checked_receipt(name, self.load(name)?)
+    }
+
+    /// Every receipt stays for good and most operations read them all, so the directory is
+    /// looked up once and not again for each file.
+    pub(super) fn all_stored(&self) -> Result<Vec<Receipt>> {
+        let files = self.receipt_files()?;
+        let names: Vec<&str> = files.iter().map(|(_, name)| name.as_str()).collect();
+        let nodes = nodes::read_in(&self.dir, &names)?;
+        names
+            .iter()
+            .zip(nodes)
+            .map(|(name, node)| checked_receipt(name, decoded(node)?))
+            .collect()
     }
 
     pub(super) fn finish(&self, j: &Journal, complete: bool) -> Result<()> {
@@ -272,6 +306,14 @@ impl Writer {
         }
         self.clear(j)
     }
+}
+
+fn checked_receipt(name: &str, receipt: Option<Receipt>) -> Result<Receipt> {
+    let receipt = receipt.ok_or_else(corrupt)?;
+    if !valid_id(&receipt.id) || !name.ends_with(&format!("-{}.json", receipt.id)) {
+        return Err(corrupt());
+    }
+    Ok(receipt)
 }
 
 fn valid_id(id: &str) -> bool {

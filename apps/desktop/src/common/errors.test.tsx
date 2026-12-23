@@ -141,3 +141,19 @@ test("Why macOS did not verify the owner is told apart", () => {
   expect(new Set(titles).size).toBe(3);
   for (const title of titles) expect(title).toContain("没有做任何改动");
 });
+
+test("A linked directory is named, with what to do about it", () => {
+  const { title, next, detail } = describeError(
+    new ServiceError("out_of_scope", "~/.claude/skills is a symbolic link", {
+      link: "~/.claude/skills",
+      next: "put a real directory in its place",
+    }),
+  );
+  expect(title).toContain("~/.claude/skills");
+  expect(title).toContain("链接");
+  expect(next).toContain("普通目录");
+  expect(detail).toContain("put a real directory in its place");
+  expect(describeError(new ServiceError("out_of_scope", "")).title).toBe(
+    ERRORS.out_of_scope[0],
+  );
+});
