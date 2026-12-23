@@ -1,7 +1,10 @@
 //! Invert only the single note whose replacement explains the whole fragment.
 //! No guessed splitting, imported file wrappers or expanded index lines.
 use super::*;
-use crate::{format_v1, v2::secrets::sealed};
+use crate::{
+    format_v1,
+    v2::{effects::note_effects, secrets::sealed},
+};
 use serde_json::Value;
 
 pub(super) struct Edit {
@@ -231,7 +234,12 @@ impl Drift<'_> {
                     after: Some(RepoBlob::text(updated)),
                 }],
             },
-            effects.dedup(),
+            // What the edit adds goes to every landing and device that uses the note, also when
+            // this agent makes nothing of it.
+            joined(
+                note_effects(&edit.id, Some(body), Some(&edit.body)),
+                effects,
+            ),
         ))
     }
 }

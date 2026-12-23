@@ -254,7 +254,7 @@ fn reported(
             })));
     }
     let before = ledger(env)?;
-    let report = with_engine(env, lock, run)?;
+    let report = with_engine(env, lock, run).map_err(|cause| super::put_back(env, lock, cause))?;
     let mut out = serde_json::to_value(&report)?;
     for (row, h) in out["held"]
         .as_array_mut()
