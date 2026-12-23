@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AgentLabel, LandingLabel } from "./agents";
+import { AgentLabel, LandingLabel, useTitle } from "./agents";
 import {
   Bullets,
   Degradations,
@@ -11,6 +11,7 @@ import {
 } from "./changes";
 import { Fold } from "./Fold";
 import { PathText } from "./PathText";
+import { Said } from "./plain";
 import { oneLine } from "./visible";
 
 export interface LegacyEntry {
@@ -110,7 +111,9 @@ export function Skipped({ plan }: { plan: TakeoverPreview }) {
         <li key={agent}>
           <span>
             <AgentLabel agent={agent} />
-            <small>{oneLine(detail)}</small>
+            <small>
+              <Said text={detail} />
+            </small>
           </span>
           <span className="tag">跳过</span>
         </li>
@@ -133,6 +136,33 @@ const replacedIn = (r: TakeoverPreview["resources"][number]) =>
  * yet, or what every agent gets, each file, the backup, and what is left to the person. The
  * button that takes over belongs to the page.
  */
+/** Why the whole takeover waits, said for this page; core's sentence stays under 「详细」. */
+const BLOCKED: Record<string, string> = {
+  revert_incomplete: "上次整批退回没有做完，先把它做完",
+  pending_transaction: "上一次写入没有做完，先恢复它",
+  legacy_writer_unverified: "看不出旧的同步工具停没停，先确认它停了",
+  unreviewed_worktree: "知识库文件夹里有还没存好的改动，先处理它们",
+  invalid_library: "知识库的内容没有通过检查，先修好它",
+  incomplete_snapshot: "有第三方技能还没有导入完整，先把它补全",
+  merge_driver_mismatch: "布局里用到的合并程序没有通过检查",
+  auto_memory_forbidden: "这里是 agent 自己的记忆，Continuo 不能写",
+  render_failed: "算不出要写给这个 agent 的内容",
+  blocked_plan: "有一处现在不能写",
+  unknown_effect: "有一处改动看不出会带来什么影响，先不写",
+  planner_conflict: "两处内容要写到同一个地方",
+};
+function Blocker({ of }: { of: TakeoverPreview["blockers"][number] }) {
+  const title = useTitle();
+  const words = BLOCKED[of.kind];
+  return (
+    <>
+      {of.target && `${title(of.target)}：`}
+      {words ?? <Said text={of.detail} />}
+      {words && <Fold title="详细">{oneLine(of.detail)}</Fold>}
+    </>
+  );
+}
+
 export function TakeoverPlan({
   plan,
   retry,
@@ -185,8 +215,12 @@ export function TakeoverPlan({
           <Bullets
             items={blockers.map((blocker) => (
               <>
-                {oneLine(blocker.detail)}
-                {blocker.path && <PathText path={blocker.path} />}
+                <Blocker of={blocker} />
+                {blocker.path && !blocker.detail.includes(blocker.path) && (
+                  <div>
+                    <PathText path={blocker.path} />
+                  </div>
+                )}
               </>
             ))}
           />
@@ -302,7 +336,9 @@ export function TakeoverPlan({
               <li key={entry.id}>
                 <span>
                   <strong>{oneLine(entry.name)}</strong>
-                  <small>{oneLine(entry.stop_instructions)}</small>
+                  <small>
+                    <Said text={entry.stop_instructions} />
+                  </small>
                 </span>
                 <span
                   className={entry.state === "paused" ? "tag done" : "tag warn"}
@@ -319,9 +355,9 @@ export function TakeoverPlan({
       {plan.unverified_native_capabilities.length > 0 && (
         <Fold title="还没有在真实 agent 上验证过的地方">
           <Bullets
-            items={plan.unverified_native_capabilities.map((u) =>
-              oneLine(u.reason),
-            )}
+            items={plan.unverified_native_capabilities.map((u) => (
+              <Said text={u.reason} />
+            ))}
           />
         </Fold>
       )}

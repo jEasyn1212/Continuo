@@ -37,7 +37,7 @@ pub(crate) use native::{graded, joined, standing};
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView},
+            host::{AdapterHost, HostView, Stopped},
             planner::{
                 retire::{package, Users},
                 KnownReader,
@@ -91,8 +91,14 @@ pub trait Hooks {
     fn judged(&self, _place: &Landing) -> bool {
         false
     }
-    /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
-    fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;
+    /// Why nothing is written for the agent of `instance` now, asked on this machine whatever
+    /// version is on record.
+    fn stopped(&self, _instance: &Instance) -> Option<Stopped> {
+        None
+    }
+    /// C3 grant status of `secret` for the connection `entry` of `target`
+    /// (`secrets::grants::inspect`); `false` = 待配置.
+    fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool>;
     /// `[merge_drivers]` of `local.toml`.
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
@@ -174,7 +180,8 @@ pub struct Report {
     pub record: Option<String>,
     pub applied: Vec<EntryKey>,
     pub held: Vec<HeldView>,
-    /// What this left in the agents' files for the person to take out.
+    /// What this left to the person: something in an agent's file to take out, a secret to
+    /// release again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub manual_steps: Vec<String>,
     /// Landings this round left alone because the person gave them back.
@@ -236,6 +243,11 @@ impl Prepared {
     /// Skills nothing uses after this that stay as a whole.
     pub(crate) fn kept_packages(&self) -> &[KeptPackage] {
         &self.planned.packages
+    }
+
+    /// Left to the person after this: see `Report::manual_steps`.
+    pub(crate) fn manual_steps(&self) -> &[String] {
+        &self.planned.manual_steps
     }
 }
 

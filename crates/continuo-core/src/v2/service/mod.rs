@@ -248,6 +248,8 @@ pub struct Ctx<'a> {
     /// `prepare` (D1), and the first one on a machine with local state. `None` otherwise; a
     /// handler that needs a lock there takes and drops its own.
     pub lock: Option<&'a TxLock>,
+    /// The first `prepare` of this call, for the second one: what the person has confirmed.
+    pub confirmed: Option<&'a Prepared>,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -326,10 +328,11 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
+            serving(&env, caller, || {
                 super::git::control::reading(|| {
                     handlers::with_grant_host(&env, method, || {
                         Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                            .map_err(|e| env.adapters().explain(e))
                     })?
                 })
             })
@@ -350,7 +353,7 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
+            serving(&env, caller, || {
                 Self::run(&env, caller, method, params, move |_| handler.take())
             })
         })
@@ -395,6 +398,7 @@ impl Service {
             caller,
             op,
             lock: None,
+            confirmed: None,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -534,10 +538,16 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let again = prepare(
         &Ctx {
             lock: Some(&lock),
+            confirmed: Some(&prepared),
             ..*ctx
         },
         params,
-    )?;
+    )
+    // A release that could be confirmed and cannot be made now is a changed one too.
+    .map_err(|e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
+        true => changed.err("what this release depends on changed after it was confirmed; nothing was written, preview it again"),
+        false => e,
+    })?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
         let message = if typed.is_some() {
             "the plan changed while something was being typed; what was typed is discarded"
@@ -575,6 +585,11 @@ fn readable(home: &Path, effects: &Effects, summary: &[String]) -> (Effects, Vec
         effect.path = effect.path.as_deref().map(|p| differ.short(p));
     }
     (effects, summary.iter().map(|l| differ.short(l)).collect())
+}
+
+/// What a confirmation of this call needs around it.
+fn serving<T>(env: &ServiceEnv, caller: &Caller, call: impl FnOnce() -> T) -> T {
+    super::contract::owner::within(env.home(), || with_local_input(caller, call))
 }
 
 /// Install the confirming host's secure input for one call (C2 `with_local_input`).

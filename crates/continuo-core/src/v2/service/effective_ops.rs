@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     v2::{
+        adapter::host::Stopped,
         contract::{
             api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
             ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
@@ -24,9 +25,9 @@ use crate::{
         effective::{
             exec,
             status::{SourceStop, Status},
-            Landing, Ledger, Record,
+            Held, Landing, Ledger, Record,
         },
-        effects::{AutoApply, EntryKey, Slot},
+        effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
         layout::single::Selection,
         sync::{self, Absent, Engine, Hooks, OneChange, With},
@@ -119,7 +120,11 @@ impl Hooks for ServiceHooks<'_> {
     }
 
     fn judged(&self, place: &Landing) -> bool {
-        targets::tellable(self.env, place)
+        targets::judged(self.env, place)
+    }
+
+    fn stopped(&self, instance: &Instance) -> Option<Stopped> {
+        targets::stopped(self.env, instance)
     }
 
     fn given_back(&self, target: &str, instance: &Instance) -> bool {
@@ -134,8 +139,8 @@ impl Hooks for ServiceHooks<'_> {
         self.takeover.fixed_copies()
     }
 
-    fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
-        sync::grants::granted(self.env, lock, target, secret)
+    fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool> {
+        sync::grants::granted(self.env, lock, target, entry, secret)
     }
 
     fn drivers(&self) -> Result<Vec<exec::MergeDriver>> {
@@ -269,6 +274,10 @@ fn reported(
         row["new"] = json!(!same);
     }
     let now = ledger(env)?;
+    let stops = stops(env, &now);
+    if !stops.is_empty() {
+        out["stopped"] = json!(stops);
+    }
     out["left"] = json!(leaving::summary(env, &now)?);
     // What was applied stays applied: without an answer the list is asked for again.
     let changes = with_engine(env, lock, |e| code_changes(e, &now, None));
@@ -376,6 +385,22 @@ fn by_entry(keys: &BTreeSet<EntryKey>) -> Vec<String> {
     all.values()
         .map(|(key, targets)| key.words_at(targets).trim_start().to_owned())
         .collect()
+}
+
+/// The landings that have entries waiting because of their agent, with what is wrong with it now
+/// and what to do. One the agent of which is fine again is not listed: the next round goes on
+/// with it.
+fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
+    let waits = |h: &&Held| h.reasons.iter().any(Reason::of_the_agent);
+    let held = ledger.held.iter().filter(waits);
+    let targets: BTreeSet<&str> = held.map(|h| h.key.target.as_str()).collect();
+    let stopped = targets.into_iter().filter_map(|target| {
+        let landing = ledger.landings.get(target)?;
+        let mut row = json!(targets::stopped(env, &landing.instance)?);
+        row["target"] = json!(target);
+        Some(row)
+    });
+    stopped.collect()
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
@@ -491,6 +516,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             Ok(json!({
                 "held": held,
                 "code_changes": code_changes(e, &ledger, Some(&accepted))?,
+                "stopped": stops(ctx.env, &ledger),
                 "conflicts": conflicts,
                 "pins": e.pins()?.iter().map(|p| json!({
                     "item": p.key.to_string(),
@@ -823,6 +849,7 @@ pub(super) struct UndoPreview {
     pub effects: Effects,
     pub native: Changeset,
     pub packages: Vec<KeptPackage>,
+    pub manual_steps: Vec<String>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -838,6 +865,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         effects: p.effects.clone(),
                         native: p.native().clone(),
                         packages: p.kept_packages().to_vec(),
+                        manual_steps: p.manual_steps().to_vec(),
                     })
                 })
                 .collect())

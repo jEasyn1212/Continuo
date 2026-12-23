@@ -3,19 +3,22 @@ import {
   DiffView,
   Empty,
   ErrorNotice,
-  LandingLabel,
-  Panel,
-  PathText,
-  useAgents,
-  useShell,
-  useTitle,
-  useItemName,
-  useNames,
   isMove,
   isSameText,
   KeptPackages,
-  visible,
+  AgentStops,
+  LandingLabel,
   type LocalOutcome,
+  Panel,
+  PathText,
+  Said,
+  useAgents,
+  useItemName,
+  useNames,
+  useShell,
+  useTitle,
+  visible,
+  waitsForAgent,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
@@ -529,6 +532,7 @@ function HeldPanel({
       aside={<span className="muted">{list.held.length} 项</span>}
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
+      <AgentStops items={list.stopped} />
       <Can method="sync.decide" />
       <Outcome of={change} />
       {list.held.map((item) => (
@@ -643,6 +647,8 @@ function HeldCard({
   const { openPage } = useShell();
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
+  // Nothing is wrong with the entry, so there is nothing to turn down or to put off either.
+  const waits = waitsForAgent(item.reasons);
   const itemName = useItemName();
   const { name } = itemName(item.item);
   // The folder stays, so nothing here may say that it goes.
@@ -657,9 +663,9 @@ function HeldCard({
         <span className="muted">{time(item.since)} 起</span>
       </header>
       <p>
-        <strong>{outcome(item)}</strong>
+        <strong>{waits ? "先停着，现在不用你决定。" : outcome(item)}</strong>
       </p>
-      {others.length > 0 && (
+      {!waits && others.length > 0 && (
         <div className="inset">
           <strong>接受这一项，会一起接受另外 {others.length} 项</strong>
           <ul className="sync-items">
@@ -677,7 +683,7 @@ function HeldCard({
       )}
       <KeptPackages items={item.kept_packages} />
       <div>
-        <h3>为什么要你确认</h3>
+        <h3>{waits ? "为什么停着" : "为什么要你确认"}</h3>
         <ul className="sync-lines">
           {reasons.map((reason, index) => (
             <li key={index}>{reasonText(reason)}</li>
@@ -690,9 +696,11 @@ function HeldCard({
           <ul className="sync-lines">
             {item.effects.map((effect, index) => (
               <li key={index}>
-                {visible(effect.detail)}
+                <Said text={effect.detail} />
                 {(effect.path || effect.entry) && (
-                  <PathText path={effect.path ?? effect.entry ?? ""} />
+                  <div>
+                    <PathText path={effect.path ?? effect.entry ?? ""} />
+                  </div>
                 )}
               </li>
             ))}
@@ -712,45 +720,51 @@ function HeldCard({
           />
         )
       )}
-      <Can method="sync.decide" quiet>
-        <div className="actions">
-          {edited ? (
-            <>
-              <span className="muted">先处理本机的手工改动，才能接受</span>
-              <button type="button" onClick={() => openPage("machine")}>
-                去本机应用
-              </button>
-            </>
-          ) : (
-            paused && (
-              <span className="muted">
-                现在判断不了安不安全，所以不能接受。等它有新版本再看。
-              </span>
-            )
-          )}
-          <button
-            type="button"
-            className="danger"
-            disabled={busy}
-            onClick={() => decide("revoke")}
-          >
-            不要这个候选
-          </button>
-          <button type="button" disabled={busy} onClick={() => decide("defer")}>
-            暂缓
-          </button>
-          {!edited && !paused && (
+      {!waits && (
+        <Can method="sync.decide" quiet>
+          <div className="actions">
+            {edited ? (
+              <>
+                <span className="muted">先处理本机的手工改动，才能接受</span>
+                <button type="button" onClick={() => openPage("machine")}>
+                  去本机应用
+                </button>
+              </>
+            ) : (
+              paused && (
+                <span className="muted">
+                  现在判断不了安不安全，所以不能接受。等它有新版本再看。
+                </span>
+              )
+            )}
             <button
               type="button"
-              className="primary"
+              className="danger"
               disabled={busy}
-              onClick={() => decide("accept")}
+              onClick={() => decide("revoke")}
             >
-              接受
+              不要这个候选
             </button>
-          )}
-        </div>
-      </Can>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => decide("defer")}
+            >
+              暂缓
+            </button>
+            {!edited && !paused && (
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => decide("accept")}
+              >
+                接受
+              </button>
+            )}
+          </div>
+        </Can>
+      )}
     </article>
   );
 }

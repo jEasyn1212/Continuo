@@ -204,17 +204,12 @@ fn none_of_it_is_one_answer_too() {
     round(&lab);
     let was = files(&lab);
     let items = || asked(&lab).into_values().collect::<Vec<_>>();
-    let said = |decision: &str| {
-        grades::check(&format!("sync.decide {decision}"), || {
-            all_of(&lab, items(), decision)
-        })
-    };
-    let (later, shown) = said("defer");
+    let (later, shown) = grades::check("sync.decide defer", || all_of(&lab, items(), "defer"));
     assert_eq!(later.unwrap()["decision"], "defer");
     assert_eq!(shown.len(), 1);
     assert_eq!(items().len(), 28);
 
-    let (never, shown) = said("revoke");
+    let (never, shown) = grades::check("sync.decide revoke", || all_of(&lab, items(), "revoke"));
     let never = never.unwrap();
     assert_eq!(never["decision"], "revoke");
     assert_eq!(never["items"].as_array().unwrap().len(), 28);
@@ -443,6 +438,34 @@ fn a_connection_that_starts_in_the_skill() {
     round(&lab);
     assert_eq!(waiting(&lab).len(), 4);
     assert_eq!(changes(&lab), json!([]));
+}
+
+/// Nobody can decide anything for an agent whose version is not known.
+#[test]
+fn a_landing_that_waits_for_its_agent_is_not_in_it() {
+    let lab = unrelated();
+    let version = lab
+        .home
+        .join(".local/lib/node_modules/@openai/codex/package.json");
+    let known = fs::read(&version).unwrap();
+    fs::write(&version, r#"{"name": "@openai/codex", "version": "0.1.0"}"#).unwrap();
+    script(&lab, SCRIPT, "two");
+    round(&lab);
+    let codex = |k: &String| k.starts_with("codex");
+    let free = asked(&lab);
+    assert_eq!(free.len(), 28 - 12);
+    assert!(!free.keys().any(codex));
+    let waits: Vec<String> = waiting(&lab).into_keys().filter(codex).collect();
+    assert_eq!(waits.len(), 12);
+    let mut mixed: Vec<Value> = free.values().cloned().collect();
+    mixed.push(json!({ "item": waits[0] }));
+    let e = all_of(&lab, mixed, "accept").0.unwrap_err();
+    assert_eq!(e.code, "invalid_params");
+    assert_eq!(e.details.unwrap()["items"], json!([waits[0]]));
+
+    fs::write(&version, known).unwrap();
+    round(&lab);
+    assert_eq!(asked(&lab).len(), 28);
 }
 
 #[test]

@@ -52,11 +52,14 @@ export interface RollbackPreview {
   files: FileSummary[];
   /** Files other landings came to use since: they stay as they are. */
   kept?: { path: string; targets: string[] }[];
+  /** What going back does not bring back, such as a released secret. */
+  manual_steps?: string[];
 }
 export interface RolledBack {
   receipt: string;
   writes: number;
   files: FileSummary[];
+  manual_steps?: string[];
 }
 
 export type ReclaimAction = "reclaim" | "restore" | "unmanage";

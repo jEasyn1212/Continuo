@@ -103,9 +103,9 @@ fn rolling_back_says_it_too() {
     let head = code(&lab, "two = 2\n");
     let mut last = apply(&lab, TARGET)["receipt"].clone();
     assert_eq!(approved(&lab, TARGET), head);
-    let stays = |notes: &Value| {
-        let notes = notes.as_array().unwrap().iter();
-        notes
+    let stays = |steps: &Value| {
+        let steps = steps.as_array().unwrap().iter();
+        steps
             .filter(|n| n.as_str().unwrap().starts_with("知识库里的代码没有变"))
             .count()
     };
@@ -115,7 +115,7 @@ fn rolling_back_says_it_too() {
         named(&preview["effects"]);
         // The library keeps its code: going back to the older approval is asked about again.
         let again = usize::from(commit == &old);
-        assert_eq!(stays(&preview["notes"]), again, "{preview:#}");
+        assert_eq!(stays(&preview["manual_steps"]), again, "{preview:#}");
         let (result, shown) = grades::check("local.rollback script", || {
             lab.confirmed("local.rollback", params)
         });

@@ -23,10 +23,12 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::AdapterHost},
+        adapter::{
+            self,
+            host::{AdapterHost, Answer, Stopped},
+        },
         compose::{self, Composition},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
-        drift::left::missing,
         effective,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
@@ -37,6 +39,8 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -266,6 +270,28 @@ pub(super) fn resolve(
     })
 }
 
+/// Why nothing is written for the agent of `instance` now, whatever version `instance` was
+/// recorded with; `None` when it may be written, and when its whole directory is gone: that is
+/// not about its version.
+pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> {
+    let mut now = instance.clone();
+    match env.probes().ask(&instance.agent, env.guard()) {
+        None => {}
+        Some(Answer::Version(version)) => now.version = Some(version),
+        Some(Answer::Unknown) if gone(&now.home) => return None,
+        Some(Answer::Unknown | Answer::Silent(_)) => now.version = None,
+    }
+    env.adapters().stopped(&now)
+}
+
+/// Nothing is at `home`, and that is certain: the folder it was in can be read. Where that one is
+/// missing too, a disk may just not be there.
+fn gone(home: &Path) -> bool {
+    let nothing = fs::symlink_metadata(home).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let readable = |dir: &Path| fs::read_dir(dir).is_ok_and(|mut all| all.all(|e| e.is_ok()));
+    nothing && home.parent().is_some_and(readable)
+}
+
 /// Whether this machine can tell what the agent of an approved landing reads now. The ledger
 /// keeps the version it was approved with; while the agent is gone or its version cannot be
 /// told, nothing it had is taken away, also when the layout drops the landing.
@@ -281,17 +307,6 @@ pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
             host.render(i, &landing.target)
                 .is_ok_and(|r| !r.plan.blocked())
         })
-}
-
-/// Whether what a landing left at `place` can be told to be gone: like [`judged`], and also when
-/// the whole directory of the agent is gone since. Never while the agent does not answer.
-pub(super) fn tellable(env: &ServiceEnv, place: &effective::Landing) -> bool {
-    let Instance { agent, home, .. } = &place.instance;
-    let gone = || {
-        env.probes().ask(agent, env.guard());
-        missing(home, home) && !env.probes().silent(agent)
-    };
-    judged(env, place) || gone()
 }
 
 /// What the library and the layout give landing `id` at `instance` now, whether or not it may be

@@ -9,7 +9,9 @@
 //! What a landing left behind is judged as that landing without entries, at the place it left;
 //! one that is still approved although the layout dropped it, at its approved entries.
 use super::{
-    effective_ops, leaving, native_ops,
+    effective_ops,
+    leaving::{self, Release},
+    native_ops,
     repo_ops::{downcast, text},
     state::{expand_path, trusted_staging, Active},
     targets::{self, Approved, Live},
@@ -18,8 +20,8 @@ use super::{
 use crate::{
     v2::{
         adapter::host::AdapterHost,
-        contract::{error::Code, Confirmation, Instance, ResolvedTarget, TxLock},
-        diff::Differ,
+        contract::{error::Code, Changeset, Confirmation, Instance, ResolvedTarget, TxLock},
+        diff::{Differ, Shown},
         drift::{
             left::{self, Left},
             Action, Drift, Review, Status,
@@ -32,6 +34,7 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 type Pairs = Vec<(Instance, ResolvedTarget)>;
 
@@ -161,16 +164,25 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             }
         }
         let kept = inputs.with(ctx, lock, |d| d.kept_packages(&target.id, &mut reviews))?;
+        let mut steps = BTreeSet::new();
+        for review in &reviews {
+            let obstacle = inputs.with(ctx, lock, |d| d.obstacle(review))?;
+            steps.extend(obstacle.map(|e| e.message));
+        }
         let mut row = json!({
             "target": target.id,
             "agent": target.agent,
             "regions": reviews,
             "kept_packages": kept,
+            "manual_steps": steps,
         });
         if let Some(g) = given_back.given_back(&target.id, instance) {
             row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
         } else if !ledger.started(&target.id, instance) {
             row["not_started"] = json!(true);
+        }
+        if let Some(stopped) = targets::stopped(ctx.env, instance) {
+            row["stopped"] = json!(stopped);
         }
         rows.push(row);
     }
@@ -254,41 +266,42 @@ fn left_rows(
             }));
         }
     }
-    for (at, place) in leaving::places(ctx.env, ledger)? {
+    for place in leaving::places(ctx.env, ledger)? {
+        let at = &place.left.place;
+        let here = inputs.around(at, behind);
+        let look = |d: &Drift<'_>| d.inspect(&at.target.id);
+        let mut reviews = inputs.among(ctx, lock, &here, look)?;
+        reviews.retain(|r| has(&place.left, r));
+        for r in &mut reviews {
+            let region = (r.region.path.clone(), r.region.locator.clone());
+            let unseen = place.unseen.get(&region);
+            if place.waits.is_some() || unseen.is_some() || place.retired.hides(&region) {
+                r.status = Status::Blocked;
+                r.actions.clear();
+                if unseen.is_some_and(|why| why.final_if_asked()) {
+                    r.actions.push(Action::Unmanage);
+                }
+            } else if r.status == Status::Remove && place.retired.keeps(&r.region.path) {
+                r.status = Status::Kept;
+            }
+        }
         let mut row = json!({
             "target": at.target.id,
             "agent": at.instance.agent,
             "home": at.instance.home,
             "state": "left",
             "waiting": [],
-            "removable": false,
-            "regions": [],
-            "kept_packages": [],
-            "manual_steps": [],
+            "removable": place.removable(),
+            "regions": reviews,
+            "kept_packages": place.retired.kept,
+            "manual_steps": place.steps(),
         });
-        match place {
-            Err(e) => row["error"] = json!(e),
-            Ok(place) => {
-                let here = inputs.around(&at, behind);
-                let look = |d: &Drift<'_>| d.inspect(&at.target.id);
-                let mut reviews = inputs.among(ctx, lock, &here, look)?;
-                reviews.retain(|r| has(&place.left, r));
-                for r in &mut reviews {
-                    if place.waits.is_some() || place.unread.contains(&r.region.path) {
-                        r.status = Status::Blocked;
-                        r.actions.clear();
-                    } else if r.status == Status::Remove && place.retired.keeps(&r.region.path) {
-                        r.status = Status::Kept;
-                    }
-                }
-                row["removable"] = json!(place.removable());
-                row["regions"] = json!(reviews);
-                row["kept_packages"] = json!(place.retired.kept);
-                row["manual_steps"] = json!(place.steps());
-                if let Some(why) = &place.waits {
-                    row["error"] = json!(why);
-                }
-            }
+        if let (Some(why), Some(message)) = (&place.waits, place.waiting()) {
+            row["error"] = json!({
+                "code": why.code,
+                "message": message,
+                "details": {"target": at.target.id, "home": at.instance.home},
+            });
         }
         rows.push(row);
     }
@@ -324,6 +337,12 @@ struct ReclaimPlan {
     review: Review,
     action: Action,
     basis: Basis,
+}
+
+/// See [`leaving::release`].
+struct LettingGo {
+    target: String,
+    changes: Changeset,
 }
 
 fn action(params: &Value) -> Result<Option<Action>> {
@@ -439,9 +458,9 @@ fn requested<T>(
     let mut basis = basis(ctx, &inputs, &ledger, params)?;
     basis.choose(ctx, &mut inputs, &ledger)?;
     let mut review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
-    let mut pairs = inputs.pairs.iter();
-    if pairs.any(|(i, t)| t.id == review.region.target && inputs.host.silent(i)) {
-        return Err(ctx.env.probes().no_answer());
+    let landing = (inputs.pairs.iter()).find(|(_, t)| t.id == review.region.target);
+    if let Some(stopped) = landing.and_then(|(i, _)| targets::stopped(ctx.env, i)) {
+        return Err(inputs.host.refusal(&stopped));
     }
     let items = match &basis {
         Basis::Left(_) => Vec::new(),
@@ -482,6 +501,21 @@ fn required(action: Option<Action>) -> Result<Action> {
 /// Nothing is written.
 pub(super) fn reclaim_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     Writer::new(ctx.env.paths()).settled()?;
+    if let Some(release) = released(ctx, params)? {
+        // Nothing of it can be shown.
+        let edit = json!({"edit": Shown::default()});
+        if action(params)?.is_none() {
+            return Ok(edit);
+        }
+        return Ok(json!({
+            "binding": release.binding.digest()?,
+            "effects": release.effects,
+            "other_targets": [],
+            "native": [],
+            "source": [],
+            "edit": edit["edit"],
+        }));
+    }
     let differ = Differ::new(ctx.env.home(), native_ops::confidential(ctx)?);
     requested(ctx, params, |drift, asked| {
         let Some(action) = asked.action else {
@@ -499,17 +533,43 @@ pub(super) fn reclaim_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     })
 }
 
-pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let (preview, basis) = requested(ctx, params, |drift, asked| {
-        let preview = drift.prepare(&asked.review, required(asked.action)?)?;
-        Ok((preview, asked.basis))
-    })?;
-    let binding = preview.binding.digest()?;
+/// What a landing left where nobody can see it can only be let go of, and shown as such.
+fn released(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
+    match action(params)? {
+        None | Some(Action::Unmanage) => leaving::release(ctx, params),
+        Some(_) => Ok(None),
+    }
+}
+
+fn check_shown(params: &Value, binding: &str) -> Result<()> {
     if text(params, "plan").is_some_and(|p| p != binding) {
         return Err(
             Code::PlanChanged.err("the hand edit changed since it was previewed; preview again")
         );
     }
+    Ok(())
+}
+
+pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    if let Some(release) = released(ctx, params)? {
+        required(action(params)?)?;
+        check_shown(params, &release.binding.digest()?)?;
+        return Ok(Prepared {
+            binding: release.binding,
+            effects: release.effects,
+            summary: release.summary,
+            details: Vec::new(),
+            state: Box::new(LettingGo {
+                target: release.target,
+                changes: release.changes,
+            }),
+        });
+    }
+    let (preview, basis) = requested(ctx, params, |drift, asked| {
+        let preview = drift.prepare(&asked.review, required(asked.action)?)?;
+        Ok((preview, asked.basis))
+    })?;
+    check_shown(params, &preview.binding.digest()?)?;
     Ok(Prepared {
         binding: preview.binding,
         effects: preview.effects,
@@ -531,6 +591,16 @@ pub(super) fn reclaim_commit(
 ) -> Result<Value> {
     let confirmation = confirmation
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("a reclaim is always confirmed locally"))?;
+    if let Some(LettingGo { target, changes }) = prepared.state.downcast_ref() {
+        let receipt = Writer::new(ctx.env.paths()).apply(&tx.lock, changes)?;
+        return Ok(json!({
+            "action": Action::Unmanage,
+            "target": target,
+            "commit": null,
+            "receipt": receipt.map(|r| r.id),
+            "next": "the records are gone and the files are as they were; the landing does not write there when it comes back, unless this receipt is rolled back or the place is taken over again",
+        }));
+    }
     let plan: ReclaimPlan = downcast(prepared)?;
     let ledger = effective_ops::ledger(ctx.env)?;
     let mut inputs = Inputs::load(ctx)?;

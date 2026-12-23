@@ -1,28 +1,29 @@
 import {
   AgentLogo,
+  AgentStops,
   call,
   Degradations,
   Effects,
   ErrorNotice,
   Files,
   Fold,
-  Listed,
-  oneLine,
-  Panel,
-  PathText,
-  patient,
-  ServiceError,
-  useConnection,
-  useLoad,
-  useShell,
-  useTitle,
-  useItemName,
-  useNames,
+  type HeldEntry,
   isMove,
   isSameText,
   KeptPackages,
-  type HeldEntry,
   type Landing,
+  Listed,
+  Panel,
+  PathText,
+  patient,
+  Said,
+  ServiceError,
+  useConnection,
+  useItemName,
+  useLoad,
+  useNames,
+  useShell,
+  useTitle,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -30,6 +31,7 @@ import { LocalEdit } from "./LocalEdit";
 import { keyOf, Outcome, ReceiptId, WritesOff } from "./parts";
 import {
   editsOf,
+  stoppedOf,
   givenBack,
   heldOf,
   notStarted,
@@ -67,13 +69,17 @@ export function LandingDetail({
   const fresh = notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
-  const edits = editsOf(regions, held);
+  const stopped = stoppedOf(status, id);
+  // Nothing can be told or done about its files before that.
+  const edits = stopped ? [] : editsOf(regions, held);
   const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
   const exposed =
     status?.readable_by_others?.paths.filter((path) =>
       regions.some((r) => r.region.path === path),
     ) ?? [];
   const unavailable = status?.unavailable.find((u) => u.target === id);
+  const steps =
+    status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
   const stuck = !!status?.takeover?.revert_incomplete;
@@ -84,6 +90,7 @@ export function LandingDetail({
     landing.status.state === "ready" &&
     !unavailable &&
     !paused &&
+    !stopped &&
     !edits.length &&
     (fresh || !held.length);
 
@@ -92,8 +99,11 @@ export function LandingDetail({
       <Panel title={title(id)} aside={<AgentLogo agent={landing.agent} />}>
         <Outcome change={change} />
         {state.about && <p>{state.about}</p>}
+        {stopped && <AgentStops items={[stopped]} />}
         {landing.status.state === "blocked" && (
-          <p className="muted">{oneLine(landing.status.reason)}</p>
+          <p className="muted">
+            <Said text={landing.status.reason} />
+          </p>
         )}
         {unavailable && state === UNREADABLE && (
           <ErrorNotice
@@ -105,8 +115,11 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && !writable && <Waits items={held} round={round} />}
+        {held.length > 0 && !writable && !stopped && (
+          <Waits items={held} round={round} />
+        )}
         <KeptPackages items={kept} />
+        <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
           <div className="notice">
             <p>
@@ -138,6 +151,7 @@ export function LandingDetail({
           <LocalEdit
             key={`${region.region.path}\0${region.region.locator}`}
             region={region}
+            byHand={steps.some((step) => step.includes(region.region.path))}
             round={round}
             change={change}
           />

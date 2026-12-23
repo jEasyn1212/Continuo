@@ -199,7 +199,7 @@ test("Taking over is one page: why not yet, then the whole plan", async () => {
   await click("预览接管");
   const preview = await panel("接管计划");
   expect(preview.textContent).toContain("还不能接管");
-  expect(preview.textContent).toContain("缺少必需的 agent 落点：codex");
+  expect(preview.textContent).toContain("布局里还没有接它");
   const skipped = within(preview).getByRole("list", { name: "跳过的 agent" });
   expect(skipped.textContent).toContain("这台电脑上没装 Hermes，跳过");
   expect(skipped.textContent).not.toContain("Codex");
