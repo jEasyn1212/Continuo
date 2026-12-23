@@ -36,7 +36,7 @@
 | 失败矩阵 7 行 | 部分 | 见 §4 | G9 G12 G14–G19 | |
 | C5 接管演练 | 部分 | 见 §5 | G4 G5 | 乙 7.7 |
 
-查出的产品问题在 §9，其中 P1、P2 会挡住真机切换。
+查出的产品问题在 §9，其中 P1、P2、P8、P9、P10 会挡住真机切换；P1、P2 已改好，其余在改。
 
 ## 3. 退出项 ①–⑪
 
@@ -196,7 +196,9 @@
 
 先后：G1、G2、G3、G10 → G8、G9、G11、G13–G15、G17、G18、G20 → 等分支的那些。
 
-**结果怎么存**：每条用例跑完写一份 `target/acceptance/m1/<编号>.json`，不进仓库。CI 上传成附件，这张表引用运行编号。
+**结果怎么存**：每条用例跑完写一份 `target/acceptance/m1/<编号>.json`，不进仓库。CI 上传成附件（`acceptance-ubuntu-latest`、`acceptance-macos-latest`、`acceptance-ui`），这张表引用运行编号。
+
+G2 的「不能自批」不另写一遍场景：`tests/grades` 里每一行确认都已经有一次真实调用，现在每次调用之前，网页、MCP、后台和脚本先各试一次同样的请求，四个都必须只得到 `needs_local_confirmation`。结果在 `target/acceptance/m1/alone/`，一行一份。
 
 ```json
 {
@@ -273,7 +275,7 @@
 
 ### 7.7 Mini 真的切换
 
-最后做，前面都过了、丙类也过了再做。前提：P1、P2 已修好，G4–G7、G12、G23 都通过。
+最后做，前面都过了、丙类也过了再做。前提：P1、P2、P8、P9、P10 已修好，G4–G7、G12、G23 都通过。第 4 步尤其要等 P10：没修好之前，不接管放一天，后台会自己写进 agent 的文件，或者再也接管不了。
 
 1. 记录原状态：`~/.task` 的合并驱动配置（`git -C ~/.task config --get-regexp '^merge\.'`）、七个指令文件和三处 MCP 配置的 sha256、技能目录里每个软链的指向。
 2. 停用旧入口：不再运行 `me sync`、my-hub 页面的同步按钮、`link-skills`、`link-rules`、`sync-all`。服务都不停。
@@ -331,12 +333,16 @@
 
 | 编号 | 问题 | 怎么知道的 | 影响 | 建议归谁 |
 |---|---|---|---|---|
-| P1 | App 从 Finder 或 Dock 打开时找不到 `gh` | 实测：同一条 `repo.remote`，PATH 只有系统目录（Finder 启动就是这样）时，`gh` 一次没被调用，确认框写「没法自动核实」，改成让人自己保证；PATH 里加上放 `gh` 的目录就能核实。代码在 `git/publish/remote.rs` 的 `github_visibility`，App 和核心都没有补 Homebrew 目录。没有在打包好的 App 里双击验证 | 首次连接时不会自动拒绝公开仓；按代码，在终端里核实过的仓库，App 同步时会说没登录 GitHub，其实登录了 | 网络那条线，或我改 |
-| P2 | 向导加不了 `~/.claude-personal` | 实测：`local.scan` 不带参数只列默认根，虚构 HOME 里的 `.claude-personal` 没出现；带 `roots` 参数能列出来，但页面不带参数，也没有加目录的地方 | Mini 切换少一个落点，① 和「5 处 / 3 处」在 App 里走不通 | 后端加默认根的找法，或页面加目录选择 |
-| P3 | Claude Code 的版本没有探测，认不出也照写 | 实测 `local.scan` 没有版本，也不是只读；§6 待办「审查 B L6」还开着 | 超出支持范围的版本也会被写 | 适配器那条线：补探测，或写明 M1 例外 |
-| P4 | 系统验证框没有次数限制 | 读代码；§6 待办「F7 第三点」写着 M1 退出前 | 伪终端里的程序能反复弹框 | 确认流程那条线 |
+| P1 | App 从 Finder 或 Dock 打开时找不到 `gh` | 实测：同一条 `repo.remote`，PATH 只有系统目录（Finder 启动就是这样）时，`gh` 一次没被调用，确认框写「没法自动核实」，改成让人自己保证；PATH 里加上放 `gh` 的目录就能核实。代码在 `git/publish/remote.rs` 的 `github_visibility`，App 和核心都没有补 Homebrew 目录。没有在打包好的 App 里双击验证 | 首次连接时不会自动拒绝公开仓；按代码，在终端里核实过的仓库，App 同步时会说没登录 GitHub，其实登录了 | 我，已改：`m1-ui` a26626e，用例 `v2_net_lock::an_app_opened_from_finder_finds_gh` |
+| P2 | 向导加不了 `~/.claude-personal` | 实测：`local.scan` 不带参数只列默认根，虚构 HOME 里的 `.claude-personal` 没出现；带 `roots` 参数能列出来，但页面不带参数，也没有加目录的地方 | Mini 切换少一个落点，① 和「5 处 / 3 处」在 App 里走不通 | 我，已改，在 `m1-shared-skills`，和 P8 一起进 `m1-ui` |
+| P3 | Claude Code 的版本没有探测，认不出也照写 | 实测 `local.scan` 没有版本，也不是只读；§6 待办「审查 B L6」还开着 | 超出支持范围的版本也会被写 | 已另派：补探测，不写例外 |
+| P4 | 系统验证框没有次数限制 | 读代码；§6 待办「F7 第三点」写着 M1 退出前 | 伪终端里的程序能反复弹框 | 已另派：连续 3 次取消或失败后，5 分钟内不再弹 |
 | P5 | §6「F7 第二点」（还原一条却列整个目标的效果）没有更新状态 | §12.9 说已经只留条目自己的效果，还没有用例证明 | 不确定 | 我：G13 里验，再更新 §6 |
 | P6 | §6「F5」要求说明怎么恢复，页面已经写了「到『记录』里点『恢复跟随』」 | 读代码 | 只是文档没更新 | 我 |
 | P7 | `docs/sync.md` 写 `continuo sync --quiet`，实际是 `--background` | 读代码 | 照文档写定时任务会失败 | 我，已改 |
+| P8 | 第二个 Claude 根的 `skills` 是指向第一个根的软链时（Mini 就是），整批导入报 `out_of_scope`，也不说是哪一处 | 实测：仿 Mini 的虚构目录，两个根一起导入，整批被拒；布局里接上以后，`local.plan` 也报同样的错 | Mini 切换做不了 | 我：`m1-shared-skills`，等 m1-files-fixes 进 `m1-ui` 后做，另有人复核 |
+| P9 | 几个 Codex 落点共用 `~/.codex/config.toml`，里面有带密钥的连接时，整台电脑一处都放行不了 | 实测：接管后七个落点逐个 `secret.grant`，全部 `blocked`、`native_changed`，Claude Code 和 Hermes 也一样；文件没人改过。放行那段只认一个读者，一处不成立就放弃整批。用例 `m1::mainline::a_credential_is_released_to_a_file_several_landings_read` | 用了 Codex 的 profile，就没有一个 agent 拿得到密钥 | 加密那条线：`m1-grant-shared` |
+| P10 | 导入之后、接管之前，后台那一轮不停手 | 实测，两种：agent 里只有文字时，下一轮后台同步直接写进七个指令文件，原文还在，agent 读到两遍；有同名技能时每一轮都失败，这时改一条内容，接管预览就一直 `blocked`，出不来。用例 `m1::mainline::texts_wait_for_the_takeover`、`skills_wait_for_the_takeover` | 7.7 第 4 步「先不接管，用一天」正好碰上；和界面说的「agent 的文件没有动」不符 | `m1-after-revert` 那条线：从没写过的落点先不自动写，等人应用或接管 |
+| P11 | 放行一个密钥，会把整个 `~/.claude.json` 重新排版、按字母重排键 | 实测：键的顺序和缩进都变了，内容没丢。普通写入只换掉那一项，放行、回滚、收回这几处漏了这一步 | 不归 Continuo 管的部分也被改写 | 加密那条线，和 P9 一起 |
 
 §6 里还有一项开着：真钥匙串要在单独的 macOS 测试用户里验（C2 审查 7），已放进 7.6。

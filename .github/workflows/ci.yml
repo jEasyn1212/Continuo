@@ -15,6 +15,12 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked
+      # What every acceptance case expected and found (docs/acceptance-m1.md §6).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-${{ matrix.os }}
+          path: target/acceptance
   desktop-renderer:
     runs-on: ubuntu-latest
     steps:
@@ -48,6 +54,11 @@ jobs:
           if [ -n "$misnamed" ]; then echo "Rename to *.real.test.tsx: $misnamed"; exit 1; fi
           npx vitest run .real.test. --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/real.json"
           jq -e '.numTotalTests > 0 and .numPassedTests == .numTotalTests' "$RUNNER_TEMP/real.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-ui
+          path: target/acceptance
       # The text the job on macOS looks for in what is shipped; here it has to be there.
       - run: grep -qa CONTINUO_TEST_OWNER_AUTH target/owner-double/debug/continuo
   desktop-native:
