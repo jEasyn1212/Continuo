@@ -592,8 +592,8 @@ sequenceDiagram
 | C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，限时 2 秒。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
 | 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
-| 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | C5，M1 退出前 |
-| 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | C5，M1 退出前 |
+| 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.17）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
+| 第二批审查 B L2 | 接管对技能只处理新装的位置，不处理导入来源位置：Hermes 的 `skills/notes/field` 保留，又新建 `skills/field`，出现两个 `field`。笔记已做到「原文只留一份」，技能没有 | 已落实（§12.17）：来源位置的同一份技能在同一个事务里移除，退回时放回；同名但内容不同的停在预览 |
 | 第二批审查 B L3 | 第三方技能不能经服务导入：`batch_ops` 的 `vendors` 固定为空，`discover` 把外部技能标成不可选，`vendor.update` 未实现。没有降级，但退出条件 ① 的「第三方快照」在服务层不可达 | B9、D1，M1 退出评审单列 |
 | 第二批审查 B L4 | `reclaim` 确认框和 `local.plan` 的效果带出整个目标的全部效果，并按落点重复 | 已落实（§12.9，随 M4） |
 | 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | 已落实（§12.15）：没连私有仓或还没首推时，普通内容只提交到本机，之后由 `sync.run` 推送；需要私有仓的内容仍被挡住，并按三类列出。审查 A 的 L5 是 `sync.resolve` 的 `others` 校验，已在 `m1-review-a-fixes` 修，和这一条无关 |
@@ -640,7 +640,7 @@ sequenceDiagram
 
 - **契约仍可能要改**（例如 `ResolvedMcp` 字段、结构化键的 Set/Remove），按规矩走集成人。
 - **未持锁的外部写入者**：写入器在锁内复核 `before` 到 rename 之间，没拿锁的外部程序（agent 自己、编辑器）仍可能插进来写，只能事后由回读和漂移检测发现（A3）。
-- **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.16）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
+- **目录和非目录互换**：第一批全部阻断。现在登记过的技能目录和软链可以互换（§12.16），接管时和库里一致的现有技能也可以（§12.17）；其余（目录和普通文件、来历不明的目录或链接）照旧是 `Unknown` 效果、`blocked`。
 - **非 Unix 平台**：直接阻断（A3、`ScopedView`）。
 - **软链配置**：`CLAUDE.md` 是软链（my-hub、my-core 常见布置）时导入跳过、物化 `blocked`；`~/.config/continuo` 被 dotfiles 链出去时 `PathGuard` 拒绝。认链接和接管归 C5。
 - **凭据规则既会漏也会误伤**：`redact` 和 A5 的扫描都按形状匹配，示例令牌、文档里的样例串会被拦；没覆盖到的格式会漏。用户手工 `git push` 不受这些保护。
@@ -1089,7 +1089,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 - **N2 冻结只挡被冻结的条目**（中）：
   - 「冻结」指 C4 有意把活动工作树留在本机批准过的提交，没有跟到 `main`：有条目等本机决定、被本机撤销，或者某个目标渲染不了。判断条件是三条同时成立：工作树的 HEAD 等于生效清单的 `checkout`；`main` 等于生效清单的 `applied`；两者不同（`state::HeldBack`）。
   - `local.status`、`local.reclaim`：冻结时按生效清单的落点判断（`Ledger::rendered`：来源按上轮实际服务的路径，`${skill_dir}` 展开到已核实的副本），和 C4 判断手改用的是同一份。工作树照旧按它被留住的那个提交核对，有未审的改动仍然 `blocked`。`local.status` 另外返回 `held_back.items`，列出等待决定的条目。`local.reclaim` 收回提交以 `main` 为父，再跑一轮 C4，工作树仍留在原处。
-  - 被冻结或被撤销的条目本身不能 reclaim，提示先 `sync.held` / `sync.decide`（冻结与否都这样）。
+  - 被冻结或被撤销的条目本身不能 reclaim，提示先 `sync.held` / `sync.decide`（冻结与否都这样）。手改还在时 `sync.decide` 也不肯决定，所以 `restore` 后来放开了，只恢复本机批准的版本（§12.14）。
   - `local.plan`、`local.apply`：冻结时按该目标在生效清单里的落点渲染。等待中的条目保持批准版本，和 C4 一致，所以有等待条目的目标也能出计划。`manual_steps` 说明当前渲染的是本机批准的版本。应用不改生效清单，也不移动 `checkout`。生效清单里还没有的落点（新目标，或布局改了），返回和下一条相同的提示。
   - 其余要求工作树在 `main` 的操作（`layout.preview_switch`、`layout.select`、`compose`、`import.*`、接管等；`layout.list` 后来改成照常可读，§12.14）：冻结时 `reviewed_head` 返回 `blocked`，提示「有改动等本机决定，先决定」，附 `items` 和 `next: sync.held / sync.decide`，不再提示「再导入一次」。冻结时，C3 的 `grants::Host` 取各落点探测到的版本，改从生效清单的落点读。
   - 用例：`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`。B 批准一个间接加载的连接后，A 改库内代码并改一条笔记。B 的工作树被留住，连接等待决定，笔记新文字已生效。此时 `local.status` 全部干净并列出等待项；`local.plan` 全部 unchanged，`local.apply` 零写入；`layout.preview_switch` 给出先决定的提示，`layout.list` 照常可读。手改笔记后 reclaim 成功，工作树仍留在原处；`sync.decide` 之后工作树跟到 reclaim 的提交，收回的文字还在。
@@ -1291,13 +1291,16 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 | 操作 | 参数 | 返回 |
 |---|---|---|
-| `local.reclaim_preview` | `target`、`path`、`locator?`、`action` | `{binding, effects, other_targets, native: [FileSummary], source: [{path, diff, truncated?}], edit: {diff, truncated?}}` |
+| `local.reclaim_preview` | `target`、`path`、`locator?`、`action?` | `{binding, effects, other_targets, native: [FileSummary], source: [{path, diff, truncated?}], edit: {diff, truncated?}}` |
 | `local.reclaim` | 另加 `plan?` | 不变 |
 
 - `edit` 是这一处从 Continuo 上次写入到现在的变化，只含受管部分，块外的文字不出现。没有留存上次内容时（链接、目录）`diff` 是 `null`。
 - `native` 是原生文件会怎么变：`restore` 有 diff；`reclaim` 和 `unmanage` 不改文件，`change` 是 `unchanged`。
 - `source` 是知识库文件会怎么变，`path` 是仓内路径；只有 `reclaim` 有。`other_targets` 是用到同一份来源的其他落点，收回后它们按同步规则更新。
 - 不同 `action` 的 `binding` 不同，不能混用。这个动作现在做不了时返回 `blocked`，和 `local.reclaim` 一样。
+- **不传 `action`** 时只返回 `{edit}`，没有 `binding`，也就没有可执行的东西。`actions` 是空的那些行也能用它看差异。`local.reclaim` 仍然必须传 `action`。
+- **认不出属于哪条来源**：一处由多条常驻文字拼成，库里和本机都改了，或者分界标记被改掉了，就不知道手改属于哪一条。这时 `candidates` 列出全部来源，`actions` 是 `["restore", "unmanage"]`，不给 `reclaim`，不猜。`restore` 把整段换成库里现在的版本，手改的和库里新改的都在 `native` 的 diff 里。
+- **条目在等本机决定**（`sync.held` 里有它，或本机撤销过它）：`actions` 只有 `["restore"]`。它恢复的是**本机批准过的版本**，不是库里的新版本；`reclaim` 和 `unmanage` 返回 `blocked`，`details.items` 是等着的条目。同步过一次之后，库里和本机都改过的条目就是这种状态：先恢复，再同步，库里的新版本按平常的规则走，普通文字自动应用，高风险的留着用 `sync.decide` 决定。以前这里是死结：`local.reclaim` 要求先决定，`sync.decide` 要求先解决手改。
 
 **接管和整批退回**
 
@@ -1420,9 +1423,43 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - 链接换目录：备好权限正确的临时目录，删掉链接，改名过去，再写子目录和文件。
 - 「旧的已经拿走、新的还没放上」是日志认识的中间状态，`recover` 从这里退回原样。目录里这时多出别人的文件，恢复会停下来（`Blocked`），不删它。
 - 目录权限里没有属主的读、写、进入权，或带 setuid、setgid、sticky 位的，不换（`blocked`），因为恢复不回去。
+- 目录留着、只有权限不同时，原地改权限，里面的东西不动。接管后换成 700 副本的目录，整批退回时靠它恢复原来的权限。
 
 **显示和确认**：文件列表里，互换的那个路径是一行 `modify`、没有 `diff`，目录里的文件各占一行 `create` 或 `remove`。确认规则没变，按实际效果算：换成链接是 `external_reference`，外加一条 `deletion`（换掉一个目录和里面的东西），要机主验证；换成副本看写了什么，含脚本是 `executable_content`，要机主验证。同步轮次里，装法变了本来就是 `layout_change`，不会自动应用。
 
 **给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
 
 **用例**：`v2_writer` 的 `writer_swap`（两个方向，在每个写入步骤真实退出进程再恢复，恢复过程也逐步中断）、`v2_c4` 的 `c4_swap`（轮次、决定、撤销、中断）、`v2_c4_wiring` 的 `local_ops::an_apply_swaps_a_linked_skill_and_a_copy_both_ways`。
+
+### 12.17 接管时已有的技能
+
+本机装 Continuo 之前就有的技能，导入后可以直接接管。以前 `local.takeover_preview` 返回 `unknown_effect`，有现成技能的电脑都接管不了。没有新操作，也没有新参数；`local.plan` 和 `local.apply` 在接管前仍然不碰没登记过的目录，返回 `blocked`。
+
+**要安装技能的位置上已经有东西**（`takeover::skills`）
+
+| 现有的 | 怎么办 |
+|---|---|
+| 普通目录，含子目录 | 每个文件和库里的一致才换成软链；安装方式是副本时，一致的文件原地认领，目录留着 |
+| 目录里的文件是软链（如只有 `SKILL.md`） | 按软链指向的内容核对，一致才换；软链指向的文件不动 |
+| 整个目录是软链 | 换掉软链，它指向的目录不动 |
+
+- **一致**：文件一个不多、一个不少，字节和执行位都和库里这条技能的现在或历史上某个版本相同。导入不记来源位置，但原样存下每个文件，所以拿库的历史来认。导入之后在库里改过、改名导入的，也认得出来。空子目录和权限不影响判断，照样备份和恢复。
+- **不一致**：预览 `ready: false`，每个对不上的文件各是一条 `blockers`，`kind: "hand_edit"`，`path` 是那个文件，`detail` 说明属于哪条技能。多出来的、改过的、少了的、特殊文件、硬链接、超过 8 MiB 的，都算。什么都不写。
+- 目录没有属主写权限或带特殊权限位、目录名和技能 ID 只差大小写：同样停在预览，因为退回时恢复不成原样。
+
+**同一份技能还在别处**（Hermes 分类目录、`~/.codex/skills`、另一个名字的目录）：在同一个事务里移除，agent 不会读到两份同名技能（§6 的 L2）。同名但内容不同的，停在预览并逐个文件说明；和库无关的技能不动。来源是软链的只移除软链。移走技能后空下来的分类目录留着。
+
+**显示和确认**：换掉和移除的每个节点都在 `resources` 里。效果按实际写的算：换掉一个目录是 `deletion`，建软链是 `external_reference`，含脚本的技能是 `executable_content`。接管本来就要机主验证，没有变。`blockers[]` 有路径的都带 `path`，页面可以直接列出。
+
+**退回**：每个文件、目录和软链恢复成接管前的字节、权限和目标，备份不删。
+
+- 接管后有人在技能的位置放了自己的目录：`external_conflicts` 只列这个目录，不逐个列里面的文件；`keep` 它就整个保留。
+- 接管后安装方式又变过（如换成 700 的副本），也能退回。
+
+**限制**
+
+- `~/.claude/skills` 这样的技能根目录**本身**是软链时，导入那一步就返回 `out_of_scope`（v2 不顺着没批准过的软链走），到不了接管。
+- 软链指向读范围之外、名字也和库里的技能对不上的，认不出来，留在原处。
+- 扩展属性不备份，和其他写入一样。
+
+**用例**：`v2_c5` 的 `c5_skills`（各种形态一起接管再退回；每一种写入步骤被杀后恢复；三家的互换逐个被杀、逐个写入失败；九种不一致各在三个位置上点名），`v2_sync_wiring` 的 `takeover_skills`（只走服务：批量导入 → 接管 → 再次应用零写入 → 换成副本 → 退回后逐字节、逐权限一致；改名导入又在库里改过的），`v2_writer` 的 `writer_swap::a_directory_that_stays_only_changes_its_permissions`。

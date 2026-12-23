@@ -78,6 +78,14 @@ impl Inputs {
         })
     }
 
+    /// Every landing at the versions this machine approved, whatever the library has by now.
+    fn as_approved(self, ctx: &Ctx, ledger: &Ledger) -> Result<Self> {
+        Ok(Self {
+            pairs: ledger.rendered(ctx.env.paths())?,
+            ..self
+        })
+    }
+
     fn with<T>(
         &self,
         ctx: &Ctx,
@@ -101,9 +109,17 @@ impl Inputs {
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let inputs = Inputs::load(ctx)?;
     let lock = ctx.env.lock()?;
+    let ledger = effective_ops::ledger(ctx.env)?;
     let mut rows = Vec::new();
     for (_, target) in &inputs.pairs {
-        let reviews = inputs.with(ctx, &lock, |d| d.inspect(&target.id))?;
+        let mut reviews = inputs.with(ctx, &lock, |d| d.inspect(&target.id))?;
+        // The library's version of a waiting entry is decided elsewhere; `requested` only
+        // restores the approved one.
+        for review in &mut reviews {
+            if !review.actions.is_empty() && !waiting(&ledger, review).is_empty() {
+                review.actions = vec![Action::Restore];
+            }
+        }
         rows.push(json!({"target": target.id, "agent": target.agent, "regions": reviews}));
     }
     let mut out = json!({"targets": rows, "unavailable": inputs.unavailable});
@@ -134,13 +150,16 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
 struct ReclaimPlan {
     review: Review,
     action: Action,
+    /// See [`Inputs::as_approved`].
+    approved: bool,
 }
 
-fn action(params: &Value) -> Result<Action> {
+fn action(params: &Value) -> Result<Option<Action>> {
     match text(params, "action") {
-        Some("reclaim") => Ok(Action::Reclaim),
-        Some("restore") => Ok(Action::Restore),
-        Some("unmanage") => Ok(Action::Unmanage),
+        None => Ok(None),
+        Some("reclaim") => Ok(Some(Action::Reclaim)),
+        Some("restore") => Ok(Some(Action::Restore)),
+        Some("unmanage") => Ok(Some(Action::Unmanage)),
         _ => Err(Code::InvalidParams.err("action must be reclaim, restore or unmanage")),
     }
 }
@@ -172,36 +191,38 @@ fn addressed(ctx: &Ctx, drift: &Drift<'_>, params: &Value) -> Result<Review> {
     }
 }
 
-/// An entry that waits for a decision on this machine, or that it undid, is decided through
-/// `sync.decide` first: its native region is still the approved version, not the library's.
-fn refuse_waiting(ledger: &Ledger, review: &Review) -> Result<()> {
+/// Entries of the fragment that wait for a decision on this machine, or that it undid: their
+/// native text is still the approved version, not the library's.
+fn waiting(ledger: &Ledger, review: &Review) -> Vec<String> {
     let target = &review.region.target;
-    let waiting: Vec<String> = ledger
+    ledger
         .held
         .iter()
         .map(|h| &h.key)
         .chain(ledger.pins.iter().map(|p| &p.key))
         .filter(|k| &k.target == target && review.candidates.iter().any(|c| c.id == k.id))
         .map(|k| k.to_string())
-        .collect();
-    if waiting.is_empty() {
-        return Ok(());
-    }
-    Err(Code::Blocked
-        .err("this fragment's entry waits for a decision on this machine; decide it before reclaiming")
-        .details(json!({
-            "items": waiting,
-            "next": "list it with sync.held and accept or revoke it with sync.decide",
-        })))
+        .collect()
+}
+
+/// What a request asks for: the fragment, the action if it names one, and whether the
+/// fragment is judged [as approved](Inputs::as_approved).
+struct Requested {
+    review: Review,
+    action: Option<Action>,
+    approved: bool,
 }
 
 /// Run `call` on the one review the request addresses, once this machine may act on it.
+///
+/// A waiting entry is decided through `sync.decide`, and that needs its hand edit gone first:
+/// until then only what this machine approved can be restored.
 fn requested<T>(
     ctx: &Ctx,
     params: &Value,
-    call: impl FnOnce(&Drift<'_>, &Review, Action) -> Result<T>,
+    call: impl FnOnce(&Drift<'_>, Requested) -> Result<T>,
 ) -> Result<T> {
-    let inputs = Inputs::load(ctx)?;
+    let mut inputs = Inputs::load(ctx)?;
     let own;
     let lock = match ctx.lock {
         Some(lock) => lock,
@@ -212,37 +233,65 @@ fn requested<T>(
     };
     let action = action(params)?;
     let ledger = effective_ops::ledger(ctx.env)?;
-    if matches!(action, Action::Reclaim) {
+    if matches!(action, Some(Action::Reclaim)) {
         crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
     }
+    let mut review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
+    let items = waiting(&ledger, &review);
+    let approved = !items.is_empty() && action == Some(Action::Restore);
+    if approved {
+        inputs = inputs.as_approved(ctx, &ledger)?;
+        review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
+    } else if !items.is_empty() && action.is_some() {
+        return Err(Code::Blocked
+            .err("this fragment's entry waits for a decision on this machine; only its approved text can be restored before that")
+            .details(json!({
+                "items": items,
+                "next": "undo the hand edit with action restore, then list the entry with sync.held and accept or revoke it with sync.decide",
+            })));
+    }
     inputs.with(ctx, lock, |drift| {
-        let review = addressed(ctx, drift, params)?;
-        refuse_waiting(&ledger, &review)?;
-        call(drift, &review, action)
+        call(
+            drift,
+            Requested {
+                review,
+                action,
+                approved,
+            },
+        )
     })
 }
 
+fn required(action: Option<Action>) -> Result<Action> {
+    action.ok_or_else(|| Code::InvalidParams.err("action must be reclaim, restore or unmanage"))
+}
+
 /// `local.reclaim_preview`: what `local.reclaim` would do for the same request, with what the
-/// person's edit was. Nothing is written.
+/// person's edit was. Without an action it is the edit alone, and there is nothing to run.
+/// Nothing is written.
 pub(super) fn reclaim_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     Writer::new(ctx.env.paths()).settled()?;
     let differ = Differ::new(ctx.env.home(), native_ops::confidential(ctx)?);
-    let shows = requested(ctx, params, |drift, review, action| {
-        drift.show(review, action, &differ)
-    })?;
-    Ok(json!({
-        "binding": shows.preview.binding.digest()?,
-        "effects": shows.preview.effects,
-        "other_targets": shows.preview.review.other_targets,
-        "native": shows.native,
-        "source": shows.source,
-        "edit": shows.edit,
-    }))
+    requested(ctx, params, |drift, asked| {
+        let Some(action) = asked.action else {
+            return Ok(json!({"edit": drift.edit(&asked.review, &differ)?}));
+        };
+        let shows = drift.show(&asked.review, action, &differ)?;
+        Ok(json!({
+            "binding": shows.preview.binding.digest()?,
+            "effects": shows.preview.effects,
+            "other_targets": shows.preview.review.other_targets,
+            "native": shows.native,
+            "source": shows.source,
+            "edit": shows.edit,
+        }))
+    })
 }
 
 pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let preview = requested(ctx, params, |drift, review, action| {
-        drift.prepare(review, action)
+    let (preview, approved) = requested(ctx, params, |drift, asked| {
+        let preview = drift.prepare(&asked.review, required(asked.action)?)?;
+        Ok((preview, asked.approved))
     })?;
     let binding = preview.binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != binding) {
@@ -257,6 +306,7 @@ pub(super) fn reclaim_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         state: Box::new(ReclaimPlan {
             review: preview.review,
             action: preview.action,
+            approved,
         }),
     })
 }
@@ -270,7 +320,10 @@ pub(super) fn reclaim_commit(
     let confirmation = confirmation
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("a reclaim is always confirmed locally"))?;
     let plan: ReclaimPlan = downcast(prepared)?;
-    let inputs = Inputs::load(ctx)?;
+    let mut inputs = Inputs::load(ctx)?;
+    if plan.approved {
+        inputs = inputs.as_approved(ctx, &effective_ops::ledger(ctx.env)?)?;
+    }
     let resolution = inputs.with(ctx, &tx.lock, |drift| {
         drift.apply(
             &plan.review,

@@ -506,23 +506,20 @@ fn is_dir(node: &Option<NodeState>) -> bool {
     node.as_ref().is_some_and(NodeState::is_dir)
 }
 
-/// What the writer can do with a directory: create it, remove it when it is empty, and let it
-/// and a link take each other's place when its permissions are known. It can only come back
-/// when its owner may write into it.
+/// What the writer can do with a directory: create it, remove it when it is empty, give it other
+/// permissions, and let it and a link take each other's place when its permissions are known. It
+/// can only come back when its owner may write into it.
 fn check_directory(c: &FileChange) -> Result<()> {
     if c.swaps_kind() && !c.checked_swap() {
         return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
     }
-    match (&c.before, &c.after) {
-        (Some(NodeState::DirMode { mode }), after)
-            if !is_dir(after) && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
+    match &c.before {
+        Some(NodeState::DirMode { mode })
+            if !c.is_noop() && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
         {
             Err(Code::Blocked
-                .err("the permissions of a directory this would remove cannot be restored")
+                .err("the permissions of a directory this would change cannot be restored")
                 .details(serde_json::json!({ "path": c.path })))
-        }
-        (Some(before), Some(after)) if before.is_dir() && after.is_dir() && before != after => {
-            Err(Code::Blocked.err("the permissions of an existing directory are not changed"))
         }
         _ => Ok(()),
     }

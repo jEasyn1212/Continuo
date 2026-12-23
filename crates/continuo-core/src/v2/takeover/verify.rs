@@ -34,12 +34,6 @@ pub fn read_node(guard: &PathGuard, path: &Path) -> Result<Option<NodeState>> {
             target: fs::read_link(path)?,
         }));
     }
-    if ft.is_dir() {
-        return Ok(Some(NodeState::Dir));
-    }
-    if !ft.is_file() {
-        return Err(Code::OutOfScope.err("special file encountered while verifying native node"));
-    }
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -47,7 +41,39 @@ pub fn read_node(guard: &PathGuard, path: &Path) -> Result<Option<NodeState>> {
     };
     #[cfg(not(unix))]
     let mode = 0o644;
+    if ft.is_dir() {
+        return Ok(Some(NodeState::DirMode { mode }));
+    }
+    if !ft.is_file() {
+        return Err(Code::OutOfScope.err("special file encountered while verifying native node"));
+    }
     Ok(Some(NodeState::file_mode(fs::read(path)?, mode)))
+}
+
+pub fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Paths of a batch, for [`read_among`].
+pub fn managed(nodes: &[BackedNode]) -> BTreeSet<&Path> {
+    nodes.iter().map(|n| n.path.as_path()).collect()
+}
+
+/// [`read_node`] for one of the nodes `managed`: absent while another of them above it is no
+/// directory. A skill directory that is a link now still has its former files in the batch, and
+/// they are never looked up through the link.
+pub fn read_among(
+    guard: &PathGuard,
+    managed: &BTreeSet<&Path>,
+    path: &Path,
+) -> Result<Option<NodeState>> {
+    let detached = path.ancestors().skip(1).any(|above| {
+        managed.contains(above) && fs::symlink_metadata(above).is_ok_and(|meta| !meta.is_dir())
+    });
+    match detached {
+        true => Ok(None),
+        false => read_node(guard, path),
+    }
 }
 
 /// Optional read-only check on a companion repo / external driver file (e.g. fake task repo's
@@ -130,8 +156,9 @@ pub fn verify_drivers(guard: &PathGuard, expected: &[DriverSnapshot]) -> Result<
 /// Verify every backed node is back at its exact pre-takeover bytes, mode, and symlink target.
 pub fn verify_nodes_restored(guard: &PathGuard, nodes: &[BackedNode]) -> Result<Vec<PathBuf>> {
     let mut mismatches = Vec::new();
+    let managed = managed(nodes);
     for node in nodes {
-        match read_node(guard, &node.path) {
+        match read_among(guard, &managed, &node.path) {
             Ok(actual) if actual == node.before => {}
             _ => mismatches.push(node.path.clone()),
         }
@@ -142,8 +169,9 @@ pub fn verify_nodes_restored(guard: &PathGuard, nodes: &[BackedNode]) -> Result<
 /// Verify every backed node matches its expected post-takeover digest (`after_sha256`).
 pub fn verify_nodes_applied(guard: &PathGuard, nodes: &[BackedNode]) -> Result<Vec<PathBuf>> {
     let mut mismatches = Vec::new();
+    let managed = managed(nodes);
     for node in nodes {
-        match read_node(guard, &node.path) {
+        match read_among(guard, &managed, &node.path) {
             Ok(actual) if node_sha256(&actual) == node.after_sha256 => {}
             _ => mismatches.push(node.path.clone()),
         }
