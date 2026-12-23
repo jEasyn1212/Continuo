@@ -488,6 +488,7 @@ fn materialize(
     copies: &[FileChange],
     ledger: &Ledger,
     expansion: Option<&Expansion>,
+    confidential: Confidential,
 ) -> Result<Materialized> {
     let env = ctx.env;
     // B3: the host filters target options and swaps secret references for handles before the
@@ -579,7 +580,6 @@ fn materialize(
         )?
     };
     check_nodes(ctx, &changes)?;
-    let confidential = confidential(ctx)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
     // writes nothing and asks nothing (review B M4).
@@ -637,10 +637,19 @@ pub(super) fn impact(
     copies: &[FileChange],
     ledger: &Ledger,
     expansion: Option<&Expansion>,
+    confidential: Confidential,
     approved: Option<&(Instance, ResolvedTarget)>,
     moving: &BTreeSet<EntryKey>,
 ) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
-    let m = materialize(ctx, resolved, shown, copies, ledger, expansion)?;
+    let m = materialize(
+        ctx,
+        resolved,
+        shown,
+        copies,
+        ledger,
+        expansion,
+        confidential,
+    )?;
     let before = approved
         .and_then(|(i, t)| AdapterHost::new(ctx.env.home()).render(i, t).ok())
         .into_iter()
@@ -696,6 +705,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         &copies,
         &ledger,
         source.expansion.as_ref(),
+        confidential(ctx)?,
     )?;
     let target = resolved.target.clone();
     if !approved_landing(&ledger, &resolved)? {

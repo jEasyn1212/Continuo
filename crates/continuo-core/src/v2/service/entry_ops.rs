@@ -39,7 +39,7 @@ use crate::{
         library::{materialize, Edit, Library, Reviewed, Storage},
         secrets::{
             grants,
-            publish::Vault,
+            publish::{Sealing, Vault},
             sealed::{self, Confidential, Opener},
         },
         sync::{item_effects, note_effects},
@@ -429,6 +429,8 @@ enum Action {
     Rename,
     /// A third-party snapshot from its source.
     Update,
+    /// The same entry as ciphertext. Only previewed here: `secrets::publish` does it.
+    Encrypt,
 }
 
 impl Action {
@@ -437,7 +439,8 @@ impl Action {
             "write" => Ok(Self::Write),
             "delete" => Ok(Self::Delete),
             "rename_id" => Ok(Self::Rename),
-            _ => Err(Code::InvalidParams.err("action must be write, delete or rename_id")),
+            "encrypt" => Ok(Self::Encrypt),
+            _ => Err(Code::InvalidParams.err("action must be write, delete, rename_id or encrypt")),
         }
     }
 
@@ -447,6 +450,7 @@ impl Action {
             Self::Delete => "library.delete",
             Self::Rename => "library.rename_id",
             Self::Update => "vendor.update",
+            Self::Encrypt => "library.encrypt",
         }
     }
 }
@@ -475,6 +479,8 @@ struct Planned {
     unresolved: Vec<Unresolved>,
     /// Of an update: where the snapshot comes from and which commits it moves between.
     source: Option<Value>,
+    /// Of an encryption: what it does not undo, and the landings that use the entry.
+    sealed: Option<(&'static str, Vec<String>)>,
 }
 
 /// Reads a library file on either side of an edit.
@@ -766,7 +772,19 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             (true, None) => before.as_deref(),
             (_, given) => given,
         };
+        let sealing = match action {
+            Action::Encrypt => {
+                let sealing = sealing(ctx, main, kind, id)?;
+                unchanged(before.as_deref(), expected)?;
+                Some(sealing)
+            }
+            _ => None,
+        };
         let (changes, new_id) = match action {
+            Action::Encrypt => {
+                let sealing = sealing.as_ref().ok_or_else(missing)?;
+                (sealing.changes.clone(), Some(id.to_owned()))
+            }
             Action::Write => {
                 let content = written(kind, params)?;
                 let edit = Edit {
@@ -791,12 +809,8 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 (plan, Some(id.to_owned()))
             }
             Action::Delete | Action::Rename => {
+                unchanged(before.as_deref(), expected)?;
                 let current = before.as_deref().ok_or_else(missing)?;
-                if expected.is_some_and(|e| e != current) {
-                    return Err(
-                        Code::PlanChanged.err("the entry changed since it was read; read it again")
-                    );
-                }
                 refuse_followed_layout(main.active, kind, id)?;
                 if action == Action::Delete {
                     (main.view.delete(main.head, kind, id, current)?, None)
@@ -810,8 +824,10 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             }
         };
         let local = main.active.local.as_ref().map(|l| l.text.as_str());
-        main.staging
-            .precheck(&changes, main.view.library().root(), local)?;
+        if sealing.is_none() {
+            main.staging
+                .precheck(&changes, main.view.library().root(), local)?;
+        }
 
         // The same library with the edit in it.
         let export = main.staging.export(main.lock, main.head)?;
@@ -825,6 +841,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let library = Library::open(export.path())?;
         let opener = Arc::new(Opener::new(ctx.env));
+        if let Some(s) = &sealing {
+            opener.assume(&s.path, &s.cipher, &s.plain)?;
+        }
         let view = library.reviewed(&entries)?.opened(opener.clone());
         let old_root = main.view.library().root();
         let mut read = |side: Side, path: &str| {
@@ -836,6 +855,10 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         };
 
         let mut effects = match action {
+            Action::Encrypt => sealing
+                .as_ref()
+                .map(|s| s.effects.clone())
+                .unwrap_or_default(),
             Action::Write | Action::Update => {
                 written_effects(kind, id, main.view, &view, &mut read)?
             }
@@ -859,17 +882,29 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let unresolved = landed.unresolved(&titles);
         let expansion = landed.expansion.take();
+        let sealed = sealing.as_ref().map(|s| {
+            let uses = |r: &&Resolved| {
+                let items = effective::items(&r.target);
+                items.keys().any(|(slot, i)| i == id && slot.kind() == kind)
+            };
+            let users = landed.ready.iter().filter(uses);
+            (s.notice, users.map(|r| r.target.id.clone()).collect())
+        });
         let mut reached = reached(before_edit, landed, &mut read)?;
-        let confidential = Confidential::load(main.staging);
+        let hidden = sealing.as_ref().map(|_| format!("{}/{id}", kind.dir()));
+        let confidential = Confidential::load(main.staging).with(hidden.as_deref());
         for r in &mut reached {
             confidential.screen(&mut r.effects);
-            effects.extend(Effects(r.effects.0.clone()));
+            // What an encryption changes here waits for the next round and its own decision.
+            if sealing.is_none() {
+                effects.extend(Effects(r.effects.0.clone()));
+            }
         }
         let effects = effects.dedup();
 
         // The files of the library this edit writes; it never writes an encrypted entry.
         let differ = Differ::new(ctx.env.home(), Confidential::default());
-        let files: Vec<FileView> = changes
+        let mut files: Vec<FileView> = changes
             .changes
             .iter()
             .filter_map(|c| {
@@ -881,7 +916,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 file_view::file_view(&c.path, before.as_deref(), after, &differ)
             })
             .collect();
+        if sealing.is_some() {
+            files.iter_mut().for_each(FileView::conceal);
+        }
         let mut summary = vec![match (action, &new_id) {
+            (Action::Encrypt, _) => format!("把{}「{id}」整份加密", kind.label()),
             (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
             (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
             (Action::Update, _) => format!("把第三方技能「{id}」更新到来源里的新版本"),
@@ -960,6 +999,8 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             summary.push(format!("暂时算不出影响的落点：{}", ids.join("、")));
         }
         let after = match &new_id {
+            // Another ciphertext every time: nothing to compare with.
+            _ if sealing.is_some() => None,
             Some(id) => Some(view.previous(kind, id)?),
             None => None,
         };
@@ -978,6 +1019,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     root: export.path(),
                     selection: main.active.local.as_ref().map(|l| &l.selection),
                     expansion: expansion.as_ref(),
+                    sealing: hidden.as_deref(),
                 };
                 rows(ctx, main, &edited, &reached, &titles, &mut read)?
             }
@@ -1001,8 +1043,34 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             reached: rows,
             unresolved,
             source,
+            sealed,
         })
     })
+}
+
+fn unchanged(current: Option<&str>, expected: Option<&str>) -> Result<()> {
+    let current = current.ok_or_else(missing)?;
+    if expected.is_some_and(|e| e != current) {
+        return Err(Code::PlanChanged.err("the entry changed since it was read; read it again"));
+    }
+    Ok(())
+}
+
+/// The library after `library.encrypt` of an entry it stores as plain text.
+fn sealing(ctx: &Ctx, main: &Main, kind: EntryKind, id: &str) -> Result<Sealing> {
+    if !matches!(kind, EntryKind::Note | EntryKind::Skill) {
+        return Err(Code::InvalidParams.err("only a note or a skill can be encrypted"));
+    }
+    match main.view.stored().get(&(kind, id.to_owned())) {
+        Some(Storage::Plain) => Vault::open(ctx.env)?.sealing(kind_name(kind), id),
+        Some(Storage::Encrypted) => {
+            Err(Code::Blocked.err(format!("{}「{id}」已经加密了", kind.label())))
+        }
+        Some(Storage::ThirdParty) => Err(Code::Blocked.err(format!(
+            "「{id}」是第三方技能的快照，要和来源一致，不能加密"
+        ))),
+        None => Err(missing()),
+    }
 }
 
 /// The recorded sources of a stored third-party skill, and the same variants at the wanted
@@ -1031,6 +1099,8 @@ pub(super) struct Edited<'a> {
     pub root: &'a Path,
     pub selection: Option<&'a Selection>,
     pub expansion: Option<&'a Expansion>,
+    /// An entry (`notes/<id>`) the edit encrypts: its text counts as encrypted here.
+    pub sealing: Option<&'a str>,
 }
 
 /// One row per landing of this machine that the edit reaches ([`Impact::row`]).
@@ -1067,6 +1137,7 @@ pub(super) fn rows(
         ledger: &ledger,
         mode,
         from: edited.root,
+        sealing: edited.sealing,
         to: &main.active.state.repo,
     };
     let mut rows = Vec::new();
@@ -1092,6 +1163,7 @@ struct Impact<'a> {
     /// The export the edited library was resolved on, and the worktree agents read later.
     from: &'a Path,
     to: &'a Path,
+    sealing: Option<&'a str>,
 }
 
 impl Impact<'_> {
@@ -1334,6 +1406,7 @@ impl Impact<'_> {
             &self.copies(&resolved.target)?,
             self.ledger,
             self.expansion,
+            Confidential::load(self.main.staging).with(self.sealing),
             live.as_ref(),
             &moving,
         )
@@ -1409,13 +1482,18 @@ pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
 }
 
 fn show(params: &Value, p: Planned) -> Result<Value> {
-    Ok(json!({
+    // `library.encrypt` shows and binds its own confirmation.
+    let plan = match p.sealed {
+        Some(_) => None,
+        None => Some(p.binding.digest()?),
+    };
+    let mut out = json!({
         "action": text(params, "action"),
         "kind": p.kind,
         "id": p.id,
         "new_id": p.new_id.filter(|id| *id != p.id),
         "head": p.head,
-        "plan": p.binding.digest()?,
+        "plan": plan,
         "version": p.before,
         "next_version": p.after,
         "unchanged": p.files.is_empty(),
@@ -1427,7 +1505,12 @@ fn show(params: &Value, p: Planned) -> Result<Value> {
         "layouts": p.layouts,
         "targets": p.reached,
         "unresolved": p.unresolved,
-    }))
+    });
+    if let Some((notice, readers)) = p.sealed {
+        out["notice"] = json!(notice);
+        out["readers"] = json!(readers);
+    }
+    Ok(out)
 }
 
 fn prepare(ctx: &Ctx, params: &Value, action: Action) -> Result<Prepared> {

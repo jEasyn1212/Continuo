@@ -179,6 +179,7 @@ fn planned(ctx: &Ctx, params: &Value, impact: bool) -> Result<Plan> {
                     root,
                     selection: Some(&next),
                     expansion: expansion.as_ref(),
+                    sealing: None,
                 };
                 entry_ops::rows(ctx, main, &edited, &reached, &titles, &mut read)?
             }
