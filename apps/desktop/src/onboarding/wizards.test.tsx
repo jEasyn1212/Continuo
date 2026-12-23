@@ -1014,6 +1014,51 @@ test("A takeover that is refused shows every reason and can wait", async () => {
   expect(world.taken).toBe(false);
 });
 
+test("The takeover of the wizard asks about old links, and takes the choice along", async () => {
+  Object.assign(world, {
+    library: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    takenBack: true,
+  });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "import", open: true, library: { head: head() } }),
+  );
+  const path = `${HOME}/.claude/skills/fold`;
+  const usual = service["local.takeover_preview"];
+  service["local.takeover_preview"] = (params) => {
+    const chosen = !!params.replace_links;
+    const { data } = usual({}) as { data: object };
+    return ok({
+      ...data,
+      ready: chosen,
+      blockers: chosen
+        ? []
+        : [{ kind: "unverified_link", path, link: "/old/fold", detail: "" }],
+      replaced_links: chosen ? [{ path, original_target: "/old/fold" }] : [],
+      kept_links: [],
+    });
+  };
+  try {
+    render(<App />);
+    await step("接管这台电脑上的 agent");
+    await screen.findByText("有 1 个旧链接要你决定");
+    expect(screen.queryByRole("button", { name: "按这份计划接管" })).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "fold" }));
+    await click("按这份计划接管");
+    await confirm();
+    await step("收尾");
+    expect(changes("local.takeover")[0].params).toEqual({
+      replace_links: [path],
+      plan: digest(30),
+    });
+  } finally {
+    service["local.takeover_preview"] = usual;
+  }
+});
+
 test("Restore: join, skip the key, choose, write, and say which connections do not work", async () => {
   world.recipients = ["old-mac"];
   await start("从私有仓恢复");

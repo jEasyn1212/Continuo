@@ -789,6 +789,147 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
   await screen.findByRole("button", { name: "预览整批退回" });
 });
 
+// What an older tool left: links the service asks about, `more` are blockers of another kind.
+const SKILLS = [".claude/skills", ".codex/skills"].flatMap((folder) =>
+  Array.from({ length: 20 }, (_, n) => `${HOME}/${folder}/paper-${n}`),
+);
+let leadsTo: (path: string) => string;
+const linked = (paths: string[], more: object[] = []) => {
+  leadsTo = (path) => `/old/hub/${path.split("/").at(-1)}`;
+  answers["local.takeover_preview"] = ({ replace_links }) => {
+    const chosen = (replace_links as string[] | undefined) ?? [];
+    const left = paths.filter((path) => !chosen.includes(path));
+    const link = (path: string) => ({
+      path,
+      targets: ["codex"],
+      original_target: leadsTo(path),
+    });
+    const gone = paths.filter((path) => chosen.includes(path)).map(link);
+    const ready = !left.length && !more.length;
+    return ok({
+      ready,
+      blockers: [
+        ...left.map((path, n) => ({
+          kind: "unverified_link",
+          path,
+          link: leadsTo(path),
+          behind: n ? "unread" : "different",
+          detail: "a long sentence of the service",
+        })),
+        ...more,
+      ],
+      plan: ready ? `without-${chosen.length}` : "",
+      effects: chosen.map((path) => ({
+        kind: "deletion",
+        path,
+        detail: "删除 agent 的文件",
+      })),
+      targets: [],
+      resources: ready
+        ? chosen.map((path) => ({
+            path,
+            targets: ["codex"],
+            before_sha256: "1",
+            after_sha256: "2",
+            legacy_blocks_replaced: [],
+            imported_duplicates_removed: 0,
+          }))
+        : [],
+      links: ready ? gone : [],
+      replaced_links: gone,
+      kept_links: [link(`${HOME}/.codex/skills/my-own`)],
+      legacy_entries: [],
+      manual_steps: [],
+      reload_required: [],
+      unverified_native_capabilities: [],
+    });
+  };
+};
+const previews = () => calls("local.takeover_preview").map((c) => c.params);
+const box = (name: string) =>
+  screen.getByRole<HTMLInputElement>("checkbox", { name });
+
+test("Dozens of old links are chosen one by one or all at once, and go with the takeover", async () => {
+  linked(SKILLS);
+  answers["local.takeover"] = () => needs("local.takeover", "owner");
+  confirmed = () => no("plan_changed");
+  await open();
+  await click("预览接管");
+  const list = await region_("旧链接");
+  expect(list.textContent).toContain("有 40 个旧链接要你决定");
+  expect(list.textContent).toContain("它指向的文件夹和文件不动");
+  // Where each one is and leads to, and not the service's long sentence.
+  const claude = within(list).getByRole("group", { name: /\.claude\/skills/ });
+  expect(claude.textContent).toContain("~/.claude/skills 里的 20 个");
+  expect(claude.textContent).toContain("paper-0指向 /old/hub/paper-0内容不同");
+  expect(claude.textContent).toContain("paper-1指向 /old/hub/paper-1没核对过");
+  expect(text()).not.toContain("a long sentence");
+  expect(text()).not.toContain("还不能接管，先解决");
+  expect(text()).toContain("1 个旧链接名字不同，会留着");
+  expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
+  expect(previews()).toEqual([{}]);
+
+  // Several in a row are one new preview, and the list never leaves.
+  for (const n of [3, 5])
+    fireEvent.click(
+      within(claude).getByRole("checkbox", { name: `paper-${n}` }),
+    );
+  expect(list.textContent).toContain("已选 2 个，还有 38 个没决定");
+  await waitFor(() => expect(previews()).toHaveLength(2));
+  expect(previews()[1]).toEqual({ replace_links: [SKILLS[3], SKILLS[5]] });
+  await click("全选");
+  expect(list.isConnected).toBe(true);
+  // Nothing can be confirmed for a choice the service has not answered yet.
+  expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
+  await click(/^接管这/);
+  const all = [...SKILLS].sort();
+  expect(previews().at(-1)).toEqual({ replace_links: all });
+  expect(text()).toContain("会移走你选的 40 个旧链接，用库里的");
+  expect(text()).not.toContain("删除 agent 的文件");
+  await click("去确认", await screen.findByRole("dialog"));
+  expect(calls("local.takeover")[0].params).toEqual({
+    replace_links: all,
+    plan: "without-40",
+  });
+  // The links changed before it was confirmed: previewed again, with the same choice.
+  await click(/知道了|关闭/);
+  await waitFor(() => expect(previews()).toHaveLength(4));
+  expect(previews().at(-1)).toEqual({ replace_links: all });
+
+  await click("全不选");
+  await waitFor(() => expect(previews().at(-1)).toEqual({}));
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull(),
+  );
+});
+
+test("A chosen link that leads elsewhere by now is asked about again; other blockers stay apart", async () => {
+  const [one, two] = SKILLS;
+  linked(
+    [one, two],
+    [{ kind: "hand_edit", path: `${HOME}/x`, detail: "改过，先处理" }],
+  );
+  await open();
+  await click("预览接管");
+  await region_("旧链接");
+  expect((await region_("接管计划")).textContent).toContain(
+    "还不能接管，先解决这 1 处",
+  );
+  await click("全选");
+  await waitFor(() => expect(previews()).toHaveLength(2));
+  // All links decided, and still not ready.
+  await screen.findByText("还不能接管，先解决这 1 处");
+  expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
+  const before = leadsTo;
+  leadsTo = (path) => (path === one ? "/elsewhere" : before(path));
+  await click("重新核对");
+  await waitFor(() => expect(box("paper-0").checked).toBe(false));
+  expect(box("paper-1").checked).toBe(true);
+  await waitFor(() =>
+    expect(previews().at(-1)).toEqual({ replace_links: [two] }),
+  );
+});
+
 test("Reverting asks about each changed file; none is kept unless chosen", async () => {
   const changed = [`${HOME}/.claude/CLAUDE.md`, `${HOME}/.hermes/SOUL.md`];
   status.takeover = ACTIVE;
