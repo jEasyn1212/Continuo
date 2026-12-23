@@ -105,18 +105,6 @@ fn a_reader_without_the_connection_waits_when_it_is_applied() {
 }
 
 #[test]
-fn a_reader_without_the_connection_waits_when_it_is_accepted() {
-    let desk = released();
-    let held = desk.ok("sync.held", json!({}))["held"].clone();
-    let accept = json!({"item": held[0]["item"], "decision": "accept"});
-    let done = desk.ok("sync.decide", accept);
-    says(&done["manual_steps"].to_string(), &TAKEN);
-    says(&desk.asked().pop().unwrap().summary.join("\n"), &TAKEN);
-    desk.accept_all();
-    waits(&desk);
-}
-
-#[test]
 fn a_reader_without_the_connection_waits_when_everything_is_taken_over_again() {
     let desk = released();
     let again = desk.ok("local.takeover_preview", json!({}));
@@ -131,7 +119,7 @@ fn a_reader_without_the_connection_waits_when_everything_is_taken_over_again() {
 fn a_reader_without_the_connection_that_leaves_is_new_when_it_returns() {
     let desk = solo();
     desk.spare();
-    desk.accept_all();
+    desk.ok("local.apply", json!({"target": "codex/spare"}));
     let done = desk.release("codex/work", "press");
     assert_eq!(done["targets"], json!(["codex/work"]));
     let config = desk.text(CONFIG);
@@ -144,11 +132,58 @@ fn a_reader_without_the_connection_that_leaves_is_new_when_it_returns() {
     desk.layout(|text| profile(text, "spare", true));
     assert_eq!(desk.text(CONFIG), config);
     desk.asked();
-    desk.accept_all();
+    desk.ok("local.apply", json!({"target": "codex/spare"}));
     let asked = desk.asked();
     let all: Vec<_> = asked.iter().flat_map(|a| a.summary.clone()).collect();
     says(&all.join("\n"), &TAKEN);
     waits(&desk);
+}
+
+/// Until somebody applies `spare` it is left alone: there is nothing to accept, and neither a
+/// round nor an apply of another landing takes the value back for it.
+#[test]
+fn a_reader_without_the_connection_is_none_before_it_is_applied() {
+    let desk = released();
+    assert_eq!(desk.ok("sync.held", json!({}))["held"], json!([]));
+    let config = desk.text(CONFIG);
+    desk.settled(&CODEX);
+    assert_eq!(desk.text(CONFIG), config);
+    assert_eq!(press(&desk).0, "granted");
+    let status = desk.ok("local.status", json!({}));
+    let mut rows = status["targets"].as_array().unwrap().iter();
+    let spare = rows.find(|r| r["target"] == "codex/spare").unwrap();
+    assert_eq!(spare["not_started"], true, "{spare:#}");
+}
+
+/// The same places under another name in the layout: a round writes them once they are
+/// accepted, and what was released was for the old names.
+#[test]
+fn readers_under_another_name_wait_when_they_are_accepted() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    desk.layout(|text| {
+        edit(text, |doc| {
+            let targets = doc["targets"].as_array_of_tables_mut().unwrap();
+            let mut all = targets.iter_mut();
+            let codex = all.find(|t| t["id"].as_str() == Some("codex")).unwrap();
+            codex["id"] = toml_edit::value("paper");
+        })
+    });
+    assert_eq!(desk.text(CONFIG).matches(PRIVATE).count(), 1);
+    desk.asked();
+    desk.accept_all();
+    let asked = desk.asked();
+    let all: Vec<_> = asked.iter().flat_map(|a| a.summary.clone()).collect();
+    says(
+        &all.join("\n"),
+        &["连接「press」", "密钥先收回", "重新放行"],
+    );
+    assert!(!desk.text(CONFIG).contains(PRIVATE));
+    assert_eq!(status(&desk, "paper/work", "press"), "pending");
+    let now = ["paper", "paper/personal", "paper/work"];
+    desk.settled(&now);
+    desk.release("paper/work", "press");
+    desk.settled(&now);
 }
 
 /// A rollback that takes a landing away does not bring back what was taken from the file when

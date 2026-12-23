@@ -536,6 +536,18 @@ fn import_classifies_edge_cases_without_reading_more() {
         kinds,
         [EffectKind::DynamicCommand, EffectKind::ExternalReference]
     );
+    // Whatever stands before the import.
+    for before in ["\u{feff}", "See\u{2028}", "See\u{85}", "See\r"] {
+        let text = format!("{before}@~/notes/extra.md\n");
+        let view = MemoryView::new().file(&path, text);
+        let kinds: Vec<_> = cc.import(&inst, &view).unwrap().items[0]
+            .effects
+            .0
+            .iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, [EffectKind::ExternalReference], "{before:?}");
+    }
     assert!(cc
         .import(&inst, &MemoryView::new().file(&path, "plain\n"))
         .unwrap()
@@ -696,12 +708,8 @@ fn render_reports_effects_and_blocks_what_the_manifest_does_not_declare() {
             (EffectKind::DynamicCommand, Some("status".into())),
         ]
     );
-    assert!(plan
-        .effects
-        .0
-        .iter()
-        .all(|e| !e.detail.contains("git branch")));
     assert!(plan.effects.0[0].detail.contains("@~/notes/extra.md"));
+    assert!(plan.effects.0[1].detail.contains("git branch"));
     assert_eq!(plan.effects.tier(), Tier::Confirm);
     assert!(!plan.blocked());
 

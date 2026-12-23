@@ -265,6 +265,7 @@ test("A cancelled round says what it had merged before", async () => {
 test.each([
   ["git_failed", "remote_unreachable", "连不上 GitHub"],
   ["git_failed", "remote_unverified", "看不懂 GitHub 的回答"],
+  ["git_failed", "local_git", "保存的知识库历史读不出来"],
   ["blocked", "github_login", "gh auth login"],
   ["blocked", "github_cli_missing", "brew install gh"],
   ["blocked", "repository_not_visible", "账号看不到它"],
@@ -722,15 +723,6 @@ test("A landing that left is removed from the agent only, and a folder with othe
   await click("接受", within(skill));
   await click("去确认");
   expect(panel()).toContain("文件夹整个留在本机，没有移除");
-});
-
-test("A landing never written is not decided entry by entry", async () => {
-  answers["sync.held"] = lists({ held: [layoutChange({ base: null })] });
-  await open();
-  await tab(/^等你处理/);
-  expect(panel()).toContain("确认一次就一起写入");
-  await click("去本机应用");
-  await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
 const side = (path: string, text: string) => ({

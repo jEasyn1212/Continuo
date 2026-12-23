@@ -207,10 +207,11 @@ impl LocalConfirmer for Shared {
     }
 }
 
-/// Plan and apply without effects (a batch caller is enough).
+/// Plan and apply; the first apply of a landing is confirmed.
 fn applied(lab: &Lab) -> Value {
     let plan = lab.ok("local.plan", json!({}));
-    lab.ok("local.apply", json!({"plan": plan["binding"]}))
+    let (done, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    done.unwrap_or_else(|e| panic!("{e} {:?}", e.details))
 }
 
 #[test]
@@ -348,7 +349,8 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
         "needs_local_confirmation",
     );
     // local.rollback finds the round's receipt and undoes it through C4 (the record is live).
-    let (result, _) = grades::check("sync.undo_apply script", || {
+    // The command only goes, so nothing is asked about the text.
+    let (result, _) = grades::check("sync.undo_apply text", || {
         lab.confirmed("local.rollback", json!({}))
     });
     let undone = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));

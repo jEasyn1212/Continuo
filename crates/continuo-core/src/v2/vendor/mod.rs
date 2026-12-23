@@ -52,6 +52,10 @@ struct Snapshot {
     id: String,
     variant: String,
     repo: String,
+    /// The branch a newer version is looked for on; absent: whatever the source calls its default.
+    /// Only a starting point for the person's next look. `commit` alone says what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
     commit: String,
     subdir: String,
     root: String,
@@ -130,6 +134,7 @@ fn metadata(s: &Snapshot, id: &str) -> bool {
         && oid(&s.commit)
         && is_sha256(&s.sha256)
         && format_v1::git_remote(&s.repo)
+        && s.branch.as_deref().is_none_or(format_v1::git_branch)
         && (s.subdir == "." || relative(&s.subdir))
         && !s.license.trim().is_empty()
         && !s.license.chars().any(char::is_control)
@@ -652,6 +657,8 @@ fn warnings(warnings: &mut Vec<Warning>, s: &Snapshot, size: u64) {
 pub struct Pin {
     pub variant: String,
     pub repo: String,
+    /// `None`: the default branch of the source.
+    pub branch: Option<String>,
     pub commit: String,
     pub subdir: String,
     pub license: String,
@@ -670,6 +677,7 @@ pub(crate) fn pins(view: &Reviewed<'_>, id: &str) -> Result<Vec<Pin>> {
         .map(|s| Pin {
             variant: s.variant,
             repo: s.repo,
+            branch: s.branch,
             commit: s.commit,
             subdir: s.subdir,
             license: s.license,
@@ -683,6 +691,8 @@ pub struct Checkout {
     pub checkout: PathBuf,
     pub variant: String,
     pub repo: String,
+    /// What the person named or confirmed, never read off the checkout.
+    pub branch: Option<String>,
     pub commit: String,
     pub subdir: String,
     pub license: String,
@@ -1087,6 +1097,7 @@ fn build(
         root: format!("vendor/{id}/{}", c.variant),
         variant: c.variant.clone(),
         repo: c.repo.clone(),
+        branch: c.branch.clone(),
         commit: c.commit.clone(),
         subdir: c.subdir.clone(),
         license: c.license.clone(),
@@ -1430,6 +1441,7 @@ fn size_warnings_start_at_decimal_thresholds() {
         id: "paint".into(),
         variant: "default".into(),
         repo: "https://example.invalid/a.git".into(),
+        branch: None,
         commit: "1".repeat(40),
         subdir: ".".into(),
         root: "vendor/paint/default".into(),

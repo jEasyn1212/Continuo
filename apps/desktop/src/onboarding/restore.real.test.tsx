@@ -49,7 +49,8 @@ test.runIf(mayConfirm())(
       fireEvent.change(field, { target: { value: "~/away" } }),
     );
     await click("预览影响", form);
-    await within(form).findByText(/away\/\.claude\/CLAUDE\.md/, {}, LONG);
+    // Nobody wrote this landing yet, so setting the value makes no sync write it.
+    await within(form).findByText(/还没有写进这个 agent/, {}, LONG);
     await click("设成这些值", form);
     await answer("去确认");
 

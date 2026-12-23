@@ -594,7 +594,7 @@ sequenceDiagram
 | C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 已落实：`Writer::rollback_plan_except` 和 `grants::rollback_plan_except` 跳过清单节点。原生回滚一律不动 `out/held/` 下的副本：副本按内容寻址，可能被后来的落点共用，删掉文件还会留下空目录，下次核验会当成被改动（回收由上面 `out/held/` 那一行负责：只要落点不再引用，副本就按回执核验后清掉）。`local.rollback` 从下一张写清单的回执的备份里取出这次 apply 写下的清单，核对摘要，把它改过的落点退回 apply 之前的样子，套到当前清单上；冻结项、钉住项、记录和 `applied` 属于后来的轮次，原样保留，之后仍先问本机。原生文件照旧按回执逐字节核对，被轮次改过就返回 `external_change`。清单没被改写时走原来的完整逆操作。用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round` |
 | C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 已落实：`ServiceEnv::new` 和 `with_paths` 先把 HOME 规范成物理路径（`contract::paths::physical_path`：最深的已存在前缀做规范化，不存在的尾部原样保留），写入器、规划器、C4、C5 用同一种写法记录和比对；旧目录防护另加上物理写法（`LegacyDirs::with_physical`）。服务报出的路径因此都是物理路径。`v2_c4_wiring` 改回经符号链接的临时 HOME；`v2_smoke`、`v2_service`、`v2_contract` 按物理路径比对，冒烟用例检查同步库里两种写法都不出现 |
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
-| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
+| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。（2026-12-23 起在三处找程序，链接看最终文件，见 §12.30。）启动检查与 Hermes 共用：属主是本人或 root、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
 | 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
 | 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.18）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
@@ -607,9 +607,9 @@ sequenceDiagram
 | 第二批审查 B L8 | `MergeDriver::resolve`（`effective/exec.rs`）在命令不含 `${skill_dir:}` 时只核对程序本身（如 `/bin/sh`），不核对脚本参数 | C1、C4 |
 | 第二批审查 B L9 | 桌面端还带着 0.7 的视图（`ExecutionHosts`、`SessionWorkspace`、`TaskWorkspace`、`VirtualWorkspace` 等），与「不做 harness」冲突 | 已落实（D2a，§12.13）：旧视图和只为它们服务的代码（含 `api.ts` 的 `connectionControl`）全部删除 |
 | 审查 B 复核 M3 F1–F4、F6、F7 第一点 | 确认文本原样输出 agent 可写的名字（F1）；`Proof` 自发自收（F2）；分级只靠全局放行的替身测（F3）；放宽私有文件权限只算 Presence（F4）；带替身的二进制认不出来（F6）；系统框看不到为什么要机主（F7 第一点） | 已落实（§12.12） |
-| 审查 B 复核 M3 F7 第二点 | `local.reclaim --action restore` 只还原一个条目，效果清单却列整个目标的可执行和 MCP 效果。多问不是绕过，但会让人对系统框麻木 | C4/D1：只列受影响条目的效果，M1 退出前 |
+| 审查 B 复核 M3 F7 第二点 | `local.reclaim --action restore` 只还原一个条目，效果清单却列整个目标的可执行和 MCP 效果。多问不是绕过，但会让人对系统框麻木 | 已落实（§12.16）：`restore` 和 `reclaim` 只列这一处的效果；`m1` 的 `reclaim.rs` 核对过 |
 | 审查 B 复核 M3 F7 第三点 | 系统验证框没有频率限制，自开伪终端的 agent 可以反复弹框 | D1：本机状态记连续取消或失败次数，超过阈值（如 3 次）在一段时间内（如 5 分钟）直接 `needs_local_confirmation`，不弹框。计数属于本机状态，不是缓存，M1 退出前 |
-| 审查 B 复核 M3 F5 | `sync.decide revoke`、`defer` 和 `sync.repair review_main` 这类低风险确认仍可由自开伪终端回 `y`（§9 的取舍）。`revoke` 等于「不再提供这个候选」，agent 能用它压住合法更新（可用性问题，不是越权） | C4：`revoke` 的摘要写明「这个候选不会再提供，要用户重新发起才能恢复」，并给出恢复入口，M1 退出前 |
+| 审查 B 复核 M3 F5 | `sync.decide revoke`、`defer` 和 `sync.repair review_main` 这类低风险确认仍可由自开伪终端回 `y`（§9 的取舍）。`revoke` 等于「不再提供这个候选」，agent 能用它压住合法更新（可用性问题，不是越权） | 已落实：`revoke` 的确认写明「不要这次改动，保持现在的版本，这份改动以后不再问」；恢复入口是 `sync.unpin`，同步页列出不再提供的条目（§12.15） |
 | 审查 B 复核 M3 说明 | `repo.join` 分两道确认：第一道批准远端（`RemoteChange`，要机主），第二道核对首次检出（`LayoutChange`，Presence）。第二道被拒、过期或中断时，第一道的远端批准会保留，下次 `repo.join` 用同一个远端从第二道继续，不再问远端；换远端会被拒绝 | 记录在案，不改。C1 若要「第二道失败就撤销远端批准」另议 |
 | 审查 B 复核 M3 F6 | CI 对发布产物加一条检查：`strings` 里不能出现 `CONTINUO_TEST_OWNER_AUTH` | 打包方，签名构建验收前 |
 | m1-ui 集成（§12.14） | 新建一条 MCP 连接并放进组合，现在要两步：先 `library.write` 连接，再改组合。一步完成的操作 M1 不做，编辑表单按两步走 | 以后；M1 只做编辑表单 |
@@ -672,13 +672,17 @@ sequenceDiagram
 - **读操作会排队**：`library.list / read / preview`、`adapter.list`、`sync.held`、`compose.preview`、`layout.preview_switch / preview_vars`、`local.plan / status / receipts / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
 - **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。冻结项的 `sync.decide` 不联网，只拿数据锁，和一轮同步的联网部分可以同时进行。源冲突的 `sync.resolve` 不同，它拿两把锁，并且持着数据锁核对远端、推送；这一轮不拆。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次申请加入中断后，`sync.run` 会先持锁核对那次申请，这是它唯一持锁联网的情况。`recovery.create` 请人输入口令之前那次取回（§12.23）也拿两把锁，问口令时两把都放开。`vendor.update` 不联系知识库的私有仓，只拿数据锁，不等同步；没有预览过就直接更新时，会持着数据锁下载。
 - **`sync.run` 的五步**（`service/round_ops.rs`，全程持轮次锁）：①持数据锁，恢复、前置检查，记下已批准的远端和可信基线；②不持锁，核实仓库身份、问远端头、把新提交取到 `refs/continuo/fetched`，有新提交时再核实一次身份和远端头，变了就丢弃；③持数据锁（等锁超过 3 秒就放开锁，回到②末尾再核实一次，连续三次都等太久则报 `busy`）、不联网，按这时的本机头和基线重新判断，合并、应用，定下要推的提交；④不持锁，再问远端头、核实身份，核对本机 Git 设置，紧接着推送 `<提交号>^{commit}`，并用 `--force-with-lease=refs/heads/main:<基线>`（首推为空）让推送自己核对旧值；⑤持数据锁，把基线推进到推送的那个提交。②期间基线或批准变了 → `plan_changed`；③④之间远端被推进、倒退、删除或抢先新建 → `push_rejected`，远端保持原样，下一轮再判断。Git 的回报要正好是这一个来源、目标的一条更新才算数，否则去查远端头，不直接写基线。推送已经开始、又没得到明确回答的（取消、超时、断线），查到已推才算推了，其余一律报 `details.publication = "unknown"`，因为远端可能收完了还没移动 `main`，下一轮从远端头认出来，不重推；只有推送没开始或远端明确拒绝才报 `not_published`。`sync.resolve` 同样。
-- **传输进程和轮次锁**：和远端通信的 Git 由一段很短的 `/bin/sh` 看护启动。看护进程拿着 `sync-round.lock` 的描述符等 Git 结束，Git 和它启动的程序（HTTP、ssh、凭据程序）都拿不到；数据锁从不外传。服务活着时照旧在回收子进程后显式解锁；服务被杀后，锁随 Git 结束而放开，比原时限多 5 秒还没结束，看护就清理整个传输进程组并放开锁。传输途中新启动的凭据缓存进程不占锁，正常结束时留着，只有到时限或 Git 被信号终止时随进程组一起清掉；用户原本就在跑的不在这个组里，不受影响。`gh` 不继承，它和 Git 共用同一套有上限的执行：边跑边读输出，读到结尾也算在 10 秒里，超时清理整个进程组；没有剩余时间或已取消时不启动。
+- **传输进程和轮次锁**：和远端通信的 Git 由一段很短的 `/bin/sh` 看护启动。看护进程拿着 `sync-round.lock` 的描述符等 Git 结束，Git 和它启动的程序（HTTP、ssh、凭据程序）都拿不到；数据锁从不外传。服务活着时照旧在回收子进程后显式解锁；服务被杀后，锁随 Git 结束而放开，比原时限多 5 秒还没结束，看护就清理整个传输进程组并放开锁。Git 自己也带同样的时限（`/usr/bin/perl` 在启动它之前设好闹钟；HTTP 的下级程序另有同样长的无数据时限），服务和看护都被强杀时它到点自己结束，这段时间锁已经放开。传输途中新启动的凭据缓存进程不占锁，正常结束时留着，只有到时限或 Git 被信号终止时随进程组一起清掉；用户原本就在跑的不在这个组里，不受影响。`gh` 不继承，它和 Git 共用同一套有上限的执行：边跑边读输出，读到结尾也算在 10 秒里，超时清理整个进程组；没有剩余时间或已取消时不启动。
 - **Git 设置**：每次问远端头之前和推送之前，读全部作用域的 `url.*`、`remote.<批准的地址>.*`、`http.*` 和 `core.sshCommand`。推送地址只能有一个并且等于批准的地址；指向别处的 `url`、`pushurl`、`vcs`、`insteadOf`、`pushInsteadOf`，写在 staging 里的代理或 ssh 命令，以及给网络地址指定的 `uploadpack`、`receivepack`，都报 `blocked`，`details.reason = "git_settings"`，`details.setting` 是设置名。用户自己全局配置里的代理和 ssh 命令照用。
 - **一轮的联网时限**：②和④合计，人发起的 90 秒，后台的 30 秒；推送没有回应或被取消时另给 15 秒查结果。问远端头单次最长 20 秒，查 GitHub 身份单次最长 10 秒，所以远端一开始就不响应时，一轮约 30 秒结束，轮次锁随之放开。后台 30 秒取不完的大更新要由人点一次同步。
 - **后台轮次不挡人**：第③步拿不到数据锁就放弃这一轮（`busy`，什么都没改）；第⑤步推送已经完成，每 0.1 秒看一眼锁是否空闲，最多 10 秒，不进排队。
 - **中断后不需要额外记录**：取回后中断，只多一个引用；合并后中断，下一轮推送 `main`；推送后没记上（中断，或返回里的 `recorded: false`），下一轮从远端头补记，不重推。补记之前 `sync.status` 的 `unpushed` 会偏大，不会偏小。
 - **同步还没实际验证过的情形**：磁盘写满、断电、按生产默认时限（等锁 10 秒和 60 秒，联网 90 秒和 30 秒）完整跑一遍。用例用的是缩短或放长的时限；真实 GitHub 和真实 SSH 也没有跑过。
 - **等人输入时不持锁**：确认框、macOS 验证（`repo.join` 的两次核对也是）和密钥、口令的输入窗口（§12.23）打开时，数据锁和轮次锁都是放开的。
+- **核对规则的编号**（`crates/continuo-core/build/rules.rs`）：`build.rs` 把 `continuo-core` 的全部源码、两份 `Cargo.lock`（工作区和 App 各一份）、功能开关一起算成摘要，编进程序，`state/checked.json` 用它认「是不是同一套规则」。不用手工改版本号，没提交的改动也算。核心代码以后从包外面 `include_str!` 新文件时，要加进 `CODE`。CI 的 `desktop-native` 比对编出来的 App 和命令行里的编号。剩下的空档：编译进行到一半时又改了源码，那一次编出来的程序可能带着改动前的编号，再编一次就对了。
+- **本机 Git 对象坏了**：应用这一步读不到这个提交的对象时，`sync.run` 和 `sync.resolve` 整个报 `git_failed`，`details.reason = "local_git"`，`details.received` 说明取回的改动有没有合进来；不再返回成功、只在 `apply.error` 里提。
+- **对象文件里装着另一个合法对象**：有人把 A 的对象文件换成 B 的内容，`git cat-file` 会把 B 当作 A 交出来，Git 读的时候不重算哈希，Continuo 也发现不了。直接跑 `git cat-file` 也一样。要防就得读到内容后自己算一次对象哈希，M1 不做。
+- **原地改写 `packed-refs`**：一次调用进行中，有人不换文件、直接改写它，大小不变、又在同一秒内，这次调用可能读到旧的 `main`，下一次调用就读到新的。Git 自己总是写新文件再改名，不会碰到。
 - **不拿锁的读操作**（`sync.status`、`layout.list`、`layout.vars` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
 
 ## 10. B1 格式与组合
@@ -1017,7 +1021,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 | `sync.held` | 读 | 冻结项（已批准版本 → 最新候选、原因、效果）、撤回后的钉住项、应用记录（最新在前）、离线摘要和提示。每个冻结项带 `item`（`目标:槽位:ID`），可以直接交给 `sync.decide` |
 | `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed`。可选的 `version` 核对人看到的是不是这个候选（§12.15） |
 | `sync.undo_apply` | 变更，按风险确认 | 默认仅撤回本机并钉住。显式 `revert_repository = true` 还会生成还原提交，需本机确认（§6）。写入器先记录撤回和提交号，切换完成前按原父提交更新 `main`，中断时由切换日志续做 |
-| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空。`head` 是这时的本机头，`remote` 是远端已有的提交，`pushed` 只说这一轮推没推；`unpushed` 是本机比远端多几个提交，推送期间保存的不算已推；`sent` 是这一轮推了几个提交；`recorded: false` 表示推成功了，但还没记到本机，下一轮补记。第③步之后的失败在 `details` 里说明已经发生的事：`received`（取回的改动合进了本机）、`applied`（写进 agent 的项数）、`publication`（`not_published`、`unknown` 或 `published`）；`published` 时另有 `remote`、`sent` 和 `recorded`，错误码仍是原来的失败原因。`cancelled` 也一样 |
+| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`（本机 Git 读不出对象时整轮报错，§9）。没有远端时 `fetched_at` 为空。`head` 是这时的本机头，`remote` 是远端已有的提交，`pushed` 只说这一轮推没推；`unpushed` 是本机比远端多几个提交，推送期间保存的不算已推；`sent` 是这一轮推了几个提交；`recorded: false` 表示推成功了，但还没记到本机，下一轮补记。第③步之后的失败在 `details` 里说明已经发生的事：`received`（取回的改动合进了本机）、`applied`（写进 agent 的项数）、`publication`（`not_published`、`unknown` 或 `published`）；`published` 时另有 `remote`、`sent` 和 `recorded`，错误码仍是原来的失败原因。`cancelled` 也一样 |
 | `sync.status` | 读 | 区分 `head`、`checkout`、`applied` 和上次可信 `remote`。报告未推数量、最早时间、最近成功收取、待审外改数、双改和冻结 |
 | `sync.check` | 读，管理权限 | 离线检查未发布历史及带工作树外改的候选快照。不会暂存、提交或更新远端 |
 | `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级。可选的 `version` 核对人看到的是不是这一批冲突（§12.15） |
@@ -1071,7 +1075,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - C5 的两个 `Switch` 写 `record: None`。`local.rollback` 认出接管和退回的回执：指定这类回执时拒绝，并指向 `local.takeover_revert`；不指定回执时跳过它们。
 - **验证**：
   - `v2_c5`：接管、退回、中断恢复、写回检测的完整流程，7 项，直接驱动协调器。
-  - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没装（探不到版本），只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
+  - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点、另两家的配置目录在时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没装（探不到版本），只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
   - `v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`：三家都有可核实的版本（Codex 来自假的固定启动器，Hermes 来自 `VERSION`），预览就绪；批处理和 MCP 只得到 `needs_local_confirmation`，错的 `plan` 返回 `plan_changed`；一次确认接管三家，导入的原文只在受管块里出现一次；接管回执不能当普通回执回滚，`local.rollback` 指向 `local.takeover_revert`；退回恢复原字节，备份保留，第二次退回被拒。
   - `v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`：接管后旧工具写回标记，`local.status` 报警并暂停 Codex 落点，`sync.run` 报 `paused_targets`，退回返回 `external_change`，文件不动。
 - **版本探测**：宿主对 Hermes 和 Codex 都做只读探测（`version_probe::hermes`、`version_probe::codex`，§6）。探不到或版本不受支持的落点照旧只读。
@@ -1097,13 +1101,56 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 全部 unchanged 的计划档位是 `auto`，批处理和 MCP 调用者直接零写入，不要确认。reclaim 的效果只保留被收回条目自己的（L4）。
   - 用例：`v2_c4_wiring::applying_what_is_already_live_needs_no_confirmation_and_writes_nothing`；`three_agents_are_taken_over_and_reverted_through_the_service` 在接管后逐个目标用批处理调用者应用，均为零写入。
 - **M5 间接加载按白名单判断**：
-  - 只有同时满足以下条件的 stdio 连接才算直接：程序是固定的绝对路径（或 `${skill_dir:ID}/…` 的已核实副本），不是解释器或包装器（名单含 `env`、各类脚本语言、包管理器启动器、`exec`/`xargs`/`nohup`/`timeout`/`sudo`/`ssh`/`docker` 等）；没有 `cwd`；环境里没有以 `PATH`、`OPTIONS`、`PRELOAD`、`LIB`、`OPT` 结尾的键，没有 `DYLD_*`、`LD_*` 或已知加载键；参数和环境值里没有库路径（相对路径、`~`、`..`、带扩展名的裸文件名）。
-  - 其余一律按间接加载处理，库内代码一变就连同凭据冻结。
-  - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
+  - 只有同时满足以下条件的 stdio 连接才算直接：程序是固定的绝对路径（或 `${skill_dir:ID}/…` 的已核实副本），不是解释器或包装器（名单含 `env`、各类脚本语言、包管理器启动器、`exec`/`xargs`/`nohup`/`timeout`/`sudo`/`ssh`/`docker` 等）；没有 `cwd`；环境里没有以 `PATH`、`OPTIONS`、`PRELOAD`、`LIB`、`OPT` 结尾的键，没有 `DYLD_*`、`LD_*` 或已知加载键；参数和环境值里没有库路径（相对路径、`~`、`..`、带扩展名的裸文件名），程序、参数、环境值里的绝对路径也都不通到知识库目录里。
+  - 判断时变量（`${var:名}`）已经换成本机的值，所以固定程序后面跟一个绝对路径，照样可能是库里的代码。绝对路径看它最后通到哪个目录，不看写法：软链、`..`、大小写、变量值里的 `~` 和 `${home}` 都归到同一处；写在 `--参数=` 后面、冒号隔开的列表里、引号里的也找出来。库里还没有的文件，看它上面已有的目录。
+  - 看不出通到哪里的也算间接：没有权限看、断掉的软链、`${env:名}` 和 `$名`、路径里夹着密钥，以及知识库目录本身读不了。整个值就是一个密钥（或网址里夹着密钥）不算路径，不受影响。
+  - 其余一律按间接加载处理，库内代码一变就连同凭据冻结。`local.apply`、回滚、接管也按同样的规则问（§12.16）。
+  - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例；`absolute_paths_into_the_library_are_opaque`；`codex_landings/loads.rs` 的 `a_path_that_leads_into_the_library`。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
 - **M6 SKILL.md 头部**：
   - 解析前去掉 BOM，`\r\n` 和 `\r` 归一成 `\n`。
   - 以 `---` 开头但读不出完整头部的，按权限变更处理（高风险）。
   - 用例：`crlf_and_bom_frontmatter_changes_are_permission_changes`、`unreadable_frontmatter_is_a_permission_change`。
+  - 头部怎么认，见 §12.9.1。
+
+**12.9.1 哪些改动肯定只是文字**
+
+以前是认「哪些写法是命令、引用、设置」，每家、每个版本读法不同，漏一种就会不问人写进去。现在反过来：只放过肯定只是文字的改动，其余都要确认。规则只有一份：正文在 `effects/prose.rs`，头部在 `effects/head.rs`，经 `effects::note_effects`、`skill_effects`、`skill_text_effects`、`when_effects` 使用。扫描、规划、同步、撤回、回滚、放回手改、导入、接管、知识库编辑的预览都走它，不另写；清单里的 `instructions.effects` 只说明那家 agent 会不会执行、会不会读入，不再自己认写法。三家读法不同时取最严的，不按落点是哪一家分开判断。
+
+**正文**：比较的单位是整行原文。
+
+- 下面这些行「可能会起作用」：
+  - 有 `@`，后面不是空白，前面不是英文字母或数字。邮箱、`包名@版本` 不算；一串里有第二个 `@` 的算（`a@b.co@~/x.md` 前半截是邮箱，后半截会被当成引用）。
+  - 有 `` !` ``：到下一个反引号为止的几行都算，没收尾的算到文字末尾。两段共用一行的并成一块，因为前一段在哪里结束决定后一段从哪里开始。
+  - 三个以上反引号后面紧跟 `!`：从开头到收尾整块算，没收尾的算到末尾。
+- 新的里面多出一行、改了一个字，就要确认。只是变少不问。
+- **同一行换了处境也算新的**：原来在代码块、注释里，现在露出来了；原来是缩进的代码，现在成了列表里的正文；同一段里别的行改了，让这一行变成表格的一格、变成加粗。为此每一行带着「所在的位置」一起比：在哪种块里、缩进的行上面是什么结构、同段里有没有跨行的反引号、标签或链接。普通段落里的行不带任何东西，所以改别处的字不会问。
+- 从第一处看不准的地方起（代码块里有一行缩进不够、没成对的注释、`<pre>` 一类的标签），上面每一行都算进位置，改什么都会问。
+- 一篇笔记结束时代码块或注释还没收尾，也要确认：同一个文件里排在它后面的笔记会被一起读成代码。
+
+**头部**（技能里每一份 `SKILL.md`，不只最外层，文件名不分大小写）：
+
+- 只有 `name`、`description` 变了，并且写法一眼就能认定，才算文字。能认定的写法：不加引号的一行或几行（续行有缩进，没有 `: `、` #`，不以 YAML 的特殊符号开头）；单引号、双引号（只用 `\"`、`\\`、`\/`、`\n`、`\t` 这几种转义）；`|`、`>` 开头的多行说明。引号和多行说明里的 `!!`、冒号、`#`、列表都不算什么。注释、空行、`\r\n` 换行不影响。
+- 其他设置逐条按原文比，新增、改动、去掉都要确认，确认框里写出是哪一条。
+- 下面这些情况各家读到的设置可能不同，**只要文件有改动就问**，不看改的是哪里，并写出是哪一行：头部里除开头和收尾外还有 `---`，或者这两行带了别的字符；没有收尾；有控制字符、单独的 `\r`、U+0085、U+2028、U+2029、BOM；重复的键、合并键、标签；不是规范的 YAML；`name`、`description` 用了上面以外的写法。
+- 头部前面有 BOM 或空白时，有的 agent 认不出头部。没有其他设置就不要紧；有的话，加上或去掉它也要确认。
+- 按需笔记的「什么时候读」在 Claude Code 里会成为技能的说明，按同样的写法要求；标题、「什么时候读」和正文里的命令、引用照正文的规则。
+- `.md` 文件不是 UTF-8 时按非文字文件处理。
+
+**确认框里写什么**：每一行一条，写明是哪篇文字或哪个技能的哪个文件，后面是那一行原文（脱敏），例如 `文字「house」里新增或改动的这一行可能会运行命令：…`。行没变、只是处境变了的，写「有一处没改，但前后的写法变了」。第一次安装、接管这些本来就要确认的，也逐条列全。
+
+**各家实际怎么读**（2026-12 复核时在隔离环境里核实，写法和结果列在 `tests/writings/mod.rs`）：
+
+- **Claude Code 2.1.354**，真程序，头部 32 种、引用 43 种、正文 14 种：
+  - 技能正文里 `` !`命令` `` 要在行首或空白后才执行，配对会跨行：前面有个没收尾的 `` !` ``，后面那条就不执行。反引号加 `!` 的代码块会执行，缩进的、列表里的、` ```!sh `、四个反引号的也执行；`~~~!` 和 ` ``` ! ` 不执行。
+  - `CLAUDE.md` 里的 `@引用` 按 Markdown 切开以后再认：前面是空白（包括 U+2028、BOM、不换行空格）或者某段格式的开头（`**`、`_`、`>`、`<br>`、注释后面）都会读入，代码里的不读。路径一直读到空白，`\ ` 算路径里的空格。表格、删除线里的没有读入。
+  - 头部在第一个 `---` 处结束，哪怕在说明中间，后面的设置失效；`---` 后面跟别的字符也算收尾。YAML 解析失败时有一套补救读法。前面有空行就认不出头部，有 BOM 能认。
+  - 子目录里的 `SKILL.md` 不单独列出。
+- **Codex 0.177.4**，真程序，技能写法 6 种：子目录里的 `SKILL.md` 会列成单独的技能。`allowed-tools` 是否生效没有核实。
+- **Hermes 0.19.0**，只读了公开安装包的源码：`` !`命令` `` 不跨行配对，要打开默认关闭的 `inline_shell` 才执行；也会列出子目录里的 `SKILL.md`。
+
+**已知的取舍**：正文里的 `@小明`、代码块里的 `@app.route`、`` if (!`${x}`) `` 第一次出现、改到那一行时会问。GFM 的单个波浪线删除线没有考虑：读它的程序会把同一段里两个 `@~/…` 之间当成删除线，两处都不读；按它来，去掉其中一行就得多问一次，而目前没有哪家这样读。
+
+用例：`effects::tests`（写法表逐行、换了处境的行、头部逐条）、`effects::prose::tests` 和 `effects::head::tests`（随机插入、删掉各种符号，另写几种读法对照，凡是有一种读法会多做事的都必须问）、`codex_landings/doors.rs`（写法表 × 每个写入入口）、`codex_landings/heads.rs`。
 
 ### 12.10 审查 B 复核 f89f66c 的 N1–N4
 
@@ -1576,6 +1623,12 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 例外：整个值都是 Continuo 写入的说明文字的键（现在只有 Codex 的 `developer_instructions`）给文字 diff，键名写在 hunk 头后面：`@@ -1,2 +1,3 @@ /developer_instructions`。同一个文件里其他键照旧只有键名，排在后面。`edit` 也一样。
 - 所有 diff 出自同一处（`v2::diff::Differ::show`）：两边先遮掉凭据再逐行比较；主目录写成 `~`，其他本机路径写成 `[local path]`；两边只差被遮掉的内容时，diff 只写一行 `\ Only screened content … differs`。
 - **大小上限**：单个文件 64 KiB，一次返回合计 512 KiB，按行截断。`truncated: true` 表示截断了，或太大没有生成 diff。
+- **写到一半失败**：当场退回，不留给下一次调用。`local.apply`、`local.rollback`、`local.reclaim`、`sync.decide`、`sync.undo_apply`、同步轮次（`apply.error`）和其他会写文件的操作都一样，只有一处实现（`service::put_back`）；接管和整批退回照旧自己退。返回原来的错误码，另有 `details`：
+  - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
+  - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。
+  - 连退回也做不到（刚写的文件又被别的程序改了，或目录被挪走）：返回 `journal_pending`，`paths` 是卡住的文件，`moved` 是不在原处的目录，`next` 是处理办法，`cause: {code, message}` 是最初的原因。处理完之前，别的改动都会返回同样的错误。
+- **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`。
+- **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半进程被杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
 
 **回滚**
 
@@ -1595,6 +1648,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - 那次写入只登记了读者、没改字节的，同样只去掉这个落点，后来加入的登记都保留。最后一个落点退掉时，这段内容一起移除（`deletion`）。
   - 最后一个落点退掉时，技能目录里有陌生或手改的文件：整个目录留下，`kept_packages` 列出是哪几个文件（形状见 §12.21），确认摘要里也写明。
   - 要还原的是更早的内容，而别的落点在那之后按新内容加入，或者批准了新内容：两边没法同时满足，返回 `blocked`，`details` 带 `targets`、`paths`、`next`，什么都不写；`local.receipts` 也不列这一条。先退那些落点后来的写入，再退这次。
+  - 要把共用位置的装法改回去（链接换回副本，或副本换回链接），而别的落点后来批准了现在这种装法：同样返回 `blocked`，不替它们改。`details.conflicts[]` 是 `install_mode`，写明 `path` 和 `targets`（要先处理哪些落点），`details.next` 说明怎么办。预览和 `local.rollback` 报的一样，不会先弹确认再失败。
 
 **手改**
 
@@ -1621,14 +1675,15 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   paused_targets: string[],
   active: { batch_id, layout, targets, created_at, backup_path } | null,
   revert_incomplete: { batch_id, reason, paths, recorded_at } | null,
+  given_back: { target, batch_id, at }[],   // 退回后先不自动写的落点，见 §12.29
 }
 ```
 
 | 操作 | 参数 | 返回 |
 |---|---|---|
 | `local.takeover_preview` | `replace_links?`（§12.18） | 原有字段；`resources[]` 每项加 `diff`、`truncated?`；顶层加 `backup_root`、`replaced_links`、`kept_links` |
-| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual}` |
-| `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths` |
+| `local.takeover_revert_preview` | `batch`、`keep?` | `{batch_id, ready, plan, binding, effects, summary, restore_paths, external_conflicts, already_restored, kept, backup_path, legacy_entries_to_restore, legacy_entries_manual, gives_back, fixed_links}` |
+| `local.takeover_revert` | `batch`，另加 `keep?`、`plan?` | 原有字段加 `kept_paths`、`apply`（退回后的那一轮，§12.29） |
 
 - 批次里每个文件按现在的内容分三类：
   - `restore_paths`：还是接管后的样子，或者接管后只由 Continuo 自己写过（同步轮次、`local.apply` 改写的，按回执逐次对得上），这次恢复；接管后 Continuo 新装的文件也在这里，会撤掉；
@@ -1660,7 +1715,44 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 退回后，被 `keep` 的文件不再归 Continuo 管。以后再接管或应用到同一处，照常先预览。
 - 接管后推送过的导入提交不撤回，知识库内容不变。
 - 写文件时顺带建的上级目录（如原来没有的 `~/.claude/skills`）没有记录，退回后留下空目录。
-- 回滚的档位照旧只看字节级的真实效果（§9 第 10 条）：还原脚本、链接要机主验证，删除要本人确认；把一个连接改回**上一个批准过的值**目前不单独确认。**现在不存在的连接**不一样：回滚把它装回去等于新增一个连接，效果是 `mcp_connection`，要机主验证，MCP 和后台只会得到 `needs_local_confirmation`。
+- 回滚的档位看两样，合起来算：字节级的真实效果（还原脚本、链接要机主验证，删除要本人确认），加上**回滚后会重新出现的内容**，见下。
+
+**写进 agent 文件的内容怎么分级**
+
+对 agent 来说，磁盘上现在没有、写完以后会有的内容就是新增，不管以前有没有批准过，也不管从哪个入口来。所以轮次之外的每个写入入口都用 `sync::graded`，和轮次判断条目用同一个函数（`sync::item_effects`），不另列一份种类。以后那个函数多认一种效果，所有入口自动跟上。
+
+- 分两处看，结果合并，同一处内容只列一次：
+  - **条目**（`sync::between`）：这次会让哪些落点的批准版本变化，由生效清单得出，逐条判断。按需笔记的正文、链接背后的技能不在 agent 自己的文件里，靠这一处。
+  - **磁盘上的字节**（`sync::native`）：每一处受管内容现在是什么、写完是什么，都从真实的文件读。回执只用来知道位置在哪、是哪一条，不用来判断「现在有没有」。只在文件里出现过、知识库和回执都没有的内容靠这一处。
+- 适配器和规划器另外报告的（布局、可见范围、删除、可执行标记等）接在后面，已经说过的不重复。
+- 会列出的：可能会运行的命令、可能会读入的文件、`SKILL.md` 名字和说明以外的设置（怎么认见 §12.9.1）、技能里的脚本和其他非文字文件、新增的 MCP 连接，以及**把连接改回以前的值**（命令、参数、环境变量、地址、认证）。MCP 和后台只会得到 `needs_local_confirmation`。
+- 首次应用、接管这些本来就要确认的，也照样列全。已经写进去、没有变的内容，再应用时不重复问。
+- **连接从知识库目录加载的代码**：间接加载的连接（§12.9 的 M5）运行的是知识库目录里的文件，所以生效清单给它记下批准时的提交号。它的定义没变、要写的文件也没变，但两个提交号之间有代码文件变了，就算这个连接变了：列一条 `executable_content`，写明是哪个连接、从哪个版本到哪个版本、哪些文件，要机主验证；带密钥的再列一条 `secret_destination`。没有这次确认，记下的提交号不动。
+  - 判断在 `sync::content_effects` 里，表里每个会改生效清单的入口都经过它，提交号往回走（回滚、撤回）也一样列。以前只有同步轮次会查：`local.apply` 不提这件事，却把提交号移到最新，之后的轮次就不再问。
+  - `layout.select` 和等待决定期间的 `local.apply` 不移动提交号；接受别的条目、换别的落点也不会带着它走。
+  - 不知道连接具体加载哪个文件，所以知识库里除 Markdown 和条目自己的 TOML 以外的文件都算。用裸名启动的连接（如 `npx`）也属于间接加载，改了任何一个技能脚本都会问到它们，和同步轮次一致。
+  - 连接里点了名的文件，不管扩展名都算：`sh skills/tool/run.md` 里的 `run.md` 变了也要问。程序、参数、环境值、工作目录里写到的都看，`--参数=文件`、命令行里 `cd` 以后的文件名、`*.md` 这样的通配也认。只写了文件名、不知道在哪个目录的，库里同名的都算。只点了目录的不算点名，里面的 Markdown 照旧是文字。
+  - `local.apply` 的确认绑定了这些效果：预览以后代码又变了，返回 `plan_changed`。
+  - 用例：`codex_landings/loads.rs`。
+- 纯文字照旧不问。文字变少、整条拿走，照旧只看字节级的效果。
+- 读不出来的（文件不是文字、配置解析不了）记 `unknown`，暂停，不猜。
+- 加密条目只说种类和条目名，不引用原文；预览、确认框和报错都一样。
+
+| 入口 | 用不用同一套 | 说明 |
+|---|---|---|
+| `sync.run`、`sync.decide`、`sync.undo_apply` | 就是这一套 | 条目逐条判断，结果记在等待决定的那一条上 |
+| `local.plan`、`local.apply` | 用 | 换布局（`layout.select`）之后的应用也一样 |
+| `local.rollback` | 用 | 选中同步轮次时走 `sync.undo_apply` |
+| 已离开布局的落点的 `local.apply`、`sync.decide` | 用 | 只撤除（§12.21），所以只有删除，没有新内容可列 |
+| `local.reclaim` 的 `restore` | 用 | 只列这一处的效果，同一落点别处的不列。放回一个技能文件时，文件里有的命令、引用和设置都列，不管这次手改有没有碰到。一直要本机确认，MCP 和后台做不了 |
+| `local.reclaim` 的 `reclaim` | 用 | 收回笔记按改了什么列；收回技能副本另外照旧，只要文件里有命令或 `@` 就问 |
+| `local.takeover_preview`、`local.takeover` | 用 | 一直要机主验证 |
+| `local.takeover_revert` | 用 | 整批退回固定带 `takeover`，一直要机主验证；写回去的原文、技能和连接里比现在多出来的也列出来，说不出是哪一条的写文件名 |
+| 导入 | 用 | 看的是要导入的那一份，和「没有」比。预览不引用原文：命令、引用和设置都只说有这一类，同一类只列一次 |
+| 中断后的恢复 | 不分级 | 只把没写完的那次事务退回开始前一刻，那些内容在那一刻就在文件里，没有真正撤掉过 |
+| `sync.repair` | 不用 | 只动知识库的历史，不写 agent 的文件；带来的改动由下一轮同步按平常的规则判断。其中「统一文件名」（`normalize_paths`）会换掉这台电脑上正在用的知识库目录，原来的整份留作备份；文件内容和可执行标记不变 |
+
+`codex_landings/doors.rs` 按「入口 × 内容种类」逐格核对每个入口说的是不是一样。新加一个会写的操作、或者一种新的效果，没有归类就失败。
 
 **副本安装的技能**
 
@@ -1703,6 +1795,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 这次要在共用的位置上新装或换一种装法时，看本机已生效、还在用这个位置的其他落点。它们要的装法按知识库和布局现在的内容算，所以所有落点一起改成副本时，可以一个一个应用；工作树等决定期间没有布局可比，按已批准的算。暂停的落点也算在内，它的 agent 还在读那里。算不出来的，当作要保持原样。
 - 有矛盾就返回 `blocked`，不确认、不写入。`details.conflicts[]` 和同步轮次的格式相同：`kind: "install_mode"`、`path`、`targets`（两边的落点都列）、`detail`；`details.next` 说明先统一装法。
 - 库里已经不给这个技能的落点不算，它下次应用时自己退出。
+- 回滚也查，看的是其他落点**已经批准**的装法（§12.16）。几个落点先后换了装法，只退最早那次会让它们一起变回去，所以拦住；从最后一次往前退就能退完。用例 `codex_landings/rollback.rs` 的 `a_change_of_install_others_followed_is_not_taken_back_alone`。
 
 **接受时，共用同一处的落点一起接受**（`sync/together.rs`）
 
@@ -1819,7 +1912,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 | `ciphertext_invalid` | 密文损坏、被换掉，或解开后不是合法条目 | 在可信设备上重新加密发布 |
 | `credential` | 正文里有像凭据的文字 | 改用密钥引用后重新发布 |
 
-- 同步时，解不开的落点整个暂停：保持本机已批准的版本，不当成删除，也不当成布局变化。接管是一批三家，有一个落点解不开就停在 `missing_required_resource`，并写明原因；`local.apply` 仍可以单独写其他落点。
+- 同步时，解不开的落点整个暂停：保持本机已批准的版本，不当成删除，也不当成布局变化。接管是一整批，有一个落点解不开就停在 `missing_required_resource`，并写明原因；`local.apply` 仍可以单独写其他落点。
 - 恢复之后要先 `sync.run` 一次，本机资料库才会前进到名单更新后的提交。
 
 **明文留在哪里**
@@ -1832,7 +1925,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 - 判断依据是「本机有的任何提交里加密过」，查不出来就按加密处理。`conceals` 决定一个文件给不给差异正文，来源不明的部分也不给；`screen` 去掉效果说明里引用的原文，风险种类和档位不变。所有带效果的预览、确认和写入前的重新核对都先经过它，包括恢复和收回手改。
 - 恢复和收回只列要写的那一段实际触发的效果，不带同一落点里其他条目的。
-- 导入时还不知道哪些文字会选加密，所以导入预览从来不引用原文：只写「文字里引用了外部文件」或「SKILL.md 开头除了名字和说明，还有别的设置」。
+- 导入时还不知道哪些文字会选加密，所以导入预览从来不引用原文：只写「文字里引用了外部文件」「文字里有会运行的命令」或「SKILL.md 开头除了名字和说明，还有别的设置」。
 - 新增返回内容的操作要先问 `Confidential`。`library.read` 对加密条目只给元数据。
 - 守门测试 `v2_sealed::no_operation_returns_the_text_of_an_encrypted_entry`（一组五条，按状态分开，可以同时跑）合起来遍历整个操作目录。目录里加了操作而没在 `reaching` 里登记，就会有一条不过。
 
@@ -1856,7 +1949,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 **先选布局、再同步**
 
-- 本机从没写过的落点（包括导入时只登记了位置、还没写入的），同步只能把条目列成等待，没有已批准的版本要保护。`local.apply` 对它放行：一次确认整个落点，按布局变化和全部真实效果分级，确认后清掉这个落点的等待项。
+- 本机从没写过的落点（包括导入时只登记了位置、还没写入的），同步跳过它，不写也不列成等待（§12.31）。`local.apply` 一次确认整个落点，按布局变化和全部真实效果分级，成功以后才开始自动更新。
 - 写过、又被退回或不再管理的落点不走这条，仍要逐条决定。预览后又同步进新内容，带 `plan` 的 `local.apply` 返回 `plan_changed`。
 
 ### 12.21 撤除：不再使用的内容从 agent 里拿掉
@@ -1923,7 +2016,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 - 收到的删除、`library.*` 提交后的那一轮：条目留在 `sync.held`，文件不动。`sync.decide` 接受后才撤，`sync.undo_apply` 放回。
 - 直接改完库再 `local.apply`：预览的 `files` 里列为 `remove`（配置文件是 `modify`），效果是 `deletion`，确认后和其他改动在同一个事务里写。`local.rollback` 放回，权限和软链也还原。
-- 写到一半失败，整个事务退回，条目继续等待，原因解决后可以再接受一次。
+- 写到一半失败，当场整个退回（§12.16），条目继续等待，原因解决后可以再接受一次。
 - 从共用的配置文件里拿掉连接时，确认摘要除了文件，还逐条写明是哪个连接（`从 …/config.yaml 移除连接「crane」`）。
 - 要撤的某一处读不到，或路径上有软链时，只有这一处不撤，记录留着，`manual_steps` 说明；其余照常撤。
 
@@ -1933,7 +2026,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 - `layout.select` 记下选择以后，在同一事务里按新布局算一轮，结果放在返回值的 `apply`，形状和 `library.*` 提交后的一样。这一轮不联网，也不动 agent 的文件；本来可以自动应用的纯文字留给下次同步。确认的内容和档位没有变。
   - `apply.held`：在等决定的条目，`sync.held` 里也有。离开的落点原因是 `layout`，接受其中一条就是接受整个落点，生效清单里也去掉它。撤销这条记录时，落点连同内容一起放回。
-  - 新布局里从没写过的落点也列在里面，`base` 是空的。它不用逐条决定：直接 `local.plan`、`local.apply`，一次确认整个落点（§12.20）。
+  - 新布局里从没写过的落点不在 `held` 里，列在 `apply.not_started`（§12.31）。它不用逐条决定：直接 `local.plan`、`local.apply`，一次确认整个落点（§12.20）。
   - 以前就有、内容随布局变了的落点，用 `sync.decide` 决定，这时 `local.plan` 返回 `blocked`。
   - `apply.error`：布局已经换好，只是还没算出要撤什么。页面写「已切换，要移除的内容还没算出来」，不要报成切换失败；下次 `sync.run` 会列出来。
 - 新旧布局里编号不同、目录相同的落点算接手：原地改写，不会先删再装。`sync.decide` 把两边放在一次确认里；直接对新落点 `local.apply` 也可以，`manual_steps` 写明接手了谁。新布局不要的部分一并移除。
@@ -2213,12 +2306,14 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 ```json
 "vendors": [{"id": "fold", "sources": [{"agent": "claude-code", "path": "~/hub/.skills-vendor/kit/fold"}],
-             "manifest": "~/hub/skills.external.json", "repo": "https://…", "license": "MIT"}]
+             "manifest": "~/hub/skills.external.json", "repo": "https://…", "license": "MIT",
+             "branch": "next"}]
 ```
 
 - 路径必须是这台电脑前的人给的。MCP 和后台调用带非空的 `vendors`，只得到 `needs_local_confirmation`，什么都不读。界面要等人点了「读取来源」才传 `external.path`。
 - `sources` 不能有重复项：一个 agent 的几份配置链到同一处，只传一次。
 - `manifest`、`repo`、`license` 可以不传。来源地址按这个顺序定：检出的 `remote.origin.url`、人填的 `repo`、清单里的 `repo`。检出和人填的对不上就停下；检出和清单对不上，按检出的存并提醒。许可没人说就是 `UNKNOWN`。
+- `branch` 可以不传，是以后看新版本时跟哪个分支，确认后记进锁。只记人填的；检出当时在哪个分支、清单里写了什么，都不会自己记进去。
 - 只认普通检出（`.git` 是目录）。worktree 和子模块的历史在别处，按「不在检出里」处理。
 
 返回里 `vendors` 和传入的顺序一致，哪一项有问题只影响那一项：
@@ -2226,7 +2321,8 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 ```json
 {"id": "fold", "sources": [{"agent": "claude-code", "path": "/…/fold", "variant": "default"}],
  "variants": [{"variant": "default", "checkout": "/…/kit", "subdir": "fold", "commit": "09fd…", "binaries": []}],
- "repo": "https://…", "repo_from": "checkout", "license": "MIT", "missing": [], "problem": null, "warnings": []}
+ "repo": "https://…", "repo_from": "checkout", "license": "MIT", "branch": "next", "listed_branch": "main",
+ "missing": [], "problem": null, "warnings": []}
 ```
 
 | 字段 | 值 | 页面怎么办 |
@@ -2235,8 +2331,10 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | | `repo`：检出、清单里都没有能用的地址 | 让人填 `repo` 或 `manifest` |
 | `problem` | 中文说明：有没提交的改动、内容像密钥、来源对不上等 | 照原样显示，处理后再读一次 |
 | `repo_from` | `checkout`、`person`、`manifest` | 后两种没有检出记录可以核对 |
+| `branch` | 人填的分支；`null` 是来源的默认分支 | 名字不合格时是 `null`，`problem` 写明怎么填 |
+| `listed_branch` | 清单里写的分支，只供参考 | 让人决定要不要照填，不替人填 |
 
-读好的技能在 `items` 里变成一条可选内容，`column` 是 `attention`，`sources[].origin` 是 `vendor`，`pins` 是 `[{variant, repo, commit, subdir, license}]`。之后和别的内容一样用 `choices` 选，名字不能改。库里已有的第三方技能不可选，要换版本用 `vendor.update`。
+读好的技能在 `items` 里变成一条可选内容，`column` 是 `attention`，`sources[].origin` 是 `vendor`，`pins` 是 `[{variant, repo, commit, subdir, license, branch}]`。之后和别的内容一样用 `choices` 选，名字不能改。库里已有的第三方技能不可选，要换版本用 `vendor.update`。
 
 **存什么**　`vendor/<id>/lock.toml`，加每个变体一份 `vendor/<id>/<variant>/`。多数 agent 用的那份是 `default`，目录不同的 agent 另存一份，变体名就是 agent ID，并写进 `skills.d/<id>.toml` 的 `variants`。带脚本、可执行位或二进制的，照现有规则走高风险确认；确认正文列出来源和许可，提交和每个二进制的摘要在「详情」里。
 
@@ -2247,17 +2345,20 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | 操作 | 权限 | 确认 | 做什么 |
 |---|---|---|---|
 | `vendor.preview_update` `{id, commit?, branch?}` | read + network | 不需要 | 拉到隔离目录，给出差异，不写知识库 |
-| `vendor.update` `{id, commit, plan?}` | write + network | **每次都要**，高风险时验证机主 | 用预览过的提交替换快照和锁，形成一个提交 |
+| `vendor.update` `{id, commit, branch?, plan?}` | write + network | **每次都要**，高风险时验证机主 | 用预览过的提交替换快照和锁，形成一个提交 |
 
-- 预览返回和 `library.preview` 一样的字段（§12.14），多一个 `source: {repo, license, from_commit, commit, binaries}`。把 `source.commit` 和 `plan` 传给 `vendor.update`。
-- 不传 `commit`、`branch` 就看上游默认分支。锁里不记分支名（format-v1 不收这个字段），要跟别的分支得每次传 `branch`。
+- 预览返回和 `library.preview` 一样的字段（§12.14），多一个 `source: {repo, license, from_commit, commit, from_branch, branch, binaries}`，两个分支为 `null` 就是来源的默认分支。把 `source.commit` 和 `plan`，以及预览时传过的 `branch`，一起传给 `vendor.update`；少传了 `branch`，计划就对不上，返回 `plan_changed`。
+- **跟哪个分支**　锁里有可选的 `branch`（`docs/format-v1.md`）。不传 `branch` 就看锁里记的那个，没记就看来源的默认分支；传了就看传的这个，确认后记进锁；传空串 `""` 是改回默认分支，锁里去掉这个字段。`commit` 仍是唯一依据，`branch` 不决定存哪一版。
+- 分支变了一定进确认摘要，例如「以后看新版本，从跟来源的默认分支改成跟「next」分支」。提交没变、只改分支也要确认，只改锁这一个文件。
+- 分支名先按格式校验，不合格返回 `invalid_params`，不会交给 git。各变体记的分支不一样又没传 `branch` 时，返回 `invalid_params`，请人填一个。
+- 旧版 Continuo 读到带 `branch` 的锁会判整库无效，要先升级所有设备。界面在填分支和确认换分支的地方写了这句。
 - 隔离目录是 `~/.config/continuo/cache/vendor/<来源摘要>`，不是知识库的一部分，可以随时删。确认时用预览拉好的那份，不再联网；更新完就清掉。
 - 用你自己的 SSH 密钥和 git 凭据，不弹提示；不跟随 HTTP 跳转，不拉子模块和标签，不跑钩子和过滤器。
 - 拉不到上游返回 `git_failed`；那个提交或目录没了返回 `not_found`。这两种情况快照都没动，照常可用。
 - 提交后和 `library.write` 一样跑一轮 C4：纯文字按规则自动生效，其余冻结等 `sync.decide`。
-- 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新。
+- 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新；两种都可以加 `--branch NAME`，`--branch ""` 改回默认分支。
 
-**页面**（`library/Source.tsx`）　第三方技能的详情里有「来源和更新」：来源、文件夹、提交、许可来自 `library.read` 的 `pins`，不联网。点「看有没有新版本」才调 `vendor.preview_update`，可以填分支；看过差异再点更新，传的是看过的那个 `commit` 和 `plan`。`git_failed`、`not_found` 都写明「快照没有动，照常可用」。「用在哪」里每个组合都有「给谁用」，改的是组合的 `fields.only`；页面改组合一律原样传回 `fields`，不再自己拼 TOML。
+**页面**（`library/Source.tsx`）　第三方技能的详情里有「来源和更新」：来源、文件夹、提交、许可来自 `library.read` 的 `pins`，不联网。点「看有没有新版本」才调 `vendor.preview_update`；分支输入框预填锁里记的那个，改了才传。看过差异再点更新，传的是看过的那个 `commit`、`plan` 和分支。版本没变、只换分支时，按钮是「以后跟这个分支」。`git_failed`、`not_found` 都写明「快照没有动，照常可用」。「用在哪」里每个组合都有「给谁用」，改的是组合的 `fields.only`；页面改组合一律原样传回 `fields`，不再自己拼 TOML。
 
 **还没做**　「本机改了第三方快照」时转成自有技能。
 
@@ -2340,7 +2441,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 **现在**
 
-探测有三种结果（`adapter::host::Answer`）：`Version`；`Unknown`（没装、启动器不可信、答的不是版本）；`Silent`（装着，但超时、启动失败或非零退出）。
+探测有三种结果（`adapter::host::Answer`）：`Version`；`Unknown`（没装、启动器不可信、答的不是版本）；`Silent`（装着，但超时、启动失败或非零退出）。`Unknown` 里到底是不是没装，另看程序和配置在不在，见 §12.30。
 
 一次 `Service::call` 里每个 agent 只问一次，预览、确认、提交都用这个答案（`Probes`）。拿到锁、写之前再问一遍：
 
@@ -2403,7 +2504,179 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 
 后台失败不弹框，也不写进本机状态，关掉 App 就没有了；库里等人处理的事（冲突、冻结、汇总、通知）照旧在 `sync.status` 里。
 
-### 12.29 确认期间本机的密钥映射或程序变了
+### 12.29 整批退回以后（`m1-after-revert`）
+
+以前退回以后，检出和生效清单停在接管前的提交，而库里可能已经有新提交：本机应用、接管预览、同步都报 `blocked`；就算检出跟上了，下一轮又会把纯文字和技能写进刚退回的文件，和原文重复。现在：
+
+**暂停自动写入**　退回成功后，这一批的落点由人自己管。
+
+- 记在 `state/takeover/state.json` 的 `given_back`（`target`、`batch_id`、`at`、`instance`），只在本机，不进库。它和退回的日志同一次存盘，早于写第一个文件；这次退回被整个复原时一起拿掉。所以任何一步崩溃，恢复后不是「还在接管、没有暂停」，就是「已退回、已暂停」。
+- 按落点编号认，也按 agent、目录和原生配置认：布局给同一个地方换了编号，照样暂停。
+- 接管过几次、只退最近一次时，仍归别的生效批次管的落点不暂停。
+- 同步照常取回、合并、推送。轮次跳过这些落点：不写、不冻结、不撤除，`sync.run.apply.given_back` 列出它们。纯文字、确认摘要（「知道了」）、撤除、换布局都一样。对它们 `sync.decide`、`sync.undo_apply` 返回 `blocked`。
+- 唯一的例外：退回后 agent 仍在用的连接，如果它运行的库内代码变了，照旧冻结，等人决定。跳过它等于放行没批准的代码。
+- 改动预览（`library.preview` 等）里，这些落点的 `reasons` 是 `given_back`，`class` 是 `pause`，没有 `files`。
+- `local.status`：`takeover.given_back` 列出全部，`targets[]` 对应的行带 `given_back: {batch_id, at}`。
+
+**怎么恢复**　只有两种，都要本机确认并且成功：
+
+- `local.apply` 这个落点。效果里多一条 `layout_change`，所以 MCP 和后台只会得到 `needs_local_confirmation`；内容已经一样、一个文件都不用写时也算成功。原文还在时照现有规则：技能目录被占就 `blocked`，文字会提示出现两遍。
+- 再接管一次（`local.takeover`），原文先备份再换掉。
+
+取消、失败、预览都不恢复。
+
+**检出跟上最新**　退回本身仍把检出和生效清单带回接管前，核对完再单独跑一轮，跟到库的最新提交，结果在返回值的 `apply`。这一轮失败不算退回失败（`apply.error`），下次同步会再试；崩在两者之间时，下一个会改动本机的操作先补上这一轮（`catch_up`）。暂停的落点不算检出的读者：之前由 Continuo 建的、指向检出的链接，在这一轮改指 `out/held` 里同一内容的副本。别的落点真在读旧内容的，照旧挡住检出。
+
+**原来就指向检出的链接**　人自己建的、直接或经别的链接指向知识库检出的链接（整个文件夹或单个文件都算），不能原样放回，否则检出一前进，内容就悄悄变了。退回时改为指向 `out/held` 里接管前那个提交的固定副本：内容、执行位一样，以后不变。预览的 `fixed_links` 和确认摘要逐个列出；副本记在 `fixed_links`，不清理。没有选「挡住」，因为挡住以后检出又会停在旧提交，回到以前的死结。接管前就指向空处的链接原样放回。
+
+**退回没做完时**（`revert_incomplete`）　轮次整个不应用，返回 `blocked`，指向 `local.takeover_revert`。以前只有提示说「两边自动写入都停着」，轮次其实没有读这个状态。取回、合并、推送不受影响。
+
+**界面**　本机应用页的落点标「已退回接管」，详情里有「重新应用到这个 agent」和「重新接管」；接管一栏写明哪些落点暂停。
+
+**用例**：`v2_import_layout` 的 `given_back`（退回后本机和别的设备都有新提交；取消、MCP、被挡住都不恢复，应用或接管成功才恢复；撤回、换编号、去掉落点都不写；指向检出的链接接管退回两次内容不变；进程死在检出退回之后），`v2_c5` 的 `c5_revert`（每一步失败或被杀，暂停记录和文件一致）。
+
+### 12.30 接管时跳过没装的 agent（`m1-after-revert`）
+
+以前三家里缺任何一家的落点，接管就停在 `missing_required_resource`，只有 Claude Code 和 Codex 的电脑永远接管不了。现在「一起接」指这台电脑上有的一起接（core-model 8.2）。
+
+**什么算没装**　三条都满足才算，差一条都不算：
+
+- 程序不在：下面「在哪里找程序」的三处都没有这个名字，主目录里也没有它的安装目录（Claude Code、Codex 是 `~/.local/lib`、`~/.npm-global/lib` 下 `node_modules` 里的包，Hermes 是 `~/.hermes/hermes-agent`）。有东西就算在，断掉的链接、不能运行的文件也算（`AdapterHost::not_here`）。
+- 配置不在：默认目录和布局里它的落点目录，或者不存在，或者里面没有它自己的配置文件（说明文件、MCP 配置、人格文件，Claude Code 还有 `~/.claude.json`）。只有技能目录不算，别的工具也会往里放；这时布局里的落点也一起跳过。看不了的目录当作在。
+- 布局里它的每个落点，目录都算得出来。用到的变量还没填，就不知道那里有没有。
+
+探测答的 `Unknown` 不当成没装。
+
+**在哪里找程序**（`v2/programs.rs`，公用；`adapter::host` 也导出 `Programs`）　问版本的 agent 程序从这里找，不查 PATH：
+
+```rust
+Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { path }
+```
+
+- 依次看 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`。第一处有这个名字的说了算，不能运行也不往后找，因为在终端里先起来的也是它。
+- 能不能运行，看链接最后指到的文件：属主是本人或 root，组和其他人不可写，有执行权限。一路上每个链接和文件所在的文件夹，别人也不能改；Homebrew 的目录默认允许管理员组写，管理员本来就能变成 root，所以放行。`why` 是给人看的中文原因。
+- 运行时环境清空，`PATH` 用 `Programs::path()`：`/usr/bin`、`/bin`，加上上面两个系统目录（别人能写的不加）。npm 装的 Codex 要靠它找到旁边的 `node`。
+- 两个系统目录只在 HOME 就是这个账户的主目录时才看（`contract::paths::login_home`，和登录钥匙串同一个判断）。临时 HOME、演练、测试都碰不到真实的程序。用例用 `ServiceEnv::with_programs_in` 换成自己的目录。
+- `git` 和 `gh` 是人自己的工具，在同一个文件里用 `programs::find` 找：先看 PATH，再看 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`；能不能运行用同一个判断，不能用的跳过往后找。
+
+**`local.takeover_preview` 多一项 `skipped`**
+
+```json
+{"skipped": [{"agent": "hermes", "targets": ["hermes"], "detail": "这台电脑上没装 Hermes，跳过；装好并运行过以后，再接管一次"}]}
+```
+
+- `targets` 是布局里它的落点；空的就是布局里也没有，装好以后先「再导入」接进布局。
+- `detail` 也写进确认摘要，`skipped:<agent>` 进绑定的范围：看过预览以后它装上了，按 `plan_changed` 重新看，不会悄悄多接或漏接。
+- 三家都没装时没有落点，照旧不能接管。
+
+**不算没装、照旧整批停下的**　每种只报一条，写明怎么办：
+
+| 情况 | `kind` | 说明里写 |
+|---|---|---|
+| 装着，布局里没有它的落点 | `missing_required_resource` | 到知识库页「再导入」，接进布局 |
+| 装着，落点目录里还没有配置 | `missing_required_resource` | 先运行一次 |
+| 另一个文件顶替了说明文件；变量没填；本机停用；其他原因 | `missing_required_resource` | 文件名、变量名，或原因 |
+| 版本没问到 | `agent_silent` | 稍后重新预览 |
+| 有配置，找不到程序 | `adapter_read_only` | 找了哪三处；装在别处的放一个链接；已经卸载的把配置移走 |
+| 程序不能运行 | `adapter_read_only` | 哪一个、为什么：断掉的链接、别人能改、没有执行权限等 |
+| 答的不是版本号 | `adapter_read_only` | 哪一个；更新或重装 |
+| 版本不受支持 | `adapter_read_only` | 这台的版本和支持的范围 |
+
+**后来装上了**　走「再接管一次」。布局里已有落点的直接接管；没有的先再导入。
+
+**限制**
+
+- 装在三处以外、又从没运行过的 agent 会按没装跳过。它没有任何配置，跳过不会漏掉内容；运行过以后就会照上表停下。
+- 卸载后留下配置文件的，不算没装，要人移走。
+- Claude Code 的版本还没有探测，它的程序不能运行或版本不对时不会停下。
+- 同一家有几个落点、只有一部分能用时，照旧只接能用的那些，没列出其余的。
+
+**用例**：`v2_import_layout` 的 `not_installed`（没装时接管两家、装上再接一次；布局里有落点但没装，看过预览又装上；上表每一种，含 Homebrew 式的链接），`adapter::host` 的 `programs`、`version_probe` 单测。
+
+### 12.31 没有开始管理的落点不自动写（`m1-after-revert`）
+
+以前导入一结束，落点就在生效清单里有了一行，后台同步把它当成已批准的：纯文字直接写进 `CLAUDE.md`、`AGENTS.md`，和原文重复；已有同名技能时每一轮本机应用都失败，之后改一条内容，检出就停在旧提交，接管预览也一直 `blocked`。现在，这台电脑上没有人应用或接管过的落点，和「已退回」（§12.29）同样对待。
+
+**怎么算开始**　`local.apply` 这个落点成功，或 `local.takeover` 成功。
+
+- 记在生效清单的 `started`（落点编号 → `Instance`），和这次写的文件在同一个事务里；崩溃、失败、取消都不会只成一半。恰好没有东西要写，也算开始了。
+- 按落点编号认，也按 agent、目录和原生配置认：布局给同一个地方换了编号，照样算开始过。
+- 第一次应用的效果多一条 `layout_change`，所以只有文字也要本机确认，MCP 和后台只会得到 `needs_local_confirmation`。不然 agent 自己就能把自动写入打开。
+- `local.rollback` 回滚第一次应用时，「已开始」一起取消。
+- 以前版本的清单没有这一项：有已批准条目的落点算开始过，只登记了位置的不算。清单不见了，按都没开始处理；清单被改过、读不出来时，照旧整轮不应用。
+
+**没开始时**
+
+- 同步照常取回、合并、推送，检出照常前进。轮次跳过它：不写、不冻结、不撤除，`sync.run.apply.not_started` 列出它们（`library.*`、`layout.select`、`layout.set_vars` 返回的 `apply` 一样）。`sync.status` 不算失败，也不算积压。
+- `local.status`：`targets[]` 对应的行带 `not_started: true`。同时退回过接管的，只报 `given_back`。
+- 改动预览里它的 `reasons` 是 `not_started`，`class` 是 `pause`，没有 `files`。`sync.decide` 返回 `blocked`，指向应用或接管。
+- 它不挡别的落点。几个落点共用一个文件时，已经开始的照常更新那个文件；新加的落点自己的文件先不写，也不加进共用文件的读者，等人对它应用。
+- 新落点要写的地方别的落点也在读，而那一处对它们还在等决定、或被你撤销后保持原样时，`local.plan`、`local.apply` 返回 `blocked`，`details.items` 列出要先决定的。不然等于替它们放行，之后每一轮都会报内容冲突。先 `sync.decide`（撤销过的先 `sync.unpin`），再应用。
+- 换布局、补变量新增的落点一样。没开始就被布局去掉的，清单里那一行直接拿掉，没有东西要撤。
+
+**接管能认以前的原文**　导入以后笔记可以接着改。接管去重复时，除了现在的正文，也认这条笔记在库的历史里有过的版本，不然旧原文会留在受管块外面，agent 读到新旧两份。`local.apply` 遇到旧原文，照样提示会出现两遍。
+
+**限制**
+
+- 整文件加密过的笔记，加密时的历史版本不认，要自己删旧原文。
+- 升级前已经被后台写进去的落点，清单里有批准的条目，认成开始过，会继续自动更新。原文还在时会读到两遍，接管一次就只剩一份。
+- 人自己建的、指向知识库检出的链接，没接管之前仍随检出前进而变。指向别处的不受影响。
+
+**用例**：`v2_import_layout` 的 `not_started`（只有文字；已有同名技能；两种都改内容、连跑几轮、再接管成功，原来的文件和软链读到的内容不变；单个落点应用、没有东西可写；旧清单；共用 `AGENTS.md`），`v2_library_ops` 的 `codex_landings::decide`（共用的技能还在等决定）。
+
+### 12.32 几个落点读同一处的带密钥连接（`m1-grant-shared`）
+
+Codex 的几个 profile（`codex`、`codex/work`、`codex/personal`）共用一个 `~/.codex/config.toml`。里面有带密钥的连接时，以前整台电脑一处都放行不了：归属记录里读者有三个，放行只认一个，一处不成立又会放弃整批。
+
+**谁读得到**只有一份算法（`secrets/grants/keep.rs` 的 `Readers::of`）：配置范围里包含这个文件的每个落点，加上归属记录里的读者。放行、确认框、`secret.list`、保留和收回都用它。
+
+**一处**：同一个文件里的同一条连接算一处，不管几个落点读它。
+
+| 规则 | 说明 |
+|---|---|
+| 放行、收回都按一处算 | 放行其中一个落点，就是放行这一处；只确认一次，几个落点的状态一起变。回滚这次放行也一样，而且只动它涉及的那几处，别处的放行不受影响 |
+| 读者 | 用这条连接的落点、归属记录里的读者，加上配置里包含这个文件的其他落点（停用的、正在离开的、已退回接管的、没有这条连接的也算）。布局里有、但本机还没应用过的落点不算，轮次和别的落点的应用都不会因为它收回密钥 |
+| 确认内容 | 几个落点都有这条连接时，摘要多一行「这几个落点都有这个连接，也都读 …，放行后都能用：…」；只读这个文件、没有这条连接的另起一行「这几个落点没有这个连接，但也读 …，同样读得到密钥：…」。读者名单进确认绑定（`scope` 里的 `reader:<落点>`），也记进放行记录 |
+| 读者变多 | 新落点应用或再次接管时（加回来的也要先应用，§12.31；同一个地方在布局里换了编号的，是接受时），先把密钥收回，写回密钥名，重新放行一次以后大家才能用。新落点自己没有这条连接也一样：它读同一个文件。应用前就说明要对哪个落点的哪条连接重新放行：`local.plan` 和接管预览的 `manual_steps`，`sync.decide` 的确认摘要和返回的 `manual_steps`；确认的效果里多一条「收回放行过的密钥，文件里换回密钥的名字」 |
+| 读者变少 | 不用重新放行，记录跟着缩小；以后再加回来按「变多」处理 |
+| 收不回来 | 换回名字以后，文件里别的地方还有这个密钥，或者文件的写法不让人只改这一项：不写，返回 `blocked`，说明手工改哪里（`value_remains`、`duplicate_key`、`unusual_format`）。新落点在那以前加不进来 |
+| 撤除时要手工删 | 连接本身没能拿掉，密钥就还在文件里，`manual_steps` 写明 |
+| 权限被放宽 | 文件别的账户也能读，里面又有放行过的密钥：只有这一个文件不写，`manual_steps` 写明路径和怎么改，其他文件照常接管、应用。直接决定这个文件里某一条的 `sync.decide` 返回 `blocked`，`reason: native_mode` |
+| 回滚和撤销应用 | 只恢复别的内容。现在文件里没有的密钥，不会因为恢复以前的内容又回来：`local.rollback_preview` 和 `local.rollback` 返回的 `manual_steps` 写明要重新放行哪条（`local.rollback` 没有就不返回这个字段） |
+| 停用再启用 | 停用的落点仍读这个文件，不用重新放行 |
+| 要的内容不一样 | 地址、命令、变量名等任一项不同，只挡这一处 |
+| 判断不了 | 只挡这一处（落点整个判断不了时，挡它的每一处），其他照常放行。写进文件的密钥仍逐个核对：密文摘要、收件人名单、程序内容、只写那一项、写后能识别出每个密钥 |
+
+**接口变化**
+
+- `secret.list` 的 `uses[].with`、`status: lapsed`，和新操作 `secret.revoke`，见 §12.15。
+- `local.status` 的 `targets[]` 多一个 `manual_steps`：字符串数组，写明这个落点的哪个文件要先手工改（现在是「同一张表里有重复的名字」和「这一段的写法认不出来」），可以直接显示，没有就是空数组。
+- `secret.grant` 加可选参数 `entry`（连接的 ID），成功时多返回 `entry` 和 `targets`：放行的是哪条连接，放行后都能用它的落点。只读这个文件、没有这条连接的落点不在 `targets` 里，看 `secret.list` 的 `with`。
+- 同一个落点里几条连接用同一个密钥（例如同一个令牌给测试和线上两个服务用）：一条一条放行，每条各自确认、各自记录，没有一次全放。`secret.list` 的 `uses` 每条连接一行，放行时把那一行的 `entry` 带上。没带又有多条时返回 `blocked`、`reason: ambiguous_route`，`details.entries` 列出是哪几条；只有一条时可以不带。同一条连接把一个密钥用在几个地方（例如两个请求头），算一次放行，确认摘要里都列出来。
+- 一条连接几处用同一个密钥（例如两个请求头）：一起确认、一起放行。确认摘要里每一处都列出来，写密钥的和只写环境变量名的分开写。以后多一处、少一处或者换了位置，都要重新放行。只认请求头、环境变量和地址里的整个参数值；有一处在程序参数、地址的其他部分或别的字段里，整条连接都不放行。
+- `secret.grant` 返回 `blocked` 时，`details.reason` 除了原有的，还有：
+
+| `reason` | 其他字段 |
+|---|---|
+| `readers_differ` | `targets` 是共用这一处的落点；`differs` 是字符串数组，每项一个设置，例如「命令：codex 是 …，codex/work 是 …」，可以直接显示 |
+| `program_not_mapped` | `command` 是 `programs.toml` 里没有的命令名，`target` 是缺它的落点。每个落点各写一张表，例如 `[programs."codex/work"]` |
+| `native_changed` 等原有原因 | 共用的一处多一个 `targets`；是某个落点判断不了造成的，`target` 写明是哪个 |
+
+**放行记录**（`grants.json`，本机状态）：改成按「一处」记，每处有读者名单和已放行的密钥位置，都只有摘要。旧格式的记录不知道读者是谁，按没放行处理，升级后要重新放行一次；文件里已有的值不动，显示成 `lapsed`。布局文件的改动只算和这个落点有关的部分，所以减掉一个 profile 不影响其他落点。换到另一个布局、改组合（`sets/`）或改连接本身，仍要重新放行，和以前一样。
+
+**其他操作**：接管、应用、换布局、撤除、回滚、退回接管都按读者名单处理，共用的连接只写一次、删一次。查的时候发现再次接管会把已放行的密钥全部换回密钥名，和几个读者无关；现在和 `local.apply` 一样保留。
+
+**用例**：`v2_sync_wiring` 的 `grant_shared`：七个落点、一条 HTTP 和一条本地命令的连接，都带密钥，导入、接管和放行走真实服务。没有这条连接的新读者、失效以后的显示和收回、回滚一次放行，在 `grant_shared::taken_back`。
+
+### 12.33 写配置只改那一项
+
+放行、放行后再次写入、回滚、收回，以前会把整个 `~/.claude.json` 重新排版、按字母重排键。现在所有写入都走 `transforms::structured::apply`，JSON 也只替换那一项的字节；agent 自己重排过文件、内容没变时，不写。TOML 和 YAML 本来就只改那一项，补了一处：TOML 文件里混用两种换行时，每行保留自己的换行。YAML 的键名加了引号或用了转义，也认得出是同一个，原地改。没改的一种情况：键名写成 `? 名字`，改它的值时找不到原来的位置，仍会重写 `mcp_servers` 这一张表，内容不丢；删除时照旧拒绝（§12.21）。
+
+YAML 写之前和写之后都重新解析：同一张表里有两个同样的名字（不管怎么写，也不管是不是要改的那一条），就不写，返回 `blocked`、`reason: duplicate_key`，说明打开哪个文件、只留下哪一条；写完以后目标那一条不是新内容（例如表名本身写成 `? mcp_servers`），也不写，`reason: unusual_format`，说明把哪一段改成普通写法。放行、收回、撤除、应用和接管都走这个检查，一个文件不行不影响别的文件。收回以后还要在要写的内容里找一遍密钥，找得到就不写（`value_remains`）；写入器写完再读回来核对字节。
+
+**用例**：`v2_b5_structured` 的 `writing_a_connection_leaves_every_other_byte_alone`、`a_yaml_name_is_found_however_it_is_spelled`、`a_yaml_table_with_one_name_twice_is_not_written`，`v2_sync_wiring` 的 `a_release_and_its_rollback_change_nothing_but_the_connection`。
+
+### 12.35 确认期间本机的密钥映射或程序变了
 
 以前 `programs.toml` 只在进入操作时读一次。人看着确认框的时候给密钥配上变量名，确认后仍按旧映射把密钥写进 agent 的配置。现在改成拿到锁以后再读，没有新操作、新参数，确认档位不变。
 
@@ -2436,54 +2709,3 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | `repo.join` | 自己的两次核对，不写 agent 的配置 | 无 | 无 |
 
 **用例**：`v2_sync_wiring` 的 `grant_inputs`（变量名、程序、版本、`local.toml` 在确认期间变化）；`v2_c3` 的 `what_changes_right_before_the_write_stops_the_release` 和 `the_host_is_read_again_under_every_lock`。
-
-### 12.32 几个落点读同一处的带密钥连接（`m1-grant-shared`）
-
-Codex 的几个 profile（`codex`、`codex/work`、`codex/personal`）共用一个 `~/.codex/config.toml`。里面有带密钥的连接时，以前整台电脑一处都放行不了：归属记录里读者有三个，放行只认一个，一处不成立又会放弃整批。
-
-**谁读得到**只有一份算法（`secrets/grants/keep.rs` 的 `Readers::of`）：配置范围里包含这个文件的每个落点，加上归属记录里的读者。放行、确认框、`secret.list`、保留和收回都用它。
-
-**一处**：同一个文件里的同一条连接算一处，不管几个落点读它。
-
-| 规则 | 说明 |
-|---|---|
-| 放行、收回都按一处算 | 放行其中一个落点，就是放行这一处；只确认一次，几个落点的状态一起变。回滚这次放行也一样，而且只动它涉及的那几处，别处的放行不受影响 |
-| 读者 | 用这条连接的落点、归属记录里的读者，加上配置里包含这个文件的其他落点（停用的、正在离开的、没有这条连接的也算）。布局里有、但本机还没应用过的落点不算 |
-| 确认内容 | 几个落点都有这条连接时，摘要多一行「这几个落点都有这个连接，也都读 …，放行后都能用：…」；只读这个文件、没有这条连接的另起一行「这几个落点没有这个连接，但也读 …，同样读得到密钥：…」。读者名单进确认绑定（`scope` 里的 `reader:<落点>`），也记进放行记录 |
-| 读者变多 | 新落点应用、被接受或再次接管时，先把密钥收回，写回密钥名，重新放行一次以后大家才能用。新落点自己没有这条连接也一样：它读同一个文件。应用前就说明要对哪个落点的哪条连接重新放行：`local.plan` 和接管预览的 `manual_steps`，`sync.decide` 的确认摘要和返回的 `manual_steps`；确认的效果里多一条「收回放行过的密钥，文件里换回密钥的名字」 |
-| 读者变少 | 不用重新放行，记录跟着缩小；以后再加回来按「变多」处理 |
-| 收不回来 | 换回名字以后，文件里别的地方还有这个密钥，或者文件的写法不让人只改这一项：不写，返回 `blocked`，说明手工改哪里（`value_remains`、`duplicate_key`、`unusual_format`）。新落点在那以前加不进来 |
-| 撤除时要手工删 | 连接本身没能拿掉，密钥就还在文件里，`manual_steps` 写明 |
-| 权限被放宽 | 文件别的账户也能读，里面又有放行过的密钥：只有这一个文件不写，`manual_steps` 写明路径和怎么改，其他文件照常接管、应用。直接决定这个文件里某一条的 `sync.decide` 返回 `blocked`，`reason: native_mode` |
-| 回滚和撤销应用 | 只恢复别的内容。现在文件里没有的密钥，不会因为恢复以前的内容又回来：`local.rollback_preview` 和 `local.rollback` 返回的 `manual_steps` 写明要重新放行哪条（`local.rollback` 没有就不返回这个字段） |
-| 停用再启用 | 停用的落点仍读这个文件，不用重新放行 |
-| 要的内容不一样 | 地址、命令、变量名等任一项不同，只挡这一处 |
-| 判断不了 | 只挡这一处（落点整个判断不了时，挡它的每一处），其他照常放行。写进文件的密钥仍逐个核对：密文摘要、收件人名单、程序内容、只写那一项、写后能识别出每个密钥 |
-
-**接口变化**
-
-- `secret.list` 的 `uses[].with`、`status: lapsed`，和新操作 `secret.revoke`，见 §12.15。
-- `local.status` 的 `targets[]` 多一个 `manual_steps`：字符串数组，写明这个落点的哪个文件要先手工改（现在是「同一张表里有重复的名字」和「这一段的写法认不出来」），可以直接显示，没有就是空数组。
-- `secret.grant` 加可选参数 `entry`（连接的 ID），成功时多返回 `entry` 和 `targets`：放行的是哪条连接，放行后都能用它的落点。只读这个文件、没有这条连接的落点不在 `targets` 里，看 `secret.list` 的 `with`。
-- 同一个落点里几条连接用同一个密钥（例如同一个令牌给测试和线上两个服务用）：一条一条放行，每条各自确认、各自记录，没有一次全放。`secret.list` 的 `uses` 每条连接一行，放行时把那一行的 `entry` 带上。没带又有多条时返回 `blocked`、`reason: ambiguous_route`，`details.entries` 列出是哪几条；只有一条时可以不带。同一条连接把一个密钥用在几个地方（例如两个请求头），算一次放行，确认摘要里都列出来。
-- `secret.grant` 返回 `blocked` 时，`details.reason` 除了原有的，还有：
-
-| `reason` | 其他字段 |
-|---|---|
-| `readers_differ` | `targets` 是共用这一处的落点；`differs` 是字符串数组，每项一个设置，例如「命令：codex 是 …，codex/work 是 …」，可以直接显示 |
-| `program_not_mapped` | `command` 是 `programs.toml` 里没有的命令名，`target` 是缺它的落点。每个落点各写一张表，例如 `[programs."codex/work"]` |
-| `native_changed` 等原有原因 | 共用的一处多一个 `targets`；是某个落点判断不了造成的，`target` 写明是哪个 |
-
-**放行记录**（`grants.json`，本机状态）：改成按「一处」记，每处有读者名单和已放行的密钥位置，都只有摘要。旧格式的记录不知道读者是谁，按没放行处理，升级后要重新放行一次；文件里已有的值不动，显示成 `lapsed`。布局文件的改动只算和这个落点有关的部分，所以减掉一个 profile 不影响其他落点。换到另一个布局、改组合（`sets/`）或改连接本身，仍要重新放行，和以前一样。
-
-**其他操作**：接管、应用、换布局、撤除、回滚、退回接管都按读者名单处理，共用的连接只写一次、删一次。查的时候发现再次接管会把已放行的密钥全部换回密钥名，和几个读者无关；现在和 `local.apply` 一样保留。
-
-**用例**：`v2_sync_wiring` 的 `grant_shared`：七个落点、一条 HTTP 和一条本地命令的连接，都带密钥，导入、接管和放行走真实服务。没有这条连接的新读者、失效以后的显示和收回、回滚一次放行，在 `grant_shared::taken_back`。
-
-### 12.33 写配置只改那一项
-
-放行、放行后再次写入、回滚、收回，以前会把整个 `~/.claude.json` 重新排版、按字母重排键。现在所有写入都走 `transforms::structured::apply`，JSON 也只替换那一项的字节；agent 自己重排过文件、内容没变时，不写。TOML 和 YAML 本来就只改那一项，补了一处：TOML 文件里混用两种换行时，每行保留自己的换行。YAML 的键名加了引号或用了转义，也认得出是同一个，原地改。没改的一种情况：键名写成 `? 名字`，改它的值时找不到原来的位置，仍会重写 `mcp_servers` 这一张表，内容不丢；删除时照旧拒绝（§12.21）。
-
-YAML 写之前和写之后都重新解析：同一张表里有两个同样的名字（不管怎么写，也不管是不是要改的那一条），就不写，返回 `blocked`、`reason: duplicate_key`，说明打开哪个文件、只留下哪一条；写完以后目标那一条不是新内容（例如表名本身写成 `? mcp_servers`），也不写，`reason: unusual_format`，说明把哪一段改成普通写法。放行、收回、撤除、应用和接管都走这个检查，一个文件不行不影响别的文件。收回以后还要在要写的内容里找一遍密钥，找得到就不写（`value_remains`）；写入器写完再读回来核对字节。
-
-**用例**：`v2_b5_structured` 的 `writing_a_connection_leaves_every_other_byte_alone`、`a_yaml_name_is_found_however_it_is_spelled`、`a_yaml_table_with_one_name_twice_is_not_written`，`v2_sync_wiring` 的 `a_release_and_its_rollback_change_nothing_but_the_connection`。

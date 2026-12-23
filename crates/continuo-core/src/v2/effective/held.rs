@@ -165,7 +165,8 @@ fn expected_skill(
 }
 
 /// Verify an existing copy. `Ok(true)` when complete and intact, `Ok(false)` when absent,
-/// `external_change` when anything there differs (extra, missing or changed files).
+/// `external_change` when anything there differs (extra, missing or changed files). Its
+/// directories with no file in them are what a write that was taken back leaves: absent.
 fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
     match read_node(dir)? {
         None => return Ok(false),
@@ -184,6 +185,9 @@ fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
         if !wanted.contains(path.as_path()) && !dirs.contains(path) {
             return Err(tampered());
         }
+    }
+    if !found.iter().any(|path| wanted.contains(path.as_path())) {
+        return Ok(false);
     }
     for (path, node) in expected {
         if read_node(path)?.as_ref() != Some(node) {
@@ -249,6 +253,70 @@ pub fn skill(
         create(expected)
     };
     Ok(Copy { path: dir, changes })
+}
+
+/// Held copy of what the library has at `path` in `commit`, a directory or one file: for a link
+/// that led there and has to keep its content. Returns what to point the link at; `None` when
+/// the commit has nothing there.
+pub fn anything(
+    paths: &LocalPaths,
+    staging: &Staging,
+    commit: &str,
+    path: &str,
+) -> Result<Option<Copy>> {
+    let files = staging.files(commit)?;
+    let (root, one) = match (files.contains_key(path), path.rsplit_once('/')) {
+        (true, Some((root, name))) => (root, Some(name)),
+        (true, None) => ("", Some(path)),
+        (false, _) => (path, None),
+    };
+    let mut found = Vec::new();
+    for (file, executable) in &files {
+        let rel = match root {
+            "" => Some(file.as_str()),
+            root => file.strip_prefix(root).and_then(|r| r.strip_prefix('/')),
+        };
+        let Some(rel) = rel else {
+            continue;
+        };
+        if one.is_some_and(|name| name != rel) {
+            continue;
+        }
+        let bytes = staging
+            .clear(commit, file)?
+            .ok_or_else(|| Code::PlanChanged.err("a library file is not in its commit"))?;
+        found.push(SkillFile {
+            path: rel.to_owned(),
+            sha256: sha256_hex(&bytes),
+            executable: *executable,
+            len: bytes.len() as u64,
+        });
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let id: String = root
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    let package = ResolvedSkill {
+        id: format!("link-{id}"),
+        layer: crate::v2::contract::Layer::Common,
+        root: root.to_owned(),
+        install: SkillInstall::Symlink,
+        sha256: String::new(),
+        source: PathBuf::new(),
+        files: found,
+    };
+    let mut copy = skill(paths, staging, commit, &package)?;
+    if let Some(name) = one {
+        copy.path.push(name);
+    }
+    Ok(Some(copy))
 }
 
 /// Verify a skill copy that must already exist (an execution entry about to use it).
@@ -333,9 +401,9 @@ pub(crate) fn collect(
     writer: &crate::v2::writer::Writer,
     ledger: &super::Ledger,
     drivers: &[super::exec::MergeDriver],
+    mut keep: BTreeSet<PathBuf>,
 ) -> Result<()> {
     let paths = lock.paths();
-    let mut keep = BTreeSet::new();
     // A local driver can pin a script in a different version from the
     // installed skill. Keep its resource until the driver is unregistered.
     for driver in drivers {
@@ -509,7 +577,14 @@ mod tests {
             ],
             sha256: sha256_hex(b"approved"),
         };
-        collect(&lock, &writer, &super::super::Ledger::default(), &[driver]).unwrap();
+        collect(
+            &lock,
+            &writer,
+            &super::super::Ledger::default(),
+            &[driver],
+            BTreeSet::new(),
+        )
+        .unwrap();
         assert!(script.exists());
         let keep = BTreeSet::from([path("keep"), script]);
         assert!(!path("old").parent().unwrap().exists());
@@ -558,6 +633,14 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"tampered");
         fs::write(&file, b"hello").unwrap();
         fs::write(copy.join("extra.sh"), b"x").unwrap();
+        assert!(Code::ExternalChange.is(&verify_dir(&copy, &expected).unwrap_err()));
+        // Without its file, but not empty.
+        fs::remove_file(&file).unwrap();
+        assert!(Code::ExternalChange.is(&verify_dir(&copy, &expected).unwrap_err()));
+        fs::remove_file(copy.join("extra.sh")).unwrap();
+        assert!(!verify_dir(&copy, &expected).unwrap());
+        // A directory it does not have is somebody else's.
+        fs::create_dir(copy.join("theirs")).unwrap();
         assert!(Code::ExternalChange.is(&verify_dir(&copy, &expected).unwrap_err()));
     }
 }

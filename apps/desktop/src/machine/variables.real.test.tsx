@@ -49,7 +49,12 @@ test.runIf(mayConfirm())(
     await type("~/away");
     await click("预览影响", panel);
     const preview = await region("变量预览");
-    await within(preview).findByText(/away\/\.claude\/CLAUDE\.md/, {}, LONG);
+    // Nobody wrote it yet, so setting the value changes no file; the page shows them next.
+    await within(preview).findByText(
+      /还没有写进这个 agent，应用或接管以后才会自动更新/,
+      {},
+      LONG,
+    );
     await click("设成这些值", preview);
     await answer("去确认");
     await says("变量已设好，agent 的文件还没有动");

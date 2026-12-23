@@ -26,7 +26,7 @@ beforeAll(() => {
   lab = new Lab();
   invoke.mockImplementation(lab.invoke);
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   // Written twice: there is something to go back to.
   lab.reviewed({
     [NOTE.replace("library/", "")]: lab

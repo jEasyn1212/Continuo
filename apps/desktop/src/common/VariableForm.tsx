@@ -6,6 +6,7 @@ import { describeError, ErrorNotice } from "./errors";
 import { PathText } from "./PathText";
 import { patient } from "./patient";
 import { useLoad } from "./requests";
+import { BY_HAND } from "./saveStates";
 import { UnresolvedList, type Unresolved } from "./unresolved";
 import { oneLine } from "./visible";
 
@@ -28,6 +29,7 @@ interface Preview {
   targets: {
     target: string;
     title: string | null;
+    reasons?: { reason: string }[];
     files: FileSummary[];
     error?: { code: string; message: string };
   }[];
@@ -201,23 +203,32 @@ function VariableImpact({ preview }: { preview: Preview }) {
           </li>
         ))}
       </ul>
-      {targets.map((row) => (
-        <section key={row.target} aria-label={name(row)}>
-          <h4>{name(row)} 以后会改这些文件</h4>
-          {row.error ? (
-            <p className="warn-text">
-              现在算不出会怎么写：
-              {
-                describeError(
-                  new ServiceError(row.error.code, row.error.message),
-                ).title
-              }
-            </p>
-          ) : (
-            <Files files={row.files} empty="不会改动任何文件。" />
-          )}
-        </section>
-      ))}
+      {targets.map((row) => {
+        // What only the person writes: no round changes it, and the page shows it next.
+        const byHand = row.reasons?.find((r) => r.reason in BY_HAND);
+        return byHand ? (
+          <section key={row.target} aria-label={name(row)}>
+            <h4>{name(row)}</h4>
+            <p>{BY_HAND[byHand.reason]}。</p>
+          </section>
+        ) : (
+          <section key={row.target} aria-label={name(row)}>
+            <h4>{name(row)} 以后会改这些文件</h4>
+            {row.error ? (
+              <p className="warn-text">
+                现在算不出会怎么写：
+                {
+                  describeError(
+                    new ServiceError(row.error.code, row.error.message),
+                  ).title
+                }
+              </p>
+            ) : (
+              <Files files={row.files} empty="不会改动任何文件。" />
+            )}
+          </section>
+        );
+      })}
       <UnresolvedList items={unresolved} />
       {!targets.length && !stops.length && (
         <p>

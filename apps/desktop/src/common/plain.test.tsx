@@ -31,6 +31,26 @@ test("no operation, parameter or flag of the command line is said on a page", ()
   expect(plainText(CORE.at(-1)!)).toBe("把导入的密钥交给 MCP 连接「fold」");
 });
 
+test("why a landing cannot be taken over keeps what to do about it", () => {
+  expect(
+    plainText(
+      "缺少必需的 agent 落点：codex。这台电脑上有 Codex，布局里还没有接它。先在知识库页「再导入」，把它接进布局，再重新预览",
+    ),
+  ).toBe(
+    "这台电脑上有 Codex，布局里还没有接它。先在知识库页「再导入」，把它接进布局，再重新预览",
+  );
+  expect(plainText("缺少必需的 agent 落点：codex")).toBe(
+    "布局里没有 codex，接管要有它",
+  );
+  expect(
+    plainText(
+      "认不出 Codex 的版本，整批停在预览。主目录里装的那一份读不出版本。更新或重装 Codex，再重新预览",
+    ),
+  ).toBe(
+    "认不出 Codex 的版本。主目录里装的那一份读不出版本。更新或重装 Codex，再重新预览",
+  );
+});
+
 test("a sentence for people stays as it is", () => {
   const said = "目录还在，里面有你自己的文件，删掉它们以后再点「刷新」";
   expect(plain(said)).toEqual({ text: said });

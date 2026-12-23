@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { LandingLabel, useTitle } from "./agents";
+import { AgentLabel, LandingLabel, useTitle } from "./agents";
 import {
   Bullets,
   Degradations,
@@ -54,6 +54,8 @@ export interface TakeoverPreview {
     mcp: string[];
     degradations: Degradation[];
   }[];
+  /** Agents this machine does not have: left out until they are installed. */
+  skipped?: { agent: string; targets: string[]; detail: string }[];
   resources: {
     path: string;
     targets: string[];
@@ -100,6 +102,26 @@ const LEGACY: Record<LegacyEntry["state"], string> = {
   unknown: "看不出停没停",
 };
 
+/** Agents the takeover leaves out because they are not on this machine, and how to add them. */
+export function Skipped({ plan }: { plan: TakeoverPreview }) {
+  if (!plan.skipped?.length) return null;
+  return (
+    <ul className="rows" aria-label="跳过的 agent">
+      {plan.skipped.map(({ agent, detail }) => (
+        <li key={agent}>
+          <span>
+            <AgentLabel agent={agent} />
+            <small>
+              <Said text={detail} />
+            </small>
+          </span>
+          <span className="tag">跳过</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** Which old content of a file the managed text takes the place of. */
 const replacedIn = (r: TakeoverPreview["resources"][number]) =>
   [
@@ -122,7 +144,6 @@ const BLOCKED: Record<string, string> = {
   unreviewed_worktree: "知识库文件夹里有还没存好的改动，先处理它们",
   invalid_library: "知识库的内容没有通过检查，先修好它",
   incomplete_snapshot: "有第三方技能还没有导入完整，先把它补全",
-  adapter_read_only: "这个 agent 的版本 Continuo 还不认识，现在只能看，不能写",
   merge_driver_mismatch: "布局里用到的合并程序没有通过检查",
   auto_memory_forbidden: "这里是 agent 自己的记忆，Continuo 不能写",
   render_failed: "算不出要写给这个 agent 的内容",
@@ -221,6 +242,7 @@ export function TakeoverPlan({
           </li>
         ))}
       </ul>
+      <Skipped plan={plan} />
       <h3>会改这些文件</h3>
       {plan.ready || files.length > 0 ? (
         // Dozens of skills are hundreds of files; the button below stays within reach.

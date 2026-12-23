@@ -37,6 +37,7 @@ test.runIf(ownerDouble())(
     lab = new Lab();
     invoke.mockImplementation(lab.invoke);
     lab.privateLibrary();
+    lab.confirm("apply");
     render(<App />);
     await click("知识库");
     await click(/^claude-code-instructions/);

@@ -138,6 +138,7 @@ test("Joining is led to the terminal with the same values", async () => {
 
 test("What the service refuses to take over is shown with its reasons", async () => {
   lab.put(".claude.json", "{}");
+  lab.put(".codex/config.toml", "");
   lab.library();
   localStorage.setItem(
     "continuo.onboarding",
@@ -154,9 +155,7 @@ test("What the service refuses to take over is shown with its reasons", async ()
     {},
     patient,
   );
-  expect(notice.parentElement!.textContent).toContain(
-    "布局里没有 codex，接管要有它",
-  );
+  expect(notice.parentElement!.textContent).toContain("布局里还没有接它");
   await click("先不接管");
   await step("收尾");
 });

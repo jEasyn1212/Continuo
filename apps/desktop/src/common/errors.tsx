@@ -132,7 +132,8 @@ const OWNER: Record<string, [title: string, next: string]> = {
   ],
 };
 
-/** Why the private repository was not reached or not trusted. Nothing was sent there. */
+/** Why a round stopped before anything was sent: the private repository was not reached or not
+ * trusted, or this computer's own copy cannot be read. */
 const REMOTE: Record<string, [title: string, next: string]> = {
   remote_unreachable: [
     "连不上 GitHub，或者 GitHub 暂时不受理请求",
@@ -153,6 +154,10 @@ const REMOTE: Record<string, [title: string, next: string]> = {
   repository_not_visible: [
     "私有仓不存在，或者现在登录的 GitHub 账号看不到它",
     "确认仓库没有被删除或改名，再确认 gh 登录的账号有权限。",
+  ],
+  local_git: [
+    "这台电脑上保存的知识库历史读不出来，可能少了文件或文件坏了",
+    "再同步一次。还是这样就先别删任何东西，留下排查信息。",
   ],
   git_settings: [
     "这台机器的 Git 设置会把内容送到别的地址，已经停下",
@@ -305,6 +310,19 @@ export function describeError(
     return {
       title: "没有可收回的，没有做任何改动",
       next: "这条连接现在没有放行，文件里也没有它的密钥。",
+    };
+  // The write itself went wrong; the files are fine again.
+  if (details.rolled_back === true)
+    return {
+      title: "写到一半没有成功，已经全部退回原样",
+      next: ERRORS[code]?.[1] ?? RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  if (details.finished === true)
+    return {
+      title: "写入中途出过错，后来已经写完",
+      next: RELOAD,
+      detail: detailOf(code, message, details),
     };
   const conflicts = details.conflicts as
     { kind: string; targets?: string[] }[] | undefined;
