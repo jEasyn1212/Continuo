@@ -24,9 +24,50 @@ struct Trusted {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Visibility {
-    Private { repository_id: String },
+    Private {
+        repository_id: String,
+    },
     Public,
+    /// No answer: offline, too slow, or GitHub itself failed.
+    Unreachable,
+    /// `gh` is missing, not signed in, or its sign-in is no longer accepted.
+    SignedOut,
+    /// GitHub answered that this account sees no such repository.
+    NotVisible,
+    /// An answer this build does not understand.
     Unknown,
+}
+
+impl Visibility {
+    /// Why a repository that was approved by its GitHub ID could not be verified now. Nothing
+    /// is fetched, applied or pushed on the strength of an earlier answer.
+    fn unverified(&self) -> Option<crate::Error> {
+        let (code, reason, message) = match self {
+            Self::Private { repository_id } if !repository_id.is_empty() => return None,
+            Self::Public => return None,
+            Self::Private { .. } | Self::Unknown => (
+                Code::GitFailed,
+                "remote_unverified",
+                "GitHub 的回答无法识别，没有核实远端仓库，请稍后重试",
+            ),
+            Self::Unreachable => (
+                Code::GitFailed,
+                "remote_unreachable",
+                "连不上 GitHub，没有核实远端仓库，请稍后重试",
+            ),
+            Self::SignedOut => (
+                Code::Blocked,
+                "github_login",
+                "没有登录 GitHub，或登录已失效。请在终端运行 gh auth login 后再同步（没有 gh 要先安装）",
+            ),
+            Self::NotVisible => (
+                Code::Blocked,
+                "repository_not_visible",
+                "仓库不存在，或当前账号看不到",
+            ),
+        };
+        Some(code.err(message).details(json!({ "reason": reason })))
+    }
 }
 
 #[derive(Clone)]
@@ -84,6 +125,32 @@ fn github_path(url: &str) -> Result<&str> {
     Ok(path)
 }
 
+/// What a finished `gh api` says about the repository. Its text is only looked at here.
+fn github_answer(code: Option<i32>, stdout: &str, stderr: &str) -> Visibility {
+    if code == Some(0) {
+        return match stdout.trim().split_once('\t') {
+            Some((id, "private")) if id.parse::<u64>().is_ok() => Visibility::Private {
+                repository_id: id.into(),
+            },
+            Some((_, "public" | "internal")) => Visibility::Public,
+            _ => Visibility::Unknown,
+        };
+    }
+    // `gh` ends the message of an HTTP error with its status; 4 is its own "sign in first".
+    let status = stderr
+        .trim_end()
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once("(HTTP "))
+        .and_then(|(_, status)| status.parse::<u16>().ok());
+    match status {
+        _ if code == Some(4) => Visibility::SignedOut,
+        Some(401) => Visibility::SignedOut,
+        Some(403) if stderr.to_ascii_lowercase().contains("rate limit") => Visibility::Unreachable,
+        Some(403 | 404 | 410 | 451) => Visibility::NotVisible,
+        _ => Visibility::Unreachable,
+    }
+}
+
 /// Bound the optional GitHub visibility lookup. No prompt, no raw gh diagnostics,
 /// only the stable numeric repository ID and visibility reach the parent.
 fn github_visibility(slug: &str) -> Result<Visibility> {
@@ -105,36 +172,44 @@ fn github_visibility(slug: &str) -> Result<Visibility> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "/usr/bin/true")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn();
-    let Ok(mut child) = child else {
-        return Ok(Visibility::Unknown);
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Visibility::SignedOut),
+        Err(_) => return Ok(Visibility::Unknown),
     };
     let until = Instant::now() + Duration::from_secs(10);
-    loop {
+    let status = loop {
+        let cancelled = crate::v2::contract::cancel::cancelled();
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return Ok(Visibility::Unknown),
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(30)),
+            Ok(Some(status)) => break status,
+            Ok(None) if !cancelled && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(30))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(Visibility::Unknown);
+                if cancelled {
+                    return Err(Code::Cancelled.err("checking the remote was cancelled"));
+                }
+                return Ok(Visibility::Unreachable);
             }
         }
+    };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    if let Some(pipe) = child.stdout {
+        pipe.take(128).read_to_end(&mut stdout)?;
     }
-    let mut value = String::new();
-    if let Some(stdout) = child.stdout {
-        stdout.take(128).read_to_string(&mut value)?;
+    if let Some(pipe) = child.stderr {
+        pipe.take(4096).read_to_end(&mut stderr)?;
     }
-    match value.trim().split_once('\t') {
-        Some((id, "private")) if id.parse::<u64>().is_ok() => Ok(Visibility::Private {
-            repository_id: id.into(),
-        }),
-        Some((_, "public" | "internal")) => Ok(Visibility::Public),
-        _ => Ok(Visibility::Unknown),
-    }
+    Ok(github_answer(
+        status.code(),
+        &String::from_utf8_lossy(&stdout),
+        &String::from_utf8_lossy(&stderr),
+    ))
 }
 
 fn transport_env() -> [(&'static str, &'static OsStr); 3] {
@@ -153,10 +228,21 @@ impl Staging {
     }
 
     fn remote_identity(&self, lock: &TxLock, url: &str, repo_id: &str) -> Result<Destination> {
+        self.identify(lock, url, repo_id).map(|(found, _)| found)
+    }
+
+    /// The destination as it is now, and why GitHub did not confirm it, if it did not.
+    fn identify(
+        &self,
+        lock: &TxLock,
+        url: &str,
+        repo_id: &str,
+    ) -> Result<(Destination, Option<crate::Error>)> {
         check_remote(url)?;
         if self.host.repo_id.as_deref().is_some_and(|id| id != repo_id) {
             return Err(Code::RepoMismatch.err("destination belongs to another library"));
         }
+        let mut unverified = None;
         let identity = if let Some(path) = local_remote(url) {
             lock.guard().verify(path)?;
             check_local_bare(url)?;
@@ -169,19 +255,24 @@ impl Staging {
             #[cfg(not(unix))]
             return Err(Code::Blocked.err("local repository identity requires Unix"));
         } else {
-            match (self.visibility)(github_path(url)?)? {
-                Visibility::Private { repository_id } if !repository_id.is_empty() => {
+            let answer = (self.visibility)(github_path(url)?)?;
+            unverified = answer.unverified();
+            match answer {
+                Visibility::Public => {
+                    return Err(Code::Blocked.err("the repository is not private"))
+                }
+                Visibility::Private { repository_id } if unverified.is_none() => {
                     format!("github:{repository_id}")
                 }
-                Visibility::Unknown => "manual".to_owned(),
-                _ => return Err(Code::Blocked.err("the repository is not private")),
+                _ => "manual".to_owned(),
             }
         };
-        Ok(Destination {
+        let found = Destination {
             url_hash: sha256_hex(url.as_bytes()),
             repo_id: repo_id.into(),
             identity,
-        })
+        };
+        Ok((found, unverified))
     }
 
     pub(crate) fn is_trusted_tip(&self, head: &str) -> Result<bool> {
@@ -322,11 +413,17 @@ impl Staging {
         };
         let record = self.remote_record()?.ok_or_else(blocked)?;
         let approval = record.approval.ok_or_else(blocked)?;
-        if approval.url_hash != sha256_hex(url.as_bytes())
-            || approval.url_hash != record.remote
-            || self.remote_identity(lock, url, &approval.repo_id)? != approval
-        {
+        if approval.url_hash != sha256_hex(url.as_bytes()) || approval.url_hash != record.remote {
             return Err(blocked());
+        }
+        let (found, unverified) = self.identify(lock, url, &approval.repo_id)?;
+        if found != approval {
+            // A repository a person attested to stays `manual`; one approved by its ID has to
+            // be recognized by that ID every time.
+            return Err(match unverified {
+                Some(why) if approval.identity.starts_with("github:") => why,
+                _ => blocked(),
+            });
         }
         if record.commit.is_empty() {
             return Ok((approval, None));
@@ -403,5 +500,43 @@ impl Staging {
             Some((oid, MAIN)) if full_oid(oid) => Ok(Some(oid.into())),
             _ => Err(Code::GitFailed.err("unexpected remote main")),
         }
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::{github_answer, Visibility::*};
+
+    /// Exit codes and messages as `gh` 2.91 prints them.
+    #[test]
+    fn what_gh_says_is_told_apart() {
+        let private = Private {
+            repository_id: "42".into(),
+        };
+        for (code, stdout, stderr, expected) in [
+            (0, "42\tprivate\n", "", private),
+            (0, "42\tpublic\n", "", Public),
+            (0, "42\tinternal\n", "", Public),
+            (0, "", "", Unknown),
+            (0, "x\tprivate\n", "", Unknown),
+            (4, "", "To get started with GitHub CLI, please run:  gh auth login\n", SignedOut),
+            (1, "{}", "gh: Bad credentials (HTTP 401)\n", SignedOut),
+            (1, "{}", "gh: Not Found (HTTP 404)\n", NotVisible),
+            (
+                1,
+                "{}",
+                "gh: Resource protected by organization SAML enforcement. (HTTP 403)\n",
+                NotVisible,
+            ),
+            (1, "{}", "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n", Unreachable),
+            (1, "{}", "gh: slow down (HTTP 429)\n", Unreachable),
+            (1, "{}", "gh: Server Error (HTTP 500)\n", Unreachable),
+            (1, "", "invalid character '<' looking for beginning of value\n", Unreachable),
+            (1, "", "Get \"https://api.github.com/repos/acme/x\": dial tcp: no route\n", Unreachable),
+            (1, "", "", Unreachable),
+        ] {
+            assert_eq!(github_answer(Some(code), stdout, stderr), expected, "{stderr}");
+        }
+        assert_eq!(github_answer(None, "42\tprivate\n", ""), Unreachable);
     }
 }

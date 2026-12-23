@@ -974,6 +974,35 @@ fn github_requires_private_visibility_or_manual_attestation_and_rechecks_provide
     });
     assert_eq!(changed.push(&d.lock()).unwrap_err().code, "blocked");
     assert_eq!(visible.push(&d.lock()).unwrap_err().code, "blocked");
+    // Approved by its ID: an answer that did not come is not another repository, and never
+    // the approval of an earlier day.
+    let probes: [(fn(&str) -> continuo_core::Result<Visibility>, _, _); 4] = [
+        (
+            |_| Ok(Visibility::Unreachable),
+            "git_failed",
+            "remote_unreachable",
+        ),
+        (
+            |_| Ok(Visibility::Unknown),
+            "git_failed",
+            "remote_unverified",
+        ),
+        (|_| Ok(Visibility::SignedOut), "blocked", "github_login"),
+        (
+            |_| Ok(Visibility::NotVisible),
+            "blocked",
+            "repository_not_visible",
+        ),
+    ];
+    for (probe, code, reason) in probes {
+        let e =
+            d.s.clone()
+                .with_visibility_probe(probe)
+                .push(&d.lock())
+                .unwrap_err();
+        assert_eq!(e.code, code, "{e}");
+        assert_eq!(e.details.unwrap()["reason"], reason);
+    }
     assert!(
         matches!(unknown.preview_remote(&d.lock(),"https://github.com/owner/../foo"),Err(e) if e.code=="blocked")
     );
