@@ -606,8 +606,8 @@ fn materialize(
     exclude_unmanaged(ctx, resolved, &mut plan, &mut skills)?;
     let target = &resolved.target;
     if plan.blocked() {
-        if env.adapters().silent(&resolved.instance) {
-            return Err(env.probes().no_answer());
+        if let Some(stopped) = env.adapters().stopped(&resolved.instance) {
+            return Err(env.adapters().refusal(&stopped));
         }
         let items: Vec<_> = plan
             .degradations
@@ -883,6 +883,11 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     if held_back && (given_back || !started) {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal());
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
+    }
+    // Before anything about entries that wait: they wait for the agent then, not for a decision.
+    // A held-back landing has the version on record, not the one the agent has now.
+    if let Some(stopped) = targets::stopped(env, &resolved.instance) {
+        return Err(env.adapters().refusal(&stopped));
     }
     // A held-back landing keeps waiting entries at their approved versions, as C4 does; only a
     // render from `main` would overwrite them.

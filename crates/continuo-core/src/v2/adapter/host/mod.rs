@@ -5,12 +5,14 @@ pub mod filter;
 pub mod filter_view;
 mod materialize;
 pub mod probes;
+mod stopped;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
+pub use stopped::Stopped;
 pub use version_probe::Answer;
 
 pub use crate::v2::programs::{Program, Programs};

@@ -35,7 +35,7 @@ pub(crate) use native::{graded, joined};
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView},
+            host::{AdapterHost, HostView, Stopped},
             planner::{
                 retire::{package, Users},
                 KnownReader,
@@ -88,6 +88,11 @@ pub trait Hooks {
     /// machine now. Without an answer nothing there is taken for gone.
     fn judged(&self, _place: &Landing) -> bool {
         false
+    }
+    /// Why nothing is written for the agent of `instance` now, asked on this machine whatever
+    /// version is on record.
+    fn stopped(&self, _instance: &Instance) -> Option<Stopped> {
+        None
     }
     /// C3 grant status of `secret` for the connection `entry` of `target`
     /// (`secrets::grants::inspect`); `false` = 待配置.

@@ -329,10 +329,11 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
+            serving(&env, caller, || {
                 super::git::control::reading(|| {
                     handlers::with_grant_host(&env, method, || {
                         Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                            .map_err(|e| env.adapters().explain(e))
                     })?
                 })
             })
@@ -353,7 +354,7 @@ impl Service {
         caller.cancel().check()?;
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
-            with_local_input(caller, || {
+            serving(&env, caller, || {
                 Self::run(&env, caller, method, params, move |_| handler.take())
             })
         })
@@ -585,6 +586,11 @@ fn readable(home: &Path, effects: &Effects, summary: &[String]) -> (Effects, Vec
         effect.path = effect.path.as_deref().map(|p| differ.short(p));
     }
     (effects, summary.iter().map(|l| differ.short(l)).collect())
+}
+
+/// What a confirmation of this call needs around it.
+fn serving<T>(env: &ServiceEnv, caller: &Caller, call: impl FnOnce() -> T) -> T {
+    super::contract::owner::within(env.home(), || with_local_input(caller, call))
 }
 
 /// Install the confirming host's secure input for one call (C2 `with_local_input`).

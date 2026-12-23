@@ -23,7 +23,10 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::AdapterHost},
+        adapter::{
+            self,
+            host::{AdapterHost, Answer, Stopped},
+        },
         compose::{self, Composition},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
         effective,
@@ -36,6 +39,8 @@ use crate::{
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -263,6 +268,28 @@ pub(super) fn resolve(
         instance,
         target: composed.target,
     })
+}
+
+/// Why nothing is written for the agent of `instance` now, whatever version `instance` was
+/// recorded with; `None` when it may be written, and when its whole directory is gone: that is
+/// not about its version.
+pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> {
+    let mut now = instance.clone();
+    match env.probes().ask(&instance.agent, env.guard()) {
+        None => {}
+        Some(Answer::Version(version)) => now.version = Some(version),
+        Some(Answer::Unknown) if gone(&now.home) => return None,
+        Some(Answer::Unknown | Answer::Silent(_)) => now.version = None,
+    }
+    env.adapters().stopped(&now)
+}
+
+/// Nothing is at `home`, and that is certain: the folder it was in can be read. Where that one is
+/// missing too, a disk may just not be there.
+fn gone(home: &Path) -> bool {
+    let nothing = fs::symlink_metadata(home).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let readable = |dir: &Path| fs::read_dir(dir).is_ok_and(|mut all| all.all(|e| e.is_ok()));
+    nothing && home.parent().is_some_and(readable)
 }
 
 /// Whether this machine can tell what the agent of an approved landing reads now. The ledger
