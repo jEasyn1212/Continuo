@@ -827,10 +827,9 @@ test("Each item says why it goes where, can be changed, and shows where it lands
 
   // What a configuration is used for is asked, and never overrides the layout.
   await act(async () =>
-    fireEvent.change(
-      await screen.findByLabelText(`Codex ${HOME}/.codex 的用途`),
-      { target: { value: "personal" } },
-    ),
+    fireEvent.change(await screen.findByLabelText("Codex ~/.codex 的用途"), {
+      target: { value: "personal" },
+    }),
   );
   await screen.findByText("已勾选 4 项");
   await click("核对要导入的内容");
@@ -841,7 +840,7 @@ test("Each item says why it goes where, can be changed, and shows where it lands
     "布局里是只给工作用，这次选的是只给个人用",
   );
   expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
-  await click(`${HOME}/.codex 照现在的布局`);
+  await click("~/.codex 照现在的布局");
 
   await button("导入这 4 项");
   const list = within(screen.getByLabelText("将要导入"));
@@ -951,11 +950,19 @@ test("Configurations of one agent: old copies wait to be ticked, a shared skills
   expect(roots()).toEqual([own, personal, `${HOME}/.codex`]);
   expect(rows()[2].textContent).toContain("名字像备份或副本，默认不勾");
 
-  // Known before anything is chosen, on both rows; and one of them alone is not enough.
-  for (const at of [0, 1])
-    expect(rows()[at].textContent).toContain(
-      "共用技能目录：给其中一份的技能，另一份也会读到。",
+  // Known before anything is chosen, on both rows, each of which is about its own path; and one
+  // of them alone is not enough.
+  for (const [at, mine, other] of [
+    [0, "~/.claude", "~/.claude-personal"],
+    [1, "~/.claude-personal", "~/.claude"],
+  ] as const) {
+    const label = rows()[at].querySelector("label")!;
+    expect(label.querySelector(".path")!.textContent).toBe(mine);
+    expect(label.querySelectorAll(".path")).toHaveLength(1);
+    expect(rows()[at].querySelector(".ob-more")!.textContent).toBe(
+      `和 ${other} 共用技能目录：给其中一份的技能，另一份也会读到。`,
     );
+  }
   expect(rows()[4].textContent).not.toContain("共用技能目录");
   const alone = "只勾这一份时先不写进 agent";
   expect(rows()[1].textContent).not.toContain(alone);

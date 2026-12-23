@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import {
   AgentLabel,
   agentName,
@@ -6,6 +6,7 @@ import {
   ErrorNotice,
   Reload,
   PathText,
+  place,
   useAgents,
   useShell,
   type Instance,
@@ -148,7 +149,7 @@ export function nameProblems(
 export const unbound = (views: SourceView[]) =>
   views.filter((view) => view.bound === false);
 export const viewName = ({ agent, native_profile, root }: SourceView) =>
-  `${agentName(agent)}（${native_profile ?? root}）`;
+  `${agentName(agent)}（${native_profile ?? place(root)}）`;
 
 /** The agents found on this machine, and which of them to take content from. */
 export function FoundAgents({
@@ -253,7 +254,7 @@ export function FoundAgents({
                 )}
                 {view && !(more && view.bound) && (
                   <Persona
-                    name={instance.native_profile ?? instance.home}
+                    name={instance.native_profile ?? place(instance.home)}
                     view={view}
                     onChange={(persona) =>
                       update((old) => ({
@@ -296,8 +297,11 @@ function SharedSkills({
   return (
     <small className="ob-more muted">
       和{" "}
-      {instance.skills_with.map((path) => (
-        <PathText key={path} path={path} />
+      {instance.skills_with.map((path, at) => (
+        <Fragment key={path}>
+          {at > 0 && "、"}
+          <PathText path={path} />
+        </Fragment>
       ))}{" "}
       共用技能目录：给其中一份的技能，另一份也会读到。
       {alone && "只勾这一份时先不写进 agent，要把那一份也勾上。"}
