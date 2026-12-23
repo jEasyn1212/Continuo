@@ -1,6 +1,8 @@
 import { useState } from "react";
 import {
   ErrorNotice,
+  outcomeUnknown,
+  Unknown,
   useLocalAction,
   useShell,
   type LocalOutcome,
@@ -55,7 +57,11 @@ export function Unfinished({ acting }: { acting: Acting }) {
   if (result.kind === "failed")
     return (
       <div>
-        <ErrorNotice error={result.error} />
+        {outcomeUnknown(result.error) ? (
+          <Unknown error={result.error} />
+        ) : (
+          <ErrorNotice error={result.error} />
+        )}
         <p className="muted">已经重新读取，请以现在显示的内容为准。</p>
       </div>
     );
