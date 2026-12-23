@@ -561,21 +561,19 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
       () => change.run("secret.set", { id }),
       `${visible(id)} 填好了，只在这台电脑上。点「发布」才会加密后存进私有仓。`,
     );
-  /** The landings that have the connection. The answer also names those that only read the file. */
-  const users = (use: Use, targets: string[] = []) => {
-    const all = list.uses?.filter(sameConnection(use)).map((u) => u.target);
-    const named = targets.filter((t) => all?.includes(t));
-    return (named.length ? named : [use.target]).map(title).join("、");
-  };
-  const grant = (use: Use | { id: string; target: string }) =>
+  /** The landings that have the connection, as the answer names them. */
+  const users = (use: { target: string }, targets?: string[]) =>
+    (targets?.length ? targets : [use.target]).map(title).join("、");
+  const grant = (use: { id: string; target: string; entry?: string }) =>
     void change.change(
       () =>
         change.run<{ targets?: string[] } | null>("secret.grant", {
           id: use.id,
           target: use.target,
+          ...(use.entry && { entry: use.entry }),
         }),
       (done) =>
-        `${visible(use.id)} 可以在这台电脑上给 ${"status" in use ? users(use, done?.targets) : title(use.target)} 用了，已经写进配置文件。在 agent 里开一个新会话就能用。`,
+        `${visible(use.id)} 可以在这台电脑上给 ${users(use, done?.targets)}${use.entry ? ` 的 ${nameOf("mcp", use.entry)} ` : " "}用了，已经写进配置文件。在 agent 里开一个新会话就能用。`,
     );
   const revoke = (use: Use) =>
     void change.change(

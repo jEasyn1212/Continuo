@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import {
   call,
+  Effects,
   ErrorNotice,
   KeptPackages,
   LandingLabel,
@@ -16,9 +17,16 @@ import {
 import { useChange } from "./change";
 import { Receipts } from "./History";
 import { WritePlan } from "./LandingDetail";
-import { LocalEdit } from "./LocalEdit";
-import { keyOf, Outcome } from "./parts";
-import type { LeftBehind, MachineStatus, Receipt } from "./types";
+import { ACTIONS, LocalEdit, ReclaimReceipt } from "./LocalEdit";
+import { keyOf, Outcome, WritesOff } from "./parts";
+import type {
+  LeftBehind,
+  MachineStatus,
+  Receipt,
+  Reclaimed,
+  ReclaimPreview,
+  Region,
+} from "./types";
 
 /** What stayed in the agents after a landing left the layout or got another folder. */
 export function Left({
@@ -133,6 +141,104 @@ export function Left({
   );
 }
 
+const settles = (r: Region) => r.actions.includes("unmanage");
+/** Settled with `top`: a whole folder or file takes what is in it along. */
+const under = (r: Region, top: Region) =>
+  r !== top &&
+  settles(top) &&
+  settles(r) &&
+  top.region.locator === null &&
+  (r.region.path === top.region.path ||
+    r.region.path.startsWith(`${top.region.path}/`));
+const tops = (all: Region[]) =>
+  all.filter((r) => !all.some((top) => under(r, top)));
+
+/** One place nobody can see now. It may be let go of, which only drops Continuo's record. */
+function Unseen({
+  region: { region, actions },
+  below,
+  round,
+  change,
+  stuck,
+}: {
+  region: Region;
+  below: number;
+  round: number;
+  change: ReturnType<typeof useChange>;
+  stuck: boolean;
+}) {
+  const { can } = useConnection();
+  const [open, setOpen] = useState(false);
+  const params = {
+    target: region.target,
+    path: region.path,
+    ...(region.locator ? { locator: region.locator } : {}),
+    action: "unmanage",
+  };
+  const { data, error, loading, reload } = useLoad(
+    open ? `unseen#${round}` : null,
+    () => patient(() => call<ReclaimPreview>("local.reclaim_preview", params)),
+  );
+  const { name, go, done: what } = ACTIONS.unmanage;
+  return (
+    <li>
+      <span>
+        {keyOf(region.locator)}
+        <PathText path={region.path} />
+        {below > 0 && <small>连同里面的 {below} 处</small>}
+      </span>
+      {!stuck &&
+        actions.includes("unmanage") &&
+        can("local.reclaim_preview") === "ready" && (
+          <span className="actions">
+            <button
+              type="button"
+              aria-expanded={open}
+              disabled={change.busy}
+              onClick={() => setOpen(!open)}
+            >
+              {open ? "收起" : name}
+            </button>
+          </span>
+        )}
+      {open && (
+        <div className="inset machine-wide">
+          <p>
+            Continuo
+            只去掉自己的记录，本机的文件和链接都不动。这个落点以后换回来，也不会再写这里。
+          </p>
+          {loading && <p role="status">正在预览…</p>}
+          {!!error && (
+            <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
+          )}
+          {data && <Effects effects={data.effects} />}
+          {data &&
+            (can("local.reclaim") === "ready" ? (
+              <div className="actions">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={change.busy}
+                  onClick={() =>
+                    void change.run<Reclaimed>(
+                      "local.reclaim",
+                      { ...params, plan: data.binding },
+                      (done) => <ReclaimReceipt done={done} what={what} />,
+                    )
+                  }
+                >
+                  {go}
+                </button>
+              </div>
+            ) : (
+              <WritesOff />
+            ))}
+        </div>
+      )}
+    </li>
+  );
+}
+
 /** One folder a landing left: what is still there, and what a person can do about it. */
 function Place({
   row,
@@ -151,9 +257,9 @@ function Place({
     !!sync &&
     row.waiting.length > 0 &&
     !row.waiting.some((item) => sync.held?.includes(item));
-  const edits = row.regions.filter((r) => r.actions.length > 0);
-  const unclear = row.regions.filter(
-    (r) => r.status === "blocked" && !r.actions.length,
+  const unseen = row.regions.filter((r) => r.status === "blocked");
+  const edits = row.regions.filter(
+    (r) => r.status !== "blocked" && r.actions.length > 0,
   );
   // A folder that only stays for a hand edit is settled with that edit.
   const settled = stuck ? [] : edits.map((r) => r.region.path);
@@ -193,15 +299,19 @@ function Place({
           error={new ServiceError(row.error.code, row.error.message)}
         />
       )}
-      {!row.error && unclear.length > 0 && (
+      {(row.error ? unseen.some(settles) : unseen.length > 0) && (
         <>
-          <h4>这几处现在看不出还在不在，先不动</h4>
-          <ul className="bullets">
-            {unclear.map(({ region }) => (
-              <li key={`${region.path}\0${region.locator}`}>
-                {keyOf(region.locator)}
-                <PathText path={region.path} />
-              </li>
+          <h4>这几处现在看不到，不知道还在不在，先不动</h4>
+          <ul className="rows" aria-label="现在看不到的">
+            {tops(unseen).map((r) => (
+              <Unseen
+                key={`${r.region.path}\0${r.region.locator}`}
+                region={r}
+                below={unseen.filter((other) => under(other, r)).length}
+                round={round}
+                change={change}
+                stuck={stuck}
+              />
             ))}
           </ul>
         </>

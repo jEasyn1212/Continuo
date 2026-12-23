@@ -920,7 +920,7 @@ test("A hand edit a landing left is removed or kept by the person", async () => 
   await open();
   const panel = await region_(LEFT);
   await within(panel).findByText("+mine");
-  expect(panel.textContent).toContain("看不出还在不在，先不动~/.hermes/b.md");
+  expect(panel.textContent).toContain("不知道还在不在，先不动~/.hermes/b.md");
   expect(panel.textContent).not.toContain("还要你自己做");
   expect(panel.textContent).not.toContain("整个文件夹都会留下");
   expect(panel.textContent).not.toContain("也在用");
@@ -934,6 +934,68 @@ test("A hand edit a landing left is removed or kept by the person", async () => 
     path: `${HOME}/.hermes/a.md`,
     action: "restore",
     plan: "for-restore",
+  });
+});
+
+test("What cannot be seen now is only let go of, a folder with all that is in it", async () => {
+  const [folder, config] = [".hermes/skills/fold", ".hermes/config.yaml"];
+  const unmanage = { actions: ["unmanage"] };
+  const key = region(config, "blocked", unmanage);
+  const link = `${HOME}/${folder} 现在是一个链接，不顺着它看。把链接移走`;
+  status.left = [
+    behind({
+      // Also while the agent cannot be judged.
+      error: { code: "blocked", message: "words" },
+      regions: [
+        region(`${folder}/SKILL.md`, "blocked", unmanage),
+        region(folder, "blocked", unmanage),
+        region(".hermes/skills/folded", "blocked"),
+        { ...key, region: { ...key.region, locator: "/mcp_servers/press" } },
+      ],
+      manual_steps: [link],
+    }),
+  ];
+  answers["local.reclaim_preview"] = () =>
+    ok({
+      edit: { diff: null },
+      binding: "let-go",
+      effects: [
+        {
+          kind: "layout_change",
+          path: `${HOME}/${folder}`,
+          detail: "Continuo 以后不写这一处",
+        },
+      ],
+      other_targets: [],
+      native: [],
+      source: [],
+    });
+  answers["local.reclaim"] = ({ action }) =>
+    ok({ action, commit: null, receipt: "r" });
+  await open();
+  const panel = await region_(LEFT);
+  const list = within(panel).getByRole("list", { name: "现在看不到的" });
+  expect([...list.children].map((li) => li.textContent)).toEqual([
+    "~/.hermes/skills/fold连同里面的 1 处不再管理这一处",
+    "~/.hermes/skills/folded",
+    "/mcp_servers/press · ~/.hermes/config.yaml不再管理这一处",
+  ]);
+  // Why, and what to do about it, in the words of the service; nothing was edited or removed.
+  expect(panel.textContent).toContain("现在是一个链接，不顺着它看");
+  expect(panel.textContent).not.toMatch(/手改过|本机改了什么|已移除|删除/);
+  expect(calls("local.reclaim_preview")).toHaveLength(0);
+
+  const row = list.children[0] as HTMLElement;
+  await click("不再管理这一处", row);
+  await within(row).findByText(/Continuo 以后不写这一处/);
+  within(row).getByRole("button", { name: "收起" });
+  await click("不再管理这一处", row);
+  await within(panel).findByText(/这一处以后不归 Continuo 管/);
+  expect(calls("local.reclaim")[0].params).toEqual({
+    target: "claude-code",
+    path: `${HOME}/${folder}`,
+    action: "unmanage",
+    plan: "let-go",
   });
 });
 

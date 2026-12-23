@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   ErrorNotice,
   outcomeUnknown,
+  ServiceError,
   Unknown,
   useLocalAction,
   useShell,
@@ -64,6 +65,9 @@ export function Unfinished({ acting }: { acting: Acting }) {
         ) : (
           <ErrorNotice error={result.error} />
         )}
+        {result.error instanceof ServiceError && (
+          <Permissions of={result.error.details} />
+        )}
         <p className="muted">已经重新读取，请以现在显示的内容为准。</p>
       </div>
     );
@@ -91,7 +95,7 @@ export interface Done {
   preview?: Preview;
 }
 const LEFT: Record<string, string> = {
-  edited: "确认以后被改过，没有动它",
+  edited: "确认以后它变了，所以没有动",
   denied: "没有权限改它",
 };
 function Permissions({ of }: { of: Encrypted }) {

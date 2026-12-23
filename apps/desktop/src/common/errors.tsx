@@ -298,7 +298,7 @@ export function describeError(
   if (details.reason === "ambiguous_route")
     return {
       title: "这个落点有几条连接用同一个密钥，分不清要动哪一条，没有做任何改动",
-      next: "给每条连接各用一个密钥名字，就能分开放行和收回。",
+      next: "到同步页的「设备与密钥」里，按连接一条一条放行或收回。",
       detail: detailOf(code, message, details),
     };
   if (code === "not_found" && method === "secret.revoke")

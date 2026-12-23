@@ -798,8 +798,27 @@ test("Files others may read are made private with the encryption, and one that w
     "~/.one/RULES.md",
   );
   const open_ = (await list("别的账户还能读的文件")).textContent;
-  expect(open_).toContain("~/.two/RULES.md 确认以后被改过，没有动它");
+  expect(open_).toContain("~/.two/RULES.md 确认以后它变了，所以没有动");
   expect(open_).toContain("~/.six/RULES.md 没有成功");
+});
+
+test("What became of the files is also said when only the plain text here could not be removed", async () => {
+  answers["library.preview"] = sealing();
+  answers["library.encrypt"] = () =>
+    no("external_change", {
+      published: true,
+      tightened: ["/Users/paper/.one/RULES.md"],
+      not_tightened: [{ path: "/Users/paper/.two/RULES.md", reason: "denied" }],
+    });
+  await open();
+  await click("加密", await manage());
+  await click("看确认内容，然后加密", await manage());
+  const list = async (name: string) =>
+    (await screen.findByRole("list", { name })).textContent;
+  expect(await list("已经改成只有你能读的文件")).toBe("~/.one/RULES.md");
+  expect(await list("别的账户还能读的文件")).toBe(
+    "~/.two/RULES.md 没有权限改它",
+  );
 });
 
 test("Encryption says which files are replaced, and that this waits for a decision", async () => {

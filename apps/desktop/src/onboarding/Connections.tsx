@@ -139,7 +139,12 @@ function Release({
             disabled={change.busy}
             onClick={() =>
               void change.go(
-                () => run("secret.grant", { id: secret, target }),
+                () =>
+                  run("secret.grant", {
+                    id: secret,
+                    target,
+                    entry: dependent.connection,
+                  }),
                 (done) => {
                   const { targets = [] } = (done ?? {}) as {
                     targets?: string[];

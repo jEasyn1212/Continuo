@@ -1,5 +1,5 @@
 // Switching layouts and an edit nobody can place, in the App against the real service.
-import { existsSync, renameSync } from "node:fs";
+import { existsSync, lstatSync, renameSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
@@ -108,6 +108,47 @@ confirming(
     await answer("去确认");
     await says(/已写入 \d+ 个文件/);
     expect(lab.read(NEW)).toContain("先编号，再上架。");
+  },
+);
+
+confirming(
+  "A folder left behind and then replaced by a link is let go of, the link stays",
+  async () => {
+    written();
+    const fold = path.join(lab.home, ".claude/skills/fold");
+    lab.put(".claude/skills/fold/mine.txt", "mine\n");
+    await switchTo("另一处");
+    await click("去决定");
+    const going = (
+      await screen.findAllByRole("article", { name: "fold" }, LONG)
+    ).find((c) => c.textContent!.includes("mine.txt"))!;
+    await click("接受", going);
+    await answer("去确认");
+    await says(/接受了/);
+    renameSync(fold, path.join(lab.home, "aside"));
+    symlinkSync(path.join(lab.home, "aside"), fold);
+
+    await click("去本机应用");
+    const left = await region("claude-code 留下的内容");
+    const list = await within(left).findByRole(
+      "list",
+      { name: "现在看不到的" },
+      LONG,
+    );
+    expect(list.children).toHaveLength(1);
+    expect(left.textContent).not.toContain("手改过");
+    await click("不再管理这一处", list);
+    await within(list).findByText(/文件和链接都不动/);
+    await click("不再管理这一处", list);
+    await answer("去确认");
+    await says(/这一处以后不归 Continuo 管/);
+    expect(lstatSync(fold).isSymbolicLink()).toBe(true);
+    expect(lab.read("aside/mine.txt")).toBe("mine\n");
+    expect(lab.read("aside/SKILL.md")).toContain("先对折。");
+    await waitFor(
+      () => expect(screen.queryByText(/现在看不到/)).toBeNull(),
+      LONG,
+    );
   },
 );
 

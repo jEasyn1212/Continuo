@@ -1402,8 +1402,7 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     ],
   };
   answers["secret.grant"] = new Ask({ targets: ["codex"] });
-  // Both read the file; only one of them had the connection.
-  answers["secret.revoke"] = new Ask({ targets: ["codex", "codex/personal"] });
+  answers["secret.revoke"] = new Ask({ targets: ["codex"] });
   await open();
   await tab(/^设备与密钥/);
   await click(
@@ -1436,9 +1435,11 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   expect(panel()).toContain("要再用就重新放行");
   await click("重新放行");
   await click("去确认");
+  // One connection at a time, also where several use one secret.
   expect(confirmed("secret.grant")[0].params).toEqual({
-    ...{ id: "github-token", target: "codex" },
+    ...{ id: "github-token", target: "codex", entry: "press" },
   });
+  expect(panel()).toMatch(/给 [^、]*codex 的 press 用了/i);
 
   answers["secret.revoke"] = new No("not_found", {});
   await click("收回", within(row("mail")));

@@ -26,7 +26,7 @@ import type {
   Region,
 } from "./types";
 
-const ACTIONS: Record<
+export const ACTIONS: Record<
   ReclaimAction,
   { name: string; about: string; go: string; done: string }
 > = {
@@ -262,7 +262,13 @@ export function LocalEdit({
   );
 }
 
-function ReclaimReceipt({ done, what }: { done: Reclaimed; what: string }) {
+export function ReclaimReceipt({
+  done,
+  what,
+}: {
+  done: Reclaimed;
+  what: string;
+}) {
   const failure = done.apply?.error;
   return (
     <>

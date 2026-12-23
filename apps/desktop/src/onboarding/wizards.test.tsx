@@ -603,6 +603,7 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
   expect(changes("secret.grant")[0].params).toEqual({
     id: "import-1",
     target: "claude-code",
+    entry: "gallery",
   });
   await click("完成，打开知识库");
   await screen.findByRole("heading", { level: 1, name: "知识库" });

@@ -86,13 +86,13 @@ function program(name: string) {
   );
 }
 /** The row of the connection, on the sync page as it is read now. */
-async function row() {
+async function row(name = "fold") {
   await machine();
   await click("同步");
   const tab = await screen.findByRole("tab", { name: /^设备与密钥/ }, LONG);
   await act(async () => fireEvent.click(tab));
   await click("放行和移除");
-  return (await screen.findByText("fold", { selector: "small" }, LONG)).closest(
+  return (await screen.findByText(name, { selector: "small" }, LONG)).closest(
     "li",
   )!;
 }
@@ -143,5 +143,38 @@ test.runIf(ownerDouble())(
     // Read again: not released, and nothing of it is left.
     await screen.findByRole("button", { name: "放行" }, LONG);
     expect(page()).not.toContain("放行已失效");
+  },
+);
+
+test.runIf(ownerDouble())(
+  "One secret of two connections is released and taken back for each by itself",
+  async () => {
+    await desk();
+    lab.reviewed({
+      "mcp/crane.toml": lab.read("library/mcp/fold.toml"),
+      "sets/work.toml": lab
+        .read("library/sets/work.toml")
+        .replace(/^mcp = \[[^\]]*\]/m, 'mcp = ["crane", "fold"]'),
+    });
+    lab.cli("sync");
+    lab.confirm("apply", "--target", "codex/work");
+    const held = () => lab.read(CONFIG).split(VALUE).length - 1;
+    expect(lab.read(CONFIG)).toContain("mcp_servers.crane");
+    expect(held()).toBe(0);
+
+    await click("放行", await row("crane"));
+    await answer("去确认");
+    await says(/给 .*work.* 的 crane 用了/);
+    expect(held()).toBe(1);
+    await click("放行", await row("fold"));
+    await answer("去确认");
+    await says(/给 .*work.* 的 fold 用了/);
+    expect(held()).toBe(2);
+
+    await click("收回", await row("crane"));
+    await answer("去确认");
+    await says(/work.* 用不了 crane 了/);
+    expect(held()).toBe(1);
+    within(await row("fold")).getByText("已放行");
   },
 );
