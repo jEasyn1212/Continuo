@@ -120,6 +120,13 @@ const ABSENT: State = {
   about:
     "布局写的目录里没有这个 agent 的配置。先在这台电脑上装好并运行一次，再点「刷新」。",
 };
+/** What is wrong and what to do stands below it, in the words of the service. */
+const STOPPED: State = {
+  rank: 2,
+  mark: "⚠",
+  text: "因为版本，先不写",
+  about: "",
+};
 export const UNREADABLE: State = {
   rank: 2,
   mark: "⚠",
@@ -163,6 +170,7 @@ export function stateOf(
   if (unavailable)
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
   if (givenBack(status, id)) return GIVEN_BACK;
+  if (stoppedOf(status, id)) return STOPPED;
   if (notStarted(status, id)) return NEVER;
   const regions = regionsOf(status, id);
   const held = heldOf(status, id, waiting);
@@ -178,6 +186,10 @@ export function stateOf(
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
+
+/** Why nothing is written for the agent of this landing now. */
+export const stoppedOf = (status: MachineStatus | undefined, target: string) =>
+  status?.targets.find((t) => t.target === target)?.stopped;
 
 export const regionsOf = (
   status: MachineStatus | undefined,

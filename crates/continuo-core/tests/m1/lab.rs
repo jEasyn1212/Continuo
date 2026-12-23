@@ -302,7 +302,9 @@ impl Machine {
 
     /// The scheduled round, with nobody there to confirm anything.
     pub fn alone(&self) -> Value {
-        let round = self.unattended().unwrap_or_else(|e| panic!("sync.run: {e} {:?}", e.details));
+        let round = self
+            .unattended()
+            .unwrap_or_else(|e| panic!("sync.run: {e} {:?}", e.details));
         assert!(round["apply"]["error"].is_null(), "{}", round["apply"]);
         round
     }

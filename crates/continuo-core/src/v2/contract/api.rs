@@ -223,6 +223,9 @@ pub struct Rollback {
     pub reverted: String,
     pub writes: usize,
     pub files: Vec<FileSummary>,
+    /// What stays in the files, or did not come back with them, and what to do about it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_steps: Vec<String>,
 }
 
 /// `sync.run`

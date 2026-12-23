@@ -4,7 +4,7 @@ use super::{changed, nodes, places::Places, Code, NodeState, Receipt, Result, Wr
 use crate::v2::contract::{
     digest_json,
     plan::{dir_mode_changed, node_sha256},
-    Changeset, ReceiptEntry,
+    Changeset, FileChange, ReceiptEntry,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::path::PathBuf;
@@ -87,8 +87,24 @@ pub(super) fn make_receipt(
         id,
         writes: changes.effective().count(),
         entries,
+        tightens: reverts.is_none() && only_tightens(changes),
         reverts,
     })
+}
+
+/// The files written keep their text, and only other accounts lose permissions on them.
+fn only_tightens(changes: &Changeset) -> bool {
+    let tighter = |c: &FileChange| match (&c.before, &c.after) {
+        (
+            Some(NodeState::File { content, mode }),
+            Some(NodeState::File {
+                content: same,
+                mode: left,
+            }),
+        ) => content == same && left & !mode == 0 && (mode ^ left) & !0o077 == 0,
+        _ => false,
+    };
+    !changes.is_noop() && changes.effective().all(tighter)
 }
 
 impl Writer {
@@ -131,6 +147,8 @@ impl Writer {
         };
         let r = &j.receipt;
         let mut made = make_receipt(r.id.clone(), &j.changes, r.reverts.clone())?;
+        // An earlier version did not mark these.
+        made.tightens &= r.tightens;
         // An earlier version kept no permissions of directories.
         let silent = |e: &ReceiptEntry| e.before_mode.is_none() && e.after_mode.is_none();
         if r.entries.iter().all(silent) {

@@ -234,7 +234,9 @@ function unwrap<T>(method: Method, result: Envelope<T>): T {
     code: "service_unavailable",
     message: "no error body",
   };
-  if (code !== "needs_local_confirmation")
+  // Nothing to confirm right now: the system verification is paused (`describeError` says why).
+  const paused = String(details.reason).startsWith("owner_");
+  if (code !== "needs_local_confirmation" || paused)
     throw new ServiceError(code, message, details, method);
   const binding = String(details.binding ?? "");
   throw new NeedsLocalConfirmation({

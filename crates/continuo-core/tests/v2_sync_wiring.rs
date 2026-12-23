@@ -2,6 +2,7 @@
 #![cfg(unix)]
 mod grades;
 mod grant_inputs;
+mod grant_shared;
 mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{
@@ -61,7 +62,14 @@ impl Device {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap().join("home");
-        fs::create_dir(&home).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
         let s = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         Self {
@@ -1620,7 +1628,7 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         "sync.decide",
         "{blocked:?}"
     );
-    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status}]);
+    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status,"with":[]}]);
     let secrets = || a.call("secret.list", json!({})).unwrap()["uses"].clone();
     assert_eq!(secrets(), uses("pending"));
     a.call("sync.decide", decision.clone()).unwrap();

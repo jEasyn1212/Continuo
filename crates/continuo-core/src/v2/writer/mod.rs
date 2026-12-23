@@ -33,8 +33,8 @@ pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
-        plan::Fragment, Changeset, Code, FileChange, LocalPaths, NodeState, Ownership, Receipt,
-        Recovery, RecoveryReport, TxLock,
+        plan::Fragment, receipt::tightened, Changeset, Code, FileChange, LocalPaths, NodeState,
+        Ownership, Receipt, ReceiptEntry, Recovery, RecoveryReport, TxLock,
     },
     Result,
 };
@@ -225,7 +225,8 @@ impl Writer {
     }
 
     /// Read-only inverse of receipt `id`. Every node it wrote must still be at the receipt's
-    /// `after` (else `external_change`) and goes back to its backed-up `before`; an entry it
+    /// `after` (else `external_change`; permissions a later receipt only took from other accounts
+    /// are no such change) and goes back to its backed-up `before`; an entry it
     /// did not write only gets its ownership back and keeps whatever bytes it has now. Each
     /// listed path gets the fragments it had before `id` (empty when none). A rollback is
     /// applied (and can itself be rolled back) like any other change set; `apply` re-verifies
@@ -263,7 +264,7 @@ impl Writer {
             }
             let current = nodes::read_among(&managed, &entry.path)?;
             let after = if entry.written {
-                if !entry.left(&current) {
+                if !entry.left(&current) && !self.only_tightened(id, entry, &current)? {
                     return Err(changed());
                 }
                 self.backup(id, index, entry)?
@@ -278,6 +279,23 @@ impl Writer {
             });
         }
         Ok(changes)
+    }
+
+    /// `current` is the file receipt `id` left, except that others lost permissions on it since
+    /// ([`Receipt::tightens`]).
+    fn only_tightened(
+        &self,
+        id: &str,
+        entry: &ReceiptEntry,
+        current: &Option<NodeState>,
+    ) -> Result<bool> {
+        let Some(file @ NodeState::File { .. }) = current else {
+            return Ok(false);
+        };
+        let receipts = self.receipts()?;
+        let later = receipts.iter().skip_while(|r| r.id != id).skip(1);
+        let later: Vec<Receipt> = later.cloned().collect();
+        Ok(tightened(&later, &entry.path, &entry.after) == Some(file.sha256()))
     }
 
     /// The node receipt `id` backed up before it wrote `path` (`None` when it created the

@@ -237,12 +237,100 @@ fn a_connection_that_cannot_be_taken_out_alone_is_refused() {
     for text in [
         "mcp_servers: {? archive : {url: p}, mine: {command: 'q'}} # m\n",
         "mcp_servers: &all {archive: {url: p}, mine: {command: 'q'}} # m\n",
-        "mcp_servers:\n  \"arch\\u0069ve\": {url: p}\n  mine: {command: 'q'} # m\n",
+        "mcp_servers:\n  ? archive\n  : {url: p}\n  mine: {command: 'q'} # m\n",
     ] {
         let refused = structured::apply(Yaml, Some(text), SERVER, None).unwrap_err();
         assert_eq!(refused.code, "blocked", "{text}");
         assert!(!refused.message.contains("mine"), "{refused}");
     }
+}
+
+/// A name may be spelled in more than one way. The member that has it is the one that changes:
+/// a second one beside it would leave what stood there in the file.
+#[test]
+fn a_yaml_name_is_found_however_it_is_spelled() {
+    let new = json!({"url": "https://a.invalid", "headers": {"A": "NEW"}});
+    let blocks = " # c\n    url: p\n    headers:\n      A: OLD\n";
+    for name in [
+        "archive",
+        "archive ",
+        "'archive' ",
+        "\"\\x61rchive\"",
+        "\"arch\\u0069ve\" ",
+        "&a archive",
+        "!!str archive",
+        "? archive\n  ",
+    ] {
+        for body in [blocks, " {url: p, headers: {A: OLD}} # c\n"] {
+            for top in ["mcp_servers", "\"mcp\\x5fservers\" "] {
+                let around = |member: &str| {
+                    format!("k:   1\n{top}:\n  mine: {{command:   'q'}} # m\n{member}z:   'z'\n")
+                };
+                let text = around(&format!("  {name}:{body}"));
+                let out = structured::apply(Yaml, Some(&text), SERVER, Some(&new));
+                let out = out.unwrap().unwrap();
+                assert!(!out.contains("OLD"), "{text}\n{out}");
+                assert_eq!(
+                    structured::extract(Yaml, &out, SERVER).unwrap().as_ref(),
+                    Some(&new)
+                );
+                let (head, tail) = ("k:   1\n", "z:   'z'\n");
+                assert!(out.starts_with(head) && out.ends_with(tail), "{out}");
+                // Only the long form is written anew with the table around it.
+                if !name.starts_with('?') {
+                    assert!(out.contains("  mine: {command:   'q'} # m\n"), "{out}");
+                    let gone = structured::apply(Yaml, Some(&text), SERVER, None);
+                    let gone = gone.unwrap().unwrap();
+                    assert!(!gone.contains("OLD") && !gone.contains("rchive"), "{gone}");
+                    assert!(gone.contains("  mine: {command:   'q'} # m\n"), "{gone}");
+                }
+            }
+        }
+    }
+}
+
+/// Where one name stands twice the file is left alone, and the person is told where to look.
+#[test]
+fn a_yaml_table_with_one_name_twice_is_not_written() {
+    let new = json!({"url": "https://a.invalid"});
+    for (text, says) in [
+        (
+            "mcp_servers:\n  archive: {url: OLD}\n  archive : {url: p}\n",
+            "「mcp_servers」里有两条「archive」",
+        ),
+        (
+            "mcp_servers: {archive: {url: OLD}, \"\\x61rchive\": {url: p}}\n",
+            "「mcp_servers」里有两条「archive」",
+        ),
+        (
+            "mcp_servers:\n  mine: 1\n  archive: {url: p}\n  mine: 2\n",
+            "「mcp_servers」里有两条「mine」",
+        ),
+        (
+            "mcp_servers:\n  archive: {url: OLD}\nk: 1\nmcp_servers:\n  archive: {url: p}\n",
+            "最外层有两个「mcp_servers」",
+        ),
+        (
+            "? mcp_servers\n: archive: {url: OLD}\nk: 1\n",
+            "改成「mcp_servers:」开头",
+        ),
+    ] {
+        for value in [Some(&new), None] {
+            let e = structured::apply(Yaml, Some(text), SERVER, value).unwrap_err();
+            assert_eq!(e.code, "blocked");
+            assert!(e.message.contains(says), "{e}");
+            assert!(!format!("{e:?}").contains("OLD"), "{e:?}");
+        }
+        // What it holds already is not written.
+        let held = structured::extract(Yaml, text, SERVER).unwrap();
+        let left = structured::apply(Yaml, Some(text), SERVER, held.as_ref()).unwrap();
+        assert_eq!(left.as_deref(), Some(text));
+    }
+    // Elsewhere it is none of our business.
+    let text = "d: {a: 1, a: 2}\nq: 1\nq: 2\nmcp_servers: {archive: {url: OLD}}\n";
+    let out = structured::apply(Yaml, Some(text), SERVER, Some(&new)).unwrap();
+    let out = out.unwrap();
+    assert!(out.starts_with("d: {a: 1, a: 2}\nq: 1\nq: 2\n") && !out.contains("OLD"));
 }
 
 /// Whatever way a member is taken out, the result is held against the file: a line break, a
@@ -264,7 +352,6 @@ fn a_removal_that_would_change_anything_else_is_refused() {
         &format!("# h\r\nk   = 'a'\n{table}\nz   = 1\n"),
         SERVER,
     );
-    refused(Toml, &format!("k = '''\nA\n'''\r\n{table}\r\n"), SERVER);
     // Deeper than any agent has its connections: the section would be laid out anew.
     let deep = "tools:\n  servers:\n    archive: {url: p} # a\n    mine: {command:   'q'} # keep me\nz:   1\n";
     refused(Yaml, deep, "/tools/servers/archive");
@@ -274,7 +361,11 @@ fn a_removal_that_would_change_anything_else_is_refused() {
         "/a/b/archive",
     );
 
-    // Without that the same member goes, at any depth.
+    // Without that the same member goes, at any depth, and beside a line break of another kind.
+    removes(
+        Toml,
+        "k = '''\nA\n'''\r\nmcp_servers = { mine = { command =   'q' }«, archive = { url = 'p' } »} # m\r\n",
+    );
     for text in [
         "# h\nk   = 'a'\nmcp_servers = { mine = { command =   'q' }«, archive = { url = 'p' } »} # m\nz   = 1\n",
         "mcp_servers = {« archive = { url = 'p' },»  mine = { command =   'q' }  } # m\n[z.b]\nq=1\n[y]\nq =  1\n",
@@ -288,4 +379,65 @@ fn a_removal_that_would_change_anything_else_is_refused() {
         left.unwrap().unwrap(),
         plain.replace("    archive: 1\n", "")
     );
+}
+
+/// `text` has one connection between « and », or a place for one. Writing it, writing another
+/// value and writing the first one again leave every byte outside alone.
+fn writes(format: StructFormat, text: &str) {
+    let (before, rest) = text.split_once('«').unwrap();
+    let (member, after) = rest.split_once('»').unwrap();
+    let entry = |token: &str| json!({"url": "https://paper.invalid", "http_headers": {"Authorization": token}});
+    let mut now = format!("{before}{member}{after}");
+    for token in ["${secret:paper}", "Bearer # fictional", "${secret:paper}"] {
+        let value = entry(token);
+        now = structured::apply(format, Some(&now), SERVER, Some(&value))
+            .unwrap()
+            .unwrap();
+        // TOML may put a section of the connection behind everything else.
+        let mut lines = now.split_inclusive('\n');
+        let around = now.starts_with(before) && now.ends_with(after);
+        let rest = format!("{before}{after}");
+        // What comes behind the last line needs a line break first.
+        let mut stands = |line: &str| {
+            let whole = |l: &str| l == line || l.trim_end() == line;
+            lines.any(whole)
+        };
+        assert!(
+            around || format == Toml && rest.split_inclusive('\n').all(&mut stands),
+            "{text:?}\n{now:?}"
+        );
+        let found = structured::extract(format, &now, SERVER).unwrap();
+        assert_eq!(found, Some(value));
+    }
+}
+
+#[test]
+fn writing_a_connection_leaves_every_other_byte_alone() {
+    // Not sorted, escapes, tabs, another line ending, no final line break.
+    for text in [
+        "{\n\t\"z\": \"\\u0061\\/\",  \"a\": [1,2],\r\n  \"mcp_servers\": { \"mine\" : {\"b\":1,\"a\":2.0} , \"archive\": «{ \"url\": 'p' }» , \"0\": {} },\n\n \"m\": 1e3 }",
+        "{ \"z\": 1, \"mcp_servers\": {«» \"mine\": { \"b\": 1 } } , \"a\": 2 }\n",
+        "{«» \"z\": 1.10, \"a\": \"\\u00e9\" }",
+    ] {
+        writes(Json, &text.replace("'p'", "\"p\""));
+    }
+    for text in [
+        "# mine\nmodel   = \"fictional\" # as it is\n\n[mcp_servers.mine] # keep\ncommand = 'my-own'\n\n«[mcp_servers.archive]\nurl = 'p'\n»\n# about paper\n[projects.\"a b\"] # x\ntrust_level = 'trusted'\n",
+        "a = 1\r\n«[mcp_servers.archive]\r\nurl='p'\r\n»[b] # z\r\nc=2",
+        "mcp_servers = { mine = {command='q'}, archive =« {url='p'}» , z = {command = \"r\"} } # one line\nk =   1\n",
+        "a =   1 # x\n[b]\nc='''\n  d'''\n«»",
+        // Line endings of both kinds stay where they are.
+        "# h\r\nk   = 'a'\n«[mcp_servers.archive]\nurl = 'p'\n»[z] \r\na   = 1\nb='c'\r\n",
+    ] {
+        writes(Toml, text);
+    }
+    for text in [
+        "model: a   # b\nmcp_servers:\n    # mine\n    mine: {url: 'q',  headers: {X: \"a\"}}  # keep\n«    archive:\n      url: p\n»    # z\n    zebra:\n        - \"no\"\n\ndisplay:   {compact: true}\n",
+        "mcp_servers: { mine: {command: 'q'} , archive:« {url: p}» , z: [1,  2] }  # one line\nmodel: \"x\"\n",
+        "mcp_servers:\r\n  archive:«\r\n    url: p\r\n»  mine: {command: 'q'} # x\r\n",
+        "base: &b {x: 1}\nmcp_servers:\n  mine:\n    <<: *b\n«  archive: {url: p}\n»model:   a\n",
+        "a:   1 # x\n«»",
+    ] {
+        writes(Yaml, text);
+    }
 }

@@ -3,17 +3,22 @@
 //! the writer's records say what is there. Rounds, `local.status` and `local.apply` judge it
 //! anew every time. What is no longer there loses its record without a question; the rest waits
 //! for the person, who takes it away with `local.apply` or settles an edit with `local.reclaim`.
+//! What cannot be seen now keeps its record until it can, or until the person lets go of it.
+//!
+//! One place that cannot be judged says nothing about any other: nothing here fails for all.
 use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
-            planner::retire::{released, removal, retire, Region, Retired, Users},
-            transforms,
+            planner::retire::{released, removal, retire, Region, Retired, Unseen, Users},
+            transforms::{self, structured, swap},
         },
         contract::{
-            view, Changeset, FieldRule, FileChange, Fragment, Instance, Ownership, PathScope,
+            paths::link_on_the_way, view, Changeset, FieldRule, FileChange, FileOp, Fragment,
+            Instance, InstanceScope, NodeState, Ownership, PathScope, Receipt,
         },
         effective::{held::read_node, Landing, Ledger},
+        secrets::sealed::widened,
     },
     Result,
 };
@@ -21,7 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{ErrorKind, Result as Io},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// A place a landing of this machine left, with every region it still has on record there.
@@ -32,11 +37,11 @@ pub struct Left {
 }
 
 /// Whether a recorded region is still there. Only what can be read says no.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
     There,
     Gone,
-    Unknown,
+    Unseen(Unseen),
 }
 
 fn writes(host: &AdapterHost, instance: &Instance) -> Vec<PathScope> {
@@ -133,62 +138,128 @@ pub fn keep(
     }
 }
 
-/// Nothing is at `path`, and that is certain: the folder it was in can be read, or is itself
-/// certainly gone. `home` is the agent's own directory. Where even the folder that one was in is
-/// missing, a disk may just not be there.
-pub fn missing(path: &Path, home: &Path) -> bool {
-    let gone = fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound);
-    let Some(parent) = path.parent().filter(|_| gone) else {
-        return false;
-    };
-    match fs::read_dir(parent).and_then(|all| all.collect::<Io<Vec<_>>>()) {
-        Ok(_) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound && path != home && missing(parent, home),
+/// Whether nothing is at `path` for good. Folders Continuo made itself may have gone with
+/// everything in them; the one they were put into has to be here and readable.
+fn absent(owned: &Ownership, path: &Path) -> Found {
+    let mut at = path;
+    while let Some(folder) = at.parent() {
+        match fs::read_dir(folder).and_then(|all| all.collect::<Io<Vec<_>>>()) {
+            Ok(_) => return Found::Gone,
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Found::Unseen(Unseen::Unread(folder.to_path_buf()))
+            }
+            // The folder of a note on demand is on nobody's record.
+            Err(_) if swap::whole(owned, folder).is_some() || at.ends_with("SKILL.md") => {
+                at = folder;
+            }
+            Err(_) => {
+                let missing = |p: &&Path| {
+                    fs::symlink_metadata(p).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                };
+                let first = folder.ancestors().take_while(missing).last();
+                let first = first.unwrap_or(folder).to_path_buf();
+                return Found::Unseen(Unseen::Folder(first));
+            }
+        }
     }
+    Found::Unseen(Unseen::Unread(path.to_path_buf()))
+}
+
+/// Whether `node`, which has nothing where `op` looks, has nothing at all there: neither the
+/// file nor the table the key was in says anything.
+fn says_nothing(op: &FileOp, node: &NodeState) -> Option<bool> {
+    let NodeState::File { content, .. } = node else {
+        return None;
+    };
+    let text = std::str::from_utf8(content).ok()?;
+    let FileOp::StructKey {
+        format, pointer, ..
+    } = op
+    else {
+        return Some(text.trim().is_empty());
+    };
+    let doc = structured::parse_document(*format, Some(text)).ok()?;
+    if doc.as_object()?.is_empty() {
+        return Some(true);
+    }
+    let mut at = &doc;
+    let segments = structured::parse_pointer(pointer).ok()?;
+    for name in &segments[..segments.len() - 1] {
+        match at.get(name) {
+            None => return Some(false),
+            Some(table) if table.is_null() => return Some(true),
+            // Something else is where the table was.
+            Some(table) if !table.is_object() => return None,
+            Some(table) => at = table,
+        }
+    }
+    Some(false)
 }
 
 impl Left {
     /// Each region, and whether it is there.
-    pub fn look(&self, host: &AdapterHost) -> BTreeMap<Region, Found> {
+    pub fn look(&self, owned: &Ownership, host: &AdapterHost) -> BTreeMap<Region, Found> {
         let scope = host.scope(&self.place.instance).unwrap_or_default();
         let view = HostView::open(&scope.write, &scope.fields).ok();
-        let see = |region: &Region| self.see(region, view.as_ref(), &scope.fields);
+        let home = &self.place.instance.home;
+        let away = link_on_the_way(host.user_home(), home).map(Unseen::Link);
+        let away = away.or_else(|| match absent(&Ownership::new(), &home.join("it")) {
+            Found::Unseen(why @ Unseen::Folder(_)) => Some(why),
+            _ => None,
+        });
+        let see = |region: &Region| match &away {
+            Some(why) => Found::Unseen(why.clone()),
+            None => self.see(owned, region, host, view.as_ref(), &scope.fields),
+        };
         let all = self.regions.iter();
         all.map(|r| (r.clone(), see(r))).collect()
     }
 
-    fn see(&self, region: &Region, view: Option<&HostView>, fields: &[FieldRule]) -> Found {
+    fn see(
+        &self,
+        owned: &Ownership,
+        region: &Region,
+        host: &AdapterHost,
+        view: Option<&HostView>,
+        fields: &[FieldRule],
+    ) -> Found {
         let (path, locator) = region;
+        if let Some(link) = link_on_the_way(host.user_home(), path) {
+            if &link != path || locator.is_some() || !swap::linked(owned, path) {
+                return Found::Unseen(Unseen::Link(link));
+            }
+        }
         match fs::symlink_metadata(path) {
             Ok(_) if locator.is_none() => return Found::There,
             Ok(_) => {}
-            Err(_) if missing(path, &self.place.instance.home) => return Found::Gone,
-            Err(_) => return Found::Unknown,
+            Err(e) if e.kind() == ErrorKind::NotFound => return absent(owned, path),
+            Err(_) => return Found::Unseen(Unseen::Unread(path.clone())),
         }
         let inside = || {
             let op = removal(path, locator.as_deref(), fields)?;
             let node = view?.materializer().current(&op).ok()??;
-            transforms::fragment_sha256(&op, Some(&node)).ok()
+            Some(match transforms::fragment_sha256(&op, Some(&node)).ok()? {
+                Some(_) => Found::There,
+                None if says_nothing(&op, &node)? => Found::Unseen(Unseen::Empty(path.clone())),
+                None => Found::Gone,
+            })
         };
-        match inside() {
-            Some(Some(_)) => Found::There,
-            Some(None) => Found::Gone,
-            None => Found::Unknown,
-        }
+        inside().unwrap_or_else(|| Found::Unseen(Unseen::Unread(path.clone())))
     }
 
     /// Take away what is as Continuo wrote it, by the rules of [`retire`]. `found` is what
-    /// [`Self::look`] saw, and `users` are the landings of this machine.
+    /// [`Self::look`] saw, `users` are the landings of this machine, `scope` is what of this
+    /// place may be opened and `home` the directory of the user.
     pub fn take(
         &self,
         found: &BTreeMap<Region, Found>,
         changes: &mut Changeset,
         owned: &Ownership,
         users: &Users,
-        host: &AdapterHost,
+        scope: &InstanceScope,
+        home: &Path,
     ) -> Result<Retired> {
         let id = &self.place.target.id;
-        let scope = host.scope(&self.place.instance)?;
         let view = HostView::open(&scope.write, &scope.fields)?;
         retire(
             changes,
@@ -197,27 +268,31 @@ impl Left {
             view.materializer(),
             &scope.write,
             &scope.fields,
+            home,
             |reader, path, f| {
                 let known = found.get(&(path.to_path_buf(), f.locator.clone()));
-                reader == id && known.is_some_and(|found| *found != Found::Unknown)
+                reader == id && matches!(known, Some(Found::There | Found::Gone))
             },
         )
     }
 }
 
-/// Records given up because what they are about is gone, or somebody else's now.
+/// Records given up because what they are about is gone, or somebody else's now, with the node
+/// as it was then.
 #[derive(Debug, Default)]
-pub struct Forgotten(BTreeMap<std::path::PathBuf, Vec<Fragment>>);
+pub struct Forgotten(BTreeMap<PathBuf, (Option<NodeState>, Vec<Fragment>)>);
 
 /// Drop from `owned` what no longer is left behind (by `target` alone, or by every landing):
 /// what is certainly gone from the places `judged` holds for, and the claim to what another
-/// landing has now.
+/// landing has now. A landing that `returns` finds its place free as well where nothing can be
+/// seen because nothing is there. A record whose node cannot be read stays.
 pub fn forget(
     ledger: &Ledger,
     owned: &mut Ownership,
     host: &AdapterHost,
     target: Option<&str>,
     judged: impl Fn(&Landing) -> bool,
+    returns: impl Fn(&Landing) -> bool,
 ) -> Forgotten {
     let mut out = Forgotten::default();
     let asked = |place: &Landing| target.is_none_or(|t| t == place.target.id);
@@ -225,39 +300,54 @@ pub fn forget(
         return out;
     }
     let now = Now::new(ledger, host);
+    let read = |path: &Path| match link_on_the_way(host.user_home(), path) {
+        Some(link) if link != path => None,
+        _ => read_node(path).ok(),
+    };
     for place in ledger.left.iter().filter(|p| asked(p)) {
         let id = &place.target.id;
         let was = writes(host, &place.instance);
         for (path, fragments) in owned.iter_mut() {
-            if !within(place, &was, path) || now.writes(id, path) {
+            let mut claims = fragments.iter().filter(|f| f.sha256.is_some());
+            if !within(place, &was, path)
+                || now.writes(id, path)
+                || !claims.any(|f| f.readers.contains(id) && now.used(path, f))
+            {
                 continue;
             }
+            let Some(node) = read(path) else {
+                continue;
+            };
             for f in fragments.iter_mut().filter(|f| f.sha256.is_some()) {
-                if f.readers.contains(id) && now.used(path, f) {
+                if now.used(path, f) {
                     f.readers.retain(|r| r != id);
-                    out.0.entry(path.clone()).or_default();
                 }
             }
+            out.0.entry(path.clone()).or_insert((node, Vec::new()));
         }
     }
     for l in left(ledger, owned, host) {
         if !asked(&l.place) || !judged(&l.place) {
             continue;
         }
-        let found = l.look(host);
-        let gone = found.iter().filter(|(_, found)| **found == Found::Gone);
-        for (region, _) in gone {
+        let returns = returns(&l.place);
+        let gone = |found: &Found| match found {
+            Found::Gone => true,
+            Found::Unseen(why) => returns && why.free(),
+            Found::There => false,
+        };
+        for (region, _) in (l.look(owned, host).into_iter()).filter(|(_, found)| gone(found)) {
             let (path, locator) = region;
-            let Some(fragments) = owned.get_mut(path) else {
+            let (Some(fragments), Some(node)) = (owned.get_mut(&path), read(&path)) else {
                 continue;
             };
-            let at = |f: &Fragment| &f.locator == locator && f.sha256.is_some();
+            let at = |f: &Fragment| f.locator == locator && f.sha256.is_some();
             let Some(i) = fragments.iter().position(at) else {
                 continue;
             };
             let released = released(&fragments[i]);
             fragments[i].readers.retain(|r| r != &l.place.target.id);
-            let records = out.0.entry(path.clone()).or_default();
+            let (_, records) = out.0.entry(path).or_insert((node, Vec::new()));
             if fragments[i].readers.is_empty() {
                 fragments.remove(i);
                 records.push(released);
@@ -269,8 +359,8 @@ pub fn forget(
 
 impl Forgotten {
     /// Write that down with `changes`, planned with the `owned` [`forget`] left.
-    pub fn record(&self, changes: &mut Changeset, owned: &Ownership) -> Result<()> {
-        for (path, released) in &self.0 {
+    pub fn record(&self, changes: &mut Changeset, owned: &Ownership) {
+        for (path, (node, released)) in &self.0 {
             if let Some(change) = changes.changes.iter_mut().find(|c| &c.path == path) {
                 for f in released {
                     if change.fragments.iter().all(|c| c.locator != f.locator) {
@@ -279,62 +369,209 @@ impl Forgotten {
                 }
                 continue;
             }
-            let node = read_node(path)?;
             let mut fragments = owned.get(path).cloned().unwrap_or_default();
             fragments.extend(released.iter().cloned());
             changes.changes.push(FileChange {
                 path: path.clone(),
                 before: node.clone(),
-                after: node,
+                after: node.clone(),
                 fragments,
             });
         }
-        Ok(())
+    }
+}
+
+/// Take back into `owned` what `target` once had at `instance` and lost its record of when it
+/// was gone, where it is there again exactly as Continuo wrote it and the target `renders` it.
+/// What a person let go of stays theirs.
+pub fn recall(
+    owned: &mut Ownership,
+    receipts: &[Receipt],
+    host: &AdapterHost,
+    target: &str,
+    instance: &Instance,
+    renders: impl Fn(&Path, &Option<String>) -> bool,
+) {
+    let mut known: BTreeMap<Region, (Fragment, bool)> = BTreeMap::new();
+    for entry in receipts.iter().flat_map(|r| &r.entries) {
+        known.retain(|(path, locator), (_, given_up)| {
+            let same = |f: &&Fragment| &f.locator == locator;
+            path != &entry.path
+                || match entry.fragments.iter().find(same) {
+                    Some(f) => {
+                        *given_up = f.sha256.is_none();
+                        true
+                    }
+                    None => *given_up,
+                }
+        });
+        for f in entry.fragments.iter().filter(|f| f.sha256.is_some()) {
+            let region = (entry.path.clone(), f.locator.clone());
+            known.insert(region, (f.clone(), false));
+        }
+    }
+    let Ok(scope) = host.scope(instance) else {
+        return;
+    };
+    let Ok(view) = HostView::open(&scope.write, &scope.fields) else {
+        return;
+    };
+    // Every region this target gave up, and whether it is as it was; `None` when it is not there.
+    let mut back: BTreeMap<Region, (Fragment, Option<bool>)> = BTreeMap::new();
+    for ((path, locator), (f, given_up)) in known {
+        if !given_up
+            || !f.readers.iter().any(|r| r == target)
+            || !view::allowed(&scope.write, &path)
+            || !renders(&path, &locator)
+        {
+            continue;
+        }
+        let hidden = link_on_the_way(host.user_home(), &path).is_some_and(|link| link != path);
+        let same = || {
+            let op = removal(&path, locator.as_deref(), &scope.fields)?;
+            let node = view.materializer().current(&op).ok()??;
+            let whole = locator.is_none() && widened(&node, f.sha256.as_deref()?);
+            let now = transforms::fragment_sha256(&op, Some(&node)).ok()??;
+            Some(whole || Some(now) == f.sha256)
+        };
+        let same = if hidden { Some(false) } else { same() };
+        back.insert((path, locator), (f, same));
+    }
+    // A skill is one thing: its folder says nothing without a file of it, and one that is not as
+    // it was leaves all of it to the person.
+    let folder = NodeState::Dir.sha256();
+    let ours = |region: &Region| {
+        let is_folder = |f: &Fragment| f.sha256.as_deref() == Some(folder.as_str());
+        let top = (back.iter())
+            .filter(|((at, _), (f, _))| is_folder(f) && region.0.starts_with(at))
+            .map(|((at, _), _)| at)
+            .min();
+        let Some(top) = top else {
+            return true;
+        };
+        let inside = || back.iter().filter(|((at, _), _)| at.starts_with(top));
+        inside().all(|(_, (_, same))| *same != Some(false))
+            && inside().any(|(_, (f, same))| *same == Some(true) && !is_folder(f))
+    };
+    for (region, (f, same)) in &back {
+        if *same == Some(true) && ours(region) {
+            let fragments = owned.entry(region.0.clone()).or_default();
+            fragments.retain(|r| r.locator != region.1);
+            fragments.push(Fragment {
+                readers: vec![target.to_owned()],
+                ..f.clone()
+            });
+        }
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::missing;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    /// `skills/fold` with a file, on record as Continuo's own.
+    fn owned(skills: &Path) -> Ownership {
+        let node = |node: &NodeState| Fragment {
+            locator: None,
+            sources: Vec::new(),
+            readers: vec!["hermes".to_owned()],
+            sha256: Some(node.sha256()),
+            mode: None,
+        };
+        let fold = skills.join("fold");
+        let doc = NodeState::file_mode(b"Fold once.\n".to_vec(), 0o600);
+        [
+            (fold.join("SKILL.md"), vec![node(&doc)]),
+            (fold, vec![node(&NodeState::Dir)]),
+        ]
+        .into()
+    }
 
     #[test]
     fn only_a_folder_that_can_be_read_says_something_is_gone() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let home = base.join("disk/agent");
-        let skill = home.join("skills/fold");
-        let doc = skill.join("SKILL.md");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(&doc, "Fold once.\n").unwrap();
-        assert!(!missing(&doc, &home));
-        assert!(missing(&skill.join("other.md"), &home));
+        let home = dir.path().canonicalize().unwrap().join("agent");
+        let skills = home.join("skills");
+        let fold = skills.join("fold");
+        let doc = fold.join("SKILL.md");
+        let owned = owned(&skills);
+        fs::create_dir_all(&fold).unwrap();
+        assert_eq!(absent(&owned, &doc), Found::Gone);
 
-        // A folder nobody may list, or enter.
+        // A folder nobody may list, or enter. The superuser reads everything.
         for mode in [0o300, 0o000] {
-            fs::set_permissions(&skill, fs::Permissions::from_mode(mode)).unwrap();
-            // The superuser reads everything.
-            if fs::read_dir(&skill).is_err() {
-                assert!(!missing(&skill.join("other.md"), &home), "{mode:o}");
+            fs::set_permissions(&fold, fs::Permissions::from_mode(mode)).unwrap();
+            if fs::read_dir(&fold).is_err() {
+                let unread = Found::Unseen(Unseen::Unread(fold.clone()));
+                assert_eq!(absent(&owned, &doc), unread, "{mode:o}");
             }
         }
-        fs::set_permissions(&skill, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&fold, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // The whole folder, up to the agent's own directory.
-        fs::remove_dir_all(&skill).unwrap();
-        assert!(missing(&doc, &home));
-        fs::remove_dir_all(&home).unwrap();
-        assert!(missing(&doc, &home));
-        assert!(missing(&home, &home));
-        // The disk it was on.
-        fs::remove_dir(base.join("disk")).unwrap();
-        assert!(!missing(&doc, &home));
-        assert!(!missing(&home, &home));
+        // The folder Continuo made, with everything in it.
+        fs::remove_dir(&fold).unwrap();
+        assert_eq!(absent(&owned, &doc), Found::Gone);
+        assert_eq!(absent(&owned, &fold), Found::Gone);
+        // The one it was put into, or the agent: whatever was there may come back.
+        for folder in [&skills, &home] {
+            fs::remove_dir(folder).unwrap();
+            let away = Found::Unseen(Unseen::Folder(folder.clone()));
+            assert_eq!(absent(&owned, &doc), away);
+            assert_eq!(absent(&owned, &fold), away);
+        }
+    }
 
-        // A link that leads nowhere now.
-        std::os::unix::fs::symlink(base.join("away"), base.join("disk")).unwrap();
-        assert!(!missing(&doc, &home));
-        fs::create_dir_all(base.join("away/agent")).unwrap();
-        assert!(missing(&doc, &home));
+    #[test]
+    fn a_file_without_a_word_does_not_say_the_key_is_gone() {
+        use crate::v2::contract::StructFormat::{Json, Toml, Yaml};
+        let says = |format, text: &str| {
+            let op = FileOp::StructKey {
+                path: "/x/config".into(),
+                format,
+                pointer: "/mcp_servers/crane".into(),
+                value: None,
+            };
+            says_nothing(&op, &NodeState::file_mode(text.as_bytes().to_vec(), 0o600))
+        };
+        for (format, text) in [
+            (Yaml, ""),
+            (Yaml, " \n"),
+            (Yaml, "mcp_servers:\n"),
+            (Yaml, "model: fictional\nmcp_servers: null\n"),
+            (Json, "{}\n"),
+            (Json, "{\"mcp_servers\": null}"),
+            (Toml, "# only this\n"),
+        ] {
+            assert_eq!(says(format, text), Some(true), "{text:?}");
+        }
+        for (format, text) in [
+            (Yaml, "model: fictional\n"),
+            (Yaml, "mcp_servers: {}\n"),
+            (Yaml, "mcp_servers: {mine: {command: q}}\n"),
+            (Json, "{\"mcp_servers\": {}}"),
+            (Toml, "[mcp_servers]\n"),
+        ] {
+            assert_eq!(says(format, text), Some(false), "{text:?}");
+        }
+        for (format, text) in [(Yaml, "mcp_servers: [crane]\n"), (Yaml, "mcp_servers: {cr")] {
+            assert_eq!(says(format, text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_on_the_way_is_found_before_what_is_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("real/agent/skills")).unwrap();
+        // The home of the user may itself be reached through a link.
+        symlink(base.join("real"), base.join("home")).unwrap();
+        let home = base.join("home");
+        let doc = home.join("agent/skills/fold/SKILL.md");
+        assert_eq!(link_on_the_way(&home, &doc), None);
+        let fold = home.join("agent/skills/fold");
+        symlink(base.join("nowhere"), &fold).unwrap();
+        assert_eq!(link_on_the_way(&home, &doc), Some(fold.clone()));
+        assert_eq!(link_on_the_way(&home, &fold), Some(fold));
     }
 }

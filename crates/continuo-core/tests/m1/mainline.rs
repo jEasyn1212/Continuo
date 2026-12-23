@@ -143,7 +143,6 @@ pub fn imported(a: &Machine) -> Library {
 
 /// All profiles of Codex read the one `config.toml`, so a connection there has three readers.
 #[test]
-#[ignore = "P9 in docs/acceptance-m1.md: no landing at all gets the credential then"]
 fn a_credential_is_released_to_a_file_several_landings_read() {
     let mut case = Case::new("G1-shared");
     let pair = Pair::new();
@@ -369,10 +368,6 @@ fn still(case: &mut Case, name: &str, m: &Machine) {
 pub const DESK: u32 = 0o755;
 const TRAVEL: u32 = 0o700;
 
-/// P11 in docs/acceptance-m1.md: releasing a credential spells the whole JSON file anew and
-/// sorts its keys. `false` is how it has to be; remove this with the fix.
-const P11: bool = true;
-
 /// What the library says, and from that every file of the three agents.
 pub struct Library {
     pub rules: &'static str,
@@ -440,16 +435,14 @@ impl Library {
         );
         // Replaced where it stood on the first machine, put in front on the second.
         let beside = "\n  \"oauthAccount\": \"paper\",\n  \"projects\": {}";
-        let account = if released && P11 {
-            format!("{{\n  \"mcpServers\": {{\n    \"press\": {spelled}\n  }},{beside}\n}}\n")
-        } else if skills == DESK {
+        let account = if skills == DESK {
             format!("{{{beside},\n  \"mcpServers\": {{\n    \"press\": {compact}\n  }}\n}}\n")
         } else {
             format!("{{\"mcpServers\":{{\"press\":{compact}}},{beside}\n}}\n")
         };
         file(".claude.json", account, mode);
         // A file Continuo made: spelled out, until a credential replaces the connection.
-        let press = if released && !P11 { compact } else { spelled };
+        let press = if released { compact } else { spelled };
         file(
             ".claude-personal/.claude.json",
             format!("{{\n  \"mcpServers\": {{\n    \"press\": {press}\n  }}\n}}\n"),

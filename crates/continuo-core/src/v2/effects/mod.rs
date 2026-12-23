@@ -189,6 +189,11 @@ pub enum Reason {
     /// The agent did not say its version this time, so nothing is written for it. The next round
     /// asks again.
     NoAnswer,
+    /// Continuo cannot tell which version the agent of the target has, so nothing is written for
+    /// it. Says nothing about the change itself.
+    VersionUnknown,
+    /// It is a version Continuo does not write for. The same as above.
+    VersionUnsupported,
     /// The person gave the landing back with a takeover: only they write there. A preview says
     /// so; a round passes the landing over and holds nothing.
     GivenBack,
@@ -203,12 +208,23 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// About the version of the agent, not about the change: once the agent says a version
+    /// Continuo writes for, the next round goes on by itself.
+    pub fn of_the_agent(&self) -> bool {
+        matches!(
+            self,
+            Reason::NoAnswer | Reason::VersionUnknown | Reason::VersionUnsupported
+        )
+    }
+
     pub fn class(&self) -> Class {
         match self {
             Reason::Effect {
                 kind: EffectKind::Unknown,
             }
             | Reason::NoAnswer
+            | Reason::VersionUnknown
+            | Reason::VersionUnsupported
             | Reason::GivenBack
             | Reason::NotStarted
             | Reason::Unisolated => Class::Pause,

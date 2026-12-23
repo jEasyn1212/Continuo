@@ -518,8 +518,8 @@ fn mcp_partial_merge_preserves_account_and_unknown_subtrees_blocks_hand_edits_an
     assert_eq!(receipt.writes, 2);
 
     // Written `~/.claude.json` matches `samples/rendered.claude.json` exactly!
-    let actual_json: Value =
-        serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+    let applied = fs::read_to_string(&claude_json).unwrap();
+    let actual_json: Value = serde_json::from_str(&applied).unwrap();
     let expected_json: Value = serde_json::from_str(&sample("rendered.claude.json")).unwrap();
     assert_eq!(actual_json, expected_json);
 
@@ -547,11 +547,7 @@ fn mcp_partial_merge_preserves_account_and_unknown_subtrees_blocks_hand_edits_an
     );
 
     // Restore post-apply bytes and test rollback restores exact original `native.claude.json` & `CLAUDE.md`!
-    fs::write(
-        &claude_json,
-        serde_json::to_string_pretty(&actual_json).unwrap() + "\n",
-    )
-    .unwrap();
+    fs::write(&claude_json, applied).unwrap();
     let rb_plan = writer.rollback_plan(&receipt.id).unwrap();
     let rb_receipt = writer.apply(&lock, &rb_plan).unwrap().unwrap();
     assert_eq!(rb_receipt.reverts.as_deref(), Some(receipt.id.as_str()));
@@ -750,6 +746,14 @@ fn path_guard_allows_only_declared_claude_json_and_refuses_home_siblings_and_leg
     let claude_dir = home.join(".claude");
     let legacy_dir = home.join(".continuo");
     fs::create_dir_all(claude_dir.join("projects/p1")).unwrap();
+    // What npm leaves: the version without starting a program.
+    let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+    )
+    .unwrap();
     fs::create_dir_all(&legacy_dir).unwrap();
 
     fs::write(claude_dir.join("CLAUDE.md"), "# Paper desk rules\n").unwrap();

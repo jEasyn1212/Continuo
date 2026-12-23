@@ -204,7 +204,8 @@ pub(super) fn parse(mcp: &ResolvedMcp) -> Result<(String, Vec<Slot>)> {
             });
         }
     }
-    if slots.len() != mcp_codec::find_secret_handles(fields).len() {
+    // Every handle has to be in a place this function knows.
+    if slots.len() != mcp_codec::count_secret_handles(fields) {
         return Err(pending());
     }
     Ok((destination, slots))
@@ -397,13 +398,67 @@ mod tests {
             json!({"Host":"${secret:paper}"}),
             json!({"Authorization":"${secret:paper}","authorization":"${secret:another}"}),
             json!({"X-Token":"${secret:paper}\r\nInjected"}),
-            json!({"X-Token":"${secret:paper}","X-Key":"${secret:paper}"}),
             json!({"Authorization":"Bearer ${secret:recovery-key}"}),
         ] {
             rejected(
                 "http",
                 json!({"url":"https://site.invalid/","headers":headers}),
             );
+        }
+    }
+    /// The same secret in several places is one release that shows each of them, so each has to
+    /// be known.
+    #[test]
+    fn a_secret_in_several_places_is_taken_only_where_each_is_known() {
+        let places = |transport: &str, fields: Value| -> Vec<String> {
+            let mcp = ResolvedMcp {
+                id: "archive".into(),
+                layer: Layer::Common,
+                transport: transport.into(),
+                fields,
+                sha256: sha256_hex(b"sample"),
+            };
+            let (_, slots) = parse(&mcp).unwrap();
+            assert!(slots.iter().all(|s| s.id == "paper"));
+            slots.iter().map(Slot::words).collect()
+        };
+        let headers = json!({"X-Token":"${secret:paper}","X-Key":"Bearer ${secret:paper}"});
+        let mut http = json!({"url":"https://site.invalid/?key=${secret:paper}","headers":headers});
+        let known = ["地址里的参数 key", "请求头 X-Key", "请求头 X-Token"];
+        assert_eq!(places("http", http.clone()), known);
+        let mut stdio = json!({"command":"test","args":["one"],"env":{
+            "API_KEY":"${secret:paper}","TOKEN":"${secret:paper}"}});
+        assert_eq!(
+            places("stdio", stdio.clone()),
+            ["环境变量 API_KEY", "环境变量 TOKEN"]
+        );
+
+        // One more place somewhere else, and all of it is refused.
+        for (field, value) in [
+            ("url", json!("https://site.invalid/${secret:paper}")),
+            ("url", json!("https://site.invalid/?key=x${secret:paper}")),
+            ("x", json!({"note":"${secret:paper}"})),
+            ("x", json!({"note":["one",{"two":"${secret:paper}"}]})),
+        ] {
+            let was = std::mem::replace(&mut http[field], value);
+            rejected("http", http.clone());
+            http[field] = was;
+        }
+        for name in ["X-Sheet", "X-Key"] {
+            let mut http = http.clone();
+            http["headers"][name] = json!("${secret:paper} ${secret:paper}");
+            rejected("http", http);
+        }
+        for (field, value) in [
+            ("command", json!("test-${secret:paper}")),
+            ("args", json!(["one", "${secret:paper}"])),
+            ("args", json!(["--desk=${secret:paper}"])),
+            ("cwd", json!("/${secret:paper}")),
+            ("x", json!({"note":"${secret:paper}"})),
+        ] {
+            let was = std::mem::replace(&mut stdio[field], value);
+            rejected("stdio", stdio.clone());
+            stdio[field] = was;
         }
     }
     #[test]

@@ -151,6 +151,14 @@ impl Lab {
         let home = tmp.path().join("home");
         let claude = home.join(".claude");
         fs::create_dir_all(&claude).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(claude.join("CLAUDE.md"), instructions).unwrap();
         fs::set_permissions(claude.join("CLAUDE.md"), fs::Permissions::from_mode(0o644)).unwrap();
         let settings = format!("{{\"env\": {{\"GITHUB_TOKEN\": \"{}\"}}}}\n", fake_token());
@@ -327,6 +335,17 @@ impl Lab {
         self.home.join(".config/continuo")
     }
 
+    /// Nothing below `.config` but the count of system dialogs that did not pass.
+    fn only_counted(&self, any: bool) {
+        let config = self.home.join(".config");
+        let kept = match config.exists() {
+            true => tree(&config),
+            false => BTreeSet::new(),
+        };
+        let count = ["json", "lock"].map(|e| format!("continuo/state/owner-checks.{e}"));
+        assert_eq!(kept, count.into_iter().filter(|_| any).collect());
+    }
+
     fn staging_head(&self) -> String {
         git_ok(&self.config().join("staging"), &["rev-parse", "main"])
     }
@@ -405,7 +424,7 @@ fn batch_one_closed_loop_through_the_cli() {
     assert_eq!(declined["error"]["code"], "confirmation_declined");
     assert_eq!(declined["error"]["details"]["reason"], "cancelled");
     assert_ne!(code, 0);
-    assert!(!lab.home.join(".config").exists());
+    lab.only_counted(true);
     lab.owner.set("pass");
     let (code, created) = lab.run_tty(&init, "");
     assert_eq!(created["ok"], true, "{created}");
@@ -902,6 +921,30 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
     lab.assert_clean(&legacy);
 }
 
+/// Review B recheck M3 F7: every process counts together, whatever terminal it opened.
+#[test]
+fn a_new_process_does_not_bring_the_dialog_back() {
+    let lab = Lab::new(ORIGINAL);
+    let remote = lab.remote.to_str().unwrap();
+    let init = ["init", "--repo", "~/library", "--device", "paper-desk"];
+    let init = [&init[..], &["--remote", remote]].concat();
+    for owner in ["cancel", "fail", "cancel"] {
+        lab.owner.set(owner);
+        let (_, refused, _) = lab.on_tty(&init, "y\n", true);
+        assert_eq!(refused["error"]["code"], "confirmation_declined");
+    }
+    // Even an owner who would pass is not asked now, and neither is the terminal.
+    lab.owner.set("pass");
+    let (code, refused, terminal) = lab.on_tty(&init, "y\n", true);
+    assert_ne!(code, 0);
+    let error = &refused["error"];
+    assert_eq!(error["code"], "needs_local_confirmation", "{refused}");
+    assert_eq!(error["details"]["reason"], "owner_paused", "{refused}");
+    assert!(error["message"].as_str().unwrap().contains("再等"));
+    assert!(!terminal.contains("Touch ID"), "{terminal}");
+    assert!(!lab.library().exists());
+}
+
 /// Review B M3, the original counterexample: a script that opens its own pseudo-terminal, leads
 /// the session and makes it the controlling terminal (`pty.fork`; here `setsid` + `TIOCSCTTY`)
 /// passes every terminal check and can type `y`. That `y` still confirms plain text (restoring
@@ -943,7 +986,7 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
         assert_eq!(refused["error"]["details"]["reason"], reason);
         assert!(!terminal.contains("[y/N]"), "{terminal}");
         assert!(terminal.contains("Touch ID 或登录密码"), "{terminal}");
-        assert!(!lab.home.join(".config").exists());
+        lab.only_counted(!owner.is_empty());
         assert!(lab.remote_main().is_none());
     }
     lab.owner.set("");

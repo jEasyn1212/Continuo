@@ -6,6 +6,7 @@ import {
   visible,
   type ConfirmationRequest,
   type HeldEntry,
+  type Stopped,
   type SyncStatus,
 } from "../common";
 
@@ -80,6 +81,8 @@ export interface Conflict {
 }
 export interface HeldList {
   held: Held[];
+  /** Why the entries of a landing wait for its agent, as it is now. */
+  stopped?: (Stopped & { target: string })[];
   pins: Pin[];
   records: ApplyRecord[];
   conflicts?: Conflict[];
@@ -105,6 +108,8 @@ export interface RunReport {
   apply: {
     applied?: unknown[];
     held?: unknown[];
+    /** Agents that were not written although there is something new for them. */
+    stopped?: (Stopped & { target: string })[];
     /** Folders a landing left with something still in them. */
     left?: { target: string; home: string; removable: boolean }[];
     disclosure?: string[] | null;
@@ -149,9 +154,11 @@ export interface SecretList {
     id: string;
     target: string;
     entry?: string;
-    /** `unknown`: a change of this connection still waits for a decision. */
-    status: "granted" | "pending" | "unknown";
-    /** Other landings that read the very same place: releasing one releases all of them. */
+    /** `lapsed`: the release no longer holds, and the value still stands in the file.
+     * `unknown`: cannot be told now, a change waits; an earlier value may still stand there. */
+    status: "granted" | "pending" | "lapsed" | "unknown";
+    /** Other landings that read the same file, also those without this connection. The ones with
+     * it have their own row, and are released and taken back together with this one. */
     with?: string[];
   }[];
 }
@@ -230,6 +237,10 @@ const REASONS: Record<string, string> = {
   not_granted: "它要用的密钥还没有在这台电脑上放行。",
   no_answer:
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问。",
+  version_unknown:
+    "同步时认不出这个 agent 的版本，所以先不写它。认得出以后，再同步一次就会接着写。",
+  version_unsupported:
+    "Continuo 不支持这个 agent 同步时的版本，所以先不写它。版本对得上以后，再同步一次就会接着写。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
