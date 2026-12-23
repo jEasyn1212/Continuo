@@ -35,6 +35,7 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod unchanged;
 mod vars_ops;
 mod vendor_ops;
 
@@ -208,6 +209,7 @@ impl ServiceEnv {
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
         let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        state::sweep(&lock);
         super::secrets::grants::refresh();
         Ok(lock)
     }
@@ -325,9 +327,11 @@ impl Service {
         let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                handlers::with_grant_host(&env, method, || {
-                    Self::run(&env, caller, method, params, |m| handlers::handler(m))
-                })?
+                super::git::control::reading(|| {
+                    handlers::with_grant_host(&env, method, || {
+                        Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                    })?
+                })
             })
         })
     }

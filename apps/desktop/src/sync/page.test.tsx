@@ -265,6 +265,7 @@ test("A cancelled round says what it had merged before", async () => {
 test.each([
   ["git_failed", "remote_unreachable", "连不上 GitHub"],
   ["git_failed", "remote_unverified", "看不懂 GitHub 的回答"],
+  ["git_failed", "local_git", "保存的知识库历史读不出来"],
   ["blocked", "github_login", "gh auth login"],
   ["blocked", "github_cli_missing", "brew install gh"],
   ["blocked", "repository_not_visible", "账号看不到它"],
