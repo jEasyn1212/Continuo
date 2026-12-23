@@ -856,7 +856,20 @@ fn rollback_and_takeover_give_back_the_original_files() {
     let batch = json!({"batch":done["batch_id"]});
     let preview = a.ok("local.takeover_revert_preview", batch.clone());
     assert_eq!(preview["ready"], true, "{preview}");
+    shown();
     a.ok("local.takeover_revert", batch);
+    let asked = shown();
+    let line = asked.lines().find(|l| l.contains("接管前的明文"));
+    let line = line.unwrap_or_else(|| panic!("{asked}"));
+    for file in NATIVES {
+        let plain = format!("~/{file}（0644）");
+        assert!(line.contains(&plain), "{line}");
+    }
+    (0..3).for_each(original);
+    // They are the person's again: no round writes the encrypted text back.
+    a.timed();
+    a.edit(&[("notes/open.md", Some("Open paper rules.\n"))]);
+    a.timed();
     (0..3).for_each(original);
 }
 

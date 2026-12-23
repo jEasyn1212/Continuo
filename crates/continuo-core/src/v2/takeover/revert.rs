@@ -569,13 +569,23 @@ impl Takeover<'_> {
                 .collect(),
             reverts: None,
         };
+        let confidential = Confidential::load(self.staging);
         let mut effects = redact_effects(&graded(
             &native,
             &owned,
             Effects::none(),
             transforms::derive_effects(&plan.changes, &owned),
-            &Confidential::load(self.staging),
+            &confidential,
         )?);
+        // What was encrypted since the takeover was plain text before it.
+        let plain = native.changes.iter().filter_map(|c| {
+            let mode = c.after.as_ref().filter(|_| !c.is_noop())?.mode()?;
+            let mut sources = owned.get(&c.path)?.iter().flat_map(|f| &f.sources);
+            let sealed = sources.any(|s| confidential.holds(s.kind, &s.id));
+            let file = matches!(c.after, Some(NodeState::File { .. }));
+            (sealed && file).then(|| format!("{}（{mode:04o}）", c.path.display()))
+        });
+        let plain: Vec<String> = plain.collect();
         // Giving agents back is a takeover too (review B M3): macOS verifies the device owner.
         effects.push(
             EffectKind::Takeover,
@@ -591,6 +601,12 @@ impl Takeover<'_> {
             "退回到接管之前：恢复 {} 个文件；已经导入知识库的内容不撤回",
             preview.restore_paths.len()
         )];
+        if !plain.is_empty() {
+            preview.summary.push(format!(
+                "这些文件里有现在已经加密的条目，会恢复成接管前的明文和当时的权限：{}",
+                plain.join("、")
+            ));
+        }
         if !preview.gives_back.is_empty() {
             preview.summary.push(format!(
                 "退回以后，这些落点先不自动写，同步照常；要恢复，重新应用或者重新接管：{}",
