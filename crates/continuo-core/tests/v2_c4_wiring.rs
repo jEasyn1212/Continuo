@@ -795,19 +795,20 @@ fn takeover_is_previewed_on_one_page_and_only_confirmed_locally() {
 const CODEX_ORIGINAL: &str = "# Codex rules\n\nSmall diffs.\n";
 const SOUL_ORIGINAL: &str = "# Soul\n\nBe calm.\n";
 
-/// Three agents on one machine with fictional configurations: a private fake `codex` launcher
-/// that prints the one Codex version the manifest writes to, a Hermes install stamp, the
-/// three imports, and a reviewed layout that lands on all three.
+/// Three agents on one machine with fictional configurations: installed Codex metadata with the
+/// one version the manifest writes to, a Hermes install stamp, the three imports, and a
+/// reviewed layout that lands on all three.
 fn three_agents(lab: &Lab) {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = lab.home.join(".local/bin");
-    fs::create_dir_all(&bin).unwrap();
+    // Installed metadata, so that no version probe has to start a process while other tests run.
+    let codex = lab
+        .home
+        .join(".local/lib/node_modules/@openai/codex/package.json");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
     fs::write(
-        bin.join("codex"),
-        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+        codex,
+        "{\"name\":\"@openai/codex\",\"version\":\"0.177.4\"}",
     )
     .unwrap();
-    fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::create_dir_all(lab.home.join(".hermes/hermes-agent")).unwrap();
     fs::write(lab.home.join(".hermes/hermes-agent/VERSION"), b"0.22.5\n").unwrap();
     lab.imported();

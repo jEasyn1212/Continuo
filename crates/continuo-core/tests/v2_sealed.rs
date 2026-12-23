@@ -126,11 +126,12 @@ impl Device {
             svc: Service::new(env),
             s,
         };
-        // Versions come from a fixed local launcher and a VERSION file; no agent ever runs.
+        // Versions come from installed metadata: nothing runs, so a busy machine cannot make a
+        // probe time out in the middle of a test.
         d.write(
-            ".local/bin/codex",
-            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
-            0o700,
+            ".local/lib/node_modules/@openai/codex/package.json",
+            "{\"name\":\"@openai/codex\",\"version\":\"0.177.4\"}",
+            0o644,
         );
         d.write(".hermes/hermes-agent/VERSION", "0.22.5\n", 0o644);
         d.write(".claude/settings.json", "{}\n", 0o644);
@@ -1120,13 +1121,15 @@ fn a_linked_package_that_becomes_encrypted_turns_into_a_private_copy() {
         d.timed();
         still_linked(d);
         assert_eq!(d.held("claude-code"), [LINKED]);
-        d.ok("sync.decide", json!({"item":LINKED,"decision":"accept"}));
+        let done = d.ok("sync.decide", json!({"item":LINKED,"decision":"accept"}));
         copied(d);
         d.timed();
         copied(d);
+        if d.home == a.home {
+            d.ok("sync.undo_apply", json!({"record":done["record"]}));
+            still_linked(d);
+        }
     }
-    a.ok("local.rollback", json!({}));
-    still_linked(&a);
     a.ok("sync.unpin", json!({"item":LINKED}));
     a.timed();
     a.ok("sync.decide", json!({"item":LINKED,"decision":"accept"}));
