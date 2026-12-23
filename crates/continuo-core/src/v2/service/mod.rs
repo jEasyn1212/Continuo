@@ -163,6 +163,15 @@ pub struct Tx {
     /// Writer recovery run before the second `prepare` (`Recovery::None` when there was no
     /// writer state yet).
     pub writer: RecoveryReport,
+    /// What the person typed for this plan (`Handler::Typed`); never written down as it is.
+    pub typed: Option<Box<dyn Any>>,
+}
+
+/// The parts of a changing operation (`Handler::Mutate`, `Handler::Typed`).
+struct Change {
+    prepare: fn(&Ctx, &Value) -> Result<Prepared>,
+    ask: Option<fn(&Ctx, &Prepared) -> Result<Box<dyn Any>>>,
+    commit: fn(&Ctx, Tx, Prepared, Option<Confirmation>) -> Result<Value>,
 }
 
 pub struct Service {
@@ -188,7 +197,7 @@ impl Service {
     pub fn handler_kind(method: &str) -> Option<HandlerKind> {
         handlers::handler(method).map(|h| match h {
             Handler::Read(_) | Handler::LockedRead(_) => HandlerKind::Read,
-            Handler::Mutate { .. } | Handler::Join => HandlerKind::Mutate,
+            Handler::Mutate { .. } | Handler::Typed { .. } | Handler::Join => HandlerKind::Mutate,
         })
     }
 
@@ -296,71 +305,116 @@ impl Service {
                 sync_ops::join(&ctx, &params)
             }
             Handler::Join => Err(Code::Internal.err("wrong join operation")),
-            Handler::Mutate { prepare, commit } => {
-                // An interrupted transaction is finished (or reported) before anything is
-                // planned, so no plan is ever judged against half-written bytes. Nothing is
-                // created on a machine without local state.
-                let early =
-                    if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-                        let lock = env.lock()?;
-                        let report = recover(env, &lock)?;
-                        Some((lock, report))
-                    } else {
-                        None
-                    };
-                let prepared = prepare(
-                    &Ctx {
-                        lock: early.as_ref().map(|(lock, _)| lock),
-                        ..ctx
-                    },
-                    &params,
-                )?;
-                // Never held while a person reads and answers the confirmation.
-                let early = early.map(|(lock, report)| {
-                    drop(lock);
-                    report
-                });
-                let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
-                let confirmation: Option<Confirmation> = authorize_with(
-                    op.confirm,
-                    caller,
-                    &prepared.binding,
-                    &effects,
-                    &summary,
-                    &prepared.details,
-                )?;
-                caller.cancel().check()?;
-                let lock = env.lock()?;
-                let mut writer = recover(env, &lock)?;
-                if writer.action == Recovery::None {
-                    if let Some(early) = early.filter(|r| r.action != Recovery::None) {
-                        writer = early;
-                    }
-                }
-                let again = prepare(
-                    &Ctx {
-                        lock: Some(&lock),
-                        ..ctx
-                    },
-                    &params,
-                )?;
-                if again.binding != prepared.binding || again.effects != prepared.effects {
-                    return Err(if confirmation.is_some() {
-                        Code::ConfirmationStale
-                            .err("the plan changed after it was confirmed; preview again")
-                    } else {
-                        Code::PlanChanged.err("the plan changed while waiting; preview again")
-                    });
-                }
-                // Last point a cancellation is honoured. From here the transaction runs to its
-                // end (or to recovery), never cut in half.
-                caller.cancel().check()?;
-                super::contract::cancel::uncancellable(|| {
-                    commit(&ctx, Tx { lock, writer }, again, confirmation)
-                })
-            }
+            Handler::Mutate { prepare, commit } => change(
+                &ctx,
+                &params,
+                Change {
+                    prepare,
+                    ask: None,
+                    commit,
+                },
+            ),
+            Handler::Typed {
+                prepare,
+                ask,
+                commit,
+            } => change(
+                &ctx,
+                &params,
+                Change {
+                    prepare,
+                    ask: Some(ask),
+                    commit,
+                },
+            ),
         }
     }
+}
+
+/// Prepare, confirm, ask for what has to be typed, then prepare again under the lock and commit.
+fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
+    let Change {
+        prepare,
+        ask,
+        commit,
+    } = change;
+    let Ctx {
+        env, caller, op, ..
+    } = *ctx;
+    // An interrupted transaction is finished (or reported) before anything is
+    // planned, so no plan is ever judged against half-written bytes. Nothing is
+    // created on a machine without local state.
+    let early = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
+        let lock = env.lock()?;
+        let report = recover(env, &lock)?;
+        Some((lock, report))
+    } else {
+        None
+    };
+    let prepared = prepare(
+        &Ctx {
+            lock: early.as_ref().map(|(lock, _)| lock),
+            ..*ctx
+        },
+        params,
+    )?;
+    // Never held while a person reads and answers the confirmation.
+    let early = early.map(|(lock, report)| {
+        drop(lock);
+        report
+    });
+    let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
+    let confirmation: Option<Confirmation> = authorize_with(
+        op.confirm,
+        caller,
+        &prepared.binding,
+        &effects,
+        &summary,
+        &prepared.details,
+    )?;
+    caller.cancel().check()?;
+    // Typed after the confirmation and, like it, without the lock: nothing else on this machine
+    // waits for a person. Checked again below like the confirmation itself.
+    let typed = ask.map(|ask| ask(ctx, &prepared)).transpose()?;
+    caller.cancel().check()?;
+    let lock = env.lock()?;
+    let mut writer = recover(env, &lock)?;
+    if writer.action == Recovery::None {
+        if let Some(early) = early.filter(|r| r.action != Recovery::None) {
+            writer = early;
+        }
+    }
+    let again = prepare(
+        &Ctx {
+            lock: Some(&lock),
+            ..*ctx
+        },
+        params,
+    )?;
+    if again.binding != prepared.binding || again.effects != prepared.effects {
+        return Err(if typed.is_some() {
+            Code::PlanChanged
+                .err(
+                    "the plan changed while something was being typed; what was typed is discarded",
+                )
+                .details(json!({"typed": "discarded"}))
+        } else if confirmation.is_some() {
+            Code::ConfirmationStale.err("the plan changed after it was confirmed; preview again")
+        } else {
+            Code::PlanChanged.err("the plan changed while waiting; preview again")
+        });
+    }
+    // Last point a cancellation is honoured. From here the transaction runs to its
+    // end (or to recovery), never cut in half.
+    caller.cancel().check()?;
+    super::contract::cancel::uncancellable(|| {
+        let tx = Tx {
+            lock,
+            writer,
+            typed,
+        };
+        commit(ctx, tx, again, confirmation)
+    })
 }
 
 /// Effects and summary as a person reads them: paths under the home directory start with `~`.

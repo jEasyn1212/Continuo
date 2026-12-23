@@ -321,7 +321,7 @@ sequenceDiagram
 3. 输入不超过 1 MiB（`input_too_large`）；任何层级的参数名含 `confirm` 或 `approv` 一律 `invalid_params`（辅助防线，不回显参数名）；按目录里的封闭 schema 校验（字符串非空、`format: id / sha256`、枚举、整数范围、字符串数组去重，禁止多余字段）。错误消息固定，只带 schema 里已有的字段名；
 4. `Confirm::Always` 的操作，调用方不能确认 → `needs_local_confirmation`（只带 `method`）；
 5. 注册表里没有处理函数 → `not_implemented`（`details.owner` 写明哪个包）；
-6. 读操作直接执行，要锁的（`LockedRead`）先拿 `TxLock`；修改操作：`prepare`（无副作用，算出真实计划、`ConfirmationBinding`、补算后的效果和摘要）→ `authorize` → 拿 `TxLock` → 恢复（写入器、Git）→ 再 `prepare` → 两次的 `binding` 与 `effects` 必须相同 → `commit(ctx, Tx, 第二次的结果, confirmation)`。
+6. 读操作直接执行，要锁的（`LockedRead`）先拿 `TxLock`；修改操作：`prepare`（无副作用，算出真实计划、`ConfirmationBinding`、补算后的效果和摘要）→ `authorize` →（`Handler::Typed` 在这里不持锁地请人输入，§12.19）→ 拿 `TxLock` → 恢复（写入器、Git）→ 再 `prepare` → 两次的 `binding` 与 `effects` 必须相同 → `commit(ctx, Tx, 第二次的结果, confirmation)`。
 
 **拒绝参数自批的依据**是封闭 schema 加上入口自己构造的 `Caller`：请求里没有任何字段能变成确认，参数名过滤只是辅助。
 
@@ -987,7 +987,7 @@ macOS 上 `/dev/tty` 报的是它自己的设备号，不能靠比较 `st_rdev` 
 
 - 渲染现在会拒绝任何未跟踪的库文件（B1 `Reviewed` 的清单必须一致）。`.DS_Store` 由 `format_v1` 的树遍历直接跳过，不算库内容，也不会提交。
 - `local.toml` 里引用了布局中不存在的落点（`disabled`、`set_override`、`skills.per_target`）时，按 B2 记为过期提示，不再报 `invalid_format_v1`。`set_override` 指向不存在的人格集时，B2 报 `invalid_format_v1`。
-- App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。确认界面已由 D2a 落实（§12.13），安全输入对话框仍是待办。
+- App 还没有安全输入对话框：`Present` 和 `ApprovedBinding` 都不提供 `LocalInput`，`secret.set` 等在 App 中会要求改用交互终端。确认界面已由 D2a 落实（§12.13），安全输入见 §12.19。
 - 当时未接的 C1 加入/续做/修复/换远端、B7 批量导入、C4 生效清单和 C3 的 `secret.grant` 都已在本分支接上（§12.2、§12.7）。C5 的三个接管操作也已接上（§12.8）。`library.*` 读写和 `adapter.list` 后来也接上了（§12.16）。仍返回 `not_implemented` 的是 M2/M3 的 `adapter.install`、`adapter.trust`、`merge_driver.register`、`layout.save_from_local`、`vendor.update`。它们都不会被静默降级。
 
 ### 12.7 C4 接线（生效清单进服务）
@@ -1173,7 +1173,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 
 ### 12.13 D2a：三页外壳和公共层（D2b–D2e 只看这一节就能开工）
 
-0.7 的旧视图已全部删除（§6 审查 B L9）。`docs/interface-design.md` 讲的还是旧界面，和本节冲突时以本节为准。§12.6 说的「确认界面归 D2」已在这里落实；App 的安全输入框仍没有，见「还没有的」。
+0.7 的旧视图已全部删除（§6 审查 B L9）。`docs/interface-design.md` 讲的还是旧界面，和本节冲突时以本节为准。§12.6 说的「确认界面归 D2」已在这里落实；App 的安全输入框见 §12.19。
 
 **目录归属**（都在 `apps/desktop/src/`）
 
@@ -1257,7 +1257,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 **还没有的**
 
-- App 的安全输入框（`LocalInput`）仍是待办。`secret.set`、`recovery.create` 等要输入密钥或口令的操作，在 App 里会得到 `elsewhere`，引导到终端。
+- `secret.set`、`recovery.create` 在 App 里可以直接做：`run` 照常返回结果，输入框是 App 的原生窗口（§12.19）。网页版仍得到 `elsewhere`，引导到 App 或终端。
 - `library.*` 读写和 `adapter.list` 已经接上，用法见 §12.14。公共层 `useAgents()` 还是把 ID 拼成名字（`claude-code` → Claude Code），没有改用 `adapter.list` 的名字。
 - 确认摘要、效果说明是核心给的中文原文，界面照原样显示，不改写，免得和原生对话框里的不一致。
 - `repo.join` 第二道确认现在和第一道一样带 `code` 和 `assurance`（§12.14）。界面直接用 `code`，不再自己算。
@@ -1625,3 +1625,33 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **权限放宽**（审查 N2）：放宽之后其他人（others）能读或能写，也报 `secret_destination`，要机主验证；只放宽给组、而且原来就不是只有属主能读的，仍是 `visibility_expansion`。
 
 写新操作时：`Prepared` 有 `summary` 和 `details` 两个字段，人要看懂的放 `summary`，只为核对的放 `details`；计划里影响结果的内容照旧要进绑定，不要只写在文字里。
+
+### 12.19 在 App 里输入密钥和恢复口令，等人输入时不占锁
+
+**谁会用到**：`secret.set`（密钥的值）、`recovery.create`（第一台电脑上重输一遍新口令；新电脑加入时输入原来的口令）。参数和返回都没有变，值仍然不是参数：`secret.set {id}`、`recovery.create {}`。
+
+**顺序**
+
+1. 预览、本机确认、macOS 验证，和以前一样；绑定和档位不变，输入的内容不进确认。
+2. **输入阶段**（新增，`Handler::Typed` 的 `ask`）：先短暂拿一次锁，核对计划还成立；`recovery.create` 这时会取回一次远端，确认能推送才往下走，免得让人抄下一个用不上的口令。然后放开锁，再请人输入。这期间页面的读操作、同步都不受影响。
+3. 拿锁，重新核对计划，再提交。计划变了返回 `plan_changed`，`details.typed = "discarded"`：输入的内容立即清掉，什么都不写。
+
+新口令在输入一致时就用来包好恢复私钥，已有的口令当场用来解开恢复私钥，所以口令本身不会带进提交阶段。
+
+**App 的输入窗口**（`apps/desktop/src-tauri/src/dialog.rs`）：Rust 在主线程弹原生窗口，用 macOS 的安全输入框（显示圆点）。新口令只在这个窗口里显示一次，可以选中复制到密码管理器；两次不一致、没有输入、中间有换行时说明原因再问一次。值直接从原生控件交给核心，不经过 webview，不出现在命令的参数、返回、错误和日志里。
+
+**页面怎么做**：照常 `run("secret.set", { id })`、`run("recovery.create")`，不要自己放输入框。公共的确认弹窗已经写明「确认之后会再弹出一个小窗口」。
+
+| 结果 | 意思 |
+|---|---|
+| `done` | 已保存，返回和以前一样 |
+| `cancelled` | 关掉了确认、系统验证或输入窗口，什么都没有改。关掉输入窗口时错误是 `confirmation_declined`，`details.reason = "input_cancelled"` |
+| `stale` | 输入时内容变了，已经提示「刚才输入的没有保存」 |
+| `failed`，`blocked` | 恢复口令不对、设备还没被批准等，什么都没有改 |
+| `failed`，`push_rejected` | `recovery.create` 时私有仓上有新内容，先同步。建库后还没同步过也是这个 |
+
+- 浏览器、MCP、后台、批处理照旧只得到 `needs_local_confirmation`，没有输入通道。
+- 终端照旧关掉回显输入，提示改成中文。
+- 限制：系统控件和粘贴板里留下的副本不归 Continuo 管；Continuo 自己的内存副本用完清零。
+
+**用例**：`v2_c2::typing_holds_no_lock_and_is_discarded_when_the_plan_changed`（输入时锁是空的，期间别的写入照常完成，计划变了就丢弃；取消和宿主错误分开，宿主的错误文字不外传）、`v2_c2` 原有的并发推送和中断用例、Tauri `what_is_typed_in_the_app_reaches_neither_the_webview_nor_a_file`、`confirm.test.tsx`。

@@ -299,20 +299,20 @@ impl LocalInput for Input {
                 .lock()
                 .map_err(|_| Error::new("io_error", "terminal unavailable"))?;
             let shown = format!(
-                "Recovery passphrase (shown once; write it down and keep it offline):\n  {}\n",
+                "恢复口令（只显示这一次，请抄下来或存进密码管理器，和这台电脑分开保管）：\n  {}\n",
                 displayed_once.expose_secret()
             );
             tty.write_all(shown.as_bytes())?;
         }
-        Self::secret_string(self.ask("Type the passphrase again: ", false)?)
+        Self::secret_string(self.ask("再输入一遍（不显示）：", false)?)
     }
 
     fn passphrase(&self) -> Result<SecretString> {
-        Self::secret_string(self.ask("Passphrase: ", false)?)
+        Self::secret_string(self.ask("恢复口令（不显示）：", false)?)
     }
 
     fn value(&self, id: &str) -> Result<Secret> {
-        self.ask(&format!("Value of secret {id} (not shown): "), false)
+        self.ask(&format!("密钥「{id}」的值（不显示）："), false)
     }
 }
 

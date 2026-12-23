@@ -1,5 +1,5 @@
 use super::*;
-use service::Plan;
+use service::{Plan, Typed};
 use sha2::{Digest, Sha256};
 
 /// A crash before the commit ID is known is also recoverable. Verify the
@@ -63,7 +63,12 @@ impl Vault<'_> {
         Ok(())
     }
 
-    pub(super) fn publish(&mut self, lock: &TxLock, p: &Plan) -> Result<Value> {
+    pub(super) fn publish(
+        &mut self,
+        lock: &TxLock,
+        p: &Plan,
+        typed: Option<Typed>,
+    ) -> Result<Value> {
         let head = &p.target;
         let joining = matches!(p.method, "device.request" | "recovery.create")
             && self.state.approved.is_none();
@@ -110,23 +115,21 @@ impl Vault<'_> {
             let mut recovery = None;
             match p.method {
                 "recovery.create" => {
-                    let input = service::input()?;
-                    if joining && old.is_some() {
-                        let recovered = envelope::recover(
-                            input.as_ref(),
-                            &self.bytes(head, WRAP)?,
-                            &list.recovery,
-                        )?;
-                        list.add(&self.repo.device, public, "recovery")?;
-                        recovery = Some(recovered);
-                    } else {
-                        let (recipient, wrapped) = envelope::create(input.as_ref())?;
-                        list.recovery = recipient;
-                        edits.insert(WRAP.into(), Some(wrapped));
-                        if old.is_none() {
-                            list.generation = 1;
-                            list.add(&self.repo.device, public, "init")?;
+                    // `ask` decided by the same state which of the two the person typed.
+                    match typed {
+                        Some(Typed::Recovered(recovered)) if joining && old.is_some() => {
+                            list.add(&self.repo.device, public, "recovery")?;
+                            recovery = Some(recovered);
                         }
+                        Some(Typed::Created(recipient, wrapped)) if !joining || old.is_none() => {
+                            list.recovery = recipient;
+                            edits.insert(WRAP.into(), Some(wrapped));
+                            if old.is_none() {
+                                list.generation = 1;
+                                list.add(&self.repo.device, public, "init")?;
+                            }
+                        }
+                        _ => return Err(invalid()),
                     }
                 }
                 "device.approve" => {

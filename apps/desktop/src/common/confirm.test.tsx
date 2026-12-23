@@ -14,6 +14,7 @@ import {
   useLocalAction,
   type LocalOutcome,
 } from "./confirm";
+import type { Method } from "../operations";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -41,14 +42,11 @@ const needs = (more: object = {}) =>
   });
 
 let outcome: Promise<LocalOutcome<unknown>>;
+let method: Method;
 let params: Record<string, unknown>;
 function Page() {
   const run = useLocalAction();
-  return (
-    <button onClick={() => (outcome = run("layout.select", params))}>
-      切换
-    </button>
-  );
+  return <button onClick={() => (outcome = run(method, params))}>切换</button>;
 }
 const click = (name: string) =>
   act(async () => fireEvent.click(screen.getByRole("button", { name })));
@@ -56,6 +54,7 @@ const commands = () => invoke.mock.calls.map(([command]) => command);
 
 beforeEach(() => {
   invoke.mockReset();
+  method = "layout.select";
   params = { layout: "travel", plan: "c0" };
   render(
     <LocalConfirmation>
@@ -137,6 +136,28 @@ test("A long request starts with core's overview and keeps every line in the det
   await click("取消");
 });
 
+test("What has to be typed is typed in the App's own window, and the page says so", async () => {
+  let answer!: (value: unknown) => void;
+  method = "secret.set";
+  invoke
+    .mockResolvedValueOnce(needs())
+    .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  await click("切换");
+  const review = screen.getByRole("dialog");
+  expect(review.textContent).toContain("在那里输入密钥的值");
+  expect(review.querySelector("input, textarea")).toBeNull();
+  await click("去确认");
+  const waiting = screen.getByRole("dialog");
+  expect(waiting.textContent).toContain("小窗口里输入密钥的值");
+  // The plan changed meanwhile: what was typed is gone, and that is said.
+  await act(async () => answer(no("plan_changed", { typed: "discarded" })));
+  expect(screen.getByRole("alertdialog").textContent).toContain(
+    "刚才输入的没有保存",
+  );
+  await click("关闭");
+  expect(await outcome).toEqual({ status: "stale" });
+});
+
 test("Closing the review confirms nothing", async () => {
   invoke.mockResolvedValueOnce(needs());
   await click("切换");
@@ -150,6 +171,7 @@ test.each([
   [{ assurance: "owner", reason: "failed" }, "macOS 没有验证通过"],
   [{ assurance: "owner", reason: "cancelled" }, "macOS 验证被取消或超时"],
   [{ assurance: "owner", reason: "unavailable" }, "现在不能做系统验证"],
+  [{ reason: "input_cancelled" }, "没有输入完"],
 ])(
   "A refusal %j is told apart and leaves things alone",
   async (details, text) => {

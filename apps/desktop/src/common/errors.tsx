@@ -137,6 +137,16 @@ export function describeError(error: unknown): ErrorText {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  if (code === "confirmation_declined" && details.reason === "input_cancelled")
+    return {
+      title: "没有输入完，没有做任何改动",
+      next: "准备好密钥或口令后，再来一次。",
+    };
+  if (code === "plan_changed" && details.typed === "discarded")
+    return {
+      title: "输入的时候内容变了，没有做任何改动",
+      next: "刚才输入的没有保存；如果那时显示过新的恢复口令，它也作废了。请重新来一次。",
+    };
   const [title, next] = ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {

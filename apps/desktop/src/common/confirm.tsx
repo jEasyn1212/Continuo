@@ -63,6 +63,15 @@ const EFFECTS: Record<string, string> = {
  */
 const SEEN = ["plan", "preview", "version", "expected"];
 
+/**
+ * Operations core asks a value for after the confirmation, in the App's own native window: a
+ * secret or a passphrase never goes through this page.
+ */
+const TYPED: Partial<Record<Method, string>> = {
+  "secret.set": "密钥的值",
+  "recovery.create": "恢复口令",
+};
+
 type View = { step: number } & (
   | { kind: "review"; request: ConfirmationRequest }
   | { kind: "waiting"; request: ConfirmationRequest }
@@ -204,6 +213,7 @@ function ConfirmDialog({
   }
   const { request } = view;
   const name = OPERATIONS[request.method];
+  const typed = TYPED[request.method];
   if (view.kind === "waiting")
     return (
       <Modal
@@ -217,6 +227,7 @@ function ConfirmDialog({
           ，一致再点「确认」。
           {request.assurance === "owner" &&
             "随后 macOS 会要求 Touch ID 或登录密码，那里也应显示同一个确认码。"}
+          {typed && `最后在 Continuo 弹出的小窗口里输入${typed}。`}
         </p>
       </Modal>
     );
@@ -236,7 +247,7 @@ function ConfirmDialog({
         <p>
           <strong>还没有做任何改动。</strong>
           {desktopAvailable
-            ? "这一步要输入口令或密钥，App 里的安全输入框尚未提供。请把下面这行粘贴到终端运行。"
+            ? "这一步现在只能在终端里做。请把下面这行粘贴到终端运行。"
             : command
               ? "请打开 Continuo App 做同样的操作，或者把下面这行粘贴到终端运行，在那里核对确认。"
               : "请打开 Continuo App 做同样的操作。"}
@@ -267,6 +278,8 @@ function ConfirmDialog({
         点「去确认」后会弹出系统对话框，在那里点「确认」才会执行。
         {request.assurance === "owner" &&
           "这次改动风险较高，还需要 Touch ID 或这台 Mac 的登录密码。"}
+        {typed &&
+          `确认之后会再弹出一个小窗口，在那里输入${typed}。输入的内容不经过这个页面，也不显示出来。`}
       </p>
     </Modal>
   );

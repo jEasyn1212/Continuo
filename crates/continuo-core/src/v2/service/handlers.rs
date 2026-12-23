@@ -24,7 +24,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{any::Any, collections::BTreeMap, rc::Rc};
 
 pub enum Handler {
     /// Isolated fetch, local remote approval, then a separate checked-out tree approval.
@@ -40,6 +40,15 @@ pub enum Handler {
     /// receives the second result and the held lock, and must not take the lock again.
     Mutate {
         prepare: fn(&Ctx, &Value) -> Result<Prepared>,
+        commit: fn(&Ctx, Tx, Prepared, Option<Confirmation>) -> Result<Value>,
+    },
+    /// A `Mutate` whose plan also needs something typed on this machine (a secret value, a
+    /// recovery passphrase). `ask` runs after the confirmation, without the lock, because a
+    /// person may take minutes; what it returns reaches `commit` as `Tx::typed`, in memory only,
+    /// and is dropped (zeroed) when anything changed meanwhile.
+    Typed {
+        prepare: fn(&Ctx, &Value) -> Result<Prepared>,
+        ask: fn(&Ctx, &Prepared) -> Result<Box<dyn Any>>,
         commit: fn(&Ctx, Tx, Prepared, Option<Confirmation>) -> Result<Value>,
     },
 }

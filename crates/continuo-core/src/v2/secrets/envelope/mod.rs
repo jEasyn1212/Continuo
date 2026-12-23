@@ -1,8 +1,8 @@
 //! Business files use X25519 only. The single scrypt envelope contains only
 //! the independent recovery identity. No error from a crypto parser crosses
 //! this boundary.
-use super::{blocked, invalid, MAX};
-use crate::Result;
+use super::{blocked, invalid, refused, MAX};
+use crate::{v2::contract::Code, Result};
 use age::{
     armor::ArmoredReader,
     secrecy::{ExposeSecret, SecretString},
@@ -90,9 +90,9 @@ fn phrase() -> SecretString {
 }
 pub(super) fn create(input: &dyn LocalInput) -> Result<(String, Vec<u8>)> {
     let password = phrase();
-    let again = input.retype(&password).map_err(|_| blocked())?;
+    let again = input.retype(&password).map_err(refused)?;
     if again.expose_secret() != password.expose_secret() {
-        return Err(blocked());
+        return Err(Code::Blocked.err("两次的口令不一样，没有创建恢复口令"));
     }
     let key = Identity::generate();
     let wrapped = seal(
@@ -102,12 +102,10 @@ pub(super) fn create(input: &dyn LocalInput) -> Result<(String, Vec<u8>)> {
     Ok((key.to_public().to_string(), wrapped))
 }
 pub(super) fn recover(input: &dyn LocalInput, data: &[u8], expected: &str) -> Result<Identity> {
-    let scrypt = age::scrypt::Identity::new(input.passphrase().map_err(|_| blocked())?);
-    check_wrapped(data)
-        .map_err(|_| crate::v2::contract::Code::Blocked.err("恢复私钥包装格式损坏"))?;
+    let scrypt = age::scrypt::Identity::new(input.passphrase().map_err(refused)?);
+    check_wrapped(data).map_err(|_| Code::Blocked.err("恢复私钥包装格式损坏"))?;
     let key = identity(
-        &open(data, &scrypt, true)
-            .map_err(|_| crate::v2::contract::Code::Blocked.err("恢复口令或私钥包装验证失败"))?,
+        &open(data, &scrypt, true).map_err(|_| Code::Blocked.err("恢复口令或私钥包装验证失败"))?,
     )?;
     if key.to_public().to_string() != expected {
         return Err(blocked());

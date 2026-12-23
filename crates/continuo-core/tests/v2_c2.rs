@@ -28,13 +28,14 @@ use continuo_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fs,
     io::Read,
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     rc::Rc,
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -52,9 +53,25 @@ struct Input {
     phrase: RefCell<Option<SecretString>>,
     wrong: bool,
     at_create: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// Run while the person is asked, whatever for.
+    at_ask: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// Refuse with this code.
+    fails: Cell<Option<&'static str>>,
+}
+impl Input {
+    fn asked(&self) -> Result<()> {
+        if let Some(hook) = self.at_ask.take() {
+            hook();
+        }
+        match self.fails.get() {
+            Some(code) => Err(continuo_core::Error::new(code, "host words")),
+            None => Ok(()),
+        }
+    }
 }
 impl LocalInput for Input {
     fn retype(&self, shown: &SecretString) -> Result<SecretString> {
+        self.asked()?;
         assert_eq!(shown.expose_secret().split('-').count(), 6);
         if let Some(hook) = self.at_create.take() {
             hook();
@@ -66,9 +83,11 @@ impl LocalInput for Input {
         Ok(shown.clone())
     }
     fn passphrase(&self) -> Result<SecretString> {
+        self.asked()?;
         Ok(self.phrase.borrow().clone().unwrap())
     }
     fn value(&self, _: &str) -> Result<Secret> {
+        self.asked()?;
         Ok(Secret::new(VALUE.as_bytes().to_vec()))
     }
 }
@@ -457,10 +476,95 @@ fn interactive_secret_input_and_passphrase_reentry_precede_all_writes_to_git() {
     );
     assert_eq!(a.head(), before);
     assert!(!a.s.files(&before).unwrap().contains_key(WRAP));
-    assert_eq!(fs::metadata(a.key()).unwrap().mode() & 0o777, 0o600);
+    assert!(
+        !a.key().exists(),
+        "nothing is made before the passphrase is typed"
+    );
     a.input = Rc::new(Input::default());
     a.create();
     assert_ne!(a.head(), before);
+    assert_eq!(fs::metadata(a.key()).unwrap().mode() & 0o777, 0o600);
+}
+/// A person typing holds up nothing else on this machine, and what they typed is only used for
+/// the plan they confirmed.
+#[test]
+fn typing_holds_no_lock_and_is_discarded_when_the_plan_changed() {
+    let a = Device::source();
+    let now = a.env().clone().with_lock_wait(Duration::ZERO);
+    let free = Rc::new(Cell::new(0));
+    let during = |act: Box<dyn FnOnce()>| {
+        let (now, free) = (now.clone(), free.clone());
+        a.input.at_ask.replace(Some(Box::new(move || {
+            drop(now.lock().expect("the lock is free while a person types"));
+            free.set(free.get() + 1);
+            act();
+        })));
+    };
+    during(Box::new(|| ()));
+    a.create();
+    during(Box::new(|| ()));
+    a.run("secret.set", json!({"id":"paper"})).unwrap();
+    assert_eq!(free.get(), 2);
+
+    // Another value is saved meanwhile: this one belongs to a plan that is gone.
+    let env = a.env().clone();
+    let kept = |a: &Device| a.run("secret.list", json!({})).unwrap()["drafts"].clone();
+    during(Box::new(move || {
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+        with_local_input(Rc::new(Input::default()), || {
+            Service::new(env).call_with(
+                &caller,
+                "secret.set",
+                json!({"id":"other"}),
+                handler("secret.set").unwrap(),
+            )
+        })
+        .unwrap();
+    }));
+    let state = a.env().paths().state();
+    let e = a.run("secret.set", json!({"id":"third"})).unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), &e.details.unwrap()["typed"]),
+        ("plan_changed", &json!("discarded"))
+    );
+    assert_eq!(kept(&a), json!(["other", "paper"]));
+    nowhere(&state, VALUE.as_bytes());
+
+    // Closing the input changes nothing, and is told apart from a failure. What the host said
+    // stays with the host.
+    for (code, answer) in [
+        ("confirmation_declined", "confirmation_declined"),
+        ("io_error", "blocked"),
+    ] {
+        a.input.fails.replace(Some(code));
+        for (method, params) in [
+            ("secret.set", json!({"id":"third"})),
+            ("recovery.create", json!({})),
+        ] {
+            let e = a.run(method, params).unwrap_err();
+            assert_eq!(e.code, answer, "{method}");
+            assert_eq!(
+                e.details
+                    .as_ref()
+                    .is_some_and(|d| d["reason"] == "input_cancelled"),
+                answer != "blocked"
+            );
+            assert!(!format!("{e:?}").contains("host words"));
+        }
+    }
+    a.input.fails.replace(None);
+    assert_eq!(kept(&a), json!(["other", "paper"]));
+}
+/// No file below `dir` has `bytes` in it.
+fn nowhere(dir: &Path, bytes: &[u8]) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            nowhere(&path, bytes);
+        } else if let Ok(all) = fs::read(&path) {
+            assert!(!all.windows(bytes.len()).any(|w| w == bytes), "{path:?}");
+        }
+    }
 }
 #[test]
 fn refuses_hand_edits_and_skill_symlinks_without_writing() {
@@ -798,12 +902,17 @@ fn encrypted_package() -> Device {
 fn interrupted_publication_preserves_the_original_and_blocks_install_until_reconciled() {
     let a = encrypted_package();
     let before = a.head();
-    let remote = a.remote.clone();
-    let offline = remote.with_extension("away");
-    let other = offline.clone();
-    a.input
-        .at_create
-        .replace(Some(Box::new(move || fs::rename(remote, other).unwrap())));
+    // The connection is lost while the commit is on its way: nobody can say whether it arrived.
+    let offline = a.remote.with_extension("away");
+    let hook = a.remote.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let lose = format!(
+        "#!/bin/sh\nmv '{}' '{}'\nexit 1\n",
+        a.remote.display(),
+        offline.display()
+    );
+    fs::write(&hook, lose).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(a.run("recovery.create", json!({})).is_err());
     assert_ne!(a.head(), before);
     let destination = a.env().home().join("interrupted");
@@ -819,6 +928,7 @@ fn interrupted_publication_preserves_the_original_and_blocks_install_until_recon
         SKILL
     );
     fs::rename(offline, &a.remote).unwrap();
+    fs::remove_file(hook).unwrap();
     a.vault().reconcile(&a.lock()).unwrap();
     assert_eq!(a.head(), before);
     assert_eq!(git(&a.remote, &["rev-parse", "main"]), before);

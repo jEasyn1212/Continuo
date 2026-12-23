@@ -1,11 +1,11 @@
 use super::*;
-use std::{cell::RefCell, rc::Rc};
+use std::{any::Any, cell::RefCell, rc::Rc};
 
 thread_local! {
     static INPUT:RefCell<Option<Rc<dyn LocalInput>>>=RefCell::new(None);
 }
-/// Synchronous, host-only bridge until LocalConfirmer has secure input.
-/// A caller still needs a matching interactive Service confirmation.
+/// The confirming host's secure input, for one call on this thread. A caller still needs a
+/// matching interactive Service confirmation. Only `ask` uses it.
 pub fn with_local_input<T>(input: Rc<dyn LocalInput>, call: impl FnOnce() -> T) -> T {
     struct Reset(Option<Rc<dyn LocalInput>>);
     impl Drop for Reset {
@@ -16,7 +16,7 @@ pub fn with_local_input<T>(input: Rc<dyn LocalInput>, call: impl FnOnce() -> T) 
     let _reset = Reset(INPUT.replace(Some(input)));
     call()
 }
-pub(super) fn input() -> Result<Rc<dyn LocalInput>> {
+fn input() -> Result<Rc<dyn LocalInput>> {
     INPUT
         .with(|i| i.borrow().clone())
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("secure local input required"))
@@ -29,9 +29,12 @@ pub fn handler(method: &str) -> Option<Handler> {
             prepare: setup_prepare,
             commit: setup_commit,
         },
+        "recovery.create" | "secret.set" => Handler::Typed {
+            prepare,
+            ask,
+            commit,
+        },
         "library.encrypt"
-        | "recovery.create"
-        | "secret.set"
         | "secret.publish"
         | "secret.forget"
         | "device.request"
@@ -438,40 +441,103 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     })
 }
 
-fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
+/// What the person typed, ready for the transaction. A passphrase itself never gets this far:
+/// it only wraps a new recovery key, or opens the existing one.
+pub(super) enum Typed {
+    Value(Secret),
+    /// A new recovery key: its public part, and the private part wrapped by the passphrase.
+    Created(String, Vec<u8>),
+    Recovered(Identity),
+}
+
+/// Ask for the value or passphrase the confirmed plan needs. The lock is held only to check
+/// first, before anybody types, that the plan still stands (for a recovery passphrase with a
+/// fetch, so that nobody writes down one that cannot be used), never while the person types.
+/// Nothing is written. `commit` checks everything again.
+fn ask(ctx: &Ctx, prepared: &Prepared) -> Result<Box<dyn Any>> {
+    let plan: &Plan = prepared.state.downcast_ref().ok_or_else(invalid)?;
+    let input = input()?;
+    let list = {
+        let lock = ctx.env.lock()?;
+        let v = Vault::open(ctx.env)?;
+        if !v.unchanged(plan, &prepared.binding)? {
+            return Err(
+                Code::PlanChanged.err("the plan changed after it was confirmed; preview again")
+            );
+        }
+        if plan.method == "secret.set" {
+            v.drafting(&lock)?;
+            None
+        } else {
+            let joining = v.state.approved.is_none();
+            v.fresh(&lock, &plan.head, joining.then_some(plan.target.as_str()))?;
+            v.list(&plan.target)?.filter(|_| joining)
+        }
+    };
+    Ok(Box::new(if plan.method == "secret.set" {
+        let value = input.value(&plan.id).map_err(refused)?;
+        if value.is_empty() {
+            return Err(Code::InvalidParams.err("密钥的值是空的，没有保存"));
+        }
+        Typed::Value(value)
+    } else if let Some(list) = list {
+        let wrapped = Vault::open(ctx.env)?.bytes(&plan.target, WRAP)?;
+        Typed::Recovered(envelope::recover(input.as_ref(), &wrapped, &list.recovery)?)
+    } else {
+        let (public, wrapped) = envelope::create(input.as_ref())?;
+        Typed::Created(public, wrapped)
+    }))
+}
+
+impl Vault<'_> {
+    /// Whether everything `plan` was made from is still as it was.
+    fn unchanged(&self, plan: &Plan, binding: &ConfirmationBinding) -> Result<bool> {
+        let remote = match plan.method {
+            "secret.set" => None,
+            _ => Some(self.remote()?),
+        };
+        let now = digest_json(&(
+            &plan.head,
+            &self.repo.repo,
+            &self.original,
+            &self.config,
+            &remote,
+        ))?;
+        Ok(self.head()? == plan.head && self.state.pending.is_none() && binding.before == now)
+    }
+
+    /// This device's key, when it may keep drafts: approved, with no recipient list to review.
+    fn drafting(&self, lock: &TxLock) -> Result<Identity> {
+        let key = self.key(lock, false)?;
+        let public = key.to_public().to_string();
+        let approved = self.state.approved.as_ref();
+        if self.state.hold.is_some() || approved.is_none_or(|a| a.public != public) {
+            return Err(blocked());
+        }
+        Ok(key)
+    }
+}
+
+fn commit(ctx: &Ctx, mut tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
     if proof.as_ref().map(Confirmation::binding) != Some(prepared.binding.digest()?.as_str()) {
         return Err(Code::ConfirmationStale.err("confirm the current plan locally"));
     }
     let plan = prepared.state.downcast::<Plan>().map_err(|_| invalid())?;
+    let typed = match tx.typed.take() {
+        Some(typed) => Some(*typed.downcast::<Typed>().map_err(|_| invalid())?),
+        None => None,
+    };
     let mut v = Vault::open(ctx.env)?;
     let lock = &tx.lock;
-    let remote = if plan.method == "secret.set" {
-        None
-    } else {
-        Some(v.remote()?)
-    };
-    if v.head()? != plan.head
-        || v.state.pending.is_some()
-        || prepared.binding.before
-            != digest_json(&(&plan.head, &v.repo.repo, &v.original, &v.config, &remote))?
-    {
+    if !v.unchanged(&plan, &prepared.binding)? {
         return Err(blocked());
     }
     match plan.method {
         "secret.set" => {
-            let key = v.key(lock, false)?;
-            if v.state.hold.is_some()
-                || v.state
-                    .approved
-                    .as_ref()
-                    .is_none_or(|a| a.public != key.to_public().to_string())
-            {
-                return Err(blocked());
-            }
-            let value = input()?.value(&plan.id).map_err(|_| blocked())?;
-            if value.is_empty() {
+            let key = v.drafting(lock)?;
+            let Some(Typed::Value(value)) = typed else {
                 return Err(invalid());
-            }
+            };
             let cipher = envelope::encrypt(&value, &[key.to_public()])?;
             let path = format!("secrets/{}.age", plan.id);
             let base = v.s.show(&plan.head, &path)?.map(|b| sha256_hex(&b));
@@ -498,7 +564,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
                     Code::PermissionDenied.err("publication requires network and device access")
                 );
             }
-            v.publish(lock, &plan)
+            v.publish(lock, &plan, typed)
         }
     }
 }
