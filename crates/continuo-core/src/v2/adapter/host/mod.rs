@@ -277,6 +277,10 @@ impl AdapterHost {
             }
         }
 
+        for item in &mut import_set.items {
+            crate::v2::secrets::sealed::unquoted(&mut item.effects);
+        }
+
         // Defense-in-depth: guarantee no captured secret value leaked into the ImportSet.
         let encoded = serde_json::to_vec(&import_set)
             .map_err(|_| Code::Internal.err("failed to serialize import result for screening"))?;

@@ -26,7 +26,7 @@ pub(crate) use connection::digest as connection_digest;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -148,6 +148,39 @@ struct Prepared {
     preview: Preview,
     native: Changeset,
     source: Option<RepoChangeset>,
+}
+
+/// Of everything a landing renders, what writing `op` does: the effects of its entries, at its
+/// place. A directory is made without what it holds.
+fn effects_at(rendered: Effects, op: &PlanOp) -> Effects {
+    let at = op.op.path();
+    let alone = matches!(op.op, FileOp::Dir { .. });
+    Effects(
+        rendered
+            .0
+            .into_iter()
+            .filter(|e| {
+                let here = e.path.as_deref().is_none_or(|p| {
+                    let p = Path::new(p);
+                    at.starts_with(p) || !alone && p.starts_with(at)
+                });
+                let its = match &e.entry {
+                    Some(id) => op.sources.iter().any(|s| &s.id == id),
+                    None => e.path.is_some() || e.kind == EffectKind::Unknown,
+                };
+                here && its
+            })
+            .collect(),
+    )
+}
+
+/// Of everything a landing renders, what the entry `id` does. An effect nobody can judge stays.
+fn effects_of(rendered: Effects, id: &str) -> Effects {
+    let its = |e: &Effect| match &e.entry {
+        Some(entry) => entry == id,
+        None => e.kind == EffectKind::Unknown,
+    };
+    Effects(rendered.0.into_iter().filter(its).collect())
 }
 
 fn stale() -> crate::Error {
@@ -437,7 +470,8 @@ impl Drift<'_> {
         }
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
-        snapshot.effects = plan.effects;
+        snapshot.effects = effects_at(plan.effects, &op);
+        snapshot.effects.extend(skills::written(&plan.ops, &op)?);
         Ok(())
     }
 
@@ -617,10 +651,13 @@ impl Drift<'_> {
             reverts: None,
         };
         // A restored file is written like any other apply: private when it holds encrypted text.
-        let tightened =
-            Confidential::load(self.staging).tighten(&mut native, &owned, Reach::Written);
+        let confidential = Confidential::load(self.staging);
+        let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
         effects.extend(transforms::derive_effects(&native, &owned));
         effects.extend(transforms::fragment_effects(&native, &owned));
+        // The preview, the confirmation and the check before the write all take them from here.
+        let mut effects = effects.dedup();
+        confidential.screen(&mut effects);
         let mut scope = review.other_targets.clone();
         scope.push(region.target.clone());
         scope.push(region.path.display().to_string());
@@ -682,7 +719,7 @@ impl Drift<'_> {
         review: &Review,
         action: Action,
         confirmation: &Confirmation,
-        live: Option<&std::path::Path>,
+        live: Option<&Path>,
     ) -> Result<Resolution> {
         let prepared = self.build(review, action)?;
         if prepared.preview.effects.tier() == Tier::Pause
