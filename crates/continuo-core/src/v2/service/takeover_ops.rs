@@ -48,14 +48,18 @@ struct ServiceHooks<'a> {
 }
 
 impl ServiceHooks<'_> {
-    /// Whether the configuration of `agent` is on this machine, at its usual place or at one of
-    /// `roots`. What cannot be looked at counts as there.
-    fn configured(&self, agent: &str, roots: Vec<PathBuf>) -> bool {
-        let found = |roots| match import_ops::detected_by(self.env, agent, roots) {
-            Ok(instances) => !instances.is_empty(),
-            Err(_) => true,
+    /// Whether `agent`, which has these landings, is on this machine: its program or its own
+    /// configuration. What nobody can look at, and a root nobody can work out yet, may have it.
+    fn installed<'l>(
+        &self,
+        agent: &str,
+        landings: impl Iterator<Item = Option<&'l PathBuf>>,
+    ) -> bool {
+        let Some(roots) = landings.map(Option::<&PathBuf>::cloned).collect() else {
+            return true;
         };
-        found(Vec::new()) || (!roots.is_empty() && found(roots))
+        !self.env.adapters().not_here(agent)
+            || import_ops::configured(self.env, agent, roots).unwrap_or(true)
     }
 }
 
@@ -86,7 +90,7 @@ fn stopped(landing: &targets::Failed, name: &str) -> String {
     }
     if Code::NotFound.is(&landing.error) {
         return format!(
-            "这台电脑上有 {name}，但落点 `{id}` 的目录里还没有它的配置。先运行一次 {name}，再重新预览"
+            "这台电脑上有 {name}，但落点 `{id}` 的目录里没有它的配置。先运行一次 {name}，再重新预览；配置在别处的，到知识库改布局里的目录"
         );
     }
     let reason = match details.and_then(|d| d["status"]["reason"].as_str()) {
@@ -127,18 +131,33 @@ impl takeover::Hooks for ServiceHooks<'_> {
                 reason: u.error.message,
             },
         }));
-        self.failed.replace(landed.failed);
+        // A folder alone is not an agent: its landing is not one to take over.
+        let mut failed = landed.failed;
+        for agent in self.required_agents() {
+            let own = |l: &&TakeoverLanding| l.instance.agent == agent;
+            let homes = out.iter().filter(own).map(|l| Some(&l.instance.home));
+            let others = failed.iter().filter(|f| f.agent == agent);
+            if self.installed(&agent, homes.chain(others.map(|f| f.home.as_ref()))) {
+                continue;
+            }
+            for l in out.extract_if(.., |l| l.instance.agent == agent) {
+                failed.push(targets::Failed {
+                    id: l.target.id,
+                    agent: l.instance.agent,
+                    home: Some(l.instance.home),
+                    disabled: false,
+                    error: Code::NotFound.err("this agent is not installed"),
+                });
+            }
+        }
+        self.failed.replace(failed);
         Ok(out)
     }
 
     fn without(&self, agent: &str) -> Result<Without> {
         let failed = self.failed.borrow();
         let own: Vec<_> = failed.iter().filter(|f| f.agent == agent).collect();
-        let roots = own.iter().filter_map(|f| f.home.clone()).collect();
-        // A root nobody can work out yet may have it.
-        let known = own.iter().all(|f| f.home.is_some());
-        let host = self.env.adapters();
-        if known && host.no_program(agent) && !self.configured(agent, roots) {
+        if !self.installed(agent, own.iter().map(|f| f.home.as_ref())) {
             return Ok(Without::NotInstalled {
                 targets: own.iter().map(|f| f.id.clone()).collect(),
             });

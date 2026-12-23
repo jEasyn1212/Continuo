@@ -130,6 +130,14 @@ impl ServiceEnv {
         self
     }
 
+    /// Test seam: look for the agents' programs in `shared` instead of the directories every
+    /// account of this machine shares. No environment variable, setting or parameter does this.
+    #[doc(hidden)]
+    pub fn with_programs_in(mut self, shared: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.probes = self.probes.looking_in(shared);
+        self
+    }
+
     fn upstream_url<'a>(&'a self, repo: &'a str) -> &'a str {
         self.mirrors.get(repo).map_or(repo, String::as_str)
     }
@@ -160,7 +168,7 @@ impl ServiceEnv {
     fn for_operation(&self, method: &str) -> Self {
         let writes = Service::handler_kind(method) == Some(HandlerKind::Mutate);
         Self {
-            probes: Probes::for_operation(writes),
+            probes: self.probes.next_operation(writes),
             ..self.clone()
         }
     }

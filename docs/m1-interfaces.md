@@ -594,7 +594,7 @@ sequenceDiagram
 | C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 已落实：`Writer::rollback_plan_except` 和 `grants::rollback_plan_except` 跳过清单节点。原生回滚一律不动 `out/held/` 下的副本：副本按内容寻址，可能被后来的落点共用，删掉文件还会留下空目录，下次核验会当成被改动（回收由上面 `out/held/` 那一行负责：只要落点不再引用，副本就按回执核验后清掉）。`local.rollback` 从下一张写清单的回执的备份里取出这次 apply 写下的清单，核对摘要，把它改过的落点退回 apply 之前的样子，套到当前清单上；冻结项、钉住项、记录和 `applied` 属于后来的轮次，原样保留，之后仍先问本机。原生文件照旧按回执逐字节核对，被轮次改过就返回 `external_change`。清单没被改写时走原来的完整逆操作。用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round` |
 | C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 已落实：`ServiceEnv::new` 和 `with_paths` 先把 HOME 规范成物理路径（`contract::paths::physical_path`：最深的已存在前缀做规范化，不存在的尾部原样保留），写入器、规划器、C4、C5 用同一种写法记录和比对；旧目录防护另加上物理写法（`LegacyDirs::with_physical`）。服务报出的路径因此都是物理路径。`v2_c4_wiring` 改回经符号链接的临时 HOME；`v2_smoke`、`v2_service`、`v2_contract` 按物理路径比对，冒烟用例检查同步库里两种写法都不出现 |
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
-| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。启动检查与 Hermes 共用：属主是本人、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
+| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。（2026-12-23 起在三处找程序，链接看最终文件，见 §12.30。）启动检查与 Hermes 共用：属主是本人或 root、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
 | 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
 | 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.18）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
@@ -2302,17 +2302,24 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 以前三家里缺任何一家的落点，接管就停在 `missing_required_resource`，只有 Claude Code 和 Codex 的电脑永远接管不了。现在「一起接」指这台电脑上有的一起接（core-model 8.2）。
 
-**什么算没装**　三条都满足才算：
+**什么算没装**　三条都满足才算，差一条都不算：
 
-- 程序不在：下面几处一个都没有（`AdapterHost::no_program`）。有东西就算在，断掉的链接、不能运行的文件也算。
-- 配置不在：默认目录和布局里它的落点目录都认不出它的配置。看不了的目录当作在。
+- 程序不在：下面「在哪里找程序」的三处都没有这个名字，主目录里也没有它的安装目录（Claude Code、Codex 是 `~/.local/lib`、`~/.npm-global/lib` 下 `node_modules` 里的包，Hermes 是 `~/.hermes/hermes-agent`）。有东西就算在，断掉的链接、不能运行的文件也算（`AdapterHost::not_here`）。
+- 配置不在：默认目录和布局里它的落点目录，或者不存在，或者里面没有它自己的配置文件（说明文件、MCP 配置、人格文件，Claude Code 还有 `~/.claude.json`）。只有技能目录不算，别的工具也会往里放；这时布局里的落点也一起跳过。看不了的目录当作在。
 - 布局里它的每个落点，目录都算得出来。用到的变量还没填，就不知道那里有没有。
 
-| agent | 找程序的地方（都在主目录下） |
-|---|---|
-| Claude Code | `.local/bin/claude`，`.local/lib` 和 `.npm-global/lib` 下的 `node_modules/@anthropic-ai/claude-code` |
-| Codex | `.local/bin/codex`，同两处的 `@openai/codex` |
-| Hermes | `.local/bin/hermes`，`.hermes/hermes-agent` |
+探测答的 `Unknown` 不当成没装。
+
+**在哪里找程序**（`adapter::host::Programs`，公用）　要按名字运行的程序都从这里找，不查 PATH：
+
+```rust
+Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { path }
+```
+
+- 依次看 `~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`。第一处有这个名字的说了算，不能运行也不往后找，因为在终端里先起来的也是它。
+- 能不能运行，看链接最后指到的文件：属主是本人或 root，组和其他人不可写，有执行权限。一路上每个链接和文件所在的文件夹，别人也不能改；Homebrew 的目录默认允许管理员组写，管理员本来就能变成 root，所以放行。`why` 是给人看的中文原因。
+- 运行时环境清空，`PATH` 用 `Programs::path()`：`/usr/bin`、`/bin`，加上上面两个系统目录（别人能写的不加）。npm 装的 Codex 要靠它找到旁边的 `node`。
+- 两个系统目录只在 HOME 就是这个账户的主目录时才看（`contract::paths::login_home`，和登录钥匙串同一个判断）。临时 HOME、演练、测试都碰不到真实的程序。用例用 `ServiceEnv::with_programs_in` 换成自己的目录。
 
 **`local.takeover_preview` 多一项 `skipped`**
 
@@ -2332,15 +2339,18 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 | 装着，落点目录里还没有配置 | `missing_required_resource` | 先运行一次 |
 | 另一个文件顶替了说明文件；变量没填；本机停用；其他原因 | `missing_required_resource` | 文件名、变量名，或原因 |
 | 版本没问到 | `agent_silent` | 稍后重新预览 |
-| 有配置，认不出版本 | `adapter_read_only` | 在哪几处问版本、程序要满足什么；已经卸载的把配置目录移走 |
+| 有配置，找不到程序 | `adapter_read_only` | 找了哪三处；装在别处的放一个链接；已经卸载的把配置移走 |
+| 程序不能运行 | `adapter_read_only` | 哪一个、为什么：断掉的链接、别人能改、没有执行权限等 |
+| 答的不是版本号 | `adapter_read_only` | 哪一个；更新或重装 |
 | 版本不受支持 | `adapter_read_only` | 这台的版本和支持的范围 |
 
 **后来装上了**　走「再接管一次」。布局里已有落点的直接接管；没有的先再导入。
 
 **限制**
 
-- 只看主目录下的固定位置，不查 PATH，也不看 `/opt/homebrew`、`/usr/local`。装在那里又从没运行过的 agent 会按没装跳过；它没有任何配置，跳过不会漏掉内容，运行过以后就会照上表停下。
-- 卸载后留下配置目录的，不算没装，要人移走。
+- 装在三处以外、又从没运行过的 agent 会按没装跳过。它没有任何配置，跳过不会漏掉内容；运行过以后就会照上表停下。
+- 卸载后留下配置文件的，不算没装，要人移走。
+- Claude Code 的版本还没有探测，它的程序不能运行或版本不对时不会停下。
 - 同一家有几个落点、只有一部分能用时，照旧只接能用的那些，没列出其余的。
 
-**用例**：`v2_import_layout` 的 `not_installed`（没装时接管两家、装上再接一次；布局里有落点但没装，看过预览又装上；上表每一种），`version_probe` 的单测。
+**用例**：`v2_import_layout` 的 `not_installed`（没装时接管两家、装上再接一次；布局里有落点但没装，看过预览又装上；上表每一种，含 Homebrew 式的链接），`adapter::host` 的 `programs`、`version_probe` 单测。

@@ -16,7 +16,7 @@ use crate::{
     format_v1,
     v2::{
         adapter::{
-            host::{AdapterStatus, HostView},
+            host::{AdapterStatus, HostView, Program},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
             transforms::{self, marked},
         },
@@ -1980,11 +1980,27 @@ impl Takeover<'_> {
                     "这台电脑上的 {name} 是 {version}，Continuo 支持的是 {supported}，整批停在预览。把 {name} 或 Continuo 更新到对得上的版本，再重新预览"
                 )
             }
-            None => format!(
-                "认不出 {name} 的版本，整批停在预览。Continuo 只在这几处问它：{}。那里的程序要是你自己的普通文件（不是软链，别人不能改），`--version` 要能答出版本。已经卸载的话，把 {} 移走，就会按没装跳过",
-                self.host.program_places(&instance.agent),
-                instance.home.display()
-            ),
+            None => {
+                let agent = &instance.agent;
+                let why = match self.host.program(agent) {
+                    Some(Program::Refused { path, why }) => format!(
+                        "{} 不能运行：{why}。改好以后再重新预览",
+                        path.display()
+                    ),
+                    Some(Program::Found { path }) => format!(
+                        "{} 答的不是版本号。更新或重装 {name}，再重新预览",
+                        path.display()
+                    ),
+                    _ if self.host.packaged(agent) => {
+                        format!("主目录里装的那一份读不出版本。更新或重装 {name}，再重新预览")
+                    }
+                    _ => format!(
+                        "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；已经卸载的，把 {} 移走，就会按没装跳过",
+                        instance.home.display()
+                    ),
+                };
+                format!("认不出 {name} 的版本，整批停在预览。{why}")
+            }
         }
     }
 

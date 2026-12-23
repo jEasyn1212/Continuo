@@ -65,7 +65,9 @@ impl House {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap().join("home");
         fs::create_dir(&home).unwrap();
-        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None))
+            .unwrap()
+            .with_programs_in([home.join("brew/bin")]);
         let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         let house = Self {
             _tmp: tmp,

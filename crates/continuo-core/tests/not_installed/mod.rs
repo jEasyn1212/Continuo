@@ -38,14 +38,15 @@ impl House {
         (only.clone(), detail)
     }
 
-    /// `~/.local/bin/<name>`, answering `script`.
-    fn launcher(&self, name: &str, script: &str) {
-        let path = format!(".local/bin/{name}");
-        self.put(&path, &format!("#!/bin/sh\n{script}\n"));
-        for dir in [".local", ".local/bin", &path] {
-            let mode = fs::Permissions::from_mode(0o700);
-            fs::set_permissions(self.home.join(dir), mode).unwrap();
-        }
+    /// A program at `path`, doing `script`.
+    fn program(&self, path: &str, script: &str) {
+        self.put(path, &format!("#!/bin/sh\n{script}\n"));
+        self.mode(path, 0o755);
+    }
+
+    fn mode(&self, path: &str, mode: u32) {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(self.home.join(path), mode).unwrap();
     }
 }
 
@@ -167,17 +168,40 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
     assert_eq!(house.blocked().0["target"], "codex");
     fs::remove_file(house.home.join(".local/bin/codex")).unwrap();
 
+    // Folders without a file of Codex itself are not Codex: other tools make them.
+    fs::create_dir_all(house.home.join("paper/cx")).unwrap();
+    house.put(".codex/skills/fold/SKILL.md", "Fold.\n");
+    let plan = house.preview();
+    assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+    assert_eq!(plan["skipped"][0]["targets"], json!(["codex"]));
+    assert_eq!(targets(&plan), ["claude-code", "hermes"]);
+
     // No program, but a configuration: at its usual place, or where the layout has it.
     house.put(".codex/config.toml", "model = \"paper-1\"\n");
-    assert_eq!(house.blocked().0["target"], "codex");
+    let unknown = |why: &str| {
+        let (blocker, detail) = house.blocked();
+        assert_eq!(blocker["kind"], "adapter_read_only");
+        let says = detail.contains("认不出 Codex 的版本") && detail.contains(why);
+        assert!(says, "{why}: {detail}");
+    };
+    unknown("找不到它的程序");
     house.uninstall("codex");
+    assert_eq!(house.preview()["skipped"][0]["agent"], "codex");
     house.put("paper/cx/AGENTS.md", "Codex rules.\n");
-    let (blocker, detail) = house.blocked();
-    assert_eq!(blocker["kind"], "adapter_read_only");
-    assert!(
-        detail.contains("认不出 Codex 的版本") && detail.contains("~/.local/bin/codex"),
-        "{detail}"
-    );
+    unknown("找不到它的程序");
+
+    // Where Homebrew puts it, asked and trusted the same way.
+    let keg = "brew/Cellar/codex/bin/codex";
+    house.program(keg, "echo 'codex-cli 0.177.4'");
+    fs::create_dir_all(house.home.join("brew/bin")).unwrap();
+    let link = house.home.join("brew/bin/codex");
+    symlink("../Cellar/codex/bin/codex", &link).unwrap();
+    assert_eq!(house.preview()["ready"], true);
+    house.mode(keg, 0o777);
+    unknown("别人也能改它");
+    house.program(keg, "echo 'one day'");
+    unknown("答的不是版本号");
+    fs::remove_file(&link).unwrap();
 
     // A version Continuo does not write for.
     installed("9.9.9");
@@ -190,7 +214,7 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
 
     // Asked, and it did not answer.
     fs::remove_file(house.home.join(package)).unwrap();
-    house.launcher("codex", "exit 3");
+    house.program(".local/bin/codex", "exit 3");
     let (blocker, _) = house.blocked();
     assert_eq!(blocker["kind"], "agent_silent");
     let e = house

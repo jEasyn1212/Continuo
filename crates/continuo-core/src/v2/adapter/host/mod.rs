@@ -6,12 +6,14 @@ pub mod filter_view;
 mod json_splice;
 mod materialize;
 pub mod probes;
+pub mod programs;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
+pub use programs::{Program, Programs};
 pub use version_probe::Answer;
 
 use crate::{
@@ -92,23 +94,29 @@ impl AdapterHost {
         instance.version.is_none() && self.probes.silent(&instance.agent)
     }
 
-    /// Whether none of the places where the program of `agent` may be has anything in it. For an
-    /// agent nobody knows a place of, that is not known. A program that is there and does not
-    /// answer, or whose answer is no version, is still a program.
-    pub fn no_program(&self, agent: &str) -> bool {
-        let places = version_probe::places(agent);
-        let nothing = |place: &&str| match self.user_home.join(place).symlink_metadata() {
-            Ok(_) => false,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
-        !places.is_empty() && places.iter().all(nothing)
+    /// Whether nothing of `agent` itself is on this machine: no program where Continuo looks for
+    /// programs, and no package of an installation below HOME. Not known for an agent nobody
+    /// knows the program of. Something that is there but may not be run, does not answer or
+    /// says no version is still there.
+    pub fn not_here(&self, agent: &str) -> bool {
+        version_probe::installs(agent)
+            .is_some_and(|_| self.program(agent) == Some(Program::Missing) && !self.packaged(agent))
     }
 
-    /// The places [`Self::no_program`] looks at, as a person reads them.
-    pub fn program_places(&self, agent: &str) -> String {
-        let shown = version_probe::places(agent).iter();
-        let shown: Vec<String> = shown.map(|place| format!("~/{place}")).collect();
-        shown.join("、")
+    /// The program of `agent`; `None` when nobody knows what it is called.
+    pub fn program(&self, agent: &str) -> Option<Program> {
+        let (name, _) = version_probe::installs(agent)?;
+        Some(self.probes.programs(&self.user_home).find(name))
+    }
+
+    /// Whether an installation below HOME keeps the package of `agent`.
+    pub fn packaged(&self, agent: &str) -> bool {
+        let packages = version_probe::installs(agent).map_or(&[][..], |(_, packages)| packages);
+        let none = |package: &&str| match self.user_home.join(package).symlink_metadata() {
+            Ok(_) => false,
+            Err(e) => programs::absent(&e),
+        };
+        !packages.iter().all(none)
     }
 
     pub fn user_home(&self) -> &PathBuf {
