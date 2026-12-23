@@ -750,7 +750,6 @@ test("Rolling back is previewed and bound to that preview", async () => {
       effects: [],
       files: [file("a.md", "@@ -1 +1 @@\n-new\n+old")],
       kept: [{ path: "~/shared.md", targets: ["codex"] }],
-      notes: ["退回以后，这些连接还是运行知识库里现在的代码"],
       manual_steps: ["对落点 codex 的连接「press」重新放行一次"],
     });
   answers["local.rollback"] = ({ plan }) =>
@@ -773,7 +772,6 @@ test("Rolling back is previewed and bound to that preview", async () => {
   expect(shown).toContain("+old");
   expect(shown).toMatch(/shared\.md 留着不动，codex 还在用。/);
   expect(shown).toContain("对落点 codex 的连接「press」重新放行一次");
-  expect(shown).toContain("退回以后，这些连接还是运行知识库里现在的代码");
   expect(calls("local.rollback")).toHaveLength(0);
 
   binding = "b2";

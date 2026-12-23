@@ -54,8 +54,6 @@ export interface RollbackPreview {
   kept?: { path: string; targets: string[] }[];
   /** What going back does not bring back, such as a released secret. */
   manual_steps?: string[];
-  /** What else to know before going back. */
-  notes?: string[];
 }
 export interface RolledBack {
   receipt: string;

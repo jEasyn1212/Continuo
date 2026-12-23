@@ -9,7 +9,6 @@ import {
   Panel,
   PathText,
   patient,
-  Said,
   useConnection,
   useLoad,
   useTitle,
@@ -166,15 +165,6 @@ function Rollback({
             </p>
           ))}
           <Effects effects={data.effects} />
-          {!!data.notes?.length && (
-            <div className="notice">
-              {data.notes.map((note) => (
-                <p key={note}>
-                  <Said text={note} />
-                </p>
-              ))}
-            </div>
-          )}
           <Listed
             title="退回以后还要你自己做"
             items={data.manual_steps ?? []}
