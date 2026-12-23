@@ -76,6 +76,7 @@ export function MachinePage() {
         status.loading ? READING : UNREAD,
         sync?.held,
         waits.data?.held,
+        sync?.declined,
       ),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);

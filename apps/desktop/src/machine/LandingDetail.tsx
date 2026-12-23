@@ -20,6 +20,7 @@ import {
   patient,
   Said,
   ServiceError,
+  StillOld,
   ToDecide,
   useConnection,
   useItemName,
@@ -37,6 +38,7 @@ import {
   stoppedOf,
   givenBack,
   decidable,
+  declinedAt,
   heldOf,
   notStarted,
   regionsOf,
@@ -126,6 +128,7 @@ export function LandingDetail({
         {asked.length > 0 && !writable && !stopped && (
           <Waits items={asked} data={waits} />
         )}
+        <StillOld changes={declinedAt(sync?.declined, id)} />
         <KeptPackages items={kept} />
         <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (

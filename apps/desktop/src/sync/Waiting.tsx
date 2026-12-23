@@ -9,6 +9,8 @@ import {
   decisions,
   ServiceError,
   type CodeChange,
+  declinedText,
+  type Declined,
   type LocalOutcome,
   Panel,
   PathText,
@@ -38,7 +40,7 @@ import {
   type Status,
 } from "./model";
 import { Changes } from "./Changes";
-import { CodeChangeCard, LandingName, useOpenedFor } from "./CodeChange";
+import { About, CodeChangeCard, LandingName, useOpenedFor } from "./CodeChange";
 import { compare } from "./compare";
 import { runText } from "./runText";
 
@@ -71,9 +73,92 @@ export function Waiting({
           <p>有改动需要确认，或者两台电脑改到同一处时，会出现在这里。</p>
         </Empty>
       )}
+      {!error && <TurnedDown changes={held?.declined ?? []} reread={reread} />}
     </>
   );
 }
+
+/** Not among what waits: it was answered, and can be asked again. */
+function TurnedDown({
+  changes,
+  reread,
+}: {
+  changes: Declined[];
+  reread: () => void;
+}) {
+  const change = useChange(reread);
+  if (!changes.length) return <Outcome of={change} />;
+  return (
+    <Panel title="还在用旧代码">
+      <Can method="sync.unpin" />
+      <Outcome of={change} />
+      {changes.map((declined) => (
+        <TurnedDownCard
+          key={declined.items[0].item}
+          change={declined}
+          busy={change.busy}
+          ask={() =>
+            void change.change(
+              async () =>
+                moved(
+                  await change.run<{ code_changes?: unknown } | null>(
+                    "sync.unpin",
+                    { items: declined.items },
+                  ),
+                ),
+              (data) =>
+                data?.code_changes
+                  ? "回到「等你确认」里了，看过再决定。在那之前还是用旧代码。"
+                  : "记下了，还在用旧代码。到「概览」点「立即同步」，它才会回到「等你确认」里。",
+            )
+          }
+        />
+      ))}
+    </Panel>
+  );
+}
+function TurnedDownCard({
+  change,
+  busy,
+  ask,
+}: {
+  change: Declined;
+  busy: boolean;
+  ask: () => void;
+}) {
+  const card = useOpenedFor(change.items.map((i) => i.item));
+  return (
+    <article
+      ref={card}
+      tabIndex={-1}
+      className="sync-card"
+      aria-label="还在用旧代码的一处"
+    >
+      <header>
+        <strong>{declinedText(change)}</strong>
+        <span className="muted">{time(change.at)}</span>
+      </header>
+      <About change={change} />
+      <Can method="sync.unpin" quiet>
+        <div className="actions">
+          <button type="button" disabled={busy} onClick={ask}>
+            重新决定
+          </button>
+        </div>
+      </Can>
+    </article>
+  );
+}
+
+/** One of them got another change, or was decided elsewhere, while this was read. */
+const moved = <T,>(outcome: LocalOutcome<T>): LocalOutcome<T> =>
+  outcome.status === "failed" &&
+  outcome.error instanceof ServiceError &&
+  [outcome.error.details.items, outcome.error.details.missing].some(
+    Array.isArray,
+  )
+    ? { status: "stale" }
+    : outcome;
 
 /** `target:slot:id` on screen: what it is, and which agent it goes to. */
 export function ItemLabel({ item }: { item: string }) {
@@ -528,26 +613,23 @@ function HeldPanel({
     decision: Decision,
   ) =>
     change.change(
-      async (): Promise<LocalOutcome<unknown>> => {
-        const outcome = await change.run("sync.decide", { items, decision });
-        // One of them got another change, or was decided elsewhere, while this was read.
-        return outcome.status === "failed" &&
-          outcome.error instanceof ServiceError &&
-          Array.isArray(outcome.error.details.items)
-          ? { status: "stale" }
-          : outcome;
-      },
+      async () =>
+        moved(
+          await change.run<unknown>("sync.decide", {
+            items: items.map(({ item, version }) => ({ item, version })),
+            decision,
+          }),
+        ),
       (data) => {
         const done = data as { with?: string[] } | null;
         const left =
           group.items.length - items.length - (done?.with?.length ?? 0);
-        const rest = `其余 ${left} 项还在用旧代码，等它们也都有了决定，新代码才会在连接里生效。`;
+        const rest =
+          left > 0 ? `其余 ${left} 项继续用旧代码，还在等你决定。` : "";
         if (decision === "defer") return DECIDED.defer;
         if (decision === "revoke")
-          return `${DECIDED.revoke}${left > 0 ? `其余 ${left} 项还在等你决定。` : ""}`;
-        return left > 0
-          ? `接受了 ${group.items.length - left} 项。${rest}`
-          : "都接受了，已经换成新代码。agent 里要开新会话才会用上。";
+          return `没有换，继续用旧代码。想反悔，在下面的「还在用旧代码」里点「重新决定」。${rest}`;
+        return `${rest ? `接受了 ${group.items.length - left} 项` : "都接受了"}，已经换成新代码。agent 里要开新会话才会用上。${rest}`;
       },
     );
 

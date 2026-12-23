@@ -1,3 +1,4 @@
+import type { DeclinedHere } from "./held";
 import type { Stopped } from "./stopped";
 
 /** `sync.status`. Times are seconds since 1970. */
@@ -12,6 +13,8 @@ export interface SyncStatus {
   external_changes: number;
   held: string[];
   pins: string[];
+  /** Changes of code this machine goes without; nobody is asked about them. */
+  declined?: DeclinedHere[];
   conflicts: string[];
   notices: { record: string; at: number; entries: string[] }[];
   summary: { offline: number; entries: string[]; at: number } | null;

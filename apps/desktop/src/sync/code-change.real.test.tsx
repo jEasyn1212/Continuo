@@ -1,6 +1,12 @@
 // One script changes in a library with three connections and seven landings, in the App against
 // the real service: what stops is one question, answered with one confirmation.
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import { act } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -96,19 +102,55 @@ test.runIf(ownerDouble())(
 );
 
 test.runIf(ownerDouble())(
-  "A connection accepted alone leaves the rest waiting, as the page says",
+  "The connections that run the same copy move as one, and the skill waits by itself",
   async () => {
     await house();
     await waiting();
     await click("分开处理…");
-    fireEvent.click(await screen.findByRole("checkbox", { name: /crane/ }));
-    await says(/其余的还在用旧代码/);
-    await click("接受选中的 7 项");
+    await says("它们用的是同一份代码，只能一起决定。");
+    fireEvent.click(
+      await screen.findByRole("checkbox", { name: "MCP crane、kite、press" }),
+    );
+    await click("接受选中的 21 项");
     await answer("去确认");
-    await says("要决定 1 次，共 21 项");
+    await says(/其余 7 项继续用旧代码，还在等你决定/);
+    expect(decided()).toHaveLength(1);
+    // The library folder is what the connections run; the agents have copies of the skill.
+    expect(lab.read(`library/${RUN}`)).toContain("echo two");
     expect(copies()).toEqual(Array(5).fill("one"));
-    const { code_changes } = await ask("sync.held");
-    expect(code_changes[0].items).toHaveLength(21);
-    expect(code_changes[0].connections).toEqual(["kite", "press"]);
+    const { held } = await ask("sync.held");
+    expect(held).toHaveLength(7);
+  },
+);
+
+test.runIf(ownerDouble())(
+  "What was turned down is said on both pages until it is asked again",
+  async () => {
+    await house();
+    await waiting();
+    await click("都不要");
+    await answer("去确认");
+    await says(/没有换，继续用旧代码/);
+    await screen.findByRole("tab", { name: "等你处理" }, LONG);
+    await click("本机应用");
+    await says(/^这处代码你选了不要，还在用旧的/);
+    expect(page()).toContain("还在用旧代码");
+    expect(page()).not.toContain("等你决定");
+    // Leads to the card, which asks again after one answer.
+    await click("重新决定");
+    const card = await screen.findByRole(
+      "article",
+      { name: "还在用旧代码的一处" },
+      LONG,
+    );
+    await act(async () =>
+      fireEvent.click(within(card).getByRole("button", { name: "重新决定" })),
+    );
+    await answer("去确认");
+    await says(/回到「等你确认」里了/);
+    await screen.findByRole("tab", { name: "等你处理 (1)" }, LONG);
+    expect((await ask("sync.held")).code_changes[0].items).toHaveLength(28);
+    expect(copies()).toEqual(Array(5).fill("one"));
+    expect(lab.read(`library/${RUN}`)).toContain("echo one");
   },
 );

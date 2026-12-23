@@ -6,6 +6,7 @@ import {
   visible,
   type CodeChange,
   type ConfirmationRequest,
+  type Declined,
   type HeldEntry,
   type Stopped,
   type SyncStatus,
@@ -91,6 +92,8 @@ export interface HeldList {
   conflicts?: Conflict[];
   /** What one change of library code stopped, to be decided at once. */
   code_changes?: CodeChange[];
+  /** What was turned down or undone of that, until it changes again. */
+  declined?: Declined[];
 }
 export type RepairAction =
   "review_main" | "resume_import" | "abandon" | "normalize_paths";

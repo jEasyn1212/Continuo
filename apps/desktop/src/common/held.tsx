@@ -1,6 +1,6 @@
 import { PathText } from "./PathText";
 import { useNames } from "./agents";
-import { changesOf, type CodeChange } from "./decisions";
+import { changesOf, type CodeChange, type Declined } from "./decisions";
 import { useShell } from "./shell";
 import { visible } from "./visible";
 
@@ -106,4 +106,33 @@ export function ToDecide({
       {rest.length > 0 && go(rest[0], "去同步页决定")}
     </>
   );
+}
+
+/** As `sync.status` has it. */
+export type DeclinedHere = Omit<Declined, "files">;
+export const declinedText = ({ by }: Pick<Declined, "by">) =>
+  by === "undo"
+    ? "这处代码你撤回了，还在用旧的"
+    : "这处代码你选了不要，还在用旧的";
+/** Stays for as long as the old code is in use. Nobody has to do anything about it. */
+export function StillOld({ changes }: { changes?: DeclinedHere[] }) {
+  const { openPage } = useShell();
+  const nameOf = useNames();
+  return changes?.map((change) => {
+    const names = [
+      ...change.connections.map((id) => nameOf("mcp", id)),
+      ...change.skills.map((id) => nameOf("skill", id)),
+    ];
+    const { item } = change.items[0];
+    return (
+      <div key={item} className="notice" role="note">
+        <p>
+          {declinedText(change)}：{names.join("、")}。
+        </p>
+        <button type="button" onClick={() => openPage("sync", "waiting", item)}>
+          重新决定
+        </button>
+      </div>
+    );
+  });
 }

@@ -1,8 +1,15 @@
 import { expect, test } from "vitest";
-import { changesOf, decisions, together, type CodeChange } from "./decisions";
+import {
+  changesOf,
+  decisions,
+  separable,
+  together,
+  type CodeChange,
+} from "./decisions";
 
 const change = (...items: string[]): CodeChange => ({
   items: items.map((item) => ({ item })),
+  together: [],
   connections: [],
   skills: [],
   targets: [],
@@ -40,4 +47,12 @@ test("The changes that stopped an entry are found by it", () => {
   expect(changesOf([one, change("c")], ["b", "x"])).toEqual([one]);
   expect(changesOf(null, ["a"])).toEqual([]);
   expect(changesOf(undefined, ["a"])).toEqual([]);
+});
+
+test("What runs the same copy is answered as one, the rest one by one", () => {
+  const code = { ...change("a", "b", "c", "d"), together: [["a", "c"]] };
+  expect(separable(code)).toEqual([["a", "c"], ["b"], ["d"]]);
+  expect(separable({ ...change("a", "c"), together: [["a", "c"]] })).toEqual([
+    ["a", "c"],
+  ]);
 });

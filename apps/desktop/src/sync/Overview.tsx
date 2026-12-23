@@ -12,6 +12,7 @@ import {
   PathText,
   patient,
   SaveStates,
+  StillOld,
   saveStates,
   ServiceError,
   SYNCS_ITSELF,
@@ -100,6 +101,7 @@ export function Overview({
         openTab={openTab}
         failure={failure}
       />
+      <StillOld changes={status.declined} />
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
         {last?.error && !sync.result && (

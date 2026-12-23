@@ -807,6 +807,7 @@ const CODE_ROWS = [
 }));
 const CODE_CHANGE = {
   items: CODE_ROWS.map(({ item, version }) => ({ item, version })),
+  together: [["claude-code:mcp:crane", "codex:mcp:crane"]],
   connections: ["crane"],
   skills: ["fold"],
   targets: ["claude-code", "codex"],
@@ -911,7 +912,7 @@ test.each([
   });
 });
 
-test("Some of it is ticked apart, and what that leaves on the old code is said", async () => {
+test("What runs the same copy of the code is one box, the rest can be answered apart", async () => {
   codeChange();
   answers["sync.decide"] = new Ask({ applied: [CODE_ROWS[0].key] });
   await open();
@@ -922,27 +923,112 @@ test("Some of it is ticked apart, and what that leaves on the old code is said",
       name: `接受选中的 ${n} 项`,
     });
   expect(accept(0).disabled).toBe(true);
-  const tick = (name: RegExp) =>
-    act(async () =>
-      fireEvent.click(codeCard().getByRole("checkbox", { name })),
-    );
-  // A connection as a whole, then one of its places taken out again.
-  await tick(/crane/);
-  expect(accept(2).disabled).toBe(false);
+  expect(panel()).toContain("它们用的是同一份代码，只能一起决定");
+  // One for the connection at both places; the skill, and its only place.
+  expect(codeCard().getAllByRole("checkbox")).toHaveLength(3);
   await act(async () =>
-    fireEvent.click(codeCard().getAllByRole("checkbox")[2]),
+    fireEvent.click(codeCard().getByRole("checkbox", { name: /crane/ })),
   );
-  const whole = codeCard().getByRole<HTMLInputElement>("checkbox", {
-    name: /crane/,
-  });
-  expect([whole.checked, whole.indeterminate]).toEqual([false, true]);
-  expect(panel()).toContain("其余的还在用旧代码");
-  expect(panel()).toContain("新代码才会在连接里生效");
-  await click("接受选中的 1 项", codeCard());
+  expect(panel()).toContain("没选的继续用旧代码，还会留在这里等你决定");
+  await click("接受选中的 2 项", codeCard());
   expect(made("sync.decide")[0].params).toEqual({
-    items: [CODE_CHANGE.items[0]],
+    items: CODE_CHANGE.items.slice(0, 2),
     decision: "accept",
   });
+  await click("去确认");
+  expect(panel()).toContain("接受了 2 项，已经换成新代码");
+  expect(panel()).toContain("其余 1 项继续用旧代码，还在等你决定");
+});
+
+test("A skill taken at some of its places only is half ticked", async () => {
+  codeChange();
+  const [first, second] = CODE_ROWS;
+  answers["sync.held"] = lists({
+    held: CODE_ROWS,
+    code_changes: [{ ...CODE_CHANGE, together: [] }],
+  });
+  await open();
+  await tab(/^等你处理/);
+  await click("分开处理…", codeCard());
+  const boxes = codeCard().getAllByRole<HTMLInputElement>("checkbox");
+  expect(first.key.id).toBe(second.key.id);
+  await act(async () => fireEvent.click(boxes[1]));
+  expect([boxes[0].checked, boxes[0].indeterminate]).toEqual([false, true]);
+});
+
+test("With nothing to answer apart there is no button for it, and other changes are shown", async () => {
+  const rows = CODE_ROWS.slice(0, 2).map((row): Held => ({
+    ...row,
+    reasons: [{ reason: "effect", kind: "mcp_connection" }],
+    changes: [
+      { path: "mcp/crane.toml", change: "modify", diff: "+args = [2]" },
+    ],
+  }));
+  answers["sync.held"] = lists({
+    held: rows,
+    code_changes: [
+      {
+        ...CODE_CHANGE,
+        items: rows.map(({ item, version }) => ({ item, version, more: true })),
+        skills: [],
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(codeCard().queryByRole("button", { name: /分开处理/ })).toBeNull();
+  // The same at both landings: once.
+  expect(codeCard().getAllByText("crane 除了代码，还有别的要看")).toHaveLength(
+    1,
+  );
+  expect(panel()).toContain("MCP 的连接方式变了");
+  expect(panel()).toContain("+args = [2]");
+});
+
+const DECLINED = {
+  ...CODE_CHANGE,
+  at: 1_797_000_000,
+  by: "revoke" as const,
+  record: null,
+};
+const turnedDown = () => {
+  const { files: _, ...here } = DECLINED;
+  answers["sync.status"] = status({ held: [], declined: [here] });
+  answers["sync.held"] = lists({
+    declined: [DECLINED],
+    pins: DECLINED.items.map(({ item }) => ({ item, record: "", at: 1 })),
+  });
+};
+test("Code that was turned down stays in sight, is not counted, and is asked again at once", async () => {
+  turnedDown();
+  answers["sync.unpin"] = new Ask({ code_changes: [CODE_CHANGE] });
+  await open();
+  expect(panel()).toContain("这处代码你选了不要，还在用旧的：crane、fold");
+  // Entry by entry it cannot be taken back.
+  await tab(/^记录/);
+  expect(screen.queryByRole("button", { name: "恢复跟随" })).toBeNull();
+  screen.getByRole("tab", { name: "等你处理" });
+  await tab(/^等你处理/);
+  const card = within(
+    screen.getByRole("article", { name: "还在用旧代码的一处" }),
+  );
+  await click("重新决定", card);
+  await click("去确认");
+  expect(confirmed("sync.unpin")).toHaveLength(1);
+  expect(made("sync.unpin")[0].params).toEqual({ items: DECLINED.items });
+  expect(panel()).toContain("回到「等你确认」里了");
+});
+
+test("Where it cannot be asked again right away, the page says to sync first", async () => {
+  turnedDown();
+  answers["sync.unpin"] = { items: DECLINED.items, code_changes: null };
+  await open();
+  await tab(/^等你处理/);
+  await click(
+    "重新决定",
+    within(screen.getByRole("article", { name: "还在用旧代码的一处" })),
+  );
+  expect(panel()).toContain("点「立即同步」，它才会回到「等你确认」里");
 });
 
 test("A change that got a new version meanwhile is read again before it is answered", async () => {

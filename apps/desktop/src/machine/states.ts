@@ -1,5 +1,7 @@
 import {
+  declinedText,
   waitsForAgent,
+  type DeclinedHere,
   type HeldEntry,
   type Landing,
   type RegionStatus,
@@ -170,6 +172,7 @@ export function stateOf(
   otherwise: State,
   waiting: string[] = [],
   entries?: HeldEntry[],
+  declined?: DeclinedHere[],
 ): State {
   const { status: ready, id } = landing;
   if (ready.state === "disabled") return DISABLED;
@@ -201,10 +204,27 @@ export function stateOf(
     );
   if (held.length)
     states.unshift(decidable(held, entries).length ? DECIDE : HELD_BACK);
+  // It has what was approved here, which is not what the library has.
+  const [old] = declinedAt(declined, id);
+  if (old)
+    states.push({
+      rank: 18,
+      mark: "–",
+      text: "还在用旧代码",
+      about: `${declinedText(old)}。别的内容和知识库一样。`,
+    });
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
+
+export const declinedAt = (
+  declined: DeclinedHere[] | undefined,
+  target: string,
+) =>
+  declined?.filter((change) =>
+    change.items.some(({ item }) => item.startsWith(`${target}:`)),
+  ) ?? [];
 
 /** Why nothing is written for the agent of this landing now. */
 export const stoppedOf = (status: MachineStatus | undefined, target: string) =>

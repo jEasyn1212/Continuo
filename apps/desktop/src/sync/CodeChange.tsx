@@ -3,6 +3,7 @@ import {
   Fold,
   LandingLabel,
   PathText,
+  separable,
   useAgents,
   useItemName,
   useNames,
@@ -11,7 +12,7 @@ import {
   type CodeChange,
 } from "../common";
 import { Can } from "./change";
-import { time, type Decision, type Held } from "./model";
+import { reasonText, time, type Decision, type Held } from "./model";
 import { Changes } from "./Changes";
 
 const SHOWN = 6;
@@ -55,10 +56,11 @@ export function CodeChangeCard({
   busy: boolean;
   decide: (items: CodeChange["items"], decision: Decision) => void;
 }) {
-  const nameOf = useNames();
-  const [apart, setApart] = useState(false);
+  const [open, setOpen] = useState(false);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
-  const { items, connections, skills, targets, files } = change;
+  const { items, skills, files } = change;
+  const mayPart = separable(change).length > 1;
+  const apart = open && mayPart;
   const all = items.map((i) => i.item);
   const rows = held.filter((h) => all.includes(h.item));
 
@@ -80,8 +82,6 @@ export function CodeChangeCard({
     );
     return row?.changes ?? [];
   });
-  const names = (slot: string, ids: string[]) =>
-    ids.map((id) => nameOf(slot, id)).join("、");
   const since = Math.min(...rows.map((h) => h.since));
   const button = (
     decision: Decision,
@@ -112,6 +112,72 @@ export function CodeChangeCard({
       <p>
         下面的连接和技能会用到这些代码。新代码会在你的电脑上运行，所以要你看过再换；决定之前，它们都用原来的代码。
       </p>
+      <About change={change} />
+      {texts.length > 0 ? (
+        <Fold title="看看代码改了什么" open={files.total <= SHOWN}>
+          <Changes changes={texts} missing="" />
+        </Fold>
+      ) : (
+        <p className="muted">
+          这里看不到改了哪些字。请到知识库里打开这些文件，看过再决定。
+        </p>
+      )}
+      <Besides
+        rows={rows.filter((h) =>
+          items.some((i) => i.more && i.item === h.item),
+        )}
+      />
+      <Can method="sync.decide" quiet>
+        {apart && (
+          <Pick
+            change={change}
+            picked={picked}
+            busy={busy}
+            onPick={setPicked}
+          />
+        )}
+        {along.length > 0 && (
+          <p>
+            接受选中的，还会一起接受另外 {along.length}{" "}
+            项：它们写在同一处，只能一起换。
+          </p>
+        )}
+        {some && chosen.length > 0 && (
+          <p className="muted">没选的继续用旧代码，还会留在这里等你决定。</p>
+        )}
+        <div className="actions">
+          {mayPart && (
+            <button
+              type="button"
+              aria-expanded={apart}
+              disabled={busy}
+              onClick={() => setOpen(!open)}
+            >
+              {apart ? "还是一起决定" : "分开处理…"}
+            </button>
+          )}
+          {button("defer", "先不决定", "选中的先不决定")}
+          {button("revoke", "都不要", "不要选中的", "danger")}
+          {button(
+            "accept",
+            "看过了，全部接受",
+            `接受选中的 ${chosen.length} 项`,
+            "primary",
+          )}
+        </div>
+      </Can>
+    </article>
+  );
+}
+
+/** Which files, who loads them and where. */
+export function About({ change }: { change: CodeChange }) {
+  const nameOf = useNames();
+  const { connections, skills, targets, files } = change;
+  const names = (slot: string, ids: string[]) =>
+    ids.map((id) => nameOf(slot, id)).join("、");
+  return (
+    <>
       <div>
         <h3>变了 {files.total} 个文件</h3>
         <Paths paths={files.paths} total={files.total} />
@@ -138,51 +204,38 @@ export function CodeChangeCard({
           </dd>
         </div>
       </dl>
-      {texts.length > 0 ? (
-        <Fold title="看看代码改了什么" open={files.total <= SHOWN}>
-          <Changes changes={texts} missing="" />
-        </Fold>
-      ) : (
-        <p className="muted">
-          这里看不到改了哪些字。请到知识库里打开这些文件，看过再决定。
-        </p>
-      )}
-      <Can method="sync.decide" quiet>
-        {apart && (
-          <Pick items={all} picked={picked} busy={busy} onPick={setPicked} />
-        )}
-        {along.length > 0 && (
-          <p>
-            接受选中的，还会一起接受另外 {along.length}{" "}
-            项：它们写在同一处，只能一起换。
-          </p>
-        )}
-        {some && chosen.length > 0 && (
-          <p className="warn-text">
-            只决定一部分的话，其余的还在用旧代码。等它们也都有了决定，新代码才会在连接里生效。
-          </p>
-        )}
-        <div className="actions">
-          <button
-            type="button"
-            aria-expanded={apart}
-            disabled={busy}
-            onClick={() => setApart(!apart)}
-          >
-            {apart ? "还是一起决定" : "分开处理…"}
-          </button>
-          {button("defer", "先不决定", "选中的先不决定")}
-          {button("revoke", "都不要", "不要选中的", "danger")}
-          {button(
-            "accept",
-            "看过了，全部接受",
-            `接受选中的 ${chosen.length} 项`,
-            "primary",
-          )}
-        </div>
-      </Can>
-    </article>
+    </>
   );
+}
+
+/** What else is accepted with the code: these have changes of their own. */
+function Besides({ rows }: { rows: Held[] }) {
+  const itemName = useItemName();
+  const title = useTitle();
+  // Mostly the same at every landing: said once.
+  const kinds = new Map<string, Held[]>();
+  for (const row of rows) {
+    const { slot, id } = row.key;
+    const kind = JSON.stringify([slot, id, row.reasons, row.changes]);
+    kinds.set(kind, [...(kinds.get(kind) ?? []), row]);
+  }
+  return [...kinds].map(([kind, [row, ...more]]) => (
+    <div key={kind} className="inset">
+      <strong>{itemName(row.item).name} 除了代码，还有别的要看</strong>
+      <p className="muted">
+        {[row, ...more].map((h) => title(h.key.target)).join("、")}
+      </p>
+      <ul className="sync-lines">
+        {row.reasons.map((reason, index) => (
+          <li key={index}>{reasonText(reason)}</li>
+        ))}
+      </ul>
+      <Changes
+        changes={row.changes}
+        missing="从现在的版本到新版本改了哪些字，"
+      />
+    </div>
+  ));
 }
 
 function Paths({ paths, total }: { paths: string[]; total: number }) {
@@ -209,14 +262,17 @@ function Paths({ paths, total }: { paths: string[]; total: number }) {
   );
 }
 
-/** Every entry by itself, put together by what it is; a whole connection or skill at once too. */
+/**
+ * What runs the same copy of the code is one box. Every other entry has its own, put together by
+ * what it is, with one for a whole connection or skill.
+ */
 function Pick({
-  items,
+  change,
   picked,
   busy,
   onPick,
 }: {
-  items: string[];
+  change: CodeChange;
   picked: ReadonlySet<string>;
   busy: boolean;
   onPick: (picked: ReadonlySet<string>) => void;
@@ -224,7 +280,9 @@ function Pick({
   const itemName = useItemName();
   const title = useTitle();
   const kinds = new Map<string, string[]>();
-  for (const item of items) {
+  const tied = change.together.flat();
+  for (const { item } of change.items) {
+    if (tied.includes(item)) continue;
     const { slot, name } = itemName(item);
     const kind = `${slot} ${name}`;
     kinds.set(kind, [...(kinds.get(kind) ?? []), item]);
@@ -238,6 +296,34 @@ function Pick({
   };
   return (
     <div className="inset" role="group" aria-label="逐条选">
+      {change.together.map((group) => {
+        const on = group.every((item) => picked.has(item));
+        const of = group.map(itemName);
+        const names = [...new Set(of.map(({ name }) => name))];
+        const places = [...new Set(of.map(({ target }) => target ?? ""))];
+        return (
+          <fieldset key={group[0]} className="sync-pick" disabled={busy}>
+            <legend>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={on}
+                  onChange={() => set(group, !on)}
+                />{" "}
+                <strong>
+                  {of[0].slot} {names.join("、")}
+                </strong>
+              </label>
+            </legend>
+            <div>
+              {group.length > 1 && (
+                <span>它们用的是同一份代码，只能一起决定。</span>
+              )}
+              <span className="muted">{places.map(title).join("、")}</span>
+            </div>
+          </fieldset>
+        );
+      })}
       {[...kinds].map(([kind, some]) => {
         const on = some.filter((item) => picked.has(item)).length;
         return (

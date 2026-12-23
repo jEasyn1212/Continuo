@@ -1,5 +1,13 @@
 import { useState } from "react";
-import { Empty, ErrorNotice, Fold, Panel, useItemName } from "../common";
+import {
+  changesOf,
+  Empty,
+  ErrorNotice,
+  Fold,
+  Panel,
+  StillOld,
+  useItemName,
+} from "../common";
 import { Can, Outcome, useChange } from "./change";
 import {
   time,
@@ -36,7 +44,16 @@ export function Records({
         </Can>
       ) : (
         <>
-          <Pins pins={held.pins} reread={reread} />
+          <Pins
+            // Answered for a whole change of code: on the page of what waits.
+            pins={held.pins.filter(
+              ({ item }) =>
+                !changesOf(held.declined, [item]).length &&
+                !changesOf(held.code_changes, [item]).length,
+            )}
+            reread={reread}
+          />
+          <StillOld changes={held.declined} />
           <History
             records={held.records}
             unseen={status.notices.map((n) => n.record)}

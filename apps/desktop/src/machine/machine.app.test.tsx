@@ -463,6 +463,7 @@ const CODE = {
     { item: "claude-code:skill:fold", version: "v2" },
     { item: "codex:mcp:crane", version: "v3" },
   ],
+  together: [["claude-code:mcp:crane", "codex:mcp:crane"]],
   connections: ["crane"],
   skills: ["fold"],
   targets: ["claude-code", "codex"],
@@ -506,6 +507,32 @@ test("One change of code is one thing to decide, with a button right to it", asy
     "claude-code:always:rules",
   );
 });
+
+test.each([
+  ["revoke", "这处代码你选了不要，还在用旧的"],
+  ["undo", "这处代码你撤回了，还在用旧的"],
+] as const)(
+  "Code that was turned down (%s) stays in sight at its landings, and waits for nobody",
+  async (by, said) => {
+    const { files: _, ...here } = CODE;
+    sync = { held: [], declined: [{ ...here, by, at: 1, record: null }] };
+    status.targets = ["claude-code", "codex"].map((target) => ({
+      target,
+      agent: target,
+      regions: [region("a.md", "clean")],
+    }));
+    await open();
+    await screen.findByText(`${said}：crane、fold。`);
+    expect(text()).toContain("–还在用旧代码");
+    expect(text()).not.toMatch(/等你决定|本机文件和知识库一样/);
+    await click("重新决定");
+    expect(openPage).toHaveBeenLastCalledWith(
+      "sync",
+      "waiting",
+      "claude-code:mcp:crane",
+    );
+  },
+);
 
 test("What waits for the version of its agent alone is not said to wait for a person", async () => {
   sync = { held: ["claude-code:mcp:crane"] };
