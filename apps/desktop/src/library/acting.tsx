@@ -1,0 +1,185 @@
+import { useState } from "react";
+import {
+  ErrorNotice,
+  useLocalAction,
+  useShell,
+  type LocalOutcome,
+  type Method,
+} from "../common";
+import type { Preview, Written } from "./types";
+import { landingName } from "./Impact";
+
+type Result = { kind: "elsewhere" } | { kind: "failed"; error: unknown };
+export interface Acting {
+  busy: boolean;
+  /** Why the last change has no receipt; `null` after a finished or a cancelled one. */
+  result: Result | null;
+  clear: () => void;
+  run: <T>(
+    method: Method,
+    params: Record<string, unknown>,
+  ) => Promise<LocalOutcome<T>>;
+}
+/**
+ * One change at a time, from a preview the person has just seen. `reread` runs whenever what
+ * is on screen may be out of date afterwards: done, failed (a step may have been kept, or the
+ * answer was lost) and stale.
+ */
+export function useActing(reread: () => void): Acting {
+  const action = useLocalAction();
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<Result | null>(null);
+  return {
+    busy,
+    result,
+    clear: () => setResult(null),
+    async run<T>(method: Method, params: Record<string, unknown>) {
+      setBusy(true);
+      setResult(null);
+      const outcome = await action<T>(method, params);
+      setBusy(false);
+      if (outcome.status === "elsewhere") setResult({ kind: "elsewhere" });
+      if (outcome.status === "failed")
+        setResult({ kind: "failed", error: outcome.error });
+      if (outcome.status !== "cancelled" && outcome.status !== "elsewhere")
+        reread();
+      return outcome;
+    },
+  };
+}
+
+/** Why there is no receipt. */
+export function Unfinished({ acting }: { acting: Acting }) {
+  const { result } = acting;
+  if (!result) return null;
+  if (result.kind === "failed")
+    return (
+      <div>
+        <ErrorNotice error={result.error} />
+        <p className="muted">已经重新读取，请以现在显示的内容为准。</p>
+      </div>
+    );
+  return (
+    <div className="notice" role="status">
+      <p>还没有做改动。在 App 或终端里确认完以后，回到这里点「刷新」。</p>
+      <button type="button" onClick={acting.clear}>
+        知道了
+      </button>
+    </div>
+  );
+}
+
+export interface Done {
+  /** What was done, e.g. 「护栏」改好了. */
+  what: string;
+  /** Absent for encryption, which publishes by itself. */
+  written?: Written;
+  note?: string;
+  /** What the person had seen; names the landings. */
+  preview?: Preview;
+}
+/**
+ * After a change: where it is now and where it is not yet, each from what the service reported.
+ */
+export function Receipt({
+  done: { what, written, note, preview },
+  onClose,
+}: {
+  done: Done;
+  onClose: () => void;
+}) {
+  const { openPage, sync } = useShell();
+  const names = new Map(
+    preview?.targets.map((t) => [t.target, landingName(t)]) ?? [],
+  );
+  const landings = (list: string[]) =>
+    [...new Set(list)].map((t) => names.get(t) ?? t).join("、");
+  if (!written)
+    return (
+      <div className="notice" role="status">
+        <strong>{what}</strong>
+        {note && <p>{note}</p>}
+        <button type="button" onClick={onClose}>
+          知道了
+        </button>
+      </div>
+    );
+  const applied = written.apply?.applied ?? [];
+  const held = written.apply?.held ?? [];
+  if (!written.written)
+    return (
+      <div className="notice" role="status">
+        <p>内容和库里的一样，没有新的改动。</p>
+        <button type="button" onClick={onClose}>
+          知道了
+        </button>
+      </div>
+    );
+  return (
+    <div className="notice library-receipt" role="status">
+      <strong>{what}</strong>
+      <ul>
+        <li>
+          <span className="tag done">已存到本机</span>
+          <span>存进了这台电脑上的知识库。</span>
+        </li>
+        {applied.length > 0 && (
+          <li>
+            <span className="tag done">已写进 agent</span>
+            <span>
+              {landings(applied.map((a) => a.target))}
+              。在 agent 里开新会话才会读到。
+            </span>
+          </li>
+        )}
+        {held.length > 0 && (
+          <li>
+            <span className="tag warn">等你确认</span>
+            <span>
+              还没写进{landings(held.map((h) => h.key.target))}
+              ，在那之前 agent 读到的是旧内容。
+            </span>
+            <button type="button" onClick={() => openPage("sync")}>
+              去同步页确认
+            </button>
+          </li>
+        )}
+        {written.apply?.error && (
+          <li>
+            <span className="tag warn">还没写进 agent</span>
+            <span>
+              存好了，但写入那一步没有完成，下次同步会再试。
+              <details>
+                <summary>排查信息</summary>
+                <pre>
+                  {written.apply.error.message} ({written.apply.error.code})
+                </pre>
+              </details>
+            </span>
+            <button type="button" onClick={() => openPage("machine")}>
+              看本机应用
+            </button>
+          </li>
+        )}
+        {!applied.length && !held.length && !written.apply?.error && (
+          <li>
+            <span className="tag">没有写进 agent</span>
+            <span>这台电脑上没有落点因为这次改动要更新。</span>
+          </li>
+        )}
+        {sync?.unpushed !== 0 && (
+          <li>
+            <span className="tag warn">还没推送</span>
+            <span>其他设备还看不到这次改动。</span>
+            <button type="button" onClick={() => openPage("sync")}>
+              去推送
+            </button>
+          </li>
+        )}
+      </ul>
+      <button type="button" onClick={onClose}>
+        知道了
+      </button>
+    </div>
+  );
+}
