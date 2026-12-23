@@ -13,8 +13,8 @@ use crate::{
         },
         contract::{
             digest_json, sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind,
-            Effects, EntryKind, FieldRule, FileChange, Instance, NodeState, Ownership, PathScope,
-            ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
+            Effects, EntryKind, FieldRule, FileChange, FileOp, Instance, NodeState, Ownership,
+            PathScope, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
         },
         drift::{Drift, Status as DriftStatus},
         effective::{
@@ -704,6 +704,27 @@ impl Engine<'_> {
                 }
                 !hit
             });
+            // The planner expands a copied package into its files: leave out the edited ones too.
+            for p in &plan.ops {
+                let FileOp::Dir { path } = &p.op else {
+                    continue;
+                };
+                for skill in skills.iter_mut().filter(|k| {
+                    k.install == SkillInstall::Copy
+                        && p.sources
+                            .iter()
+                            .any(|src| src.kind == EntryKind::Skill && src.id == k.id)
+                }) {
+                    let all = skill.files.len();
+                    skill
+                        .files
+                        .retain(|file| !regions.contains(&(path.join(&file.path), None)));
+                    if skill.files.len() < all {
+                        out.dropped
+                            .insert((s.id.clone(), EntryKind::Skill, skill.id.clone()));
+                    }
+                }
+            }
             scopes.extend(r.scope.write.iter().cloned());
             fields.extend(r.scope.fields.iter().cloned());
             plans.push(TargetPlan {
