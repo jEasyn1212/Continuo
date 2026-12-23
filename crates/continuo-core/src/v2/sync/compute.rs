@@ -4,7 +4,7 @@
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
 use super::{
-    readers,
+    readers::{self, Reads},
     together::{layout, Together},
     Absent, Engine, Request,
 };
@@ -64,6 +64,13 @@ impl Versioned {
             .map(|b| Ok((b.skill.id.clone(), held::skill_digest(&b.skill.files)?)))
             .collect::<Result<Vec<_>>>()?;
         digest_json(&(self.item.version()?, bound))
+    }
+
+    fn reads(&self, worktree: &Path) -> Option<Reads> {
+        match &self.item {
+            Item::Mcp(m) => readers::reads(m, worktree),
+            _ => None,
+        }
     }
 }
 
@@ -395,6 +402,7 @@ fn approved(l: &Ledger) -> Entries {
 /// Effects of moving one entry from `a` to `d`, judged from content.
 fn content_effects(
     staging: &Staging,
+    worktree: &Path,
     paths: &LocalPaths,
     key: &EntryKey,
     a: Option<&Versioned>,
@@ -455,7 +463,7 @@ fn content_effects(
                 detail: "这个连接要运行的技能副本变了".into(),
             });
         }
-        let code = loaded_code(staging, a, Some(d))?;
+        let code = loaded_code(staging, worktree, a, Some(d))?;
         if !code.is_empty() {
             let short = |v: &Versioned| v.commit.chars().take(12).collect::<String>();
             let detail = format!(
@@ -488,23 +496,26 @@ fn content_effects(
     Ok(effects)
 }
 
-/// Code paths that differ between two commits (indirect loaders read them all).
-fn code_between(staging: &Staging, from: &str, to: &str) -> Result<Vec<String>> {
+/// What the connection that `reads` describes may load and is another at `to` than at `from`.
+fn code_between(staging: &Staging, reads: &Reads, from: &str, to: &str) -> Result<Vec<String>> {
     if from.is_empty() || from == to {
         return Ok(Vec::new());
     }
     let mut changed: Vec<String> = staging.changed(from, to)?.into_iter().collect();
-    changed.retain(|p| readers::code_path(p));
+    changed.retain(|p| reads.code(p));
     Ok(changed)
 }
 
 /// Library code the connection `a` may load that is another at `d`. Its definition stays the
 /// same then, so this is part of what is approved with it.
-fn loaded_code(staging: &Staging, a: &Versioned, d: Option<&Versioned>) -> Result<Vec<String>> {
-    match (&a.item, d) {
-        (Item::Mcp(m), Some(d)) if readers::opaque(m) => {
-            code_between(staging, &a.commit, &d.commit)
-        }
+fn loaded_code(
+    staging: &Staging,
+    worktree: &Path,
+    a: &Versioned,
+    d: Option<&Versioned>,
+) -> Result<Vec<String>> {
+    match (a.reads(worktree), d) {
+        (Some(reads), Some(d)) => code_between(staging, &reads, &a.commit, &d.commit),
         _ => Ok(Vec::new()),
     }
 }
@@ -514,6 +525,7 @@ fn loaded_code(staging: &Staging, a: &Versioned, d: Option<&Versioned>) -> Resul
 /// graded as a round grades it.
 pub(crate) fn between(
     staging: &Staging,
+    worktree: &Path,
     paths: &LocalPaths,
     now: &Ledger,
     then: &Ledger,
@@ -525,12 +537,19 @@ pub(crate) fn between(
         let other = match current {
             Some(now) => {
                 now.version()? != next.version()?
-                    || !loaded_code(staging, now, Some(next))?.is_empty()
+                    || !loaded_code(staging, worktree, now, Some(next))?.is_empty()
             }
             None => true,
         };
         if other {
-            effects.extend(content_effects(staging, paths, key, current, Some(next))?);
+            effects.extend(content_effects(
+                staging,
+                worktree,
+                paths,
+                key,
+                current,
+                Some(next),
+            )?);
         }
     }
     Ok(effects.dedup())
@@ -580,8 +599,8 @@ impl Engine<'_> {
         Ok(out)
     }
 
-    fn code_changed(&self, from: &str, to: &str) -> Result<bool> {
-        Ok(!code_between(self.staging, from, to)?.is_empty())
+    fn code_changed(&self, reads: &Reads, from: &str, to: &str) -> Result<bool> {
+        Ok(!code_between(self.staging, reads, from, to)?.is_empty())
     }
 
     fn content_effects(
@@ -590,7 +609,7 @@ impl Engine<'_> {
         a: Option<&Versioned>,
         d: Option<&Versioned>,
     ) -> Result<Effects> {
-        content_effects(self.staging, self.lock.paths(), key, a, d)
+        content_effects(self.staging, self.worktree, self.lock.paths(), key, a, d)
     }
 
     /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to
@@ -1188,14 +1207,14 @@ impl Engine<'_> {
         r: &Rendered,
         served: &[Served],
         approved: &[(Instance, ResolvedTarget)],
-        staying_opaque: bool,
+        staying: &[Reads],
         owned: &Ownership,
     ) -> Result<bool> {
         let changed = self.staging.changed(h, c)?;
         if changed.is_empty() {
             return Ok(true);
         }
-        if staying_opaque && changed.iter().any(|p| readers::code_path(p)) {
+        if changed.iter().any(|p| staying.iter().any(|r| r.code(p))) {
             return Ok(false);
         }
         let list: Vec<String> = changed.iter().cloned().collect();
@@ -1392,15 +1411,15 @@ impl Engine<'_> {
                     let d = desired.get(k);
                     // The one thing of a landing left to the person that a round may not pass over: a
                     // connection the agent still runs that would load other code.
-                    if by_hand.contains(&k.target)
-                        && !match a.map(|a| (&a.item, &a.commit)) {
-                            Some((Item::Mcp(m), at)) if readers::opaque(m) => {
-                                self.code_changed(at, c)?
-                            }
-                            _ => false,
+                    if by_hand.contains(&k.target) {
+                        let runs = a.and_then(|a| Some((a.reads(self.worktree)?, &a.commit)));
+                        let other = match runs {
+                            Some((reads, at)) => self.code_changed(&reads, at, c)?,
+                            None => false,
+                        };
+                        if !other {
+                            continue;
                         }
-                    {
-                        continue;
                     }
                     let va = a.map(Versioned::version).transpose()?;
                     if let Some(why) = unopened.get(&k.target) {
@@ -1425,7 +1444,7 @@ impl Engine<'_> {
                     }
                     let mut vd = d.map(Versioned::version).transpose()?;
                     let code = match a {
-                        Some(a) => loaded_code(self.staging, a, d)?,
+                        Some(a) => loaded_code(self.staging, self.worktree, a, d)?,
                         None => Vec::new(),
                     };
                     if !code.is_empty() {
@@ -1525,7 +1544,7 @@ impl Engine<'_> {
                     let h = l
                         .held(k)
                         .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
-                    let runs = matches!(approved.get(k).map(|a| &a.item), Some(Item::Mcp(m)) if readers::opaque(m));
+                    let runs = (approved.get(k)).is_some_and(|a| a.reads(self.worktree).is_some());
                     if given_back.contains(&k.target) && !runs {
                         return Err(waits_for_person(&k.target));
                     }
@@ -1582,7 +1601,7 @@ impl Engine<'_> {
                         ce.0.push(elsewhere(k));
                     }
                     if let (Some(a), Some(c)) = (a, &commit) {
-                        if !loaded_code(self.staging, a, d)?.is_empty() {
+                        if !loaded_code(self.staging, self.worktree, a, d)?.is_empty() {
                             vd = Some(digest_json(&(vd, c))?);
                         }
                     }
@@ -1880,18 +1899,20 @@ impl Engine<'_> {
             };
             if advance {
                 if let (Some(h), Some(c)) = (&head, &commit) {
-                    let staying_opaque = approved.iter().any(|(k, v)| {
-                        matches!(&v.item, Item::Mcp(m) if readers::opaque(m))
-                            && !moving.contains_key(k)
-                            && self.code_changed(&v.commit, c).unwrap_or(true)
-                    });
+                    let staying: Vec<Reads> = approved
+                        .iter()
+                        .filter(|(k, _)| !moving.contains_key(k))
+                        .filter_map(|(_, v)| Some((v, v.reads(self.worktree)?)))
+                        .filter(|(v, reads)| self.code_changed(reads, &v.commit, c).unwrap_or(true))
+                        .map(|(_, reads)| reads)
+                        .collect();
                     if !self.isolated(
                         h,
                         c,
                         &rendered,
                         &served,
                         &approved_rendered,
-                        staying_opaque,
+                        &staying,
                         &owned,
                     )? {
                         advance = false;
@@ -1972,8 +1993,10 @@ impl Engine<'_> {
                 for m in landing.target.mcp.clone() {
                     let key = effective::slot_key(Slot::Mcp, &m.id);
                     let approved_at = landing.commits.get(&key).cloned().unwrap_or_default();
-                    if readers::opaque(&m) && !self.code_changed(&approved_at, w)? {
-                        landing.commits.insert(key, w.clone());
+                    if let Some(reads) = readers::reads(&m, self.worktree) {
+                        if !self.code_changed(&reads, &approved_at, w)? {
+                            landing.commits.insert(key, w.clone());
+                        }
                     }
                 }
             }

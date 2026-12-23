@@ -357,7 +357,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             let mut records = e.records()?;
             records.reverse();
             let status = e.status()?;
-            let mut history = History::new(e.staging, ctx.env.home())?;
+            let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
 
             // Files that differ, frozen entries first, then the newest records. Their text is
             // read in one go afterwards.
@@ -541,7 +541,7 @@ fn accepted_files(
     ledger: &Ledger,
     accepted: &BTreeSet<EntryKey>,
 ) -> Result<BTreeSet<String>> {
-    let mut history = History::new(e.staging, ctx.env.home())?;
+    let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
     let mut lines = BTreeSet::new();
     for k in accepted {
         let Some(held) = ledger.held(k) else {
