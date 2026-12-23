@@ -525,6 +525,7 @@ impl Staging {
                 let right = self.entries(&plan.remote)?;
                 let merge = self.compare_entries(&self.entries(base)?, &left, &right, drafts)?;
                 let mut changes = self.merged_changes(head, merge, choices, &left, &right)?;
+                self.settle_sets(&mut changes, [head, &plan.remote], choices)?;
                 if let Some((path, blob)) = &plan.note {
                     let change = changes
                         .changes

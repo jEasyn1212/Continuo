@@ -796,6 +796,68 @@ fn source_resolution_stops_the_batch_rechecks_remote_and_reclassifies_mcp() {
         .contains("paper-tool"));
 }
 
+/// One machine deletes a skill, the other one edits its script. Whoever keeps it gets it back in
+/// the sets it was in, is told so before and by the page, and is asked like for any script.
+#[test]
+fn a_skill_kept_against_its_deletion_goes_back_into_its_sets_and_still_asks() {
+    let script = "#!/bin/sh\necho fictional\n";
+    let edited = "#!/bin/sh\necho edited\n";
+    let skill = "---\nname: tool\ndescription: A fictional tool.\n---\nRun it.\n";
+    let common =
+        "title = \"Common\"\nalways = [\"claude-code-instructions\"]\nskills = [\"tool\"]\n";
+    let (a, b) = Device::sync_pair();
+    a.reviewed("skills/tool/SKILL.md", skill);
+    a.reviewed("skills/tool/run", script);
+    a.reviewed("sets/common.toml", common);
+    let accept = |d: &Device| {
+        let item = json!({"item": "claude-code:skill:tool", "decision": "accept"});
+        d.call("sync.decide", item).unwrap();
+    };
+    for d in [&a, &b] {
+        d.timed().unwrap();
+        accept(d);
+    }
+    let read = |d: &Device| fs::read_to_string(d.home.join(".claude/skills/tool/run")).unwrap();
+    assert_eq!(read(&a), script);
+
+    b.reviewed("skills/tool/run", edited);
+    b.timed().unwrap();
+    accept(&b);
+    let tool = json!({"kind": "skill", "id": "tool"});
+    let mut delete = tool.clone();
+    delete["expected"] = a.call("library.read", tool).unwrap()["version"].clone();
+    a.call("library.delete", delete).unwrap();
+    assert_eq!(a.timed().unwrap_err().code, "blocked");
+    let held = a.call("sync.held", json!({})).unwrap();
+    let row = &held["conflicts"][0];
+    let sets = json!([{"id": "common", "title": "Common"}]);
+    assert_eq!(
+        json!([
+            row["entry"],
+            row["local"]["sets"],
+            row["remote"]["sets"],
+            row["keep"]
+        ]),
+        json!(["skills/tool", [], sets, {"back": sets, "gone": [], "replaced": []}]),
+        "{held:#}"
+    );
+
+    let review = Review::default();
+    let caller = Caller::cli_interactive(Policy::FULL, Box::new(review.clone()));
+    let params = json!({"entry": "skills/tool", "choice": "remote", "version": row["version"]});
+    a.svc.call(&caller, "sync.resolve", params).unwrap();
+    let told = review.0.lock().unwrap().clone();
+    let back = "放回这些组合：「Common」".to_owned();
+    assert!(told.contains(&back), "{told:?}");
+    // It is a script, so it does not arrive here before somebody agrees.
+    accept(&a);
+    assert_eq!(read(&a), edited);
+    b.timed().unwrap();
+    assert_eq!(b.head(), a.head());
+    assert_eq!(read(&b), edited);
+    assert_eq!(b.call("sync.held", json!({})).unwrap()["held"], json!([]));
+}
+
 #[test]
 fn drafts_hold_the_whole_batch_and_a_failed_check_never_publishes() {
     let (a, b) = Device::sync_pair();
@@ -2143,7 +2205,9 @@ fn the_sync_page_reads_changes_and_conflicts_without_leaking_or_writing() {
         json!([c["entry"], conflicts[1]["entry"]]),
         status["conflicts"]
     );
-    let side = |text: &str| json!({"deleted":false,"files":[{"path":PAPER,"text":text}]});
+    let common = json!([{"id": "common", "title": "common"}]);
+    let side =
+        |text: &str| json!({"deleted":false,"files":[{"path":PAPER,"text":text}],"sets":common});
     assert_eq!(c["local"], side("local text\n"), "{held}");
     assert_eq!(c["remote"], side("remote text\n"), "{held}");
     assert_eq!(
@@ -2151,8 +2215,9 @@ fn the_sync_page_reads_changes_and_conflicts_without_leaking_or_writing() {
         json!({
             "entry": "notes/second",
             "version": c["version"],
-            "local": {"deleted":false,"files":[{"path":"notes/second.md","text":"changed second\n"}]},
-            "remote": {"deleted":true,"files":[]},
+            "local": {"deleted":false,"files":[{"path":"notes/second.md","text":"changed second\n"}],"sets":[]},
+            "remote": {"deleted":true,"files":[],"sets":[]},
+            "keep": {"back":[],"gone":[],"replaced":[]},
         })
     );
 
