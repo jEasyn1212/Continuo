@@ -125,34 +125,118 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         checked(ctx.env, &root)?;
         roots.push(root);
     }
-    let instances = detected(ctx.env, roots)?;
     let host = ctx.env.adapters();
+    let (mut instances, mut unreachable) = (Vec::new(), Vec::new());
+    for id in adapter::builtin_ids() {
+        let named = !roots.is_empty();
+        let at = if named {
+            roots.clone()
+        } else {
+            host.roots(id)?
+        };
+        let (found, closed) = found_at(ctx.env, id, at)?;
+        instances.extend(found);
+        // One that was named is the same for every agent.
+        for (at, why) in closed {
+            let row = match named {
+                true => json!({"path": host.shown(&at), "reason": why}),
+                false => json!({"agent": id, "path": host.shown(&at), "reason": why}),
+            };
+            if !unreachable.contains(&row) {
+                unreachable.push(row);
+            }
+        }
+    }
     let silent: Vec<bool> = instances.iter().map(|i| host.silent(i)).collect();
+    let refused: Vec<Option<Value>> = (instances.iter())
+        .map(|i| match host.own_skills(i, ctx.env.guard()) {
+            Err(e) if Code::OutOfScope.is(&e) => Ok(e.details),
+            other => other.map(|()| None),
+        })
+        .collect::<Result<_>>()?;
     let mut out = serde_json::to_value(Scan { instances })?;
+    if !unreachable.is_empty() {
+        out["unreachable"] = json!(unreachable);
+    }
     // Not the same as a version nobody can tell: looking again is all it takes.
     for (n, _) in silent.iter().enumerate().filter(|(_, silent)| **silent) {
         out["instances"][n]["no_answer"] = json!(true);
     }
+    // An import leaves these out, so whoever ticks them can be told before.
+    for (n, why) in refused.into_iter().enumerate() {
+        if let Some(why) = why {
+            out["instances"][n]["refused"] = why;
+        }
+    }
+    for i in out["instances"].as_array_mut().into_iter().flatten() {
+        if let Some(why) = i["home"].as_str().and_then(old_copy) {
+            i["aside"] = json!(why);
+        }
+    }
     Ok(out)
 }
 
-/// Every instance the built-in adapters detect at `roots`, or at their default roots when
-/// `roots` is empty.
-pub(super) fn detected(env: &ServiceEnv, roots: Vec<PathBuf>) -> Result<Vec<Instance>> {
-    let mut instances = Vec::new();
-    for id in adapter::builtin_ids() {
-        instances.extend(detected_by(env, id, roots.clone())?);
-    }
-    Ok(instances)
-}
-
-/// What one built-in adapter detects at `roots`, or at its default roots when `roots` is empty.
-pub(super) fn detected_by(
+/// What one built-in adapter finds at `roots`, and the places nobody can look at now, with why:
+/// those stop nothing else.
+#[allow(clippy::type_complexity)]
+pub(super) fn found_at(
     env: &ServiceEnv,
     id: &str,
     roots: Vec<PathBuf>,
-) -> Result<Vec<Instance>> {
-    let host = host(env, roots);
+) -> Result<(Vec<Instance>, Vec<(PathBuf, String)>)> {
+    let adapters = env.adapters();
+    let (mut found, mut closed) = (Vec::new(), Vec::new());
+    for root in roots {
+        if let Some(o) = adapters.root_obstacle(&root) {
+            closed.push((o.at, o.why));
+            continue;
+        }
+        match detected_by(env, id, root.clone()) {
+            Ok(all) => {
+                for instance in all {
+                    if !found.contains(&instance) {
+                        found.push(instance);
+                    }
+                }
+            }
+            Err(e) if Code::Io.is(&e) || Code::OutOfScope.is(&e) => {
+                let adapter = adapter::builtin(id)?;
+                let scopes = adapter.detect_scope(&host(env, vec![root.clone()]))?;
+                closed.push(match adapters.in_the_way(&scopes).into_values().next() {
+                    Some(o) => (o.at, o.why),
+                    None => (root, format!("这里有读不了的内容（{}）", e.message)),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((found, closed))
+}
+
+/// Why the directory with this name is more likely a copy somebody put away than one in use.
+fn old_copy(root: &str) -> Option<&'static str> {
+    let name = root.rsplit('/').next()?.to_ascii_lowercase();
+    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric()).peekable();
+    let mut dated = false;
+    while let Some(word) = words.next() {
+        let plain = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        if plain.contains("backup") || matches!(plain, "bak" | "old") {
+            return Some("backup");
+        }
+        let digits = |w: &str| w.bytes().take_while(u8::is_ascii_digit).count();
+        // 20261223, 20261223T0930 or 2026-12-23
+        dated |= digits(word) >= 6
+            || word.len() == 4
+                && word.starts_with("20")
+                && digits(word) == 4
+                && words.peek().is_some_and(|w| w.len() == 2 && digits(w) == 2);
+    }
+    dated.then_some("dated")
+}
+
+/// What one built-in adapter detects at `root`.
+fn detected_by(env: &ServiceEnv, id: &str, root: PathBuf) -> Result<Vec<Instance>> {
+    let host = host(env, vec![root]);
     let adapter = adapter::builtin(id)?;
     let scopes = adapter.detect_scope(&host)?;
     let detect = view(env, &scopes, &[])?;
@@ -176,6 +260,8 @@ pub(super) fn configured(env: &ServiceEnv, agent: &str, roots: Vec<PathBuf>) -> 
             native_profile: None,
             version: None,
             read_only: true,
+            skills_home: None,
+            skills_with: Vec::new(),
         });
         for instance in &instances {
             for scope in env.adapters().scope(instance)?.read {
@@ -223,6 +309,7 @@ impl Source {
         checked(ctx.env, &root)?;
         let adapter = adapter::builtin(text(params, "agent").unwrap_or_default())?;
         let instance = instance_at(ctx.env, adapter.as_ref(), &root)?;
+        ctx.env.adapters().own_skills(&instance, ctx.env.guard())?;
         let scope = adapter.scope(&instance)?;
         let view = view(ctx.env, &scope.read, &scope.fields)?;
         let staging = trusted_staging(ctx.env, &active.state);
@@ -297,7 +384,7 @@ impl Source {
 }
 
 /// `~/…` for paths under home, so a message never needs the absolute local path.
-fn portable(home: &Path, path: &Path) -> String {
+pub(super) fn portable(home: &Path, path: &Path) -> String {
     match path.strip_prefix(home) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
@@ -519,6 +606,7 @@ pub(super) fn approve_roots(
         &Changeset {
             changes: vec![next.change(paths, &loaded.node)?],
             reverts: None,
+            links: Vec::new(),
         },
     )?;
     Ok(())

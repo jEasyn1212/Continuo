@@ -59,7 +59,15 @@ export interface LocalStatus {
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
     stopped?: Stopped;
   }[];
-  unavailable: { target: string; error: { code: string; message: string } }[];
+  unavailable: {
+    target: string;
+    error: {
+      code: string;
+      message: string;
+      /** For the person, when the service has it: what is in the way, and why. */
+      details?: { path?: string; reason?: string } | null;
+    };
+  }[];
   held_back?: { items: string[] };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };

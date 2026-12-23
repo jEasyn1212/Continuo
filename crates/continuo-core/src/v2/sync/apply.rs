@@ -60,6 +60,7 @@ impl Engine<'_> {
         let changeset = Changeset {
             changes,
             reverts: None,
+            links: p.native.links.clone(),
         };
         let moves_worktree = p.to.is_some() && p.to != p.from;
         let mut report = Report {
@@ -71,6 +72,7 @@ impl Engine<'_> {
             manual_steps: p.manual_steps.clone(),
             given_back: p.given_back.iter().cloned().collect(),
             not_started: p.not_started.iter().cloned().collect(),
+            unreachable: p.unreachable.clone(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
             summary: p.offline.clone().or(status.summary.clone()),

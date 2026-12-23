@@ -18,8 +18,8 @@ import {
   useName,
 } from "./labels";
 import {
+  answered,
   choicesOf,
-  included,
   sourceKey,
   sourcesOf,
   unbound,
@@ -59,11 +59,11 @@ export function ReviewImport({
   const before = useRef<string | null>(null);
   const sources = useMemo(
     () => sourcesOf(instances, progress),
-    [instances, progress.excluded, progress.personas],
+    [instances, progress.excluded, progress.added, progress.personas],
   );
   const vendors = useMemo(
     () => vendorsOf(instances, progress),
-    [instances, progress.excluded, progress.vendors],
+    [instances, progress.excluded, progress.added, progress.vendors],
   );
   const devices = useFresh(
     sync ? `devices@${sync.head}@${sync.remote}` : null,
@@ -194,7 +194,7 @@ export function ReviewImport({
         s.root === conflict.home &&
         s.native_profile === conflict.native_profile,
     );
-    const instance = included(instances, progress.excluded)[at];
+    const instance = answered(instances, progress, preview!)[at];
     if (instance)
       update((old) => ({
         personas: {

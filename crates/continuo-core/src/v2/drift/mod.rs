@@ -317,7 +317,7 @@ impl Drift<'_> {
         }
         let (instance, _) = self.target(target)?;
         let scope = self.host.scope(instance)?;
-        let view = HostView::open(&scope.write, &scope.fields)?;
+        let view = HostView::open_each(&scope.write, &scope.fields)?;
         let owned = self.writer.ownership()?;
         let mut out = Vec::new();
         for r in reviews.iter().filter(|r| leaves(r)) {
@@ -442,7 +442,7 @@ impl Drift<'_> {
         };
         self.lock.guard().verify_node(&region.path)?;
         let rendered = self.host.render(instance, target)?;
-        let view = HostView::open(&rendered.scope.read, &rendered.scope.fields)?;
+        let view = HostView::open_each(&rendered.scope.read, &rendered.scope.fields)?;
         if region.locator.is_some()
             && view
                 .stat(&region.path)?
@@ -475,7 +475,7 @@ impl Drift<'_> {
             return Ok(());
         }
         let original = std::mem::replace(&mut plan.ops, vec![op.clone()]);
-        let write_view = HostView::open(&rendered.scope.write, &rendered.scope.fields)?;
+        let write_view = HostView::open_each(&rendered.scope.write, &rendered.scope.fields)?;
         let mut changes =
             transforms::changeset(&plan, &rendered.scope.write, write_view.materializer())?;
         let mut change = changes.changes.pop().ok_or_else(stale)?;
@@ -574,7 +574,7 @@ impl Drift<'_> {
         let op =
             removal(&region.path, region.locator.as_deref(), &scope.fields).ok_or_else(stale)?;
         plan.ops = vec![op.clone().into()];
-        let view = HostView::open(&scope.write, &scope.fields)?;
+        let view = HostView::open_each(&scope.write, &scope.fields)?;
         // What this file does not let go of alone can still be left to the person.
         let mut removes = true;
         let mut change = match transforms::changeset(&plan, &scope.write, view.materializer()) {
@@ -794,10 +794,12 @@ impl Drift<'_> {
         let mut native = Changeset {
             changes: vec![change],
             reverts: None,
+            links: Vec::new(),
         };
         // A restored file is written like any other apply: private when it holds encrypted text.
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
+        native.links = (self.host).links([&self.target(&region.target)?.0], &native)?;
         let mut rest = transforms::derive_effects(&native, &owned);
         if action != Action::Unmanage {
             rest.extend(transforms::fragment_effects(&native, &owned));

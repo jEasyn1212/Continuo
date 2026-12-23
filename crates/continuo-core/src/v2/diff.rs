@@ -577,6 +577,7 @@ mod tests {
                 fragments: vec![],
             }],
             reverts: None,
+            links: Vec::new(),
         }
     }
 
@@ -600,6 +601,7 @@ mod tests {
                 fragments: vec![fragment.clone()],
             }],
             reverts: None,
+            links: Vec::new(),
         };
         let mut owned = Ownership::new();
         let differ = Differ::new(Path::new("/lab/home"), Confidential::default());
@@ -687,6 +689,7 @@ mod tests {
                     fragments: side("new"),
                 }],
                 reverts: None,
+                links: Vec::new(),
             };
             let owned = Ownership::from([(path.clone(), side("old"))]);
             let differ = Differ::new(Path::new("/lab/home"), Confidential::of(encrypted));

@@ -83,6 +83,10 @@ const TRIP = {
 
 /** What the service remembers. */
 let world: {
+  /** What a scan finds; without it, `AGENTS`. */
+  agents?: Json[];
+  /** Roots the preview refuses, and why. */
+  refuses?: Record<string, { path: string; reason: string }>;
   library: boolean;
   commit: number;
   checkout: number;
@@ -141,7 +145,7 @@ const service: Record<string, (params: Json) => Answer> = {
       })),
     }),
   "system.version": () => ok({ version: "0.7.0" }),
-  "local.scan": () => ok({ instances: AGENTS }),
+  "local.scan": () => ok({ instances: world.agents ?? AGENTS }),
   "sync.status": () =>
     world.library
       ? ok({
@@ -254,7 +258,9 @@ const service: Record<string, (params: Json) => Answer> = {
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
     ok({ head: head(), entries: world.held?.entries ?? [] }),
-  "import.batch_preview": ({ choices, sources, vendors }) => {
+  "import.batch_preview": ({ choices, sources: asked, vendors }) => {
+    const why = (s: Json) => world.refuses?.[String(s.root)];
+    const sources = (asked as Json[]).filter((s) => !why(s));
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
     const views = ((vendors ?? []) as Json[]).map((grant) => ({
       id: grant.id,
@@ -298,7 +304,10 @@ const service: Record<string, (params: Json) => Answer> = {
       effects: [],
       changes: picked.map((c) => ({ path: `notes/${c.id}.md` })),
       incomplete: [],
-      sources: (sources as Json[]).map((s) => ({
+      refused: (asked as Json[]).flatMap((s, source) =>
+        why(s) ? [{ native_profile: null, ...s, source, ...why(s) }] : [],
+      ),
+      sources: sources.map((s) => ({
         native_profile: null,
         persona: null,
         shared: false,
@@ -321,7 +330,7 @@ const service: Record<string, (params: Json) => Answer> = {
         filled: [],
         selects: picked.length > 0,
         conflicts: world.bound
-          ? (sources as Json[])
+          ? sources
               .filter((s) => s.persona && s.persona !== world.bound)
               .map((s) => ({
                 kind: "other_set",
@@ -851,6 +860,103 @@ test("Each item says why it goes where, can be changed, and shows where it lands
     "key-desk": { id: "desk", set: "work" },
   });
   expect((sources as Json[])[1].persona).toBe("work");
+});
+
+test("Configurations of one agent: old copies wait to be ticked, a shared skills directory is said", async () => {
+  const claude = (name: string, more: Json = {}) => ({
+    agent: "claude-code",
+    home: `${HOME}/${name}`,
+    read_only: false,
+    ...more,
+  });
+  const [own, personal] = [`${HOME}/.claude`, `${HOME}/.claude-personal`];
+  world.agents = [
+    claude(".claude", { skills_with: [personal] }),
+    claude(".claude-personal", { skills_home: own, skills_with: [own] }),
+    claude(".claude-backup", { aside: "backup" }),
+    claude(".claude-odd", {
+      refused: { path: "~/.claude-odd/skills", reason: "它指向的目录不存在" },
+    }),
+    ...AGENTS.slice(1),
+  ];
+  await connected();
+  await screen.findByText("已勾选 2 项");
+  const rows = () => [
+    ...screen
+      .getByRole("region", { name: "这台电脑上的 agent" })
+      .querySelectorAll("li"),
+  ];
+  const box = (at: number) =>
+    rows()[at].querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  const roots = () =>
+    (
+      sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+        .sources as Json[]
+    ).map((s) => s.root);
+  expect([0, 1, 2, 3, 4].map((at) => box(at).checked)).toEqual([
+    true,
+    true,
+    false,
+    false,
+    true,
+  ]);
+  expect(roots()).toEqual([own, personal, `${HOME}/.codex`]);
+  expect(rows()[2].textContent).toContain("文件夹名像备份，默认不勾");
+
+  // Known before anything is chosen, on both rows; and one of them alone is not enough.
+  for (const at of [0, 1])
+    expect(rows()[at].textContent).toContain(
+      "共用技能目录：给其中一份的技能，另一份也会读到。",
+    );
+  expect(rows()[4].textContent).not.toContain("共用技能目录");
+  const alone = "只勾这一份时先不写进 agent";
+  expect(rows()[1].textContent).not.toContain(alone);
+  await act(async () => fireEvent.click(box(0)));
+  expect(rows()[1].textContent).toContain(alone);
+  expect(rows()[0].textContent).not.toContain(alone);
+  await act(async () => fireEvent.click(box(0)));
+
+  // Not to be ticked, and why.
+  expect(box(3).disabled).toBe(true);
+  expect(rows()[3].textContent).toContain("这份导入不了，其他的照常");
+  expect(rows()[3].textContent).toContain("它指向的目录不存在");
+
+  // An old copy is read once the person says so.
+  await act(async () => fireEvent.click(box(2)));
+  await waitFor(() => expect(roots()).toContain(`${HOME}/.claude-backup`));
+});
+
+test("A configuration refused on reading stops nothing, and the answers stay with their rows", async () => {
+  const root = `${HOME}/.claude`;
+  world.refuses = {
+    [root]: { path: "~/.claude/skills", reason: "它指向的不是目录" },
+  };
+  await connected();
+  await screen.findByText("已勾选 2 项");
+  const [claude, codex] = screen
+    .getByRole("region", { name: "这台电脑上的 agent" })
+    .querySelectorAll("li");
+  expect(claude.textContent).toContain("这份导入不了，其他的照常");
+  expect(claude.textContent).toContain("它指向的不是目录");
+  expect(claude.querySelector("select")).toBeNull();
+  expect(codex.textContent).not.toContain("导入不了");
+  // The first answer is about the second row.
+  const use = within(codex as HTMLElement).getByRole<HTMLSelectElement>(
+    "combobox",
+    { name: /^Codex .* 的用途$/ },
+  );
+  await act(async () =>
+    fireEvent.change(use, { target: { value: "personal" } }),
+  );
+  await waitFor(() =>
+    expect(
+      sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+        .sources,
+    ).toEqual([
+      { agent: "claude-code", root },
+      { agent: "codex", root: `${HOME}/.codex`, persona: "personal" },
+    ]),
+  );
 });
 
 test("A third-party skill is read only when asked, says what is missing, and is then chosen", async () => {

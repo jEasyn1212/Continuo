@@ -1706,6 +1706,47 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
     }
 
     #[test]
+    fn except_one_with_another_name_elsewhere() {
+        let a = open();
+        let other = a.home.join("another-name.md");
+        fs::hard_link(a.home.join(NATIVES[1]), &other).unwrap();
+        let why = "这个文件在别处还有一个硬链接";
+        let mut look = encrypt();
+        look["action"] = json!("encrypt");
+        let seen = a.ok("library.preview", look);
+        let says = |row: &Value| row["why"].as_str().is_some_and(|w| w.contains(why));
+        let rows = seen["tightens"].as_array().unwrap().iter();
+        assert_eq!(rows.map(says).collect::<Vec<_>>(), [false, true, false]);
+
+        shown();
+        let done = a.ok("library.encrypt", encrypt());
+        let asked = shown();
+        let line = format!(
+            "~/{} 的权限是 0644，收不紧，别的账户还能读：{why}",
+            NATIVES[1]
+        );
+        assert!(asked.contains(&line), "{asked}");
+        let open = done["not_tightened"].as_array().unwrap();
+        assert_eq!(open.len(), 1, "{done}");
+        assert_eq!(open[0]["path"], paths(&a)[1]);
+        assert_eq!(open[0]["reason"], "hard_link");
+        assert!(says(&open[0]), "{done}");
+        assert_eq!(modes(&a), [0o600, 0o644, 0o600]);
+        // It is named as long as it is open, and closed once it is the only name.
+        let status = a.ok("local.status", json!({}));
+        assert!(status["readable_by_others"]
+            .to_string()
+            .contains(NATIVES[1]));
+        let e = a.call("local.apply", json!({"target": AGENTS[1]}));
+        let e = e.unwrap_err();
+        assert_eq!(e.code, "blocked");
+        assert!(says(&json!({"why": e.details.unwrap()["reason"]})));
+        fs::remove_file(other).unwrap();
+        a.apply(AGENTS[1]);
+        assert_eq!(modes(&a), [0o600; 3]);
+    }
+
+    #[test]
     fn but_not_before_the_push_is_known_to_have_arrived() {
         let a = open();
         let hook = |name: &str, script: String| {
