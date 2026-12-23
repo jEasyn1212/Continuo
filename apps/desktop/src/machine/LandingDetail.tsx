@@ -232,8 +232,17 @@ function WritePlan({
   }
   if (!data) return null;
   const changes = data.files.some((f) => f.change !== "unchanged");
+  const steps = data.manual_steps.filter(
+    // The folders that stay are named above already.
+    (step) => !data.kept_packages?.some((k) => step.includes(k.path)),
+  );
   if (!changes && settled)
-    return <p className="muted">知识库里没有更新，不用写入。</p>;
+    return (
+      <>
+        <p className="muted">知识库里没有更新，不用写入。</p>
+        <Listed title="还要你自己做" items={steps} />
+      </>
+    );
   return (
     <section className="plan" aria-label="写入预览">
       <h3>
@@ -242,13 +251,7 @@ function WritePlan({
       <Files files={data.files} empty="不会改动任何文件。" />
       <Effects effects={data.effects} />
       <Degradations items={data.degradations} />
-      <Listed
-        title="写入后要你自己做"
-        items={data.manual_steps.filter(
-          // The folders that stay are named above already.
-          (step) => !data.kept_packages?.some((k) => step.includes(k.path)),
-        )}
-      />
+      <Listed title="写入后要你自己做" items={steps} />
       <p className="muted">
         写入后，这个 agent 每次开始都会读这些内容，大约{" "}
         {data.budget.estimated_tokens} 个 token。

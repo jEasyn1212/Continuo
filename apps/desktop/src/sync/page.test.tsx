@@ -375,6 +375,24 @@ test.each([
   expect(panel()).toContain(text);
 });
 
+test("What is left to do by hand after a decision or a sync is said", async () => {
+  const step = "请在 ~/.hermes/config.yaml 里手工删掉「press」";
+  answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
+  answers["sync.decide"] = new Ask({ applied: [], manual_steps: [step] });
+  answers["sync.run"] = {
+    remote: null,
+    pushed: false,
+    apply: { manual_steps: [step] },
+  };
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain(`还要你自己做${step}`);
+  await tab(/^等你处理/);
+  await click("接受");
+  await click("去确认");
+  expect(panel()).toContain(`还要你自己做${step}`);
+});
+
 test("Closing the confirmation decides nothing and keeps the page as it was", async () => {
   answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
   answers["sync.decide"] = new Ask({});

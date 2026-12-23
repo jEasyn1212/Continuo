@@ -73,6 +73,14 @@ const REGIONS: Record<RegionStatus, State> = {
     about: "本机文件和知识库一样。",
   },
 };
+/** `kept` for one key of a file, where a folder has no locator. */
+const BY_HAND: State = {
+  rank: 12,
+  mark: "✎",
+  text: "有一项要手工删",
+  about:
+    "知识库里已经没有这一项，但它在配置文件里的写法没法只删它自己，所以 Continuo 没有动。要删就自己改那个文件，再点「刷新」。",
+};
 /** A state this page does not know yet, from a newer service. */
 const UNKNOWN: State = {
   rank: 9,
@@ -153,7 +161,11 @@ export function stateOf(
   const held = heldOf(status, id, waiting);
   const states = regions
     .filter((r) => !held.length || !undecided(r))
-    .map((r): State => REGIONS[r.status] ?? UNKNOWN);
+    .map((r): State =>
+      r.status === "kept" && r.region.locator?.startsWith("/")
+        ? BY_HAND
+        : (REGIONS[r.status] ?? UNKNOWN),
+    );
   if (held.length) states.push(REGIONS.pending_review);
   if (!states.length) return NEVER;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));

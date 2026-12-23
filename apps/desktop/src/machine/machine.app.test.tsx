@@ -437,6 +437,20 @@ test("A skill folder with the person's files stays as a whole, and names them", 
   expect(text()).toContain("文件夹留着");
 });
 
+test("A key that only the person can take out of a file is said", async () => {
+  const key = region(".hermes/config.yaml", "kept");
+  key.region.locator = "/mcp_servers/press" as unknown as null;
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [key] },
+  ];
+  const step = "请手工删掉「press」";
+  answers["local.plan"] = () => ok(plan([], { manual_steps: [step] }));
+  await open();
+  await screen.findByText(step);
+  expect(text()).toContain("有一项要手工删");
+  expect(text()).not.toContain("文件夹");
+});
+
 test("Encrypted content other accounts can read is said, and a write tightens it", async () => {
   Object.assign(status, {
     readable_by_others: { paths: [`${HOME}/.claude/CLAUDE.md`, "/other"] },
