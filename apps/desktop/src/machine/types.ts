@@ -48,6 +48,8 @@ export interface RollbackPreview {
   binding: string;
   effects: Effect[];
   files: FileSummary[];
+  /** Files other landings came to use since: they stay as they are. */
+  kept?: { path: string; targets: string[] }[];
 }
 export interface RolledBack {
   receipt: string;
@@ -103,6 +105,23 @@ export interface TakeoverStatus {
     recorded_at: number;
   } | null;
 }
+/** One folder a landing left, by moving or by leaving the layout, with something still in it. */
+export interface LeftBehind {
+  target: string;
+  agent: string;
+  home: string;
+  /** `waiting`: its removal is not decided yet, and all of it is still in use. */
+  state: "left" | "waiting";
+  /** Entries of `sync.held`, when `state` is `waiting`. */
+  waiting: string[];
+  /** Something can go now, with `local.apply` of this target. */
+  removable: boolean;
+  regions: Region[];
+  kept_packages?: KeptPackage[];
+  manual_steps: string[];
+  /** Only while its agent cannot be judged. */
+  error?: { code: string; message: string };
+}
 export interface MachineStatus extends Omit<
   LocalStatus,
   "targets" | "takeover"
@@ -114,6 +133,7 @@ export interface MachineStatus extends Omit<
     kept_packages?: KeptPackage[];
   }[];
   takeover?: Partial<TakeoverStatus>;
+  left?: LeftBehind[];
 }
 
 /** `local.takeover_revert_preview`. */

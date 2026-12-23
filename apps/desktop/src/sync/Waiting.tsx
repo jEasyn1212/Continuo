@@ -8,6 +8,7 @@ import {
   PathText,
   useAgents,
   useShell,
+  useTitle,
   itemName,
   isMove,
   isSameText,
@@ -281,6 +282,7 @@ function HeldPanel({
 }) {
   const change = useChange(reread);
   const { openPage } = useShell();
+  const title = useTitle();
   if (!list)
     return count ? (
       <Panel title="等你确认">
@@ -321,12 +323,17 @@ function HeldPanel({
           ...(item.version && { version: item.version }),
         });
       },
-      (data) =>
-        decision !== "accept"
-          ? DECIDED[decision]
-          : (data as { applied?: unknown[] })?.applied?.length
-            ? accepted(item)
-            : "接受了，本机的文件不用改。",
+      (data) => {
+        if (decision !== "accept") return DECIDED[decision];
+        const done = data as { applied?: unknown[]; with?: string[] } | null;
+        const others = byLanding(done?.with ?? []).map(
+          ([id, names]) => `${title(id)} 的${brief(names)}`,
+        );
+        return [
+          done?.applied?.length ? accepted(item) : "接受了，本机的文件不用改。",
+          others.length ? `一起接受的还有：${others.join("；")}。` : "",
+        ].join("");
+      },
     );
 
   return (
@@ -353,12 +360,17 @@ function HeldPanel({
         <HeldCard
           key={item.item}
           item={item}
-          together={
-            isLayout(item)
-              ? list.held.filter(
-                  (h) => isLayout(h) && h.key.target === item.key.target,
-                ).length
-              : 1
+          others={
+            item.with ??
+            list.held
+              .filter(
+                (h) =>
+                  h !== item &&
+                  isLayout(item) &&
+                  isLayout(h) &&
+                  h.key.target === item.key.target,
+              )
+              .map((h) => h.item)
           }
           busy={change.busy}
           decide={(decision) => void decide(item, decision)}
@@ -409,6 +421,21 @@ function accepted(item: Held): string {
   return `接受了，${what}。agent 里要开新会话才会用上。`;
 }
 
+/** What `with` names, landing by landing. */
+function byLanding(items: string[]): [landing: string, names: string[]][] {
+  const found = new Map<string, string[]>();
+  for (const item of items) {
+    const { target = "", name } = itemName(item);
+    found.set(target, [...(found.get(target) ?? []), name]);
+  }
+  return [...found];
+}
+/** A whole landing may be dozens of entries; each has its own card. */
+const brief = (names: string[]) =>
+  names.length > 4
+    ? `「${names.slice(0, 3).join("」「")}」等 ${names.length} 项`
+    : `「${names.join("」「")}」`;
+
 function LandingName({ id }: { id: string }) {
   const landing = useAgents().layout?.targets.find((t) => t.id === id);
   return landing ? (
@@ -420,13 +447,13 @@ function LandingName({ id }: { id: string }) {
 
 function HeldCard({
   item,
-  together,
+  others,
   busy,
   decide,
 }: {
   item: Held;
-  /** How many entries accepting this one accepts, itself included. */
-  together: number;
+  /** The other items that accepting this one accepts. */
+  others: string[];
   busy: boolean;
   decide: (decision: Decision) => void;
 }) {
@@ -448,11 +475,21 @@ function HeldCard({
       <p>
         <strong>{outcome(item)}</strong>
       </p>
-      {together > 1 && (
-        <p>
-          接受其中任何一项，就是接受整个落点：一起等着的 {together}{" "}
-          项会同时生效。
-        </p>
+      {others.length > 0 && (
+        <div className="inset">
+          <strong>接受这一项，会一起接受另外 {others.length} 项</strong>
+          <ul className="sync-items">
+            {byLanding(others).map(([id, names]) => (
+              <li key={id} className="sync-item">
+                <LandingName id={id} />
+                <span>{brief(names)}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="muted">
+            它们写在同一处，或者属于同一次布局变化，只能一起换。「暂缓」和「不要这个候选」只管这一项。
+          </p>
+        </div>
       )}
       <KeptPackages items={item.kept_packages} />
       <div>

@@ -68,6 +68,8 @@ pub const TABLE: &[Row] = &[
     // back writes one.
     row("local.rollback remove", &[("local.rollback", Presence)]),
     row("local.rollback script", &[("local.rollback", Owner)]),
+    // A connection that is not there now is a new one.
+    row("local.rollback mcp", &[("local.rollback", Owner)]),
     // Incoming changes held for review: accepting code needs the owner, holding it does not.
     row("sync.decide accept script", &[("sync.decide", Owner)]),
     row("sync.decide defer", &[("sync.decide", Presence)]),

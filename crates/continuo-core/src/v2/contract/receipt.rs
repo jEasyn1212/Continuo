@@ -3,7 +3,7 @@
 //! Receipts also carry the ownership record (fragments per node). A change set that writes no
 //! native bytes but changes ownership (for example a new reader of an existing block) gets an
 //! ownership-only receipt with `writes: 0`; one that changes neither gets no receipt at all.
-use super::plan::Fragment;
+use super::plan::{dir_mode_changed, node_sha256, Fragment, NodeState};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -27,6 +27,12 @@ pub struct ReceiptEntry {
     /// `NodeState::sha256()` before and after; `None` = absent.
     pub before: Option<String>,
     pub after: Option<String>,
+    /// Permissions of a directory before and after, which its digest does not cover. Receipts of
+    /// earlier versions do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_mode: Option<u32>,
     /// Writer-internal reference to the stored `before` node, when it was written over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
@@ -39,6 +45,13 @@ pub struct ReceiptEntry {
     /// Ownership after this receipt: one record per managed region.
     #[serde(default)]
     pub fragments: Vec<Fragment>,
+}
+
+impl ReceiptEntry {
+    /// `node` is what this entry left at its path.
+    pub fn left(&self, node: &Option<NodeState>) -> bool {
+        node_sha256(node) == self.after && !dir_mode_changed(node.as_ref(), self.after_mode)
+    }
 }
 
 /// Outcome of startup recovery from an unfinished journal (A3).

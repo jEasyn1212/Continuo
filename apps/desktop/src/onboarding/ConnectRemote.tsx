@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useLocalAction, useShell } from "../common";
+import { outcomeUnknown, useLocalAction, useShell } from "../common";
 import type { Progress, Update } from "./progress";
 import { Ended, Field, Needs, ReadFirst, Recheck, useChange } from "./steps";
 import type { LibraryFacts, SyncRun } from "./types";
@@ -17,18 +17,22 @@ export function ConnectRemote({
   const change = useChange();
   const { sync } = useShell();
   const [unapproved, setUnapproved] = useState(false);
+  // Which of the two steps the last answer is about.
+  const [pushed, setPushed] = useState(false);
   const { remote_configured: approved, remote_url: address } = (sync ??
     {}) as LibraryFacts;
   const problem = remoteProblem(progress.remote);
 
   const push = () => {
     setUnapproved(false);
+    setPushed(true);
     return change.go(
       () => run<SyncRun>("sync.run"),
       (result) => setUnapproved(!result.remote),
     );
   };
   async function connect() {
+    setPushed(false);
     const outcome = await change.go(() =>
       run("repo.remote", { remote: progress.remote }),
     );
@@ -62,7 +66,9 @@ export function ConnectRemote({
           now={
             sync?.remote
               ? "私有仓已经连上。"
-              : "知识库在这台电脑上，还没有推到私有仓。用同一个地址再试一次是安全的。"
+              : pushed && outcomeUnknown(change.error)
+                ? "知识库在这台电脑上，第一次推送有没有到私有仓还不知道。再点一次推送是安全的：会先查私有仓。"
+                : "知识库在这台电脑上，还没有推到私有仓。用同一个地址再试一次是安全的。"
           }
         />
         {unapproved && (

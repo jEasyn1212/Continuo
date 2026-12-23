@@ -502,6 +502,206 @@ fn deletion_vs_edit_can_select_deletion_without_resurrection() {
     assert_eq!(fs::read(b.active.join("notes/a.md")).unwrap(), b"original");
 }
 
+/// The sets after `deleted` were deleted on one machine and edited on the other: a change without
+/// a commit of its own is in the last one of `deletes`. It is decided once on each machine, and
+/// both have to come out with the same library.
+fn sets_after(
+    start: &[(&str, &str)],
+    deleted: &[&str],
+    deletes: &[&[(&str, &str)]],
+    edits: &[(&str, &str)],
+    keep: bool,
+) -> BTreeMap<String, String> {
+    let text = |path: &str| start.iter().find(|(p, _)| *p == path).unwrap().1;
+    let markers: Vec<_> = deleted
+        .iter()
+        .map(|path| {
+            let (kind, rest) = path.split_once('/').unwrap();
+            let id = rest.split(['.', '/']).next().unwrap();
+            let previous = digest_record(path, text(path));
+            let marker = format!("id='{id}'\nprevious='{previous}'\n");
+            (format!("deleted/{kind}/{id}.toml"), marker)
+        })
+        .collect();
+    let mut results = [true, false].map(|decided_by_the_editor| {
+        let a = Device::source(start);
+        let b = Device::join(&a.remote());
+        let delete = |push: bool| {
+            let (last, earlier) = deletes.split_last().unwrap();
+            for commit in earlier {
+                a.edit(commit);
+            }
+            let mut last = last.to_vec();
+            last.extend(deleted.iter().map(|path| (*path, "<remove>")));
+            last.extend(markers.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+            a.edit(&last);
+            if push {
+                a.push();
+            }
+        };
+        let decides = if decided_by_the_editor {
+            delete(true);
+            b.edit(edits);
+            &b
+        } else {
+            b.edit(edits);
+            b.push();
+            delete(false);
+            &a
+        };
+        let plan = decides.fetch().unwrap();
+        let choices: BTreeMap<_, _> = plan
+            .conflicts()
+            .iter()
+            .map(|key| {
+                // Only entries are kept; a set both changed is taken from the deleting side.
+                let editor = keep && !key.starts_with("sets/");
+                let local = editor == decided_by_the_editor;
+                (key.clone(), if local { Side::Local } else { Side::Remote })
+            })
+            .collect();
+        assert!(choices.len() >= deleted.len(), "{choices:?}");
+        let proof = approve(&plan.resolution_binding(&choices).unwrap());
+        let head = decides
+            .s
+            .integrate(
+                &decides.lock(),
+                &plan,
+                &Drafts::new(),
+                &choices,
+                Some(&proof),
+                &pause,
+            )
+            .unwrap();
+        let files = decides.s.files(&head).unwrap().into_keys();
+        files
+            .filter(|path| path != "continuo.toml")
+            .map(|path| (path.clone(), decides.show(&path)))
+            .collect::<BTreeMap<_, _>>()
+    });
+    assert_eq!(results[0], results[1], "it matters where one decides");
+    let mut all = std::mem::take(&mut results[0]);
+    for path in deleted {
+        let live = all.get(*path).map(String::as_str);
+        let edited = edits.iter().find(|(p, _)| p == path).map(|(_, text)| *text);
+        assert_eq!(live, edited.filter(|_| keep), "{path}");
+    }
+    all.retain(|path, _| path.starts_with("sets/"));
+    all
+}
+
+#[test]
+fn keeping_an_edited_entry_puts_it_back_where_its_deletion_took_it_out() {
+    let start = [
+        ("notes/first.md", "first"),
+        ("notes/last.md", "last"),
+        ("notes/rule.md", "rule"),
+        ("skills/paper/SKILL.md", SKILL),
+        ("mcp/press.toml", "transport='stdio'\ncommand='press'\n"),
+        (
+            "sets/common.toml",
+            "always=['first','rule','last']\nskills=['paper']\nmcp=['press']\nonly={notes={rule=['codex']},mcp={press=['codex']}}\n",
+        ),
+        (
+            "sets/work.toml",
+            "on_demand=[{note='rule',when='On Mondays'}]\n",
+        ),
+    ];
+    let skill = SKILL.replace("fold\n", "fold twice\n");
+    let press = "transport='stdio'\ncommand='press-two'\n";
+    let sets = sets_after(
+        &start,
+        &["notes/rule.md", "skills/paper/SKILL.md", "mcp/press.toml"],
+        // Something else was added at the same time, right where the note was.
+        &[&[
+            ("notes/new.md", "new"),
+            ("sets/common.toml", "always=['first','new','last']\n"),
+            ("sets/work.toml", "title='Work'\n"),
+        ]],
+        &[
+            ("notes/rule.md", "rule two"),
+            ("skills/paper/SKILL.md", &skill),
+            ("mcp/press.toml", press),
+            // Who gets it was changed as well: that is what comes back.
+            (
+                "sets/common.toml",
+                "always=['first','rule','last']\nskills=['paper']\nmcp=['press']\nonly={notes={rule=['codex']},mcp={press=['hermes']}}\n",
+            ),
+        ],
+        true,
+    );
+    assert_eq!(
+        sets["sets/common.toml"],
+        "always = [\n  \"first\",\n  \"rule\",\n  \"new\",\n  \"last\",\n]\nskills = [\n  \"paper\",\n]\nmcp = [\n  \"press\",\n]\nonly = { notes = { rule = [\"codex\"] }, mcp = { press = [\"hermes\"] } }\n"
+    );
+    assert_eq!(
+        sets["sets/work.toml"],
+        "title = \"Work\"\non_demand = [\n  { note = \"rule\", when = \"On Mondays\" },\n]\n"
+    );
+}
+
+#[test]
+fn only_what_the_deletion_itself_took_out_comes_back() {
+    let layout = "[[targets]]\nid='desk'\nagent='codex'\nhome='~/fictional-root'\n";
+    let start = [
+        ("notes/rule.md", "rule"),
+        ("notes/other.md", "other"),
+        ("layouts/default.toml", layout),
+        ("sets/common.toml", "always=['rule']\n"),
+        ("sets/home.toml", "always=['rule']\n"),
+        ("sets/work.toml", "always=['rule','other']\n"),
+        ("sets/trip.toml", "always=['rule']\n"),
+    ];
+    let gone = format!(
+        "id='home'\nprevious='{}'\n",
+        digest_record("sets/home.toml", "always=['rule']\n")
+    );
+    let sets = sets_after(
+        &start,
+        &["notes/rule.md"],
+        &[
+            // Taken out on its own before, and a whole set deleted.
+            &[("sets/work.toml", "always=['other']\n")],
+            &[
+                ("sets/home.toml", "<remove>"),
+                ("deleted/sets/home.toml", &gone),
+            ],
+            // The deletion: `trip` names another note in its place, as after a rename.
+            &[
+                ("sets/common.toml", "always=[]\n"),
+                ("sets/trip.toml", "always=['rule-two']\n"),
+                ("notes/rule-two.md", "rule"),
+            ],
+        ],
+        &[("notes/rule.md", "rule, edited")],
+        true,
+    );
+    let named = |set: &str| sets.get(set).map(|text| text.contains("\"rule\""));
+    assert_eq!(named("sets/common.toml"), Some(true), "{sets:?}");
+    assert_eq!(named("sets/work.toml"), Some(false), "{sets:?}");
+    assert_eq!(named("sets/trip.toml"), Some(false), "{sets:?}");
+    assert_eq!(named("sets/home.toml"), None, "{sets:?}");
+}
+
+#[test]
+fn deleting_an_edited_entry_takes_it_out_of_the_sets_the_edit_added() {
+    let sets = sets_after(
+        &[
+            ("notes/rule.md", "rule"),
+            ("sets/common.toml", "always=['rule']\n"),
+            ("sets/work.toml", "title='Work'\n"),
+        ],
+        &["notes/rule.md"],
+        &[&[("sets/common.toml", "always=[]\n")]],
+        &[
+            ("notes/rule.md", "rule, edited"),
+            ("sets/work.toml", "title='Work'\nalways=['rule']\n"),
+        ],
+        false,
+    );
+    assert!(!sets.values().any(|text| text.contains("rule")), "{sets:?}");
+}
+
 #[test]
 fn separately_valid_changes_may_form_an_invalid_merged_tree() {
     let a = Device::source(&[("notes/a.md", "original")]);

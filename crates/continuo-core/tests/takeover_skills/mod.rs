@@ -107,9 +107,14 @@ impl Device {
     }
 
     fn take(&self) -> Value {
-        let preview = self.call("local.takeover_preview", json!({})).unwrap();
+        self.take_with(json!({}))
+    }
+
+    fn take_with(&self, mut params: Value) -> Value {
+        let preview = self.call("local.takeover_preview", params.clone()).unwrap();
         assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);
-        self.call("local.takeover", json!({"plan": preview["plan"]}))
+        params["plan"] = preview["plan"].clone();
+        self.call("local.takeover", params)
             .unwrap_or_else(|e| panic!("{e} {:?}", e.details))
     }
 }
@@ -254,4 +259,219 @@ fn renamed_edited_and_linked_imports_leave_no_second_copy() {
     a.settled();
     a.give_back(&done["batch_id"]);
     assert_eq!(a.agents(), before);
+}
+
+const KIT: &str = "hub/kit";
+/// Where the three agents look for skills.
+const SHELVES: [&str; 3] = [".claude/skills", ".agents/skills", ".hermes/skills"];
+
+fn kit_ids() -> Vec<String> {
+    (1..=12).map(|n| format!("sheet-{n:02}")).collect()
+}
+
+impl Device {
+    /// A checkout an earlier tool made, and a link to each of its skills for each agent.
+    fn with_kit() -> Self {
+        let a = Self::with_agents();
+        let kit = a.at(KIT);
+        for id in kit_ids() {
+            let dir = kit.join("skills").join(&id);
+            fs::create_dir_all(dir.join("references")).unwrap();
+            let text = format!("---\nname: {id}\ndescription: Fold {id}\n---\nCrease it.\n");
+            fs::write(dir.join("SKILL.md"), text).unwrap();
+            fs::write(dir.join("references/card.md"), CARD).unwrap();
+        }
+        let git = |args: &[&str]| Git::default().run(&kit, args, None).unwrap();
+        git(&["init", "--template=", "-b", "main"]);
+        let from = "https://source.invalid/art/paper-kit.git";
+        git(&["remote", "add", "origin", from]);
+        git(&["add", "--", "."]);
+        git(&["commit", "-m", "kit"]);
+        for shelf in SHELVES {
+            fs::create_dir_all(a.at(shelf)).unwrap();
+            for id in kit_ids() {
+                // Written both ways, as people and tools do.
+                let to = match id.ends_with('1') {
+                    true => kit.join("skills").join(&id),
+                    false => Path::new("../..").join(KIT).join("skills").join(&id),
+                };
+                symlink(to, a.at(shelf).join(&id)).unwrap();
+            }
+        }
+        a
+    }
+
+    /// Import every skill of the kit; the person names the folder each link leads to.
+    fn import_kit(&self) {
+        let mut params = json!({"sources":[
+            {"agent":"claude-code","root":"~/.claude"},
+            {"agent":"codex","root":"~/.codex"},
+            {"agent":"hermes","root":"~/.hermes"}
+        ]});
+        let found = self.call("import.batch_preview", params.clone()).unwrap();
+        let rows = |found: &Value, id: &str| -> Vec<Value> {
+            let items = found["items"].as_array().unwrap();
+            items.iter().filter(|r| r["id"] == id).cloned().collect()
+        };
+        let mut vendors = Vec::new();
+        for id in kit_ids() {
+            let mut sources = Vec::new();
+            for row in rows(&found, &id) {
+                for s in row["sources"].as_array().unwrap() {
+                    sources.push(json!({"agent":s["agent"],"path":row["external"]["path"]}));
+                }
+            }
+            assert_eq!(sources.len(), 3, "{id}: {found:#}");
+            vendors.push(json!({"id":id,"license":"MIT","sources":sources}));
+        }
+        params["vendors"] = json!(vendors);
+        let found = self.call("import.batch_preview", params.clone()).unwrap();
+        let mut choices = json!({});
+        for id in kit_ids() {
+            let row = &rows(&found, &id)[0];
+            assert_eq!(row["selectable"], true, "{row:#}");
+            choices[row["key"].as_str().unwrap()] = json!({"id":id,"set":"common"});
+        }
+        for row in found["items"].as_array().unwrap() {
+            if row["load"] == "always" {
+                choices[row["key"].as_str().unwrap()] =
+                    json!({"id":row["sources"][0]["agent"],"set":"common"});
+            }
+        }
+        params["choices"] = choices;
+        let preview = self.call("import.batch_preview", params.clone()).unwrap();
+        params["preview"] = preview["digest"].clone();
+        let done = self.call("import.batch_commit", params).unwrap();
+        assert_eq!(done["published"], true, "{done}");
+    }
+
+    /// Every link of the kit now leads into the library, or is a copy of it.
+    fn assert_kit_taken(&self) {
+        for (shelf, id) in SHELVES
+            .iter()
+            .flat_map(|s| kit_ids().into_iter().map(move |id| (s, id)))
+        {
+            let place = self.at(shelf).join(&id);
+            match fs::read_link(&place) {
+                Ok(to) => assert!(to.starts_with(self.root()), "{place:?} -> {to:?}"),
+                Err(_) => assert!(*shelf == ".hermes/skills" && place.is_dir(), "{place:?}"),
+            }
+            assert_eq!(
+                fs::read_to_string(place.join("references/card.md")).unwrap(),
+                CARD
+            );
+        }
+    }
+
+    /// The local record of the folders named for an import, as an import before it existed, or
+    /// one on another machine, leaves it.
+    fn forget_import(&self) {
+        let dir = continuo_core::v2::contract::LocalPaths::for_home(&self.home);
+        let mut gone = 0;
+        for entry in fs::read_dir(dir.config_dir()).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if name.starts_with("import-sources-") {
+                let mode = fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+                fs::remove_file(path).unwrap();
+                gone += 1;
+            }
+        }
+        assert_eq!(gone, 1);
+    }
+}
+
+/// Three agents with a dozen links each into one checkout. Where the person named its folders for
+/// the import nothing is left to decide; elsewhere the links go when the person chooses them.
+/// Either way only the links move, and every one comes back.
+#[test]
+fn a_dozen_links_of_each_agent_go_checked_or_chosen_and_come_back() {
+    let a = Device::with_kit();
+    // Somebody else's: only the folder it leads to is called like one of the skills.
+    let (tool, other) = (a.at("tools/sheet-01"), a.at(".hermes/skills/binding"));
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("SKILL.md"),
+        "---\nname: binding\ndescription: Sew\n---\nSew.\n",
+    )
+    .unwrap();
+    symlink(&tool, &other).unwrap();
+    let (before, hub) = (a.agents(), tree(&a.at("hub")));
+    a.import_kit();
+    let preview = a.call("local.takeover_preview", json!({})).unwrap();
+    assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);
+    assert_eq!(preview["replaced_links"], json!([]));
+    let kept = &preview["kept_links"];
+    assert_eq!(kept.as_array().unwrap().len(), 1, "{kept:#}");
+    assert_eq!(kept[0]["path"], json!(other));
+    assert_eq!(kept[0]["original_target"], json!(tool));
+    let done = a.take();
+    a.assert_kit_taken();
+    assert_eq!(fs::read_link(&other).unwrap(), tool);
+    a.give_back(&done["batch_id"]);
+    assert_eq!(a.agents(), before);
+    assert_eq!(tree(&a.at("hub")), hub);
+
+    // The same on a machine where nobody named those folders. The preview only reads where each
+    // link points; the person chooses all of them at once.
+    a.forget_import();
+    let preview = a.call("local.takeover_preview", json!({})).unwrap();
+    assert_eq!(preview["ready"], false);
+    let blockers = preview["blockers"].as_array().unwrap();
+    let mut links = Vec::new();
+    for b in blockers {
+        assert_eq!(b["kind"], "unverified_link", "{b:#}");
+        let path = Path::new(b["path"].as_str().unwrap());
+        assert_eq!(json!(fs::read_link(path).unwrap()), b["link"]);
+        assert_eq!(b["behind"], "unread");
+        links.push(b["path"].clone());
+    }
+    assert_eq!(links.len(), 36);
+    assert_eq!(a.agents(), before);
+
+    // One by one, or all; an agent may not choose for the person.
+    let some = json!({"replace_links": links[1..]});
+    let left = a.call("local.takeover_preview", some).unwrap();
+    assert_eq!(left["ready"], false);
+    assert_eq!(left["blockers"].as_array().unwrap().len(), 1);
+    assert_eq!(left["blockers"][0]["path"], links[0]);
+    let all = json!({"replace_links": links});
+    for m in ["local.takeover_preview", "local.takeover"] {
+        let mut params = all.clone();
+        if m == "local.takeover" {
+            params["plan"] = json!("0".repeat(64));
+        }
+        let refused = a.svc.call(&Caller::mcp(Policy::FULL), m, params);
+        assert_eq!(refused.unwrap_err().code, "needs_local_confirmation", "{m}");
+    }
+    let ready = a.call("local.takeover_preview", all.clone()).unwrap();
+    assert_eq!(ready["ready"], true, "{:#}", ready["blockers"]);
+    let going = ready["replaced_links"].as_array().unwrap();
+    assert_eq!(going.len(), 36);
+    let summary = ready["summary"].to_string();
+    assert!(summary.contains("36 个"), "{summary}");
+    for path in &links {
+        assert!(summary.contains(path.as_str().unwrap()), "{path}");
+    }
+    let params = json!({"plan": ready["plan"], "replace_links": links});
+    a.deny("local.takeover", params.clone());
+    // The confirmation is for these links as they are.
+    let one = a.at(".hermes/skills/sheet-05");
+    let to = fs::read_link(&one).unwrap();
+    fs::remove_file(&one).unwrap();
+    symlink("../../hub/kit/skills/sheet-06", &one).unwrap();
+    let moved = a.call("local.takeover", params.clone()).unwrap_err();
+    assert_eq!(moved.code, "plan_changed");
+    fs::remove_file(&one).unwrap();
+    symlink(&to, &one).unwrap();
+    // So is the plan: without the choice it is another one.
+    let unchosen = a.call("local.takeover", json!({"plan": ready["plan"]}));
+    assert_eq!(unchosen.unwrap_err().code, "blocked");
+
+    let done = a.take_with(all);
+    a.assert_kit_taken();
+    a.give_back(&done["batch_id"]);
+    assert_eq!(a.agents(), before);
+    assert_eq!(tree(&a.at("hub")), hub);
 }
