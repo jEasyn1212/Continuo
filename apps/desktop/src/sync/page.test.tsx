@@ -30,6 +30,8 @@ class Ask {
   constructor(readonly after: unknown = {}) {}
 }
 let answers: Record<string, unknown>;
+/** What the App says of the last look it took by itself. */
+let last: { at: number; error: object | null } | null;
 let calls: { command: string; method: string; params: Params }[];
 const made = (method: string) =>
   calls.filter((c) => c.method === method && c.command === "api_call");
@@ -94,7 +96,8 @@ const REPORT = {
 async function open() {
   calls = [];
   invoke.mockImplementation(
-    async (command: string, { method, params }: Record<string, never>) => {
+    async (command: string, { method, params }: Record<string, never> = {}) => {
+      if (command === "last_check") return last;
       calls.push({ command, method, params });
       let answer = answers[method];
       if (typeof answer === "function") answer = await answer(params, command);
@@ -143,6 +146,7 @@ const type = (label: string, value: string) =>
 
 beforeEach(() => {
   invoke.mockReset();
+  last = null;
   answers = {
     "system.version": { version: "0.7.0" },
     "system.describe": {
@@ -276,6 +280,59 @@ test.each([
     expect(panel()).toContain("没有推送上去，本机的改动都还在");
   },
 );
+
+const failed = (code: string, details: Params = {}) => ({
+  at: 1_797_000_000,
+  error: { code, message: "words of the service", details },
+});
+const checked = () =>
+  act(async () => window.dispatchEvent(new Event("continuo:checked")));
+
+test("A look the App took by itself says why it failed, until a sync says how that ended", async () => {
+  answers["sync.run"] = REPORT;
+  await open();
+  expect(panel()).not.toContain("最近一次自动同步");
+  last = failed("git_failed", { reason: "remote_unreachable" });
+  await checked();
+  expect(panel()).toContain("最近一次自动同步没有成功");
+  expect(panel()).toContain("连不上 GitHub");
+  last = failed("blocked", { reason: "github_login" });
+  await checked();
+  expect(panel()).toContain("gh auth login");
+  expect(panel()).not.toContain("连不上 GitHub");
+  await click("立即同步");
+  expect(panel()).not.toContain("最近一次自动同步");
+});
+
+test("A look that worked, and one that only found conflicts, add nothing", async () => {
+  last = { at: 1_797_000_000, error: null };
+  await open();
+  expect(panel()).not.toContain("最近一次自动同步");
+  last = failed("blocked", { conflicts: ["note:rules"] });
+  await checked();
+  expect(panel()).not.toContain("最近一次自动同步");
+  last = failed("blocked", {
+    conflicts: ["note:rules"],
+    drafts: ["note:rules"],
+  });
+  await checked();
+  expect(panel()).toContain("没存好的改动，和取回来的内容撞上了");
+});
+
+test("A push the App does not know the end of is not called failed or done", async () => {
+  last = failed("git_failed", { publication: "unknown" });
+  await open();
+  expect(panel()).toContain("还不能确定有没有推上去，下次同步会核对");
+});
+
+test("What the App fetched by itself is in every list without a refresh", async () => {
+  await open();
+  screen.getByRole("tab", { name: "等你处理" });
+  answers["sync.held"] = lists({ held: [HELD] });
+  answers["sync.status"] = status({ held: [HELD] as never });
+  await checked();
+  screen.getByRole("tab", { name: "等你处理 (1)" });
+});
 
 test("No remote is only said when the service says so", async () => {
   answers["sync.status"] = status({ remote: null, unpushed: 3 });

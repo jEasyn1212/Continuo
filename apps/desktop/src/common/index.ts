@@ -2,9 +2,12 @@
 export {
   call, // reads only; changes go through `useLocalAction`
   desktopAvailable,
+  lastCheck,
+  onChecked,
   ServiceError,
   type Connection,
   type ConfirmationRequest,
+  type LastCheck,
 } from "../api";
 export * from "../operations";
 export * from "./agents";

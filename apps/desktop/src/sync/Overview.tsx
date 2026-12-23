@@ -12,14 +12,16 @@ import {
   ServiceError,
   useShell,
   visible,
+  type LastCheck,
   type LocalStatus,
 } from "../common";
-import { Can, Outcome, useChange, type Change } from "./change";
+import { Can, Outcome, Unknown, useChange, type Change } from "./change";
 import {
   duration,
   entryName,
   findingsOf,
   mergedText,
+  outcomeUnknown,
   ruleText,
   time,
   type DeviceList,
@@ -38,6 +40,7 @@ export function Overview({
   local,
   held,
   devices,
+  last,
   openTab,
   reread,
 }: {
@@ -45,6 +48,8 @@ export function Overview({
   local?: LocalStatus;
   held?: HeldList;
   devices?: DeviceList;
+  /** The last look the App took by itself. */
+  last: LastCheck | null;
   openTab: (tab: TabId) => void;
   reread: () => void;
 }) {
@@ -93,6 +98,9 @@ export function Overview({
       />
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
+        {last?.error && !sync.result && (
+          <Unattended at={last.at} error={last.error} openTab={openTab} />
+        )}
         <Can method="sync.run" />
         <div className="actions">
           <Can method="sync.check" quiet>
@@ -467,6 +475,37 @@ function Disclosure({
       </Can>
       <Outcome of={change} />
     </Panel>
+  );
+}
+
+/** The last look the App took by itself did not work out. Nobody was watching, so it is said here. */
+function Unattended({
+  at,
+  error,
+  openTab,
+}: {
+  at: number;
+  error: ServiceError;
+  openTab: (tab: TabId) => void;
+}) {
+  const listed = (name: string) => {
+    const list = error.details[name];
+    return Array.isArray(list) && list.length > 0;
+  };
+  // Conflicts are under 等你处理 for as long as they are open; unsaved files in the way are not.
+  if (listed("conflicts") && !listed("drafts")) return null;
+  return (
+    <section className="sync-last" aria-label="最近一次自动同步">
+      <p>
+        <strong>最近一次自动同步没有成功</strong>（{time(at)}
+        ）。App 会自己再试，也可以点「立即同步」。
+      </p>
+      {outcomeUnknown(error) ? (
+        <Unknown error={error} />
+      ) : (
+        <Stopped error={error} openTab={openTab} />
+      )}
+    </section>
   );
 }
 
