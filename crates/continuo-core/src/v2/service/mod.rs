@@ -147,7 +147,14 @@ impl ServiceEnv {
 
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
+        let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        super::secrets::grants::refresh();
+        Ok(lock)
+    }
+
+    /// `<config>/programs.toml` as it is now (see `handlers::local_programs`).
+    pub(crate) fn programs(&self) -> Result<Option<String>> {
+        state::read_state(self, &self.paths.config_dir().join("programs.toml"))
     }
 }
 

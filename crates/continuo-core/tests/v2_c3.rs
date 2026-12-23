@@ -686,6 +686,99 @@ fn hand_edit_while_prompt_open_and_public_permissions_block_release() {
     assert_eq!(a.status(), Status::Pending);
 }
 
+/// Between the last look under the lock and the write: whatever the release rests on is
+/// compared once more, and a difference writes nothing and asks for a new confirmation.
+#[test]
+fn what_changes_right_before_the_write_stops_the_release() {
+    use continuo_core::v2::{
+        contract::Confirmation,
+        service::{Ctx, Handler, Prepared, Tx},
+    };
+    thread_local! {
+        static LATE: std::cell::RefCell<(PathBuf, String)> = Default::default();
+    }
+    fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
+        LATE.with_borrow(|(path, text)| fs::write(path, text).unwrap());
+        let Handler::Mutate { commit, .. } = grants::handler() else {
+            unreachable!()
+        };
+        commit(ctx, tx, prepared, proof)
+    }
+    let Handler::Mutate { prepare, .. } = grants::handler() else {
+        unreachable!()
+    };
+    let a = Rig::init(&stdio("paper", "one", "PAPER_TOKEN"));
+    private(&a.file(), r#"{"profile":"mine"}"#);
+    let config = a.env().paths().config_dir().to_path_buf();
+    let local = a.env().paths().local_toml();
+    let program = a.host.programs[&("desk".into(), "paper".into())].clone();
+    for (path, text) in [
+        (
+            config.join("programs.toml"),
+            "[variables.desk]\npaper = 'PAPER_TOKEN'\n".to_owned(),
+        ),
+        (
+            local.clone(),
+            fs::read_to_string(&local).unwrap() + "\n[vars]\nedge = 'x'\n",
+        ),
+        (program, "changed program".to_owned()),
+    ] {
+        let before = fs::read(&path).ok();
+        LATE.set((path.clone(), text));
+        let e = grants::with_host(Rc::new(a.host.clone()), || {
+            a.service.call_with(
+                &interactive(),
+                "secret.grant",
+                json!({"id":"paper","target":"desk"}),
+                Handler::Mutate { prepare, commit },
+            )
+        })
+        .unwrap_err();
+        clean(&format!("{e:?}"));
+        assert_eq!(e.code, "plan_changed", "{}: {e}", path.display());
+        assert!(!format!("{e:?}").contains("PAPER_TOKEN"));
+        assert_eq!(a.native(), json!({"profile":"mine"}), "{}", path.display());
+        assert!(!a.ledger().exists(), "{}", path.display());
+        match before {
+            Some(bytes) => fs::write(&path, bytes).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+    }
+    a.grant();
+}
+
+/// The host is read when something first needs it, once under one lock, and again under the
+/// next one: every pass of an operation sees this machine as it is then.
+#[test]
+fn the_host_is_read_again_under_every_lock() {
+    let a = Rig::init(&http("one"));
+    let read = Rc::new(std::cell::Cell::new(0));
+    let (count, host) = (read.clone(), a.host.clone());
+    let load = move || {
+        count.set(count.get() + 1);
+        Ok(Rc::new(host.clone()))
+    };
+    grants::with_host_from(load, || {
+        assert_eq!(read.get(), 0);
+        for pass in 1..=2 {
+            let lock = a.lock();
+            for _ in 0..2 {
+                grants::inspect(a.env(), &lock, "desk", "paper").unwrap();
+                assert_eq!(read.get(), pass);
+            }
+        }
+        a.service
+            .call_with(
+                &interactive(),
+                "secret.grant",
+                json!({"id":"paper","target":"desk"}),
+                grants::handler(),
+            )
+            .unwrap();
+    });
+    assert!(read.get() >= 4, "once per look: {}", read.get());
+}
+
 #[test]
 fn refuse_slots_the_plugin_filter_cannot_reliably_redact() {
     let a = Rig::init(&query("locale"));

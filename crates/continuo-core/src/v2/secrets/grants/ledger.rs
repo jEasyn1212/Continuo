@@ -182,7 +182,7 @@ pub fn rollback_plan_except(
                 continue;
             }
             if batch.is_none() {
-                batch = Some(Batch::read(env).map_err(|_| pending())?);
+                batch = Some(Batch::read(env, host(env)?).map_err(|_| pending())?);
             }
             let route = batch
                 .as_ref()

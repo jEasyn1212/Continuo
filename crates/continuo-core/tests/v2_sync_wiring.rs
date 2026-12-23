@@ -1,6 +1,7 @@
 //! Real local service and two isolated homes. No system identity or keychain.
 #![cfg(unix)]
 mod grades;
+mod grant_inputs;
 mod takeover_skills;
 use age::secrecy::SecretString;
 use continuo_core::{
@@ -554,7 +555,8 @@ impl Device {
         head
     }
 
-    fn sync_pair() -> (Device, Device) {
+    /// One device whose Claude Code text was imported, applied and published.
+    fn imported() -> Device {
         let a = Device::new();
         a.publish();
         fs::create_dir(a.home.join(".claude")).unwrap();
@@ -564,6 +566,11 @@ impl Device {
         a.call("import.commit", params).unwrap();
         a.call("local.apply", json!({})).unwrap();
         a.timed().unwrap();
+        a
+    }
+
+    fn sync_pair() -> (Device, Device) {
+        let a = Device::imported();
         let b = Device::new();
         b.call(
             "repo.join",

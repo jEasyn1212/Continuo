@@ -2049,3 +2049,37 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 命令行：`continuo layout vars [--layout ID]`；`continuo layout set trip=~/away` 看预览，加 `--plan <摘要>` 才设置；`--unset trip` 去掉。
 
 用例：`tests/layout_vars/mod.rs`。
+
+### 12.27 确认期间本机的密钥映射、程序或版本变了
+
+以前 `programs.toml` 和 agent 版本只在进入操作时读一次。人看着确认框的时候给密钥配上变量名，确认后仍按旧映射把密钥写进 agent 的配置。现在改成拿到锁以后再读，没有新操作、新参数，确认档位不变。
+
+**什么时候读**
+
+- `with_grant_host` 只登记怎么读（`grants::with_host_from`），用到时才读。每次拿到事务锁（`ServiceEnv::lock`）和每一轮开始时（`effective_ops::engine`，前面可能刚等过网络）都把读过的丢掉。同一把锁里只读一次。
+- 进入操作时仍先检查一遍 `programs.toml` 的格式，坏了就在弹确认之前报 `invalid_format_v1`。
+
+**放行绑定什么**：密钥引用变量名还是写值、变量名、程序的路径和内容、agent 版本，加上 `programs.toml` 和 `local.toml` 整个文件的摘要。所以改了文件里别的落点也要重新确认，这是有意从严。
+
+| 什么时候变 | 结果 |
+|---|---|
+| 确认期间 | `confirmation_stale`，什么都不写；重新发起，确认框里是现在的情况 |
+| 第二次核对以后、写入之前 | `plan_changed`，什么都不写。这一步核对两个本机文件、知识库和程序内容，不再探测一次 agent 版本（探测要几秒，前一步刚在同一把锁里做过） |
+| 平时 `programs.toml` 坏了或读不到 | 操作报错，已有的放行保留；修好以后照旧有效 |
+
+错误只说「放行所依据的内容变了」，不带变量名、变量值、密钥和文件内容。
+
+**其他会写密钥、脚本或 MCP 连接的操作**，逐个查过本机输入是在哪里读的：
+
+| 操作 | 本机输入 | 以前 | 现在 |
+|---|---|---|---|
+| `secret.grant`、`local.rollback` | 密钥映射、可信程序、agent 版本 | 进入时读一次 | 每次拿锁后重读 |
+| `sync.run / resolve / decide / undo_apply` | 同上，用来判断已有的放行还算不算数 | 进入时读一次 | 每次拿锁后、每轮开始前重读 |
+| `library.write / delete / rename_id`、`vendor.update` 提交后的那一轮 | 同上 | 进入时读一次 | 同上 |
+| `layout.select`、`layout.set_vars` 提交后的那一轮 | 同上 | 提交时才读 | 不变 |
+| `local.apply`、`local.reclaim`、`local.takeover`、`local.takeover_revert` | `local.toml` 的变量、布局和 `[[targets]]`、agent 版本、现有文件 | 每次 `prepare` 都重读，进绑定 | 不变，补了用例 |
+| `import.commit`、`import.batch_commit` | 源文件、`local.toml` | 每次 `prepare` 都重读，进绑定 | 不变 |
+| `secret.set / publish / forget`、`library.encrypt`、`device.*`、`recovery.*` | 不写 agent 的配置，不用映射 | 无 | 无 |
+| `repo.join` | 自己的两次核对，不写 agent 的配置 | 无 | 无 |
+
+**用例**：`v2_sync_wiring` 的 `grant_inputs`（变量名、程序、版本、`local.toml` 在确认期间变化）；`v2_c3` 的 `what_changes_right_before_the_write_stops_the_release` 和 `the_host_is_read_again_under_every_lock`。

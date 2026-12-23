@@ -147,6 +147,8 @@ fn engine<T>(
     resolved: Option<RefCell<Resolved>>,
     f: impl FnOnce(&Engine<'_>) -> Result<T>,
 ) -> Result<T> {
+    // A round may follow a slow remote under the same lock.
+    crate::v2::secrets::grants::refresh();
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
