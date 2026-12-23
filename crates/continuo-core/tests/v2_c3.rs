@@ -276,6 +276,9 @@ impl Rig {
             version: None,
             read_only: false,
         };
+        // The person applied it: a secret is released to a landing Continuo writes (§12.34).
+        let started = loaded.ledger.started.get_or_insert_default();
+        started.insert(target.id.clone(), instance.clone());
         loaded.ledger.landings.insert(
             target.id.clone(),
             Landing {

@@ -368,8 +368,8 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
     // The undone record is no longer live: the next rollback reaches the native apply, whose
     // ledger node the rounds rewrote since. The file goes back to its original bytes, the
-    // landing to what import approved, and what the rounds recorded (the pin, the records)
-    // stays.
+    // landing to what import approved, and the records of the rounds stay. Nobody applied the
+    // landing any more, so nothing of it is kept as it is either (§12.34).
     let records = lab.ledger()["records"].clone();
     let (result, _) = lab.confirmed("local.rollback", json!({}));
     let rolled = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
@@ -384,7 +384,7 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     );
     assert_eq!(ledger["records"], records, "{ledger}");
     let listed = lab.ok("sync.held", json!({}));
-    assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
+    assert_eq!(listed["pins"], json!([]), "{listed}");
     // Status still trusts the ledger, and nothing is left to roll back.
     lab.ok("local.status", json!({}));
     let (result, _) = lab.confirmed("local.rollback", json!({}));

@@ -596,6 +596,13 @@ fn stopped_halfway(taking: bool) {
             if !edit {
                 lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
                 let now = lab.machine();
+                // Everything was written: a takeover is live then, and given back like any other.
+                if taking && lab.state().active_batch.is_some() {
+                    let batch = lab.state().active_batch.unwrap();
+                    lab.revert(&batch, &[], |_| false).unwrap();
+                    assert_eq!(lab.machine(), before, "{at}");
+                    continue;
+                }
                 assert!(now == before || now == start, "{at}");
                 assert!(lab.state().pending.is_none() && lab.state().revert_incomplete.is_none());
                 continue;
