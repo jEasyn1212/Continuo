@@ -271,16 +271,16 @@ fn what_asks_anyway_says_so_while_the_version_is_missing() {
         held.next().unwrap()["reasons"].clone()
     };
     let version = json!({"reason": "version_unknown"});
-    let import = json!({"reason": "effect", "kind": "external_import"});
+    let reads = json!({"reason": "effect", "kind": "external_reference"});
     lab.ok("sync.run", json!({}));
     assert_eq!(
         mine(&lab.ok("sync.held", json!({}))),
-        json!([version, import])
+        json!([reads, version])
     );
 
     fs::write(&says, &good).unwrap();
     let apply = lab.ok("sync.run", json!({}))["apply"].clone();
-    assert_eq!(mine(&apply), json!([import]));
+    assert_eq!(mine(&apply), json!([reads]));
     assert_eq!(native(&lab)[CLAUDE.native], before[CLAUDE.native]);
 }
 
@@ -297,18 +297,14 @@ fn to_undo(lab: &Lab, text: &str) -> Value {
 /// else is written, and what was taken back stays so when the version is there again.
 #[test]
 fn an_undo_does_not_wait_for_a_version() {
-    let lab = Lab::new();
-    three_agents(&lab);
-    lab.take_over();
-    let says = lab.home.join(CODEX.says);
-    let good = fs::read(&says).unwrap();
-    let program = lab.home.join(".local/bin").join(CODEX.program);
-    for (text, reason) in [
-        ("To be undone.", "version_unknown"),
-        ("Undone as well.", "version_unsupported"),
-        ("Undone at last.", "no_answer"),
-    ] {
-        let undo = to_undo(&lab, text);
+    for reason in ["version_unknown", "version_unsupported", "no_answer"] {
+        let lab = Lab::new();
+        three_agents(&lab);
+        lab.take_over();
+        let says = lab.home.join(CODEX.says);
+        let program = lab.home.join(".local/bin").join(CODEX.program);
+        let good = fs::read(&says).unwrap();
+        let undo = to_undo(&lab, "To be undone.");
         fs::remove_file(&says).unwrap();
         match reason {
             "version_unsupported" => fs::write(&says, CODEX.other).unwrap(),
@@ -316,15 +312,16 @@ fn an_undo_does_not_wait_for_a_version() {
             _ => {}
         }
         // Still nothing new is written.
-        let e = lab.call("local.plan", json!({"target": "codex"}));
+        let e = lab.batch("local.plan", json!({"target": "codex"}));
         assert_eq!(details(&e.unwrap_err())["reason"], reason);
         lab.confirmed("sync.undo_apply", undo).0.unwrap();
-        assert!(!native(&lab).iter().any(|t| t.contains(text)), "{text}");
+        let undone = || !native(&lab).iter().any(|t| t.contains("To be undone."));
+        assert!(undone(), "{reason}");
         assert_eq!(recorded(&lab, "codex")["version"], "0.177.4");
         fs::write(&says, &good).unwrap();
         let _ = fs::remove_file(&program);
         lab.ok("sync.run", json!({}));
-        assert!(!native(&lab).iter().any(|t| t.contains(text)), "{text}");
+        assert!(undone(), "{reason}");
     }
 }
 
