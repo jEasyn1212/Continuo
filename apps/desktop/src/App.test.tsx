@@ -26,7 +26,7 @@ import { startWebServer } from "../web/server.mjs";
 import { App } from "./App";
 
 // Every answer comes from a real CLI process: the default second is too short on a busy machine.
-configure({ asyncUtilTimeout: 10_000 });
+configure({ asyncUtilTimeout: 30_000 });
 const binary = path.resolve(
   import.meta.dirname,
   "../../../target/debug/continuo",

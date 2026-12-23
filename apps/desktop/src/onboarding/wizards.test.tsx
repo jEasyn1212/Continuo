@@ -1,0 +1,937 @@
+// Both wizards in the App. Only the Tauri bridge is replaced: a small service that keeps the
+// state a step changes and answers in the shapes the real one was seen to give. The browser's
+// side runs against the real service in `web.test.tsx`.
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App";
+import { OPERATIONS } from "../operations";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
+
+type Json = Record<string, unknown>;
+type Answer = {
+  api_version: string;
+  ok: boolean;
+  data?: unknown;
+  error?: Json;
+};
+const ok = (data: unknown): Answer => ({ api_version: "2", ok: true, data });
+const no = (code: string, details: Json = {}): Answer => ({
+  api_version: "2",
+  ok: false,
+  error: { code, message: "words of the service", details },
+});
+const digest = (n: number) => String(n).padStart(64, "0");
+
+const HOME = "/Users/paper";
+const REMOTE = "git@github.com:paper/home.git";
+const AGENTS = [
+  { agent: "claude-code", home: `${HOME}/.claude`, read_only: false },
+  { agent: "codex", home: `${HOME}/.codex`, read_only: false },
+];
+const TARGETS = AGENTS.map(({ agent }) => ({
+  id: agent,
+  agent,
+  role: { kind: "whole" },
+  status: { state: "ready" },
+}));
+const item = (id: string, more: Json = {}) => ({
+  key: `key-${id}`,
+  id,
+  kind: "note",
+  column: { column: "common" },
+  sources: [
+    {
+      agent: "claude-code",
+      profile: null,
+      origin: "instructions",
+      takeover: null,
+      source: { path: `${HOME}/.claude/${id}` },
+    },
+  ],
+  effects: [],
+  secrets: [],
+  encryption_prompt: "首次发布只提交密文。",
+  warnings: [],
+  selectable: true,
+  ...more,
+});
+const secretEffect = (path: string) => ({
+  kind: "secret_destination",
+  entry: "gallery",
+  path,
+  detail: "binds secret handle(s) [import-1] to MCP server `gallery`",
+});
+
+/** What the service remembers. */
+let world: {
+  library: boolean;
+  commit: number;
+  checkout: number;
+  approved: boolean;
+  pushed: boolean;
+  recipients: string[] | null;
+  layouts: boolean;
+  selected: boolean;
+  imported: string[];
+  items: ReturnType<typeof item>[];
+  written: string[];
+  taken: boolean;
+  ready: boolean;
+  /** What a newer service adds. */
+  facts: Json;
+  thisDevice?: string;
+};
+let sent: { command: string; method: string; params: Json }[];
+/** Answers used once instead of the service's own, by `command method`. */
+let once: Map<string, (Answer | Error)[]>;
+const next = (what: string, ...answers: (Answer | Error)[]) =>
+  once.set(what, [...(once.get(what) ?? []), ...answers]);
+
+const CONFIRMED = new Set([
+  "repo.remote",
+  "repo.join",
+  "import.batch_commit",
+  "layout.select",
+  "local.apply",
+  "local.takeover",
+  "secret.grant",
+]);
+const TYPED = new Set(["recovery.create"]);
+const head = () => digest(world.commit);
+
+const service: Record<string, (params: Json) => Answer> = {
+  "system.describe": () =>
+    ok({
+      operations: Object.keys(OPERATIONS).map((method) => ({
+        method,
+        implemented: true,
+      })),
+    }),
+  "system.version": () => ok({ version: "0.7.0" }),
+  "local.scan": () => ok({ instances: AGENTS }),
+  "sync.status": () =>
+    world.library
+      ? ok({
+          head: head(),
+          checkout: digest(world.checkout),
+          applied: null,
+          remote: world.pushed ? head() : null,
+          unpushed: 0,
+          held: [],
+          pins: [],
+          conflicts: [],
+          notices: [],
+          summary: null,
+          paused: null,
+          failure: null,
+          ...world.facts,
+        })
+      : no("not_found"),
+  "layout.list": () =>
+    ok({
+      layouts: world.layouts
+        ? [
+            {
+              id: "default",
+              title: null,
+              description: null,
+              selected: world.selected,
+              targets: TARGETS,
+              needs: [],
+              problem: null,
+            },
+          ]
+        : [],
+    }),
+  "compose.preview": () => ok({ head: head(), layout: "default", targets: [] }),
+  "library.list": () => ok({ head: head(), entries: [] }),
+  "repo.init": () => {
+    if (world.library) return no("already_exists");
+    world.library = true;
+    return ok({});
+  },
+  "repo.remote": () => {
+    world.approved = true;
+    return ok({});
+  },
+  "repo.join": () => {
+    Object.assign(world, { library: true, pushed: true, layouts: true });
+    return ok({ enrollment: { reason: "not_recipient" } });
+  },
+  "sync.run": () => {
+    if (world.approved) world.pushed = true;
+    world.checkout = world.commit;
+    return ok({ remote: world.pushed ? head() : null });
+  },
+  "device.list": () =>
+    ok({
+      recipients: world.recipients && {
+        devices: world.recipients.map((id) => ({ id })),
+      },
+      ...(world.thisDevice && { this_device: { id: world.thisDevice } }),
+    }),
+  "secret.list": () =>
+    ok({ published: ["import-1"], local_only: [], drafts: [], paused: false }),
+  "import.batch_preview": ({ choices }) => {
+    const picked = Object.values((choices ?? {}) as Record<string, Json>);
+    return ok({
+      digest: digest(1000 + world.commit),
+      items: world.items.filter((i) => !world.imported.includes(i.key)),
+      skipped: [
+        { path: `${HOME}/.claude/history.jsonl`, reason: "not_read" },
+        ...world.imported.map((path) => ({ path, reason: "existing" })),
+      ],
+      effects: [],
+      changes: picked.map((c) => ({ path: `notes/${c.id}.md` })),
+      incomplete: [],
+      layout: {
+        layout: "default",
+        targets: picked.length ? TARGETS.map((t) => t.id) : [],
+        selects: picked.length > 0,
+      },
+    });
+  },
+  "import.batch_commit": ({ choices, preview }) => {
+    if (preview !== digest(1000 + world.commit)) return no("plan_changed");
+    world.imported.push(...Object.keys(choices as Json));
+    world.commit++;
+    Object.assign(world, {
+      checkout: world.commit,
+      layouts: true,
+      selected: true,
+    });
+    return ok({ commit: head(), published: true, incomplete: [] });
+  },
+  "layout.preview_switch": () => ok({ added: TARGETS, digest: digest(7) }),
+  "layout.select": () => {
+    world.selected = true;
+    return ok({});
+  },
+  "local.status": () =>
+    ok({
+      targets: [],
+      unavailable: world.ready
+        ? []
+        : [
+            {
+              target: "codex",
+              error: { code: "blocked", message: "encrypted note" },
+            },
+          ],
+      ...(world.taken && { takeover: { alerts: [] } }),
+    }),
+  "local.plan": ({ target }) => {
+    const path = `${HOME}/${target}.json`;
+    const done = world.written.includes(String(target));
+    return ok({
+      binding: digest(done ? 21 : 20),
+      effects: done ? [] : [secretEffect(path)],
+      degradations: [],
+      manual_steps: done
+        ? []
+        : ["原文仍在，接管前会出现重复: the original text is still there"],
+      files: [
+        {
+          path,
+          change: done ? "unchanged" : "create",
+          diff: "+ /mcpServers/gallery\n",
+        },
+      ],
+    });
+  },
+  "local.apply": ({ target }) => {
+    world.written.push(String(target));
+    return ok({ receipt: "r", writes: 1 });
+  },
+  "local.takeover_preview": () =>
+    ok({
+      ready: world.ready,
+      blockers: world.ready
+        ? []
+        : [{ kind: "unknown_effect", detail: "目录与文件互换，先停在预览" }],
+      layout: "default",
+      plan: world.ready ? digest(30) : "",
+      effects: [secretEffect(`${HOME}/.claude.json`)],
+      targets: [
+        {
+          id: "claude-code",
+          agent: "claude-code",
+          home: `${HOME}/.claude`,
+          always_notes: ["rules"],
+          on_demand_notes: [],
+          skills: [],
+          vendor_skills: [],
+          mcp: ["gallery"],
+        },
+      ],
+      resources: [
+        {
+          path: `${HOME}/.claude.json`,
+          targets: ["claude-code"],
+          before_sha256: digest(1),
+          after_sha256: digest(2),
+        },
+      ],
+      links: [],
+      legacy_entries: [],
+      manual_steps: ["停止手动运行旧的同步命令。"],
+      reload_required: [],
+      unverified_native_capabilities: [
+        { agent: "codex", capability: "x", reason: "没有在真实会话里试过。" },
+      ],
+    }),
+  "local.takeover": () => {
+    world.taken = true;
+    return ok({
+      written_paths: [`${HOME}/.claude.json`],
+      manual_steps: ["停止手动运行旧的同步命令。"],
+      reload_required: ["claude-code"],
+      unverified_native_capabilities: [],
+    });
+  },
+  "secret.grant": () => ok({ status: "已放行" }),
+};
+
+beforeEach(() => {
+  localStorage.clear();
+  sent = [];
+  once = new Map();
+  world = {
+    library: false,
+    commit: 1,
+    checkout: 1,
+    approved: false,
+    pushed: false,
+    recipients: null,
+    layouts: false,
+    selected: false,
+    imported: [],
+    items: [item("rules"), item("style")],
+    written: [],
+    taken: false,
+    ready: true,
+    facts: {},
+  };
+  invoke.mockReset();
+  invoke.mockImplementation(
+    async (
+      command: string,
+      { method, params }: { method: string; params: Json },
+    ) => {
+      sent.push({ command, method, params });
+      const answer = once.get(`${command} ${method}`)?.shift();
+      if (answer instanceof Error) throw answer;
+      if (answer) return answer;
+      if (command === "api_call" && TYPED.has(method))
+        return no("needs_local_confirmation", { method });
+      if (command === "api_call" && CONFIRMED.has(method))
+        return no("needs_local_confirmation", {
+          method,
+          binding: digest(5),
+          code: "0000-0005",
+          assurance: "presence",
+          summary: [`do ${method}`],
+          effects: [],
+        });
+      return service[method](params);
+    },
+  );
+});
+afterEach(cleanup);
+
+const changes = (method: string) =>
+  sent.filter((s) => s.method === method && s.command === "api_confirm");
+const button = (name: string | RegExp) =>
+  screen.findByRole("button", { name }, { timeout: 5000 });
+async function click(name: string | RegExp) {
+  await waitFor(
+    () =>
+      expect(
+        screen.getByRole<HTMLButtonElement>("button", { name }).disabled,
+      ).toBe(false),
+    { timeout: 5000 },
+  );
+  await act(async () => fireEvent.click(screen.getByRole("button", { name })));
+}
+async function confirm() {
+  await click("去确认");
+}
+const type = (label: string, value: string) =>
+  act(async () => {
+    const input = screen.getByLabelText(label);
+    fireEvent.change(input, { target: { value } });
+    fireEvent.blur(input);
+  });
+const step = async (title: string) =>
+  waitFor(
+    () =>
+      expect(
+        document.querySelector('[aria-current="step"] h2')?.textContent,
+      ).toBe(title),
+    { timeout: 5000 },
+  );
+const now = () => document.querySelector('[aria-current="step"]')!.textContent!;
+
+async function start(entry: "从这台电脑导入" | "从私有仓恢复") {
+  render(<App />);
+  await click(new RegExp(entry));
+}
+async function reopen() {
+  cleanup();
+  render(<App />);
+}
+/** A library with the private repository connected, at the choice of content. */
+async function connected() {
+  Object.assign(world, { library: true, approved: true, pushed: true });
+  render(<App />);
+  await click("从这台电脑导入");
+  await step("挑选并导入内容");
+}
+
+test("Import: from nothing to a finished takeover, one step after another", async () => {
+  await start("从这台电脑导入");
+  await step("建知识库");
+  expect((await button("建立知识库")).hasAttribute("disabled")).toBe(true);
+  await type("知识库放在哪里", "library");
+  await type("这台电脑叫什么", "Studio Mac");
+  expect(now()).toContain("请写完整路径");
+  expect(now()).toContain("只能用小写字母");
+  await type("知识库放在哪里", "~/library");
+  await type("这台电脑叫什么", "studio-mac");
+  await click("建立知识库");
+  await step("连上私有仓");
+  expect(sent.find((s) => s.method === "repo.init")!.params).toEqual({
+    repo: "~/library",
+    device: "studio-mac",
+  });
+
+  await type("私有仓地址", REMOTE);
+  await click("核对并连接");
+  await confirm();
+  await step("挑选并导入内容");
+  expect(sent.filter((s) => s.method === "sync.run")).toHaveLength(1);
+
+  await screen.findByText("已勾选 2 项");
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  expect(screen.getByRole("dialog").textContent).toContain(
+    "do import.batch_commit",
+  );
+  await confirm();
+  await step("接管这台电脑上的 agent");
+  expect(changes("import.batch_commit")[0].params.choices).toEqual({
+    "key-rules": { id: "rules", set: "common" },
+    "key-style": { id: "style", set: "common" },
+  });
+
+  // One complete plan; the manual work and what nobody verified stand apart.
+  await button("按这份计划接管");
+  expect(now()).toContain("gallery 会先断开");
+  expect(screen.getByLabelText("要你自己做的").textContent).toContain(
+    "停止手动运行旧的同步命令",
+  );
+  expect(
+    screen.getByLabelText("还没有在真实环境里验证过的").textContent,
+  ).toContain("没有在真实会话里试过");
+  await click("按这份计划接管");
+  await confirm();
+  await step("收尾");
+  expect(changes("local.takeover")[0].params).toEqual({ plan: digest(30) });
+
+  await click("放行");
+  await confirm();
+  await screen.findByText("上次在这里放行过");
+  expect(changes("secret.grant")[0].params).toEqual({
+    id: "import-1",
+    target: "claude-code",
+  });
+  await click("完成，打开知识库");
+  await screen.findByRole("heading", { level: 1, name: "知识库" });
+  await reopen();
+  await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
+test("Closing in the middle leads back to the same step, and nothing is done twice", async () => {
+  await start("从这台电脑导入");
+  await type("这台电脑叫什么", "studio-mac");
+  // Before there is a library the two entries are the start; what was typed is kept.
+  await reopen();
+  await click(/从这台电脑导入/);
+  expect(screen.getByLabelText<HTMLInputElement>("这台电脑叫什么").value).toBe(
+    "studio-mac",
+  );
+  await click("建立知识库");
+  await step("连上私有仓");
+  await reopen();
+  await step("连上私有仓");
+  await click("以后再连");
+  await step("挑选并导入内容");
+  await screen.findByText("已勾选 2 项");
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^style/ })),
+  );
+  await screen.findByText("已勾选 1 项");
+  await reopen();
+  await screen.findByText("已勾选 1 项");
+  await click("核对要导入的内容");
+  await click("导入这 1 项");
+  await confirm();
+  await step("接管这台电脑上的 agent");
+  await reopen();
+  await step("接管这台电脑上的 agent");
+  await click("先不接管");
+  await step("收尾");
+  expect(changes("local.takeover")).toHaveLength(0);
+  expect(changes("import.batch_commit")).toHaveLength(1);
+  expect(sent.filter((s) => s.method === "repo.init")).toHaveLength(1);
+
+  // Going back on purpose is not undone at the next start.
+  await click("返回");
+  await screen.findByRole("heading", { level: 1, name: "知识库" });
+  await reopen();
+  await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
+test("Another library is never taken for the one the wizard was left with", async () => {
+  await start("从这台电脑导入");
+  await type("这台电脑叫什么", "studio-mac");
+  await click("建立知识库");
+  await step("连上私有仓");
+  world.commit = 40;
+  await reopen();
+  await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
+test("The choice shows origin, merged copies, reasons to skip and where a secret goes", async () => {
+  const two = item("rules");
+  two.sources = [
+    ...two.sources,
+    { ...two.sources[0], agent: "codex", source: { path: `${HOME}/copy` } },
+  ];
+  world.items = [
+    two,
+    item("gallery", {
+      kind: "mcp",
+      column: { column: "attention", reason: "每个密钥须选择去向" },
+      secrets: [
+        {
+          key: "import-1",
+          field: "/headers/Authorization",
+          options: ["encrypted", "local_only", "discard"],
+        },
+      ],
+    }),
+    item("odd", {
+      column: { column: "attention", reason: "需提供来源锁" },
+      selectable: false,
+    }),
+  ];
+  await connected();
+  await screen.findByText("已勾选 1 项");
+  expect(screen.getByText("2 处内容相同，合成一份")).toBeTruthy();
+  expect(screen.getByLabelText("rules 的来源").textContent).toContain(
+    `${HOME}/copy`,
+  );
+  expect(now()).toContain("历史里仍然有明文");
+  expect(now()).toContain("账号、会话、记忆这类内容，从来不读");
+  expect(now()).toContain("需提供来源锁");
+  expect(
+    screen.getByRole<HTMLInputElement>("checkbox", { name: /^odd/ }).disabled,
+  ).toBe(true);
+
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^gallery/ })),
+  );
+  await act(async () =>
+    fireEvent.change(
+      screen.getByLabelText("gallery 的密钥 /headers/Authorization"),
+      { target: { value: "discard" } },
+    ),
+  );
+  // Two of a kind cannot share a name, and a name has to be one.
+  await act(async () =>
+    fireEvent.change(screen.getByLabelText("rules 的名字"), {
+      target: { value: "Rules!" },
+    }),
+  );
+  expect(now()).toContain("只能用小写字母");
+  expect((await button("核对要导入的内容")).hasAttribute("disabled")).toBe(
+    true,
+  );
+  await act(async () =>
+    fireEvent.change(screen.getByLabelText("rules 的名字"), {
+      target: { value: "house-rules" },
+    }),
+  );
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.choices).toEqual({
+    "key-rules": { id: "house-rules", set: "common" },
+    "key-gallery": {
+      id: "gallery",
+      set: "common",
+      secrets: { "import-1": "discard" },
+    },
+  });
+});
+
+test("Encrypted content asks for the private repository, then for a passphrase, then goes", async () => {
+  world.library = true;
+  render(<App />);
+  await click("从这台电脑导入");
+  await click("以后再连");
+  await screen.findByText("已勾选 2 项");
+  await act(async () =>
+    fireEvent.click(screen.getByLabelText("整份加密 style")),
+  );
+  expect(now()).toContain("首次发布只提交密文");
+  await click("核对要导入的内容");
+  await screen.findByText("想原样导入，先连上私有仓");
+  expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
+  await type("私有仓地址", REMOTE);
+  await click("核对并连接");
+  await confirm();
+
+  await screen.findByText("先创建恢复口令");
+  await click("创建恢复口令");
+  expect(screen.getByRole("dialog").textContent).toContain(
+    "continuo call recovery.create",
+  );
+  await click("知道了");
+  expect(now()).toContain("还没有恢复口令，内容也还没有导入");
+  // Done in the terminal; the page finds out by looking again.
+  world.recipients = ["studio-mac"];
+  await act(async () =>
+    fireEvent.click(
+      screen.getAllByRole("button", { name: "做完了，重新检查" })[0],
+    ),
+  );
+  await click("导入这 2 项");
+  await confirm();
+  await step("接管这台电脑上的 agent");
+  expect(
+    (changes("import.batch_commit")[0].params.choices as Json)["key-style"],
+  ).toEqual({ id: "style", set: "common", encrypt: true });
+});
+
+test("Without a private repository, what needs one can be left out or lose its secret", async () => {
+  const secret = (key: string) => ({
+    kind: "mcp",
+    column: { column: "common" },
+    secrets: [
+      {
+        key,
+        field: "/headers/Authorization",
+        options: ["encrypted", "local_only", "discard"],
+      },
+    ],
+  });
+  world.items = [
+    item("rules"),
+    item("gallery", secret("import-1")),
+    item("clock", secret("import-2")),
+    item("diary"),
+  ];
+  world.library = true;
+  render(<App />);
+  await click("从这台电脑导入");
+  await click("以后再连");
+  await screen.findByText("已勾选 4 项");
+  await act(async () =>
+    fireEvent.change(
+      screen.getByLabelText("clock 的密钥 /headers/Authorization"),
+      { target: { value: "local_only" } },
+    ),
+  );
+  await act(async () =>
+    fireEvent.click(screen.getByLabelText("整份加密 diary")),
+  );
+  await click("核对要导入的内容");
+  const group = async (name: string) =>
+    (await screen.findByRole("region", { name })).textContent;
+  expect(await group("密钥要加密后同步到其他电脑")).toContain("gallery");
+  expect(await group("密钥只留在这台电脑")).toContain("clock");
+  expect(await group("要整份加密")).toContain("diary");
+  expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
+
+  await click("导入 gallery，不要密钥");
+  await click("这次不导入 clock");
+  await click("这次不导入 diary");
+  await click("导入这 2 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.choices).toEqual({
+    "key-rules": { id: "rules", set: "common" },
+    "key-gallery": {
+      id: "gallery",
+      set: "common",
+      secrets: { "import-1": "discard" },
+    },
+  });
+  expect(changes("repo.remote")).toHaveLength(0);
+});
+
+test("Plain content without a private repository is tried; refused, it says what is missing", async () => {
+  world.library = true;
+  render(<App />);
+  await click("从这台电脑导入");
+  await click("以后再连");
+  await click("核对要导入的内容");
+  next("api_call import.batch_commit", no("blocked"));
+  await click("导入这 2 项");
+  await screen.findByText("先连上私有仓");
+  expect(now()).toContain("这些内容还没有导入");
+  expect(world.imported).toEqual([]);
+});
+
+test("Cancelled, then out of date: nothing is imported and the list is read again", async () => {
+  await connected();
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  await click("取消");
+  await screen.findByText("没有确认，这一步还没做");
+  expect(now()).toContain("这些内容还没有导入");
+
+  const reads = () =>
+    sent.filter((s) => s.method === "import.batch_preview").length;
+  await click("导入这 2 项");
+  next("api_confirm import.batch_commit", no("confirmation_stale"));
+  await confirm();
+  const before = reads();
+  await click("重新预览");
+  await screen.findByText("内容变了，请重新看一遍");
+  await waitFor(() => expect(reads()).toBeGreaterThan(before));
+  expect(world.imported).toEqual([]);
+  // The new list can be confirmed as usual.
+  await click("导入这 2 项");
+  await confirm();
+  await step("接管这台电脑上的 agent");
+});
+
+test("A lost answer is not taken for a failure: it looks first, and does not import twice", async () => {
+  await connected();
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  // It went through, but the answer never came back, and the layout was not chosen.
+  invoke.mockImplementationOnce(async () => {
+    world.imported = ["key-rules", "key-style"];
+    world.commit++;
+    throw new Error("gone");
+  });
+  await confirm();
+  await waitFor(() => expect(now()).toContain("不知道刚才那一步有没有做成"));
+  await waitFor(() => expect(now()).toContain("刚才勾选的都已在库里"));
+  expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
+  await click("继续下一步");
+  await step("选布局");
+});
+
+test("Published but not finished here: never import again, only finish", async () => {
+  await connected();
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  world.layouts = true;
+  world.commit++;
+  next("api_confirm import.batch_commit", no("io_error", { published: true }));
+  await confirm();
+  await step("选布局");
+  expect(now()).toContain("不要再导一次");
+  await click("同步");
+  await waitFor(() => expect(world.checkout).toBe(world.commit));
+  await click("用这个布局");
+  await confirm();
+  await step("接管这台电脑上的 agent");
+});
+
+test("A takeover that is refused shows every reason and can wait", async () => {
+  Object.assign(world, {
+    library: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    ready: false,
+  });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "import", open: true, library: { head: head() } }),
+  );
+  render(<App />);
+  await step("接管这台电脑上的 agent");
+  await screen.findByText(/目录与文件互换/);
+  await screen.findByText("codex");
+  expect(screen.queryByRole("button", { name: "按这份计划接管" })).toBeNull();
+  world.ready = true;
+  await click("刷新");
+  await click("按这份计划接管");
+  next(
+    "api_confirm local.takeover",
+    no("confirmation_declined", { assurance: "owner", reason: "failed" }),
+  );
+  await confirm();
+  await click("关闭");
+  await screen.findByText("没有确认，这一步还没做");
+  await click("先不接管");
+  await step("收尾");
+  expect(world.taken).toBe(false);
+});
+
+test("Restore: join, skip the key, choose, write, and say which connections do not work", async () => {
+  world.recipients = ["old-mac"];
+  await start("从私有仓恢复");
+  await type("私有仓地址", "https://me:token@github.com/me/home");
+  expect(now()).toContain("不要带用户名、密码或令牌");
+  await type("私有仓地址", REMOTE);
+  await type("这台电脑叫什么", "new-mac");
+  await click("核对并取回");
+  // The second confirmation of the same operation is asked too.
+  next(
+    "api_confirm repo.join",
+    no("needs_local_confirmation", {
+      method: "repo.join",
+      binding: digest(6),
+      summary: ["second"],
+      effects: [],
+    }),
+  );
+  await confirm();
+  expect(screen.getByRole("dialog").textContent).toContain("second");
+  await confirm();
+
+  await step("恢复密钥");
+  await waitFor(() => expect(now()).toContain("old-mac"));
+  await click("先跳过");
+  await step("选布局");
+  await click("用这个布局");
+  await confirm();
+  expect(changes("layout.select")[0].params).toEqual({
+    layout: "default",
+    plan: digest(7),
+  });
+
+  await step("预览并写入这台电脑");
+  const row = within(await screen.findByLabelText("claude-code"));
+  await row.findByText(/新建 .*claude-code\.json/);
+  expect(row.getByText(/原文仍在/).textContent).not.toContain("original:");
+  await act(async () =>
+    fireEvent.click(row.getByRole("button", { name: "写入 1 个文件" })),
+  );
+  await confirm();
+  await row.findByText("已经写好");
+  expect(changes("local.apply")[0].params).toEqual({
+    target: "claude-code",
+    plan: digest(20),
+  });
+  await click("下一步");
+
+  await step("收尾");
+  const list = screen.getByLabelText("暂时不能用的连接").textContent;
+  expect(list).toBe("galleryclaude-code、codex");
+  expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
+
+  // Later, with the passphrase: one sync, then each connection can be released.
+  await click("现在输入恢复口令");
+  await step("恢复密钥");
+  world.recipients = ["old-mac", "new-mac"];
+  world.commit++;
+  await click("做完了，重新检查");
+  await click("同步");
+  await step("收尾");
+  expect(await screen.findAllByRole("button", { name: "放行" })).toHaveLength(
+    2,
+  );
+});
+
+test("Restore keeps the address after a stop between the two confirmations", async () => {
+  await start("从私有仓恢复");
+  await type("私有仓地址", REMOTE);
+  await type("这台电脑叫什么", "new-mac");
+  await click("核对并取回");
+  await click("取消");
+  await screen.findByText("没有确认，这一步还没做");
+  expect(now()).toContain("请用同一个仓库地址");
+  await reopen();
+  await click(/从私有仓恢复/);
+  expect(screen.getByLabelText<HTMLInputElement>("私有仓地址").value).toBe(
+    REMOTE,
+  );
+  next("api_call repo.join", no("git_failed"));
+  await click("核对并取回");
+  await screen.findByText("Git 操作没有成功");
+  expect(now()).toContain("知识库还没有取回");
+});
+
+test("A library without encrypted content asks for no key", async () => {
+  Object.assign(world, { library: true, pushed: true, layouts: true });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "restore", open: true, library: { head: head() } }),
+  );
+  render(<App />);
+  await step("选布局");
+  expect(screen.getByText(/不需要恢复密钥/)).toBeTruthy();
+});
+
+test("What waits for a decision leads to the sync page, and a busy lock is waited for", async () => {
+  Object.assign(world, {
+    library: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+  });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "restore", open: true, library: { head: head() } }),
+  );
+  next(
+    "api_call local.plan",
+    no("busy"),
+    no("blocked", { items: ["claude-code:mcp:gallery"] }),
+  );
+  render(<App />);
+  await step("预览并写入这台电脑");
+  await click("去同步页决定");
+  await screen.findByRole("heading", { level: 1, name: "同步" });
+});
+
+test("What the service knows wins over what was typed", async () => {
+  Object.assign(world, {
+    library: true,
+    approved: true,
+    facts: { repo_id: "one", remote_configured: true, remote_url: REMOTE },
+  });
+  render(<App />);
+  await click("从这台电脑导入");
+  await step("连上私有仓");
+  expect(now()).toContain("地址已经核对过，只差第一次推送");
+  await click("地址已核对过，直接推送");
+  await step("挑选并导入内容");
+  expect(changes("repo.remote")).toHaveLength(0);
+
+  // This machine is on the list under the name the service gives, whatever was typed.
+  Object.assign(world, { layouts: true, thisDevice: "new-mac" });
+  world.recipients = ["old-mac", "new-mac"];
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({
+      entry: "restore",
+      open: true,
+      device: "typo",
+      library: { id: "one", head: "earlier" },
+    }),
+  );
+  await reopen();
+  await step("选布局");
+  expect(screen.getByText("这台电脑能打开加密的内容。")).toBeTruthy();
+});

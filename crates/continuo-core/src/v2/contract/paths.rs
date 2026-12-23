@@ -5,13 +5,18 @@
 //! physical path: no 0.7 data directory reached through an alias (symlinked parent, same
 //! directory identity), and no user-owned symbolic link below the home directory. Reads, the
 //! lock, the writer's state and Git all go through the same guard.
-use super::error::Code;
+use super::{
+    cancel,
+    error::Code,
+    lock_line::{self, Place, Refused},
+};
 use crate::Result;
 use fs2::FileExt;
 use std::{
     fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 /// `~/.config/continuo/` and its fixed subdirectories. Each package writes only below its own
@@ -420,6 +425,8 @@ pub struct TxLock {
     file: fs::File,
     guard: PathGuard,
     paths: LocalPaths,
+    /// Dropped after `drop` released the file, so the next in line finds it free.
+    _place: Place,
 }
 
 impl TxLock {
@@ -427,6 +434,13 @@ impl TxLock {
     /// repairs its mode only when it differs, opens the lock file without following a link
     /// (created 0600) and takes the lock without waiting.
     pub fn acquire(guard: &PathGuard, paths: &LocalPaths) -> Result<Self> {
+        Self::acquire_within(guard, paths, Duration::ZERO)
+    }
+
+    /// [`acquire`](Self::acquire), waiting at most `wait` for another holder: `busy` when it
+    /// runs out, `cancelled` as soon as the current call is. Callers of this process are served
+    /// in order; a thread that already holds the lock gets `busy` at once.
+    pub fn acquire_within(guard: &PathGuard, paths: &LocalPaths, wait: Duration) -> Result<Self> {
         let state = paths.state();
         guard.create_dir_all(&state)?;
         #[cfg(unix)]
@@ -451,12 +465,20 @@ impl TxLock {
                 crate::Error::from(e)
             }
         })?;
-        file.try_lock_exclusive()
-            .map_err(|_| Code::Busy.err("another Continuo operation holds the local lock"))?;
+        let place = lock_line::take(&paths.lock_file(), wait, cancel::cancelled, || {
+            file.try_lock_exclusive().is_ok()
+        })
+        .map_err(|refused| match refused {
+            Refused::Busy => Code::Busy.err("another Continuo operation holds the local lock"),
+            Refused::Cancelled => {
+                Code::Cancelled.err("the call was cancelled before anything was committed")
+            }
+        })?;
         Ok(Self {
             file,
             guard: guard.clone(),
             paths: paths.clone(),
+            _place: place,
         })
     }
 

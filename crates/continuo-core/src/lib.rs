@@ -8,6 +8,7 @@ pub mod filesystem;
 pub mod format_v1;
 pub mod identity;
 pub mod identity_scope;
+mod lease;
 pub mod markdown;
 pub mod mcp;
 pub mod model;

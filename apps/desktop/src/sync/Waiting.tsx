@@ -159,6 +159,7 @@ function Conflicts({
   const left = entries.filter((entry) => !sideOf(entry)).length;
   const submit = () => {
     const [first, ...rest] = entries;
+    const version = contents?.find((c) => c.entry === first)?.version;
     return change.change(
       () =>
         change.run<RunReport>("sync.resolve", {
@@ -167,6 +168,7 @@ function Conflicts({
           ...(rest.length && {
             others: Object.fromEntries(rest.map((e) => [e, sideOf(e)])),
           }),
+          ...(version && { version }),
         }),
       (report) => `按你选的合好了。${runText(report)}`,
     );

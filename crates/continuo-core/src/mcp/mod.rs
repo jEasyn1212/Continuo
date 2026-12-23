@@ -2,8 +2,7 @@
 pub mod install;
 mod probe;
 pub mod scope;
-use crate::{adapters::AgentAdapter, model::Event, store::Store, Error, Result};
-use fs2::FileExt;
+use crate::{adapters::AgentAdapter, lease::FileLease, model::Event, store::Store, Error, Result};
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -278,7 +277,7 @@ pub fn inspect(store: &Store, id: &str, adapter: &dyn AgentAdapter, probes: bool
     if connection["state"] == "running" {
         let path = store.data_dir.join(format!("mcp-probe-{id}.lock"));
         if let Ok(file) = OpenOptions::new().read(true).write(true).open(path) {
-            if file.try_lock_exclusive().is_ok() {
+            if FileLease::try_exclusive(file).is_ok() {
                 connection["state"] = json!("interrupted");
             }
         }
@@ -456,14 +455,13 @@ pub fn check(
         );
     }
     let m = m.unwrap();
-    let lease = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(store.data_dir.join(format!("mcp-probe-{id}.lock")))?;
-    lease
-        .try_lock_exclusive()
+    let lease = FileLease::try_exclusive(file)
         .map_err(|_| Error::new("mcp_busy", "A check of this connection is already running"))?;
     let mut status = json!({"probe_id":probe_id,"definition_revision":expected,"mapping_revision":expected_map,"state":"running","cancel_requested":false,"tools_called":false,"permissions_granted":false});
     {

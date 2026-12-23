@@ -1,0 +1,123 @@
+/** What the page lists; `set` and `layout` only say where these are used. */
+export type Kind = "note" | "skill" | "mcp";
+export type Use = "always" | "on_demand" | "manual" | "skill" | "mcp";
+
+/** One row of `library.list`. Encrypted entries have nothing but this. */
+export interface Row {
+  kind: Kind | "set" | "layout";
+  id: string;
+  title: string;
+  description?: string;
+  /** Digest of the content; sent back as `expected`. */
+  version: string;
+  sets: { id: string; use: Use; when?: string }[];
+  layouts: string[];
+  encrypted: boolean;
+  vendor: boolean;
+  /** Skills that bring this one along. */
+  required_by?: string[];
+  /** The set every landing gets. */
+  common?: boolean;
+}
+export interface Listing {
+  head: string;
+  entries: Row[];
+}
+
+/** `library.read`. */
+export interface Entry extends Row {
+  path: string;
+  content: string | null;
+  unavailable?: "encrypted" | "binary" | "too_large";
+  fields?: Record<string, unknown>;
+  files?: { path: string; sha256: string; executable: boolean; len: number }[];
+}
+
+export interface Effect {
+  kind: string;
+  detail: string;
+  path?: string;
+  entry?: string;
+}
+export interface FileChange {
+  path: string;
+  /** Which part of the file; absent when Continuo owns all of it. */
+  locator?: string | null;
+  change: "create" | "modify" | "remove" | "unchanged";
+  diff?: string;
+  unavailable?: "encrypted" | "binary" | "too_large";
+  truncated?: boolean;
+}
+export type Class = "auto" | "confirm" | "ask" | "pause";
+export interface Reason {
+  reason: string;
+  kind?: string;
+}
+export interface Budget {
+  resident_chars: number;
+  index_chars: number;
+}
+/** One landing of this machine that an edit reaches. */
+export interface Reached {
+  target: string;
+  title: string | null;
+  agent: string | null;
+  /** `target:slot:id`; empty when only `also` brings the landing here. */
+  items: string[];
+  class: Class;
+  reasons: Reason[];
+  effects: Effect[];
+  budget: { before: Budget | null; after: Budget | null };
+  files: FileChange[];
+  waiting?: string[];
+  also?: { item: string; class: Class; reasons: Reason[] }[];
+  error?: { code: string; message: string };
+}
+/** `library.preview`. */
+export interface Preview {
+  plan: string;
+  version: string | null;
+  unchanged: boolean;
+  assurance: null | "presence" | "owner";
+  effects: Effect[];
+  changes: FileChange[];
+  sets: { id: string; use: Use }[];
+  layouts: string[];
+  targets: Reached[];
+}
+
+/** `library.write`, `delete` and `rename_id`. `apply` is `null` when nothing was written. */
+export interface Written {
+  written: boolean;
+  version: string | null;
+  apply: {
+    applied?: { target: string; slot: string; id: string }[];
+    held?: { key: { target: string; slot: string; id: string } }[];
+    error?: { code: string; message: string };
+  } | null;
+}
+
+/** One landing of `compose.preview`. */
+export interface Composed {
+  target: string;
+  agent: string;
+  always: string[];
+  on_demand: { id: string; when?: string; paths?: string[] }[];
+  manual: string[];
+  skills: { id: string }[];
+  mcp: string[];
+  budget: Budget;
+  sources: {
+    kind: Kind;
+    id: string;
+    set: string;
+    required_by?: string | null;
+  }[];
+  error?: undefined;
+}
+export interface Composition {
+  layout: string;
+  targets: (
+    Composed | { target: string; error: { code: string; message: string } }
+  )[];
+}

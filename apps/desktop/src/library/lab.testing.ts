@@ -1,0 +1,292 @@
+// A temporary HOME with fictional agents, the real CLI and the real Web bridge, for the tests
+// of this page. Needs the CLI: cargo build -p continuo-cli
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { vi } from "vitest";
+// @ts-expect-error plain JavaScript without types
+import { startWebServer } from "../../web/server.mjs";
+
+const binary = path.resolve(
+  import.meta.dirname,
+  "../../../../target/debug/continuo",
+);
+
+const sample = (file: string) =>
+  path.resolve(
+    import.meta.dirname,
+    "../../../../fixtures/format-v1/sample-repo",
+    file,
+  );
+const note = (title: string, body: string) =>
+  `---\ntitle: ${title}\n---\n${body}\n`;
+const SETS = {
+  "sets/common.toml": 'title = "共用"\nalways = ["guardrails"]\n',
+  "sets/work.toml":
+    'title = "工作"\nalways = ["catalog"]\nskills = ["fold"]\nmcp = ["press"]\n',
+  "sets/personal.toml":
+    'title = "个人"\nalways = ["scrapbook"]\nmanual = ["letter"]\n',
+};
+const EXTRAS = {
+  "skills/fold/SKILL.md":
+    "---\nname: fold\ndescription: 折一只纸鹤\n---\n先对折。\n",
+  "skills.d/fold.toml": 'requires = ["swatches"]\n',
+  ...Object.fromEntries(
+    ["lock.toml", "default/SKILL.md", "default/references/pairs.md"].map(
+      (file) => [
+        `vendor/swatches/${file}`,
+        readFileSync(sample(`vendor/swatches/${file}`)),
+      ],
+    ),
+  ),
+  "mcp/press.toml":
+    'description = "打印队列"\ntransport = "http"\nurl = "https://press.paper.invalid/mcp"\n',
+};
+const target = (id: string, agent: string, home: string, rest: string) =>
+  `\n[[targets]]\nid = "${id}"\nagent = "${agent}"\nhome = "${home}"\n${rest}\n`;
+const LAYOUT =
+  'title = "纸馆"\n\n[skills]\ninstall = "copy"\n' +
+  target("claude-code", "claude-code", "~/.claude", 'set = "work"');
+const SEVEN = [
+  'title = "纸馆"\n',
+  target("claude-code", "claude-code", "~/.claude", 'set = "work"'),
+  target(
+    "claude-personal",
+    "claude-code",
+    "~/.claude-personal",
+    'set = "personal"',
+  ),
+  target(
+    "codex",
+    "codex",
+    "~/.codex",
+    'native_profiles = { work = "work", personal = "personal" }',
+  ),
+  target("hermes-work", "hermes", "~/.hermes", 'set = "work"'),
+  target(
+    "hermes-personal",
+    "hermes",
+    "~/.hermes",
+    'set = "personal"\nnative_profile = "mambo"',
+  ),
+].join("");
+const TERMINAL = `
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+os.write(fd, b"y\\n")
+while True:
+    try:
+        if not os.read(fd, 4096): break
+    except OSError: break
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`;
+
+export class Lab {
+  dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-library-")));
+  home = path.join(this.dir, "home");
+  /** Every call the page made, in order. */
+  sent: { method: string; params: Record<string, unknown> }[] = [];
+  /** Set to lose the answer of the next call of a method after the service did it. */
+  lose: string | null = null;
+  private server?: {
+    url: string;
+    launchUrl: string;
+    close: () => Promise<void>;
+  };
+
+  constructor() {
+    this.put("../assets/index.html", "<!doctype html><title>Continuo</title>");
+    this.put(".claude/CLAUDE.md", "# Paper rules\n\nWrite the test first.\n");
+  }
+  private env = () => ({
+    HOME: this.home,
+    PATH: process.env.PATH,
+    GIT_ASKPASS: "/usr/bin/true",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+  });
+  put(file: string, text: string | Buffer) {
+    const to = path.join(this.home, file);
+    mkdirSync(path.dirname(to), { recursive: true });
+    writeFileSync(to, text);
+  }
+  read = (file: string) => readFileSync(path.join(this.home, file), "utf8");
+  cli = (...args: string[]) =>
+    JSON.parse(
+      execFileSync(binary, args, {
+        env: this.env(),
+        cwd: this.home,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }),
+    ).data;
+  private git = (cwd: string, ...args: string[]) =>
+    execFileSync(
+      "git",
+      [
+        ...["core.hooksPath=/dev/null", "core.autocrlf=false"],
+        ...["user.name=T", "user.email=t@example.invalid"],
+      ]
+        .flatMap((setting) => ["-c", setting])
+        .concat(args),
+      { env: this.env(), cwd: path.join(this.home, cwd), encoding: "utf8" },
+    ).trim();
+
+  /** An edit made somewhere else, through the service. */
+  write(kind: string, id: string, change: (old: string) => string) {
+    const call = (method: string, input: object) =>
+      JSON.parse(
+        execFileSync(binary, ["call", method, "--input", "-"], {
+          env: this.env(),
+          input: JSON.stringify(input),
+          encoding: "utf8",
+        }),
+      ).data;
+    const { content, version } = call("library.read", { kind, id });
+    call("library.write", {
+      kind,
+      id,
+      content: change(content),
+      expected: version,
+    });
+  }
+  import(agent: string, root: string) {
+    const args = ["import", "--agent", agent, "--root", root];
+    this.cli(...args, "--digest", this.cli(...args, "--preview").digest);
+  }
+  /** A library made from the Claude Code configuration. */
+  library() {
+    this.cli("init", "--repo", "~/library", "--device", "paper-desk");
+    this.import("claude-code", "~/.claude");
+  }
+  /** Files of the library, committed the way a reviewed edit lands. */
+  reviewed(files: Record<string, string | Buffer>) {
+    for (const [file, text] of Object.entries(files)) {
+      this.put(`library/${file}`, text);
+      this.git("library", "add", "--", file);
+    }
+    this.git("library", "commit", "--quiet", "-m", "edit: reviewed");
+    this.git(
+      ".config/continuo/staging",
+      "update-ref",
+      "refs/heads/main",
+      this.git("library", "rev-parse", "HEAD"),
+    );
+  }
+  /** The CLI on a terminal of its own, where a person answers `y`. */
+  private confirm(...args: string[]) {
+    execFileSync("python3", ["-c", TERMINAL, binary, ...args], {
+      env: this.env(),
+      cwd: this.home,
+      stdio: "ignore",
+    });
+  }
+  /** Shared, work and personal texts, a skill that needs a third-party one, a connection. */
+  shelves(sets: Record<string, string> = {}) {
+    this.library();
+    this.reviewed({
+      "notes/guardrails.md": note("护栏", "改动之前先看清现状。"),
+      "notes/catalog.md": note("编目", "先编号，再上架。"),
+      "notes/scrapbook.md": note("剪贴", "周末整理。"),
+      "notes/letter.md": note("回信模板", "见字如面。"),
+      "notes/spare.md": note("备用纸", "还没想好放哪。"),
+      ...EXTRAS,
+      ...SETS,
+      ...sets,
+      "layouts/default.toml": LAYOUT,
+    });
+  }
+  /** An encrypted text, the way a synced one arrives. */
+  sealed(id: string) {
+    const cipher = readFileSync(sample("secrets/archive-pass.age"));
+    this.reviewed({
+      [`notes/${id}.md.age`]: cipher,
+      "secrets/manifest.toml": `[[files]]\npath = "notes/${id}.md.age"\ngeneration = 1\nsha256 = "${createHash("sha256").update(cipher).digest("hex")}"\n`,
+      "secrets/recipients.toml": readFileSync(
+        sample("secrets/recipients.toml"),
+      ),
+      "secrets/recovery-key.age": readFileSync(
+        sample("secrets/recovery-key.age"),
+      ),
+    });
+  }
+  /**
+   * The seven landings of the daily layout, all applied: two Claude Code homes, Codex with a
+   * work and a personal profile, and two Hermes homes.
+   */
+  sevenLandings() {
+    this.put(
+      ".local/bin/codex",
+      "#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.177.4'\n",
+    );
+    chmodSync(path.join(this.home, ".local/bin/codex"), 0o700);
+    this.put(".claude-personal/CLAUDE.md", "# Home\n");
+    this.put(".codex/AGENTS.md", "# Desk\n");
+    for (const profile of ["work", "personal"])
+      this.put(`.codex/${profile}.config.toml`, 'model = "x"\n');
+    this.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
+    this.put(".hermes/SOUL.md", "Calm.\n");
+    this.put(".hermes/profiles/mambo/SOUL.md", "Sing.\n");
+    this.library();
+    this.reviewed({
+      "notes/guardrails.md": note("护栏", "改动之前先看清现状。"),
+      "notes/catalog.md": note("编目", "先编号，再上架。"),
+      "notes/scrapbook.md": note("剪贴", "周末整理。"),
+      "sets/common.toml": 'title = "共用"\nalways = ["guardrails"]\n',
+      "sets/work.toml": 'title = "工作"\nalways = ["catalog"]\n',
+      "sets/personal.toml": 'title = "个人"\nalways = ["scrapbook"]\n',
+      "layouts/default.toml": SEVEN,
+    });
+    for (const target of [
+      ...["claude-code", "claude-personal", "codex", "codex/work"],
+      ...["codex/personal", "hermes-work", "hermes-personal"],
+    ])
+      this.confirm("apply", "--target", target);
+  }
+
+  /** Starts the bridge and lets the page reach it. Render `<App />` afterwards. */
+  async open(permissions: object = { admin: true, writes: true }) {
+    const server = await startWebServer({
+      binary,
+      assets: path.join(this.dir, "assets"),
+      port: 0,
+      env: this.env(),
+      ...permissions,
+    });
+    this.server = server;
+    const { fetch } = globalThis;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      const body = url === "/api/call" ? JSON.parse(String(init.body)) : null;
+      if (body) this.sent.push(body);
+      const response = await fetch(server.url + url, {
+        ...init,
+        signal: undefined,
+        headers: { ...(init.headers as object), Origin: server.url },
+      });
+      if (body && body.method === this.lose) {
+        this.lose = null;
+        await response.text();
+        throw new TypeError("connection lost");
+      }
+      return response;
+    });
+    window.location.hash = new URL(server.launchUrl).hash;
+  }
+  async close() {
+    vi.unstubAllGlobals();
+    await this.server?.close();
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+}

@@ -1,9 +1,9 @@
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AgentLabel,
   call,
   Empty,
   ErrorNotice,
-  NotYet,
   Page,
   Panel,
   Reload,
@@ -11,69 +11,59 @@ import {
   useConnection,
   useLoad,
   useShell,
-  type Landing,
-  type LocalStatus,
-  type RegionStatus,
 } from "../common";
+import { LandingDetail } from "./LandingDetail";
 import { Layouts } from "./Layouts";
+import "./machine.css";
+import { patient } from "./patient";
+import { READING, stateOf, UNREAD } from "./states";
+import { Alerts, Takeover } from "./Takeover";
+import type { MachineStatus } from "./types";
 
-type State = { rank: number; mark: string; text: string; warn?: boolean };
-/** Worst first: the row shows the most urgent state of its fragments. */
-const STATES: Record<RegionStatus, State> = {
-  conflict: { rank: 0, mark: "⚠", text: "两边都改了", warn: true },
-  blocked: { rank: 1, mark: "⚠", text: "被挡住", warn: true },
-  deleted: { rank: 2, mark: "⚠", text: "文件被删了", warn: true },
-  edited: { rank: 3, mark: "✎", text: "本机有改动", warn: true },
-  pending_review: { rank: 4, mark: "❄", text: "等你确认" },
-  update: { rank: 5, mark: "↓", text: "有更新没写入" },
-  converged: { rank: 8, mark: "✔", text: "一致" },
-  clean: { rank: 8, mark: "✔", text: "一致" },
-};
-const NEVER: State = { rank: 6, mark: "○", text: "还没写入" };
-const DISABLED: State = { rank: 7, mark: "–", text: "本机已停用" };
-const READING: State = { rank: 6, mark: "…", text: "读取中" };
-const UNREAD: State = { rank: 6, mark: "–", text: "没有读取" };
-
-function stateOf(
-  landing: Landing,
-  status: LocalStatus | undefined,
-  otherwise: State,
-): State {
-  if (landing.status.state === "disabled") return DISABLED;
-  if (landing.status.state === "pending")
-    return {
-      rank: 1,
-      mark: "⚠",
-      text: `要先设置 ${landing.status.missing.join("、")}`,
-      warn: true,
-    };
-  if (landing.status.state === "blocked") return STATES.blocked;
-  if (!status) return otherwise;
-  if (status.unavailable.some((u) => u.target === landing.id))
-    return STATES.blocked;
-  const regions = status.targets.find((t) => t.target === landing.id)?.regions;
-  if (!regions?.length) return NEVER;
-  return regions
-    .map((r) => STATES[r.status])
-    .reduce((worst, s) => (s.rank < worst.rank ? s : worst));
-}
-
-/** 本机应用. D2a shows each landing's state and switches layouts; the rest is D2c. */
+/** 本机应用: what each landing looks like now, and every change to the native files. */
 export function MachinePage() {
   const { can } = useConnection();
   const { sync, refresh, refreshing, openEntry } = useShell();
   const { layout, layouts, layoutsError, loading } = useAgents();
+  const [round, setRound] = useState(0);
+  const [picked, setPicked] = useState<string | null>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const detail = useRef<HTMLDivElement>(null);
   const readable = can("local.status");
   const status = useLoad(
-    layout && readable === "ready" ? `${layout.id}@${sync?.head}` : null,
-    () => call<LocalStatus>("local.status"),
+    layout && readable === "ready" ? layout.id : null,
+    () => patient(() => call<MachineStatus>("local.status")),
   );
+  const { reload } = status;
+  const again = useCallback(() => {
+    reload();
+    setRound((n) => n + 1);
+  }, [reload]);
+  const reread = () => {
+    refresh();
+    again();
+  };
+  // A sync in the background moved the library: every preview here is out of date.
+  const head = useRef(sync?.head);
+  useEffect(() => {
+    if (sync && head.current !== sync.head) again();
+    head.current = sync?.head ?? head.current;
+  }, [sync, again]);
   const rows = (layout?.targets ?? [])
     .map((landing) => ({
       landing,
       state: stateOf(landing, status.data, status.loading ? READING : UNREAD),
     }))
     .sort((a, b) => a.state.rank - b.state.rank);
+  // Nothing picked yet: the most urgent one, once the states are known.
+  const shown =
+    rows.find((r) => r.landing.id === picked) ??
+    (status.loading ? undefined : rows[0]);
+  // It stays while its state changes, or its receipt would go with it.
+  const shownId = shown?.landing.id;
+  useEffect(() => {
+    if (shownId) setPicked(shownId);
+  }, [shownId]);
 
   return (
     <Page
@@ -82,10 +72,7 @@ export function MachinePage() {
       actions={
         <Reload
           loading={refreshing || loading || status.loading}
-          onClick={() => {
-            refresh();
-            status.reload();
-          }}
+          onClick={reread}
         />
       }
     >
@@ -93,36 +80,68 @@ export function MachinePage() {
         <ErrorNotice error={layoutsError} />
       ) : (
         <>
+          {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
           {layout && (
-            <Panel
-              title={`落点 · ${layout.title ?? layout.id}`}
-              aside={<span className="muted">{rows.length} 个</span>}
-            >
-              {readable === "off" && (
-                <p className="muted">
-                  网页没有开启读取本机配置，所以看不到写入状态。重启 Continuo
-                  Web 并加上 --allow-admin 就能看到。
-                </p>
-              )}
-              {!!status.error && <ErrorNotice error={status.error} />}
-              <ul className="rows">
-                {rows.map(({ landing, state }) => (
-                  <li key={landing.id}>
-                    <AgentLabel agent={landing.agent} landing={landing.id} />
-                    <span className={state.warn ? "tag warn" : "tag"}>
-                      <span aria-hidden="true">{state.mark}</span>
-                      {state.text}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              <NotYet>
-                查看差异、应用、回滚、收回本机改动，一次接管所有 agent。
-              </NotYet>
-            </Panel>
+            <div className="machine-landings">
+              <Panel
+                title={`落点 · ${layout.title ?? layout.id}`}
+                aside={<span className="muted">{rows.length} 个</span>}
+              >
+                {readable === "off" && (
+                  <p className="muted">
+                    网页没有开启读取本机配置，所以看不到写入状态。重启 Continuo
+                    Web 并加上 --allow-admin 就能看到。
+                  </p>
+                )}
+                {!!status.error && <ErrorNotice error={status.error} />}
+                <ul className="machine-list" ref={list}>
+                  {rows.map(({ landing, state }) => (
+                    <li key={landing.id}>
+                      <button
+                        type="button"
+                        className="row"
+                        aria-current={landing === shown?.landing}
+                        onClick={() => {
+                          setPicked(landing.id);
+                          // Stacked in a narrow window: the detail is below the list.
+                          if (
+                            detail.current!.getBoundingClientRect().top >=
+                            list.current!.getBoundingClientRect().bottom
+                          )
+                            detail.current!.scrollIntoView?.({
+                              block: "start",
+                            });
+                        }}
+                      >
+                        <AgentLabel
+                          agent={landing.agent}
+                          landing={landing.id}
+                        />
+                        <span className={state.rank <= 10 ? "tag warn" : "tag"}>
+                          <span aria-hidden="true">{state.mark}</span>
+                          {state.text}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </Panel>
+              <div className="split-detail" ref={detail}>
+                {shown && readable === "ready" && (
+                  <LandingDetail
+                    key={shown.landing.id}
+                    landing={shown.landing}
+                    state={shown.state}
+                    status={status.data}
+                    round={round}
+                    reread={reread}
+                  />
+                )}
+              </div>
+            </div>
           )}
           {layouts.length > 0 ? (
-            <Layouts />
+            <Layouts round={round} reread={reread} />
           ) : (
             !loading && (
               <Empty title="知识库里还没有布局">
@@ -136,6 +155,9 @@ export function MachinePage() {
                 </button>
               </Empty>
             )
+          )}
+          {layout && readable === "ready" && (
+            <Takeover status={status.data} round={round} reread={reread} />
           )}
         </>
       )}

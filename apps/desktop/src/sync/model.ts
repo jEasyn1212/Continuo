@@ -56,6 +56,8 @@ export interface Side {
 }
 export interface Conflict {
   entry: string;
+  /** The same for all conflicts of one sync: they are decided together. */
+  version?: string;
   local: Side;
   remote: Side;
 }
@@ -125,7 +127,8 @@ export interface SecretList {
     id: string;
     target: string;
     entry?: string;
-    status: "granted" | "pending";
+    /** `unknown`: a change of this connection still waits for a decision. */
+    status: "granted" | "pending" | "unknown";
   }[];
 }
 
