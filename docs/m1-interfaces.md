@@ -678,6 +678,10 @@ sequenceDiagram
 - **中断后不需要额外记录**：取回后中断，只多一个引用；合并后中断，下一轮推送 `main`；推送后没记上（中断，或返回里的 `recorded: false`），下一轮从远端头补记，不重推。补记之前 `sync.status` 的 `unpushed` 会偏大，不会偏小。
 - **同步还没实际验证过的情形**：磁盘写满、断电、按生产默认时限（等锁 10 秒和 60 秒，联网 90 秒和 30 秒）完整跑一遍。用例用的是缩短或放长的时限；真实 GitHub 和真实 SSH 也没有跑过。
 - **等人输入时不持锁**：确认框、macOS 验证（`repo.join` 的两次核对也是）和密钥、口令的输入窗口（§12.23）打开时，数据锁和轮次锁都是放开的。
+- **核对规则的编号**（`crates/continuo-core/build/rules.rs`）：`build.rs` 把 `continuo-core` 的全部源码、两份 `Cargo.lock`（工作区和 App 各一份）、功能开关一起算成摘要，编进程序，`state/checked.json` 用它认「是不是同一套规则」。不用手工改版本号，没提交的改动也算。核心代码以后从包外面 `include_str!` 新文件时，要加进 `CODE`。CI 的 `desktop-native` 比对编出来的 App 和命令行里的编号。剩下的空档：编译进行到一半时又改了源码，那一次编出来的程序可能带着改动前的编号，再编一次就对了。
+- **本机 Git 对象坏了**：应用这一步读不到这个提交的对象时，`sync.run` 和 `sync.resolve` 整个报 `git_failed`，`details.reason = "local_git"`，`details.received` 说明取回的改动有没有合进来；不再返回成功、只在 `apply.error` 里提。
+- **对象文件里装着另一个合法对象**：有人把 A 的对象文件换成 B 的内容，`git cat-file` 会把 B 当作 A 交出来，Git 读的时候不重算哈希，Continuo 也发现不了。直接跑 `git cat-file` 也一样。要防就得读到内容后自己算一次对象哈希，M1 不做。
+- **原地改写 `packed-refs`**：一次调用进行中，有人不换文件、直接改写它，大小不变、又在同一秒内，这次调用可能读到旧的 `main`，下一次调用就读到新的。Git 自己总是写新文件再改名，不会碰到。
 - **不拿锁的读操作**（`sync.status`、`layout.list`、`layout.vars` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
 
 ## 10. B1 格式与组合
@@ -1016,7 +1020,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 | `sync.held` | 读 | 冻结项（已批准版本 → 最新候选、原因、效果）、撤回后的钉住项、应用记录（最新在前）、离线摘要和提示。每个冻结项带 `item`（`目标:槽位:ID`），可以直接交给 `sync.decide` |
 | `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed`。可选的 `version` 核对人看到的是不是这个候选（§12.15） |
 | `sync.undo_apply` | 变更，按风险确认 | 默认仅撤回本机并钉住。显式 `revert_repository = true` 还会生成还原提交，需本机确认（§6）。写入器先记录撤回和提交号，切换完成前按原父提交更新 `main`，中断时由切换日志续做 |
-| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空。`head` 是这时的本机头，`remote` 是远端已有的提交，`pushed` 只说这一轮推没推；`unpushed` 是本机比远端多几个提交，推送期间保存的不算已推；`sent` 是这一轮推了几个提交；`recorded: false` 表示推成功了，但还没记到本机，下一轮补记。第③步之后的失败在 `details` 里说明已经发生的事：`received`（取回的改动合进了本机）、`applied`（写进 agent 的项数）、`publication`（`not_published`、`unknown` 或 `published`）；`published` 时另有 `remote`、`sent` 和 `recorded`，错误码仍是原来的失败原因。`cancelled` 也一样 |
+| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`（本机 Git 读不出对象时整轮报错，§9）。没有远端时 `fetched_at` 为空。`head` 是这时的本机头，`remote` 是远端已有的提交，`pushed` 只说这一轮推没推；`unpushed` 是本机比远端多几个提交，推送期间保存的不算已推；`sent` 是这一轮推了几个提交；`recorded: false` 表示推成功了，但还没记到本机，下一轮补记。第③步之后的失败在 `details` 里说明已经发生的事：`received`（取回的改动合进了本机）、`applied`（写进 agent 的项数）、`publication`（`not_published`、`unknown` 或 `published`）；`published` 时另有 `remote`、`sent` 和 `recorded`，错误码仍是原来的失败原因。`cancelled` 也一样 |
 | `sync.status` | 读 | 区分 `head`、`checkout`、`applied` 和上次可信 `remote`。报告未推数量、最早时间、最近成功收取、待审外改数、双改和冻结 |
 | `sync.check` | 读，管理权限 | 离线检查未发布历史及带工作树外改的候选快照。不会暂存、提交或更新远端 |
 | `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级。可选的 `version` 核对人看到的是不是这一批冲突（§12.15） |

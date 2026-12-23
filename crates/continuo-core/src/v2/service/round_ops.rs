@@ -66,13 +66,13 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
         let Some(url) = &plan.remote else {
             s.check_sync(&plan.head, None, None)?;
             ctx.caller.cancel().check()?;
-            return Ok(cancel::uncancellable(|| {
-                let mut value = applied(ctx, &lock, &plan.head, None);
+            return cancel::uncancellable(|| {
+                let mut value = applied(ctx, &lock, &plan.head, None)?;
                 value["head"] = json!(plan.head);
                 value["remote"] = Value::Null;
                 value["pushed"] = json!(false);
-                value
-            }));
+                Ok(value)
+            });
         };
         // An interrupted device request is settled first, in one piece like the request itself:
         // the one time a round looks at the remote under the transaction lock.
@@ -153,7 +153,7 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
 }
 
 /// `e`, and what is known besides.
-fn with(e: crate::Error, facts: &Value) -> crate::Error {
+pub(super) fn with(e: crate::Error, facts: &Value) -> crate::Error {
     let mut details = e.details.clone().unwrap_or_else(|| json!({}));
     for (key, value) in facts.as_object().into_iter().flatten() {
         details[key] = value.clone();
@@ -247,7 +247,8 @@ fn received(
         head = s.integrate_fetched(lock, &i, &drafts, &check)?;
     }
     settled(ctx, lock, at)?;
-    let value = applied(ctx, lock, &head, Some(at));
+    let value = applied(ctx, lock, &head, Some(at))
+        .map_err(|e| with(e, &json!({"received": head != before})))?;
     let vault = Vault::open(ctx.env)?;
     let out = s.outgoing(lock, &url, &head, &|r| vault.check(lock, r))?;
     let failed = [&value["apply"], &value["takeover"]]

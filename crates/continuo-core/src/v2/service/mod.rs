@@ -201,6 +201,7 @@ impl ServiceEnv {
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
         let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        state::sweep(&lock);
         super::secrets::grants::refresh();
         Ok(lock)
     }

@@ -5,7 +5,9 @@
 //! that those checks depend on is still the same, down to the byte:
 //!
 //! - the commit, and the library and remote it was approved for;
-//! - the rules, which are part of this program: another build is another set of rules;
+//! - the rules, by the number this very program was built with (`build/rules.rs`): other code is
+//!   another set of rules. What lies on the disk now may be a newer program than the one that
+//!   runs, so it is not asked;
 //! - everything this machine keeps about the library: the layout and the choices in `local.toml`
 //!   and `programs.toml`, recipients, grants, the remote record, what is live or waits for a
 //!   decision (the effective ledger), and any trace of an operation (`state/`).
@@ -41,7 +43,7 @@ impl Unchanged {
         // Every round moves these two; neither says anything about the library.
         status.fetched_at = None;
         status.last_remote_check = None;
-        let Some(program) = program() else {
+        let Some(rules) = rules() else {
             return Ok(None);
         };
         // Git keeps its own refs and configuration there, which a round reads anew; the others
@@ -58,7 +60,7 @@ impl Unchanged {
         };
         let roots = [ctx.env.home(), paths.config_dir()];
         let physical = roots.map(|r| fs::canonicalize(r).ok());
-        digest_json(&(commit, program, roots, physical, status, files)).map(|d| Some(Self(d)))
+        digest_json(&(commit, rules, roots, physical, status, files)).map(|d| Some(Self(d)))
     }
 
     pub fn recorded(&self, ctx: &Ctx) -> bool {
@@ -81,11 +83,16 @@ fn file(ctx: &Ctx) -> PathBuf {
     ctx.env.paths().state().join("checked.json")
 }
 
-/// This very build.
-fn program() -> Option<Vec<String>> {
-    let path = std::env::current_exe().ok()?;
-    let meta = fs::metadata(&path).ok()?;
-    Some(vec![path.to_str()?.to_owned(), identity(&meta)?])
+/// With a name in front: CI looks for it in the App and the CLI and compares the two.
+const RULES: &str = concat!("continuo-rules:", env!("CONTINUO_RULES"));
+
+/// The rules of the program that runs. `None`: the build could not tell.
+fn rules() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(other) = tests::OTHER_PROGRAM.get() {
+        return other;
+    }
+    (!env!("CONTINUO_RULES").is_empty()).then_some(RULES)
 }
 
 #[cfg(unix)]
@@ -152,7 +159,18 @@ mod tests {
         service::{Service, ServiceEnv},
     };
     use serde_json::{json, Value};
-    use std::{fs, path::PathBuf};
+    use std::{cell::Cell, collections::BTreeSet, fs, path::PathBuf};
+
+    mod number {
+        include!("../../../build/rules.rs");
+    }
+
+    thread_local! {
+        /// Continue as a program that was built from other code, or (`Some(None)`) could not
+        /// tell from which.
+        pub(super) static OTHER_PROGRAM: Cell<Option<Option<&'static str>>> =
+            const { Cell::new(None) };
+    }
 
     struct Yes;
     impl LocalConfirmer for Yes {
@@ -311,20 +329,170 @@ mod tests {
         lab.settle();
     }
 
+    /// An App or `continuo mcp` keeps running with its old rules while the file of the program
+    /// is replaced: what it finds in order says nothing about the rules of the new one.
+    #[test]
+    fn the_record_of_an_older_program_is_no_record_for_a_newer_one() {
+        let lab = Lab::new();
+        lab.settle();
+        for (old, new) in [
+            (Some("continuo-rules:old"), None),
+            (None, Some("continuo-rules:new")),
+        ] {
+            OTHER_PROGRAM.set(old.map(Some));
+            let bytes = fs::read(lab.config("local.toml")).unwrap();
+            fs::write(lab.config("local.toml"), bytes).unwrap();
+            assert!(lab.round().0);
+            assert!(!lab.round().0, "the program that wrote it knows it");
+            OTHER_PROGRAM.set(new.map(Some));
+            assert!(lab.round().0, "another program checks");
+            assert!(!lab.round().0);
+        }
+        // A program that cannot tell its rules never leaves anything out.
+        OTHER_PROGRAM.set(Some(None));
+        for _ in 0..3 {
+            assert!(lab.round().0);
+        }
+        OTHER_PROGRAM.set(None);
+    }
+
+    /// The App and the CLI are built apart, from the same code. CI compares the numbers in the
+    /// two finished programs (`desktop-native`).
+    #[test]
+    fn the_number_of_the_rules_follows_the_code_alone() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let features: Vec<String> = (cfg!(feature = "test-owner-auth"))
+            .then(|| "TEST_OWNER_AUTH".to_owned())
+            .into_iter()
+            .collect();
+        let here = number::number(&root, &features).unwrap();
+        assert_eq!(super::rules(), Some(&*format!("continuo-rules:{here}")));
+
+        // The same code somewhere else, and then one change at a time.
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().canonicalize().unwrap();
+        for path in number::CODE {
+            let from = root.join(path);
+            fs::create_dir_all(copy.join(path).parent().unwrap()).unwrap();
+            let status = std::process::Command::new("/bin/cp")
+                .arg("-R")
+                .args([&from, &copy.join(path)])
+                .status();
+            assert!(status.unwrap().success());
+        }
+        let number = |features: &[String]| number::number(&copy, features);
+        assert_eq!(number(&features).as_ref(), Some(&here));
+        let mut seen = BTreeSet::from([here.clone()]);
+        assert!(seen.insert(number(&["OTHER".into()]).unwrap()));
+        for path in [
+            "crates/continuo-core/src/v2/git/scan/mod.rs",
+            "crates/continuo-core/src/v2/adapter/first_party/codex/manifest.toml",
+            "Cargo.lock",
+            "apps/desktop/src-tauri/Cargo.lock",
+        ] {
+            let bytes = fs::read(copy.join(path)).unwrap();
+            fs::write(copy.join(path), [&bytes[..], b"\n"].concat()).unwrap();
+            assert!(seen.insert(number(&features).unwrap()), "{path}");
+            fs::write(copy.join(path), bytes).unwrap();
+        }
+        let (old, new) = (
+            "crates/continuo-core/src/lib.rs",
+            "crates/continuo-core/src/l.rs",
+        );
+        fs::rename(copy.join(old), copy.join(new)).unwrap();
+        assert!(seen.insert(number(&features).unwrap()), "a new name");
+        fs::rename(copy.join(new), copy.join(old)).unwrap();
+        assert_eq!(number(&features).as_ref(), Some(&here));
+
+        // What cannot be told has no number.
+        fs::remove_file(copy.join("Cargo.lock")).unwrap();
+        assert_eq!(number(&features), None);
+        std::os::unix::fs::symlink(root.join("Cargo.lock"), copy.join("Cargo.lock")).unwrap();
+        assert_eq!(number(&features), None);
+    }
+
     /// The short round still looks at the agents' files, and at the library's own.
     #[test]
     fn a_short_round_still_finds_a_hand_edit() {
         let lab = Lab::new();
-        lab.settle();
+        // The round applied the note to this file; it is not only what was imported.
         let native = lab.home.join(".claude/CLAUDE.md");
-        let edited = "# Paper rules\n\nTear.\n";
-        fs::write(&native, edited).unwrap();
+        let applied = fs::read_to_string(&native).unwrap();
+        let managed = applied.find("<!-- continuo:start -->").expect(&applied);
+        lab.settle();
+        let status = || lab.ok("local.status", json!({}))["targets"][0]["regions"].clone();
+        assert_eq!(status()[0]["status"], "clean");
+
+        let (own, block) = applied.split_at(managed);
+        let edited = [own, &block.replace("Fold.", "Tear.")].concat();
+        assert_ne!(edited, applied);
+        fs::write(&native, &edited).unwrap();
         let (checked, short) = lab.round();
         assert!(!checked);
+        let found = status();
+        assert_eq!(found[0]["status"], "edited", "{found}");
+        assert_eq!(fs::read_to_string(&native).unwrap(), edited);
+
         fs::remove_file(lab.config("state/checked.json")).unwrap();
         let (checked, full) = lab.round();
         assert!(checked);
         assert_eq!(short["apply"], full["apply"]);
+        assert_eq!(found, status());
         assert_eq!(fs::read_to_string(&native).unwrap(), edited);
+    }
+
+    /// The short round leaves no object of the commit unread: one that is missing or damaged
+    /// fails the whole round, and nothing is reported as synchronized.
+    #[test]
+    fn a_short_round_fails_when_the_library_lost_an_object() {
+        let lab = Lab::new();
+        let note = json!({"kind":"note","id":"mine","content":"mine\n"});
+        lab.ok("library.write", note);
+        lab.settle();
+        let staging = lab.config("staging");
+        let git = |args: &[&str]| {
+            let out = Git::default().run(&staging, args, None).unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        let mut objects = vec![
+            ("the commit".to_owned(), git(&["rev-parse", "main"])),
+            ("its tree".to_owned(), git(&["rev-parse", "main^{tree}"])),
+        ];
+        for line in git(&["ls-tree", "-r", "-t", "main"]).lines() {
+            let (meta, path) = line.split_once('\t').unwrap();
+            objects.push((path.to_owned(), meta.rsplit(' ').next().unwrap().to_owned()));
+        }
+        assert!(objects.iter().any(|(path, _)| path == "notes/mine.md"));
+        let store = staging.join(git(&["rev-parse", "--git-path", "objects"]));
+        let fails = |what: &str| {
+            let before = TREES.get();
+            let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+            let e = (lab.service.call(&caller, "sync.run", json!({}))).expect_err(what);
+            assert_eq!(TREES.get(), before, "{what}: not a short round");
+            e
+        };
+        for (path, id) in objects {
+            let file = store.join(&id[..2]).join(&id[2..]);
+            let away = lab.root.join("away");
+            fs::rename(&file, &away).unwrap();
+            let e = fails(&path);
+            let code = match &*path {
+                "the commit" => "not_found",
+                _ => "git_failed",
+            };
+            assert_eq!(e.code, code, "{path}: {e}");
+            if path == "notes/mine.md" {
+                assert_eq!(
+                    e.details,
+                    Some(json!({"reason": "local_git", "received": false}))
+                );
+                let bytes = fs::read(&away).unwrap();
+                fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+                let e = fails("cut short");
+                assert_eq!(e.details.unwrap()["reason"], "local_git");
+            }
+            fs::rename(&away, &file).unwrap();
+        }
+        assert!(!lab.round().0);
     }
 }
