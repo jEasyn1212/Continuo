@@ -61,6 +61,32 @@ home = "~/.hermes"
 ];
 /// Both landings of `SHARED`.
 pub const TWO: [&str; 2] = ["claude-code", "hermes"];
+/// The layout of `SHARED` with Codex between the two.
+pub const WITH_CODEX: &str = r#"title = "Paper hall"
+
+[[targets]]
+id = "claude-code"
+agent = "claude-code"
+home = "~/.claude"
+
+[[targets]]
+id = "codex"
+agent = "codex"
+home = "~/.codex"
+
+[[targets]]
+id = "hermes"
+agent = "hermes"
+home = "~/.hermes"
+"#;
+pub const THREE: [&str; 3] = ["claude-code", "codex", "hermes"];
+
+/// `SHARED` for all three agents.
+pub fn for_three() -> [(&'static str, &'static str); 6] {
+    let mut files = SHARED;
+    files[5].1 = WITH_CODEX;
+    files
+}
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Git::default()

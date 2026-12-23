@@ -8,5 +8,6 @@ mod conflicts;
 mod freeze;
 mod lab;
 mod mainline;
+mod reclaim;
 mod record;
 mod secrets;
