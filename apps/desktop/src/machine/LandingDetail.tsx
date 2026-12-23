@@ -235,6 +235,10 @@ export function WritePlan({
   }
   if (!data) return null;
   const changes = data.files.some((f) => f.change !== "unchanged");
+  // The files of a removal say already that they go.
+  const effects = data.effects.filter(
+    (e) => !removing || e.kind !== "deletion",
+  );
   const steps = data.manual_steps.filter(
     // The folders that stay are named above already.
     (step) => !data.kept_packages?.some((k) => step.includes(k.path)),
@@ -256,14 +260,7 @@ export function WritePlan({
             : "内容已经一样，只登记由 Continuo 管理"}
       </h3>
       <Files files={data.files} empty="不会改动任何文件。" />
-      <Effects
-        effects={
-          // Every file above says already that it goes.
-          removing
-            ? data.effects.filter((e) => e.kind !== "deletion")
-            : data.effects
-        }
-      />
+      {(!removing || effects.length > 0) && <Effects effects={effects} />}
       <Degradations items={data.degradations} />
       {removing ? (
         <p className="muted">移除之前会先备份。上面说留着的，这次都不动。</p>

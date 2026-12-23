@@ -765,6 +765,7 @@ test("What a landing left is removed after its preview; cancelling and failing k
   expect(panel.textContent).toContain("自己删掉那一项");
   expect(panel.textContent).not.toContain("整个留下");
   expect(panel.textContent).not.toContain("said twice");
+  expect(panel.textContent).not.toContain("没有需要特别留意的影响");
   // Both folders are of one landing, and one confirmation is for both.
   expect(
     calls("local.plan").filter((c) => c.params.target === "hermes"),
@@ -1091,6 +1092,7 @@ test("Dozens of old links are chosen one by one or all at once, and go with the 
   expect(previews().at(-1)).toEqual({ replace_links: all });
   expect(text()).toContain("会移走你选的 40 个旧链接，用库里的");
   expect(text()).not.toContain("删除 agent 的文件");
+  expect(text()).not.toContain("没有需要特别留意的影响");
   await click("去确认", await screen.findByRole("dialog"));
   expect(calls("local.takeover")[0].params).toEqual({
     replace_links: all,
