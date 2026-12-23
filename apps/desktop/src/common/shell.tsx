@@ -2,7 +2,8 @@ import { createContext, useContext } from "react";
 import type { SyncStatus } from "./saveStates";
 
 export type PageId = "library" | "machine" | "sync";
-export type EntryId = "import" | "restore";
+/** `import_more`: a later batch into a library that is in use. */
+export type EntryId = "import" | "import_more" | "restore";
 
 export interface Shell {
   /**

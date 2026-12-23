@@ -731,7 +731,7 @@ function Repair({
                 </button>
               )}
               {action === "resume_import" && (
-                <button type="button" onClick={() => openEntry("import")}>
+                <button type="button" onClick={() => openEntry("import_more")}>
                   再导入一次
                 </button>
               )}

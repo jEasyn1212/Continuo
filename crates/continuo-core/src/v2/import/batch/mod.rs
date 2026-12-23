@@ -6,6 +6,8 @@ mod external;
 pub(crate) use discover::vendor_problem;
 pub use external::external_sources;
 pub(crate) use external::{external_entry, External as ListedSource};
+mod held;
+pub use held::{Compared, Difference, Existing, InSet, Omitted};
 mod plan;
 mod private;
 mod state;
@@ -60,6 +62,9 @@ pub struct Batch<'a> {
     pub layout: Option<&'a RepoFileChange>,
     /// Persona sets that layout binds: a missing one is created empty in the same commit.
     pub personas: &'a BTreeSet<String>,
+    /// Store `layout` even when nothing is chosen: a new agent whose content the library has
+    /// already still has to be connected.
+    pub connect: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -162,7 +167,14 @@ pub struct Skip {
 pub struct Preview {
     pub digest: String,
     pub items: Vec<Candidate>,
+    /// Each place that is not offered. What the library has already is listed in `existing`
+    /// too, by entry.
     pub skipped: Vec<Skip>,
+    pub existing: Vec<Existing>,
+    /// By `items[].key`: both texts where the library has another content under the same name.
+    /// Not part of the answer by itself; the service decides who gets to see native text.
+    #[serde(skip)]
+    pub differences: BTreeMap<String, Vec<Difference>>,
     pub choices: Selection,
     pub effects: Effects,
     pub changes: Vec<api::RepoFileSummary>,

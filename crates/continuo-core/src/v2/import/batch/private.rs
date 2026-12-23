@@ -114,7 +114,7 @@ pub(super) fn inspect(row: &mut Candidate, fields: &Value, ledger: &SecretLedger
     Ok(())
 }
 
-fn substitute(node: &mut Value, from: &str, to: Option<&str>) -> Result<bool> {
+pub(super) fn substitute(node: &mut Value, from: &str, to: Option<&str>) -> Result<bool> {
     match node {
         Value::String(s) if s.contains(from) => {
             if let Some(to) = to {

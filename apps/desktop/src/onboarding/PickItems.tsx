@@ -22,10 +22,17 @@ import {
   suggestionText,
   useName,
 } from "./labels";
+import { Both, Held } from "./Held";
 import type { Pick, Progress, Update } from "./progress";
 import { isExternal, Vendors, VendorSource } from "./Vendors";
 import { Needs, useFresh } from "./steps";
-import type { BatchPreview, Destination, Item, SourceView } from "./types";
+import type {
+  BatchPreview,
+  Destination,
+  Difference,
+  Item,
+  SourceView,
+} from "./types";
 import { isId } from "./validate";
 
 export const sourceKey = (i: Instance) =>
@@ -96,7 +103,12 @@ export function choicesOf(items: Item[], picks: Progress["picks"]) {
 }
 
 /** Why the ticked names cannot be used, by item. */
-export function nameProblems(items: Item[], picks: Progress["picks"]) {
+export function nameProblems(
+  items: Item[],
+  picks: Progress["picks"],
+  /** Items whose found name means something else in the library. */
+  taken: Record<string, unknown> = {},
+) {
   const seen = new Map<string, string>();
   const problems: Record<string, string> = {};
   for (const item of items) {
@@ -106,6 +118,9 @@ export function nameProblems(items: Item[], picks: Progress["picks"]) {
     if (!isId(pick.id))
       problems[item.key] =
         "只能用小写字母、数字和短横线，以字母开头，最多 64 个字。";
+    else if (item.key in taken && pick.id === item.id)
+      problems[item.key] =
+        "库里已经有这个名字。换一个名字，两份就都留着；库里的那份不会被改。";
     else if (seen.has(name))
       problems[item.key] = problems[seen.get(name)!] = "和另一项重名了。";
     seen.set(name, item.key);
@@ -113,18 +128,27 @@ export function nameProblems(items: Item[], picks: Progress["picks"]) {
   return problems;
 }
 
+/** Read, but not in the layout yet. */
+export const unbound = (views: SourceView[]) =>
+  views.filter((view) => view.bound === false);
+export const viewName = ({ agent, native_profile, root }: SourceView) =>
+  `${agentName(agent)}（${native_profile ?? root}）`;
+
 /** The agents found on this machine, and which of them to take content from. */
 export function FoundAgents({
   progress,
   update,
   views,
   onReload,
+  more,
 }: {
   progress: Progress;
   update: Update;
   /** What the service takes each included configuration for; without it, no such choice. */
   views?: SourceView[];
   onReload?: () => void;
+  /** A later batch: say which are new, and leave the others as the layout has them. */
+  more?: boolean;
 }) {
   const { instances, loading, scanError, reload } = useAgents();
   const read = included(instances, progress.excluded);
@@ -170,6 +194,11 @@ export function FoundAgents({
                     <small>
                       <PathText path={instance.home} />
                     </small>
+                    {more && view && (
+                      <span className={view.bound ? "tag" : "tag done"}>
+                        {view.bound ? "已经在布局里" : "新的，会接上"}
+                      </span>
+                    )}
                     {instance.read_only && (
                       <span className="tag warn">
                         {instance.version
@@ -181,7 +210,7 @@ export function FoundAgents({
                     )}
                   </span>
                 </label>
-                {view && (
+                {view && !(more && view.bound) && (
                   <Persona
                     name={instance.native_profile ?? instance.home}
                     view={view}
@@ -245,9 +274,12 @@ function Persona({
 export function PickItems({
   progress,
   update,
+  more,
 }: {
   progress: Progress;
   update: Update;
+  /** A later batch: the library has content, and new agents may have nothing new. */
+  more?: boolean;
 }) {
   const { instances } = useAgents();
   const { sync } = useShell();
@@ -274,7 +306,9 @@ export function PickItems({
         [item.key]: { ...old.picks[item.key], ...patch },
       },
     }));
-  const problems = nameProblems(items, progress.picks);
+  const differences = found.data?.differences ?? {};
+  const problems = nameProblems(items, progress.picks, differences);
+  const joining = more ? unbound(found.data?.sources ?? []) : [];
   const agents = [...new Set(instances.map((i) => i.agent))];
   const count = items.filter((item) => pick(item).on).length;
   const groups = (
@@ -302,6 +336,7 @@ export function PickItems({
         update={update}
         views={found.loading ? undefined : found.data?.sources}
         onReload={found.reload}
+        more={more}
       />
 
       {found.error ? (
@@ -337,6 +372,7 @@ export function PickItems({
                       agents={agents}
                       update={update}
                       problem={problems[item.key]}
+                      both={differences[item.key]}
                       set={(patch) => set(item, patch)}
                     />
                   ))}
@@ -351,7 +387,19 @@ export function PickItems({
               update={update}
               reload={found.reload}
             />
-            <Skipped skipped={found.data.skipped} />
+            {more && (
+              <Held
+                items={found.data.existing ?? []}
+                written={found.data.skipped
+                  .filter((s) => s.reason === "managed")
+                  .map((s) => s.path)}
+              />
+            )}
+            <Skipped
+              skipped={found.data.skipped.filter(
+                (s) => !(more && ["existing", "managed"].includes(s.reason)),
+              )}
+            />
           </>
         )
       )}
@@ -359,14 +407,32 @@ export function PickItems({
         <span className="muted" role="status">
           已勾选 {count} 项
         </span>
-        <button
-          type="button"
-          className="primary"
-          disabled={!count || Object.keys(problems).length > 0 || found.loading}
-          onClick={() => update({ reviewing: true })}
-        >
-          核对要导入的内容
-        </button>
+        {more && !count && !joining.length ? (
+          // Also the way on after the import was confirmed in a terminal.
+          <button
+            type="button"
+            className="primary"
+            disabled={found.loading || !found.data}
+            onClick={() => update({ imported: true })}
+          >
+            这次不加，看写进 agent 还差什么
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="primary"
+            disabled={
+              !(count || joining.length) ||
+              Object.keys(problems).length > 0 ||
+              found.loading
+            }
+            onClick={() => update({ reviewing: true })}
+          >
+            {!count && joining.length
+              ? "不导入内容，只接上新的 agent"
+              : "核对要导入的内容"}
+          </button>
+        )}
       </div>
     </Needs>
   );
@@ -385,6 +451,7 @@ function Row({
   pick,
   agents,
   problem,
+  both,
   set,
   update,
 }: {
@@ -392,6 +459,7 @@ function Row({
   pick: Pick;
   agents: string[];
   problem?: string;
+  both?: Difference[];
   set: (patch: Partial<Pick>) => void;
   update: Update;
 }) {
@@ -454,6 +522,7 @@ function Row({
         {item.column.reason && (
           <p className="warn-text">{item.column.reason}</p>
         )}
+        {both && <Both id={item.id} items={both} />}
         <VendorSource item={item} update={update} />
         {why && <p className="muted">{why}</p>}
         {item.warnings.map((warning, index) => (
