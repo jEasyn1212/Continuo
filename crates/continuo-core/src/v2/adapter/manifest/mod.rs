@@ -192,6 +192,11 @@ impl DeclarativeAdapter {
         &self.spec.mcp_x
     }
 
+    /// The versions this manifest is written for, as it says them.
+    pub fn supported_versions(&self) -> Option<&str> {
+        self.spec.supported_versions.as_ref().map(|v| v.as_str())
+    }
+
     /// True when the version is unknown/unsupported or selects a read-only variant.
     pub fn is_version_read_only(&self, version: Option<&str>) -> bool {
         self.effective(version).1

@@ -110,7 +110,9 @@ export function LocalConfirmation({ children }: { children: ReactNode }) {
             continue;
           }
           const code = error instanceof ServiceError ? error.code : "";
-          if (code === "confirmation_declined") {
+          if (
+            ["confirmation_declined", "needs_local_confirmation"].includes(code)
+          ) {
             if (!(await ask({ kind: "refused", step, method, error })))
               return { status: "cancelled" };
           } else if (

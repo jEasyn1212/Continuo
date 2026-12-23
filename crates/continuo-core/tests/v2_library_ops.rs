@@ -102,6 +102,14 @@ impl Lab {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join(".claude")).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), ORIGINAL).unwrap();
         fs::create_dir_all(home.join(".continuo")).unwrap();
         fs::write(home.join(".continuo/sentinel.txt"), b"0.7 data\n").unwrap();
@@ -1004,7 +1012,7 @@ fn adapters_are_listed_with_versions_and_landing_titles() {
         ["Claude Code · Work desk", "Claude Code · personal"]
     );
     assert_eq!(claude["instances"].as_array().unwrap().len(), 3, "{claude}");
-    assert_eq!(claude["instances"][0]["support"], "unknown", "{claude}");
+    assert_eq!(claude["instances"][0]["support"], "supported", "{claude}");
     // A landing that cannot be set up here yet is listed with the reason.
     let codex = adapter("codex");
     assert_eq!(codex["landings"][0]["title"], "Codex");

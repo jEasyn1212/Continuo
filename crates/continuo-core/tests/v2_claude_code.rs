@@ -750,6 +750,14 @@ fn path_guard_allows_only_declared_claude_json_and_refuses_home_siblings_and_leg
     let claude_dir = home.join(".claude");
     let legacy_dir = home.join(".continuo");
     fs::create_dir_all(claude_dir.join("projects/p1")).unwrap();
+    // What npm leaves: the version without starting a program.
+    let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+    )
+    .unwrap();
     fs::create_dir_all(&legacy_dir).unwrap();
 
     fs::write(claude_dir.join("CLAUDE.md"), "# Paper desk rules\n").unwrap();
