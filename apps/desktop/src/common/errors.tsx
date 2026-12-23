@@ -164,6 +164,26 @@ const versionText = ({ agent, before, now }: Version) =>
     ? `${agent} 的版本从 ${before} 变成了 ${now}`
     : `${agent} 的版本原来是 ${before}，现在认不出了`;
 
+/** The part of a round that did happen here, whatever became of its push. */
+export const mergedText = ({
+  received,
+  applied,
+}: ServiceError["details"]): string =>
+  received === true
+    ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
+    : "";
+
+const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
+/** Nobody can tell whether the change happened: say so, read again, never repeat it. */
+export function outcomeUnknown(error: unknown): boolean {
+  return (
+    error instanceof ServiceError &&
+    (NO_ANSWER.includes(error.code) ||
+      error.details.publication === "unknown" ||
+      error.details.published === true)
+  );
+}
+
 export function describeError(error: unknown): ErrorText {
   if (!(error instanceof ServiceError))
     return {
@@ -172,6 +192,13 @@ export function describeError(error: unknown): ErrorText {
       detail: error instanceof Error ? error.message : String(error),
     };
   const { code, message, details, method } = error;
+  // The push began; only the private repository knows how it ended.
+  if (details.publication === "unknown")
+    return {
+      title: `${code === "cancelled" ? "已取消；" : ""}还不能确定有没有推上去，下次同步会核对`,
+      next: `${mergedText(details)}本机的改动都还在。下次同步会先查私有仓，已经推上去的不会再推一遍。`,
+      detail: detailOf(code, message, details),
+    };
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
@@ -252,6 +279,27 @@ export function ErrorNotice({
         <button type="button" onClick={retry}>
           {retryLabel}
         </button>
+      )}
+    </div>
+  );
+}
+
+/** For an error of which `outcomeUnknown` holds: what is known, and that nothing is repeated. */
+export function Unknown({ error }: { error: unknown }) {
+  if (error instanceof ServiceError && error.details.publication === "unknown")
+    return <ErrorNotice error={error} />;
+  const { detail } = describeError(error);
+  return (
+    <div className="notice error" role="alert">
+      <strong>结果未知：不知道这次改动有没有生效</strong>
+      <p>
+        可能已经做了一部分，也可能什么都没做。先不要重做：点右上角「刷新」，对照刷新后的状态再决定。
+      </p>
+      {detail && (
+        <details>
+          <summary>排查信息</summary>
+          <pre>{detail}</pre>
+        </details>
       )}
     </div>
   );

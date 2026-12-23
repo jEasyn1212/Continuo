@@ -10,7 +10,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { OPERATIONS } from "../operations";
 
@@ -997,11 +997,84 @@ test("A lost answer is not taken for a failure: it looks first, and does not imp
     throw new Error("gone");
   });
   await confirm();
-  await waitFor(() => expect(now()).toContain("不知道刚才那一步有没有做成"));
+  await waitFor(() => expect(now()).toContain("结果未知"));
   await waitFor(() => expect(now()).toContain("刚才勾选的都已在库里"));
   expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
   await click("继续下一步");
   await step("选布局");
+});
+
+// The push began and nobody answered: timed out, or cancelled in the middle.
+describe.each([
+  ["git_failed", "还不能确定有没有推上去，下次同步会核对"],
+  ["cancelled", "已取消；还不能确定有没有推上去，下次同步会核对"],
+])("A push without an answer (%s) is never called not done", (code, says) => {
+  const unanswered = () => no(code, { publication: "unknown" });
+  const NOT_DONE = /还没有推到|没有提交改动|还没有导入|没有恢复口令/;
+  const read = async () => {
+    await waitFor(() => expect(now()).toContain(says));
+    await waitFor(() => expect(now()).not.toContain("正在重新读取"));
+    expect(now()).not.toMatch(NOT_DONE);
+  };
+
+  test("the first one", async () => {
+    Object.assign(world, { library: true, approved: true });
+    render(<App />);
+    await click("从这台电脑导入");
+    await type("私有仓地址", REMOTE);
+    next("api_call sync.run", unanswered());
+    await click("地址已核对过，直接推送");
+    await read();
+    expect(now()).toContain("有没有到私有仓还不知道");
+    expect(sent.filter((s) => s.method === "sync.run")).toHaveLength(1);
+    // Asked again it looks first, and goes on.
+    await click("地址已核对过，直接推送");
+    await step("挑选并导入内容");
+  });
+
+  test("a batch, stored here or not", async () => {
+    await connected();
+    await click("核对要导入的内容");
+    next("api_confirm import.batch_commit", unanswered());
+    await click("导入这 2 项");
+    await confirm();
+    await read();
+    expect(now()).toContain("还看不出这一批有没有进库");
+    // This time the library of this machine has it already.
+    invoke.mockImplementationOnce(async () => {
+      world.imported = ["key-rules"];
+      world.commit++;
+      return unanswered();
+    });
+    await click("导入这 2 项");
+    await read();
+    await waitFor(() => expect(now()).toContain("很可能导入成功了"));
+  });
+
+  test("another batch", async () => {
+    await inUse();
+    await screen.findByText("已勾选 1 项");
+    await click("核对要导入的内容");
+    next("api_confirm import.batch_commit", unanswered());
+    await click("导入这 1 项");
+    await confirm();
+    await read();
+    expect(now()).toContain("还看不出这一批有没有进库");
+  });
+
+  test("the recovery passphrase", async () => {
+    await connected();
+    await screen.findByText("已勾选 2 项");
+    await act(async () =>
+      fireEvent.click(screen.getByLabelText("整份加密 style")),
+    );
+    await click("核对要导入的内容");
+    await screen.findByText("先创建恢复口令");
+    next("api_call recovery.create", unanswered());
+    await click("创建恢复口令");
+    await read();
+    expect(now()).toContain("还看不出恢复口令有没有建好");
+  });
 });
 
 test("Published but not finished here: never import again, only finish", async () => {

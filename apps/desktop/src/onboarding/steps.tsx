@@ -3,6 +3,8 @@ import {
   describeError,
   desktopAvailable,
   ErrorNotice,
+  outcomeUnknown,
+  Unknown,
   NotYet,
   Panel,
   patient,
@@ -133,13 +135,6 @@ export function useChange(): Change {
   };
 }
 
-/** The answer was lost on the way: the change may have happened. */
-export const isUnknown = (error: unknown) =>
-  error instanceof ServiceError &&
-  ["connection_lost", "web_unavailable", "service_unavailable"].includes(
-    error.code,
-  );
-
 /** How the last change of a step ended, where things stand now, and what to do next. */
 export function Ended({
   change,
@@ -162,11 +157,10 @@ export function Ended({
   if (change.end === "failed")
     return (
       <div className="ob-ended">
-        <ErrorNotice error={change.error} retry={retry} />
-        {isUnknown(change.error) && (
-          <p className="warn-text">
-            不知道刚才那一步有没有做成。先看下面重新读到的状态，再决定要不要重做。
-          </p>
+        {outcomeUnknown(change.error) ? (
+          <Unknown error={change.error} />
+        ) : (
+          <ErrorNotice error={change.error} retry={retry} />
         )}
         {standing}
       </div>

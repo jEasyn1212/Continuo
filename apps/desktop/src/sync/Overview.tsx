@@ -3,6 +3,9 @@ import {
   call,
   describeError,
   ErrorNotice,
+  mergedText,
+  outcomeUnknown,
+  Unknown,
   NotYet,
   Panel,
   PathText,
@@ -17,13 +20,11 @@ import {
   type LastCheck,
   type LocalStatus,
 } from "../common";
-import { Can, Outcome, Unknown, useChange, type Change } from "./change";
+import { Can, Outcome, useChange, type Change } from "./change";
 import {
   duration,
   entryName,
   findingsOf,
-  mergedText,
-  outcomeUnknown,
   ruleText,
   time,
   type DeviceList,
