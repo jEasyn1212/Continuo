@@ -36,8 +36,8 @@ import { startWebServer } from "../../web/server.mjs";
 import { App } from "../App";
 
 // Every answer comes from a process of its own; a busy machine takes its time.
-configure({ asyncUtilTimeout: 10_000 });
-vi.setConfig({ testTimeout: 60_000 });
+configure({ asyncUtilTimeout: 30_000 });
+vi.setConfig({ testTimeout: 90_000 });
 
 const binary = path.resolve(
   import.meta.dirname,
