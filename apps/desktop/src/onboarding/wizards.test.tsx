@@ -86,6 +86,8 @@ let world: {
   items: ReturnType<typeof item>[];
   written: string[];
   taken: boolean;
+  /** Taken over before and taken back: the record stays, without a batch in force. */
+  takenBack?: boolean;
   ready: boolean;
   /** What a newer service adds. */
   facts: Json;
@@ -234,7 +236,12 @@ const service: Record<string, (params: Json) => Answer> = {
               error: { code: "blocked", message: "encrypted note" },
             },
           ],
-      ...(world.taken && { takeover: { alerts: [] } }),
+      ...((world.taken || world.takenBack) && {
+        takeover: {
+          alerts: [],
+          active: world.taken ? { batch_id: "batch-1" } : null,
+        },
+      }),
     }),
   "local.plan": ({ target }) => {
     const path = `${HOME}/${target}.json`;
@@ -770,6 +777,7 @@ test("A takeover that is refused shows every reason and can wait", async () => {
     layouts: true,
     selected: true,
     ready: false,
+    takenBack: true,
   });
   localStorage.setItem(
     "continuo.onboarding",

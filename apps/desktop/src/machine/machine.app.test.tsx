@@ -591,8 +591,13 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   expect(go()).toBeNull();
   await pick("checkbox", /SOUL/);
   await click("整批退回接管前");
-  await click("去确认", await screen.findByRole("dialog"));
+  const dialog = await screen.findByRole("dialog");
+  // The service keeps the record of the batch, but none is in force any more.
+  status.takeover = { ...ACTIVE, active: null };
+  await click("去确认", dialog);
   await screen.findByText(/已整批退回/);
+  await screen.findByRole("button", { name: "预览接管" });
+  expect(text()).not.toContain("已接管");
   expect(calls("local.takeover_revert")[0].params).toEqual({
     batch: "batch-1",
     keep: changed,

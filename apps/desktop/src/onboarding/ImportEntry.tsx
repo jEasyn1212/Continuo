@@ -51,7 +51,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
     () => call<LocalStatus>("local.status"),
   );
   const local = useKept(status.data);
-  const taken = !!result || !!local?.takeover;
+  const taken = !!result || !!local?.takeover?.active;
   const imported = progress.imported || layouts.length > 0;
   // Whether anything was imported before is only known once the layouts were read.
   const known = !!useKept(!sync || !loading || imported ? true : undefined);

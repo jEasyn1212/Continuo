@@ -82,6 +82,7 @@ export function Takeover({
   const takeover = status?.takeover;
   const incomplete = takeover?.revert_incomplete;
   const active = takeover?.active;
+  // The record stays after a batch was taken back: only a batch in force means taken over.
   const batch = incomplete?.batch_id ?? active?.batch_id;
   // Which preview is open: finishing one must not open the opposite one.
   const which = batch ?? "takeover";
@@ -113,7 +114,7 @@ export function Takeover({
         incomplete ? (
           <span className="tag warn">退回没有做完</span>
         ) : (
-          takeover?.alerts && <span className="tag done">已接管</span>
+          active && <span className="tag done">已接管</span>
         )
       }
     >
@@ -144,16 +145,14 @@ export function Takeover({
             接管前的文件备份在 <PathText path={active.backup_path} />
           </p>
         </>
-      ) : takeover ? (
-        <p>已经接管，现在由 Continuo 写这些 agent 的配置。</p>
       ) : (
         <p>
           把这个布局里的 agent 一次交给
           Continuo：替换旧工具写的内容，先备份，以后可以整批退回。
         </p>
       )}
-      {takeover ? (
-        revertable && batch ? (
+      {batch ? (
+        revertable ? (
           <>
             {(!incomplete || open) && toggle("预览整批退回")}
             {(incomplete || open) && (
