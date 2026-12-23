@@ -2069,12 +2069,14 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 ```json
 "vendors": [{"id": "fold", "sources": [{"agent": "claude-code", "path": "~/hub/.skills-vendor/kit/fold"}],
-             "manifest": "~/hub/skills.external.json", "repo": "https://…", "license": "MIT"}]
+             "manifest": "~/hub/skills.external.json", "repo": "https://…", "license": "MIT",
+             "branch": "next"}]
 ```
 
 - 路径必须是这台电脑前的人给的。MCP 和后台调用带非空的 `vendors`，只得到 `needs_local_confirmation`，什么都不读。界面要等人点了「读取来源」才传 `external.path`。
 - `sources` 不能有重复项：一个 agent 的几份配置链到同一处，只传一次。
 - `manifest`、`repo`、`license` 可以不传。来源地址按这个顺序定：检出的 `remote.origin.url`、人填的 `repo`、清单里的 `repo`。检出和人填的对不上就停下；检出和清单对不上，按检出的存并提醒。许可没人说就是 `UNKNOWN`。
+- `branch` 可以不传，是以后看新版本时跟哪个分支，确认后记进锁。只记人填的；检出当时在哪个分支、清单里写了什么，都不会自己记进去。
 - 只认普通检出（`.git` 是目录）。worktree 和子模块的历史在别处，按「不在检出里」处理。
 
 返回里 `vendors` 和传入的顺序一致，哪一项有问题只影响那一项：
@@ -2082,7 +2084,8 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 ```json
 {"id": "fold", "sources": [{"agent": "claude-code", "path": "/…/fold", "variant": "default"}],
  "variants": [{"variant": "default", "checkout": "/…/kit", "subdir": "fold", "commit": "09fd…", "binaries": []}],
- "repo": "https://…", "repo_from": "checkout", "license": "MIT", "missing": [], "problem": null, "warnings": []}
+ "repo": "https://…", "repo_from": "checkout", "license": "MIT", "branch": "next", "listed_branch": "main",
+ "missing": [], "problem": null, "warnings": []}
 ```
 
 | 字段 | 值 | 页面怎么办 |
@@ -2091,8 +2094,10 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 | | `repo`：检出、清单里都没有能用的地址 | 让人填 `repo` 或 `manifest` |
 | `problem` | 中文说明：有没提交的改动、内容像密钥、来源对不上等 | 照原样显示，处理后再读一次 |
 | `repo_from` | `checkout`、`person`、`manifest` | 后两种没有检出记录可以核对 |
+| `branch` | 人填的分支；`null` 是来源的默认分支 | 名字不合格时是 `null`，`problem` 写明怎么填 |
+| `listed_branch` | 清单里写的分支，只供参考 | 让人决定要不要照填，不替人填 |
 
-读好的技能在 `items` 里变成一条可选内容，`column` 是 `attention`，`sources[].origin` 是 `vendor`，`pins` 是 `[{variant, repo, commit, subdir, license}]`。之后和别的内容一样用 `choices` 选，名字不能改。库里已有的第三方技能不可选，要换版本用 `vendor.update`。
+读好的技能在 `items` 里变成一条可选内容，`column` 是 `attention`，`sources[].origin` 是 `vendor`，`pins` 是 `[{variant, repo, commit, subdir, license, branch}]`。之后和别的内容一样用 `choices` 选，名字不能改。库里已有的第三方技能不可选，要换版本用 `vendor.update`。
 
 **存什么**　`vendor/<id>/lock.toml`，加每个变体一份 `vendor/<id>/<variant>/`。多数 agent 用的那份是 `default`，目录不同的 agent 另存一份，变体名就是 agent ID，并写进 `skills.d/<id>.toml` 的 `variants`。带脚本、可执行位或二进制的，照现有规则走高风险确认；确认正文列出来源和许可，提交和每个二进制的摘要在「详情」里。
 
