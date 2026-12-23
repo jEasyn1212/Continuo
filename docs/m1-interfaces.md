@@ -1596,6 +1596,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - 那次写入新建、后来又有别的落点开始用的文字、链接或配置键：留着不动，只去掉这次退回的落点。预览的 `kept: [{path, targets}]` 列出文件和还在用它的落点，确认里也写明。
   - 那次写入只登记了读者、没改字节的，同样只去掉这个落点，后来加入的登记都保留。最后一个落点退掉时，这段内容一起移除（`deletion`）。
   - 要还原的是更早的内容，而别的落点在那之后按新内容加入，或者批准了新内容：两边没法同时满足，返回 `blocked`，`details` 带 `targets`、`paths`、`next`，什么都不写；`local.receipts` 也不列这一条。先退那些落点后来的写入，再退这次。
+  - 要把共用位置的装法改回去（链接换回副本，或副本换回链接），而别的落点后来批准了现在这种装法：同样返回 `blocked`，不替它们改。`details.conflicts[]` 是 `install_mode`，写明 `path` 和 `targets`（要先处理哪些落点），`details.next` 说明怎么办。预览和 `local.rollback` 报的一样，不会先弹确认再失败。
 
 **手改**
 
@@ -1739,6 +1740,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 这次要在共用的位置上新装或换一种装法时，看本机已生效、还在用这个位置的其他落点。它们要的装法按知识库和布局现在的内容算，所以所有落点一起改成副本时，可以一个一个应用；工作树等决定期间没有布局可比，按已批准的算。暂停的落点也算在内，它的 agent 还在读那里。算不出来的，当作要保持原样。
 - 有矛盾就返回 `blocked`，不确认、不写入。`details.conflicts[]` 和同步轮次的格式相同：`kind: "install_mode"`、`path`、`targets`（两边的落点都列）、`detail`；`details.next` 说明先统一装法。
 - 库里已经不给这个技能的落点不算，它下次应用时自己退出。
+- 回滚也查，看的是其他落点**已经批准**的装法（§12.16）。几个落点先后换了装法，只退最早那次会让它们一起变回去，所以拦住；从最后一次往前退就能退完。用例 `codex_landings/rollback.rs` 的 `a_change_of_install_others_followed_is_not_taken_back_alone`。
 
 **接受时，共用同一处的落点一起接受**（`sync/together.rs`）
 
