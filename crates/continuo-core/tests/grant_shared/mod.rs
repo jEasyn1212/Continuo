@@ -728,6 +728,33 @@ fn a_takeover_reverts_with_its_releases() {
     assert_eq!(desk.has("press"), all(&[]));
 }
 
+/// Taking over again keeps what was released; going back gives every agent what it had.
+#[test]
+fn a_second_takeover_keeps_what_was_released() {
+    let desk = Desk::new();
+    desk.release_all();
+    let released = desk.files();
+    let again = desk.ok("local.takeover_preview", json!({}));
+    let done = desk.ok("local.takeover", json!({"plan": again["plan"]}));
+    assert_eq!(desk.files(), released);
+    for entry in ["press", "fold"] {
+        assert_eq!(desk.has(entry), all(&SEVEN), "{entry}");
+    }
+    desk.settled(&SEVEN);
+    // Back to what was there before anything was taken over, one batch at a time.
+    for batch in [&done["batch_id"], &desk.batch] {
+        let shown = desk.ok("local.takeover_revert_preview", json!({ "batch": batch }));
+        assert_eq!(shown["external_conflicts"], json!([]), "{shown:#}");
+        desk.ok("local.takeover_revert", json!({ "batch": batch }));
+        let had = match batch == &desk.batch {
+            true => desk.original.clone(),
+            false => released.iter().cloned().map(Some).collect(),
+        };
+        assert!(desk.found() == had, "{batch}");
+    }
+    assert_eq!(desk.has("press"), all(&[]));
+}
+
 /// A layout without Codex takes both connections out of its file once, for all three landings,
 /// and nothing else. Coming back they are written by name.
 #[test]

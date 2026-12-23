@@ -30,7 +30,10 @@ use crate::{
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
         effects::{self as fx, EntryKey, Slot},
         import::batch as import_batch,
-        secrets::sealed::{Confidential, Reach},
+        secrets::{
+            grants,
+            sealed::{Confidential, Reach},
+        },
     },
     Result,
 };
@@ -1561,9 +1564,21 @@ impl Takeover<'_> {
             changes,
             reverts: None,
         };
+        // What an earlier takeover wrote and was released since stays released.
+        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
+        let mut withdrawn = BTreeSet::new();
+        for p in &target_plans {
+            withdrawn.extend(grants::preserve(
+                &loaded_ledger.ledger,
+                &p.plan,
+                &mut native_changeset,
+                |_| false,
+            )?);
+        }
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
         let mut manual_steps = manual_steps;
+        manual_steps.extend(withdrawn);
         manual_steps.extend(tightened.iter().cloned());
         confidential.screen(&mut effects);
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
@@ -1634,7 +1649,6 @@ impl Takeover<'_> {
         }
 
         // Load and compute next C4 `effective::Ledger`.
-        let loaded_ledger = Ledger::load(self.paths, self.writer)?;
         let mut next_ledger = loaded_ledger.ledger.clone();
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());
