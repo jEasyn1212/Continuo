@@ -1182,6 +1182,101 @@ fn what_gh_leaves_behind_cannot_hold_the_round() {
 /// What another device changed; plain text that a round applies on its own.
 const THEIRS: &str = "# Paper rules\n\nFold theirs.\n";
 
+/// The push itself compares the old `main`: whatever happened to it since the last question,
+/// it is not created again, fast-forwarded or overwritten.
+#[test]
+fn a_push_never_moves_another_main_than_the_one_it_was_checked_against() {
+    let lab = Lab::live();
+    lab.note("earlier", "Earlier.\n");
+    lab.ok("sync.run", json!({}));
+    let base = lab.head();
+    lab.note("mine", "Mine.\n");
+    let parent = git(&lab.remote.dir, &["rev-parse", "main~1"]);
+    let tree = format!("{base}^{{tree}}");
+    let root = git(&lab.remote.dir, &["commit-tree", &tree, "-m", "new root"]);
+    let fork = lab.remote.publish("notes/theirs.md", "Theirs.\n");
+    lab.remote.set_main(Some(&base));
+    // Before the remote announces its main to the push, and after it did.
+    for late in [false, true] {
+        for to in [None, Some(&parent), Some(&root), Some(&fork)] {
+            let gate = match late {
+                false => lab.remote.stop("before", "receive", 1),
+                true => lab.remote.stop_update(),
+            };
+            let error = thread::scope(|s| {
+                let round = s.spawn(|| lab.call("sync.run", json!({})));
+                gate.reached();
+                lab.remote.set_main(to.map(String::as_str));
+                drop(gate);
+                round.join().unwrap()
+            });
+            let error = error.expect_err(&format!("late {late}, {to:?}"));
+            assert_eq!(error.code, "push_rejected", "{error}");
+            assert_eq!(lab.remote.tip().as_ref(), to);
+            assert_eq!(lab.baseline(), base);
+            lab.remote.set_main(Some(&base));
+        }
+    }
+    assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
+    assert_eq!(lab.remote.main(), lab.head());
+}
+
+/// The first publication creates `main`; even an ancestor that appeared there meanwhile was put
+/// there by somebody else.
+#[test]
+fn a_first_push_only_creates_main() {
+    let lab = Lab::empty();
+    lab.note("first", "First.\n");
+    let earlier = lab.head();
+    lab.note("second", "Second.\n");
+    for late in [false, true] {
+        let gate = match late {
+            false => lab.remote.stop("before", "receive", 1),
+            true => lab.remote.stop_update(),
+        };
+        let from = lab.staging_dir();
+        let error = thread::scope(|s| {
+            let round = s.spawn(|| lab.call("sync.run", json!({})));
+            gate.reached();
+            let there = format!("{earlier}:refs/heads/main");
+            git(
+                &lab.remote.dir,
+                &["fetch", "-q", from.to_str().unwrap(), &there],
+            );
+            drop(gate);
+            round.join().unwrap().unwrap_err()
+        });
+        assert_eq!(error.code, "push_rejected", "{error}");
+        assert_eq!(lab.remote.main(), earlier);
+        lab.remote.set_main(None);
+    }
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.remote.main(), lab.head());
+}
+
+/// A branch or tag may be named like the ID of a commit. Git would push what it points to.
+#[test]
+fn a_ref_named_like_the_commit_does_not_change_what_is_sent() {
+    for kind in ["heads", "tags"] {
+        let lab = Lab::live();
+        lab.note("first", "First.\n");
+        let sent = lab.head();
+        let gate = lab.remote.stop("before", "upload", 2);
+        let done = thread::scope(|s| {
+            let round = s.spawn(|| lab.call("sync.run", json!({})));
+            gate.reached();
+            lab.note("second", "Second.\n");
+            let name = format!("refs/{kind}/{sent}");
+            git(&lab.staging_dir(), &["update-ref", &name, "main"]);
+            drop(gate);
+            round.join().unwrap().unwrap()
+        });
+        assert_eq!(lab.remote.main(), sent, "{kind}");
+        assert_eq!(done["remote"], sent);
+        assert_eq!(done["unpushed"], 1, "{done}");
+    }
+}
+
 /// Two processes, not two threads: the second waits for the first, and is told what it did.
 #[test]
 fn rounds_of_two_processes_take_turns() {

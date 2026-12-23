@@ -299,7 +299,7 @@ impl Staging {
         self.quarantine(parent)?;
         if publish {
             self.root_commit(&child)?;
-            self.push_ref(&url, &child)?;
+            self.push_ref(&url, Some(&plan.remote), &child)?;
         }
         if self.head()?.as_ref() == Some(parent) {
             if plan.current {

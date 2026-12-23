@@ -1377,9 +1377,10 @@ impl Staging {
         if self.approved(lock, &url)? != (approval, trusted.clone()) {
             return Err(moved());
         }
-        self.descends(self.advertised(&url)?, trusted.as_deref(), &head)?;
+        let actual = self.advertised(&url)?;
+        self.descends(actual.as_deref(), trusted.as_deref(), &head)?;
         self.root_commit(&head)?;
-        let updated = self.push_ref(&url, &head)?;
+        let updated = self.push_ref(&url, actual.as_deref(), &head)?;
         self.record_trusted(lock, &url, &head)?;
         Ok(Pushed {
             remote: head,
@@ -1388,15 +1389,15 @@ impl Staging {
     }
 
     /// The remote's `main` is still what `head` was checked against.
-    fn descends(&self, actual: Option<String>, trusted: Option<&str>, head: &str) -> Result<()> {
+    fn descends(&self, actual: Option<&str>, trusted: Option<&str>, head: &str) -> Result<()> {
         if let Some(base) = trusted {
-            if actual.as_deref() != Some(base) || !self.ancestor(base, head)? {
+            if actual != Some(base) || !self.ancestor(base, head)? {
                 return Err(
                     Code::PushRejected.err("the trusted remote changed; fetch before publishing")
                 );
             }
         } else if let Some(base) = actual {
-            if self.resolve(&base).ok().as_ref() != Some(&base) || !self.ancestor(&base, head)? {
+            if self.resolve(base).ok().as_deref() != Some(base) || !self.ancestor(base, head)? {
                 return Err(Code::PushRejected.err("fetch the remote before publishing"));
             }
         }
@@ -1436,9 +1437,10 @@ impl Staging {
     /// identity is the last thing checked, right before the push. New commits on `main` are not
     /// part of it: only `out.head` is sent, by its ID.
     pub(crate) fn send(&self, round: &RoundLock, out: &Outgoing) -> Result<Sent> {
-        self.descends(self.advertised(&out.url)?, out.base.as_deref(), &out.head)?;
+        let actual = self.advertised(&out.url)?;
+        self.descends(actual.as_deref(), out.base.as_deref(), &out.head)?;
         self.recognize(round.guard(), &out.url, &out.destination)?;
-        match self.push_ref(&out.url, &out.head) {
+        match self.push_ref(&out.url, out.base.as_deref(), &out.head) {
             Ok(updated) => Ok(Sent::Done { updated }),
             Err(e) if Code::GitFailed.is(&e) => Ok(Sent::Unclear(e)),
             Err(e) => Err(e),
@@ -1477,10 +1479,25 @@ impl Staging {
         self.record_trusted(lock, &out.url, &out.head)
     }
 
-    // Transport only. The caller validates history, recipients and the
-    // remote identity first, and decides when it may advance the anchor.
-    fn push_ref(&self, url: &str, head: &str) -> Result<bool> {
-        let refspec = format!("{head}:{MAIN}");
+    /// Move the remote's `main` from `base` to `head`, and only that. The caller validates
+    /// history, recipients and the remote identity first, and decides when it may advance the
+    /// anchor.
+    ///
+    /// Asking for `main` beforehand says nothing about the moment of the push: a plain push
+    /// creates a deleted branch again and fast-forwards one that was reset. The push therefore
+    /// names the value it replaces (nothing, for the first one), which Git compares with what
+    /// the remote announces in that very session and the remote again when it moves the ref.
+    /// `--force-with-lease` also drops Git's own check for a fast-forward, so that is made here:
+    /// with both, history is never rewritten.
+    fn push_ref(&self, url: &str, base: Option<&str>, head: &str) -> Result<bool> {
+        if let Some(base) = base {
+            if !self.ancestor(base, head)? {
+                return Err(Code::PushRejected.err("fetch the remote before publishing"));
+            }
+        }
+        let lease = format!("--force-with-lease={MAIN}:{}", base.unwrap_or_default());
+        // A bare ID would also match a branch or tag of that name, and Git would send that.
+        let refspec = format!("{head}^{{commit}}:{MAIN}");
         let args = [
             "-c",
             "push.followTags=false",
@@ -1491,40 +1508,108 @@ impl Staging {
             "--no-verify",
             "--no-follow-tags",
             "--recurse-submodules=no",
+            &lease,
             "--",
-            &url,
+            url,
             &refspec,
         ];
         let out = self.git.output(&self.dir, &args, None, &transport_env())?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().find(|l| {
-            l.split('\t')
-                .nth(1)
-                .is_some_and(|spec| spec.ends_with(&format!(":{MAIN}")))
-        });
-        let updated = match line.and_then(|l| l.chars().next()) {
-            Some('=') => false,
-            Some(' ' | '*') => true,
-            Some('!') => {
-                return Err(
-                    Code::PushRejected.err("remote main moved; fetch and merge before publishing")
-                )
+        let result = push_result(&String::from_utf8_lossy(&out.stdout), &refspec);
+        match result {
+            Some(PushResult::Refused) => {
+                Err(Code::PushRejected.err("remote main moved; fetch and merge before publishing"))
             }
-            Some(flag) => {
-                return Err(Code::Internal.err(format!("unexpected push result `{flag}`")))
-            }
-            None => return Err(Code::GitFailed.err("Git did not report a publication result")),
-        };
-        if !out.status.success() {
-            return Err(Code::GitFailed.err("Git could not complete publication"));
+            Some(result) if out.status.success() => Ok(result == PushResult::Updated),
+            _ => Err(Code::GitFailed.err("Git did not confirm the publication")),
         }
-        Ok(updated)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PushResult {
+    Updated,
+    UpToDate,
+    Refused,
+}
+
+/// What `git push --porcelain` says about the one update it was asked for. `None` for
+/// everything else, also another source, another target or more than one update: then only the
+/// remote itself can tell what happened.
+fn push_result(stdout: &str, refspec: &str) -> Option<PushResult> {
+    let mut updates = stdout
+        .lines()
+        .filter(|line| line.get(1..2) == Some("\t"))
+        .map(|line| line.splitn(3, '\t').collect::<Vec<_>>());
+    let (Some(update), None) = (updates.next(), updates.next()) else {
+        return None;
+    };
+    let [flag, spec, summary] = update[..] else {
+        return None;
+    };
+    if spec != refspec || stdout.lines().filter(|l| l.starts_with("To ")).count() != 1 {
+        return None;
+    }
+    match flag {
+        " " | "*" => Some(PushResult::Updated),
+        "=" => Some(PushResult::UpToDate),
+        // The remote took the commits and never said what became of the ref.
+        "!" if summary.starts_with("[remote failure]") => None,
+        "!" => Some(PushResult::Refused),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_remote;
+    use super::{check_remote, push_result, PushResult};
+
+    /// The lines Git 2.39 and 2.45 print.
+    #[test]
+    fn only_the_requested_update_counts_as_an_answer() {
+        let spec = "1a0b^{commit}:refs/heads/main";
+        let line = |flag: &str, spec: &str, summary: &str| {
+            format!("To file:///paper.git\n{flag}\t{spec}\t{summary}\nDone\n")
+        };
+        for (text, expected) in [
+            (line(" ", spec, "1fd0..1a0b"), Some(PushResult::Updated)),
+            (line("*", spec, "[new branch]"), Some(PushResult::Updated)),
+            (line("=", spec, "[up to date]"), Some(PushResult::UpToDate)),
+            (
+                line("!", spec, "[rejected] (stale info)"),
+                Some(PushResult::Refused),
+            ),
+            (
+                line("!", spec, "[remote rejected] (hook declined)"),
+                Some(PushResult::Refused),
+            ),
+            (
+                line(
+                    "!",
+                    spec,
+                    "[remote failure] (remote failed to report status)",
+                ),
+                None,
+            ),
+            // Never asked for, so never taken for success.
+            (line("+", spec, "1fd0...1a0b (forced update)"), None),
+            (
+                line(" ", "refs/heads/1a0b:refs/heads/main", "1fd0..2b3c"),
+                None,
+            ),
+            (
+                line(" ", "1a0b^{commit}:refs/heads/other", "1fd0..1a0b"),
+                None,
+            ),
+            (line(" ", spec, "a..b") + &line(" ", spec, "a..b"), None),
+            (
+                format!("To file:///other.git\n{}", line(" ", spec, "a..b")),
+                None,
+            ),
+            (String::new(), None),
+        ] {
+            assert_eq!(push_result(&text, spec), expected, "{text}");
+        }
+    }
 
     #[test]
     fn remotes_without_credentials_only() {
