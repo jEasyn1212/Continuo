@@ -1624,7 +1624,13 @@ impl Takeover<'_> {
         let loaded_ledger = Ledger::load(self.paths, self.writer)?;
         let mut taken = loaded_ledger.ledger.clone();
         taken.landings.extend(logical_landings.clone());
-        let entries = between(self.staging, self.paths, &loaded_ledger.ledger, &taken)?;
+        let entries = between(
+            self.staging,
+            self.worktree,
+            self.paths,
+            &loaded_ledger.ledger,
+            &taken,
+        )?;
         let mut effects = graded(
             &native_changeset,
             &real_owned,
