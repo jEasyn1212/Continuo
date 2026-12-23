@@ -25,10 +25,12 @@ mod compute;
 pub mod grants;
 pub mod launchd;
 mod merge;
+mod native;
 pub mod readers;
 mod together;
 
 pub(crate) use compute::{fresh_effects, item_effects, note_effects};
+pub(crate) use native::native_effects;
 
 use crate::{
     v2::{
@@ -91,6 +93,18 @@ pub trait Hooks {
     /// `[merge_drivers]` of `local.toml`.
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
+    }
+    /// The person gave this landing back with a takeover and did not apply it since: nothing
+    /// writes there by itself, and what is there is theirs.
+    fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
+        false
+    }
+    /// Whether a landing waits for the person's first `local.apply` or takeover
+    /// ([`Ledger::started`](crate::v2::effective::Ledger::started)) before a round writes it.
+    fn first_by_hand(&self) -> bool;
+    /// Held copies somebody besides the ledger still reads.
+    fn read_copies(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
     }
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
@@ -160,6 +174,12 @@ pub struct Report {
     /// What this left in the agents' files for the person to take out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub manual_steps: Vec<String>,
+    /// Landings this round left alone because the person gave them back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub given_back: Vec<String>,
+    /// Landings this round left alone because nobody applied them or took them over here yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_started: Vec<String>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,

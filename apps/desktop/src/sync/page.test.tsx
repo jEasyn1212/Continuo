@@ -724,15 +724,6 @@ test("A landing that left is removed from the agent only, and a folder with othe
   expect(panel()).toContain("文件夹整个留在本机，没有移除");
 });
 
-test("A landing never written is not decided entry by entry", async () => {
-  answers["sync.held"] = lists({ held: [layoutChange({ base: null })] });
-  await open();
-  await tab(/^等你处理/);
-  expect(panel()).toContain("确认一次就一起写入");
-  await click("去本机应用");
-  await screen.findByRole("heading", { level: 1, name: "本机应用" });
-});
-
 const side = (path: string, text: string) => ({
   deleted: false,
   files: [{ path, text }],

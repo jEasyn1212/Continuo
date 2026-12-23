@@ -148,9 +148,10 @@ const tracked = <T>(call: Promise<T>) => {
   running.add(over);
   return call;
 };
-afterEach(async () => {
+const settled = async () => {
   while (running.size) await Promise.all(running);
-});
+};
+afterEach(settled);
 
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
@@ -556,7 +557,7 @@ export class Lab {
     vi.unstubAllGlobals();
     await this.server?.close();
     this.server = undefined;
-    while (running.size) await Promise.all(running);
+    await settled();
   }
   async close() {
     await this.stop();

@@ -233,6 +233,9 @@ const service: Record<string, (params: Json) => Answer> = {
                   {
                     variant: "default",
                     repo: ready(i.id)!.repo,
+                    branch:
+                      ((vendors ?? []) as Json[]).find((v) => v.id === i.id)
+                        ?.branch ?? null,
                     commit: digest(9),
                     subdir: "fold",
                     license: "UNKNOWN",
@@ -818,7 +821,14 @@ test("A third-party skill is read only when asked, says what is missing, and is 
   world.items = [item("rules"), item("fold", { ...link, sources: both })];
   world.vendor = (grant) =>
     grant.repo
-      ? { view: { repo: grant.repo, missing: [], problem: null } }
+      ? {
+          view: {
+            repo: grant.repo,
+            listed_branch: "next",
+            missing: [],
+            problem: null,
+          },
+        }
       : { view: { repo: null, missing: ["repo"], problem: null } };
   await connected();
   await screen.findByText("已勾选 1 项");
@@ -840,6 +850,15 @@ test("A third-party skill is read only when asked, says what is missing, and is 
   // Now it can be chosen, one by one, and keeps the name its source knows.
   await screen.findByText(/第三方技能，Claude Code 在用/);
   expect(now()).toContain("许可不明");
+  // The branch in the list is an offer; the person takes it.
+  expect(now()).toContain("跟来源的默认分支。来源清单里写的是「next」分支");
+  await click("以后跟「next」分支");
+  await screen.findByText(/跟来源的「next」分支/);
+  expect(now()).toContain("先把所有电脑上的 Continuo 都升级");
+  await click("以后跟默认分支");
+  await screen.findByText(/跟来源的默认分支/);
+  await click("以后跟「next」分支");
+  await screen.findByText(/跟来源的「next」分支/);
   expect(screen.queryByLabelText("从别处链接来的技能")).toBeNull();
   await screen.findByText("已勾选 1 项");
   await act(async () =>
@@ -853,7 +872,7 @@ test("A third-party skill is read only when asked, says what is missing, and is 
   await confirm();
   await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
   expect(changes("import.batch_commit")[0].params.vendors).toEqual([
-    { id: "fold", sources, repo },
+    { id: "fold", sources, repo, branch: "next" },
   ]);
 });
 

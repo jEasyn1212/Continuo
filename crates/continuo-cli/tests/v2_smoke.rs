@@ -219,6 +219,13 @@ impl Lab {
         (code, envelope)
     }
 
+    /// The first apply of a landing: a person at the terminal says `y`.
+    fn first_apply(&self, args: &[&str]) -> Value {
+        let (code, envelope) = self.run_tty(args, "y\n");
+        assert_eq!((code, &envelope["ok"]), (0, &true.into()), "{envelope}");
+        envelope["data"].clone()
+    }
+
     /// A terminal on stdin that is not the controlling terminal of the CLI: a batch caller.
     fn run_foreign_tty(&self, args: &[&str], answer: &str) -> (i32, Value, String) {
         self.on_tty(args, answer, false)
@@ -527,8 +534,10 @@ fn batch_one_closed_loop_through_the_cli() {
     // Step 3. The plan shows the new managed block; apply writes it once, a second apply
     // writes nothing, and rollback restores the exact bytes. None of it commits anything.
     let plan = lab.ok(&["plan"]);
-    assert_eq!(plan["tier"], "auto");
-    assert_eq!(plan["effects"], serde_json::json!([]));
+    // Plain text, but the first of this landing: a person confirms it.
+    assert_eq!(plan["tier"], "confirm");
+    assert_eq!(plan["effects"].as_array().unwrap().len(), 1, "{plan}");
+    assert_eq!(plan["effects"][0]["kind"], "layout_change");
     assert_eq!(plan["targets"], serde_json::json!(["claude-code"]));
     let files = plan["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
@@ -540,7 +549,8 @@ fn batch_one_closed_loop_through_the_cli() {
     let binding = plan["binding"].as_str().unwrap().to_owned();
     lab.fail(&["apply", "--plan", &"0".repeat(64)], "plan_changed");
     lab.fail(&["apply", "--target", "codex"], "not_found");
-    let applied = lab.ok(&["apply", "--plan", &binding]);
+    lab.fail(&["apply", "--plan", &binding], "needs_local_confirmation");
+    let applied = lab.first_apply(&["apply", "--plan", &binding]);
     assert_eq!(applied["writes"], 1);
     let receipt = applied["receipt"].as_str().unwrap().to_owned();
     let written = fs::read_to_string(lab.claude_md()).unwrap();
@@ -865,7 +875,7 @@ fn managed_blocks_errors_and_usage_through_the_cli() {
         .unwrap()
         .contains("原文仍在，接管前会出现重复"));
     assert!(lab.printed.borrow().contains("原文仍在"));
-    assert_eq!(lab.ok(&["apply"])["writes"], 1);
+    assert_eq!(lab.first_apply(&["apply"])["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();
 
     // Review item 02: edits outside the block are kept, an edit inside stops the apply.
@@ -948,7 +958,7 @@ fn a_script_owned_terminal_confirms_text_but_never_high_risk() {
         .unwrap()
         .to_owned();
     lab.ok(&[&args[..], &["--digest", &digest]].concat());
-    assert_eq!(lab.ok(&["apply"])["writes"], 1);
+    assert_eq!(lab.first_apply(&["apply"])["writes"], 1);
     let written = fs::read_to_string(lab.claude_md()).unwrap();
     let marker = "<!-- continuo:note claude-code-instructions -->\n";
     let edited = written.replacen(marker, &format!("{marker}Edited by hand.\n"), 1);

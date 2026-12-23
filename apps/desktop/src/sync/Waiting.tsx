@@ -360,14 +360,6 @@ function HeldPanel({
     ) : null;
   if (!list.held.length) return <Outcome of={change} />;
 
-  // Never written, so there is nothing to compare entry by entry.
-  const fresh = [
-    ...new Set(
-      list.held
-        .filter((h) => h.base === null && isLayout(h))
-        .map((h) => h.key.target),
-    ),
-  ];
   const decide = (item: Held, decision: Decision) =>
     change.change(
       async (): Promise<LocalOutcome<unknown>> => {
@@ -408,18 +400,6 @@ function HeldPanel({
       aside={<span className="muted">{list.held.length} 项</span>}
     >
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
-      {fresh.length > 0 && (
-        <p>
-          有还没写过的落点：
-          {fresh.map((id) => (
-            <LandingName key={id} id={id} />
-          ))}
-          。不用逐项决定，到「本机应用」看一遍全部内容，确认一次就一起写入。{" "}
-          <button type="button" onClick={() => openPage("machine")}>
-            去本机应用
-          </button>
-        </p>
-      )}
       <Can method="sync.decide" />
       <Outcome of={change} />
       {list.held.map((item) => (

@@ -643,6 +643,8 @@ fn a_machine_without_recovery_only_misses_the_encrypted_landing() {
     a.private();
 
     let c = Device::joined(&a);
+    // Claude Code has run here, so a takeover does not pass it over as not installed.
+    c.write(".claude.json", "{}\n", 0o600);
     c.select();
     for m in ["local.plan", "local.apply"] {
         let e = c.blocked(m, json!({"target":"claude-code"}));
@@ -793,8 +795,14 @@ fn files_with_encrypted_text_stay_private_and_commands_still_ask() {
     a.timed();
     a.clean(&[target]);
     a.private();
-    // Copies of versions nothing uses any more are gone.
+    // Copies of versions nothing uses any more are gone: the other two still have the first.
     let copies = a.home.join(".config/continuo/out/held/skills-paper");
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 2);
+    for other in &AGENTS[1..] {
+        let item = format!("{other}:skill:paper");
+        a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+    }
+    a.timed();
     assert_eq!(fs::read_dir(copies).unwrap().count(), 1);
 
     // Without encrypted text the file keeps the permissions it has.
@@ -1015,6 +1023,66 @@ fn encrypted_entries_leave_the_agents_only_when_they_were_removed() {
     );
 }
 
+/// Taking a hand edit or a write back brings the commands and imports of an encrypted entry
+/// back: the kinds are named, what they run and load is not.
+#[test]
+fn what_an_encrypted_entry_imports_is_not_quoted_when_it_comes_back() {
+    // One word, so that no scanner cuts it short.
+    const WORD: &str = "wallaby-lantern";
+    let a = origin(SHARED);
+    let lines = format!("!`echo {WORD}`\n@~/{WORD}.md\n");
+    let text = format!("Paper rules.\n\n{lines}");
+    let sealed = seal(&a.remote(), text.as_bytes());
+    a.apply("claude-code");
+    push(&a.remote(), &[("notes/claude-code.md.age", sealed)], true);
+    a.timed();
+    let item = "claude-code:always:claude-code";
+    a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+    let with = a.text(NATIVES[0]);
+    assert!(with.contains(&lines), "{with}");
+    let named = |v: &Value| {
+        for kind in ["dynamic_command", "external_reference"] {
+            let mut found = v["effects"].as_array().unwrap().iter();
+            let entry = found.find(|e| e["kind"] == kind).map(|e| &e["entry"]);
+            assert_eq!(entry, Some(&json!("claude-code")), "{kind}: {v}");
+        }
+        assert!(!v["effects"].to_string().contains(WORD), "{v}");
+    };
+    let quiet = || {
+        let asked = shown();
+        assert!(asked.contains("assurance: Owner"), "{asked}");
+        assert!(!asked.contains(WORD), "{asked}");
+    };
+
+    let edited = with.replace(&lines, "");
+    fs::write(a.home.join(NATIVES[0]), edited).unwrap();
+    let place = format!("~/{}", NATIVES[0]);
+    let restore = json!({"target":"claude-code","path":place,"action":"restore"});
+    named(&a.ok("local.reclaim_preview", restore.clone()));
+    shown();
+    a.ok("local.reclaim", restore);
+    quiet();
+    assert_eq!(a.text(NATIVES[0]), with);
+
+    a.edit(&[
+        ("notes/open.md", Some("Open paper rules.\n")),
+        ("sets/common.toml", Some("always = [\"open\"]\n")),
+    ]);
+    let done = a.apply("claude-code");
+    assert!(!a.text(NATIVES[0]).contains(WORD));
+    let back = json!({"receipt":done["receipt"]});
+    named(&a.ok("local.rollback_preview", back.clone()));
+    for caller in [Caller::mcp(Policy::FULL), Caller::background(Policy::FULL)] {
+        let e = a.by(&caller, "local.rollback", back.clone()).unwrap_err();
+        assert_eq!(e.code, "needs_local_confirmation", "{e}");
+        assert!(!format!("{e} {:?}", e.details).contains(WORD), "{e}");
+    }
+    shown();
+    a.ok("local.rollback", back);
+    quiet();
+    assert_eq!(a.text(NATIVES[0]), with);
+}
+
 const PLAIN: &str = "paper lamp";
 const CONNECTION: &str = r#"{"mcpServers":{"gallery":{"type":"http","url":"https://gallery.invalid","headers":{"Authorization":"Bearer fictional-value"}}}}"#;
 
@@ -1121,7 +1189,9 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     let b = Device::joined(&a);
     b.select();
     b.timed();
-    assert!(b.held("").len() > 3, "every entry waits: {:?}", b.held(""));
+    let round = b.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["not_started"], json!(AGENTS));
+    assert_eq!(b.held(""), [""; 0]);
     for target in AGENTS {
         let plan = b.ok("local.plan", json!({"target":target}));
         assert_eq!(plan["tier"], "confirm", "{plan}");
@@ -1154,7 +1224,8 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     assert_eq!(b.held(""), [""; 0]);
     b.clean(&AGENTS);
 
-    // Written and then taken back, or no longer managed: decided entry by entry as before.
+    // Taking the first write back takes the start back too: all of it is confirmed again. One
+    // that is no longer managed is decided entry by entry as before.
     b.ok("local.rollback", json!({"target":"codex"}));
     let edited = b.text(NATIVES[2]).replace("Later.", "Now.");
     fs::write(b.home.join(NATIVES[2]), edited).unwrap();
@@ -1164,18 +1235,22 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     commit(&a.remote(), &[("notes/codex.md", Some(note.into_bytes()))]);
     b.timed();
     println!("held {:?}", b.held(""));
-    for (i, target) in [(1, "codex"), (2, "hermes")] {
-        let native = b.home.join(NATIVES[i]);
-        let before = fs::read(&native).ok();
-        println!(
-            "{target}: {:?}",
-            b.call("local.plan", json!({"target":target}))
-        );
-        let e = b.call("local.apply", json!({"target":target}));
-        println!("{target}: {e:?}");
-        assert_eq!(e.unwrap_err().code, "blocked");
-        assert_eq!(fs::read(&native).ok(), before);
-    }
+    let round = b.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["not_started"], json!(["codex"]), "{round}");
+    assert_eq!(b.held("codex"), [""; 0]);
+    let codex = json!({"target":"codex"});
+    let alone = b.by(
+        &Caller::background(Policy::FULL),
+        "local.apply",
+        codex.clone(),
+    );
+    assert_eq!(alone.unwrap_err().code, "needs_local_confirmation");
+    assert!(!b.home.join(NATIVES[1]).exists());
+    let native = b.home.join(NATIVES[2]);
+    let before = fs::read(&native).ok();
+    let e = b.call("local.apply", json!({"target":"hermes"}));
+    assert_eq!(e.unwrap_err().code, "blocked");
+    assert_eq!(fs::read(&native).ok(), before);
 }
 
 /// Plain packages are installed as links. Returns two machines that both have one, both on the
@@ -1654,7 +1729,12 @@ mod no_operation_returns_the_text_of_an_encrypted_entry {
     /// accepted.
     fn applied() -> Device {
         let a = origin(SHARED);
+        // The note read on demand arrives after the first apply, so undoing it takes it away.
+        let set = SHARED[0].1.unwrap();
+        let (before, _) = set.split_once("\n[[on_demand]]").unwrap();
+        a.edit(&[("sets/common.toml", Some(before))]);
         AGENTS.iter().for_each(|target| drop(a.apply(target)));
+        a.edit(SHARED);
         a.timed();
         version(
             &a,

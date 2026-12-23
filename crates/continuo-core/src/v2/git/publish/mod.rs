@@ -878,6 +878,23 @@ impl Staging {
         Ok(found)
     }
 
+    /// Every text note `id` had in `commit` or before it, without its metadata. One that was
+    /// encrypted is not told.
+    pub(crate) fn past_notes(&self, commit: &str, id: &str) -> Result<BTreeSet<String>> {
+        let path = format!("notes/{id}.md");
+        let past = self.past_blobs(commit, &path)?;
+        let ids: Vec<&str> = past.iter().map(|(_, blob)| blob.as_str()).collect();
+        let blobs = self.blobs(&ids, MAX_BLOB)?;
+        Ok(blobs
+            .into_values()
+            .filter_map(|bytes| {
+                let text = String::from_utf8(bytes).ok()?;
+                let (_, body) = crate::format_v1::split_note(&path, id, &text).ok()?;
+                Some(body.to_owned())
+            })
+            .collect())
+    }
+
     /// Blobs by ID, in one read. One larger than `max` is left out.
     pub(crate) fn blobs(&self, ids: &[&str], max: u64) -> Result<BTreeMap<String, Vec<u8>>> {
         read_blobs(&self.git, &self.dir, ids, max)

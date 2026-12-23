@@ -29,6 +29,8 @@ const REASONS: Record<string, string> = {
   layout: "这个落点还没应用过，或者刚变过",
   not_granted: "用到的密钥还没放行",
   no_answer: "这次没有问到 agent 的版本，再同步一次就好",
+  given_back: "你退回了它的接管，重新应用或重新接管以后才写",
+  not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
   unisolated: "现在没法单独留住旧版本",
   shared: "别的落点也在用同一份，要一起确认",
   summary: "有一批离线改动等你先看",

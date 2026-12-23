@@ -208,6 +208,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       landing("old-tool"),
       landing("leaving"),
       landing("newer"),
+      landing("mine"),
+      landing("untouched"),
     );
   const one = (target: string, state: string) => ({
     target,
@@ -217,18 +219,25 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   status = {
     targets: [
       one("fine", "clean"),
-      { target: "new", agent: "new", regions: [] },
+      { target: "new", agent: "new", regions: [], not_started: true },
       one("edited", "edited"),
       one("frozen", "clean"),
       one("old-tool", "clean"),
       one("leaving", "remove"),
       one("newer", "something_new"),
+      one("mine", "edited"),
+      // It shares a file that another landing already writes.
+      { ...one("untouched", "update"), not_started: true },
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
     ],
     held_back: { items: ["frozen:note:rules"] },
-    takeover: { alerts: [], paused_targets: ["old-tool"] },
+    takeover: {
+      alerts: [],
+      paused_targets: ["old-tool"],
+      given_back: [{ target: "mine", batch_id: "batch-1", at: 1 }],
+    },
   };
   await open();
   const rows = document.querySelectorAll(".machine-list li");
@@ -236,10 +245,12 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
     "⚠要先设置 desk",
+    "–已退回接管",
     "?状态看不懂",
     "✎本机改过",
     "❄冻结中",
     "−会移除",
+    "○还没写入",
     "○还没写入",
     "✔一致",
   ]);
@@ -250,8 +261,20 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   expect(openPage).toHaveBeenCalledWith("sync", "waiting");
 });
 
+test("A landing whose agent has its own copy already is led to the takeover", async () => {
+  status.targets = [
+    { target: "claude-code", agent: "x", regions: [], not_started: true },
+  ];
+  answers["local.plan"] = () => no("blocked");
+  await open();
+  await screen.findByText(/下面的「接管」会替换它，并且先备份/);
+  expect(text()).toContain("应用或接管以后才会自动更新");
+});
+
 test("Cancelling writes nothing and keeps the preview; confirming shows the receipt", async () => {
-  status.targets = [{ target: "claude-code", agent: "x", regions: [] }];
+  status.targets = [
+    { target: "claude-code", agent: "x", regions: [], not_started: true },
+  ];
   answers["local.plan"] = () =>
     ok(
       plan([file(".claude/CLAUDE.md", "@@ -1 +1 @@\n-old\n+new\n")], {
@@ -406,7 +429,9 @@ test("A landing that got another folder waits for a decision, not for a hand edi
 
 test("A landing never written is written with one confirmation, whatever waits for it", async () => {
   sync = { held: ["claude-code:always:rules"] };
-  status.targets = [{ target: "claude-code", agent: "x", regions: [] }];
+  status.targets = [
+    { target: "claude-code", agent: "x", regions: [], not_started: true },
+  ];
   answers["local.plan"] = () =>
     ok(plan([file("a.md", "@@ -0,0 +1 @@\n+new", "create")]));
   await open();
@@ -503,9 +528,9 @@ test("A switch says what will go and what stays, then leads to deciding", async 
     held: [
       { base: "a", candidate: null },
       { base: "a", candidate: "b" },
-      { base: null, candidate: "b" },
     ],
     left: [{ target: "hermes", home: "/x", removable: true }],
+    not_started: ["claude-code"],
   });
   expect(
     [...preview.querySelectorAll(".files li")].map((li) => li.textContent),
@@ -1196,9 +1221,20 @@ test("A machine that was taken over can be taken over once more, for a later imp
       },
     };
   };
-  answers["local.takeover_preview"] = linked();
+  const settled = linked()();
+  const skipped = [
+    {
+      agent: "hermes",
+      targets: ["hermes"],
+      detail: "这台电脑上没装 Hermes，跳过；装好并运行过以后，再接管一次",
+    },
+  ];
+  Object.assign(settled.data, { skipped });
+  answers["local.takeover_preview"] = () => settled;
   await click("再接管一次");
   await screen.findByText("没有要换的，agent 的文件已经和知识库一致。");
+  const left = screen.getByRole("list", { name: "跳过的 agent" });
+  expect(left.textContent).toContain("再接管一次");
   expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   await click("收起接管计划");
   answers["local.takeover_preview"] = linked("/old/y");
@@ -1207,11 +1243,44 @@ test("A machine that was taken over can be taken over once more, for a later imp
   await screen.findByRole("button", { name: /^接管这/ });
 });
 
+test("What was given back says so, and is applied or taken over again from there", async () => {
+  const GIVEN = { target: "claude-code", batch_id: "batch-1", at: 1 };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  status.takeover = { alerts: [], active: null, given_back: [GIVEN] };
+  answers["local.plan"] = () => no("blocked");
+  answers["local.takeover_preview"] = () => no("internal_error");
+  await open();
+  const detail = await region_("claude-code");
+  await within(detail).findByText(/你退回了这里的接管/);
+  await within(detail).findByText(/多半是 agent 里原有的那份还在/);
+  expect((await region_("接管")).textContent).toContain("已退回");
+  expect(calls("local.takeover_preview")).toEqual([]);
+  await click("重新接管", detail);
+  await waitFor(() => expect(calls("local.takeover_preview")).toHaveLength(1));
+
+  // The files are the same already: it is still offered, or nothing would end the pause.
+  answers["local.plan"] = () => ok(plan([]));
+  answers["local.apply"] = () => needs("local.apply");
+  confirmed = () => ok({ receipt: null, writes: 0, files: [] });
+  await click("刷新");
+  await click("重新应用到这个 agent", detail);
+  status.takeover = { alerts: [], active: null, given_back: [] };
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText("本来就一致，没有写任何文件");
+  await waitFor(() => expect(text()).not.toContain("已退回"));
+});
+
 test("Reverting asks about each changed file; none is kept unless chosen", async () => {
   const changed = [`${HOME}/.claude/CLAUDE.md`, `${HOME}/.hermes/SOUL.md`];
   status.takeover = ACTIVE;
-  answers["local.takeover_revert_preview"] = ({ keep }) =>
-    ok(revert(changed, keep as string[]));
+  const link = `${HOME}/.claude/skills/x`;
+  answers["local.takeover_revert_preview"] = ({ keep }) => {
+    const plan = revert(changed, keep as string[]);
+    const restore_paths = [...plan.restore_paths, link];
+    return ok({ ...plan, restore_paths, fixed_links: [link] });
+  };
   answers["local.takeover_revert"] = () => needs("local.takeover_revert");
   confirmed = () =>
     ok({
@@ -1233,6 +1302,11 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   // Only what Continuo stopped is started again; the rest was never stopped.
   expect(preview.textContent).toContain("会重新启用：定时同步");
   expect(preview.textContent).toContain("me sync 要你自己运行");
+  // A link that will point at a fixed copy is not also listed as put back.
+  within(preview).getByRole("heading", {
+    name: "会改为指向一份固定副本的链接",
+  });
+  expect(preview.textContent!.split(".claude/skills/x")).toHaveLength(2);
   const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
   expect(go()).toBeNull();
 
@@ -1406,8 +1480,8 @@ test("A missing variable is filled in, previewed, confirmed, and nothing else mo
         held: [
           { base: "a", candidate: "b", new: false },
           { base: "a", candidate: "b", new: true },
-          { base: null, candidate: "b", new: true },
         ],
+        not_started: ["claude-code"],
       },
     });
   };
@@ -1420,7 +1494,7 @@ test("A missing variable is filled in, previewed, confirmed, and nothing else mo
   });
   // Only what this change made wait.
   expect(text()).toContain("有 1 项等你决定");
-  expect(text()).toContain("新的落点请在上面看过差异，再写入");
+  expect(text()).toContain("还没写过的落点请在上面看过差异，再写入");
   await screen.findByText("~/other");
   await click("去决定");
   expect(openPage).toHaveBeenCalledWith("sync", "waiting");

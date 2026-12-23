@@ -89,10 +89,9 @@ confirming(
     written();
     await switchTo("另一处");
     await click("去决定");
-    // The same entries wait twice: to be removed there, and to be written here.
-    const going = (
-      await screen.findAllByRole("article", { name: "fold" }, LONG)
-    ).find((c) => c.textContent!.includes("会从这个 agent 里移除"))!;
+    // Only what is to be removed waits; the new landing is for the person to write.
+    const going = await card("fold");
+    expect(going.textContent).toContain("会从这个 agent 里移除");
     expect(going.textContent).toContain("知识库不受影响");
     await click("接受", going);
     await answer("去确认");
@@ -102,8 +101,7 @@ confirming(
     expect(lab.read("library/notes/catalog.md")).toContain("先编号");
     expect(lab.read(NEW)).toBe("# new\n");
 
-    await says(/有还没写过的落点/);
-    await click("去本机应用");
+    await click("本机应用");
     await click("写入到这个 agent");
     await answer("去确认");
     await says(/已写入 \d+ 个文件/);

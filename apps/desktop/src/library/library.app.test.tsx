@@ -1023,7 +1023,7 @@ const PIN = {
 };
 const NEXT = "b".repeat(40);
 /** A third-party skill on screen, and what looking for a newer version answers. */
-async function skill(more: object = {}) {
+async function skill(more: object = {}, pin: object = PIN) {
   rows = [
     ...rows,
     row("skill", "fold", {
@@ -1037,7 +1037,7 @@ async function skill(more: object = {}) {
   answers["library.read"] = (params) => {
     const answer = read(params);
     return params.id === "fold"
-      ? ok({ ...(answer.data as object), pins: [PIN] })
+      ? ok({ ...(answer.data as object), pins: [pin] })
       : answer;
   };
   answers["vendor.preview_update"] = () => {
@@ -1090,7 +1090,46 @@ test("A third-party skill says where it comes from, and a newer version is looke
   expect(calls("vendor.update", "api_confirm")[0].params).toEqual({
     id: "fold",
     commit: NEXT,
+    branch: "paper",
     plan: "plan-1",
+  });
+});
+
+test("The recorded branch is looked at without typing it, and leaving it is confirmed alone", async () => {
+  answers["vendor.update"] = needs("vendor.update");
+  confirmed = () => written();
+  const source = await skill({}, { ...PIN, branch: "next" });
+  expect(source.textContent).toContain("跟哪个分支next");
+  const input = within(source).getByLabelText<HTMLInputElement>("看哪个分支");
+  expect(input.value).toBe("next");
+  const newer = answers["vendor.preview_update"];
+  answers["vendor.preview_update"] = (params) => {
+    const data = newer(params).data as { source: object };
+    return ok({ ...data, source: { ...data.source, commit: PIN.commit } });
+  };
+  await click("看有没有新版本", source);
+  expect(calls("vendor.preview_update")[0].params).toEqual({ id: "fold" });
+
+  await type("看哪个分支", "");
+  await click("看有没有新版本", source);
+  await within(source).findByText(/原来跟的是「next」分支/);
+  expect(source.textContent).toContain("版本没有变");
+  expect(calls("vendor.preview_update")[1].params).toEqual({
+    id: "fold",
+    branch: "",
+  });
+  await click("以后跟这个分支", source);
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
+  );
+  await toast("「fold」以后跟来源的默认分支");
+  expect(calls("vendor.update", "api_confirm")[0].params).toEqual({
+    id: "fold",
+    commit: PIN.commit,
+    branch: "",
+    plan: "plan-2",
   });
 });
 

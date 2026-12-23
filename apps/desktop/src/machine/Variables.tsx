@@ -17,6 +17,8 @@ import {
   type Unresolved,
   UnresolvedList,
 } from "../common";
+import { reasonText } from "../library/words";
+import type { Reason } from "../library/types";
 import { useChange } from "./change";
 import { NextStep, Outcome, WritesOff, type Round } from "./parts";
 
@@ -39,6 +41,7 @@ interface Preview {
   targets: {
     target: string;
     title: string | null;
+    reasons?: Reason[];
     files: FileSummary[];
     error?: { code: string; message: string };
   }[];
@@ -232,18 +235,29 @@ function Impact({ preview }: { preview: Preview }) {
           </li>
         ))}
       </ul>
-      {targets.map((row) => (
-        <section key={row.target} aria-label={name(row)}>
-          <h4>{name(row)} 以后会改这些文件</h4>
-          {row.error ? (
-            <p className="warn-text">
-              现在算不出会怎么写：{oneLine(row.error.message)}
-            </p>
-          ) : (
-            <Files files={row.files} empty="不会改动任何文件。" />
-          )}
-        </section>
-      ))}
+      {targets.map((row) => {
+        // What only the person writes: no round changes it, and the page shows it next.
+        const byHand = row.reasons?.find((r) =>
+          ["not_started", "given_back"].includes(r.reason),
+        );
+        return byHand ? (
+          <section key={row.target} aria-label={name(row)}>
+            <h4>{name(row)}</h4>
+            <p>{reasonText(byHand)}。</p>
+          </section>
+        ) : (
+          <section key={row.target} aria-label={name(row)}>
+            <h4>{name(row)} 以后会改这些文件</h4>
+            {row.error ? (
+              <p className="warn-text">
+                现在算不出会怎么写：{oneLine(row.error.message)}
+              </p>
+            ) : (
+              <Files files={row.files} empty="不会改动任何文件。" />
+            )}
+          </section>
+        );
+      })}
       <UnresolvedList items={unresolved} />
       {!targets.length && !stops.length && (
         <p>
