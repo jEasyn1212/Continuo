@@ -9,6 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { tellDrafts } from "../api";
 import { Modal } from "./Modal";
 
 interface Drafts {
@@ -28,8 +29,17 @@ export function DraftGuard({ children }: { children: ReactNode }) {
   const drafts = useRef(new Map<string, string>());
   const [asking, setAsking] = useState<string[] | null>(null);
   const answer = useRef<((leave: boolean) => void) | null>(null);
+  const told = useRef<number | null>(null);
+  /** The App hears the number once everything that changes now has changed. */
+  const tell = useCallback(() => {
+    queueMicrotask(() => {
+      const { size } = drafts.current;
+      if (size !== told.current) void tellDrafts((told.current = size));
+    });
+  }, []);
 
   useEffect(() => {
+    tell();
     const beforeUnload = (event: BeforeUnloadEvent) => {
       if (!drafts.current.size) return;
       event.preventDefault();
@@ -40,13 +50,14 @@ export function DraftGuard({ children }: { children: ReactNode }) {
       window.removeEventListener("beforeunload", beforeUnload);
       answer.current?.(false);
     };
-  }, []);
+  }, [tell]);
 
   const value = useMemo<Drafts>(
     () => ({
       set(id, label) {
         if (label === null) drafts.current.delete(id);
         else drafts.current.set(id, label);
+        tell();
       },
       leave() {
         if (!drafts.current.size) return Promise.resolve(true);
@@ -55,7 +66,7 @@ export function DraftGuard({ children }: { children: ReactNode }) {
         return new Promise((resolve) => (answer.current = resolve));
       },
     }),
-    [],
+    [tell],
   );
   function finish(leave: boolean) {
     setAsking(null);

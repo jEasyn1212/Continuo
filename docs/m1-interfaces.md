@@ -1240,6 +1240,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 **草稿**
 
 - 编辑器里写 `useDraft(dirty, "「护栏」")`。换页、开入口、关浏览器标签时会自动拦下来问，并说出是哪一份。
+- App 里关窗口、Cmd+Q、从 Dock 退出、注销也会拦：弹出原生对话框「放弃没保存的修改？」，默认是「继续编辑」。网页只把没保存的有几处告诉 Rust（命令 `drafts`），不传内容和名字，所以框里只写几处。页面不用另外做什么。
 - 同一页里换条目要自己问：`const leave = useLeave(); if (await leave()) setSelected(id);`。
 - 存好后把 `dirty` 变回 `false`。
 
@@ -1273,7 +1274,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - 确认摘要、效果说明是核心给的中文原文，界面照原样显示，不改写，免得和原生对话框里的不一致。
 - `repo.join` 第二道确认现在和第一道一样带 `code` 和 `assurance`（§12.14）。界面直接用 `code`，不再自己算。
 - 没有浏览目录的操作，所以旧的目录选择器删了。选目录要等服务提供，或让人输入路径。
-- 直接关掉 App 窗口时，草稿提示（`beforeunload`）不一定出现，没有在真实 App 里验证过；要可靠拦住得改 `src-tauri/`。
+- 退出时的拦截（`src-tauri/src/leaving.rs`）测到了 AppKit 问委托、草稿数变化和两种回答，没有在真实 App 里点过窗口和对话框，留给真机验收。强制退出、崩溃和断电拦不住，草稿不落盘。
 
 **测试**
 

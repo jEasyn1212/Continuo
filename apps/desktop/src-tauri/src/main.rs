@@ -12,6 +12,7 @@
 //! manager and SSH hosts are gone.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod dialog;
+mod leaving;
 
 use continuo_core::{
     v2::{
@@ -161,9 +162,22 @@ fn main() {
                 env: env()?,
                 dialog,
             });
+            #[cfg(target_os = "macos")]
+            leaving::guard_quit();
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![api_call, api_confirm])
+        .on_window_event(|_, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !leaving::may_leave() {
+                    api.prevent_close();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            api_call,
+            api_confirm,
+            leaving::drafts
+        ])
         .run(tauri::generate_context!())
         .expect("Continuo desktop failed to start");
 }
