@@ -193,9 +193,17 @@ pub enum NodeState {
     Symlink {
         target: PathBuf,
     },
+    /// A directory whatever its permissions; a new one gets 0700.
     Dir,
+    /// A directory with its exact permission bits. Change sets use it where a directory goes
+    /// away and has to be able to come back as it was, and on both sides of a checked swap
+    /// between a directory and a link (`adapter::transforms::swap`).
+    DirMode {
+        mode: u32,
+    },
 }
 
+/// `Dir` equals a directory with any permissions, so this is a match and not transitive.
 impl PartialEq for NodeState {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -212,8 +220,8 @@ impl PartialEq for NodeState {
             (NodeState::Symlink { target: a }, NodeState::Symlink { target: b }) => {
                 a.as_os_str().as_encoded_bytes() == b.as_os_str().as_encoded_bytes()
             }
-            (NodeState::Dir, NodeState::Dir) => true,
-            _ => false,
+            (NodeState::DirMode { mode: a }, NodeState::DirMode { mode: b }) => a == b,
+            (a, b) => a.is_dir() && b.is_dir(),
         }
     }
 }
@@ -233,6 +241,10 @@ impl NodeState {
         }
     }
 
+    pub fn is_dir(&self) -> bool {
+        matches!(self, NodeState::Dir | NodeState::DirMode { .. })
+    }
+
     /// Permission bits of a file; `None` for links and directories.
     pub fn mode(&self) -> Option<u32> {
         match self {
@@ -248,7 +260,7 @@ impl NodeState {
 
     /// Digest covering kind, mode and raw bytes:
     /// file `SHA256("F" || mode as 4 big-endian bytes || bytes)`,
-    /// symlink `SHA256("L" || raw target bytes)`, dir `SHA256("D")`.
+    /// symlink `SHA256("L" || raw target bytes)`, dir `SHA256("D")` whatever its permissions.
     pub fn sha256(&self) -> String {
         match self {
             NodeState::File { content, mode } => {
@@ -263,7 +275,7 @@ impl NodeState {
                 bytes.extend_from_slice(target.as_os_str().as_encoded_bytes());
                 sha256_hex(&bytes)
             }
-            NodeState::Dir => sha256_hex(b"D"),
+            NodeState::Dir | NodeState::DirMode { .. } => sha256_hex(b"D"),
         }
     }
 }
@@ -321,6 +333,30 @@ impl FileChange {
     pub fn is_noop(&self) -> bool {
         self.before == self.after
     }
+
+    /// Something is there before and after, and only one of them is a directory. The two never
+    /// replace each other in one step: in between, nothing is at the path.
+    pub fn swaps_kind(&self) -> bool {
+        match (&self.before, &self.after) {
+            (Some(before), Some(after)) => before.is_dir() != after.is_dir(),
+            _ => false,
+        }
+    }
+
+    /// A swap between a directory and a link that was checked against what this machine owns:
+    /// the directory side carries its permissions.
+    pub fn checked_swap(&self) -> bool {
+        matches!(
+            (&self.before, &self.after),
+            (
+                Some(NodeState::DirMode { .. }),
+                Some(NodeState::Symlink { .. })
+            ) | (
+                Some(NodeState::Symlink { .. }),
+                Some(NodeState::DirMode { .. })
+            )
+        )
+    }
 }
 
 /// Byte-level input of the writer. One entry per path, in plan order.
@@ -336,6 +372,16 @@ impl Changeset {
     /// Fails (instead of panicking) when a path cannot be encoded.
     pub fn digest(&self) -> Result<String> {
         digest_json(self)
+    }
+
+    /// `path` lies below a node of this change set that is a link now. Nothing is at `path`, and
+    /// it is never looked up through the link.
+    pub fn below_link(&self, path: &Path) -> bool {
+        self.changes.iter().any(|c| {
+            matches!(c.before, Some(NodeState::Symlink { .. }))
+                && path != c.path
+                && path.starts_with(&c.path)
+        })
     }
 
     /// Changes that write native bytes.

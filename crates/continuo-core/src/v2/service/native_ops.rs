@@ -80,7 +80,11 @@ fn before_digest(changes: &Changeset, owned: &Ownership) -> Result<String> {
 fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
     for c in &changes.changes {
         ctx.env.check_path(&c.path)?;
-        ctx.env.guard().verify_node(&c.path)?;
+        // Below a link this batch turns into a directory there is nothing yet; the link itself
+        // is checked, and the writer never goes through it.
+        if !changes.below_link(&c.path) {
+            ctx.env.guard().verify_node(&c.path)?;
+        }
     }
     Ok(())
 }
@@ -430,9 +434,15 @@ fn materialize(
     }
     let view = HostView::open(&scope.write, &scope.fields)?;
     let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
+    let owned = writer(ctx).ownership()?;
+    let blocking = transforms::swap::complete(&mut changes, &view.materializer(), &owned)?;
+    if !blocking.is_empty() {
+        return Err(Code::ExternalChange
+            .err("a directory a link would replace holds files Continuo did not write or that changed since; nothing was written")
+            .details(json!({ "paths": blocking })));
+    }
     check_nodes(ctx, &changes)?;
     check_readable(&changes)?;
-    let owned = writer(ctx).ownership()?;
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
@@ -1041,11 +1051,16 @@ pub(super) fn receipts(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
             None => {
                 // Cheap test first: a later write to the same file rules this one out.
+                let managed = r.entries.iter().map(|e| e.path.as_path()).collect();
                 let intact = r
                     .entries
                     .iter()
                     .filter(|e| e.written && !e.path.starts_with(&config))
-                    .all(|e| writer.node_digest(&e.path).is_ok_and(|now| now == e.after));
+                    .all(|e| {
+                        writer
+                            .digest_among(&managed, &e.path)
+                            .is_ok_and(|now| now == e.after)
+                    });
                 if !intact || inverse(ctx, &writer, &r.id).is_err() {
                     continue;
                 }
