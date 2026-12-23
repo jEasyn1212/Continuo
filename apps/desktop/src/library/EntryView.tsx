@@ -10,6 +10,7 @@ import {
   useConnection,
   visible,
 } from "../common";
+import { editable as formFits } from "./ConnectionForm";
 import { Editor, useText } from "./Editor";
 import { Manage } from "./Manage";
 import { useKept } from "./reading";
@@ -53,8 +54,9 @@ export function EntryView({
   const gone =
     read.error instanceof ServiceError && read.error.code === "not_found";
   const entry = read.data;
-  const text = kind !== "mcp" && typeof entry?.content === "string";
-  const writable = editable && text && !row.vendor;
+  const text = typeof entry?.content === "string";
+  const writable =
+    editable && text && !row.vendor && (kind !== "mcp" || formFits(entry));
   const content = entry?.content ?? "";
   const manual = row.sets.some((s) => s.use === "manual");
   if (gone && !draft.dirty)
@@ -99,8 +101,6 @@ export function EntryView({
               ? "内容太长，这里不显示。"
               : "这不是文字内容，这里不显示。"}
           </p>
-        ) : kind === "mcp" ? (
-          <Connection entry={entry} />
         ) : writable ? (
           draft.base && (
             <Editor
@@ -111,6 +111,8 @@ export function EntryView({
               reread={reread}
             />
           )
+        ) : kind === "mcp" ? (
+          <Connection entry={entry} fits={!editable} />
         ) : (
           <>
             <p className="muted">
@@ -153,8 +155,8 @@ export function EntryView({
   );
 }
 
-/** A connection is looked at here, not edited. Secrets are only ever references in it. */
-function Connection({ entry }: { entry: Entry }) {
+/** A connection the page may not change, or that the form does not fit. Secrets are only ever references in it. */
+function Connection({ entry, fits }: { entry: Entry; fits: boolean }) {
   const { transport, url, command, args } = (entry.fields ?? {}) as {
     transport?: string;
     url?: string;
@@ -184,7 +186,11 @@ function Connection({ entry }: { entry: Entry }) {
       <Fold title="完整设置">
         <pre tabIndex={0}>{visible(entry.content ?? "")}</pre>
       </Fold>
-      <p className="muted">连接的设置在这里只能看，还不能改。</p>
+      <p className="muted">
+        {fits
+          ? "网页没有开启保存和本机配置权限，这里只能看。重启 Continuo Web 并加上 --allow-writes --allow-admin 就能改。"
+          : "这个文件的写法比较特别，从表单保存会丢掉一部分，所以这里只能看。要改的话，请直接编辑知识库文件夹里的这个文件。"}
+      </p>
     </>
   );
 }

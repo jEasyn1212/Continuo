@@ -1,11 +1,13 @@
 import { useState } from "react";
 import { MarkdownEditor, Panel, useDraft } from "../common";
 import { useActing, type Done } from "./acting";
+import { ConnectionForm } from "./ConnectionForm";
 import { Proposal } from "./Proposal";
-import type { Row, Written } from "./types";
+import type { Kind, Row, Written } from "./types";
 import { validId } from "./words";
 
-/** A new text or skill. It reaches nobody until it is put into a set, which comes next. */
+const BLANK = { content: "", fields: { transport: "http" } };
+/** A new text, skill or connection. It reaches nobody until it is put into a set, which comes next. */
 export function NewEntry({
   entries,
   when,
@@ -17,14 +19,15 @@ export function NewEntry({
   when: string;
   reread: () => void;
   onCancel: () => void;
-  onDone: (done: Done, kind: "note" | "skill", id: string) => void;
+  onDone: (done: Done, kind: Kind, id: string) => void;
 }) {
-  const [kind, setKind] = useState<"note" | "skill">("note");
+  const [kind, setKind] = useState<Kind>("note");
   const [title, setTitle] = useState("");
   const [id, setId] = useState("");
   const [body, setBody] = useState("");
+  const [file, setFile] = useState({ text: "", problem: "" });
   const acting = useActing(reread);
-  useDraft(!!(title || id || body), "新条目");
+  useDraft(!!(title || id || body || file.text), "新条目");
 
   const taken = entries.some((e) => e.kind === kind && e.id === id);
   const problem =
@@ -41,9 +44,17 @@ export function NewEntry({
   const write = {
     kind,
     id,
-    content: `---\n${settings}\n---\n${body.replace(/\n*$/, "\n")}`,
+    content:
+      kind === "mcp"
+        ? file.text
+        : `---\n${settings}\n---\n${body.replace(/\n*$/, "\n")}`,
   };
-  const complete = !!(title.trim() && id && !problem && body.trim());
+  const complete =
+    !!id &&
+    !problem &&
+    !!(kind === "mcp"
+      ? file.text && !file.problem
+      : title.trim() && body.trim());
   return (
     <Panel title="新建">
       <Proposal
@@ -61,7 +72,10 @@ export function NewEntry({
           if (outcome.status === "done")
             onDone(
               {
-                what: `新建好了。要让 agent 读到它，再到「用在哪」里放进组合`,
+                what:
+                  kind === "mcp"
+                    ? "连接存好了，但还没有 agent 在用。还差一步：在下面「用在哪」里放进组合，那里要再确认一次"
+                    : "新建好了。要让 agent 读到它，再到「用在哪」里放进组合",
                 written: outcome.data,
                 preview,
               },
@@ -76,20 +90,23 @@ export function NewEntry({
             <select
               value={kind}
               disabled={acting.busy}
-              onChange={(e) => setKind(e.target.value as "note" | "skill")}
+              onChange={(e) => setKind(e.target.value as Kind)}
             >
               <option value="note">文字：规矩、资料、模板</option>
               <option value="skill">技能：一件事怎么做</option>
+              <option value="mcp">MCP 连接：让 agent 用外部工具</option>
             </select>
           </label>
-          <label className="library-field">
-            <span>{kind === "note" ? "标题" : "什么时候用这个技能"}</span>
-            <input
-              value={title}
-              disabled={acting.busy}
-              onChange={(e) => setTitle(e.target.value)}
-            />
-          </label>
+          {kind !== "mcp" && (
+            <label className="library-field">
+              <span>{kind === "note" ? "标题" : "什么时候用这个技能"}</span>
+              <input
+                value={title}
+                disabled={acting.busy}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </label>
+          )}
           <label className="library-field">
             <span>编号（英文，用作文件名）</span>
             <input
@@ -97,21 +114,38 @@ export function NewEntry({
               disabled={acting.busy}
               spellCheck={false}
               autoCapitalize="off"
-              placeholder="例如 daily-rules"
+              placeholder={
+                kind === "mcp" ? "例如 paper-catalog" : "例如 daily-rules"
+              }
               onChange={(e) => setId(e.target.value.trim())}
             />
           </label>
         </div>
         {problem && <p className="warn-text">{problem}</p>}
-        <MarkdownEditor
-          label="新条目的正文"
-          value={body}
-          disabled={acting.busy}
-          onChange={setBody}
-        />
+        {kind === "mcp" ? (
+          <>
+            <ConnectionForm
+              entry={BLANK}
+              text={file.text}
+              disabled={acting.busy}
+              onChange={(text, wrong) => setFile({ text, problem: wrong })}
+            />
+            <p className="muted">
+              新建一个连接要分两步，各确认一次：先存进知识库，再放进组合。只做第一步，不会有
+              agent 去连它。
+            </p>
+          </>
+        ) : (
+          <MarkdownEditor
+            label="新条目的正文"
+            value={body}
+            disabled={acting.busy}
+            onChange={setBody}
+          />
+        )}
         {!complete && !problem && (
           <p className="muted">
-            三项都填好以后，这里会显示存进去的影响。删除过的编号不能再用。
+            都填好以后，这里会显示存进去的影响。删除过的编号不能再用。
           </p>
         )}
       </Proposal>

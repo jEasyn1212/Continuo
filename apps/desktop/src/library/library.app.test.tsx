@@ -471,6 +471,160 @@ test("Deleting and renaming go through the confirmation and show what is left", 
   });
 });
 
+const PRESS = `# the printer
+description = "打印队列"
+transport = "http"
+url = "https://press.invalid/mcp"
+
+[headers]
+Authorization = "Bearer \${secret:press-token}"
+
+[x.codex]
+startup_timeout_sec = 30
+`;
+function connection() {
+  rows.push(row("mcp", "press", { title: "press" }));
+  const read = answers["library.read"];
+  answers["library.read"] = (params) =>
+    params.id === "press"
+      ? ok({
+          ...rows.find((r) => r.id === "press"),
+          path: "mcp/press.toml",
+          content: PRESS,
+          fields: {
+            description: "打印队列",
+            transport: "http",
+            url: "https://press.invalid/mcp",
+            headers: { Authorization: "Bearer ${secret:press-token}" },
+            x: { codex: { startup_timeout_sec: 30 } },
+          },
+        })
+      : read(params);
+  secrets = {
+    published: ["press-token", "other"],
+    local_only: [],
+    drafts: ["fresh"],
+  };
+  answers["secret.list"] = () => ok(secrets);
+}
+let secrets: { published: string[]; local_only: string[]; drafts: string[] };
+const fill = (label: string, value: string) =>
+  act(async () =>
+    fireEvent.change(await screen.findByLabelText(label), {
+      target: { value },
+    }),
+  );
+
+test("Another address with the same secret says where the secret goes, then saves the whole file", async () => {
+  connection();
+  answers["library.write"] = needs("library.write");
+  confirmed = () =>
+    written({
+      apply: {
+        applied: [],
+        held: [{ key: { target: "one", slot: "mcp", id: "press" } }],
+      },
+    });
+  await open();
+  await click(/^press/);
+  // Only names, never a value; what one agent alone has stays as it is.
+  expect(
+    (
+      (await screen.findByLabelText(
+        "Authorization用哪个密钥",
+      )) as HTMLSelectElement
+    ).value,
+  ).toBe("press-token");
+  expect(text()).toContain("注释会去掉");
+  expect(calls("library.preview")).toHaveLength(0);
+  await fill("地址", "https://new.invalid/mcp");
+  await screen.findByText("地址换了，密钥没换：密钥会交给新的地址");
+  expect(text()).toContain("press-token 会交给 https://new.invalid/mcp");
+  await act(async () => fireEvent.click(await screen.findByLabelText(/Desk$/)));
+  await waitFor(() =>
+    expect(
+      (screen.getByRole("button", { name: "保存" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false),
+  );
+  await click("保存");
+  await click("去确认");
+  await screen.findByText("「press」改好了");
+  expect(calls("library.write", "api_confirm")[0].params).toMatchObject({
+    kind: "mcp",
+    id: "press",
+    expected: "press-1",
+    content: PRESS.replace("# the printer\n", "")
+      .replace("press.invalid", "new.invalid")
+      .replace("[x.codex]", '[targets]\nexclude = ["desk"]\n\n[x.codex]'),
+  });
+});
+
+test("A connection that is not complete cannot be saved, and typing back changes nothing", async () => {
+  connection();
+  await open();
+  await click(/^press/);
+  await fill("地址", "press.invalid");
+  await screen.findByText("地址写得不对，要以 https:// 或 http:// 开头。");
+  expect(text()).toContain("还没填好，现在不能保存");
+  expect(calls("library.preview")).toHaveLength(0);
+  await fill("地址", "https://press.invalid/mcp");
+  expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+});
+
+test("A new secret is named here, typed elsewhere, and usable once published", async () => {
+  connection();
+  answers["secret.set"] = () => {
+    secrets.drafts.push("added");
+    return ok({});
+  };
+  answers["secret.publish"] = () => {
+    secrets.published.push(...secrets.drafts.splice(0));
+    return ok({});
+  };
+  await open();
+  await click(/^press/);
+  const select = (await screen.findByLabelText(
+    "Authorization用哪个密钥",
+  )) as HTMLSelectElement;
+  await fill("新密钥的名字", "press-token");
+  expect(text()).toContain("已经有这个名字了");
+  await fill("新密钥的名字", "added");
+  await click("填写新密钥");
+  await screen.findByText(/fresh、added 填好了，但还没发布/);
+  expect(calls("secret.set")[0].params).toEqual({ id: "added" });
+  const option = (id: string) =>
+    [...select.options].find((o) => o.value === id)!;
+  expect(option("added").disabled).toBe(true);
+  await click("发布");
+  await waitFor(() => expect(option("added").disabled).toBe(false));
+});
+
+test("A new connection says that one more step puts it to use", async () => {
+  connection();
+  answers["library.write"] = () => written();
+  await open();
+  await click("新建");
+  await fill("种类", "mcp");
+  await fill("编号（英文，用作文件名）", "shop");
+  await fill("地址", "https://shop.invalid/mcp");
+  expect(text()).toContain("各确认一次");
+  await waitFor(() =>
+    expect(
+      (screen.getByRole("button", { name: "存进知识库" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false),
+  );
+  rows.push(row("mcp", "shop"));
+  await click("存进知识库");
+  await screen.findByText(/还差一步：在下面「用在哪」里放进组合/);
+  expect(calls("library.write")[0].params).toMatchObject({
+    kind: "mcp",
+    id: "shop",
+    content: 'transport = "http"\nurl = "https://shop.invalid/mcp"\n',
+  });
+});
+
 test("Encryption names who reads it and warns about history, then hides the text", async () => {
   answers["library.encrypt"] = needs("library.encrypt");
   confirmed = () => {

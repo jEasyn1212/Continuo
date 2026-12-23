@@ -188,3 +188,63 @@
     gap: 10px;
   }
 }
+
+/* The settings of a connection. */
+.library-connection {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.library-connection fieldset {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.library-connection legend {
+  padding: 0;
+  margin-bottom: 6px;
+}
+.library-connection input[type="radio"] {
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  box-shadow: none;
+  accent-color: var(--accent);
+}
+.library-connection fieldset > button {
+  justify-self: start;
+}
+.library-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+.library-choices label,
+.library-bearer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.library-pair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.library-pair > input,
+.library-pair > select {
+  flex: 1 1 140px;
+  min-width: 0;
+  width: auto;
+}
+.library-pair > select:first-of-type {
+  flex: 0 1 110px;
+}
+.library-bearer {
+  flex-basis: 100%;
+}
