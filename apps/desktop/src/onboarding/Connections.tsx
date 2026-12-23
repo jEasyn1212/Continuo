@@ -1,0 +1,130 @@
+import { AgentLabel, call, useLocalAction, useShell } from "../common";
+import { dependentKey } from "./labels";
+import type { Dependent, Progress, Update } from "./progress";
+import { Ended, Needs, useChange, useFresh } from "./steps";
+
+/** Connections that wait for a secret: release each one, or say plainly what will not work. */
+export function Connections({
+  progress,
+  update,
+  locked,
+  unlock,
+}: {
+  progress: Progress;
+  update: Update;
+  /** This machine cannot open the secrets. */
+  locked: boolean;
+  unlock?: () => void;
+}) {
+  const { sync } = useShell();
+  const secrets = useFresh(sync ? `secrets@${sync.head}` : null, () =>
+    call<{ published: string[] }>("secret.list"),
+  );
+  const waiting = progress.connections.filter(
+    (d) => !progress.granted.includes(dependentKey(d)),
+  );
+  if (!progress.connections.length)
+    return (
+      <p>
+        {secrets.data?.published.length
+          ? `库里有 ${secrets.data.published.length} 个密钥，但在这里没有看到哪个连接要用。请到「本机应用」里核对。`
+          : "没有要用密钥的连接，不用处理。"}
+      </p>
+    );
+  if (locked)
+    return (
+      <>
+        <p>
+          <strong>这些连接暂时不能用：</strong>
+          它们要用加密的密钥，这台电脑还打不开。其他内容不受影响。
+        </p>
+        <ul className="rows" aria-label="暂时不能用的连接">
+          {byConnection(waiting).map(([connection, agents]) => (
+            <li key={connection}>
+              <strong>{connection}</strong>
+              <span className="muted">{agents.join("、")}</span>
+            </li>
+          ))}
+        </ul>
+        {unlock && (
+          <div className="actions">
+            <button type="button" onClick={unlock}>
+              现在输入恢复口令
+            </button>
+          </div>
+        )}
+      </>
+    );
+  return (
+    <Needs methods={["secret.grant"]}>
+      <p>
+        这些连接要用密钥。逐个核对去向再放行，密钥才会写进那个 agent
+        的配置；没放行之前，连接不能用。
+      </p>
+      <ul className="ob-items" aria-label="要放行的连接">
+        {progress.connections.map((d) => (
+          <Release
+            key={dependentKey(d)}
+            dependent={d}
+            granted={progress.granted.includes(dependentKey(d))}
+            update={update}
+          />
+        ))}
+      </ul>
+    </Needs>
+  );
+}
+
+export const byConnection = (dependents: Dependent[]) => {
+  const all = new Map<string, Set<string>>();
+  for (const d of dependents)
+    all.set(d.connection, (all.get(d.connection) ?? new Set()).add(d.target));
+  return [...all].map(([c, agents]) => [c, [...agents]] as const);
+};
+
+function Release({
+  dependent,
+  granted,
+  update,
+}: {
+  dependent: Dependent;
+  granted: boolean;
+  update: Update;
+}) {
+  const run = useLocalAction();
+  const change = useChange();
+  const { target, agent, connection, secret } = dependent;
+  return (
+    <li aria-label={`${connection}，${target}`}>
+      <div className="ob-head">
+        <span>
+          <strong>{connection}</strong>{" "}
+          <AgentLabel agent={agent} landing={target} />
+        </span>
+        {granted ? (
+          <span className="tag done">上次在这里放行过</span>
+        ) : (
+          <button
+            type="button"
+            disabled={change.busy}
+            onClick={() =>
+              void change.go(
+                () => run("secret.grant", { id: secret, target }),
+                () =>
+                  update((old) => ({
+                    granted: [...old.granted, dependentKey(dependent)],
+                  })),
+              )
+            }
+          >
+            放行
+          </button>
+        )}
+      </div>
+      <Ended
+        change={change}
+        now="这个连接还没有显示放行成功，先当作不能用。重新放行一次是安全的。"
+      />
+    </li>
+  );
+}

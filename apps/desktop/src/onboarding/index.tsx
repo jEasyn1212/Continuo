@@ -1,7 +1,7 @@
-import { useState } from "react";
-import { Icon, useShell, type EntryId } from "../common";
+import { Icon, type EntryId } from "../common";
 import { ImportEntry } from "./ImportEntry";
 import { RestoreEntry } from "./RestoreEntry";
+export { unfinishedEntry } from "./progress";
 
 /** What the shell gives an entry. It stays open until it calls one of these. */
 export interface EntryProps {
@@ -43,36 +43,6 @@ export function Onboarding({
           <span>在别的电脑上用过 Continuo，把那边的内容取回来。</span>
         </button>
       </div>
-    </div>
-  );
-}
-
-/** After the terminal steps: looks again, says what it found, and leads on. */
-export function Recheck({ onDone }: { onDone: () => void }) {
-  const { sync, syncError, refresh, refreshing } = useShell();
-  const [asked, setAsked] = useState(false);
-  if (sync)
-    return (
-      <div className="actions">
-        <button type="button" className="primary" onClick={onDone}>
-          打开知识库
-        </button>
-      </div>
-    );
-  return (
-    <div className="actions">
-      <span role="status" className="muted">
-        {refreshing ? "正在检查…" : asked && !!syncError && "还没有找到知识库"}
-      </span>
-      <button
-        type="button"
-        onClick={() => {
-          setAsked(true);
-          refresh();
-        }}
-      >
-        做完了，重新检查
-      </button>
     </div>
   );
 }
