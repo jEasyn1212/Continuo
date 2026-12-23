@@ -41,7 +41,11 @@ export function Outcome({ change }: { change: Change }) {
 /** `apply` after this machine's choices changed: what waits now; no file was written yet. */
 export interface Round {
   held?: { base: string | null; candidate: string | null; new?: boolean }[];
+  /** Landings nobody applied or took over on this computer yet. */
+  not_started?: string[];
   error?: { code: string; message: string };
+  /** Folders a landing left with something still in them. */
+  left?: { target: string; home: string; removable: boolean }[];
 }
 /** The choice is made; what it changes in the agents is decided next, and nothing is yet. */
 export function NextStep({
@@ -53,9 +57,7 @@ export function NextStep({
 }) {
   const { openPage } = useShell();
   // What was waiting before is not of this change.
-  const held = apply?.held?.filter((h) => h.new !== false) ?? [];
-  // A landing that was never written has nothing to protect: it is previewed and written whole.
-  const waiting = held.filter((h) => h.base !== null);
+  const waiting = apply?.held?.filter((h) => h.new !== false) ?? [];
   const going = waiting.filter((h) => h.candidate === null).length;
   return (
     <>
@@ -71,8 +73,13 @@ export function NextStep({
           {going > 0 && `，其中 ${going} 项接受以后会从 agent 里移除`}。
         </p>
       )}
-      {held.length > waiting.length && (
-        <p>新的落点请在上面看过差异，再写入。</p>
+      {!!apply?.not_started?.length && (
+        <p>还没写过的落点请在上面看过差异，再写入。</p>
+      )}
+      {!!apply?.left?.length && (
+        <p>
+          有落点离开以后，还留着一些内容，列在下面的「离开布局后留下的内容」里。
+        </p>
       )}
       {(waiting.length > 0 || apply?.error) && (
         <button

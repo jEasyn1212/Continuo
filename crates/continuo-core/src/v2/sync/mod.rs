@@ -25,10 +25,12 @@ mod compute;
 pub mod grants;
 pub mod launchd;
 mod merge;
+mod native;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{fresh_effects, item_effects, note_effects};
+pub(crate) use compute::{between, fresh_effects, item_effects};
+pub(crate) use native::{graded, joined};
 
 use crate::{
     v2::{
@@ -50,6 +52,7 @@ use crate::{
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
+        secrets::sealed::Confidential,
         writer::{SwitchOutcome, Writer},
     },
     Result,
@@ -92,6 +95,18 @@ pub trait Hooks {
     /// `[merge_drivers]` of `local.toml`.
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
+    }
+    /// The person gave this landing back with a takeover and did not apply it since: nothing
+    /// writes there by itself, and what is there is theirs.
+    fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
+        false
+    }
+    /// Whether a landing waits for the person's first `local.apply` or takeover
+    /// ([`Ledger::started`](crate::v2::effective::Ledger::started)) before a round writes it.
+    fn first_by_hand(&self) -> bool;
+    /// Held copies somebody besides the ledger still reads.
+    fn read_copies(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
     }
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
@@ -162,6 +177,12 @@ pub struct Report {
     /// release again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub manual_steps: Vec<String>,
+    /// Landings this round left alone because the person gave them back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub given_back: Vec<String>,
+    /// Landings this round left alone because nobody applied them or took them over here yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_started: Vec<String>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,
@@ -254,6 +275,13 @@ impl Engine<'_> {
 
     fn views(&self, l: &Ledger) -> Result<Vec<HeldView>> {
         let mut kept = self.kept_packages(l)?;
+        // What was an ordinary entry when it was held may be encrypted by now.
+        let confidential = Confidential::load(self.staging);
+        let said = |effects: &Effects| {
+            let mut effects = redacted(effects);
+            confidential.screen(&mut effects);
+            effects
+        };
         let shown = |h: &Held| HeldView {
             key: h.key.clone(),
             class: h.class,
@@ -263,7 +291,7 @@ impl Engine<'_> {
             candidate: h.candidate.clone(),
             commits: h.commits.clone(),
             since: h.since,
-            effects: redacted(&h.effects),
+            effects: said(&h.effects),
             kept_packages: kept.remove(&h.key).unwrap_or_default(),
         };
         Ok(l.held.iter().map(shown).collect())

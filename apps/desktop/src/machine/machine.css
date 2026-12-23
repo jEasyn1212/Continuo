@@ -28,6 +28,16 @@
   font-size: 12px;
 }
 
+.machine-left {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.machine-left + .machine-left {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
 .machine-choices {
   display: grid;
   gap: 8px;
@@ -59,14 +69,6 @@
   padding: 0;
   box-shadow: none;
   accent-color: var(--accent);
-}
-.machine-vars label {
-  display: grid;
-  grid-template-columns: minmax(90px, 160px) minmax(0, 1fr);
-  align-items: center;
-  gap: 4px 12px;
-  flex-basis: 100%;
-  overflow-wrap: anywhere;
 }
 .machine-rollback {
   flex-basis: 100%;

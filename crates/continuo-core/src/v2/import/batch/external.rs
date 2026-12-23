@@ -65,6 +65,7 @@ pub fn external_sources(
             checkout: checkout.into(),
             variant: variant.into(),
             repo: src.repo.clone(),
+            branch: None,
             commit: commit.into(),
             subdir: path.clone(),
             license: src.license.clone().unwrap_or_else(|| "UNKNOWN".into()),

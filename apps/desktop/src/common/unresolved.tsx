@@ -26,7 +26,9 @@ export function UnresolvedList({ items = [] }: { items?: Unresolved[] }) {
             {u.stops ? "会停下，已有的文件先留着：" : "现在写不了："}
             {lacks
               ? `缺变量「${oneLine(lacks)}」`
-              : describeError(new ServiceError(u.code, u.message)).title}
+              : u.code === "not_found"
+                ? "那个位置没有这个 agent 的配置文件夹。先在那里打开一次这个 agent，或者换个位置"
+                : describeError(new ServiceError(u.code, u.message)).title}
           </li>
         );
       })}

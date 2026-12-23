@@ -2,6 +2,7 @@ import {
   call,
   patient,
   ServiceError,
+  useNames,
   visible,
   type ConfirmationRequest,
   type HeldEntry,
@@ -30,6 +31,8 @@ export interface Held extends HeldEntry {
   changes?: FileChange[] | null;
   /** Digest of exactly what is shown; the decision is refused when it moved. */
   version?: string;
+  /** The other items that accepting this one accepts too: `target:slot:id`. */
+  with?: string[];
 }
 export interface ApplyRecord {
   id: string;
@@ -50,6 +53,21 @@ export interface Pin {
 export interface Side {
   deleted: boolean;
   files: { path: string; text?: string; unavailable?: Unavailable }[];
+  /** The sets that use it on this side. */
+  sets?: SetName[];
+}
+export interface SetName {
+  id: string;
+  /** What people call it; the ID where it has no title. */
+  title: string;
+}
+/** What keeping an entry does to the sets, when the other side deleted it. */
+export interface Keep {
+  back: SetName[];
+  /** Deleted on the other side as well, so it cannot go back there. */
+  gone: SetName[];
+  /** It was renamed there: `by` is in its place. */
+  replaced: (SetName & { by: string })[];
 }
 export interface Conflict {
   entry: string;
@@ -57,6 +75,8 @@ export interface Conflict {
   version?: string;
   local: Side;
   remote: Side;
+  /** `null` while both sides still have it. */
+  keep?: Keep | null;
 }
 export interface HeldList {
   held: Held[];
@@ -85,6 +105,8 @@ export interface RunReport {
   apply: {
     applied?: unknown[];
     held?: unknown[];
+    /** Folders a landing left with something still in them. */
+    left?: { target: string; home: string; removable: boolean }[];
     disclosure?: string[] | null;
     error?: { code: string; message: string; details?: object };
   };
@@ -129,6 +151,8 @@ export interface SecretList {
     entry?: string;
     /** `unknown`: a change of this connection still waits for a decision. */
     status: "granted" | "pending" | "unknown";
+    /** Other landings that read the very same place: releasing one releases all of them. */
+    with?: string[];
   }[];
 }
 
@@ -143,11 +167,14 @@ const LAYERS: Record<string, string> = {
   vendor: "第三方技能",
 };
 /** `notes/x` as people read it. */
-export function entryName(entry: string): { name: string; layer: string } {
-  const [layer, ...rest] = entry.split("/");
-  return rest.length && LAYERS[layer]
-    ? { name: visible(rest.join("/")), layer: LAYERS[layer] }
-    : { name: visible(entry), layer: "" };
+export function useEntryName() {
+  const nameOf = useNames();
+  return (entry: string): { name: string; layer: string } => {
+    const [layer, ...rest] = entry.split("/");
+    return rest.length && LAYERS[layer]
+      ? { name: nameOf(layer, rest.join("/")), layer: LAYERS[layer] }
+      : { name: visible(entry), layer: "" };
+  };
 }
 
 export const CHANGES = { create: "新增", modify: "修改", remove: "删除" };
@@ -242,26 +269,6 @@ export const ruleText = (rule: string) =>
 export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
-}
-
-/** The part of a round that did happen here, whatever became of its push. */
-export const mergedText = ({
-  received,
-  applied,
-}: ServiceError["details"]): string =>
-  received === true
-    ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
-    : "";
-
-const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
-/** Nobody can tell whether the change happened: say so, read again, never repeat it. */
-export function outcomeUnknown(error: unknown): boolean {
-  return (
-    error instanceof ServiceError &&
-    (NO_ANSWER.includes(error.code) ||
-      error.details.publication === "unknown" ||
-      error.details.published === true)
-  );
 }
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));

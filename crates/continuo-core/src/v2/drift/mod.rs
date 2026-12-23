@@ -12,6 +12,7 @@ mod tests;
 use super::{
     adapter::{
         host::{AdapterHost, AdapterStatus, HostView},
+        manifest::on_demand_head,
         planner::retire::{by_hand, package, removal},
         transforms::{self, swap::whole},
     },
@@ -20,9 +21,11 @@ use super::{
         *,
     },
     diff::{Differ, Shown, SourceDiff},
-    effective::held::read_node,
+    effective::{held::read_node, Item},
+    effects::{note_effects, Slot},
     git::publish::Staging,
     secrets::sealed::{Confidential, Reach},
+    sync::{graded, item_effects, joined},
     writer::Writer,
 };
 use crate::Result;
@@ -673,6 +676,52 @@ impl Drift<'_> {
         ))
     }
 
+    /// Entries `change` makes this landing read again without showing whose text it is: the skill
+    /// behind a link, a note behind the line that says when to read it or installed as a skill.
+    fn led_to(&self, region: &Region, change: &FileChange) -> Result<Effects> {
+        let (_, target) = self.target(&region.target)?;
+        let mut effects = Effects::none();
+        if change.is_noop() {
+            return Ok(effects);
+        }
+        if let Some(NodeState::Symlink { target: to }) = &change.after {
+            for skill in target.skills.iter().filter(|s| s.source == *to) {
+                let root = format!("{}/", skill.root.trim_end_matches('/'));
+                let mut read = |_, path: &str| {
+                    let file = path.strip_prefix(&root).unwrap_or(path);
+                    Ok(match read_node(&to.join(file))? {
+                        Some(NodeState::File { content, .. }) => Some(content),
+                        _ => None,
+                    })
+                };
+                let item = Item::Skill(skill.clone());
+                let found = item_effects(Slot::Skill, &skill.id, None, Some(&item), &mut read)?;
+                effects.extend(found);
+            }
+        }
+        let text = |node: &Option<NodeState>| match node {
+            Some(NodeState::File { content, .. }) => String::from_utf8_lossy(content).into_owned(),
+            _ => String::new(),
+        };
+        let (now, then) = (text(&change.before), text(&change.after));
+        for note in &target.on_demand {
+            let head = on_demand_head(&note.id, &note.when);
+            if let (None, Some(body)) = (&region.locator, then.strip_prefix(&head)) {
+                // The file of the note itself: named like everywhere else.
+                let mine = now.strip_prefix(&head).unwrap_or(&now);
+                effects.extend(note_effects(&note.id, Some(mine), Some(body)));
+            }
+            let at = note.path.to_string_lossy();
+            if then.contains(at.as_ref()) && !now.contains(at.as_ref()) {
+                let item = Item::OnDemand(note.clone());
+                let mut none = |_, _: &str| Ok(None);
+                let slot = Slot::OnDemand;
+                effects.extend(item_effects(slot, &note.id, None, Some(&item), &mut none)?);
+            }
+        }
+        Ok(effects)
+    }
+
     fn build(&self, review: &Review, action: Action) -> Result<Prepared> {
         let latest = self.latest()?;
         let region = &review.region;
@@ -743,13 +792,23 @@ impl Drift<'_> {
         // A restored file is written like any other apply: private when it holds encrypted text.
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
-        effects.extend(transforms::derive_effects(&native, &owned));
+        let mut rest = transforms::derive_effects(&native, &owned);
         if action != Action::Unmanage {
-            effects.extend(transforms::fragment_effects(&native, &owned));
+            rest.extend(transforms::fragment_effects(&native, &owned));
         }
-        // The preview, the confirmation and the check before the write all take them from here.
-        let mut effects = effects.dedup();
-        confidential.screen(&mut effects);
+        let effects = match action {
+            // What the hand edit took out comes back.
+            Action::Restore => {
+                let entries = self.led_to(region, &native.changes[0])?;
+                effects.extend(rest);
+                graded(&native, &owned, entries, effects, &confidential)?
+            }
+            _ => {
+                let mut effects = joined(effects, rest);
+                confidential.screen(&mut effects);
+                effects
+            }
+        };
         let mut scope = review.other_targets.clone();
         scope.push(region.target.clone());
         scope.push(region.path.display().to_string());

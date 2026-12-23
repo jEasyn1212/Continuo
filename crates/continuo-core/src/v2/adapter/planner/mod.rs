@@ -416,7 +416,6 @@ pub fn inspect<'a>(
                         &planned.sources,
                         &tp.write_scope,
                         skill_sources,
-                        &mut effects,
                     )?;
                     let replaces_link = target_view.is_link(&physical)? && owned_link(&physical)?;
                     for exp in expanded {
@@ -928,7 +927,6 @@ pub fn expand_copies(
                 &planned.sources,
                 write_scope,
                 skill_sources,
-                &mut plan.effects,
             )?),
             None => ops.push(planned),
         }
@@ -943,7 +941,6 @@ fn expand_copy_skill(
     sources: &[FragmentSource],
     write_scope: &[PathScope],
     skill_sources: Option<&dyn ReadOnlyView>,
-    effects: &mut Effects,
 ) -> Result<Vec<PlanOp>> {
     let mut ops = Vec::new();
     ops.push(PlanOp::new(
@@ -1003,19 +1000,6 @@ fn expand_copy_skill(
                 .err("approved skill source bytes do not match the recorded digest"));
         }
 
-        if file.path == "SKILL.md" {
-            if let Ok(md) = std::str::from_utf8(&bytes) {
-                if let Some(detail) = check_skill_frontmatter_extra(md) {
-                    effects.0.push(Effect {
-                        kind: EffectKind::ToolPermission,
-                        path: Some(dest_path.display().to_string()),
-                        entry: Some(skill.id.clone()),
-                        detail,
-                    });
-                }
-            }
-        }
-
         ops.push(PlanOp::new(
             FileOp::WholeFile {
                 path: dest_path,
@@ -1027,39 +1011,6 @@ fn expand_copy_skill(
         ));
     }
     Ok(ops)
-}
-
-fn check_skill_frontmatter_extra(markdown: &str) -> Option<String> {
-    let mut lines = markdown.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    let mut yaml = String::new();
-    let mut closed = false;
-    for line in lines {
-        if line.trim() == "---" {
-            closed = true;
-            break;
-        }
-        yaml.push_str(line);
-        yaml.push('\n');
-    }
-    if !closed || yaml.trim().is_empty() {
-        return None;
-    }
-    let val = serde_yaml::from_str::<serde_json::Value>(&yaml).ok()?;
-    let map = val.as_object()?;
-    let extra: Vec<&str> = map
-        .keys()
-        .map(String::as_str)
-        .filter(|k| *k != "name" && *k != "description")
-        .collect();
-    (!extra.is_empty()).then(|| {
-        format!(
-            "SKILL.md declares frontmatter keys beyond name/description: {}",
-            extra.join(", ")
-        )
-    })
 }
 
 fn dedup_effects(effects: &mut Effects) {

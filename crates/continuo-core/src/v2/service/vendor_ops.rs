@@ -8,7 +8,7 @@ use super::{
     Ctx, ServiceEnv,
 };
 use crate::{
-    format_v1::{git_remote, is_id},
+    format_v1::{git_branch, git_remote, is_id},
     v2::{
         contract::{caller::Origin, Code, PathScope, ReadOnlyView, ScopedView},
         import::batch::{external_entry, vendor_problem, ListedSource},
@@ -24,6 +24,7 @@ use std::{
 };
 
 const DEFAULT: &str = "default";
+const NOT_A_BRANCH: &str = "分支名不能用：只写名字，比如 main，不带 refs/heads/";
 
 /// What `vendors` of a batch import came to.
 #[derive(Default)]
@@ -73,6 +74,10 @@ struct Found {
     repo: Option<String>,
     repo_from: Option<&'static str>,
     license: Option<String>,
+    /// The branch to follow, only when the person named one.
+    branch: Option<String>,
+    /// The one their source list has, for them to take or leave.
+    listed_branch: Option<String>,
     /// `checkout`: no Git checkout around the folder; `repo`: no usable address.
     missing: Vec<&'static str>,
     problem: Option<String>,
@@ -96,6 +101,8 @@ impl Found {
             "repo": self.repo,
             "repo_from": self.repo_from,
             "license": self.license,
+            "branch": self.branch,
+            "listed_branch": self.listed_branch,
             "missing": self.missing,
             "problem": self.problem,
             "warnings": self.warnings,
@@ -207,6 +214,17 @@ fn source(env: &ServiceEnv, id: &str, grant: &Value) -> Result<Found> {
     if declared.is_some_and(|repo| !git_remote(repo)) {
         out.problem = Some("来源地址不能用：要写 https 或 SSH 地址，不带用户名和令牌".into());
     }
+    out.branch = text(grant, "branch")
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if out.branch.as_deref().is_some_and(|name| !git_branch(name)) {
+        out.branch = None;
+        out.problem = Some(NOT_A_BRANCH.into());
+    }
+    out.listed_branch = list
+        .as_ref()
+        .map(|l| l.branch.clone())
+        .filter(|name| git_branch(name));
     out.license = text(grant, "license")
         .map(str::to_owned)
         .or_else(|| list.as_ref()?.license.clone());
@@ -289,6 +307,7 @@ fn source(env: &ServiceEnv, id: &str, grant: &Value) -> Result<Found> {
             checkout,
             variant,
             repo,
+            branch: out.branch.clone(),
             subdir,
             license: out.license.clone().unwrap_or_else(|| "UNKNOWN".into()),
             binary_sha256: BTreeMap::new(),
@@ -304,8 +323,30 @@ fn source(env: &ServiceEnv, id: &str, grant: &Value) -> Result<Found> {
     Ok(out)
 }
 
+/// The branch an update looks at and records: the one given (empty: the default branch of the
+/// source), else the recorded one.
+pub(super) fn branch(pins: &[Pin], given: Option<&str>) -> Result<Option<String>> {
+    match given {
+        Some("") => Ok(None),
+        Some(name) if git_branch(name) => Ok(Some(name.to_owned())),
+        Some(_) => Err(Code::InvalidParams.err(NOT_A_BRANCH)),
+        None => match pins {
+            [first, rest @ ..] if rest.iter().all(|p| p.branch == first.branch) => {
+                Ok(first.branch.clone())
+            }
+            _ => Err(Code::InvalidParams
+                .err("the variants of this skill follow different branches; name one")),
+        },
+    }
+}
+
 /// The stored variants of a skill checked out again at one commit, for an update.
-pub(super) fn upstream(env: &ServiceEnv, pins: &[Pin], want: &Want<'_>) -> Result<Vec<Checkout>> {
+pub(super) fn upstream(
+    env: &ServiceEnv,
+    pins: &[Pin],
+    want: &Want<'_>,
+    branch: Option<&str>,
+) -> Result<Vec<Checkout>> {
     let repo = match pins {
         [first, rest @ ..] if rest.iter().all(|p| p.repo == first.repo) => &first.repo,
         _ => {
@@ -329,6 +370,7 @@ pub(super) fn upstream(env: &ServiceEnv, pins: &[Pin], want: &Want<'_>) -> Resul
             checkout: checkout.clone(),
             variant: pin.variant.clone(),
             repo: pin.repo.clone(),
+            branch: branch.map(str::to_owned),
             commit: commit.clone(),
             subdir: pin.subdir.clone(),
             license: pin.license.clone(),

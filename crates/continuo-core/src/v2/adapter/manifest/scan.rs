@@ -1,21 +1,14 @@
-//! Built-in effect detectors a manifest can name in `instructions.effects`. Each one recognizes
-//! an agent behaviour in rendered text and reports it as an `EffectKind`. They over-report on
-//! purpose: a false positive asks for confirmation, a false negative would auto-apply
-//! something that runs or pulls in other files. Code spans and fences are scanned too.
+//! The agent behaviours a manifest can name in `instructions.effects`: what its agent does with
+//! rendered text. Which text that is about is not decided here but by the one rule for every
+//! text (`effects::note_effects`).
 use crate::v2::contract::EffectKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Detector {
     /// `` !`command` ``: Claude Code runs the command when the text loads.
     BangCommand,
-    /// `@path` at the start of a word: Claude Code pulls in another file.
+    /// `@path`: Claude Code pulls in another file.
     AtImport,
-}
-
-/// One finding: what kind, and a short description without the matched command text.
-pub(super) struct Finding {
-    pub kind: EffectKind,
-    pub detail: String,
 }
 
 impl Detector {
@@ -27,124 +20,12 @@ impl Detector {
         }
     }
 
-    /// At most one finding per detector and text, summarizing every match.
-    pub fn scan(self, text: &str) -> Option<Finding> {
+    pub fn kind(self) -> EffectKind {
         match self {
-            Detector::BangCommand => {
-                let count = text.matches("!`").count();
-                (count > 0).then(|| Finding {
-                    kind: EffectKind::DynamicCommand,
-                    // Command text may carry credentials, so only the count is reported.
-                    detail: format!("读到这段文字时会运行 {count} 条命令（!`…`）"),
-                })
-            }
-            Detector::AtImport => {
-                let found = at_imports(text);
-                (!found.is_empty()).then(|| {
-                    let shown: Vec<String> = found
-                        .iter()
-                        .take(3)
-                        .map(|t| t.chars().take(80).collect())
-                        .collect();
-                    let more = if found.len() > 3 {
-                        format!(" and {} more", found.len() - 3)
-                    } else {
-                        String::new()
-                    };
-                    Finding {
-                        kind: EffectKind::ExternalReference,
-                        detail: format!("引用别的文件：{}{more}", shown.join("、")),
-                    }
-                })
-            }
+            Detector::BangCommand => EffectKind::DynamicCommand,
+            Detector::AtImport => EffectKind::ExternalReference,
         }
     }
-}
-
-fn path_start(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '~' | '.' | '/' | '_' | '-' | '$' | '{')
-}
-
-fn token_end(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            ')' | ']' | '}' | '"' | '\'' | '`' | ',' | ';' | '<' | '>'
-        )
-}
-
-/// `@token`s that start a word: at line start, after whitespace or after an opening bracket or
-/// quote. E-mail addresses (`a@b`) do not start a word and are not reported.
-fn at_imports(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut prev: Option<char> = None;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let word_start = prev.map_or(true, |p| {
-            p.is_whitespace() || matches!(p, '(' | '[' | '{' | '"' | '\'' | '`' | '<')
-        });
-        if c == '@' && word_start {
-            if let Some(&(_, next)) = chars.peek() {
-                if path_start(next) {
-                    let rest = &text[i + 1..];
-                    let end = rest.find(token_end).unwrap_or(rest.len());
-                    let token = format!("@{}", &rest[..end]);
-                    if !found.contains(&token) {
-                        found.push(token);
-                    }
-                }
-            }
-        }
-        prev = Some(c);
-    }
-    found
-}
-
-/// Inspect `SKILL.md` YAML frontmatter for any key beyond `name` and `description`
-/// (e.g. `allowed-tools`, `hooks`, `disable-model-invocation`), which requires confirmation as
-/// `EffectKind::ToolPermission` (core-model 7.6).
-pub fn scan_skill_frontmatter(markdown: &str) -> Option<Finding> {
-    let mut lines = markdown.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    let mut yaml = String::new();
-    let mut closed = false;
-    for line in lines {
-        if line.trim() == "---" {
-            closed = true;
-            break;
-        }
-        yaml.push_str(line);
-        yaml.push('\n');
-    }
-    if !closed || yaml.trim().is_empty() {
-        return None;
-    }
-    let Ok(val) = serde_yaml::from_str::<serde_json::Value>(&yaml) else {
-        return Some(Finding {
-            kind: EffectKind::Unknown,
-            detail: "SKILL.md 开头的设置读不懂".into(),
-        });
-    };
-    let Some(map) = val.as_object() else {
-        return Some(Finding {
-            kind: EffectKind::Unknown,
-            detail: "SKILL.md 开头的设置不是键值格式".into(),
-        });
-    };
-    let extra: Vec<&str> = map
-        .keys()
-        .map(String::as_str)
-        .filter(|k| *k != "name" && *k != "description")
-        .collect();
-    (!extra.is_empty()).then(|| Finding {
-        kind: EffectKind::ToolPermission,
-        detail: format!(
-            "SKILL.md 开头除了名字和说明，还设置了：{}",
-            extra.join("、")
-        ),
-    })
 }
 
 const SCRIPT_EXTENSIONS: &[&str] = &[

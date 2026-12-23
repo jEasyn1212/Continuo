@@ -8,6 +8,7 @@ import {
   oneLine,
   PathText,
   UnresolvedList,
+  useItemName,
   visible,
 } from "../common";
 import { refused } from "./connection";
@@ -149,10 +150,14 @@ function Landing({ row }: { row: Reached }) {
 
 /** Everything a preview says: landings with their budget, native files, library files. */
 export function ImpactView({ preview }: { preview: Preview }) {
+  const itemName = useItemName();
   const rows = reached(preview);
   const files = spots(preview);
   const also = preview.targets.flatMap((t) =>
-    (t.also ?? []).map((a) => ({ ...item(a.item), landing: landingName(t) })),
+    (t.also ?? []).map((a) => ({
+      name: itemName(a.item).name,
+      landing: landingName(t),
+    })),
   );
   return (
     <div className="library-impact">
@@ -206,7 +211,7 @@ export function ImpactView({ preview }: { preview: Preview }) {
           <ul className="bullets">
             {also.map((a, index) => (
               <li key={index}>
-                {a.landing}：{a.id}
+                {a.landing}：{a.name}
               </li>
             ))}
           </ul>

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { LandingLabel } from "./agents";
+import { AgentLabel, LandingLabel } from "./agents";
 import {
   Bullets,
   Degradations,
@@ -23,10 +23,23 @@ export interface LegacyEntry {
   stop_instructions: string;
   note: string;
 }
+interface LinkChange {
+  path: string;
+  original_target?: string;
+  new_target?: string;
+}
 /** `local.takeover_preview`. `plan` is what `local.takeover` is bound to. */
 export interface TakeoverPreview {
   ready: boolean;
-  blockers: { kind: string; target?: string; path?: string; detail: string }[];
+  blockers: {
+    kind: string;
+    target?: string;
+    path?: string;
+    detail: string;
+    /** `unverified_link`: what is written in the link, and why it could not be let go. */
+    link?: string;
+    behind?: "unread" | "different";
+  }[];
   plan: string;
   effects: Effect[];
   targets: {
@@ -40,6 +53,8 @@ export interface TakeoverPreview {
     mcp: string[];
     degradations: Degradation[];
   }[];
+  /** Agents this machine does not have: left out until they are installed. */
+  skipped?: { agent: string; targets: string[]; detail: string }[];
   resources: {
     path: string;
     targets: string[];
@@ -50,11 +65,10 @@ export interface TakeoverPreview {
     diff?: string;
     truncated?: boolean;
   }[];
-  links: {
-    path: string;
-    original_target?: string;
-    new_target?: string;
-  }[];
+  links: LinkChange[];
+  /** The `replace_links` that are moved away, and those that have nothing to do with it. */
+  replaced_links?: LinkChange[];
+  kept_links?: LinkChange[];
   legacy_entries: LegacyEntry[];
   manual_steps: string[];
   reload_required: string[];
@@ -87,6 +101,24 @@ const LEGACY: Record<LegacyEntry["state"], string> = {
   unknown: "看不出停没停",
 };
 
+/** Agents the takeover leaves out because they are not on this machine, and how to add them. */
+export function Skipped({ plan }: { plan: TakeoverPreview }) {
+  if (!plan.skipped?.length) return null;
+  return (
+    <ul className="rows" aria-label="跳过的 agent">
+      {plan.skipped.map(({ agent, detail }) => (
+        <li key={agent}>
+          <span>
+            <AgentLabel agent={agent} />
+            <small>{oneLine(detail)}</small>
+          </span>
+          <span className="tag">跳过</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** Which old content of a file the managed text takes the place of. */
 const replacedIn = (r: TakeoverPreview["resources"][number]) =>
   [
@@ -112,8 +144,11 @@ export function TakeoverPlan({
   /** More about the blockers. */
   why?: ReactNode;
 }) {
+  const replaced = plan.replaced_links ?? [];
+  const kept = plan.kept_links ?? [];
+  const chosen = new Set(replaced.map((link) => link.path));
   const files = plan.resources
-    .filter((r) => r.before_sha256 !== r.after_sha256)
+    .filter((r) => r.before_sha256 !== r.after_sha256 && !chosen.has(r.path))
     .map((r) => ({
       ...r,
       change: !r.before_sha256
@@ -123,7 +158,7 @@ export function TakeoverPlan({
           : ("modify" as const),
       note: replacedIn(r),
     }));
-  const links = moved(plan);
+  const links = moved(plan).filter((link) => !chosen.has(link.path));
   // The same instructions come again among the steps; they belong to the tool.
   const steps = plan.manual_steps.filter(
     (step) =>
@@ -136,13 +171,19 @@ export function TakeoverPlan({
       ),
     ),
   ];
+  // The links are asked about by `OldLinks`, above the plan.
+  const blockers = plan.blockers.filter((b) => b.kind !== "unverified_link");
+  // Said once, for all of them: these are links that go, not the agent's files.
+  const effects = plan.effects.filter(
+    (e) => e.kind !== "deletion" || !e.path || !chosen.has(e.path),
+  );
   return (
     <section className="plan" aria-label="接管计划">
-      {!plan.ready && (
+      {!plan.ready && (blockers.length > 0 || !plan.blockers.length) && (
         <div className="notice error" role="alert">
-          <strong>还不能接管，先解决这 {plan.blockers.length} 处</strong>
+          <strong>还不能接管，先解决这 {blockers.length} 处</strong>
           <Bullets
-            items={plan.blockers.map((blocker) => (
+            items={blockers.map((blocker) => (
               <>
                 {oneLine(blocker.detail)}
                 {blocker.path && <PathText path={blocker.path} />}
@@ -167,8 +208,38 @@ export function TakeoverPlan({
           </li>
         ))}
       </ul>
+      <Skipped plan={plan} />
       <h3>会改这些文件</h3>
-      <Files files={files} />
+      {plan.ready || files.length > 0 ? (
+        // Dozens of skills are hundreds of files; the button below stays within reach.
+        <div className="plan-files">
+          <Files files={files} />
+        </div>
+      ) : (
+        <p className="muted">上面的都解决以后，才能列出会改哪些文件。</p>
+      )}
+      {replaced.length > 0 && (
+        <p>
+          会移走你选的 {replaced.length}{" "}
+          个旧链接，用库里的。它们指向的文件夹和文件不动。
+        </p>
+      )}
+      {kept.length > 0 && (
+        <Fold title={`${kept.length} 个旧链接名字不同，会留着`}>
+          <ul className="files">
+            {kept.map((link) => (
+              <li key={link.path}>
+                <PathText path={link.path} />
+                {link.original_target && (
+                  <small>
+                    指向 <PathText path={link.original_target} />
+                  </small>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Fold>
+      )}
       {links.length > 0 && (
         <Fold title={`${links.length} 个链接会改指向`}>
           <ul className="files">
@@ -200,7 +271,9 @@ export function TakeoverPlan({
         文件里不归 Continuo
         管的设置原样保留。已经导入的原文会换成受管的那一份，不会出现两遍。
       </p>
-      <Effects effects={plan.effects} />
+      {plan.ready && (effects.length > 0 || !plan.effects.length) && (
+        <Effects effects={effects} />
+      )}
       {waiting.length > 0 && (
         <p className="warn-text">
           接管后，{waiting.join("、")}{" "}

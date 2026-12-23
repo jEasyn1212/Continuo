@@ -148,9 +148,10 @@ const tracked = <T>(call: Promise<T>) => {
   running.add(over);
   return call;
 };
-afterEach(async () => {
+const settled = async () => {
   while (running.size) await Promise.all(running);
-});
+};
+afterEach(settled);
 
 export class Lab {
   dir = realpathSync(mkdtempSync(path.join(tmpdir(), "continuo-ui-")));
@@ -206,18 +207,25 @@ export class Lab {
       { env: this.env(), cwd: path.join(this.home, cwd), encoding: "utf8" },
     ).trim();
 
+  /** One operation of the service that asks nobody. */
+  private call = (method: string, input: object) =>
+    JSON.parse(
+      execFileSync(binary, ["call", method, "--input", "-"], {
+        env: this.env(),
+        input: JSON.stringify(input),
+        encoding: "utf8",
+      }),
+    ).data;
+  /** A deletion, which a person confirms. */
+  delete(kind: string, id: string) {
+    const { version } = this.call("library.read", { kind, id });
+    this.put("delete.json", JSON.stringify({ kind, id, expected: version }));
+    this.confirm("call", "library.delete", "--input", "delete.json");
+  }
   /** An edit made somewhere else, through the service. */
   write(kind: string, id: string, change: (old: string) => string) {
-    const call = (method: string, input: object) =>
-      JSON.parse(
-        execFileSync(binary, ["call", method, "--input", "-"], {
-          env: this.env(),
-          input: JSON.stringify(input),
-          encoding: "utf8",
-        }),
-      ).data;
-    const { content, version } = call("library.read", { kind, id });
-    call("library.write", {
+    const { content, version } = this.call("library.read", { kind, id });
+    this.call("library.write", {
       kind,
       id,
       content: change(content),
@@ -275,6 +283,17 @@ export class Lab {
       { env: this.env(), cwd: this.home, stdio: "ignore" },
     );
     this.cli("sync");
+  }
+  /** Files another machine changed and pushed to the private repository. */
+  elsewhere(files: Record<string, (old: string) => string>) {
+    const there = "../elsewhere";
+    this.git(".", "clone", "--quiet", path.join(this.dir, "remote.git"), there);
+    for (const [file, change] of Object.entries(files)) {
+      this.put(`${there}/${file}`, change(this.read(`${there}/${file}`)));
+      this.git(there, "add", "--", file);
+    }
+    this.git(there, "commit", "--quiet", "-m", "edit: elsewhere");
+    this.git(there, "push", "--quiet", "origin", "HEAD:main");
   }
   /** Shared, work and personal texts, a skill that needs a third-party one, a connection. */
   shelves(sets: Record<string, string> = {}) {
@@ -538,7 +557,7 @@ export class Lab {
     vi.unstubAllGlobals();
     await this.server?.close();
     this.server = undefined;
-    while (running.size) await Promise.all(running);
+    await settled();
   }
   async close() {
     await this.stop();

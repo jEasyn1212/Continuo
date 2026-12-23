@@ -4,8 +4,12 @@ use super::HostView;
 use crate::v2::{
     adapter::manifest::version::Version,
     contract::{NodeKind, PathGuard, PathScope, ReadOnlyView},
+    programs::{Program, Programs},
 };
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// What asking an agent for its version came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +28,7 @@ impl Answer {
     }
 }
 
-pub(super) fn hermes(guard: &PathGuard, patience: Duration) -> Answer {
+pub(super) fn hermes(guard: &PathGuard, programs: &Programs, patience: Duration) -> Answer {
     let home = guard.home();
     let installed = guard
         .verify(&home.join(".hermes/hermes-agent"))
@@ -32,8 +36,10 @@ pub(super) fn hermes(guard: &PathGuard, patience: Duration) -> Answer {
         .and_then(|_| metadata(home));
     match installed {
         Some(version) => Answer::Version(version),
-        None if guard.verify(&home.join(".local/bin/hermes")).is_err() => Answer::Unknown,
-        None => probe_cli(home, patience),
+        None => match program(guard, programs, "hermes") {
+            Some(program) => probe_cli(&program, &programs.path(), patience),
+            None => Answer::Unknown,
+        },
     }
 }
 
@@ -43,11 +49,38 @@ const CODEX_PACKAGES: [&str; 2] = [
     ".npm-global/lib/node_modules/@openai/codex",
 ];
 
+/// The name an agent's program is started by, and where below HOME an installation keeps its
+/// package: what of an agent can be on this machine besides its configuration.
+pub(super) fn installs(agent: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match agent {
+        "claude-code" => (
+            "claude",
+            &[
+                ".local/lib/node_modules/@anthropic-ai/claude-code",
+                ".npm-global/lib/node_modules/@anthropic-ai/claude-code",
+            ],
+        ),
+        "codex" => ("codex", &CODEX_PACKAGES),
+        "hermes" => ("hermes", &[".hermes/hermes-agent"]),
+        _ => return None,
+    })
+}
+
+/// The program to ask, when there is one that may be run.
+fn program(guard: &PathGuard, programs: &Programs, name: &str) -> Option<PathBuf> {
+    let Program::Found { path } = programs.find(name) else {
+        return None;
+    };
+    // Nothing out of a 0.7 directory, whatever leads there.
+    guard.refuse(&path.canonicalize().ok()?).ok()?;
+    Some(path)
+}
+
 /// Codex CLI, the same way as Hermes: the installed package's own metadata first, then the
-/// fixed local launcher `~/.local/bin/codex --version`, given `patience` to answer. Nothing on
-/// PATH and nothing a manifest, the data repository or a profile names is ever run; an
-/// unknown version keeps every Codex landing read-only.
-pub(super) fn codex(guard: &PathGuard, patience: Duration) -> Answer {
+/// program itself (`codex --version`, found by [`Programs`]), given `patience` to answer.
+/// Nothing on PATH and nothing a manifest, the data repository or a profile names is ever run;
+/// an unknown version keeps every Codex landing read-only.
+pub(super) fn codex(guard: &PathGuard, programs: &Programs, patience: Duration) -> Answer {
     let home = guard.home();
     let installed = CODEX_PACKAGES.iter().find_map(|root| {
         guard.verify(&home.join(root)).ok()?;
@@ -55,8 +88,10 @@ pub(super) fn codex(guard: &PathGuard, patience: Duration) -> Answer {
     });
     match installed {
         Some(version) => Answer::Version(version),
-        None if guard.verify(&home.join(".local/bin/codex")).is_err() => Answer::Unknown,
-        None => probe_codex_cli(home, patience),
+        None => match program(guard, programs, "codex") {
+            Some(program) => probe_codex_cli(&program, &programs.path(), patience),
+            None => Answer::Unknown,
+        },
     }
 }
 
@@ -134,8 +169,8 @@ fn metadata(home: &Path) -> Option<String> {
     })
 }
 
-fn probe_cli(home: &Path, patience: Duration) -> Answer {
-    launcher_version(home, "hermes", "HERMES_HOME", patience, |line| {
+fn probe_cli(program: &Path, search: &str, patience: Duration) -> Answer {
+    launcher_version(program, search, "HERMES_HOME", patience, |line| {
         line.strip_prefix("Hermes Agent ")
             .or_else(|| line.strip_prefix("Hermes "))
             .or_else(|| line.strip_prefix("hermes "))
@@ -143,8 +178,8 @@ fn probe_cli(home: &Path, patience: Duration) -> Answer {
     })
 }
 
-fn probe_codex_cli(home: &Path, patience: Duration) -> Answer {
-    launcher_version(home, "codex", "CODEX_HOME", patience, |line| {
+fn probe_codex_cli(program: &Path, search: &str, patience: Duration) -> Answer {
+    launcher_version(program, search, "CODEX_HOME", patience, |line| {
         line.strip_prefix("codex-cli ")
             .or_else(|| line.strip_prefix("codex "))
             .unwrap_or(line)
@@ -152,13 +187,13 @@ fn probe_codex_cli(home: &Path, patience: Duration) -> Answer {
 }
 
 fn launcher_version(
-    home: &Path,
-    name: &str,
+    program: &Path,
+    search: &str,
     home_var: &str,
     patience: Duration,
     bare: fn(&str) -> &str,
 ) -> Answer {
-    match launcher_line(home, name, home_var, patience) {
+    match launcher_line(program, search, home_var, patience) {
         Ok(line) => {
             Answer::known(line.and_then(|line| release(bare(&line).split_whitespace().next()?)))
         }
@@ -166,13 +201,13 @@ fn launcher_version(
     }
 }
 
-/// First line `~/.local/bin/<name> --version` prints, run with an empty environment and a
-/// throwaway HOME (and `<home_var>`), killed as a process group after `patience`. `None` when
-/// there is no launcher that may be run or it printed no line; `Err` when it did not answer.
+/// First line `<program> --version` prints, run with `search` as PATH, nothing else of the
+/// environment and a throwaway HOME (and `<home_var>`), killed as a process group after
+/// `patience`. `None` when it printed no line; `Err` when it did not answer.
 #[cfg(unix)]
 fn launcher_line(
-    home: &Path,
-    name: &str,
+    program: &Path,
+    search: &str,
     home_var: &str,
     patience: Duration,
 ) -> std::result::Result<Option<String>, &'static str> {
@@ -184,18 +219,15 @@ fn launcher_line(
     };
     const PAUSE: Duration = Duration::from_millis(10);
     const FAILED: &str = "failed";
-    let Some(program) = launcher(home, name) else {
-        return Ok(None);
-    };
     let temp = tempfile::tempdir().map_err(|_| FAILED)?;
     let start = Instant::now();
     let mut child = loop {
-        let started = Command::new(&program)
+        let started = Command::new(program)
             .arg("--version")
             .env_clear()
             .env("HOME", temp.path())
             .env(home_var, temp.path())
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", search)
             .current_dir(temp.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -245,34 +277,6 @@ fn launcher_line(
         .and_then(|text| Some(text.lines().next()?.trim().to_owned())))
 }
 
-/// The fixed local launcher, when it may be run: neither it nor the directories below HOME may
-/// be links or writable by other users.
-#[cfg(unix)]
-fn launcher(home: &Path, name: &str) -> Option<std::path::PathBuf> {
-    use std::{fs, os::unix::fs::MetadataExt};
-    let uid = unsafe { libc::geteuid() };
-    let home_meta = fs::symlink_metadata(home).ok()?;
-    if !home_meta.is_dir() || home_meta.uid() != uid || home_meta.mode() & 0o022 != 0 {
-        return None;
-    }
-    let mut program = home.to_path_buf();
-    for component in [".local", "bin", name] {
-        program.push(component);
-        let meta = fs::symlink_metadata(&program).ok()?;
-        if meta.uid() != uid || meta.mode() & 0o022 != 0 {
-            return None;
-        }
-        if component == name {
-            if !meta.is_file() || meta.mode() & 0o100 == 0 {
-                return None;
-            }
-        } else if !meta.is_dir() {
-            return None;
-        }
-    }
-    Some(program)
-}
-
 #[cfg(not(unix))]
 fn launcher_line(
     _: &Path,
@@ -289,7 +293,6 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::{symlink, PermissionsExt},
-        path::PathBuf,
         time::Instant,
     };
 
@@ -309,15 +312,91 @@ mod tests {
         program
     }
 
+    /// What the launcher `name` in this HOME says.
+    fn asked(
+        home: &Path,
+        name: &str,
+        probe: fn(&Path, &str, Duration) -> Answer,
+        patience: Duration,
+    ) -> Answer {
+        let programs = Programs::of(home);
+        match programs.find(name) {
+            Program::Found { path } => probe(&path, &programs.path(), patience),
+            _ => Answer::Unknown,
+        }
+    }
+
     fn mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Whatever has the name counts, also what nobody would run.
+    #[test]
+    fn only_a_place_with_nothing_in_it_says_that_an_agent_is_not_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, brew) = (tmp.path().join("home"), tmp.path().join("brew"));
+        fs::create_dir(&home).unwrap();
+        let probes = super::super::Probes::default().looking_in([brew.clone()]);
+        let host = super::super::AdapterHost::new(&home).with_probes(probes);
+        for agent in ["claude-code", "codex", "hermes"] {
+            let (name, packages) = installs(agent).unwrap();
+            let programs = [home.join(".local/bin").join(name), brew.join(name)];
+            for path in packages.iter().map(|p| home.join(p)).chain(programs) {
+                assert!(host.not_here(agent), "{path:?}");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                symlink("nowhere", &path).unwrap();
+                assert!(!host.not_here(agent), "{path:?}");
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        assert!(!host.not_here("someone-else"), "nobody knows where to look");
+    }
+
+    /// Homebrew: found through its link, and the interpreter it needs is next to it.
+    #[test]
+    fn a_program_in_a_shared_place_is_asked_like_the_own_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, brew) = (root.join("home"), root.join("brew/bin"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&brew).unwrap();
+        let legacy = crate::v2::contract::LegacyDirs::new(&home, None);
+        let guard = PathGuard::new(home.clone(), legacy).unwrap();
+        let programs = Programs::with_shared(&home, [brew.clone()]);
+        let probe = || codex(&guard, &programs, LONG);
+        let run = |path: &Path, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+            mode(path, 0o755);
+        };
+        assert_eq!(probe(), Answer::Unknown);
+        let package = root.join("brew/lib/node_modules/@openai/codex/bin/codex.js");
+        run(&package, "#!/usr/bin/env paper-node\n");
+        run(
+            &brew.join("paper-node"),
+            "#!/bin/sh\necho 'codex-cli 0.177.4'\n",
+        );
+        let link = "../lib/node_modules/@openai/codex/bin/codex.js";
+        symlink(link, brew.join("codex")).unwrap();
+        assert_eq!(probe(), said("0.177.4"));
+        mode(&package, 0o777);
+        assert_eq!(probe(), Answer::Unknown);
+
+        // Nothing out of a 0.7 directory runs, also not through a link.
+        run(
+            &home.join(".continuo/codex"),
+            "#!/bin/sh\necho 'codex-cli 0.177.4'\n",
+        );
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        symlink("../../.continuo/codex", home.join(".local/bin/codex")).unwrap();
+        assert_eq!(probe(), Answer::Unknown);
     }
 
     #[test]
     fn launcher_must_be_local_and_private_and_finish_before_timeout() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        let probe = || probe_cli(home, LONG);
+        let probe = || asked(home, "hermes", probe_cli, LONG);
         assert_eq!(probe(), Answer::Unknown, "not installed");
         let program = launcher(
             home,
@@ -335,12 +414,16 @@ mod tests {
         launcher(home, "hermes", "sleep 600");
         let start = Instant::now();
         assert_eq!(
-            probe_cli(home, Duration::from_millis(150)),
+            asked(home, "hermes", probe_cli, Duration::from_millis(150)),
             Answer::Silent("timeout")
         );
         assert!(start.elapsed() < LONG);
+        // A link counts for the file it leads to.
+        launcher(home, "hermes", "echo 'v0.22.5'");
         fs::rename(&program, home.join("elsewhere")).unwrap();
         symlink(home.join("elsewhere"), &program).unwrap();
+        assert_eq!(probe(), said("0.22.5"));
+        mode(&home.join("elsewhere"), 0o777);
         assert_eq!(probe(), Answer::Unknown);
     }
 
@@ -351,7 +434,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         launcher(tmp.path(), "codex", "sleep 30 &\necho 'codex-cli 0.177.4'");
         let start = Instant::now();
-        assert_eq!(probe_codex_cli(tmp.path(), LONG), said("0.177.4"));
+        assert_eq!(
+            asked(tmp.path(), "codex", probe_codex_cli, LONG),
+            said("0.177.4")
+        );
         assert!(
             start.elapsed() < Duration::from_secs(30),
             "nobody waits for it"
@@ -377,7 +463,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             drop(open);
         });
-        assert_eq!(probe_codex_cli(tmp.path(), LONG), said("0.177.4"));
+        assert_eq!(
+            asked(tmp.path(), "codex", probe_codex_cli, LONG),
+            said("0.177.4")
+        );
         writer.join().unwrap();
     }
 
@@ -390,7 +479,8 @@ mod tests {
             crate::v2::contract::LegacyDirs::new(&home, None),
         )
         .unwrap();
-        let probe = || codex(&guard, LONG);
+        let programs = Programs::of(&home);
+        let probe = || codex(&guard, &programs, LONG);
         assert_eq!(probe(), Answer::Unknown);
         // The fixed launcher, private and local; `codex-cli X.Y.Z` as Codex prints it.
         let program = launcher(

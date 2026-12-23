@@ -13,13 +13,18 @@
 #[cfg(all(test, unix))]
 mod outlived;
 mod plumbing;
+mod reader;
 
 pub(crate) use plumbing::{
     export_entries, export_tree, ls_tree, project_paths, read_blobs, safe_relative, Entry,
 };
+pub(crate) use reader::{read, reading};
 
 use crate::{
-    v2::contract::{cancel, Code, RoundLock},
+    v2::{
+        contract::{cancel, Code, RoundLock},
+        programs,
+    },
     Error, Result,
 };
 use serde_json::json;
@@ -200,22 +205,14 @@ impl Git {
         env: &[(&str, &OsStr)],
         round: Option<&RoundLock>,
     ) -> Result<Output> {
+        reader::before(subcommand(args));
         let timeout = cancel::time_left(self.timeout);
+        let git = programs::git()?;
         let mut cmd = match round {
-            Some(round) => watched(round.file(), timeout),
-            None => Command::new("git"),
+            Some(round) => watched(&git, round.file(), timeout),
+            None => Command::new(git),
         };
-        for config in CONFIG {
-            cmd.arg("-c").arg(config);
-        }
-        cmd.args(args).current_dir(repo);
-        for key in DROPPED {
-            cmd.env_remove(key);
-        }
-        cmd.envs(FIXED_ENV);
-        if let Some(parent) = repo.parent().filter(|p| p.is_absolute()) {
-            cmd.env("GIT_CEILING_DIRECTORIES", parent);
-        }
+        prepare(&mut cmd, repo, args);
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -225,34 +222,44 @@ impl Git {
             truncate: false,
             stderr: STDERR_KEEP,
         };
-        bounded(&mut cmd, stdin, &bounds).map_err(|stopped| {
-            let command = subcommand(args);
-            match stopped {
-                Stopped::Start(kind) => Code::GitFailed
-                    .err(format!("could not start git: {kind}"))
-                    .details(json!({"command": command})),
-                Stopped::Cancelled => Code::Cancelled
-                    .err(format!("git {command} was cancelled"))
-                    .details(json!({"command": command})),
-                Stopped::TimedOut => Code::GitFailed
-                    .err(format!("git {command} timed out"))
-                    .details(json!({"command": command, "timeout_ms": timeout.as_millis() as u64})),
-                Stopped::TooLong => Code::GitFailed
-                    .err(format!("git {command} exceeded the output limit"))
-                    .details(json!({"command": command, "limit": self.output_limit})),
-                Stopped::Unreadable => Code::GitFailed.err("could not read Git output"),
-            }
-        })
+        bounded(&mut cmd, stdin, &bounds)
+            .map_err(|stopped| stopped.error(args, timeout, self.output_limit))
     }
 }
 
-/// What runs instead of `git` for a transfer: it starts Git and waits for it, holding the lock
+/// The fixed configuration, directory and environment of every command.
+#[cfg(unix)]
+fn prepare(cmd: &mut Command, repo: &Path, args: &[&str]) {
+    for config in CONFIG {
+        cmd.arg("-c").arg(config);
+    }
+    cmd.args(args).current_dir(repo);
+    for key in DROPPED {
+        cmd.env_remove(key);
+    }
+    cmd.envs(FIXED_ENV).env("PATH", programs::path());
+    if let Some(parent) = repo.parent().filter(|p| p.is_absolute()) {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+}
+
+/// What runs instead of Git (`$0`) for a transfer: it starts Git and waits for it, holding the lock
 /// as its standard input, which Git does not get. Whatever Git starts and leaves behind (a
 /// credential daemon) therefore cannot keep the lock. When Git runs too long, or is killed and
 /// may have left a helper talking to the remote, everything in the process group is ended.
+///
+/// Git has the same limit of its own, for when this process is killed as well: an alarm, which
+/// survives exec but not fork, so it is set between the two by the one program every supported
+/// system has for that. Without it Git still runs, watched only. The programs Git starts have
+/// no alarm. The one for HTTP gives up by itself after as long without any data; `ssh`, or a
+/// server that keeps sending a little, may stay until the other side ends it.
 #[cfg(unix)]
 const WATCH: &str = r#"trap 'kill -KILL 0' ALRM
-command git "$@" </dev/null &
+limit=$1
+shift
+set -- "$0" "$@"
+[ -x /usr/bin/perl ] && set -- /usr/bin/perl -e 'alarm shift; exec { $ARGV[0] } @ARGV; exit 127' "$limit" "$@"
+"$@" </dev/null &
 wait $!
 code=$?
 [ $code -gt 128 ] && kill -KILL 0
@@ -262,12 +269,14 @@ exit $code"#;
 /// when nobody is left to end it after `limit`. No other child of this process gets the lock.
 /// The process has to lead a group of its own, as `bounded` makes it.
 #[cfg(unix)]
-fn watched(lock: &std::fs::File, limit: Duration) -> Command {
+fn watched(git: &Path, lock: &std::fs::File, limit: Duration) -> Command {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", WATCH, "git"]);
     let fd = lock.as_raw_fd();
-    let seconds = limit.as_secs().saturating_add(5).min(u32::MAX.into()) as libc::c_uint;
+    let seconds = limit.as_secs().saturating_add(5).min(i32::MAX as u64) as libc::c_uint;
+    cmd.args(["-c", WATCH]).arg(git).arg(seconds.to_string());
+    cmd.args(["-c", "http.lowSpeedLimit=1", "-c"]);
+    cmd.arg(format!("http.lowSpeedTime={seconds}"));
     // Between fork and exec: async-signal-safe calls only, on the child's own descriptors. An
     // alarm survives exec. `lock` is borrowed by the caller until the child was spawned.
     unsafe {
@@ -301,6 +310,28 @@ pub(crate) enum Stopped {
     TimedOut,
     TooLong,
     Unreadable,
+}
+
+#[cfg(unix)]
+impl Stopped {
+    fn error(self, args: &[&str], timeout: Duration, limit: usize) -> Error {
+        let command = subcommand(args);
+        match self {
+            Stopped::Start(kind) => Code::GitFailed
+                .err(format!("could not start git: {kind}"))
+                .details(json!({"command": command})),
+            Stopped::Cancelled => Code::Cancelled
+                .err(format!("git {command} was cancelled"))
+                .details(json!({"command": command})),
+            Stopped::TimedOut => Code::GitFailed
+                .err(format!("git {command} timed out"))
+                .details(json!({"command": command, "timeout_ms": timeout.as_millis() as u64})),
+            Stopped::TooLong => Code::GitFailed
+                .err(format!("git {command} exceeded the output limit"))
+                .details(json!({"command": command, "limit": limit})),
+            Stopped::Unreadable => Code::GitFailed.err("could not read Git output"),
+        }
+    }
 }
 
 /// Run one process in a group of its own: spawn, feed stdin, collect bounded stdout and stderr,
@@ -480,6 +511,143 @@ impl Drop for Process {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
+    }
+}
+
+/// A Git process that answers one question after another. It only ever reads, so it is killed
+/// when it is no longer needed; it also ends by itself when this process does.
+#[cfg(unix)]
+struct Batch {
+    args: Vec<String>,
+    process: Process,
+    stdin: std::process::ChildStdin,
+    stdout: Pipe,
+    stderr: Pipe,
+}
+
+#[cfg(unix)]
+impl Batch {
+    fn start(repo: &Path, args: &[&str]) -> Result<Self> {
+        use std::{os::unix::process::CommandExt, process::Stdio};
+        let stopped = |s: Stopped| s.error(args, Duration::ZERO, 0);
+        if cancel::cancelled() {
+            return Err(stopped(Stopped::Cancelled));
+        }
+        let mut cmd = Command::new(programs::git()?);
+        prepare(&mut cmd, repo, args);
+        let child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| stopped(Stopped::Start(e.kind())))?;
+        let mut process = Process {
+            child,
+            reaped: false,
+            writer: None,
+        };
+        let unreadable = |_| Code::GitFailed.err("could not read Git output");
+        let child = &mut process.child;
+        let stdout = Pipe::new(child.stdout.take().map(Into::into), true).map_err(unreadable)?;
+        let stderr = Pipe::new(child.stderr.take().map(Into::into), false).map_err(unreadable)?;
+        let stdin =
+            (child.stdin.take()).ok_or_else(|| Code::GitFailed.err("could not write to Git"))?;
+        Ok(Self {
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            process,
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Send `input`, which has to fit an empty pipe, and collect at most `limit` bytes until
+    /// `parse` finds its answer in them. Nothing may follow the answer. After an error the
+    /// process must not be asked again.
+    fn exchange<T>(
+        &mut self,
+        git: &Git,
+        input: &[u8],
+        limit: usize,
+        parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>>,
+    ) -> Result<T> {
+        use std::io::Write;
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        let timeout = cancel::time_left(git.timeout);
+        let stopped = |s: Stopped| s.error(&args, timeout, limit);
+        let deadline = Instant::now() + timeout;
+        // A process that is gone closes the pipe; what it left on stderr says why.
+        let _ = self.stdin.write_all(input);
+        loop {
+            if cancel::cancelled() {
+                return Err(stopped(Stopped::Cancelled));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(stopped(Stopped::TimedOut));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            poll(&[&self.stdout, &self.stderr], wait);
+            let before = self.stdout.bytes.len();
+            let read = self.stdout.drain(limit);
+            if !read.map_err(|_| stopped(Stopped::Unreadable))? {
+                return Err(stopped(Stopped::TooLong));
+            }
+            let read = self.stderr.drain(STDERR_KEEP);
+            read.map_err(|_| stopped(Stopped::Unreadable))?;
+            if self.stdout.bytes.len() > before {
+                if let Some((answer, used)) = parse(&self.stdout.bytes)? {
+                    if used != self.stdout.bytes.len() {
+                        return Err(Code::GitFailed.err("unexpected cat-file output"));
+                    }
+                    self.stdout.bytes.clear();
+                    return Ok(answer);
+                }
+            }
+            if !self.stdout.open() && !self.stderr.open() {
+                let status = self.process.child.wait();
+                self.process.reaped = true;
+                let out = Output {
+                    status: status.map_err(|_| stopped(Stopped::Unreadable))?,
+                    stdout: Vec::new(),
+                    stderr: std::mem::take(&mut self.stderr.bytes),
+                };
+                return Err(failure(&args, &out));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if !self.process.reaped {
+            unsafe {
+                libc::kill(-(self.process.child.id() as i32), libc::SIGKILL);
+            }
+            self.process.reaped = self.process.child.wait().is_ok();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct Batch;
+
+#[cfg(not(unix))]
+impl Batch {
+    fn start(_: &Path, _: &[&str]) -> Result<Self> {
+        Err(Code::GitFailed.err("bounded Git currently supports macOS and Linux only"))
+    }
+
+    fn exchange<T>(
+        &mut self,
+        _: &Git,
+        _: &[u8],
+        _: usize,
+        _: impl Fn(&[u8]) -> Result<Option<(T, usize)>>,
+    ) -> Result<T> {
+        Err(Code::GitFailed.err("bounded Git currently supports macOS and Linux only"))
     }
 }
 
