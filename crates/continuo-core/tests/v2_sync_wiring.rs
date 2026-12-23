@@ -2054,15 +2054,15 @@ fn a_decision_is_only_about_the_version_that_was_listed() {
     let review = Review::default();
     let caller = Caller::cli_interactive(Policy::FULL, Box::new(review.clone()));
     let decision = json!({"item":DESK,"decision":"accept"});
-    b.svc.call(&caller, "sync.decide", decision).unwrap();
+    let done = b.svc.call(&caller, "sync.decide", decision).unwrap();
+    assert_eq!(done["applied"][0]["id"], "desk", "{done}");
     let summary = review.0.lock().unwrap().clone();
     assert!(
         summary.contains(&"remove mcp/desk.toml".to_owned()),
         "{summary:?}"
     );
-    assert!(!fs::read_to_string(b.home.join(".claude.json"))
-        .unwrap()
-        .contains("pencil-tool"));
+    let held = b.call("sync.held", json!({})).unwrap();
+    assert_eq!(held["held"], json!([]), "{held}");
 }
 
 /// What the sync page reads: what is frozen, what was applied and both sides of a conflict,

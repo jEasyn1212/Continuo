@@ -166,9 +166,7 @@ afterEach(async () => {
 test("Without a remote a sync applies here and says there is no backup", async () => {
   copy("imported", "home");
   await open();
-  // Nothing says there is no remote yet, so the page does not claim it.
-  expect(screen.getByText("还没有成功推送过")).toBeTruthy();
-  expect(screen.queryByText(/还没有备份/)).toBeNull();
+  expect(screen.getByText("还没有备份：内容只在这台电脑上")).toBeTruthy();
   await click("立即同步");
   await wait(/还没有备份：还没有设置私有仓.*本机应用了 1 项改动/);
   expect(screen.getByText("还没有备份：内容只在这台电脑上")).toBeTruthy();

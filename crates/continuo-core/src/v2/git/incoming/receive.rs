@@ -536,10 +536,12 @@ impl Staging {
     }
 
     /// Library paths with changes nobody reviewed, in the active worktree.
-    pub(crate) fn external_paths(&self, worktree: &Path) -> Result<BTreeSet<String>> {
-        self.worktree_head(worktree)?
+    /// Returned with the commit it is at.
+    pub(crate) fn external_paths(&self, worktree: &Path) -> Result<(String, BTreeSet<String>)> {
+        let live = self
+            .worktree_head(worktree)?
             .ok_or_else(|| Code::Blocked.err("missing active tree"))?;
-        self.dirty(worktree)
+        Ok((live, self.dirty(worktree)?))
     }
 
     fn external_changes(&self, worktree: &Path) -> Result<Vec<RepoFileChange>> {

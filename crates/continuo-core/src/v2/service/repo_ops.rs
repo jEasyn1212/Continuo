@@ -539,6 +539,7 @@ fn repair_needed(
     active: &Active,
     staging: &Staging,
     head: &str,
+    live: &str,
 ) -> Result<Option<&'static str>> {
     match pending_import(ctx.env, &active.state, staging, head)? {
         Pending::Resumable(_) => return Ok(None),
@@ -556,9 +557,7 @@ fn repair_needed(
     if staging.needs_path_repair(head)? {
         return Ok(Some("normalize_paths"));
     }
-    let live = staging.worktree_head(&active.state.repo)?;
-    let known =
-        live.as_deref() == Some(head) || staging.reviewed(head) || staging.is_trusted_tip(head)?;
+    let known = live == head || staging.reviewed(head) || staging.is_trusted_tip(head)?;
     Ok((!known).then_some("review_main"))
 }
 
@@ -575,7 +574,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let remote = s.anchor()?;
     let source = super::effective_ops::current_stop(&s, &status)?;
     let url = s.remote()?;
-    let external = s.external_paths(&active.state.repo)?;
+    let (live, external) = s.external_paths(&active.state.repo)?;
     let mode = match &active.local {
         Some(local) => AutoApply::from_local_toml(&local.text)?,
         None => AutoApply::Text,
@@ -584,11 +583,12 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "repo_id": active.state.repo_id,
         "remote_configured": url.is_some(),
         "remote_url": url.as_deref().map(shown_remote),
-        "repair": repair_needed(ctx, &active, &s, &head)?.map(|action| json!({"action": action})),
+        "repair": repair_needed(ctx, &active, &s, &head, &live)?
+            .map(|action| json!({"action": action})),
         "disclosure": sync::disclosure(mode, &status),
         "external_paths": external.iter().take(EXTERNAL_PATHS).collect::<Vec<_>>(),
         "head": head,
-        "checkout": s.worktree_head(&active.state.repo)?,
+        "checkout": live,
         "path_backups":s.path_backups(&active.state.repo)?.into_iter()
             .map(|(commit,path)| json!({"commit":commit,"name":path.file_name().and_then(|n| n.to_str()),"remove":"sync.remove_path_backup"}))
             .collect::<Vec<_>>(),

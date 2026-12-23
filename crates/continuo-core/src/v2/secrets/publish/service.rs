@@ -118,15 +118,30 @@ fn requests(v: &Vault<'_>, head: &str) -> Result<Vec<Value>> {
 
 /// This device as the newest verified recipient list has it. Reads this machine's records
 /// only, never the private key: a keychain would ask.
-fn this_device(v: &Vault<'_>, head: &str) -> Result<Value> {
+fn this_device(
+    v: &Vault<'_>,
+    head: &str,
+    current: Option<&List>,
+    review: Option<&List>,
+) -> Result<Value> {
     let anchor = v.s.anchor()?;
-    let newest = v
-        .state
-        .hold
-        .as_deref()
-        .or(anchor.as_deref())
-        .unwrap_or(head);
-    let member = match (&v.state.approved, v.list(newest)?) {
+    let (newest, other);
+    let list = match (&v.state.hold, &anchor) {
+        (Some(hold), _) => {
+            newest = hold.as_str();
+            review
+        }
+        (None, Some(anchor)) if anchor != head => {
+            newest = anchor.as_str();
+            other = v.list(newest)?;
+            other.as_ref()
+        }
+        _ => {
+            newest = head;
+            current
+        }
+    };
+    let member = match (&v.state.approved, list) {
         (Some(own), Some(list)) => list.member(&v.repo.device, &own.public),
         _ => false,
     };
@@ -159,12 +174,14 @@ pub(crate) fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
             .map(|oid| v.list(oid))
             .transpose()?
             .flatten();
+        let recipients = v.list(&head)?;
+        let this_device = this_device(&v, &head, recipients.as_ref(), review.as_ref())?;
         return Ok(json!({
-            "recipients": v.list(&head)?,
+            "recipients": recipients,
             "review": review,
             "paused": paused,
             "pending": requests(&v, &head)?,
-            "this_device": this_device(&v, &head)?,
+            "this_device": this_device,
         }));
     }
     let manifest = v.manifest(&head)?;
