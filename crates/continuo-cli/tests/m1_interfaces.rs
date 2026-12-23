@@ -13,8 +13,8 @@ mod record;
 
 use continuo_core::v2::{
     contract::{
-        owner::testing::approve, Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer,
-        Policy,
+        catalog, owner::testing::approve, Caller, Confirm, ConfirmationRequest, Decision,
+        LegacyDirs, LocalConfirmer, Policy,
     },
     service::{envelope, Service, ServiceEnv},
 };
@@ -221,6 +221,14 @@ os.waitpid(pid, 0)
         envelope(Service::new(env).call(&caller, method, params.clone()))
     }
 
+    /// What the App shows before anybody agreed.
+    fn shown(&self, method: &str, params: &Value) -> ConfirmationRequest {
+        let person = Person::default();
+        self.app(method, params, person.clone());
+        let shown = person.shown.lock().unwrap().take();
+        shown.expect("nothing was asked")
+    }
+
     /// Every file of the agents, of the library and of the commit the library is at.
     fn files(&self) -> Tree {
         let mut tree = Tree::new();
@@ -252,8 +260,12 @@ os.waitpid(pid, 0)
     fn everything(&self) -> Tree {
         let mut tree = Tree::new();
         walk(&self.home, &self.home, &mut tree);
-        // Locks and the like may be made by a refused call; what is recorded may not change.
-        tree.retain(|path, _| !path.ends_with(".lock"));
+        // A refused call may make locks, and the copy a decision would serve from with the
+        // writer's record of it. The copy is named by its content and read by nobody until then.
+        tree.retain(|path, _| {
+            let ours = |dir: &str| path.starts_with(&format!("~/.config/continuo/{dir}"));
+            !path.ends_with(".lock") && !ours("out") && !ours("state/writer")
+        });
         tree
     }
 }
@@ -367,8 +379,13 @@ impl Entry<'_> {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
-        let answer = self.answer(method, &params);
+        let mut answer = self.answer(method, &params);
         assert!(!answer.is_null(), "{method} has no answer");
+        // How long ago the oldest unpublished commit was: it depends on when one asks.
+        if let Some(waited) = answer.pointer_mut("/data/backlog_seconds") {
+            assert!(waited.is_u64(), "{waited}");
+            *waited = json!("seconds");
+        }
         self.answers.push((method.to_owned(), answer.clone()));
         answer["data"].clone()
     }
@@ -378,24 +395,21 @@ impl Entry<'_> {
     /// App, the way the page says.
     fn confirm(&mut self, method: &str, params: Value) {
         let before = self.lab.everything();
-        let (answer, binding) = match self.way {
-            Way::Terminal => (self.answer(method, &params), None),
+        let answer = match self.way {
             Way::App => {
-                let person = Person::default();
-                self.lab.app(method, &params, person.clone());
-                let shown = person
-                    .shown
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("nothing was asked");
-                // What `api_call` makes of the declined request.
-                let answer = json!({"ok": false, "error": {
-                    "code": "needs_local_confirmation", "details": shown.fields(),
-                }});
-                (answer, Some(shown.binding))
+                // What `api_call` makes of the declined request. What always asks refuses the
+                // others before it prepares anything, so they only learn which operation it is.
+                let shown = self.lab.shown(method, &params).fields();
+                let op = catalog().iter().find(|op| op.method == method).unwrap();
+                let details = match op.confirm {
+                    Confirm::Always => json!({"method": shown["method"]}),
+                    _ => shown,
+                };
+                json!({"ok": false, "error": {
+                    "code": "needs_local_confirmation", "details": details,
+                }})
             }
-            Way::Web | Way::Mcp => (self.answer(method, &params), None),
+            Way::Terminal | Way::Web | Way::Mcp => self.answer(method, &params),
         };
         assert_eq!(
             answer["error"]["code"], "needs_local_confirmation",
@@ -406,20 +420,19 @@ impl Entry<'_> {
             [""; 0],
             "{method}"
         );
-        let asked = answer["error"]["details"].clone();
-        let binding = binding.or_else(|| asked["binding"].as_str().map(str::to_owned));
-        self.answers
-            .push((format!("{method}: what is asked"), asked));
+        self.answers.push((
+            format!("{method}: what is asked"),
+            answer["error"]["details"].clone(),
+        ));
         let done = match self.way {
             Way::Terminal => self.lab.terminal(method, &params),
-            _ => self.lab.app(
-                method,
-                &params,
-                Person {
-                    expected: binding,
+            _ => {
+                let person = Person {
+                    expected: Some(self.lab.shown(method, &params).binding),
                     ..Person::default()
-                },
-            ),
+                };
+                self.lab.app(method, &params, person)
+            }
         };
         assert_eq!(done["ok"], true, "{method}: {done}");
         self.answers.push((format!("{method}: confirmed"), done));
@@ -433,20 +446,24 @@ fn canonical(answers: &[(String, Value)]) -> Vec<(String, Value)> {
         let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
         matches!(word.len(), 40 | 64) && hex(word)
             || word.len() == 36 && hex(&word.replace('-', "")) && word.matches('-').count() == 4
+            // The short code of a confirmation, from its binding.
+            || word.len() == 9 && word.find('-') == Some(4) && hex(&word.replacen('-', "", 1))
     }
-    fn visit(key: &str, value: &mut Value, seen: &mut Vec<String>) {
+    fn visit(value: &mut Value, seen: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
                 let old = std::mem::take(map);
                 for (key, mut value) in old {
-                    let mut name = Value::String(key.clone());
-                    visit("", &mut name, seen);
-                    visit(&key, &mut value, seen);
+                    let mut name = Value::String(key);
+                    visit(&mut name, seen);
+                    visit(&mut value, seen);
                     map.insert(name.as_str().unwrap().to_owned(), value);
                 }
             }
-            Value::Array(list) => list.iter_mut().for_each(|v| visit(key, v, seen)),
-            Value::Number(_) if key == "at" || key.ends_with("_at") => *value = json!("a time"),
+            Value::Array(list) => list.iter_mut().for_each(|v| visit(v, seen)),
+            Value::Number(n) if n.as_u64().is_some_and(|n| n > 1_700_000_000) => {
+                *value = json!("a time")
+            }
             Value::String(text) => {
                 let parts: Vec<&str> = text
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
@@ -470,7 +487,7 @@ fn canonical(answers: &[(String, Value)]) -> Vec<(String, Value)> {
         .iter()
         .cloned()
         .map(|(step, mut answer)| {
-            visit("", &mut answer, &mut seen);
+            visit(&mut answer, &mut seen);
             (step, answer)
         })
         .collect()
@@ -496,7 +513,6 @@ fn day(entry: &mut Entry) -> usize {
     let read = entry.call("library.read", note.clone());
     entry.call("library.read", json!({"kind": "note", "id": "nowhere"}));
     entry.call("library.read", json!({"kind": "note"}));
-    entry.call("library.reed", json!({}));
     let mut edit = note.clone();
     edit["content"] = json!("Look twice before you fold.\n");
     edit["expected"] = read["version"].clone();

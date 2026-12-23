@@ -100,7 +100,17 @@ pub fn sweep(pair: &Pair) {
                 None => path.clone(),
             });
         }
-        println!("{name}: {places:#?}");
+        case.fact(
+            &format!("{name}: nothing else has it"),
+            json!([
+                "state/writer",
+                "~/.claude-personal/.claude.json",
+                "~/.claude.json",
+                "~/.hermes/config.yaml",
+                "~/.hermes/profiles/mambo/config.yaml",
+            ]),
+            json!(places),
+        );
     }
     case.fact(
         "no object of the shared repository has it",
@@ -148,7 +158,7 @@ fn refused(case: &mut Case, a: &Machine, pair: &Pair) {
     case.tree("A: the agents are as they were", &before.1, &a.agents());
 }
 
-/// Commit `notes/leak.md` with this text, or its deletion, without Continuo.
+/// Commit `notes/leak.md` with this text without Continuo, or what was there before it.
 fn commit(staging: &Path, text: Option<&str>) -> String {
     let index: PathBuf = staging.with_file_name("by-hand.index");
     let run = |args: &[&str]| {
@@ -162,16 +172,16 @@ fn commit(staging: &Path, text: Option<&str>) -> String {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
-    run(&["read-tree", "main"]);
     let file = staging.with_file_name("by-hand.txt");
     if let Some(text) = text {
+        run(&["read-tree", "main"]);
         std::fs::write(&file, text).unwrap();
         let blob = run(&["hash-object", "-w", "--no-filters", file.to_str().unwrap()]);
         let entry = format!("100644,{blob},notes/leak.md");
         run(&["update-index", "--add", "--cacheinfo", &entry]);
         std::fs::remove_file(&file).unwrap();
     } else {
-        run(&["update-index", "--force-remove", "notes/leak.md"]);
+        run(&["read-tree", "main^"]);
     }
     let tree = run(&["write-tree"]);
     let commit = run(&["commit-tree", &tree, "-p", "main", "-m", "edit: by hand"]);

@@ -125,8 +125,8 @@ fn first_machine(case: &mut Case, pair: &Pair, codex: bool) -> Library {
         let press = a.ok("library.read", json!({"kind": "mcp", "id": "press"}));
         let text = press["content"].as_str().unwrap();
         let text = format!("{text}\n[targets]\nexclude = [\"codex\"]\n");
-        write(a, "mcp", "press", None, &text);
-        accept(a);
+        a.write("mcp", "press", None, &text);
+        a.accept();
         // A credential is released from what is published.
         a.ok("sync.run", json!({}));
         now.codex = false;
@@ -160,7 +160,7 @@ fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
     let mut now = first_machine(&mut case, &pair, false);
 
     now.rules = "Label every folder twice.\n";
-    write(a, "note", "rules", None, now.rules);
+    a.write("note", "rules", None, now.rules);
     a.ok("sync.run", json!({}));
     case.tree(
         "A: an edit reaches its agents",
@@ -177,15 +177,7 @@ fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
     b.ok("device.setup", json!({"backend": "file"}));
     b.ok("recovery.create", json!({}));
     b.ok("sync.run", json!({}));
-    let switch = b.ok("layout.preview_switch", json!({"layout": "default"}));
-    b.ok(
-        "layout.select",
-        json!({"layout": "default", "plan": switch["digest"]}),
-    );
-    for target in LANDINGS {
-        let done = b.ok("local.apply", json!({"target": target}));
-        case.receipt(&format!("B: apply {target}"), &done["receipt"]);
-    }
+    b.settle(&LANDINGS);
     grant(b);
     case.tree("B: restored", &now.agents(TRAVEL), &b.agents());
     still(&mut case, "B", b);
@@ -200,7 +192,7 @@ fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
     );
 
     now.work = "Use the red swatches.\n";
-    write(b, "note", "work-instructions", None, now.work);
+    b.write("note", "work-instructions", None, now.work);
     b.ok("sync.run", json!({}));
     case.tree("B: its own edit", &now.agents(TRAVEL), &b.agents());
     a.alone();
@@ -222,9 +214,9 @@ fn script(case: &mut Case, pair: &Pair, now: &mut Library) {
     let (a, b) = (&pair.a, &pair.b);
     let old = now.agents(DESK);
     now.crease = "#!/bin/sh\necho crease twice\n";
-    write(b, "skill", "fold", Some("scripts/crease.sh"), now.crease);
+    b.write("skill", "fold", Some("scripts/crease.sh"), now.crease);
     b.ok("sync.run", json!({}));
-    accept(b);
+    b.accept();
     case.tree(
         "B: a script it changed itself",
         &now.agents(TRAVEL),
@@ -232,7 +224,7 @@ fn script(case: &mut Case, pair: &Pair, now: &mut Library) {
     );
     a.alone();
     case.tree("A: the script waits", &old, &a.agents());
-    accept(a);
+    a.accept();
     case.tree("A: the script is accepted", &now.agents(DESK), &a.agents());
     still(case, "A", a);
     still(case, "B", b);
@@ -327,31 +319,6 @@ fn grant(m: &Machine) {
             "secret.grant",
             json!({"id": a_use["id"], "target": a_use["target"]}),
         );
-    }
-}
-
-/// Edit an entry the way the Library page does.
-fn write(m: &Machine, kind: &str, id: &str, path: Option<&str>, content: &str) {
-    let version = m.ok("library.read", json!({"kind": kind, "id": id}))["version"].clone();
-    let mut params = json!({"kind": kind, "id": id, "content": content, "expected": version});
-    if let Some(path) = path {
-        params["path"] = json!(path);
-        params["executable"] = json!(true);
-    }
-    m.ok("library.write", params);
-}
-
-/// Accept everything that waits. One answer may settle several landings that read one place.
-fn accept(m: &Machine) {
-    let waiting = || m.ok("sync.held", json!({}))["held"].clone();
-    let mut held = waiting();
-    assert_ne!(held, json!([]), "nothing waits");
-    while held != json!([]) {
-        let item = held[0]["item"].clone();
-        m.ok("sync.decide", json!({"item": item, "decision": "accept"}));
-        let left = waiting();
-        assert_ne!(left, held, "{item} was accepted and still waits");
-        held = left;
     }
 }
 
@@ -566,7 +533,7 @@ fn waits_for_the_takeover(id: &'static str, furnish: fn(&Pair)) {
         ("edited", Some("Label every folder twice.\n")),
     ] {
         if let Some(text) = text {
-            write(a, "note", "rules", None, text);
+            a.write("note", "rules", None, text);
         }
         a.alone();
         case.tree(

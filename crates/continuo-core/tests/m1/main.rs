@@ -4,6 +4,8 @@
 //! `target/acceptance/m1/<case>.json`.
 #![cfg(unix)]
 
+mod conflicts;
+mod freeze;
 mod lab;
 mod mainline;
 mod record;

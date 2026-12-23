@@ -169,6 +169,14 @@ describe.runIf(mayConfirm())("With a person who can confirm", () => {
         method,
         params: params as Record<string, unknown>,
       });
+      // How long ago the oldest unpublished commit was: it depends on when one asks.
+      if (method === "sync.status")
+        for (const { data } of [web, terminal] as {
+          data: Record<string, unknown>;
+        }[]) {
+          expect(data.backlog_seconds).toEqual(expect.any(Number));
+          data.backlog_seconds = "seconds";
+        }
       steps.push({ step: method, expected: terminal, actual: web });
       record("G2-http", steps);
       expect(web, method).toEqual(terminal);
