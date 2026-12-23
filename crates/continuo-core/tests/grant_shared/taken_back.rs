@@ -69,9 +69,11 @@ fn waits(desk: &Desk) {
     assert_eq!(press(desk), ("pending".to_owned(), with.to_vec()));
     desk.settled(&FOUR);
     let done = desk.release("codex/work", "press");
-    assert_eq!(done["targets"], json!(FOUR));
+    assert_eq!(done["targets"], json!(["codex/work"]));
     let asked = desk.asked().pop().unwrap().summary.join("\n");
-    says(&asked, &["这几个落点都读", "codex/spare"]);
+    let others = "同样读得到密钥：codex、codex/personal、codex/spare";
+    says(&asked, &["这几个落点没有这个连接", others]);
+    assert!(!asked.contains("放行后都能用"), "{asked}");
     assert_eq!(press(desk), ("granted".to_owned(), with.to_vec()));
     assert_eq!(desk.text(CONFIG).matches(PRIVATE).count(), 1);
     desk.settled(&FOUR);
@@ -81,7 +83,7 @@ fn waits(desk: &Desk) {
 fn released() -> Desk {
     let desk = solo();
     let done = desk.release("codex/work", "press");
-    assert_eq!(done["targets"], json!(CODEX));
+    assert_eq!(done["targets"], json!(["codex/work"]));
     desk.settled(&CODEX);
     let with = ["codex", "codex/personal"].map(str::to_owned);
     assert_eq!(press(&desk), ("granted".to_owned(), with.to_vec()));
@@ -131,7 +133,7 @@ fn a_reader_without_the_connection_that_leaves_is_new_when_it_returns() {
     desk.spare();
     desk.accept_all();
     let done = desk.release("codex/work", "press");
-    assert_eq!(done["targets"], json!(FOUR));
+    assert_eq!(done["targets"], json!(["codex/work"]));
     let config = desk.text(CONFIG);
     desk.layout(|text| profile(text, "spare", false));
     desk.accept_all();

@@ -2,6 +2,7 @@
 //! `config.toml` (docs/m1-interfaces.md §12.32). The seven landings of a machine with three
 //! agents are imported and taken over through the service, with a connection over HTTP and one
 //! that runs a program, and both have a secret.
+mod same_secret;
 mod taken_back;
 use super::*;
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
@@ -359,7 +360,7 @@ fn one_release_serves_every_landing_that_reads_the_file() {
     for id in CODEX {
         assert!(shown.contains(id), "{shown}");
     }
-    assert!(shown.contains("这几个落点都读"), "{shown}");
+    assert!(shown.contains("这几个落点"), "{shown}");
     assert_eq!(desk.has("press"), all(&CODEX));
     assert_eq!(desk.has("fold"), all(&[]));
     let config = desk.text(CONFIG);
@@ -373,7 +374,7 @@ fn one_release_serves_every_landing_that_reads_the_file() {
     desk.asked();
     desk.release("claude-code-work", "press");
     let shown = desk.asked()[0].summary.join("\n");
-    assert!(!shown.contains("这几个落点都读"), "{shown}");
+    assert!(!shown.contains("这几个落点"), "{shown}");
     for target in ["claude-code-personal", "hermes-personal", "hermes-work"] {
         desk.release(target, "press");
     }

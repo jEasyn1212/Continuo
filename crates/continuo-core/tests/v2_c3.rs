@@ -297,7 +297,7 @@ impl Rig {
     }
     fn status(&self) -> Status {
         grants::with_host(Rc::new(self.host.clone()), || {
-            grants::inspect(self.env(), &self.lock(), "desk", "paper")
+            grants::inspect(self.env(), &self.lock(), "desk", "archive", "paper")
         })
         .unwrap()
     }
@@ -504,10 +504,48 @@ fn unsafe_query_and_ambiguous_destinations_are_configuration_only() {
         ("mcp/second.toml", &http("two")),
         ("sets/common.toml", "mcp=['archive','second']\n"),
     ]);
-    assert!(a
+    let e = a
         .call(&interactive(), json!({"id":"paper","target":"desk"}))
-        .is_err());
+        .unwrap_err();
+    assert_eq!(
+        e.details.unwrap(),
+        json!({"reason": "ambiguous_route", "entries": ["archive", "second"]})
+    );
     assert!(!a.file().exists());
+    // One at a time, each confirmed for itself.
+    let ask = |entry: &str| json!({"id":"paper","target":"desk","entry":entry});
+    let done = a.call(&interactive(), ask("second")).unwrap();
+    assert_eq!(done["entry"], "second");
+    assert_eq!(a.status(), Status::Pending);
+    let native = a.native()["mcpServers"].clone();
+    assert!(native["second"].to_string().contains(TOKEN));
+    assert!(!native["archive"].to_string().contains(TOKEN));
+    a.call(&interactive(), ask("archive")).unwrap();
+    assert_eq!(a.status(), Status::Granted);
+    assert_eq!(a.native()["mcpServers"]["second"], native["second"]);
+    let e = a.call(&interactive(), ask("third")).unwrap_err();
+    assert_eq!(e.details.unwrap()["reason"], "no_route");
+}
+/// The connection is one destination: what it gets in both places is said and released once.
+#[test]
+fn a_secret_in_two_places_of_one_connection_is_released_with_both_shown() {
+    struct Both;
+    impl LocalConfirmer for Both {
+        fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+            let both = "请求头 Authorization、请求头 X-Api-Key";
+            assert!(r.summary.iter().any(|line| line.contains(both)), "{r:#?}");
+            continuo_core::v2::contract::owner::testing::approve(r)
+        }
+    }
+    let twice = http("one") + "X-Api-Key='${secret:paper}'\n";
+    let a = Rig::init(&twice);
+    let caller = Caller::app(Policy::FULL, Box::new(Both));
+    let params = json!({"id":"paper","target":"desk"});
+    assert_eq!(a.call(&caller, params).unwrap()["status"], "已放行");
+    assert_eq!(a.status(), Status::Granted);
+    let headers = a.native()["mcpServers"]["archive"]["headers"].clone();
+    assert_eq!(headers["Authorization"], format!("Bearer {TOKEN}"));
+    assert_eq!(headers["X-Api-Key"], TOKEN);
 }
 #[test]
 fn recheck_unknown_publication_uses_observed_history_never_a_second_push() {
@@ -609,7 +647,7 @@ fn no_revival_after_unobserved_git_revert_or_ledger_rollback() {
     host.variables
         .insert(("desk".into(), "paper".into()), "LOCAL_AUTH".into());
     let status = grants::with_host(Rc::new(host), || {
-        grants::inspect(a.env(), &a.lock(), "desk", "paper")
+        grants::inspect(a.env(), &a.lock(), "desk", "archive", "paper")
     })
     .unwrap();
     assert_eq!(status, Status::Pending);
@@ -763,7 +801,7 @@ fn the_host_is_read_again_under_every_lock() {
         for pass in 1..=2 {
             let lock = a.lock();
             for _ in 0..2 {
-                grants::inspect(a.env(), &lock, "desk", "paper").unwrap();
+                grants::inspect(a.env(), &lock, "desk", "archive", "paper").unwrap();
                 assert_eq!(read.get(), pass);
             }
         }

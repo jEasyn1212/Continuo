@@ -17,6 +17,8 @@ struct Revoke {
     pointer: String,
     server: String,
     readers: BTreeSet<String>,
+    /// Those of them that have the connection.
+    users: BTreeSet<String>,
 }
 
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
@@ -38,7 +40,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             && all.any(|m| m.id == server && secret_ids(&m.fields).contains(id))
     };
     let owned = writer.ownership()?;
-    let mut found = owned.iter().flat_map(|(path, fragments)| {
+    let found = owned.iter().flat_map(|(path, fragments)| {
         let mine = fragments.iter().filter(|f| {
             f.sha256.is_some()
                 && f.readers.iter().any(|r| r == target)
@@ -46,21 +48,33 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         });
         mine.map(move |f| (path, fragments, f))
     });
-    let (path, fragments, f) = found.next().ok_or_else(|| {
-        Code::NotFound.err("no connection of this landing has this secret in a file here")
-    })?;
-    let others: Vec<&str> = found.filter_map(|(_, _, f)| server(f)).collect();
-    let name = server(f).ok_or_else(pending)?.to_owned();
-    if !others.is_empty() {
-        let mut entries = others;
-        entries.push(&name);
-        entries.sort();
-        return Err(about(reason("ambiguous_route"), "entries", json!(entries)));
-    }
-    let pointer = f.locator.clone().unwrap_or_default();
-    let readers = Readers::live(&host, live).of(path, Some(f));
     // Unreadable or not ours any more: nothing is known to fall back on, so nothing is lost.
     let ledger = Ledger::load(ctx.env).ok();
+    let mut found: Vec<_> = found.collect();
+    if found.is_empty() {
+        return Err(
+            Code::NotFound.err("no connection of this landing has this secret in a file here")
+        );
+    }
+    if found.len() > 1 {
+        // Where nothing was released there is nothing to take back.
+        found.retain(|(path, _, f)| {
+            let key = server(f).map(|s| EntryKey::new(target, EntrySlot::Mcp, s).to_string());
+            let at = f.locator.as_deref().unwrap_or_default();
+            key.is_some_and(|key| live.released.contains_key(&key))
+                || ledger.as_ref().is_some_and(|l| l.has(path, at))
+        });
+    }
+    let servers: BTreeSet<&str> = found.iter().filter_map(|(_, _, f)| server(f)).collect();
+    if servers.len() > 1 {
+        return Err(ambiguous(servers));
+    }
+    let Some(&(path, fragments, f)) = found.first() else {
+        return Err(Code::NotFound.err("this secret is not released for this landing"));
+    };
+    let name = server(f).ok_or_else(pending)?.to_owned();
+    let pointer = f.locator.clone().unwrap_or_default();
+    let readers = Readers::live(&host, live).of(path, Some(f));
 
     let edited = || about(reason("native_changed"), "path", json!(path));
     let released = Released {
@@ -101,7 +115,9 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     }
 
     let written = path.display();
-    let all: Vec<&str> = readers.iter().map(String::as_str).collect();
+    // Others only read the file: they lose nothing they had.
+    let users: BTreeSet<String> = f.readers.iter().cloned().collect();
+    let all: Vec<&str> = users.iter().map(String::as_str).collect();
     let mut summary = vec![format!("收回落点 {target} 的 MCP 连接「{name}」的密钥")];
     summary.push(match &change {
         Some(_) => format!("修改 {written}：换回密钥的名字，密钥不再留在这个文件里"),
@@ -149,6 +165,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             pointer,
             server: name,
             readers,
+            users,
         }),
     })
 }
@@ -173,6 +190,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         pointer,
         server,
         readers,
+        users,
     } = *prepared.state.downcast::<Revoke>().map_err(|_| pending())?;
     let mut writes = private::Writes::default();
     writes.0.changes.extend(change);
@@ -193,5 +211,5 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         None => ledger::install(&Writer::new(tx.lock.paths()), &tx.lock, &writes.0),
     }
     .map_err(|_| reason("write_failed"))?;
-    Ok(json!({"status": Status::Pending, "receipt": receipt, "targets": readers}))
+    Ok(json!({"status": Status::Pending, "receipt": receipt, "targets": users}))
 }

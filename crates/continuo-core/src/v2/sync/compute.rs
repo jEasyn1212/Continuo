@@ -91,7 +91,7 @@ pub(super) struct Planned {
     pub fetched_at: Option<u64>,
     pub record: Option<String>,
     /// Connections whose credential grant C3 re-inspects after the switch.
-    pub grants: BTreeSet<(String, String)>,
+    pub grants: BTreeSet<(String, String, String)>,
     pub held: Vec<Held>,
 }
 
@@ -1415,7 +1415,7 @@ impl Engine<'_> {
                     }
                     if let Some(Item::Mcp(m)) = d.map(|v| &v.item) {
                         for secret in fx::secret_ids(&m.fields) {
-                            if !self.hooks.granted(self.lock, &k.target, &secret)? {
+                            if !self.hooks.granted(self.lock, &k.target, &k.id, &secret)? {
                                 tiers.add(k, Reason::NotGranted);
                             }
                         }
@@ -1541,7 +1541,7 @@ impl Engine<'_> {
                     }
                     if let Some(Item::Mcp(m)) = d.map(|v| &v.item) {
                         for secret in fx::secret_ids(&m.fields) {
-                            if !self.hooks.granted(self.lock, &k.target, &secret)? {
+                            if !self.hooks.granted(self.lock, &k.target, &k.id, &secret)? {
                                 ce.0.push(Effect {
                                     kind: EffectKind::SecretDestination,
                                     path: None,
@@ -1916,7 +1916,7 @@ impl Engine<'_> {
             });
             if let Some(Item::Mcp(m)) = target.as_ref().map(|v| &v.item).or(from.map(|v| &v.item)) {
                 for s in fx::secret_ids(&m.fields) {
-                    grants.insert((k.target.clone(), s));
+                    grants.insert((k.target.clone(), k.id.clone(), s));
                 }
             }
         }
