@@ -750,6 +750,26 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(openPage).toHaveBeenCalledWith("sync");
 });
 
+test.each([
+  ["git_failed", { publication: "unknown" }, "还不能确定有没有推上去"],
+  ["cancelled", { publication: "unknown" }, "已取消；还不能确定有没有推上去"],
+  ["connection_lost", {}, "结果未知"],
+  // It is encrypted there; only the rest of it here is not known.
+  ["external_change", { published: true }, "结果未知"],
+])(
+  "An encryption nobody knows the end of (%s) is not called undone",
+  async (code, details, says) => {
+    answers["library.preview"] = sealing();
+    answers["library.encrypt"] = () => no(code, details);
+    await open();
+    await click("加密", await manage());
+    await click("看确认内容，然后加密", await manage());
+    await screen.findByText(new RegExp(says));
+    expect(text()).not.toMatch(/没有提交改动|已经加密|没有覆盖它/);
+    expect(calls("library.encrypt")).toHaveLength(1);
+  },
+);
+
 test("Encryption says which files are replaced, and that this waits for a decision", async () => {
   answers["library.preview"] = sealing({
     targets: [
