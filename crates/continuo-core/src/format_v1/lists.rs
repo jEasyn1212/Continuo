@@ -213,6 +213,11 @@ impl Set {
         encode(&set)
     }
 
+    /// The text of a set still being edited; writing it to a library checks and orders it.
+    pub(crate) fn draft_toml(&self) -> Result<String> {
+        encode(self)
+    }
+
     fn scope(&self, kind: EntryKind, id: &str) -> Option<Names> {
         self.only
             .agents(kind, id)

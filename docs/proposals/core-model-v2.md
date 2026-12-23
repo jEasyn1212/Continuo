@@ -362,6 +362,9 @@ on_demand = [{ note = "work-domain", when = "碰聊天/邮件/敏感词/客服�
 manual    = ["weekly-report-template"]
 mcp       = ["tianshu-online", "gigaops"]
 
+[only.mcp]                    # 可选：某一条只给列出的 agent（白名单，新接入的 agent 默认拿不到）
+gigaops   = ["claude-code"]
+
 # sets/personal.toml —— 人格：个人
 title     = "个人"
 always    = ["soul-personal"]
@@ -777,6 +780,12 @@ skills.writes = ["{home}/skills"]
   - 整包 refs 或自己 org 的技能仓（`~/my-skills/.skills/*`）→ 自有技能；
   - `.skills-vendor`（第三方）→ `vendor/<id>/lock.toml` 记来源 + `vendor/<id>/<variant>/` 存快照（6.9）。my-skills 的 `skills.external.json` 里已经有 repo、branch、按 agent 区分的 path，可以直接转换；
   - 业务项目仓 → 布局里的 `linked_skills`。
+- **归组建议看证据，不看名字**（2026-12-23）：
+  - 多家 agent 里内容相同的，建议共用；
+  - 只在某个人格的配置里出现的，建议归那个人格；其中只在一家出现的技能和 MCP，另加 `only`，只给那一家；
+  - 只在一家出现、又看不出人格的，建议放共用并加 `only`，只给那一家；
+  - 共享位置（Codex 的 `AGENTS.md`、`~/.agents/skills`、`config.toml`）每个 profile 都读，不算哪个人格的。
+  - 每条建议都带理由，只是预填，用户随时可改。**布局随归组一起生成**：Claude 和 Hermes 的落点写 `set`，Codex 写 `native_profiles`；已有布局只补缺的绑定，和已有绑定不同就停下来列出。
 - **导入页按四栏分组**：「建议共用」「只在某个人格」「本机保留」「需处理」。
 
 **回收（三方比较）。** base 是上次应用时写入的内容，current 是本机现在的内容，desired 是仓库现在渲染出来的内容。

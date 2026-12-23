@@ -161,6 +161,9 @@ impl Index {
         for (set_id, set) in &self.sets {
             let mut used = |how: &str, when: Option<&String>| {
                 let mut row = json!({"id": set_id, "use": how});
+                if let Some(agents) = set.only.agents(kind, id) {
+                    row["only"] = json!(agents);
+                }
                 if let Some(when) = when {
                     row["when"] = json!(when);
                 }
@@ -187,18 +190,20 @@ impl Index {
         out
     }
 
-    fn naming(&self, set: &str) -> Vec<String> {
+    /// Layouts with a target that takes `set`; with `only`, a target of one of those agents.
+    fn naming(&self, set: &str, only: Option<&[String]>) -> Vec<String> {
         self.layouts
             .iter()
             .filter(|(_, l)| {
-                set == self.common
-                    || l.targets.iter().any(|t| {
-                        t.set.as_deref() == Some(set)
+                l.targets.iter().any(|t| {
+                    only.is_none_or(|agents| agents.contains(&t.agent))
+                        && (set == self.common
+                            || t.set.as_deref() == Some(set)
                             || t.native_profiles
                                 .iter()
                                 .flat_map(|p| p.values())
-                                .any(|s| s == set)
-                    })
+                                .any(|s| s == set))
+                })
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -206,24 +211,19 @@ impl Index {
 
     /// Layouts that bring an entry to some target, through a set or a skill that requires it.
     fn layouts(&self, kind: EntryKind, id: &str) -> BTreeSet<String> {
-        let sets: Vec<String> = match kind {
-            EntryKind::Layout => Vec::new(),
-            EntryKind::Set => vec![id.to_owned()],
-            EntryKind::Skill => self
-                .installers(id)
+        let named = |entry: &str| -> BTreeSet<String> {
+            self.sets
                 .iter()
-                .flat_map(|skill| self.set_ids(kind, skill))
-                .collect(),
-            _ => self.set_ids(kind, id),
+                .filter(|(_, set)| set.references(kind, entry))
+                .flat_map(|(set_id, set)| self.naming(set_id, set.only.agents(kind, entry)))
+                .collect()
         };
-        sets.iter().flat_map(|s| self.naming(s)).collect()
-    }
-
-    fn set_ids(&self, kind: EntryKind, id: &str) -> Vec<String> {
-        self.sets(kind, id)
-            .iter()
-            .filter_map(|v| v["id"].as_str().map(str::to_owned))
-            .collect()
+        match kind {
+            EntryKind::Layout => BTreeSet::new(),
+            EntryKind::Set => self.naming(id, None).into_iter().collect(),
+            EntryKind::Skill => self.installers(id).iter().flat_map(|s| named(s)).collect(),
+            _ => named(id),
+        }
     }
 }
 
@@ -645,6 +645,20 @@ fn written_effects(
     })
 }
 
+/// The text of a write. A set can also come as its fields, the ones `library.read` returns, so
+/// that a form never has to write TOML.
+fn written(kind: EntryKind, params: &Value) -> Result<String> {
+    match (text(params, "content"), params.get("fields")) {
+        (Some(content), None) => Ok(content.to_owned()),
+        (None, Some(fields)) if kind == EntryKind::Set => {
+            serde_json::from_value::<Set>(fields.clone())
+                .map_err(|_| Code::InvalidParams.err("fields are not those of a set"))?
+                .draft_toml()
+        }
+        _ => Err(Code::InvalidParams.err("content is required, or fields for a set")),
+    }
+}
+
 /// The layout this machine follows is named in `local.toml`, which no commit rewrites.
 fn refuse_followed_layout(active: &Active, kind: EntryKind, id: &str) -> Result<()> {
     match &active.local {
@@ -672,9 +686,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         };
         let (changes, new_id) = match action {
             Action::Write => {
+                let content = written(kind, params)?;
                 let edit = Edit {
-                    content: text(params, "content")
-                        .ok_or_else(|| Code::InvalidParams.err("content is required"))?,
+                    content: &content,
                     path: text(params, "path"),
                     executable: params["executable"].as_bool(),
                 };
@@ -781,7 +795,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         let index = Index::new(main.view)?;
         let (sets, layouts) = (index.sets(kind, id), index.layouts(kind, id));
         if action != Action::Write {
-            let named = index.set_ids(kind, id);
+            let named: Vec<String> = index
+                .sets(kind, id)
+                .iter()
+                .filter_map(|v| v["id"].as_str().map(str::to_owned))
+                .collect();
             if !named.is_empty() {
                 summary.push(format!("used by sets {}", named.join(", ")));
             }

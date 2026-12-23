@@ -166,6 +166,31 @@ fn op(
     }
 }
 
+/// A persona set as `library.read` returns it (format v1 section 3).
+fn set_fields() -> Value {
+    let ids = || json!({"type":"array","uniqueItems":true,"items":id()});
+    let limits = || json!({"type":"object","propertyNames":id(),"additionalProperties":ids()});
+    let demand = schema(&[("note", id()), ("when", string())], &["note"]);
+    schema(
+        &[
+            ("title", string()),
+            ("always", ids()),
+            ("on_demand", json!({"type":"array","items":demand})),
+            ("manual", ids()),
+            ("skills", ids()),
+            ("mcp", ids()),
+            (
+                "only",
+                schema(
+                    &[("notes", limits()), ("skills", limits()), ("mcp", limits())],
+                    &[],
+                ),
+            ),
+        ],
+        &[],
+    )
+}
+
 fn batch(commit: bool) -> Value {
     let source = schema(
         &[
@@ -243,22 +268,24 @@ fn build() -> Vec<Operation> {
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),
+                ("fields", set_fields()),
                 ("path", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("new_id", id()),
                 ("expected", sha256()),
             ], &["action", "kind", "id"])),
         op("library.write", "B1", W, Risk,
-            "Write one library entry against its expected digest and commit it",
+            "Write one library entry against its expected digest and commit it; a set takes `content` or its `fields`",
             schema(&[
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),
+                ("fields", set_fields()),
                 ("path", string()),
                 ("executable", json!({"type": "boolean"})),
                 ("expected", sha256()),
                 ("plan", sha256()),
-            ], &["kind", "id", "content"])),
+            ], &["kind", "id"])),
         op("library.delete", "B1", W, Risk,
             "Delete one entry with a deletion marker; removing an in-use resource needs confirmation",
             schema(&[("kind", kind()), ("id", id()), ("expected", sha256()), ("plan", sha256())], &["kind", "id", "expected"])),

@@ -1057,7 +1057,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
 审查 B 列出合 main 前必须改的 M1–M6。本版改了 M1、M2、M4、M5、M6，每项都按报告里的复现写成了用例；M3 等负责人定确认方式，没动（§6）。L1–L9 记在 §6，其中 L4 随 M4 一起改了。同一版合入了 Codex 的审查 A 修复 `m1-review-a-fixes`（fd4904a：审查 A 的 M1、M3、L2、L5、L6、L9）。合并时 `native_ops` 的冲突是这样解的：先按 C3 的 `grants::preserve` 保留已放行的连接，再用 M4 的 `moving_effects` 只统计会变的条目；CLI 的 `sync repair` 用法说明补上了 `normalize_paths`。
 
 - **M1 三家布局走得通**：
-  - `import.batch_commit` 在同一个已确认的发布提交里，给本机所跟随的布局（还没选过就是 `default`）补上勾选的每个根对应的 `[[targets]]`。根要在 HOME 下，写成 `~/…`；同一 agent、根和原生配置已经绑定过就跳过；ID 用 agent 名，重名时加 `-2`、`-3`；原有文本、注释和顺序都保留（`layout::single::add_targets`）。
+  - `import.batch_commit` 在同一个已确认的发布提交里，给本机所跟随的布局（还没选过就是 `default`）补上勾选的每个根对应的 `[[targets]]`。根要在 HOME 下，写成 `~/…`；原有文本、注释和顺序都保留。人格绑定、ID 和冲突规则见 §12.16（`layout::single::bind`）。
   - 布局改动作为 `Batch.layout` 并入同一个变更集，所以出现在预览的 `changes` 里，也在确认绑定之内。`import.batch_preview` 另外返回 `layout: {layout, targets, selects}`，确认摘要里也列出新增目标。
   - 本机还没有 `local.toml` 时，发布并检出后写入第一份 `local.toml`（先对该提交做 `validate_local`），并把新增目标的落点身份记进生效清单（与单源导入的 `approve_root` 相同）：导入读过的根，应用上去不算布局变更。发布之后这一步失败时，返回的错误带 `published: true`，并提示用 `layout.select` 收尾。
   - `layout.preview_switch` 和 `layout.select` 在本机还没选布局时也能用（审查 A L1：新加入的设备能从仓库里的布局中选一组）：起点是空选择，`select` 写第一份 `local.toml`，提交前对已批准的提交做 `validate_local`。这一步照旧带 `layout_change` 效果，只能本机确认；之后对没批准过的落点 `local.apply` 也要本机确认。
@@ -1286,6 +1286,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 - `title` 总有值：标题、技能名或 ID。`description` 没写就没有这个字段。
 - `sets[].use`：`always`、`on_demand`（另有 `when`）、`manual`、`skill`、`mcp`。`sets` 和 `layouts` 都是空的，就是没被用到。
+- `sets[].only`（可选）：`["claude-code"]`，这个组合只把它给列出的 agent；没有这个字段就是都给。`layouts` 已按它筛过：布局里没有这些 agent 的落点就不列。
 - 技能另有 `required_by`（因为依赖而被装上时）；公共集有 `common: true`。
 - 加密条目只有元数据：`encrypted: true`，标题就是 ID，没有描述。
 - `version` 是条目内容的摘要，编辑时原样传回 `expected`。
@@ -1299,6 +1300,8 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 **`library.preview`** `{action, kind, id, …}`，`action` 是 `write`、`delete`、`rename_id`
 
+- 写组合时可以不传 `content`，改传 `fields`：和 `library.read` 返回的 `fields` 同形，改完原样传回，服务端写成规范 TOML。两者只能传一个，`fields` 只用于 `kind: "set"`。改「给谁用」就是改 `fields.only`：`{"notes": {"<id>": ["codex"]}, "skills": {…}, "mcp": {…}}`，去掉键就是都给。条目从组合里移走时，它的键由服务端去掉；键指向这个组合没用到的条目，返回 `invalid_format_v1`。
+- 改 `only` 照样按真实落点算：从某家拿走算移除，给更多家按新增内容的效果分档，都在 `targets` 里列出。
 - 写：`content`；技能可加 `path`（默认 `SKILL.md`）和 `executable`。删除不用别的参数。改名加 `new_id`。
 - `expected` 可以不传，按当前版本预览；传了就要对得上，否则 `plan_changed`。
 
@@ -1324,7 +1327,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `targets[].also`：`[{item, class, reasons}]`，这次没改到、但本机还没生效的条目，写入后那一轮会一起处理。刚导入、还没应用过时一定会有。`items` 为空的落点就是只因为它才列出来的。`files` 已经算上其中 `auto` 的部分。
 - `targets[].error`：这个落点算不出文件，附错误码和说明。
 
-**`library.write`** `{kind, id, content, path?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
+**`library.write`** `{kind, id, content | fields, path?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
 
 ```json
 {"kind": "note", "id": "guardrails", "commit": "2ca0…", "written": true, "version": "36c5…",
@@ -1390,3 +1393,72 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 - 技能的 `skills.d` 元数据（依赖、互斥、变体）不能在这里改；技能里的单个文件只能加和改，不能删。
 - 加密条目不能在这里改正文，第三方快照只读。
 - 恢复被删除的 ID 没有入口；同一个 ID 不能重新使用。
+
+### 12.16 批量导入：归组建议、布局绑定、去向（`m1-import-layout`）
+
+目标：导入后不用手改文件，挑好的内容就能装到该去的 agent。实现在 `V/import/batch/suggest.rs`、`V/layout/single/bind.rs`、`V/service/batch_ops.rs`；端到端用例在 `tests/v2_import_layout.rs`。
+
+**来源属于哪个人格**　`sources[]` 的 `persona` 可以不传，按这个顺序定：
+
+1. 调用者传的 `persona`；传公共集的 ID（一般是 `common`）就是明确不属于任何人格。
+2. 本机布局已给这个根绑定的组合（含 `set_override`）。
+3. 原生 profile 的名字。
+
+`import.batch_preview` 返回 `sources`，和传入的顺序一致：
+
+```json
+{"agent": "codex", "root": "~/.codex", "native_profile": "work",
+ "persona": "work", "from": "profile", "shared": false}
+```
+
+`from` 是 `chosen`、`layout`、`profile` 或 `none`。`shared: true` 表示这家的每个 profile 都读这个根（Codex 默认根），不能归给一个人格，界面不要给它选人格。
+
+**归组建议**　每条可选内容带 `suggestion`，只是建议，`choices` 说了算：
+
+```json
+{"set": "common", "only": ["hermes"], "basis": "one_agent", "reason": "只在 hermes 出现"}
+```
+
+| `basis` | 依据 | `set` | `only` |
+|---|---|---|---|
+| `shared` | 多家 agent 里内容相同 | 公共集 | 空 |
+| `persona` | 每处来源都属于同一个人格 | 该人格 | 文字为空；只在一家出现的技能和 MCP 是那一家 |
+| `one_agent` | 只在一家出现，看不出人格 | 公共集 | 那一家 |
+
+- 共享位置（清单里 `scope = "shared"`）的内容不算哪个人格的。
+- `column` 跟着建议走；有动态命令、疑似密钥、加载方式不一致的仍是 `attention`。
+- 两家给自己的说明起了同一个 ID 时，文字自动改成 `<id>-<人格或 agent>`；多家共有的说明叫 `shared-instructions` 或 `<人格>-instructions`。技能和 MCP 的名字是 agent 认的，重名仍要人改。
+
+**`choices[<key>]`** 多一个可选字段 `only: [agent ID]`，不传或空数组就是都给。落进组合文件的 `only`（format-v1 第 3 节）。选得比建议更宽（更多 agent 或别的人格）时，效果里有 `visibility_expansion`。
+
+**布局随归组生成**　勾选的每个根，在同一次提交里绑到它的人格：
+
+- Claude Code 和 Hermes 写 `set`（有 profile 的另写 `native_profile`）；Codex 同一个根只写一条，人格放进 `native_profiles`。
+- 新落点的 ID 是 `<agent>-<人格>`，没有人格就用 agent 名，重名再编号。绑定用到、库里还没有的组合会一起建出来（空的）。
+- 比较根时先展开本机变量，`${var:desk}/.codex` 和 `~/work/.codex` 是同一个根就不会重复加。
+- 已有布局只补缺的人格，记在 `layout.filled`；其他字、注释和顺序不动。补上人格的旧落点，下次应用照旧按布局变化在本机确认。
+- 和已有绑定不同就不写，列在 `layout.conflicts`，这时 `import.batch_commit` 返回 `blocked`，`details.conflicts` 相同，不弹确认：
+
+```json
+{"kind": "other_set", "target": "claude-code-personal", "agent": "claude-code", "home": "~/.claude-personal",
+ "native_profile": null, "bound": "personal", "wanted": "work"}
+```
+
+`kind: "shared_root"` 是想把 Codex 默认根归给一个人格。出路是改来源的 `persona`，或到知识库改布局。
+
+`layout.landings` 是导入后本机的全部落点：`[{id, agent, native_profile, persona, status}]`，还没选内容时也有。
+
+**每条内容去哪里**　`reach` 每个已选条目一行：
+
+```json
+{"key": "7c1e…", "id": "press", "set": "common", "only": ["hermes"], "targets": ["hermes"]}
+```
+
+- `targets` 是空的，就是选了却在这台电脑上哪儿都装不到，只存进知识库；界面要标出来。本机停用或缺变量的落点不算去处。
+- 有 `only` 又有去处的，写「只给 X」，不算装不到。
+- 确认摘要里逐条写同样的话。
+
+**顺带改的两处**
+
+- `local.apply` 一次只写一个落点，写共享文件（Codex `AGENTS.md`）时会把其他读者从所有权记录里挤掉，下一次改共用文字就误报「多了读者」而冻结。现在保留已记录、且本机生效清单里还有的读者。新读者第一次加入仍要确认，档位没有放宽。
+- 导入登记新落点时，仓库只导出一次、落点只解析一次（`approve_roots`）。

@@ -76,7 +76,12 @@ fn rejects_broken_references_and_shapes_with_file_context() {
         ("sets/personal.toml", "manual", "extends", "unknown field"),
         ("sets/common.toml", "palette", "catalog", "requires when"),
         ("sets/common.toml", "folio", "lost", "missing skill"),
-        ("sets/work.toml", "archive", "lost", "missing MCP"),
+        (
+            "sets/work.toml",
+            "\"archive\",\n]\nonly = { mcp = { archive",
+            "\"lost\",\n]\nonly = { mcp = { lost",
+            "missing MCP",
+        ),
         ("skills.d/folio.toml", "swatches", "lost", "requires"),
         ("skills.d/folio.toml", "requires", "needs", "unknown field"),
         (
