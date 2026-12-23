@@ -279,6 +279,15 @@ export function findingsOf(error: unknown): Finding[] {
   return Array.isArray(found) ? (found as Finding[]) : [];
 }
 
+/** The part of a round that did happen here, whatever became of its push. */
+export const mergedText = ({
+  received,
+  applied,
+}: ServiceError["details"]): string =>
+  received === true
+    ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
+    : "";
+
 const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
 /** Nobody can tell whether the change happened: say so, read again, never repeat it. */
 export function outcomeUnknown(error: unknown): boolean {

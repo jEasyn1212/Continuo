@@ -1,5 +1,6 @@
 //! `repo.init`, and the parts of a sync that `sync.run` (`round_ops`) and `sync.resolve` share.
 use super::{
+    round_ops::UNANSWERED,
     state::{
         active, check_commit_identity, checked, expand_path, pending_file, pending_import,
         read_state, remote_dir, staging, trusted_staging, Active, Pending, RemoteState, RepoState,
@@ -18,7 +19,7 @@ use crate::{
         },
         effective::status::Status,
         effects::AutoApply,
-        git::publish::{check_remote_url, local_remote_path, Incoming, Side, Staging},
+        git::publish::{check_remote_url, local_remote_path, unanswered, Incoming, Side, Staging},
         library::Library,
         secrets::grants::{Publication, PublicationState},
         secrets::publish::Vault,
@@ -402,14 +403,11 @@ fn resolve(
                     }
                 } else {
                     let (state, next) = match state {
-                        Some(PublicationState::NotPublished) => (
+                        Some(PublicationState::NotPublished) if !unanswered(&e) => (
                             "not_published",
                             "nothing reached the remote; run sync again to plan anew",
                         ),
-                        _ => (
-                            "unknown",
-                            "the push may have arrived; nothing is retried until the remote is checked again",
-                        ),
+                        _ => ("unknown", UNANSWERED),
                     };
                     let mut details = e.details.clone().unwrap_or_else(|| json!({}));
                     details["publication"] = json!(state);

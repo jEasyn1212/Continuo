@@ -42,6 +42,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Largest blob read back from the staging repository (matches the scan limit).
@@ -100,13 +101,6 @@ impl Outgoing {
     pub(crate) fn count(&self) -> usize {
         self.count
     }
-}
-
-pub(crate) enum Sent {
-    /// `updated` is false when the remote already had it.
-    Done { updated: bool },
-    /// Git ended without an answer of the remote. The commit may have arrived.
-    Unclear(crate::Error),
 }
 
 // These extensions share Staging's private index, scanner and transaction checks.
@@ -1443,24 +1437,17 @@ impl Staging {
 
     /// Publish without the transaction lock. The remote is asked for its `main` first; its
     /// identity is the last thing checked, right before the push. New commits on `main` are not
-    /// part of it: only `out.head` is sent, by its ID.
-    pub(crate) fn send(&self, round: &RoundLock, out: &Outgoing) -> Result<Sent> {
+    /// part of it: only `out.head` is sent, by its ID. `false`: the remote already had it.
+    pub(crate) fn send(&self, round: &RoundLock, out: &Outgoing) -> Result<bool> {
         let actual = self.advertised(Some(round), &out.url)?;
         self.descends(actual.as_deref(), out.base.as_deref(), &out.head)?;
         self.recognize(round.guard(), &out.url, &out.destination)?;
-        if cancel::cancelled() {
-            return Err(Code::Cancelled.err("cancelled before the push"));
-        }
-        match self.push_ref(Some(round), &out.url, out.base.as_deref(), &out.head) {
-            Ok(updated) => Ok(Sent::Done { updated }),
-            Err(e) if Code::GitFailed.is(&e) || Code::Cancelled.is(&e) => Ok(Sent::Unclear(e)),
-            Err(e) => Err(e),
-        }
+        self.push_ref(Some(round), &out.url, out.base.as_deref(), &out.head)
     }
 
     /// Whether a push without an answer arrived: only a look at the same remote, never a second
-    /// push. `None` when that cannot be found out now.
-    pub(crate) fn arrived(&self, round: &RoundLock, out: &Outgoing) -> Option<bool> {
+    /// push. `false` when it did not until now, or that cannot be found out.
+    pub(crate) fn arrived(&self, round: &RoundLock, out: &Outgoing) -> bool {
         let look = || -> Result<bool> {
             self.recognize(round.guard(), &out.url, &out.destination)?;
             let Some(tip) = self.advertised(Some(round), &out.url)? else {
@@ -1471,7 +1458,7 @@ impl Staging {
             }
             self.ancestor(&out.head, &tip)
         };
-        look().ok()
+        look().unwrap_or(false)
     }
 
     /// Record what was sent. Whatever this machine did meanwhile stays: only the baseline
@@ -1500,6 +1487,8 @@ impl Staging {
     /// the remote announces in that very session and the remote again when it moves the ref.
     /// `--force-with-lease` also drops Git's own check for a fast-forward, so that is made here:
     /// with both, history is never rewritten.
+    ///
+    /// An error for which `unanswered` holds is no refusal: the commit may still arrive.
     fn push_ref(
         &self,
         round: Option<&RoundLock>,
@@ -1513,6 +1502,12 @@ impl Staging {
             if !self.ancestor(base, head)? {
                 return Err(Code::PushRejected.err("fetch the remote before publishing"));
             }
+        }
+        if cancel::cancelled() {
+            return Err(Code::Cancelled.err("cancelled before the push"));
+        }
+        if cancel::time_left(Duration::MAX).is_zero() {
+            return Err(Code::GitFailed.err("no network time was left for the push"));
         }
         let lease = format!("--force-with-lease={MAIN}:{}", base.unwrap_or_default());
         // A bare ID would also match a branch or tag of that name, and Git would send that.
@@ -1534,14 +1529,17 @@ impl Staging {
         ];
         let out = self
             .git
-            .transfer(&self.dir, &args, &transport_env(), round)?;
+            .transfer(&self.dir, &args, &transport_env(), round)
+            .map_err(no_answer)?;
         let result = push_result(&String::from_utf8_lossy(&out.stdout), &refspec);
         match result {
             Some(PushResult::Refused) => {
                 Err(Code::PushRejected.err("remote main moved; fetch and merge before publishing"))
             }
             Some(result) if out.status.success() => Ok(result == PushResult::Updated),
-            _ => Err(Code::GitFailed.err("Git did not confirm the publication")),
+            _ => Err(no_answer(
+                Code::GitFailed.err("Git did not confirm the publication"),
+            )),
         }
     }
 }
@@ -1551,6 +1549,25 @@ enum PushResult {
     Updated,
     UpToDate,
     Refused,
+}
+
+/// A push that was started and ended without the remote's answer. The remote may have all of it
+/// and move `main` later, so that nothing is there yet proves nothing.
+fn no_answer(e: crate::Error) -> crate::Error {
+    let error = match Code::Cancelled.is(&e) {
+        true => Code::Cancelled.err("已取消；还不能确定有没有推上去，下次同步会核对"),
+        false => Code::GitFailed.err("推送没有得到回答；还不能确定有没有推上去，下次同步会核对"),
+    };
+    let mut details = e.details.unwrap_or_else(|| json!({}));
+    details["publication"] = json!("unknown");
+    error.details(details)
+}
+
+/// Whether the push may still arrive.
+pub(crate) fn unanswered(e: &crate::Error) -> bool {
+    e.details
+        .as_ref()
+        .is_some_and(|d| d["publication"] == "unknown")
 }
 
 /// What `git push --porcelain` says about the one update it was asked for. `None` for

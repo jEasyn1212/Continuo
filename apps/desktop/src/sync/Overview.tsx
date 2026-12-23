@@ -16,6 +16,7 @@ import {
   duration,
   entryName,
   findingsOf,
+  mergedText,
   patient,
   ruleText,
   time,
@@ -549,12 +550,9 @@ function Stopped({
       </div>
     );
   // The part that did happen comes first: the reason alone would read as if nothing had.
-  const { publication, received, applied, sent } = details;
+  const { publication, sent } = details;
   const { detail } = describeError(error);
-  const merged =
-    received === true
-      ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
-      : "";
+  const merged = mergedText(details);
   if (publication === "published")
     return (
       <div className="notice error" role="alert">
