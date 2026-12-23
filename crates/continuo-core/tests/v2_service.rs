@@ -477,7 +477,7 @@ fn credential_shaped_values_never_reach_an_envelope_or_a_prompt() {
     let text = fs::read_to_string(&local).unwrap();
     fs::write(&local, format!("{text}{} = 1\n", fake_token())).unwrap();
     let e = lab.fail("local.plan", json!({}), "invalid_format_v1");
-    assert!(e.message.contains("unknown field"), "{e}");
+    assert!(e.message.contains("不认识的字段"), "{e}");
     assert!(!shown(&e).contains(TOKEN_PART));
     assert!(!envelope(Err(e)).to_string().contains(TOKEN_PART));
     fs::write(&local, &text).unwrap();

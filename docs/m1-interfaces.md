@@ -242,6 +242,7 @@ Codex 对 `m1-batch1`（5223f3d）的交叉审查共 20 项，全部在本版处
 | `out/`、`adapters/` | `out()`、`adapters()` | 第一批不用 |
 
 - **事务锁**：整个本机只有一把锁 `TxLock`。服务层在每个修改操作 `authorize` 之后拿一次，先跑恢复、再重算计划，然后把锁放进 `Tx` 交给 `commit`；`commit` 再传给 `Writer` 和 `Staging`（参数 `&TxLock` 就是「持有锁」的证明，它们会核对 `lock.paths()` 是自己的那套路径）。包内代码不要自己再去拿锁，否则会自锁（`busy`）。
+- **同步轮次锁**：`RoundLock`（`state/sync-round.lock`）保证同一时间只有一个操作在和远端打交道，不保护任何本机状态。`sync.run` 从头到尾持有它；换远端、加入、裁决、重建、修复、发布密钥、批准或撤销设备、确认收件人这些操作（`service::excludes_rounds`）也要先拿它，等人确认时两把锁都放开。顺序固定：先轮次锁，后 `TxLock`；拿着 `TxLock` 时不许再去拿轮次锁。被占时最多等 60 秒，超时报 `syncing`，后台调用不等。
 - **等锁**：`ServiceEnv::lock()` 最多等 10 秒，超时仍是 `busy`，等待中能取消（`cancelled`）。同一进程里按先后排队；已经持锁的线程再拿会立刻 `busy`，不会等自己。`Caller::background` 不等，和以前一样让给正在进行的操作，定时的几轮不会堆起来。测试用 `with_lock_wait` 换成短上限。
 - **要锁的读操作**登记成 `Handler::LockedRead`：服务层先拿锁再调用处理函数，锁在 `Ctx::lock` 里。不要用 `Handler::Read` 再自己拿锁：先读一部分、等锁、再读剩下的，会把写之前和写之后的内容拼在一起。修改操作的第一次 `prepare` 在有本机状态时也在锁内跑，`authorize` 之前放开。
 
@@ -309,7 +310,7 @@ sequenceDiagram
     CLI->>S: local.rollback
     S->>A3: prepare: rollback_plan(receipt) → authorize → apply(Tx)
     CLI->>S: sync.run
-    S->>A5: remote()? → Staging::push（推送前扫全部外发历史，只快进）
+    S->>A5: 五步，联网时不持 TxLock（§9「`sync.run` 的五步」）
 ```
 
 ## 3. 服务层：所有入口走同一条路
@@ -358,6 +359,7 @@ sequenceDiagram
 | `external_change` | 磁盘字节不是任何已知状态，保留现场 |
 | `journal_pending` | 有未完成的写前日志且无法自动恢复，先处理 |
 | `busy` | 本机事务锁被占，等了 10 秒仍没轮到（后台调用不等） |
+| `syncing` | 正在同步：另一轮取回、推送或发布还没结束，等了 60 秒仍没轮到（后台调用不等） |
 | `probe_failed` | 装着的 agent 这次没有答出版本（太慢、启动失败），什么都没写，再试一次即可。不是版本变了，也不是没装，见 §12.27 |
 | `not_found` / `already_exists` | |
 | `invalid_format_v1` | 数据仓不合格式 v1（沿用 `format_v1` 的码） |
@@ -662,8 +664,17 @@ sequenceDiagram
 - **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码、摘要第一行和高风险效果的种类计数（§12.12），人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
 - **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。它能认出来：`system.version` 的 `owner_auth` 是 `test-double`（普通构建是 `macos`，非 macOS 是 `unavailable`），CLI 第一次确认前在 stderr 打一行警告（§12.12）。
 - **确认文本是转义过的**（§12.12）：名字里的控制字符、换行、方向和不可见字符都显示成 `\x1b`、`\n`、`\u{202e}` 这样的转义，过长截断。看起来怪的名字就是名字本身怪，不要当成 Continuo 自己的提示。预览和列表这类读接口（如 `sync.held`、接管预览）的 JSON 仍是原文，网页按文本显示，不是确认面。
+- **GitHub 仓库的身份每次都重新核实**：按仓库 ID 批准的远端，每次取回和推送前都用 `gh` 查一遍，查不成就不取回、不应用、不推送，也不沿用上一次的结论。`details.reason` 说明原因：`remote_unreachable`（连不上、超时、限流或 GitHub 出错，`git_failed`，稍后重试）、`remote_unverified`（回答无法识别，`git_failed`；没有 HTTP 状态、也看不出是连接失败的都算这一类）、`github_login`（没登录、登录失效或没装 `gh`，`blocked`，去登录）、`repository_not_visible`（仓库不存在，或当前账号看不到，`blocked`）。变成公开或换了 ID 仍是 `blocked`。批准时查不到、由人声明是私有仓的远端没有 ID 可比，只在 `gh` 明确说它是公开仓或给出了 ID 时停下，其余情况由后面的 Git 访问决定成败。
 - **读操作会排队**：`library.list / read / preview`、`adapter.list`、`sync.held`、`compose.preview`、`layout.preview_switch / preview_vars`、`local.plan / status / receipts / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
-- **联网时一直持锁**：`sync.run` 从取回、核对到推送都在同一次持锁里；`repo.remote`、`repo.join`、`sync.rebuild` 联网核对或取回时，以及发布密钥、批准设备、`library.encrypt` 等发布类操作取回和推送时也是。单条 git 命令最长 60 秒，网络慢时上面那些读操作会等满 10 秒后报 `busy`。`sync.status` 不拿锁，这时仍能读。
+- **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。冻结项的 `sync.decide` 不联网，只拿数据锁，和一轮同步的联网部分可以同时进行。源冲突的 `sync.resolve` 不同，它拿两把锁，并且持着数据锁核对远端、推送；这一轮不拆。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次申请加入中断后，`sync.run` 会先持锁核对那次申请，这是它唯一持锁联网的情况。`recovery.create` 请人输入口令之前那次取回（§12.23）也拿两把锁，问口令时两把都放开。`vendor.update` 不联系知识库的私有仓，只拿数据锁，不等同步；没有预览过就直接更新时，会持着数据锁下载。
+- **`sync.run` 的五步**（`service/round_ops.rs`，全程持轮次锁）：①持数据锁，恢复、前置检查，记下已批准的远端和可信基线；②不持锁，核实仓库身份、问远端头、把新提交取到 `refs/continuo/fetched`，有新提交时再核实一次身份和远端头，变了就丢弃；③持数据锁（等锁超过 3 秒就放开锁，回到②末尾再核实一次，连续三次都等太久则报 `busy`）、不联网，按这时的本机头和基线重新判断，合并、应用，定下要推的提交；④不持锁，再问远端头、核实身份，核对本机 Git 设置，紧接着推送 `<提交号>^{commit}`，并用 `--force-with-lease=refs/heads/main:<基线>`（首推为空）让推送自己核对旧值；⑤持数据锁，把基线推进到推送的那个提交。②期间基线或批准变了 → `plan_changed`；③④之间远端被推进、倒退、删除或抢先新建 → `push_rejected`，远端保持原样，下一轮再判断。Git 的回报要正好是这一个来源、目标的一条更新才算数，否则去查远端头，不直接写基线。推送已经开始、又没得到明确回答的（取消、超时、断线），查到已推才算推了，其余一律报 `details.publication = "unknown"`，因为远端可能收完了还没移动 `main`，下一轮从远端头认出来，不重推；只有推送没开始或远端明确拒绝才报 `not_published`。`sync.resolve` 同样。
+- **传输进程和轮次锁**：和远端通信的 Git 由一段很短的 `/bin/sh` 看护启动。看护进程拿着 `sync-round.lock` 的描述符等 Git 结束，Git 和它启动的程序（HTTP、ssh、凭据程序）都拿不到；数据锁从不外传。服务活着时照旧在回收子进程后显式解锁；服务被杀后，锁随 Git 结束而放开，比原时限多 5 秒还没结束，看护就清理整个传输进程组并放开锁。传输途中新启动的凭据缓存进程不占锁，正常结束时留着，只有到时限或 Git 被信号终止时随进程组一起清掉；用户原本就在跑的不在这个组里，不受影响。`gh` 不继承，它和 Git 共用同一套有上限的执行：边跑边读输出，读到结尾也算在 10 秒里，超时清理整个进程组；没有剩余时间或已取消时不启动。
+- **Git 设置**：每次问远端头之前和推送之前，读全部作用域的 `url.*`、`remote.<批准的地址>.*`、`http.*` 和 `core.sshCommand`。推送地址只能有一个并且等于批准的地址；指向别处的 `url`、`pushurl`、`vcs`、`insteadOf`、`pushInsteadOf`，写在 staging 里的代理或 ssh 命令，以及给网络地址指定的 `uploadpack`、`receivepack`，都报 `blocked`，`details.reason = "git_settings"`，`details.setting` 是设置名。用户自己全局配置里的代理和 ssh 命令照用。
+- **一轮的联网时限**：②和④合计，人发起的 90 秒，后台的 30 秒；推送没有回应或被取消时另给 15 秒查结果。问远端头单次最长 20 秒，查 GitHub 身份单次最长 10 秒，所以远端一开始就不响应时，一轮约 30 秒结束，轮次锁随之放开。后台 30 秒取不完的大更新要由人点一次同步。
+- **后台轮次不挡人**：第③步拿不到数据锁就放弃这一轮（`busy`，什么都没改）；第⑤步推送已经完成，每 0.1 秒看一眼锁是否空闲，最多 10 秒，不进排队。
+- **中断后不需要额外记录**：取回后中断，只多一个引用；合并后中断，下一轮推送 `main`；推送后没记上（中断，或返回里的 `recorded: false`），下一轮从远端头补记，不重推。补记之前 `sync.status` 的 `unpushed` 会偏大，不会偏小。
+- **同步还没实际验证过的情形**：磁盘写满、断电、按生产默认时限（等锁 10 秒和 60 秒，联网 90 秒和 30 秒）完整跑一遍。用例用的是缩短或放长的时限；真实 GitHub 和真实 SSH 也没有跑过。
+- **等人输入时不持锁**：确认框、macOS 验证（`repo.join` 的两次核对也是）和密钥、口令的输入窗口（§12.23）打开时，数据锁和轮次锁都是放开的。
 - **不拿锁的读操作**（`sync.status`、`layout.list`、`layout.vars` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
 
 ## 10. B1 格式与组合
@@ -1002,7 +1013,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 | `sync.held` | 读 | 冻结项（已批准版本 → 最新候选、原因、效果）、撤回后的钉住项、应用记录（最新在前）、离线摘要和提示。每个冻结项带 `item`（`目标:槽位:ID`），可以直接交给 `sync.decide` |
 | `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed`。可选的 `version` 核对人看到的是不是这个候选（§12.15） |
 | `sync.undo_apply` | 变更，按风险确认 | 默认仅撤回本机并钉住。显式 `revert_repository = true` 还会生成还原提交，需本机确认（§6）。写入器先记录撤回和提交号，切换完成前按原父提交更新 `main`，中断时由切换日志续做 |
-| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空 |
+| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空。`head` 是这时的本机头，`remote` 是远端已有的提交，`pushed` 只说这一轮推没推；`unpushed` 是本机比远端多几个提交，推送期间保存的不算已推；`sent` 是这一轮推了几个提交；`recorded: false` 表示推成功了，但还没记到本机，下一轮补记。第③步之后的失败在 `details` 里说明已经发生的事：`received`（取回的改动合进了本机）、`applied`（写进 agent 的项数）、`publication`（`not_published`、`unknown` 或 `published`）；`published` 时另有 `remote`、`sent` 和 `recorded`，错误码仍是原来的失败原因。`cancelled` 也一样 |
 | `sync.status` | 读 | 区分 `head`、`checkout`、`applied` 和上次可信 `remote`。报告未推数量、最早时间、最近成功收取、待审外改数、双改和冻结 |
 | `sync.check` | 读，管理权限 | 离线检查未发布历史及带工作树外改的候选快照。不会暂存、提交或更新远端 |
 | `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级。可选的 `version` 核对人看到的是不是这一批冲突（§12.15） |
@@ -1240,6 +1251,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 **草稿**
 
 - 编辑器里写 `useDraft(dirty, "「护栏」")`。换页、开入口、关浏览器标签时会自动拦下来问，并说出是哪一份。
+- App 里关窗口、Cmd+Q、从 Dock 退出、注销也会拦：弹出原生对话框「放弃没保存的修改？」，默认是「继续编辑」。网页只把没保存的有几处告诉 Rust（命令 `drafts`），不传内容和名字，所以框里只写几处。页面不用另外做什么。
 - 同一页里换条目要自己问：`const leave = useLeave(); if (await leave()) setSelected(id);`。
 - 存好后把 `dirty` 变回 `false`。
 
@@ -1273,7 +1285,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - 确认摘要、效果说明是核心给的中文原文，界面照原样显示，不改写，免得和原生对话框里的不一致。
 - `repo.join` 第二道确认现在和第一道一样带 `code` 和 `assurance`（§12.14）。界面直接用 `code`，不再自己算。
 - 没有浏览目录的操作，所以旧的目录选择器删了。选目录要等服务提供，或让人输入路径。
-- 直接关掉 App 窗口时，草稿提示（`beforeunload`）不一定出现，没有在真实 App 里验证过；要可靠拦住得改 `src-tauri/`。
+- 退出时的拦截（`src-tauri/src/leaving.rs`）测到了 AppKit 问委托、草稿数变化和两种回答，没有在真实 App 里点过窗口和对话框，留给真机验收。强制退出、崩溃和断电拦不住，草稿不落盘。
 
 **测试**
 
@@ -1858,7 +1870,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 **顺序**
 
 1. 预览、本机确认、macOS 验证，和以前一样；绑定和档位不变，输入的内容不进确认。
-2. **输入阶段**（新增，`Handler::Typed` 的 `ask`）：先短暂拿一次锁，核对计划还成立；`recovery.create` 这时会取回一次远端，确认能推送才往下走，免得让人抄下一个用不上的口令。然后放开锁，再请人输入。这期间页面的读操作、同步都不受影响。
+2. **输入阶段**（新增，`Handler::Typed` 的 `ask`）：先短暂拿一次锁（`recovery.create` 要联网，连轮次锁一起拿，同步正在进行就先等它），核对计划还成立；`recovery.create` 这时会取回一次远端，确认能推送才往下走，免得让人抄下一个用不上的口令。然后放开锁，再请人输入。这期间页面的读操作、同步都不受影响。
 3. 拿锁，重新核对计划，再提交。计划变了返回 `plan_changed`，`details.typed = "discarded"`：输入的内容立即清掉，什么都不写。
 
 新口令在输入一致时就用来包好恢复私钥，已有的口令当场用来解开恢复私钥，所以口令本身不会带进提交阶段。
@@ -2118,7 +2130,27 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 **用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 的单测。
 
-### 12.28 确认期间本机的密钥映射或程序变了
+### 12.28 App 自己的后台检查（`checking.rs`）
+
+只有 App 有；网页版和 CLI 不自己跑，定时跑用 launchd 模板。规则见 `docs/sync.md`「本机设置和节奏」。没有新操作，也没有改 `sync.run`。
+
+**什么时候跑**
+
+- 节奏用核心已有的 `sync::cadence::Cadence`：打开时一次，每轮结束后 5 分钟再来一次，失败后逐次拉长到最多 60 分钟。同一时间只有一个线程在跑，不会叠起来。
+- 每次先读 `sync.status`，`remote_configured` 是 `true` 并且 `disclosure` 是 `null` 才跑。没有库、没连远端、说明没看过，都不跑，也不算失败，5 分钟后再看一次。
+- 跑的就是 `sync.run`，身份是 `Caller::background`：没有确认者，不等锁，联网最多 30 秒。`busy`、`syncing` 算「这次不合适」，不算失败。源冲突（`details.source`）照常 5 分钟再取。
+- 人在 App 里 `sync.acknowledge` 成功后立刻跑一轮；`sync.run` 成功后重新计 5 分钟，并清掉之前的失败。
+
+**界面怎么知道**
+
+| 名字 | 说明 |
+|---|---|
+| 窗口事件 `continuo:checked` | 真的跑过一轮之后发出，不带数据。收到后重新读 `sync.status` 和下面这个命令 |
+| Tauri 命令 `last_check` | 最近一轮的结果：`null`（打开后还没跑过）或 `{at, error}`。`at` 是 1970 年起的秒数；`error` 是 `null` 或 `{code, message, details}`，内容和 `sync.run` 的错误一样，已经过滤 |
+
+后台失败不弹框，也不写进本机状态，关掉 App 就没有了；库里等人处理的事（冲突、冻结、汇总、通知）照旧在 `sync.status` 里。
+
+### 12.29 确认期间本机的密钥映射或程序变了
 
 以前 `programs.toml` 只在进入操作时读一次。人看着确认框的时候给密钥配上变量名，确认后仍按旧映射把密钥写进 agent 的配置。现在改成拿到锁以后再读，没有新操作、新参数，确认档位不变。
 

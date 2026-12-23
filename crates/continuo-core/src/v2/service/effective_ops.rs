@@ -503,7 +503,7 @@ pub(super) fn undo_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 Code::NeedsLocalConfirmation.err("confirm the repository revert on this machine")
             );
         }
-        super::repo_ops::sync_prepare(ctx, &Value::Null)?;
+        super::repo_ops::sync_plan(ctx)?;
     }
     prepare_undo(ctx, text(params, "record").unwrap_or_default(), repository)
 }

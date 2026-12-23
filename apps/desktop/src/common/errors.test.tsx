@@ -20,7 +20,7 @@ test("Every code of the service and of the local Web has Chinese words and a nex
       /"([a-z]+_[a-z_]+)"/g,
     ),
   ].map((m) => m[1]);
-  expect(core).toHaveLength(27);
+  expect(core).toHaveLength(28);
   expect(web.length).toBeGreaterThan(3);
   for (const code of [...core, ...web]) {
     expect(Object.keys(ERRORS)).toContain(code);
@@ -50,6 +50,28 @@ test("The service's own words are folded away, and an unknown code still reads w
   expect(folded.textContent).toContain("library is not clean (odd_code)");
   expect(folded.textContent).toContain("notes/b.md");
   expect(screen.queryByRole("button")).toBeNull();
+});
+
+test("Each reason a private repository could not be used has its own words", () => {
+  const reasons = [
+    ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(
+      /"(remote_[a-z]+|github_login|repository_not_visible|git_settings)"/g,
+    ),
+  ].map((m) => m[1]);
+  expect(new Set(reasons).size).toBe(5);
+  const said = [...new Set(reasons)].map((reason) => {
+    const text = describeError(
+      new ServiceError("blocked", "raw words", { reason }),
+    );
+    for (const words of [text.title, text.next]) {
+      expect(words).toMatch(/[一-鿿]/);
+      expect(words).not.toContain("raw words");
+      expect(words).not.toContain(reason);
+    }
+    return text.title;
+  });
+  expect(new Set(said).size).toBe(5);
+  expect(said).not.toContain(ERRORS.blocked[0]);
 });
 
 test("An agent's new version is named, and told apart from one that did not answer", () => {

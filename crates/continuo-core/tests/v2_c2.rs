@@ -496,6 +496,7 @@ fn typing_holds_no_lock_and_is_discarded_when_the_plan_changed() {
         let (now, free) = (now.clone(), free.clone());
         a.input.at_ask.replace(Some(Box::new(move || {
             drop(now.lock().expect("the lock is free while a person types"));
+            drop(now.round().expect("and a sync may run"));
             free.set(free.get() + 1);
             act();
         })));

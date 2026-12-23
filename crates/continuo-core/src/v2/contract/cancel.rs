@@ -7,11 +7,12 @@
 use super::error::Code;
 use crate::Result;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Default)]
@@ -42,6 +43,27 @@ impl Cancel {
 
 thread_local! {
     static CURRENT: RefCell<Option<Cancel>> = const { RefCell::new(None) };
+    static UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Run `call` with every Git and `gh` process it starts ended by `until`, also when nothing can
+/// cancel it. For the network part of a sync round only; it never bounds a local step.
+pub fn with_deadline<T>(until: Instant, call: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNTIL.set(self.0);
+        }
+    }
+    let _restore = Restore(UNTIL.replace(Some(until)));
+    call()
+}
+
+/// `limit`, or what is left until the current deadline when that is less.
+pub fn time_left(limit: Duration) -> Duration {
+    UNTIL.get().map_or(limit, |until| {
+        limit.min(until.saturating_duration_since(Instant::now()))
+    })
 }
 
 fn swap<T>(token: Option<Cancel>, call: impl FnOnce() -> T) -> T {

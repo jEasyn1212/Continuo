@@ -1,7 +1,7 @@
 //! What a confirmed operation takes from this machine's own files is read again under the lock:
 //! `programs.toml` and the agents' versions for a released secret, `local.toml` for everything
 //! else that writes connections. A file that changes while the person looks at the request never
-//! lets the old plan through (docs/m1-interfaces.md §12.28).
+//! lets the old plan through (docs/m1-interfaces.md §12.29).
 use super::*;
 
 const TOKEN: &str = "paper-token";
