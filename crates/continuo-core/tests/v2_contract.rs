@@ -135,6 +135,14 @@ impl Home {
         fs::create_dir_all(&data_dir).unwrap();
         fs::write(data_dir.join("sentinel"), b"CONTINUO_DATA_DIR sentinel").unwrap();
         fs::create_dir_all(home.join(".claude")).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         fs::write(home.join(".claude/CLAUDE.md"), b"# mine\n").unwrap();
         Self { dir, data_dir }
     }

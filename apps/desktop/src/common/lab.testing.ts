@@ -170,6 +170,10 @@ export class Lab {
 
   constructor() {
     this.put("../assets/index.html", "<!doctype html><title>Continuo</title>");
+    this.put(
+      ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+      '{"name":"@anthropic-ai/claude-code","version":"2.1.143"}',
+    );
     this.put(".claude/CLAUDE.md", "# Paper rules\n\nWrite the test first.\n");
   }
   private env = () => ({

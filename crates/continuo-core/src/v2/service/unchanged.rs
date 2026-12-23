@@ -193,6 +193,14 @@ mod tests {
             let root = tmp.path().canonicalize().unwrap();
             let home = root.join("home");
             fs::create_dir_all(home.join(".claude")).unwrap();
+            // What npm leaves: the version without starting a program.
+            let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+            fs::create_dir_all(&package).unwrap();
+            fs::write(
+                package.join("package.json"),
+                r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+            )
+            .unwrap();
             fs::write(home.join(".claude/CLAUDE.md"), "# Paper rules\n\nFold.\n").unwrap();
             let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
             let lab = Self {
@@ -415,7 +423,9 @@ mod tests {
     #[test]
     fn a_short_round_still_finds_a_hand_edit() {
         let lab = Lab::new();
-        // The round applied the note to this file; it is not only what was imported.
+        // Imported is not applied: the note is written to this file first.
+        let plan = lab.ok("local.plan", json!({}));
+        lab.ok("local.apply", json!({"plan": plan["binding"]}));
         let native = lab.home.join(".claude/CLAUDE.md");
         let applied = fs::read_to_string(&native).unwrap();
         let managed = applied.find("<!-- continuo:start -->").expect(&applied);

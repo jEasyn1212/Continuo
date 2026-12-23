@@ -43,6 +43,13 @@ pub(super) fn hermes(guard: &PathGuard, programs: &Programs, patience: Duration)
     }
 }
 
+/// What the npm package of Claude Code is called.
+const CLAUDE: &str = "@anthropic-ai/claude-code";
+const CLAUDE_PACKAGES: [&str; 2] = [
+    ".local/lib/node_modules/@anthropic-ai/claude-code",
+    ".npm-global/lib/node_modules/@anthropic-ai/claude-code",
+];
+
 /// Where a per-user npm install of the Codex CLI keeps its package (prefix under HOME only).
 const CODEX_PACKAGES: [&str; 2] = [
     ".local/lib/node_modules/@openai/codex",
@@ -53,13 +60,7 @@ const CODEX_PACKAGES: [&str; 2] = [
 /// package: what of an agent can be on this machine besides its configuration.
 pub(super) fn installs(agent: &str) -> Option<(&'static str, &'static [&'static str])> {
     Some(match agent {
-        "claude-code" => (
-            "claude",
-            &[
-                ".local/lib/node_modules/@anthropic-ai/claude-code",
-                ".npm-global/lib/node_modules/@anthropic-ai/claude-code",
-            ],
-        ),
+        "claude-code" => ("claude", &CLAUDE_PACKAGES),
         "codex" => ("codex", &CODEX_PACKAGES),
         "hermes" => ("hermes", &[".hermes/hermes-agent"]),
         _ => return None,
@@ -84,7 +85,7 @@ pub(super) fn codex(guard: &PathGuard, programs: &Programs, patience: Duration) 
     let home = guard.home();
     let installed = CODEX_PACKAGES.iter().find_map(|root| {
         guard.verify(&home.join(root)).ok()?;
-        codex_package(home, root)
+        package(&home.join(root), "@openai/codex")
     });
     match installed {
         Some(version) => Answer::Version(version),
@@ -95,16 +96,41 @@ pub(super) fn codex(guard: &PathGuard, programs: &Programs, patience: Duration) 
     }
 }
 
-fn codex_package(home: &Path, root: &str) -> Option<String> {
-    let file = format!("{root}/package.json");
-    let view = HostView::open(&[PathScope::new(home).file(file.clone())], &[]).ok()?;
-    let path = home.join(&file);
+/// Claude Code, installed in one of two ways: by npm, whose link leads into the package, or as
+/// one executable of its own. The package the program lies in says its version; otherwise the
+/// program does. A package below HOME that no program leads into comes last, because it stays
+/// behind when somebody changes from npm to the executable.
+pub(super) fn claude(guard: &PathGuard, programs: &Programs, patience: Duration) -> Answer {
+    let program = program(guard, programs, "claude");
+    let around = |program: &PathBuf| {
+        let real = program.canonicalize().ok()?;
+        let root = real.ancestors().find(|dir| dir.ends_with(CLAUDE))?;
+        package(root, CLAUDE)
+    };
+    if let Some(version) = program.as_ref().and_then(around) {
+        return Answer::Version(version);
+    }
+    if let Some(program) = program {
+        return probe_claude_cli(&program, &programs.path(), patience);
+    }
+    let left = CLAUDE_PACKAGES.iter().find_map(|root| {
+        let root = guard.home().join(root);
+        guard.verify(&root).ok()?;
+        package(&root, CLAUDE)
+    });
+    Answer::known(left)
+}
+
+/// The version the npm package in `root` says, when it is the one called `name`.
+fn package(root: &Path, name: &str) -> Option<String> {
+    let view = HostView::open(&[PathScope::new(root).file("package.json")], &[]).ok()?;
+    let path = root.join("package.json");
     let stat = view.stat(&path).ok()??;
     if stat.kind != NodeKind::File || stat.len > 256 * 1024 {
         return None;
     }
     let doc: serde_json::Value = serde_json::from_slice(&view.read(&path).ok()??).ok()?;
-    if doc.get("name")?.as_str()? != "@openai/codex" {
+    if doc.get("name")?.as_str()? != name {
         return None;
     }
     release(doc.get("version")?.as_str()?)
@@ -176,6 +202,11 @@ fn probe_cli(program: &Path, search: &str, patience: Duration) -> Answer {
             .or_else(|| line.strip_prefix("hermes "))
             .unwrap_or(line)
     })
+}
+
+/// `2.1.143 (Claude Code)`.
+fn probe_claude_cli(program: &Path, search: &str, patience: Duration) -> Answer {
+    launcher_version(program, search, "CLAUDE_CONFIG_DIR", patience, |line| line)
 }
 
 fn probe_codex_cli(program: &Path, search: &str, patience: Duration) -> Answer {
@@ -468,6 +499,79 @@ mod tests {
             said("0.177.4")
         );
         writer.join().unwrap();
+    }
+
+    /// npm (a link into the package, below HOME or shared) and the native installer (a link to
+    /// one executable) are told apart by where the program really is.
+    #[test]
+    fn claude_code_is_known_however_it_was_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, brew) = (root.join("home"), root.join("brew"));
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::create_dir_all(brew.join("bin")).unwrap();
+        let legacy = crate::v2::contract::LegacyDirs::new(&home, None);
+        let guard = PathGuard::new(home.clone(), legacy).unwrap();
+        let programs = Programs::with_shared(&home, [brew.join("bin")]);
+        let probe = || claude(&guard, &programs, LONG);
+        let run = |path: &Path, script: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            mode(path, 0o755);
+        };
+        let install = |prefix: &Path, version: &str| {
+            let package = prefix.join("lib/node_modules/@anthropic-ai/claude-code");
+            // Never started: the package says it.
+            run(&package.join("bin/claude.exe"), "exit 1");
+            let about = format!(r#"{{"name": "{CLAUDE}", "version": "{version}"}}"#);
+            fs::write(package.join("package.json"), about).unwrap();
+            package
+        };
+        let link = "../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
+        assert_eq!(probe(), Answer::Unknown, "not installed");
+
+        let package = install(&brew, "1.0.128");
+        symlink(link, brew.join("bin/claude")).unwrap();
+        assert_eq!(probe(), said("1.0.128"));
+        // A package that is something else, or says no version, is asked like any program.
+        fs::write(package.join("package.json"), "{}").unwrap();
+        assert_eq!(probe(), Answer::Silent("failed"));
+        run(
+            &package.join("bin/claude.exe"),
+            "echo '2.0.14 (Claude Code)'",
+        );
+        assert_eq!(probe(), said("2.0.14"));
+
+        // Below HOME, by its link and, without one, by where npm puts it.
+        install(&home.join(".local"), "2.0.1");
+        let own = home.join(".local/bin/claude");
+        symlink(link, &own).unwrap();
+        assert_eq!(probe(), said("2.0.1"));
+        fs::remove_file(&own).unwrap();
+        fs::remove_file(brew.join("bin/claude")).unwrap();
+        assert_eq!(probe(), said("2.0.1"));
+
+        // The native one is what starts now, whatever npm left behind.
+        let native = home.join(".local/share/claude/versions/2.1.143");
+        run(
+            &native,
+            "[ \"$1\" = --version ] && echo '2.1.143 (Claude Code)'",
+        );
+        symlink(&native, &own).unwrap();
+        assert_eq!(probe(), said("2.1.143"));
+        run(&native, "echo 'welcome'");
+        assert_eq!(probe(), Answer::Unknown, "an answer, but no version");
+        run(&native, "exit 2");
+        assert_eq!(probe(), Answer::Silent("failed"));
+        run(&native, "sleep 600");
+        let short = Duration::from_millis(150);
+        assert_eq!(claude(&guard, &programs, short), Answer::Silent("timeout"));
+        // It sees nothing of this computer's configuration.
+        run(
+            &native,
+            &format!("[ \"$HOME\" != '{}' ] && [ \"$CLAUDE_CONFIG_DIR\" = \"$HOME\" ] && [ -z \"$USER\" ] && echo 2.1.143", home.display()),
+        );
+        assert_eq!(probe(), said("2.1.143"));
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn script(lab: &Lab, default: &str, at: usize, mode: &str) {
 fn faked(lab: &Lab) {
     three_agents(lab);
     // Without the installed package Codex is asked by running it.
-    fs::remove_dir_all(lab.home.join(".local/lib/node_modules")).unwrap();
+    fs::remove_dir_all(lab.home.join(".local/lib/node_modules/@openai")).unwrap();
     let program = lab.home.join(".local/bin/codex");
     script(lab, "ok", 1, "ok");
     fs::write(&program, FAKE).unwrap();
@@ -204,4 +204,67 @@ fn a_takeover_says_when_an_agent_did_not_answer() {
     let (result, _) = lab.confirmed("local.takeover", json!({"plan": preview["plan"]}));
     result.unwrap();
     assert_ne!(native(&lab), before);
+}
+
+/// Claude Code is written in the versions its manifest names, 1.x and 2.x, and only when it
+/// says which one it is.
+#[test]
+fn claude_code_is_written_in_the_versions_that_are_supported() {
+    let lab = Lab::new();
+    lab.imported();
+    applied(&lab);
+    let package = lab
+        .home
+        .join(".local/lib/node_modules/@anthropic-ai/claude-code/package.json");
+    let instance = || {
+        let list = lab.ok("adapter.list", json!({}));
+        let mut all = list["adapters"].as_array().unwrap().iter();
+        all.find(|a| a["id"] == "claude-code").unwrap()["instances"][0].clone()
+    };
+    let installed = |version: &str| {
+        let about = json!({"name": "@anthropic-ai/claude-code", "version": version});
+        fs::write(&package, about.to_string()).unwrap();
+    };
+    for version in ["1.0.0", "1.0.128", "2.0.14", "2.1.143"] {
+        installed(version);
+        let found = instance();
+        assert_eq!(found["version"], version);
+        assert_eq!(found["support"], "supported", "{found}");
+        lab.ok("local.plan", json!({}));
+    }
+
+    // The program is asked when there is no package, and may not answer.
+    fs::remove_file(&package).unwrap();
+    let program = lab.home.join(".local/bin/claude");
+    let says = |script: &str| {
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let before = lab.claude_md();
+    lab.note("Said by the program.\n");
+    says("exit 1");
+    assert_eq!(instance()["support"], "no_answer");
+    let e = lab.fail("local.plan", json!({}), "probe_failed");
+    assert_eq!(details(&e)["agents"], json!({"claude-code": "failed"}));
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.claude_md(), before);
+    says("echo '2.1.143 (Claude Code)'");
+    lab.ok("sync.run", json!({}));
+    assert!(lab.claude_md().contains("Said by the program."));
+
+    fs::remove_file(&program).unwrap();
+    let before = lab.claude_md();
+    lab.note("Only for a version that is known.\n");
+    for (version, support) in [
+        ("0.2.126", "unsupported"),
+        ("3.0.0", "unsupported"),
+        ("latest", "unknown"),
+    ] {
+        installed(version);
+        assert_eq!(instance()["support"], support, "{version}");
+        lab.fail("local.plan", json!({}), "blocked");
+        lab.ok("sync.run", json!({}));
+        assert_eq!(lab.claude_md(), before, "{version}");
+    }
 }
