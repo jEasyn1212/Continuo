@@ -351,6 +351,14 @@ mod tests {
         fn import(&self) {
             let claude = self.home.join(".claude");
             std::fs::create_dir_all(&claude).unwrap();
+            // What npm leaves: the version without starting a program.
+            let package = self.home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("package.json"),
+                r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+            )
+            .unwrap();
             std::fs::write(claude.join("CLAUDE.md"), "Fold on paper lines.\n").unwrap();
             let mut params = json!({"agent": "claude-code", "root": "~/.claude"});
             let preview = present(self.env(), "import.preview", params.clone());

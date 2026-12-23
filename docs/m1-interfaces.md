@@ -602,7 +602,7 @@ sequenceDiagram
 | 第二批审查 B L3 | 第三方技能不能经服务导入 | 已落实（§12.25） |
 | 第二批审查 B L4 | `reclaim` 确认框和 `local.plan` 的效果带出整个目标的全部效果，并按落点重复 | 已落实（§12.9，随 M4） |
 | 第二批审查 B L5 | 新库首次 `sync` 前做 `import.batch_commit` 报 `push_rejected: remote main is missing`，没提示「先 sync」 | 已落实（§12.20）：没连私有仓或还没首推时，普通内容只提交到本机，之后由 `sync.run` 推送；需要私有仓的内容仍被挡住，并按三类列出。审查 A 的 L5 是 `sync.resolve` 的 `others` 校验，已在 `m1-review-a-fixes` 修，和这一条无关 |
-| 第二批审查 B L6 | Claude Code 不探测版本（清单 `>=1.0,<3.0`，没开 `require_version`），未知版本照样写；Hermes、Codex 已按「未知版本只读」 | B3/C5：补探测，或在 M1 写明例外 |
+| 第二批审查 B L6 | Claude Code 不探测版本（清单 `>=1.0,<3.0`，没开 `require_version`），未知版本照样写；Hermes、Codex 已按「未知版本只读」 | 已落实（`m1-probe-limit`）：`version_probe::claude`，清单开了 `require_version`，范围不变。见 §12.27 |
 | 第二批审查 B L7 | 接管后有外部改动时，`local.takeover_revert` 在预览阶段就返回 `external_change`，不记「退回未完成」，也没有引导；写入中途遇外改只靠 `v2_c5` 的故障钩子测 | 已落实（§12.16）：`local.takeover_revert_preview` 分类列出，`keep` 可以保留不一致的文件，「退回未完成」可以重试。写入中途遇外改仍只用故障钩子测 |
 | 第二批审查 B L8 | `MergeDriver::resolve`（`effective/exec.rs`）在命令不含 `${skill_dir:}` 时只核对程序本身（如 `/bin/sh`），不核对脚本参数 | C1、C4 |
 | 第二批审查 B L9 | 桌面端还带着 0.7 的视图（`ExecutionHosts`、`SessionWorkspace`、`TaskWorkspace`、`VirtualWorkspace` 等），与「不做 harness」冲突 | 已落实（D2a，§12.13）：旧视图和只为它们服务的代码（含 `api.ts` 的 `connectionControl`）全部删除 |
@@ -1071,7 +1071,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点、另两家的配置目录在时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没装（探不到版本），只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
   - `v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`：三家都有可核实的版本（Codex 来自假的固定启动器，Hermes 来自 `VERSION`），预览就绪；批处理和 MCP 只得到 `needs_local_confirmation`，错的 `plan` 返回 `plan_changed`；一次确认接管三家，导入的原文只在受管块里出现一次；接管回执不能当普通回执回滚，`local.rollback` 指向 `local.takeover_revert`；退回恢复原字节，备份保留，第二次退回被拒。
   - `v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`：接管后旧工具写回标记，`local.status` 报警并暂停 Codex 落点，`sync.run` 报 `paused_targets`，退回返回 `external_change`，文件不动。
-- **版本探测**：宿主对 Hermes 和 Codex 都做只读探测（`version_probe::hermes`、`version_probe::codex`，§6）。探不到或版本不受支持的落点照旧只读。
+- **版本探测**：宿主对 Claude Code、Hermes 和 Codex 都做只读探测（`version_probe::claude`、`version_probe::hermes`、`version_probe::codex`，§6、§12.27）。探不到或版本不受支持的落点照旧只读。
 
 ### 12.9 第二批交叉审查 B 修订（75863ce → 本版）
 
@@ -2251,6 +2251,8 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 | 版本变了，或变得认不出 | `confirmation_stale`（输入过密钥的是 `plan_changed`），`details.versions = [{agent, before, now}]` | `plan_changed`，同左 |
 | 没答上来 | `probe_failed`，`details.agents = {agent: "timeout" \| "failed"}` | 这个 agent 的落点这次不写，其余照常 |
 
+- **Claude Code**：先照 §12.30 找到 `claude`，看它真正在哪。npm 装的是一个链接，指进包 `@anthropic-ai/claude-code`，读那个包的 `package.json`，不启动程序，全局目录在哪都行（包括 Homebrew 的 npm）。原生安装是单个可执行文件，运行 `claude --version`，条件和 Codex 一样，临时目录另设成 `CLAUDE_CONFIG_DIR`。一个程序都找不到，才看主目录下两个 npm 目录里的包：从 npm 换到原生安装后旧包可能还在，不能拿它当现在的版本。清单范围是 `>=1.0, <3.0`，1.x 和 2.x 都能写。
+- 原生安装的 `claude` 很久没用时，第一次启动可能要将近 2 秒，会赶上时限，按「没答上来」处理，下一次就好。
 - 版本变了就停，即使重算出来的计划一样。绑定的内容没有改。
 - 从头就没答上来的 agent：它自己的改动不能接受、不能写入、不能接管（`probe_failed`，接管预览的阻断类型是 `agent_silent`），不会弹确认。别的 agent 照常。它在生效清单里的记录保持原样。
 - `sync.run`：它的改动冻结，原因 `no_answer`，类别是暂停；下一轮问到了自动恢复。取回远端之后、应用之前会再核对一次版本。
@@ -2387,7 +2389,6 @@ Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { pa
 
 - 装在三处以外、又从没运行过的 agent 会按没装跳过。它没有任何配置，跳过不会漏掉内容；运行过以后就会照上表停下。
 - 卸载后留下配置文件的，不算没装，要人移走。
-- Claude Code 的版本还没有探测，它的程序不能运行或版本不对时不会停下。
 - 同一家有几个落点、只有一部分能用时，照旧只接能用的那些，没列出其余的。
 
 **用例**：`v2_import_layout` 的 `not_installed`（没装时接管两家、装上再接一次；布局里有落点但没装，看过预览又装上；上表每一种，含 Homebrew 式的链接），`adapter::host` 的 `programs`、`version_probe` 单测。

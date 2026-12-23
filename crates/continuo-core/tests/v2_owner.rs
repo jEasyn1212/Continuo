@@ -337,6 +337,16 @@ fn a_hostile_server_name_reaches_every_confirmation_surface_escaped() {
     let lab = Lab::new();
     let desk = lab.home.join("desk");
     std::fs::create_dir_all(&desk).unwrap();
+    // What npm leaves: the version without starting a program.
+    let package = lab
+        .home
+        .join(".local/lib/node_modules/@anthropic-ai/claude-code");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+    )
+    .unwrap();
     let native = json!({"mcpServers": {HOSTILE: {"type": "stdio", "command": "paper-server"}}});
     std::fs::write(desk.join(".claude.json"), native.to_string()).unwrap();
     let service = lab.service();

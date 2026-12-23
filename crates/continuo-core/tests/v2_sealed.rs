@@ -129,6 +129,11 @@ impl Device {
         // Versions come from installed metadata: nothing runs, so a busy machine cannot make a
         // probe time out in the middle of a test.
         d.write(
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+            0o644,
+        );
+        d.write(
             ".local/lib/node_modules/@openai/codex/package.json",
             "{\"name\":\"@openai/codex\",\"version\":\"0.177.4\"}",
             0o644,
