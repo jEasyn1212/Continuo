@@ -507,8 +507,13 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
     );
   const grant = (id: string, to: string) =>
     void change.change(
-      () => change.run("secret.grant", { id, target: to }),
-      `${visible(id)} 可以在这台电脑上给 ${landing(to)} 用了。到「本机应用」写入后生效。`,
+      () =>
+        change.run<{ targets?: string[] } | null>("secret.grant", {
+          id,
+          target: to,
+        }),
+      (done: { targets?: string[] } | null) =>
+        `${visible(id)} 可以在这台电脑上给 ${(done?.targets?.length ? done.targets : [to]).map(landing).join("、")} 用了。到「本机应用」写入后生效。`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>
@@ -544,7 +549,18 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
       )}
       <ul className="rows">
         {ids.map((id) => {
-          const uses = list.uses?.filter((use) => use.id === id);
+          // Landings that read one place are one row: they are released together.
+          const uses = list.uses
+            ?.filter((use) => use.id === id)
+            .filter(
+              (use, index, all) =>
+                all.findIndex(
+                  (other) =>
+                    other.entry === use.entry &&
+                    (other.target === use.target ||
+                      other.with?.includes(use.target)),
+                ) === index,
+            );
           return (
             <li key={id}>
               <span>
@@ -591,9 +607,16 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                           {uses.map((use) => (
                             <li key={`${use.target}:${use.entry}`}>
                               <span>
-                                {landing(use.target)}
+                                {[use.target, ...(use.with ?? [])]
+                                  .map(landing)
+                                  .join("、")}
                                 {use.entry && (
                                   <small>{visible(use.entry)}</small>
+                                )}
+                                {!!use.with?.length && (
+                                  <small>
+                                    读的是同一个文件，放行一次就都能用
+                                  </small>
                                 )}
                               </span>
                               {use.status === "granted" ? (

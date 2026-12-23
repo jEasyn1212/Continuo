@@ -198,6 +198,11 @@ const service: Record<string, (params: Json) => Answer> = {
       local_only: [],
       drafts: [],
       paused: false,
+      // Shown and marked together, as landings that read one place are.
+      uses: ["claude-code", "codex"].map((target, _, all) => ({
+        ...{ id: "import-1", entry: "gallery", target, status: "pending" },
+        with: all.filter((other) => other !== target),
+      })),
     }),
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
@@ -1235,9 +1240,22 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await click("做完了，重新检查");
   await click("同步");
   await step("收尾");
-  expect(await screen.findAllByRole("button", { name: "放行" })).toHaveLength(
-    2,
+  const [release, ...others] = await screen.findAllByRole("button", {
+    name: "放行",
+  });
+  expect(others).toHaveLength(1);
+  // Both read one place here, so one answer is for both.
+  expect(
+    await screen.findAllByText(/读的是同一个文件，会一起放行/),
+  ).toHaveLength(2);
+  next(
+    "api_confirm secret.grant",
+    ok({ status: "已放行", targets: ["claude-code", "codex"] }),
   );
+  await act(async () => fireEvent.click(release));
+  await confirm();
+  expect(await screen.findAllByText("上次在这里放行过")).toHaveLength(2);
+  expect(changes("secret.grant")).toHaveLength(1);
 });
 
 test("Restore keeps the address after a stop between the two confirmations", async () => {

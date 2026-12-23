@@ -1257,6 +1257,45 @@ test("A connection whose change still waits is not offered a release", async () 
   expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
 });
 
+test("Landings that read one place are one row, and one release is for all of them", async () => {
+  const all = ["codex", "codex/work", "codex/personal"];
+  const uses = (status: string) =>
+    all.map((target) => ({
+      ...{ id: "github-token", target, entry: "github", status },
+      with: all.filter((other) => other !== target),
+    }));
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [
+      ...uses("pending"),
+      {
+        ...{ id: "github-token", target: "claude-code", entry: "github" },
+        ...{ status: "granted", with: [] },
+      },
+    ],
+  };
+  answers["secret.grant"] = new Ask({ targets: all });
+  await open();
+  await tab(/^设备与密钥/);
+  await click(
+    "放行和移除",
+    within(screen.getByText("github-token").closest("li")!),
+  );
+  const button = screen.getByRole("button", { name: "放行" });
+  const row = button.closest("li")!.textContent!;
+  expect(row).toContain("读的是同一个文件，放行一次就都能用");
+  for (const id of ["work", "personal"]) expect(row).toContain(id);
+  expect(panel().split("读的是同一个文件")).toHaveLength(2);
+  await click("放行");
+  await click("去确认");
+  expect(confirmed("secret.grant")).toHaveLength(1);
+  expect(confirmed("secret.grant")[0].params.target).toBe("codex");
+  expect(panel()).toMatch(/可以在这台电脑上给 .*work.*personal.* 用了/);
+});
+
 test("A reading that waits for another one is tried again", async () => {
   let first = true;
   answers["sync.held"] = () => {

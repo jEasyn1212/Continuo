@@ -259,6 +259,19 @@ export function describeError(error: unknown): ErrorText {
       next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
+  const readers = (details.targets as string[] | undefined)?.join("、");
+  if (details.reason === "readers_differ")
+    return {
+      title: "几个落点共用这条连接，要的内容不一样，没有放行",
+      next: `${((details.differs as string[] | undefined) ?? []).join("；") || (readers ?? "")}。把它们改成一样的，再放行一次。`,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "program_not_mapped")
+    return {
+      title: `这台电脑还没有写明命令「${String(details.command)}」是哪个程序，没有放行`,
+      next: `在 Continuo 配置目录的 programs.toml 里，给落点 ${String(details.target)} 写上这个命令对应的程序，再放行一次。`,
+      detail: detailOf(code, message, details),
+    };
   const conflicts = details.conflicts as
     { kind: string; targets?: string[] }[] | undefined;
   const others = details.others as Other[] | undefined;

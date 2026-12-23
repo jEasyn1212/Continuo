@@ -150,6 +150,8 @@ export interface SecretList {
     entry?: string;
     /** `unknown`: a change of this connection still waits for a decision. */
     status: "granted" | "pending" | "unknown";
+    /** Other landings that read the very same place: releasing one releases all of them. */
+    with?: string[];
   }[];
 }
 
