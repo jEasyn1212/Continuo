@@ -801,6 +801,97 @@ test("Conflicts are shown side by side and sent together once all are chosen", a
   expect(panel()).toContain("按你选的合好了。已经推到私有仓");
 });
 
+const set = (id: string, title: string) => ({ id, title });
+const group = (name: string) => screen.getByRole("group", { name });
+const sideText = (name: string, side: string) =>
+  within(group(name)).getByRole("radio", { name: side }).closest(".inset")!
+    .textContent;
+
+test("What each choice does to the sets is said before choosing", async () => {
+  const [both, deleted] = CONFLICTS;
+  answers["sync.status"] = status({
+    conflicts: ["notes/identity", "skills/git-flow", "sets/trip"],
+    source: { stamp: "s1" },
+  });
+  answers["sync.held"] = lists({
+    conflicts: [
+      {
+        ...both,
+        local: { ...both.local, sets: [set("common", "共用")] },
+        remote: { ...both.remote, sets: [] },
+        keep: null,
+      },
+      {
+        ...deleted,
+        local: { ...deleted.local, sets: [] },
+        remote: {
+          ...deleted.remote,
+          sets: [set("common", "共用"), set("extra", "新加的")],
+        },
+        keep: {
+          back: [set("common", "共用")],
+          gone: [set("trip", "出差"), set("lost", "旧的")],
+          replaced: [{ ...set("work", "工作"), by: "shelving" }],
+        },
+      },
+      {
+        entry: "sets/trip",
+        version: "seen",
+        local: { deleted: true, files: [], sets: [] },
+        remote: { ...side("sets/trip.toml", "x"), sets: [] },
+        keep: null,
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  const mine = "留这台电脑的";
+  const theirs = "留私有仓的";
+  expect(sideText("identity 文字", mine)).toContain(
+    "现在用在这些组合里：「共用」",
+  );
+  expect(sideText("identity 文字", theirs)).toContain("现在没有组合在用它");
+  expect(panel()).not.toContain("选这一边：留下它。现在");
+  expect(sideText("git-flow 技能", mine)).toContain(
+    "选这一边：删掉它，并从这些组合里去掉：「共用」、「新加的」。",
+  );
+  const kept = () => sideText("git-flow 技能", theirs);
+  expect(kept()).toContain("放回这些组合：「共用」");
+  expect(kept()).toContain("要用就自己加到别的组合：「出差」、「旧的」");
+  expect(kept()).toContain("组合「工作」里已经改用「shelving」");
+  for (const id of ["common", "extra", "trip", "work"])
+    expect(kept()).not.toContain(id);
+  expect(group("trip 组合").textContent).not.toMatch(/组合里|没有组合/);
+  // A set that is kept as well is no longer one that is gone.
+  await act(async () =>
+    fireEvent.click(
+      within(group("trip 组合")).getByRole("radio", { name: theirs }),
+    ),
+  );
+  expect(kept()).toContain("要用就自己加到别的组合：「旧的」");
+});
+
+test("An entry no set used says so, and an older service says nothing of sets", async () => {
+  answers["sync.status"] = conflicted("s1");
+  const [both, deleted] = CONFLICTS;
+  answers["sync.held"] = lists({
+    conflicts: [
+      both,
+      {
+        ...deleted,
+        local: { ...deleted.local, sets: [] },
+        remote: { ...deleted.remote, sets: [] },
+        keep: { back: [], gone: [], replaced: [] },
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(screen.getAllByRole("group")[0].textContent).not.toContain("组合");
+  expect(panel()).toContain("选这一边：删掉它。");
+  expect(panel()).toContain("没有组合用过它，要用就自己加到组合里");
+});
+
 test("A choice made for other content does not count", async () => {
   answers["sync.status"] = conflicted("s1");
   answers["sync.held"] = lists({ conflicts: CONFLICTS });
@@ -1164,6 +1255,45 @@ test("A connection whose change still waits is not offered a release", async () 
   expect(row("github").textContent).toContain("这条连接的改动还在等决定");
   expect(row("mirror").textContent).toContain("已放行");
   expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
+});
+
+test("Landings that read one place are one row, and one release is for all of them", async () => {
+  const all = ["codex", "codex/work", "codex/personal"];
+  const uses = (status: string) =>
+    all.map((target) => ({
+      ...{ id: "github-token", target, entry: "github", status },
+      with: all.filter((other) => other !== target),
+    }));
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [
+      ...uses("pending"),
+      {
+        ...{ id: "github-token", target: "claude-code", entry: "github" },
+        ...{ status: "granted", with: [] },
+      },
+    ],
+  };
+  answers["secret.grant"] = new Ask({ targets: all });
+  await open();
+  await tab(/^设备与密钥/);
+  await click(
+    "放行和移除",
+    within(screen.getByText("github-token").closest("li")!),
+  );
+  const button = screen.getByRole("button", { name: "放行" });
+  const row = button.closest("li")!.textContent!;
+  expect(row).toContain("读的是同一个文件，放行一次就都能用");
+  for (const id of ["work", "personal"]) expect(row).toContain(id);
+  expect(panel().split("读的是同一个文件")).toHaveLength(2);
+  await click("放行");
+  await click("去确认");
+  expect(confirmed("secret.grant")).toHaveLength(1);
+  expect(confirmed("secret.grant")[0].params.target).toBe("codex");
+  expect(panel()).toMatch(/可以在这台电脑上给 .*work.*personal.* 用了/);
 });
 
 test("A reading that waits for another one is tried again", async () => {

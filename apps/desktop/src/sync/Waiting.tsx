@@ -30,6 +30,7 @@ import {
   type Held,
   type HeldList,
   type RunReport,
+  type SetName,
   type Side,
   type Status,
 } from "./model";
@@ -215,6 +216,11 @@ function Conflicts({
                       {side === "local" ? "留这台电脑的" : "留私有仓的"}
                     </label>
                     <SideView side={conflict[side]} />
+                    <Sets
+                      conflict={conflict}
+                      side={side}
+                      stays={(set) => sideOf(`sets/${set}`) === side}
+                    />
                   </div>
                 ))}
               </div>
@@ -263,6 +269,66 @@ function SideView({ side }: { side: Side }) {
       )}
     </div>
   ));
+}
+
+const named = (sets: SetName[]) =>
+  sets.map(({ title }) => `「${visible(title)}」`).join("、");
+/**
+ * The sets that use an entry on one side. Where the other side deleted it, what choosing this
+ * one does to them, by the rules the confirmation is written with.
+ */
+function Sets({
+  conflict: { entry, keep, ...sides },
+  side,
+  stays,
+}: {
+  conflict: Conflict;
+  side: Choice;
+  /** Whether a set only this side has is kept by another choice on this page. */
+  stays: (set: string) => boolean;
+}) {
+  const { sets } = sides[side];
+  // An older service does not tell; sets and layouts are not in a set themselves.
+  if (!sets || !/^(notes|skills|mcp)\//.test(entry)) return null;
+  const using = sets.length
+    ? `现在用在这些组合里：${named(sets)}。`
+    : "现在没有组合在用它。";
+  if (!keep) return <p className="muted">{using}</p>;
+  if (sides[side].deleted) {
+    const out = sides[side === "local" ? "remote" : "local"].sets ?? [];
+    return (
+      <p>
+        选这一边：删掉它
+        {out.length > 0 && `，并从这些组合里去掉：${named(out)}`}。
+      </p>
+    );
+  }
+  const gone = keep.gone.filter((set) => !stays(set.id));
+  const none = !keep.back.length && !keep.gone.length && !keep.replaced.length;
+  return (
+    <>
+      <p className="muted">{using}</p>
+      <div>
+        选这一边：留下它。
+        <ul className="bullets">
+          {keep.back.length > 0 && <li>放回这些组合：{named(keep.back)}</li>}
+          {gone.length > 0 && (
+            <li>
+              原来还在这些组合里，组合现在没有了，要用就自己加到别的组合：
+              {named(gone)}
+            </li>
+          )}
+          {keep.replaced.map((set) => (
+            <li key={set.id}>
+              组合{named([set])}里已经改用「{visible(set.by)}
+              」，这一条不放回去
+            </li>
+          ))}
+          {none && <li>没有组合用过它，要用就自己加到组合里</li>}
+        </ul>
+      </div>
+    </>
+  );
 }
 
 const DECIDED = {

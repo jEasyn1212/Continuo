@@ -52,6 +52,21 @@ export interface Pin {
 export interface Side {
   deleted: boolean;
   files: { path: string; text?: string; unavailable?: Unavailable }[];
+  /** The sets that use it on this side. */
+  sets?: SetName[];
+}
+export interface SetName {
+  id: string;
+  /** What people call it; the ID where it has no title. */
+  title: string;
+}
+/** What keeping an entry does to the sets, when the other side deleted it. */
+export interface Keep {
+  back: SetName[];
+  /** Deleted on the other side as well, so it cannot go back there. */
+  gone: SetName[];
+  /** It was renamed there: `by` is in its place. */
+  replaced: (SetName & { by: string })[];
 }
 export interface Conflict {
   entry: string;
@@ -59,6 +74,8 @@ export interface Conflict {
   version?: string;
   local: Side;
   remote: Side;
+  /** `null` while both sides still have it. */
+  keep?: Keep | null;
 }
 export interface HeldList {
   held: Held[];
@@ -133,6 +150,8 @@ export interface SecretList {
     entry?: string;
     /** `unknown`: a change of this connection still waits for a decision. */
     status: "granted" | "pending" | "unknown";
+    /** Other landings that read the very same place: releasing one releases all of them. */
+    with?: string[];
   }[];
 }
 
