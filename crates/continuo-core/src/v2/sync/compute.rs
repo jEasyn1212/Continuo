@@ -89,6 +89,10 @@ pub(super) struct Planned {
     /// Connections whose credential grant C3 re-inspects after the switch.
     pub grants: BTreeSet<(String, String)>,
     pub held: Vec<Held>,
+    /// Landings left alone because the person gave them back.
+    pub given_back: BTreeSet<String>,
+    /// Landings left alone because nobody applied them or took them over here yet.
+    pub not_started: BTreeSet<String>,
 }
 
 struct Next {
@@ -135,6 +139,25 @@ struct Rendered {
     /// Where a landing's skills are behind a link it does not follow, and no other landing
     /// writes: a link that was there may be read elsewhere now, and nobody re-points it.
     out_of_reach: BTreeSet<PathBuf>,
+}
+
+/// Only the person writes to a landing they gave back.
+fn waits_for_person(target: &str) -> crate::Error {
+    Code::Blocked
+        .err("你退回了这个落点的接管，这里先不自动写；要恢复，请对它重新应用或者重新接管")
+        .details(serde_json::json!({
+            "target": target,
+            "next": "local.apply for this target, or local.takeover",
+        }))
+}
+
+fn waits_for_first_apply(target: &str) -> crate::Error {
+    Code::Blocked
+        .err("还没有写进这个 agent；先应用到这个落点，或者接管，以后才会自动更新")
+        .details(serde_json::json!({
+            "target": target,
+            "next": "local.apply for this target, or local.takeover",
+        }))
 }
 
 fn key_of(target: &str, slot: Slot, id: &str) -> EntryKey {
@@ -277,8 +300,8 @@ pub(crate) fn item_effects(
         Slot::Always | Slot::OnDemand => {
             effects.extend(note_effects(
                 id,
-                a.and_then(Item::body),
-                d.and_then(Item::body),
+                a.and_then(Item::text).as_deref(),
+                d.and_then(Item::text).as_deref(),
             ));
         }
         Slot::Skill => {
@@ -497,6 +520,20 @@ impl Engine<'_> {
         Ok(effects)
     }
 
+    /// Effects of putting the landings of `now` back to those of `then` outside a round: every
+    /// entry that comes back or goes back to another version, graded as an undo grades it.
+    pub(crate) fn returning(&self, now: &Ledger, then: &Ledger) -> Result<Effects> {
+        let (now, then) = (self.approved(now), self.approved(then));
+        let mut effects = Effects::none();
+        for (key, back) in &then {
+            let current = now.get(key);
+            if current.map(Versioned::version).transpose()? != Some(back.version()?) {
+                effects.extend(self.content_effects(key, current, Some(back))?);
+            }
+        }
+        Ok(effects)
+    }
+
     /// Approved landings as last rendered: sources served, `${skill_dir:}` expanded to
     /// verified copies.
     fn approved_rendered(&self, l: &Ledger) -> Result<Vec<(Instance, ResolvedTarget)>> {
@@ -695,11 +732,13 @@ impl Engine<'_> {
 
     /// Serve every next target: worktree-backed items from the worktree at `w` when it holds
     /// exactly that version, else from a held copy; copy installs always from a held copy;
-    /// `${skill_dir:}` from the bound copy. Returns the held copies still to write.
+    /// `${skill_dir:}` from the bound copy. What is left to the person never reads the worktree again:
+    /// it could not follow. Returns the held copies still to write.
     fn serve(
         &self,
         next: Vec<(String, Next)>,
         at_w: &Entries,
+        by_hand: &BTreeSet<String>,
         copies: &mut BTreeMap<PathBuf, FileChange>,
         unservable: &mut BTreeSet<EntryKey>,
     ) -> Result<Vec<Served>> {
@@ -716,6 +755,7 @@ impl Engine<'_> {
                 commits.insert(effective::slot_key(slot, &id), v.commit.clone());
                 let in_worktree = match &item {
                     Item::Skill(s) if s.install == SkillInstall::Copy => None,
+                    _ if by_hand.contains(&tid) => None,
                     Item::Skill(_) | Item::OnDemand(_) => self.worktree_source(&item, at_w)?,
                     _ => None,
                 };
@@ -1222,10 +1262,35 @@ impl Engine<'_> {
             Some(c) => self.hooks.unopened(c)?,
             None => BTreeMap::new(),
         };
-        let absent = match &commit {
+        let mut absent = match &commit {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
         };
+        let missing: BTreeSet<String> = absent.keys().cloned().collect();
+        // Given back by the person: not rendered, and nothing of theirs is anyone's to remove.
+        let mut given_back = BTreeSet::new();
+        for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
+            .chain(pairs.iter().map(|(i, t)| (i, &t.id)))
+        {
+            if self.hooks.given_back(id, instance) {
+                absent.insert(id.clone(), Some(instance.home.clone()));
+                given_back.insert(id.clone());
+            }
+        }
+        // Never applied here: not rendered either, but nothing there is recorded as its own, so
+        // it holds no other landing back.
+        let mut not_started = BTreeSet::new();
+        if self.hooks.first_by_hand() {
+            for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
+                .chain(pairs.iter().map(|(i, t)| (i, &t.id)))
+            {
+                if !given_back.contains(id) && !l.started(id, instance) {
+                    absent.entry(id.clone()).or_default();
+                    not_started.insert(id.clone());
+                }
+            }
+        }
+        let by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
         let confidential = Confidential::load(self.staging);
         // Targets whose agent did not say its version: they wait, and what is on record about
         // them stays (an instance without a version would outlive the slow moment).
@@ -1292,6 +1357,18 @@ impl Engine<'_> {
                 for k in keys.difference(later) {
                     let a = approved.get(k);
                     let d = desired.get(k);
+                    // The one thing of a landing left to the person that a round may not pass over: a
+                    // connection the agent still runs that would load other code.
+                    if by_hand.contains(&k.target)
+                        && !match a.map(|a| (&a.item, &a.commit)) {
+                            Some((Item::Mcp(m), at)) if readers::opaque(m) => {
+                                self.code_changed(at, c)?
+                            }
+                            _ => false,
+                        }
+                    {
+                        continue;
+                    }
                     let va = a.map(Versioned::version).transpose()?;
                     if let Some(why) = unopened.get(&k.target) {
                         // What arrived for this landing cannot be read here, so its effect is
@@ -1434,6 +1511,13 @@ impl Engine<'_> {
                     let h = l
                         .held(k)
                         .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                    let runs = matches!(approved.get(k).map(|a| &a.item), Some(Item::Mcp(m)) if readers::opaque(m));
+                    if given_back.contains(&k.target) && !runs {
+                        return Err(waits_for_person(&k.target));
+                    }
+                    if not_started.contains(&k.target) {
+                        return Err(waits_for_first_apply(&k.target));
+                    }
                     if silent.contains(&k.target) || h.reasons.contains(&Reason::NoAnswer) {
                         return Err(Code::ProbeFailed
                             .err("the agent of this target did not say its version; sync again")
@@ -1533,6 +1617,11 @@ impl Engine<'_> {
                 if r.undo.is_some() {
                     return Err(Code::AlreadyExists.err("this apply was already undone"));
                 }
+                if let Some(change) =
+                    (r.changes.iter()).find(|c| given_back.contains(&c.key.target))
+                {
+                    return Err(waits_for_person(&change.key.target));
+                }
                 if *repository {
                     if status.source.is_some()
                         || !self.staging.source_drafts(self.worktree)?.is_empty()
@@ -1619,10 +1708,10 @@ impl Engine<'_> {
                     .filter(|(k, _)| !held_by_tiers(&tiers, k))
                     .map(|(k, (_, _, t))| (k.clone(), t.clone()))
                     .collect();
-                let next = self.next_targets(&l, &pairs, &returning, &approved, &moving);
+                let next = self.next_targets(&l, &pairs, &returning, &approved, &moving, &by_hand);
                 let mut copies = BTreeMap::new();
                 let mut unservable = BTreeSet::new();
-                let served = self.serve(next, &at_w, &mut copies, &mut unservable)?;
+                let served = self.serve(next, &at_w, &by_hand, &mut copies, &mut unservable)?;
                 // An entry that moves but cannot be served is frozen (paused); an approved
                 // reader that cannot be redirected keeps the worktree where it is.
                 let mut added = false;
@@ -1828,6 +1917,29 @@ impl Engine<'_> {
                     left.push(old.place());
                 }
             }
+        }
+        // One nobody applied that the layout dropped leaves nothing behind.
+        next.landings.retain(|id, _| {
+            commit.is_none()
+                || !not_started.contains(id)
+                || desired_ids.contains(id.as_str())
+                || missing.contains(id)
+        });
+        // Whoever was written here goes on being written, under the name and at the place it has
+        // now; one that is only missing for the moment keeps its place.
+        let mut started: BTreeMap<String, Instance> = next
+            .landings
+            .iter()
+            .filter(|(id, a)| l.started(id, &a.instance) || moving.keys().any(|k| &k.target == *id))
+            .map(|(id, a)| (id.clone(), a.instance.clone()))
+            .collect();
+        for (id, at) in l.starts() {
+            if missing.contains(&id) {
+                started.entry(id).or_insert(at);
+            }
+        }
+        if l.started.is_some() || !started.is_empty() {
+            next.started = Some(started);
         }
         let recorded = left::after(&owned, &rendered.native);
         left::keep(&mut next, left.iter().cloned(), &recorded, self.host);
@@ -2064,6 +2176,8 @@ impl Engine<'_> {
             record: record_id,
             grants,
             held: held_list,
+            given_back,
+            not_started,
         })
     }
 
@@ -2074,6 +2188,7 @@ impl Engine<'_> {
         returning: &[Landing],
         approved: &Entries,
         moving: &BTreeMap<EntryKey, Option<Versioned>>,
+        by_hand: &BTreeSet<String>,
     ) -> Vec<(String, Next)> {
         let mut ids: BTreeSet<String> = l.landings.keys().cloned().collect();
         ids.extend(moving.keys().map(|k| k.target.clone()));
@@ -2082,6 +2197,17 @@ impl Engine<'_> {
             let landing = l.landings.get(&tid);
             let desired = pairs.iter().find(|(_, t)| t.id == tid);
             let moves = moving.keys().any(|k| k.target == tid);
+            // Given back or never applied: left as it is, once nothing of it reads the active worktree or a copy
+            // that is gone.
+            let reads = |a: &Landing| {
+                let skills = a.target.skills.iter().map(|s| &s.source);
+                let notes = a.target.on_demand.iter().map(|n| &n.path);
+                let mut sources = skills.chain(notes);
+                sources.any(|path| path.starts_with(self.worktree) || !path.exists())
+            };
+            if by_hand.contains(&tid) && !moves && !landing.is_some_and(reads) {
+                continue;
+            }
             // Part of a layout change went along with another landing: the rest still waits as
             // one, so this landing is not taken for changed yet.
             let part = l

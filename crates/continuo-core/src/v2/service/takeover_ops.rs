@@ -11,6 +11,7 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
+    import_ops,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -23,14 +24,14 @@ use crate::{
         layout::single::Selection,
         takeover::{
             self, Blocker, BlockerKind, LandingReadiness, LegacyController, ManualOnlyLegacy,
-            Takeover, TakeoverLanding,
+            Takeover, TakeoverLanding, Without,
         },
         writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{cell::RefCell, collections::BTreeSet, path::PathBuf};
 
 /// What C5 asks of the integrator, answered from this machine's approved state.
 /// Commit and layout are read when C5 asks for them: recovery and write-back detection never
@@ -42,6 +43,62 @@ struct ServiceHooks<'a> {
     selection: Option<Selection>,
     local: Option<String>,
     replace_links: BTreeSet<PathBuf>,
+    /// Landings of the commit last asked for that did not come out, with the reason.
+    failed: RefCell<Vec<targets::Failed>>,
+}
+
+impl ServiceHooks<'_> {
+    /// Whether `agent`, which has these landings, is on this machine: its program or its own
+    /// configuration. What nobody can look at, and a root nobody can work out yet, may have it.
+    fn installed<'l>(
+        &self,
+        agent: &str,
+        landings: impl Iterator<Item = Option<&'l PathBuf>>,
+    ) -> bool {
+        let Some(roots) = landings.map(Option::<&PathBuf>::cloned).collect() else {
+            return true;
+        };
+        !self.env.adapters().not_here(agent)
+            || import_ops::configured(self.env, agent, roots).unwrap_or(true)
+    }
+}
+
+/// What stops a landing of an agent that is on this machine, and what to do about it.
+fn stopped(landing: &targets::Failed, name: &str) -> String {
+    let id = &landing.id;
+    let details = landing.error.details.as_ref();
+    let list = |value: &Value| -> String {
+        let items = value.as_array().into_iter().flatten();
+        items
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    if let Some(files) = details.map(|d| list(&d["shadowed_by"])) {
+        if !files.is_empty() {
+            return format!(
+                "落点 `{id}` 停着：{name} 会改读 {files}，不读 Continuo 写的那份。先清空或移走它，再重新预览"
+            );
+        }
+    }
+    if let Some(missing) = details.map(|d| list(&d["status"]["missing"])) {
+        if !missing.is_empty() {
+            return format!(
+                "落点 `{id}` 用到的变量在这台电脑上还没有值：{missing}。先在本机应用页的「布局变量」里填好"
+            );
+        }
+    }
+    if Code::NotFound.is(&landing.error) {
+        return format!(
+            "这台电脑上有 {name}，但落点 `{id}` 的目录里没有它的配置。先运行一次 {name}，再重新预览；配置在别处的，到知识库改布局里的目录"
+        );
+    }
+    let reason = match details.and_then(|d| d["status"]["reason"].as_str()) {
+        Some(reason) => reason,
+        None if landing.disabled => "已在本机停用。要接管，先重新启用它",
+        None => &landing.error.message,
+    };
+    format!("落点 `{id}`（{name}）现在接管不了：{reason}")
 }
 
 impl takeover::Hooks for ServiceHooks<'_> {
@@ -82,7 +139,51 @@ impl takeover::Hooks for ServiceHooks<'_> {
             instance: u.instance,
             target: u.target,
         }));
+        // A folder alone is not an agent: its landing is not one to take over.
+        let mut failed = landed.failed;
+        for agent in self.required_agents() {
+            let own = |l: &&TakeoverLanding| l.instance.agent == agent;
+            let homes = out.iter().filter(own).map(|l| Some(&l.instance.home));
+            let others = failed.iter().filter(|f| f.agent == agent);
+            if self.installed(&agent, homes.chain(others.map(|f| f.home.as_ref()))) {
+                continue;
+            }
+            for l in out.extract_if(.., |l| l.instance.agent == agent) {
+                failed.push(targets::Failed {
+                    id: l.target.id,
+                    agent: l.instance.agent,
+                    home: Some(l.instance.home),
+                    disabled: false,
+                    error: Code::NotFound.err("this agent is not installed"),
+                });
+            }
+        }
+        self.failed.replace(failed);
         Ok(out)
+    }
+
+    fn without(&self, agent: &str) -> Result<Without> {
+        let failed = self.failed.borrow();
+        let own: Vec<_> = failed.iter().filter(|f| f.agent == agent).collect();
+        if !self.installed(agent, own.iter().map(|f| f.home.as_ref())) {
+            return Ok(Without::NotInstalled {
+                targets: own.iter().map(|f| f.id.clone()).collect(),
+            });
+        }
+        let name = takeover::agent_name(agent);
+        let reasons: Vec<String> = own.iter().map(|f| stopped(f, &name)).collect();
+        Ok(match &own[..] {
+            [first, ..] => Without::Blocked {
+                target: Some(first.id.clone()),
+                detail: reasons.join("；"),
+            },
+            [] => Without::Blocked {
+                target: None,
+                detail: format!(
+                    "缺少必需的 agent 落点：{agent}。这台电脑上有 {name}，布局里还没有接它。先在知识库页「再导入」，把它接进布局，再重新预览"
+                ),
+            },
+        })
     }
 
     fn approved_sources(&self, repo_id: &str) -> Result<Vec<PathBuf>> {
@@ -138,6 +239,7 @@ fn with_links<T>(
         selection: active.local.as_ref().map(|l| l.selection.clone()),
         local: active.local.as_ref().map(|l| l.text.clone()),
         replace_links: replace_links.clone(),
+        failed: RefCell::default(),
     };
     let takeover = Takeover {
         paths: env.paths(),
@@ -325,11 +427,43 @@ pub(super) fn revert_commit(
     let Batch { id, keep } = downcast(prepared)?;
     let proof = confirmation
         .ok_or_else(|| Code::NeedsLocalConfirmation.err("a revert is always confirmed locally"))?;
-    with_takeover(ctx.env, &tx.lock, |t| {
+    let mut out = with_takeover(ctx.env, &tx.lock, |t| {
         Ok(serde_json::to_value(
             t.revert(&tx.lock, &id, &keep, &proof)?,
         )?)
-    })
+    })?;
+    if let Some(round) = catch_up(ctx.env, &tx.lock)? {
+        out["apply"] = round;
+    }
+    Ok(out)
+}
+
+/// The one round after a revert: it took the active worktree back to before the takeover, and
+/// everything else on this machine reads the library's latest commit. The landings that were
+/// given back are not written. A round that fails does not undo the revert, and the next sync
+/// runs it again; `None` when no revert is waiting for one.
+pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
+    if !takeover::store::load_state(env.paths())?.catch_up {
+        return Ok(None);
+    }
+    let run = || -> Result<Value> {
+        let active = active(env)?;
+        let staging = trusted_staging(env, &active.state);
+        let head = staging
+            .head()?
+            .ok_or_else(|| Code::NotFound.err("no staging history"))?;
+        // Only what was live or reviewed here: another tip waits for the person, as in a sync.
+        if !staging.reviewed(&head) && !staging.is_trusted_tip(&head)? {
+            return Err(Code::Blocked
+                .err("review the unrecognized staging tip before syncing")
+                .details(json!({"commit": head, "next": "sync.repair"})));
+        }
+        env.probes().settle(env.guard(), false, Code::PlanChanged)?;
+        super::effective_ops::round(env, lock, &head, None)
+    };
+    let report = run().unwrap_or_else(|e| json!({"error": e}));
+    takeover::store::caught_up(lock)?;
+    Ok(Some(report))
 }
 
 /// Startup recovery under the service's lock: an interrupted takeover or revert journal is
@@ -373,6 +507,11 @@ pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
             "created_at": b.created_at,
             "backup_path": b.backup_path,
         })));
+    out["given_back"] = json!(state
+        .given_back
+        .iter()
+        .map(|g| json!({"target": g.target, "batch_id": g.batch_id, "at": g.at}))
+        .collect::<Vec<_>>());
     out["revert_incomplete"] = json!(state.revert_incomplete.as_ref().map(|r| json!({
         "batch_id": r.batch_id,
         "reason": r.reason,

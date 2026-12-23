@@ -72,6 +72,15 @@ const secretEffect = (path: string) => ({
   detail: "binds secret handle(s) [import-1] to MCP server `gallery`",
 });
 
+const TRIP = {
+  name: "trip",
+  default: null,
+  local: null,
+  value: null as string | null,
+  targets: ["claude-code"],
+  mcp: [],
+};
+
 /** What the service remembers. */
 let world: {
   /** What a scan finds; without it, `AGENTS`. */
@@ -102,6 +111,10 @@ let world: {
   /** What a newer service adds. */
   facts: Json;
   thisDevice?: string;
+  /** The first landing still needs the variable `trip`. */
+  lacking?: boolean;
+  /** What the next sync leaves to the person. */
+  byHand?: string[];
 };
 let sent: { command: string; method: string; params: Json }[];
 /** Answers used once instead of the service's own, by `command method`. */
@@ -114,6 +127,7 @@ const CONFIRMED = new Set([
   "repo.join",
   "import.batch_commit",
   "layout.select",
+  "layout.set_vars",
   "local.apply",
   "local.takeover",
   "secret.grant",
@@ -159,7 +173,16 @@ const service: Record<string, (params: Json) => Answer> = {
               title: null,
               description: null,
               selected: world.selected,
-              targets: TARGETS,
+              targets: world.lacking
+                ? TARGETS.map((t, at) =>
+                    at
+                      ? t
+                      : {
+                          ...t,
+                          status: { state: "pending", missing: ["trip"] },
+                        },
+                  )
+                : TARGETS,
               needs: [],
               problem: null,
             },
@@ -183,7 +206,31 @@ const service: Record<string, (params: Json) => Answer> = {
   "sync.run": () => {
     if (world.approved) world.pushed = true;
     world.checkout = world.commit;
-    return ok({ remote: world.pushed ? head() : null });
+    return ok({
+      remote: world.pushed ? head() : null,
+      apply: world.byHand && { manual_steps: world.byHand },
+    });
+  },
+  "layout.vars": () =>
+    ok({ vars: [TRIP, { ...TRIP, name: "code", value: "/x" }] }),
+  "layout.preview_vars": ({ vars }) =>
+    ok({
+      plan: digest(40),
+      unchanged: false,
+      effects: [],
+      vars: [
+        {
+          ...TRIP,
+          before: { local: null, value: null },
+          after: { local: (vars as Json).trip, value: `${HOME}/away` },
+        },
+      ],
+      targets: [],
+      unresolved: [],
+    }),
+  "layout.set_vars": () => {
+    world.lacking = false;
+    return ok({ written: true, apply: null });
   },
   "sync.acknowledge": () => {
     world.facts = { ...world.facts, disclosure: null };
@@ -202,6 +249,11 @@ const service: Record<string, (params: Json) => Answer> = {
       local_only: [],
       drafts: [],
       paused: false,
+      // Shown and marked together, as landings that read one place are.
+      uses: ["claude-code", "codex"].map((target, _, all) => ({
+        ...{ id: "import-1", entry: "gallery", target, status: "pending" },
+        with: all.filter((other) => other !== target),
+      })),
     }),
   // Nothing in it yet, so 知识库 offers the import.
   "library.list": () =>
@@ -234,6 +286,9 @@ const service: Record<string, (params: Json) => Answer> = {
                   {
                     variant: "default",
                     repo: ready(i.id)!.repo,
+                    branch:
+                      ((vendors ?? []) as Json[]).find((v) => v.id === i.id)
+                        ?.branch ?? null,
                     commit: digest(9),
                     subdir: "fold",
                     license: "UNKNOWN",
@@ -919,7 +974,14 @@ test("A third-party skill is read only when asked, says what is missing, and is 
   world.items = [item("rules"), item("fold", { ...link, sources: both })];
   world.vendor = (grant) =>
     grant.repo
-      ? { view: { repo: grant.repo, missing: [], problem: null } }
+      ? {
+          view: {
+            repo: grant.repo,
+            listed_branch: "next",
+            missing: [],
+            problem: null,
+          },
+        }
       : { view: { repo: null, missing: ["repo"], problem: null } };
   await connected();
   await screen.findByText("已勾选 1 项");
@@ -941,6 +1003,15 @@ test("A third-party skill is read only when asked, says what is missing, and is 
   // Now it can be chosen, one by one, and keeps the name its source knows.
   await screen.findByText(/第三方技能，Claude Code 在用/);
   expect(now()).toContain("许可不明");
+  // The branch in the list is an offer; the person takes it.
+  expect(now()).toContain("跟来源的默认分支。来源清单里写的是「next」分支");
+  await click("以后跟「next」分支");
+  await screen.findByText(/跟来源的「next」分支/);
+  expect(now()).toContain("先把所有电脑上的 Continuo 都升级");
+  await click("以后跟默认分支");
+  await screen.findByText(/跟来源的默认分支/);
+  await click("以后跟「next」分支");
+  await screen.findByText(/跟来源的「next」分支/);
   expect(screen.queryByLabelText("从别处链接来的技能")).toBeNull();
   await screen.findByText("已勾选 1 项");
   await act(async () =>
@@ -954,7 +1025,7 @@ test("A third-party skill is read only when asked, says what is missing, and is 
   await confirm();
   await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
   expect(changes("import.batch_commit")[0].params.vendors).toEqual([
-    { id: "fold", sources, repo },
+    { id: "fold", sources, repo, branch: "next" },
   ]);
 });
 
@@ -1216,7 +1287,7 @@ test("A takeover that is refused shows every reason and can wait", async () => {
   render(<App />);
   await step("接管这台电脑上的 agent");
   await screen.findByText(/目录与文件互换/);
-  await screen.findByText("codex");
+  await screen.findByText("Codex");
   expect(screen.queryByRole("button", { name: "按这份计划接管" })).toBeNull();
   world.ready = true;
   await click("刷新");
@@ -1312,7 +1383,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   });
 
   await step("预览并写入这台电脑");
-  const row = within(await screen.findByLabelText("claude-code"));
+  const row = within(await screen.findByLabelText("Claude Code"));
   expect((await row.findByText("新建")).closest("li")!.textContent).toContain(
     "~/claude-code.json",
   );
@@ -1330,7 +1401,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
 
   await step("收尾");
   const list = screen.getByLabelText("暂时不能用的连接").textContent;
-  expect(list).toBe("galleryclaude-code、codex");
+  expect(list).toBe("galleryClaude Code、Codex");
   expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
 
   // Later, with the passphrase: one sync, then each connection can be released.
@@ -1341,9 +1412,71 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await click("做完了，重新检查");
   await click("同步");
   await step("收尾");
-  expect(await screen.findAllByRole("button", { name: "放行" })).toHaveLength(
-    2,
+  const [release, ...others] = await screen.findAllByRole("button", {
+    name: "放行",
+  });
+  expect(others).toHaveLength(1);
+  // Both read one place here, so one answer is for both.
+  expect(
+    await screen.findAllByText(/读的是同一个文件，会一起放行/),
+  ).toHaveLength(2);
+  next(
+    "api_confirm secret.grant",
+    ok({ status: "已放行", targets: ["claude-code", "codex"] }),
   );
+  await act(async () => fireEvent.click(release));
+  await confirm();
+  expect(await screen.findAllByText("上次在这里放行过")).toHaveLength(2);
+  expect(changes("secret.grant")).toHaveLength(1);
+});
+
+test("A value the layout lacks is set where the files are written, and what a sync leaves is told", async () => {
+  Object.assign(world, {
+    library: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    lacking: true,
+    byHand: ["在 `~/.claude/old.md` 里删掉旧的那段"],
+    commit: 2,
+  });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "restore", open: true, library: { head: head() } }),
+  );
+  render(<App />);
+  await step("预览并写入这台电脑");
+  await click("同步");
+  expect(
+    (await screen.findByRole("region", { name: "还要你自己做" })).textContent,
+  ).toContain("里删掉旧的那段");
+
+  const row = within(await screen.findByLabelText("Claude Code"));
+  row.getByText("要先填上 trip，才能写入。");
+  const form = within(screen.getByRole("region", { name: "先填这台电脑的值" }));
+  const field = await form.findByLabelText(/^trip/);
+  // Only what is lacking is asked here.
+  expect(form.queryByLabelText(/^code/)).toBeNull();
+  await act(async () =>
+    fireEvent.change(field, { target: { value: "~/away" } }),
+  );
+  await click("预览影响");
+  await click("设成这些值");
+  await confirm();
+  expect(changes("layout.set_vars")[0].params).toEqual({
+    vars: { trip: "~/away" },
+    plan: digest(40),
+  });
+  // The same step goes on, and what was left to do is still there.
+  await row.findByRole("button", { name: "写入 1 个文件" });
+  expect(screen.queryByRole("region", { name: "先填这台电脑的值" })).toBeNull();
+  await step("预览并写入这台电脑");
+  screen.getByRole("region", { name: "还要你自己做" });
+  await click("下一步");
+  await step("收尾");
+  expect(
+    screen.getByRole("region", { name: "要你自己做的" }).textContent,
+  ).toContain("old.md");
 });
 
 test("Restore keeps the address after a stop between the two confirmations", async () => {

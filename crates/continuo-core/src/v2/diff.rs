@@ -441,7 +441,8 @@ fn note_value(path: &str, text: &str, at: &str) -> Option<String> {
     }
 }
 
-fn document(path: &str, text: &str) -> Option<Value> {
+/// A structured file by its extension; `None` when it does not parse.
+pub(crate) fn document(path: &str, text: &str) -> Option<Value> {
     let format = match Path::new(path).extension()?.to_str()? {
         "json" => StructFormat::Json,
         "toml" => StructFormat::Toml,

@@ -1173,14 +1173,8 @@ fn after_a_switch_a_new_landing_is_written_and_a_leaving_one_is_decided() {
     let (listed, _) = switch(&lab, "travel");
     let items = held(&lab);
     assert!(items.iter().any(|i| i.starts_with("codex:")), "{items:?}");
-    assert!(items.iter().any(|i| i.starts_with("spare:")), "{items:?}");
-    assert!(
-        !items
-            .iter()
-            .any(|i| i.starts_with("claude-code:") || i.starts_with("hermes:")),
-        "{items:?}"
-    );
-
+    // The new one is not decided entry by entry: writing it is the person's to start.
+    assert!(items.iter().all(|i| i.starts_with("codex:")), "{items:?}");
     assert!(status(&lab, "spare").is_empty(), "nothing was written yet");
     let plan = lab.ok("local.plan", json!({"target": "spare"}));
     assert_eq!(changed(&lab, &plan, "remove"), set(&[]), "{plan}");
@@ -1226,7 +1220,7 @@ fn an_imported_landing_is_still_written_for_the_first_time_after_a_switch() {
             + &target("hermes", "hermes", ".hermes")),
     );
     switch(&lab, "travel");
-    assert!(!held(&lab).is_empty());
+    assert_eq!(held(&lab), Vec::<String>::new());
     for (target, root) in AGENTS.iter().zip(ROOTS) {
         let plan = lab.ok("local.plan", json!({ "target": target }));
         assert_eq!(plan["tier"], "confirm", "{plan}");
@@ -1774,8 +1768,8 @@ fn a_landing_that_moves_takes_everything_from_its_old_directory() {
 }
 
 /// A connection that was taken away starts a program again when it comes back: that is a new
-/// connection, whatever receipt it comes from. One that only goes back to its earlier value is
-/// not (§12.16).
+/// connection, whatever receipt it comes from. So does one that goes back to the program it
+/// had before (§12.16).
 #[test]
 fn a_connection_that_comes_back_with_a_rollback_is_a_new_one() {
     let lab = Lab::new();
@@ -1784,38 +1778,48 @@ fn a_connection_that_comes_back_with_a_rollback_is_a_new_one() {
         fs::write(lab.home.join(path), text).unwrap();
         fs::set_permissions(lab.home.join(path), fs::Permissions::from_mode(0o600)).unwrap();
     }
-    lab.reviewed_files(&[("mcp/crane.toml", CRANE.as_bytes(), false)]);
     for (target, (path, mine)) in AGENTS.into_iter().zip(MINE) {
         let read = || fs::read_to_string(lab.home.join(path)).unwrap();
+        let connection =
+            |text: &str| lab.reviewed_files(&[("mcp/crane.toml", text.as_bytes(), false)]);
+        connection(CRANE);
         uses(&lab, "mcp = [\"crane\"]\n");
         apply(&lab, target);
         let with = read();
         assert!(with.contains("paper-crane"), "{target}");
+        connection(&CRANE.replace("paper-crane", "other-crane"));
+        let changed = apply(&lab, target);
+        let other = read();
+        assert!(!other.contains("paper-crane"), "{target}");
+        returns(&lab, &changed, &read, &other, &with);
+
         uses(&lab, "");
         let gone = apply(&lab, target);
         assert_eq!(read(), mine, "{target}");
-
-        let preview = lab.ok(
-            "local.rollback_preview",
-            json!({ "receipt": gone["receipt"] }),
-        );
-        let effects = preview["effects"].as_array().unwrap();
-        let connects = |e: &&Value| e["kind"] == "mcp_connection" && e["entry"] == "crane";
-        assert_eq!(effects.iter().filter(connects).count(), 1, "{preview}");
-        let params = json!({"receipt": gone["receipt"], "plan": preview["binding"]});
-        for caller in [Caller::mcp(Policy::FULL), Caller::cli_batch(Policy::FULL)] {
-            let e = lab
-                .service
-                .call(&caller, "local.rollback", params.clone())
-                .unwrap_err();
-            assert_eq!(e.code, "needs_local_confirmation", "{target}");
-            assert_eq!(read(), mine, "{target}");
-        }
-        let (result, shown) = grades::check("local.rollback mcp", || {
-            lab.confirmed("local.rollback", params.clone())
-        });
-        result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
-        assert_eq!(shown[0].binding, preview["binding"].as_str().unwrap());
-        assert_eq!(read(), with, "{target}");
+        returns(&lab, &gone, &read, mine, &with);
     }
+}
+
+/// Taking `write` back turns `now` into `then`, and only the device owner can.
+fn returns(lab: &Lab, write: &Value, read: &dyn Fn() -> String, now: &str, then: &str) {
+    let receipt = json!({ "receipt": write["receipt"] });
+    let preview = lab.ok("local.rollback_preview", receipt);
+    let effects = preview["effects"].as_array().unwrap();
+    let connects = |e: &&Value| e["kind"] == "mcp_connection" && e["entry"] == "crane";
+    assert_eq!(effects.iter().filter(connects).count(), 1, "{preview}");
+    let params = json!({"receipt": write["receipt"], "plan": preview["binding"]});
+    for caller in [Caller::mcp(Policy::FULL), Caller::cli_batch(Policy::FULL)] {
+        let e = lab
+            .service
+            .call(&caller, "local.rollback", params.clone())
+            .unwrap_err();
+        assert_eq!(e.code, "needs_local_confirmation");
+        assert_eq!(read(), now);
+    }
+    let (result, shown) = grades::check("local.rollback mcp", || {
+        lab.confirmed("local.rollback", params.clone())
+    });
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(shown[0].binding, preview["binding"].as_str().unwrap());
+    assert_eq!(read(), then);
 }

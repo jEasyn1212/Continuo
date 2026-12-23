@@ -292,6 +292,63 @@ fn both_taken() -> (Device, Value, [String; 2]) {
     (a, batch, ids.try_into().unwrap())
 }
 
+/// Nobody took these over: each root starts with an apply of its own, also when the directory
+/// is the other one's, and what one of them stops using stays for the other.
+#[test]
+fn each_of_the_two_roots_starts_by_hand() {
+    let a = Device::with_shared_skills();
+    a.import_found(a.batch(&FOUR));
+    let status = a.call("local.status", json!({})).unwrap();
+    let rows = status["targets"].as_array().unwrap().iter();
+    let mut ids: Vec<String> = rows
+        .filter(|t| t["agent"] == "claude-code")
+        .map(|t| t["target"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort_by_key(|id| id.contains("personal"));
+    let [first, second]: [String; 2] = ids.try_into().unwrap();
+    // The originals are out of the way, so an apply is enough.
+    for id in ["guide", "press"] {
+        fs::rename(a.at(DIR).join(id), a.at("hub").join(format!("old-{id}"))).unwrap();
+    }
+    let round = || {
+        let done = a.call("sync.run", json!({})).unwrap();
+        assert!(done["apply"]["error"].is_null(), "{done:#}");
+        assert_eq!(a.held(), [Value::Null; 0], "{done:#}");
+        done["apply"]["not_started"].clone()
+    };
+    let before = a.all();
+    let waiting = round();
+    assert!([&first, &second]
+        .iter()
+        .all(|t| waiting.as_array().unwrap().contains(&json!(t))));
+    assert_eq!(a.all(), before);
+
+    let guide = format!("{DIR}/guide");
+    a.call("local.apply", json!({ "target": second })).unwrap();
+    assert_eq!(a.readers(&guide), [second.clone()]);
+    a.write(
+        "skill",
+        "guide",
+        json!({"content": GUIDE.replace("grain", "crease")}),
+    );
+    a.accept_all();
+    let waiting = round();
+    assert!(waiting.as_array().unwrap().contains(&json!(first)));
+    let read = || fs::read_to_string(a.at(DIR).join("guide/SKILL.md")).unwrap();
+    assert!(read().contains("crease"));
+    let own = |all: &BTreeMap<PathBuf, Node>| all[&a.at(".claude/CLAUDE.md")].clone();
+    assert_eq!(own(&a.all()), own(&before));
+
+    let done = a.call("local.apply", json!({ "target": first })).unwrap();
+    assert_eq!(a.readers(&guide), [first.clone(), second.clone()]);
+    a.call("local.rollback", json!({ "receipt": done["receipt"] }))
+        .unwrap();
+    assert_eq!(a.readers(&guide), [second.clone()]);
+    assert_eq!(own(&a.all()), own(&before));
+    assert!(read().contains("crease"));
+    assert_eq!(fs::read_link(a.at(LINK)).unwrap(), a.at(DIR));
+}
+
 /// Later somebody points the link elsewhere, or puts a directory in its place. That landing
 /// stops with the reason, nothing follows it, and what the other root has stays.
 #[test]

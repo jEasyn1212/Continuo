@@ -284,6 +284,9 @@ impl Device {
         }
         let git = |args: &[&str]| Git::default().run(&kit, args, None).unwrap();
         git(&["init", "--template=", "-b", "main"]);
+        // Git 2.47 and later goes on tidying in the background after a commit, with lock files
+        // that come and go while this folder is compared.
+        git(&["config", "maintenance.auto", "false"]);
         let from = "https://source.invalid/art/paper-kit.git";
         git(&["remote", "add", "origin", from]);
         git(&["add", "--", "."]);

@@ -4,6 +4,9 @@ import {
   ErrorNotice,
   Page,
   useAgents,
+  Said,
+  useNames,
+  useTitle,
   useLocalAction,
   useShell,
 } from "../common";
@@ -43,6 +46,8 @@ import type { EntryProps } from ".";
 export function RestoreEntry({ onBack, onDone }: EntryProps) {
   const { sync } = useShell();
   const { layout } = useAgents();
+  const nameOf = useNames();
+  const title = useTitle();
   const { progress, update } = useProgress("restore");
   const devices = useFresh(
     sync ? `devices@${sync.head}@${sync.remote}` : null,
@@ -101,7 +106,7 @@ export function RestoreEntry({ onBack, onDone }: EntryProps) {
               ) : !list ? (
                 <p role="status">正在读取设备名单…</p>
               ) : member ? (
-                <CatchUp />
+                <CatchUp progress={progress} update={update} />
               ) : (
                 <>
                   <p>
@@ -152,7 +157,7 @@ export function RestoreEntry({ onBack, onDone }: EntryProps) {
             summary: layout && `本机在用「${layout.title ?? layout.id}」。`,
             body: () => (
               <>
-                <CatchUp />
+                <CatchUp progress={progress} update={update} />
                 <ChooseLayout />
               </>
             ),
@@ -161,7 +166,7 @@ export function RestoreEntry({ onBack, onDone }: EntryProps) {
             title: "预览并写入这台电脑",
             done: progress.written,
             summary: "看过了。没写完的可以在「本机应用」里继续。",
-            body: () => <WriteFiles update={update} />,
+            body: () => <WriteFiles progress={progress} update={update} />,
           },
           {
             title: "收尾",
@@ -208,14 +213,17 @@ export function RestoreEntry({ onBack, onDone }: EntryProps) {
           ...(locked
             ? byConnection(waiting).map(
                 ([connection, agents]) =>
-                  `${connection}（${agents.join("、")}）暂时不能用，要先输入恢复口令。`,
+                  `${nameOf("mcp", connection)}（${agents.map(title).join("、")}）暂时不能用，要先输入恢复口令。`,
               )
             : byConnection(waiting).map(
                 ([connection, agents]) =>
-                  `放行 ${connection} 的密钥（${agents.join("、")}）。`,
+                  `放行 ${nameOf("mcp", connection)} 的密钥（${agents.map(title).join("、")}）。`,
               )),
           ...(progress.written
-            ? ["重新打开已经开着的 agent，让它读到新内容。"]
+            ? [
+                "重新打开已经开着的 agent，让它读到新内容。",
+                ...progress.byHand.map((text) => <Said text={text} />),
+              ]
             : []),
         ]}
       />

@@ -98,6 +98,8 @@ export interface TakeoverStatus {
     created_at: number;
     backup_path: string;
   } | null;
+  /** Given back with a takeover and not written since. */
+  given_back: { target: string; batch_id: string; at: number }[];
   revert_incomplete: {
     batch_id: string;
     reason: string;
@@ -126,12 +128,10 @@ export interface MachineStatus extends Omit<
   LocalStatus,
   "targets" | "takeover"
 > {
-  targets: {
-    target: string;
-    agent: string;
+  targets: (Omit<LocalStatus["targets"][number], "regions"> & {
     regions: Region[];
     kept_packages?: KeptPackage[];
-  }[];
+  })[];
   takeover?: Partial<TakeoverStatus>;
   left?: LeftBehind[];
 }
@@ -151,6 +151,10 @@ export interface RevertPreview {
   kept: string[];
   /** Old tools Continuo stopped and starts again. */
   legacy_entries_to_restore: LegacyEntry[];
+  /** Landings nothing is written to by itself afterwards. */
+  gives_back?: string[];
+  /** Links into the library's checkout that are put back leading to a copy of their own. */
+  fixed_links?: string[];
   /** Only a person runs these; Continuo never stopped them. */
   legacy_entries_manual: LegacyEntry[];
 }
@@ -159,4 +163,6 @@ export interface Reverted {
   kept_paths: string[];
   legacy_restored: boolean;
   backup_preserved: string;
+  /** The round that brings the checkout to the latest commit again; the revert stands. */
+  apply?: { error?: { code: string; message: string } };
 }

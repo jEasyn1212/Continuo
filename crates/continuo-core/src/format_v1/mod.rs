@@ -11,8 +11,8 @@ use std::{
     path::Path,
 };
 
-pub(crate) use assets::git_remote;
 pub use assets::UnchunkedSnapshots;
+pub(crate) use assets::{git_branch, git_remote};
 pub use lists::merge_list;
 
 /// A verified, logical vendor file, after reassembling any chunks.

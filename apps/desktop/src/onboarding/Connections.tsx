@@ -1,4 +1,11 @@
-import { call, LandingLabel, useLocalAction, useShell } from "../common";
+import {
+  call,
+  LandingLabel,
+  useLocalAction,
+  useNames,
+  useShell,
+  useTitle,
+} from "../common";
 import { dependentKey } from "./labels";
 import type { Dependent, Progress, Update } from "./progress";
 import { Ended, Needs, useChange, useFresh } from "./steps";
@@ -17,8 +24,10 @@ export function Connections({
   unlock?: () => void;
 }) {
   const { sync } = useShell();
+  const nameOf = useNames();
+  const title = useTitle();
   const secrets = useFresh(sync ? `secrets@${sync.head}` : null, () =>
-    call<{ published: string[] }>("secret.list"),
+    call<{ published: string[]; uses?: Use[] }>("secret.list"),
   );
   const waiting = progress.connections.filter(
     (d) => !progress.granted.includes(dependentKey(d)),
@@ -41,8 +50,8 @@ export function Connections({
         <ul className="rows" aria-label="暂时不能用的连接">
           {byConnection(waiting).map(([connection, agents]) => (
             <li key={connection}>
-              <strong>{connection}</strong>
-              <span className="muted">{agents.join("、")}</span>
+              <strong>{nameOf("mcp", connection)}</strong>
+              <span className="muted">{agents.map(title).join("、")}</span>
             </li>
           ))}
         </ul>
@@ -67,12 +76,28 @@ export function Connections({
             key={dependentKey(d)}
             dependent={d}
             granted={progress.granted.includes(dependentKey(d))}
+            shared={
+              secrets.data?.uses?.find(
+                (use) =>
+                  use.id === d.secret &&
+                  use.entry === d.connection &&
+                  use.target === d.target,
+              )?.with ?? []
+            }
             update={update}
           />
         ))}
       </ul>
     </Needs>
   );
+}
+
+interface Use {
+  id: string;
+  target: string;
+  entry?: string;
+  /** Other landings that read the very same place. */
+  with?: string[];
 }
 
 export const byConnection = (dependents: Dependent[]) => {
@@ -85,17 +110,23 @@ export const byConnection = (dependents: Dependent[]) => {
 function Release({
   dependent,
   granted,
+  shared,
   update,
 }: {
   dependent: Dependent;
   granted: boolean;
+  /** Landings that are released with this one. */
+  shared: string[];
   update: Update;
 }) {
   const run = useLocalAction();
   const change = useChange();
-  const { target, agent, connection, secret } = dependent;
+  const title = useTitle();
+  const nameOf = useNames();
+  const { target, agent, secret } = dependent;
+  const connection = nameOf("mcp", dependent.connection);
   return (
-    <li aria-label={`${connection}，${target}`}>
+    <li aria-label={`${connection}，${title(target)}`}>
       <div className="ob-head">
         <span>
           <strong>{connection}</strong>{" "}
@@ -110,10 +141,22 @@ function Release({
             onClick={() =>
               void change.go(
                 () => run("secret.grant", { id: secret, target }),
-                () =>
+                (done) => {
+                  const { targets = [] } = (done ?? {}) as {
+                    targets?: string[];
+                  };
+                  const all = new Set([target, ...targets]);
                   update((old) => ({
-                    granted: [...old.granted, dependentKey(dependent)],
-                  })),
+                    granted: [
+                      ...new Set([
+                        ...old.granted,
+                        ...[...all].map((t) =>
+                          dependentKey({ ...dependent, target: t }),
+                        ),
+                      ]),
+                    ],
+                  }));
+                },
               )
             }
           >
@@ -121,6 +164,12 @@ function Release({
           </button>
         )}
       </div>
+      {!granted && shared.length > 0 && (
+        <p className="muted">
+          {shared.map(title).join("、")}
+          读的是同一个文件，会一起放行。
+        </p>
+      )}
       <Ended
         change={change}
         now="这个连接还没有显示放行成功，先当作不能用。重新放行一次是安全的。"

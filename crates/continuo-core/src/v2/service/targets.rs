@@ -454,6 +454,18 @@ pub(super) struct Landed {
     /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent
     /// cannot be judged now.
     pub absent: BTreeMap<String, Option<PathBuf>>,
+    /// Those of `absent` that are neither `unopened` nor `unplaced`, with the reason.
+    pub failed: Vec<Failed>,
+}
+
+pub(super) struct Failed {
+    pub id: String,
+    pub agent: String,
+    /// `None` when the layout's root could not be worked out here.
+    pub home: Option<PathBuf>,
+    /// This machine paused it.
+    pub disabled: bool,
+    pub error: crate::Error,
 }
 
 pub(super) struct Unopened {
@@ -494,9 +506,25 @@ pub(super) fn landed_at(
             absent.insert(id.clone(), Some(landing.instance.home.clone()));
         }
     }
-    let (unopened, failed): (Vec<_>, Vec<_>) = failed
+    let (closed, failed): (Vec<_>, Vec<_>) = failed
         .into_iter()
         .partition(|(_, error)| sealed::refused(error));
+    let (stray, failed): (Vec<_>, Vec<_>) = failed
+        .into_iter()
+        .partition(|(_, error)| unplaced(error).is_some());
+    let failed = failed
+        .into_iter()
+        .filter_map(|(id, error)| {
+            let landing = expansion.get(&id)?;
+            Some(Failed {
+                agent: landing.agent.clone(),
+                home: landing.target.as_ref().map(|t| t.home.clone()),
+                disabled: landing.status == single::expand::Status::Disabled,
+                id,
+                error,
+            })
+        })
+        .collect();
     let left_out = |(id, error): (String, crate::Error)| {
         let target = expansion.get(&id)?.target.clone()?;
         Some(Unopened {
@@ -513,11 +541,8 @@ pub(super) fn landed_at(
             error,
         })
     };
-    let unopened = unopened.into_iter().filter_map(left_out).collect();
-    let unplaced = (failed.into_iter())
-        .filter(|(_, error)| unplaced(error).is_some())
-        .filter_map(left_out)
-        .collect();
+    let unopened = closed.into_iter().filter_map(left_out).collect();
+    let unplaced = stray.into_iter().filter_map(left_out).collect();
     let ready = resolved
         .into_iter()
         .map(|r| {
@@ -530,6 +555,7 @@ pub(super) fn landed_at(
         unopened,
         unplaced,
         absent,
+        failed,
     })
 }
 

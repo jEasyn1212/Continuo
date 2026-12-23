@@ -23,7 +23,7 @@ import {
 import { Can, Outcome, useChange, type Change } from "./change";
 import {
   duration,
-  entryName,
+  useEntryName,
   findingsOf,
   ruleText,
   time,
@@ -654,7 +654,7 @@ const entryOf = (path: string) => {
   return name ? `${layer}/${name.replace(/\.(md|toml)(\.age)?$/, "")}` : path;
 };
 function EntryText({ entry }: { entry: string }) {
-  const { name, layer } = entryName(entry);
+  const { name, layer } = useEntryName()(entry);
   return (
     <>
       {layer && <span className="muted">{layer} </span>}

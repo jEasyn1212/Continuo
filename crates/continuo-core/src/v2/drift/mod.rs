@@ -23,6 +23,7 @@ use super::{
     effective::held::read_node,
     git::publish::Staging,
     secrets::sealed::{Confidential, Reach},
+    sync::native_effects,
     writer::Writer,
 };
 use crate::Result;
@@ -735,6 +736,10 @@ impl Drift<'_> {
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
         native.links = (self.host).links([&self.target(&region.target)?.0], &native)?;
+        if action == Action::Restore {
+            // What the hand edit took out comes back.
+            effects.extend(native_effects(&native, &owned, &effects)?);
+        }
         effects.extend(transforms::derive_effects(&native, &owned));
         if action != Action::Unmanage {
             effects.extend(transforms::fragment_effects(&native, &owned));

@@ -25,7 +25,11 @@ use crate::{
     Error, Result,
 };
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 fn strings(params: &Value, key: &str) -> Vec<String> {
     params
@@ -197,6 +201,45 @@ pub(super) fn detected_by(
     let detect = view(env, &scopes, &[])?;
     env.adapters()
         .detect(adapter.as_ref(), &host, &detect, env.guard())
+}
+
+/// Whether `agent` has a configuration file of its own on this machine, at its usual root or at
+/// one of `roots`. A root without one is only a folder, and skills do not count: other tools put
+/// them there too.
+pub(super) fn configured(env: &ServiceEnv, agent: &str, roots: Vec<PathBuf>) -> Result<bool> {
+    let adapter = adapter::builtin(agent)?;
+    let usual = adapter.detect_scope(&host(env, Vec::new()))?;
+    let usual = usual.into_iter().map(|scope| scope.root);
+    for root in usual.chain(roots).collect::<BTreeSet<_>>() {
+        checked(env, &root)?;
+        let mut instances = instances_at(env, adapter.as_ref(), &root)?;
+        instances.push(Instance {
+            agent: agent.to_owned(),
+            home: root,
+            native_profile: None,
+            version: None,
+            read_only: true,
+            skills_home: None,
+            skills_with: Vec::new(),
+        });
+        for instance in &instances {
+            for scope in env.adapters().scope(instance)?.read {
+                for file in &scope.files {
+                    let file = scope.root.join(file);
+                    env.guard().verify_node(&file)?;
+                    match file.symlink_metadata() {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::NotFound | ErrorKind::NotADirectory
+                            ) => {}
+                        _ => return Ok(true),
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Everything an import request borrows, owned in one place.

@@ -1,5 +1,6 @@
 import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS } from "../operations";
+import { useTitle } from "./agents";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -130,7 +131,8 @@ const OWNER: Record<string, [title: string, next: string]> = {
   ],
 };
 
-/** Why the private repository was not reached or not trusted. Nothing was sent there. */
+/** Why a round stopped before anything was sent: the private repository was not reached or not
+ * trusted, or this computer's own copy cannot be read. */
 const REMOTE: Record<string, [title: string, next: string]> = {
   remote_unreachable: [
     "连不上 GitHub，或者 GitHub 暂时不受理请求",
@@ -151,6 +153,10 @@ const REMOTE: Record<string, [title: string, next: string]> = {
   repository_not_visible: [
     "私有仓不存在，或者现在登录的 GitHub 账号看不到它",
     "确认仓库没有被删除或改名，再确认 gh 登录的账号有权限。",
+  ],
+  local_git: [
+    "这台电脑上保存的知识库历史读不出来，可能少了文件或文件坏了",
+    "再同步一次。还是这样就先别删任何东西，留下排查信息。",
   ],
   git_settings: [
     "这台机器的 Git 设置会把内容送到别的地址，已经停下",
@@ -173,7 +179,7 @@ const STATE = {
   kept: "，因为你在这台电脑上没要新版本",
   unchanged: "",
 };
-function otherText({ target, state, wants }: Other) {
+function otherText({ target, state, wants }: Other, title: Title) {
   const what = !wants
     ? "要什么现在还判断不了"
     : wants.removed
@@ -184,7 +190,7 @@ function otherText({ target, state, wants }: Other) {
         ]
           .filter(Boolean)
           .join("，");
-  return `${target} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
+  return `${title(target)} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
 }
 
 interface Version {
@@ -217,7 +223,11 @@ export function outcomeUnknown(error: unknown): boolean {
   );
 }
 
-export function describeError(error: unknown): ErrorText {
+type Title = (landing: string) => string;
+export function describeError(
+  error: unknown,
+  title: Title = (landing) => landing,
+): ErrorText {
   if (!(error instanceof ServiceError))
     return {
       title: "界面出错了",
@@ -259,6 +269,21 @@ export function describeError(error: unknown): ErrorText {
       next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
+  const readers = (details.targets as string[] | undefined)
+    ?.map(title)
+    .join("、");
+  if (details.reason === "readers_differ")
+    return {
+      title: "几个落点共用这条连接，要的内容不一样，没有放行",
+      next: `${((details.differs as string[] | undefined) ?? []).join("；") || (readers ?? "")}。把它们改成一样的，再放行一次。`,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "program_not_mapped")
+    return {
+      title: `这台电脑还没有写明命令「${String(details.command)}」是哪个程序，没有放行`,
+      next: `在 Continuo 配置目录的 programs.toml 里，给落点 ${String(details.target)} 写上这个命令对应的程序，再放行一次。`,
+      detail: detailOf(code, message, details),
+    };
   const conflicts = details.conflicts as
     { kind: string; targets?: string[] }[] | undefined;
   const others = details.others as Other[] | undefined;
@@ -267,8 +292,8 @@ export function describeError(error: unknown): ErrorText {
     return {
       title: "几个落点共用这个位置，要的不一样，没有做任何改动",
       next: others?.length
-        ? `${others.map(otherText).join("；")}。让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。`
-        : `${mode!.targets!.join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
+        ? `${others.map((o) => otherText(o, title)).join("；")}。让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。`
+        : `${mode!.targets!.map(title).join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
       detail: detailOf(code, message, details),
     };
   const versions = details.versions as Version[] | undefined;
@@ -277,21 +302,21 @@ export function describeError(error: unknown): ErrorText {
       title: `${versions.map(versionText).join("，")}，没有做任何改动`,
       next: "写入的方式可能跟着变。重新预览，核对后再继续。",
     };
-  const [title, next] = REMOTE[String(details.reason)] ??
+  const [what, next] = REMOTE[String(details.reason)] ??
     ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {
-      title: method ? `「${OPERATIONS[method]}」尚未提供` : title,
+      title: method ? `「${OPERATIONS[method]}」尚未提供` : what,
       next,
     };
   if (code === "permission_denied")
     return {
-      title,
+      title: what,
       next: desktopAvailable
         ? "请更新 Continuo App。"
         : "网页默认只能读知识库。需要更多时，重启 Continuo Web 并加上 --allow-admin（读写本机配置）、--allow-writes（保存）或 --allow-network（联网）。",
     };
-  return { title, next, detail: detailOf(code, message, details) };
+  return { title: what, next, detail: detailOf(code, message, details) };
 }
 
 function detailOf(
@@ -319,7 +344,7 @@ export function ErrorNotice({
   retry?: () => void;
   retryLabel?: string;
 }) {
-  const { title, next, detail } = describeError(error);
+  const { title, next, detail } = describeError(error, useTitle());
   return (
     <div className="notice error" role="alert">
       <strong>{title}</strong>
