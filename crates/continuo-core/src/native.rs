@@ -3,10 +3,10 @@
 use crate::{
     adapters::{AgentAdapter, NativeLayout, Registry},
     composition,
+    lease::FileLease,
     store::{private_permissions, Store},
     Error, Result,
 };
-use fs2::FileExt;
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -826,15 +826,7 @@ pub fn rollback_preview(store: &Store, registry: &Registry, target_id: &str) -> 
         json!({"target":t,"layout":l,"expected_revision":old.revision,"changes":changes.iter().filter(|c|c.purpose!="mcp_configuration").collect::<Vec<_>>(),"mcp_changes":changes.iter().filter(|c|c.purpose=="mcp_configuration").map(|c|json!({"path":c.path,"purpose":c.purpose,"restore":true})).collect::<Vec<_>>(),"reload":reload_for(&changes),"current_session_verified":false,"action":"rollback","restores_previous_application":old.previous.is_some()}),
     )
 }
-/// Unlocks explicitly: a child process another thread is just starting still shares the file
-/// until it runs, and closing alone would leave the lock held for that long.
-pub(crate) struct Lock(fs::File);
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
-    }
-}
-pub(crate) fn lock(store: &Store) -> Result<Lock> {
+pub(crate) fn lock(store: &Store) -> Result<FileLease> {
     let path = vault_path(store, "native-apply.lock")?;
     guard(&path)?;
     let file = fs::OpenOptions::new()
@@ -843,13 +835,12 @@ pub(crate) fn lock(store: &Store) -> Result<Lock> {
         .write(true)
         .read(true)
         .open(path)?;
-    file.try_lock_exclusive().map_err(|_| {
+    FileLease::try_exclusive(file).map_err(|_| {
         Error::new(
             "native_apply_busy",
             "Another native configuration update is running",
         )
-    })?;
-    Ok(Lock(file))
+    })
 }
 fn persist_selection(store: &Store, id: &str, value: &Option<Applied>) -> Result<()> {
     if let Some(version) = value {
@@ -1570,4 +1561,20 @@ pub fn reconcile(store: &Store, registry: &Registry) -> Result<Value> {
     Ok(
         json!({"changed":changed,"results":results,"current_session_verified":false,"agent_restarted":false}),
     )
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    #[test]
+    fn native_lock_release_is_not_delayed_by_an_inherited_file_description() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(t.path()).unwrap();
+        let held = lock(&store).unwrap();
+        let inherited = held.inherited();
+        assert_eq!(lock(&store).err().unwrap().code, "native_apply_busy");
+        drop(held);
+        assert!(lock(&store).is_ok(), "completed owner's lock must release even while a fork-like descriptor copy still exists");
+        drop(inherited);
+    }
 }

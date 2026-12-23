@@ -1,0 +1,238 @@
+.library-side {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.library-find {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 6px;
+}
+.library-side h2 span {
+  font-weight: 400;
+}
+.library-side .row .tag {
+  margin-left: auto;
+}
+.library-side .row .tag + .tag {
+  margin-left: 0;
+}
+
+.library-editor {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.library-editor .ui-tabs,
+.library-proposal .ui-tabs {
+  margin-bottom: 10px;
+}
+/* A short text leaves room for its impact; where this is not known, the rows apply. */
+.library-editor .editor textarea,
+.library-proposal .editor textarea {
+  field-sizing: content;
+  min-height: 180px;
+  max-height: 60dvh;
+}
+.split-list .agent-label small {
+  display: block;
+}
+.library-field {
+  display: grid;
+  gap: 5px;
+}
+.library-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+.library-proposal {
+  gap: 12px;
+  min-width: 0;
+}
+.library-start {
+  justify-content: flex-start;
+}
+
+/* Stays in view while a text is being edited. */
+.library-bar {
+  position: sticky;
+  z-index: 1;
+  /* The page's own bottom padding, which sticking would otherwise leave open. */
+  bottom: -40px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 -18px -16px;
+  padding: 11px 18px;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 9px 9px;
+  background: var(--surface);
+}
+.library-bar > span {
+  flex: 1 1 220px;
+  font-weight: 600;
+}
+
+.library-live,
+.library-impact,
+.library-impact section {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.library-stale {
+  opacity: 0.6;
+}
+.library-fate {
+  display: grid;
+  gap: 3px;
+  justify-items: end;
+  max-width: 100%;
+  text-align: right;
+}
+.library-files {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.library-files > li {
+  min-width: 0;
+}
+.library-files small {
+  display: block;
+}
+.library-plain {
+  display: grid;
+  gap: 5px;
+  padding-left: 18px;
+  list-style: disc;
+}
+
+.library-fold {
+  min-width: 0;
+}
+.library-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.library-fold > summary > span:last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.library-fold > summary::before {
+  content: "";
+  flex-shrink: 0;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.library-fold[open] > summary::before {
+  transform: rotate(45deg);
+}
+.library-fold > div {
+  padding-top: 6px;
+}
+
+.library-row-end {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.library-wide {
+  flex-basis: 100%;
+  min-width: 0;
+}
+.library-source {
+  max-height: 420px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--subtle);
+}
+
+.library-receipt ul {
+  display: grid;
+  gap: 8px;
+  justify-self: stretch;
+  margin: 4px 0;
+}
+.library-receipt li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.library-receipt li > span:nth-child(2) {
+  flex: 1 1 200px;
+}
+
+.notice.library-conflict {
+  justify-items: stretch;
+}
+.library-sides {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+.library-sides section {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  justify-items: start;
+  min-width: 0;
+}
+.library-sides pre {
+  width: 100%;
+  max-height: 320px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.library-pieces {
+  display: grid;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.library-pieces > li {
+  padding: 0 0 0 14px;
+  border-left: 2px solid var(--line);
+}
+.library-pieces header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 8px;
+}
+.library-pieces small {
+  display: block;
+}
+
+@media (max-width: 720px) {
+  .library-bar {
+    bottom: -32px;
+    justify-content: flex-end;
+  }
+  .library-bar > span {
+    flex-basis: 100%;
+  }
+  .library-side {
+    gap: 10px;
+  }
+}

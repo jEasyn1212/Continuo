@@ -11,6 +11,7 @@ pub mod display;
 pub mod effects;
 pub mod error;
 pub mod import;
+mod lock_line;
 pub mod owner;
 pub mod paths;
 pub mod plan;

@@ -104,14 +104,16 @@ impl Inputs {
 }
 
 /// Per-target state of the selected layout: each managed fragment's status, candidates and the
-/// actions that would resolve it. Takes the transaction lock briefly to read the receipts.
+/// actions that would resolve it. Reads the receipts under the service's lock.
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let inputs = Inputs::load(ctx)?;
-    let lock = ctx.env.lock()?;
+    let lock = ctx
+        .lock
+        .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
     let mut rows = Vec::new();
     for (_, target) in &inputs.pairs {
-        let mut reviews = inputs.with(ctx, &lock, |d| d.inspect(&target.id))?;
+        let mut reviews = inputs.with(ctx, lock, |d| d.inspect(&target.id))?;
         // The library's version of a waiting entry is decided elsewhere; `requested` only
         // restores the approved one.
         for review in &mut reviews {
@@ -130,7 +132,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records
     // write-back; this only looks.
-    if let Some(report) = super::takeover_ops::status(ctx.env, &lock)? {
+    if let Some(report) = super::takeover_ops::status(ctx.env, lock)? {
         out["takeover"] = report;
     }
     Ok(out)
