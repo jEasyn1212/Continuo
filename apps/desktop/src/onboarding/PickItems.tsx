@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import {
   AgentLabel,
   agentName,
@@ -6,6 +6,7 @@ import {
   ErrorNotice,
   type Instance,
   PathText,
+  place,
   Reload,
   Said,
   useAgents,
@@ -40,7 +41,13 @@ import { isId } from "./validate";
 
 export const sourceKey = (i: Instance) =>
   `${i.agent}#${i.home}#${i.native_profile ?? ""}`;
-/** An old copy is only read when the person says so, everything else unless they say no. */
+const ASIDE: Record<NonNullable<Instance["aside"]>, string> = {
+  backup: "名字像备份或副本",
+  dated: "名字带日期，像备份",
+  other_tool: "名字像别的工具的文件夹",
+  unclear: "看不出是不是在用",
+};
+/** What may not be in use is only read when the person says so, the rest unless they say no. */
 const reads = (i: Instance, { excluded, added }: Progress) =>
   !i.refused &&
   (i.aside ? added.includes(sourceKey(i)) : !excluded.includes(sourceKey(i)));
@@ -144,7 +151,7 @@ export function nameProblems(
 export const unbound = (views: SourceView[]) =>
   views.filter((view) => view.bound === false);
 export const viewName = ({ agent, native_profile, root }: SourceView) =>
-  `${agentName(agent)}（${native_profile ?? root}）`;
+  `${agentName(agent)}（${native_profile ?? place(root)}）`;
 
 /** The agents found on this machine, and which of them to take content from. */
 export function FoundAgents({
@@ -219,9 +226,7 @@ export function FoundAgents({
                     )}
                     {instance.aside && (
                       <span className="tag">
-                        {instance.aside === "backup"
-                          ? "文件夹名像备份，默认不勾"
-                          : "文件夹名带日期，像备份，默认不勾"}
+                        {ASIDE[instance.aside]}，默认不勾
                       </span>
                     )}
                     {instance.read_only && (
@@ -251,7 +256,7 @@ export function FoundAgents({
                 )}
                 {view && !(more && view.bound) && (
                   <Persona
-                    name={instance.native_profile ?? instance.home}
+                    name={instance.native_profile ?? place(instance.home)}
                     view={view}
                     onChange={(persona) =>
                       update((old) => ({
@@ -312,8 +317,11 @@ function SharedSkills({
   return (
     <small className="ob-more muted">
       和{" "}
-      {instance.skills_with.map((path) => (
-        <PathText key={path} path={path} />
+      {instance.skills_with.map((path, at) => (
+        <Fragment key={path}>
+          {at > 0 && "、"}
+          <PathText path={path} />
+        </Fragment>
       ))}{" "}
       共用技能目录：给其中一份的技能，另一份也会读到。
       {alone && "只勾这一份时先不写进 agent，要把那一份也勾上。"}

@@ -12,7 +12,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::{self, read_by, HostView, Obstacle, Stopped},
+            host::{self, read_by, HostView, Obstacle, Stopped, TWICE},
             planner::{
                 self,
                 retire::{retire, Users},
@@ -1493,6 +1493,8 @@ impl Engine<'_> {
     /// `stuck` is what an attempt of this call could not write.
     pub(super) fn compute(&self, request: &Request, write: bool, stuck: Stuck) -> Result<Planned> {
         let mut stuck = stuck;
+        // Entries that wait with another landing they share a place with.
+        let mut waits_with: BTreeMap<EntryKey, String> = BTreeMap::new();
         let paths = self.lock.paths();
         let Loaded { ledger: l, node } = Ledger::load(paths, self.writer)?;
         let status = Status::load(paths)?;
@@ -2193,13 +2195,14 @@ impl Engine<'_> {
                                 Some(o) => self.host.words(o),
                                 None => unopened.get(t)?.clone(),
                             };
-                            Some(format!("和 {t} 共用同一个位置，它现在停着：{why}"))
+                            Some((t, format!("和 {t} 共用同一个位置，它现在停着：{why}")))
                         });
                         for k in hit {
-                            let Some(why) = &waits else {
+                            let Some((with, why)) = &waits else {
                                 added |= tiers.add(k, reason.clone());
                                 continue;
                             };
+                            waits_with.insert(k.clone(), (*with).clone());
                             let kind = EffectKind::Unknown;
                             if tiers.add(k, Reason::Effect { kind }) {
                                 let effects = content.entry(k.clone()).or_default();
@@ -2443,6 +2446,25 @@ impl Engine<'_> {
                 }
             }
         }
+        // Places that cannot be read or written now. A landing that is left out is planned as it
+        // was approved, so the same place may be known from both; one row says it.
+        let mut places = match &commit {
+            Some(c) => self.hooks.unreachable(c)?,
+            None => Vec::new(),
+        };
+        for (id, o) in &rendered.barred {
+            let path = self.host.shown(&o.at);
+            if places.iter().any(|u| (&u.target, &u.path) == (id, &path)) {
+                continue;
+            }
+            let its = served.iter().find(|s| &s.id == id);
+            places.push(Unreachable {
+                target: id.clone(),
+                agent: its.map_or_else(String::new, |s| s.instance.agent.clone()),
+                path,
+                reason: o.why.clone(),
+            });
+        }
         // Frozen entries: the first approved version stays the base, the candidate follows.
         let mut held_list = Vec::new();
         match request {
@@ -2459,6 +2481,9 @@ impl Engine<'_> {
                     // The ledger keeps them, and `sync.held` shows them.
                     let mut effects = content.get(k).cloned().unwrap_or_default();
                     confidential.screen(&mut effects);
+                    let paused = tiers.class(k) == Class::Pause;
+                    let of = |id: &String| places.iter().find(|u| &u.target == id);
+                    let place = || of(&k.target).or_else(|| of(waits_with.get(k)?));
                     held_list.push(Held {
                         key: k.clone(),
                         class: tiers.class(k),
@@ -2468,6 +2493,7 @@ impl Engine<'_> {
                         commits,
                         since: previous.map_or(self.now, |h| h.since),
                         effects,
+                        unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
                 next.held = held_list.clone();
@@ -2621,26 +2647,12 @@ impl Engine<'_> {
         summary.extend(rendered.steps.iter().cloned());
         let _ = sha256_hex;
         let readers = host::readers(&rendered.native, &owned);
-        let mut unreachable = match &commit {
-            Some(c) => self.hooks.unreachable(c)?,
-            None => Vec::new(),
-        };
         // A file with another name is read as before; it is in the way of a change only.
         let waits = |id: &str| {
             let mut all = held_list.iter();
             all.any(|h| h.key.target == id && h.class == Class::Pause)
         };
-        let barred = rendered.barred.iter();
-        let barred = barred.filter(|(id, o)| !o.is_twice() || waits(id));
-        unreachable.extend(barred.map(|(id, o)| {
-            Unreachable {
-                target: id.clone(),
-                agent: (served.iter().find(|s| &s.id == id))
-                    .map_or_else(String::new, |s| s.instance.agent.clone()),
-                path: self.host.shown(&o.at),
-                reason: o.why.clone(),
-            }
-        }));
+        places.retain(|u| u.reason != TWICE || waits(&u.target));
         Ok(Planned {
             inverse,
             method,
@@ -2667,7 +2679,7 @@ impl Engine<'_> {
             held: held_list,
             given_back,
             not_started,
-            unreachable,
+            unreachable: places,
             readers,
         })
     }

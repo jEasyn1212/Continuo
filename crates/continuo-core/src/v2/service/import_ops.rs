@@ -1,5 +1,6 @@
 //! `local.scan`, `import.preview` and `import.commit` (A6 wiring around A4).
 use super::{
+    effective_ops,
     repo_ops::{downcast, text},
     state::{
         active, check_commit_identity, checked, expand_path, local_toml, pending_import,
@@ -154,6 +155,17 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
             other => other.map(|()| None),
         })
         .collect::<Result<_>>()?;
+    // What a landing here already uses was the person's choice.
+    let ledger = effective_ops::ledger(ctx.env).unwrap_or_default();
+    let landed = |i: &Instance| {
+        let mut all = ledger.landings.values().map(|l| &l.instance);
+        all.any(|l| {
+            (&l.agent, &l.home, &l.native_profile) == (&i.agent, &i.home, &i.native_profile)
+        })
+    };
+    let doubts: Vec<Option<&str>> = (instances.iter())
+        .map(|i| if landed(i) { Ok(None) } else { host.doubt(i) })
+        .collect::<Result<_>>()?;
     let mut out = serde_json::to_value(Scan { instances })?;
     if !unreachable.is_empty() {
         out["unreachable"] = json!(unreachable);
@@ -168,9 +180,9 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
             out["instances"][n]["refused"] = why;
         }
     }
-    for i in out["instances"].as_array_mut().into_iter().flatten() {
-        if let Some(why) = i["home"].as_str().and_then(old_copy) {
-            i["aside"] = json!(why);
+    for (n, why) in doubts.into_iter().enumerate() {
+        if let Some(why) = why {
+            out["instances"][n]["aside"] = json!(why);
         }
     }
     Ok(out)
@@ -211,27 +223,6 @@ pub(super) fn found_at(
         }
     }
     Ok((found, closed))
-}
-
-/// Why the directory with this name is more likely a copy somebody put away than one in use.
-fn old_copy(root: &str) -> Option<&'static str> {
-    let name = root.rsplit('/').next()?.to_ascii_lowercase();
-    let mut words = name.split(|c: char| !c.is_ascii_alphanumeric()).peekable();
-    let mut dated = false;
-    while let Some(word) = words.next() {
-        let plain = word.trim_end_matches(|c: char| c.is_ascii_digit());
-        if plain.contains("backup") || matches!(plain, "bak" | "old") {
-            return Some("backup");
-        }
-        let digits = |w: &str| w.bytes().take_while(u8::is_ascii_digit).count();
-        // 20261223, 20261223T0930 or 2026-12-23
-        dated |= digits(word) >= 6
-            || word.len() == 4
-                && word.starts_with("20")
-                && digits(word) == 4
-                && words.peek().is_some_and(|w| w.len() == 2 && digits(w) == 2);
-    }
-    dated.then_some("dated")
 }
 
 /// What one built-in adapter detects at `root`.

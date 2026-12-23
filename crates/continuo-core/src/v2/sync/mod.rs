@@ -173,6 +173,9 @@ pub struct HeldView {
     pub effects: Effects,
     /// Skills this takes away whose folder stays as a whole when it is accepted now.
     pub kept_packages: Vec<KeptPackage>,
+    /// See [`Held::unreachable`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<Unreachable>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -306,6 +309,7 @@ impl Engine<'_> {
             since: h.since,
             effects: said(&h.effects),
             kept_packages: kept.remove(&h.key).unwrap_or_default(),
+            unreachable: h.unreachable.clone(),
         };
         Ok(l.held.iter().map(shown).collect())
     }

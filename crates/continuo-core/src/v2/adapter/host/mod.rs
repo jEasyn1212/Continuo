@@ -8,6 +8,7 @@ pub mod probes;
 mod reach;
 mod shared;
 mod stopped;
+mod usage;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};

@@ -26,7 +26,7 @@ const CLOSED: &str = "没有权限读这个目录；改回权限就能继续";
 const READ_ONLY: &str = "这个目录现在不能写；改成可以写就能继续";
 const LOCKED: &str = "它被锁定了，改不了；解除锁定就能继续";
 pub(in crate::v2) const TWICE: &str =
-    "这个文件在别处还有一个硬链接，Continuo 不改这样的文件；只留一处就能继续";
+    "这个文件在别处还有一个硬链接，只改这里，那边会停在旧内容，所以 Continuo 不改；把它另存一份，再放回原处，就能继续";
 const STRANGE: &str =
     "这里不是普通的文件或目录，或者要经过一个链接才能到，Continuo 不写；换回原来的样子就能继续";
 
@@ -64,6 +64,7 @@ impl Obstacle {
     /// The writer could not read or write `at`, and nothing had warned of it.
     pub fn failed(at: &Path, e: &Error) -> Self {
         match Code::OutOfScope.is(e) {
+            true if twice(at) => Self::new(at, TWICE),
             true => Self::new(at, STRANGE),
             false => {
                 let why = format!("写到这里时失败了（{}）；处理好就能继续", e.message);
@@ -74,10 +75,6 @@ impl Obstacle {
 
     pub(super) fn is_link(&self) -> bool {
         self.why == LINK
-    }
-
-    pub fn is_twice(&self) -> bool {
-        self.why == TWICE
     }
 
     /// Whether what is at `path` cannot be reached, or holds what cannot.

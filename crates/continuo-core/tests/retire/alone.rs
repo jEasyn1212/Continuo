@@ -99,7 +99,9 @@ fn says_who(lab: &Lab, stopped: &[&str], place: [&str; 2]) {
     names(&last["message"], place);
     let rows = last["landings"].as_array().unwrap();
     assert!(!rows.is_empty());
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
+        let same = |r: &&Value| (&r["target"], &r["path"]) == (&row["target"], &row["path"]);
+        assert_eq!(rows[i..].iter().filter(same).count(), 1, "{rows:?}");
         let target = row["target"].as_str().unwrap();
         assert!(stopped.contains(&target), "{row}");
         let agent = target.trim_end_matches("-two");
@@ -121,6 +123,10 @@ fn waits_alone(lab: &Lab, stopped: &[&str], place: [&str; 2]) {
         }
         assert_eq!(h["class"], "pause", "{h}");
         names(&h["effects"], place);
+        let why = &h["unreachable"];
+        assert!(stopped.contains(&why["target"].as_str().unwrap()), "{h}");
+        names(&why["path"], [place[0]; 2]);
+        names(&why["reason"], [place[1]; 2]);
         waiting.push(item.to_owned());
     }
     assert_eq!(held(lab), waiting);
