@@ -17,6 +17,13 @@ export interface Item {
     set?: string;
     reason?: string;
   };
+  /** The service's advice, with what it rests on; not for what stays on this machine. */
+  suggestion?: {
+    set: string;
+    /** Agents to limit it to; empty means every agent. */
+    only: string[];
+    basis: "shared" | "persona" | "one_agent";
+  } | null;
   sources: {
     agent: string;
     profile: string | null;
@@ -34,8 +41,34 @@ export interface Item {
 export interface Choice {
   id: string;
   set: string;
+  only?: string[];
   encrypt?: boolean;
   secrets?: Record<string, Destination>;
+}
+/** One ticked configuration, in the order it was asked for. */
+export interface SourceView {
+  agent: string;
+  root: string;
+  native_profile: string | null;
+  persona: string | null;
+  from: "chosen" | "layout" | "profile" | "none";
+  /** Every profile of the agent reads it, so it cannot belong to one persona. */
+  shared: boolean;
+}
+export interface Landing {
+  id: string;
+  agent: string;
+  native_profile: string | null;
+  persona: string | null;
+}
+export interface LayoutConflict {
+  kind: "other_set" | "shared_root";
+  target: string | null;
+  agent: string;
+  home: string;
+  native_profile: string | null;
+  bound: string | null;
+  wanted: string | null;
 }
 export interface BatchPreview {
   digest: string;
@@ -44,7 +77,17 @@ export interface BatchPreview {
   effects: Effect[];
   changes: { path: string }[];
   incomplete: string[];
-  layout: { layout: string; targets: string[]; selects: boolean };
+  sources: SourceView[];
+  /** Where each chosen entry lands on this machine; no targets: nowhere. */
+  reach: { key: string; targets: string[] }[];
+  layout: {
+    layout: string;
+    targets: string[];
+    filled: string[];
+    selects: boolean;
+    conflicts: LayoutConflict[];
+    landings: Landing[];
+  };
 }
 export interface BatchResult {
   commit: string;

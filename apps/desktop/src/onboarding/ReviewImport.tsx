@@ -8,8 +8,15 @@ import {
   useShell,
 } from "../common";
 import { ConnectRemote } from "./ConnectRemote";
-import { KINDS } from "./labels";
-import { choicesOf, pickOf, sourcesOf } from "./PickItems";
+import {
+  agentNames,
+  COMMON,
+  KINDS,
+  landingName,
+  setName,
+  useName,
+} from "./labels";
+import { choicesOf, included, sourceKey, sourcesOf } from "./PickItems";
 import type { Pick, Progress, Update } from "./progress";
 import { RecoveryKey } from "./RecoveryKey";
 import { Ended, isUnknown, Needs, useChange, useFresh } from "./steps";
@@ -19,6 +26,7 @@ import type {
   Choice,
   DeviceList,
   Item,
+  LayoutConflict,
 } from "./types";
 
 const wants = (choice: Choice, where: string) =>
@@ -38,8 +46,8 @@ export function ReviewImport({
   const change = useChange();
   const before = useRef<string | null>(null);
   const sources = useMemo(
-    () => sourcesOf(instances, progress.excluded),
-    [instances, progress.excluded],
+    () => sourcesOf(instances, progress),
+    [instances, progress.excluded, progress.personas],
   );
   const devices = useFresh(
     sync ? `devices@${sync.head}@${sync.remote}` : null,
@@ -137,7 +145,7 @@ export function ReviewImport({
     update((old) => ({
       picks: {
         ...old.picks,
-        [item.key]: { ...pickOf(item, old.picks[item.key]), ...change },
+        [item.key]: { ...old.picks[item.key], ...change },
       },
     }));
   const refused =
@@ -149,6 +157,32 @@ export function ReviewImport({
   const needKey =
     devices.data?.recipients === null &&
     (cipher || (refused && local.length > 0));
+
+  const { landings, conflicts, filled } = preview.layout;
+  const landingNames = new Map(
+    landings.map((l) => [l.id, landingName(l, landings)]),
+  );
+  const placeNames = (ids: string[]) =>
+    ids.map((id) => landingNames.get(id) ?? id).join("、");
+  const targets = new Map(preview.reach.map((r) => [r.key, r.targets]));
+  /** Reads the configuration the way the layout already has it. */
+  function follow(conflict: LayoutConflict) {
+    const at = preview!.sources.findIndex(
+      (s) =>
+        s.agent === conflict.agent &&
+        s.root === conflict.home &&
+        s.native_profile === conflict.native_profile,
+    );
+    const instance = included(instances, progress.excluded)[at];
+    if (instance)
+      update((old) => ({
+        personas: {
+          ...old.personas,
+          [sourceKey(instance)]:
+            (conflict.kind === "other_set" && conflict.bound) || COMMON,
+        },
+      }));
+  }
 
   async function commit() {
     before.current = sync?.head ?? null;
@@ -186,7 +220,8 @@ export function ReviewImport({
               <small>
                 {" "}
                 {KINDS[item.kind]}
-                {choice.set !== "common" && ` · 放进「${choice.set}」`}
+                {choice.set !== COMMON && ` · ${setName(choice.set)}`}
+                {choice.only && ` · 只给 ${agentNames(choice.only)}`}
                 {choice.encrypt && " · 整份加密"}
                 {item.secrets.length > 0 &&
                   ` · 密钥${
@@ -197,6 +232,15 @@ export function ReviewImport({
                         : "不导入"
                   }`}
               </small>
+              {targets.get(item.key)?.length ? (
+                <small className="ob-reach">
+                  会装到 {placeNames(targets.get(item.key)!)}
+                </small>
+              ) : (
+                <small className="ob-reach warn-text">
+                  这台电脑上哪儿都装不到，只会存进知识库。
+                </small>
+              )}
             </li>
           );
         })}
@@ -204,9 +248,12 @@ export function ReviewImport({
       <p>
         会在知识库里新增或更新 {preview.changes.length} 个文件
         {preview.layout.selects &&
-          `，并让本机使用布局「${preview.layout.layout}」（${preview.layout.targets.join("、")}）`}
+          `，并让本机使用布局「${preview.layout.layout}」（${placeNames(preview.layout.targets)}）`}
         。agent 原来的文件一个字都不改。
       </p>
+      {filled.length > 0 && (
+        <p>布局里原来没写用途的，会补上：{placeNames(filled)}。</p>
+      )}
       <details>
         <summary>看是哪些文件</summary>
         {preview.changes.map((c) => (
@@ -230,7 +277,37 @@ export function ReviewImport({
         }
       />
 
-      {needRemote ? (
+      {conflicts.length > 0 ? (
+        <section className="inset" aria-label="和现在的布局对不上">
+          <h3>和现在的布局对不上</h3>
+          <p>布局里已经写好的不会被覆盖。先定下来用哪个，再导入。</p>
+          <ul className="ob-list">
+            {conflicts.map((c) => (
+              <li key={`${c.agent} ${c.home} ${c.native_profile}`}>
+                <strong>
+                  {agentNames([c.agent])}
+                  {c.native_profile && ` · ${c.native_profile}`}
+                </strong>
+                <code> {c.home}</code>
+                <p>
+                  {c.kind === "shared_root"
+                    ? `它的所有配置都会读这里，不能只给${useName(c.wanted ?? "")}用。`
+                    : `布局里是${c.bound ? setName(c.bound) : "不分用途"}，这次选的是${c.wanted ? setName(c.wanted) : "不分用途"}。`}
+                </p>
+                <button
+                  type="button"
+                  aria-label={`${c.home} ${c.kind === "shared_root" ? "改成不分用途" : "照现在的布局"}`}
+                  disabled={change.busy || plan.loading}
+                  onClick={() => follow(c)}
+                >
+                  {c.kind === "shared_root" ? "改成不分用途" : "照现在的布局"}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="muted">想换用途，先到知识库里改布局，再回来导入。</p>
+        </section>
+      ) : needRemote ? (
         <section className="inset" aria-label="没连私有仓">
           {!waiting.length && <h3>先连上私有仓</h3>}
           {waiting.length > 0 ? (
@@ -315,7 +392,9 @@ export function ReviewImport({
           </button>
         </div>
       )}
-      {(needRemote || needKey) && <div className="actions">{backButton}</div>}
+      {(needRemote || needKey || conflicts.length > 0) && (
+        <div className="actions">{backButton}</div>
+      )}
     </Needs>
   );
 }

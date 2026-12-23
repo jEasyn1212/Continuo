@@ -87,6 +87,8 @@ let world: {
   written: string[];
   taken: boolean;
   ready: boolean;
+  /** The set the layout already gives every configuration. */
+  bound?: string;
   /** What a newer service adds. */
   facts: Json;
   thisDevice?: string;
@@ -180,7 +182,7 @@ const service: Record<string, (params: Json) => Answer> = {
       ...(world.thisDevice && { this_device: { id: world.thisDevice } }),
     }),
   "secret.list": () => ok({ published: ["import-1"] }),
-  "import.batch_preview": ({ choices }) => {
+  "import.batch_preview": ({ choices, sources }) => {
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
     return ok({
       digest: digest(1000 + world.commit),
@@ -192,10 +194,47 @@ const service: Record<string, (params: Json) => Answer> = {
       effects: [],
       changes: picked.map((c) => ({ path: `notes/${c.id}.md` })),
       incomplete: [],
+      sources: (sources as Json[]).map((s) => ({
+        native_profile: null,
+        persona: null,
+        shared: false,
+        from: s.persona ? "chosen" : "none",
+        ...s,
+      })),
+      reach: Object.entries((choices ?? {}) as Record<string, Json>).map(
+        ([key, c]) => ({
+          key,
+          targets: TARGETS.map((t) => t.id).filter(
+            (id) =>
+              c.set === "common" &&
+              (!c.only || (c.only as string[]).includes(id)),
+          ),
+        }),
+      ),
       layout: {
         layout: "default",
         targets: picked.length ? TARGETS.map((t) => t.id) : [],
+        filled: [],
         selects: picked.length > 0,
+        conflicts: world.bound
+          ? (sources as Json[])
+              .filter((s) => s.persona && s.persona !== world.bound)
+              .map((s) => ({
+                kind: "other_set",
+                target: s.agent,
+                agent: s.agent,
+                home: s.root,
+                native_profile: null,
+                bound: world.bound,
+                wanted: s.persona,
+              }))
+          : [],
+        landings: TARGETS.map(({ id, agent }) => ({
+          id,
+          agent,
+          native_profile: null,
+          persona: null,
+        })),
       },
     });
   },
@@ -583,6 +622,90 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
       secrets: { "import-1": "discard" },
     },
   });
+});
+
+test("Each item says why it goes where, can be changed, and shows where it lands", async () => {
+  const one = {
+    column: { column: "common" },
+    suggestion: { set: "common", only: ["codex"], basis: "one_agent" },
+  };
+  const codex = item("x").sources.map((s) => ({ ...s, agent: "codex" }));
+  world.items = [
+    item("rules", {
+      suggestion: { set: "common", only: [], basis: "shared" },
+      sources: [...item("rules").sources, ...codex],
+    }),
+    item("press", { ...one, kind: "skill", sources: codex }),
+    item("clock", { ...one, kind: "skill", sources: codex }),
+    item("desk", {
+      column: { column: "persona", set: "work" },
+      suggestion: { set: "work", only: [], basis: "persona" },
+    }),
+  ];
+  world.bound = "work";
+  await connected();
+  await screen.findByText("已勾选 4 项");
+  const group = (name: string) =>
+    screen.getByRole("region", { name }).textContent;
+  expect(group("建议共用")).toContain("Claude Code、Codex 里内容相同");
+  expect(group("建议只给原来的 agent")).toContain(
+    "只在 Codex 里有，建议只给 Codex",
+  );
+  expect(group("建议只给某一种用途")).toContain("「工作」配置");
+  expect(now()).not.toContain("还要在布局里指定");
+
+  // Opened to every agent, and to one more: the last one cannot be taken away.
+  const agents = (id: string) =>
+    within(
+      screen.getByRole("group", { name: `${id} 给哪些 agent`, hidden: true }),
+    );
+  const tick = (id: string, name: RegExp) =>
+    act(async () =>
+      fireEvent.click(agents(id).getByRole("checkbox", { name, hidden: true })),
+    );
+  await tick("press", /所有 agent/);
+  expect(
+    agents("clock").getByRole<HTMLInputElement>("checkbox", {
+      name: "Codex",
+      hidden: true,
+    }).disabled,
+  ).toBe(true);
+  await tick("clock", /Claude Code/);
+
+  // What a configuration is used for is asked, and never overrides the layout.
+  await act(async () =>
+    fireEvent.change(
+      await screen.findByLabelText(`Codex ${HOME}/.codex 的用途`),
+      { target: { value: "personal" } },
+    ),
+  );
+  await screen.findByText("已勾选 4 项");
+  await click("核对要导入的内容");
+  const conflict = await screen.findByRole("region", {
+    name: "和现在的布局对不上",
+  });
+  expect(conflict.textContent).toContain(
+    "布局里是只给工作用，这次选的是只给个人用",
+  );
+  expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
+  await click(`${HOME}/.codex 照现在的布局`);
+
+  await button("导入这 4 项");
+  const list = within(screen.getByLabelText("将要导入"));
+  const row = (id: string) => list.getByText(id).closest("li")!.textContent;
+  expect(row("rules")).toContain("会装到 Claude Code、Codex");
+  expect(row("desk")).toContain("哪儿都装不到");
+  await click("导入这 4 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  const { choices, sources } = changes("import.batch_commit")[0].params;
+  expect(choices).toEqual({
+    "key-rules": { id: "rules", set: "common" },
+    "key-press": { id: "press", set: "common" },
+    "key-clock": { id: "clock", set: "common", only: ["codex", "claude-code"] },
+    "key-desk": { id: "desk", set: "work" },
+  });
+  expect((sources as Json[])[1].persona).toBe("work");
 });
 
 test("Encrypted content asks for the private repository, then for a passphrase, then goes", async () => {
