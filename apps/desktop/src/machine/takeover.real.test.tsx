@@ -3,6 +3,8 @@
 // owner test double; any other would show the real macOS dialog, and is never asked:
 //   cargo build -p continuo-cli --features continuo-core/test-owner-auth --target-dir DIR
 //   CONTINUO_TEST_CLI=DIR/debug/continuo npx vitest run src/machine/takeover.real.test.tsx
+import { existsSync, mkdirSync, readlinkSync, symlinkSync } from "node:fs";
+import path from "node:path";
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import {
   afterAll,
@@ -86,6 +88,51 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     // Tools a person runs by hand are never said to be started again.
     expect(page()).not.toContain("会重新启用");
     await screen.findByRole("button", { name: "预览接管" }, LONG);
+  });
+
+  test("Links of an older tool go only when chosen, and come back with the batch", async (ctx) => {
+    lab.use("three");
+    const { operations } = lab.cli("call", "system.describe");
+    ctx.skip(
+      !JSON.stringify(operations).includes("replace_links"),
+      "this service does not take replace_links yet",
+    );
+    const skill = (says: string) =>
+      `---\nname: fold\ndescription: Fold paper\n---\n${says}\n`;
+    lab.put("old-hub/fold/SKILL.md", skill("The old way."));
+    lab.reviewed({
+      "skills/fold/SKILL.md": skill("The way of the library."),
+      "sets/common.toml": 'title = "Paper"\nskills = ["fold"]\n',
+    });
+    const at = (dir: string) => path.join(lab.home, dir, "skills/fold");
+    const old = path.join(lab.home, "old-hub/fold");
+    for (const dir of [".claude", ".codex"]) {
+      mkdirSync(path.dirname(at(dir)), { recursive: true });
+      symlinkSync(old, at(dir));
+    }
+    await machine();
+    await click("预览接管");
+    const list = await region("旧链接");
+    expect(list.textContent).toContain("有 2 个旧链接要你决定");
+    await choose("checkbox", /fold/, 0);
+    await says("已选 1 个，还有 1 个没决定");
+    await click("全选");
+    await click("接管这 3 个");
+    await answer("去确认");
+    await says(/^接管完成，写了 \d+ 个文件/);
+    // Codex reads the library's from another folder.
+    expect(existsSync(at(".codex"))).toBe(false);
+    for (const dir of [".claude", ".agents"])
+      expect(lab.read(`${dir}/skills/fold/SKILL.md`)).toContain("the library");
+    // Only the links went.
+    expect(lab.read("old-hub/fold/SKILL.md")).toBe(skill("The old way."));
+
+    await click("预览整批退回");
+    await click("整批退回接管前", await region("整批退回预览"));
+    await answer("去确认");
+    await says(/^已整批退回，恢复了/);
+    for (const dir of [".claude", ".codex"])
+      expect(readlinkSync(at(dir))).toBe(old);
   });
 
   test("A file changed since the takeover stays only when chosen, one by one", async () => {
