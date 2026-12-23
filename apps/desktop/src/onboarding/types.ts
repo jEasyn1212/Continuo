@@ -31,6 +31,16 @@ export interface Item {
     origin: string;
     takeover: string | null;
   }[];
+  /** A skill link that leads elsewhere: its text only, nothing there was read. */
+  external?: { path: string; manifest: string | null } | null;
+  /** Of a third-party skill: what the lock will record, by variant. */
+  pins?: {
+    variant: string;
+    repo: string;
+    commit: string;
+    subdir: string;
+    license: string;
+  }[];
   effects: Effect[];
   secrets: { key: string; field: string; options: Destination[] }[];
   /** The service's own words about encrypting; only where it can be chosen, or for secrets. */
@@ -44,6 +54,21 @@ export interface Choice {
   only?: string[];
   encrypt?: boolean;
   secrets?: Record<string, Destination>;
+}
+/** Folders the person named for one third-party skill, and what they filled in. */
+export interface VendorGrant {
+  sources: { agent: string; path: string }[];
+  manifest?: string;
+  repo?: string;
+  license?: string;
+}
+/** What the service found for one grant. */
+export interface VendorView {
+  id: string;
+  repo: string | null;
+  missing: ("checkout" | "repo")[];
+  problem: string | null;
+  warnings: string[];
 }
 /** One ticked configuration, in the order it was asked for. */
 export interface SourceView {
@@ -78,6 +103,7 @@ export interface BatchPreview {
   changes: { path: string }[];
   incomplete: string[];
   sources: SourceView[];
+  vendors: VendorView[];
   /** Where each chosen entry lands on this machine; no targets: nowhere. */
   reach: { key: string; targets: string[] }[];
   layout: {

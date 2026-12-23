@@ -4,11 +4,30 @@
 use super::*;
 
 #[derive(Deserialize)]
-struct External {
-    repo: String,
-    branch: String,
-    path: BTreeMap<String, String>,
-    license: Option<String>,
+pub(crate) struct External {
+    pub repo: String,
+    pub branch: String,
+    /// Folder in the source, by agent.
+    pub path: BTreeMap<String, String>,
+    pub license: Option<String>,
+}
+
+/// The record of `id` in a `skills.external.json`; `None` when it names no such skill.
+pub(crate) fn external_entry(bytes: &[u8], id: &str) -> Result<Option<External>> {
+    let mut data: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let entries = if data.get("skills").is_some() {
+        &mut data["skills"]
+    } else {
+        &mut data
+    };
+    let Some(entry) = entries.get_mut(id) else {
+        return Ok(None);
+    };
+    let src: External = serde_json::from_value(entry.take()).map_err(|_| invalid())?;
+    if !crate::format_v1::git_remote(&src.repo) || src.branch.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(Some(src))
 }
 
 /// The service reads the selected manifest through a scoped view and invokes
@@ -31,17 +50,7 @@ pub fn external_sources(
     {
         return Err(invalid());
     }
-    let mut data: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    let entries = if data.get("skills").is_some() {
-        &mut data["skills"]
-    } else {
-        &mut data
-    };
-    let src: External = serde_json::from_value(entries.get_mut(id).ok_or_else(invalid)?.take())
-        .map_err(|_| invalid())?;
-    if !crate::format_v1::git_remote(&src.repo) || src.branch.trim().is_empty() {
-        return Err(invalid());
-    }
+    let src = external_entry(bytes, id)?.ok_or_else(invalid)?;
     let mut result = vec![];
     let mut seen = BTreeSet::new();
     for &variant in variants {
@@ -60,6 +69,7 @@ pub fn external_sources(
             subdir: path.clone(),
             license: src.license.clone().unwrap_or_else(|| "UNKNOWN".into()),
             binary_sha256: BTreeMap::new(),
+            declared: false,
         });
     }
     Ok(result)

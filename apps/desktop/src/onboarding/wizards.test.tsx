@@ -87,6 +87,8 @@ let world: {
   written: string[];
   taken: boolean;
   ready: boolean;
+  /** What naming the folder of a third-party skill leads to. */
+  vendor?: (grant: Json) => { view: Json };
   /** The set the layout already gives every configuration. */
   bound?: string;
   /** What a newer service adds. */
@@ -182,11 +184,39 @@ const service: Record<string, (params: Json) => Answer> = {
       ...(world.thisDevice && { this_device: { id: world.thisDevice } }),
     }),
   "secret.list": () => ok({ published: ["import-1"] }),
-  "import.batch_preview": ({ choices, sources }) => {
+  "import.batch_preview": ({ choices, sources, vendors }) => {
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
+    const views = ((vendors ?? []) as Json[]).map((grant) => ({
+      id: grant.id,
+      warnings: [],
+      ...world.vendor!(grant).view,
+    })) as Json[];
+    const ready = (id: string) => views.find((v) => v.id === id && v.repo);
     return ok({
       digest: digest(1000 + world.commit),
-      items: world.items.filter((i) => !world.imported.includes(i.key)),
+      vendors: views,
+      items: world.items
+        .filter((i) => !world.imported.includes(i.key))
+        .map((i) =>
+          ready(i.id)
+            ? {
+                ...i,
+                external: null,
+                selectable: true,
+                column: { column: "attention", reason: "需确认" },
+                sources: i.sources.map((s) => ({ ...s, origin: "vendor" })),
+                pins: [
+                  {
+                    variant: "default",
+                    repo: ready(i.id)!.repo,
+                    commit: digest(9),
+                    subdir: "fold",
+                    license: "UNKNOWN",
+                  },
+                ],
+              }
+            : i,
+        ),
       skipped: [
         { path: `${HOME}/.claude/history.jsonl`, reason: "not_read" },
         ...world.imported.map((path) => ({ path, reason: "existing" })),
@@ -706,6 +736,61 @@ test("Each item says why it goes where, can be changed, and shows where it lands
     "key-desk": { id: "desk", set: "work" },
   });
   expect((sources as Json[])[1].persona).toBe("work");
+});
+
+test("A third-party skill is read only when asked, says what is missing, and is then chosen", async () => {
+  const path = `${HOME}/hub/.skills-vendor/kit/fold`;
+  const manifest = `${HOME}/hub/skills.external.json`;
+  const link = {
+    kind: "skill",
+    column: { column: "local" },
+    selectable: false,
+    encryption_prompt: null,
+    external: { path, manifest },
+  };
+  // Two configurations of one agent link to the same folder; it is sent once.
+  const [place] = item("fold").sources;
+  const both = [place, { ...place, profile: "work" }];
+  world.items = [item("rules"), item("fold", { ...link, sources: both })];
+  world.vendor = (grant) =>
+    grant.repo
+      ? { view: { repo: grant.repo, missing: [], problem: null } }
+      : { view: { repo: null, missing: ["repo"], problem: null } };
+  await connected();
+  await screen.findByText("已勾选 1 项");
+  const last = () =>
+    sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+      .vendors;
+  expect(last()).toEqual([]);
+  await click("读取 fold 的来源");
+  await screen.findByText("检出里没有写来源，或者写的地址不能用。");
+  const sources = [{ agent: "claude-code", path }];
+  expect(last()).toEqual([{ id: "fold", sources, manifest }]);
+
+  await type("fold 的来源清单", "hub/list.json");
+  expect(now()).toContain("请写完整路径");
+  await type("fold 的来源清单", "");
+  const repo = "https://source.invalid/kit.git";
+  await type("fold 的来源地址", repo);
+  await click("读取 fold 的来源");
+  // Now it can be chosen, one by one, and keeps the name its source knows.
+  await screen.findByText(/第三方技能，Claude Code 在用/);
+  expect(now()).toContain("许可不明");
+  expect(screen.queryByLabelText("从别处链接来的技能")).toBeNull();
+  await screen.findByText("已勾选 1 项");
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^fold/ })),
+  );
+  expect(screen.getByLabelText<HTMLInputElement>("fold 的名字").disabled).toBe(
+    true,
+  );
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.vendors).toEqual([
+    { id: "fold", sources, repo },
+  ]);
 });
 
 test("Encrypted content asks for the private repository, then for a passphrase, then goes", async () => {

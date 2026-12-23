@@ -17,7 +17,7 @@ use super::{
     repo_ops::{downcast, settled_head, text},
     state::{active, check_commit_identity, trusted_staging, Active, RepoState},
     targets::{self, Resolved},
-    Ctx, Prepared, Tx,
+    vendor_ops, Ctx, Prepared, Tx,
 };
 use crate::{
     format_v1::{Layout, Set, SkillMetadata},
@@ -37,6 +37,7 @@ use crate::{
         library::{materialize, Edit, Library, Reviewed, Storage},
         secrets::{grants, publish::Vault},
         sync::{item_effects, note_effects},
+        vendor::{self, Import, Want},
     },
     Error, Result,
 };
@@ -416,6 +417,8 @@ enum Action {
     Write,
     Delete,
     Rename,
+    /// A third-party snapshot from its source.
+    Update,
 }
 
 impl Action {
@@ -433,6 +436,7 @@ impl Action {
             Self::Write => "library.write",
             Self::Delete => "library.delete",
             Self::Rename => "library.rename_id",
+            Self::Update => "vendor.update",
         }
     }
 }
@@ -457,6 +461,8 @@ struct Planned {
     sets: Vec<Value>,
     layouts: BTreeSet<String>,
     reached: Vec<Value>,
+    /// Of an update: where the snapshot comes from and which commits it moves between.
+    source: Option<Value>,
 }
 
 /// One landing of this machine, on both sides of an edit.
@@ -605,11 +611,15 @@ fn written_effects(
         }
         EntryKind::Skill => {
             let old = before.package(id);
+            let dir = match after.contains(&format!("vendor/{id}/lock.toml")) {
+                true => "vendor",
+                false => "skills",
+            };
             fx::skill_effects(
                 id,
                 (!old.is_empty()).then_some(old.as_slice()),
                 Some(&after.package(id)),
-                &mut |side, path| read(side, &format!("skills/{id}/{path}")),
+                &mut |side, path| read(side, &format!("{dir}/{id}/{path}")),
             )?
         }
         EntryKind::Mcp => fx::mcp_effects(
@@ -673,6 +683,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
     let kind = kind_of(params)?;
     let id = id_of(params, "id")?;
     let expected = text(params, "expected");
+    // Fetched before the library is locked: a slow source holds nothing up.
+    let upstream = match action {
+        Action::Update => Some(upstream(ctx, id, params, impact)?),
+        _ => None,
+    };
     with_main(ctx, true, |main| {
         let exists = main.view.stored().contains_key(&(kind, id.to_owned()));
         let before = match exists {
@@ -696,6 +711,17 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                     main.view.write(main.head, kind, id, edit, expected)?,
                     Some(id.to_owned()),
                 )
+            }
+            Action::Update => {
+                let (_, sources) = upstream.as_ref().ok_or_else(missing)?;
+                let guard = ctx.env.guard();
+                let import =
+                    vendor::prepare_import(guard, main.view, main.head, id, sources, u64::MAX)?;
+                let Import::Ready { mut plan, .. } = import else {
+                    return Err(Code::TooLarge.err("the new snapshot is too large to be stored"));
+                };
+                plan.message = format!("update: vendor/{id}");
+                (plan, Some(id.to_owned()))
             }
             Action::Delete | Action::Rename => {
                 let current = before.as_deref().ok_or_else(missing)?;
@@ -742,7 +768,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         };
 
         let mut effects = match action {
-            Action::Write => written_effects(kind, id, main.view, &view, &mut read)?,
+            Action::Write | Action::Update => {
+                written_effects(kind, id, main.view, &view, &mut read)?
+            }
             _ => Effects(vec![Effect {
                 kind: EffectKind::Deletion,
                 path: None,
@@ -774,6 +802,7 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             .collect();
         let mut summary = vec![match (action, &new_id) {
             (Action::Write, _) => format!("write {} {id}", kind_name(kind)),
+            (Action::Update, _) => format!("update third-party skill {id} from its source"),
             (_, Some(to)) => format!("rename {} {id} to {to}", kind_name(kind)),
             (_, None) => format!("delete {} {id}", kind_name(kind)),
         }];
@@ -792,9 +821,34 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 connection(&view, id)?.as_ref(),
             );
         }
+        let source = upstream.as_ref().map(|(pins, next)| {
+            json!({
+                "repo": pins[0].repo,
+                "license": pins[0].license,
+                "from_commit": pins[0].commit,
+                "commit": next[0].commit,
+                "binaries": next
+                    .iter()
+                    .flat_map(|c| c.binary_sha256.keys().map(|p| format!("{}/{p}", c.variant)))
+                    .collect::<Vec<_>>(),
+            })
+        });
+        if let Some((pins, next)) = &upstream {
+            summary.push(format!(
+                "source {}, commit {} to {}",
+                pins[0].repo, pins[0].commit, next[0].commit
+            ));
+            for c in next {
+                summary.extend(
+                    c.binary_sha256
+                        .iter()
+                        .map(|(path, sha)| format!("binary {}/{path} {sha}", c.variant)),
+                );
+            }
+        }
         let index = Index::new(main.view)?;
         let (sets, layouts) = (index.sets(kind, id), index.layouts(kind, id));
-        if action != Action::Write {
+        if matches!(action, Action::Delete | Action::Rename) {
             let named: Vec<String> = index
                 .sets(kind, id)
                 .iter()
@@ -878,8 +932,28 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             sets,
             layouts,
             reached: rows,
+            source,
         })
     })
+}
+
+/// The recorded sources of a stored third-party skill, and the same variants at the wanted
+/// commit in an isolated checkout.
+fn upstream(
+    ctx: &Ctx,
+    id: &str,
+    params: &Value,
+    newest: bool,
+) -> Result<(Vec<vendor::Pin>, Vec<vendor::Checkout>)> {
+    let pins = with_main(ctx, true, |main| vendor::pins(main.view, id))?;
+    let want = match (text(params, "commit"), text(params, "branch")) {
+        (Some(commit), None) => Want::Commit(commit),
+        (None, Some(branch)) if newest => Want::Branch(branch),
+        (None, None) if newest => Want::Latest,
+        _ => return Err(Code::InvalidParams.err("give one commit, or one branch to preview")),
+    };
+    let sources = vendor_ops::upstream(ctx.env, &pins, &want)?;
+    Ok((pins, sources))
 }
 
 /// What a round would do with an edit on this machine, without writing anything (a round
@@ -1105,7 +1179,27 @@ impl Impact<'_> {
 /// (`plan`) that binds the edit to exactly this.
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let action = Action::of(text(params, "action").unwrap_or_default())?;
-    let p = planned(ctx, action, params, true)?;
+    show(params, planned(ctx, action, params, true)?)
+}
+
+/// `preview` of a third-party snapshot moved to another commit of its source. The checkout stays
+/// in isolation until the update is confirmed, so confirming needs no network.
+pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
+    let params = json!({
+        "kind": "skill",
+        "action": "update",
+        "id": params["id"],
+        "commit": params["commit"],
+        "branch": params["branch"],
+    });
+    let mut p = planned(ctx, Action::Update, &params, true)?;
+    let source = p.source.take();
+    let mut out = show(&params, p)?;
+    out["source"] = json!(source);
+    Ok(out)
+}
+
+fn show(params: &Value, p: Planned) -> Result<Value> {
     Ok(json!({
         "action": text(params, "action"),
         "kind": p.kind,
@@ -1155,6 +1249,12 @@ pub(super) fn write_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     prepare(ctx, params, Action::Write)
 }
 
+pub(super) fn update_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
+    let mut params = params.clone();
+    params["kind"] = json!("skill");
+    prepare(ctx, &params, Action::Update)
+}
+
 pub(super) fn delete_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     prepare(ctx, params, Action::Delete)
 }
@@ -1177,6 +1277,10 @@ pub(super) fn commit(
     let staging = trusted_staging(ctx.env, &p.state);
     let commit = staging.commit_confirmed(&tx.lock, &p.changes, &p.state.repo)?;
     let written = commit != p.head;
+    if let Some(repo) = p.source.as_ref().and_then(|s| s["repo"].as_str()) {
+        // Only a cache: what cannot be removed is overwritten by the next preview.
+        let _ = vendor::discard(ctx.env.guard(), ctx.env.paths(), repo);
+    }
     let apply = match written {
         false => Value::Null,
         true => match effective_ops::round(ctx.env, &tx.lock, &commit, None) {

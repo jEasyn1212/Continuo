@@ -28,6 +28,7 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod vendor_ops;
 
 use super::{
     contract::{
@@ -42,6 +43,7 @@ use crate::Result;
 use serde_json::{json, Value};
 use std::{
     any::Any,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -65,6 +67,7 @@ pub struct ServiceEnv {
     home: PathBuf,
     paths: LocalPaths,
     guard: PathGuard,
+    mirrors: BTreeMap<String, String>,
 }
 
 impl ServiceEnv {
@@ -83,7 +86,24 @@ impl ServiceEnv {
         // Both spellings of every 0.7 directory are refused lexically.
         let guard = PathGuard::new(home.clone(), legacy.with_physical())?;
         guard.refuse(paths.config_dir())?;
-        Ok(Self { home, paths, guard })
+        Ok(Self {
+            home,
+            paths,
+            guard,
+            mirrors: BTreeMap::new(),
+        })
+    }
+
+    /// Test seam: reach the third-party source `repo` at `url`. No environment variable, setting
+    /// or request parameter does this.
+    #[doc(hidden)]
+    pub fn with_mirror(mut self, repo: &str, url: &str) -> Self {
+        self.mirrors.insert(repo.into(), url.into());
+        self
+    }
+
+    fn upstream_url<'a>(&'a self, repo: &'a str) -> &'a str {
+        self.mirrors.get(repo).map_or(repo, String::as_str)
     }
 
     pub fn home(&self) -> &Path {

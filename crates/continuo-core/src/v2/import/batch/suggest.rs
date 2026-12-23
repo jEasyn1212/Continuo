@@ -64,7 +64,12 @@ fn suggest(row: &Candidate, common: &str) -> Suggestion {
             set: common.to_owned(),
             only: vec![],
             basis: Basis::Shared,
-            reason: format!("{names} 里内容相同"),
+            // A third-party skill may come in one version per agent.
+            reason: if row.pins.len() > 1 {
+                format!("{names} 都在用")
+            } else {
+                format!("{names} 里内容相同")
+            },
         },
         many => Suggestion {
             set: common.to_owned(),

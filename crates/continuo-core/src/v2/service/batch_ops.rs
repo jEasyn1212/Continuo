@@ -7,7 +7,7 @@ use super::{
         active, check_commit_identity, checked, expand_path, local_toml, trusted_staging,
         write_private, PendingImport, DEFAULT_LAYOUT,
     },
-    targets, Ctx, Prepared, Tx,
+    targets, vendor_ops, Ctx, Prepared, Tx,
 };
 use crate::{
     v2::{
@@ -50,6 +50,8 @@ struct Landings {
     /// The layout as it will be on this machine.
     planned: Expansion,
     sources: Vec<SourceView>,
+    /// What was found for each third-party skill the person named a folder for.
+    vendors: Vec<Value>,
 }
 
 /// What the preview says about one ticked root.
@@ -283,6 +285,7 @@ fn with_batch<T>(
         }),
         None => None,
     };
+    let granted = vendor_ops::granted(ctx, params)?;
     let landings = Landings {
         layout,
         added: bound.added,
@@ -292,6 +295,7 @@ fn with_batch<T>(
         selects: active.local.is_none(),
         planned,
         sources: views,
+        vendors: granted.views,
     };
     let host = AdapterHost::new(env.home());
     let ownership = Writer::new(env.paths()).ownership()?;
@@ -301,9 +305,10 @@ fn with_batch<T>(
         parent: &head,
         sources: &sources,
         ownership: &ownership,
-        // No implicit external path grants or vendor provenance from RPC.
+        // No implicit external path grants or vendor provenance from RPC: only the folders this
+        // request names, one by one, and never for a caller that is not the person.
         trusted: &[],
-        vendors: &BTreeMap::new(),
+        vendors: &granted.checkouts,
         capacity: u64::MAX,
         guard: env.guard(),
         layout: layout_change.as_ref(),
@@ -351,6 +356,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = serde_json::to_value(&p)?;
     out["layout"] = landing_view(&p, &landings);
     out["sources"] = serde_json::to_value(&landings.sources)?;
+    out["vendors"] = json!(landings.vendors);
     out["reach"] = serde_json::to_value(landings.reach(&p, &common))?;
     Ok(out)
 }
@@ -408,6 +414,12 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 "{}，来源 {}",
                 source.agent,
                 source.source.path.display()
+            ));
+        }
+        for pin in &row.pins {
+            summary.push(format!(
+                "第三方技能，来自 {} 的 {}（{}），提交 {}，许可 {}",
+                pin.repo, pin.subdir, pin.variant, pin.commit, pin.license
             ));
         }
         for field in &row.secrets {

@@ -16,11 +16,18 @@ export const setName = (set: string) =>
 export const agentNames = (ids: string[]) => ids.map(agentName).join("、");
 
 /** Why the service suggests this place, from what it rests on. */
-export function suggestionText({ suggestion, sources }: Item): string | null {
+export function suggestionText({
+  suggestion,
+  sources,
+  pins,
+}: Item): string | null {
   if (!suggestion) return null;
   const { set, only, basis } = suggestion;
   const found = agentNames([...new Set(sources.map((s) => s.agent))]);
-  if (basis === "shared") return `${found} 里内容相同，建议共用。`;
+  if (basis === "shared")
+    return (pins?.length ?? 0) > 1
+      ? `${found} 都在用，建议共用。`
+      : `${found} 里内容相同，建议共用。`;
   if (basis === "one_agent")
     return `只在 ${found} 里有，建议只给 ${agentNames(only)}。`;
   return only.length

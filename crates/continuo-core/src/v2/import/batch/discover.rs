@@ -1,5 +1,8 @@
 use super::*;
-use crate::v2::adapter::{host::AdapterStatus, transforms::marked};
+use crate::v2::{
+    adapter::{host::AdapterStatus, transforms::marked},
+    effects::skill_effects,
+};
 
 const TAKEOVER: &str = "这段原文在接管时会换成受管块，导入不会改写原生文件。";
 
@@ -42,6 +45,7 @@ fn candidate(
         encryption_prompt: None,
         fields: vec![],
         pins: vec![],
+        external: None,
         warnings: vec![],
         selectable: true,
         suggestion: None,
@@ -176,7 +180,7 @@ impl Batch<'_> {
                 if skip.reason == SkipReason::OutOfScope {
                     if let Ok(Some(stat)) = view.stat(&skip.path) {
                         if let Some(link) = stat.link {
-                            inventory.local(source, skip.path, link)?;
+                            inventory.local(self, source, skip.path, link)?;
                             continue;
                         }
                     }
@@ -269,8 +273,32 @@ impl Batch<'_> {
 }
 
 impl Inventory {
-    fn local(&mut self, source: &Source, path: PathBuf, link: PathBuf) -> Result<()> {
+    fn local(
+        &mut self,
+        batch: &Batch,
+        source: &Source,
+        path: PathBuf,
+        link: PathBuf,
+    ) -> Result<()> {
         let digest = digest_json(&(&path, &link))?;
+        let target = lexical(&path, &link);
+        let skill = path
+            .parent()
+            .is_some_and(|dir| dir.iter().any(|part| part == "skills"));
+        let granted = batch.vendors.get_key_value(&native_id(&path));
+        if let Some((id, checkouts)) = granted.filter(|_| skill) {
+            let loc = location(
+                source,
+                SourceRef {
+                    path: path.clone(),
+                    link: target.clone(),
+                    locator: None,
+                    sha256: digest,
+                },
+                Origin::Vendor,
+            );
+            return self.vendor(batch, id, checkouts, loc, Effects::none(), path);
+        }
         let loc = location(
             source,
             SourceRef {
@@ -292,10 +320,120 @@ impl Inventory {
         row.selectable = false;
         row.warnings
             .push("本机链接不在授权读取范围，保留原样".into());
+        row.external = target.filter(|_| skill).map(|path| External {
+            manifest: path
+                .ancestors()
+                .find(|dir| dir.file_name().is_some_and(|name| name == ".skills-vendor"))
+                .and_then(|dir| Some(dir.parent()?.join("skills.external.json"))),
+            path,
+        });
         self.found.push(Found {
             row,
             real: path,
             content: Content::Local,
+        });
+        Ok(())
+    }
+
+    /// One place that uses a third-party skill whose checkouts the person named. Whatever is
+    /// wrong with those stays with this row: it cannot be chosen, and the rest still can.
+    fn vendor(
+        &mut self,
+        batch: &Batch,
+        id: &str,
+        checkouts: &[Checkout],
+        mut loc: Location,
+        mut effects: Effects,
+        real: PathBuf,
+    ) -> Result<()> {
+        loc.origin = Origin::Vendor;
+        for c in checkouts {
+            self.evidence.push(digest_json(&(
+                &c.checkout,
+                &c.variant,
+                &c.repo,
+                &c.commit,
+                &c.subdir,
+                &c.license,
+                &c.binary_sha256,
+                c.declared,
+            ))?);
+        }
+        let mut warnings = vec![];
+        let mut selectable = true;
+        let import = match vendor::prepare_import(
+            batch.guard,
+            batch.library,
+            batch.parent,
+            id,
+            checkouts,
+            batch.capacity,
+        ) {
+            Ok(import) => import,
+            Err(e) if Code::PlanChanged.is(&e) => return Err(e),
+            Err(e) => {
+                warnings.push(vendor_problem(&e));
+                selectable = false;
+                Import::Incomplete { id: id.into() }
+            }
+        };
+        let digest = match &import {
+            Import::Ready {
+                plan,
+                warnings: notes,
+                ..
+            } => {
+                warnings.extend(notes.iter().map(vendor_note));
+                effects.extend(snapshot_effects(id, plan)?);
+                plan.digest()?
+            }
+            Import::Incomplete { .. } => {
+                warnings.push("未完成导入，旧链接和旧快照保持原样".into());
+                digest_json(&(id, "incomplete"))?
+            }
+        };
+        let mut row = candidate(
+            id,
+            EntryKind::Skill,
+            loc,
+            attention("第三方来源锁和快照需确认"),
+            digest,
+            effects.dedup(),
+        )?;
+        for c in checkouts.iter().filter(|c| c.declared) {
+            warnings.push(format!(
+                "检出里没有记录来源，{} 是按你给的写的，没有核对过",
+                c.repo
+            ));
+        }
+        let binaries: BTreeSet<&str> = checkouts
+            .iter()
+            .flat_map(|c| c.binary_sha256.keys().map(String::as_str))
+            .collect();
+        if !binaries.is_empty() {
+            warnings.push(format!(
+                "带二进制文件，确认导入就是允许它们存进知识库：{}",
+                binaries.into_iter().collect::<Vec<_>>().join("、")
+            ));
+        }
+        row.warnings = warnings;
+        row.selectable = selectable;
+        if matches!(import, Import::Ready { .. }) {
+            row.pins = checkouts
+                .iter()
+                .map(|c| vendor::Pin {
+                    variant: c.variant.clone(),
+                    repo: c.repo.clone(),
+                    commit: c.commit.clone(),
+                    subdir: c.subdir.clone(),
+                    license: c.license.clone(),
+                })
+                .collect();
+        }
+        self.found.push(Found {
+            row,
+            real,
+            content: Content::Vendor(import),
         });
         Ok(())
     }
@@ -534,7 +672,6 @@ impl Inventory {
         let mut warnings = vec![];
         let mut selectable = true;
         let (content, digest) = if let Some((id, checkouts)) = pin {
-            loc.origin = Origin::Vendor;
             // A vendor pin cannot widen the selected read scope to another
             // variant. A complete snapshot also cannot honor a partial grant.
             for c in checkouts {
@@ -548,72 +685,8 @@ impl Inventory {
                 }) {
                     return Err(blocked());
                 }
-                self.evidence.push(digest_json(&(
-                    &c.checkout,
-                    &c.variant,
-                    &c.repo,
-                    &c.commit,
-                    &c.subdir,
-                    &c.license,
-                    &c.binary_sha256,
-                ))?);
             }
-            let import = match vendor::prepare_import(
-                batch.guard,
-                batch.library,
-                batch.parent,
-                id,
-                checkouts,
-                batch.capacity,
-            ) {
-                Ok(import) => import,
-                Err(e) if Code::ExternalChange.is(&e) || Code::Io.is(&e) => {
-                    warnings.push("检出与来源锁不一致或读取失败，需重新核验".into());
-                    Import::Incomplete { id: id.clone() }
-                }
-                Err(e) => return Err(e),
-            };
-            let digest = match &import {
-                Import::Ready {
-                    plan,
-                    warnings: notes,
-                    ..
-                } => {
-                    warnings.extend(notes.iter().map(|w| format!("{w:?}")));
-                    plan.digest()?
-                }
-                Import::Incomplete { .. } => {
-                    warnings.push("未完成导入，旧链接和旧快照保持原样".into());
-                    digest_json(&(id, "incomplete"))?
-                }
-            };
-            let mut row = candidate(
-                id,
-                EntryKind::Skill,
-                loc,
-                attention("第三方来源锁和快照需确认"),
-                digest,
-                effects,
-            )?;
-            row.warnings = warnings;
-            if matches!(import, Import::Ready { .. }) {
-                row.pins = checkouts
-                    .iter()
-                    .map(|c| VendorPin {
-                        variant: c.variant.clone(),
-                        repo: c.repo.clone(),
-                        commit: c.commit.clone(),
-                        subdir: c.subdir.clone(),
-                        license: c.license.clone(),
-                    })
-                    .collect();
-            }
-            self.found.push(Found {
-                row,
-                real: root,
-                content: Content::Vendor(import),
-            });
-            return Ok(());
+            return self.vendor(batch, id, checkouts, loc, effects, root);
         } else if external {
             selectable = false;
             loc.origin = Origin::Vendor;
@@ -647,6 +720,73 @@ impl Inventory {
         });
         Ok(())
     }
+}
+
+/// Where a link leads, from its text alone.
+fn lexical(path: &Path, link: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in path.parent()?.join(link).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => (),
+            _ => out.push(part),
+        }
+    }
+    Some(out)
+}
+
+/// Why a checkout cannot become a snapshot, for the person who named it.
+pub(crate) fn vendor_problem(e: &crate::Error) -> String {
+    if Code::ExternalChange.is(e) {
+        "检出里有没提交的改动，或者和它的提交对不上".into()
+    } else if Code::ScanRejected.is(e) {
+        "内容里有像密钥或本机路径的文字，不能存进知识库".into()
+    } else if Code::AlreadyExists.is(e) {
+        "库里已经有同名的技能，或者删除过它".into()
+    } else {
+        format!("现在不能存成快照：{}", e.message)
+    }
+}
+
+fn vendor_note(note: &vendor::Warning) -> String {
+    let mb = |bytes: &u64| bytes / 1_000_000;
+    match note {
+        vendor::Warning::UnknownLicense { .. } => {
+            "许可不明。能不能复制和使用，要看上游的条款".into()
+        }
+        vendor::Warning::LargeSnapshot { bytes, .. } => {
+            format!("快照有 {} MB，会让知识库变大", mb(bytes))
+        }
+        vendor::Warning::LargeCollection { bytes } => {
+            format!("第三方快照合计 {} MB", mb(bytes))
+        }
+        vendor::Warning::CopyRequired { .. } => "有超过 50 MB 的文件，会以副本安装".into(),
+    }
+}
+
+/// What installing this snapshot could do, by the rules every skill change is graded with.
+fn snapshot_effects(id: &str, plan: &RepoChangeset) -> Result<Effects> {
+    let prefix = format!("vendor/{id}/");
+    let blobs: BTreeMap<&str, &RepoBlob> = plan
+        .changes
+        .iter()
+        .filter_map(|c| Some((c.path.strip_prefix(&prefix)?, c.after.as_ref()?)))
+        .filter(|(path, _)| *path != "lock.toml")
+        .collect();
+    let files: Vec<_> = blobs
+        .iter()
+        .map(|(path, blob)| SkillFile {
+            path: (*path).to_owned(),
+            sha256: blob.entry().sha256,
+            len: blob.content.len() as u64,
+            executable: blob.executable,
+        })
+        .collect();
+    skill_effects(id, None, Some(&files), &mut |_, path| {
+        Ok(blobs.get(path).map(|b| b.content.clone()))
+    })
 }
 
 fn package(view: &HostView, root: &Path, effects: &mut Effects) -> Result<encrypt::Skill> {

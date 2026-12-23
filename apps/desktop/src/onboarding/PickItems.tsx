@@ -22,6 +22,7 @@ import {
   useName,
 } from "./labels";
 import type { Pick, Progress, Update } from "./progress";
+import { isExternal, Vendors, VendorSource } from "./Vendors";
 import { Needs, useFresh } from "./steps";
 import type { BatchPreview, Destination, Item, SourceView } from "./types";
 import { isId } from "./validate";
@@ -41,6 +42,21 @@ export const sourcesOf = (
     ...(i.native_profile && { native_profile: i.native_profile }),
     ...(personas[sourceKey(i)] && { persona: personas[sourceKey(i)] }),
   }));
+
+/** The folders of third-party skills the person opened, for the configurations still read. */
+export function vendorsOf(
+  instances: Instance[],
+  { excluded, vendors }: Progress,
+) {
+  const agents = new Set(included(instances, excluded).map((i) => i.agent));
+  return Object.entries(vendors)
+    .map(([id, grant]) => ({
+      id,
+      ...grant,
+      sources: grant.sources.filter((s) => agents.has(s.agent)),
+    }))
+    .filter((grant) => grant.sources.length > 0);
+}
 
 /** The service's proposal; what it marks for attention waits for the person. */
 export function pickOf(item: Item, saved: Partial<Pick> | undefined): Pick {
@@ -236,9 +252,15 @@ export function PickItems({
     () => sourcesOf(instances, progress),
     [instances, progress.excluded, progress.personas],
   );
+  const vendors = useMemo(
+    () => vendorsOf(instances, progress),
+    [instances, progress.excluded, progress.vendors],
+  );
   const found = useFresh(
-    sources.length && sync ? JSON.stringify([sources, sync.head]) : null,
-    () => call<BatchPreview>("import.batch_preview", { sources }),
+    sources.length && sync
+      ? JSON.stringify([sources, vendors, sync.head])
+      : null,
+    () => call<BatchPreview>("import.batch_preview", { sources, vendors }),
   );
   const items = found.data?.items ?? [];
   const pick = (item: Item) => pickOf(item, progress.picks[item.key]);
@@ -264,7 +286,9 @@ export function PickItems({
     .map(([column, title, note]) => ({
       title,
       note,
-      items: items.filter((item) => groupOf(item) === column),
+      items: items.filter(
+        (item) => groupOf(item) === column && !isExternal(item),
+      ),
     }))
     .filter((group) => group.items.length > 0);
 
@@ -308,6 +332,7 @@ export function PickItems({
                       item={item}
                       pick={pick(item)}
                       agents={agents}
+                      update={update}
                       problem={problems[item.key]}
                       set={(patch) => set(item, patch)}
                     />
@@ -315,6 +340,14 @@ export function PickItems({
                 </ul>
               </section>
             ))}
+            <Vendors
+              items={items}
+              views={found.data.vendors}
+              grants={progress.vendors}
+              busy={found.loading}
+              update={update}
+              reload={found.reload}
+            />
             <Skipped skipped={found.data.skipped} />
           </>
         )
@@ -350,12 +383,14 @@ function Row({
   agents,
   problem,
   set,
+  update,
 }: {
   item: Item;
   pick: Pick;
   agents: string[];
   problem?: string;
   set: (patch: Partial<Pick>) => void;
+  update: Update;
 }) {
   const effects = effectNames(item.effects);
   // What needs a decision is often the name; do not hide it.
@@ -394,7 +429,7 @@ function Row({
           <strong>{item.id}</strong>
           <span className="ob-tags">
             <span className="tag">{KINDS[item.kind]}</span>
-            {places.length > 1 && (
+            {places.length > 1 && (item.pins?.length ?? 0) < 2 && (
               <span className="tag done">
                 {places.length} 处内容相同，合成一份
               </span>
@@ -416,6 +451,7 @@ function Row({
         {item.column.reason && (
           <p className="warn-text">{item.column.reason}</p>
         )}
+        <VendorSource item={item} update={update} />
         {why && <p className="muted">{why}</p>}
         {item.warnings.map((warning, index) => (
           <p key={index} className="warn-text">

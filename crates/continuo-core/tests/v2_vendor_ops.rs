@@ -1,0 +1,452 @@
+//! Third-party skills through the service (core-model 6.9): the person names the folder a skill
+//! link leads to, the source is worked out from its checkout, the batch stores lock and snapshot,
+//! and an update is previewed before it is confirmed. Temporary HOME, fictional content, and a
+//! local repository standing in for the source.
+#![cfg(unix)]
+
+mod grades;
+use continuo_core::{
+    v2::{
+        contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
+        git::{control::Git, publish::Staging},
+        service::{Service, ServiceEnv},
+    },
+    Result,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    os::unix::fs::{symlink, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use tempfile::TempDir;
+
+#[derive(Clone, Default)]
+struct Approve(Arc<Mutex<Vec<ConfirmationRequest>>>);
+
+impl LocalConfirmer for Approve {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        self.0.lock().unwrap().push(request.clone());
+        continuo_core::v2::contract::owner::testing::approve(request)
+    }
+}
+
+const REPO: &str = "https://source.invalid/art/paper-kit.git";
+const VENDOR: &str = "hub/.skills-vendor/paper-kit";
+const LIST: &str = "hub/skills.external.json";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dpaper";
+
+fn skill(text: &str) -> String {
+    format!("---\nname: fold\ndescription: Folds paper.\n---\n\n{text}\n")
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    String::from_utf8(Git::default().run(repo, args, None).unwrap())
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// A home whose Claude and Codex skills lead into a checkout an earlier tool made.
+struct Studio {
+    _tmp: TempDir,
+    home: PathBuf,
+    service: Service,
+    staging: Staging,
+}
+
+impl Studio {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        fs::create_dir(&home).unwrap();
+        let source = home.join("source.git");
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None))
+            .unwrap()
+            .with_mirror(REPO, source.to_str().unwrap());
+        let staging = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
+        let studio = Self {
+            _tmp: tmp,
+            home,
+            service: Service::new(env),
+            staging,
+        };
+        studio.put(
+            ".local/lib/node_modules/@openai/codex/package.json",
+            r#"{"name":"@openai/codex","version":"0.177.4"}"#,
+        );
+        for bare in ["origin.git", "source.git"] {
+            let dir = studio.home.join(bare);
+            fs::create_dir(&dir).unwrap();
+            git(
+                &dir,
+                &["init", "--bare", "--template=", "--initial-branch=main"],
+            );
+        }
+        let origin = studio.home.join("origin.git");
+        studio.ok(
+            "repo.init",
+            json!({"device": "paper-desk", "repo": "~/library", "remote": origin}),
+        );
+        studio.ok("sync.run", json!({}));
+
+        let checkout = studio.home.join(VENDOR);
+        fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "--template=", "-b", "main"]);
+        git(&checkout, &["remote", "add", "origin", REPO]);
+        studio.put(
+            &format!("{VENDOR}/claude/fold/SKILL.md"),
+            &skill("Fold twice."),
+        );
+        studio.put(
+            &format!("{VENDOR}/codex/fold/SKILL.md"),
+            &skill("Fold once."),
+        );
+        studio.publish("first");
+        studio.put(
+            LIST,
+            &json!({"skills": {"fold": {
+                "repo": REPO, "branch": "main", "license": "MIT",
+                "path": {"claude": "claude/fold", "codex": "codex/fold"},
+            }}})
+            .to_string(),
+        );
+        for (agent, dir) in [(".claude", "claude"), (".codex", "codex")] {
+            let skills = studio.home.join(agent).join("skills");
+            fs::create_dir_all(&skills).unwrap();
+            symlink(format!("../../{VENDOR}/{dir}/fold"), skills.join("fold")).unwrap();
+        }
+        studio.put(".claude/CLAUDE.md", "Press the sheets.\n");
+        studio
+    }
+
+    /// Commit everything in the checkout and hand it to the source.
+    fn publish(&self, message: &str) -> String {
+        let checkout = self.home.join(VENDOR);
+        git(&checkout, &["add", "--", "."]);
+        git(&checkout, &["commit", "-m", message]);
+        let source = self.home.join("source.git");
+        git(
+            &checkout,
+            &["push", source.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        git(&checkout, &["rev-parse", "HEAD"])
+    }
+
+    fn put(&self, path: &str, text: impl AsRef<[u8]>) {
+        let path = self.home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn asked(&self, method: &str, params: Value) -> (Result<Value>, Vec<ConfirmationRequest>) {
+        let approve = Approve::default();
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(approve.clone()));
+        let result = self.service.call(&caller, method, params);
+        let shown = approve.0.lock().unwrap().clone();
+        (result, shown)
+    }
+
+    fn ok(&self, method: &str, params: Value) -> Value {
+        self.asked(method, params)
+            .0
+            .unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details))
+    }
+
+    fn at_main(&self, path: &str) -> Option<String> {
+        let head = self.staging.head().unwrap().unwrap();
+        self.staging
+            .show(&head, path)
+            .unwrap()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn sources() -> Value {
+        json!([
+            {"agent": "claude-code", "root": "~/.claude"},
+            {"agent": "codex", "root": "~/.codex"}
+        ])
+    }
+
+    /// The folders the links of `found` lead to, named back the way the wizard does.
+    fn grant(&self, found: &Value) -> Value {
+        let rows: Vec<&Value> = rows(found, "fold");
+        json!({
+            "id": "fold",
+            "manifest": rows[0]["external"]["manifest"],
+            "sources": rows
+                .iter()
+                .flat_map(|row| row["sources"].as_array().unwrap().iter().map(|s| {
+                    json!({"agent": s["agent"], "path": row["external"]["path"]})
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn preview(&self, vendors: Value, choices: Value) -> Value {
+        self.ok(
+            "import.batch_preview",
+            json!({"sources": Self::sources(), "vendors": vendors, "choices": choices}),
+        )
+    }
+
+    /// Store `fold` for everyone, the way the preview offers it.
+    fn import(&self, grant: &Value) -> (Value, Vec<ConfirmationRequest>) {
+        let found = self.preview(json!([grant]), json!({}));
+        let row = rows(&found, "fold")[0];
+        let mut choices = json!({});
+        choices[row["key"].as_str().unwrap()] = json!({"id": "fold", "set": "common"});
+        let preview = self.preview(json!([grant]), choices.clone());
+        let (done, asked) = self.asked(
+            "import.batch_commit",
+            json!({
+                "sources": Self::sources(), "vendors": [grant], "choices": choices,
+                "preview": preview["digest"],
+            }),
+        );
+        (
+            done.unwrap_or_else(|e| panic!("{e} {:?}", e.details)),
+            asked,
+        )
+    }
+}
+
+fn rows<'a>(found: &'a Value, id: &str) -> Vec<&'a Value> {
+    found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["id"] == id)
+        .collect()
+}
+
+#[test]
+fn a_named_checkout_becomes_a_lock_and_a_snapshot_for_each_agent() {
+    let studio = Studio::new();
+    // Before a folder is named, only the text of the link is known.
+    let found = studio.preview(json!([]), json!({}));
+    let links = rows(&found, "fold");
+    assert_eq!(links.len(), 2, "{found:#}");
+    for row in &links {
+        assert_eq!(row["selectable"], false);
+        assert_eq!(row["column"]["column"], "local");
+        assert_eq!(
+            row["external"]["manifest"],
+            studio.home.join(LIST).to_str().unwrap()
+        );
+    }
+    let grant = studio.grant(&found);
+
+    // An agent cannot open the folder to itself.
+    let e = studio
+        .service
+        .call(
+            &Caller::mcp(Policy::FULL),
+            "import.batch_preview",
+            json!({"sources": Studio::sources(), "vendors": [grant]}),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, "needs_local_confirmation");
+
+    let found = studio.preview(json!([grant]), json!({}));
+    let commit = git(&studio.home.join(VENDOR), &["rev-parse", "HEAD"]);
+    let view = &found["vendors"][0];
+    assert_eq!(view["repo"], REPO);
+    assert_eq!(view["repo_from"], "checkout");
+    assert_eq!(view["license"], "MIT");
+    assert_eq!(view["missing"], json!([]));
+    assert_eq!(view["warnings"], json!([]), "{view:#}");
+    let row = match rows(&found, "fold").as_slice() {
+        [row] => (*row).clone(),
+        other => panic!("both links are one skill: {other:#?}"),
+    };
+    assert_eq!(row["selectable"], true, "{row:#}");
+    assert_eq!(row["column"]["column"], "attention");
+    assert_eq!(row["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(row["suggestion"]["basis"], "shared");
+    let pins = row["pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 2);
+    assert!(pins.iter().all(|p| p["commit"] == commit.as_str()));
+
+    let (done, asked) = studio.import(&grant);
+    assert_eq!(done["published"], true);
+    assert_eq!(done["incomplete"], json!([]));
+    let summary = asked[0].summary.join("\n");
+    assert!(
+        summary.contains(REPO) && summary.contains(&commit),
+        "{summary}"
+    );
+    let lock = studio.at_main("vendor/fold/lock.toml").unwrap();
+    assert!(lock.contains(&commit) && !lock.contains(studio.home.to_str().unwrap()));
+    for (variant, text) in [("default", "Fold twice."), ("codex", "Fold once.")] {
+        assert_eq!(
+            studio.at_main(&format!("vendor/fold/{variant}/SKILL.md")),
+            Some(skill(text))
+        );
+    }
+    assert!(studio
+        .at_main("skills.d/fold.toml")
+        .unwrap()
+        .contains("codex = \"codex\""));
+    // The links of the earlier tool stay until a takeover, and it is not offered again.
+    assert!(studio.home.join(".claude/skills/fold").is_symlink());
+    let again = studio.preview(json!([grant]), json!({}));
+    assert!(rows(&again, "fold").is_empty(), "{again:#}");
+}
+
+#[test]
+fn what_is_missing_or_wrong_stays_with_that_skill() {
+    let studio = Studio::new();
+    let grant = studio.grant(&studio.preview(json!([]), json!({})));
+    let checkout = studio.home.join(VENDOR);
+
+    // Uncommitted changes: not what the commit says.
+    studio.put(&format!("{VENDOR}/claude/fold/SKILL.md"), skill("Crumple."));
+    let found = studio.preview(json!([grant]), json!({}));
+    assert!(found["vendors"][0]["problem"]
+        .as_str()
+        .unwrap()
+        .contains("没提交的改动"));
+    assert!(rows(&found, "fold")
+        .iter()
+        .all(|r| r["selectable"] == false));
+    // The rest can still be imported.
+    assert!(found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["kind"] == "note" && r["selectable"] == true));
+    git(&checkout, &["checkout", "--", "."]);
+
+    // A checkout that names no source: the list does, else the person has to.
+    git(&checkout, &["remote", "remove", "origin"]);
+    let mut bare = grant.clone();
+    bare.as_object_mut().unwrap().remove("manifest");
+    let found = studio.preview(json!([bare]), json!({}));
+    assert_eq!(found["vendors"][0]["missing"], json!(["repo"]));
+    let found = studio.preview(json!([grant]), json!({}));
+    assert_eq!(found["vendors"][0]["repo_from"], "manifest");
+    bare["repo"] = json!(REPO);
+    let found = studio.preview(json!([bare]), json!({}));
+    assert_eq!(found["vendors"][0]["repo_from"], "person");
+    let row = rows(&found, "fold")[0];
+    assert_eq!(row["selectable"], true, "{row:#}");
+    let warnings = row["warnings"].to_string();
+    assert!(
+        warnings.contains("没有核对过") && warnings.contains("许可不明"),
+        "{warnings}"
+    );
+    // An address with a token never gets into a lock.
+    bare["repo"] = json!("https://me:token@source.invalid/art/paper-kit.git");
+    let found = studio.preview(json!([bare]), json!({}));
+    assert!(found["vendors"][0]["problem"].is_string());
+    assert!(rows(&found, "fold")
+        .iter()
+        .all(|r| r["selectable"] == false));
+
+    // Not a checkout at all.
+    fs::rename(checkout.join(".git"), studio.home.join("moved.git")).unwrap();
+    let found = studio.preview(json!([grant]), json!({}));
+    assert_eq!(found["vendors"][0]["missing"], json!(["checkout"]));
+}
+
+#[test]
+fn an_update_is_previewed_confirmed_offline_and_the_snapshot_outlives_its_source() {
+    let studio = Studio::new();
+    let grant = studio.grant(&studio.preview(json!([]), json!({})));
+    studio.import(&grant);
+    // Claude reads the snapshot from now on; the earlier link was the person's to remove.
+    let installed = studio.home.join(".claude/skills/fold");
+    fs::remove_file(&installed).unwrap();
+    fs::remove_file(studio.home.join(".claude/CLAUDE.md")).unwrap();
+    studio.ok("local.apply", json!({"target": "claude-code"}));
+    let reads = || fs::read_to_string(installed.join("SKILL.md")).unwrap();
+    assert_eq!(reads(), skill("Fold twice."));
+
+    // Nothing new: nothing to confirm.
+    let same = studio.ok("vendor.preview_update", json!({"id": "fold"}));
+    assert_eq!(same["unchanged"], true, "{same:#}");
+
+    // Only words change.
+    studio.put(
+        &format!("{VENDOR}/claude/fold/SKILL.md"),
+        skill("Fold three times."),
+    );
+    let second = studio.publish("second");
+    let p = studio.ok("vendor.preview_update", json!({"id": "fold"}));
+    assert_eq!(p["source"]["commit"], second.as_str());
+    let changed: Vec<&str> = p["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        changed,
+        ["vendor/fold/default/SKILL.md", "vendor/fold/lock.toml"]
+    );
+    assert!(p["changes"].to_string().contains("Fold three times."));
+    assert_eq!(reads(), skill("Fold twice."), "a preview stores nothing");
+    let edit = json!({"id": "fold", "commit": second, "plan": p["plan"]});
+    for caller in [
+        Caller::mcp(Policy::FULL),
+        Caller::web(Policy::FULL),
+        Caller::background(Policy::FULL),
+        Caller::cli_batch(Policy::FULL),
+    ] {
+        let e = studio
+            .service
+            .call(&caller, "vendor.update", edit.clone())
+            .unwrap_err();
+        assert_eq!(e.code, "needs_local_confirmation");
+    }
+    // The source goes away between the preview and the confirmation.
+    let source = studio.home.join("source.git");
+    let away = studio.home.join("away.git");
+    fs::rename(&source, &away).unwrap();
+    let done = grades::check("vendor.update text", || studio.ok("vendor.update", edit));
+    assert_eq!(done["written"], true);
+    assert_eq!(reads(), skill("Fold three times."));
+    assert!(studio
+        .at_main("vendor/fold/lock.toml")
+        .unwrap()
+        .contains(&second));
+
+    // Still gone: said so, and what is stored keeps working.
+    let (e, _) = studio.asked("vendor.preview_update", json!({"id": "fold"}));
+    assert_eq!(e.unwrap_err().code, "git_failed");
+    assert_eq!(reads(), skill("Fold three times."));
+    let applied = studio.ok("local.apply", json!({"target": "claude-code"}));
+    assert_eq!(applied["writes"], 0);
+    fs::rename(&away, &source).unwrap();
+
+    // A script and a picture: shown before, confirmed by the owner, held back from no one's eyes.
+    let script = format!("{VENDOR}/claude/fold/scripts/fold.sh");
+    studio.put(&script, "#!/bin/sh\necho fold\n");
+    fs::set_permissions(studio.home.join(&script), fs::Permissions::from_mode(0o755)).unwrap();
+    studio.put(&format!("{VENDOR}/claude/fold/crease.png"), PNG);
+    let third = studio.publish("third");
+    let p = studio.ok("vendor.preview_update", json!({"id": "fold"}));
+    assert_eq!(p["source"]["binaries"], json!(["default/crease.png"]));
+    assert_eq!(p["assurance"], "owner");
+    grades::check("vendor.update script", || {
+        studio.ok(
+            "vendor.update",
+            json!({"id": "fold", "commit": third, "plan": p["plan"]}),
+        )
+    });
+    assert!(studio
+        .at_main("vendor/fold/default/scripts/fold.sh")
+        .is_some());
+
+    // The folder moved in the source: refused, nothing replaced.
+    fs::rename(
+        studio.home.join(VENDOR).join("claude"),
+        studio.home.join(VENDOR).join("elsewhere"),
+    )
+    .unwrap();
+    studio.publish("moved");
+    let (e, _) = studio.asked("vendor.preview_update", json!({"id": "fold"}));
+    assert_eq!(e.unwrap_err().code, "not_found");
+}

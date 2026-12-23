@@ -16,7 +16,13 @@ import {
   setName,
   useName,
 } from "./labels";
-import { choicesOf, included, sourceKey, sourcesOf } from "./PickItems";
+import {
+  choicesOf,
+  included,
+  sourceKey,
+  sourcesOf,
+  vendorsOf,
+} from "./PickItems";
 import type { Pick, Progress, Update } from "./progress";
 import { RecoveryKey } from "./RecoveryKey";
 import { Ended, isUnknown, Needs, useChange, useFresh } from "./steps";
@@ -49,6 +55,10 @@ export function ReviewImport({
     () => sourcesOf(instances, progress),
     [instances, progress.excluded, progress.personas],
   );
+  const vendors = useMemo(
+    () => vendorsOf(instances, progress),
+    [instances, progress.excluded, progress.vendors],
+  );
   const devices = useFresh(
     sync ? `devices@${sync.head}@${sync.remote}` : null,
     () => call<DeviceList>("device.list"),
@@ -59,6 +69,7 @@ export function ReviewImport({
     sources.length && place
       ? JSON.stringify([
           sources,
+          vendors,
           progress.picks,
           place,
           !!devices.data?.recipients,
@@ -67,6 +78,7 @@ export function ReviewImport({
     async () => {
       const found = await call<BatchPreview>("import.batch_preview", {
         sources,
+        vendors,
       });
       const choices = choicesOf(found.items, progress.picks);
       if (!Object.keys(choices).length) return { choices, preview: null };
@@ -74,6 +86,7 @@ export function ReviewImport({
         choices,
         preview: await call<BatchPreview>("import.batch_preview", {
           sources,
+          vendors,
           choices,
         }),
       };
@@ -190,6 +203,7 @@ export function ReviewImport({
       () =>
         run<BatchResult>("import.batch_commit", {
           sources,
+          vendors,
           choices,
           preview: preview!.digest,
         }),
@@ -219,6 +233,7 @@ export function ReviewImport({
               <strong>{choice.id}</strong>
               <small>
                 {" "}
+                {item.pins?.length ? "第三方" : ""}
                 {KINDS[item.kind]}
                 {choice.set !== COMMON && ` · ${setName(choice.set)}`}
                 {choice.only && ` · 只给 ${agentNames(choice.only)}`}

@@ -185,6 +185,8 @@ fn catalog_is_complete_and_consistent() {
         "sync.unpin",
         "sync.acknowledge",
         "sync.resolve",
+        // Someone else's text and code replaces what is stored: never without the person.
+        "vendor.update",
     ];
     for op in ops {
         assert!(OWNERS.contains(&op.owner), "{} owner", op.method);

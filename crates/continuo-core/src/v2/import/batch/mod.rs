@@ -3,7 +3,9 @@
 //! bytes to the service's staging transaction. There is no native apply here.
 mod discover;
 mod external;
+pub(crate) use discover::vendor_problem;
 pub use external::external_sources;
+pub(crate) use external::{external_entry, External as ListedSource};
 mod plan;
 mod private;
 mod state;
@@ -117,13 +119,13 @@ pub struct Choice {
 
 pub type Selection = BTreeMap<String, Choice>;
 
+/// A skill link that leads out of what the selected configuration may read.
 #[derive(Debug, Serialize)]
-pub struct VendorPin {
-    pub variant: String,
-    pub repo: String,
-    pub commit: String,
-    pub subdir: String,
-    pub license: String,
+pub struct External {
+    /// Where the link leads. Only its text was read, not what is there.
+    pub path: PathBuf,
+    /// Where my-skills keeps its source list beside such a checkout; not looked at either.
+    pub manifest: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -139,7 +141,9 @@ pub struct Candidate {
     pub secrets: Vec<SecretField>,
     pub encryption_prompt: Option<&'static str>,
     pub fields: Vec<String>,
-    pub pins: Vec<VendorPin>,
+    pub pins: Vec<vendor::Pin>,
+    /// Set where the person could say what third-party skill this is.
+    pub external: Option<External>,
     pub warnings: Vec<String>,
     pub selectable: bool,
     /// Where to put it and why; `None` for something that stays on this machine.

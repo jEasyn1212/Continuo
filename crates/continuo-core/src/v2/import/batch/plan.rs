@@ -151,7 +151,13 @@ impl Batch<'_> {
                     }));
                     continue;
                 }
-                row.column = attention("目标已存在，请选择其他 ID，原有内容不会被覆盖");
+                // A third-party skill keeps the name its source knows it by.
+                row.column = if matches!(content, Content::Vendor(_)) {
+                    row.selectable = false;
+                    attention("库里已经有这个技能的另一个版本，请在知识库里更新它")
+                } else {
+                    attention("目标已存在，请选择其他 ID，原有内容不会被覆盖")
+                };
             }
             if let Some(choice) = choices.get(&row.key) {
                 let id = &choice.id;
@@ -224,6 +230,15 @@ impl Batch<'_> {
                             return Err(invalid());
                         }
                         vendors.push(id.clone());
+                        // An agent with its own variant is told so; the others read `default`.
+                        let own = row.pins.iter().filter(|p| p.variant != "default");
+                        let mut meta = library.skill_metadata(id)?.unwrap_or_default();
+                        let before = meta.variants.len();
+                        meta.variants
+                            .extend(own.map(|p| (p.variant.clone(), p.variant.clone())));
+                        if meta.variants.len() > before {
+                            changes.changes.push(library.put_skill_metadata(id, &meta)?);
+                        }
                         match import {
                             Import::Ready { plan, .. } => {
                                 for file in plan.changes {

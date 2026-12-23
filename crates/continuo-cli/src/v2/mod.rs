@@ -40,6 +40,7 @@ continuo reclaim --target ID --path PATH --action reclaim|restore|unmanage [--lo
 continuo compose [--target ID]
 continuo layout list | preview --layout ID | select --layout ID --plan SHA256
 continuo encrypt notes/ID.md | skills/ID
+continuo vendor update ID [--branch NAME] | ID --commit OID [--plan SHA256]
 continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote
@@ -284,6 +285,35 @@ pub fn parse(args: &[String]) -> Result<Command> {
             "sync.rebuild",
             flags(&rest[1..], &[("--path", "paths", true)], &[])?,
         ),
+        // Without a commit: fetch and show what would change, and the commit to confirm.
+        "vendor" if rest.first().is_some_and(|s| s == "update") => {
+            let (id, rest) = rest[1..]
+                .split_first()
+                .filter(|(id, _)| !id.starts_with("--"))
+                .ok_or_else(|| usage("vendor update needs the ID of a skill"))?;
+            let (mut params, set) = flags(
+                rest,
+                &[
+                    ("--branch", "branch", false),
+                    ("--commit", "commit", false),
+                    ("--plan", "plan", false),
+                ],
+                &[],
+            )?;
+            params.insert("id".into(), json!(id));
+            let update = params.contains_key("commit");
+            if params.contains_key(if update { "branch" } else { "plan" }) {
+                return Err(usage(
+                    "vendor update takes --branch, or --commit and --plan",
+                ));
+            }
+            let method = if update {
+                "vendor.update"
+            } else {
+                "vendor.preview_update"
+            };
+            (method, (params, set))
+        }
         "unpin" => {
             let parsed = flags(rest, &[("--item", "item", false)], &[])?;
             require(&parsed.0, &["item"])?;
@@ -543,6 +573,20 @@ mod tests {
         assert_eq!(repair.method, "sync.repair");
         assert_eq!(repair.params, json!({"action": "review_main"}));
         assert!(parse(&args("sync repair")).is_err());
+        let look = parse(&args("vendor update fold --branch next")).unwrap();
+        assert_eq!(look.method, "vendor.preview_update");
+        assert_eq!(look.params, json!({"id": "fold", "branch": "next"}));
+        let update = parse(&args("vendor update fold --commit abc")).unwrap();
+        assert_eq!(update.method, "vendor.update");
+        assert_eq!(update.params, json!({"id": "fold", "commit": "abc"}));
+        for bad in [
+            "",
+            " --commit abc",
+            " fold --plan x",
+            " fold --commit a --branch b",
+        ] {
+            assert!(parse(&args(&format!("vendor update{bad}"))).is_err());
+        }
         let rebuild = parse(&args("sync rebuild --path notes/a.md --path notes/b.md")).unwrap();
         assert_eq!(rebuild.method, "sync.rebuild");
         assert_eq!(

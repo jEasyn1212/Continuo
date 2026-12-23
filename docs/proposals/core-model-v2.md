@@ -912,7 +912,7 @@ skills.writes = ["{home}/skills"]
 - 快照和自有技能一样装：默认软链到活跃工作树里的具体变体目录，也可以切成副本（6.7）。 分块快照先在本机校验重建，再按副本安装。
 - **新机器优先用快照恢复，不联网**；装之前先核对摘要。
 
-**更新**：`continuo vendor update <名>`（App 里在知识库的技能详情页）。
+**更新**：`continuo vendor update <名>`（App 里在知识库的技能详情页）。不带 `--commit` 只拉取、看差异，并给出提交 ID；带上 `--commit <提交 ID>` 才更新。
 
 1. 在隔离区从来源拉最新版本，或者拉指定的提交；
 2. 和当前快照生成差异；
@@ -1607,7 +1607,7 @@ App 里点「从私有仓恢复」，CLI 是 `continuo join <仓库地址>`。Gi
 
 | 分组 | 操作 |
 |---|---|
-| 知识库 | `library.list / read / write / delete / rename_id`，`compose.preview`（解析某个落点的组合 + 影响面 + 预算），`vendor.update` |
+| 知识库 | `library.list / read / write / delete / rename_id`，`compose.preview`（解析某个落点的组合 + 影响面 + 预算），`vendor.preview_update`，`vendor.update`★ |
 | 本机 | `local.scan / status / plan / apply / rollback / reclaim / takeover`（三家整体，含预览和整体退回） |
 | 导入 | `import.preview / commit` |
 | 布局 | `layout.list / select / preview_switch / save_from_local` |

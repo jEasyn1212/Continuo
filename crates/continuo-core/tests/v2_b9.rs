@@ -110,6 +110,7 @@ impl Sample {
             subdir: "paper".into(),
             license: "UNKNOWN".into(),
             binary_sha256: BTreeMap::new(),
+            declared: false,
         }
     }
     fn commit(&self) {
