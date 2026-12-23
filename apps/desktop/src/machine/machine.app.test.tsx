@@ -1438,7 +1438,7 @@ test("A missing variable is filled in, previewed, confirmed, and nothing else mo
   expect(text()).toContain("请在下面的「布局变量」里填好");
   expect(panel.textContent).toContain("还没有值，用到它的落点写不了");
   expect(panel.textContent).toContain("现在是 ~/Code，用的是布局里的默认值");
-  expect(panel.textContent).toContain("MCP 连接 m");
+  expect(panel.textContent).toContain("MCP 连接「m」");
   expect(panel.textContent).toContain("现在没有落点用到它。清空就没有值了。");
   const ask = within(panel).getByRole("button", { name: "预览影响" });
   expect((ask as HTMLButtonElement).disabled).toBe(true);

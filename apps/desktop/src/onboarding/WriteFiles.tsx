@@ -14,21 +14,29 @@ import {
 } from "../common";
 import { CatchUp } from "./CatchUp";
 import { dependents, merge } from "./labels";
-import type { Update } from "./progress";
+import { MissingVariables } from "./MissingVariables";
+import type { Progress, Update } from "./progress";
 import { Ended, Needs, useChange, useFresh } from "./steps";
 import type { Plan } from "./types";
 
 /** What would be written for each landing of the layout, and the button that writes it. */
-export function WriteFiles({ update }: { update: Update }) {
+export function WriteFiles({
+  progress,
+  update,
+}: {
+  progress: Progress;
+  update: Update;
+}) {
   const { layout } = useAgents();
   if (!layout) return null;
   return (
     <Needs methods={["local.plan", "local.apply"]}>
-      <CatchUp />
+      <CatchUp progress={progress} update={update} />
       <p>
         逐个看清楚要写什么，再写入。写之前会先备份；文件里不归 Continuo
         管的内容原样保留。
       </p>
+      <MissingVariables />
       <ul className="ob-items">
         {layout.targets.map((landing) => (
           <Target key={landing.id} landing={landing} update={update} />

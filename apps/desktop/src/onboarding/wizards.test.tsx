@@ -72,6 +72,15 @@ const secretEffect = (path: string) => ({
   detail: "binds secret handle(s) [import-1] to MCP server `gallery`",
 });
 
+const TRIP = {
+  name: "trip",
+  default: null,
+  local: null,
+  value: null as string | null,
+  targets: ["claude-code"],
+  mcp: [],
+};
+
 /** What the service remembers. */
 let world: {
   library: boolean;
@@ -98,6 +107,10 @@ let world: {
   /** What a newer service adds. */
   facts: Json;
   thisDevice?: string;
+  /** The first landing still needs the variable `trip`. */
+  lacking?: boolean;
+  /** What the next sync leaves to the person. */
+  byHand?: string[];
 };
 let sent: { command: string; method: string; params: Json }[];
 /** Answers used once instead of the service's own, by `command method`. */
@@ -110,6 +123,7 @@ const CONFIRMED = new Set([
   "repo.join",
   "import.batch_commit",
   "layout.select",
+  "layout.set_vars",
   "local.apply",
   "local.takeover",
   "secret.grant",
@@ -155,7 +169,16 @@ const service: Record<string, (params: Json) => Answer> = {
               title: null,
               description: null,
               selected: world.selected,
-              targets: TARGETS,
+              targets: world.lacking
+                ? TARGETS.map((t, at) =>
+                    at
+                      ? t
+                      : {
+                          ...t,
+                          status: { state: "pending", missing: ["trip"] },
+                        },
+                  )
+                : TARGETS,
               needs: [],
               problem: null,
             },
@@ -179,7 +202,31 @@ const service: Record<string, (params: Json) => Answer> = {
   "sync.run": () => {
     if (world.approved) world.pushed = true;
     world.checkout = world.commit;
-    return ok({ remote: world.pushed ? head() : null });
+    return ok({
+      remote: world.pushed ? head() : null,
+      apply: world.byHand && { manual_steps: world.byHand },
+    });
+  },
+  "layout.vars": () =>
+    ok({ vars: [TRIP, { ...TRIP, name: "code", value: "/x" }] }),
+  "layout.preview_vars": ({ vars }) =>
+    ok({
+      plan: digest(40),
+      unchanged: false,
+      effects: [],
+      vars: [
+        {
+          ...TRIP,
+          before: { local: null, value: null },
+          after: { local: (vars as Json).trip, value: `${HOME}/away` },
+        },
+      ],
+      targets: [],
+      unresolved: [],
+    }),
+  "layout.set_vars": () => {
+    world.lacking = false;
+    return ok({ written: true, apply: null });
   },
   "sync.acknowledge": () => {
     world.facts = { ...world.facts, disclosure: null };
@@ -1256,6 +1303,55 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   await confirm();
   expect(await screen.findAllByText("上次在这里放行过")).toHaveLength(2);
   expect(changes("secret.grant")).toHaveLength(1);
+});
+
+test("A value the layout lacks is set where the files are written, and what a sync leaves is told", async () => {
+  Object.assign(world, {
+    library: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    lacking: true,
+    byHand: ["在 `~/.claude/old.md` 里删掉旧的那段"],
+    commit: 2,
+  });
+  localStorage.setItem(
+    "continuo.onboarding",
+    JSON.stringify({ entry: "restore", open: true, library: { head: head() } }),
+  );
+  render(<App />);
+  await step("预览并写入这台电脑");
+  await click("同步");
+  expect(
+    (await screen.findByRole("region", { name: "还要你自己做" })).textContent,
+  ).toContain("里删掉旧的那段");
+
+  const row = within(await screen.findByLabelText("Claude Code"));
+  row.getByText("要先填上 trip，才能写入。");
+  const form = within(screen.getByRole("region", { name: "先填这台电脑的值" }));
+  const field = await form.findByLabelText(/^trip/);
+  // Only what is lacking is asked here.
+  expect(form.queryByLabelText(/^code/)).toBeNull();
+  await act(async () =>
+    fireEvent.change(field, { target: { value: "~/away" } }),
+  );
+  await click("预览影响");
+  await click("设成这些值");
+  await confirm();
+  expect(changes("layout.set_vars")[0].params).toEqual({
+    vars: { trip: "~/away" },
+    plan: digest(40),
+  });
+  // The same step goes on, and what was left to do is still there.
+  await row.findByRole("button", { name: "写入 1 个文件" });
+  expect(screen.queryByRole("region", { name: "先填这台电脑的值" })).toBeNull();
+  await step("预览并写入这台电脑");
+  screen.getByRole("region", { name: "还要你自己做" });
+  await click("下一步");
+  await step("收尾");
+  expect(
+    screen.getByRole("region", { name: "要你自己做的" }).textContent,
+  ).toContain("old.md");
 });
 
 test("Restore keeps the address after a stop between the two confirmations", async () => {

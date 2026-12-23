@@ -170,6 +170,8 @@ export interface JoinResult {
 }
 export interface SyncRun {
   remote: string | null;
+  /** What applying the round left to the person. */
+  apply?: { manual_steps?: string[] } | null;
 }
 
 export interface LayoutChange {
