@@ -58,8 +58,10 @@ fn natives(lab: &Lab) -> Files {
         }
     }
     let json = lab.home.join(".claude.json");
-    let mode = fs::metadata(&json).unwrap().permissions().mode();
-    out.insert(json.clone(), (mode, fs::read(json).unwrap()));
+    if let Ok(meta) = fs::metadata(&json) {
+        let bytes = fs::read(&json).unwrap();
+        out.insert(json, (meta.permissions().mode(), bytes));
+    }
     out
 }
 
