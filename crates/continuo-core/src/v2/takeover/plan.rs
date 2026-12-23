@@ -9,7 +9,7 @@
 use super::{
     legacy::{strip_legacy_and_imported, LegacyBlock, LegacyEntry},
     store::{load_state, root, BackedNode, DriverSnapshot, TakeoverState},
-    verify::{read_node, snapshot_drivers},
+    verify::{is_link, read_node, snapshot_drivers},
     Takeover,
 };
 use crate::{
@@ -211,7 +211,7 @@ pub(super) struct Computed {
     pub drivers: Vec<DriverSnapshot>,
 }
 
-fn blocker(
+pub(super) fn blocker(
     kind: BlockerKind,
     target: Option<&str>,
     path: Option<PathBuf>,
@@ -580,7 +580,7 @@ impl Takeover<'_> {
         }
 
         let real_owned = self.writer.ownership()?;
-        let resolver = PhysicalPaths::from_fs();
+        let mut resolver = PhysicalPaths::from_fs();
 
         // Validate and render every landing.
         for landing in &landings {
@@ -1058,6 +1058,8 @@ impl Takeover<'_> {
         //   legacy MCP keys, legacy Codex `developer_instructions` keys) that have NO prior
         //   Continuo ownership record, while NEVER pre-claiming an unrecorded `<!-- continuo:start -->`
         //   block.
+        // * Pre-claim an existing skill directory only when every node in it is what the library
+        //   holds for that skill (`takeover::skills`); the same package elsewhere goes away.
         let view = match HostView::open(&write_scopes, &field_rules) {
             Ok(v) => v,
             Err(err) => {
@@ -1083,7 +1085,37 @@ impl Takeover<'_> {
                 ));
             }
         };
+        let found = self.find_skills(
+            &mut target_plans,
+            &logical_landings,
+            &mut resolver,
+            &real_owned,
+            &commit,
+        )?;
+        if !found.blockers.is_empty() {
+            blockers.extend(found.blockers);
+            return Ok(self.blocked_computed(
+                layout,
+                commit,
+                repo_id,
+                worktree_before,
+                real_owned,
+                legacy_entries,
+                driver_snapshots,
+                target_previews,
+                manual_steps,
+                reload_required,
+                unverified,
+                blockers,
+            ));
+        }
         let mut takeover_owned = real_owned.clone();
+        for (path, claim) in found.claimed {
+            let list = takeover_owned.entry(path).or_default();
+            if !list.iter().any(|f| f.locator.is_none()) {
+                list.push(claim);
+            }
+        }
         for tp in &target_plans {
             for planned_op in &tp.plan.ops {
                 let phys = resolver.resolve(planned_op.op.path())?;
@@ -1101,7 +1133,11 @@ impl Takeover<'_> {
                 // Inspect current node on disk; if a legacy node/key exists at this exact path
                 // & locator, record its current digest in `takeover_owned` so `planner::inspect`
                 // allows taking it over (and records its exact `before` for backup & rollback).
-                let current_node = read_node(self.guard, &phys)?;
+                // Nothing is below a link that a directory replaces.
+                let current_node = match phys.parent().is_some_and(is_link) {
+                    true => None,
+                    false => read_node(self.guard, &phys)?,
+                };
                 let curr_sha =
                     match transforms::fragment_sha256(&planned_op.op, current_node.as_ref()) {
                         Ok(sha) => sha,
@@ -1126,33 +1162,6 @@ impl Takeover<'_> {
                         });
                     }
                 }
-                // Also for Copy skill dirs, pre-claim existing files inside the skill dir if any
-                // (none of which have `<!-- continuo:start -->`).
-                if let FileOp::Dir { .. } = &planned_op.op {
-                    for skill in &tp.skills {
-                        if skill.install == SkillInstall::Copy {
-                            for sf in &skill.files {
-                                let child = phys.join(&sf.path);
-                                if let Some(child_node) = read_node(self.guard, &child)? {
-                                    let child_already = real_owned.get(&child).is_some_and(|fs| {
-                                        fs.iter().any(|f| f.locator.is_none() && f.sha256.is_some())
-                                    });
-                                    if !child_already {
-                                        let list = takeover_owned.entry(child).or_default();
-                                        if !list.iter().any(|f| f.locator.is_none()) {
-                                            list.push(Fragment {
-                                                locator: None,
-                                                sources: Vec::new(),
-                                                readers: vec![tp.target_id.clone()],
-                                                sha256: Some(child_node.sha256()),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -1172,7 +1181,8 @@ impl Takeover<'_> {
                 } else {
                     BlockerKind::PlannerConflict
                 };
-                blockers.push(blocker(kind, None, None, err.message));
+                let path = err.details.as_ref().and_then(|d| d["path"].as_str());
+                blockers.push(blocker(kind, None, path.map(PathBuf::from), err.message));
                 return Ok(self.blocked_computed(
                     layout,
                     commit,
@@ -1307,6 +1317,9 @@ impl Takeover<'_> {
                 "replaces a legacy symlinked instruction file with a managed file",
             );
         }
+
+        // Import sources that would stay next to what is installed now.
+        changes.extend(found.removed.into_values());
 
         // Post-process MarkedBlock regular files: strip legacy `my-hub` / `my-skills` blocks and
         // exact verbatim duplicates of imported always notes outside the managed block (so the

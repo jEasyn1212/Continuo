@@ -753,6 +753,39 @@ impl Staging {
             .collect()
     }
 
+    /// What directory `dir` held at every commit up to `commit` that changed it, newest first:
+    /// its regular files by their path inside it, as in [`Self::approved_entries`].
+    pub fn past(&self, commit: &str, dir: &str) -> Result<Vec<BTreeMap<String, RepoEntry>>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let log = trim(self.run(
+            &["log", "--full-history", "--format=%H", &commit, "--", dir],
+            None,
+        )?)?;
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        let mut past = Vec::new();
+        for commit in log.lines() {
+            let tree = ls_tree(&self.git, &self.dir, commit)?;
+            let files: Vec<_> = tree
+                .iter()
+                .filter(|e| e.regular())
+                .filter_map(|e| Some((e.path.strip_prefix(&prefix)?, e)))
+                .collect();
+            let oids: Vec<&str> = files.iter().map(|(_, e)| e.oid.as_str()).collect();
+            let blobs = read_blobs(&self.git, &self.dir, &oids, MAX_BLOB)?;
+            // A version with a file too large to read cannot be compared.
+            let version: Option<BTreeMap<String, RepoEntry>> = files
+                .into_iter()
+                .map(|(path, e)| {
+                    let bytes = blobs.get(&e.oid)?;
+                    Some((path.to_owned(), RepoEntry::of(bytes, e.mode == "100755")))
+                })
+                .collect();
+            past.extend(version.filter(|v| !v.is_empty() && !past.contains(v)));
+        }
+        Ok(past)
+    }
+
     /// Commit checked out in `worktree`, `None` when it is not a worktree of this repository.
     pub fn worktree_head(&self, worktree: &Path) -> Result<Option<String>> {
         self.require()?;
