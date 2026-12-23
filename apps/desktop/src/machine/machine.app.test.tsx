@@ -697,6 +697,8 @@ const revert = (conflicts: string[], keep: string[] = []) => ({
   kept: keep,
   legacy_entries_to_restore: [
     { id: "a", name: "定时同步", disabled_by_continuo: true },
+  ],
+  legacy_entries_manual: [
     { id: "b", name: "me sync", disabled_by_continuo: false },
   ],
 });
@@ -1001,6 +1003,7 @@ test("A landing that would stop is named; a value that cannot be used is refused
       {
         target: "claude-code",
         title: "Claude Code",
+        code: "blocked",
         message: "words",
         details: { status: { missing: ["desk"] } },
         stops: true,

@@ -129,7 +129,10 @@ export interface RevertPreview {
   already_restored: string[];
   /** Stay as they are: chosen, or a directory that has something in it. */
   kept: string[];
+  /** Old tools Continuo stopped and starts again. */
   legacy_entries_to_restore: LegacyEntry[];
+  /** Only a person runs these; Continuo never stopped them. */
+  legacy_entries_manual: LegacyEntry[];
 }
 export interface Reverted {
   restored_paths: string[];
