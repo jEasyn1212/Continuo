@@ -25,7 +25,7 @@ const NOT_A_DIRECTORY: &str = "这里应该是一个目录，现在是一个文�
 const CLOSED: &str = "没有权限读这个目录；改回权限就能继续";
 const READ_ONLY: &str = "这个目录现在不能写；改成可以写就能继续";
 const LOCKED: &str = "它被锁定了，改不了；解除锁定就能继续";
-const TWICE: &str =
+pub(in crate::v2) const TWICE: &str =
     "这个文件在别处还有一个硬链接，Continuo 不改这样的文件；只留一处就能继续";
 const STRANGE: &str =
     "这里不是普通的文件或目录，或者要经过一个链接才能到，Continuo 不写；换回原来的样子就能继续";
@@ -135,14 +135,14 @@ fn locked(_: &Path) -> bool {
 
 /// Whether what is at `path`, no directory, has another name somewhere.
 #[cfg(unix)]
-fn twice(path: &Path) -> bool {
+pub(in crate::v2) fn twice(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     path.symlink_metadata()
         .is_ok_and(|meta| !meta.is_dir() && meta.nlink() > 1)
 }
 
 #[cfg(not(unix))]
-fn twice(_: &Path) -> bool {
+pub(in crate::v2) fn twice(_: &Path) -> bool {
     false
 }
 

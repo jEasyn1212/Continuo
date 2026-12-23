@@ -14,7 +14,7 @@ pub use filter::{SecretBytes, SecretLedger, SecretRecord};
 pub use filter_view::{HostView, MemNode};
 pub use materialize::MaterializeView;
 pub use probes::Probes;
-pub(in crate::v2) use reach::{read_by, readers, Obstacle, Readers};
+pub(in crate::v2) use reach::{read_by, readers, twice, Obstacle, Readers, TWICE};
 pub use stopped::Stopped;
 pub use version_probe::Answer;
 
