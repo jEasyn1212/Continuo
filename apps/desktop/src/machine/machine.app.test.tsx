@@ -855,9 +855,20 @@ test("A machine that was taken over can be taken over once more, for a later imp
       },
     };
   };
-  answers["local.takeover_preview"] = linked();
+  const settled = linked()();
+  const skipped = [
+    {
+      agent: "hermes",
+      targets: ["hermes"],
+      detail: "这台电脑上没装 Hermes，跳过；装好并运行过以后，再接管一次",
+    },
+  ];
+  Object.assign(settled.data, { skipped });
+  answers["local.takeover_preview"] = () => settled;
   await click("再接管一次");
   await screen.findByText("没有要换的，agent 的文件已经和知识库一致。");
+  const left = screen.getByRole("list", { name: "跳过的 agent" });
+  expect(left.textContent).toContain("再接管一次");
   expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
   await click("收起接管计划");
   answers["local.takeover_preview"] = linked("/old/y");

@@ -11,6 +11,7 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
+    import_ops,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -23,14 +24,14 @@ use crate::{
         layout::single::Selection,
         takeover::{
             self, Blocker, BlockerKind, LandingReadiness, LegacyController, ManualOnlyLegacy,
-            Takeover, TakeoverLanding,
+            Takeover, TakeoverLanding, Without,
         },
         writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{cell::RefCell, collections::BTreeSet, path::PathBuf};
 
 /// What C5 asks of the integrator, answered from this machine's approved state.
 /// Commit and layout are read when C5 asks for them: recovery and write-back detection never
@@ -42,6 +43,58 @@ struct ServiceHooks<'a> {
     selection: Option<Selection>,
     local: Option<String>,
     replace_links: BTreeSet<PathBuf>,
+    /// Landings of the commit last asked for that did not come out, with the reason.
+    failed: RefCell<Vec<targets::Failed>>,
+}
+
+impl ServiceHooks<'_> {
+    /// Whether the configuration of `agent` is on this machine, at its usual place or at one of
+    /// `roots`. What cannot be looked at counts as there.
+    fn configured(&self, agent: &str, roots: Vec<PathBuf>) -> bool {
+        let found = |roots| match import_ops::detected_by(self.env, agent, roots) {
+            Ok(instances) => !instances.is_empty(),
+            Err(_) => true,
+        };
+        found(Vec::new()) || (!roots.is_empty() && found(roots))
+    }
+}
+
+/// What stops a landing of an agent that is on this machine, and what to do about it.
+fn stopped(landing: &targets::Failed, name: &str) -> String {
+    let id = &landing.id;
+    let details = landing.error.details.as_ref();
+    let list = |value: &Value| -> String {
+        let items = value.as_array().into_iter().flatten();
+        items
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    if let Some(files) = details.map(|d| list(&d["shadowed_by"])) {
+        if !files.is_empty() {
+            return format!(
+                "落点 `{id}` 停着：{name} 会改读 {files}，不读 Continuo 写的那份。先清空或移走它，再重新预览"
+            );
+        }
+    }
+    if let Some(missing) = details.map(|d| list(&d["status"]["missing"])) {
+        if !missing.is_empty() {
+            return format!(
+                "落点 `{id}` 用到的变量在这台电脑上还没有值：{missing}。先在本机应用页的「布局变量」里填好"
+            );
+        }
+    }
+    if Code::NotFound.is(&landing.error) {
+        return format!(
+            "这台电脑上有 {name}，但落点 `{id}` 的目录里还没有它的配置。先运行一次 {name}，再重新预览"
+        );
+    }
+    let reason = match details.and_then(|d| d["status"]["reason"].as_str()) {
+        Some(reason) => reason,
+        None if landing.disabled => "已在本机停用。要接管，先重新启用它",
+        None => &landing.error.message,
+    };
+    format!("落点 `{id}`（{name}）现在接管不了：{reason}")
 }
 
 impl takeover::Hooks for ServiceHooks<'_> {
@@ -74,7 +127,36 @@ impl takeover::Hooks for ServiceHooks<'_> {
                 reason: u.error.message,
             },
         }));
+        self.failed.replace(landed.failed);
         Ok(out)
+    }
+
+    fn without(&self, agent: &str) -> Result<Without> {
+        let failed = self.failed.borrow();
+        let own: Vec<_> = failed.iter().filter(|f| f.agent == agent).collect();
+        let roots = own.iter().filter_map(|f| f.home.clone()).collect();
+        // A root nobody can work out yet may have it.
+        let known = own.iter().all(|f| f.home.is_some());
+        let host = self.env.adapters();
+        if known && host.no_program(agent) && !self.configured(agent, roots) {
+            return Ok(Without::NotInstalled {
+                targets: own.iter().map(|f| f.id.clone()).collect(),
+            });
+        }
+        let name = takeover::agent_name(agent);
+        let reasons: Vec<String> = own.iter().map(|f| stopped(f, &name)).collect();
+        Ok(match &own[..] {
+            [first, ..] => Without::Blocked {
+                target: Some(first.id.clone()),
+                detail: reasons.join("；"),
+            },
+            [] => Without::Blocked {
+                target: None,
+                detail: format!(
+                    "缺少必需的 agent 落点：{agent}。这台电脑上有 {name}，布局里还没有接它。先在知识库页「再导入」，把它接进布局，再重新预览"
+                ),
+            },
+        })
     }
 
     fn approved_sources(&self, repo_id: &str) -> Result<Vec<PathBuf>> {
@@ -130,6 +212,7 @@ fn with_links<T>(
         selection: active.local.as_ref().map(|l| l.selection.clone()),
         local: active.local.as_ref().map(|l| l.text.clone()),
         replace_links: replace_links.clone(),
+        failed: RefCell::default(),
     };
     let takeover = Takeover {
         paths: env.paths(),

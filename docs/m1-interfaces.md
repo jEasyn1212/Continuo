@@ -1068,7 +1068,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - C5 的两个 `Switch` 写 `record: None`。`local.rollback` 认出接管和退回的回执：指定这类回执时拒绝，并指向 `local.takeover_revert`；不指定回执时跳过它们。
 - **验证**：
   - `v2_c5`：接管、退回、中断恢复、写回检测的完整流程，7 项，直接驱动协调器。
-  - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没装（探不到版本），只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
+  - `v2_c4_wiring::takeover_is_previewed_on_one_page_and_only_confirmed_locally`：经过服务调用。只有 Claude Code 落点、另两家的配置目录在时，报两条 `missing_required_resource`；布局补上 Codex 和 Hermes 后，Hermes 有可核实的版本，Codex 没装（探不到版本），只剩 `adapter_read_only`。批处理和 MCP 只得到 `needs_local_confirmation`；能确认的调用者遇到被挡住的批次不会弹确认；预览不写任何东西。
   - `v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`：三家都有可核实的版本（Codex 来自假的固定启动器，Hermes 来自 `VERSION`），预览就绪；批处理和 MCP 只得到 `needs_local_confirmation`，错的 `plan` 返回 `plan_changed`；一次确认接管三家，导入的原文只在受管块里出现一次；接管回执不能当普通回执回滚，`local.rollback` 指向 `local.takeover_revert`；退回恢复原字节，备份保留，第二次退回被拒。
   - `v2_c4_wiring::legacy_write_back_after_a_takeover_is_reported_and_never_overwritten`：接管后旧工具写回标记，`local.status` 报警并暂停 Codex 落点，`sync.run` 报 `paused_targets`，退回返回 `external_change`，文件不动。
 - **版本探测**：宿主对 Hermes 和 Codex 都做只读探测（`version_probe::hermes`、`version_probe::codex`，§6）。探不到或版本不受支持的落点照旧只读。
@@ -1774,7 +1774,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 | `ciphertext_invalid` | 密文损坏、被换掉，或解开后不是合法条目 | 在可信设备上重新加密发布 |
 | `credential` | 正文里有像凭据的文字 | 改用密钥引用后重新发布 |
 
-- 同步时，解不开的落点整个暂停：保持本机已批准的版本，不当成删除，也不当成布局变化。接管是一批三家，有一个落点解不开就停在 `missing_required_resource`，并写明原因；`local.apply` 仍可以单独写其他落点。
+- 同步时，解不开的落点整个暂停：保持本机已批准的版本，不当成删除，也不当成布局变化。接管是一整批，有一个落点解不开就停在 `missing_required_resource`，并写明原因；`local.apply` 仍可以单独写其他落点。
 - 恢复之后要先 `sync.run` 一次，本机资料库才会前进到名单更新后的提交。
 
 **明文留在哪里**
@@ -2199,7 +2199,7 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 **现在**
 
-探测有三种结果（`adapter::host::Answer`）：`Version`；`Unknown`（没装、启动器不可信、答的不是版本）；`Silent`（装着，但超时、启动失败或非零退出）。
+探测有三种结果（`adapter::host::Answer`）：`Version`；`Unknown`（没装、启动器不可信、答的不是版本）；`Silent`（装着，但超时、启动失败或非零退出）。`Unknown` 里到底是不是没装，另看程序和配置在不在，见 §12.30。
 
 一次 `Service::call` 里每个 agent 只问一次，预览、确认、提交都用这个答案（`Probes`）。拿到锁、写之前再问一遍：
 
@@ -2292,3 +2292,50 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 **界面**　本机应用页的落点标「已退回，先不自动写」，详情里有「重新应用到这个 agent」和「重新接管」；接管一栏写明哪些落点暂停。
 
 **用例**：`v2_import_layout` 的 `given_back`（退回后本机和别的设备都有新提交；取消、MCP、被挡住都不恢复，应用或接管成功才恢复；撤回、换编号、去掉落点都不写；指向检出的链接接管退回两次内容不变；进程死在检出退回之后），`v2_c5` 的 `c5_revert`（每一步失败或被杀，暂停记录和文件一致）。
+
+### 12.30 接管时跳过没装的 agent（`m1-after-revert`）
+
+以前三家里缺任何一家的落点，接管就停在 `missing_required_resource`，只有 Claude Code 和 Codex 的电脑永远接管不了。现在「一起接」指这台电脑上有的一起接（core-model 8.2）。
+
+**什么算没装**　三条都满足才算：
+
+- 程序不在：下面几处一个都没有（`AdapterHost::no_program`）。有东西就算在，断掉的链接、不能运行的文件也算。
+- 配置不在：默认目录和布局里它的落点目录都认不出它的配置。看不了的目录当作在。
+- 布局里它的每个落点，目录都算得出来。用到的变量还没填，就不知道那里有没有。
+
+| agent | 找程序的地方（都在主目录下） |
+|---|---|
+| Claude Code | `.local/bin/claude`，`.local/lib` 和 `.npm-global/lib` 下的 `node_modules/@anthropic-ai/claude-code` |
+| Codex | `.local/bin/codex`，同两处的 `@openai/codex` |
+| Hermes | `.local/bin/hermes`，`.hermes/hermes-agent` |
+
+**`local.takeover_preview` 多一项 `skipped`**
+
+```json
+{"skipped": [{"agent": "hermes", "targets": ["hermes"], "detail": "这台电脑上没装 Hermes，跳过；装好并运行过以后，再接管一次"}]}
+```
+
+- `targets` 是布局里它的落点；空的就是布局里也没有，装好以后先「再导入」接进布局。
+- `detail` 也写进确认摘要，`skipped:<agent>` 进绑定的范围：看过预览以后它装上了，按 `plan_changed` 重新看，不会悄悄多接或漏接。
+- 三家都没装时没有落点，照旧不能接管。
+
+**不算没装、照旧整批停下的**　每种只报一条，写明怎么办：
+
+| 情况 | `kind` | 说明里写 |
+|---|---|---|
+| 装着，布局里没有它的落点 | `missing_required_resource` | 到知识库页「再导入」，接进布局 |
+| 装着，落点目录里还没有配置 | `missing_required_resource` | 先运行一次 |
+| 另一个文件顶替了说明文件；变量没填；本机停用；其他原因 | `missing_required_resource` | 文件名、变量名，或原因 |
+| 版本没问到 | `agent_silent` | 稍后重新预览 |
+| 有配置，认不出版本 | `adapter_read_only` | 在哪几处问版本、程序要满足什么；已经卸载的把配置目录移走 |
+| 版本不受支持 | `adapter_read_only` | 这台的版本和支持的范围 |
+
+**后来装上了**　走「再接管一次」。布局里已有落点的直接接管；没有的先再导入。
+
+**限制**
+
+- 只看主目录下的固定位置，不查 PATH，也不看 `/opt/homebrew`、`/usr/local`。装在那里又从没运行过的 agent 会按没装跳过；它没有任何配置，跳过不会漏掉内容，运行过以后就会照上表停下。
+- 卸载后留下配置目录的，不算没装，要人移走。
+- 同一家有几个落点、只有一部分能用时，照旧只接能用的那些，没列出其余的。
+
+**用例**：`v2_import_layout` 的 `not_installed`（没装时接管两家、装上再接一次；布局里有落点但没装，看过预览又装上；上表每一种），`version_probe` 的单测。

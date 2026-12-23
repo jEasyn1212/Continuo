@@ -34,7 +34,7 @@ fn desk() -> Value {
     ])
 }
 
-fn furnished() -> House {
+pub(super) fn furnished() -> House {
     let house = House::new();
     house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
     house.put("paper/cc/skills/fold/SKILL.md", FOLD);
@@ -45,7 +45,7 @@ fn furnished() -> House {
 }
 
 impl House {
-    fn import_all(&self) {
+    pub(super) fn import_all(&self) {
         let mut sources = desk();
         let there = |s: &Value| {
             let root = s["root"].as_str().unwrap().trim_start_matches("~/");
@@ -56,7 +56,7 @@ impl House {
         self.import(sources, self.suggested(&found));
     }
 
-    fn take_over(&self) -> Value {
+    pub(super) fn take_over(&self) -> Value {
         let plan = self.ok("local.takeover_preview", json!({}));
         assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
         self.ok("local.takeover", json!({"plan": plan["plan"]}))["batch_id"].clone()
@@ -89,7 +89,7 @@ impl House {
     }
 
     /// The active worktree is at the library's latest commit and nothing asks for a repair.
-    fn follows(&self) {
+    pub(super) fn follows(&self) {
         let status = self.ok("sync.status", json!({}));
         assert_eq!(status["head"], status["checkout"]);
         let round = self.ok("sync.run", json!({}));

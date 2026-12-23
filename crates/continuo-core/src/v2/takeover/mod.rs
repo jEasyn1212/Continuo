@@ -33,9 +33,11 @@ pub use legacy::{
     LegacyEntryState, ManualOnlyLegacy, MY_HUB_END, MY_HUB_SKILL_MARKERS, MY_HUB_START,
     MY_SKILLS_END, MY_SKILLS_START,
 };
+pub(crate) use plan::agent_name;
 pub use plan::{
     Blocker, BlockerKind, LandingReadiness, LinkBehind, LinkPreview, OwnershipPreview,
-    ResourcePreview, TakeoverLanding, TakeoverPreview, TargetPreview, UnverifiedCapability,
+    ResourcePreview, Skipped, TakeoverLanding, TakeoverPreview, TargetPreview,
+    UnverifiedCapability, Without,
 };
 pub use store::{
     BatchRecord, BatchStatus, DriverSnapshot, JournalKind, RevertIncomplete, TakeoverBackupMeta,
@@ -100,9 +102,19 @@ pub trait Hooks {
     fn replace_links(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
     }
-    /// Agents required for a complete takeover (default: all three M1 first-party agents).
+    /// Agents a complete takeover has to include when this machine has them (default: all three
+    /// M1 first-party agents).
     fn required_agents(&self) -> Vec<String> {
         vec!["claude-code".into(), "codex".into(), "hermes".into()]
+    }
+    /// Why a required agent is not among the landings of this commit, asked after
+    /// [`Self::landings`]. Only what is certainly not installed is passed over; everything else
+    /// stops the takeover, with what to do about it.
+    fn without(&self, agent: &str) -> Result<Without> {
+        Ok(Without::Blocked {
+            target: None,
+            detail: format!("缺少必需的 agent 落点：{agent}"),
+        })
     }
     /// Deterministic test interruption points (`after_pause`, `after_wait_idle`, `after_backup`,
     /// `after_switch_begin`, `before_apply`, `after_apply`, `after_checkout`, `after_readback`,

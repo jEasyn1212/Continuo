@@ -9,6 +9,7 @@ import {
   Listed,
   NotYet,
   oneLine,
+  Skipped,
   Panel,
   PathText,
   patient,
@@ -245,7 +246,12 @@ function Preview({
     return <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />;
   if (!data) return null;
   if (again && nothingToTake(data))
-    return <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>;
+    return (
+      <>
+        <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>
+        <Skipped plan={data} />
+      </>
+    );
   return (
     <>
       <TakeoverPlan

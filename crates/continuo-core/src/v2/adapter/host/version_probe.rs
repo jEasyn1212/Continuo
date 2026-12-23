@@ -43,6 +43,22 @@ const CODEX_PACKAGES: [&str; 2] = [
     ".npm-global/lib/node_modules/@openai/codex",
 ];
 
+/// Where an agent's program may be on this machine, below HOME: every place it is asked for its
+/// version, and for one that is not asked the same kind of places. None of them there means it
+/// is not installed, as far as Continuo looks; a program anywhere else is not seen.
+pub(super) fn places(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude-code" => &[
+            ".local/bin/claude",
+            ".local/lib/node_modules/@anthropic-ai/claude-code",
+            ".npm-global/lib/node_modules/@anthropic-ai/claude-code",
+        ],
+        "codex" => &[".local/bin/codex", CODEX_PACKAGES[0], CODEX_PACKAGES[1]],
+        "hermes" => &[".local/bin/hermes", ".hermes/hermes-agent"],
+        _ => &[],
+    }
+}
+
 /// Codex CLI, the same way as Hermes: the installed package's own metadata first, then the
 /// fixed local launcher `~/.local/bin/codex --version`, given `patience` to answer. Nothing on
 /// PATH and nothing a manifest, the data repository or a profile names is ever run; an
@@ -311,6 +327,27 @@ mod tests {
 
     fn mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Whatever is at one of the places counts, also what nobody would run.
+    #[test]
+    fn only_a_place_with_nothing_in_it_says_that_an_agent_is_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = super::super::AdapterHost::new(tmp.path());
+        for agent in ["claude-code", "codex", "hermes"] {
+            for place in places(agent) {
+                assert!(host.no_program(agent), "{place}");
+                let path = tmp.path().join(place);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                symlink("nowhere", &path).unwrap();
+                assert!(!host.no_program(agent), "{place}");
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        assert!(
+            !host.no_program("someone-else"),
+            "nobody knows where to look"
+        );
     }
 
     #[test]

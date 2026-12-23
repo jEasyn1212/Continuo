@@ -92,6 +92,25 @@ impl AdapterHost {
         instance.version.is_none() && self.probes.silent(&instance.agent)
     }
 
+    /// Whether none of the places where the program of `agent` may be has anything in it. For an
+    /// agent nobody knows a place of, that is not known. A program that is there and does not
+    /// answer, or whose answer is no version, is still a program.
+    pub fn no_program(&self, agent: &str) -> bool {
+        let places = version_probe::places(agent);
+        let nothing = |place: &&str| match self.user_home.join(place).symlink_metadata() {
+            Ok(_) => false,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        !places.is_empty() && places.iter().all(nothing)
+    }
+
+    /// The places [`Self::no_program`] looks at, as a person reads them.
+    pub fn program_places(&self, agent: &str) -> String {
+        let shown = version_probe::places(agent).iter();
+        let shown: Vec<String> = shown.map(|place| format!("~/{place}")).collect();
+        shown.join("、")
+    }
+
     pub fn user_home(&self) -> &PathBuf {
         &self.user_home
     }

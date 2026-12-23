@@ -5,6 +5,7 @@
 
 mod given_back;
 mod grades;
+mod not_installed;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},

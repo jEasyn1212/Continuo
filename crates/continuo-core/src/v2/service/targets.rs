@@ -323,6 +323,18 @@ pub(super) struct Landed {
     /// Every landing the layout has that is not in `ready`, with its root when that is known:
     /// paused, agent missing, shadowed or unopened.
     pub absent: BTreeMap<String, Option<PathBuf>>,
+    /// Those of `absent` that are not `unopened`, with the reason.
+    pub failed: Vec<Failed>,
+}
+
+pub(super) struct Failed {
+    pub id: String,
+    pub agent: String,
+    /// `None` when the layout's root could not be worked out here.
+    pub home: Option<PathBuf>,
+    /// This machine paused it.
+    pub disabled: bool,
+    pub error: crate::Error,
 }
 
 pub(super) struct Unopened {
@@ -358,9 +370,24 @@ pub(super) fn landed_at(
             (id.clone(), target.map(|t| t.home.clone()))
         })
         .collect();
-    let unopened = failed
+    let (closed, failed): (Vec<_>, Vec<_>) = failed
         .into_iter()
-        .filter(|(_, error)| sealed::refused(error))
+        .partition(|(_, error)| sealed::refused(error));
+    let failed = failed
+        .into_iter()
+        .filter_map(|(id, error)| {
+            let landing = expansion.get(&id)?;
+            Some(Failed {
+                agent: landing.agent.clone(),
+                home: landing.target.as_ref().map(|t| t.home.clone()),
+                disabled: landing.status == single::expand::Status::Disabled,
+                id,
+                error,
+            })
+        })
+        .collect();
+    let unopened = closed
+        .into_iter()
         .filter_map(|(id, error)| {
             let target = expansion.get(&id)?.target.clone()?;
             Some(Unopened {
@@ -387,6 +414,7 @@ pub(super) fn landed_at(
         ready,
         unopened,
         absent,
+        failed,
     })
 }
 

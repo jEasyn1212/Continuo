@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { LandingLabel } from "./agents";
+import { AgentLabel, LandingLabel } from "./agents";
 import {
   Bullets,
   Degradations,
@@ -40,6 +40,8 @@ export interface TakeoverPreview {
     mcp: string[];
     degradations: Degradation[];
   }[];
+  /** Agents this machine does not have: left out until they are installed. */
+  skipped?: { agent: string; targets: string[]; detail: string }[];
   resources: {
     path: string;
     targets: string[];
@@ -86,6 +88,24 @@ const LEGACY: Record<LegacyEntry["state"], string> = {
   paused: "已经停了",
   unknown: "看不出停没停",
 };
+
+/** Agents the takeover leaves out because they are not on this machine, and how to add them. */
+export function Skipped({ plan }: { plan: TakeoverPreview }) {
+  if (!plan.skipped?.length) return null;
+  return (
+    <ul className="rows" aria-label="跳过的 agent">
+      {plan.skipped.map(({ agent, detail }) => (
+        <li key={agent}>
+          <span>
+            <AgentLabel agent={agent} />
+            <small>{oneLine(detail)}</small>
+          </span>
+          <span className="tag">跳过</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /** Which old content of a file the managed text takes the place of. */
 const replacedIn = (r: TakeoverPreview["resources"][number]) =>
@@ -167,6 +187,7 @@ export function TakeoverPlan({
           </li>
         ))}
       </ul>
+      <Skipped plan={plan} />
       <h3>会改这些文件</h3>
       <Files files={files} />
       {links.length > 0 && (

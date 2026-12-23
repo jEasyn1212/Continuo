@@ -121,6 +121,36 @@ pub struct Blocker {
     pub detail: String,
 }
 
+/// Why a takeover has no landing for a required agent ([`super::Hooks::without`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Without {
+    /// It is not on this machine. `targets`: the landings the layout has for it.
+    NotInstalled { targets: Vec<String> },
+    /// It is, or nobody can tell: the takeover waits until this is dealt with.
+    Blocked {
+        target: Option<String>,
+        detail: String,
+    },
+}
+
+/// A required agent this takeover passes over because it is not on this machine. Once it is, a
+/// further takeover includes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skipped {
+    pub agent: String,
+    /// The landings the layout has for it; without one it has to be added to the layout too.
+    pub targets: Vec<String>,
+    pub detail: String,
+}
+
+/// The name people know a built-in agent by.
+pub(crate) fn agent_name(agent: &str) -> String {
+    match crate::v2::adapter::builtin_manifest(agent) {
+        Ok(manifest) => manifest.info.name,
+        Err(_) => agent.to_owned(),
+    }
+}
+
 /// Native capability that has not been verified against live external agent binaries
 /// (must be listed separately; never claimed taken over from simulation alone).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +219,7 @@ pub struct OwnershipPreview {
     pub after: Vec<Fragment>,
 }
 
-/// Complete single-page preview of taking over all three agents together.
+/// Complete single-page preview of taking over all the agents of this machine together.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverPreview {
     /// True ONLY when every precondition passed and the entire batch can execute atomically.
@@ -204,6 +234,9 @@ pub struct TakeoverPreview {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub targets: Vec<TargetPreview>,
+    /// Required agents that are not on this machine.
+    #[serde(default)]
+    pub skipped: Vec<Skipped>,
     pub resources: Vec<ResourcePreview>,
     pub links: Vec<LinkPreview>,
     /// Links of `replace_links` that go although nobody could check them.
@@ -524,17 +557,30 @@ impl Takeover<'_> {
 
         let landings = self.hooks.landings(&commit)?;
         let required_agents = self.hooks.required_agents();
-        for req in &required_agents {
-            let has_ready = landings
-                .iter()
-                .any(|l| l.instance.agent == *req && l.readiness == LandingReadiness::Ready);
-            if !has_ready {
-                blockers.push(blocker(
+        let mut skipped = Vec::new();
+        for agent in &required_agents {
+            // A landing that is not ready names its own reason below.
+            if landings.iter().any(|l| l.instance.agent == *agent) {
+                continue;
+            }
+            match self.hooks.without(agent)? {
+                Without::NotInstalled { targets } => {
+                    let next = match targets.is_empty() {
+                        true => "装好以后，先在知识库页「再导入」，把它接进布局，再接管一次",
+                        false => "装好并运行过以后，再接管一次",
+                    };
+                    skipped.push(Skipped {
+                        agent: agent.clone(),
+                        detail: format!("这台电脑上没装 {}，跳过；{next}", agent_name(agent)),
+                        targets,
+                    });
+                }
+                Without::Blocked { target, detail } => blockers.push(blocker(
                     BlockerKind::MissingRequiredResource,
+                    target.as_deref(),
                     None,
-                    None,
-                    format!("缺少必需的 agent 落点：{}", req),
-                ));
+                    detail,
+                )),
             }
         }
         if landings.is_empty() {
@@ -733,10 +779,7 @@ impl Takeover<'_> {
                     BlockerKind::AdapterReadOnly,
                     Some(&tid),
                     None,
-                    format!(
-                        "适配器 `{}` 当前处于只读模式（版本未知或不受支持），整体停在预览",
-                        landing.instance.agent
-                    ),
+                    self.read_only(&landing.instance),
                 ));
                 target_previews.push(preview_entry);
                 continue;
@@ -1120,6 +1163,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1154,6 +1198,7 @@ impl Takeover<'_> {
                     legacy_entries,
                     driver_snapshots,
                     target_previews,
+                    skipped,
                     manual_steps,
                     reload_required,
                     unverified,
@@ -1182,6 +1227,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1275,6 +1321,7 @@ impl Takeover<'_> {
                     legacy_entries,
                     driver_snapshots,
                     target_previews,
+                    skipped,
                     manual_steps,
                     reload_required,
                     unverified,
@@ -1315,6 +1362,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1626,6 +1674,7 @@ impl Takeover<'_> {
                 legacy_entries,
                 driver_snapshots,
                 target_previews,
+                skipped,
                 manual_steps,
                 reload_required,
                 unverified,
@@ -1764,6 +1813,7 @@ impl Takeover<'_> {
                 .iter()
                 .filter_map(|c| c.path.to_str().map(str::to_owned)),
         );
+        scope.extend(skipped.iter().map(|s| format!("skipped:{}", s.agent)));
         scope.extend(legacy_entries.iter().map(|e| format!("legacy:{}", e.id)));
         scope.extend(
             replaced_links
@@ -1850,6 +1900,7 @@ impl Takeover<'_> {
                 legacy_entries.len()
             ),
         ];
+        summary.extend(skipped.iter().map(|s| s.detail.clone()));
         if !driver_snapshots.is_empty() {
             summary.push(format!("核对过 {} 个合并程序", driver_snapshots.len()));
         }
@@ -1886,6 +1937,7 @@ impl Takeover<'_> {
             effects: redact_effects(&effects),
             summary,
             targets: target_previews,
+            skipped,
             resources,
             links,
             replaced_links: replaced_links.into_values().collect(),
@@ -1914,6 +1966,28 @@ impl Takeover<'_> {
         })
     }
 
+    /// Why nothing is written for an agent whose version is not known or not supported, and what
+    /// to do about it.
+    fn read_only(&self, instance: &Instance) -> String {
+        let name = agent_name(&instance.agent);
+        match &instance.version {
+            Some(version) => {
+                let supported = crate::v2::adapter::builtin_manifest(&instance.agent)
+                    .ok()
+                    .and_then(|m| m.supported_versions)
+                    .unwrap_or_else(|| "别的版本".into());
+                format!(
+                    "这台电脑上的 {name} 是 {version}，Continuo 支持的是 {supported}，整批停在预览。把 {name} 或 Continuo 更新到对得上的版本，再重新预览"
+                )
+            }
+            None => format!(
+                "认不出 {name} 的版本，整批停在预览。Continuo 只在这几处问它：{}。那里的程序要是你自己的普通文件（不是软链，别人不能改），`--version` 要能答出版本。已经卸载的话，把 {} 移走，就会按没装跳过",
+                self.host.program_places(&instance.agent),
+                instance.home.display()
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn blocked_computed(
         &self,
@@ -1925,6 +1999,7 @@ impl Takeover<'_> {
         legacy_entries: Vec<LegacyEntry>,
         drivers: Vec<DriverSnapshot>,
         targets: Vec<TargetPreview>,
+        skipped: Vec<Skipped>,
         manual_steps: Vec<String>,
         reload_required: Vec<String>,
         unverified_native_capabilities: Vec<UnverifiedCapability>,
@@ -1944,6 +2019,7 @@ impl Takeover<'_> {
             effects: Effects::none(),
             summary,
             targets,
+            skipped,
             resources: Vec::new(),
             links: Vec::new(),
             replaced_links: Vec::new(),
