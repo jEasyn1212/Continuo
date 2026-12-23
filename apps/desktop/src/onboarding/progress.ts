@@ -30,7 +30,7 @@ export interface Progress {
   remote: string;
   /** Agent configurations left out, and the choices by item. */
   excluded: string[];
-  /** Configurations read although the service takes them for an old copy. */
+  /** Configurations read although the service doubts that they are in use. */
   added: string[];
   /** What each configuration is used for, where the person said so. */
   personas: Record<string, string>;

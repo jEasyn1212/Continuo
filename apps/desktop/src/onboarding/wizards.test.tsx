@@ -828,10 +828,9 @@ test("Each item says why it goes where, can be changed, and shows where it lands
 
   // What a configuration is used for is asked, and never overrides the layout.
   await act(async () =>
-    fireEvent.change(
-      await screen.findByLabelText(`Codex ${HOME}/.codex 的用途`),
-      { target: { value: "personal" } },
-    ),
+    fireEvent.change(await screen.findByLabelText("Codex ~/.codex 的用途"), {
+      target: { value: "personal" },
+    }),
   );
   await screen.findByText("已勾选 4 项");
   await click("核对要导入的内容");
@@ -842,7 +841,7 @@ test("Each item says why it goes where, can be changed, and shows where it lands
     "布局里是只给工作用，这次选的是只给个人用",
   );
   expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
-  await click(`${HOME}/.codex 照现在的布局`);
+  await click("~/.codex 照现在的布局");
 
   await button("导入这 4 项");
   const list = within(screen.getByLabelText("将要导入"));
@@ -860,6 +859,55 @@ test("Each item says why it goes where, can be changed, and shows where it lands
     "key-desk": { id: "desk", set: "work" },
   });
   expect((sources as Json[])[1].persona).toBe("work");
+});
+
+test("What may not be in use is listed with the reason, and only read once ticked", async () => {
+  const claude = (name: string, aside?: string) => ({
+    agent: "claude-code",
+    home: `${HOME}/${name}`,
+    read_only: false,
+    ...(aside && { aside }),
+  });
+  const table: [string, string | undefined, string][] = [
+    [".claude", undefined, ""],
+    [".claude-personal", undefined, ""],
+    [".claude-personal copy", "backup", "名字像备份或副本，默认不勾"],
+    [".claude-20261223", "dated", "名字带日期，像备份，默认不勾"],
+    [".claude-mem", "other_tool", "名字像别的工具的文件夹，默认不勾"],
+    [".claude-quiet", "unclear", "看不出是不是在用，默认不勾"],
+  ];
+  world.agents = [
+    ...table.map(([name, aside]) => claude(name, aside)),
+    {
+      ...{ agent: "codex", home: `${HOME}/.codex`, read_only: false },
+      ...{ native_profile: "work-old", aside: "backup" },
+    },
+  ];
+  await connected();
+  const rows = [
+    ...screen
+      .getByRole("region", { name: "这台电脑上的 agent" })
+      .querySelectorAll("li"),
+  ];
+  const box = (at: number) =>
+    rows[at].querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  for (const [at, [, aside, why]] of table.entries()) {
+    expect(box(at).checked).toBe(!aside);
+    expect(box(at).disabled).toBe(false);
+    if (why) expect(rows[at].textContent).toContain(why);
+    else expect(rows[at].textContent).not.toContain("默认不勾");
+  }
+  expect(box(6).checked).toBe(false);
+  const roots = () =>
+    (
+      sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+        .sources as Json[]
+    ).map((s) => s.root);
+  await waitFor(() =>
+    expect(roots()).toEqual([`${HOME}/.claude`, `${HOME}/.claude-personal`]),
+  );
+  await act(async () => fireEvent.click(box(5)));
+  await waitFor(() => expect(roots()).toContain(`${HOME}/.claude-quiet`));
 });
 
 test("Configurations of one agent: old copies wait to be ticked, a shared skills directory is said", async () => {
@@ -901,13 +949,21 @@ test("Configurations of one agent: old copies wait to be ticked, a shared skills
     true,
   ]);
   expect(roots()).toEqual([own, personal, `${HOME}/.codex`]);
-  expect(rows()[2].textContent).toContain("文件夹名像备份，默认不勾");
+  expect(rows()[2].textContent).toContain("名字像备份或副本，默认不勾");
 
-  // Known before anything is chosen, on both rows; and one of them alone is not enough.
-  for (const at of [0, 1])
-    expect(rows()[at].textContent).toContain(
-      "共用技能目录：给其中一份的技能，另一份也会读到。",
+  // Known before anything is chosen, on both rows, each of which is about its own path; and one
+  // of them alone is not enough.
+  for (const [at, mine, other] of [
+    [0, "~/.claude", "~/.claude-personal"],
+    [1, "~/.claude-personal", "~/.claude"],
+  ] as const) {
+    const label = rows()[at].querySelector("label")!;
+    expect(label.querySelector(".path")!.textContent).toBe(mine);
+    expect(label.querySelectorAll(".path")).toHaveLength(1);
+    expect(rows()[at].querySelector(".ob-more")!.textContent).toBe(
+      `和 ${other} 共用技能目录：给其中一份的技能，另一份也会读到。`,
     );
+  }
   expect(rows()[4].textContent).not.toContain("共用技能目录");
   const alone = "只勾这一份时先不写进 agent";
   expect(rows()[1].textContent).not.toContain(alone);
