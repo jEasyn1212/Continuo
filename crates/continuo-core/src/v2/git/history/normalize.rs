@@ -298,6 +298,7 @@ impl Staging {
         recheck()?;
         self.quarantine(parent)?;
         if publish {
+            self.root_commit(&child)?;
             self.push_ref(&url, &child)?;
         }
         if self.head()?.as_ref() == Some(parent) {

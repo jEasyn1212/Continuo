@@ -76,6 +76,7 @@ export const ERRORS: Record<string, [title: string, next: string]> = {
     "按下面列出的文件逐个核对，处理完再试。",
   ],
   busy: ["另一个 Continuo 操作正在进行", "等它结束后再试。"],
+  syncing: ["正在同步", "这一轮取回或推送结束后再试。"],
   not_found: ["没有找到要看的内容", "它可能已被删除或改名，刷新后再看。"],
   already_exists: [
     "已经存在，没有重复创建",

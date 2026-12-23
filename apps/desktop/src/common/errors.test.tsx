@@ -20,7 +20,7 @@ test("Every code of the service and of the local Web has Chinese words and a nex
       /"([a-z]+_[a-z_]+)"/g,
     ),
   ].map((m) => m[1]);
-  expect(core).toHaveLength(26);
+  expect(core).toHaveLength(27);
   expect(web.length).toBeGreaterThan(3);
   for (const code of [...core, ...web]) {
     expect(Object.keys(ERRORS)).toContain(code);

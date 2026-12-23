@@ -1,0 +1,1057 @@
+//! `sync.run` does not hold the transaction lock while it talks to the remote: what others may
+//! do meanwhile, what a round concludes afterwards, and what is left when it is interrupted.
+//!
+//! Real service, temporary HOMEs with a fictional Claude Code configuration, a local bare
+//! remote. The remote's `upload-pack` and `receive-pack` are scripts that stop at a gate, so a
+//! test acts exactly while a round is fetching or pushing; no test relies on how long
+//! something takes.
+#![cfg(unix)]
+
+use age::secrecy::SecretString;
+use continuo_core::{
+    v2::{
+        contract::{
+            Caller, Cancel, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, LocalInput,
+            Policy, Secret, TxLock,
+        },
+        git::{
+            control::Git,
+            publish::{Drafts, Staging},
+        },
+        service::{Service, ServiceEnv},
+    },
+    Error,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+/// Long enough for any turn on a loaded machine.
+const TURN: Duration = Duration::from_secs(120);
+const SHORT: Duration = Duration::from_millis(50);
+const RULES: &str = "claude-code-instructions";
+
+struct Yes;
+impl LocalConfirmer for Yes {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        continuo_core::v2::contract::owner::testing::approve(request)
+    }
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        Some(Arc::new(Yes))
+    }
+}
+impl LocalInput for Yes {
+    fn retype(&self, shown: &SecretString) -> continuo_core::Result<SecretString> {
+        Ok(shown.clone())
+    }
+    fn passphrase(&self) -> continuo_core::Result<SecretString> {
+        unreachable!("no test recovers a key")
+    }
+    fn value(&self, _: &str) -> continuo_core::Result<Secret> {
+        unreachable!("no test sets a secret")
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Git::default().run(dir, args, None).unwrap();
+    String::from_utf8(out).unwrap().trim().to_owned()
+}
+
+/// Wait for something another thread or process is about to do.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + TURN;
+    while !done() {
+        assert!(Instant::now() < end, "{what} did not happen");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The remote side: a bare repository, its two scripts and their gates.
+struct Remote {
+    dir: PathBuf,
+    gates: PathBuf,
+}
+
+impl Remote {
+    fn new(root: &Path) -> Self {
+        let dir = root.join("origin.git");
+        fs::create_dir_all(&dir).unwrap();
+        git(
+            &dir,
+            &["init", "--bare", "--template=", "--initial-branch=main"],
+        );
+        let gates = root.join("gates");
+        fs::create_dir_all(gates.join("hooks")).unwrap();
+        // `before-<side>-<n>` and `after-<side>-<n>` stop the n-th call since `reset`: the
+        // script renames the gate to `at-...` and goes on once that is gone.
+        for side in ["upload", "receive"] {
+            script(
+                &gates.join(side),
+                &format!(
+                    r#"#!/bin/sh
+cd "{gates}" || exit 1
+[ -e offline ] && exit 1
+n=$(( $(cat {side}-calls 2>/dev/null || echo 0) + 1 ))
+echo $n > {side}-calls
+gate() {{
+  mv "$1-{side}-$n" "at-$1-{side}-$n" 2>/dev/null || return 0
+  while [ -e "at-$1-{side}-$n" ]; do sleep 0.02; done
+}}
+gate before
+[ -e refuse-{side} ] && exit 1
+git -c core.hooksPath="{gates}/hooks" {side}-pack "$@"
+code=$?
+gate after
+exit $code
+"#,
+                    gates = gates.display(),
+                ),
+            );
+        }
+        // The answer to a push is lost after the remote took it.
+        script(
+            &gates.join("hooks/reference-transaction"),
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\n[ \"$1\" = committed ] && [ -e \"{0}/lose-answer\" ] \
+                 && rm \"{0}/lose-answer\" && kill -9 $PPID\nexit 0\n",
+                gates.display()
+            ),
+        );
+        Self { dir, gates }
+    }
+
+    fn url(&self) -> String {
+        format!("file://{}", self.dir.display())
+    }
+
+    fn main(&self) -> String {
+        git(&self.dir, &["rev-parse", "main"])
+    }
+
+    fn flag(&self, name: &str) -> PathBuf {
+        let path = self.gates.join(name);
+        fs::write(&path, "").unwrap();
+        path
+    }
+
+    /// Stop the next call number `n` of this side, counted from now.
+    fn stop(&self, gate: &str, side: &str, n: u32) -> Gate {
+        fs::write(self.gates.join(format!("{side}-calls")), "0").unwrap();
+        let name = format!("{gate}-{side}-{n}");
+        self.flag(&name);
+        Gate {
+            armed: self.gates.join(&name),
+            at: self.gates.join(format!("at-{name}")),
+        }
+    }
+
+    /// Another device publishes one file on top of whatever is there.
+    fn publish(&self, path: &str, text: &str) -> String {
+        let work = TempDir::new().unwrap();
+        let index = work.path().join("index");
+        let run = |args: &[&str], input: Option<&str>| {
+            use std::io::Write;
+            let mut child = Command::new("git")
+                .current_dir(&self.dir)
+                .env("GIT_INDEX_FILE", &index)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", work.path())
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.unwrap_or("").as_bytes()).unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let parent = self.main();
+        run(&["read-tree", &parent], None);
+        let blob = run(&["hash-object", "-w", "--stdin"], Some(text));
+        let entry = format!("100644,{blob},{path}");
+        run(&["update-index", "--add", "--cacheinfo", &entry], None);
+        let tree = run(&["write-tree"], None);
+        let commit = run(
+            &["commit-tree", &tree, "-p", &parent, "-m", "edit: other"],
+            None,
+        );
+        run(&["update-ref", "refs/heads/main", &commit, &parent], None);
+        commit
+    }
+}
+
+/// Opens when dropped, so a failing test never leaves a script waiting.
+struct Gate {
+    armed: PathBuf,
+    at: PathBuf,
+}
+impl Gate {
+    fn reached(&self) {
+        until("the gate", || self.at.exists());
+    }
+}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.armed);
+        let _ = fs::remove_file(&self.at);
+    }
+}
+
+fn script(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+struct Lab {
+    remote: Remote,
+    home: PathBuf,
+    // Last, so the scripts are gone before their directory is.
+    _tmp: TempDir,
+}
+
+impl Lab {
+    /// A library with an empty approved remote and the gated transport.
+    fn empty() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude/CLAUDE.md"), "# Paper rules\n\nFold.\n").unwrap();
+        let lab = Self {
+            remote: Remote::new(&root),
+            home,
+            _tmp: tmp,
+        };
+        lab.ok(
+            "repo.init",
+            json!({"repo": "~/library", "device": "paper-desk", "remote": lab.remote.url()}),
+        );
+        lab.gated(&lab.remote);
+        lab
+    }
+
+    fn gated(&self, remote: &Remote) {
+        for (key, side) in [("uploadpack", "upload"), ("receivepack", "receive")] {
+            git(
+                &self.staging_dir(),
+                &[
+                    "config",
+                    &format!("remote.{}.{key}", remote.url()),
+                    remote.gates.join(side).to_str().unwrap(),
+                ],
+            );
+        }
+    }
+
+    /// Imported and published; that round already applied the plain text.
+    fn imported() -> Self {
+        let lab = Self::empty();
+        let mut source = json!({"agent": "claude-code", "root": "~/.claude"});
+        source["preview"] = lab.ok("import.preview", source.clone())["digest"].clone();
+        lab.ok("import.commit", source);
+        lab.ok("sync.run", json!({}));
+        assert_eq!(lab.remote.main(), lab.head());
+        lab
+    }
+
+    /// Imported, applied and published.
+    fn live() -> Self {
+        let lab = Self::imported();
+        let plan = lab.ok("local.plan", json!({}))["binding"].clone();
+        lab.ok("local.apply", json!({"plan": plan}));
+        lab.ok("sync.run", json!({}));
+        lab
+    }
+
+    fn service(&self, wait: Duration) -> Service {
+        let env = ServiceEnv::new(self.home.clone(), LegacyDirs::new(&self.home, None)).unwrap();
+        // The remote is held for as long as a test needs.
+        Service::new(env.with_lock_wait(wait).with_network_limit(TURN * 6))
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.home.join(".config/continuo/staging")
+    }
+
+    fn head(&self) -> String {
+        git(&self.staging_dir(), &["rev-parse", "main"])
+    }
+
+    fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
+        self.with(TURN, method, params)
+    }
+
+    fn with(&self, wait: Duration, method: &str, params: Value) -> Result<Value, Error> {
+        let person = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+        self.service(wait).call(&person, method, params)
+    }
+
+    fn background(&self) -> Result<Value, Error> {
+        let caller = Caller::background(Policy::FULL);
+        self.service(TURN).call(&caller, "sync.run", json!({}))
+    }
+
+    fn ok(&self, method: &str, params: Value) -> Value {
+        self.call(method, params)
+            .unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details))
+    }
+
+    fn note(&self, id: &str, text: &str) {
+        let mut params = json!({"kind": "note", "id": id, "content": text});
+        if let Ok(now) = self.call("library.read", json!({"kind": "note", "id": id})) {
+            params["expected"] = now["version"].clone();
+        }
+        self.ok("library.write", params);
+    }
+
+    fn text(&self, commit: &str, path: &str) -> String {
+        git(&self.staging_dir(), &["show", &format!("{commit}:{path}")])
+    }
+
+    fn lock(&self) -> TxLock {
+        self.service(TURN).env().lock().unwrap()
+    }
+
+    /// The same machine in another process.
+    fn process(&self, what: &str) -> Child {
+        self.process_with(what, |_| {})
+    }
+
+    fn process_with(&self, what: &str, set: impl FnOnce(&mut Command)) -> Child {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "another_process", "--nocapture"])
+            .env(CHILD, &self.home)
+            .env("CONTINUO_TEST_CALL", what)
+            .stdout(Stdio::null());
+        set(&mut command);
+        command.spawn().unwrap()
+    }
+}
+
+const CHILD: &str = "CONTINUO_TEST_CHILD_HOME";
+
+/// Not a test of its own: what `Lab::process` runs. The answer goes to `<home>/answer.json`.
+#[test]
+fn another_process() {
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        return;
+    };
+    let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+    let service = Service::new(env.with_lock_wait(TURN));
+    let person = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+    let call = std::env::var("CONTINUO_TEST_CALL").unwrap();
+    let mut answers = Vec::new();
+    for call in serde_json::from_str::<Vec<(String, Value)>>(&call).unwrap() {
+        let (method, mut params) = call;
+        if method == "local.apply" {
+            params["plan"] =
+                service.call(&person, "local.plan", json!({})).unwrap()["binding"].clone();
+        }
+        answers.push(match service.call(&person, &method, params) {
+            Ok(value) => json!({"ok": value}),
+            Err(e) => json!({"code": e.code, "message": e.message, "details": e.details}),
+        });
+    }
+    fs::write(home.join("answer.json"), json!(answers).to_string()).unwrap();
+}
+
+/// Everything on the page works, and what was saved meanwhile is part of the round.
+#[test]
+fn a_slow_fetch_blocks_nobody_and_the_round_continues_from_the_new_head() {
+    let lab = Lab::live();
+    let theirs = lab.remote.publish("notes/arrival.md", "Arrived.\n");
+    let gate = lab.remote.stop("before", "upload", 1);
+    let done = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        for (method, params) in [
+            ("library.list", json!({})),
+            ("library.read", json!({"kind": "note", "id": RULES})),
+            (
+                "library.write",
+                json!({"kind": "note", "id": "mine", "content": "Mine.\n"}),
+            ),
+            ("local.plan", json!({})),
+            ("local.status", json!({})),
+            ("local.receipts", json!({})),
+            ("sync.held", json!({})),
+            ("adapter.list", json!({})),
+        ] {
+            // A call that had to wait for the round would run out at once.
+            lab.with(SHORT, method, params)
+                .unwrap_or_else(|e| panic!("{method}: {e}"));
+        }
+        assert!(!round.is_finished());
+        drop(gate);
+        round.join().unwrap().unwrap()
+    });
+    let head = lab.head();
+    assert_eq!(done["pushed"], true, "{done}");
+    assert_eq!(done["unpushed"], 0, "{done}");
+    assert_eq!(lab.remote.main(), head);
+    assert_eq!(lab.text(&head, "notes/mine.md"), "Mine.");
+    assert_eq!(lab.text(&head, "notes/arrival.md"), "Arrived.");
+    assert_eq!(
+        git(&lab.staging_dir(), &["rev-parse", "main^2"]),
+        theirs,
+        "one merge of what was saved and what arrived"
+    );
+}
+
+#[test]
+fn only_the_commit_that_was_checked_counts_as_pushed() {
+    let lab = Lab::live();
+    lab.note("first", "First.\n");
+    let sent = lab.head();
+    let gate = lab.remote.stop("before", "receive", 1);
+    let done = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        lab.with(
+            SHORT,
+            "library.write",
+            json!({"kind": "note", "id": "second", "content": "Second.\n"}),
+        )
+        .unwrap();
+        drop(gate);
+        round.join().unwrap().unwrap()
+    });
+    assert_eq!(lab.remote.main(), sent);
+    assert_eq!(done["remote"], sent);
+    assert_eq!(done["head"], lab.head());
+    assert_eq!(done["unpushed"], 1, "{done}");
+    let status = lab.ok("sync.status", json!({}));
+    assert_eq!(status["unpushed"], 1);
+    assert_eq!(status["remote"], sent);
+    let next = lab.ok("sync.run", json!({}));
+    assert_eq!(
+        (&next["pushed"], &next["unpushed"]),
+        (&json!(true), &json!(0))
+    );
+    assert_eq!(lab.remote.main(), lab.head());
+}
+
+/// An operation of a version that does not know the round lock moved the baseline while an
+/// older tip was being fetched. The remote did not go back, and no such alarm is raised.
+#[test]
+fn a_baseline_that_moved_meanwhile_starts_over_and_is_no_rollback() {
+    let lab = Lab::live();
+    let before = lab.head();
+    let gate = lab.remote.stop("after", "upload", 1);
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        lab.remote.publish("notes/arrival.md", "Arrived.\n");
+        let service = lab.service(TURN);
+        let staging = Staging::new(service.env().paths(), Git::default());
+        staging
+            .fetch_incoming(&lab.lock(), &Drafts::new(), &|_| Ok(()))
+            .unwrap();
+        drop(gate);
+        round.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.code, "plan_changed", "{error}");
+    assert_eq!(lab.head(), before);
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.head(), lab.remote.main());
+}
+
+#[test]
+fn another_device_that_publishes_first_wins_and_is_merged_next() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    // While this round waits to push; and before it asks the remote for its main again.
+    for (n, (gate, side, call)) in [("before", "receive", 1), ("before", "upload", 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let gate = lab.remote.stop(gate, side, call);
+        let (theirs, error) = thread::scope(|s| {
+            let round = s.spawn(|| lab.call("sync.run", json!({})));
+            gate.reached();
+            let theirs = lab
+                .remote
+                .publish(&format!("notes/theirs-{n}.md"), "Theirs.\n");
+            drop(gate);
+            (theirs, round.join().unwrap().unwrap_err())
+        });
+        assert_eq!(error.code, "push_rejected", "{error}");
+        assert_eq!(lab.remote.main(), theirs, "nothing was forced");
+        assert!(lab.ok("sync.status", json!({}))["unpushed"].as_u64() > Some(0));
+        lab.ok("sync.run", json!({}));
+        assert_eq!(lab.remote.main(), lab.head());
+        lab.text(&lab.head(), "notes/mine.md");
+        lab.text(&lab.head(), &format!("notes/theirs-{n}.md"));
+        lab.note(&format!("again-{n}"), "Again.\n");
+    }
+}
+
+/// Killed after the fetch, after the merge, and after a push nobody recorded: the next round
+/// goes on from there, without a second commit, a second push or an alarm.
+#[test]
+fn a_killed_round_is_continued_by_the_next_one() {
+    let run = json!([["sync.run", {}]]).to_string();
+    let commits = |lab: &Lab| git(&lab.staging_dir(), &["rev-list", "--count", "main"]);
+
+    let lab = Lab::live();
+    let theirs = lab.remote.publish("notes/arrival.md", "Arrived.\n");
+    let gate = lab.remote.stop("before", "upload", 1);
+    let mut child = lab.process(&run);
+    gate.reached();
+    let (before, held) = (lab.head(), lab.lock());
+    drop(gate);
+    until("the fetch", || {
+        let args = [
+            "for-each-ref",
+            "refs/continuo/fetched",
+            "--format=%(objectname)",
+        ];
+        git(&lab.staging_dir(), &args) == theirs
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(held);
+    assert_eq!(lab.head(), before);
+    let next = lab.ok("sync.run", json!({}));
+    assert_eq!((lab.head(), &next["pushed"]), (theirs, &json!(false)));
+
+    lab.note("mine", "Mine.\n");
+    let theirs = lab.remote.publish("notes/second.md", "Second.\n");
+    // The first two calls look at the remote and fetch; the third belongs to the push.
+    let gate = lab.remote.stop("before", "upload", 3);
+    let mut child = lab.process(&run);
+    gate.reached();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(gate);
+    let merged = lab.head();
+    assert_eq!(git(&lab.staging_dir(), &["rev-parse", "main^2"]), theirs);
+    assert_eq!(lab.remote.main(), theirs);
+    let next = lab.ok("sync.run", json!({}));
+    assert_eq!(next["pushed"], true, "{next}");
+    assert_eq!((lab.head(), lab.remote.main()), (merged.clone(), merged));
+
+    lab.note("third", "Third.\n");
+    let (sent, count) = (lab.head(), commits(&lab));
+    let gate = lab.remote.stop("before", "receive", 1);
+    let mut child = lab.process(&run);
+    gate.reached();
+    let held = lab.lock();
+    drop(gate);
+    until("the push", || lab.remote.main() == sent);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(held);
+    // Less than the truth, never more.
+    assert_eq!(lab.ok("sync.status", json!({}))["unpushed"], 1);
+    let next = lab.ok("sync.run", json!({}));
+    assert_eq!(
+        (&next["pushed"], &next["unpushed"]),
+        (&json!(false), &json!(0))
+    );
+    assert_eq!((lab.head(), commits(&lab)), (sent, count));
+    assert_eq!(lab.ok("sync.status", json!({}))["unpushed"], 0);
+}
+
+#[test]
+fn a_push_without_an_answer_is_looked_up_never_repeated() {
+    let lab = Lab::live();
+    lab.note("first", "First.\n");
+    let sent = lab.head();
+    lab.remote.flag("lose-answer");
+    fs::write(lab.remote.gates.join("receive-calls"), "0").unwrap();
+    let done = lab.ok("sync.run", json!({}));
+    assert_eq!(
+        (&done["pushed"], &done["unpushed"]),
+        (&json!(true), &json!(0))
+    );
+    assert_eq!(lab.remote.main(), sent);
+    assert!(!lab.remote.gates.join("lose-answer").exists());
+
+    lab.note("second", "Second.\n");
+    let refuse = lab.remote.flag("refuse-receive");
+    let error = lab.call("sync.run", json!({})).unwrap_err();
+    assert_eq!(error.code, "git_failed", "{error}");
+    assert_eq!(error.details.unwrap()["publication"], "not_published");
+    let calls = fs::read_to_string(lab.remote.gates.join("receive-calls")).unwrap();
+    assert_eq!(calls.trim(), "2", "one push per round");
+
+    // The answer is lost and the remote is gone as well: nobody knows.
+    let gate = lab.remote.stop("before", "receive", 1);
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        lab.remote.flag("offline");
+        drop(gate);
+        round.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.code, "git_failed", "{error}");
+    assert_eq!(error.details.unwrap()["publication"], "unknown");
+    assert_eq!(lab.ok("sync.status", json!({}))["unpushed"], 1);
+    fs::remove_file(refuse).unwrap();
+    fs::remove_file(lab.remote.gates.join("offline")).unwrap();
+    assert_eq!(lab.ok("sync.run", json!({}))["pushed"], true);
+    assert_eq!(lab.remote.main(), lab.head());
+}
+
+#[test]
+fn a_remote_that_went_back_vanished_or_was_replaced_is_still_refused() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    lab.ok("sync.run", json!({}));
+    let head = lab.head();
+    let dir = &lab.remote.dir;
+    let refused = |code: &str| {
+        let error = lab.call("sync.run", json!({})).unwrap_err();
+        assert_eq!(error.code, code, "{error}");
+        assert_eq!(lab.head(), head);
+        assert_eq!(lab.ok("sync.status", json!({}))["remote"], head);
+    };
+    git(dir, &["update-ref", "refs/heads/main", "main~1"]);
+    refused("push_rejected");
+    git(dir, &["update-ref", "-d", "refs/heads/main"]);
+    refused("push_rejected");
+    let root = git(
+        dir,
+        &["commit-tree", &format!("{head}^{{tree}}"), "-m", "new root"],
+    );
+    git(dir, &["update-ref", "refs/heads/main", &root]);
+    refused("push_rejected");
+    git(dir, &["update-ref", "refs/heads/main", &head]);
+    lab.ok("sync.run", json!({}));
+
+    // Replaced between the last look at its main and the push: the identity is checked last.
+    lab.note("second", "Second.\n");
+    let gate = lab.remote.stop("after", "upload", 2);
+    let copy = dir.with_extension("copy");
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        let copied = Command::new("cp").arg("-R").arg(dir).arg(&copy).status();
+        assert!(copied.unwrap().success());
+        fs::rename(dir, dir.with_extension("old")).unwrap();
+        fs::rename(&copy, dir).unwrap();
+        drop(gate);
+        round.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.code, "blocked", "{error}");
+    assert_eq!(lab.remote.main(), head);
+}
+
+#[test]
+fn one_round_at_a_time() {
+    let lab = Lab::live();
+    let cancel = Cancel::new();
+    let caller = Caller::mcp(Policy::FULL).with_cancel(cancel.clone());
+    let gate = lab.remote.stop("before", "upload", 1);
+    thread::scope(|s| {
+        let first = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        // The timer gives way at once, a person after a while; both are told why.
+        for error in [
+            lab.background().unwrap_err(),
+            lab.with(SHORT, "sync.run", json!({})).unwrap_err(),
+        ] {
+            assert_eq!(error.code, "syncing", "{error}");
+            assert!(error.message.contains("正在同步"), "{error}");
+        }
+        let second = s.spawn(|| lab.call("sync.run", json!({})));
+        let waiting = s.spawn(|| lab.service(TURN).call(&caller, "sync.run", json!({})));
+        thread::sleep(Duration::from_millis(200));
+        cancel.cancel();
+        assert_eq!(waiting.join().unwrap().unwrap_err().code, "cancelled");
+        assert!(!second.is_finished());
+        drop(gate);
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_fetch_can_be_cancelled_and_leaves_nothing_behind() {
+    let lab = Lab::live();
+    lab.remote.publish("notes/arrival.md", "Arrived.\n");
+    let before = lab.head();
+    // While the remote is asked for its head, and while that is fetched.
+    for call in [1, 2] {
+        let gate = lab.remote.stop("before", "upload", call);
+        let cancel = Cancel::new();
+        let caller = Caller::mcp(Policy::FULL).with_cancel(cancel.clone());
+        thread::scope(|s| {
+            let round = s.spawn(|| lab.service(TURN).call(&caller, "sync.run", json!({})));
+            gate.reached();
+            cancel.cancel();
+            assert_eq!(round.join().unwrap().unwrap_err().code, "cancelled");
+        });
+        assert_eq!(lab.head(), before);
+    }
+    lab.ok("sync.run", json!({}));
+    lab.text(&lab.head(), "notes/arrival.md");
+}
+
+/// A remote that stops answering ends the round at its limit, and with it the wait of everyone
+/// who needs the remote, whichever call it stopped at.
+#[test]
+fn a_remote_that_stops_answering_frees_the_round() {
+    let lab = Lab::live();
+    lab.remote.publish("notes/arrival.md", "Arrived.\n");
+    let before = lab.head();
+    for call in [1, 2] {
+        // Never opened before the round is over.
+        let gate = lab.remote.stop("before", "upload", call);
+        let env = ServiceEnv::new(lab.home.clone(), LegacyDirs::new(&lab.home, None)).unwrap();
+        let service = Service::new(env.with_network_limit(Duration::from_secs(6)));
+        let person = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+        let error = service.call(&person, "sync.run", json!({})).unwrap_err();
+        assert_eq!(error.code, "git_failed", "{error}");
+        drop(lab.service(Duration::ZERO).env().round().unwrap());
+        assert_eq!(lab.head(), before);
+        drop(gate);
+    }
+    lab.ok("sync.run", json!({}));
+    lab.text(&lab.head(), "notes/arrival.md");
+}
+
+/// A background round that finds another operation at work gives up instead of standing in line;
+/// one that already pushed records it once the lock is free.
+#[test]
+fn a_background_round_never_queues_for_the_transaction_lock() {
+    let lab = Lab::live();
+    lab.remote.publish("notes/arrival.md", "Arrived.\n");
+    let before = lab.head();
+    let gate = lab.remote.stop("before", "upload", 1);
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.background());
+        gate.reached();
+        let held = lab.lock();
+        drop(gate);
+        let error = round.join().unwrap().unwrap_err();
+        drop(held);
+        error
+    });
+    assert_eq!(error.code, "busy", "{error}");
+    assert_eq!(lab.head(), before);
+    lab.background().unwrap();
+    lab.text(&lab.head(), "notes/arrival.md");
+
+    lab.note("mine", "Mine.\n");
+    let gate = lab.remote.stop("before", "receive", 1);
+    let done = thread::scope(|s| {
+        let round = s.spawn(|| lab.background());
+        gate.reached();
+        let held = lab.lock();
+        drop(gate);
+        until("the push", || lab.remote.main() == lab.head());
+        drop(held);
+        round.join().unwrap().unwrap()
+    });
+    assert_eq!(
+        (&done["pushed"], &done["recorded"]),
+        (&json!(true), &json!(true))
+    );
+}
+
+/// The lock did not come free in time: the push is still reported, and recorded next time.
+#[test]
+fn a_push_that_could_not_be_recorded_is_found_by_the_next_round() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    let gate = lab.remote.stop("before", "receive", 1);
+    let done = thread::scope(|s| {
+        // Long enough for the steps before the push, on a machine nobody else uses.
+        let round = s.spawn(|| lab.with(Duration::from_secs(2), "sync.run", json!({})));
+        gate.reached();
+        let held = lab.lock();
+        drop(gate);
+        let done = round.join().unwrap().unwrap();
+        drop(held);
+        done
+    });
+    assert_eq!(
+        (&done["pushed"], &done["recorded"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(lab.ok("sync.status", json!({}))["unpushed"], 1);
+    let next = lab.ok("sync.run", json!({}));
+    assert_eq!(
+        (&next["pushed"], &next["unpushed"]),
+        (&json!(false), &json!(0))
+    );
+}
+
+/// Changing the remote during a fetch waits for the round, and the next one goes to the new
+/// place.
+#[test]
+fn changing_the_remote_waits_for_the_round() {
+    let lab = Lab::live();
+    lab.note("mine", "Mine.\n");
+    let elsewhere = lab.home.with_file_name("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let other = Remote::new(&elsewhere);
+    let gate = lab.remote.stop("before", "upload", 1);
+    let change = json!({"remote": other.url()});
+    let refused = |wait| lab.with(wait, "repo.remote", change.clone());
+    thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        assert_eq!(refused(SHORT).unwrap_err().code, "syncing");
+        let change = s.spawn(|| refused(TURN));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!change.is_finished());
+        drop(gate);
+        assert_eq!(round.join().unwrap().unwrap()["pushed"], true);
+        change.join().unwrap().unwrap();
+    });
+    let first = lab.remote.main();
+    assert_eq!(first, lab.head());
+    lab.note("second", "Second.\n");
+    lab.ok("sync.run", json!({}));
+    assert_eq!(other.main(), lab.head());
+    assert_eq!(lab.remote.main(), first);
+}
+
+/// Revoking a device during a fetch waits as well, and is planned on what the round merged.
+#[test]
+fn revoking_a_device_waits_for_the_round_and_builds_on_it() {
+    let a = Lab::live();
+    a.ok("device.setup", json!({"backend": "file"}));
+    a.ok("recovery.create", json!({}));
+    let b = {
+        let home = a.home.with_file_name("second");
+        fs::create_dir(&home).unwrap();
+        ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap()
+    };
+    let b = Service::new(b);
+    let call = |method: &str, params: Value| {
+        let person = || Caller::cli_interactive(Policy::FULL, Box::new(Yes));
+        b.call(&person(), method, params.clone())
+            .unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details))
+    };
+    call(
+        "repo.join",
+        json!({"repo": "~/library", "device": "second-desk", "remote": a.remote.url()}),
+    );
+    call("device.setup", json!({"backend": "file"}));
+    call("device.request", json!({}));
+    a.ok("sync.run", json!({}));
+    a.ok("device.approve", json!({"device": "second-desk"}));
+    let listed = |commit: &str| {
+        a.text(commit, "secrets/recipients.toml")
+            .contains("second-desk")
+    };
+    assert!(listed(&a.head()));
+
+    let theirs = a.remote.publish("notes/arrival.md", "Arrived.\n");
+    let gate = a.remote.stop("before", "upload", 1);
+    thread::scope(|s| {
+        let round = s.spawn(|| a.call("sync.run", json!({})));
+        gate.reached();
+        let revoke = s.spawn(|| a.call("device.revoke", json!({"device": "second-desk"})));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!revoke.is_finished());
+        drop(gate);
+        round.join().unwrap().unwrap();
+        revoke.join().unwrap().unwrap();
+    });
+    let head = a.head();
+    assert_eq!(a.remote.main(), head);
+    assert_eq!(git(&a.staging_dir(), &["rev-parse", "main^"]), theirs);
+    assert!(!listed(&head));
+}
+
+/// The first publication has no baseline: what is saved during it stays for the next round, and
+/// a library that got there first is never overwritten or adopted.
+#[test]
+fn the_first_publication_goes_to_an_empty_remote_only() {
+    let lab = Lab::empty();
+    lab.note("first", "First.\n");
+    let sent = lab.head();
+    let gate = lab.remote.stop("before", "receive", 1);
+    let done = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        lab.with(
+            SHORT,
+            "library.write",
+            json!({"kind": "note", "id": "second", "content": "Second.\n"}),
+        )
+        .unwrap();
+        drop(gate);
+        round.join().unwrap().unwrap()
+    });
+    assert_eq!(
+        (&done["pushed"], &done["unpushed"]),
+        (&json!(true), &json!(1))
+    );
+    assert_eq!(lab.remote.main(), sent);
+
+    let (lab, other) = (Lab::empty(), Lab::empty());
+    other.ok("sync.run", json!({}));
+    let theirs = other.remote.main();
+    let gate = lab.remote.stop("before", "upload", 2);
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        let from = other.remote.dir.to_str().unwrap().to_owned();
+        git(&lab.remote.dir, &["fetch", "-q", &from, "main:main"]);
+        drop(gate);
+        round.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.code, "push_rejected", "{error}");
+    assert_eq!(lab.remote.main(), theirs);
+    let error = lab.call("sync.run", json!({})).unwrap_err();
+    assert_eq!(error.code, "push_rejected", "{error}");
+    assert_eq!(lab.ok("sync.status", json!({}))["remote"], Value::Null);
+}
+
+/// Another process applies to the native files during the push. The record of this round adds
+/// the new baseline and changes nothing else.
+#[test]
+fn recording_a_push_keeps_what_another_process_wrote_meanwhile() {
+    let lab = Lab::imported();
+    lab.note("mine", "Mine.\n");
+    let sent = lab.head();
+    // Everything recorded on this machine except the baseline.
+    let kept = || {
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![lab.home.join(".config/continuo/state")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.extend((!path.ends_with("state/git")).then_some(path));
+                } else {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    };
+    let gate = lab.remote.stop("before", "receive", 1);
+    let record = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        let before = kept();
+        let now = lab.ok("library.read", json!({"kind": "note", "id": RULES}));
+        let edit = json!({"kind": "note", "id": RULES, "content": "# Paper rules\n\nFold twice.\n",
+            "expected": now["version"]});
+        // Plain text is applied to the agent as soon as it is saved.
+        let calls = json!([["library.write", edit]]).to_string();
+        assert!(lab.process(&calls).wait().unwrap().success());
+        let answer = fs::read_to_string(lab.home.join("answer.json")).unwrap();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            answer[0]["ok"]["apply"]["applied"][0]["id"], RULES,
+            "{answer}"
+        );
+        let written = kept();
+        assert!(written != before, "the other process wrote its state");
+        drop(gate);
+        round.join().unwrap().unwrap();
+        assert!(kept() == written);
+        answer[0]["ok"]["apply"]["record"].clone()
+    });
+    assert_eq!(lab.ok("sync.status", json!({}))["remote"], sent);
+    let native = fs::read_to_string(lab.home.join(".claude/CLAUDE.md")).unwrap();
+    assert!(native.contains("Fold twice."), "{native}");
+    let receipts = lab.ok("local.receipts", json!({}));
+    assert_eq!(receipts["receipts"][0]["record"], record, "{receipts}");
+}
+
+/// A stopped merge stays the one that was listed while later rounds look at the same remote.
+#[test]
+fn a_listed_conflict_survives_later_rounds() {
+    let lab = Lab::live();
+    let path = format!("notes/{RULES}.md");
+    lab.note(RULES, "# Paper rules\n\nFold mine.\n");
+    lab.remote.publish(&path, "# Paper rules\n\nFold theirs.\n");
+    assert_eq!(lab.call("sync.run", json!({})).unwrap_err().code, "blocked");
+    let listed = || lab.ok("sync.held", json!({}))["conflicts"][0]["version"].clone();
+    let version = listed();
+    assert!(version.is_string(), "{version}");
+    assert_eq!(lab.background().unwrap_err().code, "blocked");
+    assert_eq!(listed(), version);
+    lab.ok(
+        "sync.resolve",
+        json!({"entry": format!("notes/{RULES}"), "choice": "local", "version": version}),
+    );
+    assert_eq!(lab.remote.main(), lab.head());
+    assert!(lab.text(&lab.head(), &path).contains("mine"));
+}
+
+/// A GitHub remote whose identity cannot be verified: nothing is fetched, and the reason says
+/// what to do. A stand-in for `gh` answers as the real one does; nothing reaches the network.
+#[test]
+fn an_unverified_github_repository_says_why() {
+    let lab = Lab::live();
+    let bin = lab.home.with_file_name("bin");
+    fs::create_dir(&bin).unwrap();
+    script(
+        &bin.join("gh"),
+        &format!("#!/bin/sh\n. \"{}/answer\"\n", bin.display()),
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = |gh: &str, calls: Value| -> Value {
+        fs::write(bin.join("answer"), gh).unwrap();
+        let mut child = lab.process_with(&calls.to_string(), |c| {
+            c.env("PATH", &path);
+        });
+        assert!(child.wait().unwrap().success());
+        let answer = fs::read(lab.home.join("answer.json")).unwrap();
+        serde_json::from_slice::<Value>(&answer).unwrap()[0].clone()
+    };
+    let url = "https://github.com/fictional-owner/fictional-repo.git";
+    let approved = run(
+        "printf '42\\tprivate\\n'\n",
+        json!([["repo.remote", {"remote": url}]]),
+    );
+    assert!(approved["ok"].is_object(), "{approved}");
+    let head = lab.head();
+    for (gh, code, reason) in [
+        (
+            "echo 'error connecting to api.github.com' >&2; exit 1",
+            "git_failed",
+            "remote_unreachable",
+        ),
+        (
+            "echo 'gh: Server Error (HTTP 502)' >&2; exit 1",
+            "git_failed",
+            "remote_unreachable",
+        ),
+        ("exit 4", "blocked", "github_login"),
+        (
+            "echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1",
+            "blocked",
+            "github_login",
+        ),
+        (
+            "echo 'gh: Not Found (HTTP 404)' >&2; exit 1",
+            "blocked",
+            "repository_not_visible",
+        ),
+    ] {
+        let answer = run(gh, json!([["sync.run", {}]]));
+        assert_eq!(answer["code"], code, "{answer}");
+        assert_eq!(answer["details"]["reason"], reason, "{answer}");
+    }
+    for gh in ["printf '42\\tpublic\\n'\n", "printf '43\\tprivate\\n'\n"] {
+        let answer = run(gh, json!([["sync.run", {}]]));
+        assert_eq!(answer["code"], "blocked", "{answer}");
+        assert!(answer["details"]["reason"].is_null(), "{answer}");
+    }
+    assert_eq!(lab.head(), head);
+}

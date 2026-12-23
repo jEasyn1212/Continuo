@@ -7,7 +7,9 @@
 //! `scan::precommit`. Push runs `scan::outgoing` first, only fast-forwards `main`, never
 //! forces, and stops on a race (`push_rejected`). Remote approval and the trusted history anchor
 //! are checked independently. Receiving never switches a worktree.
-//! Every mutating method takes `&TxLock` and refuses one taken for other `LocalPaths`.
+//! Every mutating method takes `&TxLock` and refuses one taken for other `LocalPaths`. The
+//! network steps of a sync round (`observe`, `send`, `arrived`) take `&RoundLock` instead: they
+//! add objects and move `refs/continuo/fetched`, nothing any other operation reads.
 //! Bookkeeping lives under `LocalPaths::git_state()`; `recover` clears scratch files an
 //! interrupted call left there (each commit, checkout and push is otherwise atomic on its own).
 //!
@@ -23,7 +25,7 @@ use crate::{
     v2::{
         contract::{
             digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, LocalPaths,
-            PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, TxLock,
+            PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, RoundLock, TxLock,
         },
         git::{
             control::{export_tree, failure, ls_tree, read_blobs, safe_relative, Entry, Git},
@@ -76,6 +78,29 @@ pub struct Pushed {
     pub remote: String,
     /// False when the remote already had `head`.
     pub updated: bool,
+}
+
+/// What a sync round decided to publish: `head`, by its ID, onto `base` of one approved
+/// destination.
+#[derive(Debug)]
+pub(crate) struct Outgoing {
+    url: String,
+    destination: Destination,
+    base: Option<String>,
+    head: String,
+}
+
+impl Outgoing {
+    pub(crate) fn head(&self) -> &str {
+        &self.head
+    }
+}
+
+pub(crate) enum Sent {
+    /// `updated` is false when the remote already had it.
+    Done { updated: bool },
+    /// Git ended without an answer of the remote. The commit may have arrived.
+    Unclear(crate::Error),
 }
 
 // These extensions share Staging's private index, scanner and transaction checks.
@@ -1271,12 +1296,11 @@ impl Staging {
     fn publication_plan(
         &self,
         lock: &TxLock,
-        url: &str,
+        (approval, trusted): (Destination, Option<String>),
         expected: &str,
         main: &str,
         check: &RecipientCheck<'_>,
     ) -> Result<(Destination, Option<String>, String)> {
-        let (approval, trusted) = self.approved(lock, url)?;
         let head = self.resolve(expected)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         if self.head()?.as_deref() != Some(main)
@@ -1335,7 +1359,9 @@ impl Staging {
                 Code::PlanChanged.err("the remote changed while publishing; nothing was sent")
             );
         }
-        let (approval, trusted, head) = self.publication_plan(lock, &url, expected, main, check)?;
+        let approved = self.approved(lock, &url)?;
+        let (approval, trusted, head) =
+            self.publication_plan(lock, approved, expected, main, check)?;
         let moved = || Code::PlanChanged.err("main moved while publishing; nothing was sent");
         self.at("push:scanned");
         if self.head()?.as_deref() != Some(main) {
@@ -1351,18 +1377,8 @@ impl Staging {
         if self.approved(lock, &url)? != (approval, trusted.clone()) {
             return Err(moved());
         }
-        let actual = self.advertised(&url)?;
-        if let Some(base) = &trusted {
-            if actual.as_ref() != Some(base) || !self.ancestor(base, &head)? {
-                return Err(
-                    Code::PushRejected.err("the trusted remote changed; fetch before publishing")
-                );
-            }
-        } else if let Some(base) = actual {
-            if self.resolve(&base).ok().as_ref() != Some(&base) || !self.ancestor(&base, &head)? {
-                return Err(Code::PushRejected.err("fetch the remote before publishing"));
-            }
-        }
+        self.descends(self.advertised(&url)?, trusted.as_deref(), &head)?;
+        self.root_commit(&head)?;
         let updated = self.push_ref(&url, &head)?;
         self.record_trusted(lock, &url, &head)?;
         Ok(Pushed {
@@ -1371,10 +1387,99 @@ impl Staging {
         })
     }
 
+    /// The remote's `main` is still what `head` was checked against.
+    fn descends(&self, actual: Option<String>, trusted: Option<&str>, head: &str) -> Result<()> {
+        if let Some(base) = trusted {
+            if actual.as_deref() != Some(base) || !self.ancestor(base, head)? {
+                return Err(
+                    Code::PushRejected.err("the trusted remote changed; fetch before publishing")
+                );
+            }
+        } else if let Some(base) = actual {
+            if self.resolve(&base).ok().as_ref() != Some(&base) || !self.ancestor(&base, head)? {
+                return Err(Code::PushRejected.err("fetch the remote before publishing"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide under the lock exactly what a sync round publishes: this `main`, checked like
+    /// every publication, onto the recorded baseline. `None`: the remote already has it.
+    pub(crate) fn outgoing(
+        &self,
+        lock: &TxLock,
+        url: &str,
+        head: &str,
+        check: &RecipientCheck<'_>,
+    ) -> Result<Option<Outgoing>> {
+        self.check_lock(lock)?;
+        let recorded = self.recorded(url)?;
+        if recorded.1.as_deref() == Some(head) {
+            return Ok(None);
+        }
+        let (destination, base, head) = self.publication_plan(lock, recorded, head, head, check)?;
+        self.at("push:scanned");
+        if self.head()?.as_ref() != Some(&head) || self.remote_url()?.as_deref() != Some(url) {
+            return Err(Code::PlanChanged
+                .err("main or the remote moved while publishing; nothing was sent"));
+        }
+        self.root_commit(&head)?;
+        Ok(Some(Outgoing {
+            url: url.to_owned(),
+            destination,
+            base,
+            head,
+        }))
+    }
+
+    /// Publish without the transaction lock. The remote is asked for its `main` first; its
+    /// identity is the last thing checked, right before the push. New commits on `main` are not
+    /// part of it: only `out.head` is sent, by its ID.
+    pub(crate) fn send(&self, round: &RoundLock, out: &Outgoing) -> Result<Sent> {
+        self.descends(self.advertised(&out.url)?, out.base.as_deref(), &out.head)?;
+        self.recognize(round.guard(), &out.url, &out.destination)?;
+        match self.push_ref(&out.url, &out.head) {
+            Ok(updated) => Ok(Sent::Done { updated }),
+            Err(e) if Code::GitFailed.is(&e) => Ok(Sent::Unclear(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a push without an answer arrived: only a look at the same remote, never a second
+    /// push. `None` when that cannot be found out now.
+    pub(crate) fn arrived(&self, round: &RoundLock, out: &Outgoing) -> Option<bool> {
+        let look = || -> Result<bool> {
+            self.recognize(round.guard(), &out.url, &out.destination)?;
+            let Some(tip) = self.advertised(&out.url)? else {
+                return Ok(false);
+            };
+            if tip != out.head && self.resolve(&tip).ok().as_ref() != Some(&tip) {
+                self.fetch_into(&out.url, FETCHED, &tip)?;
+            }
+            self.ancestor(&out.head, &tip)
+        };
+        look().ok()
+    }
+
+    /// Record what was sent. Whatever this machine did meanwhile stays: only the baseline
+    /// moves, only forward, and never past the commit that was sent.
+    pub(crate) fn record_sent(&self, lock: &TxLock, out: &Outgoing) -> Result<()> {
+        self.check_lock(lock)?;
+        let (destination, trusted) = self.recorded(&out.url)?;
+        if destination != out.destination {
+            return Err(Code::PlanChanged.err("remote changed while recording its head"));
+        }
+        if let Some(trusted) = trusted {
+            if self.ancestor(&out.head, &trusted)? {
+                return Ok(());
+            }
+        }
+        self.record_trusted(lock, &out.url, &out.head)
+    }
+
     // Transport only. The caller validates history, recipients and the
     // remote identity first, and decides when it may advance the anchor.
     fn push_ref(&self, url: &str, head: &str) -> Result<bool> {
-        self.root_commit(head)?;
         let refspec = format!("{head}:{MAIN}");
         let args = [
             "-c",

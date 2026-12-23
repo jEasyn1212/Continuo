@@ -88,6 +88,11 @@ impl LocalPaths {
         self.state().join("transaction.lock")
     }
 
+    /// Held by the one operation that talks to the remote (`RoundLock`).
+    pub fn round_file(&self) -> PathBuf {
+        self.state().join("sync-round.lock")
+    }
+
     /// Generated output, including `out/held/`.
     pub fn out(&self) -> PathBuf {
         self.config.join("out")
@@ -417,30 +422,26 @@ impl PathGuard {
     }
 }
 
-/// Held for the duration of one mutating operation. The writer and Git publishing take
-/// `&TxLock` to prove the caller holds it and must refuse a lock taken for other `LocalPaths`;
-/// the service acquires it once per call and never re-acquires it while held. Released on drop.
+/// One exclusively locked file. Released on drop, before the place in line is given up, so the
+/// next in line finds the file free.
 #[derive(Debug)]
-pub struct TxLock {
+struct Held {
     file: fs::File,
-    guard: PathGuard,
-    paths: LocalPaths,
-    /// Dropped after `drop` released the file, so the next in line finds it free.
     _place: Place,
 }
 
-impl TxLock {
+impl Held {
     /// Verifies the configuration root through `guard`, creates `state/` (0700) when missing,
     /// repairs its mode only when it differs, opens the lock file without following a link
-    /// (created 0600) and takes the lock without waiting.
-    pub fn acquire(guard: &PathGuard, paths: &LocalPaths) -> Result<Self> {
-        Self::acquire_within(guard, paths, Duration::ZERO)
-    }
-
-    /// [`acquire`](Self::acquire), waiting at most `wait` for another holder: `busy` when it
-    /// runs out, `cancelled` as soon as the current call is. Callers of this process are served
-    /// in order; a thread that already holds the lock gets `busy` at once.
-    pub fn acquire_within(guard: &PathGuard, paths: &LocalPaths, wait: Duration) -> Result<Self> {
+    /// (created 0600) and waits at most `wait` for another holder. Callers of this process are
+    /// served in order; a thread that already holds the file is refused at once.
+    fn take(
+        guard: &PathGuard,
+        paths: &LocalPaths,
+        path: &Path,
+        wait: Duration,
+        busy: impl FnOnce() -> crate::Error,
+    ) -> Result<Self> {
         let state = paths.state();
         guard.create_dir_all(&state)?;
         #[cfg(unix)]
@@ -458,28 +459,99 @@ impl TxLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let file = options.open(paths.lock_file()).map_err(|e| {
+        let file = options.open(path).map_err(|e| {
             if is_loop(&e) {
                 Code::OutOfScope.err("the lock file is a symbolic link")
             } else {
                 crate::Error::from(e)
             }
         })?;
-        let place = lock_line::take(&paths.lock_file(), wait, cancel::cancelled, || {
+        let place = lock_line::take(path, wait, cancel::cancelled, || {
             file.try_lock_exclusive().is_ok()
         })
         .map_err(|refused| match refused {
-            Refused::Busy => Code::Busy.err("another Continuo operation holds the local lock"),
+            Refused::Busy => busy(),
             Refused::Cancelled => {
                 Code::Cancelled.err("the call was cancelled before anything was committed")
             }
         })?;
         Ok(Self {
             file,
-            guard: guard.clone(),
-            paths: paths.clone(),
             _place: place,
         })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.file);
+    }
+}
+
+/// One operation at a time talks to the remote: a sync round for its whole length, network
+/// included, and every operation that publishes, rewrites unpublished history or changes the
+/// remote. It protects no local state, so everything else goes on beside it. Always taken
+/// before `TxLock`, never while holding it.
+#[derive(Debug)]
+pub struct RoundLock {
+    _held: Held,
+    guard: PathGuard,
+}
+
+impl RoundLock {
+    /// Waits at most `wait` for another holder: `syncing` when it runs out, `cancelled` as soon
+    /// as the current call is.
+    pub fn acquire_within(guard: &PathGuard, paths: &LocalPaths, wait: Duration) -> Result<Self> {
+        let held = Held::take(guard, paths, &paths.round_file(), wait, || {
+            Code::Syncing.err("正在同步，另一轮取回或推送还没结束，请稍后再试")
+        })?;
+        Ok(Self {
+            _held: held,
+            guard: guard.clone(),
+        })
+    }
+
+    pub fn guard(&self) -> &PathGuard {
+        &self.guard
+    }
+}
+
+/// Held for the duration of one mutating operation. The writer and Git publishing take
+/// `&TxLock` to prove the caller holds it and must refuse a lock taken for other `LocalPaths`;
+/// the service acquires it once per call and never re-acquires it while held. Released on drop.
+#[derive(Debug)]
+pub struct TxLock {
+    _held: Held,
+    guard: PathGuard,
+    paths: LocalPaths,
+    /// Released after the transaction lock, by an operation that needed both.
+    _round: Option<RoundLock>,
+}
+
+impl TxLock {
+    /// Takes the lock without waiting.
+    pub fn acquire(guard: &PathGuard, paths: &LocalPaths) -> Result<Self> {
+        Self::acquire_within(guard, paths, Duration::ZERO)
+    }
+
+    /// [`acquire`](Self::acquire), waiting at most `wait` for another holder: `busy` when it
+    /// runs out, `cancelled` as soon as the current call is.
+    pub fn acquire_within(guard: &PathGuard, paths: &LocalPaths, wait: Duration) -> Result<Self> {
+        let held = Held::take(guard, paths, &paths.lock_file(), wait, || {
+            Code::Busy.err("another Continuo operation holds the local lock")
+        })?;
+        Ok(Self {
+            _held: held,
+            guard: guard.clone(),
+            paths: paths.clone(),
+            _round: None,
+        })
+    }
+
+    /// Keep `round` until this lock is released.
+    pub fn with_round(mut self, round: RoundLock) -> Self {
+        self._round = Some(round);
+        self
     }
 
     /// The guard the lock was taken under; packages use it for 0.7 refusal.
@@ -502,10 +574,4 @@ fn is_loop(e: &std::io::Error) -> bool {
 #[cfg(not(unix))]
 fn is_loop(_: &std::io::Error) -> bool {
     false
-}
-
-impl Drop for TxLock {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
 }

@@ -242,6 +242,7 @@ Codex 对 `m1-batch1`（5223f3d）的交叉审查共 20 项，全部在本版处
 | `out/`、`adapters/` | `out()`、`adapters()` | 第一批不用 |
 
 - **事务锁**：整个本机只有一把锁 `TxLock`。服务层在每个修改操作 `authorize` 之后拿一次，先跑恢复、再重算计划，然后把锁放进 `Tx` 交给 `commit`；`commit` 再传给 `Writer` 和 `Staging`（参数 `&TxLock` 就是「持有锁」的证明，它们会核对 `lock.paths()` 是自己的那套路径）。包内代码不要自己再去拿锁，否则会自锁（`busy`）。
+- **同步轮次锁**：`RoundLock`（`state/sync-round.lock`）保证同一时间只有一个操作在和远端打交道，不保护任何本机状态。`sync.run` 从头到尾持有它；换远端、加入、裁决、重建、修复、发布密钥、批准或撤销设备、确认收件人这些操作（`service::excludes_rounds`）也要先拿它，等人确认时两把锁都放开。顺序固定：先轮次锁，后 `TxLock`；拿着 `TxLock` 时不许再去拿轮次锁。被占时最多等 60 秒，超时报 `syncing`，后台调用不等。
 - **等锁**：`ServiceEnv::lock()` 最多等 10 秒，超时仍是 `busy`，等待中能取消（`cancelled`）。同一进程里按先后排队；已经持锁的线程再拿会立刻 `busy`，不会等自己。`Caller::background` 不等，和以前一样让给正在进行的操作，定时的几轮不会堆起来。测试用 `with_lock_wait` 换成短上限。
 - **要锁的读操作**登记成 `Handler::LockedRead`：服务层先拿锁再调用处理函数，锁在 `Ctx::lock` 里。不要用 `Handler::Read` 再自己拿锁：先读一部分、等锁、再读剩下的，会把写之前和写之后的内容拼在一起。修改操作的第一次 `prepare` 在有本机状态时也在锁内跑，`authorize` 之前放开。
 
@@ -309,7 +310,7 @@ sequenceDiagram
     CLI->>S: local.rollback
     S->>A3: prepare: rollback_plan(receipt) → authorize → apply(Tx)
     CLI->>S: sync.run
-    S->>A5: remote()? → Staging::push（推送前扫全部外发历史，只快进）
+    S->>A5: 五步，联网时不持 TxLock（§9「`sync.run` 的五步」）
 ```
 
 ## 3. 服务层：所有入口走同一条路
@@ -358,6 +359,7 @@ sequenceDiagram
 | `external_change` | 磁盘字节不是任何已知状态，保留现场 |
 | `journal_pending` | 有未完成的写前日志且无法自动恢复，先处理 |
 | `busy` | 本机事务锁被占，等了 10 秒仍没轮到（后台调用不等） |
+| `syncing` | 正在同步：另一轮取回、推送或发布还没结束，等了 60 秒仍没轮到（后台调用不等） |
 | `not_found` / `already_exists` | |
 | `invalid_format_v1` | 数据仓不合格式 v1（沿用 `format_v1` 的码） |
 | `repo_mismatch` | `repo_id` 和受信任的库不同 |
@@ -662,7 +664,11 @@ sequenceDiagram
 - **移除连接或技能只改了生效清单，没改原生文件**（§6 最后一行）：被删掉的 MCP 连接仍留在 agent 的配置里，会继续启动。补上之前，不要把 `library.delete` 或接受删除说成「agent 里已经没有了」。
 - **GitHub 仓库的身份每次都重新核实**：按仓库 ID 批准的远端，每次取回和推送前都用 `gh` 查一遍，查不成就不取回、不应用、不推送，也不沿用上一次的结论。`details.reason` 说明原因：`remote_unreachable`（连不上、超时、限流或 GitHub 出错，`git_failed`，稍后重试）、`remote_unverified`（回答无法识别，`git_failed`）、`github_login`（没登录、登录失效或没装 `gh`，`blocked`，去登录）、`repository_not_visible`（仓库不存在，或当前账号看不到，`blocked`）。变成公开或换了 ID 仍是 `blocked`。批准时查不到、由人声明是私有仓的远端没有 ID 可比，只在 `gh` 明确说它是公开仓或给出了 ID 时停下，其余情况由后面的 Git 访问决定成败。
 - **读操作会排队**：`library.list / read / preview`、`adapter.list`、`sync.held`、`local.plan / status / receipts` 和 `local.*_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
-- **联网时一直持锁**：`sync.run` 从取回、核对到推送都在同一次持锁里；`repo.remote`、`repo.join`、`sync.rebuild` 联网核对或取回时，以及发布密钥、批准设备、`library.encrypt` 等发布类操作取回和推送时也是。单条 git 命令最长 60 秒，网络慢时上面那些读操作会等满 10 秒后报 `busy`。`sync.status` 不拿锁，这时仍能读。
+- **联网时持数据锁的操作**：`sync.run` 联网时不持 `TxLock`（见下一条）。仍然全程持锁的有 `repo.remote`、`repo.join`、`sync.resolve`、`sync.rebuild`、`sync.repair`、`import.batch_commit`，以及发布或删除密钥、申请或批准或撤销设备、建恢复口令、`library.encrypt`。它们先写待发布记录或改写基线和 `main`，再提交、推送、收尾，中间不能插进别的提交。单条 git 命令最长 60 秒（问远端头 20 秒），网络慢时读操作会等满 10 秒后报 `busy`。上次申请加入中断后，`sync.run` 会先持锁核对那次申请，这是它唯一持锁联网的情况。
+- **`sync.run` 的五步**（`service/round_ops.rs`，全程持轮次锁）：①持数据锁，恢复、前置检查，记下已批准的远端和可信基线；②不持锁，核实仓库身份、问远端头、把新提交取到 `refs/continuo/fetched`；③持数据锁、不联网，按这时的本机头和基线重新判断，合并、应用，定下要推的提交；④不持锁，再问远端头、核实身份，紧接着按提交号推送；⑤持数据锁，把基线推进到推送的那个提交。②期间基线或批准变了 → `plan_changed`；③④之间远端被别的设备推进 → `push_rejected`，下一轮合并。
+- **一轮的联网时限**：②和④合计，人发起的 90 秒，后台的 30 秒；推送没有回应时另给 15 秒查结果。问远端头单次最长 20 秒，查 GitHub 身份单次最长 10 秒，所以远端一开始就不响应时，一轮约 30 秒结束，轮次锁随之放开。后台 30 秒取不完的大更新要由人点一次同步。
+- **后台轮次不挡人**：第③步拿不到数据锁就放弃这一轮（`busy`，什么都没改）；第⑤步推送已经完成，每 0.1 秒看一眼锁是否空闲，最多 10 秒，不进排队。
+- **中断后不需要额外记录**：取回后中断，只多一个引用；合并后中断，下一轮推送 `main`；推送后没记上（中断，或返回里的 `recorded: false`），下一轮从远端头补记，不重推。补记之前 `sync.status` 的 `unpushed` 会偏大，不会偏小。
 - **等人输入时持锁**：确认框和 macOS 验证弹出时不持锁（`authorize` 在两次拿锁之间，`repo.join` 的两次核对也是）。但 `secret.set` 等人输入密钥值，`recovery.create` 等人输入或重打口令，都在 `commit` 里，这时持锁，上面那些读操作会等满 10 秒后报 `busy`。要改得在确认和拿锁之间加一个输入阶段，属于确认流程，未改。
 - **不拿锁的读操作**（`sync.status`、`compose.preview`、`layout.list` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
 
@@ -1002,7 +1008,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 | `sync.held` | 读 | 冻结项（已批准版本 → 最新候选、原因、效果）、撤回后的钉住项、应用记录（最新在前）、离线摘要和提示。每个冻结项带 `item`（`目标:槽位:ID`），可以直接交给 `sync.decide` |
 | `sync.decide` | 变更，`Always` | `decision = accept` 用引擎的 `prepare_decide` 计划并在确认后应用；`revoke` 保留已批准版本，这个候选不再提示；`defer` 继续冻结。`revoke`、`defer` 绑定当时看到的候选（基线、候选、提交），候选变了确认就作废。可选的 `plan` 与绑定摘要不一致时返回 `plan_changed`。可选的 `version` 核对人看到的是不是这个候选（§12.15） |
 | `sync.undo_apply` | 变更，按风险确认 | 默认仅撤回本机并钉住。显式 `revert_repository = true` 还会生成还原提交，需本机确认（§6）。写入器先记录撤回和提交号，切换完成前按原父提交更新 `main`，中断时由切换日志续做 |
-| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空 |
+| `sync.run` | 变更 | 按批准的远端和可信基线隔离收取，先查收件人，再按逻辑条目合并，复验后交给 C4 并快进推送。C4 结果见 `apply`，失败见 `apply.error`。没有远端时 `fetched_at` 为空。`head` 是这时的本机头，`remote` 是远端已有的提交，`pushed` 只说这一轮推没推；`unpushed` 是本机比远端多几个提交，推送期间保存的不算已推；`recorded: false` 表示推成功了，但还没记到本机，下一轮补记 |
 | `sync.status` | 读 | 区分 `head`、`checkout`、`applied` 和上次可信 `remote`。报告未推数量、最早时间、最近成功收取、待审外改数、双改和冻结 |
 | `sync.check` | 读，管理权限 | 离线检查未发布历史及带工作树外改的候选快照。不会暂存、提交或更新远端 |
 | `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级。可选的 `version` 核对人看到的是不是这一批冲突（§12.15） |

@@ -25,6 +25,7 @@ mod import_ops;
 mod library_ops;
 mod native_ops;
 mod repo_ops;
+mod round_ops;
 mod state;
 mod sync_ops;
 mod takeover_ops;
@@ -34,7 +35,7 @@ use super::{
     contract::{
         authorize, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256, operation,
         Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths, Origin,
-        PathGuard, Recovery, RecoveryReport, TxLock,
+        PathGuard, Recovery, RecoveryReport, RoundLock, TxLock,
     },
     git::{control::Git, publish::Staging},
     writer::Writer,
@@ -60,6 +61,11 @@ const INPUT_LIMIT: usize = 1024 * 1024;
 /// How long a call waits for the local transaction lock before it answers `busy`.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a person's call waits for another sync round or publication before it answers
+/// `syncing`: longer than a whole background round, so approving or revoking a device beside
+/// one gets its turn. Nothing else is held while waiting.
+const ROUND_WAIT: Duration = Duration::from_secs(60);
+
 /// Paths the service works with. Construction refuses configuration roots that are, contain,
 /// or lie inside a 0.7 data directory, and only reads the file system to resolve HOME to its
 /// physical path: a home reached through a symbolic link (macOS `/var` → `/private/var`, an
@@ -71,6 +77,8 @@ pub struct ServiceEnv {
     paths: LocalPaths,
     guard: PathGuard,
     lock_wait: Duration,
+    round_wait: Duration,
+    network: Option<Duration>,
 }
 
 impl ServiceEnv {
@@ -94,13 +102,31 @@ impl ServiceEnv {
             paths,
             guard,
             lock_wait: LOCK_WAIT,
+            round_wait: ROUND_WAIT,
+            network: None,
         })
     }
 
-    /// The same machine with another limit on waiting for the transaction lock.
+    /// The same machine with another limit on waiting, for either lock.
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;
+        self.round_wait = wait;
         self
+    }
+
+    /// The same machine with one limit for the network time of a sync round and for each Git
+    /// command, whoever asks. For tests that hold the remote still.
+    pub fn with_network_limit(mut self, limit: Duration) -> Self {
+        self.network = Some(limit);
+        self
+    }
+
+    fn git(&self) -> Git {
+        let git = Git::default();
+        match self.network {
+            Some(limit) => Git::new(limit, git.output_limit()),
+            None => git,
+        }
     }
 
     pub fn home(&self) -> &Path {
@@ -128,6 +154,17 @@ impl ServiceEnv {
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
         TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)
+    }
+
+    /// Become the one operation that talks to the remote. Never while holding `lock()`.
+    pub fn round(&self) -> Result<RoundLock> {
+        RoundLock::acquire_within(&self.guard, &self.paths, self.round_wait)
+    }
+
+    /// Both locks, in their order, released together.
+    fn lock_with_round(&self) -> Result<TxLock> {
+        let round = self.round()?;
+        Ok(self.lock()?.with_round(round))
     }
 }
 
@@ -185,7 +222,7 @@ impl Service {
     pub fn handler_kind(method: &str) -> Option<HandlerKind> {
         handlers::handler(method).map(|h| match h {
             Handler::Read(_) | Handler::LockedRead(_) => HandlerKind::Read,
-            Handler::Mutate { .. } | Handler::Join => HandlerKind::Mutate,
+            Handler::Mutate { .. } | Handler::Join | Handler::Round(_) => HandlerKind::Mutate,
         })
     }
 
@@ -293,13 +330,19 @@ impl Service {
                 sync_ops::join(&ctx, &params)
             }
             Handler::Join => Err(Code::Internal.err("wrong join operation")),
+            Handler::Round(run) if op.method == "sync.run" => run(&ctx, &params),
+            Handler::Round(_) => Err(Code::Internal.err("wrong round operation")),
             Handler::Mutate { prepare, commit } => {
+                let take = || match excludes_rounds(op) {
+                    true => env.lock_with_round(),
+                    false => env.lock(),
+                };
                 // An interrupted transaction is finished (or reported) before anything is
                 // planned, so no plan is ever judged against half-written bytes. Nothing is
                 // created on a machine without local state.
                 let early =
                     if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-                        let lock = env.lock()?;
+                        let lock = take()?;
                         let report = recover(env, &lock)?;
                         Some((lock, report))
                     } else {
@@ -325,7 +368,7 @@ impl Service {
                     &prepared.summary,
                 )?;
                 caller.cancel().check()?;
-                let lock = env.lock()?;
+                let lock = take()?;
                 let mut writer = recover(env, &lock)?;
                 if writer.action == Recovery::None {
                     if let Some(early) = early.filter(|r| r.action != Recovery::None) {
@@ -356,6 +399,14 @@ impl Service {
             }
         }
     }
+}
+
+/// Operations that must not run beside a sync round: they publish, rewrite unpublished history,
+/// or change the remote or the confirmed recipients. They still hold the transaction lock for
+/// their network part, because their steps (record, commit, push, finish) may not be entered by
+/// another commit.
+fn excludes_rounds(op: &Operation) -> bool {
+    (op.access.write && op.access.network) || op.method == "device.confirm_recipient"
 }
 
 /// Install the confirming host's secure input for one call (C2 `with_local_input`).

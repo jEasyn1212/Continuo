@@ -1,4 +1,4 @@
-//! `repo.init` and `sync.run` (A6).
+//! `repo.init`, and the parts of a sync that `sync.run` (`round_ops`) and `sync.resolve` share.
 use super::{
     state::{
         active, check_commit_identity, checked, expand_path, pending_file, pending_import,
@@ -14,9 +14,9 @@ use crate::{
             digest_json,
             error::Code,
             redact::redact,
-            Confirmation, ConfirmationBinding, EffectKind, Effects,
+            Confirmation, ConfirmationBinding, EffectKind, Effects, TxLock,
         },
-        effective::status::{SourceStop, Status},
+        effective::status::Status,
         effects::AutoApply,
         git::publish::{check_remote_url, local_remote_path, Incoming, Side, Staging},
         library::Library,
@@ -225,10 +225,10 @@ pub(super) fn init_commit(
     })?)
 }
 
-struct SyncPlan {
-    head: String,
-    remote: Option<String>,
-    state: RepoState,
+pub(super) struct SyncPlan {
+    pub head: String,
+    pub remote: Option<String>,
+    pub state: RepoState,
 }
 
 /// Check service approval first. C1 independently verifies the physical
@@ -301,7 +301,7 @@ pub(super) fn settled_head(ctx: &Ctx, active: &Active, staging: &Staging) -> Res
     Ok(head)
 }
 
-fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
+pub(super) fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
     let active = active(ctx.env)?;
     let staging = trusted_staging(ctx.env, &active.state);
     let head = settled_head(ctx, &active, &staging)?;
@@ -318,132 +318,56 @@ fn sync_plan(ctx: &Ctx) -> Result<SyncPlan> {
     })
 }
 
-pub(super) fn sync_prepare(ctx: &Ctx, _: &Value) -> Result<Prepared> {
-    let SyncPlan {
-        head,
-        remote,
-        state,
-    } = sync_plan(ctx)?;
-    let remote_id = match &remote {
-        Some(url) => digest_json(&(url, approved_remote(ctx, &state, url)?.path))?,
-        None => String::new(),
-    };
-    let summary = vec![match &remote {
-        Some(url) => {
-            format!("fetch and verify {url}, reconcile with {head}, then fast-forward only")
-        }
-        None => "no remote is configured; nothing is pushed".to_owned(),
-    }];
-    Ok(Prepared {
-        binding: ConfirmationBinding::new(
-            "sync.run",
-            Vec::new(),
-            head.clone(),
-            remote_id.clone(),
-            digest_json(&(&head, &remote_id))?,
-        ),
-        effects: Effects::none(),
-        summary,
-        state: Box::new(SyncPlan {
-            head,
-            remote,
-            state,
-        }),
-    })
+/// The source of both sides is one again: nothing is left to resolve.
+pub(super) fn settled(ctx: &Ctx, lock: &TxLock, at: u64) -> Result<()> {
+    let mut status = Status::load(ctx.env.paths())?;
+    status.source = None;
+    status.fetched_at = Some(at);
+    status.save(lock)
 }
 
-pub(super) fn sync_commit(
-    ctx: &Ctx,
-    tx: Tx,
-    prepared: Prepared,
-    _: Option<Confirmation>,
-) -> Result<Value> {
-    let plan: SyncPlan = downcast(prepared)?;
-    let s = trusted_staging(ctx.env, &plan.state);
-    let Some(url) = &plan.remote else {
-        s.check_sync(&plan.head, None, None)?;
-        return finish(ctx, tx, plan, None, false);
-    };
-    let drafts = s.source_drafts(&plan.state.repo)?;
-    let mut vault = Vault::open(ctx.env)?;
-    vault.resume_enrollment(&tx.lock)?;
-    let incoming = s.receive(&tx.lock, url, &plan.head, &drafts, &|r| {
-        vault.check(&tx.lock, r)
-    })?;
-    if let Some(i) = &incoming {
-        if i.local() != i.base() {
-            vault.require_member()?;
-        }
-        if !i.conflicts().is_empty() || !i.overlapping_drafts().is_empty() {
-            let stop = SourceStop {
-                local: plan.head,
-                remote: i.remote().into(),
-                stamp: i.stamp()?,
-                conflicts: i.conflicts().clone(),
-                drafts: i.overlapping_drafts().clone(),
-            };
-            let mut status = Status::load(ctx.env.paths())?;
-            status.fetched_at = Some(super::effective_ops::now());
-            status.source = Some(stop);
-            status.save(&tx.lock)?;
-            return Err(Code::Blocked.err("review source conflicts before applying or publishing")
-                .details(json!({"source":status.source,"conflicts":i.conflicts(),"drafts":i.overlapping_drafts(),
-                    "next":if i.overlapping_drafts().is_empty() {"sync.resolve"} else {"review local drafts and run sync again"}})));
-        }
+/// The effective round of the integrated `head`: the report every sync starts with.
+pub(super) fn applied(ctx: &Ctx, lock: &TxLock, head: &str, fetched_at: Option<u64>) -> Value {
+    let mut value = json!({"fetched_at":fetched_at});
+    // C5 writeback detection precedes C4. This round never accepts a frozen
+    // change, even when the user has just confirmed a source merge.
+    match super::takeover_ops::writeback(ctx.env, lock) {
+        Ok(Some(report)) => value["takeover"] = report,
+        Ok(None) => {}
+        Err(e) => value["takeover"] = json!({"error":e}),
     }
-    integrate(ctx, tx, plan, incoming, BTreeMap::new(), None)
+    value["apply"] = match super::effective_ops::round(ctx.env, lock, head, fetched_at) {
+        Ok(report) => report,
+        Err(e) => json!({"error":e}),
+    };
+    value
 }
 
-fn integrate(
+/// Integrate, apply and publish a confirmed resolution, all under the one lock.
+fn resolve(
     ctx: &Ctx,
     tx: Tx,
     mut plan: SyncPlan,
-    incoming: Option<Incoming>,
+    incoming: Incoming,
     choices: BTreeMap<String, Side>,
     proof: Option<Confirmation>,
 ) -> Result<Value> {
-    let mut received = false;
-    if let Some(i) = incoming {
+    {
         let s = trusted_staging(ctx.env, &plan.state);
         let vault = Vault::open(ctx.env)?;
         plan.head = s.integrate(
             &tx.lock,
-            &i,
+            &incoming,
             &s.source_drafts(&plan.state.repo)?,
             &choices,
             proof.as_ref(),
             &|r| vault.check(&tx.lock, r),
         )?;
-        received = plan.head == i.remote();
     }
     let at = super::effective_ops::now();
-    let mut status = Status::load(ctx.env.paths())?;
-    status.source = None;
-    status.fetched_at = Some(at);
-    status.save(&tx.lock)?;
-    finish(ctx, tx, plan, Some(at), received)
-}
-
-fn finish(
-    ctx: &Ctx,
-    tx: Tx,
-    plan: SyncPlan,
-    fetched_at: Option<u64>,
-    up_to_date: bool,
-) -> Result<Value> {
-    let mut value = json!({"fetched_at":fetched_at});
-    // C5 writeback detection precedes C4. This round never accepts a frozen
-    // change, even when the user has just confirmed a source merge.
-    match super::takeover_ops::writeback(ctx.env, &tx.lock) {
-        Ok(Some(report)) => value["takeover"] = report,
-        Ok(None) => {}
-        Err(e) => value["takeover"] = json!({"error":e}),
-    }
-    value["apply"] = match super::effective_ops::round(ctx.env, &tx.lock, &plan.head, fetched_at) {
-        Ok(report) => report,
-        Err(e) => json!({"error":e}),
-    };
-    let result = if up_to_date {
+    settled(ctx, &tx.lock, at)?;
+    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at));
+    let result = if plan.head == incoming.remote() {
         SyncRun {
             head: plan.head.clone(),
             remote: Some(plan.head),
@@ -728,7 +652,7 @@ pub(super) fn resolve_commit(
     proof: Option<Confirmation>,
 ) -> Result<Value> {
     let Resolution(plan, incoming, choices) = downcast(p)?;
-    integrate(ctx, tx, plan, Some(incoming), choices, proof)
+    resolve(ctx, tx, plan, incoming, choices, proof)
 }
 
 #[cfg(test)]

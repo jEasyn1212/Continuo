@@ -154,6 +154,7 @@ fn github_answer(code: Option<i32>, stdout: &str, stderr: &str) -> Visibility {
 /// Bound the optional GitHub visibility lookup. No prompt, no raw gh diagnostics,
 /// only the stable numeric repository ID and visibility reach the parent.
 fn github_visibility(slug: &str) -> Result<Visibility> {
+    use crate::v2::contract::cancel;
     use std::{
         io::Read,
         process::{Command, Stdio},
@@ -180,9 +181,9 @@ fn github_visibility(slug: &str) -> Result<Visibility> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Visibility::SignedOut),
         Err(_) => return Ok(Visibility::Unknown),
     };
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + cancel::time_left(Duration::from_secs(10));
     let status = loop {
-        let cancelled = crate::v2::contract::cancel::cancelled();
+        let cancelled = cancel::cancelled();
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if !cancelled && Instant::now() < until => {
@@ -212,6 +213,10 @@ fn github_visibility(slug: &str) -> Result<Visibility> {
     ))
 }
 
+fn unapproved() -> crate::Error {
+    Code::Blocked.err("approve the current repository on this device before synchronizing")
+}
+
 fn transport_env() -> [(&'static str, &'static OsStr); 3] {
     [
         ("GIT_ASKPASS", OsStr::new("/usr/bin/true")),
@@ -228,13 +233,14 @@ impl Staging {
     }
 
     fn remote_identity(&self, lock: &TxLock, url: &str, repo_id: &str) -> Result<Destination> {
-        self.identify(lock, url, repo_id).map(|(found, _)| found)
+        self.identify(lock.guard(), url, repo_id)
+            .map(|(found, _)| found)
     }
 
     /// The destination as it is now, and why GitHub did not confirm it, if it did not.
     fn identify(
         &self,
-        lock: &TxLock,
+        guard: &PathGuard,
         url: &str,
         repo_id: &str,
     ) -> Result<(Destination, Option<crate::Error>)> {
@@ -244,7 +250,7 @@ impl Staging {
         }
         let mut unverified = None;
         let identity = if let Some(path) = local_remote(url) {
-            lock.guard().verify(path)?;
+            guard.verify(path)?;
             check_local_bare(url)?;
             #[cfg(unix)]
             {
@@ -407,23 +413,34 @@ impl Staging {
         self.install_remote(lock, &plan.url, current.destination, joining)
     }
 
+    /// The recorded approval of `url`, with the remote itself recognized again (network).
     fn approved(&self, lock: &TxLock, url: &str) -> Result<(Destination, Option<String>)> {
-        let blocked = || {
-            Code::Blocked.err("approve the current repository on this device before synchronizing")
-        };
-        let record = self.remote_record()?.ok_or_else(blocked)?;
-        let approval = record.approval.ok_or_else(blocked)?;
-        if approval.url_hash != sha256_hex(url.as_bytes()) || approval.url_hash != record.remote {
-            return Err(blocked());
+        let recorded = self.recorded(url)?;
+        self.recognize(lock.guard(), url, &recorded.0)?;
+        Ok(recorded)
+    }
+
+    /// The remote at `url` is still the one approved on this device (network). An answer that
+    /// does not come is an error of its own; an earlier one is never used instead.
+    fn recognize(&self, guard: &PathGuard, url: &str, approval: &Destination) -> Result<()> {
+        let (found, unverified) = self.identify(guard, url, &approval.repo_id)?;
+        if found == *approval {
+            return Ok(());
         }
-        let (found, unverified) = self.identify(lock, url, &approval.repo_id)?;
-        if found != approval {
-            // A repository a person attested to stays `manual`; one approved by its ID has to
-            // be recognized by that ID every time.
-            return Err(match unverified {
-                Some(why) if approval.identity.starts_with("github:") => why,
-                _ => blocked(),
-            });
+        // A repository a person attested to stays `manual`; one approved by its ID has to be
+        // recognized by that ID every time.
+        Err(match unverified {
+            Some(why) if approval.identity.starts_with("github:") => why,
+            _ => unapproved(),
+        })
+    }
+
+    /// What this device approved for `url` and the last commit it verified there. Local only.
+    fn recorded(&self, url: &str) -> Result<(Destination, Option<String>)> {
+        let record = self.remote_record()?.ok_or_else(unapproved)?;
+        let approval = record.approval.ok_or_else(unapproved)?;
+        if approval.url_hash != sha256_hex(url.as_bytes()) || approval.url_hash != record.remote {
+            return Err(unapproved());
         }
         if record.commit.is_empty() {
             return Ok((approval, None));
@@ -477,6 +494,7 @@ impl Staging {
         self.check_transport(url)?;
         let output = self
             .git
+            .brief()
             .run_env(
                 &self.dir,
                 &[
@@ -491,7 +509,7 @@ impl Staging {
                 None,
                 &transport_env(),
             )
-            .map_err(|_| Code::GitFailed.err("could not verify remote main"))?;
+            .map_err(network_failed("could not verify remote main"))?;
         let line = trim(output)?;
         if line.is_empty() {
             return Ok(None);
@@ -500,6 +518,14 @@ impl Staging {
             Some((oid, MAIN)) if full_oid(oid) => Ok(Some(oid.into())),
             _ => Err(Code::GitFailed.err("unexpected remote main")),
         }
+    }
+}
+
+/// Git's own words may name the remote, so only `message` is kept. A cancelled call stays one.
+fn network_failed(message: &'static str) -> impl FnOnce(crate::Error) -> crate::Error {
+    move |e| match Code::Cancelled.is(&e) {
+        true => e,
+        false => Code::GitFailed.err(message),
     }
 }
 

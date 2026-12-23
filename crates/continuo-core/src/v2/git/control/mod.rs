@@ -132,6 +132,15 @@ impl Git {
         self.output_limit
     }
 
+    /// For a small exchange, a third of the time (20 seconds): a remote that takes longer to
+    /// name one ref is not answering.
+    pub(crate) fn brief(&self) -> Self {
+        Self {
+            timeout: self.timeout / 3,
+            output_limit: self.output_limit,
+        }
+    }
+
     /// Same timeout, different stdout cap (reading one large approved blob).
     pub(crate) fn with_output_limit(&self, output_limit: usize) -> Self {
         Self {
@@ -168,6 +177,7 @@ impl Git {
             process::{Command, Stdio},
             thread,
         };
+        let timeout = crate::v2::contract::cancel::time_left(self.timeout);
         let mut cmd = Command::new("git");
         for config in CONFIG {
             cmd.arg("-c").arg(config);
@@ -211,7 +221,7 @@ impl Git {
         }
         let mut stdout = Pipe::new(process.child.stdout.take().map(Into::into), true)?;
         let mut stderr = Pipe::new(process.child.stderr.take().map(Into::into), false)?;
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + timeout;
         loop {
             // A cancelled call (D1, review 17) stops here; dropping `process` ends the whole
             // process group, like a timeout. `commit` runs uncancellable, so this never cuts a
@@ -225,7 +235,7 @@ impl Git {
             if now >= deadline {
                 return Err(Code::GitFailed
                     .err(format!("git {} timed out", subcommand(args)))
-                    .details(json!({"command": subcommand(args), "timeout_ms": self.timeout.as_millis() as u64})));
+                    .details(json!({"command": subcommand(args), "timeout_ms": timeout.as_millis() as u64})));
             }
             if stdout.open() || stderr.open() {
                 let wait = (deadline - now).min(Duration::from_millis(50));
@@ -440,6 +450,27 @@ fn poll(pipes: &[&Pipe], wait: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v2::contract::cancel::{time_left, uncancellable, with_deadline};
+
+    /// The budget of a sync round ends a process that is already running and starts none that
+    /// could go on, whether or not the call can be cancelled.
+    #[test]
+    fn a_deadline_ends_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let sleep = ["-c", "alias.wait=!sleep 60", "wait"];
+        let git = Git::default();
+        for left in [Duration::from_millis(200), Duration::ZERO] {
+            let error = with_deadline(Instant::now() + left, || {
+                uncancellable(|| git.run(dir.path(), &sleep, None))
+            })
+            .unwrap_err();
+            assert!(Code::GitFailed.is(&error), "{error}");
+            let limit = error.details.unwrap()["timeout_ms"].as_u64().unwrap();
+            assert!(limit <= left.as_millis() as u64, "{limit}");
+        }
+        let limit = Duration::from_secs(60);
+        assert_eq!(time_left(limit), limit, "it ends with the step");
+    }
 
     #[test]
     fn redact_strips_userinfo_and_keeps_the_rest() {

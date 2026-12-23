@@ -38,7 +38,7 @@ pub use import::{
     Column, EntryKind, ImportClass, ImportContent, ImportItem, ImportSet, LoadMode, SecretHandle,
     SkipReason, Skipped, SourceRef,
 };
-pub use paths::{LegacyDirs, LocalPaths, PathGuard, TxLock};
+pub use paths::{LegacyDirs, LocalPaths, PathGuard, RoundLock, TxLock};
 pub use plan::{
     node_sha256, Budget, BundleFile, Changeset, Degradation, FileChange, FileOp, Fragment,
     FragmentSource, NodeState, Ownership, Plan, PlanOp, StructFormat, Support,
