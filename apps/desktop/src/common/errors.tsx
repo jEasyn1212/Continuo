@@ -140,9 +140,13 @@ const REMOTE: Record<string, [title: string, next: string]> = {
     "没能核实私有仓：看不懂 GitHub 的回答",
     "过一会儿再试。一直这样的话，更新 GitHub 命令行工具 gh 后再试。",
   ],
+  github_cli_missing: [
+    "这台电脑上没有找到能用的 gh，没法核实私有仓",
+    "gh 是 GitHub 的命令行工具。在终端运行 brew install gh 安装，再运行 gh auth login 登录。装过还是这样，就看看它所在的文件夹是不是别人也能改。",
+  ],
   github_login: [
     "没有登录 GitHub，或者登录已经失效",
-    "在终端运行 gh auth login 登录后再试。没有 gh 的要先安装。",
+    "在终端运行 gh auth login 登录后再试。",
   ],
   repository_not_visible: [
     "私有仓不存在，或者现在登录的 GitHub 账号看不到它",

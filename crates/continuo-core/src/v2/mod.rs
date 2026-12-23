@@ -28,6 +28,7 @@ pub mod git;
 pub mod import;
 pub mod layout;
 pub mod library;
+mod programs;
 pub mod secrets;
 pub mod service;
 pub mod sync;

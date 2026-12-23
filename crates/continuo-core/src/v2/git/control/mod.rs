@@ -21,7 +21,10 @@ pub(crate) use plumbing::{
 pub(crate) use reader::{read, reading};
 
 use crate::{
-    v2::contract::{cancel, Code, RoundLock},
+    v2::{
+        contract::{cancel, Code, RoundLock},
+        programs,
+    },
     Error, Result,
 };
 use serde_json::json;
@@ -204,9 +207,10 @@ impl Git {
     ) -> Result<Output> {
         reader::before(subcommand(args));
         let timeout = cancel::time_left(self.timeout);
+        let git = programs::git()?;
         let mut cmd = match round {
-            Some(round) => watched(round.file(), timeout),
-            None => Command::new("git"),
+            Some(round) => watched(&git, round.file(), timeout),
+            None => Command::new(git),
         };
         prepare(&mut cmd, repo, args);
         for (key, value) in env {
@@ -233,13 +237,13 @@ fn prepare(cmd: &mut Command, repo: &Path, args: &[&str]) {
     for key in DROPPED {
         cmd.env_remove(key);
     }
-    cmd.envs(FIXED_ENV);
+    cmd.envs(FIXED_ENV).env("PATH", programs::path());
     if let Some(parent) = repo.parent().filter(|p| p.is_absolute()) {
         cmd.env("GIT_CEILING_DIRECTORIES", parent);
     }
 }
 
-/// What runs instead of `git` for a transfer: it starts Git and waits for it, holding the lock
+/// What runs instead of Git (`$0`) for a transfer: it starts Git and waits for it, holding the lock
 /// as its standard input, which Git does not get. Whatever Git starts and leaves behind (a
 /// credential daemon) therefore cannot keep the lock. When Git runs too long, or is killed and
 /// may have left a helper talking to the remote, everything in the process group is ended.
@@ -253,9 +257,9 @@ fn prepare(cmd: &mut Command, repo: &Path, args: &[&str]) {
 const WATCH: &str = r#"trap 'kill -KILL 0' ALRM
 limit=$1
 shift
-set -- git "$@"
+set -- "$0" "$@"
 [ -x /usr/bin/perl ] && set -- /usr/bin/perl -e 'alarm shift; exec { $ARGV[0] } @ARGV; exit 127' "$limit" "$@"
-command "$@" </dev/null &
+"$@" </dev/null &
 wait $!
 code=$?
 [ $code -gt 128 ] && kill -KILL 0
@@ -265,12 +269,12 @@ exit $code"#;
 /// when nobody is left to end it after `limit`. No other child of this process gets the lock.
 /// The process has to lead a group of its own, as `bounded` makes it.
 #[cfg(unix)]
-fn watched(lock: &std::fs::File, limit: Duration) -> Command {
+fn watched(git: &Path, lock: &std::fs::File, limit: Duration) -> Command {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     let mut cmd = Command::new("/bin/sh");
     let fd = lock.as_raw_fd();
     let seconds = limit.as_secs().saturating_add(5).min(i32::MAX as u64) as libc::c_uint;
-    cmd.args(["-c", WATCH, "git", &seconds.to_string()]);
+    cmd.args(["-c", WATCH]).arg(git).arg(seconds.to_string());
     cmd.args(["-c", "http.lowSpeedLimit=1", "-c"]);
     cmd.arg(format!("http.lowSpeedTime={seconds}"));
     // Between fork and exec: async-signal-safe calls only, on the child's own descriptors. An
@@ -529,7 +533,7 @@ impl Batch {
         if cancel::cancelled() {
             return Err(stopped(Stopped::Cancelled));
         }
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(programs::git()?);
         prepare(&mut cmd, repo, args);
         let child = cmd
             .stdin(Stdio::piped())

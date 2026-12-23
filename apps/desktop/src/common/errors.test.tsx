@@ -55,10 +55,10 @@ test("The service's own words are folded away, and an unknown code still reads w
 test("Each reason a private repository could not be used has its own words", () => {
   const reasons = [
     ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(
-      /"(remote_[a-z]+|github_login|repository_not_visible|git_settings)"/g,
+      /"(remote_[a-z]+|github_[a-z_]+|repository_not_visible|git_settings)"/g,
     ),
   ].map((m) => m[1]);
-  expect(new Set(reasons).size).toBe(5);
+  expect(new Set(reasons).size).toBe(6);
   const said = [...new Set(reasons)].map((reason) => {
     const text = describeError(
       new ServiceError("blocked", "raw words", { reason }),
@@ -70,7 +70,7 @@ test("Each reason a private repository could not be used has its own words", () 
     }
     return text.title;
   });
-  expect(new Set(said).size).toBe(5);
+  expect(new Set(said).size).toBe(6);
   expect(said).not.toContain(ERRORS.blocked[0]);
 });
 
