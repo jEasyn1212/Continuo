@@ -132,6 +132,8 @@ afterEach(async () => {
 test("A browser makes the library, finds the content, and leaves the import to the terminal", async () => {
   await open({ writes: true, admin: true, network: true });
   await click(/从这台电脑导入/);
+  // What there is to import shows before anything is made.
+  await screen.findByRole("checkbox", { name: /Claude Code/ }, patient);
   await type("知识库放在哪里", "~/library");
   await type("这台电脑叫什么", "paper-desk");
   await click("建立知识库");

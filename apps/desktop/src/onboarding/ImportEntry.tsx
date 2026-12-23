@@ -12,7 +12,7 @@ import { Connections, byConnection } from "./Connections";
 import { ConnectRemote } from "./ConnectRemote";
 import { CatchUp } from "./CatchUp";
 import { ChooseLayout } from "./ChooseLayout";
-import { PickItems } from "./PickItems";
+import { FoundAgents, PickItems } from "./PickItems";
 import {
   finish,
   pause,
@@ -90,7 +90,14 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
             title: "建知识库",
             done: !!sync,
             summary: "知识库已经在这台电脑上。",
-            body: () => <Create progress={progress} update={update} />,
+            body: () => (
+              <>
+                <Create progress={progress} update={update} />
+                {can("local.scan") === "ready" && (
+                  <FoundAgents progress={progress} update={update} />
+                )}
+              </>
+            ),
           },
           {
             title: "连上私有仓",

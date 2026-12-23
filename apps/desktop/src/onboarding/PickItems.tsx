@@ -77,6 +77,80 @@ export function nameProblems(items: Item[], picks: Record<string, Pick>) {
   return problems;
 }
 
+/** The agents found on this machine, and which of them to take content from. */
+export function FoundAgents({
+  progress,
+  update,
+  onReload,
+}: {
+  progress: Progress;
+  update: Update;
+  onReload?: () => void;
+}) {
+  const { instances, loading, scanError, reload } = useAgents();
+  return (
+    <section className="ob-block" aria-label="这台电脑上的 agent">
+      <div className="ob-head">
+        <h3>这台电脑上的 agent</h3>
+        <Reload
+          loading={loading}
+          onClick={() => {
+            reload();
+            onReload?.();
+          }}
+        />
+      </div>
+      {scanError ? (
+        <ErrorNotice error={scanError} retry={reload} />
+      ) : instances.length ? (
+        <ul className="ob-group">
+          {instances.map((instance) => {
+            const key = sourceKey(instance);
+            const on = !progress.excluded.includes(key);
+            return (
+              <li key={key}>
+                <label className="ob-check">
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    onChange={() =>
+                      update({
+                        excluded: on
+                          ? [...progress.excluded, key]
+                          : progress.excluded.filter((k) => k !== key),
+                      })
+                    }
+                  />
+                  <span>
+                    <AgentLabel
+                      agent={instance.agent}
+                      landing={instance.native_profile}
+                    />
+                    <small>
+                      <code>{instance.home}</code>
+                    </small>
+                    {instance.read_only && (
+                      <span className="tag warn">
+                        {instance.version
+                          ? "这个版本只能导入，不能写入"
+                          : "认不出版本，只能导入，不能写入"}
+                      </span>
+                    )}
+                  </span>
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p role="status" className="muted">
+          {loading ? "正在查找…" : "没有找到能导入的 agent 配置。"}
+        </p>
+      )}
+    </section>
+  );
+}
+
 export function PickItems({
   progress,
   update,
@@ -84,7 +158,7 @@ export function PickItems({
   progress: Progress;
   update: Update;
 }) {
-  const { instances, loading, scanError, reload } = useAgents();
+  const { instances } = useAgents();
   const { sync } = useShell();
   const sources = useMemo(
     () => sourcesOf(instances, progress.excluded),
@@ -122,65 +196,11 @@ export function PickItems({
 
   return (
     <Needs methods={["local.scan", "import.batch_preview"]}>
-      <section className="ob-block" aria-label="这台电脑上的 agent">
-        <div className="ob-head">
-          <h3>这台电脑上的 agent</h3>
-          <Reload
-            loading={loading}
-            onClick={() => {
-              reload();
-              found.reload();
-            }}
-          />
-        </div>
-        {scanError ? (
-          <ErrorNotice error={scanError} retry={reload} />
-        ) : instances.length ? (
-          <ul className="ob-group">
-            {instances.map((instance) => {
-              const key = sourceKey(instance);
-              const on = !progress.excluded.includes(key);
-              return (
-                <li key={key}>
-                  <label className="ob-check">
-                    <input
-                      type="checkbox"
-                      checked={on}
-                      onChange={() =>
-                        update({
-                          excluded: on
-                            ? [...progress.excluded, key]
-                            : progress.excluded.filter((k) => k !== key),
-                        })
-                      }
-                    />
-                    <span>
-                      <AgentLabel
-                        agent={instance.agent}
-                        landing={instance.native_profile}
-                      />
-                      <small>
-                        <code>{instance.home}</code>
-                      </small>
-                      {instance.read_only && (
-                        <span className="tag warn">
-                          {instance.version
-                            ? "这个版本只能导入，不能写入"
-                            : "认不出版本，只能导入，不能写入"}
-                        </span>
-                      )}
-                    </span>
-                  </label>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p role="status" className="muted">
-            {loading ? "正在查找…" : "没有找到能导入的 agent 配置。"}
-          </p>
-        )}
-      </section>
+      <FoundAgents
+        progress={progress}
+        update={update}
+        onReload={found.reload}
+      />
 
       {found.error ? (
         <ErrorNotice error={found.error} retry={found.reload} />
