@@ -207,6 +207,7 @@ pub(super) struct Plan {
     pub kind: String,
     pub source: Option<String>,
     pub cleanup: Option<encrypt::Cleanup>,
+    pub tighten: encrypt::Tighten,
 }
 fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let policy = ctx.caller.policy();
@@ -241,6 +242,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut target = head.clone();
     let mut source = None;
     let mut cleanup = None;
+    let mut tighten = encrypt::Tighten::default();
     let mut scope = vec![v.repo.repo_id.clone(), v.repo.device.clone()];
     let mut effects = Effects::none();
     let mut summary = vec![match method {
@@ -306,6 +308,17 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             } else {
                 effects.push(EffectKind::Deletion, None, sealing::REMOVES_PLAIN);
                 scope.extend(data.tracked);
+            }
+            // The files as they were confirmed. One that changed since is skipped at the end,
+            // not a reason to refuse the encryption.
+            let confirmed = ctx.confirmed.and_then(|p| p.state.downcast_ref::<Plan>());
+            tighten = match confirmed {
+                Some(plan) => plan.tighten.clone(),
+                None => encrypt::Tighten::find(v.env, &format!("{kind}s/{id}"))?,
+            };
+            for (path, line) in tighten.lines() {
+                scope.push(path);
+                summary.push(line);
             }
             destinations.push(data.path);
         }
@@ -417,7 +430,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     };
     let before = digest_json(&(&head, &v.repo.repo, &v.original, &v.config, &remote))?;
     let operations = digest_json(&(
-        params, &scope, &source, &effects, &target, &summary, &details, &cleanup,
+        params, &scope, &source, &effects, &target, &summary, &details, &cleanup, &tighten,
     ))?;
     let binding = ConfirmationBinding::new(method, scope, before, &target, operations);
     Ok(Prepared {
@@ -431,6 +444,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             kind,
             source,
             cleanup,
+            tighten,
             head,
             target,
         }),

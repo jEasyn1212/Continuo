@@ -1455,8 +1455,19 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 - `notice`：`"历史里的明文仍然看得到"`。加密只管以后的提交，已经提交过的明文还在 Git 历史里，页面要原样写出来。
 - `readers`：本机用到这个条目的落点 ID。加密后它们照样读得到，写进 agent 的仍是明文，只是文件只有本人能读。
 - `targets` 只列本机文件会变的落点。写在指令文件里的文字内容不变，`items` 为空；链接到库里的技能会换成一份私有副本，`class` 是 `confirm`。这些改动不在 `library.encrypt` 里发生，而是下一轮 `sync.run` 后进入 `apply.held`，用 `sync.decide` 接受。
+- `tightens`：`[{path, from}]`，加密成功后会收紧权限的本机文件，`from` 是现在的权限，写成 `"0644"`；没有就是 `[]`。范围见下面。
 - 不给任何 diff：`changes[]` 和涉及这个条目的 `files[]` 都是 `unavailable: "encrypted"`。
 - `plan` 和 `next_version` 是 `null`。每次加密的密文都不同，没有可以预先绑定的摘要；`library.encrypt` 的参数仍是 `{kind, id}`，由它自己的确认绑定，`tier` 是 `confirm`、`assurance` 是 `owner`。
+
+**加密时收紧权限**：`library.encrypt` 推送成功并核对过以后，在同一次操作里把已经含这一条的本机明文文件收紧为仅本人可读（`secrets/encrypt/tighten.rs`）。
+
+- 范围是归属记录里来源包含这一条、别的账户还有权限的普通文件。只去掉组和他人的权限位，内容不动。软链不顺着改，软链装的技能照旧等同步后确认。
+- 每个文件和前后的权限都写在确认框里，也绑进确认，档位不变，仍是机主验证。绑定的是第一次确认时的清单（`Ctx::confirmed`）：确认以后哪个文件变了，只跳过它，加密照样算成功。
+- 推送失败或结果不明时一个都不动。结果不明的那次，清单跟着待发布记录保存，以后核对出已经发布（`Vault::reconcile`）时，按同一份清单收紧。
+- 每个文件单独写，走同一个写入器，有自己的备份、日志和回执。一个写不了不影响别的。
+- `library.encrypt` 的返回多两个字段：`tightened: [path]`；`not_tightened: [{path, reason}]`，`reason` 是 `edited`（确认以后内容或权限变了、被删掉或换成了别的）、`denied`（系统不让改）或 `failed`（其他）。没收紧的文件会出现在 `local.status` 的 `readable_by_others` 里，下次 `local.apply` 再收紧；被手改过的先按手改处理。
+- 推送失败或结果不明时不给这两个字段。已经发布、只是删本机原文没成功的错误（`details.published: true`），两个字段在 `details` 里。
+- 这种回执带 `tightens: true`，普通回滚不选它，指定它返回 `not_found`，`local.receipts` 不列。更早的写入照常可以回滚，见 §12.20 的「文件权限」。
 
 已经加密的条目、第三方快照返回 `blocked`；`note`、`skill` 以外的种类返回 `invalid_params`。这台电脑还不是批准过的成员设备时返回 `blocked`，`details` 是 `{"reason": "no_recipients", "next": "recovery.create"}`。
 
@@ -1810,7 +1821,8 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 含加密内容的原生文件去掉组和他人的权限，属主的读写和执行位不变。预览的 `manual_steps` 和确认摘要里写明「因为含加密内容，权限会收紧为仅本人可读」。`local.apply`、接管、同步自动应用、`sync.decide` 和收回时的恢复都用这一个函数。
 - 文件里不再有加密内容时，不自动放宽。
 - 别的程序又放宽权限时，不算手改，也不为此单独写一次；`local.status` 的 `readable_by_others` 列出这些文件，下次写入时收紧。
-- 回滚到原来的 0644 属于放宽，会多一次系统验证。原来就有的目录保持原权限。
+- 加密的那一刻就收紧已经含这一条的文件，见 §12.14「加密时收紧权限」。只收紧了权限的写入（`Receipt.tightens`）不能回滚，写入器核对更早的回执时把它当作没有改过文件。
+- 普通回滚写回去的内容如果还含加密条目，文件仍是仅本人可读，预览和结果的 `manual_steps` 会说明。写回去的是不含加密内容的原文件时才恢复 0644，这属于放宽，会多一次系统验证。`local.takeover_revert` 是整批退回接管前的样子，照旧给回原来的权限。原来就有的目录保持原权限。
 
 **分级**：按解密后的真实效果。加密文字里的动态命令、加密技能里的脚本照样等确认；纯文字照常自动应用。
 

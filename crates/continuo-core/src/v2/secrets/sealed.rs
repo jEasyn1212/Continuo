@@ -21,7 +21,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -265,7 +265,27 @@ pub fn unquoted(effects: &mut Effects) {
 }
 
 /// Permission bits of everyone but the owner.
-const OTHERS: u32 = 0o077;
+pub(super) const OTHERS: u32 = 0o077;
+
+/// Managed native files with text from a source `of` picks that other users have permissions on.
+pub(super) fn open_to_others<'o>(
+    owned: &'o Ownership,
+    of: impl Fn(&FragmentSource) -> bool + 'o,
+    read: impl Fn(&Path) -> Option<NodeState> + 'o,
+) -> impl Iterator<Item = (&'o PathBuf, NodeState)> {
+    let holds = move |fragments: &[Fragment]| {
+        let mut live = fragments.iter().filter(|f| f.sha256.is_some());
+        live.any(|f| f.sources.iter().any(&of))
+    };
+    owned
+        .iter()
+        .filter(move |(_, fragments)| holds(fragments))
+        .filter_map(move |(path, _)| {
+            let node = read(path)?;
+            let open = matches!(node, NodeState::File { mode, .. } if mode & OTHERS != 0);
+            open.then_some((path, node))
+        })
+}
 
 impl Confidential {
     pub fn load(staging: &Staging) -> Self {
@@ -413,7 +433,8 @@ impl Confidential {
             }
             if !idle {
                 *mode &= !OTHERS;
-                if c.before.as_ref().and_then(NodeState::mode).is_some() {
+                let before = c.before.as_ref().and_then(NodeState::mode);
+                if before.is_some_and(|mode| mode & OTHERS != 0) {
                     lines.push(format!("{}：{TIGHTENED}", c.path.display()));
                 }
             }
@@ -438,20 +459,8 @@ impl Confidential {
     /// Managed native files that hold encrypted content and that other users may read (another
     /// program changed the permissions). They are tightened with the next write.
     pub fn exposed(&self, owned: &Ownership) -> Vec<PathBuf> {
-        owned
-            .iter()
-            .filter(|(_, fragments)| {
-                fragments
-                    .iter()
-                    .filter(|f| f.sha256.is_some())
-                    .any(|f| f.sources.iter().any(|s| self.hides(s)))
-            })
-            .filter(|(path, _)| {
-                matches!(
-                    crate::v2::effective::held::read_node(path),
-                    Ok(Some(NodeState::File { mode, .. })) if mode & OTHERS != 0
-                )
-            })
+        let read = |path: &Path| crate::v2::effective::held::read_node(path).ok().flatten();
+        open_to_others(owned, |s| self.hides(s), read)
             .map(|(path, _)| path.clone())
             .collect()
     }

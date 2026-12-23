@@ -31,9 +31,11 @@ use crate::{
             api::{Apply, Change, FileSummary, KeptPackage, PlanPreview, Rollback},
             digest_json,
             error::Code,
-            node_sha256, Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects,
-            EntryKind, FileChange, Fragment, Instance, NodeState, Ownership, Plan, Receipt,
-            Recovery, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall,
+            node_sha256,
+            receipt::tightened,
+            Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, EntryKind,
+            FileChange, Fragment, Instance, NodeState, Ownership, Plan, Receipt, Recovery,
+            ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall,
         },
         diff::Differ,
         drift::{left, Drift},
@@ -1154,7 +1156,8 @@ fn reads(receipt: &Receipt, target: &str) -> bool {
 }
 
 /// Receipts a rollback may revert, newest first: they wrote native bytes, are not themselves
-/// rollbacks, were not rolled back, and are neither library nor bookkeeping writes.
+/// rollbacks, were not rolled back, are neither library nor bookkeeping writes, and did more
+/// than take permissions from other accounts.
 fn candidates<'a>(
     receipts: &'a [Receipt],
     repo: &'a Path,
@@ -1167,6 +1170,7 @@ fn candidates<'a>(
     receipts.iter().rev().filter(move |r| {
         r.writes > 0
             && r.reverts.is_none()
+            && !r.tightens
             && !reverted.contains(r.id.as_str())
             && !touches_library(r, repo)
             && !internal(r, config)
@@ -1260,6 +1264,11 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
         if internal(r, &config) {
             return Err(Code::NotFound
                 .err("that receipt is Continuo's own bookkeeping, not an agent's files"));
+        }
+        if r.tightens {
+            return Err(
+                Code::NotFound.err("那次只收紧了文件的权限，没有改内容；回滚不会把权限放宽")
+            );
         }
         match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
             Some(SwitchOwner::Round(record)) => {
@@ -1367,6 +1376,11 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<(Settled, Ownership)>
     }
     // Only a folder that really goes takes along what Finder left in it.
     swap::sweep(&mut settled.changes.changes, read)?;
+    // What goes back may be older than the encryption of what it holds. Each change lists all
+    // the file holds then, so what is on record now says nothing more.
+    let written = &mut settled.changes;
+    let private = confidential(ctx)?.tighten(written, &Ownership::new(), Reach::Written);
+    settled.stays.extend(private);
     let changes = &settled.changes;
     check_nodes(ctx, changes)?;
     // A file goes back, or who has what does. A release that was taken back does not.
@@ -1560,7 +1574,7 @@ pub(super) fn receipts(ctx: &Ctx, params: &Value) -> Result<Value> {
     let live: BTreeSet<&str> = candidates(&all, &repo, &config)
         .map(|r| r.id.as_str())
         .collect();
-    for r in all.iter().rev() {
+    for (i, r) in all.iter().enumerate().rev() {
         // A takeover's own record says whether it is live: an attempt to give it back that
         // failed and was undone leaves a receipt that reverts it.
         let batch = batches
@@ -1618,9 +1632,9 @@ pub(super) fn receipts(ctx: &Ctx, params: &Value) -> Result<Value> {
                     .iter()
                     .filter(|e| e.written && !e.path.starts_with(&config))
                     .all(|e| {
-                        writer
-                            .digest_among(&managed, &e.path)
-                            .is_ok_and(|now| now == e.after)
+                        writer.digest_among(&managed, &e.path).is_ok_and(|now| {
+                            now == e.after || now == tightened(&all[i + 1..], &e.path, &e.after)
+                        })
                     });
                 if !intact || inverse(ctx, &writer, &r.id).is_err() {
                     continue;
@@ -1700,6 +1714,7 @@ mod tests {
                 fragments: vec![],
             }],
             reverts: None,
+            tightens: false,
         };
         let repo = Path::new("/lab/library");
         let config = Path::new("/lab/home/.config/continuo");

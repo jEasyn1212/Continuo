@@ -238,6 +238,8 @@ pub struct Ctx<'a> {
     /// `prepare` (D1), and the first one on a machine with local state. `None` otherwise; a
     /// handler that needs a lock there takes and drops its own.
     pub lock: Option<&'a TxLock>,
+    /// The first `prepare` of this call, for the second one: what the person has confirmed.
+    pub confirmed: Option<&'a Prepared>,
 }
 
 /// Output of a mutating handler's side-effect-free first phase.
@@ -383,6 +385,7 @@ impl Service {
             caller,
             op,
             lock: None,
+            confirmed: None,
         };
         match handler {
             Handler::Read(read) => read(&ctx, &params),
@@ -522,6 +525,7 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let again = prepare(
         &Ctx {
             lock: Some(&lock),
+            confirmed: Some(&prepared),
             ..*ctx
         },
         params,
