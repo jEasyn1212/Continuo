@@ -1701,6 +1701,8 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 本机批准过远端、并且已经首推过，才走原来的「提交并推送」。否则只提交到本机，返回 `published: false`；连上之后由 `sync.run` 推送，远端核对、私有性检查和全历史扫描不变。
 - 有下面任何一类就整批挡住，什么都不写：`details.reason` 是 `private_remote_required`，`details.needs_remote` 分成 `synced_secrets`（要同步的密钥）、`local_secrets`（仅本机的密钥）、`encrypted`（要加密的内容），`next` 是 `repo.remote` 或 `sync.run`。仅本机的密钥也要私有仓，因为资料库的密钥清单要记它的名字，而清单只和收件人名单一起发布。选 `discard` 的不挡。
 - `import.batch_preview` 在这种情况下多返回 `local_only.needs_remote`，可以在提交前提示。
+- 确认的是「怎么存」，不只是内容：推送还是只存本机、已批准的仓库（地址和它背后仓库的身份）、上面核验过的提交，都进预览摘要和确认绑定。等人确认时任何一样变了，返回 `plan_changed`，什么都不写；重新预览后按新的文案再确认。提交只按确认过的方式做，不再另外判断一次（`batch_ops::Store`）。用例在 `v2_import_layout`：本机变推送、推送变本机、同一地址换了仓库、仓库上多了提交。
+- 别的操作没有「有时推、有时不推」又没绑定的情况。会推送的只有三处：批量导入；`sync.run`（绑定里有本机提交、远端地址和路径，有远端就推，没有就不推）和 `sync.resolve`（绑定里有仓库身份和它的提交，总是推）；设备和密钥类操作（`library.encrypt`、`secret.publish`、`secret.forget`、`device.request`、`device.approve`、`device.revoke`、`recovery.create`，绑定里有远端地址，总是推；`secret.set` 和 `device.confirm_recipient` 只改本机）。其余写入知识库的操作只提交到本机，等下次 `sync.run`。
 
 **先选布局、再同步**
 
