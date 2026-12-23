@@ -41,6 +41,12 @@ const REGIONS: Record<RegionStatus, State> = {
     text: "冻结中",
     about: "有改动在等你决定。决定之前，这里保持上次批准的样子。",
   },
+  remove: {
+    rank: 11,
+    mark: "−",
+    text: "会移除",
+    about: "知识库里已经没有这处内容，本机还有。写入或决定以后，才会移除。",
+  },
   update: {
     rank: 12,
     mark: "↓",
@@ -59,6 +65,13 @@ const REGIONS: Record<RegionStatus, State> = {
     text: "一致",
     about: "本机文件和知识库一样。",
   },
+};
+/** A state this page does not know yet, from a newer service. */
+const UNKNOWN: State = {
+  rank: 9,
+  mark: "?",
+  text: "状态看不懂",
+  about: "本机服务给出了这个页面还不认识的状态。更新 Continuo 后再看。",
 };
 const NEVER: State = {
   rank: 13,
@@ -126,7 +139,9 @@ export function stateOf(
   const unavailable = status.unavailable.find((u) => u.target === id);
   if (unavailable)
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
-  const states = regionsOf(status, id).map((r) => REGIONS[r.status]);
+  const states = regionsOf(status, id).map(
+    (r): State => REGIONS[r.status] ?? UNKNOWN,
+  );
   if (heldOf(status, id).length) states.push(REGIONS.pending_review);
   if (!states.length) return NEVER;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));

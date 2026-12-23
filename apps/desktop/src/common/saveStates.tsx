@@ -23,6 +23,8 @@ export type RegionStatus =
   | "conflict"
   | "converged"
   | "deleted"
+  /** Gone from the library and still on this machine, until written or decided. */
+  | "remove"
   | "pending_review"
   | "blocked";
 /** `local.status`: the managed fragments of each landing. Digests only, never contents. */
@@ -137,8 +139,31 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     count("edited", "conflict", "deleted", "blocked") +
     local.unavailable.length;
   if (trouble) return { tone: "warn", text: `有 ${trouble} 处要先处理` };
-  const waiting = count("update", "pending_review") || sync.held.length;
-  if (waiting) return { tone: "todo", text: `有 ${waiting} 处更新还没写入` };
+  const known = count(
+    "clean",
+    "converged",
+    "update",
+    "pending_review",
+    "remove",
+  );
+  if (known < regions.length)
+    return {
+      tone: "unknown",
+      text: `有 ${regions.length - known} 处的状态看不懂，更新 Continuo 后再看`,
+    };
+  const removing = count("remove");
+  const waiting =
+    count("update", "pending_review") || (removing ? 0 : sync.held.length);
+  if (waiting || removing)
+    return {
+      tone: "todo",
+      text: `有 ${[
+        waiting && `${waiting} 处更新`,
+        removing && `${removing} 处移除`,
+      ]
+        .filter(Boolean)
+        .join("、")}还没写入`,
+    };
   const never = local.targets.filter((t) => !t.regions.length).length;
   if (never === local.targets.length)
     return { tone: "unknown", text: "还没有写入过" };

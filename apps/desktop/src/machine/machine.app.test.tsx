@@ -201,6 +201,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     .concat(
       landing("unset", { state: "pending", missing: ["desk"] }),
       landing("old-tool"),
+      landing("leaving"),
+      landing("newer"),
     );
   const one = (target: string, state: string) => ({
     target,
@@ -214,6 +216,8 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       one("edited", "edited"),
       one("frozen", "clean"),
       one("old-tool", "clean"),
+      one("leaving", "remove"),
+      one("newer", "something_new"),
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
@@ -227,8 +231,10 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
     "⚠要先设置 desk",
+    "?状态看不懂",
     "✎本机改过",
     "❄冻结中",
+    "−会移除",
     "○还没写入",
     "✔一致",
   ]);

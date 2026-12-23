@@ -71,6 +71,21 @@ test("Nothing written, partly written and unreadable are not called written", ()
   expect(saveStates(sync({ held: ["a"] })).written.tone).toBe("todo");
 });
 
+test("What the library dropped but this machine still has is not called written", () => {
+  const { tone, text } = saveStates(
+    sync({ held: ["a"] }),
+    local(["clean", "remove"], ["update"]),
+  ).written;
+  expect(tone).toBe("todo");
+  expect(text).toBe("有 1 处更新、1 处移除还没写入");
+  expect(saveStates(sync(), local(["remove"])).written.text).toBe(
+    "有 1 处移除还没写入",
+  );
+  // A state of a newer service: nobody can say, so it is not called done either.
+  const newer = local(["clean", "something_new" as RegionStatus]);
+  expect(saveStates(sync(), newer).written.tone).toBe("unknown");
+});
+
 test("Whether an agent loaded the files is never claimed", () => {
   for (const s of [saveStates(sync()), saveStates(sync(), local(["clean"]))])
     expect(s.reload.tone).toBe("unknown");
