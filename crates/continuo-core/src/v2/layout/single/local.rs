@@ -169,3 +169,52 @@ pub fn select_in_local(text: &str, layout: &str) -> Result<String> {
     }
     Ok(out)
 }
+
+/// `local.toml` text with these variables set, or removed (`None`: the layout's default counts
+/// again), and everything else kept byte for byte. As with [`select_in_local`], the result must
+/// read back as the same choices with only these variables changed.
+pub fn set_vars_in_local(text: &str, changes: &BTreeMap<String, Option<String>>) -> Result<String> {
+    let mut want = Selection::from_local_toml(text)?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|_| Code::InvalidFormat.err("local.toml: invalid TOML"))?;
+    for (name, value) in changes {
+        let known = want.vars.get(name);
+        if known == value.as_ref() {
+            continue;
+        }
+        let table = doc
+            .entry("vars")
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .ok_or_else(|| Code::InvalidFormat.err("local.toml: invalid vars"))?;
+        match value {
+            None => {
+                table.remove(name);
+                want.vars.remove(name);
+            }
+            Some(value) => {
+                let mut new = toml_edit::Value::from(value.as_str());
+                match table.get_mut(name) {
+                    // Keep the line's own spacing and trailing comment.
+                    Some(slot) => {
+                        if let Some(old) = slot.as_value() {
+                            *new.decor_mut() = old.decor().clone();
+                        }
+                        *slot = toml_edit::Item::Value(new);
+                    }
+                    None => {
+                        table.insert(name, toml_edit::Item::Value(new));
+                    }
+                }
+                want.vars.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    want.validate()?;
+    let out = doc.to_string();
+    if Selection::from_local_toml(&out)? != want {
+        return Err(Code::Internal.err("local.toml edit changed more than the variables"));
+    }
+    Ok(out)
+}

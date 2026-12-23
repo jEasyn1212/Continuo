@@ -18,7 +18,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView},
+            host::HostView,
             planner::{
                 self,
                 retire::{retire, Retired},
@@ -381,7 +381,7 @@ fn exclude_unmanaged(
         }
     };
     let state = active(ctx.env)?.state;
-    let host = AdapterHost::new(ctx.env.home());
+    let host = ctx.env.adapters();
     let writer = writer(ctx);
     let staging = trusted_staging(ctx.env, &state);
     let pairs = [(resolved.instance.clone(), resolved.target.clone())];
@@ -430,9 +430,9 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
             let body = note.body.trim();
             if !body.is_empty() && outside.contains(body) {
                 steps.push(format!(
-                    "原文仍在，接管前会出现重复: the original text of note {} is still in {} outside the managed block, so the agent reads it twice until takeover (C5)",
-                    note.id,
-                    c.path.display()
+                    "原文仍在，接管前会出现重复：{} 里还有「{}」的原文，在 Continuo 管的那一段外面，agent 会读到两遍；接管以后就只剩一份",
+                    c.path.display(),
+                    note.id
                 ));
             }
         }
@@ -442,10 +442,12 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
 
 fn retired_steps(retired: &Retired) -> Vec<String> {
     let edited = retired.edited.iter().map(|(path, locator)| {
-        let at = locator.as_deref().unwrap_or("whole node");
+        let at = match locator {
+            Some(at) => format!("{} 里的「{at}」", path.display()),
+            None => path.display().to_string(),
+        };
         format!(
-            "{} ({at}) 已不在这个落点的组合里，但被手改过，这次不动。用 local.reclaim 决定：restore 移除，unmanage 留给自己管",
-            path.display()
+            "{at} 已不在这个落点的组合里，但被手改过，这次不动。要移除就选「恢复成知识库的样子」，要自己留着就选「不再管理这一处」（命令行是 local.reclaim 的 restore 和 unmanage）"
         )
     });
     let kept = retired.kept.iter().map(|path| {
@@ -486,11 +488,12 @@ fn materialize(
     copies: &[FileChange],
     ledger: &Ledger,
     expansion: Option<&Expansion>,
+    confidential: Confidential,
 ) -> Result<Materialized> {
     let env = ctx.env;
     // B3: the host filters target options and swaps secret references for handles before the
     // adapter sees anything, and refuses operations outside the declared write scope.
-    let rendered = AdapterHost::new(env.home()).render(&resolved.instance, shown)?;
+    let rendered = env.adapters().render(&resolved.instance, shown)?;
     let mut plan = rendered.plan;
     // Everything the target renders, also what this machine keeps out of its hands.
     let rendered_plan = plan.clone();
@@ -499,6 +502,9 @@ fn materialize(
     exclude_unmanaged(ctx, resolved, &mut plan, &mut skills)?;
     let target = &resolved.target;
     if plan.blocked() {
+        if env.adapters().silent(&resolved.instance) {
+            return Err(env.probes().no_answer());
+        }
         let items: Vec<_> = plan
             .degradations
             .iter()
@@ -554,7 +560,7 @@ fn materialize(
                 continue;
             };
             if (&old.agent, &old.home) != (&resolved.instance.agent, &resolved.instance.home) {
-                let old = AdapterHost::new(env.home()).scope(old)?;
+                let old = env.adapters().scope(old)?;
                 for s in &old.write {
                     check_scope(env, s)?;
                 }
@@ -577,7 +583,6 @@ fn materialize(
         )?
     };
     check_nodes(ctx, &changes)?;
-    let confidential = confidential(ctx)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
     // writes nothing and asks nothing (review B M4).
@@ -635,12 +640,21 @@ pub(super) fn impact(
     copies: &[FileChange],
     ledger: &Ledger,
     expansion: Option<&Expansion>,
+    confidential: Confidential,
     approved: Option<&(Instance, ResolvedTarget)>,
     moving: &BTreeSet<EntryKey>,
 ) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
-    let m = materialize(ctx, resolved, shown, copies, ledger, expansion)?;
+    let m = materialize(
+        ctx,
+        resolved,
+        shown,
+        copies,
+        ledger,
+        expansion,
+        confidential,
+    )?;
     let before = approved
-        .and_then(|(i, t)| AdapterHost::new(ctx.env.home()).render(i, t).ok())
+        .and_then(|(i, t)| ctx.env.adapters().render(i, t).ok())
         .into_iter()
         .flat_map(|r| r.plan.effects.0);
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
@@ -694,6 +708,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         &copies,
         &ledger,
         source.expansion.as_ref(),
+        confidential(ctx)?,
     )?;
     let target = resolved.target.clone();
     if !approved_landing(&ledger, &resolved)? {
@@ -714,7 +729,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     manual_steps.extend(retired_steps(&retired));
     if held_back {
         manual_steps.push(
-            "changes wait for a decision on this machine (sync.held, sync.decide), so this plan renders what this machine approved; library and layout changes made since apply after them".into(),
+            "这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".into(),
         );
     }
     let mut scope: Vec<String> = vec![target.id.clone()];

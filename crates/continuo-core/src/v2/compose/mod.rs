@@ -11,7 +11,7 @@ use crate::{
     },
     Result,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -340,11 +340,7 @@ impl State {
     ) -> Result<()> {
         let path = format!("mcp/{id}.toml");
         let mut fields: Value = view.parse(&path)?;
-        if fields
-            .pointer("/targets/exclude")
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(&target.agent)))
-        {
+        if excluded(&fields, &target.agent) {
             return Ok(());
         }
         let object = fields
@@ -363,9 +359,14 @@ impl State {
             .remove("transport")
             .and_then(|v| v.as_str().map(str::to_owned))
             .ok_or_else(|| Code::InvalidFormat.err("missing transport"))?;
-        for key in ["cwd", "command", "args", "env", "headers", "url"] {
+        for key in EXPANDED {
             if let Some(v) = object.get_mut(key) {
-                expand(v, vars)?;
+                expand(v, vars).map_err(|mut e| {
+                    if let Some(details) = &mut e.details {
+                        details["entry"] = json!(id);
+                    }
+                    e
+                })?;
             }
         }
         let (service, accounts) = account_key(&transport, &fields)?;
@@ -396,6 +397,63 @@ impl State {
     }
 }
 
+/// Fields of a connection that may name layout variables.
+const EXPANDED: [&str; 6] = ["cwd", "command", "args", "env", "headers", "url"];
+
+fn excluded(fields: &Value, agent: &str) -> bool {
+    fields
+        .pointer("/targets/exclude")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(agent)))
+}
+
+/// Variables the connections of one landing name, by connection: what this machine needs a
+/// value for before [`resolve`] succeeds. Only the binding of `target` (agent, persona) counts.
+pub fn variables(
+    view: &Reviewed<'_>,
+    target: &ResolvedTarget,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    fn names(v: &Value, out: &mut BTreeSet<String>) {
+        match v {
+            Value::Array(values) => values.iter().for_each(|v| names(v, out)),
+            Value::Object(fields) => fields.values().for_each(|v| names(v, out)),
+            Value::String(s) => out.extend(references(s).map(str::to_owned)),
+            _ => (),
+        }
+    }
+    let mut out = BTreeMap::new();
+    for set_id in [Some(view.library().common()), target.persona.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let set: Set = view.parse(&format!("sets/{set_id}.toml"))?;
+        for id in &set.mcp {
+            if !set.only.allows(EntryKind::Mcp, id, &target.agent) {
+                continue;
+            }
+            let fields: Value = view.parse(&format!("mcp/{id}.toml"))?;
+            if excluded(&fields, &target.agent) {
+                continue;
+            }
+            let mut found = BTreeSet::new();
+            for key in EXPANDED {
+                names(&fields[key], &mut found);
+            }
+            if !found.is_empty() {
+                out.insert(id.clone(), found);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Names of the layout variables a text refers to.
+pub fn references(text: &str) -> impl Iterator<Item = &str> {
+    text.split("${var:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}').map(|(name, _)| name))
+}
+
 // Only expand pre-resolved, non-sensitive layout variables. Never evaluate
 // shell syntax, environment or secret references.
 fn expand(v: &mut Value, vars: &BTreeMap<String, String>) -> Result<()> {
@@ -420,7 +478,11 @@ fn expand(v: &mut Value, vars: &BTreeMap<String, String>) -> Result<()> {
                 let value = vars
                     .get(name)
                     .filter(|v| !v.is_empty() && !v.contains("${") && !v.contains(['\r', '\n']))
-                    .ok_or_else(|| Code::Blocked.err("missing or unresolved variable"))?;
+                    .ok_or_else(|| {
+                        Code::Blocked
+                            .err("missing or unresolved variable")
+                            .details(json!({ "variable": name }))
+                    })?;
                 text.push_str(prefix);
                 text.push_str(value);
                 rest = suffix;

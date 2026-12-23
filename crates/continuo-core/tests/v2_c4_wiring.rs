@@ -11,6 +11,7 @@
 mod grades;
 mod local_ops;
 mod retire;
+mod version_probe;
 use continuo_core::{
     v2::{
         contract::{
@@ -518,7 +519,11 @@ fn resolving_a_hand_edited_connection_is_graded_by_what_it_does() {
         lab.confirmed("local.reclaim", params)
     });
     result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
-    assert!(shown[0].effects.0.iter().all(|e| !e.kind.needs_owner()));
+    // Nothing is deleted, and nothing says so.
+    let effects = &shown[0].effects.0;
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert_eq!(effects[0].kind, EffectKind::LayoutChange);
+    assert!(effects[0].detail.contains("现有的内容不动"), "{effects:?}");
     let kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(
         kept["mcpServers"]["press"]["command"],
@@ -956,6 +961,13 @@ fn three_agents_are_taken_over_and_reverted_through_the_service() {
         Assurance::Owner,
         "giving agents back too"
     );
+    // The long identifiers are in the details; tools only a person runs are named apart.
+    assert!(!shown[0].summary.join("\n").contains(&batch));
+    assert!(shown[0].details.join("\n").contains(&batch));
+    assert!(shown[0]
+        .summary
+        .iter()
+        .any(|l| l.starts_with("只能手动运行的旧工具不受影响")));
     assert_eq!(reverted["legacy_restored"], true);
     assert_eq!(
         native(&lab),

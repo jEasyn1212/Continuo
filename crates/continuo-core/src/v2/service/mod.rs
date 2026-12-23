@@ -8,9 +8,11 @@
 //! 5. no registered handler → `not_implemented`;
 //! 6. read handlers run. Mutating handlers `prepare` (no side effects) and `authorize` decides
 //!    from the real plan; then the service takes the one `TxLock`, recovers any unfinished
-//!    writer or Git transaction, runs `prepare` again under the lock and requires the same
-//!    binding and effects (`confirmation_stale` when a confirmation was given, `plan_changed`
-//!    otherwise), and only then calls `commit` with the lock and the confirmation proof.
+//!    writer or Git transaction, asks the agents once more whether they still have the versions
+//!    the plan was made for (each was asked only once until then, see `adapter::host::probes`),
+//!    runs `prepare` again under the lock and requires the same binding and effects
+//!    (`confirmation_stale` when a confirmation was given, `plan_changed` otherwise), and only
+//!    then calls `commit` with the lock and the confirmation proof.
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod adapter_ops;
@@ -30,9 +32,11 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod vars_ops;
 mod vendor_ops;
 
 use super::{
+    adapter::host::{AdapterHost, Probes},
     contract::{
         authorize_with, catalog::Confirm, catalog::Operation, error::Code, is_id, is_sha256,
         operation, Caller, Confirmation, ConfirmationBinding, Effects, LegacyDirs, LocalPaths,
@@ -43,7 +47,7 @@ use super::{
     secrets::sealed::Confidential,
     writer::Writer,
 };
-use crate::Result;
+use crate::{Error, Result};
 use serde_json::{json, Value};
 use std::{
     any::Any,
@@ -77,6 +81,7 @@ pub struct ServiceEnv {
     guard: PathGuard,
     mirrors: BTreeMap<String, String>,
     lock_wait: Duration,
+    probes: Probes,
 }
 
 impl ServiceEnv {
@@ -101,6 +106,7 @@ impl ServiceEnv {
             guard,
             mirrors: BTreeMap::new(),
             lock_wait: LOCK_WAIT,
+            probes: Probes::default(),
         })
     }
 
@@ -120,6 +126,25 @@ impl ServiceEnv {
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;
         self
+    }
+
+    /// The same machine for one operation: agents are asked for their versions once.
+    fn for_operation(&self, method: &str) -> Self {
+        let writes = Service::handler_kind(method) == Some(HandlerKind::Mutate);
+        Self {
+            probes: Probes::for_operation(writes),
+            ..self.clone()
+        }
+    }
+
+    /// What this operation heard from the agents about their versions.
+    pub fn probes(&self) -> &Probes {
+        &self.probes
+    }
+
+    /// The trusted adapter host of this machine, with the versions this operation heard.
+    pub(super) fn adapters(&self) -> AdapterHost {
+        AdapterHost::new(&self.home).with_probes(self.probes.clone())
     }
 
     pub fn home(&self) -> &Path {
@@ -233,10 +258,11 @@ impl Service {
     /// host that secret grants resolve destinations with.
     pub fn call(&self, caller: &Caller, method: &str, params: Value) -> Result<Value> {
         caller.cancel().check()?;
+        let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                handlers::with_grant_host(&self.env, method, || {
-                    self.run(caller, method, params, |m| handlers::handler(m))
+                handlers::with_grant_host(&env, method, || {
+                    Self::run(&env, caller, method, params, |m| handlers::handler(m))
                 })?
             })
         })
@@ -254,15 +280,16 @@ impl Service {
     ) -> Result<Value> {
         let mut handler = Some(handler);
         caller.cancel().check()?;
+        let env = self.env.for_operation(method);
         super::contract::cancel::scope(caller.cancel(), || {
             with_local_input(caller, || {
-                self.run(caller, method, params, move |_| handler.take())
+                Self::run(&env, caller, method, params, move |_| handler.take())
             })
         })
     }
 
     fn run(
-        &self,
+        own: &ServiceEnv,
         caller: &Caller,
         method: &str,
         params: Value,
@@ -290,10 +317,10 @@ impl Service {
         // the next scheduled one catches up. Everyone else waits a moment.
         let at_once;
         let env = if caller.origin() == Origin::Background {
-            at_once = self.env.clone().with_lock_wait(Duration::ZERO);
+            at_once = own.clone().with_lock_wait(Duration::ZERO);
             &at_once
         } else {
-            &self.env
+            own
         };
         let ctx = Ctx {
             env,
@@ -389,7 +416,10 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         &effects,
         &summary,
         &prepared.details,
-    )?;
+    )
+    // The App asked for this plan in an earlier call. With an agent that does not answer now,
+    // the plan is another one without anything having changed.
+    .map_err(|e| env.probes().or_silent(e))?;
     caller.cancel().check()?;
     // Typed after the confirmation and, like it, without the lock: nothing else on this machine
     // waits for a person. Checked again below like the confirmation itself.
@@ -402,6 +432,25 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
             writer = early;
         }
     }
+    // What refuses the plan after this point also throws away what was typed for it.
+    let discarded = |e: Error| match (&typed, e.details.clone()) {
+        (None, _) => e,
+        (Some(_), details) => {
+            let mut details = details.unwrap_or_else(|| json!({}));
+            details["typed"] = json!("discarded");
+            e.details(details)
+        }
+    };
+    // The plan was made for the versions the agents said then. Another version now stops here,
+    // also when the plan would come out the same: nobody confirmed it for that version.
+    let changed = match confirmation.is_some() && typed.is_none() {
+        true => Code::ConfirmationStale,
+        false => Code::PlanChanged,
+    };
+    let silenced = env
+        .probes()
+        .settle(env.guard(), confirmation.is_some(), changed)
+        .map_err(discarded)?;
     let again = prepare(
         &Ctx {
             lock: Some(&lock),
@@ -410,17 +459,17 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         params,
     )?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
-        return Err(if typed.is_some() {
-            Code::PlanChanged
-                .err(
-                    "the plan changed while something was being typed; what was typed is discarded",
-                )
-                .details(json!({"typed": "discarded"}))
+        let message = if typed.is_some() {
+            "the plan changed while something was being typed; what was typed is discarded"
         } else if confirmation.is_some() {
-            Code::ConfirmationStale.err("the plan changed after it was confirmed; preview again")
+            "the plan changed after it was confirmed; preview again"
         } else {
-            Code::PlanChanged.err("the plan changed while waiting; preview again")
-        });
+            "the plan changed while waiting; preview again"
+        };
+        return Err(discarded(match silenced {
+            true => env.probes().no_answer(),
+            false => changed.err(message),
+        }));
     }
     // Last point a cancellation is honoured. From here the transaction runs to its
     // end (or to recovery), never cut in half.
@@ -585,7 +634,7 @@ fn refuse_confirmation_params(value: &Value) -> Result<()> {
 /// Validator for the catalog's schema subset: object with `properties`, `required`,
 /// `additionalProperties: false`; strings (`minLength`, `enum`, `format: id | sha256`),
 /// integers (`minimum`, `maximum`), booleans, nested closed objects, typed maps, and arrays
-/// (`minItems`, `uniqueItems`, item `format`). Adapted from the 0.7 `api::validate`.
+/// (`minItems`, `uniqueItems`, item `format`); `type: ["string", "null"]`. Adapted from the 0.7 `api::validate`.
 /// Errors name only schema fields, never a caller-supplied name or value.
 pub fn validate(schema: &Value, params: &Value) -> Result<()> {
     let object = params
@@ -630,6 +679,14 @@ fn string_ok(spec: &Value, value: &str) -> bool {
 }
 
 fn value_ok(spec: &Value, value: &Value) -> bool {
+    if let Some(types) = spec["type"].as_array() {
+        // `["string", "null"]`: a value, or none.
+        return types.iter().any(|t| match t.as_str() {
+            Some("null") => value.is_null(),
+            Some("string") => value.as_str().is_some_and(|s| string_ok(spec, s)),
+            _ => false,
+        });
+    }
     match spec["type"].as_str() {
         Some("string") => value.as_str().is_some_and(|s| string_ok(spec, s)),
         Some("integer") => value.as_u64().is_some_and(|n| {

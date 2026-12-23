@@ -141,11 +141,6 @@ export function LocalEdit({
             <p>也会影响：{data.other_targets.map(title).join("、")}。</p>
           )}
           <Effects effects={data.effects} />
-          {chosen === "unmanage" && data.effects.length > 0 && (
-            <p className="muted">
-              这里的「删除」是去掉 Continuo 的管理记录，文件里的字不动。
-            </p>
-          )}
           {can("local.reclaim") === "ready" ? (
             <div className="actions">
               <button

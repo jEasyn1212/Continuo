@@ -151,6 +151,19 @@ export async function connect(): Promise<Connection> {
   };
 }
 
+/**
+ * How many editors hold something unsaved, for the App's own question before its window closes
+ * or it quits. The browser asks by itself (`beforeunload`).
+ */
+export async function tellDrafts(count: number) {
+  if (!desktopAvailable) return;
+  try {
+    await invoke("drafts", { count });
+  } catch {
+    // Without an answer the App closes without asking, as it always did.
+  }
+}
+
 async function send<T>(
   command: "api_call" | "api_confirm",
   method: Method,

@@ -17,12 +17,12 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::host::AdapterHost,
         contract::{error::Code, Confirmation, TxLock},
         effective::exec,
         layout::single::Selection,
         takeover::{
-            self, LandingReadiness, LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding,
+            self, Blocker, BlockerKind, LandingReadiness, LegacyController, ManualOnlyLegacy,
+            Takeover, TakeoverLanding,
         },
         writer::Writer,
     },
@@ -102,7 +102,7 @@ fn with_takeover<T>(
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
-    let host = AdapterHost::new(env.home());
+    let host = env.adapters();
     let hooks = ServiceHooks {
         env,
         lock,
@@ -150,6 +150,10 @@ struct Plan(String);
 pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let preview = locked(ctx, |lock| with_takeover(ctx.env, lock, |t| t.preview()))?;
     if !preview.ready {
+        let silent = |b: &Blocker| b.kind == BlockerKind::AgentSilent;
+        if preview.blockers.iter().any(silent) {
+            return Err(ctx.env.probes().no_answer());
+        }
         return Err(Code::Blocked
             .err("the takeover preview is blocked; resolve every blocker and preview again")
             .details(json!({"blockers": preview.blockers})));
@@ -249,6 +253,10 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .restore_paths
             .iter()
             .map(|p| format!("恢复 {}", p.display()))
+            .chain([
+                format!("接管批次 {batch}"),
+                format!("备份 {}", preview.backup_path.display()),
+            ])
             .collect(),
         state: Box::new(Batch { id: batch, keep }),
     })

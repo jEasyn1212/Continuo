@@ -91,6 +91,7 @@ pub const TABLE: &[Row] = &[
     row("local.reclaim restore text", &[("local.reclaim", Presence)]),
     row("local.reclaim unmanage", &[("local.reclaim", Presence)]),
     row("layout.select", &[("layout.select", Presence)]),
+    row("layout.set_vars", &[("layout.set_vars", Presence)]),
     // Library edits: code and connections need the owner wherever they are used; removals,
     // ID changes and bindings need the person's presence; plain text asks nothing.
     row("library.write mcp", &[("library.write", Owner)]),

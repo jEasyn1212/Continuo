@@ -379,6 +379,15 @@ impl Takeover<'_> {
             .map(|c| c.path.clone())
             .filter(|p| *p != Ledger::path(self.paths))
             .collect();
+        let (manual, mut paused): (Vec<_>, Vec<_>) = backup
+            .legacy_entries
+            .iter()
+            .cloned()
+            .partition(|e| e.kind == LegacyEntryKind::Manual);
+        // The backup recorded them as they were before the takeover paused them.
+        for entry in &mut paused {
+            entry.disabled_by_continuo = true;
+        }
         let mut preview = RevertPreview {
             batch_id: batch_id.to_owned(),
             ready: false,
@@ -393,7 +402,9 @@ impl Takeover<'_> {
                 plan.open.len()
             )],
             restore_paths,
-            legacy_entries_to_restore: backup.legacy_entries.clone(),
+            legacy_entries_to_restore: paused,
+            legacy_entries_manual: manual,
+            backup_path: store::backup_file(self.paths, batch_id)?,
         };
         if !plan.open.is_empty() {
             return Ok(preview);
@@ -412,9 +423,25 @@ impl Takeover<'_> {
         preview.binding = Some(binding);
         preview.effects = effects;
         preview.summary = vec![format!(
-            "退回到接管之前：恢复 {} 个文件和旧工具的入口；已经导入知识库的内容不撤回",
+            "退回到接管之前：恢复 {} 个文件；已经导入知识库的内容不撤回",
             preview.restore_paths.len()
         )];
+        let names = |entries: &[LegacyEntry]| -> String {
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            names.join("、")
+        };
+        if !preview.legacy_entries_to_restore.is_empty() {
+            preview.summary.push(format!(
+                "重新启用接管时停掉的旧工具：{}",
+                names(&preview.legacy_entries_to_restore)
+            ));
+        }
+        if !preview.legacy_entries_manual.is_empty() {
+            preview.summary.push(format!(
+                "只能手动运行的旧工具不受影响，Continuo 不会替你运行：{}",
+                names(&preview.legacy_entries_manual)
+            ));
+        }
         if !plan.restored.is_empty() {
             preview.summary.push(format!(
                 "{} 个文件已是接管前的样子，不再写入",
@@ -426,10 +453,9 @@ impl Takeover<'_> {
                 .iter()
                 .map(|p| format!("保留现状，不恢复：{}", p.display())),
         );
-        preview.summary.push(format!(
-            "接管前的备份一直留在 {}",
-            store::backup_file(self.paths, batch_id)?.display()
-        ));
+        preview
+            .summary
+            .push("接管前的备份一直留着，位置写在「详情」里".into());
         Ok(preview)
     }
 

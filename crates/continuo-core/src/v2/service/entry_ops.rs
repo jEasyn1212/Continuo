@@ -39,7 +39,7 @@ use crate::{
         library::{materialize, Edit, Library, Reviewed, Storage},
         secrets::{
             grants,
-            publish::Vault,
+            publish::{Sealing, Vault},
             sealed::{self, Confidential, Opener},
         },
         sync::{item_effects, note_effects},
@@ -48,6 +48,7 @@ use crate::{
     },
     Error, Result,
 };
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -431,6 +432,8 @@ enum Action {
     Rename,
     /// A third-party snapshot from its source.
     Update,
+    /// The same entry as ciphertext. Only previewed here: `secrets::publish` does it.
+    Encrypt,
 }
 
 impl Action {
@@ -439,7 +442,8 @@ impl Action {
             "write" => Ok(Self::Write),
             "delete" => Ok(Self::Delete),
             "rename_id" => Ok(Self::Rename),
-            _ => Err(Code::InvalidParams.err("action must be write, delete or rename_id")),
+            "encrypt" => Ok(Self::Encrypt),
+            _ => Err(Code::InvalidParams.err("action must be write, delete, rename_id or encrypt")),
         }
     }
 
@@ -449,6 +453,7 @@ impl Action {
             Self::Delete => "library.delete",
             Self::Rename => "library.rename_id",
             Self::Update => "vendor.update",
+            Self::Encrypt => "library.encrypt",
         }
     }
 }
@@ -474,42 +479,57 @@ struct Planned {
     sets: Vec<Value>,
     layouts: BTreeSet<String>,
     reached: Vec<Value>,
+    unresolved: Vec<Unresolved>,
     /// Of an update: where the snapshot comes from and which commits it moves between.
     source: Option<Value>,
+    /// Of an encryption: what it does not undo, and the landings that use the entry.
+    sealed: Option<(&'static str, Vec<String>)>,
 }
 
+/// Reads a library file on either side of an edit.
+pub(super) type Read<'a> = &'a mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>;
+
 /// One landing of this machine, on both sides of an edit.
-struct Reached {
-    id: String,
-    before: Option<Resolved>,
-    after: Option<Resolved>,
+pub(super) struct Reached {
+    pub id: String,
+    pub before: Option<Resolved>,
+    pub after: Option<Resolved>,
     /// Entries whose version moves.
-    moved: BTreeSet<(Slot, String)>,
+    pub moved: BTreeSet<(Slot, String)>,
     /// New here, gone, or bound to another root, agent, profile, persona or option.
-    relocated: bool,
+    pub relocated: bool,
     effects: Effects,
 }
 
 impl Reached {
-    fn touched(&self) -> bool {
+    pub fn touched(&self) -> bool {
         self.relocated || !self.moved.is_empty()
     }
 }
 
 #[derive(Default)]
-struct Landings {
-    ready: Vec<Resolved>,
-    failed: Vec<(String, Error)>,
+pub(super) struct Landings {
+    pub ready: Vec<Resolved>,
+    pub failed: Vec<(String, Error)>,
     /// `None`: this machine follows no layout yet.
-    expansion: Option<Expansion>,
+    pub expansion: Option<Expansion>,
 }
 
 /// Every landing of the layout this machine follows, at one tree.
 fn landings(ctx: &Ctx, active: &Active, view: &Reviewed<'_>) -> Result<Landings> {
-    let Some(local) = &active.local else {
-        return Ok(Landings::default());
-    };
-    let expansion = single::expand(view, ctx.env.home(), &local.selection, &targets::rules())?;
+    match &active.local {
+        Some(local) => landings_of(ctx, &local.selection, view),
+        None => Ok(Landings::default()),
+    }
+}
+
+/// Every landing these choices of a machine give, at one tree.
+pub(super) fn landings_of(
+    ctx: &Ctx,
+    selection: &Selection,
+    view: &Reviewed<'_>,
+) -> Result<Landings> {
+    let expansion = single::expand(view, ctx.env.home(), selection, &targets::rules())?;
     let (ready, failed) = targets::resolve_all(ctx.env, view, &expansion);
     Ok(Landings {
         ready,
@@ -518,25 +538,57 @@ fn landings(ctx: &Ctx, active: &Active, view: &Reviewed<'_>) -> Result<Landings>
     })
 }
 
-/// Compare the landings of both trees entry by entry, with the effects of each move. An edit
-/// after which a landing no longer resolves (conflicting load modes, a missing trigger) is
-/// refused: this machine could not render it.
-fn reached(
-    before: Landings,
-    after: Landings,
-    read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
-) -> Result<Vec<Reached>> {
+/// A landing nothing can be said about now, and why: an entry it uses does not resolve, a
+/// variable is missing, the agent is not there. One the person paused is not among them.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct Unresolved {
+    pub target: String,
+    pub title: Option<String>,
+    pub agent: Option<String>,
+    pub code: String,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl Landings {
+    pub fn unresolved(&self, titles: &BTreeMap<String, String>) -> Vec<Unresolved> {
+        let landing = |id: &str| self.expansion.as_ref().and_then(|e| e.get(id));
+        self.failed
+            .iter()
+            .filter(|(id, _)| {
+                landing(id).is_none_or(|l| l.status != single::expand::Status::Disabled)
+            })
+            .map(|(id, e)| Unresolved {
+                target: id.clone(),
+                title: titles.get(id).cloned(),
+                agent: landing(id).map(|l| l.agent.clone()),
+                code: e.code.clone(),
+                message: e.message.clone(),
+                details: e.details.clone(),
+            })
+            .collect()
+    }
+}
+
+/// An edit after which a landing no longer resolves (conflicting load modes, a missing
+/// trigger) is refused: this machine could not render it.
+fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
     let broken: Vec<Value> = after
         .failed
         .iter()
         .filter(|(id, _)| before.ready.iter().any(|r| r.target.id == *id))
         .map(|(id, e)| json!({"target": id, "code": e.code, "message": e.message}))
         .collect();
-    if !broken.is_empty() {
-        return Err(Code::Blocked
-            .err("this machine could not render these targets after the edit; nothing was written")
-            .details(json!({"targets": broken})));
+    if broken.is_empty() {
+        return Ok(());
     }
+    Err(Code::Blocked
+        .err("this machine could not render these targets after the edit; nothing was written")
+        .details(json!({"targets": broken})))
+}
+
+/// Compare the landings of both sides entry by entry, with the effects of each move.
+pub(super) fn reached(before: Landings, after: Landings, read: Read<'_>) -> Result<Vec<Reached>> {
     let mut old: BTreeMap<String, Resolved> = before
         .ready
         .into_iter()
@@ -623,7 +675,7 @@ fn written_effects(
     id: &str,
     before: &Reviewed<'_>,
     after: &Reviewed<'_>,
-    read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
+    read: Read<'_>,
 ) -> Result<Effects> {
     Ok(match kind {
         EntryKind::Note => {
@@ -723,7 +775,19 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             (true, None) => before.as_deref(),
             (_, given) => given,
         };
+        let sealing = match action {
+            Action::Encrypt => {
+                let sealing = sealing(ctx, main, kind, id)?;
+                unchanged(before.as_deref(), expected)?;
+                Some(sealing)
+            }
+            _ => None,
+        };
         let (changes, new_id) = match action {
+            Action::Encrypt => {
+                let sealing = sealing.as_ref().ok_or_else(missing)?;
+                (sealing.changes.clone(), Some(id.to_owned()))
+            }
             Action::Write => {
                 let content = written(kind, params)?;
                 let edit = Edit {
@@ -748,12 +812,8 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 (plan, Some(id.to_owned()))
             }
             Action::Delete | Action::Rename => {
+                unchanged(before.as_deref(), expected)?;
                 let current = before.as_deref().ok_or_else(missing)?;
-                if expected.is_some_and(|e| e != current) {
-                    return Err(
-                        Code::PlanChanged.err("the entry changed since it was read; read it again")
-                    );
-                }
                 refuse_followed_layout(main.active, kind, id)?;
                 if action == Action::Delete {
                     (main.view.delete(main.head, kind, id, current)?, None)
@@ -767,8 +827,10 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             }
         };
         let local = main.active.local.as_ref().map(|l| l.text.as_str());
-        main.staging
-            .precheck(&changes, main.view.library().root(), local)?;
+        if sealing.is_none() {
+            main.staging
+                .precheck(&changes, main.view.library().root(), local)?;
+        }
 
         // The same library with the edit in it.
         let export = main.staging.export(main.lock, main.head)?;
@@ -782,6 +844,9 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let library = Library::open(export.path())?;
         let opener = Arc::new(Opener::new(ctx.env));
+        if let Some(s) = &sealing {
+            opener.assume(&s.path, &s.cipher, &s.plain)?;
+        }
         let view = library.reviewed(&entries)?.opened(opener.clone());
         let old_root = main.view.library().root();
         let mut read = |side: Side, path: &str| {
@@ -793,6 +858,10 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         };
 
         let mut effects = match action {
+            Action::Encrypt => sealing
+                .as_ref()
+                .map(|s| s.effects.clone())
+                .unwrap_or_default(),
             Action::Write | Action::Update => {
                 written_effects(kind, id, main.view, &view, &mut read)?
             }
@@ -803,19 +872,42 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 detail: format!("知识库里不再有{}「{id}」", kind.label()),
             }]),
         };
+        let before_edit = landings(ctx, main.active, main.view)?;
         let mut landed = landings(ctx, main.active, &view)?;
+        refuse_broken(&before_edit, &landed)?;
+        let mut titles = BTreeMap::new();
+        if impact {
+            for (view, side) in [(main.view, &before_edit), (&view, &landed)] {
+                if let Some(expansion) = &side.expansion {
+                    titles.extend(adapter_ops::titles(view, expansion));
+                }
+            }
+        }
+        let unresolved = landed.unresolved(&titles);
         let expansion = landed.expansion.take();
-        let mut reached = reached(landings(ctx, main.active, main.view)?, landed, &mut read)?;
-        let confidential = Confidential::load(main.staging);
+        let sealed = sealing.as_ref().map(|s| {
+            let uses = |r: &&Resolved| {
+                let items = effective::items(&r.target);
+                items.keys().any(|(slot, i)| i == id && slot.kind() == kind)
+            };
+            let users = landed.ready.iter().filter(uses);
+            (s.notice, users.map(|r| r.target.id.clone()).collect())
+        });
+        let mut reached = reached(before_edit, landed, &mut read)?;
+        let hidden = sealing.as_ref().map(|_| format!("{}/{id}", kind.dir()));
+        let confidential = Confidential::load(main.staging).with(hidden.as_deref());
         for r in &mut reached {
             confidential.screen(&mut r.effects);
-            effects.extend(Effects(r.effects.0.clone()));
+            // What an encryption changes here waits for the next round and its own decision.
+            if sealing.is_none() {
+                effects.extend(Effects(r.effects.0.clone()));
+            }
         }
         let effects = effects.dedup();
 
         // The files of the library this edit writes; it never writes an encrypted entry.
         let differ = Differ::new(ctx.env.home(), Confidential::default());
-        let files: Vec<FileView> = changes
+        let mut files: Vec<FileView> = changes
             .changes
             .iter()
             .filter_map(|c| {
@@ -827,7 +919,11 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
                 file_view::file_view(&c.path, before.as_deref(), after, &differ)
             })
             .collect();
+        if sealing.is_some() {
+            files.iter_mut().for_each(FileView::conceal);
+        }
         let mut summary = vec![match (action, &new_id) {
+            (Action::Encrypt, _) => format!("把{}「{id}」整份加密", kind.label()),
             (Action::Write, _) if before.is_none() => format!("新建{}「{id}」", kind.label()),
             (Action::Write, _) => format!("保存{}「{id}」的改动", kind.label()),
             (Action::Update, _) => format!("把第三方技能「{id}」更新到来源里的新版本"),
@@ -901,7 +997,13 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             true => "这台电脑上没有落点受影响".to_owned(),
             false => format!("这台电脑上受影响的落点：{}", touched.join("、")),
         });
+        if !unresolved.is_empty() {
+            let ids: Vec<&str> = unresolved.iter().map(|u| u.target.as_str()).collect();
+            summary.push(format!("暂时算不出影响的落点：{}", ids.join("、")));
+        }
         let after = match &new_id {
+            // Another ciphertext every time: nothing to compare with.
+            _ if sealing.is_some() => None,
             Some(id) => Some(view.previous(kind, id)?),
             None => None,
         };
@@ -915,52 +1017,14 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         let rows = match impact {
             false => Vec::new(),
             true => {
-                let ledger = effective_ops::ledger(ctx.env)?;
-                let mut titles = BTreeMap::new();
-                if let Some(choice) = &main.active.local {
-                    for view in [main.view, &view] {
-                        titles.extend(adapter_ops::titles(
-                            view,
-                            &single::expand(
-                                view,
-                                ctx.env.home(),
-                                &choice.selection,
-                                &targets::rules(),
-                            )?,
-                        ));
-                    }
-                }
-                let mode = match local {
-                    Some(text) => AutoApply::from_local_toml(text)?,
-                    None => AutoApply::Text,
-                };
-                let gone = reached
-                    .iter()
-                    .filter(|r| r.after.is_none())
-                    .map(|r| r.id.clone())
-                    .collect();
-                let at = Impact {
-                    ctx: Ctx {
-                        env: ctx.env,
-                        caller: ctx.caller,
-                        op: ctx.op,
-                        lock: Some(main.lock),
-                    },
-                    main,
+                let edited = Edited {
                     view: &view,
+                    root: export.path(),
                     selection: main.active.local.as_ref().map(|l| &l.selection),
                     expansion: expansion.as_ref(),
-                    gone: &gone,
-                    ledger: &ledger,
-                    mode,
-                    from: export.path(),
-                    to: &main.active.state.repo,
+                    sealing: hidden.as_deref(),
                 };
-                let mut rows = Vec::new();
-                for r in &reached {
-                    rows.extend(at.row(r, titles.get(&r.id), &mut read)?);
-                }
-                rows
+                rows(ctx, main, &edited, &reached, &titles, &mut read)?
             }
         };
         Ok(Planned {
@@ -980,9 +1044,36 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
             sets,
             layouts,
             reached: rows,
+            unresolved,
             source,
+            sealed,
         })
     })
+}
+
+fn unchanged(current: Option<&str>, expected: Option<&str>) -> Result<()> {
+    let current = current.ok_or_else(missing)?;
+    if expected.is_some_and(|e| e != current) {
+        return Err(Code::PlanChanged.err("the entry changed since it was read; read it again"));
+    }
+    Ok(())
+}
+
+/// The library after `library.encrypt` of an entry it stores as plain text.
+fn sealing(ctx: &Ctx, main: &Main, kind: EntryKind, id: &str) -> Result<Sealing> {
+    if !matches!(kind, EntryKind::Note | EntryKind::Skill) {
+        return Err(Code::InvalidParams.err("only a note or a skill can be encrypted"));
+    }
+    match main.view.stored().get(&(kind, id.to_owned())) {
+        Some(Storage::Plain) => Vault::open(ctx.env)?.sealing(kind_name(kind), id),
+        Some(Storage::Encrypted) => {
+            Err(Code::Blocked.err(format!("{}「{id}」已经加密了", kind.label())))
+        }
+        Some(Storage::ThirdParty) => Err(Code::Blocked.err(format!(
+            "「{id}」是第三方技能的快照，要和来源一致，不能加密"
+        ))),
+        None => Err(missing()),
+    }
 }
 
 /// The recorded sources of a stored third-party skill, and the same variants at the wanted
@@ -1004,6 +1095,61 @@ fn upstream(
     Ok((pins, sources))
 }
 
+/// The other side of a comparison: the library and this machine's choices after the edit.
+pub(super) struct Edited<'a> {
+    pub view: &'a Reviewed<'a>,
+    /// Where that library is exported.
+    pub root: &'a Path,
+    pub selection: Option<&'a Selection>,
+    pub expansion: Option<&'a Expansion>,
+    /// An entry (`notes/<id>`) the edit encrypts: its text counts as encrypted here.
+    pub sealing: Option<&'a str>,
+}
+
+/// One row per landing of this machine that the edit reaches ([`Impact::row`]).
+pub(super) fn rows(
+    ctx: &Ctx,
+    main: &Main,
+    edited: &Edited,
+    reached: &[Reached],
+    titles: &BTreeMap<String, String>,
+    read: Read<'_>,
+) -> Result<Vec<Value>> {
+    let ledger = effective_ops::ledger(ctx.env)?;
+    let mode = match &main.active.local {
+        Some(local) => AutoApply::from_local_toml(&local.text)?,
+        None => AutoApply::Text,
+    };
+    let gone = reached
+        .iter()
+        .filter(|r| r.after.is_none())
+        .map(|r| r.id.clone())
+        .collect();
+    let at = Impact {
+        ctx: Ctx {
+            env: ctx.env,
+            caller: ctx.caller,
+            op: ctx.op,
+            lock: Some(main.lock),
+        },
+        main,
+        view: edited.view,
+        selection: edited.selection,
+        expansion: edited.expansion,
+        gone: &gone,
+        ledger: &ledger,
+        mode,
+        from: edited.root,
+        sealing: edited.sealing,
+        to: &main.active.state.repo,
+    };
+    let mut rows = Vec::new();
+    for r in reached {
+        rows.extend(at.row(r, titles.get(&r.id), read)?);
+    }
+    Ok(rows)
+}
+
 /// What a round would do with an edit on this machine, without writing anything (a round
 /// itself writes held copies).
 struct Impact<'a> {
@@ -1020,6 +1166,7 @@ struct Impact<'a> {
     /// The export the edited library was resolved on, and the worktree agents read later.
     from: &'a Path,
     to: &'a Path,
+    sealing: Option<&'a str>,
 }
 
 impl Impact<'_> {
@@ -1039,7 +1186,7 @@ impl Impact<'_> {
     fn also(
         &self,
         r: &Reached,
-        read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
+        read: Read<'_>,
     ) -> Result<BTreeMap<(Slot, String), BTreeSet<Reason>>> {
         let mut out = BTreeMap::new();
         let Some(after) = &r.after else {
@@ -1081,12 +1228,7 @@ impl Impact<'_> {
 
     /// One landing: its entries that move, how a round would treat them, the budget and the
     /// native files. `None` when a round would do nothing there.
-    fn row(
-        &self,
-        r: &Reached,
-        title: Option<&String>,
-        read: &mut dyn FnMut(Side, &str) -> Result<Option<Vec<u8>>>,
-    ) -> Result<Option<Value>> {
+    fn row(&self, r: &Reached, title: Option<&String>, read: Read<'_>) -> Result<Option<Value>> {
         let mut also = self.also(r, read)?;
         if !r.touched() && also.is_empty() {
             return Ok(None);
@@ -1138,6 +1280,9 @@ impl Impact<'_> {
             Err(e) => {
                 if e.code == Code::ExternalChange.as_str() {
                     reasons.insert(Reason::HandEdit);
+                }
+                if Code::ProbeFailed.is(&e) {
+                    reasons.insert(Reason::NoAnswer);
                 }
                 (Vec::new(), Some(e))
             }
@@ -1267,6 +1412,7 @@ impl Impact<'_> {
             &self.copies(&resolved.target)?,
             self.ledger,
             self.expansion,
+            Confidential::load(self.main.staging).with(self.sealing),
             live.as_ref(),
             &moving,
         )
@@ -1342,13 +1488,18 @@ pub(super) fn update_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
 }
 
 fn show(params: &Value, p: Planned) -> Result<Value> {
-    Ok(json!({
+    // `library.encrypt` shows and binds its own confirmation.
+    let plan = match p.sealed {
+        Some(_) => None,
+        None => Some(p.binding.digest()?),
+    };
+    let mut out = json!({
         "action": text(params, "action"),
         "kind": p.kind,
         "id": p.id,
         "new_id": p.new_id.filter(|id| *id != p.id),
         "head": p.head,
-        "plan": p.binding.digest()?,
+        "plan": plan,
         "version": p.before,
         "next_version": p.after,
         "unchanged": p.files.is_empty(),
@@ -1359,7 +1510,13 @@ fn show(params: &Value, p: Planned) -> Result<Value> {
         "sets": p.sets,
         "layouts": p.layouts,
         "targets": p.reached,
-    }))
+        "unresolved": p.unresolved,
+    });
+    if let Some((notice, readers)) = p.sealed {
+        out["notice"] = json!(notice);
+        out["readers"] = json!(readers);
+    }
+    Ok(out)
 }
 
 fn prepare(ctx: &Ctx, params: &Value, action: Action) -> Result<Prepared> {
@@ -1368,8 +1525,10 @@ fn prepare(ctx: &Ctx, params: &Value, action: Action) -> Result<Prepared> {
     Vault::open(ctx.env)?.require_member()?;
     let p = planned(ctx, action, params, false)?;
     if text(params, "plan").is_some_and(|plan| Some(plan) != p.binding.digest().ok().as_deref()) {
-        return Err(Code::PlanChanged
-            .err("the library changed since this edit was previewed; preview it again"));
+        return Err(ctx.env.probes().or_silent(
+            Code::PlanChanged
+                .err("the library changed since this edit was previewed; preview it again"),
+        ));
     }
     let staging = trusted_staging(ctx.env, &p.state);
     let paths: Vec<String> = p.changes.paths().map(str::to_owned).collect();
