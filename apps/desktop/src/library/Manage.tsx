@@ -4,6 +4,7 @@ import {
   LandingLabel,
   oneLine,
   Panel,
+  PathText,
   ServiceError,
   UnresolvedList,
   useAgents,
@@ -15,7 +16,7 @@ import { Unfinished, useActing, type Acting, type Done } from "./acting";
 import { reached, SealedFiles } from "./Impact";
 import { Proposal } from "./Proposal";
 import { useImpact } from "./reading";
-import type { Kind, Row, Written } from "./types";
+import type { Encrypted, Kind, Row, Written } from "./types";
 import { KINDS, validId } from "./words";
 
 type Task = "rename" | "encrypt" | "delete";
@@ -293,10 +294,25 @@ function Encrypt({
           ) : (
             readers.length > 0 && (
               <p>
-                写给 agent
-                的内容不变。文件原来别的账户也能读的话，到「本机应用」里写入一次，就会改成只有你的账户能读。
+                写给 agent 的内容不变。
+                {!preview.tightens &&
+                  "文件原来别的账户也能读的话，到「本机应用」里写入一次，就会改成只有你的账户能读。"}
               </p>
             )
+          )}
+          {!!preview.tightens?.length && (
+            <section>
+              <p>
+                这些文件现在别的账户也能读，加密成功以后会一起改成只有你的账户能读：
+              </p>
+              <ul className="bullets" aria-label="会改成只有你能读的文件">
+                {preview.tightens.map(({ path }) => (
+                  <li key={path}>
+                    <PathText path={path} />
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
           <UnresolvedList items={preview.unresolved} />
         </>
@@ -338,10 +354,13 @@ function Encrypt({
             className="primary"
             disabled={acting.busy || !preview}
             onClick={async () => {
-              const outcome = await acting.run<unknown>("library.encrypt", {
-                kind,
-                id,
-              });
+              const outcome = await acting.run<Encrypted | null>(
+                "library.encrypt",
+                {
+                  kind,
+                  id,
+                },
+              );
               if (outcome.status === "done")
                 onDone({
                   what: `${name}已经加密，并推送到私有仓`,
@@ -353,6 +372,7 @@ function Encrypt({
                     (changed
                       ? `同步以后有 ${changed} 个落点的文件要换，先等你在那里确认。`
                       : ""),
+                  encrypted: outcome.data ?? undefined,
                   sync: readers.length > 0,
                 });
             }}

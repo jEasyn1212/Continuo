@@ -102,6 +102,13 @@ export interface Preview {
   /** Of an encryption: what it does not undo, and the landings that go on reading the entry. */
   notice?: string;
   readers?: string[];
+  /** Files other accounts may read now, which the encryption makes private; text unchanged. */
+  tightens?: { path: string; from: string }[];
+}
+/** `library.encrypt`. Both lists are absent where the service leaves the files as they are. */
+export interface Encrypted {
+  tightened?: string[];
+  not_tightened?: { path: string; reason: string }[];
 }
 
 /** `vendor.preview_update`: the same for the snapshot of a newer commit. */
