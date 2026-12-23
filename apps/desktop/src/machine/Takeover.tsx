@@ -470,7 +470,7 @@ function Revert({
           )}
           {data.already_restored.length > 0 && (
             <Fold
-              title={`${data.already_restored.length} 个已经是接管前的样子，不用再写`}
+              title={`${data.already_restored.length} 个已经是接管前的样子`}
             >
               <Paths paths={data.already_restored} />
             </Fold>

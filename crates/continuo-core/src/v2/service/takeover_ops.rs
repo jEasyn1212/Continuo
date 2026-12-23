@@ -527,6 +527,16 @@ pub(super) fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> 
     Ok(outcome.map(|o| serde_json::to_value(o)).transpose()?)
 }
 
+/// The batch only `local.takeover_revert` goes on with ([`Takeover::stopped`]).
+pub(super) fn unsettled(env: &ServiceEnv, lock: &TxLock) -> Result<Option<String>> {
+    let state = takeover::store::load_state(env.paths())?;
+    if state.pending.is_none() {
+        return Ok(state.revert_incomplete.map(|r| r.batch_id));
+    }
+    let stopped = with_takeover(env, lock, |t| t.stopped())?;
+    Ok(stopped.map(|r| r.batch_id))
+}
+
 /// Record legacy write-back after a takeover (sync path): alerts and paused landings.
 /// `None` before any takeover on this machine.
 pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
@@ -542,7 +552,8 @@ pub(super) fn writeback(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>
 /// is live and the one whose revert is unfinished. `None` before any takeover on this machine.
 pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
     let state = takeover::store::load_state(env.paths())?;
-    if state.batches.is_empty() && state.revert_incomplete.is_none() && !state.lost {
+    let stopped = with_takeover(env, lock, |t| t.stopped())?;
+    if state.batches.is_empty() && stopped.is_none() && !state.lost {
         return Ok(None);
     }
     let mut out = serde_json::to_value(with_takeover(env, lock, |t| t.writeback())?)?;
@@ -571,7 +582,7 @@ pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
     if state.lost {
         out["lost"] = json!(true);
     }
-    out["revert_incomplete"] = json!(state.revert_incomplete.as_ref().map(|r| json!({
+    out["revert_incomplete"] = json!(stopped.map(|r| json!({
         "batch_id": r.batch_id,
         "reason": r.reason,
         "paths": r.paths,

@@ -220,6 +220,8 @@ fn d1_registers_the_batch_two_operations() {
         "local.takeover_preview",
         "local.takeover",
         "local.takeover_revert",
+        "local.recover_preview",
+        "local.recover",
         // The App's pages (docs/m1-interfaces.md §12.14).
         "library.list",
         "library.read",

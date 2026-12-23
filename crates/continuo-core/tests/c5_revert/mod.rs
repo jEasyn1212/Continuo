@@ -502,3 +502,161 @@ fn every_revert_step_is_reached() {
     .unwrap();
     assert_eq!(seen.each_ref().map(Cell::get), [1, 1, 1]);
 }
+
+thread_local!(static LEFT: Cell<usize> = const { Cell::new(0) });
+
+/// The machine of a lab as it was, to start every case from without building it again.
+struct Saved {
+    copy: tempfile::TempDir,
+    entries: Vec<LegacyEntry>,
+}
+
+impl Saved {
+    fn of(lab: &Lab) -> Self {
+        let copy = tempfile::tempdir().unwrap();
+        Self::copied(lab, &lab.env.home, &copy.path().join("home"));
+        let entries = lab.legacy.entries.borrow().clone();
+        Self { copy, entries }
+    }
+
+    fn put_back(&self, lab: &mut Lab) {
+        Self::opened(&lab.env.home, lab);
+        fs::remove_dir_all(&lab.env.home).unwrap();
+        Self::copied(lab, &self.copy.path().join("home"), &lab.env.home);
+        *lab.legacy.entries.borrow_mut() = self.entries.clone();
+        lab.writer = lab.env.writer();
+    }
+
+    /// Hermes' memory is unreadable in the lab: `home` with it readable, and how to close it.
+    fn opened(home: &Path, lab: &Lab) -> [(PathBuf, fs::Permissions); 2] {
+        let file = lab.env.hermes_memory_file.strip_prefix(&lab.env.home);
+        let file = home.join(file.unwrap());
+        let dir = file.parent().unwrap().to_owned();
+        let open = |path: PathBuf, mode| {
+            let was = fs::metadata(&path).unwrap().permissions();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            (path, was)
+        };
+        let dir = open(dir, 0o755);
+        [open(file, 0o644), dir]
+    }
+
+    fn copied(lab: &Lab, from: &Path, to: &Path) {
+        let closed = Self::opened(from, lab);
+        let done = std::process::Command::new("cp")
+            .arg("-Rp")
+            .args([from, to])
+            .status();
+        assert!(done.unwrap().success());
+        for (path, mode) in closed {
+            let copy = to.join(path.strip_prefix(from).unwrap());
+            fs::set_permissions(copy, mode.clone()).unwrap();
+            fs::set_permissions(path, mode).unwrap();
+        }
+    }
+}
+
+/// The process dies once the `at`-th change of the agents' files is on disk.
+fn dying(lab: &mut Lab, at: usize) {
+    LEFT.set(at);
+    lab.writer = lab.env.writer().with_fault(|phase, step| {
+        if phase == "node" && ["dirsync", "chmod"].contains(&step) && LEFT.get() > 0 {
+            LEFT.set(LEFT.get() - 1);
+            assert_ne!(LEFT.get(), 0, "the process dies here");
+        }
+        false
+    });
+}
+
+/// Dead after each single write of a revert or a takeover, with and without a file somebody
+/// changes before Continuo runs again. Without, recovery does it alone. With, the preview lists
+/// what is back, what is not and what was changed, and the revert goes on once the person said
+/// what stays; no file of `state/` has to be touched by hand.
+fn stopped_halfway(taking: bool) {
+    let mut blocked = 0;
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    let batch = (!taking).then(|| lab.take_over());
+    let start = lab.machine();
+    let saved = Saved::of(&lab);
+    for at in 1.. {
+        let mut ended = false;
+        for edit in [false, true] {
+            saved.put_back(&mut lab);
+            dying(&mut lab, at);
+            let run = AssertUnwindSafe(|| match &batch {
+                Some(batch) => drop(lab.revert(batch, &[], |_| false).unwrap()),
+                None => drop(lab.take_over()),
+            });
+            ended = catch_unwind(run).is_ok();
+            lab.writer = lab.env.writer();
+            if ended {
+                break;
+            }
+            if !edit {
+                lab.with(|_| false, |t, lock| t.recover(lock)).unwrap();
+                let now = lab.machine();
+                assert!(now == before || now == start, "{at}");
+                assert!(lab.state().pending.is_none() && lab.state().revert_incomplete.is_none());
+                continue;
+            }
+            let case = format!("taking over {taking}, write {at}");
+            let batch = lab.state().pending.unwrap().batch_id;
+            let edited = match at % 2 {
+                0 => lab.claude_md(),
+                _ => lab.env.codex_home.join("AGENTS.md"),
+            };
+            fs::write(&edited, EDIT).unwrap();
+            let halfway = lab.machine();
+            let (state, unfinished) = lab.with(
+                |_| false,
+                |t, _| (t.state().unwrap(), t.writer.unfinished(t.guard).unwrap()),
+            );
+
+            let preview = lab.preview(&batch, &[]).unwrap();
+            if unfinished.is_some_and(|u| !u.unknown.is_empty()) {
+                blocked += 1;
+                assert_eq!(preview.external_conflicts, [edited.clone()], "{case}");
+                assert!(!preview.ready, "{case}");
+                let stopped = lab.with(|_| false, |t, _| t.stopped()).unwrap().unwrap();
+                assert_eq!(
+                    (stopped.batch_id, stopped.paths),
+                    (batch.clone(), vec![edited.clone()])
+                );
+            }
+            assert_eq!(lab.machine(), halfway, "{case}: looking changes nothing");
+            assert_eq!(lab.state(), state, "{case}: looking changes nothing");
+
+            // A sync that runs in between marks the batch and touches no file.
+            if at % 3 == 0 {
+                let e = lab.with(|_| false, |t, lock| t.recover(lock)).unwrap_err();
+                assert!(Code::ExternalChange.is(&e), "{case}: {e}");
+                assert_eq!(lab.machine().0, halfway.0, "{case}");
+                assert_eq!(lab.state().revert_incomplete.unwrap().batch_id, batch);
+            }
+            let keep = std::slice::from_ref(&edited);
+            let done = lab.revert(&batch, keep, |_| false);
+            let done = done.unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.details));
+            assert_eq!(done.kept_paths, keep, "{case}");
+            assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+            let mut now = lab.machine();
+            now.0.insert(edited.clone(), before.0[&edited].clone());
+            assert_eq!(now, before, "{case}");
+            lab.closed(&batch);
+        }
+        if ended {
+            break;
+        }
+    }
+    assert!(blocked > 5, "{blocked}");
+}
+
+#[test]
+fn a_revert_stopped_after_any_write_goes_on() {
+    stopped_halfway(false);
+}
+
+#[test]
+fn a_takeover_stopped_after_any_write_can_be_given_back() {
+    stopped_halfway(true);
+}

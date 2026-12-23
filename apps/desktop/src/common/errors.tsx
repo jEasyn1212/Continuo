@@ -74,7 +74,7 @@ export const ERRORS: Record<string, [title: string, next: string]> = {
   ],
   journal_pending: [
     "上一次写入中断了，有文件要先处理",
-    "按下面列出的文件逐个核对，处理完再试。",
+    "到「本机应用」页：最上面写着写了哪些、哪些被别的程序改过。处理完再试。",
   ],
   probe_failed: [
     "有 agent 没有回答自己的版本，没有做任何改动",
@@ -284,7 +284,7 @@ export function describeError(error: unknown): ErrorText {
   )
     return {
       title: "上一次写入中断了，写到一半的目录已经不在原处",
-      next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
+      next: `把原来的目录放回 ${details.moved.join("、")}，再试一次；放不回去，就到「本机应用」页最上面处理。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
   const conflicts = details.conflicts as

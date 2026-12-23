@@ -3,6 +3,7 @@
 // cargo build -p continuo-cli
 import { execFile, execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -172,7 +173,10 @@ export class Lab {
     this.put("../assets/index.html", "<!doctype html><title>Continuo</title>");
     this.put(".claude/CLAUDE.md", "# Paper rules\n\nWrite the test first.\n");
   }
+  /** Where the next process stops ([`midway`]). */
+  private halfway: string | undefined;
   private env = () => ({
+    ...(this.halfway && { CONTINUO_TEST_HALFWAY: this.halfway }),
     HOME: this.home,
     PATH: process.env.PATH,
     GIT_ASKPASS: "/usr/bin/true",
@@ -507,20 +511,21 @@ export class Lab {
   }
 
   /**
-   * Another program changes `file` while a takeover or its revert is writing: waits for the
-   * journal of the transaction, so the change lands after the last check and before the write.
+   * The next write of the agents' files stops after `writes` changes, another program changes
+   * `file`, and the write goes on, or its process is ended. Needs a CLI with `test-halfway`.
    */
-  midway(file: string, text: string) {
-    const state = ".config/continuo/state/takeover/state.json";
+  midway(file: string, text: string, { writes = 1, end = false } = {}) {
+    const stopped = path.join(this.dir, "stopped");
+    this.halfway = `${writes}:${stopped}`;
     const timer = setInterval(() => {
-      try {
-        if (!JSON.parse(this.read(state)).data.pending) return;
-      } catch {
-        return;
-      }
+      const pid = existsSync(stopped) && readFileSync(stopped, "utf8");
+      if (!pid) return;
       clearInterval(timer);
-      this.put(file, text);
-    }, 1);
+      this.halfway = undefined;
+      if (file) this.put(file, text);
+      if (end) process.kill(Number(pid), "SIGKILL");
+      rmSync(stopped);
+    }, 5);
   }
 
   /** Keeps this HOME under a name; it records absolute paths, so it only works in its place. */

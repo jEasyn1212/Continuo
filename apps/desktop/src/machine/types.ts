@@ -123,6 +123,24 @@ export interface MachineStatus extends Omit<
   takeover?: Partial<TakeoverStatus>;
 }
 
+/** `local.recover_preview`. Without `plan` nothing was interrupted. */
+export interface Interruption {
+  method?: string;
+  /** Every file is written; only the record is missing. */
+  complete?: boolean;
+  files: { path: string; state: "written" | "not_written" | "changed" }[];
+  /** Directories it wrote in that are not in their place any more. */
+  moved?: string[];
+  plan?: string;
+  effects?: Effect[];
+}
+export interface Settled {
+  /** Every file had been written: the record was completed and no file changed. */
+  finished: boolean;
+  restored: string[];
+  kept: string[];
+}
+
 /** `local.takeover_revert_preview`. */
 export interface RevertPreview {
   batch_id: string;

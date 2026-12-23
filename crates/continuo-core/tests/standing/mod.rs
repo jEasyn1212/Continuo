@@ -98,6 +98,8 @@ impl House {
         let (cc, hm) = ("claude-code-instructions", "hermes-soul");
         Some(match method {
             "sync.run" => vec![json!({})],
+            // Nothing was interrupted; `v2_service` has one that was.
+            "local.recover" => vec![json!({})],
             "sync.undo_apply" | "sync.decide" | "sync.unpin" => {
                 let mut out: Vec<Value> = Vec::new();
                 for r in records.as_array().unwrap() {

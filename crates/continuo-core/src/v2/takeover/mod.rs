@@ -282,6 +282,8 @@ fn redact_effects(effects: &Effects) -> Effects {
     )
 }
 
+const INTERRUPTED: &str = "interrupted transaction met externally modified files";
+
 impl Takeover<'_> {
     fn fault(&self, step: &str) -> Result<()> {
         if self.hooks.fault(step) {
@@ -919,6 +921,28 @@ impl Takeover<'_> {
             })))
     }
 
+    /// The batch only `local.takeover_revert` goes on with: its revert is unfinished, or the
+    /// takeover or revert was interrupted and somebody changed a file of it since.
+    pub fn stopped(&self) -> Result<Option<RevertIncomplete>> {
+        let state = store::load_state(self.paths)?;
+        if state.revert_incomplete.is_some() {
+            return Ok(state.revert_incomplete);
+        }
+        let Some(journal) = state.pending else {
+            return Ok(None);
+        };
+        let halfway = self.writer.unfinished(self.guard)?;
+        Ok(halfway
+            .filter(|h| !h.unknown.is_empty())
+            .map(|h| RevertIncomplete {
+                batch_id: journal.batch_id,
+                label: REVERT_INCOMPLETE_LABEL.into(),
+                reason: INTERRUPTED.into(),
+                paths: h.unknown,
+                recorded_at: journal.started_at,
+            }))
+    }
+
     /// Recover an interrupted takeover or revert journal after a crash/restart, reusing A3
     /// `Writer::recover` and C4 `Switch` recovery.
     pub fn recover(&self, lock: &TxLock) -> Result<Option<RecoveryOutcome>> {
@@ -928,18 +952,22 @@ impl Takeover<'_> {
         let mut sync_status = Status::load(self.paths)?;
 
         if let Recovery::Blocked { paths } = report.action {
-            let batch_id = state
-                .pending
-                .as_ref()
-                .map(|j| j.batch_id.clone())
-                .unwrap_or_else(|| "unknown".into());
+            // Marked before, or the write of another operation: nothing of it is decided here.
+            let Some(batch_id) = state.pending.as_ref().map(|j| j.batch_id.clone()) else {
+                return Ok(None);
+            };
+            if let Some(backup) = store::load_backup(self.paths, &batch_id)? {
+                let at = store::backup_file(self.paths, &batch_id)?;
+                let status = BatchStatus::RevertIncomplete;
+                upsert_batch(&mut state, &backup, &at, status, self.now);
+            }
             state.background_paused = true;
             state.legacy_paused = true;
             state.pending = None;
             state.revert_incomplete = Some(RevertIncomplete {
                 batch_id: batch_id.clone(),
                 label: REVERT_INCOMPLETE_LABEL.into(),
-                reason: "interrupted transaction met externally modified files".into(),
+                reason: INTERRUPTED.into(),
                 paths: paths.clone(),
                 recorded_at: self.now,
             });

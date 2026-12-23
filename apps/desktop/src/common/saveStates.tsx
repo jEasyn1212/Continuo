@@ -52,6 +52,8 @@ export interface LocalStatus {
   held_back?: { items: string[] };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };
+  /** A write that stopped halfway. One of a takeover that needs the person is in `takeover`. */
+  interrupted?: { method: string; changed: number };
   /** Only on a machine where a takeover was made or tried. */
   takeover?: TakeoverStatus;
 }

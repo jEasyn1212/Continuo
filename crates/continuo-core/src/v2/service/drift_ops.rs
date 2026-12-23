@@ -158,6 +158,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     if let Some(report) = super::takeover_ops::status(ctx.env, lock)? {
         out["takeover"] = report;
     }
+    if let Some(write) = super::interrupted::status(ctx.env, lock)? {
+        out["interrupted"] = write;
+    }
     Ok(out)
 }
 

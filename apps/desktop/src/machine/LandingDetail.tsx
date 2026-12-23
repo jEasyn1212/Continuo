@@ -76,7 +76,8 @@ export function LandingDetail({
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const paused = status?.takeover?.paused_targets?.includes(id);
   // Nothing else can be previewed or written before that is finished.
-  const stuck = !!status?.takeover?.revert_incomplete;
+  const stopped = !!status?.interrupted;
+  const stuck = stopped || !!status?.takeover?.revert_incomplete;
   const back = !stuck && givenBack(status, id);
   const writable =
     status &&
@@ -122,7 +123,11 @@ export function LandingDetail({
           </div>
         )}
         {stuck && (
-          <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
+          <p>
+            {stopped
+              ? "上次的写入中断了。先在最上面把它处理好，再处理这里。"
+              : "上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。"}
+          </p>
         )}
         {back && can("local.takeover_preview") === "ready" && (
           <div className="actions">

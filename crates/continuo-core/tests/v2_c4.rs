@@ -852,6 +852,20 @@ fn exit_11_interrupted_switches_return_to_a_consistent_state_or_pause() {
         fs::read_to_string(&claude_md).unwrap(),
         "third party wrote this\n"
     );
+
+    // Once the person has it closed around that file, the switch follows and rounds go on.
+    let (_, kept) = ctx.writer.recover_keeping(&ctx.lock).unwrap();
+    assert_eq!(kept, [claude_md.clone()]);
+    assert_eq!(
+        ctx.engine().recover().unwrap(),
+        Some(SwitchOutcome::RolledBack)
+    );
+    assert!(ctx.writer.switch_pending().unwrap().is_none());
+    ctx.engine().round(&b.head(), None).unwrap();
+    assert_eq!(
+        fs::read_to_string(&claude_md).unwrap(),
+        "third party wrote this\n"
+    );
 }
 
 #[test]

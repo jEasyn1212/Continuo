@@ -403,17 +403,25 @@ impl Ledger {
     /// Read and verify against the newest writer receipt for the ledger path.
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
         let path = ledger_path(paths);
-        let node = read_private(&path)?;
+        let mut node = read_private(&path)?;
         let latest = writer
             .receipts()?
             .into_iter()
             .rev()
             .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
-        let actual = node.as_ref().map(NodeState::sha256);
-        match &latest {
-            Some(entry) if entry.after == actual => {}
-            None if node.is_none() => {}
-            _ => return Err(untrusted()),
+        let trusted = |node: &Option<NodeState>| {
+            let actual = node.as_ref().map(NodeState::sha256);
+            latest
+                .as_ref()
+                .map_or(actual.is_none(), |e| e.after == actual)
+        };
+        if !trusted(&node) {
+            // An interrupted transaction got as far as the ledger: until it is finished, the
+            // one before is in force.
+            node = writer.before_interruption(&path)?.ok_or_else(untrusted)?;
+            if !trusted(&node) {
+                return Err(untrusted());
+            }
         }
         let ledger = Self::parse(&node)?;
         Ok(Loaded { ledger, node })

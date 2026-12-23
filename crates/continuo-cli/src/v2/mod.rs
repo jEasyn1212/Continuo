@@ -35,6 +35,7 @@ continuo import --agent ID --root PATH [--select ID]... (--preview | --digest SH
 continuo plan [--target ID]
 continuo apply [--target ID] [--plan SHA256]
 continuo rollback [--target ID] [--receipt ID] [--plan SHA256]
+continuo recover [--plan SHA256]
 continuo status
 continuo reclaim --target ID --path PATH --action reclaim|restore|unmanage [--locator TEXT]
                  [--plan SHA256]
@@ -203,6 +204,10 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 ],
                 &[],
             )?,
+        ),
+        "recover" => (
+            "local.recover",
+            flags(rest, &[("--plan", "plan", false)], &[])?,
         ),
         "status" => ("local.status", flags(rest, none, &[])?),
         "reclaim" => {

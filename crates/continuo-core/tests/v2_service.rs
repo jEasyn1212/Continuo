@@ -6,6 +6,8 @@
 //! bare repository and a 0.7 sentinel. Fake credentials are assembled at run time.
 #![cfg(unix)]
 
+mod grades;
+
 use continuo_core::{
     v2::{
         contract::{
@@ -23,7 +25,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::Write,
-    os::unix::fs::symlink,
+    os::unix::fs::{symlink, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -1078,6 +1080,181 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&away, &dir).unwrap();
     fs::write(lab.claude_md(), ORIGINAL).unwrap();
+    assert_eq!(lab.first_apply()["writes"], 1);
+}
+
+thread_local!(static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+impl Lab {
+    fn env(&self) -> ServiceEnv {
+        ServiceEnv::new(self.home.clone(), LegacyDirs::new(&self.home, None)).unwrap()
+    }
+
+    /// Rewrites `files` of `.claude`; the process ends once `writes` of them are written.
+    fn dies_after(&self, writes: usize, files: &[(&str, &str)]) {
+        let env = self.env();
+        let changes = files.iter().map(|(name, after)| {
+            let path = env.home().join(".claude").join(name);
+            let node = |content: Vec<u8>| NodeState::File {
+                content,
+                mode: fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            };
+            FileChange {
+                before: Some(node(fs::read(&path).unwrap())),
+                after: Some(node(after.as_bytes().to_vec())),
+                fragments: Vec::new(),
+                path: path.clone(),
+            }
+        });
+        let changes = Changeset {
+            changes: changes.collect(),
+            reverts: None,
+        };
+        LEFT.set(writes);
+        let writer = Writer::new(env.paths()).with_fault(|phase, step| {
+            if (phase, step) == ("node", "dirsync") && LEFT.get() > 0 {
+                LEFT.set(LEFT.get() - 1);
+                assert_ne!(LEFT.get(), 0, "the process dies here");
+            }
+            false
+        });
+        let lock = env.lock().unwrap();
+        let run = std::panic::AssertUnwindSafe(|| writer.apply(&lock, &changes));
+        assert!(std::panic::catch_unwind(run).is_err());
+    }
+
+    fn native(&self, name: &str) -> String {
+        fs::read_to_string(self.home.join(".claude").join(name)).unwrap()
+    }
+}
+
+/// A write that ended halfway, with one of its files changed before Continuo ran again: every
+/// change waits, the page lists what is there, and the person takes back the rest without
+/// touching `state/`. Nobody else can.
+#[test]
+fn an_interrupted_write_is_taken_back_around_what_somebody_changed() {
+    let lab = Lab::new(ORIGINAL);
+    lab.init();
+    lab.import();
+    let at = |name: &str| lab.env().home().join(".claude").join(name);
+    let original = std::str::from_utf8(ORIGINAL).unwrap();
+    let put = |name: &str, content: &str| {
+        fs::write(lab.home.join(".claude").join(name), content).unwrap();
+    };
+    put("fold.sh", "#!/bin/sh\n");
+    put("last.md", "Last.\n");
+    let fold = lab.home.join(".claude/fold.sh");
+    fs::set_permissions(&fold, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        lab.ok("local.recover_preview", json!({})),
+        json!({"files": []})
+    );
+    let nothing = lab.confirmed("local.recover", json!({})).unwrap_err();
+    assert_eq!(nothing.code, "not_found");
+
+    for (written, was, case) in [
+        ("CLAUDE.md", original, "text"),
+        ("fold.sh", "#!/bin/sh\n", "script"),
+    ] {
+        put("other.md", "Other.\n");
+        lab.dies_after(
+            2,
+            &[
+                (written, "new\n"),
+                ("other.md", "new\n"),
+                ("last.md", "new\n"),
+            ],
+        );
+        assert_eq!(lab.native(written), "new\n");
+        put("other.md", "by hand\n");
+
+        let e = lab.fail("local.apply", json!({}), "journal_pending");
+        assert!(e.details.unwrap()["next"]
+            .as_str()
+            .unwrap()
+            .contains("local.recover"));
+        let status = lab.ok("local.status", json!({}));
+        assert_eq!(
+            status["interrupted"],
+            json!({"method": "local.apply", "changed": 1})
+        );
+        let seen = lab.ok("local.recover_preview", json!({}));
+        assert_eq!(
+            seen["files"],
+            json!([
+                {"path": at(written), "state": "written"},
+                {"path": at("other.md"), "state": "changed"},
+                {"path": at("last.md"), "state": "not_written"},
+            ])
+        );
+        assert_eq!(
+            (&seen["complete"], &seen["moved"]),
+            (&json!(false), &json!([]))
+        );
+
+        let plan = json!({"plan": seen["plan"]});
+        for caller in [
+            Caller::mcp(Policy::FULL),
+            Caller::background(Policy::FULL),
+            Caller::cli_batch(Policy::FULL),
+        ] {
+            let e = lab.service.call(&caller, "local.recover", plan.clone());
+            assert_eq!(e.unwrap_err().code, "needs_local_confirmation");
+        }
+        assert_eq!(lab.native(written), "new\n");
+        // Changed once more since the person looked.
+        put("other.md", "by hand, again\n");
+        let stale = lab.confirmed("local.recover", plan).unwrap_err();
+        assert_eq!(stale.code, "plan_changed");
+
+        let seen = lab.ok("local.recover_preview", json!({}));
+        let plan = json!({"plan": seen["plan"]});
+        let recover = || lab.confirmed("local.recover", plan).unwrap();
+        let done = match case {
+            "text" => grades::check("local.recover text", recover),
+            _ => grades::check("local.recover script", recover),
+        };
+        assert_eq!(
+            done,
+            json!({
+                "method": "local.apply",
+                "finished": false,
+                "restored": [at(written)],
+                "kept": [at("other.md")],
+            })
+        );
+        assert_eq!(lab.native(written), was);
+        assert_eq!(lab.native("other.md"), "by hand, again\n");
+        assert_eq!(lab.native("last.md"), "Last.\n");
+        assert!(!lab.config().join("state/writer/journal.json").exists());
+        assert!(lab.ok("local.status", json!({}))["interrupted"].is_null());
+    }
+    assert_eq!(
+        fs::metadata(&fold).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(lab.first_apply()["writes"], 1);
+}
+
+/// The folder it wrote in was moved away for good: the write is closed without it.
+#[test]
+fn an_interrupted_write_in_a_folder_that_is_gone_can_be_closed() {
+    let lab = Lab::new(ORIGINAL);
+    lab.init();
+    lab.import();
+    lab.dies_after(1, &[("CLAUDE.md", "new\n")]);
+    let (dir, away) = (lab.home.join(".claude"), lab.home.join("away"));
+    fs::rename(&dir, &away).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(lab.claude_md(), ORIGINAL).unwrap();
+    let e = lab.fail("local.apply", json!({}), "journal_pending");
+    assert_eq!(e.details.unwrap()["moved"], json!(["~/.claude"]));
+    let seen = lab.ok("local.recover_preview", json!({}));
+    assert_eq!(seen["moved"], json!([lab.env().home().join(".claude")]));
+    let done = lab.confirmed("local.recover", json!({"plan": seen["plan"]}));
+    assert_eq!(done.unwrap()["restored"], json!([]));
+    assert_eq!(fs::read(lab.claude_md()).unwrap(), ORIGINAL);
+    assert_eq!(fs::read(away.join("CLAUDE.md")).unwrap(), b"new\n");
     assert_eq!(lab.first_apply()["writes"], 1);
 }
 

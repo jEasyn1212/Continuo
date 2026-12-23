@@ -70,6 +70,7 @@ let status: {
   unavailable: object[];
   held_back?: object;
   takeover?: object;
+  interrupted?: object;
 };
 let landings: object[];
 let sync: Partial<SyncStatus>;
@@ -1102,6 +1103,55 @@ test("An unfinished revert says what happened and opens the way to finish it", a
   await click("重新核对", takeover);
   await screen.findByRole("button", { name: "整批退回接管前" });
   expect(screen.queryByRole("checkbox")).toBeNull();
+});
+
+test("A write that stopped halfway comes first and is settled around what others changed", async () => {
+  status.interrupted = { method: "local.apply", changed: 1 };
+  const file = (name: string, state: string) => ({
+    path: `${HOME}/.claude/${name}`,
+    state,
+  });
+  const left = {
+    method: "local.apply",
+    complete: false,
+    files: [
+      file("CLAUDE.md", "written"),
+      file("settings.json", "changed"),
+      file("skills/x", "not_written"),
+    ],
+    moved: [],
+    plan: "p1",
+    effects: [],
+  };
+  answers["local.recover_preview"] = () => ok(left);
+  answers["local.recover"] = () => needs("local.recover", "presence");
+  confirmed = () => {
+    status.interrupted = undefined;
+    return ok({
+      method: "local.apply",
+      finished: false,
+      restored: [left.files[0].path],
+      kept: [left.files[1].path],
+    });
+  };
+  await open();
+  const notice = await region_("中断的写入");
+  const lists = within(notice).getAllByRole("list");
+  expect(lists.map((l) => l.textContent)).toEqual([
+    "~/.claude/CLAUDE.md",
+    "~/.claude/settings.json",
+    "~/.claude/skills/x",
+  ]);
+  // Everything else would only answer that this comes first.
+  expect(text()).toContain("先在最上面把它处理好，再处理这里");
+  for (const method of ["local.plan", "local.receipts"])
+    expect(calls(method)).toHaveLength(0);
+  await click("恢复其他的，留着改过的", notice);
+  await click("去确认", await screen.findByRole("dialog"));
+  await screen.findByText("中断的写入收好了，恢复了 1 处");
+  expect(calls("local.recover")[0].params).toEqual({ plan: "p1" });
+  expect(text()).toContain("重新做一次原来那一步就好");
+  await waitFor(() => expect(text()).not.toContain("先在最上面把它处理好"));
 });
 
 test("An old tool writing again is said once per file", async () => {

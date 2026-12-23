@@ -1,7 +1,8 @@
 // Taking over and giving the batch back in the App, against the real service (see
 // `real.testing.tsx`). Both need the device owner, so this runs only with a CLI that has the
 // owner test double; any other would show the real macOS dialog, and is never asked:
-//   cargo build -p continuo-cli --features continuo-core/test-owner-auth --target-dir DIR
+//   cargo build -p continuo-cli --target-dir DIR \
+//     --features continuo-core/test-owner-auth,continuo-core/test-halfway
 //   CONTINUO_TEST_CLI=DIR/debug/continuo npx vitest run src/machine/takeover.real.test.tsx
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import {
@@ -121,7 +122,7 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
       within(preview).getAllByRole<HTMLInputElement>("checkbox");
     expect(boxes().map((box) => box.checked)).toEqual([false, false]);
     const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
-    await says("上面被改过的文件都有了决定，才能整批退回。");
+    await says("上面每一处都有了决定，才能整批退回。");
     expect(go()).toBeNull();
     await choose("checkbox", /AGENTS\.md/);
     await waitFor(
@@ -146,12 +147,14 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
     await machine();
     await click("预览整批退回");
     await screen.findByRole("button", { name: "整批退回接管前" }, LONG);
+    // It stops after its first write, always at the same place, and the file changes there.
     lab.midway(HERMES, OTHER);
     await click("整批退回接管前");
     await answer("去确认");
     await says("上次退回没有做完，两边的自动写入都停着");
     expect(page()).not.toContain("已整批退回");
     expect(lab.read(HERMES)).toBe(OTHER);
+    expect(lab.read(".config/continuo/state/writer/journal.json")).not.toBe("");
 
     // Opened again later: it is still the first thing to settle, and nothing is chosen.
     await machine();
@@ -162,6 +165,9 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
       LONG,
     );
     expect(box.checked).toBe(false);
+    // What is back already, what is not and what was changed.
+    await says(/^\d+ 个已经是接管前的样子$/);
+    expect(page()).toContain("SOUL.md");
     await choose("checkbox", /SOUL\.md/);
     await click("整批退回接管前");
     await answer("去确认");
