@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   agentName,
   AgentLogo,
@@ -60,7 +60,8 @@ export function ConnectionForm({
   // What the form started from, and the text it stands for now.
   const origin = useRef({ content, form });
   const mine = useRef(content);
-  useEffect(() => {
+  // Before anything can be typed, which this would overwrite.
+  useLayoutEffect(() => {
     if (text !== content || text === mine.current) return;
     const next = toForm(entry.fields ?? {});
     origin.current = { content, form: next };

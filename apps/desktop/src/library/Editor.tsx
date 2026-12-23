@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import {
   Fold,
   HelpTip,
@@ -37,7 +37,8 @@ export function useText(read: Entry | undefined): Draft {
   const [text, setText] = useState("");
   const [theirs, setTheirs] = useState<Entry | null>(null);
   const dirty = !!base && text !== base.content;
-  useEffect(() => {
+  // Before anything can be clicked or typed: later, this would answer for an older state.
+  useLayoutEffect(() => {
     if (!read || typeof read.content !== "string") return;
     const same = read.content === base?.content || read.content === text;
     if (!dirty || same) {

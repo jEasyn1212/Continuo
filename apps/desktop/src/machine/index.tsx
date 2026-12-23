@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   call,
   Empty,
@@ -67,7 +73,8 @@ export function MachinePage() {
     (status.loading ? undefined : rows[0]);
   // It stays while its state changes, or its receipt would go with it.
   const shownId = shown?.landing.id;
-  useEffect(() => {
+  // Before another one can be clicked.
+  useLayoutEffect(() => {
     if (shownId) setPicked(shownId);
   }, [shownId]);
 
