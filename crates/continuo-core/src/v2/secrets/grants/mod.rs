@@ -312,13 +312,16 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // together.
     let all = &route.asks.slots;
     let slots: Vec<usize> = (0..all.len()).filter(|n| all[*n].id == id).collect();
-    let selected = &all[*slots.first().ok_or_else(pending)?];
-    let places: Vec<String> = slots.iter().map(|n| all[*n].words()).collect();
+    if slots.is_empty() {
+        return Err(pending());
+    }
     let config = route.path.display();
-    let mode = match &selected.variable {
-        Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
-        None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
-    };
+    // Not every place can hold the name of a variable: each says what is written there.
+    let mut places: BTreeMap<Option<&String>, Vec<String>> = BTreeMap::new();
+    for n in &slots {
+        let found = places.entry(all[*n].variable.as_ref()).or_default();
+        found.push(all[*n].words());
+    }
     let readers = route.readers();
     let before = digest_json(&(
         ledger.revision(),
@@ -355,8 +358,14 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             route.server
         ),
         format!("去向：{}", route.display),
-        format!("放在{}；{mode}", places.join("、")),
     ];
+    summary.extend(places.iter().map(|(variable, places)| {
+        let how = match variable {
+            Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
+            None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
+        };
+        format!("放在{}；{how}", places.join("、"))
+    }));
     let users = route.recorded();
     if users.len() > 1 {
         summary.push(format!(
