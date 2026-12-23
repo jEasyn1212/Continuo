@@ -87,6 +87,7 @@ export interface Reached {
 }
 /** `library.preview`. */
 export interface Preview {
+  /** Empty for an encryption, whose own confirmation binds it. */
   plan: string;
   version: string | null;
   unchanged: boolean;
@@ -98,6 +99,9 @@ export interface Preview {
   targets: Reached[];
   /** Landings this edit cannot be worked out for now, and why. */
   unresolved?: Unresolved[];
+  /** Of an encryption: what it does not undo, and the landings that go on reading the entry. */
+  notice?: string;
+  readers?: string[];
 }
 
 /** `vendor.preview_update`: the same for the snapshot of a newer commit. */

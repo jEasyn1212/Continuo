@@ -215,6 +215,25 @@ export function ImpactView({ preview }: { preview: Preview }) {
   );
 }
 
+/** What an encryption changes on this machine once it is synced, after a decision of its own. */
+export function SealedFiles({ preview }: { preview: Preview }) {
+  return (
+    <section>
+      <p>这些落点的文件要换成只有你的账户能读的副本：</p>
+      <ul className="rows" aria-label="文件要换的落点">
+        {reached(preview).map((row) => (
+          <Landing key={row.target} row={row} />
+        ))}
+      </ul>
+      <ul className="files" aria-label="要换的文件">
+        {spots(preview).map((file, index) => (
+          <File key={index} file={file} />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** The panel's body while the answer follows what is typed. */
 export function LiveImpact({ impact }: { impact: Impact }) {
   if (impact.error)

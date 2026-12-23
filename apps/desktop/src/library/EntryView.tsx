@@ -148,7 +148,6 @@ export function EntryView({
           row={row}
           entries={entries}
           sets={sets}
-          composition={composition}
           when={when}
           locked={draft.dirty}
           reread={reread}

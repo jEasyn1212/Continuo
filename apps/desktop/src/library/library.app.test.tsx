@@ -38,10 +38,11 @@ vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
 type Params = Record<string, unknown>;
 type Answer = { ok: boolean; data?: unknown; error?: unknown };
 const ok = (data: unknown): Answer => ({ ok: true, data });
-const no = (code: string, details: object = {}): Answer => ({
-  ok: false,
-  error: { code, message: "words of the service", details },
-});
+const no = (
+  code: string,
+  details: object = {},
+  message = "words of the service",
+): Answer => ({ ok: false, error: { code, message, details } });
 const needs = (method: string) => () =>
   no("needs_local_confirmation", {
     method,
@@ -636,7 +637,31 @@ test("A new connection says that one more step puts it to use", async () => {
   });
 });
 
+/** What `library.preview` says of an encryption: no plan, and no text. */
+const sealing =
+  (more: object = {}) =>
+  ({ action }: Params) =>
+    action === "encrypt"
+      ? ok({
+          plan: null,
+          version: "rules-1",
+          next_version: null,
+          unchanged: false,
+          assurance: "owner",
+          effects: [],
+          changes: [],
+          sets: [],
+          layouts: [],
+          targets: [],
+          unresolved: [],
+          notice: "历史里的明文仍然看得到",
+          readers: ["one"],
+          ...more,
+        })
+      : no("invalid_params");
+
 test("Encryption names who reads it and warns about history, then hides the text", async () => {
+  answers["library.preview"] = sealing();
   answers["library.encrypt"] = needs("library.encrypt");
   confirmed = () => {
     rows = rows.map((r) =>
@@ -647,12 +672,18 @@ test("Encryption names who reads it and warns about history, then hides the text
   };
   await open();
   await click("加密", await manage());
+  const readers = await screen.findByRole("list", { name: "在用它的落点" });
+  expect(readers.textContent).toContain("one");
   const form = await manage();
-  expect(
-    within(form).getByRole("list", { name: "受影响的落点" }).textContent,
-  ).toContain("one");
   expect(form.textContent).toContain("加密以后照样能读到");
-  expect(form.textContent).toContain("明文留在 Git 历史里");
+  expect(form.textContent).toContain("历史里的明文仍然看得到");
+  expect(form.textContent).toContain("写给 agent 的内容不变");
+  expect(calls("library.preview").at(-1)!.params).toEqual({
+    action: "encrypt",
+    kind: "note",
+    id: "rules",
+    expected: "rules-1",
+  });
   await click("看确认内容，然后加密", form);
   await act(async () =>
     fireEvent.click(
@@ -660,6 +691,10 @@ test("Encryption names who reads it and warns about history, then hides the text
     ),
   );
   await toast("「规矩」已经加密，并推送到私有仓");
+  expect(calls("library.encrypt", "api_confirm")[0].params).toEqual({
+    kind: "note",
+    id: "rules",
+  });
   await screen.findByText(/整份加密了/);
   expect(document.querySelector("textarea")).toBeNull();
   // Neither works on an encrypted entry, so neither is offered.
@@ -669,28 +704,72 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(openPage).toHaveBeenCalledWith("sync");
 });
 
-test("Encryption of a text no landing reads says so, and one that cannot be told says that", async () => {
+test("Encryption says which files are replaced, and that this waits for a decision", async () => {
+  answers["library.preview"] = sealing({
+    targets: [
+      landing("one", {
+        class: "confirm",
+        reasons: [{ reason: "effect", kind: "layout_change" }],
+        files: [{ path: "~/.one/skills/fold", change: "modify" }],
+      }),
+    ],
+  });
+  answers["library.encrypt"] = () => ok({ commit: "c" });
   await open();
-  await click("备用");
   await click("加密", await manage());
-  expect((await manage()).textContent).toContain("没有落点在用它");
-  cleanup();
-  blocked = ["two"];
-  await open();
-  await click("加密", await manage());
-  expect((await manage()).textContent).toContain("还有 1 个落点现在算不出内容");
+  const files = await screen.findByRole("list", { name: "要换的文件" });
+  expect(files.textContent).toContain("~/.one/skills/fold");
+  expect((await manage()).textContent).toContain("先等你在同步页确认");
+  expect((await manage()).textContent).not.toContain("内容不变");
+  await click("看确认内容，然后加密", await manage());
+  await screen.findByText(/同步以后有 1 个落点的文件要换/);
 });
 
-test("A machine outside the list of devices is led there instead of failing", async () => {
-  answers["device.list"] = () =>
-    ok({ recipients: null, this_device: { member: false } });
+test("Encryption of a text no landing reads says so, and one that cannot be told says that", async () => {
+  answers["library.preview"] = sealing({ readers: [] });
   await open();
   await click("加密", await manage());
-  await screen.findByText(/还不在设备名单里/);
-  expect(screen.queryByRole("button", { name: /然后加密/ })).toBeNull();
-  await click("去同步页", await manage());
-  expect(openPage).toHaveBeenCalledWith("sync");
+  await screen.findByText(/没有落点在用它/);
+  cleanup();
+  answers["library.preview"] = sealing({
+    readers: [],
+    unresolved: [{ target: "two", title: null, code: "blocked", message: "" }],
+  });
+  await open();
+  await click("加密", await manage());
+  await screen.findByRole("list", { name: "暂时算不出影响的落点" });
+  expect(text()).not.toContain("没有落点在用它");
 });
+
+test("Encryption waits for its preview, and one that failed can be asked for again", async () => {
+  answers["library.preview"] = () => no("probe_failed");
+  await open();
+  await click("加密", await manage());
+  await screen.findByText(/没有回答自己的版本/);
+  const button = () =>
+    screen.getByRole("button", { name: /然后加密/ }) as HTMLButtonElement;
+  expect(button().disabled).toBe(true);
+  answers["library.preview"] = sealing();
+  await click("重试", await manage());
+  await waitFor(() => expect(button().disabled).toBe(false));
+});
+
+test.each([
+  ["no_recipients", /还不在设备名单里/],
+  ["not_recipient", /还不在设备名单里/],
+  ["recipient_confirmation", /设备名单还没在这台电脑上核对过/],
+])(
+  "A machine that cannot encrypt yet (%s) is led to the sync page",
+  async (reason, words) => {
+    answers["library.preview"] = () => no("blocked", { reason });
+    await open();
+    await click("加密", await manage());
+    await screen.findByText(words);
+    expect(screen.queryByRole("button", { name: /然后加密/ })).toBeNull();
+    await click("去同步页", await manage());
+    expect(openPage).toHaveBeenCalledWith("sync");
+  },
+);
 
 test("Encryption that is not provided has no button", async () => {
   await open(["library.encrypt"]);

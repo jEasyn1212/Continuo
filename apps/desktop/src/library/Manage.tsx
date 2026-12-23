@@ -1,19 +1,21 @@
 import { useState } from "react";
 import {
-  call,
+  ErrorNotice,
   LandingLabel,
   oneLine,
   Panel,
-  patient,
+  ServiceError,
+  UnresolvedList,
+  useAgents,
   useConnection,
-  useLoad,
   useShell,
 } from "../common";
 import { Unfinished, useActing, type Acting, type Done } from "./acting";
+import { reached, SealedFiles } from "./Impact";
 import { Proposal } from "./Proposal";
-import type { Composition, Kind, Row, Written } from "./types";
-import { readers } from "./Uses";
-import { KINDS, USES, validId } from "./words";
+import { useImpact } from "./reading";
+import type { Kind, Row, Written } from "./types";
+import { KINDS, validId } from "./words";
 
 type Task = "rename" | "encrypt" | "delete";
 
@@ -22,7 +24,6 @@ export function Manage({
   row,
   entries,
   sets,
-  composition,
   when,
   locked,
   reread,
@@ -31,7 +32,6 @@ export function Manage({
   row: Row & { kind: Kind };
   entries: Row[];
   sets: Row[];
-  composition: Composition | undefined;
   when: string;
   locked: boolean;
   reread: () => void;
@@ -196,8 +196,7 @@ export function Manage({
         <Encrypt
           row={row}
           name={name}
-          landings={composition && readers(composition, kind, id)}
-          unknown={composition?.targets.filter((t) => t.error).length ?? 0}
+          when={when}
           acting={acting}
           onCancel={close}
           onDone={(done) => onDone(done, id)}
@@ -211,17 +210,14 @@ export function Manage({
 function Encrypt({
   row,
   name,
-  landings,
-  unknown,
+  when,
   acting,
   onCancel,
   onDone,
 }: {
   row: Row & { kind: Kind };
   name: string;
-  /** Absent while nobody can tell which landings read it. */
-  landings?: ReturnType<typeof readers>;
-  unknown: number;
+  when: string;
   acting: Acting;
   onCancel: () => void;
   onDone: (done: Done) => void;
@@ -229,15 +225,22 @@ function Encrypt({
   const { can } = useConnection();
   const { openPage } = useShell();
   const may = can("library.encrypt");
-  // Without a confirmed list of devices there is nobody to encrypt for.
-  const devices = useLoad(
-    may === "ready" && can("device.list") === "ready" ? "devices" : null,
-    () =>
-      patient(() => call<{ this_device?: { member: boolean } }>("device.list")),
+  const { kind, id, version } = row;
+  const impact = useImpact(
+    may === "not_provided"
+      ? null
+      : { action: "encrypt", kind, id, expected: version },
+    when,
   );
-  const outside = devices.data?.this_device?.member === false;
-  const written = landings?.filter((l) => l.use !== "manual") ?? [];
-  const { kind, id } = row;
+  const preview = impact.fresh ? impact.data : undefined;
+  const { error } = impact;
+  // Why this device cannot encrypt for anybody yet.
+  const outside =
+    error instanceof ServiceError && error.code === "blocked"
+      ? error.details.reason
+      : undefined;
+  const readers = preview?.readers ?? [];
+  const changed = preview ? reached(preview).length : 0;
   return (
     <div className="inset library-proposal">
       <p>
@@ -245,37 +248,59 @@ function Encrypt({
           加密以后，私有仓里的{KINDS[kind].name}只有你批准过的设备能打开。
         </strong>
       </p>
-      {written.length > 0 ? (
-        <>
+      {outside ? (
+        <div className="notice">
           <p>
-            这台电脑上有 {written.length} 个落点在用它，加密以后照样能读到：
+            {outside === "recipient_confirmation"
+              ? "能解开密钥的设备名单还没在这台电脑上核对过，现在加密不了。先同步一次，核对名单。"
+              : "这台电脑还不在设备名单里，现在加密不了。先到「设备与密钥」里建好恢复口令，或者申请加入。"}
           </p>
-          <ul className="rows" aria-label="受影响的落点">
-            {written.map((l) => (
-              <li key={l.target}>
-                <LandingLabel agent={l.agent} landing={l.target} />
-                <span className="tag">{USES[l.use]}</span>
-              </li>
-            ))}
-          </ul>
-        </>
+          <button type="button" onClick={() => openPage("sync")}>
+            去同步页
+          </button>
+        </div>
+      ) : error ? (
+        <ErrorNotice error={error} retry={impact.again} />
       ) : (
-        landings &&
-        !unknown && <p>这台电脑上没有落点在用它，不影响任何 agent。</p>
+        may !== "not_provided" &&
+        !preview && (
+          <p role="status" className="muted">
+            正在算影响…
+          </p>
+        )
       )}
-      {(!landings || unknown > 0) && (
-        <p className="warn-text">
-          {landings
-            ? `还有 ${unknown} 个落点现在算不出内容，不知道有没有在用它。`
-            : "现在算不出有哪些落点在用它。"}
-        </p>
+      {preview && (
+        <>
+          {preview.notice && (
+            <p className="warn-text">
+              <strong>{oneLine(preview.notice)}</strong>
+              ：加密只管以后的提交，以前提交过的版本还在 Git 历史里。
+            </p>
+          )}
+          {readers.length > 0 ? (
+            <Readers list={readers} />
+          ) : (
+            !preview.unresolved?.length && (
+              <p>这台电脑上没有落点在用它，不影响任何 agent。</p>
+            )
+          )}
+          {changed > 0 ? (
+            <SealedFiles preview={preview} />
+          ) : (
+            readers.length > 0 && (
+              <p>
+                写给 agent
+                的内容不变。文件原来别的账户也能读的话，到「本机应用」里写入一次，就会改成只有你的账户能读。
+              </p>
+            )
+          )}
+          <UnresolvedList items={preview.unresolved} />
+        </>
       )}
       <ul className="bullets">
-        <li>以前的内容还是明文留在 Git 历史里，加密藏不住已经提交过的版本。</li>
-        {written.length > 0 && (
+        {readers.length > 0 && (
           <li>
-            写给 agent 的文件必须是明文，agent
-            才读得懂。这些文件会改成只有你的账户能读，备份里也可能留着明文。
+            写给 agent 的文件必须是明文，agent 才读得懂。备份里也可能留着明文。
           </li>
         )}
         {row.layouts.length > 0 && (
@@ -290,16 +315,6 @@ function Encrypt({
         <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
         <li>要连上私有仓，加密后的文件会马上推送上去。</li>
       </ul>
-      {outside && (
-        <div className="notice">
-          <p>
-            这台电脑还不在设备名单里，现在加密不了。先到「设备与密钥」里建好恢复口令，或者申请加入。
-          </p>
-          <button type="button" onClick={() => openPage("sync")}>
-            去同步页
-          </button>
-        </div>
-      )}
       {may !== "ready" && (
         <p className="muted">
           {may === "off"
@@ -316,7 +331,7 @@ function Encrypt({
           <button
             type="button"
             className="primary"
-            disabled={acting.busy || devices.loading}
+            disabled={acting.busy || !preview}
             onClick={async () => {
               const outcome = await acting.run<unknown>("library.encrypt", {
                 kind,
@@ -327,10 +342,13 @@ function Encrypt({
                   what: `${name}已经加密，并推送到私有仓`,
                   note:
                     "以前的明文还留在 Git 历史里。" +
-                    (written.length
+                    (readers.length
                       ? "还差一步：到同步页同步一次，这台电脑才会换成加密后的版本。"
+                      : "") +
+                    (changed
+                      ? `同步以后有 ${changed} 个落点的文件要换，先等你在那里确认。`
                       : ""),
-                  sync: written.length > 0,
+                  sync: readers.length > 0,
                 });
             }}
           >
@@ -339,5 +357,24 @@ function Encrypt({
         )}
       </div>
     </div>
+  );
+}
+
+function Readers({ list }: { list: string[] }) {
+  const { layout } = useAgents();
+  return (
+    <>
+      <p>这台电脑上有 {list.length} 个落点在用它，加密以后照样能读到：</p>
+      <ul className="rows" aria-label="在用它的落点">
+        {list.map((id) => (
+          <li key={id}>
+            <LandingLabel
+              agent={layout?.targets.find((t) => t.id === id)?.agent ?? id}
+              landing={id}
+            />
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
