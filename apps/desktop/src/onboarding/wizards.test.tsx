@@ -596,7 +596,7 @@ test("Encrypted content asks for the private repository, then for a passphrase, 
   );
   expect(now()).toContain("首次发布只提交密文");
   await click("核对要导入的内容");
-  await screen.findByText("先连上私有仓");
+  await screen.findByText("想原样导入，先连上私有仓");
   expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
   await type("私有仓地址", REMOTE);
   await click("核对并连接");
@@ -622,6 +622,63 @@ test("Encrypted content asks for the private repository, then for a passphrase, 
   expect(
     (changes("import.batch_commit")[0].params.choices as Json)["key-style"],
   ).toEqual({ id: "style", set: "common", encrypt: true });
+});
+
+test("Without a private repository, what needs one can be left out or lose its secret", async () => {
+  const secret = (key: string) => ({
+    kind: "mcp",
+    column: { column: "common" },
+    secrets: [
+      {
+        key,
+        field: "/headers/Authorization",
+        options: ["encrypted", "local_only", "discard"],
+      },
+    ],
+  });
+  world.items = [
+    item("rules"),
+    item("gallery", secret("import-1")),
+    item("clock", secret("import-2")),
+    item("diary"),
+  ];
+  world.library = true;
+  render(<App />);
+  await click("从这台电脑导入");
+  await click("以后再连");
+  await screen.findByText("已勾选 4 项");
+  await act(async () =>
+    fireEvent.change(
+      screen.getByLabelText("clock 的密钥 /headers/Authorization"),
+      { target: { value: "local_only" } },
+    ),
+  );
+  await act(async () =>
+    fireEvent.click(screen.getByLabelText("整份加密 diary")),
+  );
+  await click("核对要导入的内容");
+  const group = async (name: string) =>
+    (await screen.findByRole("region", { name })).textContent;
+  expect(await group("密钥要加密后同步到其他电脑")).toContain("gallery");
+  expect(await group("密钥只留在这台电脑")).toContain("clock");
+  expect(await group("要整份加密")).toContain("diary");
+  expect(screen.queryByRole("button", { name: /^导入这/ })).toBeNull();
+
+  await click("导入 gallery，不要密钥");
+  await click("这次不导入 clock");
+  await click("这次不导入 diary");
+  await click("导入这 2 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.choices).toEqual({
+    "key-rules": { id: "rules", set: "common" },
+    "key-gallery": {
+      id: "gallery",
+      set: "common",
+      secrets: { "import-1": "discard" },
+    },
+  });
+  expect(changes("repo.remote")).toHaveLength(0);
 });
 
 test("Plain content without a private repository is tried; refused, it says what is missing", async () => {

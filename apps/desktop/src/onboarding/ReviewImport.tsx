@@ -9,11 +9,17 @@ import {
 } from "../common";
 import { ConnectRemote } from "./ConnectRemote";
 import { KINDS } from "./labels";
-import { choicesOf, sourcesOf } from "./PickItems";
-import type { Progress, Update } from "./progress";
+import { choicesOf, pickOf, sourcesOf } from "./PickItems";
+import type { Pick, Progress, Update } from "./progress";
 import { RecoveryKey } from "./RecoveryKey";
 import { Ended, isUnknown, Needs, useChange, useFresh } from "./steps";
-import type { BatchPreview, BatchResult, Choice, DeviceList } from "./types";
+import type {
+  BatchPreview,
+  BatchResult,
+  Choice,
+  DeviceList,
+  Item,
+} from "./types";
 
 const wants = (choice: Choice, where: string) =>
   Object.values(choice.secrets ?? {}).some((d) => d === where);
@@ -98,7 +104,7 @@ export function ReviewImport({
               : "没有勾选要导入的内容。"
           }
         />
-        <p role="status">勾选的内容已经在库里，没有新的要导入。</p>
+        <p role="status">现在没有要导入的：没有勾选，或者勾选的已经在库里。</p>
         <div className="actions">
           {backButton}
           <button
@@ -118,14 +124,28 @@ export function ReviewImport({
   const local = picked.filter((item) => wants(choices[item.key], "local_only"));
   const names = (items: typeof picked) =>
     items.map((item) => choices[item.key].id).join("、");
-  // Content that leaves as ciphertext needs the private repository and a recovery passphrase.
-  // Whether anything else does is for the service to say when it is asked.
+  // Without a private repository only text, skills and connections without a secret can be
+  // imported. Should the service refuse those too, that is for it to say when it is asked.
+  const waiting = sync?.remote
+    ? []
+    : [
+        { why: "密钥要加密后同步到其他电脑", items: synced },
+        { why: "密钥只留在这台电脑", items: local },
+        { why: "要整份加密", items: encrypted },
+      ].filter((group) => group.items.length > 0);
+  const patch = (item: Item, change: Partial<Pick>) =>
+    update((old) => ({
+      picks: {
+        ...old.picks,
+        [item.key]: { ...pickOf(item, old.picks[item.key]), ...change },
+      },
+    }));
   const refused =
     change.end === "failed" &&
     change.error instanceof ServiceError &&
     ["blocked", "push_rejected"].includes(change.error.code);
   const cipher = encrypted.length + synced.length > 0;
-  const needRemote = !sync?.remote && (cipher || refused);
+  const needRemote = waiting.length > 0 || (!sync?.remote && refused);
   const needKey =
     devices.data?.recipients === null &&
     (cipher || (refused && local.length > 0));
@@ -211,13 +231,66 @@ export function ReviewImport({
       />
 
       {needRemote ? (
-        <section className="inset" aria-label="先连上私有仓">
-          <h3>先连上私有仓</h3>
-          <p>
-            {cipher
-              ? `${names([...new Set([...encrypted, ...synced])])} 要加密后发布，得先有私有仓。不想连的话，点「改选择」取消整份加密，并把密钥改成「只留在这台电脑」。`
-              : "刚才因为还没有私有仓，导入被挡住了。连上以后再导入。"}
-          </p>
+        <section className="inset" aria-label="没连私有仓">
+          {!waiting.length && <h3>先连上私有仓</h3>}
+          {waiting.length > 0 ? (
+            <>
+              <h3>有内容现在还不能导入</h3>
+              <p>
+                没连私有仓时，文字、技能和不带密钥的连接可以导入，只存在这台电脑上。下面这些还不能：
+              </p>
+              {waiting.map(({ why, items }) => (
+                <section key={why} aria-label={why}>
+                  <h4>{why}</h4>
+                  <ul className="ob-list">
+                    {items.map((item) => (
+                      <li key={item.key}>
+                        <strong>{choices[item.key].id}</strong>
+                        <div className="actions">
+                          {item.secrets.length > 0 &&
+                            item.secrets.every((s) =>
+                              s.options.includes("discard"),
+                            ) && (
+                              <button
+                                type="button"
+                                aria-label={`导入 ${choices[item.key].id}，不要密钥`}
+                                disabled={change.busy || plan.loading}
+                                onClick={() =>
+                                  patch(item, {
+                                    secrets: Object.fromEntries(
+                                      item.secrets.map((s) => [
+                                        s.key,
+                                        "discard" as const,
+                                      ]),
+                                    ),
+                                  })
+                                }
+                              >
+                                不要密钥
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            aria-label={`这次不导入 ${choices[item.key].id}`}
+                            disabled={change.busy || plan.loading}
+                            onClick={() => patch(item, { on: false })}
+                          >
+                            这次不导入
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ))}
+              <p className="muted">
+                「这次不导入」会让它留在原来的配置里。「不要密钥」只导入其余部分，密钥以后自己重填。
+              </p>
+              <h4>想原样导入，先连上私有仓</h4>
+            </>
+          ) : (
+            <p>刚才因为还没有私有仓，导入被挡住了。连上以后再导入。</p>
+          )}
           <ConnectRemote progress={progress} update={update} />
         </section>
       ) : needKey ? (

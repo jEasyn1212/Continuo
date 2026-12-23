@@ -108,7 +108,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
             body: () => (
               <>
                 <p>
-                  私有仓用来备份，也用来把内容带到别的电脑。可以以后再连；要同步密钥或整份加密时，必须先连。
+                  私有仓用来备份，也用来把内容带到别的电脑。可以以后再连：文字、技能和不带密钥的连接照样能导入，只存在这台电脑上；要保留密钥或整份加密的，得先连。
                 </p>
                 <ConnectRemote progress={progress} update={update} />
                 <div className="actions">
