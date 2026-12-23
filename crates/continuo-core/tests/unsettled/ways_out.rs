@@ -67,6 +67,42 @@ impl Desk {
             .unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.details))
     }
 
+    /// A round of this device saw the commit on the remote, and stopped before it finished it.
+    fn saw(&self, before: &str, child: &str) {
+        let baseline = (self.lab.home).join(".config/continuo/state/git/remote.json");
+        let text = fs::read_to_string(&baseline).unwrap();
+        let seen = text.replace(before, child);
+        assert_ne!(seen, text);
+        fs::write(&baseline, seen).unwrap();
+    }
+
+    /// The record of what this device approved and drafted, without the open operation.
+    fn kept(&self) -> Value {
+        let mut state: Value = serde_json::from_slice(&fs::read(self.record()).unwrap()).unwrap();
+        state["pending"].take();
+        state
+    }
+
+    /// What the confirmation of a repair says before anybody agrees to it.
+    fn asked(&self, action: &str) -> Vec<String> {
+        #[derive(Default)]
+        struct Reader(std::sync::Mutex<Vec<String>>);
+        struct Shared(Arc<Reader>);
+        impl LocalConfirmer for Shared {
+            fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+                self.0 .0.lock().unwrap().extend(request.summary.clone());
+                Decision::Decline
+            }
+        }
+        let read = Arc::new(Reader::default());
+        let person = Caller::cli_interactive(Policy::FULL, Box::new(Shared(read.clone())));
+        let service = self.lab.service(TURN);
+        let ask = service.call(&person, "sync.repair", json!({"action": action}));
+        assert_eq!(ask.unwrap_err().code, "confirmation_declined");
+        let said = read.0.lock().unwrap().clone();
+        said
+    }
+
     fn reachable(&self, text: &str) -> bool {
         let objects = git(&self.lab.remote.dir, &["rev-list", "--objects", "main"]);
         objects.lines().any(|line| line.ends_with(text))
@@ -136,6 +172,49 @@ fn an_empty_repository_in_place_of_the_old_one_does_not_stop_saving() {
     desk.save("later").unwrap();
     let drafts = desk.lab.ok("secret.list", json!({}));
     assert_eq!(drafts["drafts"], json!(["paper"]));
+}
+
+/// Sync says which repository it needs, and both that it names let it go on.
+#[test]
+fn an_empty_repository_is_left_for_the_old_one_or_a_copy_of_it() {
+    let desk = Desk::new();
+    let lab = &desk.lab;
+    let old = lab.remote.url();
+    let [empty, copy] = ["empty.git", "copy.git"].map(|name| {
+        let dir = lab.remote.dir.with_file_name(name);
+        fs::create_dir(&dir).unwrap();
+        git(
+            &dir,
+            &["init", "--bare", "--template=", "--initial-branch=main"],
+        );
+        dir
+    });
+    let approve = |to: &str| desk.person("repo.remote", json!({"remote": to})).unwrap();
+    let pushed = |id: &str| {
+        desk.save(id).unwrap();
+        assert_eq!(lab.background().unwrap()["pushed"], true, "{id}");
+    };
+    let stuck = || {
+        approve(&format!("file://{}", empty.display()));
+        for _ in 0..2 {
+            let error = lab.background().unwrap_err();
+            let details = error.details.clone().unwrap();
+            assert_eq!(details["reason"], "remote_empty", "{error}");
+            assert_eq!(details["next"], "repo.remote");
+        }
+    };
+    stuck();
+    approve(&old);
+    pushed("back");
+
+    stuck();
+    git(&lab.remote.dir, &["push", copy.to_str().unwrap(), "main"]);
+    approve(&format!("file://{}", copy.display()));
+    let details = lab.background().unwrap_err().details.unwrap();
+    assert_eq!(details["next"], "device.confirm_recipient");
+    let list = json!({"generation": details["generation"]});
+    desk.person("device.confirm_recipient", list).unwrap();
+    pushed("copied");
 }
 
 /// The machine of an earlier release whose person did what that release said.
@@ -410,11 +489,7 @@ fn an_operation_somebody_took_back_is_not_sent_again_by_itself() {
         let before = lab.head();
         let child = desk.cut(&operation, true);
         desk.online();
-        let baseline = lab.home.join(".config/continuo/state/git/remote.json");
-        let text = fs::read_to_string(&baseline).unwrap();
-        let seen = text.replace(&before, &child);
-        assert_ne!(seen, text);
-        fs::write(&baseline, seen).unwrap();
+        desk.saw(&before, &child);
         lab.remote.set_main(Some(&before));
         for _ in 0..2 {
             let details = lab.background().unwrap_err().details.unwrap();
@@ -486,4 +561,135 @@ fn a_damaged_record_names_its_file_and_can_be_made_anew() {
     desk.person(encrypt.0, encrypt.1.clone()).unwrap();
     desk.finished(encrypt.0, &desk.lab.head());
     assert!(desk.trusted());
+}
+
+/// Seen on the remote once, and not there any more: nothing is finished here, whatever the
+/// remote has instead.
+fn not_there_any_more(theirs: bool) {
+    for operation in operations() {
+        let desk = Desk::new();
+        let (lab, method) = (&desk.lab, operation.0);
+        if method == "device.revoke" {
+            let [_, _, (approve, second), _] = operations();
+            desk.person(approve, second).unwrap();
+        }
+        let older = git(&lab.staging_dir(), &["rev-parse", "main^"]);
+        let (before, kept) = (lab.head(), desk.kept());
+        let child = desk.cut(&operation, true);
+        desk.online();
+        desk.saw(&before, &child);
+        lab.remote.set_main(Some(&before));
+        match theirs {
+            true => drop(lab.remote.publish("notes/theirs.md", "Theirs.\n")),
+            false => lab.remote.set_main(Some(&older)),
+        }
+        for _ in 0..2 {
+            let error = lab.background().unwrap_err();
+            assert_eq!(settled(&error), &Value::Null, "{method}: {error}");
+            let details = error.details.unwrap();
+            assert_eq!(details["stop"], "replaced", "{method}: {details}");
+            assert_eq!(desk.kept(), kept, "{method}: nothing was recorded early");
+            assert_eq!(fs::read_to_string(desk.plain()).unwrap(), "Only mine.\n");
+            assert_eq!(desk.status()["publication"]["operation"], method);
+            assert_eq!(lab.head(), child, "{method}");
+        }
+        // Pushing the same again would take away what is there now.
+        let again = desk.person("sync.repair", json!({"action": "publish_again"}));
+        let again = again.unwrap_err();
+        assert!(again.message.contains("私有仓又变了"), "{again}");
+        assert_eq!(again.details.unwrap()["action"], "give_up");
+        let still = desk
+            .asked("give_up")
+            .iter()
+            .any(|l| l == "设备「second-desk」仍然受信任，还能解开密钥和加密内容");
+        assert_eq!(still, method == "device.revoke");
+
+        let done = grades::check("sync.repair give up taken back", || {
+            desk.repair(method, "give_up")
+        });
+        assert_eq!(done["certain"], true, "{done}");
+        assert_eq!(
+            (lab.head(), desk.kept()),
+            (before.clone(), kept),
+            "{method}"
+        );
+        assert_eq!(lab.remote.calls("receive"), "0", "{method}");
+        desk.save("later").unwrap();
+        if !theirs {
+            // The remote lost more than this, which a sync says until it is put right.
+            assert_eq!(lab.background().unwrap_err().code, "push_rejected");
+            lab.remote.set_main(Some(&before));
+        }
+        assert_eq!(desk.round()["pushed"], true, "{method}");
+        desk.undone(method);
+        desk.person(method, operation.1.clone())
+            .unwrap_or_else(|e| panic!("{method}: {e} {:?}", e.details));
+        desk.finished(method, &lab.head());
+        assert_eq!(desk.saved("later"), "later.\n");
+    }
+}
+
+#[test]
+fn what_the_remote_lost_by_going_further_back_is_not_finished_here() {
+    not_there_any_more(false);
+}
+
+#[test]
+fn what_the_remote_replaced_with_something_else_is_not_finished_here() {
+    not_there_any_more(true);
+}
+
+/// The remote was put right: the operation counts, and is only finished.
+#[test]
+fn what_comes_back_to_the_remote_is_finished() {
+    let desk = Desk::new();
+    let [encrypt, ..] = operations();
+    let older = git(&desk.lab.staging_dir(), &["rev-parse", "main^"]);
+    let before = desk.lab.head();
+    let child = desk.cut(&encrypt, true);
+    desk.online();
+    desk.saw(&before, &child);
+    desk.lab.remote.set_main(Some(&older));
+    desk.lab.background().unwrap_err();
+    desk.lab.remote.set_main(Some(&child));
+    let done = desk.round();
+    assert_eq!(done["settled"]["publication"], "published", "{done}");
+    desk.finished(encrypt.0, &child);
+}
+
+/// The push was answered, and right after it the remote has it no more or cannot be asked. The
+/// plain original goes only when the remote says that it has the encrypted one.
+#[test]
+fn the_original_stays_until_the_remote_was_asked_again() {
+    let [encrypt, ..] = operations();
+    for back in [true, false] {
+        let desk = Desk::new();
+        let lab = &desk.lab;
+        let before = lab.head();
+        let gate = lab.remote.stop("after", "receive", 1);
+        let error = thread::scope(|s| {
+            let call = s.spawn(|| desk.person(encrypt.0, encrypt.1.clone()));
+            gate.reached();
+            match back {
+                true => lab.remote.set_main(Some(&before)),
+                false => drop(lab.remote.flag("offline")),
+            }
+            drop(gate);
+            call.join().unwrap().unwrap_err()
+        });
+        let details = error.details.clone().unwrap_or_default();
+        let child = lab.head();
+        assert_ne!(child, before);
+        assert_eq!(fs::read_to_string(desk.plain()).unwrap(), "Only mine.\n");
+        assert_eq!(desk.status()["publication"]["operation"], encrypt.0);
+        if back {
+            assert_eq!(details["stop"], "taken_back", "{error}");
+            desk.repair("taken back", "publish_again");
+        } else {
+            assert_eq!(details["publication"], "unknown", "{error}");
+            desk.online();
+            assert_eq!(desk.round()["settled"]["publication"], "published");
+        }
+        desk.finished(encrypt.0, &child);
+    }
 }

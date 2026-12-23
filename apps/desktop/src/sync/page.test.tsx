@@ -267,6 +267,7 @@ test.each([
   ["git_failed", "remote_unverified", "看不懂 GitHub 的回答"],
   ["git_failed", "local_git", "保存的知识库历史读不出来"],
   ["blocked", "github_login", "gh auth login"],
+  ["blocked", "remote_empty", "换回原来那个"],
   ["blocked", "github_cli_missing", "brew install gh"],
   ["blocked", "repository_not_visible", "账号看不到它"],
 ])(
@@ -488,6 +489,18 @@ test("An operation somebody took back is pushed again only when the person says 
   expect(panel()).toContain(`上次中断的「${title}」已经推到私有仓`);
 });
 
+test("What the remote no longer has is not offered to be pushed again", async () => {
+  answers["sync.status"] = status({
+    publication: { title: "整份加密", stop: "replaced" },
+    repair: { action: "give_up" },
+  });
+  await open();
+  expect(panel()).toContain("现在私有仓里没有它");
+  expect(panel()).toContain("原文和草稿都还在");
+  screen.getByRole("button", { name: "放弃这次操作" });
+  expect(screen.queryByRole("button", { name: "再推一次" })).toBeNull();
+});
+
 test("A damaged record can be made anew, also when only the last sync says so", async () => {
   await open();
   answers["sync.run"] = new No("blocked", {
@@ -507,6 +520,7 @@ test("A damaged record can be made anew, also when only the last sync says so", 
   });
   expect(panel()).toContain("device.json.damaged-1");
   expect(panel()).toContain("按提示核对设备");
+  expect(panel()).toContain("把原文挪到别处");
 });
 
 test("Rebuilding says what comes back", async () => {

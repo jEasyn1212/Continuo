@@ -380,10 +380,13 @@ impl<'a> Vault<'a> {
     pub fn check(&self, lock: &TxLock, r: &RecipientReview<'_>) -> Result<()> {
         self.current(lock)?;
         self.idle()?;
+        let approved = &self.state.approved;
+        if r.remote.is_none() && approved.is_some() {
+            return Err(nothing_there());
+        }
         if r.sensitive_outgoing {
             return Err(blocked());
         }
-        let approved = &self.state.approved;
         if r.remote_list.is_none()
             && r.local_list.is_none()
             && approved.is_none()
@@ -444,6 +447,14 @@ impl<'a> Vault<'a> {
         }
         Err(blocked())
     }
+}
+
+/// The approved repository has no history, and this machine knows a recipient list from one.
+/// The list can only be checked against a history that has it, so nothing starts anew here.
+fn nothing_there() -> crate::Error {
+    Code::Blocked
+        .err("私有仓里什么都没有，而这台电脑记着以前那个私有仓的收件人名单，所以不往空仓里推。请重新设置私有仓：换回原来那个，或者换成它的一份完整副本，再同步一次")
+        .details(json!({"reason": "remote_empty", "next": "repo.remote"}))
 }
 
 /// The record of a publication whose outcome is not known. Reads nothing else.

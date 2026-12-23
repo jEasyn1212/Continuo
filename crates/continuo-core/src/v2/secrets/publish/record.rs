@@ -94,6 +94,12 @@ impl NewRecord {
                     "本机没推送的加密改动退回，共 {} 个文件；其他没推送的内容留下。换下来的历史另外留在这台电脑上",
                     left.len()
                 ));
+                if left
+                    .iter()
+                    .any(|p| p.ends_with(".age") && !p.starts_with("secrets/"))
+                {
+                    summary.push("其中的加密要是其实已经推上去了，同步会停在知识库文件夹里的原文上：核对原文后把它挪到别处，再同步一次".into());
+                }
                 details.extend(left.iter().map(|p| format!("退回 {p}")));
                 main = Some((head.clone(), changes));
             }

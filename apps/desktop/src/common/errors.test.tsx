@@ -195,6 +195,7 @@ test("Each way an interrupted push can end says what the person can do", () => {
   for (const [stop, what] of [
     ["built_on", "没有推上去"],
     ["taken_back", "私有仓被退回去了"],
+    ["replaced", "现在里面没有它"],
   ]) {
     const text = said({ reason, stop, operation: "device.approve" });
     expect(text).toContain(what);

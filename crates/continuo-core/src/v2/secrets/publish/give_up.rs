@@ -1,6 +1,6 @@
 //! The person's part in an interrupted publication (`sync.repair`): give it up, or push it once
 //! more after somebody took the remote back. `transaction` settles everything else by itself.
-use super::transaction::{Found, GivenUp};
+use super::transaction::{Found, GivenUp, Stop};
 use super::*;
 
 /// Where `main` goes when the operation is given up.
@@ -64,16 +64,23 @@ impl Vault<'_> {
                     tip = now;
                     Some(found)
                 }
-                // It was seen there before.
-                Err(_) => Some(self.judge(child, None)?).filter(|f| matches!(f, Found::Arrived(_))),
+                Err(_) => None,
             },
         };
-        if matches!(found, Some(Found::Arrived(_))) {
+        // Without the remote, what was seen there last counts as still there.
+        let seen = match (&found, &child) {
+            (None, Some(child)) => self.seen(child)?,
+            _ => false,
+        };
+        if seen || matches!(found, Some(Found::Arrived(_))) {
             return Err(Code::Blocked
-                .err(format!(
-                    "「{title}」已经推上去过，放弃不了。先同步一次，把它收尾；{}",
-                    opposite(operation)
-                ))
+                .err(match again {
+                    true => format!("「{title}」已经在私有仓里了，不用再推。先同步一次，把它收尾"),
+                    false => format!(
+                        "「{title}」已经推上去过，放弃不了。先同步一次，把它收尾；{}",
+                        opposite(operation)
+                    ),
+                })
                 .details(json!({
                     "reason": "publication_arrived",
                     "operation": pending.operation,
@@ -81,7 +88,22 @@ impl Vault<'_> {
                     "next": "sync.run",
                 })));
         }
-        let taken_back = matches!(found, Some(Found::TakenBack));
+        let taken_back = matches!(found, Some(Found::Lost(Stop::TakenBack)));
+        let replaced = matches!(found, Some(Found::Lost(Stop::Replaced)));
+        let lost = taken_back || replaced;
+        if again && replaced {
+            return Err(Code::Blocked
+                .err(format!(
+                    "私有仓又变了，已经不在这次操作之前，「{title}」不能再推一次。可以放弃它，同步以后再重做"
+                ))
+                .details(json!({
+                    "reason": "publication_unsettled",
+                    "operation": pending.operation,
+                    "next": "sync.repair",
+                    "action": "give_up",
+                    "stop": Stop::Replaced,
+                })));
+        }
         if again && !taken_back {
             return Err(Code::Blocked
                 .err("只有推上去过、又被退回的操作才能这样再推一次。先同步一次")
@@ -109,13 +131,13 @@ impl Vault<'_> {
         };
 
         let mut effects = Effects::none();
-        if taken_back {
+        if lost {
             effects.push(
                 EffectKind::RemoteChange,
                 None,
                 match again {
                     true => "把这次操作的内容再推到私有仓",
-                    false => "以私有仓现在的内容为准，接受它被退回过",
+                    false => "以私有仓现在的内容为准，接受它丢过这次操作",
                 },
             );
         }
@@ -128,7 +150,21 @@ impl Vault<'_> {
                 "它推上去过，后来私有仓被退回到这次操作之前；确认是你或你信任的人退回的".into(),
             );
         }
+        if replaced {
+            summary.push(
+                "它推上去过，后来私有仓变了，现在里面没有它；确认是你或你信任的人改的".into(),
+            );
+        }
         if !again {
+            if let ("device.revoke", Some(child)) = (operation, &child) {
+                let now = self.list(child)?.map(|l| l.devices).unwrap_or_default();
+                let before = self.list(&pending.parent)?.map(|l| l.devices);
+                let kept = before.into_iter().flatten();
+                let kept = kept.filter(|d| now.iter().all(|n| n.id != d.id));
+                summary.extend(
+                    kept.map(|d| format!("设备「{}」仍然受信任，还能解开密钥和加密内容", d.id)),
+                );
+            }
             if let Main::Saved(changes) = &main {
                 let n = changes.changes.len();
                 summary.push(format!("后来在这台电脑上保存的内容留下，共 {n} 个文件："));
@@ -171,7 +207,7 @@ impl Vault<'_> {
             ],
             digest_json(&(&self.original, &head, self.remote()?))?,
             &pending.parent,
-            digest_json(&(how, tip, taken_back, &left))?,
+            digest_json(&(how, tip, lost, &left))?,
         );
         Ok(GiveUp {
             binding,
@@ -257,7 +293,7 @@ impl Vault<'_> {
 
     fn forget(&mut self, lock: &TxLock, found: Found) -> Result<Option<String>> {
         let pending = self.state.pending.as_ref().ok_or_else(blocked)?;
-        if matches!(found, Found::TakenBack) {
+        if matches!(found, Found::Lost(_)) {
             self.s.accept_rewind(lock, &pending.parent)?;
         }
         // It was this device that approved, so the list that says so is no forgery. Whether

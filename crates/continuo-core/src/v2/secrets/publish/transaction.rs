@@ -1,5 +1,8 @@
 use super::*;
-use crate::v2::{contract::catalog::title, git::publish::unanswered};
+use crate::v2::{
+    contract::catalog::title,
+    git::publish::{no_answer, unanswered},
+};
 use service::{Plan, Typed};
 use sha2::{Digest, Sha256};
 
@@ -42,6 +45,9 @@ pub(super) enum Stop {
     BuiltOn,
     /// It arrived, and somebody took the remote back to the commit before it.
     TakenBack,
+    /// It arrived, and the remote is somewhere else without it: further back, empty, or with
+    /// other commits in its place. The same commit does not fit there any more.
+    Replaced,
 }
 
 /// `main` goes from one commit to the other, also when that was interrupted.
@@ -82,6 +88,7 @@ impl Attempt {
             None => format!("上次的「{title}」还没有核对出有没有推上去。联网后先同步一次，核对完再继续；不想做了，可以放弃这次操作"),
             Some(Stop::BuiltOn) => format!("上次的「{title}」没有推上去，私有仓已经有别的改动，本机后来又在它上面保存过。放弃这次操作才能继续，后来保存的内容会留下"),
             Some(Stop::TakenBack) => format!("上次的「{title}」推上去过，后来私有仓被退回到这次操作之前。不会自动再推，要你决定：放弃，还是再推一次"),
+            Some(Stop::Replaced) => format!("上次的「{title}」推上去过，后来私有仓变了，现在里面没有它。本机没有收尾，原来的内容都还在。放弃这次操作才能继续，需要时再重做；私有仓要是放错了，放回去再同步一次也行"),
         };
         let mut details = json!({
             "reason": "publication_unsettled",
@@ -108,8 +115,8 @@ pub(super) enum Found {
     /// The remote is neither there nor has it: it went on, went back further or was replaced.
     /// A push names the commit it replaces, so none that is still on its way can arrive.
     Passed(String),
-    /// It was there, and the remote is where it was before it again.
-    TakenBack,
+    /// It was there and is not any more. Only the person can say what that means.
+    Lost(Stop),
 }
 
 /// The remote can be read and a push to it gets no answer, which is what a missing permission
@@ -463,7 +470,7 @@ impl Vault<'_> {
                 Ok(oid)
             }
             Ok(Found::Waiting(_)) if unanswered(&e) => Err(only_readable(e)),
-            Ok(Found::TakenBack) => Err(self.stopped(lock, Stop::TakenBack)?),
+            Ok(Found::Lost(stop)) => Err(self.stopped(lock, stop)?),
             Ok(found) => {
                 self.withdraw(lock, &found)?;
                 Err(if unanswered(&e) { passed() } else { e })
@@ -543,8 +550,23 @@ impl Vault<'_> {
         intent.finish(lock, root)
     }
 
+    /// The remote has `child` at this moment. That it was there a moment ago proves nothing:
+    /// what is finished here takes the only plain copy and the drafts away. An error leaves
+    /// everything as it is, and the next round looks again.
+    fn still_there(&mut self, lock: &TxLock, child: &str) -> Result<()> {
+        let tip = self.s.remote_tip(lock).map_err(no_answer)?;
+        match self.judge(child, tip.as_deref())? {
+            Found::Arrived(_) => Ok(()),
+            Found::Lost(stop) => Err(self.stopped(lock, stop)?),
+            _ => Err(self.state.pending.as_ref().ok_or_else(blocked)?.unsettled()),
+        }
+    }
+
+    /// The only place that uses anything up after a publication: plain originals, drafts, and
+    /// what is recorded about devices.
     fn complete(&mut self, lock: &TxLock, oid: &str) -> Result<()> {
         self.verify_child(oid)?;
+        self.still_there(lock, oid)?;
         let intent = self.state.pending.as_ref().ok_or_else(blocked)?;
         if !intent.local_imports.is_empty() {
             if self.backend != Backend::Keychain {
@@ -642,28 +664,29 @@ impl Vault<'_> {
         Ok(found)
     }
 
-    /// What a remote with this `main` says about the commit of the attempt. That it was there
-    /// once is known from the baseline: the last commit this device saw on the remote.
+    /// Whether this device saw the commit of the attempt on the approved remote. That is known
+    /// from the baseline: the last commit it saw there.
+    pub(super) fn seen(&self, child: &str) -> Result<bool> {
+        let pending = self.state.pending.as_ref().ok_or_else(blocked)?;
+        match self.s.anchor()? {
+            Some(anchor) if pending.remote == self.remote()? => self.s.ancestor(child, &anchor),
+            _ => Ok(false),
+        }
+    }
+
+    /// What a remote with this `main` says about the commit of the attempt. It arrived only
+    /// when it is there now, whatever was seen before.
     pub(super) fn judge(&self, child: &str, tip: Option<&str>) -> Result<Found> {
         let pending = self.state.pending.as_ref().ok_or_else(blocked)?;
-        let within = |tip: Option<&str>| match tip {
-            Some(tip) => self.s.ancestor(child, tip),
-            None => Ok(false),
-        };
-        let child = child.to_owned();
-        if within(tip)? {
-            return Ok(Found::Arrived(child));
+        if tip.map_or(Ok(false), |tip| self.s.ancestor(child, tip))? {
+            return Ok(Found::Arrived(child.to_owned()));
         }
-        let elsewhere = pending.remote != self.remote()?;
-        let before = !elsewhere && tip == Some(&pending.parent);
-        let once = !elsewhere && within(self.s.anchor()?.as_deref())?;
-        Ok(match (once, before) {
-            (true, true) => Found::TakenBack,
-            // Nothing is left to find out. That the remote lost it since stops the round later,
-            // like for any other commit it had.
-            (true, false) => Found::Arrived(child),
-            (false, true) => Found::Waiting(child),
-            (false, false) => Found::Passed(child),
+        let before = pending.remote == self.remote()? && tip == Some(&pending.parent);
+        Ok(match (self.seen(child)?, before) {
+            (true, true) => Found::Lost(Stop::TakenBack),
+            (true, false) => Found::Lost(Stop::Replaced),
+            (false, true) => Found::Waiting(child.to_owned()),
+            (false, false) => Found::Passed(child.to_owned()),
         })
     }
 
@@ -736,8 +759,8 @@ impl Vault<'_> {
                 }
             }
         }
-        if matches!(found, Found::TakenBack) {
-            return Err(self.stopped(lock, Stop::TakenBack)?);
+        if let Found::Lost(stop) = found {
+            return Err(self.stopped(lock, stop)?);
         }
         let Found::Arrived(child) = &found else {
             self.withdraw(lock, &found)?;
@@ -772,7 +795,7 @@ impl Vault<'_> {
         }
         match self.look(lock)? {
             Found::Arrived(child) => self.complete(lock, &child),
-            Found::TakenBack => Err(self.stopped(lock, Stop::TakenBack)?),
+            Found::Lost(stop) => Err(self.stopped(lock, stop)?),
             found => self.withdraw(lock, &found),
         }
     }

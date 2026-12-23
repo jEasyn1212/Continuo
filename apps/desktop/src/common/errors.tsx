@@ -158,6 +158,10 @@ const REMOTE: Record<string, [title: string, next: string]> = {
     "私有仓不存在，或者现在登录的 GitHub 账号看不到它",
     "确认仓库没有被删除或改名，再确认 gh 登录的账号有权限。",
   ],
+  remote_empty: [
+    "私有仓里什么都没有，不能往里推",
+    "这台电脑记着以前那个私有仓的收件人名单，要对得上才能推。到「同步」页点「更换私有仓…」，换回原来那个，或者换成它的一份完整副本，再同步一次。",
+  ],
   local_git: [
     "这台电脑上保存的知识库历史读不出来，可能少了文件或文件坏了",
     "再同步一次。还是这样就先别删任何东西，留下排查信息。",
@@ -227,6 +231,13 @@ export function outcomeUnknown(error: unknown): boolean {
   );
 }
 
+/** Why an interrupted operation waits for the person. */
+const STOPS: Record<string, string> = {
+  built_on: "没有推上去，本机后来又在它上面保存过",
+  taken_back: "推上去过，后来私有仓被退回去了",
+  replaced: "推上去过，后来私有仓变了，现在里面没有它",
+};
+
 type Title = (landing: string) => string;
 export function describeError(
   error: unknown,
@@ -256,7 +267,7 @@ export function describeError(
     const operation = `上次的「${OPERATIONS[details.operation as keyof typeof OPERATIONS] ?? "敏感操作"}」`;
     if (details.stop)
       return {
-        title: `${operation}${details.stop === "taken_back" ? "推上去过，后来私有仓被退回去了" : "没有推上去，本机后来又在它上面保存过"}`,
+        title: `${operation}${STOPS[String(details.stop)] ?? "停下了，要你决定"}`,
         next: "没有做任何改动。到「同步」页的「需要修复」里选怎么处理，处理完再来。",
       };
     return {

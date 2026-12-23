@@ -100,7 +100,7 @@ export type RepairAction =
 export interface Unfinished {
   title: string;
   /** Why no sync settles it: only the person can decide. */
-  stop: "built_on" | "taken_back" | null;
+  stop: "built_on" | "taken_back" | "replaced" | null;
 }
 export type Status = SyncStatus & {
   path_backups?: { commit: string; name: string; remove: string }[];
