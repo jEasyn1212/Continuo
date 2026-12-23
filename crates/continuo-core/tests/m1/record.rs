@@ -47,6 +47,10 @@ pub fn walk(home: &Path, path: &Path, tree: &mut Tree) {
         tree.insert(name.clone(), Node::Dir(mode));
     }
     if path.is_dir() {
+        // A folder closed to everybody is only that; its mode is on record.
+        if mode == 0 {
+            return;
+        }
         for entry in fs::read_dir(path).unwrap() {
             walk(home, &entry.unwrap().path(), tree);
         }
@@ -66,6 +70,13 @@ pub fn changed(before: &Tree, after: &Tree) -> Vec<String> {
     paths.sort();
     paths.dedup();
     paths
+}
+
+/// `tree` and the folders that were made on the way to a file taken back since. They stay, empty:
+/// the agent or the person may keep something of their own there.
+pub fn and_empty(tree: &Tree, folders: &[&str]) -> Tree {
+    let made = folders.iter().map(|f| (format!("~/{f}"), Node::Dir(0o700)));
+    tree.clone().into_iter().chain(made).collect()
 }
 
 /// The record of one case, written when it ends, however it ends.

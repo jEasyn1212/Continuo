@@ -143,7 +143,7 @@ fn refused(case: &mut Case, a: &Machine, pair: &Pair) {
             has(a.said().as_bytes(), &leak)
         ]),
     );
-    let answer = a.by(Caller::background(Policy::FULL), "sync.run", json!({}));
+    let answer = a.unattended();
     case.refused("A: nor does the scheduled round send it", "blocked", answer);
     case.fact(
         "the shared repository did not move",

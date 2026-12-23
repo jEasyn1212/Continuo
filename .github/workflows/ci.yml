@@ -5,6 +5,8 @@ permissions:
 jobs:
   core:
     strategy:
+      # Every failure of a push is seen at once, whichever system or test program has it.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
@@ -14,7 +16,7 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
       # What every acceptance case expected and found (docs/acceptance-m1.md §6).
       - uses: actions/upload-artifact@v4
         if: always()

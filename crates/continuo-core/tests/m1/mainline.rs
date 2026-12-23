@@ -5,9 +5,9 @@ use crate::{
     secrets,
 };
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::symlink};
+use std::os::unix::fs::symlink;
 
-const RULES: &str = "Label every folder.\nWrite the test first.\n";
+pub const RULES: &str = "Label every folder.\nWrite the test first.\n";
 const WORK: &str = "Use the blue swatches.\nTrim before noon.\n";
 const PERSONAL: &str = "Sort by travel date.\n";
 const FOLD: &str = "---\nname: fold\ndescription: Fold a paper crane\n---\nFold once, then run scripts/crease.sh.\n";
@@ -30,13 +30,13 @@ fn texts(pair: &Pair) {
 }
 
 /// The instructions, two skills and a connection.
-fn furnish(pair: &Pair) {
+pub fn furnish(pair: &Pair) {
     texts(pair);
     let a = &pair.a;
     // A skill of the person's own, with a script.
     a.put(".claude/skills/fold/SKILL.md", FOLD);
     a.put(".claude/skills/fold/scripts/crease.sh", CREASE);
-    executable(a, ".claude/skills/fold/scripts/crease.sh");
+    a.chmod(".claude/skills/fold/scripts/crease.sh", 0o755);
     // A third-party one, linked from a checkout.
     a.put("hub/.skills-vendor/crane/skills/crane/SKILL.md", CRANE);
     let checkout = a.home.join("hub/.skills-vendor/crane");
@@ -67,11 +67,6 @@ fn furnish(pair: &Pair) {
             "{{\n  \"oauthAccount\": \"paper\",\n  \"projects\": {{}},\n  \"mcpServers\": {{\n    \"press\": {{\n      \"type\": \"http\",\n      \"url\": \"https://press.paper.invalid/mcp\",\n      \"headers\": {{ \"Authorization\": \"Bearer {TOKEN}\" }}\n    }}\n  }}\n}}\n"
         ),
     );
-}
-
-fn executable(m: &Machine, path: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(m.home.join(path), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// What the wizard sends for the seven landings of the first machine.
@@ -110,16 +105,7 @@ fn first_machine(case: &mut Case, pair: &Pair, codex: bool) -> Library {
         json!(a.asked().len()),
     );
     case.receipt("A: takeover", &taken["batch_id"]);
-    let mut now = Library {
-        rules: RULES,
-        work: WORK,
-        personal: PERSONAL,
-        crease: CREASE,
-        credential: "${secret:unknown}".into(),
-        codex: true,
-    };
-    let secret = a.ok("secret.list", json!({}))["uses"][0]["id"].clone();
-    now.credential = format!("${{secret:{}}}", secret.as_str().unwrap());
+    let mut now = imported(a);
     case.tree("A: after the takeover", &now.agents(DESK), &a.agents());
     if !codex {
         let press = a.ok("library.read", json!({"kind": "mcp", "id": "press"}));
@@ -142,6 +128,19 @@ fn first_machine(case: &mut Case, pair: &Pair, codex: bool) -> Library {
     now
 }
 
+/// What the first machine imported, once its agents read it.
+pub fn imported(a: &Machine) -> Library {
+    let secret = a.ok("secret.list", json!({}))["uses"][0]["id"].clone();
+    Library {
+        rules: RULES,
+        work: WORK,
+        personal: PERSONAL,
+        crease: CREASE,
+        credential: format!("${{secret:{}}}", secret.as_str().unwrap()),
+        codex: true,
+    }
+}
+
 /// All profiles of Codex read the one `config.toml`, so a connection there has three readers.
 #[test]
 #[ignore = "P9 in docs/acceptance-m1.md: no landing at all gets the credential then"]
@@ -154,10 +153,12 @@ fn a_credential_is_released_to_a_file_several_landings_read() {
 
 #[test]
 fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
-    let mut case = Case::new("G1");
-    let pair = Pair::new();
+    mainline(&mut Case::new("G1"), &Pair::new());
+}
+
+pub fn mainline(case: &mut Case, pair: &Pair) {
     let (a, b) = (&pair.a, &pair.b);
-    let mut now = first_machine(&mut case, &pair, false);
+    let mut now = first_machine(case, pair, false);
 
     now.rules = "Label every folder twice.\n";
     a.write("note", "rules", None, now.rules);
@@ -167,7 +168,7 @@ fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
         &now.agents(DESK),
         &a.agents(),
     );
-    still(&mut case, "A", a);
+    still(case, "A", a);
 
     // Nothing but the address and the passphrase goes to the second machine.
     b.ok(
@@ -180,7 +181,7 @@ fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
     b.settle(&LANDINGS);
     grant(b);
     case.tree("B: restored", &now.agents(TRAVEL), &b.agents());
-    still(&mut case, "B", b);
+    still(case, "B", b);
 
     // The first machine learns who else can read the secrets now.
     let waits = a.call("sync.run", json!({}));
@@ -203,8 +204,8 @@ fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
     );
     case.fact("both see the same tip", json!(head(b)), json!(head(a)));
 
-    script(&mut case, &pair, &mut now);
-    secrets::sweep(&pair);
+    script(case, pair, &mut now);
+    secrets::sweep(pair);
 }
 
 /// A script does not arrive by itself: the agents of A keep reading the old one.
@@ -222,7 +223,11 @@ fn script(case: &mut Case, pair: &Pair, now: &mut Library) {
     );
     a.alone();
     let found = a.agents();
-    case.tree("A: the script waits", &from_a_copy(old, &found), &found);
+    case.tree(
+        "A: the script waits",
+        &from_a_copy(old, &found, &LINKED),
+        &found,
+    );
     a.accept();
     case.tree("A: the script is accepted", &now.agents(DESK), &a.agents());
     still(case, "A", a);
@@ -234,10 +239,13 @@ fn script(case: &mut Case, pair: &Pair, now: &mut Library) {
     );
 }
 
+/// Who reads the skill through a link.
+const LINKED: [&str; 3] = [".claude", ".claude-personal", ".agents"];
+
 /// The library has moved on, so whoever reads the skill through a link is given a private copy
 /// of what was approved.
-fn from_a_copy(mut tree: Tree, found: &Tree) -> Tree {
-    for place in [".claude", ".claude-personal", ".agents"] {
+pub fn from_a_copy(mut tree: Tree, found: &Tree, places: &[&str]) -> Tree {
+    for place in places {
         let link = format!("~/{place}/skills/fold");
         let copy = match &found[&link] {
             Node::Link(to) if to.starts_with("~/.config/continuo/out/held/skills-fold/") => to,
@@ -254,7 +262,7 @@ fn from_a_copy(mut tree: Tree, found: &Tree) -> Tree {
     tree
 }
 
-const LANDINGS: [&str; 7] = [
+pub const LANDINGS: [&str; 7] = [
     "claude-code-work",
     "claude-code-personal",
     "codex",
@@ -266,7 +274,7 @@ const LANDINGS: [&str; 7] = [
 
 /// A new library on the first machine, in the private repository, with a device key and a
 /// recovery passphrase.
-fn connect(pair: &Pair) {
+pub fn connect(pair: &Pair) {
     let a = &pair.a;
     a.ok(
         "repo.init",
@@ -286,7 +294,7 @@ fn head(m: &Machine) -> String {
 
 /// Everything found is imported: the shared things for all, one text for each use, the text of
 /// the private use encrypted, and so is the credential. The agents are only read.
-fn import(a: &Machine, original: &Tree) {
+pub fn import(a: &Machine, original: &Tree) {
     let mut params = json!({"sources": sources()});
     let found = a.ok("import.batch_preview", params.clone());
     if let Some(crane) = item(&found, "crane") {
@@ -358,7 +366,7 @@ fn still(case: &mut Case, name: &str, m: &Machine) {
 }
 
 /// Permissions of `~/.claude/skills`: the first machine had it, the second got it.
-const DESK: u32 = 0o755;
+pub const DESK: u32 = 0o755;
 const TRAVEL: u32 = 0o700;
 
 /// P11 in docs/acceptance-m1.md: releasing a credential spells the whole JSON file anew and
@@ -366,11 +374,11 @@ const TRAVEL: u32 = 0o700;
 const P11: bool = true;
 
 /// What the library says, and from that every file of the three agents.
-struct Library {
-    rules: &'static str,
-    work: &'static str,
-    personal: &'static str,
-    crease: &'static str,
+pub struct Library {
+    pub rules: &'static str,
+    pub work: &'static str,
+    pub personal: &'static str,
+    pub crease: &'static str,
     /// In the header of the connection: the secret, or its name until it is released.
     credential: String,
     /// Codex has the connection too.
@@ -378,7 +386,7 @@ struct Library {
 }
 
 impl Library {
-    fn agents(&self, skills: u32) -> Tree {
+    pub fn agents(&self, skills: u32) -> Tree {
         let mut tree = Tree::new();
         let mut file = |path: &str, text: String, mode: u32| {
             tree.insert(format!("~/{path}"), Node::File(text.into_bytes(), mode));

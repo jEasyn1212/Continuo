@@ -53,8 +53,10 @@ fn crease(a: &Machine, name: &str) {
 
 #[test]
 fn a_script_and_a_command_from_the_other_machine_wait_for_this_one() {
-    let mut case = Case::new("G9");
-    let pair = Pair::sharing(&SHARED, &TWO);
+    freeze(&mut Case::new("G9"), &Pair::sharing(&SHARED, &TWO));
+}
+
+pub fn freeze(case: &mut Case, pair: &Pair) {
     let (a, b) = (&pair.a, &pair.b);
     let first = b.agents();
 
@@ -236,9 +238,7 @@ fn nothing_but_an_answer_lets_it_through() {
     let was = fs::read(&script).unwrap();
     fs::write(&script, "#!/bin/sh\necho not from here\n").unwrap();
     let theirs = b.agents();
-    let round = b
-        .by(Caller::background(Policy::FULL), "sync.run", json!({}))
-        .unwrap();
+    let round = b.unattended().unwrap();
     case.fact(
         "copy changed: the round says so",
         json!("external_change"),

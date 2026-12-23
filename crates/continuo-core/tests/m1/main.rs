@@ -6,9 +6,18 @@
 
 mod conflicts;
 mod connections;
+mod files;
 mod freeze;
+mod grading;
+mod killed;
 mod lab;
+mod leaving;
+mod looked;
 mod mainline;
+mod offline;
 mod reclaim;
 mod record;
 mod secrets;
+mod stale;
+mod takeover;
+mod undo;
