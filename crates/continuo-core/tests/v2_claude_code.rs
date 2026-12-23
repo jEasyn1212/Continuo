@@ -600,7 +600,7 @@ fn effects_extensions_degradation_unknown_version_and_interruption_recovery() {
         .effects
         .0
         .iter()
-        .any(|e| e.detail.contains("git status")));
+        .all(|e| !e.detail.contains("git status")));
 
     // Rendering the same text reports both effects and requires local confirmation (`Tier::Confirm`).
     let ImportContent::Note { markdown } = &item.content else {

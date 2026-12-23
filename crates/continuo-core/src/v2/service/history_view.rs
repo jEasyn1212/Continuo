@@ -14,14 +14,14 @@ use crate::{
         effects::{self as fx, EntryKey, Slot},
         git::publish::{logical_entry, Kept, SetName, Staging},
         secrets::sealed::Confidential,
-        sync::readers::code_path,
+        sync::readers::{self, Reads},
     },
     Result,
 };
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Text of conflicting files one response carries, next to the diffs `Differ` limits. What
@@ -32,7 +32,6 @@ type Tree = BTreeMap<String, String>;
 
 /// One entry between two commits, as one landing sees it. `None`: not there on that side.
 pub(super) struct Move {
-    slot: Slot,
     entry: String,
     /// Skills whose files belong to the change too: the ones a connection runs.
     runs: BTreeSet<String>,
@@ -41,6 +40,8 @@ pub(super) struct Move {
     /// File and blob the approved version of a connection came from. Its commit does not say:
     /// that one follows the worktree its program reads, where the file may be newer already.
     live: Option<(String, String)>,
+    /// What the approved version of a connection may load out of the library.
+    reads: Option<Reads>,
 }
 
 /// One file that differs, by blob ID.
@@ -106,6 +107,7 @@ pub(super) struct History<'a> {
     staging: &'a Staging,
     differ: Differ,
     confidential: Confidential,
+    worktree: PathBuf,
     main: String,
     trees: BTreeMap<String, Tree>,
     /// Blob of every version of every connection file, by path and entry digest.
@@ -114,12 +116,13 @@ pub(super) struct History<'a> {
 }
 
 impl<'a> History<'a> {
-    pub fn new(staging: &'a Staging, home: &Path) -> Result<Self> {
+    pub fn new(staging: &'a Staging, home: &Path, worktree: &Path) -> Result<Self> {
         Ok(Self {
             staging,
             // Library files are judged entry by entry here, before any text reaches it.
             differ: Differ::new(home, Confidential::default()),
             confidential: Confidential::load(staging),
+            worktree: worktree.to_path_buf(),
             main: staging
                 .head()?
                 .ok_or_else(|| Code::NotFound.err("no library commit"))?,
@@ -158,6 +161,13 @@ impl<'a> History<'a> {
         Ok(Some((path, id.clone())))
     }
 
+    fn reads(&self, item: Option<&Item>) -> Option<Reads> {
+        match item {
+            Some(Item::Mcp(m)) => readers::reads(m, &self.worktree),
+            _ => None,
+        }
+    }
+
     fn load(&mut self, commit: &str) -> Result<()> {
         if !self.trees.contains_key(commit) {
             let tree = self.staging.blob_ids(commit)?;
@@ -192,6 +202,7 @@ impl<'a> History<'a> {
         }
         let mut moved = Move::new(key, runs, live, to);
         moved.live = self.definition(item.as_ref())?;
+        moved.reads = self.reads(item.as_ref());
         Ok(moved)
     }
 
@@ -217,6 +228,7 @@ impl<'a> History<'a> {
                 Err(e) if Code::NotFound.is(&e) => return Ok(None),
                 Err(e) => return Err(e),
             }
+            moved.reads = self.reads(c.from.as_ref());
             out.push(moved);
         }
         Ok(Some(out))
@@ -268,7 +280,8 @@ impl<'a> History<'a> {
         Ok(differing(&|path| {
             let cause = path.starts_with("sets/")
                 || path.starts_with("layouts/")
-                || (m.slot == Slot::Mcp && code_path(path) && !path.starts_with("secrets/"));
+                || (m.reads.as_ref().is_some_and(|r| r.code(path))
+                    && !path.starts_with("secrets/"));
             cause.then(|| logical_entry(path).is_none_or(|e| hidden(&e)))
         }))
     }
@@ -417,12 +430,12 @@ impl Move {
         to: Option<String>,
     ) -> Self {
         Self {
-            slot: key.slot,
             entry: key.logical(),
             runs,
             from,
             to,
             live: None,
+            reads: None,
         }
     }
 }
@@ -511,7 +524,7 @@ mod tests {
         }
 
         fn history(&self) -> History<'_> {
-            History::new(&self.staging, &self.home).unwrap()
+            History::new(&self.staging, &self.home, &self.home.join("library")).unwrap()
         }
     }
 
