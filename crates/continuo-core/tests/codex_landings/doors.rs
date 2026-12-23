@@ -257,8 +257,8 @@ const ELSEWHERE: [(&str, &[&str]); 4] = [
         &["local.takeover_revert"],
     ),
     (
-        "writes credentials, never entries (`v2_c3`)",
-        &["secret.grant", "secret.forget"],
+        "writes credentials, never entries (`v2_c3`, `grant_shared`)",
+        &["secret.grant", "secret.revoke", "secret.forget"],
     ),
     (
         "writes no agent's files",

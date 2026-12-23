@@ -3,7 +3,6 @@
 //! `import` and `render`.
 pub mod filter;
 pub mod filter_view;
-mod json_splice;
 mod materialize;
 pub mod probes;
 mod stopped;

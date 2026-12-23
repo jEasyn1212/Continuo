@@ -76,14 +76,12 @@ export function Connections({
             key={dependentKey(d)}
             dependent={d}
             granted={progress.granted.includes(dependentKey(d))}
-            shared={
-              secrets.data?.uses?.find(
-                (use) =>
-                  use.id === d.secret &&
-                  use.entry === d.connection &&
-                  use.target === d.target,
-              )?.with ?? []
-            }
+            use={secrets.data?.uses?.find(
+              (use) =>
+                use.id === d.secret &&
+                use.entry === d.connection &&
+                use.target === d.target,
+            )}
             update={update}
           />
         ))}
@@ -96,7 +94,8 @@ interface Use {
   id: string;
   target: string;
   entry?: string;
-  /** Other landings that read the very same place. */
+  status?: string;
+  /** Other landings that read the same file, also those without this connection. */
   with?: string[];
 }
 
@@ -110,13 +109,13 @@ export const byConnection = (dependents: Dependent[]) => {
 function Release({
   dependent,
   granted,
-  shared,
+  use,
   update,
 }: {
   dependent: Dependent;
   granted: boolean;
-  /** Landings that are released with this one. */
-  shared: string[];
+  /** Its row in `secret.list`. */
+  use?: Use;
   update: Update;
 }) {
   const run = useLocalAction();
@@ -140,7 +139,12 @@ function Release({
             disabled={change.busy}
             onClick={() =>
               void change.go(
-                () => run("secret.grant", { id: secret, target }),
+                () =>
+                  run("secret.grant", {
+                    id: secret,
+                    target,
+                    entry: dependent.connection,
+                  }),
                 (done) => {
                   const { targets = [] } = (done ?? {}) as {
                     targets?: string[];
@@ -164,10 +168,13 @@ function Release({
           </button>
         )}
       </div>
-      {!granted && shared.length > 0 && (
+      {!granted && use?.status === "lapsed" && (
+        <p className="warn-text">以前的放行已失效，文件里还留着密钥。</p>
+      )}
+      {!granted && !!use?.with?.length && (
         <p className="muted">
-          {shared.map(title).join("、")}
-          读的是同一个文件，会一起放行。
+          {use.with.map(title).join("、")}{" "}
+          也读得到这个文件，其中用这条连接的会一起放行。
         </p>
       )}
       <Ended

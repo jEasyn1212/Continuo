@@ -3,18 +3,19 @@ import {
   call,
   ErrorNotice,
   Fold,
-  oneLine,
+  type KeptPackage,
+  KeptPackages,
+  type Landing,
   Panel,
   PathText,
   patient,
+  plainText,
+  Said,
   useAgents,
   useConnection,
   useLoad,
   useTitle,
   useTitleIn,
-  KeptPackages,
-  type KeptPackage,
-  type Landing,
 } from "../common";
 import { useChange } from "./change";
 import { keyOf, NextStep, Outcome, type Round } from "./parts";
@@ -57,7 +58,7 @@ function why(status: Landing["status"]): string {
   if (status.state === "disabled") return "本机已停用";
   if (status.state === "pending")
     return `要先设置 ${status.missing.join("、")}`;
-  return status.state === "blocked" ? oneLine(status.reason) : "";
+  return status.state === "blocked" ? plainText(status.reason) : "";
 }
 
 /**
@@ -110,7 +111,12 @@ export function Layouts({
                 {layout.needs.length > 0 &&
                   ` · 要先设置 ${layout.needs.join("、")}`}
               </small>
-              {layout.problem && <small>{oneLine(layout.problem)}</small>}
+              {layout.problem && (
+                <small>
+                  这个布局现在用不了：
+                  <Said text={layout.problem} />
+                </small>
+              )}
             </span>
             {layout.selected ? (
               <span className="tag done">正在用</span>

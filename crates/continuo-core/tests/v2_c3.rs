@@ -297,7 +297,7 @@ impl Rig {
     }
     fn status(&self) -> Status {
         grants::with_host(Rc::new(self.host.clone()), || {
-            grants::inspect(self.env(), &self.lock(), "desk", "paper")
+            grants::inspect(self.env(), &self.lock(), "desk", "archive", "paper")
         })
         .unwrap()
     }
@@ -504,10 +504,105 @@ fn unsafe_query_and_ambiguous_destinations_are_configuration_only() {
         ("mcp/second.toml", &http("two")),
         ("sets/common.toml", "mcp=['archive','second']\n"),
     ]);
-    assert!(a
+    let e = a
         .call(&interactive(), json!({"id":"paper","target":"desk"}))
-        .is_err());
+        .unwrap_err();
+    assert_eq!(
+        e.details.unwrap(),
+        json!({"reason": "ambiguous_route", "entries": ["archive", "second"]})
+    );
     assert!(!a.file().exists());
+    // One at a time, each confirmed for itself.
+    let ask = |entry: &str| json!({"id":"paper","target":"desk","entry":entry});
+    let done = a.call(&interactive(), ask("second")).unwrap();
+    assert_eq!(done["entry"], "second");
+    assert_eq!(a.status(), Status::Pending);
+    let native = a.native()["mcpServers"].clone();
+    assert!(native["second"].to_string().contains(TOKEN));
+    assert!(!native["archive"].to_string().contains(TOKEN));
+    a.call(&interactive(), ask("archive")).unwrap();
+    assert_eq!(a.status(), Status::Granted);
+    assert_eq!(a.native()["mcpServers"]["second"], native["second"]);
+    let e = a.call(&interactive(), ask("third")).unwrap_err();
+    assert_eq!(e.details.unwrap()["reason"], "no_route");
+}
+/// Says yes when the confirmation has these lines about where the secret goes, and no others.
+struct Places(&'static [&'static str]);
+impl LocalConfirmer for Places {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        clean(&format!("{r:?}"));
+        let lines: Vec<&str> = (r.summary.iter())
+            .filter(|line| line.starts_with("放在"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(lines.len(), self.0.len(), "{r:#?}");
+        for (line, start) in lines.iter().zip(self.0) {
+            assert!(line.starts_with(start), "{line}");
+        }
+        continuo_core::v2::contract::owner::testing::approve(r)
+    }
+}
+impl Rig {
+    fn grant_at(&self, places: &'static [&'static str]) {
+        let caller = Caller::app(Policy::FULL, Box::new(Places(places)));
+        let params = json!({"id":"paper","target":"desk"});
+        assert_eq!(self.call(&caller, params).unwrap()["status"], "已放行");
+        assert_eq!(self.status(), Status::Granted);
+    }
+}
+/// The connection is one destination: what it gets in both places is said and released once.
+#[test]
+fn a_secret_in_two_places_of_one_connection_is_released_with_both_shown() {
+    let a = Rig::init(&(http("one") + "X-Api-Key='${secret:paper}'\n"));
+    a.grant_at(&["放在请求头 Authorization、请求头 X-Api-Key；密钥写进 "]);
+    let headers = a.native()["mcpServers"]["archive"]["headers"].clone();
+    assert_eq!(headers["Authorization"], format!("Bearer {TOKEN}"));
+    assert_eq!(headers["X-Api-Key"], TOKEN);
+
+    let both = stdio("paper", "one", "API_KEY") + "PAPER_TOKEN='${secret:paper}'\n";
+    a.change(&[(MCP, &both)]);
+    a.grant_at(&["放在环境变量 API_KEY、环境变量 PAPER_TOKEN；密钥写进 "]);
+    let env = a.native()["mcpServers"]["archive"]["env"].clone();
+    assert_eq!(env, json!({"API_KEY":TOKEN,"PAPER_TOKEN":TOKEN}));
+}
+/// A query cannot name a variable, so the secret itself is written there: the confirmation does
+/// not say of one place what is only true of the other.
+#[test]
+fn each_place_of_a_secret_says_what_is_written_there() {
+    let both = query("api_key") + "[headers]\nAuthorization='Bearer ${secret:paper}'\n";
+    let mut a = Rig::init(&both);
+    let key = ("desk".to_string(), "paper".to_string());
+    a.host.variables.insert(key, "LOCAL_AUTH".into());
+    a.grant_at(&[
+        "放在地址里的参数 api_key；密钥写进 ",
+        "放在请求头 Authorization；",
+    ]);
+    let server = a.native()["mcpServers"]["archive"].clone();
+    assert_eq!(server["headers"]["Authorization"], "Bearer ${LOCAL_AUTH}");
+    let url = url::Url::parse(server["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.query_pairs().nth(1).unwrap().1, TOKEN);
+}
+#[test]
+fn one_more_place_or_another_one_for_a_released_secret_is_asked_again() {
+    let one = http("one");
+    let a = Rig::init(&one);
+    a.grant_at(&["放在请求头 Authorization；"]);
+    let changed = |mcp: String, places| {
+        let before = fs::read(a.file()).unwrap();
+        a.change(&[(MCP, &mcp)]);
+        assert_eq!(a.status(), Status::Pending);
+        assert_eq!(fs::read(a.file()).unwrap(), before);
+        a.grant_at(places);
+    };
+    changed(
+        one.clone() + "X-Api-Key='${secret:paper}'\n",
+        &["放在请求头 Authorization、请求头 X-Api-Key；"],
+    );
+    changed(
+        one.clone() + "X-Api-Token='${secret:paper}'\n",
+        &["放在请求头 Authorization、请求头 X-Api-Token；"],
+    );
+    changed(one, &["放在请求头 Authorization；"]);
 }
 #[test]
 fn recheck_unknown_publication_uses_observed_history_never_a_second_push() {
@@ -609,7 +704,7 @@ fn no_revival_after_unobserved_git_revert_or_ledger_rollback() {
     host.variables
         .insert(("desk".into(), "paper".into()), "LOCAL_AUTH".into());
     let status = grants::with_host(Rc::new(host), || {
-        grants::inspect(a.env(), &a.lock(), "desk", "paper")
+        grants::inspect(a.env(), &a.lock(), "desk", "archive", "paper")
     })
     .unwrap();
     assert_eq!(status, Status::Pending);
@@ -763,7 +858,7 @@ fn the_host_is_read_again_under_every_lock() {
         for pass in 1..=2 {
             let lock = a.lock();
             for _ in 0..2 {
-                grants::inspect(a.env(), &lock, "desk", "paper").unwrap();
+                grants::inspect(a.env(), &lock, "desk", "archive", "paper").unwrap();
                 assert_eq!(read.get(), pass);
             }
         }
