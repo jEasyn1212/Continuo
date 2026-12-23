@@ -430,13 +430,14 @@ fn a_landing_that_leaves_needs_no_new_release_and_one_that_returns_does() {
     assert_eq!(desk.text(CONFIG), config);
     desk.settled(&six);
 
-    // Back in the layout it takes nothing before it is accepted.
+    // Back in the layout it takes nothing before it is applied.
     desk.layout(|text| profile(text, "personal", true));
     assert_eq!(desk.text(CONFIG), config);
     assert_eq!(desk.has("press"), all(&six));
+    let back = json!({"target": "codex/personal"});
+    let plan = desk.ok("local.plan", back.clone());
     desk.asked();
-    let accept = json!({"item": "codex/personal:mcp:press", "decision": "accept"});
-    let done = desk.ok("sync.decide", accept);
+    desk.ok("local.apply", back);
     let words = [
         "连接「press」",
         "codex/personal 也要读它",
@@ -444,7 +445,7 @@ fn a_landing_that_leaves_needs_no_new_release_and_one_that_returns_does() {
         "重新放行",
     ];
     let says = |text: String| words.iter().all(|w| text.contains(w));
-    assert!(says(done["manual_steps"].to_string()), "{done:#}");
+    assert!(says(plan["manual_steps"].to_string()), "{plan:#}");
     let asked = desk.asked();
     assert!(says(asked[0].summary.join("\n")), "{:?}", asked[0].summary);
     // The landing arrives as a whole, so `fold` is taken back with it.
@@ -786,6 +787,9 @@ fn a_released_place_leaves_with_the_last_landing_that_reads_it() {
         assert_eq!(desk.text(path), files[n], "{path}");
     }
     switch("default");
+    for target in CODEX {
+        desk.ok("local.apply", json!({ "target": target }));
+    }
     let config = desk.text(CONFIG);
     assert!(config.contains("[mcp_servers.press]"), "{config}");
     assert!(!config.contains(PRIVATE), "{config}");

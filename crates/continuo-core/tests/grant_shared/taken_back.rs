@@ -105,18 +105,6 @@ fn a_reader_without_the_connection_waits_when_it_is_applied() {
 }
 
 #[test]
-fn a_reader_without_the_connection_waits_when_it_is_accepted() {
-    let desk = released();
-    let held = desk.ok("sync.held", json!({}))["held"].clone();
-    let accept = json!({"item": held[0]["item"], "decision": "accept"});
-    let done = desk.ok("sync.decide", accept);
-    says(&done["manual_steps"].to_string(), &TAKEN);
-    says(&desk.asked().pop().unwrap().summary.join("\n"), &TAKEN);
-    desk.accept_all();
-    waits(&desk);
-}
-
-#[test]
 fn a_reader_without_the_connection_waits_when_everything_is_taken_over_again() {
     let desk = released();
     let again = desk.ok("local.takeover_preview", json!({}));
@@ -144,7 +132,7 @@ fn a_reader_without_the_connection_that_leaves_is_new_when_it_returns() {
     desk.layout(|text| profile(text, "spare", true));
     assert_eq!(desk.text(CONFIG), config);
     desk.asked();
-    desk.accept_all();
+    desk.ok("local.apply", json!({"target": "codex/spare"}));
     let asked = desk.asked();
     let all: Vec<_> = asked.iter().flat_map(|a| a.summary.clone()).collect();
     says(&all.join("\n"), &TAKEN);
