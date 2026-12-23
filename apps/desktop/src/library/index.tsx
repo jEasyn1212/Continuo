@@ -316,6 +316,9 @@ export function LibraryPage() {
                         <span>{oneLine(e.title)}</span>
                         {e.vendor && <span className="tag">第三方</span>}
                         {e.encrypted && <span className="tag">加密</span>}
+                        {e.unreadable && (
+                          <span className="tag warn">读不了</span>
+                        )}
                       </button>
                     );
                   })}

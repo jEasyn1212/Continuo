@@ -26,6 +26,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// Everything a `Drift` borrows, owned in one place.
 struct Inputs {
@@ -34,6 +35,8 @@ struct Inputs {
     writer: Writer,
     pairs: Vec<(Instance, ResolvedTarget)>,
     unavailable: Vec<Value>,
+    /// By landing, the skills left out because the library's version cannot be read.
+    unreadable: BTreeMap<String, Vec<Value>>,
     /// While C4 holds the active worktree back, the entries it waits on: the fragments are
     /// judged against what this machine has live, the effective ledger's landings (review B N2).
     held_back: Option<Vec<String>>,
@@ -46,6 +49,7 @@ impl Inputs {
         if let Some(live) = Live::load(ctx.env)? {
             return Ok(Self {
                 held_back: Some(live.back.ledger.waiting(None)),
+                unreadable: BTreeMap::new(),
                 active: live.active,
                 host,
                 writer,
@@ -54,15 +58,29 @@ impl Inputs {
             });
         }
         let approved = Approved::load(ctx.env)?;
-        let (pairs, unavailable) = {
+        let (pairs, unreadable, unavailable) = {
             let view = approved.opened(ctx.env)?;
             let expansion = approved.expansion(ctx.env, &view)?;
-            let (resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
+            let (mut resolved, failed) = targets::resolve_all(ctx.env, &view, &expansion);
+            let ledger = effective_ops::ledger(ctx.env)?;
+            let taken = load_state(ctx.env.paths())?;
+            for r in &mut resolved {
+                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
+                r.keep(&ledger, given_back);
+            }
+            let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
+            let unreadable = unreadable.map(|r| {
+                let skills = r.unreadable.iter();
+                let skills = skills.map(|(id, s)| json!({"id": id, "why": s.words(id)}));
+                (r.target.id.clone(), skills.collect())
+            });
+            let unreadable = unreadable.collect();
             (
                 resolved
                     .into_iter()
                     .map(|r| (r.instance, r.target))
                     .collect::<Vec<_>>(),
+                unreadable,
                 failed
                     .into_iter()
                     .map(|(id, e)| json!({"target": id, "error": {"code": e.code, "message": e.message, "details": e.details}}))
@@ -74,6 +92,7 @@ impl Inputs {
             host,
             writer,
             pairs,
+            unreadable,
             unavailable,
             held_back: None,
         })
@@ -129,6 +148,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
         } else if !ledger.started(&target.id, instance) {
             row["not_started"] = json!(true);
+        }
+        if let Some(skills) = inputs.unreadable.get(&target.id) {
+            row["unreadable"] = json!(skills);
         }
         rows.push(row);
     }

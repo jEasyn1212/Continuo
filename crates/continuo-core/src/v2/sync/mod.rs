@@ -57,6 +57,9 @@ use std::{
 /// Landings a layout has that are not rendered here → their root, when it is known.
 pub type Absent = BTreeMap<String, Option<PathBuf>>;
 
+/// Skills whose `SKILL.md` cannot be read → why, and the version of the entry that is about.
+pub type Unreadable = BTreeMap<EntryKey, (String, String)>;
+
 /// What the integrator supplies.
 pub trait Hooks {
     /// Every landing of this machine resolved at `commit`: library at that commit → layout →
@@ -73,6 +76,11 @@ pub trait Hooks {
     /// theirs: leaving them out is never a request to delete.
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
+    }
+    /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
+    /// Never taken for removed: the version this machine approved stays, everything else goes on.
+    fn unreadable(&self, _commit: &str) -> Result<Unreadable> {
+        Ok(Unreadable::new())
     }
     /// C3 grant status of `secret` for `target` (`secrets::grants::inspect`); `false` = 待配置.
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool>;

@@ -23,8 +23,10 @@ use super::{
 use crate::{
     v2::{
         adapter::{self, host::AdapterHost},
-        compose::{self, Composition},
+        compose::{self, Composition, Unreadable},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
+        effective::Ledger,
+        effects::Slot,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
         secrets::sealed::{self, Opener},
@@ -223,6 +225,33 @@ pub(super) fn compose_landing(
 pub(super) struct Resolved {
     pub instance: Instance,
     pub target: ResolvedTarget,
+    /// Skills it should have and does not: the library's version cannot be read.
+    pub unreadable: Unreadable,
+    /// Those of them this machine installed before the library's got that way, and the commit of
+    /// the version it has ([`Resolved::keep`]). They are in `target`.
+    pub kept: BTreeMap<String, String>,
+}
+
+impl Resolved {
+    /// Leave the version of an unreadable skill where this machine installed one. What stands in
+    /// the agent's directory of a landing nobody applied here, or that was given back, is not
+    /// that version.
+    pub fn keep(&mut self, ledger: &Ledger, given_back: bool) {
+        let id = &self.target.id;
+        let Some(live) = ledger.landings.get(id) else {
+            return;
+        };
+        if given_back || !ledger.started(id, &self.instance) || live.moved_to(&self.instance) {
+            return;
+        }
+        for skill in &live.target.skills {
+            let commit = live.commit_of(Slot::Skill, &skill.id);
+            if let (true, Some(commit)) = (self.unreadable.contains_key(&skill.id), commit) {
+                self.kept.insert(skill.id.clone(), commit.to_owned());
+                self.target.skills.push(skill.clone());
+            }
+        }
+    }
 }
 
 pub(super) fn resolve(
@@ -260,6 +289,8 @@ pub(super) fn resolve(
     Ok(Resolved {
         instance,
         target: composed.target,
+        unreadable: composed.unreadable,
+        kept: BTreeMap::new(),
     })
 }
 
@@ -312,13 +343,14 @@ pub(super) fn landings_at(
     selection: &Selection,
     commit: &str,
 ) -> Result<Vec<(Instance, ResolvedTarget)>> {
-    Ok(landed_at(env, lock, state, selection, commit)?.ready)
+    let ready = landed_at(env, lock, state, selection, commit)?.ready;
+    Ok(ready.into_iter().map(|r| (r.instance, r.target)).collect())
 }
 
 /// The landings of a commit, and those left out because an encrypted entry they use cannot be
 /// opened on this machine: never a layout change, only a pause with a reason.
 pub(super) struct Landed {
-    pub ready: Vec<(Instance, ResolvedTarget)>,
+    pub ready: Vec<Resolved>,
     pub unopened: Vec<Unopened>,
     /// Every landing the layout has that is not in `ready`, with its root when that is known:
     /// paused, agent missing, shadowed or unopened.
@@ -405,9 +437,9 @@ pub(super) fn landed_at(
         .collect();
     let ready = resolved
         .into_iter()
-        .map(|r| {
-            let target = rebase(r.target, export.path(), &state.repo);
-            (r.instance, target)
+        .map(|r| Resolved {
+            target: rebase(r.target, export.path(), &state.repo),
+            ..r
         })
         .collect();
     Ok(Landed {

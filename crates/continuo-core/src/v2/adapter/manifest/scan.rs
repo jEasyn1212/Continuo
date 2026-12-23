@@ -16,7 +16,7 @@ pub(super) enum Detector {
 }
 
 /// One finding: what kind, and a short description without the matched command text.
-pub(super) struct Finding {
+pub(crate) struct Finding {
     pub kind: EffectKind,
     pub detail: String,
 }

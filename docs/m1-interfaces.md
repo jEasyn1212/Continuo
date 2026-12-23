@@ -2422,3 +2422,39 @@ Programs::of(home).find("codex") // Missing | Refused { path, why } | Found { pa
 - 人自己建的、指向知识库检出的链接，没接管之前仍随检出前进而变。指向别处的不受影响。
 
 **用例**：`v2_import_layout` 的 `not_started`（只有文字；已有同名技能；两种都改内容、连跑几轮、再接管成功，原来的文件和软链读到的内容不变；单个落点应用、没有东西可写；旧清单；共用 `AGENTS.md`），`v2_library_ops` 的 `codex_landings::decide`（共用的技能还在等决定）。
+
+### 12.32 头部读不了的技能只挡它自己（`m1-skill-head`）
+
+`SKILL.md` 开头写成 `description: Use when: folding`（冒号后有空格、没加引号）不是合法的 YAML。Claude Code 能容忍，知识库的格式不允许（format-v1 §5）。以前库里有一个这样的技能，整个布局就算不出来：`local.plan` 报错，同步页把它列成删除。
+
+**怎么算读不了**　`SKILL.md` 不是以两行 `---` 括起头部、头部不是合法 YAML、缺 `name` 或 `description`。原因由服务给出一句话，点名文件和行号，不引用原文（加密的技能也有头部）。
+
+**导入**　`import.batch_preview` 的条目多两个字段：
+
+| 字段 | 含义 |
+|---|---|
+| `unreadable` | 为什么读不了，如「SKILL.md 第 3 行读不了：…」；读得了时是 `null` |
+| `quote` | 给说明加上引号就能读。`{line, before, after}`：第几行、改前、改后。加了也没用的是 `null`，这时 `selectable: false` |
+
+- 其他条目照常导入。
+- 选中带 `quote` 的条目时，要在 `choices.<key>` 里带 `quote_description: true`，不带就拒绝整次预览或提交，点名是哪个技能。别的条目带了它也拒绝。
+- 加引号只改存进知识库的那份，只动说明那一行，agent 里的原文件不动。原文以后再导入，认得是同一份；接管时也认得，不算冲突。
+- `before`、`after` 是人写的内容，MCP 和后台只拿到 `line`。
+- 只处理写在一行里、没有加过引号的说明。说明分几行写的，各家怎么读不一致，要自己改。看着像含有密钥的行也不给这个选项。第三方技能要和来源一致，只点名哪一行。
+
+**库里已经有这样的条目**　可能来自别的电脑，或手工提交。
+
+- 这个技能单独停着，同一个落点的其他条目照常更新。这台电脑装过旧版本的，旧版本留着；没装过的，不写。agent 里原来那份不动，不撤除。
+- 每轮同步把它记成等待：`class` 是 `pause`，`reasons` 是 `[{"reason": "unreadable"}]`，`candidate` 非空，`effects[0].detail` 写明技能和行号。不能接受，`sync.decide` 返回同一句原因。改好以后下一轮照常判断。
+- `local.plan`、`local.apply`、`local.takeover_preview`、`local.takeover` 不因此报错，`manual_steps` 里说明。
+- 用 `${skill_dir:<id>}` 引用它的连接，已经绑定的旧副本照用；还没绑定过的，一起等。别的技能 `requires` 它的，照常安装。
+- `local.status` 的 `targets[]` 多 `unreadable: [{id, why}]`，没有时不写。
+- `library.list`、`library.read` 的技能行多 `unreadable`；`library.compose_preview` 多 `unreadable: [{id, why}]`。
+- 这台电脑有落点在用的技能，`library.write`、`library.preview` 拒绝会让它头部变成这样的编辑，`details.targets[]` 带 `skill` 和 `line`。
+
+**限制**
+
+- 只管技能。笔记的头部写错，仍然挡住用到它的整个落点。
+- 知识库页只说明原因，没有一键加引号，要自己改那一行。
+
+**用例**：`v2_import_layout` 的 `bad_head`（导入时漏掉一个或加上引号；装过旧版本的留着；没装过的不碰 agent 自己的那份；编辑被拒），`v2_c4_wiring` 的 `a_connection_keeps_the_copy_of_a_skill_that_became_unreadable`，`library::head` 单测。

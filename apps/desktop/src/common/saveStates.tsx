@@ -47,6 +47,8 @@ export interface LocalStatus {
     given_back?: { batch_id: string; at: number };
     /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
     not_started?: boolean;
+    /** Skills left out here because their `SKILL.md` cannot be read. */
+    unreadable?: { id: string; why: string }[];
   }[];
   unavailable: { target: string; error: { code: string; message: string } }[];
   held_back?: { items: string[] };

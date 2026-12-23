@@ -19,7 +19,7 @@ use crate::{
             RepoBlob, RepoChangeset, RepoFileChange, ScopedView,
         },
         git::control::Git,
-        library::Reviewed,
+        library::{head, Reviewed},
     },
     Error, Result,
 };
@@ -372,36 +372,19 @@ fn screen(bytes: &[u8], roots: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn check_skill(bytes: &[u8]) -> Result<String> {
-    let err = || bad("invalid SKILL.md frontmatter");
-    let mut lines = bytes
-        .split(|b| *b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
-    if lines.next() != Some(b"---".as_slice()) {
-        return Err(err());
+/// The text of a `SKILL.md`, or as much of it as was read.
+fn header(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
     }
-    let mut yaml = Vec::new();
-    for line in lines {
-        if line == b"---" {
-            let fields: serde_yaml::Mapping = serde_yaml::from_slice(&yaml).map_err(|_| err())?;
-            if ["name", "description"].iter().all(|k| {
-                fields
-                    .get(*k)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty())
-            }) {
-                return Ok(fields
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(err)?
-                    .into());
-            }
-            return Err(err());
-        }
-        yaml.extend_from_slice(line);
-        yaml.push(b'\n');
+}
+
+fn check_skill(bytes: &[u8]) -> Result<()> {
+    match head::read(header(bytes)) {
+        Ok(_) => Ok(()),
+        Err(why) => Err(bad(&why.words())),
     }
-    Err(err())
 }
 
 fn digest(files: &Map<SnapshotFile>) -> String {
@@ -1373,12 +1356,12 @@ pub fn bind_copy(
     Ok(())
 }
 
-pub(crate) fn copy_name(root: &Path) -> Result<String> {
+pub(crate) fn copy_header(root: &Path) -> Result<String> {
     let (file, _, _) = open(root, "SKILL.md")?;
     let mut bytes = vec![];
     file.take(ScopedView::DEFAULT_LIMIT)
         .read_to_end(&mut bytes)?;
-    check_skill(&bytes)
+    Ok(header(&bytes).to_owned())
 }
 
 pub(crate) fn verify_copy(root: &Path, expected: &Map<SnapshotFile>) -> Result<()> {

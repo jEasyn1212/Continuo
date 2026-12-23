@@ -454,6 +454,46 @@ fn a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round() {
     lab.sentinel_intact();
 }
 
+/// The skill got a head nobody can read: it waits alone, and the connection that runs its script
+/// stays bound to the copy it has.
+#[test]
+fn a_connection_keeps_the_copy_of_a_skill_that_became_unreadable() {
+    let lab = Lab::new();
+    lab.imported();
+    let set = fs::read_to_string(lab.library().join("sets/common.toml")).unwrap();
+    let set = format!("{set}skills = [\"fold\"]\nmcp = [\"fold\"]\n");
+    lab.reviewed_files(&[
+        ("skills/fold/SKILL.md", FOLD_SKILL, false),
+        ("skills/fold/run.sh", FOLD_RUN, true),
+        ("mcp/fold.toml", FOLD_MCP, false),
+        ("sets/common.toml", set.as_bytes(), false),
+    ]);
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let native = fs::read_to_string(lab.home.join(".claude.json")).unwrap();
+    let bound = lab.ledger()["landings"]["claude-code"]["bound"].clone();
+
+    let broken = b"---\nname: fold\ndescription: Use when: folding\n---\n\nFold twice.\n";
+    lab.reviewed_files(&[("skills/fold/SKILL.md", broken, false)]);
+    for _ in 0..2 {
+        lab.ok("sync.run", json!({}));
+        let listed = lab.ok("sync.held", json!({}));
+        let held = listed["held"].as_array().unwrap();
+        assert_eq!(held.len(), 1, "{listed}");
+        assert_eq!(held[0]["item"], "claude-code:skill:fold");
+        assert_eq!(held[0]["reasons"], json!([{"reason": "unreadable"}]));
+        assert_eq!(lab.ledger()["landings"]["claude-code"]["bound"], bound);
+    }
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    let again = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(again["writes"], 0, "{again}");
+    let after = fs::read_to_string(lab.home.join(".claude.json")).unwrap();
+    assert_eq!(after, native);
+    lab.sentinel_intact();
+}
+
 /// Review B M3 recheck F3: a hand-edited connection is graded by what resolving it does.
 /// Restoring it writes the connection back, which needs macOS to verify the device owner;
 /// leaving it unmanaged changes no connection, so presence is enough.

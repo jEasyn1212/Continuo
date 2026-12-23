@@ -52,6 +52,8 @@ struct ServiceHooks<'a> {
     unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
+    /// Per commit already resolved, the skills whose library version cannot be read.
+    unreadable: RefCell<BTreeMap<String, sync::Unreadable>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -84,7 +86,17 @@ impl Hooks for ServiceHooks<'_> {
                 self.absent
                     .borrow_mut()
                     .insert(commit.to_owned(), landed.absent);
-                landed.ready
+                let skills = landed.ready.iter().flat_map(|r| {
+                    r.unreadable.iter().map(|(id, skill)| {
+                        let key = EntryKey::new(&r.target.id, Slot::Skill, id);
+                        (key, (skill.words(id), skill.sha256.clone()))
+                    })
+                });
+                self.unreadable
+                    .borrow_mut()
+                    .insert(commit.to_owned(), skills.collect());
+                let ready = landed.ready.into_iter();
+                ready.map(|r| (r.instance, r.target)).collect()
             }
         };
         if let Some(known) = known {
@@ -115,6 +127,14 @@ impl Hooks for ServiceHooks<'_> {
             .get(commit)
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn unreadable(&self, commit: &str) -> Result<sync::Unreadable> {
+        if !self.unreadable.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        let known = self.unreadable.borrow();
+        Ok(known.get(commit).cloned().unwrap_or_default())
     }
 
     fn given_back(&self, target: &str, instance: &Instance) -> bool {
@@ -182,6 +202,7 @@ fn engine<T>(
         local,
         unopened: RefCell::default(),
         absent: RefCell::default(),
+        unreadable: RefCell::default(),
         resolved,
         takeover: load_state(env.paths())?,
     };

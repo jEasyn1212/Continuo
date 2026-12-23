@@ -203,6 +203,7 @@ const REASONS: Record<string, string> = {
   not_granted: "它要用的密钥还没有在这台电脑上放行。",
   no_answer:
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问。",
+  unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   summary: "它是离线期间积下的改动，要先看过汇总。",

@@ -186,6 +186,9 @@ pub enum Reason {
     GivenBack,
     /// Nobody applied the landing or took it over on this machine yet. The same as above.
     NotStarted,
+    /// The `SKILL.md` of the library's version has no head that can be read: only this skill
+    /// waits, until the library's is corrected.
+    Unreadable,
     /// A reader of the active worktree cannot be redirected to the approved copy this round.
     Unisolated,
     /// Another target reads the same physical resource and holds it.
@@ -203,6 +206,7 @@ impl Reason {
             | Reason::NoAnswer
             | Reason::GivenBack
             | Reason::NotStarted
+            | Reason::Unreadable
             | Reason::Unisolated => Class::Pause,
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
             Reason::Effect { .. }

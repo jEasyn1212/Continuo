@@ -716,6 +716,52 @@ test("The choice shows origin, merged copies, reasons to skip and where a secret
   });
 });
 
+test("A skill whose description lacks quotes waits alone, and gets them only when ticked", async () => {
+  const quote = {
+    line: 3,
+    before: "description: Use when: folding",
+    after: 'description: "Use when: folding"',
+  };
+  world.items = [
+    item("rules"),
+    item("fold", {
+      kind: "skill",
+      unreadable: "SKILL.md 第 3 行读不了",
+      quote,
+    }),
+    item("kite", {
+      kind: "skill",
+      column: { column: "attention", reason: "SKILL.md 的开头读不了" },
+      unreadable: "SKILL.md 的开头缺少说明（description）",
+      selectable: false,
+    }),
+  ];
+  await connected();
+  await screen.findByText("已勾选 1 项");
+  const asked = screen.getByRole("region", { name: "要你决定的" });
+  expect(asked.textContent).toContain("SKILL.md 第 3 行读不了");
+  expect(asked.textContent).toContain("缺少说明（description）");
+  expect(asked.textContent).toContain("agent 里的原文件不动");
+  const lines = screen.getByRole("group", { name: "fold 改前改后" });
+  expect(lines.textContent).toContain(quote.before);
+  expect(lines.textContent).toContain(quote.after);
+  expect(screen.queryByLabelText(/给 kite 的说明/)).toBeNull();
+  const tick = "给 fold 的说明加上引号再导入";
+  await act(async () => fireEvent.click(screen.getByLabelText(tick)));
+  await screen.findByText("已勾选 2 项");
+  await click("核对要导入的内容");
+  await screen.findByRole("button", { name: "导入这 2 项" });
+  expect(now()).toContain("说明会加上引号（第 3 行）");
+  expect(now()).toContain(quote.after);
+  await click("导入这 2 项");
+  await confirm();
+  await waitFor(() => expect(changes("import.batch_commit")).toHaveLength(1));
+  expect(changes("import.batch_commit")[0].params.choices).toEqual({
+    "key-rules": { id: "rules", set: "common" },
+    "key-fold": { id: "fold", set: "common", quote_description: true },
+  });
+});
+
 test("Each item says why it goes where, can be changed, and shows where it lands", async () => {
   const one = {
     column: { column: "common" },

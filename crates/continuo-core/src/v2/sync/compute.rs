@@ -6,7 +6,7 @@
 use super::{
     readers,
     together::{layout, Together},
-    Absent, Engine, Request,
+    Absent, Engine, Request, Unreadable,
 };
 use crate::{
     v2::{
@@ -395,6 +395,8 @@ impl Engine<'_> {
         pairs: &[(Instance, ResolvedTarget)],
         commit: &str,
         unbound: &mut BTreeSet<EntryKey>,
+        unreadable: &Unreadable,
+        approved: &Entries,
     ) -> Result<Entries> {
         let mut out = Entries::new();
         for (_, t) in pairs {
@@ -413,7 +415,20 @@ impl Engine<'_> {
                                 commit: commit.to_owned(),
                             }),
                             None => {
-                                unbound.insert(key_of(&t.id, slot, &id));
+                                let key = key_of(&t.id, slot, &id);
+                                // It goes on with the version this machine kept.
+                                let kept = approved
+                                    .get(&key)
+                                    .filter(|_| {
+                                        unreadable.contains_key(&key_of(&t.id, Slot::Skill, &skill))
+                                    })
+                                    .and_then(|a| a.bound.iter().find(|b| b.skill.id == skill));
+                                match kept {
+                                    Some(b) => bound.push(b.clone()),
+                                    None => {
+                                        unbound.insert(key);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1195,6 +1210,10 @@ impl Engine<'_> {
             Some(c) => self.hooks.unopened(c)?,
             None => BTreeMap::new(),
         };
+        let unreadable = match &commit {
+            Some(c) => self.hooks.unreadable(c)?,
+            None => Default::default(),
+        };
         let mut absent = match &commit {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
@@ -1234,7 +1253,7 @@ impl Engine<'_> {
             .collect();
         let mut unbound = BTreeSet::new();
         let desired = match &commit {
-            Some(c) => self.desired(&pairs, c, &mut unbound)?,
+            Some(c) => self.desired(&pairs, c, &mut unbound, &unreadable, &approved)?,
             None => Entries::new(),
         };
         let identity = |tid: &str| -> Result<Option<bool>> {
@@ -1285,7 +1304,7 @@ impl Engine<'_> {
             } => {
                 method = "sync.run";
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
-                keys.extend(desired.keys().cloned());
+                keys.extend(desired.keys().chain(unreadable.keys()).cloned());
                 for k in keys.difference(later) {
                     let a = approved.get(k);
                     let d = desired.get(k);
@@ -1319,6 +1338,15 @@ impl Engine<'_> {
                         );
                         content.insert(k.clone(), ce);
                         let candidate = digest_json(&("unopened", c, k))?;
+                        changed.insert(k.clone(), (va, Some(candidate), None));
+                        continue;
+                    }
+                    if let Some((why, version)) = unreadable.get(k) {
+                        let mut ce = Effects::none();
+                        ce.push(EffectKind::Unknown, None, why.clone());
+                        tiers.add(k, Reason::Unreadable);
+                        content.insert(k.clone(), ce);
+                        let candidate = digest_json(&("unreadable", version))?;
                         changed.insert(k.clone(), (va, Some(candidate), None));
                         continue;
                     }
@@ -1384,7 +1412,11 @@ impl Engine<'_> {
                         }
                     }
                     if unbound.contains(k) {
-                        ce.push(EffectKind::Unknown, None, "${skill_dir:} 写的技能不存在");
+                        ce.push(
+                            EffectKind::Unknown,
+                            None,
+                            "${skill_dir:} 写的技能不存在，或者它的 SKILL.md 读不了",
+                        );
                     }
                     for e in &ce.0 {
                         tiers.add(k, Reason::Effect { kind: e.kind });
@@ -1457,6 +1489,9 @@ impl Engine<'_> {
                     }
                     // Which one it is: not always the entry that was chosen.
                     let which = || serde_json::json!({ "item": k.to_string() });
+                    if let Some((why, _)) = unreadable.get(k) {
+                        return Err(Code::Blocked.err(why.clone()).details(which()));
+                    }
                     if h.class == Class::Pause {
                         return Err(Code::Blocked
                             .err(
@@ -1624,7 +1659,7 @@ impl Engine<'_> {
                 (Some(w), _) => {
                     let mut ignore = BTreeSet::new();
                     let pairs = self.hooks.landings(w)?;
-                    let mut at_w = self.desired(&pairs, w, &mut ignore)?;
+                    let mut at_w = self.desired(&pairs, w, &mut ignore, &unreadable, &approved)?;
                     at_w.extend(self.unopened_at(w, &self.hooks.unopened(w)?, &approved)?);
                     at_w
                 }

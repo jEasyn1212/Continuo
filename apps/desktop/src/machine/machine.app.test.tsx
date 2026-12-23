@@ -209,6 +209,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       landing("newer"),
       landing("mine"),
       landing("untouched"),
+      landing("skipping"),
     );
   const one = (target: string, state: string) => ({
     target,
@@ -227,11 +228,16 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       one("mine", "edited"),
       // It shares a file that another landing already writes.
       { ...one("untouched", "update"), not_started: true },
+      // Only that skill stays as it is; the landing can still be written.
+      {
+        ...one("skipping", "clean"),
+        unreadable: [{ id: "fold", why: "SKILL.md 第 3 行读不了" }],
+      },
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
     ],
-    held_back: { items: ["frozen:note:rules"] },
+    held_back: { items: ["frozen:note:rules", "skipping:skill:fold"] },
     takeover: {
       alerts: [],
       paused_targets: ["old-tool"],
@@ -249,6 +255,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✎本机改过",
     "❄冻结中",
     "−会移除",
+    "⚠有技能读不了",
     "○还没写入",
     "○还没写入",
     "✔一致",

@@ -22,6 +22,7 @@ use crate::{
         effective::exec,
         import::batch,
         layout::single::Selection,
+        takeover::store::load_state,
         takeover::{
             self, Blocker, BlockerKind, LandingReadiness, LegacyController, ManualOnlyLegacy,
             Takeover, TakeoverLanding, Without,
@@ -31,7 +32,11 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeSet, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 /// What C5 asks of the integrator, answered from this machine's approved state.
 /// Commit and layout are read when C5 asks for them: recovery and write-back detection never
@@ -117,10 +122,22 @@ impl takeover::Hooks for ServiceHooks<'_> {
             return Ok(Vec::new());
         };
         let landed = targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+        let ledger = super::effective_ops::ledger(self.env)?;
+        let taken = load_state(self.env.paths())?;
         let mut out: Vec<TakeoverLanding> = landed
             .ready
             .into_iter()
-            .map(|(instance, target)| TakeoverLanding::ready(instance, target))
+            .map(|mut r| {
+                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
+                r.keep(&ledger, given_back);
+                TakeoverLanding {
+                    unreadable: (r.unreadable.iter())
+                        .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id)))
+                        .collect(),
+                    kept: r.kept,
+                    ..TakeoverLanding::ready(r.instance, r.target)
+                }
+            })
             .collect();
         // An encrypted entry this machine cannot open stops its landing with the reason,
         // instead of the landing silently missing.
@@ -130,6 +147,8 @@ impl takeover::Hooks for ServiceHooks<'_> {
             readiness: LandingReadiness::Blocked {
                 reason: u.error.message,
             },
+            unreadable: Vec::new(),
+            kept: BTreeMap::new(),
         }));
         // A folder alone is not an agent: its landing is not one to take over.
         let mut failed = landed.failed;

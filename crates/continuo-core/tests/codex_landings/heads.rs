@@ -8,7 +8,7 @@ use super::{
 
 const TARGET: &str = "claude-desk";
 const FILE: &str = ".claude-desk/skills/fold/SKILL.md";
-/// What the library takes for a skill, and what it refuses: its first line has to be `---`.
+/// What the library takes for a skill, and what it leaves out of every agent: its first line has to be `---`.
 const HEADS: [(&str, &str); 13] = [
     (
         "lf",
@@ -77,22 +77,24 @@ fn a_first_install_asks_about_them() {
     for (at, (name, head)) in HEADS.into_iter().enumerate() {
         skill(&lab, head, name);
         let params = json!({ "target": TARGET });
-        let plan = lab.batch("local.plan", params.clone());
-        assert_eq!(plan.is_ok(), at < TAKEN, "{name}");
-        if let Ok(plan) = plan {
+        let plan = lab.ok("local.plan", params.clone());
+        let mut files = plan["files"].as_array().unwrap().iter();
+        let written = files.any(|f| f["path"].as_str().unwrap().ends_with(FILE));
+        assert_eq!(written, at < TAKEN, "{name}: {plan:#}");
+        if at < TAKEN {
             let effects = plan["effects"].as_array().unwrap();
             let asks = effects.iter().any(|e| e["kind"] == "tool_permission");
             assert!(asks, "{name}: {plan:#}");
+        } else {
+            let steps = plan["manual_steps"].to_string();
+            assert!(steps.contains("「fold」"), "{name}: {steps}");
         }
         let caller = Caller::mcp(Policy::FULL);
         let refused = lab.service.call(&caller, "local.apply", params);
-        let code = refused.unwrap_err().code;
-        assert_eq!(
-            code == "needs_local_confirmation",
-            at < TAKEN,
-            "{name}: {code}"
-        );
+        assert_eq!(refused.unwrap_err().code, "needs_local_confirmation");
     }
+    // The last one is refused by the library: the landing is applied without it.
+    apply(&lab, TARGET);
     assert!(!lab.home.join(FILE).exists());
 }
 

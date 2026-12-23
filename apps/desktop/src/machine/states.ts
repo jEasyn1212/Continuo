@@ -120,6 +120,14 @@ const ABSENT: State = {
   about:
     "布局写的目录里没有这个 agent 的配置。先在这台电脑上装好并运行一次，再点「刷新」。",
 };
+/** Everything else of the landing goes on. */
+const SKIPPED: State = {
+  rank: 12,
+  mark: "⚠",
+  text: "有技能读不了",
+  about:
+    "知识库里有技能的 SKILL.md 开头读不了，所以只有它没更新，本机现有的那份不动。其他内容照常。到知识库里改好就行。",
+};
 export const UNREADABLE: State = {
   rank: 2,
   mark: "⚠",
@@ -174,6 +182,7 @@ export function stateOf(
         : (REGIONS[r.status] ?? UNKNOWN),
     );
   if (held.length) states.push(REGIONS.pending_review);
+  if (unreadableOf(status, id).length) states.push(SKIPPED);
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
@@ -201,14 +210,24 @@ export const notStarted = (
   return !!status && (!row || !!row.not_started);
 };
 
-/** Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`. */
+const unreadableOf = (status: MachineStatus | undefined, target: string) =>
+  status?.targets.find((t) => t.target === target)?.unreadable ?? [];
+
+/**
+ * Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`.
+ * A skill that cannot be read waits for a correction instead, and keeps nothing else waiting.
+ */
 export const heldOf = (
   status: MachineStatus | undefined,
   target: string,
   waiting: string[] = [],
 ): string[] =>
-  [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter((i) =>
-    i.startsWith(`${target}:`),
+  [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter(
+    (i) =>
+      i.startsWith(`${target}:`) &&
+      !unreadableOf(status, target).some(
+        (s) => i === `${target}:skill:${s.id}`,
+      ),
   );
 
 /** Not readable where the layout points now: the landing moved, and that waits for a decision. */

@@ -44,6 +44,10 @@ export interface Item {
   encryption_prompt: string | null;
   warnings: string[];
   selectable: boolean;
+  /** Why this skill cannot be read as it is: the file and the line, in the service's words. */
+  unreadable?: string | null;
+  /** Quotes around the description would cure it; the two texts only come to a person. */
+  quote?: { line: number; before?: string; after?: string } | null;
 }
 /** Something found here that the library has already. */
 export interface Existing {
@@ -77,6 +81,8 @@ export interface Choice {
   only?: string[];
   encrypt?: boolean;
   secrets?: Record<string, Destination>;
+  /** Store it with the description in quotes; the only way to import what has `quote`. */
+  quote_description?: boolean;
 }
 /** Folders the person named for one third-party skill, and what they filled in. */
 export interface VendorGrant {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::v2::{
-    adapter::{host::AdapterStatus, transforms::marked},
+    adapter::{host::AdapterStatus, manifest::scan::scan_skill_frontmatter, transforms::marked},
     effects::{note_tokens, skill_effects},
 };
 
@@ -45,6 +45,8 @@ fn candidate(
         encryption_prompt: None,
         fields: vec![],
         pins: vec![],
+        unreadable: None,
+        quote: None,
         external: None,
         warnings: vec![],
         selectable: true,
@@ -715,6 +717,34 @@ impl Inventory {
         let mut row = candidate(name, EntryKind::Skill, loc, item.column, digest, effects)?;
         if !selectable {
             row.column = attention("需提供来源锁")
+        }
+        let doc = match &content {
+            Content::Package(files) => files.get("SKILL.md"),
+            _ => None,
+        };
+        let doc = doc.and_then(|blob| std::str::from_utf8(&blob.content).ok());
+        if let Some(Err(why)) = doc.map(head::read) {
+            row.unreadable = Some(why.words());
+            // A line that looks like it holds a secret is not shown, and not imported either.
+            let fix = doc
+                .and_then(head::quoted)
+                .filter(|fix| redact::suspect(fix.before.as_bytes()).is_none());
+            row.column = attention("SKILL.md 的开头读不了");
+            selectable = fix.is_some();
+            if let Some(fix) = fix {
+                // What the adapter said about the head was about one it could not read.
+                row.effects.0.retain(|e| e.kind != EffectKind::Unknown);
+                row.column = Column::Common;
+                if let Some(found) = scan_skill_frontmatter(&fix.text) {
+                    row.column = attention(&found.detail);
+                    row.effects.push(found.kind, None, found.detail);
+                }
+                row.quote = Some(Quote {
+                    line: fix.line,
+                    before: fix.before,
+                    after: fix.after,
+                });
+            }
         }
         row.selectable = selectable;
         row.warnings = warnings;

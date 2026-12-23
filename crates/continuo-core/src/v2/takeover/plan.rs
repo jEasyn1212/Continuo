@@ -56,6 +56,11 @@ pub struct TakeoverLanding {
     pub instance: Instance,
     pub target: ResolvedTarget,
     pub readiness: LandingReadiness,
+    /// Skills of the library left out of `target` because their `SKILL.md` cannot be read, in
+    /// words. What the agent has of them stays.
+    pub unreadable: Vec<String>,
+    /// Those of them this machine installed at an earlier commit: they are in `target`.
+    pub kept: BTreeMap<String, String>,
 }
 
 impl TakeoverLanding {
@@ -64,6 +69,8 @@ impl TakeoverLanding {
             instance,
             target,
             readiness: LandingReadiness::Ready,
+            unreadable: Vec::new(),
+            kept: BTreeMap::new(),
         }
     }
 }
@@ -617,6 +624,12 @@ impl Takeover<'_> {
         // Several landings of one agent install the same copy: it is read once.
         let mut copies: BTreeSet<PathBuf> = BTreeSet::new();
 
+        // The commit a skill is taken from.
+        let commit_of = |id: &str| {
+            let kept = landings.iter().find_map(|l| l.kept.get(id));
+            kept.unwrap_or(&commit)
+        };
+
         // First collect all skills across landings so `${skill_dir:ID}` can resolve them.
         for l in &landings {
             for s in &l.target.skills {
@@ -638,7 +651,8 @@ impl Takeover<'_> {
                 let skill = resolved_skills_index.get(skill_id).ok_or_else(|| {
                     Code::Blocked.err("merge driver references a skill not present in commit")
                 })?;
-                let copy = held::skill(self.paths, self.staging, &commit, skill)?;
+                let from = commit_of(skill_id);
+                let copy = held::skill(self.paths, self.staging, from, skill)?;
                 for c in copy.changes {
                     held_copy_changes.insert(c.path.clone(), c);
                 }
@@ -799,8 +813,12 @@ impl Takeover<'_> {
                 target_commits.insert(effective::slot_key(Slot::OnDemand, &n.id), commit.clone());
             }
             for s in &logical_target.skills {
-                target_commits.insert(effective::slot_key(Slot::Skill, &s.id), commit.clone());
+                target_commits.insert(
+                    effective::slot_key(Slot::Skill, &s.id),
+                    commit_of(&s.id).clone(),
+                );
             }
+            all_manual_steps.extend(landing.unreadable.iter().cloned());
             for m in &logical_target.mcp {
                 target_commits.insert(effective::slot_key(Slot::Mcp, &m.id), commit.clone());
             }
@@ -811,7 +829,8 @@ impl Takeover<'_> {
                 .iter_mut()
                 .zip(logical_target.skills.iter_mut())
             {
-                if r_skill.root.starts_with("vendor/") {
+                let kept = landing.kept.contains_key(&r_skill.id);
+                if r_skill.root.starts_with("vendor/") && !kept {
                     let lock_path = format!("vendor/{}/lock.toml", r_skill.id);
                     if !commit_files.contains_key(&lock_path) {
                         blockers.push(blocker(
@@ -860,7 +879,7 @@ impl Takeover<'_> {
                 if !skill_ok {
                     continue;
                 }
-                if r_skill.install == SkillInstall::Copy {
+                if r_skill.install == SkillInstall::Copy || kept {
                     // Populate MemoryView with verified files from `commit` so pure read-only
                     // preview can expand Copy skills without writing to disk!
                     let dir = held::skill_dir(self.paths, &r_skill.id, &r_skill.files)?;
@@ -869,14 +888,15 @@ impl Takeover<'_> {
                         l_skill.source = dir;
                         continue;
                     }
-                    match held::skill(self.paths, self.staging, &commit, r_skill) {
+                    let from = commit_of(&r_skill.id);
+                    match held::skill(self.paths, self.staging, from, r_skill) {
                         Ok(copy) => {
                             copies.insert(dir);
                             for c in &copy.changes {
                                 held_copy_changes.insert(c.path.clone(), c.clone());
                             }
                             let repo_paths = held::skill_repo_paths(r_skill);
-                            let mut texts = self.staging.clear_all(&commit, &repo_paths)?;
+                            let mut texts = self.staging.clear_all(from, &repo_paths)?;
                             for (f, repo_path) in r_skill.files.iter().zip(&repo_paths) {
                                 if let Some(bytes) = texts.remove(repo_path) {
                                     let mode = if f.executable { 0o755 } else { 0o644 };
@@ -951,7 +971,7 @@ impl Takeover<'_> {
                     };
                     bound_list.push(Bound {
                         skill: skill.clone(),
-                        commit: commit.clone(),
+                        commit: commit_of(&sid).clone(),
                     });
                 }
                 if !bound_list.is_empty() {

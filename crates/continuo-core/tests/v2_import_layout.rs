@@ -3,6 +3,7 @@
 //! against a temporary HOME with fictional configurations.
 #![cfg(unix)]
 
+mod bad_head;
 mod given_back;
 mod grades;
 mod not_installed;

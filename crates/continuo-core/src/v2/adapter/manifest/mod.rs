@@ -7,7 +7,7 @@
 //!
 //! See `docs/m1-interfaces.md` §11 for the full manifest schema and B4/B5/B6 authoring guide.
 pub mod extension;
-mod scan;
+pub(crate) mod scan;
 mod schema;
 pub mod version;
 

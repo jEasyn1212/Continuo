@@ -509,7 +509,19 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     // Native text goes to the person at this machine only; an agent asking gets the names.
     out["differences"] = match ctx.caller.origin() {
         Origin::Mcp | Origin::Background => json!({}),
-        _ => serde_json::to_value(&p.differences)?,
+        _ => {
+            for (row, item) in p
+                .items
+                .iter()
+                .zip(out["items"].as_array_mut().into_iter().flatten())
+            {
+                if let Some(quote) = &row.quote {
+                    item["quote"]["before"] = json!(quote.before);
+                    item["quote"]["after"] = json!(quote.after);
+                }
+            }
+            serde_json::to_value(&p.differences)?
+        }
     };
     out["layout"] = landing_view(&p, &landings);
     // Without a private repository the batch is stored on this machine only, and these items

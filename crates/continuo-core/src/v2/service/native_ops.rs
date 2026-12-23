@@ -176,6 +176,8 @@ fn held_back_target(live: targets::Live, params: &Value) -> Result<Source> {
         resolved: targets::Resolved {
             instance: landing.instance.clone(),
             target: landing.target.clone(),
+            unreadable: Default::default(),
+            kept: BTreeMap::new(),
         },
         head: live.back.head.clone(),
         expansion: None,
@@ -205,7 +207,11 @@ fn never_written(ledger: &Ledger, receipts: &[Receipt], target: &str) -> bool {
 /// writing the target here would overwrite them. The first write of a target is let through:
 /// `local.apply` confirms the whole target as a layout change, with every effect it has.
 fn refuse_waiting(ledger: &Ledger, writer: &Writer, target: &str) -> Result<()> {
-    let waiting = ledger.waiting(Some(target));
+    let mut waiting = ledger.waiting(Some(target));
+    // Nobody can decide about a skill that cannot be read; the plan leaves it as it is.
+    let undecidable = ledger.held.iter().filter(|h| h.unreadable());
+    let undecidable: BTreeSet<String> = undecidable.map(|h| h.key.to_string()).collect();
+    waiting.retain(|item| !undecidable.contains(item));
     if waiting.is_empty() || never_written(ledger, &writer.receipts()?, target) {
         return Ok(());
     }
@@ -281,7 +287,11 @@ fn recorded(
     let mut next = loaded.ledger.clone();
     let commits = effective::items(&resolved.target)
         .keys()
-        .map(|(slot, id)| (effective::slot_key(*slot, id), head.to_owned()))
+        .map(|(slot, id)| {
+            let kept = resolved.kept.get(id).filter(|_| *slot == fx::Slot::Skill);
+            let commit = kept.map_or(head, String::as_str);
+            (effective::slot_key(*slot, id), commit.to_owned())
+        })
         .collect();
     // A connection that leaves takes the record of its installed credential with it.
     let stays = effective::items(&resolved.target);
@@ -317,8 +327,9 @@ fn recorded(
     next.applied = Some(head.to_owned());
     next.checkout = Some(head.to_owned());
     // Only the first write of a target gets here with entries still waiting (`refuse_waiting`):
-    // the person confirmed all of them with it.
-    next.held.retain(|h| h.key.target != resolved.target.id);
+    // the person confirmed all of them with it. A skill that cannot be read is not one of them.
+    next.held
+        .retain(|h| h.key.target != resolved.target.id || h.unreadable());
     if next == loaded.ledger {
         return Ok(None);
     }
@@ -328,15 +339,22 @@ fn recorded(
 /// Entries that are never read from the worktree are served from verified local copies (C4
 /// `held`): skills installed as copies, and encrypted on-demand notes, whose text exists on
 /// disk only there. Points `target` at them and returns the copies still to write.
-fn serve_copies(ctx: &Ctx, target: &mut ResolvedTarget, head: &str) -> Result<Vec<FileChange>> {
+fn serve_copies(
+    ctx: &Ctx,
+    resolved: &mut targets::Resolved,
+    head: &str,
+) -> Result<Vec<FileChange>> {
+    let targets::Resolved { target, kept, .. } = resolved;
     let paths = ctx.env.paths();
     let root = held::root(paths);
     let state = active(ctx.env)?.state;
     let staging = trusted_staging(ctx.env, &state);
     let mut changes = Vec::new();
     for skill in &mut target.skills {
-        if skill.install == SkillInstall::Copy {
-            let copy = held::skill(paths, &staging, head, skill)?;
+        let older = kept.get(&skill.id);
+        if skill.install == SkillInstall::Copy || older.is_some() {
+            let commit = older.map_or(head, String::as_str);
+            let copy = held::skill(paths, &staging, commit, skill)?;
             skill.source = copy.path;
             changes.extend(copy.changes);
         }
@@ -358,13 +376,14 @@ fn serve_copies(ctx: &Ctx, target: &mut ResolvedTarget, head: &str) -> Result<Ve
 #[allow(clippy::type_complexity)]
 fn bind_skill_dirs(
     ctx: &Ctx,
-    target: &ResolvedTarget,
+    resolved: &targets::Resolved,
     head: &str,
 ) -> Result<(
     ResolvedTarget,
     BTreeMap<String, Vec<effective::Bound>>,
     Vec<FileChange>,
 )> {
+    let target = &resolved.target;
     let mut rendered = target.clone();
     let mut bound = BTreeMap::new();
     let mut copies = BTreeMap::new();
@@ -382,13 +401,18 @@ fn bind_skill_dirs(
         let mut list = Vec::new();
         for id in fx::skill_dir_ids(&m.fields) {
             let skill = target.skills.iter().find(|s| s.id == id).ok_or_else(|| {
+                if let Some(skill) = resolved.unreadable.get(&id) {
+                    return Code::Blocked
+                        .err(format!("连接「{}」要用的{}", m.id, skill.words(&id)))
+                        .details(json!({"mcp": m.id, "skill": id}));
+                }
                 Code::Blocked
                     .err("a connection names a skill this target does not install; nothing is written")
                     .details(json!({"mcp": m.id, "skill": id}))
             })?;
             list.push(effective::Bound {
                 skill: skill.clone(),
-                commit: head.to_owned(),
+                commit: resolved.kept.get(&id).cloned().unwrap_or(head.to_owned()),
             });
         }
         if list.is_empty() {
@@ -751,6 +775,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         .given_back(&resolved.target.id, &resolved.instance)
         .is_some();
     let started = ledger.started(&resolved.target.id, &resolved.instance);
+    resolved.keep(&ledger, given_back);
     if held_back && (given_back || !started) {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal());
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
@@ -763,8 +788,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),
         None => {
-            let mut copies = serve_copies(ctx, &mut resolved.target, &head)?;
-            let (shown, bound, more) = bind_skill_dirs(ctx, &resolved.target, &head)?;
+            let mut copies = serve_copies(ctx, &mut resolved, &head)?;
+            let (shown, bound, more) = bind_skill_dirs(ctx, &resolved, &head)?;
             // The same version may be installed as a copy and run by a connection.
             copies.extend(more);
             let mut seen = BTreeSet::new();
@@ -833,6 +858,12 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let mut effects = effects.dedup();
     confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
+    manual_steps.extend(
+        resolved
+            .unreadable
+            .iter()
+            .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id))),
+    );
     manual_steps.extend(tightened.iter().cloned());
     manual_steps.extend(duplicate_steps(ctx, &target, &head, &changes)?);
     manual_steps.extend(retired_steps(&retired));

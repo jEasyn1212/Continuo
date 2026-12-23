@@ -285,6 +285,13 @@ pub struct Held {
     pub effects: Effects,
 }
 
+impl Held {
+    /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
+    pub fn unreadable(&self) -> bool {
+        self.reasons.contains(&Reason::Unreadable)
+    }
+}
+
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,
 /// and any newer candidate asks first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

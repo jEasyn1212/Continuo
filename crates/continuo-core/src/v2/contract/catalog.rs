@@ -275,6 +275,7 @@ fn batch(commit: bool) -> Value {
                 json!({"type":"array","uniqueItems":true,"items":id()}),
             ),
             ("encrypt", json!({"type":"boolean"})),
+            ("quote_description", json!({"type":"boolean"})),
             ("secrets", routes),
         ],
         &["id", "set"],
