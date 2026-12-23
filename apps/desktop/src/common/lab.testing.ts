@@ -449,6 +449,7 @@ export class Lab {
     };
   }
   private asked = 0;
+  private running = new Set<Promise<Answer>>();
   /** One operation; on a terminal when there is something to type. */
   private ask(method: string, params: Params, typed?: string) {
     const input = path.join(this.dir, `input-${this.asked++}.json`);
@@ -458,7 +459,7 @@ export class Lab {
     const [file, ...args] = typed
       ? ["python3", "-c", TERMINAL, typed, said, ...line]
       : line;
-    return new Promise<Answer>((resolve, reject) => {
+    const answer = new Promise<Answer>((resolve, reject) => {
       const child = execFile(
         file,
         args,
@@ -473,6 +474,10 @@ export class Lab {
       );
       child.stdin?.end();
     });
+    this.running.add(answer);
+    const over = () => this.running.delete(answer);
+    answer.then(over, over);
+    return answer;
   }
 
   /** One operation a person confirms, to prepare a state. */
@@ -513,11 +518,12 @@ export class Lab {
     this.sent = [];
     this.lose = null;
   }
-  /** Stops the bridge and leaves the files. */
+  /** Stops the bridge, lets what the page still asked for end, and leaves the files. */
   async stop() {
     vi.unstubAllGlobals();
     await this.server?.close();
     this.server = undefined;
+    while (this.running.size) await Promise.allSettled(this.running);
   }
   async close() {
     await this.stop();
