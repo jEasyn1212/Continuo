@@ -1005,6 +1005,7 @@ impl Engine<'_> {
                 view.materializer(),
                 &scopes,
                 &fields,
+                self.lock.guard().home(),
                 |reader, path, f| {
                     !absent.contains_key(reader)
                         && users.dropped(reader, path, &f.locator)
@@ -1159,7 +1160,14 @@ impl Engine<'_> {
         // Every managed link into the worktree after the switch must be one this plan serves.
         let mut links: BTreeMap<PathBuf, Option<NodeState>> = BTreeMap::new();
         for path in owned.keys() {
-            links.insert(path.clone(), held::read_node(path)?);
+            match held::read_node(path) {
+                Ok(node) => {
+                    links.insert(path.clone(), node);
+                }
+                // What cannot be read stops nobody else, but it may be such a link.
+                Err(_) if transforms::swap::linked(owned, path) => return Ok(false),
+                Err(_) => {}
+            }
         }
         for c in &r.native.changes {
             links.insert(c.path.clone(), c.after.clone());
@@ -1195,13 +1203,6 @@ impl Engine<'_> {
         let approved = self.approved(&l);
         let approved_rendered = self.approved_rendered(&l)?;
         let mut owned = self.writer.ownership()?;
-        // What landings left where they were before: what is gone from there loses its record
-        // here, so a landing that comes back finds a free place.
-        let behind = left::left(&l, &owned, self.host);
-        let forgotten = left::forget(&l, &mut owned, self.host, None, |place| {
-            self.hooks.judged(place)
-        });
-
         let (commit, pairs) = match request {
             Request::Round { commit, .. } => (Some(commit.clone()), self.hooks.landings(commit)?),
             Request::Decide { .. } => {
@@ -1214,6 +1215,42 @@ impl Engine<'_> {
             }
             Request::Undo { .. } => (None, Vec::new()),
         };
+        // Landings this decision writes, also at a place they left before.
+        let decided: BTreeSet<String> = match request {
+            Request::Decide { keys } => {
+                let (all, _) = Together::new(self.host, &l, &pairs, &owned)?.of(keys);
+                all.into_iter().map(|k| k.target).collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        // What landings left where they were before: what is gone from there loses its record
+        // here, so a landing that comes back finds a free place, and what is there exactly as
+        // it was is its own again.
+        let behind = left::left(&l, &owned, self.host);
+        let forgotten = left::forget(
+            &l,
+            &mut owned,
+            self.host,
+            None,
+            |place| self.hooks.judged(place),
+            |place| decided.contains(&place.target.id),
+        );
+        if !decided.is_empty() {
+            let receipts = self.writer.receipts()?;
+            for (i, t) in pairs.iter().filter(|(_, t)| decided.contains(&t.id)) {
+                let mut users = Users::default();
+                let plan = self.host.render(i, t)?.plan;
+                users.add(&t.id, Some(&plan), &t.skills);
+                left::recall(
+                    &mut owned,
+                    &receipts,
+                    self.host,
+                    &t.id,
+                    i,
+                    |path, locator| users.renders(&t.id, path, locator),
+                );
+            }
+        }
         let unopened = match &commit {
             Some(c) => self.hooks.unopened(c)?,
             None => BTreeMap::new(),
@@ -1661,7 +1698,7 @@ impl Engine<'_> {
                     &absent,
                     (!write).then_some(&copies),
                 )?;
-                forgotten.record(&mut rendered.native, &owned)?;
+                forgotten.record(&mut rendered.native, &owned);
                 let derived = Self::derived(
                     &rendered.native,
                     &owned,

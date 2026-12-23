@@ -115,7 +115,7 @@ impl Hooks for ServiceHooks<'_> {
     }
 
     fn judged(&self, place: &Landing) -> bool {
-        targets::tellable(self.env, place)
+        targets::judged(self.env, place)
     }
 
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {

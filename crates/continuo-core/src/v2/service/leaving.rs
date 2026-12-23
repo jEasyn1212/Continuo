@@ -7,7 +7,7 @@ use super::{
     import_ops::check_scope,
     native_ops,
     repo_ops::text,
-    state::{active, held_back},
+    state::{active, expand_path, held_back},
     targets::{self, Approved},
     Ctx, ServiceEnv,
 };
@@ -15,19 +15,19 @@ use crate::{
     v2::{
         adapter::{
             host::HostView,
-            planner::retire::{retire, Region, Retired, Users},
+            planner::retire::{retire, Region, Retired, Unseen, Users},
             transforms,
         },
         contract::{
             api::{Change, KeptPackage, PlanPreview},
             digest_json,
             paths::physical_path,
-            view, Changeset, Code, ConfirmationBinding, FileChange, Instance, Ownership, Plan,
-            ResolvedSkill,
+            view, Changeset, Code, ConfirmationBinding, EffectKind, Effects, FileChange, Fragment,
+            Instance, InstanceScope, Ownership, PathScope, Plan, ResolvedSkill,
         },
         diff::Differ,
         drift::left::{self, Found, Left},
-        effective::{Landing, Ledger},
+        effective::{held::read_node, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
         writer::Writer,
@@ -36,7 +36,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -147,11 +147,10 @@ pub(super) fn fates(
     let host = env.adapters();
     let mut users = Users::new(&Writer::new(env.paths()).receipts()?);
     let (mut write, mut fields) = (Vec::new(), Vec::new());
-    let mut add_scope = |instance: &Instance| -> Result<()> {
-        let scope = host.scope(instance)?;
+    let mut add_scope = |instance: &Instance| {
+        let scope = openable(env, host.scope(instance).unwrap_or_default());
         write.extend(scope.write);
         fields.extend(scope.fields);
-        Ok(())
     };
     // Landings that keep their files although the layout drops them: they cannot be rendered
     // now, this machine never approved them, or a landing that is not ready uses the same root.
@@ -165,7 +164,7 @@ pub(super) fn fates(
     for (id, landing) in &ledger.landings {
         let next = ready.iter().find(|r| &r.target.id == id);
         if leaving.contains(id) {
-            add_scope(&landing.instance)?;
+            add_scope(&landing.instance);
             let taken = absent.iter().any(|(other, _)| {
                 let target = expansion.get(other).and_then(|l| l.target.as_ref());
                 target.is_some_and(|t| {
@@ -176,7 +175,7 @@ pub(super) fn fates(
                 stuck.insert(id.clone());
             }
         } else if next.is_some_and(|r| !same_root(&r.instance, &landing.instance)) {
-            add_scope(&landing.instance)?;
+            add_scope(&landing.instance);
             moved.insert(id.clone());
             skip.insert(id.clone());
         }
@@ -203,6 +202,7 @@ pub(super) fn fates(
             view.materializer(),
             &write,
             &fields,
+            env.home(),
             |reader, path, f| !stuck.contains(reader) && gives_up(reader, path, &f.locator),
         )?
     };
@@ -226,6 +226,7 @@ pub(super) fn fates(
             } else if retired.edited.contains(&region)
                 || retired.by_hand.contains(&region)
                 || retired.keeps(path)
+                || retired.hides(&region)
                 || retired.folders.contains(path)
                 || going.iter().any(|r| stuck.contains(r))
                 || !view::allowed(&write, path)
@@ -251,8 +252,8 @@ pub(super) struct Place {
     pub left: Left,
     /// What can go now, and what stays with why.
     pub retired: Retired,
-    /// Paths nobody can tell are there or not.
-    pub unread: BTreeSet<PathBuf>,
+    /// What nobody can tell is there or not, and why.
+    pub unseen: BTreeMap<Region, Unseen>,
     /// Why nothing here can be judged now.
     pub waits: Option<crate::Error>,
 }
@@ -273,8 +274,33 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
     })))
 }
 
+/// What of `scope` this machine may open and can. The rest is not looked at, and what is
+/// recorded there stays.
+fn openable(env: &ServiceEnv, scope: InstanceScope) -> InstanceScope {
+    let part = |s: &PathScope, files: Vec<String>, trees: Vec<String>| PathScope {
+        files,
+        trees,
+        ..s.clone()
+    };
+    let opens = |s: &PathScope| {
+        check_scope(env, s).is_ok() && HostView::open(std::slice::from_ref(s), &[]).is_ok()
+    };
+    let mut write = Vec::new();
+    for s in &scope.write {
+        if opens(s) {
+            write.push(s.clone());
+            continue;
+        }
+        let files = s.files.iter().map(|f| part(s, vec![f.clone()], Vec::new()));
+        let trees = s.trees.iter().map(|t| part(s, Vec::new(), vec![t.clone()]));
+        write.extend(files.chain(trees).filter(opens));
+    }
+    InstanceScope { write, ..scope }
+}
+
 /// Take what `target` left behind and nobody changed out of `changes`, place by place. `owned`
 /// no longer has what is gone (`left::forget`), and `users` are the landings of this machine.
+/// A place that cannot be judged says so and stops nothing else.
 pub(super) fn take(
     env: &ServiceEnv,
     ledger: &Ledger,
@@ -282,31 +308,48 @@ pub(super) fn take(
     users: &Users,
     target: &str,
     changes: &mut Changeset,
-) -> Result<Vec<Place>> {
+) -> Vec<Place> {
     let host = env.adapters();
     let mut out = Vec::new();
     for left in left::left(ledger, owned, &host) {
         if left.place.target.id != target {
             continue;
         }
+        let found = left.look(owned, &host);
+        let unseen = |(region, found): (&Region, &Found)| match found {
+            Found::Unseen(why) => Some((region.clone(), why.clone())),
+            _ => None,
+        };
         let mut place = Place {
-            waits: unjudged(env, &left.place),
+            unseen: found.iter().filter_map(unseen).collect(),
             retired: Retired::default(),
-            unread: BTreeSet::new(),
+            waits: None,
             left,
         };
-        if place.waits.is_none() {
-            for s in &host.scope(&place.left.place.instance)?.write {
-                check_scope(env, s)?;
+        // Whatever the agent is now, nothing of this place can be seen.
+        if place.unseen.len() < found.len() {
+            place.waits = unjudged(env, &place.left.place);
+            if place.waits.is_none() {
+                let scope = host.scope(&place.left.place.instance).unwrap_or_default();
+                let scope = openable(env, scope);
+                let mut next = changes.clone();
+                let taken = (place.left).take(&found, &mut next, owned, users, &scope, env.home());
+                match taken {
+                    Ok(retired) => {
+                        *changes = next;
+                        place.unseen.extend(retired.unseen.iter().cloned());
+                        place.retired = retired;
+                    }
+                    Err(_) => {
+                        let unread = |r: &Region| (r.clone(), Unseen::Unread(r.0.clone()));
+                        place.unseen.extend(found.keys().map(unread));
+                    }
+                }
             }
-            let found = place.left.look(&host);
-            let unread = found.iter().filter(|(_, found)| **found == Found::Unknown);
-            place.unread = unread.map(|((path, _), _)| path.clone()).collect();
-            place.retired = place.left.take(&found, changes, owned, users, &host)?;
         }
         out.push(place);
     }
-    Ok(out)
+    out
 }
 
 impl Place {
@@ -317,53 +360,64 @@ impl Place {
 
     /// What stays, and what the person can do about it.
     pub fn steps(&self) -> Vec<String> {
-        let mut steps = native_ops::retired_steps(&self.retired);
-        steps.extend(self.unread.iter().map(|path| {
-            format!(
-                "{} 读不到，没法判断还在不在，这次不动。先让它所在的目录能读，再试一次",
-                path.display()
-            )
+        let target = &self.left.place.target.id;
+        let shown = Retired {
+            unseen: Vec::new(),
+            ..self.retired.clone()
+        };
+        let mut steps = native_ops::retired_steps(&shown);
+        let unseen: BTreeSet<&Unseen> = self.unseen.values().collect();
+        steps.extend(unseen.into_iter().map(|why| {
+            let mut step = format!("{}。{}", why.why(), why.until());
+            if why.final_if_asked() {
+                let path = why.path().display();
+                step += &format!("；确定不要了，就对落点 {target} 的 {path} 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动");
+            }
+            step
         }));
         if !steps.is_empty() {
-            let target = &self.left.place.target.id;
             steps.push(format!(
                 "处理好以后，对落点 {target} 再写入一次（命令行是 local.apply），能移除的会列出来等你确认"
             ));
         }
-        if self.waits.is_some() {
-            steps.push(format!(
-                "{} 的 agent 现在没法判断（不在、没答上版本，或版本不认识），那里留下的内容这次不动",
-                self.left.place.instance.home.display()
-            ));
-        }
+        steps.extend(self.waiting());
         steps
+    }
+
+    /// Why nothing here can be judged now, in the words of the person who reads it.
+    pub fn waiting(&self) -> Option<String> {
+        self.waits.as_ref().map(|_| {
+            format!(
+                "{} 的 agent 现在没法判断（不在、没答上版本，或版本不认识），那里留下的内容这次不动。让它恢复正常，再试一次",
+                self.left.place.instance.home.display()
+            )
+        })
     }
 }
 
-/// What every landing that is gone from a place left there, as it could be taken away now. An
-/// error says why one landing cannot be looked at.
-pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<(Landing, Result<Place>)>> {
+/// What every landing that is gone from a place left there, as it could be taken away now.
+pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<Place>> {
     let mut out = Vec::new();
     if ledger.left.is_empty() {
         return Ok(out);
     }
     let host = env.adapters();
     let mut owned = Writer::new(env.paths()).ownership()?;
-    left::forget(ledger, &mut owned, &host, None, |place| {
-        targets::tellable(env, place)
-    });
+    left::forget(
+        ledger,
+        &mut owned,
+        &host,
+        None,
+        |place| targets::judged(env, place),
+        |_| false,
+    );
     let users = users(env, ledger)?;
     let mut seen = BTreeSet::new();
-    let behind = left::left(ledger, &owned, &host);
-    for l in &behind {
-        let id = &l.place.target.id;
-        if !seen.insert(id) {
-            continue;
-        }
-        let mut changes = Changeset::default();
-        match take(env, ledger, &owned, &users, id, &mut changes) {
-            Ok(all) => out.extend(all.into_iter().map(|p| (p.left.place.clone(), Ok(p)))),
-            Err(e) => out.push((l.place.clone(), Err(e))),
+    for l in left::left(ledger, &owned, &host) {
+        let id = l.place.target.id;
+        if seen.insert(id.clone()) {
+            let mut changes = Changeset::default();
+            out.extend(take(env, ledger, &owned, &users, &id, &mut changes));
         }
     }
     Ok(out)
@@ -371,14 +425,123 @@ pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<(Landing, 
 
 /// [`places`] in a round's report: where something still is, and whether it can go now.
 pub(super) fn summary(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<Value>> {
-    let rows = places(env, ledger)?.into_iter().map(|(at, place)| {
+    let rows = places(env, ledger)?.into_iter().map(|place| {
         json!({
-            "target": at.target.id,
-            "home": at.instance.home,
-            "removable": place.is_ok_and(|p| p.removable()),
+            "target": place.left.place.target.id,
+            "home": place.left.place.instance.home,
+            "removable": place.removable(),
         })
     });
     Ok(rows.collect())
+}
+
+/// `local.reclaim` with `unmanage` of what a landing left where nobody can see it: Continuo lets
+/// go of the records, and touches neither files nor links. The landing does not write there
+/// either when it comes back.
+pub(super) struct Release {
+    pub target: String,
+    pub binding: ConfirmationBinding,
+    pub effects: Effects,
+    pub summary: Vec<String>,
+    pub changes: Changeset,
+}
+
+/// `None` when `params` name nothing of the kind: a region, everything below a path, or
+/// everything one link, missing folder or empty file hides.
+pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
+    let env = ctx.env;
+    let (Some(target), Some(path)) = (text(params, "target"), text(params, "path")) else {
+        return Ok(None);
+    };
+    let path = expand_path(env, path)?;
+    let locator = text(params, "locator");
+    let ledger = effective_ops::ledger(env)?;
+    let host = env.adapters();
+    let owned = Writer::new(env.paths()).ownership()?;
+    let named = |(at, of): &Region, why: &Unseen| match locator {
+        Some(_) => at == &path && of.as_deref() == locator,
+        None => at.starts_with(&path) || why.path() == path,
+    };
+    let mut picked: BTreeMap<Region, Unseen> = BTreeMap::new();
+    let left = left::left(&ledger, &owned, &host).into_iter();
+    for left in left.filter(|l| l.place.target.id == target) {
+        for (region, found) in left.look(&owned, &host) {
+            match found {
+                Found::Unseen(why) if why.final_if_asked() && named(&region, &why) => {
+                    picked.insert(region, why);
+                }
+                _ => {}
+            }
+        }
+    }
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    let mut changes: BTreeMap<PathBuf, FileChange> = BTreeMap::new();
+    let mut record = |path: &Path, behind: bool| -> Result<()> {
+        if !changes.contains_key(path) {
+            // Behind a link there is nothing of this machine's own to look at.
+            let node = if behind { None } else { read_node(path)? };
+            let stays = |f: &&Fragment| !picked.contains_key(&(path.to_owned(), f.locator.clone()));
+            let recorded = owned.get(path).into_iter().flatten();
+            changes.insert(
+                path.to_owned(),
+                FileChange {
+                    path: path.to_owned(),
+                    before: node.clone(),
+                    after: node,
+                    fragments: recorded.filter(stays).cloned().collect(),
+                },
+            );
+        }
+        Ok(())
+    };
+    for ((path, _), why) in &picked {
+        if let Unseen::Link(link) = why {
+            record(link, false)?;
+            record(path, link != path)?;
+        } else {
+            record(path, false)?;
+        }
+    }
+    let changes = Changeset {
+        changes: changes.into_values().collect(),
+        reverts: None,
+    };
+    let mut effects = Effects::none();
+    let mut summary = vec![format!(
+        "以后不再管落点 {target} 离开以后留在这里的内容，文件和链接都不动"
+    )];
+    for (path, of) in picked.keys() {
+        effects.push(
+            EffectKind::LayoutChange,
+            Some(path.display().to_string()),
+            "Continuo 以后不写这一处，现有的内容不动",
+        );
+        summary.push(match of {
+            Some(at) => format!("{} 里的「{at}」", path.display()),
+            None => path.display().to_string(),
+        });
+    }
+    let reasons: BTreeSet<&Unseen> = picked.values().collect();
+    summary.extend(reasons.iter().map(|why| why.why()));
+    summary.push("落点以后换回来，也不会再写这些地方".to_owned());
+    let asked: Vec<_> = (picked.iter())
+        .map(|(region, why)| (region, why.why()))
+        .collect();
+    Ok(Some(Release {
+        target: target.to_owned(),
+        binding: ConfirmationBinding::new(
+            "local.reclaim",
+            vec![target.to_owned(), "left".to_owned()],
+            native_ops::before_digest(&changes, &owned)?,
+            digest_json(&asked)?,
+            changes.digest()?,
+        ),
+        effects: effects.dedup(),
+        summary,
+        changes,
+    }))
 }
 
 /// The landings of this machine as they use its files.
@@ -406,6 +569,8 @@ pub(super) struct Departure {
     pub preview: PlanPreview,
     pub binding: ConfirmationBinding,
     pub changes: Changeset,
+    /// Connections that go, by name.
+    pub connections: Vec<String>,
     pub stays: Vec<String>,
     /// The ledger without the places nothing is left at.
     pub ledger: Option<FileChange>,
@@ -428,13 +593,18 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
     let writer = Writer::new(env.paths());
     let host = env.adapters();
     let mut owned = writer.ownership()?;
-    let forgotten = left::forget(ledger, &mut owned, &host, Some(target), |place| {
-        targets::tellable(env, place)
-    });
+    let forgotten = left::forget(
+        ledger,
+        &mut owned,
+        &host,
+        Some(target),
+        |place| targets::judged(env, place),
+        |_| false,
+    );
     let users = users(env, ledger)?;
     let mut changes = Changeset::default();
-    let mut places = take(env, ledger, &owned, &users, target, &mut changes)?;
-    forgotten.record(&mut changes, &owned)?;
+    let mut places = take(env, ledger, &owned, &users, target, &mut changes);
+    forgotten.record(&mut changes, &owned);
     if changes.changes.is_empty() && !places.is_empty() {
         let waits = places.iter().all(|p| p.waits.is_some());
         if let Some(why) = places[0].waits.take().filter(|_| waits) {
@@ -465,6 +635,9 @@ pub(super) fn departed(ctx: &Ctx, params: &Value) -> Result<Option<Departure>> {
     let layout = places.first().map(|p| p.left.place.target.layout.clone());
     let steps: Vec<String> = places.iter().flat_map(Place::steps).collect();
     Ok(Some(Departure {
+        connections: (places.iter())
+            .flat_map(|p| p.retired.connections())
+            .collect(),
         stays: steps.clone(),
         ledger: (&next != ledger)
             .then(|| next.change(env.paths(), &loaded.node))

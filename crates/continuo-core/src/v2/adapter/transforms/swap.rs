@@ -12,7 +12,7 @@ use crate::{
         contract::{
             api::{KeptFile, KeptReason},
             plan::dir_mode_changed,
-            Changeset, FileChange, Fragment, NodeState, Ownership,
+            Changeset, EntryKind, FileChange, Fragment, NodeState, Ownership,
         },
         secrets::sealed,
     },
@@ -41,6 +41,16 @@ pub fn whole<'a>(owned: &'a Ownership, path: &Path) -> Option<&'a Fragment> {
     recorded
         .iter()
         .find(|f| f.locator.is_none() && f.sha256.is_some())
+}
+
+/// What Continuo recorded at `path` may be a link it made: only the folder of a skill ever is.
+pub fn linked(owned: &Ownership, path: &Path) -> bool {
+    let alone = path.parent().and_then(|p| whole(owned, p)).is_none();
+    alone
+        && whole(owned, path).is_some_and(|f| {
+            f.sources.iter().any(|s| s.kind == EntryKind::Skill)
+                && f.sha256.as_deref() != Some(&NodeState::Dir.sha256())
+        })
 }
 
 /// [`owns`], also when another program gave other users permissions on it: that is no edit of

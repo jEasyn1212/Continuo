@@ -18,6 +18,7 @@ use crate::{
         adapter::transforms::{self, marked, swap},
         contract::{
             api::{KeptPackage, KeptReason},
+            paths::link_on_the_way,
             view, Changeset, Code, EntryKind, FieldRule, FileChange, FileOp, Fragment, NodeState,
             Ownership, PathScope, Plan, Receipt, ResolvedSkill, SkillInstall,
         },
@@ -179,7 +180,7 @@ impl Users {
 }
 
 /// What [`retire`] did, for the preview.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Retired {
     /// Regions that go away with this change set.
     pub removed: Vec<Region>,
@@ -194,6 +195,70 @@ pub struct Retired {
     /// Keys the file does not let go without rewriting what is around them: the file stays as
     /// it is, and the person takes them out.
     pub by_hand: Vec<Region>,
+    /// What cannot be seen now: nothing is known about it, so it stays with its record.
+    pub unseen: Vec<(Region, Unseen)>,
+}
+
+/// Why a region cannot be seen now.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Unseen {
+    /// This is a symbolic link now, the region's own node or a folder on the way to it. What is
+    /// behind it is the person's and is not looked at.
+    Link(PathBuf),
+    /// This folder is not here, and with it whatever it held: a disk may be away, or an agent
+    /// is being installed again.
+    Folder(PathBuf),
+    /// This file is empty, or the part of it the region was in: a program may be writing it.
+    Empty(PathBuf),
+    /// This cannot be read, or makes no sense to who reads it.
+    Unread(PathBuf),
+}
+
+impl Unseen {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Link(path) | Self::Folder(path) | Self::Empty(path) | Self::Unread(path) => path,
+        }
+    }
+
+    /// The person may say that this is final and that Continuo lets go of what it recorded.
+    pub fn final_if_asked(&self) -> bool {
+        !matches!(self, Self::Unread(_))
+    }
+
+    /// Nothing is where the region was, so a landing that comes back writes over nothing.
+    pub fn free(&self) -> bool {
+        matches!(self, Self::Folder(_) | Self::Empty(_))
+    }
+
+    /// What happened to this place, and why Continuo does nothing about it.
+    pub fn why(&self) -> String {
+        let path = self.path().display();
+        match self {
+            Self::Link(_) => format!(
+                "{path} 现在是一个链接，指到别的地方。Continuo 不顺着链接看，链接和它指向的内容都不动，记录先留着"
+            ),
+            Self::Folder(_) => format!(
+                "{path} 现在看不到：这个目录不在，可能是外接盘没接上，或者 agent 正在重装。记录先留着，等它回来再判断"
+            ),
+            Self::Empty(_) => format!(
+                "{path} 现在是空的，或者放连接的那一段是空的，可能有程序正在写它。先不算已经移除，记录留着，等内容回来再判断"
+            ),
+            Self::Unread(_) => format!(
+                "{path} 现在读不到，或者内容读不懂，没法判断里面还有没有 Continuo 写的内容。这次不动，记录留着"
+            ),
+        }
+    }
+
+    /// What makes it visible again.
+    pub fn until(&self) -> &'static str {
+        match self {
+            Self::Link(_) => "把链接移走，再把原来的目录或文件放回来",
+            Self::Folder(_) => "把这个目录放回来",
+            Self::Empty(_) => "把文件里的内容补回来",
+            Self::Unread(_) => "先让它能正常读取，再试一次",
+        }
+    }
 }
 
 impl Retired {
@@ -203,6 +268,7 @@ impl Retired {
         self.kept.extend(more.kept);
         self.folders.extend(more.folders);
         self.by_hand.extend(more.by_hand);
+        self.unseen.extend(more.unseen);
     }
 
     /// What stays although nothing uses it, and what the person can do about it.
@@ -215,7 +281,27 @@ impl Retired {
                 key(at),
             )
         });
-        self.kept.iter().map(stays_whole).chain(by_hand).collect()
+        let unseen: BTreeSet<&Unseen> = self.unseen.iter().map(|(_, why)| why).collect();
+        let unseen = (unseen.into_iter()).map(|why| format!("{}。{}", why.why(), why.until()));
+        let kept = self.kept.iter().map(stays_whole);
+        kept.chain(by_hand).chain(unseen).collect()
+    }
+
+    /// The connections that go out of a file others are in too, one line each: the file alone
+    /// does not say which.
+    pub fn connections(&self) -> Vec<String> {
+        let of = |(path, at): &Region| {
+            let name = key(at.as_deref().filter(|at| at.starts_with('/'))?);
+            Some(format!("从 {} 移除连接「{name}」", path.display()))
+        };
+        self.removed.iter().filter_map(of).collect()
+    }
+
+    /// Nobody can see this region, or what the folder it is in holds.
+    pub fn hides(&self, (path, locator): &Region) -> bool {
+        self.unseen.iter().any(|((at, of), _)| {
+            (at, of) == (path, locator) || of.is_none() && path.starts_with(at)
+        })
     }
 
     /// `path` is in a skill's folder that stays as it is.
@@ -331,7 +417,9 @@ pub fn removal(path: &Path, locator: Option<&str>, fields: &[FieldRule]) -> Opti
 /// Take what nobody renders any more out of `changes`. `leaves` says whether a recorded reader
 /// gives a region up now; the region goes when no landing stays on it or uses it, and
 /// otherwise only loses the readers that leave. Regions of a rewritten file that this change
-/// set does not mention keep their ownership record.
+/// set does not mention keep their ownership record. `home` is the directory of the user.
+///
+/// What cannot be read stays with its record and stops nothing else ([`Retired::unseen`]).
 pub fn retire<'a>(
     changes: &mut Changeset,
     owned: &Ownership,
@@ -339,11 +427,13 @@ pub fn retire<'a>(
     view: impl Into<MaterializeView<'a>>,
     write: &[PathScope],
     fields: &[FieldRule],
+    home: &Path,
     leaves: impl Fn(&str, &Path, &Fragment) -> bool,
 ) -> Result<Retired> {
     let view = view.into();
     let mut out = Retired::default();
     let mut dirs: Vec<(PathBuf, Fragment)> = Vec::new();
+    let mut closed: Vec<PathBuf> = Vec::new();
     // Who stays on a region when some of its readers leave; `None` when none does.
     let using = |path: &Path, f: &Fragment| -> Option<BTreeSet<String>> {
         let (leaving, staying): (Vec<_>, Vec<_>) =
@@ -363,7 +453,15 @@ pub fn retire<'a>(
         if using(path, f).is_some_and(|u| u.is_empty()) {
             let targets = f.readers.iter().filter(|r| leaves(r, path, f));
             let targets = targets.cloned().collect();
-            out.kept.extend(package(&view, owned, path, targets)?);
+            match package(&view, owned, path, targets) {
+                Ok(kept) => out.kept.extend(kept),
+                // Something in it cannot be read: all of it stays.
+                Err(_) => {
+                    closed.push(path.clone());
+                    let why = Unseen::Unread(path.clone());
+                    out.unseen.push(((path.clone(), None), why));
+                }
+            }
         }
     }
     for (path, recorded) in owned {
@@ -399,8 +497,25 @@ pub fn retire<'a>(
                 change.fragments.push(f.clone());
                 continue;
             };
+            if closed.iter().any(|folder| path.starts_with(folder)) {
+                change.fragments.push(f.clone());
+                continue;
+            }
+            let region = (path.clone(), f.locator.clone());
+            // Nothing is read or removed through a link somebody put on the way.
+            if let Some(link) = link_on_the_way(home, path).filter(|link| link != path) {
+                out.unseen.push((region, Unseen::Link(link)));
+                change.fragments.push(f.clone());
+                continue;
+            }
+            let unread = || (region.clone(), Unseen::Unread(path.clone()));
             if !read {
-                change.before = view.current(&op)?;
+                let Ok(now) = view.current(&op) else {
+                    out.unseen.push(unread());
+                    change.fragments.push(f.clone());
+                    continue;
+                };
+                change.before = now;
                 change.after.clone_from(&change.before);
                 read = true;
             }
@@ -413,7 +528,11 @@ pub fn retire<'a>(
                 });
                 continue;
             }
-            let current = transforms::fragment_sha256(&op, change.before.as_ref())?;
+            let Ok(current) = transforms::fragment_sha256(&op, change.before.as_ref()) else {
+                out.unseen.push(unread());
+                change.fragments.push(f.clone());
+                continue;
+            };
             // A whole node is checked like one a swap replaces.
             let intact = match (&f.locator, &change.before) {
                 (_, None) => true,
@@ -430,12 +549,16 @@ pub fn retire<'a>(
                 continue;
             }
             if change.before.as_ref().is_some_and(NodeState::is_dir) {
+                if view.list(path).is_err() {
+                    out.unseen.push(unread());
+                    change.fragments.push(f.clone());
+                    continue;
+                }
                 touched = true;
                 dirs.push((path.clone(), released(f)));
                 continue;
             }
             if current.is_some() {
-                let region = (path.clone(), f.locator.clone());
                 match view.apply(&op, change.after.as_ref()) {
                     Ok(after) => change.after = after,
                     Err(e) if by_hand(&op, &e) => {

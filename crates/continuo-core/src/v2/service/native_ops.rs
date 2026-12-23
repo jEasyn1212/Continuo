@@ -75,6 +75,8 @@ struct NativePlan {
     held_back: bool,
     /// Files whose permissions this apply tightens because they hold encrypted content.
     tightened: Vec<String>,
+    /// Connections that go out of a file others are in too.
+    connections: Vec<String>,
     /// What stays in the agent's files although the target no longer has it.
     stays: Vec<String>,
     /// Secrets this takes back, and what to do about them.
@@ -565,11 +567,17 @@ fn materialize(
     let view = HostView::open(&scope.write, &scope.fields)?;
     let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     let mut owned = writer(ctx).ownership()?;
-    // What this landing left before and is gone since is no edit of anything.
+    // What this landing left before and is gone since is no edit of anything, and what is there
+    // as it left it is its own.
     let host = env.adapters();
-    let forgotten = left::forget(ledger, &mut owned, &host, Some(&target.id), |place| {
-        targets::tellable(env, place)
-    });
+    let forgotten = left::forget(
+        ledger,
+        &mut owned,
+        &host,
+        Some(&target.id),
+        |place| targets::judged(env, place),
+        |_| true,
+    );
     let Applying { users, replaced } = leaving::applying(
         ctx,
         ledger,
@@ -579,6 +587,16 @@ fn materialize(
         &rendered_plan,
         &shown.skills,
     )?;
+    let receipts = writer(ctx).receipts()?;
+    let (id, instance) = (&target.id, &resolved.instance);
+    left::recall(
+        &mut owned,
+        &receipts,
+        &host,
+        id,
+        instance,
+        |path, locator| users.renders(id, path, locator),
+    );
     let blocking = swap::complete(&mut changes, &view.materializer(), &owned)?;
     if !blocking.is_empty() {
         return Err(Code::ExternalChange
@@ -625,6 +643,7 @@ fn materialize(
             view.materializer(),
             &write,
             &fields,
+            env.home(),
             |reader, path, f| {
                 replaced.contains(reader)
                     || reader == target.id && users.dropped(reader, path, &f.locator)
@@ -632,13 +651,13 @@ fn materialize(
         )?
     };
     if clears {
-        for place in leaving::take(env, ledger, &owned, &users, &target.id, &mut changes)? {
+        for place in leaving::take(env, ledger, &owned, &users, &target.id, &mut changes) {
             retired.extend(place.retired);
         }
     }
     keep.settle(&mut changes, &mut kept, &retired.by_hand)?;
     kept.all_written()?;
-    forgotten.record(&mut changes, &owned)?;
+    forgotten.record(&mut changes, &owned);
     check_nodes(ctx, &changes)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
     // Only what this apply moves is shown and confirmed: a plan whose files are all unchanged
@@ -861,6 +880,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     Ok(NativePlan {
         recorded: left::after(&owned, &changes),
         tightened,
+        connections: retired.connections(),
         stays: retired.stays(),
         withdrawn,
         preview,
@@ -931,6 +951,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             &format!("移除落点 {target} 离开以后留在这台电脑上的内容"),
             &left.preview.files,
         );
+        summary.extend(left.connections);
         summary.extend(left.stays);
         let mut changes = left.changes;
         changes.changes.extend(left.ledger);
@@ -957,6 +978,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         &planned.preview.files,
     );
     let mut details = Vec::new();
+    summary.extend(planned.connections);
     summary.extend(planned.tightened);
     summary.extend(planned.withdrawn);
     summary.extend(planned.stays);
