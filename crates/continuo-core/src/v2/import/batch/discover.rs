@@ -180,6 +180,15 @@ impl Batch<'_> {
                 if skip.reason == SkipReason::OutOfScope {
                     if let Ok(Some(stat)) = view.stat(&skip.path) {
                         if let Some(link) = stat.link {
+                            // A skill Continuo installed is a link into the library.
+                            let owned = self.ownership.get(&skip.path);
+                            if owned.is_some_and(|all| all.iter().any(|f| f.sha256.is_some())) {
+                                inventory.skipped.push(Skip {
+                                    path: skip.path,
+                                    reason: SkipReason::Managed,
+                                });
+                                continue;
+                            }
                             inventory.local(self, source, skip.path, link)?;
                             continue;
                         }

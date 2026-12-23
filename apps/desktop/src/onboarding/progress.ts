@@ -72,7 +72,7 @@ const fresh = (entry: EntryId): Progress => ({
 function read(): Progress | null {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    return saved?.entry === "import" || saved?.entry === "restore"
+    return ["import", "import_more", "restore"].includes(saved?.entry)
       ? { ...fresh(saved.entry), ...saved }
       : null;
   } catch {

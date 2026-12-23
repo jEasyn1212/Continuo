@@ -212,3 +212,36 @@ details > .ob-choices {
   list-style: none;
   overflow-wrap: anywhere;
 }
+.ob-both {
+  display: grid;
+  gap: 11px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ob-sides {
+  display: grid;
+  gap: 9px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.ob-sides figure {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+}
+.ob-sides figcaption {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.ob-sides pre {
+  max-height: 260px;
+  margin: 0;
+  padding: 9px 11px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
