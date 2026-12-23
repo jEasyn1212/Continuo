@@ -86,41 +86,76 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
     // A person's operation goes first: a background round that finds one gives up here (its
     // environment never waits), with nothing changed but the fetched ref.
     let lock = lock_while_fresh(ctx, &round, &s, &approval, observed.as_deref(), &mut left)?;
+    // Written in one piece. A cancellation counts again after it: what was not sent stays here.
+    let Received {
+        mut value,
+        out,
+        merged,
+    } = cancel::uncancellable(|| received(ctx, &lock, &approval, observed.as_deref(), at))?;
+    drop(lock);
+    // From here on a failure has to say what did happen.
+    let received = json!({
+        "received": merged,
+        "applied": value["apply"]["applied"].as_array().map_or(0, Vec::len),
+    });
+    let mut pushed = false;
+    if let Some(out) = &out {
+        pushed = publish(ctx, &round, &s, out, &mut left).map_err(|e| with(e, &received))?;
+    }
     cancel::uncancellable(|| {
-        let (mut value, out) = received(ctx, &lock, &approval, observed.as_deref(), at)?;
-        drop(lock);
         let mut recorded = true;
-        let pushed = match &out {
-            None => false,
-            Some(out) => {
-                let pushed = publish(&round, &s, out, &mut left)?;
-                match lock_to_record(ctx, background) {
-                    Ok(lock) => s.record_sent(&lock, out)?,
-                    // It is on the remote either way; the next round finds it there.
-                    Err(e) if Code::Busy.is(&e) => recorded = false,
-                    Err(e) => return Err(e),
-                }
-                pushed
+        let published = |recorded: bool| {
+            let mut facts = received.clone();
+            if let Some(out) = &out {
+                facts["publication"] = json!("published");
+                facts["remote"] = json!(out.head());
+                facts["sent"] = json!(if pushed { out.count() } else { 0 });
+                facts["recorded"] = json!(recorded);
             }
+            facts
         };
+        if let Some(out) = &out {
+            let record = lock_to_record(ctx, background).and_then(|lock| s.record_sent(&lock, out));
+            match record {
+                Ok(()) => {}
+                // It is on the remote either way; the next round finds it there.
+                Err(e) if Code::Busy.is(&e) => recorded = false,
+                Err(e) => return Err(with(e, &published(false))),
+            }
+        }
         // Commits made meanwhile are not published yet, and are counted as such.
-        let head = s
-            .head()?
-            .ok_or_else(|| Code::NotFound.err("no staging history"))?;
-        let remote = match &out {
-            Some(out) => Some(out.head().to_owned()),
-            None => s.anchor()?,
+        let rest = || -> Result<(String, Option<String>, Option<usize>)> {
+            let head = s
+                .head()?
+                .ok_or_else(|| Code::NotFound.err("no staging history"))?;
+            let remote = match &out {
+                Some(out) => Some(out.head().to_owned()),
+                None => s.anchor()?,
+            };
+            let unpushed = match &remote {
+                Some(remote) => Some(s.ahead(remote, &head)?),
+                None => None,
+            };
+            Ok((head, remote, unpushed))
         };
-        value["unpushed"] = match &remote {
-            Some(remote) => json!(s.ahead(remote, &head)?),
-            None => json!(null),
-        };
+        let (head, remote, unpushed) = rest().map_err(|e| with(e, &published(recorded)))?;
         value["head"] = json!(head);
         value["remote"] = json!(remote);
+        value["unpushed"] = json!(unpushed);
         value["pushed"] = json!(pushed);
+        value["sent"] = json!(out.as_ref().filter(|_| pushed).map_or(0, Outgoing::count));
         value["recorded"] = json!(recorded);
         Ok(value)
     })
+}
+
+/// `e`, and what is known besides.
+fn with(e: crate::Error, facts: &Value) -> crate::Error {
+    let mut details = e.details.clone().unwrap_or_else(|| json!({}));
+    for (key, value) in facts.as_object().into_iter().flatten() {
+        details[key] = value.clone();
+    }
+    e.details(details)
 }
 
 /// Run a network step within what is left of the round's network time.
@@ -158,6 +193,13 @@ fn lock_while_fresh(
     Err(Code::Busy.err("other operations of this machine kept the round waiting"))
 }
 
+struct Received {
+    value: Value,
+    out: Option<Outgoing>,
+    /// The remote's commits became part of this library.
+    merged: bool,
+}
+
 /// Step 3: everything that is decided and written here, without the network.
 fn received(
     ctx: &Ctx,
@@ -165,7 +207,7 @@ fn received(
     approval: &Approval,
     observed: Option<&str>,
     at: u64,
-) -> Result<(Value, Option<Outgoing>)> {
+) -> Result<Received> {
     let SyncPlan {
         mut head,
         remote,
@@ -176,6 +218,7 @@ fn received(
     let drafts = s.source_drafts(&state.repo)?;
     let vault = Vault::open(ctx.env)?;
     let check = |r: &RecipientReview<'_>| vault.check(lock, r);
+    let before = head.clone();
     if let Some(i) = s.receive(lock, approval, observed, &head, &drafts, &check)? {
         if i.local() != i.base() {
             vault.require_member()?;
@@ -202,31 +245,57 @@ fn received(
     let value = applied(ctx, lock, &head, Some(at));
     let vault = Vault::open(ctx.env)?;
     let out = s.outgoing(lock, &url, &head, &|r| vault.check(lock, r))?;
-    Ok((value, out))
+    Ok(Received {
+        value,
+        out,
+        merged: head != before,
+    })
 }
 
 /// Step 4. A lost answer is not proof that nothing arrived; the same remote is asked, and the
-/// push is never repeated to find out.
-fn publish(round: &RoundLock, s: &Staging, out: &Outgoing, left: &mut Duration) -> Result<bool> {
-    let e = match within(left, || s.send(round, out))? {
-        Sent::Done { updated } => return Ok(updated),
-        Sent::Unclear(e) => e,
+/// push is never repeated to find out. Cancelling prevents a push that did not start yet, and
+/// ends one that did, which is then looked up the same way.
+fn publish(
+    ctx: &Ctx,
+    round: &RoundLock,
+    s: &Staging,
+    out: &Outgoing,
+    left: &mut Duration,
+) -> Result<bool> {
+    let sent = match ctx.caller.cancel().check() {
+        Ok(()) => within(left, || s.send(round, out)),
+        Err(e) => Err(e),
     };
-    let (state, next) = match within(&mut { RECONCILE }, || s.arrived(round, out)) {
-        Some(true) => return Ok(true),
-        Some(false) => (
-            "not_published",
-            "nothing reached the remote; run sync again to plan anew",
-        ),
-        None => (
-            "unknown",
-            "the push may have arrived; nothing is retried until the remote is checked again",
-        ),
+    let not_published = |e: crate::Error| {
+        let e = match Code::Cancelled.is(&e) {
+            true => Code::Cancelled.err("已取消，没有推送"),
+            false => e,
+        };
+        with(
+            e,
+            &json!({
+                "publication": "not_published",
+                "next": "nothing reached the remote; run sync again to plan anew",
+            }),
+        )
     };
-    let mut details = e.details.clone().unwrap_or_else(|| json!({}));
-    details["publication"] = json!(state);
-    details["next"] = json!(next);
-    Err(e.details(details))
+    let e = match sent {
+        Ok(Sent::Done { updated }) => return Ok(updated),
+        Ok(Sent::Unclear(e)) => e,
+        Err(e) => return Err(not_published(e)),
+    };
+    let arrived = cancel::uncancellable(|| within(&mut { RECONCILE }, || s.arrived(round, out)));
+    match arrived {
+        Some(true) => Ok(true),
+        Some(false) => Err(not_published(e)),
+        None => Err(with(
+            e,
+            &json!({
+                "publication": "unknown",
+                "next": "the push may have arrived; nothing is retried until the remote is checked again",
+            }),
+        )),
+    }
 }
 
 /// A background round never stands in line in front of a person: it only looks, now and then,

@@ -24,7 +24,7 @@
 use crate::{
     v2::{
         contract::{
-            digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, LocalPaths,
+            cancel, digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, LocalPaths,
             PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, RoundLock, TxLock,
         },
         git::{
@@ -88,11 +88,17 @@ pub(crate) struct Outgoing {
     destination: Destination,
     base: Option<String>,
     head: String,
+    count: usize,
 }
 
 impl Outgoing {
     pub(crate) fn head(&self) -> &str {
         &self.head
+    }
+
+    /// How many commits that is.
+    pub(crate) fn count(&self) -> usize {
+        self.count
     }
 }
 
@@ -1425,7 +1431,9 @@ impl Staging {
                 .err("main or the remote moved while publishing; nothing was sent"));
         }
         self.root_commit(&head)?;
+        let (count, _) = self.backlog(&head)?;
         Ok(Some(Outgoing {
+            count,
             url: url.to_owned(),
             destination,
             base,
@@ -1440,9 +1448,12 @@ impl Staging {
         let actual = self.advertised(Some(round), &out.url)?;
         self.descends(actual.as_deref(), out.base.as_deref(), &out.head)?;
         self.recognize(round.guard(), &out.url, &out.destination)?;
+        if cancel::cancelled() {
+            return Err(Code::Cancelled.err("cancelled before the push"));
+        }
         match self.push_ref(Some(round), &out.url, out.base.as_deref(), &out.head) {
             Ok(updated) => Ok(Sent::Done { updated }),
-            Err(e) if Code::GitFailed.is(&e) => Ok(Sent::Unclear(e)),
+            Err(e) if Code::GitFailed.is(&e) || Code::Cancelled.is(&e) => Ok(Sent::Unclear(e)),
             Err(e) => Err(e),
         }
     }
