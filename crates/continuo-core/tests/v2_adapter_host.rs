@@ -1460,6 +1460,7 @@ fn planner_expands_copy_skills_verifies_digests_and_enforces_last_reader_removal
                 }
                 .sha256(),
             ),
+            mode: None,
         }],
     );
     let existing = MemoryView::new().symlink(&shared_link, &src_dir);

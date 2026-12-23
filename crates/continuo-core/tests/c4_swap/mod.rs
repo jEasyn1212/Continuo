@@ -258,3 +258,33 @@ fn a_swap_needs_a_link_or_a_directory_nobody_else_touched() {
     ctx.accept(&[key(Slot::Skill, "paper")]);
     assert!(is_link(&b));
 }
+
+/// What Finder left in a copy goes away with it when the skill is linked again; a link of that
+/// name is the person's and keeps the copy where it is.
+#[test]
+fn what_finder_left_in_a_copy_is_in_nobodys_way() {
+    let a = nested();
+    let b = joined(&a);
+    a.publish(&[(INSTALL, "copy\n", false)]);
+    let ctx = Ctx::new(&b);
+    ctx.round().unwrap();
+    ctx.accept(&[key(Slot::Skill, "paper")]);
+    assert!(!is_link(&b));
+    a.publish(&[(INSTALL, "link\n", false)]);
+    ctx.round().unwrap();
+    let finder = paper(&b).join("tools/.DS_Store");
+    symlink("mine.txt", &finder).unwrap();
+    let error = ctx
+        .engine()
+        .prepare_decide(&[key(Slot::Skill, "paper")])
+        .unwrap_err();
+    assert!(Code::Blocked.is(&error), "{error}");
+    let details = error.details.unwrap_or_default().to_string();
+    assert!(details.contains("tools/.DS_Store"), "{details}");
+    fs::remove_file(&finder).unwrap();
+    for dir in ["", "tools"] {
+        fs::write(paper(&b).join(dir).join(".DS_Store"), "Bud1").unwrap();
+    }
+    ctx.accept(&[key(Slot::Skill, "paper")]);
+    assert!(is_link(&b));
+}

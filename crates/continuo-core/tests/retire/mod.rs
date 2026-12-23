@@ -2,6 +2,7 @@
 //! as links and as copies, a note on demand and an MCP connection, for all three agents. The
 //! preview lists it, one confirmation removes it, a rollback puts it back as it was, and
 //! nothing but a real removal ever deletes anything.
+mod left;
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,6 +34,16 @@ const ROOTS: [&str; 3] = [".claude/skills", ".agents/skills", ".hermes/skills"];
 
 type Files = BTreeMap<PathBuf, (u32, Vec<u8>)>;
 
+/// What was read, or `None` when nothing is there. Any other error is a failure of the test,
+/// never "it is gone".
+fn found<T>(read: std::io::Result<T>) -> Option<T> {
+    match read {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// Files, links and folders the agents own: everything but Continuo's own directories.
 fn natives(lab: &Lab) -> Files {
     fn walk(dir: &Path, out: &mut Files) {
@@ -53,12 +64,12 @@ fn natives(lab: &Lab) -> Files {
     }
     let mut out = Files::new();
     for dir in [".claude", ".codex", ".agents", ".hermes"] {
-        if lab.home.join(dir).exists() {
+        if exists(lab, dir) {
             walk(&lab.home.join(dir), &mut out);
         }
     }
     let json = lab.home.join(".claude.json");
-    if let Ok(meta) = fs::metadata(&json) {
+    if let Some(meta) = found(fs::metadata(&json)) {
         let bytes = fs::read(&json).unwrap();
         out.insert(json, (meta.permissions().mode(), bytes));
     }
@@ -163,7 +174,7 @@ fn changed(lab: &Lab, out: &Value, change: &str) -> BTreeSet<String> {
         .collect()
 }
 fn exists(lab: &Lab, path: &str) -> bool {
-    fs::symlink_metadata(lab.home.join(path)).is_ok()
+    found(fs::symlink_metadata(lab.home.join(path))).is_some()
 }
 
 /// The regions each agent has for the skill, the note on demand and the connection.
@@ -314,7 +325,8 @@ fn files(all: &Files) -> Files {
         }
     }
     let mut out = Files::new();
-    for path in all.keys().filter(|p| fs::symlink_metadata(p).is_ok()) {
+    let there = |p: &&PathBuf| found(fs::symlink_metadata(p)).is_some();
+    for path in all.keys().filter(there) {
         read(path, &mut out);
     }
     out
@@ -418,7 +430,10 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     apply(&lab, "codex-two");
     assert!(!exists(&lab, ".agents/skills/fold"));
 
-    // Hermes has a copy with a file and a connection the person changed.
+    // Hermes has a copy with a file and a connection the person changed. A folder other users
+    // may look into now is no such change.
+    let scripts = lab.home.join(".hermes/skills/fold/scripts");
+    fs::set_permissions(&scripts, fs::Permissions::from_mode(0o755)).unwrap();
     let doc = lab.home.join(".hermes/skills/fold/SKILL.md");
     fs::write(&doc, format!("{SKILL}My own line.\n")).unwrap();
     let config = lab.home.join(".hermes/config.yaml");
@@ -436,11 +451,10 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     );
     let plan = lab.ok("local.plan", json!({"target": "hermes"}));
     let gone = changed(&lab, &plan, "remove");
-    assert!(
-        gone.contains(".hermes/skills/fold/scripts/run.sh"),
-        "{plan}"
-    );
-    assert!(!gone.contains(".hermes/skills/fold/SKILL.md"), "{plan}");
+    assert!(!gone.iter().any(|p| p.contains("fold")), "{plan}");
+    assert!(gone.contains(".hermes/skills/desk/SKILL.md"), "{plan}");
+    let fold = kept_whole(&lab, "fold", "hermes", &[("SKILL.md", "edited")]);
+    assert_eq!(plan["kept_packages"], json!([fold]), "{plan}");
     let steps = plan["manual_steps"].to_string();
     assert!(
         steps.contains("被手改过") && steps.contains("local.reclaim"),
@@ -451,14 +465,15 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
         .unwrap()
         .ends_with("My own line.\n"));
     assert_eq!(fs::read_to_string(&config).unwrap(), mine);
-    assert!(!exists(&lab, ".hermes/skills/fold/scripts"));
+    assert!(exists(&lab, ".hermes/skills/fold/scripts/run.sh"));
     assert_eq!(with_status(&lab, "hermes", "edited"), edited);
     assert_eq!(
         lab.ok("local.apply", json!({"target": "hermes"}))["writes"],
         0
     );
 
-    // The person decides: the copy goes, the connection stays as their own.
+    // The person decides: their file goes and the rest of the copy after it, the connection
+    // stays as their own.
     let reclaim = |path: &str, locator: Option<&str>, action: &str| {
         let mut p = json!({"target": "hermes", "path": path, "action": action});
         if let Some(at) = locator {
@@ -474,7 +489,7 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     );
     assert_eq!(refused.code, "blocked");
     reclaim("~/.hermes/skills/fold/SKILL.md", None, "restore");
-    assert!(!doc.exists());
+    assert!(!exists(&lab, ".hermes/skills/fold/SKILL.md"));
     reclaim(
         "~/.hermes/config.yaml",
         Some("/mcp_servers/crane"),
@@ -482,7 +497,417 @@ fn what_another_landing_uses_or_the_person_edited_stays() {
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), mine);
     assert_eq!(with_status(&lab, "hermes", "edited"), set(&[]));
+    assert_eq!(with_status(&lab, "hermes", "kept"), set(&[]));
+    apply(&lab, "hermes");
+    assert!(!exists(&lab, ".hermes/skills/fold"));
     lab.sentinel_intact();
+}
+
+/// What a preview says about the folder of `skill` that stays in Hermes as a whole.
+fn kept_whole(lab: &Lab, skill: &str, target: &str, files: &[(&str, &str)]) -> Value {
+    let root = lab.home.canonicalize().unwrap().join(ROOTS[2]).join(skill);
+    let files: Vec<Value> = files
+        .iter()
+        .map(|(file, reason)| json!({"path": root.join(file), "reason": reason}))
+        .collect();
+    json!({"path": root, "entry": skill, "targets": [target], "files": files})
+}
+
+/// The folder of a skill goes as a whole or not at all. With a file, a folder or a link of the
+/// person's in it, or a file they changed, every node stays as it is, whichever way the skill
+/// leaves, and everything that describes the removal names what keeps it. Once the person moved
+/// those files away the whole folder goes.
+#[test]
+fn a_skill_folder_with_something_of_the_person_in_it_stays_whole() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    let root = lab.home.join(".hermes/skills/fold");
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    fs::create_dir_all(root.join("scripts/drafts/old")).unwrap();
+    fs::write(root.join("scripts/drafts/old/a.md"), "mine\n").unwrap();
+    std::os::unix::fs::symlink("user.txt", root.join("latest")).unwrap();
+    let foreign = [
+        ("latest", "foreign"),
+        ("scripts/drafts", "foreign"),
+        ("user.txt", "foreign"),
+    ];
+    let fold = json!([kept_whole(&lab, "fold", "hermes", &foreign)]);
+    let packed = || -> Files {
+        let all = natives(&lab);
+        all.into_iter()
+            .filter(|(p, _)| p.starts_with(&root))
+            .collect()
+    };
+    let before = packed();
+    let nodes = set(&[
+        ".hermes/skills/fold",
+        ".hermes/skills/fold/SKILL.md",
+        ".hermes/skills/fold/scripts",
+        ".hermes/skills/fold/scripts/run.sh",
+    ]);
+    let kept = |target: &str| {
+        let status = lab.ok("local.status", json!({}));
+        let rows = status["targets"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["target"] == target).unwrap();
+        row["kept_packages"].clone()
+    };
+    let told = |lines: &Value| {
+        let lines = lines.as_array().unwrap();
+        lines.iter().any(|l| {
+            let l = l.as_str().unwrap();
+            ["整个留下", "latest", "scripts/drafts", "user.txt"]
+                .iter()
+                .all(|w| l.contains(w))
+        })
+    };
+    assert_eq!(kept("hermes"), json!([]), "in use, nothing is kept back");
+
+    // With the landing: every region of the folder stays in the preview, also what is as
+    // Continuo wrote it.
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    assert_eq!(preview["kept_packages"], fold, "{preview}");
+    let rows = preview["retire"].as_array().unwrap();
+    let inside: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["path"].as_str().unwrap().contains("/.hermes/skills/fold"))
+        .collect();
+    assert_eq!(inside.len(), nodes.len(), "{preview}");
+    assert!(inside.iter().all(|r| r["fate"] == "keep"), "{preview}");
+
+    // With the entry, through a plan.
+    uses(&lab, "mcp = [\"crane\"]\n");
+    assert_eq!(kept("hermes"), fold);
+    assert_eq!(kept("codex"), json!([]));
+    assert_eq!(with_status(&lab, "hermes", "kept"), nodes);
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    assert_eq!(plan["kept_packages"], fold, "{plan}");
+    assert!(told(&plan["manual_steps"]), "{plan}");
+    let gone = changed(&lab, &plan, "remove");
+    assert_eq!(gone, set(&[".hermes/skills/desk/SKILL.md"]), "{plan}");
+
+    // Through a sync: the entry says so while it waits, and so does the confirmation.
+    let arrived = round(&lab);
+    let of = |rows: &Value, id: &str| {
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().find(|h| h["item"] == *id);
+        row.unwrap()["kept_packages"].clone()
+    };
+    let listed = lab.ok("sync.held", json!({}));
+    assert_eq!(of(&listed["held"], "hermes:skill:fold"), fold);
+    assert_eq!(of(&listed["held"], "codex:skill:fold"), json!([]));
+    assert_eq!(of(&listed["held"], "hermes:on_demand:desk"), json!([]));
+    let answered: Vec<&Value> = arrived["apply"]["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["kept_packages"] == fold)
+        .collect();
+    assert_eq!(answered.len(), 1, "{arrived}");
+    let params = json!({"item": "hermes:skill:fold", "decision": "accept"});
+    let (result, shown) = lab.confirmed("sync.decide", params);
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(told(&json!(shown[0].summary)), "{:?}", shown[0].summary);
+    assert_eq!(packed(), before, "nothing in it moved");
+    assert_eq!(kept("hermes"), fold);
+
+    // Without them the whole folder goes.
+    accept_all(&lab);
+    uses(&lab, "");
+    for path in ["user.txt", "latest"] {
+        fs::remove_file(root.join(path)).unwrap();
+    }
+    let drafts = [("scripts/drafts", "foreign")];
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    let left = json!([kept_whole(&lab, "fold", "hermes", &drafts)]);
+    assert_eq!(plan["kept_packages"], left, "{plan}");
+    fs::rename(root.join("scripts/drafts"), lab.home.join("drafts")).unwrap();
+    assert_eq!(with_status(&lab, "hermes", "kept"), set(&[]));
+    apply(&lab, "hermes");
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    assert!(exists(&lab, "drafts/old/a.md"));
+    lab.sentinel_intact();
+}
+
+/// What Finder leaves in a folder of `root` somebody opened.
+const FINDER: &str = ".DS_Store";
+fn opened_in_finder(root: &Path) {
+    for dir in [root.to_path_buf(), root.join("scripts")] {
+        fs::write(dir.join(FINDER), b"\0\0\0\x01Bud1").unwrap();
+    }
+}
+
+/// Opening a skill folder in Finder leaves a file there. It is nobody's work: the folder goes
+/// all the same, whichever way the skill leaves, that file goes with it, no preview, question or
+/// answer says a word about it, and a rollback brings it back. A link or a folder of that name
+/// is somebody's.
+#[test]
+fn what_finder_left_in_a_skill_folder_goes_with_it() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    let root = lab.home.join(".hermes/skills/fold");
+    let quiet = |what: &dyn std::fmt::Debug| {
+        let text = format!("{what:?}");
+        assert!(!text.contains(FINDER), "{text}");
+    };
+    let inside = |plan: &Value| -> BTreeSet<String> {
+        let gone = changed(&lab, plan, "remove").into_iter();
+        gone.filter(|p| p.contains("/skills/fold")).collect()
+    };
+    let nodes = set(&[
+        ".hermes/skills/fold",
+        ".hermes/skills/fold/SKILL.md",
+        ".hermes/skills/fold/scripts",
+        ".hermes/skills/fold/scripts/run.sh",
+    ]);
+    let clean = files(&natives(&lab));
+    opened_in_finder(&root);
+
+    // With the landing.
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    assert_eq!(preview["kept_packages"], json!([]), "{preview}");
+    quiet(&preview);
+    let rows = preview["retire"].as_array().unwrap().iter();
+    let fates: Vec<&Value> = rows
+        .filter(|r| r["path"].as_str().unwrap().contains("/.hermes/skills/fold"))
+        .map(|r| &r["fate"])
+        .collect();
+    assert_eq!(fates, vec!["release"; nodes.len()], "{preview}");
+
+    // With the entry, through a plan, and back.
+    let full = natives(&lab);
+    uses(&lab, "mcp = [\"crane\"]\n");
+    assert_eq!(with_status(&lab, "hermes", "kept"), set(&[]));
+    quiet(&lab.ok("local.status", json!({})));
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    assert_eq!(plan["kept_packages"], json!([]), "{plan}");
+    assert_eq!(inside(&plan), nodes, "{plan}");
+    quiet(&plan);
+    let params = json!({"target": "hermes", "plan": plan["binding"]});
+    let (done, shown) = lab.confirmed("local.apply", params);
+    let done = done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    quiet(&(&done, &shown[0].summary, &shown[0].effects));
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    let receipt = json!({"receipt": done["receipt"]});
+    quiet(&lab.ok("local.rollback_preview", receipt.clone()));
+    let (done, shown) = lab.confirmed("local.rollback", receipt);
+    quiet(&(done.unwrap(), &shown[0].summary, &shown[0].effects));
+    assert_eq!(natives(&lab), full);
+
+    // Through a sync, and back.
+    quiet(&round(&lab));
+    quiet(&lab.ok("sync.held", json!({})));
+    let params = json!({"item": "hermes:skill:fold", "decision": "accept"});
+    let (done, shown) = lab.confirmed("sync.decide", params);
+    let done = done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    quiet(&(&done, &shown[0].summary, &shown[0].effects));
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    let undo = json!({"record": done["record"]});
+    does(&lab, "sync.undo_apply", undo);
+    same(&files(&natives(&lab)), &clean);
+
+    // Next to something of the person's it stays with everything else, and only that is named.
+    opened_in_finder(&root);
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    let before = natives(&lab);
+    let kept = |file: &str| {
+        let plan = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+        let whole = kept_whole(&lab, "fold", "hermes", &[(file, "foreign")]);
+        assert_eq!(plan["kept_packages"], json!([whole]), "{plan}");
+    };
+    kept("user.txt");
+    fs::remove_file(root.join("user.txt")).unwrap();
+    // The name alone excuses nothing.
+    let named = root.join("scripts").join(FINDER);
+    fs::remove_file(&named).unwrap();
+    std::os::unix::fs::symlink("run.sh", &named).unwrap();
+    kept("scripts/.DS_Store");
+    fs::remove_file(&named).unwrap();
+    fs::create_dir(&named).unwrap();
+    kept("scripts/.DS_Store");
+    fs::remove_dir(&named).unwrap();
+    let plan = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    assert_eq!(plan["kept_packages"], json!([]), "{plan}");
+
+    // The landing leaves, with a file of the person's in the folder, and without.
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    opened_in_finder(&root);
+    switch(&lab, "desk");
+    round(&lab);
+    accept_all(&lab);
+    let now = natives(&lab);
+    for (path, node) in before.iter().filter(|(p, _)| p.starts_with(&root)) {
+        assert_eq!(now.get(path), Some(node), "{path:?}");
+    }
+    lab.sentinel_intact();
+}
+
+/// Going back to before the skill was installed takes the file along too; a file of the
+/// person's still stops it.
+#[test]
+fn what_finder_left_does_not_stop_the_rollback_of_an_install() {
+    let lab = furnished();
+    let root = lab.home.join(".hermes/skills/fold");
+    opened_in_finder(&root);
+    fs::write(root.join("user.txt"), "mine\n").unwrap();
+    let listed = lab.ok("local.receipts", json!({"target": "hermes"}));
+    let receipt = json!({"receipt": listed["receipts"][0]["id"]});
+    let before = natives(&lab);
+    let (stopped, _) = lab.confirmed("local.rollback", receipt.clone());
+    let error = stopped.unwrap_err();
+    assert!(
+        continuo_core::v2::contract::Code::ExternalChange.is(&error),
+        "{error}"
+    );
+    assert_eq!(natives(&lab), before);
+    fs::remove_file(root.join("user.txt")).unwrap();
+    let preview = lab.ok("local.rollback_preview", receipt.clone());
+    assert!(!preview.to_string().contains(FINDER), "{preview}");
+    does(&lab, "local.rollback", receipt);
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    lab.sentinel_intact();
+}
+
+/// Files the way a person arranges them: what is before the connection Continuo wrote, the
+/// connection, and what is after it.
+const ARRANGED: [(&str, &str, &str, &str); 3] = [
+    (
+        ".claude.json",
+        "{ \"theme\":\"pap\\u0065r\",\r\n\t\"mcpServers\" : {\"mine\":{ \"command\" :\"my-own\"} ,",
+        " \"crane\":{\"type\":\"stdio\",\"command\":\"paper-crane\", \"args\":[ \"--quiet\" ]},",
+        "\r\n\t \"z\":{\"command\":\"z\"} }  ,\"last\": [1,  2] }",
+    ),
+    (
+        ".codex/config.toml",
+        "# mine\nmodel   = \"fictional\" # as it is\n\n[mcp_servers.mine] # keep\ncommand = 'my-own'\n",
+        "\n[mcp_servers.crane]\ncommand   = 'paper-crane'\nargs = [ '--quiet' ]\n",
+        "\n# about paper\n[projects.paper] # x\ntrust_level = 'trusted'",
+    ),
+    (
+        ".hermes/config.yaml",
+        "# mine\nmodel:   fictional\nmcp_servers: { mine: { command: 'my-own' }",
+        ", crane: {command: paper-crane, args: [\"--quiet\"], enabled: true}",
+        " } # belongs to me\ndisplay: {compact:   true}\n",
+    ),
+];
+
+/// Only the connection goes from a file the person arranged their own way: every other byte
+/// stays, for each of the three formats.
+#[test]
+fn a_connection_leaves_a_hand_arranged_file_as_it_was() {
+    let lab = furnished();
+    for (target, (path, before, crane, after)) in AGENTS.iter().zip(ARRANGED) {
+        fs::write(lab.home.join(path), format!("{before}{crane}{after}")).unwrap();
+        assert_eq!(with_status(&lab, target, "edited"), set(&[]), "{target}");
+    }
+    uses(&lab, "");
+    for (target, (path, before, _, after)) in AGENTS.iter().zip(ARRANGED) {
+        let plan = lab.ok("local.plan", json!({ "target": target }));
+        assert!(changed(&lab, &plan, "modify").contains(path), "{plan}");
+        apply(&lab, target);
+        let left = fs::read_to_string(lab.home.join(path)).unwrap();
+        assert_eq!(left, format!("{before}{after}"), "{target}");
+    }
+    lab.sentinel_intact();
+}
+
+/// A file written so that its connection cannot be taken out alone stays as it is, also when
+/// the removal is confirmed. The preview, the confirmation, the answer and the status say what
+/// the person takes out, and once they did nothing is left on record.
+#[test]
+fn a_connection_that_cannot_be_taken_out_alone_is_left_to_the_person() {
+    let lab = furnished();
+    let config = lab.home.join(".hermes/config.yaml");
+    let crane = "? crane : {command: paper-crane, args: [--quiet], enabled: true}, ";
+    let text = format!("mcp_servers: {{{crane}mine: {{command:   'q'}}}} # mine\n");
+    fs::write(&config, &text).unwrap();
+    let region = ".hermes/config.yaml/mcp_servers/crane";
+    assert_eq!(status(&lab, "hermes")[region]["status"], "clean");
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    let told = |lines: &Value| {
+        let lines = lines.as_array().unwrap();
+        lines.iter().any(|l| {
+            let l = l.as_str().unwrap();
+            l.contains(".hermes/config.yaml") && l.contains("手工删掉 crane")
+        })
+    };
+    let kept = || {
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(status(&lab, "hermes")[region]["status"], "kept");
+        assert_eq!(status(&lab, "hermes")[region]["actions"], json!([]));
+    };
+
+    // With the entry, through the decision of a sync.
+    uses(
+        &lab,
+        "skills = [\"fold\"]\n\n[[on_demand]]\nnote = \"desk\"\nwhen = \"tidying up\"\n",
+    );
+    round(&lab);
+    let params = json!({"item": "hermes:mcp:crane", "decision": "accept"});
+    let (result, shown) = lab.confirmed("sync.decide", params);
+    let done = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(told(&json!(shown[0].summary)), "{:?}", shown[0].summary);
+    assert!(told(&done["manual_steps"]), "{done}");
+    kept();
+    accept_all(&lab);
+
+    // With the rest of the target, through a plan.
+    uses(&lab, "");
+    let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+    assert!(told(&plan["manual_steps"]), "{plan}");
+    let modified = changed(&lab, &plan, "modify");
+    assert!(!modified.contains(".hermes/config.yaml"), "{plan}");
+    let params = json!({"target": "hermes", "plan": plan["binding"]});
+    let (result, shown) = lab.confirmed("local.apply", params);
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert!(told(&json!(shown[0].summary)), "{:?}", shown[0].summary);
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    kept();
+    let again = lab.ok("local.apply", json!({"target": "hermes"}));
+    assert_eq!(again["writes"], 0);
+
+    // And with the whole landing.
+    let preview = lab.ok("layout.preview_switch", json!({"layout": "desk"}));
+    let rows = preview["retire"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["locator"] == "/mcp_servers/crane");
+    assert_eq!(row.unwrap()["fate"], "keep", "{preview}");
+
+    // The person takes it out. Nothing is left to say, and the record of it goes.
+    fs::write(&config, text.replace(crane, "")).unwrap();
+    assert_eq!(status(&lab, "hermes")[region]["status"], "remove");
+    apply(&lab, "hermes");
+    assert!(!status(&lab, "hermes").contains_key(region));
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        "mcp_servers: {mine: {command:   'q'}} # mine\n"
+    );
+    lab.sentinel_intact();
+}
+
+/// What `furnished` gives a landing, as the entries that wait name it.
+fn entries(target: &str) -> BTreeSet<String> {
+    let parts = [
+        "always:claude-code-instructions",
+        "always:codex-instructions",
+        "always:hermes-soul",
+        "mcp:crane",
+        "on_demand:desk",
+        "skill:fold",
+    ];
+    parts.map(|p| format!("{target}:{p}")).into()
 }
 
 /// "Not in the plan" is not "removed": while an agent's version is unknown, or the library
@@ -514,7 +939,17 @@ fn nothing_goes_while_it_cannot_be_judged() {
         assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{target}");
     }
     round(&lab);
-    for item in held(&lab).iter().filter(|i| !i.starts_with("claude-code:")) {
+    let stopped: BTreeSet<String> = held(&lab)
+        .into_iter()
+        .filter(|i| !i.starts_with("claude-code:"))
+        .collect();
+    // The notes that always apply did not change, so nothing about them waits.
+    let expected: BTreeSet<String> = (&entries("codex") | &entries("hermes"))
+        .into_iter()
+        .filter(|i| !i.contains(":always:"))
+        .collect();
+    assert_eq!(stopped, expected);
+    for item in &stopped {
         let params = json!({"item": item, "decision": "accept"});
         let (result, _) = lab.confirmed("sync.decide", params);
         assert_eq!(result.unwrap_err().code, "blocked", "{item}");
@@ -696,7 +1131,7 @@ fn leaving_a_layout_removes_exactly_what_the_preview_listed() {
     }
     // The text these files had was imported, so nothing but the managed block was in them.
     for path in [".codex/AGENTS.md", ".hermes/SOUL.md"] {
-        let left = fs::read_to_string(lab.home.join(path)).unwrap_or_default();
+        let left = found(fs::read_to_string(lab.home.join(path))).unwrap_or_default();
         assert!(!left.contains("continuo"), "{path}: {left}");
     }
     assert_eq!(round(&lab)["apply"]["held"], json!([]));
@@ -853,6 +1288,65 @@ fn a_switch_stays_done_when_what_it_changes_cannot_be_worked_out() {
     lab.sentinel_intact();
 }
 
+/// A landing leaves the layout while its agent was just uninstalled, or nobody can tell its
+/// version any more: that it left is known, what is in its files now is not. The preview does
+/// not promise a removal, no decision makes one, and the same decision works once the agent
+/// can be judged again.
+#[test]
+fn a_landing_that_leaves_while_its_agent_is_gone_waits() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    // Codex is uninstalled, Hermes lost the file that says its version.
+    let codex = lab.home.join(".local/lib/node_modules/@openai");
+    let away = lab.home.join("uninstalled");
+    fs::rename(&codex, &away).unwrap();
+    let version = lab.home.join(".hermes/hermes-agent/VERSION");
+    let known = fs::read(&version).unwrap();
+    fs::remove_file(&version).unwrap();
+    let full = files(&natives(&lab));
+    let before = regions(&lab);
+
+    let (listed, preview) = switch(&lab, "desk");
+    assert_eq!(preview["removed"], json!(["codex", "hermes"]), "{preview}");
+    assert_eq!(listed, set(&[]), "{preview}");
+    let rows = preview["retire"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r["fate"] == "keep"), "{preview}");
+    round(&lab);
+    let waiting = held(&lab);
+    let all: BTreeSet<String> = waiting.iter().cloned().collect();
+    assert_eq!(all, &entries("codex") | &entries("hermes"));
+    for left in ["codex", "hermes"] {
+        let mut items = waiting.iter().filter(|i| i.starts_with(left));
+        let params = json!({"item": items.next().unwrap(), "decision": "accept"});
+        let (result, shown) = lab.confirmed("sync.decide", params);
+        let refused = result.unwrap_err();
+        assert_eq!(refused.code, "blocked", "{refused}");
+        assert_eq!(refused.details.unwrap()["waits_for"], left);
+        assert!(shown.is_empty(), "nobody is asked");
+    }
+    same(&files(&natives(&lab)), &full);
+    assert_eq!(regions(&lab), before);
+    assert_eq!(held(&lab), waiting);
+
+    fs::rename(&away, &codex).unwrap();
+    fs::write(&version, known).unwrap();
+    round(&lab);
+    assert_eq!(held(&lab), waiting, "still the same decisions");
+    assert_eq!(accept_all(&lab).len(), 2);
+    for i in [1, 2] {
+        assert!(!exists(&lab, &format!("{}/fold", ROOTS[i])));
+        let (path, text) = MINE[i];
+        assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+    }
+    lab.sentinel_intact();
+}
+
 /// The same directories under other IDs: nothing is removed and installed again. Accepting one
 /// side accepts the other, what both have is rewritten in place, and only what the new landing
 /// does not have goes.
@@ -927,7 +1421,9 @@ fn a_new_id_for_the_same_root_takes_its_files_over() {
 fn broken(lab: &Lab) -> Vec<PathBuf> {
     natives(lab)
         .into_keys()
-        .filter(|p| fs::symlink_metadata(p).unwrap().is_symlink() && !p.exists())
+        .filter(|p| {
+            fs::symlink_metadata(p).unwrap().is_symlink() && found(fs::metadata(p)).is_none()
+        })
         .collect()
 }
 /// Keys of the connections each agent would start.
@@ -1023,20 +1519,27 @@ fn edited_in_the_library(way: &str) {
                     "{way} {id}: {root}"
                 );
             }
+        } else {
+            for root in ROOTS {
+                let there = exists(&lab, &format!("{root}/fold"));
+                assert_eq!(there, kind == "mcp", "{way} {id}: {root}");
+            }
+        }
+        // Nothing is left to do for the entry, and applying again writes nothing.
+        assert_eq!(held(&lab), Vec::<String>::new(), "{way} {id}");
+        let now = natives(&lab);
+        for target in AGENTS {
+            for left in ["remove", "kept", "edited", "update"] {
+                assert_eq!(with_status(&lab, target, left), set(&[]), "{way} {id}");
+            }
+            let again = lab.ok("local.apply", json!({ "target": target }));
+            assert_eq!(again["writes"], 0, "{way} {id}: {again}");
+        }
+        assert_eq!(natives(&lab), now, "{way} {id}");
+        if way == "rename_id" {
             continue;
         }
-        for root in ROOTS {
-            let there = exists(&lab, &format!("{root}/fold"));
-            assert_eq!(there, kind == "mcp", "{way} {id}: {root}");
-        }
-        // Nothing is left to do for the entry, and nothing else moved.
-        for target in AGENTS {
-            assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{way} {id}");
-            assert_eq!(
-                lab.ok("local.apply", json!({ "target": target }))["writes"],
-                0
-            );
-        }
+        // Nothing else moved.
         for (path, text) in MINE {
             assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
         }
@@ -1127,7 +1630,7 @@ fn a_landing_that_was_taken_over_can_leave_and_the_batch_still_reverts() {
         let records = accept_all(&lab);
         assert_eq!(records.len(), 2);
         for path in [".codex/AGENTS.md", ".hermes/SOUL.md"] {
-            let text = fs::read_to_string(lab.home.join(path)).unwrap_or_default();
+            let text = found(fs::read_to_string(lab.home.join(path))).unwrap_or_default();
             assert!(!text.contains("continuo"), "{path}: {text}");
         }
         assert_eq!(lab.claude_md(), after[0]);
@@ -1169,8 +1672,9 @@ fn a_landing_that_is_switched_off_is_not_a_removal() {
     // Switched off in the layout this machine follows: nothing moves, and nobody can make it.
     off("\"codex\"");
     round(&lab);
-    for item in held(&lab) {
-        assert!(item.starts_with("codex:"), "{item}");
+    let waiting: BTreeSet<String> = held(&lab).into_iter().collect();
+    assert_eq!(waiting, entries("codex"));
+    for item in waiting {
         let params = json!({"item": item, "decision": "accept"});
         let (result, _) = lab.confirmed("sync.decide", params);
         let refused = result.unwrap_err();
@@ -1197,7 +1701,8 @@ fn a_landing_that_is_switched_off_is_not_a_removal() {
         .collect();
     assert!(!kept.is_empty(), "{preview}");
     round(&lab);
-    let waiting = held(&lab);
+    let waiting: BTreeSet<String> = held(&lab).into_iter().collect();
+    assert_eq!(waiting, &entries("codex") | &entries("hermes"));
     let item = waiting.iter().find(|i| i.starts_with("codex:")).unwrap();
     let params = json!({"item": item, "decision": "accept"});
     let (result, _) = lab.confirmed("sync.decide", params);
@@ -1266,4 +1771,51 @@ fn a_landing_that_moves_takes_everything_from_its_old_directory() {
     same(&back, &full);
     assert!(!exists(&lab, ".claude-two/skills/fold"));
     lab.sentinel_intact();
+}
+
+/// A connection that was taken away starts a program again when it comes back: that is a new
+/// connection, whatever receipt it comes from. One that only goes back to its earlier value is
+/// not (§12.16).
+#[test]
+fn a_connection_that_comes_back_with_a_rollback_is_a_new_one() {
+    let lab = Lab::new();
+    three_agents(&lab);
+    for (path, text) in MINE {
+        fs::write(lab.home.join(path), text).unwrap();
+        fs::set_permissions(lab.home.join(path), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    lab.reviewed_files(&[("mcp/crane.toml", CRANE.as_bytes(), false)]);
+    for (target, (path, mine)) in AGENTS.into_iter().zip(MINE) {
+        let read = || fs::read_to_string(lab.home.join(path)).unwrap();
+        uses(&lab, "mcp = [\"crane\"]\n");
+        apply(&lab, target);
+        let with = read();
+        assert!(with.contains("paper-crane"), "{target}");
+        uses(&lab, "");
+        let gone = apply(&lab, target);
+        assert_eq!(read(), mine, "{target}");
+
+        let preview = lab.ok(
+            "local.rollback_preview",
+            json!({ "receipt": gone["receipt"] }),
+        );
+        let effects = preview["effects"].as_array().unwrap();
+        let connects = |e: &&Value| e["kind"] == "mcp_connection" && e["entry"] == "crane";
+        assert_eq!(effects.iter().filter(connects).count(), 1, "{preview}");
+        let params = json!({"receipt": gone["receipt"], "plan": preview["binding"]});
+        for caller in [Caller::mcp(Policy::FULL), Caller::cli_batch(Policy::FULL)] {
+            let e = lab
+                .service
+                .call(&caller, "local.rollback", params.clone())
+                .unwrap_err();
+            assert_eq!(e.code, "needs_local_confirmation", "{target}");
+            assert_eq!(read(), mine, "{target}");
+        }
+        let (result, shown) = grades::check("local.rollback mcp", || {
+            lab.confirmed("local.rollback", params.clone())
+        });
+        result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        assert_eq!(shown[0].binding, preview["binding"].as_str().unwrap());
+        assert_eq!(read(), with, "{target}");
+    }
 }

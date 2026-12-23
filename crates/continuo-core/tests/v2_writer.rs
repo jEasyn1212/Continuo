@@ -5,8 +5,8 @@
 use continuo_core::v2::{
     adapter::transforms::changeset,
     contract::{
-        node_sha256, Changeset, FileChange, FileOp, Fragment, LegacyDirs, LocalPaths, NodeState,
-        Ownership, PathGuard, PathScope, Plan, Receipt, Recovery, ScopedView, TxLock,
+        node_sha256, sha256_hex, Changeset, FileChange, FileOp, Fragment, LegacyDirs, LocalPaths,
+        NodeState, Ownership, PathGuard, PathScope, Plan, Receipt, Recovery, ScopedView, TxLock,
     },
     writer::Writer,
 };
@@ -24,6 +24,7 @@ use std::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod writer_races;
 mod writer_swap;
 
 struct Home {
@@ -101,6 +102,7 @@ fn change(path: PathBuf, before: Option<NodeState>, after: Option<NodeState>) ->
             sources: vec![],
             readers: vec!["one".into(), "two".into()],
             sha256: node_sha256(&after),
+            mode: None,
         }],
         before,
         after,

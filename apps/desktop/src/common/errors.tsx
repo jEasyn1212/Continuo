@@ -158,6 +158,35 @@ const REMOTE: Record<string, [title: string, next: string]> = {
   ],
 };
 
+/** What another landing keeps at a place a decision needs (`details.others`). */
+interface Other {
+  target: string;
+  state: "waiting" | "kept" | "unchanged";
+  wants: {
+    removed?: boolean;
+    install?: "symlink" | "copy";
+    same_content?: boolean;
+  } | null;
+}
+const STATE = {
+  waiting: "，它自己也在等你决定",
+  kept: "，因为你在这台电脑上没要新版本",
+  unchanged: "",
+};
+function otherText({ target, state, wants }: Other) {
+  const what = !wants
+    ? "要什么现在还判断不了"
+    : wants.removed
+      ? "要移除这一项"
+      : [
+          wants.install && (wants.install === "copy" ? "要副本" : "要软链"),
+          !wants.same_content && "要的内容是另一个版本",
+        ]
+          .filter(Boolean)
+          .join("，");
+  return `${target} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
+}
+
 interface Version {
   agent: string;
   before: string;
@@ -192,6 +221,28 @@ export function describeError(error: unknown): ErrorText {
           ? ERRORS.probe_failed[0]
           : "输入的时候内容变了，没有做任何改动",
       next: "刚才输入的没有保存；如果那时显示过新的恢复口令，它也作废了。请重新来一次。",
+    };
+  if (
+    code === "journal_pending" &&
+    Array.isArray(details.moved) &&
+    details.moved.length
+  )
+    return {
+      title: "上一次写入中断了，写到一半的目录已经不在原处",
+      next: `把原来的目录放回 ${details.moved.join("、")}，再试一次。在这之前不会改动别的文件。`,
+      detail: detailOf(code, message, details),
+    };
+  const conflicts = details.conflicts as
+    { kind: string; targets?: string[] }[] | undefined;
+  const others = details.others as Other[] | undefined;
+  const mode = conflicts?.find((c) => c.kind === "install_mode");
+  if (code === "blocked" && (others?.length || mode?.targets))
+    return {
+      title: "几个落点共用这个位置，要的不一样，没有做任何改动",
+      next: others?.length
+        ? `${others.map(otherText).join("；")}。让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。`
+        : `${mode!.targets!.join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
+      detail: detailOf(code, message, details),
     };
   const versions = details.versions as Version[] | undefined;
   if (code !== "probe_failed" && Array.isArray(versions) && versions.length)

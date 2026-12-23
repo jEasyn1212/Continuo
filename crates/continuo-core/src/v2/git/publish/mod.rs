@@ -734,6 +734,34 @@ impl Staging {
         sealed::read(self.opener.as_deref(), path, &|p| self.show(commit, p))
     }
 
+    /// [`Self::clear`] for the files of one package, read together; one that is not in `commit`
+    /// is left out.
+    pub(crate) fn clear_all(
+        &self,
+        commit: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let wanted: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut plain = ls_tree(&self.git, &self.dir, &commit)?;
+        plain.retain(|e| e.regular() && wanted.contains(e.path.as_str()));
+        let oids: Vec<&str> = plain.iter().map(|e| e.oid.as_str()).collect();
+        let blobs = read_blobs(&self.git, &self.dir, &oids, MAX_BLOB)?;
+        let mut out: BTreeMap<String, Vec<u8>> = plain
+            .iter()
+            .filter_map(|e| Some((e.path.clone(), blobs.get(&e.oid)?.clone())))
+            .collect();
+        for path in paths {
+            if !out.contains_key(path) {
+                if let Some(bytes) = self.clear(&commit, path)? {
+                    out.insert(path.clone(), bytes);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Ciphertext paths of every note and skill encrypted in any commit this repository has.
     pub(crate) fn ever_encrypted(&self) -> Result<BTreeSet<String>> {
         self.require()?;

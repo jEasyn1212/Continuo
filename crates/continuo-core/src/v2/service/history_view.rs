@@ -427,11 +427,11 @@ impl Move {
     }
 }
 
-/// What a decision is about: everything accepting this entry would accept, each with its
-/// approved version, its candidate and whether the candidate removes it.
-pub(super) fn version(ledger: &Ledger, key: &EntryKey) -> Result<String> {
-    let rows: Vec<_> = ledger
-        .accepted_with(key)
+/// What a decision is about: everything accepting an entry would accept
+/// (`Engine::accepted_with`), each with its approved version, its candidate and whether the
+/// candidate removes it.
+pub(super) fn version(ledger: &Ledger, accepted: &BTreeSet<EntryKey>) -> Result<String> {
+    let rows: Vec<_> = accepted
         .iter()
         .filter_map(|k| ledger.held(k))
         .map(|h| (&h.key, &h.base, &h.candidate, h.candidate.is_none()))
