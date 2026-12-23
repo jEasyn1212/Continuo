@@ -1675,11 +1675,15 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。访达留下的 `.DS_Store`（普通文件，和 §12.21 同一个判断 `swap::litter`）在副本目录里不算东西：只剩它时按空目录处理，和副本文件放在一起时也不算改过；同名的软链或目录照旧算。
   - 副本被改过（`external_change`）或读不了（`io_error`，如没有读权限）时，报错里写明是哪个文件或目录，`details.path` 也有。子目录被换成文件，点名的是那个子目录。
   - 用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`、`effective::held` 的 `what_is_wrong_with_a_copy_is_named`。
-- **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半进程被杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
+- **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半 Continuo 或 Git 被强杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
+  - Git 被强杀（`kill -9`、断电）会留下锁文件：自己仓库里的 `staging/worktrees/<名>/index.lock`，以及 `HEAD.lock`、`ORIG_HEAD.lock`。拿到自己的事务锁、又确认没有 Git 在这个检出目录里工作以后，Continuo 自己清掉再接着做，不用人去找隐藏文件。只清这个目录的这三个文件，用户别的仓库不碰。
+  - 怎么确认：列出正在运行的程序，名字里带 `git`、工作目录在检出目录里（或查不到在哪）的都算正在用，不管是谁启动的，包括服务被杀后还在跑的 Git，和用户在知识库里打开的提交编辑框。先等 3 秒，还在就不清，也不开始换。
+  - 确认不了时返回 `git_failed`，写到一半的返回 `journal_pending`：`paths` 是锁文件，`git: [{pid, name}]` 是占着它的程序（列不出程序时为空），`next` 写明什么情况下可以手工删。等那些程序结束，再同步一次就好。
+  - **第一次建检出目录**时 Git 被强杀，留下的是一个缺文件的目录。以前会当成已经建好，缺的文件像是有人删的；现在没有索引文件的检出目录算没建完（`worktree_head` 返回空），下次把缺的补齐，`repo.init` 和 `repo.join` 重来时也认得它。期间有人放进去的不同内容不覆盖，返回 `external_change`。
   - 换的时候有人改了其中一个文件：以前整个都不换回去，`HEAD` 却停在新版本，下一轮就当成已经换好了。现在那个文件留着，放在 `details.kept`，其余换回旧版本，`HEAD` 也回去；下一轮再换时返回 `external_change`，点名那个文件。
   - 换回去也失败：报错里点名没换回去的文件，这一轮留着没做完。恢复时不看 `HEAD` 停在哪，而是把两个版本之间变过的文件逐个核对，该接着换的接着换（`Staging::resume`）。Git 是先删旧文件再写新的，所以可能缺文件，或只写了开头；恢复时这样的文件算 Git 停下的地方，不算有人改过。平时的检出（`Staging::checkout`）遇到缺文件，照旧当作有人删的。
   - agent 的文件已经退回、只有检出目录退不回去的，下次恢复从检出目录接着做。以前会把那张已经退掉的回执当成还算数，从此一直停着。
-  - 用例：`v2_git` 的 `a_checkout_goes_back_around_a_file_somebody_else_wrote`、`a_checkout_that_cannot_go_back_either_is_not_taken_for_done`。
+  - 用例：`v2_git` 的 `a_checkout_goes_back_around_a_file_somebody_else_wrote`、`a_checkout_that_cannot_go_back_either_is_not_taken_for_done`、`a_git_that_is_killed_locks_nobody_out`、`a_lock_that_is_held_stays`、`a_first_checkout_that_is_killed_is_made_again`；`codex_landings::halfway::a_git_that_is_killed`。
 
 **回滚**
 

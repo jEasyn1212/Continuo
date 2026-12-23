@@ -717,6 +717,7 @@ fn left_open(env: &ServiceEnv, error: Error) -> Error {
     let mut details = error.details.unwrap_or_else(|| json!({}));
     let moved = Writer::new(env.paths()).displaced().unwrap_or_default();
     details["next"] = match moved.is_empty() {
+        true if details["next"].is_string() => details["next"].clone(),
         true => json!(
             "run sync.run: it finishes the interrupted write or takes it back before anything \
              else. When it cannot, first undo what keeps the files in `paths` from going back: \

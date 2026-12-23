@@ -303,6 +303,20 @@ export function describeError(
       detail: detailOf(code, message, details),
     };
   const paths = names(details.paths);
+  // A lock of Git in the library, and the programs that may hold it.
+  if (Array.isArray(details.git)) {
+    const programs = (details.git as { pid: number; name: string }[]).map(
+      ({ pid, name }) => `${name}（进程 ${pid}）`,
+    );
+    return {
+      title:
+        code === "journal_pending"
+          ? "知识库被别的程序占着，写到一半的内容还没退完"
+          : "知识库被别的程序占着，没有做任何改动",
+      next: `${programs.length ? `等它们结束，或者关掉：${some(programs)}` : "先关掉正在用这个知识库的 Git 程序"}。然后到「同步」页同步一次，会先把没做完的做完，留下的锁也会清掉。要手工删 ${some(paths)}，先确认没有程序在用这个知识库。`,
+      detail: detailOf(code, message, details),
+    };
+  }
   if (code === "journal_pending" && Array.isArray(details.stuck))
     return {
       title: "写到一半没有成功，有文件退不回去，别的都已退回",

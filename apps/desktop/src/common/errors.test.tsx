@@ -85,6 +85,21 @@ test("A write that failed halfway says what became of the files", () => {
   expect(stuck.next).toContain("~/lib/3.md 等 5 个");
   expect(stuck.next).toContain("「同步」页");
   expect(stuck.detail).toContain("~/lib/5.md");
+
+  const lock = "~/.config/continuo/staging/worktrees/library/index.lock";
+  const held = {
+    paths: [lock],
+    stuck: [{ path: lock, code: "git_failed", reason: "locked" }],
+    git: [{ pid: 71, name: "git" }],
+    next: "wait",
+  };
+  const waits = said("journal_pending", held);
+  expect(waits.title).toContain("知识库被别的程序占着");
+  expect(waits.next).toContain("git（进程 71）");
+  expect(waits.next).toContain(`要手工删 ${lock}，先确认没有程序在用`);
+  const unknown = said("git_failed", { paths: [lock], git: [] });
+  expect(unknown.title).toContain("没有做任何改动");
+  expect(unknown.next).toContain("先关掉正在用这个知识库的 Git 程序");
 });
 
 test("The state of this computer is not shown while a write is still open", () => {

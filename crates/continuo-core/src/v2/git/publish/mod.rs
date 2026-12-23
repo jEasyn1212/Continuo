@@ -21,6 +21,8 @@
 //! `update-index --index-info` (removals as mode 0), re-reads the index and blobs to prove nothing else was staged
 //! and no byte was converted, then `write-tree`, `commit-tree` and `update-ref` with the old
 //! value. The last commit known to be on the remote is `state/git/remote.json`.
+mod leftover;
+
 use crate::{
     format_v1::Set,
     v2::{
@@ -116,6 +118,13 @@ include!("../history/normalize.rs");
 include!("../conflict/entries.rs");
 include!("../conflict/kept.rs");
 include!("../incoming/receive.rs");
+
+/// `paths` have contents from none of the commits.
+fn in_the_way(paths: &[String]) -> crate::Error {
+    Code::ExternalChange
+        .err("the worktree has unreviewed edits on files this checkout changes")
+        .details(json!({ "paths": paths }))
+}
 
 fn trim(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes)
@@ -945,12 +954,22 @@ impl Staging {
         Ok(past)
     }
 
-    /// Commit checked out in `worktree`, `None` when it is not a worktree of this repository.
+    /// Commit checked out in `worktree`, `None` when it is not a worktree of this repository, or
+    /// the Git that was making it was stopped: it writes the index when all files are there.
     pub fn worktree_head(&self, worktree: &Path) -> Result<Option<String>> {
         self.require()?;
         let Some(name) = self.linked(worktree)? else {
             return Ok(None);
         };
+        if !self
+            .dir
+            .join("worktrees")
+            .join(&name)
+            .join("index")
+            .exists()
+        {
+            return Ok(None);
+        }
         self.linked_head(&name).map(Some)
     }
 
@@ -1074,6 +1093,7 @@ impl Staging {
     /// Bring `paths`, which hold nothing but what one commit or another has there, to `commit`,
     /// and `HEAD` with them. Every other file keeps its bytes.
     fn place(&self, worktree: &Path, commit: &str, paths: &[String]) -> Result<()> {
+        self.unlock(worktree)?;
         self.git
             .run(worktree, &["reset", "--quiet", "--mixed", commit], None)?;
         let files = self.files(commit)?;
@@ -1129,7 +1149,8 @@ impl Staging {
             })
     }
 
-    fn owns(&self, worktree: &Path) -> Result<bool> {
+    /// Whether `worktree` was made by this repository, all of it or a part.
+    pub(crate) fn owns(&self, worktree: &Path) -> Result<bool> {
         Ok(self.linked(worktree)?.is_some())
     }
 
@@ -1323,9 +1344,9 @@ impl Staging {
             self.verify_worktree(worktree, &target, None)?;
         } else {
             Self::refuse_nested_metadata(worktree)?;
-            let current = self
-                .worktree_head(worktree)?
-                .ok_or_else(|| Code::GitFailed.err("the worktree has no commit"))?;
+            let Some(current) = self.worktree_head(worktree)? else {
+                return self.complete(worktree, &target);
+            };
             if current != target {
                 let changed = self.changed(&current, &target)?;
                 let paths: Vec<String> = changed.iter().cloned().collect();
@@ -1343,10 +1364,9 @@ impl Staging {
                 let edited: Vec<String> = edited.into_iter().collect();
                 let conflicts = self.unreviewed(worktree, &target, &edited)?;
                 if !conflicts.is_empty() {
-                    return Err(Code::ExternalChange
-                        .err("the worktree has unreviewed edits on files this checkout changes")
-                        .details(json!({ "paths": conflicts })));
+                    return Err(in_the_way(&conflicts));
                 }
+                self.unlock(worktree)?;
                 let moved = match edited.is_empty() {
                     true => self
                         .git
@@ -1389,10 +1409,47 @@ impl Staging {
         Ok(())
     }
 
+    /// Make the rest of a worktree whose Git was stopped while it made it. `HEAD` is the commit
+    /// that one was for.
+    fn complete(&self, worktree: &Path, commit: &str) -> Result<()> {
+        let Some(name) = self.linked(worktree)? else {
+            return Err(Code::GitFailed.err("the worktree has no commit"));
+        };
+        let begun = (self.linked_head(&name)).unwrap_or_else(|_| commit.to_owned());
+        let files: BTreeSet<String> = (self.files(commit)?.into_keys())
+            .chain(self.files(&begun)?.into_keys())
+            .collect();
+        let files: Vec<String> = files.into_iter().collect();
+        let theirs = self.theirs(worktree, [commit, &begun], &files)?.1;
+        if !theirs.is_empty() {
+            return Err(in_the_way(&theirs));
+        }
+        self.place(worktree, commit, &files)?;
+        // Until it is done, Git does not let anybody remove it.
+        match fs::remove_file(self.dir.join("worktrees").join(&name).join("locked")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Of `paths`, those that are not as the first of `ends` has them, and of these the ones that
+    /// somebody else made what they are. One that is missing, or has only the beginning of what
+    /// either commit has, is where Git was stopped and no edit.
+    fn theirs(
+        &self,
+        worktree: &Path,
+        ends: [&str; 2],
+        paths: &[String],
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let odd = self.unreviewed(worktree, ends[0], paths)?;
+        let mut theirs = self.unreviewed(worktree, ends[1], &odd)?;
+        theirs.retain(|path| !ends.iter().any(|end| self.cut_short(worktree, end, path)));
+        Ok((odd, theirs))
+    }
+
     /// Bring the worktree to `commit` when an apply round that moved it between `commit` and
     /// `other` is still open, to finish the round or to take it back. `HEAD` does not say how far
-    /// Git came, so every file the two differ in is looked at. One that is missing, or has only
-    /// the beginning of what either commit has, is where Git was stopped and no edit.
+    /// Git came, so every file the two differ in is looked at.
     pub fn resume(
         &self,
         lock: &TxLock,
@@ -1415,13 +1472,9 @@ impl Staging {
         for path in &paths {
             lock.guard().verify_node(&worktree.join(path))?;
         }
-        let odd = self.unreviewed(worktree, &ends[0], &paths)?;
-        let mut theirs = self.unreviewed(worktree, &ends[1], &odd)?;
-        theirs.retain(|path| !ends.iter().any(|end| self.cut_short(worktree, end, path)));
+        let (odd, theirs) = self.theirs(worktree, [&ends[0], &ends[1]], &paths)?;
         if !there && !theirs.is_empty() {
-            return Err(Code::ExternalChange
-                .err("the worktree has unreviewed edits on files this checkout changes")
-                .details(json!({ "paths": theirs })));
+            return Err(in_the_way(&theirs));
         }
         if there && odd.len() == theirs.len() {
             return Ok(());

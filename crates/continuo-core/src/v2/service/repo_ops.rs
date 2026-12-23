@@ -100,6 +100,7 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut recorded = false;
     let mut head = None;
     let mut live = None;
+    let mut begun = false;
     if resume && fs::read_dir(s.dir())?.next().is_some() {
         initial_id = s.staged_repo_id()?;
         head = s.head()?;
@@ -109,8 +110,9 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             return Err(Code::Blocked.err("resume with the originally approved remote"));
         }
         live = s.worktree_head(&repo)?;
+        begun = s.owns(&repo)?;
     }
-    if live.is_none() {
+    if !begun {
         check_target(&repo)?;
     }
     let remote = text(params, "remote").map(str::to_owned);
