@@ -186,6 +186,40 @@ fn a_file_that_was_not_written_yet_does_not_keep_the_others_from_going_back() {
     }
 }
 
+/// The directory of the second file takes nothing any more once that file is staged in it: what
+/// was staged cannot go away, which is said, and the first file goes back all the same.
+#[test]
+fn a_staged_file_that_cannot_go_away_does_not_keep_the_others_from_going_back() {
+    let h = Home::new();
+    let shut = h.root.join("shut");
+    fs::create_dir(&shut).unwrap();
+    let mode =
+        |dir: &Path, mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    let mut batch = h.batch(1);
+    batch
+        .changes
+        .push(change(shut.join("b.md"), None, file("b")));
+    let old = state(&h.root);
+    let dir = shut.clone();
+    meanwhile(&h, ("node", "fsync", 2), move || mode(&dir, 0o500))
+        .apply(&h.lock, &batch)
+        .unwrap_err();
+    let staged: Vec<_> = fs::read_dir(&shut).unwrap().collect();
+    let staged = staged.into_iter().next().unwrap().unwrap().path();
+    for _ in 0..2 {
+        let e = h.writer.recover(&h.lock).unwrap_err();
+        assert_eq!(e.code, "journal_pending", "{e}");
+        assert_eq!(e.details.unwrap()["paths"], serde_json::json!([staged]));
+        let now = state(&h.root);
+        let first = &batch.changes[0].path;
+        assert_eq!(now.get(first), old.get(first));
+    }
+    mode(&shut, 0o755);
+    let report = h.writer.recover(&h.lock).unwrap();
+    assert_eq!(report.action, Recovery::RolledBack);
+    assert_eq!(state(&h.root), old);
+}
+
 /// A new directory that somebody else put a file of the batch into stays with that file, and so
 /// does the one around it. A file nobody planned still stops the whole batch.
 #[test]
