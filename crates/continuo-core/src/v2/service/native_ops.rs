@@ -72,6 +72,8 @@ struct NativePlan {
     held_back: bool,
     /// Files whose permissions this apply tightens because they hold encrypted content.
     tightened: Vec<String>,
+    /// What stays in the agent's files although the target no longer has it.
+    stays: Vec<String>,
     /// Landings the layout no longer has whose place this target takes.
     replaced: BTreeSet<String>,
 }
@@ -450,13 +452,13 @@ fn retired_steps(retired: &Retired) -> Vec<String> {
             "{at} 已不在这个落点的组合里，但被手改过，这次不动。要移除就选「恢复成知识库的样子」，要自己留着就选「不再管理这一处」（命令行是 local.reclaim 的 restore 和 unmanage）"
         )
     });
-    let kept = retired.kept.iter().map(|path| {
+    let folders = retired.folders.iter().map(|path| {
         format!(
             "{} 里还有不是 Continuo 写的文件，目录会留下",
             path.display()
         )
     });
-    edited.chain(kept).collect()
+    edited.chain(folders).chain(retired.stays()).collect()
 }
 
 /// The native side of one render: the adapter's plan, what it changes over the current bytes,
@@ -756,10 +758,12 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         degradations: plan.degradations,
         budget: plan.budget,
         manual_steps,
+        kept_packages: retired.kept.clone(),
         files: Differ::new(env.home(), confidential).files(&changes, &owned),
     };
     Ok(NativePlan {
         tightened,
+        stays: retired.stays(),
         preview,
         binding,
         changes,
@@ -815,6 +819,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     );
     let mut details = Vec::new();
     summary.extend(planned.tightened);
+    summary.extend(planned.stays);
     let live = effective_ops::ledger(ctx.env)?;
     let prior = live.landings.get(&planned.resolved.target.id);
     for m in &planned.resolved.target.mcp {

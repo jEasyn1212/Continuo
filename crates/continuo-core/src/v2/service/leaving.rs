@@ -10,7 +10,8 @@ use crate::{
             planner::retire::{retire, Region, Users},
         },
         contract::{
-            paths::physical_path, view, Changeset, Code, Instance, Ownership, Plan, ResolvedSkill,
+            api::KeptPackage, paths::physical_path, view, Changeset, Code, Instance, Ownership,
+            Plan, ResolvedSkill,
         },
         effective::Ledger,
         layout::single::{self, Expansion, Fate, Retire, Selection},
@@ -102,6 +103,8 @@ pub(super) fn applying(
 /// What becomes of the files of landings that leave, and the changes that carry it out.
 pub(super) struct Fates {
     pub retire: Vec<Retire>,
+    /// Skills that stay as a whole.
+    pub kept: Vec<KeptPackage>,
     pub changes: Changeset,
 }
 
@@ -147,12 +150,7 @@ pub(super) fn fates(
                     physical_path(&t.home) == physical_path(&landing.instance.home)
                 })
             });
-            if taken
-                || host
-                    .render(&landing.instance, &landing.target)?
-                    .plan
-                    .blocked()
-            {
+            if taken || !targets::judged(env, landing) {
                 stuck.insert(id.clone());
             }
         } else if next.is_some_and(|r| !same_root(&r.instance, &landing.instance)) {
@@ -204,7 +202,9 @@ pub(super) fn fates(
             } else if !remaining.is_empty() {
                 Fate::DropReader
             } else if retired.edited.contains(&region)
-                || retired.kept.contains(path)
+                || retired.by_hand.contains(&region)
+                || retired.keeps(path)
+                || retired.folders.contains(path)
                 || going.iter().any(|r| stuck.contains(r))
                 || !view::allowed(&write, path)
             {
@@ -218,6 +218,7 @@ pub(super) fn fates(
     }
     Ok(Fates {
         retire: out,
+        kept: retired.kept,
         changes,
     })
 }

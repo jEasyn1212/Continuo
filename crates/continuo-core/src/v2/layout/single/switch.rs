@@ -18,7 +18,8 @@ use super::{
 use crate::{
     v2::{
         contract::{
-            digest_json, Code, ConfirmationBinding, EffectKind, Effects, Fragment, Ownership,
+            api::KeptPackage, digest_json, Code, ConfirmationBinding, EffectKind, Effects,
+            Fragment, Ownership,
         },
         library::Reviewed,
     },
@@ -44,6 +45,8 @@ pub struct SwitchPreview {
     pub paused: Vec<Paused>,
     /// What happens to the owned resources of the leaving targets.
     pub retire: Vec<Retire>,
+    /// Skills of the leaving targets whose folder stays as a whole, and what keeps it.
+    pub kept_packages: Vec<KeptPackage>,
     /// Local choices that name targets the new layout does not have.
     pub stale: Vec<Notice>,
     pub effects: Effects,
@@ -185,7 +188,7 @@ pub fn preview_switch(
     ownership: &Ownership,
     rules: &Rules,
 ) -> Result<SwitchPreview> {
-    let by_id = |leaving: &BTreeSet<String>| Ok(retire(ownership, leaving));
+    let by_id = |leaving: &BTreeSet<String>| Ok((retire(ownership, leaving), Vec::new()));
     preview_switch_with(view, home, selection, to, ownership, rules, by_id)
 }
 
@@ -198,7 +201,7 @@ pub fn preview_switch_with(
     to: &str,
     ownership: &Ownership,
     rules: &Rules,
-    fates: impl FnOnce(&BTreeSet<String>) -> Result<Vec<Retire>>,
+    fates: impl FnOnce(&BTreeSet<String>) -> Result<(Vec<Retire>, Vec<KeptPackage>)>,
 ) -> Result<SwitchPreview> {
     let new = expand_layout(view, to, home, selection, rules)?;
     if let LayoutState::Missing { available } = &new.state {
@@ -254,7 +257,7 @@ pub fn preview_switch_with(
         .map(|id| (*id).clone())
         .collect();
     let leaving: BTreeSet<String> = removed.iter().cloned().collect();
-    let retire = fates(&leaving)?;
+    let (retire, kept_packages) = fates(&leaving)?;
 
     let from = selection.layout.clone();
     let mut effects = Effects::none();
@@ -275,7 +278,7 @@ pub fn preview_switch_with(
         effects.push(
             EffectKind::Deletion,
             path,
-            "不再有落点用到它，Continuo 以后不管这一份",
+            "不再有落点用到它，接受以后会移除",
         );
         if let Some(entry) = item.entries.first() {
             if let Some(last) = effects.0.last_mut() {
@@ -304,6 +307,7 @@ pub fn preview_switch_with(
         removed,
         paused,
         retire,
+        kept_packages,
         stale: new.notices.clone(),
         effects,
         digest: binding.digest()?,

@@ -122,7 +122,13 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
                 review.actions = vec![Action::Restore];
             }
         }
-        rows.push(json!({"target": target.id, "agent": target.agent, "regions": reviews}));
+        let kept = inputs.with(ctx, lock, |d| d.kept_packages(&target.id, &mut reviews))?;
+        rows.push(json!({
+            "target": target.id,
+            "agent": target.agent,
+            "regions": reviews,
+            "kept_packages": kept,
+        }));
     }
     let mut out = json!({"targets": rows, "unavailable": inputs.unavailable});
     // Files that hold encrypted content and that another program opened to other users again.

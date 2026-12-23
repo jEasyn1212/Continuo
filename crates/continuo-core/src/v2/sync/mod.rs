@@ -31,15 +31,22 @@ pub(crate) use compute::{fresh_effects, item_effects, note_effects};
 
 use crate::{
     v2::{
-        adapter::{host::AdapterHost, planner::KnownReader},
+        adapter::{
+            host::{AdapterHost, HostView},
+            planner::{
+                retire::{package, Users},
+                KnownReader,
+            },
+            transforms::swap,
+        },
         contract::{
-            authorize_with, redact::redact, Caller, Code, Confirm, Confirmation, Effect, Effects,
-            Instance, ResolvedTarget, TxLock,
+            api::KeptPackage, authorize_with, redact::redact, view, Caller, Code, Confirm,
+            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, ResolvedTarget, TxLock,
         },
         effective::{
-            exec::MergeDriver, status::Status, status::Summary, Ledger, Pin, Record, State,
+            exec::MergeDriver, status::Status, status::Summary, Held, Ledger, Pin, Record, State,
         },
-        effects::{AutoApply, Class, EntryKey, Reason, AUTO_APPLY_DISCLOSURE},
+        effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
         writer::{SwitchOutcome, Writer},
     },
@@ -66,7 +73,8 @@ pub trait Hooks {
         Ok(BTreeMap::new())
     }
     /// Landings the layout of `commit` has that are not rendered on this machine (paused, agent
-    /// missing, shadowed, unopened), with their root when that is known. What they installed is
+    /// missing, shadowed, unopened), and those it dropped whose agent cannot be judged now, with
+    /// their root when that is known. What they installed is
     /// theirs: leaving them out is never a request to delete.
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
@@ -130,6 +138,8 @@ pub struct HeldView {
     pub commits: Vec<String>,
     pub since: u64,
     pub effects: Effects,
+    /// Skills this takes away whose folder stays as a whole when it is accepted now.
+    pub kept_packages: Vec<KeptPackage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -140,6 +150,9 @@ pub struct Report {
     pub record: Option<String>,
     pub applied: Vec<EntryKey>,
     pub held: Vec<HeldView>,
+    /// What this left in the agents' files for the person to take out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manual_steps: Vec<String>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,
@@ -217,7 +230,75 @@ impl Engine<'_> {
     /// Frozen entries, approved version → latest candidate.
     pub fn held(&self) -> Result<Vec<HeldView>> {
         let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
-        Ok(views(&l))
+        self.views(&l)
+    }
+
+    fn views(&self, l: &Ledger) -> Result<Vec<HeldView>> {
+        let mut kept = self.kept_packages(l)?;
+        let shown = |h: &Held| HeldView {
+            key: h.key.clone(),
+            class: h.class,
+            state: l.state(&h.key),
+            reasons: h.reasons.clone(),
+            base: h.base.clone(),
+            candidate: h.candidate.clone(),
+            commits: h.commits.clone(),
+            since: h.since,
+            effects: redacted(&h.effects),
+            kept_packages: kept.remove(&h.key).unwrap_or_default(),
+        };
+        Ok(l.held.iter().map(shown).collect())
+    }
+
+    /// Per entry that waits, the folders that stay although accepting it takes the skill away:
+    /// something in them is not as Continuo wrote it.
+    fn kept_packages(&self, l: &Ledger) -> Result<BTreeMap<EntryKey, Vec<KeptPackage>>> {
+        let mut out: BTreeMap<EntryKey, Vec<KeptPackage>> = BTreeMap::new();
+        let owned = self.writer.ownership()?;
+        for h in l.held.iter().filter(|h| h.key.slot == Slot::Skill) {
+            let Some(landing) = l.landings.get(&h.key.target) else {
+                continue;
+            };
+            let its = |f: &&Fragment| {
+                f.readers.contains(&h.key.target)
+                    && f.sources
+                        .iter()
+                        .any(|s| s.kind == EntryKind::Skill && s.id == h.key.id)
+            };
+            let scope = self.host.scope(&landing.instance)?;
+            let view = HostView::open(&scope.write, &scope.fields)?;
+            for path in owned.keys().filter(|p| view::allowed(&scope.write, p)) {
+                let Some(f) = swap::whole(&owned, path).filter(its) else {
+                    continue;
+                };
+                let targets = f.readers.clone();
+                let kept = package(&view.materializer(), &owned, path, targets)?;
+                if let Some(kept) = kept {
+                    out.entry(h.key.clone()).or_default().push(kept);
+                }
+            }
+        }
+        let Some(commit) = l.applied.as_ref().filter(|_| !out.is_empty()) else {
+            return Ok(BTreeMap::new());
+        };
+        // Only what no landing uses once everything that waits is accepted.
+        let mut users = Users::new(&self.writer.receipts()?);
+        for (instance, target) in self.hooks.landings(commit)? {
+            let rendered = self.host.render(&instance, &target).ok();
+            users.add(
+                &target.id,
+                rendered.as_ref().map(|r| &r.plan),
+                &target.skills,
+            );
+        }
+        let stopped = self.hooks.unopened(commit)?;
+        for id in self.hooks.absent(commit)?.keys().chain(stopped.keys()) {
+            users.add(id, None, &[]);
+        }
+        for kept in out.values_mut() {
+            kept.retain(|p| users.of(&p.path, &None).is_empty());
+        }
+        Ok(out)
     }
 
     /// Apply records, oldest first.
@@ -450,21 +531,4 @@ impl Engine<'_> {
 /// What `auto_apply = "text"` means, until the person has acknowledged it.
 pub(crate) fn disclosure(mode: AutoApply, status: &Status) -> Option<&'static [&'static str]> {
     (mode == AutoApply::Text && !status.disclosed).then_some(&AUTO_APPLY_DISCLOSURE[..])
-}
-
-fn views(l: &Ledger) -> Vec<HeldView> {
-    l.held
-        .iter()
-        .map(|h| HeldView {
-            key: h.key.clone(),
-            class: h.class,
-            state: l.state(&h.key),
-            reasons: h.reasons.clone(),
-            base: h.base.clone(),
-            candidate: h.candidate.clone(),
-            commits: h.commits.clone(),
-            since: h.since,
-            effects: redacted(&h.effects),
-        })
-        .collect()
 }
