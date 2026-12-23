@@ -35,6 +35,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod c4_swap;
+
 const RULES: &str = "---\ntitle: Rules\n---\n# Rules\n\nKeep labels short.\n\nUse archival ink.\n";
 const SKILL: &str = "---\nname: paper\ndescription: fold a sheet\n---\nFold along the grain.\n";
 const SCRIPT: &str = "#!/bin/sh\necho fold\n";
@@ -331,7 +333,11 @@ impl<'a> Lib<'a> {
             id: id.into(),
             layer: Layer::Common,
             root: root.clone(),
-            install: SkillInstall::Symlink,
+            // Stands for whatever makes a landing install this one skill as a copy.
+            install: match self.d.s.show(commit, &format!("notes/{id}-install.md")) {
+                Ok(Some(how)) if how == b"copy\n" => SkillInstall::Copy,
+                _ => SkillInstall::Symlink,
+            },
             sha256: held::skill_digest(&files).unwrap(),
             source: self.d.active.join(&root),
             files,

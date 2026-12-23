@@ -432,11 +432,13 @@ const side = (path: string, text: string) => ({
 const CONFLICTS: Conflict[] = [
   {
     entry: "notes/identity",
+    version: "seen",
     local: side("notes/identity.md", "mine\u202e"),
     remote: side("notes/identity.md", "theirs"),
   },
   {
     entry: "skills/git-flow",
+    version: "seen",
     local: { deleted: true, files: [] },
     remote: {
       deleted: false,
@@ -486,6 +488,7 @@ test("Conflicts are shown side by side and sent together once all are chosen", a
     entry: "notes/identity",
     choice: "local",
     others: { "skills/git-flow": "remote" },
+    version: "seen",
   });
   expect(panel()).toContain("按你选的合好了。已经推到私有仓");
 });
@@ -787,6 +790,30 @@ test("Secrets are released where they are used, or to a chosen landing", async (
   await click("放行");
   await click("去确认");
   expect(confirmed("secret.grant")).toHaveLength(2);
+});
+
+test("A connection whose change still waits is not offered a release", async () => {
+  const use = { id: "github-token", target: "claude-code" };
+  answers["secret.list"] = {
+    published: ["github-token"],
+    local_only: [],
+    drafts: [],
+    paused: false,
+    uses: [
+      { ...use, entry: "github", status: "unknown" },
+      { ...use, entry: "mirror", status: "granted" },
+    ],
+  };
+  await open();
+  await tab(/^设备与密钥/);
+  await click(
+    "放行和移除",
+    within(screen.getByText("github-token").closest("li")!),
+  );
+  const row = (name: string) => screen.getByText(name).closest("li")!;
+  expect(row("github").textContent).toContain("这条连接的改动还在等决定");
+  expect(row("mirror").textContent).toContain("已放行");
+  expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
 });
 
 test("A reading that waits for another one is tried again", async () => {

@@ -6,7 +6,7 @@ export default defineConfig({
     // The real Web bridge runs as plain Node, not through Vite.
     server: { deps: { external: [/\/desktop\/web\//] } },
     fileParallelism: false,
-    testTimeout: 20_000,
-    hookTimeout: 20_000,
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
   },
 });

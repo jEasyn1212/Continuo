@@ -1,0 +1,556 @@
+// The App's side of 知识库: confirming, cancelling, out-of-date previews, encryption. Only the
+// Tauri bridge is replaced; answers have the shape core gives (docs/m1-interfaces.md §12.14).
+// What a browser can do runs for real in `library.test.tsx`.
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import {
+  AgentRegistry,
+  ConnectionProvider,
+  DraftGuard,
+  LocalConfirmation,
+  OPERATIONS,
+  ShellContext,
+  type SyncStatus,
+} from "../common";
+import { LibraryPage } from ".";
+import type { Row } from "./types";
+import { including, join, setFile, split, validId, without } from "./words";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
+
+type Params = Record<string, unknown>;
+type Answer = { ok: boolean; data?: unknown; error?: unknown };
+const ok = (data: unknown): Answer => ({ ok: true, data });
+const no = (code: string, details: object = {}): Answer => ({
+  ok: false,
+  error: { code, message: "words of the service", details },
+});
+const needs = (method: string) => () =>
+  no("needs_local_confirmation", {
+    method,
+    binding: "ab12cd34" + "0".repeat(56),
+    code: "AB12-CD34",
+    assurance: "presence",
+    summary: ["what core computed"],
+    effects: [],
+  });
+
+const row = (kind: Row["kind"], id: string, more: Partial<Row> = {}): Row => ({
+  kind,
+  id,
+  title: id,
+  version: `${id}-1`,
+  sets: [],
+  layouts: [],
+  encrypted: false,
+  vendor: false,
+  ...more,
+});
+const landing = (target: string, more: object = {}) => ({
+  target,
+  title: `Desk · ${target}`,
+  agent: "desk",
+  items: [`${target}:always:rules`],
+  class: "auto",
+  reasons: [],
+  effects: [],
+  budget: {
+    before: { resident_chars: 10, index_chars: 0 },
+    after: { resident_chars: 14, index_chars: 0 },
+  },
+  files: [
+    {
+      path: `/Users/paper/.${target}/RULES.md`,
+      locator: null,
+      change: "modify",
+      diff: "@@ -1 +1 @@\n-old\n+new\n",
+    },
+  ],
+  ...more,
+});
+
+let rows: Row[];
+let texts: Record<string, string | null>;
+let reaches: object[];
+let plans: number;
+let blocked: string[];
+let answers: Record<string, (params: Params) => Answer>;
+let confirmed: (method: string, params: Params) => Answer;
+let sent: { command: string; method: string; params: Params }[];
+const openPage = vi.fn();
+const calls = (method: string, command = "api_call") =>
+  sent.filter((s) => s.method === method && s.command === command);
+const written = (more: object = {}) =>
+  ok({
+    written: true,
+    version: "next",
+    changes: [],
+    apply: { applied: [], held: [] },
+    ...more,
+  });
+
+beforeEach(() => {
+  localStorage.clear();
+  sent = [];
+  plans = 0;
+  blocked = [];
+  openPage.mockReset();
+  reaches = [landing("one")];
+  rows = [
+    row("set", "common", { title: "共用", common: true, layouts: ["main"] }),
+    row("note", "rules", {
+      title: "规矩",
+      sets: [{ id: "common", use: "always" }],
+      layouts: ["main"],
+    }),
+    row("note", "spare", { title: "备用" }),
+  ];
+  texts = {
+    rules: "---\ntitle: 规矩\n---\nold\n",
+    spare: "---\ntitle: 备用\n---\nspare\n",
+  };
+  answers = {
+    "local.scan": () => ok({ instances: [] }),
+    "layout.list": () =>
+      ok({ layouts: [{ id: "main", selected: true, targets: [], needs: [] }] }),
+    "library.list": () => ok({ head: "h1", entries: rows }),
+    "library.read": ({ kind, id }) => {
+      const found = rows.find((r) => r.kind === kind && r.id === id);
+      return found
+        ? ok({
+            ...found,
+            path: `${kind}/${id}`,
+            content: texts[id as string] ?? null,
+            unavailable: found.encrypted ? "encrypted" : undefined,
+            fields: { title: "共用", always: ["rules"] },
+          })
+        : no("not_found");
+    },
+    "library.preview": () =>
+      ok({
+        plan: `plan-${++plans}`,
+        version: "1",
+        unchanged: false,
+        assurance: null,
+        effects: [],
+        changes: [],
+        sets: [],
+        layouts: [],
+        targets: reaches,
+      }),
+    "compose.preview": () =>
+      ok({
+        layout: "main",
+        targets: [
+          {
+            target: "one",
+            agent: "desk",
+            always: ["rules"],
+            on_demand: [],
+            manual: [],
+            skills: [],
+            mcp: [],
+            budget: { resident_chars: 10, index_chars: 0 },
+            sources: [{ kind: "note", id: "rules", set: "common" }],
+          },
+          ...blocked.map((target) => ({
+            target,
+            error: { code: "blocked", message: "no copy" },
+          })),
+        ],
+      }),
+  };
+  confirmed = () => no("internal_error");
+  invoke.mockImplementation(
+    async (
+      command: string,
+      { method, params }: { method: string; params: Params },
+    ) => {
+      sent.push({ command, method, params });
+      const answer =
+        command === "api_confirm"
+          ? confirmed(method, params)
+          : (answers[method]?.(params) ?? no("not_found"));
+      return { api_version: "2", ...answer };
+    },
+  );
+});
+afterEach(cleanup);
+
+async function open(off: string[] = []) {
+  render(
+    <ConnectionProvider
+      connection={{
+        mode: "app",
+        version: "0",
+        permissions: { write: true, network: true, admin: true },
+        operations: new Map(
+          Object.keys(OPERATIONS).map((method) => [
+            method,
+            {
+              method,
+              write: false,
+              network: false,
+              admin: true,
+              confirm: "never",
+              implemented: !off.includes(method),
+            },
+          ]),
+        ),
+      }}
+    >
+      <DraftGuard>
+        <LocalConfirmation>
+          <AgentRegistry library>
+            <ShellContext.Provider
+              value={{
+                sync: {
+                  head: "h1",
+                  applied: "h1",
+                  held: [],
+                } as unknown as SyncStatus,
+                syncError: null,
+                refreshing: false,
+                refresh: () => {},
+                openPage,
+                openEntry: () => {},
+              }}
+            >
+              <LibraryPage />
+            </ShellContext.Provider>
+          </AgentRegistry>
+        </LocalConfirmation>
+      </DraftGuard>
+    </ConnectionProvider>,
+  );
+  await screen.findByRole("region", { name: "用在哪" });
+}
+const click = async (name: string | RegExp, where?: HTMLElement) => {
+  const button = await (where ? within(where) : screen).findByRole("button", {
+    name,
+  });
+  await act(async () => fireEvent.click(button));
+};
+const type = async (label: string, value: string) => {
+  const field = await screen.findByLabelText(label);
+  await act(async () => fireEvent.change(field, { target: { value } }));
+};
+const text = () => document.body.textContent!;
+const save = async () => {
+  const button = await screen.findByRole("button", { name: "保存" });
+  await waitFor(() =>
+    expect((button as HTMLButtonElement).disabled).toBe(false),
+  );
+  await act(async () => fireEvent.click(button));
+};
+const manage = () => screen.findByRole("region", { name: "管理" });
+const toast = (name: string) => screen.findByText(name);
+
+test("The impact follows the text, and only what was previewed can be saved", async () => {
+  await open();
+  await type("「规矩」的正文", "new\n");
+  const button = screen.getByRole("button", { name: "保存" });
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+  await screen.findByText("还没保存 · 影响 1 处，涉及 1 个落点");
+  expect(text()).toContain("常驻 10 → 14 字");
+  expect(text()).toContain("~/.one/RULES.md");
+  await type("「规矩」的正文", "newer\n");
+  // The old answer stays readable, but is not one to save with.
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+  expect(text()).toContain("正在重新算影响");
+  answers["library.write"] = () =>
+    written({
+      apply: {
+        applied: [{ target: "one", slot: "always", id: "rules" }],
+        held: [],
+      },
+    });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("已写进 agentDesk · one");
+  expect(calls("library.write")[0].params).toEqual({
+    kind: "note",
+    id: "rules",
+    content: "---\ntitle: 规矩\n---\nnewer\n",
+    expected: "rules-1",
+    plan: "plan-2",
+  });
+  await click("去推送", receipt);
+  expect(openPage).toHaveBeenCalledWith("sync");
+});
+
+test("What waits, what failed to be written and what is not pushed are told apart", async () => {
+  await open();
+  await type("「规矩」的正文", "new\n");
+  answers["library.write"] = () =>
+    written({
+      apply: {
+        applied: [],
+        held: [{ key: { target: "one", slot: "always", id: "rules" } }],
+      },
+    });
+  await save();
+  let receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("还没写进 Desk · one");
+  expect(receipt.textContent).not.toContain("已写进 agent");
+  texts.rules = "---\ntitle: 规矩\n---\nnew\n";
+  await click("刷新");
+
+  await type("「规矩」的正文", "again\n");
+  answers["library.write"] = () =>
+    written({ apply: { error: { code: "blocked", message: "x" } } });
+  await save();
+  receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("写入那一步没有完成");
+  await click("看本机应用", receipt);
+  expect(openPage).toHaveBeenCalledWith("machine");
+});
+
+test("Older changes still waiting are not blamed on this save", async () => {
+  await open();
+  await type("「规矩」的正文", "new\n");
+  answers["library.write"] = () =>
+    written({
+      apply: {
+        applied: [
+          { target: "one", slot: "always", id: "rules" },
+          { target: "one", slot: "always", id: "late" },
+        ],
+        held: [{ key: { target: "one", slot: "always", id: "old" } }],
+      },
+    });
+  await save();
+  const receipt = (await toast("「规矩」改好了")).parentElement!;
+  expect(receipt.textContent).toContain("已写进 agentDesk · one");
+  expect(receipt.textContent).not.toContain("还没写进 Desk");
+  expect(receipt.textContent).toContain(
+    "之前还没生效的 1 项也一起写进了 agent",
+  );
+  expect(receipt.textContent).toContain("还有 1 项在等你确认，和这次保存无关");
+});
+
+test("Cancelling a confirmation keeps the text; confirming saves it", async () => {
+  answers["library.write"] = needs("library.write");
+  await open();
+  await type("「规矩」的正文", "new\n");
+  await save();
+  let dialog = await screen.findByRole("dialog");
+  await click("取消", dialog);
+  expect(calls("library.write", "api_confirm")).toHaveLength(0);
+  expect(
+    (screen.getByLabelText("「规矩」的正文") as HTMLTextAreaElement).value,
+  ).toBe("new\n");
+  confirmed = () => written();
+  await save();
+  dialog = await screen.findByRole("dialog");
+  await act(async () =>
+    fireEvent.click(within(dialog).getAllByRole("button").at(-1)!),
+  );
+  await toast("「规矩」改好了");
+  expect(calls("library.write", "api_confirm")).toHaveLength(1);
+});
+
+test("An out-of-date preview is worked out again and has to be looked at", async () => {
+  answers["library.write"] = () => no("plan_changed");
+  await open();
+  await type("「规矩」的正文", "new\n");
+  await save();
+  const dialog = await screen.findByRole("alertdialog");
+  await click("重新预览", dialog);
+  await waitFor(() => expect(plans).toBe(2));
+  answers["library.write"] = () => written();
+  await save();
+  await toast("「规矩」改好了");
+  expect(calls("library.write").map((c) => c.params.plan)).toEqual([
+    "plan-1",
+    "plan-2",
+  ]);
+});
+
+test("A refused save keeps the text and says why; an impact that fails blocks saving", async () => {
+  answers["library.write"] = () => no("scan_rejected");
+  await open();
+  await type("「规矩」的正文", "new\n");
+  await save();
+  await screen.findByText("检查发现不该进仓库的内容，已经拦下");
+  expect(
+    (screen.getByLabelText("「规矩」的正文") as HTMLTextAreaElement).value,
+  ).toBe("new\n");
+  answers["library.preview"] = () => no("blocked");
+  await type("「规矩」的正文", "newer\n");
+  await screen.findByText("影响算不出来，现在不能保存");
+  expect(
+    (screen.getByRole("button", { name: "保存" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+});
+
+test("An entry deleted elsewhere leaves the text on screen", async () => {
+  await open();
+  await type("「规矩」的正文", "new\n");
+  rows = rows.filter((r) => r.id !== "rules");
+  await click("刷新");
+  await screen.findByText("这一条已经在别处删除或改名了");
+  expect(
+    (screen.getByLabelText("「规矩」的正文") as HTMLTextAreaElement).value,
+  ).toBe("new\n");
+});
+
+test("An entry deleted elsewhere offers nothing that can no longer work", async () => {
+  await open();
+  await screen.findByLabelText("「规矩」的正文");
+  rows = rows.filter((r) => r.id !== "rules");
+  await click("刷新");
+  await screen.findByText(/这一条已经不在库里了/);
+  expect(screen.queryByLabelText("「规矩」的正文")).toBeNull();
+  for (const name of ["放进组合", "移出", "改编号", "删除", "保存"])
+    expect(screen.queryByRole("button", { name })).toBeNull();
+});
+
+test("Deleting and renaming go through the confirmation and show what is left", async () => {
+  answers["library.rename_id"] = needs("library.rename_id");
+  answers["library.delete"] = needs("library.delete");
+  confirmed = (method, params) => {
+    if (method === "library.delete")
+      rows = rows.filter((r) => r.id !== params.id);
+    else {
+      texts.house = texts.rules;
+      rows = rows.map((r) =>
+        r.id === params.id ? { ...r, id: params.new_id as string } : r,
+      );
+    }
+    return written();
+  };
+  await open();
+  await click("改编号", await manage());
+  await type("新编号（现在是 rules）", "house");
+  const proposal = await manage();
+  await waitFor(() => expect(plans).toBe(1));
+  await click("改编号", proposal);
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
+  );
+  await toast("「规矩」的编号改成了 house");
+  await screen.findByText(/编号 house/);
+
+  await click("删除", await manage());
+  await waitFor(() => expect(plans).toBe(2));
+  await click("删除「规矩」", await manage());
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
+  );
+  await toast("「规矩」已经从知识库删除");
+  await screen.findByRole("region", { name: "备用" });
+  expect(calls("library.delete", "api_confirm")[0].params).toEqual({
+    kind: "note",
+    id: "house",
+    expected: "rules-1",
+    plan: "plan-2",
+  });
+});
+
+test("Encryption warns about history, is refused while in use, and hides the text afterwards", async () => {
+  answers["library.encrypt"] = needs("library.encrypt");
+  confirmed = () => {
+    rows = rows.map((r) =>
+      r.id === "spare" ? { ...r, encrypted: true, title: "spare" } : r,
+    );
+    texts.spare = null;
+    return ok({ commit: "c" });
+  };
+  await open();
+  await click("加密", await manage());
+  expect((await manage()).textContent).toContain("还在组合「共用」里");
+  expect(
+    within(await manage()).queryByRole("button", { name: /然后加密/ }),
+  ).toBeNull();
+
+  await click("备用");
+  await click("加密", await manage());
+  expect((await manage()).textContent).toContain("明文留在 Git 历史里");
+  await click("看确认内容，然后加密", await manage());
+  await act(async () =>
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getAllByRole("button").at(-1)!,
+    ),
+  );
+  await toast("「备用」已经加密，并推送到私有仓");
+  await screen.findByText(/整份加密了/);
+  expect(document.querySelector("textarea")).toBeNull();
+});
+
+test("Encryption that is not provided has no button", async () => {
+  await open(["library.encrypt"]);
+  await click("备用");
+  await click("加密", await manage());
+  expect((await manage()).textContent).toContain("这个功能尚未提供");
+  expect(
+    within(await manage()).queryByRole("button", { name: /然后加密/ }),
+  ).toBeNull();
+});
+
+test("Landings that cannot be worked out are never counted as unaffected", async () => {
+  blocked = ["two", "three"];
+  reaches = [];
+  await open();
+  await screen.findByText(/有 2 个落点现在算不出内容/);
+  await type("「规矩」的正文", "new\n");
+  await screen.findByText(/没有落点会受影响，另有 2 个落点算不出来/, {
+    selector: ".library-bar span",
+  });
+});
+
+test("One file read by several landings is one place; what waits says why", async () => {
+  const file = landing("one").files;
+  reaches = [
+    landing("one", { files: file }),
+    landing("two", {
+      files: file,
+      class: "confirm",
+      reasons: [{ reason: "effect", kind: "dynamic_command" }],
+      waiting: ["two:always:rules"],
+    }),
+    landing("three", { items: [], also: [{ item: "three:skill:fold" }] }),
+  ];
+  await open();
+  await type("「规矩」的正文", "bad \u202e order\n");
+  await screen.findByText("还没保存 · 影响 1 处，涉及 2 个落点");
+  expect(text()).toContain("读它的落点：Desk · one、Desk · two");
+  expect(text()).toContain("先等你在同步页确认涉及会运行的命令");
+  expect(text()).toContain("还有 1 项以前的内容没写进去");
+});
+
+test("Settings and set files are kept as they are", () => {
+  const source = "---\r\ntitle: a # mine\r\n---\r\nbody\r\n";
+  const { meta, body } = split(source);
+  expect([meta, body]).toEqual(["title: a # mine", "body\r\n"]);
+  expect(join(source, meta, body)).toBe(source);
+  expect(join("plain\n", "", "plain\n")).toBe("plain\n");
+  expect(join("plain\n", "title: a", "plain\n")).toBe(
+    "---\ntitle: a\n---\nplain\n",
+  );
+  expect(validId("a-1")).toBe(true);
+  for (const id of ["A", "-a", "a--b", "a-", "1a", "a".repeat(65)])
+    expect(validId(id)).toBe(false);
+
+  const set = { title: 'a "b"', always: ["x"], on_demand: [{ note: "y" }] };
+  expect(setFile(including(set, "note", "x", "on_demand", " 用时 "))).toBe(
+    'title = "a \\"b\\""\non_demand = [{ note = "y" }, { note = "x", when = "用时" }]\n',
+  );
+  expect(setFile(without(set, "note", "y"))).toBe(
+    'title = "a \\"b\\""\nalways = ["x"]\n',
+  );
+});

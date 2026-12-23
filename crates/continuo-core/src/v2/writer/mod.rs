@@ -13,6 +13,12 @@
 //!
 //! The service holds the one TxLock across validation, publication and recovery.
 //! Each node is atomic. A durable journal compensates across nodes on restart.
+//!
+//! A directory and a link take each other's place in the same transaction: the directory's own
+//! nodes are ordinary changes (removed before it, created after it), and for the swap itself the
+//! old node goes just before the staged new one is renamed in. "Nothing there" is therefore a
+//! state of that path recovery knows and undoes. While the path is a link, what the change set
+//! lists below it does not exist and is never looked up through the link.
 //! Transaction order and recovery extracted from K/native.rs @ fb30d4a.
 #[cfg(unix)]
 mod nodes;
@@ -33,7 +39,7 @@ use crate::{
 };
 use state::{make_receipt, receipt_name, temp_path, Journal};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -106,8 +112,15 @@ impl Writer {
     /// Full check under the lock through the service's `PathGuard` (`verify_node`: unapproved
     /// links on the way, 0.7 directories by name and identity; the leaf may be a link this
     /// writer manages).
-    fn validate_path(&self, lock: &TxLock, path: &Path) -> Result<()> {
+    ///
+    /// A path below a link or file of the same change set (`managed`) is not on disk and only
+    /// gets the lexical checks: the node above it is checked itself, and no write reaches the
+    /// path before a real directory is there.
+    fn validate_path(&self, lock: &TxLock, managed: &BTreeSet<&Path>, path: &Path) -> Result<()> {
         self.validate_shape(path)?;
+        if nodes::detached(managed, path) {
+            return lock.guard().refuse(path);
+        }
         lock.guard().verify_node(path)
     }
 
@@ -119,15 +132,16 @@ impl Writer {
         self.check_pending()?;
         self.checkpoint("apply", "locked")?;
         let mut paths = BTreeSet::new();
+        let managed = managed(changes);
         for c in &changes.changes {
-            self.validate_path(lock, &c.path)?;
+            self.validate_path(lock, &managed, &c.path)?;
             if !paths.insert(&c.path) {
                 return Err(Code::Blocked.err("multiple changes for one native path"));
             }
-            if !same(&nodes::read(&c.path)?, &c.before) {
+            if !same(&nodes::read_among(&managed, &c.path)?, &c.before) {
                 return Err(changed());
             }
-            if let Some(NodeState::File { mode, .. }) = &c.after {
+            if let Some(NodeState::File { mode, .. } | NodeState::DirMode { mode }) = &c.after {
                 if mode & 0o7000 != 0 {
                     return Err(Code::Blocked.err("setuid, setgid and sticky bits are not written"));
                 }
@@ -142,15 +156,7 @@ impl Writer {
                     }
                 }
             }
-            // rename cannot switch a directory and a non-directory atomically.
-            if c.before.is_some()
-                && c.after.is_some()
-                && matches!(c.before, Some(NodeState::Dir))
-                    != matches!(c.after, Some(NodeState::Dir))
-            {
-                return Err(Code::Blocked
-                    .err("cannot atomically replace a directory with another node kind"));
-            }
+            check_directory(c)?;
         }
         validate_tree(changes)?;
         self.checkpoint("apply", "verified")?;
@@ -176,7 +182,7 @@ impl Writer {
         };
         self.prepare(&j)?;
         for i in execution_order(changes) {
-            self.write_node(&j, i, false)?;
+            self.write_node(&j, i, None)?;
         }
         verify(changes, false)?;
         self.checkpoint("apply", "readback")?;
@@ -192,12 +198,17 @@ impl Writer {
             .ok_or_else(|| Code::Internal.err("receipt sequence exhausted"))
     }
 
-    fn write_node(&self, j: &Journal, index: usize, undo: bool) -> Result<()> {
+    /// Bring node `index` to its new state, or back from what recovery found there (`undo`).
+    fn write_node(
+        &self,
+        j: &Journal,
+        index: usize,
+        undo: Option<&Option<NodeState>>,
+    ) -> Result<()> {
         let c = &j.changes.changes[index];
-        let (phase, from, to) = if undo {
-            ("undo", &c.after, &c.before)
-        } else {
-            ("node", &c.before, &c.after)
+        let (phase, from, to) = match undo {
+            Some(current) => ("undo", current, &c.before),
+            None => ("node", &c.before, &c.after),
         };
         let tmp = temp_path(j, index);
         let name = tmp
@@ -234,6 +245,7 @@ impl Writer {
             changes: Vec::new(),
             reverts: Some(id.to_owned()),
         };
+        let managed = receipt.entries.iter().map(|e| e.path.as_path()).collect();
         for (index, entry) in receipt.entries.iter().enumerate().rev() {
             if skip(&entry.path) {
                 continue;
@@ -243,7 +255,7 @@ impl Writer {
             if !entry.written && fragments == entry.fragments {
                 continue;
             }
-            let current = nodes::read(&entry.path)?;
+            let current = nodes::read_among(&managed, &entry.path)?;
             let after = if entry.written {
                 if node_sha256(&current) != entry.after {
                     return Err(changed());
@@ -345,11 +357,13 @@ impl Writer {
         };
         let mut paths = Vec::new();
         let mut complete = true;
-        let mut undo = BTreeSet::new();
+        // What is at each node that has to go back.
+        let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();
         let mut temps = Vec::new();
+        let managed = managed(&j.changes);
         for (i, c) in j.changes.changes.iter().enumerate() {
             // A link that appeared on the way freezes the batch like any unknown state.
-            match self.validate_path(lock, &c.path) {
+            match self.validate_path(lock, &managed, &c.path) {
                 Ok(()) => {}
                 Err(e) if Code::OutOfScope.is(&e) => {
                     paths.push(c.path.clone());
@@ -357,25 +371,25 @@ impl Writer {
                 }
                 Err(e) => return Err(e),
             }
-            match nodes::read(&c.path) {
+            match nodes::read_among(&managed, &c.path) {
                 Ok(current) if same(&current, &c.after) => {
                     if !c.is_noop() {
-                        undo.insert(i);
+                        undo.insert(i, current);
                     }
                 }
                 Ok(current) if same(&current, &c.before) => complete = false,
+                // Between the two halves of a swap: the old node is gone, the new one not there.
+                Ok(None) if c.swaps_kind() => {
+                    complete = false;
+                    undo.insert(i, None);
+                }
                 Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
                 _ => {
                     paths.push(c.path.clone());
                     continue;
                 }
             }
-            if !c.is_noop()
-                && !matches!(
-                    (&c.before, &c.after),
-                    (Some(NodeState::Dir), _) | (_, Some(NodeState::Dir))
-                )
-            {
+            if !c.is_noop() && !nodes::detached(&managed, &c.path) {
                 let tmp = temp_path(&j, i);
                 match nodes::read(&tmp) {
                     Ok(None) => {}
@@ -394,18 +408,16 @@ impl Writer {
         }
         if !complete {
             let mut removing = BTreeSet::new();
-            for &i in &undo {
+            for &i in undo.keys() {
                 let c = &j.changes.changes[i];
                 if c.before.is_none() {
                     removing.insert(c.path.as_path());
                 }
             }
             removing.extend(temps.iter().map(|(path, _)| path.as_path()));
-            for &i in &undo {
+            for (&i, current) in &undo {
                 let c = &j.changes.changes[i];
-                if c.before.is_none()
-                    && c.after == Some(NodeState::Dir)
-                    && !can_remove(&c.path, &removing)?
+                if is_dir(current) && !is_dir(&c.before) && !others(&c.path, &removing)?.is_empty()
                 {
                     paths.push(c.path.clone());
                 }
@@ -429,15 +441,17 @@ impl Writer {
             }
         } else {
             for i in execution_order(&j.changes).into_iter().rev() {
-                if undo.contains(&i) {
-                    self.write_node(&j, i, true)?;
+                if let Some(current) = undo.get(&i) {
+                    self.write_node(&j, i, Some(current))?;
                 }
             }
             Recovery::RolledBack
         };
         // A crash in either direction could have followed rename but preceded fsync.
         for c in j.changes.effective() {
-            nodes::sync_parent(&c.path)?;
+            if !nodes::detached(&managed, &c.path) {
+                nodes::sync_parent(&c.path)?;
+            }
         }
         verify(&j.changes, !complete)?;
         self.finish(&j, complete)?;
@@ -478,31 +492,67 @@ fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
                 mode: target,
             }),
         ) => full.starts_with(content) && (mode == target || mode & !0o600 == 0),
+        // Created private, not yet at the final permissions, and nothing is put in it.
+        (Some(NodeState::DirMode { mode }), Some(NodeState::DirMode { .. })) => mode & !0o700 == 0,
         _ => false,
     }
 }
 
+fn managed(changes: &Changeset) -> BTreeSet<&Path> {
+    changes.changes.iter().map(|c| c.path.as_path()).collect()
+}
+
+fn is_dir(node: &Option<NodeState>) -> bool {
+    node.as_ref().is_some_and(NodeState::is_dir)
+}
+
+/// What the writer can do with a directory: create it, remove it when it is empty, and let it
+/// and a link take each other's place when its permissions are known. It can only come back
+/// when its owner may write into it.
+fn check_directory(c: &FileChange) -> Result<()> {
+    if c.swaps_kind() && !c.checked_swap() {
+        return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
+    }
+    match (&c.before, &c.after) {
+        (Some(NodeState::DirMode { mode }), after)
+            if !is_dir(after) && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
+        {
+            Err(Code::Blocked
+                .err("the permissions of a directory this would remove cannot be restored")
+                .details(serde_json::json!({ "path": c.path })))
+        }
+        (Some(before), Some(after)) if before.is_dir() && after.is_dir() && before != after => {
+            Err(Code::Blocked.err("the permissions of an existing directory are not changed"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn verify(changes: &Changeset, before: bool) -> Result<()> {
+    let managed = managed(changes);
     for c in &changes.changes {
         let expected = if before { &c.before } else { &c.after };
-        if node_sha256(&nodes::read(&c.path)?) != node_sha256(expected) {
+        if !same(&nodes::read_among(&managed, &c.path)?, expected) {
             return Err(changed());
         }
     }
     Ok(())
 }
 
-fn can_remove(path: &Path, removing: &BTreeSet<&Path>) -> Result<bool> {
+/// What directory `path` holds besides the nodes in `removing`.
+fn others(path: &Path, removing: &BTreeSet<&Path>) -> Result<Vec<PathBuf>> {
     Ok(nodes::names(path)?
         .iter()
-        .all(|name| removing.contains(path.join(name).as_path())))
+        .map(|name| path.join(name))
+        .filter(|child| !removing.contains(child.as_path()))
+        .collect())
 }
 
 fn validate_tree(changes: &Changeset) -> Result<()> {
     let non_directories: BTreeSet<_> = changes
         .changes
         .iter()
-        .filter(|c| c.after != Some(NodeState::Dir))
+        .filter(|c| !is_dir(&c.after))
         .map(|c| c.path.as_path())
         .collect();
     let removing = changes
@@ -511,9 +561,11 @@ fn validate_tree(changes: &Changeset) -> Result<()> {
         .map(|c| c.path.as_path())
         .collect();
     for c in &changes.changes {
-        if c.before == Some(NodeState::Dir) && c.after.is_none() && !can_remove(&c.path, &removing)?
-        {
-            return Err(changed());
+        if is_dir(&c.before) && !is_dir(&c.after) {
+            let kept = others(&c.path, &removing)?;
+            if !kept.is_empty() {
+                return Err(changed().details(serde_json::json!({ "paths": kept })));
+            }
         }
         if c.after.is_some()
             && c.path
@@ -528,7 +580,8 @@ fn validate_tree(changes: &Changeset) -> Result<()> {
 }
 
 // Preserve plan order within each depth, but create parents before children
-// and remove empty directories last. Compensation uses the exact reverse.
+// and remove empty directories last. A link that becomes a directory counts as a parent, a
+// directory that becomes a link as a removed one. Compensation uses the exact reverse.
 fn execution_order(changes: &Changeset) -> Vec<usize> {
     let mut order: Vec<_> = changes
         .changes
@@ -538,10 +591,10 @@ fn execution_order(changes: &Changeset) -> Vec<usize> {
         .collect();
     order.sort_by_key(|&i| {
         let c = &changes.changes[i];
-        match (&c.before, &c.after) {
-            (_, Some(NodeState::Dir)) => (0, c.path.components().count()),
-            (Some(NodeState::Dir), _) => (2, usize::MAX - c.path.components().count()),
-            _ => (1, 0),
+        match (is_dir(&c.before), is_dir(&c.after)) {
+            (_, true) => (0, c.path.components().count()),
+            (true, false) => (2, usize::MAX - c.path.components().count()),
+            (false, false) => (1, 0),
         }
     });
     order

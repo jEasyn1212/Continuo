@@ -49,6 +49,15 @@ fn locked_reads() -> Vec<(&'static str, Value)> {
         ("local.takeover_preview", json!({})),
         ("local.receipts", json!({})),
         ("local.rollback_preview", json!({})),
+        (
+            "local.reclaim_preview",
+            json!({"target": "claude-code", "path": "~/.claude/CLAUDE.md", "action": "reclaim"}),
+        ),
+        // No takeover happened here: found under the lock, like everything else.
+        (
+            "local.takeover_revert_preview",
+            json!({"batch": "00000000-0000-0000-0000-000000000000"}),
+        ),
     ]
 }
 
@@ -189,21 +198,46 @@ impl Drop for Holder {
     }
 }
 
+/// Once with everything as it was applied and once with a hand edit to preview.
 #[test]
-fn reads_at_the_same_time_all_succeed() {
+fn reads_at_the_same_time_answer_as_they_do_alone() {
     let lab = Lab::live();
     let service = lab.service(TURN);
-    let reads = locked_reads();
-    let start = Barrier::new(reads.len() * 2);
-    thread::scope(|s| {
-        for (method, params) in reads.iter().chain(&reads) {
-            let (service, start) = (&service, &start);
-            s.spawn(move || {
-                start.wait();
-                ok(service, method, params.clone());
-            });
+    let answer = |method: &str, params: &Value| match call(&service, method, params.clone()) {
+        Ok(_) => "ok".to_owned(),
+        Err(e) => e.code,
+    };
+    let mut never: Vec<_> = locked_reads()
+        .into_iter()
+        .map(|(method, _)| method)
+        .collect();
+    for edited in [false, true] {
+        if edited {
+            let native = lab.home.join(".claude/CLAUDE.md");
+            let text = fs::read_to_string(&native).unwrap();
+            fs::write(&native, text.replace("Fold", "Cut")).unwrap();
         }
-    });
+        let reads: Vec<_> = locked_reads()
+            .into_iter()
+            .map(|(method, params)| {
+                let alone = answer(method, &params);
+                (method, params, alone)
+            })
+            .collect();
+        let start = Barrier::new(reads.len() * 2);
+        thread::scope(|s| {
+            for (method, params, alone) in reads.iter().chain(&reads) {
+                let (answer, start) = (&answer, &start);
+                s.spawn(move || {
+                    start.wait();
+                    assert_eq!(&answer(method, params), alone, "{method}");
+                });
+            }
+        });
+        never.retain(|m| !reads.iter().any(|(method, _, a)| method == m && a == "ok"));
+    }
+    // Nothing was taken over here, so that one has nothing to show.
+    assert_eq!(never, ["local.takeover_revert_preview"]);
 }
 
 #[test]

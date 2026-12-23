@@ -4,11 +4,11 @@ pub(crate) mod projects;
 use crate::{
     adapters::Registry,
     capability, composition,
+    lease::FileLease,
     model::Event,
     store::{private_permissions, Store},
     Error, Result,
 };
-use fs2::FileExt;
 pub use projects::{choose_directory, clone_preview, clone_project, find_projects};
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -305,7 +305,7 @@ fn link_state(directory: &Path, relative: &str, target: &Path) -> &'static str {
         Ok(_) => "ready",
     }
 }
-pub(crate) fn lock(store: &Store) -> Result<fs::File> {
+pub(crate) fn lock(store: &Store) -> Result<FileLease> {
     let p = fs::canonicalize(&store.data_dir)?.join(".continuo/workspace.lock");
     guard(&p)?;
     let f = fs::OpenOptions::new()
@@ -315,9 +315,7 @@ pub(crate) fn lock(store: &Store) -> Result<fs::File> {
         .truncate(false)
         .open(&p)?;
     private_permissions(&p, false)?;
-    f.try_lock_exclusive()
-        .map_err(|e| Error::new("workspace_busy", e.to_string()))?;
-    Ok(f)
+    FileLease::try_exclusive(f).map_err(|e| Error::new("workspace_busy", e.to_string()))
 }
 pub fn map_project(
     store: &Store,
@@ -880,4 +878,20 @@ pub(crate) fn toggle_skill(
     let mut result = crate::skill_scope::inspect(store, registry, &scope, None)?;
     result["new_workspace_directory"] = result["scope"]["directory"].clone();
     Ok(result)
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    #[test]
+    fn workspace_lock_release_is_not_delayed_by_an_inherited_file_description() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(t.path()).unwrap();
+        let held = lock(&store).unwrap();
+        let inherited = held.inherited();
+        assert_eq!(lock(&store).err().unwrap().code, "workspace_busy");
+        drop(held);
+        assert!(lock(&store).is_ok(), "completed owner's lock must release even while a fork-like descriptor copy still exists");
+        drop(inherited);
+    }
 }
