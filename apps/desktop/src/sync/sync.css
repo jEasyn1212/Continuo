@@ -160,3 +160,7 @@ details > .muted {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.sync-last {
+  display: grid;
+  gap: 8px;
+}

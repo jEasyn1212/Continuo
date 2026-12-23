@@ -21,6 +21,7 @@ import {
 } from "../common";
 import { LandingDetail } from "./LandingDetail";
 import { Layouts } from "./Layouts";
+import { Left } from "./Left";
 import "./machine.css";
 import { READING, stateOf, UNREAD } from "./states";
 import { Alerts, Takeover } from "./Takeover";
@@ -152,6 +153,14 @@ export function MachinePage() {
                 )}
               </div>
             </div>
+          )}
+          {layout && readable === "ready" && (
+            <Left
+              status={status.data}
+              present={layout.targets.map((t) => t.id)}
+              round={round}
+              reread={reread}
+            />
           )}
           <Variables round={round} reread={reread} />
           {layouts.length > 0 ? (
