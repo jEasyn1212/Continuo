@@ -67,6 +67,13 @@ pub(crate) struct Approval {
     trusted: Option<String>,
 }
 
+impl Approval {
+    /// `tip` is not the baseline yet: receiving it moves the baseline and may apply it here.
+    pub(crate) fn is_news(&self, tip: &str) -> bool {
+        self.trusted.as_deref() != Some(tip)
+    }
+}
+
 fn missing_main() -> crate::Error {
     Code::PushRejected.err("remote main is missing")
 }
@@ -732,7 +739,8 @@ impl Staging {
 
     /// The network half of receiving, without the transaction lock: recognize the remote, ask
     /// for its `main` and fetch that commit to a ref of its own. It decides nothing; what comes
-    /// back is only which commit was there. `None`: the remote has no `main`.
+    /// back is only which commit was there. `None`: the remote has no `main`. A commit that is
+    /// news was [`confirm`](Self::confirm)ed after it arrived.
     pub(crate) fn observe(
         &self,
         round: &RoundLock,
@@ -751,7 +759,26 @@ impl Staging {
         if !here {
             self.fetch_into(Some(round), &approval.url, FETCHED, &tip)?;
         }
+        if approval.is_news(&tip) {
+            self.confirm(round, approval, &tip)?;
+        }
         Ok(Some(tip))
+    }
+
+    /// The approved repository still has `tip` as its `main`. What was fetched meanwhile from a
+    /// remote that was replaced, reset or moved on is dropped.
+    pub(crate) fn confirm(&self, round: &RoundLock, approval: &Approval, tip: &str) -> Result<()> {
+        let still = || {
+            self.recognize(round.guard(), &approval.url, &approval.destination)?;
+            match self.advertised(Some(round), &approval.url)?.as_deref() {
+                Some(now) if now == tip => Ok(()),
+                Some(_) => Err(Code::PlanChanged.err("the remote moved during the fetch")),
+                None => Err(missing_main()),
+            }
+        };
+        still().inspect_err(|_| {
+            let _ = self.run(&["update-ref", "-d", FETCHED], None);
+        })
     }
 
     /// The local half: judge what [`observe`](Self::observe) brought against the head, the

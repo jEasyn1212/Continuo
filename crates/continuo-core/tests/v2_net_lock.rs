@@ -600,8 +600,8 @@ fn a_killed_round_is_continued_by_the_next_one() {
 
     lab.note("mine", "Mine.\n");
     let theirs = lab.remote.publish("notes/second.md", "Second.\n");
-    // Look and fetch; the third call belongs to the push.
-    let gate = lab.remote.stop("before", "upload", 3);
+    // Look, fetch and look again; the fourth call belongs to the push.
+    let gate = lab.remote.stop("before", "upload", 4);
     let mut child = lab.process(&run);
     gate.reached();
     child.kill().unwrap();
@@ -756,7 +756,7 @@ fn a_fetch_can_be_cancelled_and_leaves_nothing_behind() {
     lab.remote.publish("notes/arrival.md", "Arrived.\n");
     let before = lab.head();
     // While the remote is asked for its head, while that is fetched, and while it is asked again.
-    for call in [1, 2] {
+    for call in [1, 2, 3] {
         let gate = lab.remote.stop("before", "upload", call);
         let cancel = Cancel::new();
         let caller = Caller::mcp(Policy::FULL).with_cancel(cancel.clone());
@@ -1181,6 +1181,95 @@ fn what_gh_leaves_behind_cannot_hold_the_round() {
 
 /// What another device changed; plain text that a round applies on its own.
 const THEIRS: &str = "# Paper rules\n\nFold theirs.\n";
+
+/// Run a round that stops at `gate`, change the remote there, and let it go on. Nothing of what
+/// was fetched may reach this machine.
+fn discarded(lab: &Lab, gate: Gate, change: impl FnOnce()) -> Error {
+    let before = (lab.head(), lab.native(), lab.baseline());
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        change();
+        drop(gate);
+        round.join().unwrap().unwrap_err()
+    });
+    assert_eq!((lab.head(), lab.native(), lab.baseline()), before);
+    error
+}
+
+/// The repository at the approved address is another one by the time its commits arrive.
+#[test]
+fn a_remote_replaced_during_the_fetch_brings_nothing_in() {
+    let lab = Lab::live();
+    let other = lab.remote.copy("other.git");
+    other.publish(&format!("notes/{RULES}.md"), THEIRS);
+    // Before it is asked for its main.
+    let gate = lab.remote.stop("before", "upload", 1);
+    let error = discarded(&lab, gate, || lab.remote.swap(&other));
+    assert_eq!(error.code, "blocked", "{error}");
+    lab.remote.swap(&other);
+    // Between that and the transfer: the replacement has the same commit and more.
+    lab.remote.publish("notes/arrival.md", "Arrived.\n");
+    let other = lab.remote.copy("again.git");
+    let gate = lab.remote.stop("after", "upload", 1);
+    let error = discarded(&lab, gate, || lab.remote.swap(&other));
+    assert_eq!(error.code, "blocked", "{error}");
+    lab.remote.swap(&other);
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.head(), lab.remote.main());
+}
+
+/// `main` is deleted, reset or moved on after its commits were handed out.
+#[test]
+fn a_main_that_moved_during_the_fetch_is_not_applied() {
+    let lab = Lab::live();
+    let before = lab.head();
+    let theirs = lab.remote.publish(&format!("notes/{RULES}.md"), THEIRS);
+    for (to, code) in [
+        (None, "push_rejected"),
+        (Some(before.as_str()), "plan_changed"),
+    ] {
+        let gate = lab.remote.stop("after", "upload", 2);
+        let error = discarded(&lab, gate, || lab.remote.set_main(to));
+        assert_eq!(error.code, code, "{error}");
+        lab.remote.set_main(Some(&theirs));
+        let fetched = ["for-each-ref", "refs/continuo/fetched"];
+        assert_eq!(git(&lab.staging_dir(), &fetched), "", "it was dropped");
+    }
+    // Another device published once more, for example that this one was revoked.
+    let gate = lab.remote.stop("after", "upload", 2);
+    let error = discarded(&lab, gate, || {
+        lab.remote.publish("notes/arrival.md", "Arrived.\n");
+    });
+    assert_eq!(error.code, "plan_changed", "{error}");
+    lab.ok("sync.run", json!({}));
+    assert_eq!(lab.head(), lab.remote.main());
+    assert!(lab.native().contains("Fold theirs."), "{}", lab.native());
+}
+
+/// What was verified before a long wait for the transaction lock is verified again after it.
+#[test]
+fn a_long_wait_for_the_lock_asks_the_remote_again() {
+    let lab = Lab::live();
+    lab.remote.publish(&format!("notes/{RULES}.md"), THEIRS);
+    let (head, native) = (lab.head(), lab.native());
+    // The last question before the lock.
+    let gate = lab.remote.stop("after", "upload", 3);
+    let error = thread::scope(|s| {
+        let round = s.spawn(|| lab.call("sync.run", json!({})));
+        gate.reached();
+        let held = lab.lock();
+        drop(gate);
+        // The round only gets in line once Git has ended; the rest is well over the limit.
+        thread::sleep(Duration::from_secs(8));
+        lab.remote.set_main(None);
+        drop(held);
+        round.join().unwrap().unwrap_err()
+    });
+    assert_eq!(error.code, "push_rejected", "{error}");
+    assert_eq!((lab.head(), lab.native()), (head.clone(), native));
+    assert_eq!(lab.baseline(), head);
+}
 
 /// The push itself compares the old `main`: whatever happened to it since the last question,
 /// it is not created again, fast-forwarded or overwritten.

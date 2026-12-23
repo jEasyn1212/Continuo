@@ -2,7 +2,8 @@
 //! machine's own state is read or changed.
 //!
 //! 1. locked: recover, the checks before any sync, the recorded approval and baseline;
-//! 2. network: recognize the remote and fetch its `main` to a ref of its own;
+//! 2. network: recognize the remote, fetch its `main` to a ref of its own, and look once more
+//!    whether both are still the same;
 //! 3. locked, no network: judge that commit against the head, approval and baseline of now,
 //!    merge, run the effective round and decide exactly which commit to publish;
 //! 4. network: publish that commit;
@@ -39,6 +40,9 @@ const NETWORK: Duration = Duration::from_secs(90);
 const NETWORK_BACKGROUND: Duration = Duration::from_secs(30);
 /// On top of it, to find out what became of a push that got no answer.
 const RECONCILE: Duration = Duration::from_secs(15);
+/// What the remote said last is only used this long after it: a longer wait for the transaction
+/// lock gives the lock back and asks again.
+const FRESH: Duration = Duration::from_secs(3);
 /// How long a background round looks for a free moment to record what it pushed.
 const RECORD: Duration = Duration::from_secs(10);
 
@@ -81,9 +85,7 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
 
     // A person's operation goes first: a background round that finds one gives up here (its
     // environment never waits), with nothing changed but the fetched ref.
-    let lock = ctx.env.lock()?;
-    recover(ctx.env, &lock)?;
-    ctx.caller.cancel().check()?;
+    let lock = lock_while_fresh(ctx, &round, &s, &approval, observed.as_deref(), &mut left)?;
     cancel::uncancellable(|| {
         let (mut value, out) = received(ctx, &lock, &approval, observed.as_deref(), at)?;
         drop(lock);
@@ -127,6 +129,33 @@ fn within<T>(left: &mut Duration, step: impl FnOnce() -> T) -> T {
     let result = cancel::with_deadline(start + *left, step);
     *left = left.saturating_sub(start.elapsed());
     result
+}
+
+/// The transaction lock for step 3, with the remote verified at most `FRESH` before it. Others
+/// may keep this machine busy; then the round gives up like any operation that waits too long.
+fn lock_while_fresh(
+    ctx: &Ctx,
+    round: &RoundLock,
+    s: &Staging,
+    approval: &Approval,
+    observed: Option<&str>,
+    left: &mut Duration,
+) -> Result<TxLock> {
+    for _ in 0..3 {
+        let start = Instant::now();
+        let lock = ctx.env.lock()?;
+        recover(ctx.env, &lock)?;
+        ctx.caller.cancel().check()?;
+        let Some(tip) = observed.filter(|tip| approval.is_news(tip)) else {
+            return Ok(lock);
+        };
+        if start.elapsed() <= FRESH {
+            return Ok(lock);
+        }
+        drop(lock);
+        within(left, || s.confirm(round, approval, tip))?;
+    }
+    Err(Code::Busy.err("other operations of this machine kept the round waiting"))
 }
 
 /// Step 3: everything that is decided and written here, without the network.
