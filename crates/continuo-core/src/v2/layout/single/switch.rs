@@ -278,7 +278,7 @@ pub fn preview_switch_with(
         effects.push(
             EffectKind::Deletion,
             path,
-            "不再有落点用到它，Continuo 以后不管这一份",
+            "不再有落点用到它，接受以后会移除",
         );
         if let Some(entry) = item.entries.first() {
             if let Some(last) = effects.0.last_mut() {
