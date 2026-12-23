@@ -689,8 +689,9 @@ fn entries(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<Effects> {
     if now.landings == then.landings {
         return Ok(Effects::none());
     }
-    let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
-    between(&staging, ctx.env.paths(), now, then)
+    let state = active(ctx.env)?.state;
+    let staging = trusted_staging(ctx.env, &state);
+    between(&staging, &state.repo, ctx.env.paths(), now, then)
 }
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {

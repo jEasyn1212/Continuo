@@ -1094,9 +1094,11 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 全部 unchanged 的计划档位是 `auto`，批处理和 MCP 调用者直接零写入，不要确认。reclaim 的效果只保留被收回条目自己的（L4）。
   - 用例：`v2_c4_wiring::applying_what_is_already_live_needs_no_confirmation_and_writes_nothing`；`three_agents_are_taken_over_and_reverted_through_the_service` 在接管后逐个目标用批处理调用者应用，均为零写入。
 - **M5 间接加载按白名单判断**：
-  - 只有同时满足以下条件的 stdio 连接才算直接：程序是固定的绝对路径（或 `${skill_dir:ID}/…` 的已核实副本），不是解释器或包装器（名单含 `env`、各类脚本语言、包管理器启动器、`exec`/`xargs`/`nohup`/`timeout`/`sudo`/`ssh`/`docker` 等）；没有 `cwd`；环境里没有以 `PATH`、`OPTIONS`、`PRELOAD`、`LIB`、`OPT` 结尾的键，没有 `DYLD_*`、`LD_*` 或已知加载键；参数和环境值里没有库路径（相对路径、`~`、`..`、带扩展名的裸文件名）。
+  - 只有同时满足以下条件的 stdio 连接才算直接：程序是固定的绝对路径（或 `${skill_dir:ID}/…` 的已核实副本），不是解释器或包装器（名单含 `env`、各类脚本语言、包管理器启动器、`exec`/`xargs`/`nohup`/`timeout`/`sudo`/`ssh`/`docker` 等）；没有 `cwd`；环境里没有以 `PATH`、`OPTIONS`、`PRELOAD`、`LIB`、`OPT` 结尾的键，没有 `DYLD_*`、`LD_*` 或已知加载键；参数和环境值里没有库路径（相对路径、`~`、`..`、带扩展名的裸文件名），程序、参数、环境值里的绝对路径也都不通到知识库目录里。
+  - 判断时变量（`${var:名}`）已经换成本机的值，所以固定程序后面跟一个绝对路径，照样可能是库里的代码。绝对路径看它最后通到哪个目录，不看写法：软链、`..`、大小写、变量值里的 `~` 和 `${home}` 都归到同一处；写在 `--参数=` 后面、冒号隔开的列表里、引号里的也找出来。库里还没有的文件，看它上面已有的目录。
+  - 看不出通到哪里的也算间接：没有权限看、断掉的软链、`${env:名}` 和 `$名`、路径里夹着密钥，以及知识库目录本身读不了。整个值就是一个密钥（或网址里夹着密钥）不算路径，不受影响。
   - 其余一律按间接加载处理，库内代码一变就连同凭据冻结。`local.apply`、回滚、接管也按同样的规则问（§12.16）。
-  - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
+  - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例；`absolute_paths_into_the_library_are_opaque`；`codex_landings/loads.rs` 的 `a_path_that_leads_into_the_library`。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
 - **M6 SKILL.md 头部**：
   - 解析前去掉 BOM，`\r\n` 和 `\r` 归一成 `\n`。
   - 以 `---` 开头但读不出完整头部的，按权限变更处理（高风险）。
@@ -1679,6 +1681,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - 判断在 `sync::content_effects` 里，表里每个会改生效清单的入口都经过它，提交号往回走（回滚、撤回）也一样列。以前只有同步轮次会查：`local.apply` 不提这件事，却把提交号移到最新，之后的轮次就不再问。
   - `layout.select` 和等待决定期间的 `local.apply` 不移动提交号；接受别的条目、换别的落点也不会带着它走。
   - 不知道连接具体加载哪个文件，所以知识库里除 Markdown 和条目自己的 TOML 以外的文件都算。用裸名启动的连接（如 `npx`）也属于间接加载，改了任何一个技能脚本都会问到它们，和同步轮次一致。
+  - 连接里点了名的文件，不管扩展名都算：`sh skills/tool/run.md` 里的 `run.md` 变了也要问。程序、参数、环境值、工作目录里写到的都看，`--参数=文件`、命令行里 `cd` 以后的文件名、`*.md` 这样的通配也认。只写了文件名、不知道在哪个目录的，库里同名的都算。只点了目录的不算点名，里面的 Markdown 照旧是文字。
   - `local.apply` 的确认绑定了这些效果：预览以后代码又变了，返回 `plan_changed`。
   - 用例：`codex_landings/loads.rs`。
 - 纯文字照旧不问。文字变少、整条拿走，照旧只看字节级的效果。
