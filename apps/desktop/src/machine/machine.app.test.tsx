@@ -268,7 +268,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✔一致",
   ]);
   await click(/Linked/);
-  expect((await region_("linked")).textContent).toContain(
+  expect((await region_("Linked")).textContent).toContain(
     "~/.claude-personal/skills：它指向的目录不存在",
   );
   await click(/Frozen/);
