@@ -2168,10 +2168,11 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 
 **什么时候跑**
 
-- 节奏用核心已有的 `sync::cadence::Cadence`：打开时一次，每轮结束后 5 分钟再来一次，失败后逐次拉长到最多 60 分钟。同一时间只有一个线程在跑，不会叠起来。
+- 节奏都在核心的 `sync::cadence::Cadence` 里，用例用它自己的时钟：打开时一次，每轮结束后 5 分钟再来一次，失败后逐次拉长到最多 60 分钟。同一时间只有一个线程在跑，不会叠起来。
 - 每次先读 `sync.status`，`remote_configured` 是 `true` 并且 `disclosure` 是 `null` 才跑。没有库、没连远端、说明没看过，都不跑，也不算失败，5 分钟后再看一次。
-- 跑的就是 `sync.run`，身份是 `Caller::background`：没有确认者，不等锁，联网最多 30 秒。`busy`、`syncing` 算「这次不合适」，不算失败。源冲突（`details.source`）照常 5 分钟再取。
-- 人在 App 里 `sync.acknowledge` 成功后立刻跑一轮；`sync.run` 成功后重新计 5 分钟，并清掉之前的失败。
+- 跑的就是 `sync.run`，身份是 `Caller::background`：没有确认者，不等锁，联网最多 30 秒。`busy`、`syncing` 是让开，不算失败。源冲突（`details.source`）照常 5 分钟再取。
+- **保存后**：经 App 成功执行的任何写操作（目录里 `access.write`）之后 30 秒没有新的写操作，就提前跑一轮，还要 `sync.status` 的 `unpushed` 大于 0，否则不跑，也不影响 5 分钟的节奏。让开了就隔 30 秒再试，最多 3 次。正在失败后拉长的间隔里时不提前。退出 App 不等它。在 CLI 或网页版里保存的，等下一个 5 分钟。
+- 人在 App 里确认「首次说明」（`sync.acknowledge {kind: "disclosure"}`）成功后立刻跑一轮；`sync.run` 成功后重新计 5 分钟，并清掉之前的失败。
 
 **界面怎么知道**
 
