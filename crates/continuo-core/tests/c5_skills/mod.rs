@@ -1,4 +1,4 @@
-//! Skills this machine had before the takeover (docs/m1-interfaces.md §12.17): each shape an
+//! Skills this machine had before the takeover (docs/m1-interfaces.md §12.18): each shape an
 //! imported skill may have is replaced where it is, the same package elsewhere goes, anything
 //! that differs from the library stops the preview by name, and an interruption or a revert
 //! brings back every byte, link and permission.

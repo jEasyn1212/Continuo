@@ -1,4 +1,4 @@
-//! What a target no longer renders leaves the machine (docs/m1-interfaces.md §12.15): skills
+//! What a target no longer renders leaves the machine (docs/m1-interfaces.md §12.20): skills
 //! as links and as copies, a note on demand and an MCP connection, for all three agents. The
 //! preview lists it, one confirmation removes it, a rollback puts it back as it was, and
 //! nothing but a real removal ever deletes anything.
@@ -768,4 +768,317 @@ fn a_new_id_for_the_same_root_takes_its_files_over() {
         assert!(!exists(&lab, ".claude/skills/fold"));
         lab.sentinel_intact();
     }
+}
+
+/// Links below the agents' folders that lead nowhere.
+fn broken(lab: &Lab) -> Vec<PathBuf> {
+    natives(lab)
+        .into_keys()
+        .filter(|p| fs::symlink_metadata(p).unwrap().is_symlink() && !p.exists())
+        .collect()
+}
+/// Keys of the connections each agent would start.
+fn connections(lab: &Lab) -> [bool; 3] {
+    MINE.map(|(path, _)| {
+        fs::read_to_string(lab.home.join(path))
+            .unwrap()
+            .contains("crane")
+    })
+}
+
+/// From the Library page: an entry taken out of a set, deleted or renamed. The preview lists
+/// what goes from every agent, the answer says it waits and not that it happened, and only
+/// accepting it on this machine takes the key and the link away.
+#[test]
+fn an_edit_in_the_library_lists_and_then_removes_it_from_every_agent() {
+    for way in ["set", "delete", "rename_id"] {
+        let lab = furnished();
+        for (kind, id) in [("mcp", "crane"), ("skill", "fold")] {
+            let full = files(&natives(&lab));
+            let (action, method, mut params) = match way {
+                "set" => {
+                    let set = lab.ok("library.read", json!({"kind": "set", "id": "common"}));
+                    let line = format!("  \"{id}\",\n");
+                    let content = set["content"].as_str().unwrap();
+                    assert!(content.contains(&line), "{content}");
+                    let content = content.replace(&line, "");
+                    let params = json!({"kind": "set", "id": "common", "content": content, "expected": set["version"]});
+                    ("write", "library.write", params)
+                }
+                _ => {
+                    let entry = lab.ok("library.read", json!({"kind": kind, "id": id}));
+                    let mut params = json!({"kind": kind, "id": id, "expected": entry["version"]});
+                    if way == "rename_id" {
+                        params["new_id"] = json!(format!("{id}-two"));
+                    }
+                    (
+                        way,
+                        if way == "delete" {
+                            "library.delete"
+                        } else {
+                            "library.rename_id"
+                        },
+                        params,
+                    )
+                }
+            };
+            let mut asked = params.clone();
+            asked["action"] = json!(action);
+            let preview = lab.ok("library.preview", asked);
+            let rows = preview["targets"].as_array().unwrap();
+            assert_eq!(rows.len(), 3, "{way} {id}: {preview}");
+            for (i, target) in AGENTS.iter().enumerate() {
+                let row = rows.iter().find(|r| r["target"] == *target).unwrap();
+                assert!(row.get("error").is_none(), "{way} {id}: {row}");
+                assert_eq!(row["class"], "confirm", "{way} {id}: {row}");
+                let listed = match (kind, way) {
+                    ("mcp", _) => changed(&lab, row, "modify").contains(MINE[i].0),
+                    // The same folder, now of the renamed entry.
+                    (_, "rename_id") => true,
+                    _ => changed(&lab, row, "remove").contains(&format!("{}/fold", ROOTS[i])),
+                };
+                assert!(listed, "{way} {id}: {row}");
+            }
+            params["plan"] = preview["plan"].clone();
+            let done = does(&lab, method, params);
+            assert_eq!(done["apply"]["applied"], json!([]), "{way} {id}: {done}");
+            let waits = done["apply"]["held"].to_string();
+            assert!(waits.contains(id), "{way} {id}: {done}");
+            same(&files(&natives(&lab)), &full);
+            assert_eq!(connections(&lab), [true; 3], "{way} {id}");
+
+            // What goes is accepted before what takes its name.
+            let mut items = held(&lab);
+            items.sort_by_key(|i| i.ends_with("-two"));
+            for item in items {
+                accept(&lab, &item);
+            }
+            assert_eq!(broken(&lab), Vec::<PathBuf>::new(), "{way} {id}");
+            assert_eq!(connections(&lab), [way == "rename_id"; 3], "{way} {id}");
+            if way == "rename_id" {
+                for (path, _) in MINE {
+                    let text = fs::read_to_string(lab.home.join(path)).unwrap();
+                    assert_eq!(text.matches("paper-crane").count(), 1, "{way}: {text}");
+                    assert!(text.contains("crane-two"), "{way}: {text}");
+                }
+                break;
+            }
+            for root in ROOTS {
+                let there = exists(&lab, &format!("{root}/fold"));
+                assert_eq!(there, kind == "mcp", "{way} {id}: {root}");
+            }
+            // Nothing is left to do for the entry, and nothing else moved.
+            for target in AGENTS {
+                assert_eq!(with_status(&lab, target, "remove"), set(&[]), "{way} {id}");
+                assert_eq!(
+                    lab.ok("local.apply", json!({ "target": target }))["writes"],
+                    0
+                );
+            }
+            for (path, text) in MINE {
+                assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+            }
+        }
+        lab.sentinel_intact();
+    }
+}
+
+/// Accepting a removal is one transaction: when one of its files cannot be written, everything
+/// is as it was and still waits, and the same decision works once the cause is gone.
+#[test]
+fn a_removal_that_fails_halfway_leaves_everything_as_it_was() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "desk",
+        &target("claude-code", "claude-code", ".claude"),
+    );
+    round(&lab);
+    let full = natives(&lab);
+    switch(&lab, "desk");
+    round(&lab);
+    let waiting = held(&lab);
+    let item = waiting.iter().find(|i| i.starts_with("hermes:")).unwrap();
+    let before = files(&natives(&lab));
+    // The folder of one file of the copied skill: others are removed before and after it.
+    let locked = lab.home.join(".hermes/skills/fold/scripts");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let params = json!({"item": item, "decision": "accept"});
+    let (result, _) = lab.confirmed("sync.decide", params);
+    result.unwrap_err();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    same(&files(&natives(&lab)), &before);
+    assert_eq!(natives(&lab).len(), full.len());
+    assert_eq!(held(&lab), waiting, "it still waits");
+    assert!(lab.ledger()["landings"]["hermes"].is_object());
+
+    accept(&lab, item);
+    assert!(!exists(&lab, ".hermes/skills/fold"));
+    let (path, text) = MINE[2];
+    assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+    lab.sentinel_intact();
+}
+
+/// A landing that was taken over leaves with the layout. Its files go like any other, and the
+/// batch still gives everything back as it was before the takeover, whether or not the person
+/// undid the decision first.
+#[test]
+fn a_landing_that_was_taken_over_can_leave_and_the_batch_still_reverts() {
+    for undo in [true, false] {
+        let lab = Lab::new();
+        three_agents(&lab);
+        layouts(
+            &lab,
+            "desk",
+            &target("claude-code", "claude-code", ".claude"),
+        );
+        let before = native(&lab);
+        let preview = lab.ok("local.takeover_preview", json!({}));
+        assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+        let taken = does(&lab, "local.takeover", json!({"plan": preview["plan"]}));
+        let batch = taken["batch_id"].as_str().unwrap();
+        let after = native(&lab);
+
+        let (listed, _) = switch(&lab, "desk");
+        assert_eq!(
+            listed,
+            set(&[
+                ".codex/AGENTS.md#<!-- continuo:start -->",
+                ".hermes/SOUL.md#<!-- continuo:start -->"
+            ])
+        );
+        round(&lab);
+        let records = accept_all(&lab);
+        assert_eq!(records.len(), 2);
+        for path in [".codex/AGENTS.md", ".hermes/SOUL.md"] {
+            let text = fs::read_to_string(lab.home.join(path)).unwrap_or_default();
+            assert!(!text.contains("continuo"), "{path}: {text}");
+        }
+        assert_eq!(lab.claude_md(), after[0]);
+
+        if undo {
+            for record in records.iter().rev() {
+                does(&lab, "sync.undo_apply", json!({ "record": record }));
+            }
+            assert_eq!(native(&lab), after);
+        }
+        let shown = lab.ok("local.takeover_revert_preview", json!({ "batch": batch }));
+        assert_eq!(shown["external_conflicts"], json!([]), "{undo}: {shown}");
+        does(&lab, "local.takeover_revert", json!({ "batch": batch }));
+        assert_eq!(native(&lab), before, "{undo}");
+        lab.sentinel_intact();
+    }
+}
+
+/// A landing of the new layout that is switched off on this machine keeps its files, and so
+/// does another ID at the same directory while that one is off: neither is a removal.
+#[test]
+fn a_landing_that_is_switched_off_is_not_a_removal() {
+    let lab = furnished();
+    layouts(
+        &lab,
+        "renamed",
+        &(target("claude-code", "claude-code", ".claude") + &target("two", "codex", ".codex")),
+    );
+    round(&lab);
+    let full = files(&natives(&lab));
+    let local = lab.config().join("local.toml");
+    let text = fs::read_to_string(&local).unwrap();
+    let off = |ids: &str| {
+        let text = fs::read_to_string(&local).unwrap();
+        let rest = text.lines().filter(|l| !l.starts_with("disabled"));
+        let rest = rest.collect::<Vec<_>>().join("\n");
+        fs::write(&local, format!("disabled = [{ids}]\n{rest}\n")).unwrap();
+    };
+    // Switched off in the layout this machine follows: nothing moves.
+    off("\"codex\"");
+    let done = round(&lab);
+    assert_eq!(done["apply"]["held"], json!([]), "{done}");
+    same(&files(&natives(&lab)), &full);
+    fs::write(&local, &text).unwrap();
+
+    // The new layout has another ID for the same Codex home, and that one is off.
+    off("\"two\"");
+    let (listed, preview) = switch(&lab, "renamed");
+    assert!(
+        listed.iter().all(|r| r.starts_with(".hermes")),
+        "{listed:?}"
+    );
+    let kept: Vec<&Value> = preview["retire"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["fate"] == "keep")
+        .collect();
+    assert!(!kept.is_empty(), "{preview}");
+    round(&lab);
+    let waiting = held(&lab);
+    let item = waiting.iter().find(|i| i.starts_with("codex:")).unwrap();
+    let params = json!({"item": item, "decision": "accept"});
+    let (result, _) = lab.confirmed("sync.decide", params);
+    let refused = result.unwrap_err();
+    assert_eq!(refused.code, "blocked", "{refused}");
+    assert_eq!(refused.details.unwrap()["waits_for"], "two");
+    same(&files(&natives(&lab)), &full);
+
+    // On again, it takes the files over: they are never removed.
+    off("");
+    round(&lab);
+    accept(
+        &lab,
+        held(&lab).iter().find(|i| i.starts_with("two:")).unwrap(),
+    );
+    assert!(held(&lab).iter().all(|i| i.starts_with("hermes:")));
+    same(&files(&natives(&lab)), &full);
+    lab.sentinel_intact();
+}
+
+/// The same ID at another directory: the new place gets everything, the old one is cleaned,
+/// also when the new layout keeps the shared skills of Codex in use.
+#[test]
+fn a_landing_that_moves_takes_everything_from_its_old_directory() {
+    let lab = furnished();
+    for dir in [".claude-two", ".codex-two"] {
+        fs::create_dir_all(lab.home.join(dir)).unwrap();
+    }
+    layouts(
+        &lab,
+        "moved",
+        &(target("claude-code", "claude-code", ".claude-two")
+            + &target("codex", "codex", ".codex-two")
+            + &target("hermes", "hermes", ".hermes")
+            + "install = \"copy\"\n"),
+    );
+    round(&lab);
+    let full = files(&natives(&lab));
+    let before = regions(&lab);
+    let (listed, _) = switch(&lab, "moved");
+    assert!(listed.contains(".claude/skills/fold#"), "{listed:?}");
+    assert!(
+        listed.iter().any(|r| r.starts_with(".codex/config.toml#")),
+        "{listed:?}"
+    );
+    assert!(
+        !listed
+            .iter()
+            .any(|r| r.starts_with(".agents/") || r.starts_with(".hermes")),
+        "still used: {listed:?}"
+    );
+    round(&lab);
+    same(&files(&natives(&lab)), &full);
+    let records = accept_all(&lab);
+    let gone: BTreeSet<String> = before.difference(&regions(&lab)).cloned().collect();
+    assert_eq!(gone, listed);
+    assert!(exists(&lab, ".claude-two/skills/fold/scripts/run.sh"));
+    assert!(exists(&lab, ".agents/skills/fold/scripts/run.sh"));
+    assert!(!exists(&lab, ".claude/skills/fold"));
+    let (path, text) = MINE[1];
+    assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
+    for record in records.iter().rev() {
+        does(&lab, "sync.undo_apply", json!({ "record": record }));
+    }
+    let back = files(&natives(&lab));
+    same(&back, &full);
+    assert!(!exists(&lab, ".claude-two/skills/fold"));
+    lab.sentinel_intact();
 }
