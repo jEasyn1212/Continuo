@@ -7,7 +7,7 @@
 //! written under the service's lock against both, so an operation that forgot to ask is refused
 //! as well. Only a write the person confirmed for the landing itself is let through
 //! ([`TxLock::by_hand`]): `local.apply`, a takeover, and giving one back.
-use super::{held, ledger_path, Ledger};
+use super::{held, ledger_path, Landing, Ledger};
 use crate::{
     v2::{
         contract::{
@@ -149,18 +149,23 @@ impl Standing {
     }
 }
 
-/// The regions of `change` that are not as they are recorded, each as the landings that read it.
+/// The regions of `change` that are not as they are recorded, each as the landings that read it
+/// and whether nothing of it stays on record.
 fn moved<'a>(
     change: &'a FileChange,
     before: &'a [Fragment],
     copies: &Path,
-) -> Vec<BTreeSet<&'a str>> {
+) -> Vec<(BTreeSet<&'a str>, bool)> {
     let all = || change.fragments.iter().chain(before);
     let readers = |at: &Option<String>| {
         let there = all().filter(|f| &f.locator == at);
         there
             .flat_map(|f| f.readers.iter().map(String::as_str))
             .collect::<BTreeSet<_>>()
+    };
+    let gone = |at: &Option<String>| {
+        let mut live = change.fragments.iter().filter(|f| f.sha256.is_some());
+        !live.any(|f| &f.locator == at)
     };
     let copied = mentions(change.after.as_ref(), copies);
     let same = |at: &Option<String>| {
@@ -175,11 +180,11 @@ fn moved<'a>(
     };
     let regions: BTreeSet<&Option<String>> = all().map(|f| &f.locator).collect();
     let moved: Vec<_> = (regions.iter().filter(|at| !same(at)))
-        .map(|at| readers(at))
+        .map(|at| (readers(at), gone(at)))
         .collect();
     // Other bytes with the same content on record (permissions, a link that leads elsewhere).
     if moved.is_empty() && !copied {
-        return regions.iter().map(|at| readers(at)).collect();
+        return (regions.iter().map(|at| (readers(at), gone(at)))).collect();
     }
     moved
 }
@@ -210,7 +215,9 @@ pub(in crate::v2) fn guard(lock: &TxLock, writer: &Writer, changes: &Changeset) 
 }
 
 /// Refuses `changes` when they write a landing that is not open on this machine. A region an
-/// open landing reads too is that one's to write: they share the file.
+/// open landing reads too is that one's to write: they share the file. What a landing left
+/// behind when it went (`Ledger::left`) may still be taken away, and a rollback may put it back
+/// as such; the person confirms both.
 pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result<()> {
     let config = paths.config_dir();
     let copies = held::root(paths);
@@ -221,7 +228,7 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
         return Ok(());
     }
     let owned = writer.ownership()?;
-    let regions: BTreeSet<BTreeSet<&str>> = native
+    let regions: BTreeSet<(BTreeSet<&str>, bool)> = native
         .iter()
         .flat_map(|c| {
             let recorded = owned.get(&c.path).map_or(&[][..], Vec::as_slice);
@@ -235,9 +242,12 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
     let takeover = load_state(paths)?;
     // Where a landing is that this write brings along under a new name.
     let next = (changes.changes.iter()).find(|c| c.path == ledger_path(paths));
-    let next = match next {
-        Some(change) => Ledger::parse(&change.after)?.landings,
-        None => BTreeMap::new(),
+    let (next, stays) = match next {
+        Some(change) => {
+            let next = Ledger::parse(&change.after)?;
+            (next.landings, next.left)
+        }
+        None => (BTreeMap::new(), ledger.left.clone()),
     };
     let standing = |target: &str| {
         let place = next.get(target).or_else(|| ledger.landings.get(target));
@@ -245,11 +255,16 @@ pub fn check(paths: &LocalPaths, writer: &Writer, changes: &Changeset) -> Result
             Standing::of(&ledger, &takeover, target, &landing.instance)
         })
     };
-    for readers in regions {
+    let left = |target: &str, gone: bool| {
+        let has = |places: &[Landing]| places.iter().any(|p| p.target.id == target);
+        let known = next.contains_key(target) || ledger.landings.contains_key(target);
+        !takeover.lost && (gone && has(&ledger.left) || !known && has(&stays))
+    };
+    for (readers, gone) in regions {
         if readers.iter().any(|t| standing(t) == Standing::Open) {
             continue;
         }
-        for target in readers {
+        for target in readers.into_iter().filter(|t| !left(t, gone)) {
             standing(target).check(target)?;
         }
     }

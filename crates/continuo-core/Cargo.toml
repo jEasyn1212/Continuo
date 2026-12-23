@@ -38,6 +38,10 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "block2", "LAContext", "LAError"] }
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 
+[build-dependencies]
+# The number of the rules (`build/rules.rs`).
+sha2 = "0.10"
+
 [features]
 # Replaces the macOS device-owner verification with `contract::owner::testing`. Only
 # `[dev-dependencies]` may enable it, and a release build refuses to compile with it

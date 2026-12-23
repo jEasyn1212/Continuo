@@ -1,4 +1,5 @@
 import { PathText } from "./PathText";
+import { useNames } from "./agents";
 import { visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
@@ -35,17 +36,17 @@ const SLOTS: Record<string, string> = {
   mcp: "MCP",
 };
 /** `target:slot:id` or `slot:id` as people read it. */
-export function itemName(item: string): {
-  name: string;
-  slot: string;
-  target?: string;
-} {
-  const parts = item.split(":");
-  const at = SLOTS[parts[0]] && parts.length < 3 ? 0 : 1;
-  return {
-    target: at ? parts[0] : undefined,
-    slot: SLOTS[parts[at]] ?? "",
-    name: visible(parts.slice(at + 1).join(":") || item),
+export function useItemName() {
+  const nameOf = useNames();
+  return (item: string): { name: string; slot: string; target?: string } => {
+    const parts = item.split(":");
+    const at = SLOTS[parts[0]] && parts.length < 3 ? 0 : 1;
+    const id = parts.slice(at + 1).join(":");
+    return {
+      target: at ? parts[0] : undefined,
+      slot: SLOTS[parts[at]] ?? "",
+      name: id ? nameOf(parts[at], id) : visible(item),
+    };
   };
 }
 

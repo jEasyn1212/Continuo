@@ -32,5 +32,8 @@ export function runText({
   }
   if (apply?.applied?.length)
     said.push(`本机应用了 ${apply.applied.length} 项改动。`);
+  const stopped = new Set(apply?.stopped?.map((s) => s.what));
+  for (const what of stopped)
+    said.push(`${what}，这次没有写它，怎么处理见「等你处理」。`);
   return said.join("");
 }

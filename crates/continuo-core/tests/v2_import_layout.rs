@@ -82,6 +82,10 @@ impl House {
         };
         // Read from the install metadata: no launcher to start on a busy machine.
         house.put(
+            ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        );
+        house.put(
             ".local/lib/node_modules/@openai/codex/package.json",
             r#"{"name":"@openai/codex","version":"0.177.4"}"#,
         );

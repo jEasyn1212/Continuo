@@ -15,7 +15,7 @@
 //!   nothing is overwritten.
 //!
 //! A plan whose switch rolled back twice in a row is not attempted again.
-use super::{compute::Planned, views, Engine, Report};
+use super::{compute::Planned, Engine, Report};
 use crate::{
     v2::{
         contract::{plan::node_sha256, Changeset, Code, NodeState, Recovery},
@@ -68,7 +68,8 @@ impl Engine<'_> {
             commit: p.ledger.applied.clone(),
             record: p.record.clone(),
             applied: p.moved.iter().map(|c| c.key.clone()).collect(),
-            held: views(&p.ledger),
+            held: self.views(&p.ledger)?,
+            manual_steps: p.manual_steps.clone(),
             given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
             takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),

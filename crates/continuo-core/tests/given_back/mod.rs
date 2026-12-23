@@ -34,9 +34,12 @@ fn desk() -> Value {
     ])
 }
 
+/// Long enough that an earlier version of it is surely the imported one (§12.31).
+pub(super) const DESK: &str = "Desk rules.\nKeep the blue paper in the second drawer.\n";
+
 pub(super) fn furnished() -> House {
     let house = House::new();
-    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/CLAUDE.md", DESK);
     house.put("paper/cc/skills/fold/SKILL.md", FOLD);
     house.put("paper/cx/AGENTS.md", "Codex rules.\n");
     house.put("paper/hm/SOUL.md", "Soul.\n");

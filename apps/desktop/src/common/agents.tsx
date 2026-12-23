@@ -57,6 +57,8 @@ export interface Registry {
   layout: Layout | undefined;
   /** What the service calls each landing of it, by ID; empty where it may not be asked. */
   titles: ReadonlyMap<string, string>;
+  /** What the library calls its entries, sets and layouts, by `kind/id`. */
+  names: ReadonlyMap<string, string>;
   loading: boolean;
   /** Why the layouts, or the search on this machine, could not be read. */
   layoutsError: unknown;
@@ -93,7 +95,15 @@ export function AgentRegistry({
         ),
       ),
   );
+  const entries = useLoad(library ? "entries" : null, () =>
+    patient(() =>
+      call<{ entries: { kind: string; id: string; title: string }[] }>(
+        "library.list",
+      ),
+    ),
+  );
   const { data: named, reload: nameAgain } = names;
+  const { data: kept, reload: listEntries } = entries;
   const { data: found, error: scanError, reload: scanAgain } = scan;
   const { data: listed, error: layoutsError, reload: listAgain } = list;
   const loading = scan.loading || list.loading;
@@ -101,7 +111,8 @@ export function AgentRegistry({
     scanAgain();
     listAgain();
     nameAgain();
-  }, [scanAgain, listAgain, nameAgain]);
+    listEntries();
+  }, [scanAgain, listAgain, nameAgain, listEntries]);
   const titles = useMemo(
     () =>
       new Map(
@@ -111,6 +122,7 @@ export function AgentRegistry({
       ),
     [named],
   );
+  const known = useMemo(() => namesOf(kept?.entries ?? []), [kept]);
   const value = useMemo<Registry>(() => {
     const instances = found?.instances ?? [];
     const layouts = listed?.layouts ?? [];
@@ -125,12 +137,13 @@ export function AgentRegistry({
       layouts,
       layout: layouts.find((l) => l.selected),
       titles,
+      names: known,
       loading,
       layoutsError,
       scanError,
       reload,
     };
-  }, [found, listed, titles, loading, layoutsError, scanError, reload]);
+  }, [found, listed, titles, known, loading, layoutsError, scanError, reload]);
   return (
     <RegistryContext.Provider value={value}>
       {children}
@@ -192,10 +205,66 @@ export function AgentLabel({
   );
 }
 
-/** What people call a landing: the service's title, or its ID where that is not known. */
+/**
+ * What people call a landing: the service's title, or its agent and ID where it has none. The
+ * service only names those of this machine's layout.
+ */
 export function useTitle() {
-  const { titles } = useAgents();
-  return (landing: string) => oneLine(titles.get(landing) ?? landing);
+  const { layout } = useContext(RegistryContext) ?? {};
+  const title = useTitleIn();
+  return (landing: string) => title(landing, layout);
+}
+/** The same for a landing of any layout. */
+export function useTitleIn() {
+  const registry = useContext(RegistryContext);
+  return (landing: string, of: Layout | undefined) => {
+    const find = (layout?: Layout) =>
+      layout?.targets.find((t) => t.id === landing);
+    // One that left the layout may still be in another.
+    const found =
+      find(of) ?? registry?.layouts.map(find).find((t) => t !== undefined);
+    const title = registry?.titles.get(landing);
+    if (title && (!found || find(registry?.layout)?.agent === found.agent))
+      return oneLine(title);
+    if (!found) return oneLine(landing);
+    const agent = agentName(found.agent);
+    return found.id === found.agent ? agent : `${agent}（${oneLine(landing)}）`;
+  };
+}
+/** Entries of one kind may share a title; those keep the ID next to it. */
+function namesOf(entries: { kind: string; id: string; title: string }[]) {
+  const names = new Map<string, string>();
+  for (const { kind, id, title } of entries) {
+    const shared = entries.some(
+      (e) => e.kind === kind && e.id !== id && e.title === title,
+    );
+    names.set(`${kind}/${id}`, shared ? `${title}（${id}）` : title);
+  }
+  return names;
+}
+/** Kinds as slots and as folders of the library name them. */
+const KIND_OF: Record<string, string> = {
+  always: "note",
+  on_demand: "note",
+  notes: "note",
+  skills: "skill",
+  "skills.d": "skill",
+  vendor: "skill",
+  sets: "set",
+  layouts: "layout",
+};
+/**
+ * What people call something in the library: its title, or its ID where it has none. Without a
+ * kind only an ID that a single entry has is clear.
+ */
+export function useNames() {
+  const names = useContext(RegistryContext)?.names;
+  return (kind: string | null, id: string) => {
+    const found = (kind ? [KIND_OF[kind] ?? kind] : ["note", "skill", "mcp"])
+      .map((k) => names?.get(`${k}/${id}`))
+      .filter((name) => name !== undefined);
+    return oneLine(found.length === 1 ? found[0] : id);
+  };
 }
 /** Logo and name of one landing of this machine's layout. */
 export function LandingLabel({

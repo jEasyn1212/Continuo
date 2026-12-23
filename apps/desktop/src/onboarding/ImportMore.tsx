@@ -76,6 +76,7 @@ export function ImportMore({ onBack, onDone }: EntryProps) {
               layout ? (
                 <Takeover
                   again={taken ? "taken" : "first"}
+                  progress={progress}
                   update={update}
                   onDone={setResult}
                 />

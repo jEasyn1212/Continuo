@@ -137,32 +137,24 @@ impl Staging {
     }
 
     pub(crate) fn ancestor(&self, base: &str, tip: &str) -> Result<bool> {
-        let args = ["merge-base", "--is-ancestor", base, tip];
-        let out = self.git.output(&self.dir, &args, None, &[])?;
-        match out.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(Code::GitFailed.err("could not verify Git ancestry")),
-        }
+        read(&self.git, &self.dir, |r| r.is_ancestor(base, tip))
     }
 
     fn root_commit(&self, tip: &str) -> Result<String> {
-        let root = trim(self.run(&["rev-list", "--max-parents=0", tip, "--"], None)?)?;
-        if !full_oid(&root) {
-            return Err(Code::RepoMismatch.err("history needs one library root"));
-        }
-        Ok(root)
+        let roots = read(&self.git, &self.dir, |r| r.roots(tip))?;
+        <[String; 1]>::try_from(roots)
+            .map(|[root]| root)
+            .map_err(|_| Code::RepoMismatch.err("history needs one library root"))
     }
 
     fn common_base(&self, local: &str, remote: &str) -> Result<String> {
         if self.root_commit(local)? != self.root_commit(remote)? {
             return Err(Code::RepoMismatch.err("remote and local histories have different roots"));
         }
-        let base = trim(self.run(&["merge-base", "--all", local, remote], None)?)?;
-        if !full_oid(&base) {
-            return Err(Code::Blocked.err("history has no unique merge base"));
-        }
-        Ok(base)
+        let bases = read(&self.git, &self.dir, |r| r.merge_bases(local, remote))?;
+        <[String; 1]>::try_from(bases)
+            .map(|[base]| base)
+            .map_err(|_| Code::Blocked.err("history has no unique merge base"))
     }
 
     /// A bare, single-ref clone. No local branch, worktree, tags, tracking
@@ -227,6 +219,9 @@ impl Staging {
     // whole sensitive tree. Accept only exact inheritance from the trusted
     // history at that merge, never a local choice of ciphertext.
     pub(crate) fn sensitive_history(&self, remote: Option<&str>, local: &str) -> Result<bool> {
+        if remote == Some(local) {
+            return Ok(false);
+        }
         let range = remote.map_or_else(|| local.to_owned(), |base| format!("{base}..{local}"));
         let commits = trim(self.run(
             &[
@@ -355,6 +350,7 @@ impl Staging {
             &remote,
             drafts,
             check,
+            false,
         )?;
         if self.approved(lock, &url)?.0 != incoming.destination
             || self.head()? != local
@@ -379,7 +375,11 @@ impl Staging {
         remote: &str,
         drafts: &Drafts,
         check: &RecipientCheck<'_>,
+        unchanged: bool,
     ) -> Result<Incoming> {
+        // Both histories below are empty then, and what is left was checked: the tree of the one
+        // commit that is the head, the baseline and the remote.
+        let checked = unchanged && trusted.as_deref() == Some(remote) && local == Some(remote);
         if let Some(join) = self.remote_record()?.and_then(|state| state.joining) {
             if !full_oid(&join) || !self.ancestor(&join, remote)? {
                 return Err(
@@ -404,18 +404,23 @@ impl Staging {
                 );
             }
         }
-        self.validate_history(lock, &destination.repo_id, trusted.as_deref(), remote)?;
+        if !checked {
+            self.validate_history(lock, &destination.repo_id, trusted.as_deref(), remote)?;
+        }
         self.recipients(local, Some(remote), false, check)?;
         let base = local
             .map(|head| self.common_base(head, remote))
             .transpose()?;
         let mut merge = Merge::default();
         if let (Some(head), Some(base)) = (local, &base) {
-            if let Err(e) = self.validate_history(lock, &destination.repo_id, Some(base), head) {
-                if Code::ScanRejected.is(&e) {
-                    self.quarantine(head)?;
-                }
-                return Err(e);
+            if !checked {
+                self.validate_history(lock, &destination.repo_id, Some(base), head)
+                    .or_else(|e| {
+                        if Code::ScanRejected.is(&e) {
+                            self.quarantine(head)?;
+                        }
+                        Err(e)
+                    })?;
             }
             merge = self.compare_entries(
                 &self.entries(base)?,
@@ -525,6 +530,7 @@ impl Staging {
                 let right = self.entries(&plan.remote)?;
                 let merge = self.compare_entries(&self.entries(base)?, &left, &right, drafts)?;
                 let mut changes = self.merged_changes(head, merge, choices, &left, &right)?;
+                self.settle_sets(&mut changes, [head, &plan.remote], choices)?;
                 if let Some((path, blob)) = &plan.note {
                     let change = changes
                         .changes
@@ -609,23 +615,20 @@ impl Staging {
 
     /// How many commits of `head` the remote does not have at `remote`.
     pub(crate) fn ahead(&self, remote: &str, head: &str) -> Result<usize> {
-        let range = format!("{remote}..{head}");
-        let count = trim(self.run(&["rev-list", "--count", &range, "--"], None)?)?;
-        count
-            .parse()
-            .map_err(|_| Code::GitFailed.err("unexpected commit count"))
+        read(&self.git, &self.dir, |r| r.range(Some(remote), head)).map(|new| new.len())
     }
 
     pub(crate) fn backlog(&self, head: &str) -> Result<(usize, Option<u64>)> {
-        let range = self
-            .anchor()?
-            .map_or_else(|| head.to_owned(), |b| format!("{b}..{head}"));
-        let out = trim(self.run(&["rev-list", "--timestamp", &range, "--"], None)?)?;
-        let oldest = out
-            .lines()
-            .filter_map(|l| l.split_once(' ')?.0.parse::<u64>().ok())
-            .min();
-        Ok((out.lines().count(), oldest))
+        let anchor = self.anchor()?;
+        read(&self.git, &self.dir, |r| {
+            let new = r.range(anchor.as_deref(), head)?;
+            let mut oldest = None;
+            for oid in &new {
+                let time = r.commit(oid)?.time;
+                oldest = Some(oldest.map_or(time, |t: u64| t.min(time)));
+            }
+            Ok((new.len(), oldest))
+        })
     }
 
     /// These edits stay outside the index. Only revision digests enter the incoming plan.
@@ -788,7 +791,10 @@ impl Staging {
 
     /// The local half: judge what [`observe`](Self::observe) brought against the head, the
     /// approval and the baseline of this moment. Only the first publication may encounter an
-    /// empty, approved remote.
+    /// empty, approved remote. `unchanged`: this machine found all of it in order before, and
+    /// nothing those checks depend on has changed since (`service::unchanged`); it only counts
+    /// when the remote, the baseline and the head are the same commit.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn receive(
         &self,
         lock: &TxLock,
@@ -797,6 +803,7 @@ impl Staging {
         head: &str,
         drafts: &Drafts,
         check: &RecipientCheck<'_>,
+        unchanged: bool,
     ) -> Result<Option<Incoming>> {
         self.check_lock(lock)?;
         let url = &approval.url;
@@ -818,7 +825,9 @@ impl Staging {
             self.publication_plan(lock, recorded, head, head, check)?;
             return Ok(None);
         };
-        self.run(&["update-ref", INCOMING, remote], None)?;
+        if self.resolve(INCOMING).ok().as_deref() != Some(remote) {
+            self.run(&["update-ref", INCOMING, remote], None)?;
+        }
         let incoming = self.verify_incoming(
             lock,
             approval.destination.clone(),
@@ -827,6 +836,7 @@ impl Staging {
             remote,
             drafts,
             check,
+            unchanged,
         )?;
         if self.head()?.as_deref() != Some(head) {
             return Err(Code::PlanChanged.err("history changed during incoming validation"));

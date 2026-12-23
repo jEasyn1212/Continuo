@@ -13,6 +13,7 @@
 //!    ledger's business (C4): a landing it does not hold is a layout change for the caller.
 //! 4. `landings_at` does the same for any commit of `main` on an isolated export (C4 hooks).
 use super::{
+    effective_ops,
     import_ops::instances_at,
     state::{
         active, checked, held_back, reviewed_head, trusted_staging, Active, HeldBack, LocalChoice,
@@ -22,9 +23,14 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::{self, host::AdapterHost},
+        adapter::{
+            self,
+            host::{AdapterHost, Answer, Stopped},
+        },
         compose::{self, Composition},
         contract::{error::Code, Instance, RepoEntry, ResolvedTarget, TxLock},
+        drift::left::missing,
+        effective,
         layout::single::{self, Expansion, Landing, Rules, Selection},
         library::{Library, Reviewed},
         secrets::sealed::{self, Opener},
@@ -263,6 +269,48 @@ pub(super) fn resolve(
     })
 }
 
+/// Why nothing is written for the agent of `instance` now, whatever version `instance` was
+/// recorded with; `None` when it may be written, and when its whole directory is gone: that is
+/// not about its version.
+pub(super) fn stopped(env: &ServiceEnv, instance: &Instance) -> Option<Stopped> {
+    let mut now = instance.clone();
+    match env.probes().ask(&instance.agent, env.guard()) {
+        None => {}
+        Some(Answer::Version(version)) => now.version = Some(version),
+        Some(Answer::Unknown) if missing(&now.home, &now.home) => return None,
+        Some(Answer::Unknown | Answer::Silent(_)) => now.version = None,
+    }
+    env.adapters().stopped(&now)
+}
+
+/// Whether this machine can tell what the agent of an approved landing reads now. The ledger
+/// keeps the version it was approved with; while the agent is gone or its version cannot be
+/// told, nothing it had is taken away, also when the layout drops the landing.
+pub(super) fn judged(env: &ServiceEnv, landing: &effective::Landing) -> bool {
+    let approved = &landing.instance;
+    let now = adapter::builtin(&approved.agent)
+        .and_then(|adapter| instances_at(env, adapter.as_ref(), &approved.home));
+    let host = env.adapters();
+    now.unwrap_or_default()
+        .iter()
+        .filter(|i| i.native_profile == approved.native_profile)
+        .any(|i| {
+            host.render(i, &landing.target)
+                .is_ok_and(|r| !r.plan.blocked())
+        })
+}
+
+/// Whether what a landing left at `place` can be told to be gone: like [`judged`], and also when
+/// the whole directory of the agent is gone since. Never while the agent does not answer.
+pub(super) fn tellable(env: &ServiceEnv, place: &effective::Landing) -> bool {
+    let Instance { agent, home, .. } = &place.instance;
+    let gone = || {
+        env.probes().ask(agent, env.guard());
+        missing(home, home) && !env.probes().silent(agent)
+    };
+    judged(env, place) || gone()
+}
+
 /// What the library and the layout give landing `id` at `instance` now, whether or not it may be
 /// written: a paused agent still reads what is installed for it. Only for comparing.
 pub(super) fn wanted(
@@ -321,7 +369,8 @@ pub(super) struct Landed {
     pub ready: Vec<(Instance, ResolvedTarget)>,
     pub unopened: Vec<Unopened>,
     /// Every landing the layout has that is not in `ready`, with its root when that is known:
-    /// paused, agent missing, shadowed or unopened.
+    /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent
+    /// cannot be judged now.
     pub absent: BTreeMap<String, Option<PathBuf>>,
     /// Those of `absent` that are not `unopened`, with the reason.
     pub failed: Vec<Failed>,
@@ -363,13 +412,18 @@ pub(super) fn landed_at(
         .opened(Arc::new(Opener::new(env)));
     let expansion = single::expand(&view, env.home(), selection, &rules())?;
     let (resolved, failed) = resolve_all(env, &view, &expansion);
-    let absent = failed
+    let mut absent: BTreeMap<_, _> = failed
         .iter()
         .map(|(id, _)| {
             let target = expansion.get(id).and_then(|l| l.target.as_ref());
             (id.clone(), target.map(|t| t.home.clone()))
         })
         .collect();
+    for (id, landing) in &effective_ops::ledger(env)?.landings {
+        if expansion.get(id).is_none() && !judged(env, landing) {
+            absent.insert(id.clone(), Some(landing.instance.home.clone()));
+        }
+    }
     let (closed, failed): (Vec<_>, Vec<_>) = failed
         .into_iter()
         .partition(|(_, error)| sealed::refused(error));

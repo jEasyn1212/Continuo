@@ -10,23 +10,25 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    leaving,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
+        adapter::host::Stopped,
         contract::{
-            digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
-            Effects, Instance, ResolvedTarget, TxLock,
+            api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
+            ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
             standing::Standing,
             status::{SourceStop, Status},
-            Ledger, Record,
+            Held, Landing, Ledger, Record,
         },
-        effects::{AutoApply, EntryKey, Slot},
+        effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
         layout::single::Selection,
         sync::{self, Absent, Engine, Hooks},
@@ -121,6 +123,14 @@ impl Hooks for ServiceHooks<'_> {
             .unwrap_or_default())
     }
 
+    fn judged(&self, place: &Landing) -> bool {
+        targets::tellable(self.env, place)
+    }
+
+    fn stopped(&self, instance: &Instance) -> Option<Stopped> {
+        targets::stopped(self.env, instance)
+    }
+
     fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing {
         Standing::of(ledger, &self.takeover, target, instance)
     }
@@ -162,6 +172,8 @@ fn engine<T>(
     resolved: Option<RefCell<Resolved>>,
     f: impl FnOnce(&Engine<'_>) -> Result<T>,
 ) -> Result<T> {
+    // A round may follow a slow remote under the same lock.
+    crate::v2::secrets::grants::refresh();
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
@@ -228,7 +240,8 @@ pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Va
 }
 
 /// A round's report. `held` is everything that waits on this machine, so each row says whether
-/// it is `new`: not waiting before this round, or waiting for another version.
+/// it is `new`: not waiting before this round, or waiting for another version. `left` is what
+/// landings that are gone left behind and nobody took away yet.
 fn reported(
     env: &ServiceEnv,
     lock: &TxLock,
@@ -246,7 +259,7 @@ fn reported(
             })));
     }
     let before = ledger(env)?;
-    let report = with_engine(env, lock, run)?;
+    let report = with_engine(env, lock, run).map_err(|cause| super::put_back(env, lock, cause))?;
     let mut out = serde_json::to_value(&report)?;
     for (row, h) in out["held"]
         .as_array_mut()
@@ -260,7 +273,29 @@ fn reported(
         row["item"] = json!(h.key.to_string());
         row["new"] = json!(!same);
     }
+    let ledger = ledger(env)?;
+    let stops = stops(env, &ledger);
+    if !stops.is_empty() {
+        out["stopped"] = json!(stops);
+    }
+    out["left"] = json!(leaving::summary(env, &ledger)?);
     Ok(out)
+}
+
+/// The landings that have entries waiting because of their agent, with what is wrong with it now
+/// and what to do. One the agent of which is fine again is not listed: the next round goes on
+/// with it.
+fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
+    let waits = |h: &&Held| h.reasons.iter().any(Reason::of_the_agent);
+    let held = ledger.held.iter().filter(waits);
+    let targets: BTreeSet<&str> = held.map(|h| h.key.target.as_str()).collect();
+    let stopped = targets.into_iter().filter_map(|target| {
+        let landing = ledger.landings.get(target)?;
+        let mut row = json!(targets::stopped(env, &landing.instance)?);
+        row["target"] = json!(target);
+        Some(row)
+    });
+    stopped.collect()
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
@@ -323,7 +358,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             let mut records = e.records()?;
             records.reverse();
             let status = e.status()?;
-            let mut history = History::new(e.staging, ctx.env.home())?;
+            let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
 
             // Files that differ, frozen entries first, then the newest records. Their text is
             // read in one go afterwards.
@@ -382,6 +417,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
             };
             Ok(json!({
                 "held": held,
+                "stopped": stops(ctx.env, &ledger),
                 "conflicts": conflicts,
                 "pins": e.pins()?.iter().map(|p| json!({
                     "item": p.key.to_string(),
@@ -512,7 +548,7 @@ fn accepted_files(
     ledger: &Ledger,
     accepted: &BTreeSet<EntryKey>,
 ) -> Result<BTreeSet<String>> {
-    let mut history = History::new(e.staging, ctx.env.home())?;
+    let mut history = History::new(e.staging, ctx.env.home(), e.worktree)?;
     let mut lines = BTreeSet::new();
     for k in accepted {
         let Some(held) = ledger.held(k) else {
@@ -613,6 +649,7 @@ pub(super) struct UndoPreview {
     pub binding: String,
     pub effects: Effects,
     pub native: Changeset,
+    pub packages: Vec<KeptPackage>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -627,6 +664,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         binding: p.binding.clone(),
                         effects: p.effects.clone(),
                         native: p.native().clone(),
+                        packages: p.kept_packages().to_vec(),
                     })
                 })
                 .collect())

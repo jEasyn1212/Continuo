@@ -9,25 +9,34 @@ import {
   useAgents,
   useLocalAction,
   useShell,
+  useTitle,
   type Landing,
 } from "../common";
 import { CatchUp } from "./CatchUp";
 import { dependents, merge } from "./labels";
-import type { Update } from "./progress";
+import { MissingVariables } from "./MissingVariables";
+import type { Progress, Update } from "./progress";
 import { Ended, Needs, useChange, useFresh } from "./steps";
 import type { Plan } from "./types";
 
 /** What would be written for each landing of the layout, and the button that writes it. */
-export function WriteFiles({ update }: { update: Update }) {
+export function WriteFiles({
+  progress,
+  update,
+}: {
+  progress: Progress;
+  update: Update;
+}) {
   const { layout } = useAgents();
   if (!layout) return null;
   return (
     <Needs methods={["local.plan", "local.apply"]}>
-      <CatchUp />
+      <CatchUp progress={progress} update={update} />
       <p>
         逐个看清楚要写什么，再写入。写之前会先备份；文件里不归 Continuo
         管的内容原样保留。
       </p>
+      <MissingVariables />
       <ul className="ob-items">
         {layout.targets.map((landing) => (
           <Target key={landing.id} landing={landing} update={update} />
@@ -54,6 +63,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
   const run = useLocalAction();
   const change = useChange();
   const { id, agent, status } = landing;
+  const name = useTitle()(id);
   const plan = useFresh(
     status.state === "ready" && sync
       ? `${id}@${sync.head}@${sync.checkout}`
@@ -77,7 +87,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
     await change.go(() => run("local.apply", { target: id, plan: binding }));
   }
   return (
-    <li aria-label={id}>
+    <li aria-label={name}>
       <div className="ob-head">
         <LandingLabel agent={agent} landing={id} />
         {data && !files.length && (
@@ -91,7 +101,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
       )}
       {status.state === "pending" && (
         <p className="warn-text">
-          要先在本机设置 {status.missing.join("、")}，才能写入。
+          要先填上 {status.missing.join("、")}，才能写入。
         </p>
       )}
       {status.state === "blocked" && (
@@ -111,7 +121,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
       )}
       {files.length > 0 && <Files files={files} />}
       {!!data?.manual_steps.length && (
-        <ul className="ob-list" aria-label={`${id} 要留意的`}>
+        <ul className="ob-list" aria-label={`${name} 要留意的`}>
           {data.manual_steps.map((text, index) => (
             <li key={index}>
               <Said text={text} />

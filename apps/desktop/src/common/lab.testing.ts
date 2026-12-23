@@ -171,6 +171,10 @@ export class Lab {
 
   constructor() {
     this.put("../assets/index.html", "<!doctype html><title>Continuo</title>");
+    this.put(
+      ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+      '{"name":"@anthropic-ai/claude-code","version":"2.1.143"}',
+    );
     this.put(".claude/CLAUDE.md", "# Paper rules\n\nWrite the test first.\n");
   }
   /** Where the next process stops ([`midway`]). */
@@ -211,18 +215,25 @@ export class Lab {
       { env: this.env(), cwd: path.join(this.home, cwd), encoding: "utf8" },
     ).trim();
 
+  /** One operation of the service that asks nobody. */
+  private call = (method: string, input: object) =>
+    JSON.parse(
+      execFileSync(binary, ["call", method, "--input", "-"], {
+        env: this.env(),
+        input: JSON.stringify(input),
+        encoding: "utf8",
+      }),
+    ).data;
+  /** A deletion, which a person confirms. */
+  delete(kind: string, id: string) {
+    const { version } = this.call("library.read", { kind, id });
+    this.put("delete.json", JSON.stringify({ kind, id, expected: version }));
+    this.confirm("call", "library.delete", "--input", "delete.json");
+  }
   /** An edit made somewhere else, through the service. */
   write(kind: string, id: string, change: (old: string) => string) {
-    const call = (method: string, input: object) =>
-      JSON.parse(
-        execFileSync(binary, ["call", method, "--input", "-"], {
-          env: this.env(),
-          input: JSON.stringify(input),
-          encoding: "utf8",
-        }),
-      ).data;
-    const { content, version } = call("library.read", { kind, id });
-    call("library.write", {
+    const { content, version } = this.call("library.read", { kind, id });
+    this.call("library.write", {
       kind,
       id,
       content: change(content),
@@ -280,6 +291,17 @@ export class Lab {
       { env: this.env(), cwd: this.home, stdio: "ignore" },
     );
     this.cli("sync");
+  }
+  /** Files another machine changed and pushed to the private repository. */
+  elsewhere(files: Record<string, (old: string) => string>) {
+    const there = "../elsewhere";
+    this.git(".", "clone", "--quiet", path.join(this.dir, "remote.git"), there);
+    for (const [file, change] of Object.entries(files)) {
+      this.put(`${there}/${file}`, change(this.read(`${there}/${file}`)));
+      this.git(there, "add", "--", file);
+    }
+    this.git(there, "commit", "--quiet", "-m", "edit: elsewhere");
+    this.git(there, "push", "--quiet", "origin", "HEAD:main");
   }
   /** Shared, work and personal texts, a skill that needs a third-party one, a connection. */
   shelves(sets: Record<string, string> = {}) {
@@ -434,12 +456,15 @@ export class Lab {
   };
   private said = () =>
     readFileSync(path.join(this.dir, "said.txt"), "utf8").replaceAll("\r", "");
-  /** Declines once to learn what would be confirmed, as the App does before its dialog. */
+  /**
+   * Stops once at the owner's verification to learn what would be confirmed, as the App does
+   * before its dialog. No verification comes up then, so it is none that did not pass.
+   */
   private async requested(method: string, params: Params): Promise<Answer> {
     if (!mayConfirm())
       throw new Error(`${method} needs a CLI with the owner test double`);
     const { owner } = this;
-    this.owner = "cancel";
+    this.owner = "unavailable";
     const answer = await this.ask(method, params, "n");
     this.owner = owner;
     if (answer.error?.code !== "confirmation_declined") return answer;

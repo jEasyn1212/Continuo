@@ -45,6 +45,8 @@ export interface Progress {
   written: boolean;
   connections: Dependent[];
   granted: string[];
+  /** What syncing here left to the person. */
+  byHand: string[];
 }
 
 const fresh = (entry: EntryId): Progress => ({
@@ -67,6 +69,7 @@ const fresh = (entry: EntryId): Progress => ({
   written: false,
   connections: [],
   granted: [],
+  byHand: [],
 });
 
 function read(): Progress | null {

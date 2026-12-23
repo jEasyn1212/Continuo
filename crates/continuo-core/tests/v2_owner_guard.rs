@@ -128,12 +128,28 @@ fn the_double_is_gated_and_release_builds_refuse_it() {
         "#[cfg(all(feature = \"test-owner-auth\", not(debug_assertions)))]\ncompile_error!("
     ));
     // The real verification is the only `evaluate` outside the gate ...
-    assert!(owner.contains(
-        "#[cfg(not(any(test, feature = \"test-owner-auth\")))]\nfn evaluate(reason: &str) -> Outcome {\n    system(reason)\n}"
-    ));
+    let real = "#[cfg(not(any(test, feature = \"test-owner-auth\")))]";
+    let evaluate =
+        "fn evaluate(reason: &str, show: &mut dyn FnMut() -> Result<()>) -> Result<Outcome>";
     assert!(owner.contains(&format!(
-        "{GATE}\nfn evaluate(reason: &str) -> Outcome {{\n    testing::evaluate(reason)\n}}"
+        "{real}\n{evaluate} {{\n    system(reason, show)\n}}"
     )));
+    assert!(owner.contains(&format!(
+        "{GATE}\n{evaluate} {{\n    testing::evaluate(reason, show)\n}}"
+    )));
+    // ... it counts for the account, never for the HOME somebody sets ...
+    assert!(owner.contains(&format!(
+        "{real}\nfn attempts() -> Result<Option<Attempts>> {{\n    let guard = super::paths::account_home()"
+    )));
+    // ... and right before the dialog appears, in the only place that shows one.
+    let (before, dialog) = owner.split_once("    show()?;\n").unwrap();
+    assert!(!before.contains("evaluatePolicy_localizedReason_reply("));
+    assert_eq!(
+        dialog
+            .matches("evaluatePolicy_localizedReason_reply(")
+            .count(),
+        1
+    );
     // ... and the double, including its environment variable, sits inside it.
     let gate = owner.find(&format!("{GATE}\npub mod testing {{")).unwrap();
     let env = owner

@@ -44,6 +44,8 @@ export interface Round {
   /** Landings nobody applied or took over on this computer yet. */
   not_started?: string[];
   error?: { code: string; message: string };
+  /** Folders a landing left with something still in them. */
+  left?: { target: string; home: string; removable: boolean }[];
 }
 /** The choice is made; what it changes in the agents is decided next, and nothing is yet. */
 export function NextStep({
@@ -73,6 +75,11 @@ export function NextStep({
       )}
       {!!apply?.not_started?.length && (
         <p>还没写过的落点请在上面看过差异，再写入。</p>
+      )}
+      {!!apply?.left?.length && (
+        <p>
+          有落点离开以后，还留着一些内容，列在下面的「离开布局后留下的内容」里。
+        </p>
       )}
       {(waiting.length > 0 || apply?.error) && (
         <button

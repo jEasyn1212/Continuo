@@ -9,7 +9,7 @@ impl House {
     /// Nothing of `agent` is on this computer: not the program, not a configuration.
     fn uninstall(&self, agent: &str) {
         let paths: &[&str] = match agent {
-            "claude-code" => &["paper/cc"],
+            "claude-code" => &["paper/cc", ".local/lib/node_modules/@anthropic-ai"],
             "codex" => &["paper/cx", ".codex", ".local/lib/node_modules/@openai"],
             _ => &["paper/hm", ".hermes"],
         };
@@ -144,7 +144,13 @@ fn an_agent_that_has_run_here_is_not_passed_over() {
                 );
                 house.put("paper/cx/AGENTS.md", "Codex rules.\n");
             }
-            _ => house.put("paper/cc/CLAUDE.md", "Desk rules.\n"),
+            _ => {
+                house.put(
+                    ".local/lib/node_modules/@anthropic-ai/claude-code/package.json",
+                    r#"{"name":"@anthropic-ai/claude-code","version":"2.1.0"}"#,
+                );
+                house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+            }
         }
         if agent != "hermes" {
             assert_eq!(house.preview()["ready"], true);

@@ -126,6 +126,13 @@ const ABSENT: State = {
   about:
     "布局写的目录里没有这个 agent 的配置。先在这台电脑上装好并运行一次，再点「刷新」。",
 };
+/** What is wrong and what to do stands below it, in the words of the service. */
+const STOPPED: State = {
+  rank: 2,
+  mark: "⚠",
+  text: "因为版本，先不写",
+  about: "",
+};
 export const UNREADABLE: State = {
   rank: 2,
   mark: "⚠",
@@ -170,6 +177,7 @@ export function stateOf(
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
   if (status.takeover?.lost) return LOST;
   if (givenBack(status, id)) return GIVEN_BACK;
+  if (stoppedOf(status, id)) return STOPPED;
   if (notStarted(status, id)) return NEVER;
   const regions = regionsOf(status, id);
   const held = heldOf(status, id, waiting);
@@ -186,12 +194,24 @@ export function stateOf(
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
 
+/** Why nothing is written for the agent of this landing now. */
+export const stoppedOf = (status: MachineStatus | undefined, target: string) =>
+  status?.targets.find((t) => t.target === target)?.stopped;
+
 export const regionsOf = (
   status: MachineStatus | undefined,
   target: string,
 ): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
 
 /** The person gave this landing back and did not have it written since. */
+/** What has to be finished before anything else can be previewed or written, and where. */
+export const unfinished = (status?: MachineStatus) =>
+  status?.interrupted
+    ? "上次的写入中断了。先在最上面把它处理好，再处理这里。"
+    : status?.takeover?.revert_incomplete
+      ? "上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。"
+      : null;
+
 export const givenBack = (
   status: MachineStatus | undefined,
   target: string,

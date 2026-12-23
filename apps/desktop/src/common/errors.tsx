@@ -1,6 +1,8 @@
 import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS } from "../operations";
 import type { Part } from "./shell";
+import { useTitle } from "./agents";
+import { waitsForAgent } from "./stopped";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -131,7 +133,11 @@ const OWNER: Record<string, [title: string, next: string]> = {
   ],
 };
 
-/** Why the private repository was not reached or not trusted. Nothing was sent there. */
+const minutes = (seconds: number) =>
+  seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
+
+/** Why a round stopped before anything was sent: the private repository was not reached or not
+ * trusted, or this computer's own copy cannot be read. */
 const REMOTE: Record<string, [title: string, next: string]> = {
   remote_unreachable: [
     "连不上 GitHub，或者 GitHub 暂时不受理请求",
@@ -141,13 +147,21 @@ const REMOTE: Record<string, [title: string, next: string]> = {
     "没能核实私有仓：看不懂 GitHub 的回答",
     "过一会儿再试。一直这样的话，更新 GitHub 命令行工具 gh 后再试。",
   ],
+  github_cli_missing: [
+    "这台电脑上没有找到能用的 gh，没法核实私有仓",
+    "gh 是 GitHub 的命令行工具。在终端运行 brew install gh 安装，再运行 gh auth login 登录。装过还是这样，就看看它所在的文件夹是不是别人也能改。",
+  ],
   github_login: [
     "没有登录 GitHub，或者登录已经失效",
-    "在终端运行 gh auth login 登录后再试。没有 gh 的要先安装。",
+    "在终端运行 gh auth login 登录后再试。",
   ],
   repository_not_visible: [
     "私有仓不存在，或者现在登录的 GitHub 账号看不到它",
     "确认仓库没有被删除或改名，再确认 gh 登录的账号有权限。",
+  ],
+  local_git: [
+    "这台电脑上保存的知识库历史读不出来，可能少了文件或文件坏了",
+    "再同步一次。还是这样就先别删任何东西，留下排查信息。",
   ],
   git_settings: [
     "这台机器的 Git 设置会把内容送到别的地址，已经停下",
@@ -170,7 +184,7 @@ const STATE = {
   kept: "，因为你在这台电脑上没要新版本",
   unchanged: "",
 };
-function otherText({ target, state, wants }: Other) {
+function otherText({ target, state, wants }: Other, title: Title) {
   const what = !wants
     ? "要什么现在还判断不了"
     : wants.removed
@@ -181,7 +195,7 @@ function otherText({ target, state, wants }: Other) {
         ]
           .filter(Boolean)
           .join("，");
-  return `${target} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
+  return `${title(target)} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
 }
 
 /**
@@ -252,7 +266,31 @@ const versionText = ({ agent, before, now }: Version) =>
     ? `${agent} 的版本从 ${before} 变成了 ${now}`
     : `${agent} 的版本原来是 ${before}，现在认不出了`;
 
-export function describeError(error: unknown): ErrorText {
+/** The part of a round that did happen here, whatever became of its push. */
+export const mergedText = ({
+  received,
+  applied,
+}: ServiceError["details"]): string =>
+  received === true
+    ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
+    : "";
+
+const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
+/** Nobody can tell whether the change happened: say so, read again, never repeat it. */
+export function outcomeUnknown(error: unknown): boolean {
+  return (
+    error instanceof ServiceError &&
+    (NO_ANSWER.includes(error.code) ||
+      error.details.publication === "unknown" ||
+      error.details.published === true)
+  );
+}
+
+type Title = (landing: string) => string;
+export function describeError(
+  error: unknown,
+  title: Title = (landing) => landing,
+): ErrorText {
   if (!(error instanceof ServiceError))
     return {
       title: "界面出错了",
@@ -260,10 +298,42 @@ export function describeError(error: unknown): ErrorText {
       detail: error instanceof Error ? error.message : String(error),
     };
   const { code, message, details, method } = error;
+  // The push began; only the private repository knows how it ended.
+  if (details.publication === "unknown")
+    return {
+      title: `${code === "cancelled" ? "已取消；" : ""}还不能确定有没有推上去，下次同步会核对`,
+      next: `${mergedText(details)}本机的改动都还在。下次同步会先查私有仓，已经推上去的不会再推一遍。`,
+      detail: detailOf(code, message, details),
+    };
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  // Which agent, where it was looked for and what to do: core knows, and says it.
+  const said = typeof details.next === "string" ? details.next : "";
+  if (said && waitsForAgent([{ reason: String(details.reason) }]))
+    return {
+      title: message,
+      next: said,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "owner_paused")
+    return {
+      title: details.damaged
+        ? "系统验证的次数记录坏过，先按失败太多次处理，暂时不再弹出，没有做任何改动"
+        : "系统验证连续几次没有通过，暂时不再弹出，没有做任何改动",
+      next: `再等 ${minutes(Number(details.wait_seconds) || 300)}后重试。${said}`,
+    };
+  if (details.reason === "owner_count_busy")
+    return {
+      title: "有别的程序正占着系统验证的次数记录，没有做任何改动",
+      next: said,
+    };
+  if (details.reason === "owner_count_unreadable")
+    return {
+      title: "读写不了系统验证的次数记录，没有做任何改动",
+      next: `检查 ${String(details.file)} 和它所在文件夹的权限，或者把这个文件移走，再试一次。`,
+    };
   if (code === "confirmation_declined" && details.reason === "input_cancelled")
     return {
       title: "没有输入完，没有做任何改动",
@@ -287,6 +357,34 @@ export function describeError(error: unknown): ErrorText {
       next: `把原来的目录放回 ${details.moved.join("、")}，再试一次；放不回去，就到「本机应用」页最上面处理。在这之前不会改动别的文件。`,
       detail: detailOf(code, message, details),
     };
+  const readers = (details.targets as string[] | undefined)
+    ?.map(title)
+    .join("、");
+  if (details.reason === "readers_differ")
+    return {
+      title: "几个落点共用这条连接，要的内容不一样，没有放行",
+      next: `${((details.differs as string[] | undefined) ?? []).join("；") || (readers ?? "")}。把它们改成一样的，再放行一次。`,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "program_not_mapped")
+    return {
+      title: `这台电脑还没有写明命令「${String(details.command)}」是哪个程序，没有放行`,
+      next: `在 Continuo 配置目录的 programs.toml 里，给落点 ${String(details.target)} 写上这个命令对应的程序，再放行一次。`,
+      detail: detailOf(code, message, details),
+    };
+  // The write itself went wrong; the files are fine again.
+  if (details.rolled_back === true)
+    return {
+      title: "写到一半没有成功，已经全部退回原样",
+      next: ERRORS[code]?.[1] ?? RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  if (details.finished === true)
+    return {
+      title: "写入中途出过错，后来已经写完",
+      next: RELOAD,
+      detail: detailOf(code, message, details),
+    };
   const conflicts = details.conflicts as
     { kind: string; targets?: string[] }[] | undefined;
   const others = details.others as Other[] | undefined;
@@ -295,8 +393,8 @@ export function describeError(error: unknown): ErrorText {
     return {
       title: "几个落点共用这个位置，要的不一样，没有做任何改动",
       next: others?.length
-        ? `${others.map(otherText).join("；")}。让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。`
-        : `${mode!.targets!.join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
+        ? `${others.map((o) => otherText(o, title)).join("；")}。让它们用同一个版本、同一种装法，或者先决定它们在等的改动，再来接受这一项。`
+        : `${mode!.targets!.map(title).join("、")} 读的是同一个位置，要用同一种装法。把它们改成一样的，再试一次。`,
       detail: detailOf(code, message, details),
     };
   const beside = details.beside as Beside[] | undefined;
@@ -312,22 +410,22 @@ export function describeError(error: unknown): ErrorText {
       title: `${versions.map(versionText).join("，")}，没有做任何改动`,
       next: "写入的方式可能跟着变。重新预览，核对后再继续。",
     };
-  const [title, next] = REMOTE[String(details.reason)] ??
+  const [what, next] = REMOTE[String(details.reason)] ??
     CLOSED[String(details.reason)] ??
     ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {
-      title: method ? `「${OPERATIONS[method]}」尚未提供` : title,
+      title: method ? `「${OPERATIONS[method]}」尚未提供` : what,
       next,
     };
   if (code === "permission_denied")
     return {
-      title,
+      title: what,
       next: desktopAvailable
         ? "请更新 Continuo App。"
         : "网页默认只能读知识库。需要更多时，重启 Continuo Web 并加上 --allow-admin（读写本机配置）、--allow-writes（保存）或 --allow-network（联网）。",
     };
-  return { title, next, detail: detailOf(code, message, details) };
+  return { title: what, next, detail: detailOf(code, message, details) };
 }
 
 function detailOf(
@@ -355,7 +453,7 @@ export function ErrorNotice({
   retry?: () => void;
   retryLabel?: string;
 }) {
-  const { title, next, detail } = describeError(error);
+  const { title, next, detail } = describeError(error, useTitle());
   return (
     <div className="notice error" role="alert">
       <strong>{title}</strong>
@@ -370,6 +468,27 @@ export function ErrorNotice({
         <button type="button" onClick={retry}>
           {retryLabel}
         </button>
+      )}
+    </div>
+  );
+}
+
+/** For an error of which `outcomeUnknown` holds: what is known, and that nothing is repeated. */
+export function Unknown({ error }: { error: unknown }) {
+  if (error instanceof ServiceError && error.details.publication === "unknown")
+    return <ErrorNotice error={error} />;
+  const { detail } = describeError(error);
+  return (
+    <div className="notice error" role="alert">
+      <strong>结果未知：不知道这次改动有没有生效</strong>
+      <p>
+        可能已经做了一部分，也可能什么都没做。先不要重做：点右上角「刷新」，对照刷新后的状态再决定。
+      </p>
+      {detail && (
+        <details>
+          <summary>排查信息</summary>
+          <pre>{detail}</pre>
+        </details>
       )}
     </div>
   );

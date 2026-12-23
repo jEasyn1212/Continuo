@@ -186,8 +186,10 @@ fn imported_skill_directories_are_taken_over_settled_and_given_back() {
             })
         };
     assert!(has("deletion", &place) && has("external_reference", &place));
-    assert!(has("executable_content", &place.join("scripts/run.sh")));
-    assert!(has("executable_content", &copy.join("scripts/run.sh")));
+    // Once by the skill it is in, wherever that goes.
+    let script = "技能「guide」新增或改动了脚本、程序或其他非文字文件 scripts/run.sh";
+    let said = preview["effects"].as_array().unwrap().iter();
+    assert_eq!(said.filter(|e| e["detail"] == script).count(), 1);
     assert!(has("deletion", &category));
     assert_eq!(a.agents(), before);
     a.deny("local.takeover", json!({"plan": preview["plan"]}));
@@ -283,6 +285,9 @@ impl Device {
         }
         let git = |args: &[&str]| Git::default().run(&kit, args, None).unwrap();
         git(&["init", "--template=", "-b", "main"]);
+        // Git 2.47 and later goes on tidying in the background after a commit, with lock files
+        // that come and go while this folder is compared.
+        git(&["config", "maintenance.auto", "false"]);
         let from = "https://source.invalid/art/paper-kit.git";
         git(&["remote", "add", "origin", from]);
         git(&["add", "--", "."]);

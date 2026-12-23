@@ -22,6 +22,7 @@ use continuo_core::{
 };
 use serde_json::{json, Map, Value};
 use std::{
+    collections::BTreeSet,
     io::{Read, Write},
     path::PathBuf,
 };
@@ -522,16 +523,30 @@ pub fn main() -> i32 {
     if let Some(error) = envelope.get("error") {
         diagnose(error);
     }
-    // Things the person has to do by hand (for example a duplicate the takeover removes).
-    for step in envelope["data"]["manual_steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        eprintln!("continuo: note: {}", step.as_str().unwrap_or_default());
+    for note in notes(&envelope["data"]) {
+        eprintln!("continuo: note: {note}");
     }
     println!("{envelope}");
     code
+}
+
+/// Things the person has to do by hand (for example a duplicate the takeover removes), and the
+/// agents nothing is written for because of their version: a round goes on without them, so
+/// the exit code does not tell.
+fn notes(data: &Value) -> BTreeSet<String> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let steps = list(&data["manual_steps"]).into_iter();
+    let steps = steps.filter_map(|step| Some(step.as_str()?.to_owned()));
+    // `sync.run`, `sync.held` and `local.status`.
+    let landings = list(&data["targets"]).into_iter();
+    let stopped = (list(&data["apply"]["stopped"]).into_iter())
+        .chain(list(&data["stopped"]))
+        .chain(landings.map(|landing| landing["stopped"].clone()));
+    let stopped = stopped.filter_map(|s| {
+        let (what, next) = (s["what"].as_str()?, s["next"].as_str()?);
+        Some(format!("{what}，先不写它。{next}"))
+    });
+    steps.chain(stopped).collect()
 }
 
 /// One stderr line per error, plus what to do next when the service says so (an interrupted
@@ -563,6 +578,22 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn an_agent_that_is_not_written_is_named_with_what_to_do() {
+        let stopped = json!({"agent": "codex", "reason": "version_unknown",
+            "what": "认不出 Codex 的版本", "next": "放一个链接。"});
+        let said = BTreeSet::from(["认不出 Codex 的版本，先不写它。放一个链接。".to_owned()]);
+        for data in [
+            json!({"apply": {"stopped": [stopped, stopped]}}),
+            json!({"held": [], "stopped": [stopped]}),
+            json!({"targets": [{"target": "a", "stopped": stopped}, {"target": "b"}]}),
+        ] {
+            assert_eq!(notes(&data), said, "{data}");
+        }
+        assert_eq!(notes(&json!({"manual_steps": ["x"]})).len(), 1);
+        assert!(notes(&Value::Null).is_empty());
     }
 
     #[test]

@@ -250,7 +250,12 @@ impl Landing {
         ) != (&now.agent, &now.home, &now.native_profile)
     }
 
-    /// This landing without its entries: where it is, for [`Record::left`].
+    /// The same landing at the same directory.
+    pub fn same_place(&self, other: &Landing) -> bool {
+        self.target.id == other.target.id && !self.moved_to(&other.instance)
+    }
+
+    /// This landing without its entries: where it is, for [`Record::left`] and [`Ledger::left`].
     pub fn place(&self) -> Landing {
         let mut target = self.target.clone();
         target.always.clear();
@@ -381,6 +386,10 @@ pub struct Ledger {
     pub pins: Vec<Pin>,
     #[serde(default)]
     pub records: Vec<Record>,
+    /// Places a landing left while something of it stayed there, oldest first and without
+    /// entries (`drift::left`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Landing>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).

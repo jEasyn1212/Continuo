@@ -728,8 +728,11 @@ fn what_continuo_wrote_since_a_takeover_is_no_external_edit() {
     });
     let report = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
     let said = shown[0].summary.join("\n");
+    let home = lab.home.canonicalize().unwrap();
     for path in changed {
-        assert!(said.contains(path.as_str().unwrap()), "{said}");
+        let path = Path::new(path.as_str().unwrap());
+        let path = path.strip_prefix(&home).unwrap().display().to_string();
+        assert!(said.contains(&format!("~/{path}")), "{said}");
     }
     assert_eq!(report["replaced"].as_array().unwrap().len(), changed.len());
     assert_eq!(native(&lab), before);

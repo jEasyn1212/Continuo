@@ -8,14 +8,14 @@ use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
     import_ops, interrupted, library_ops, native_ops, repo_ops, round_ops,
-    state::{active, read_state, trusted_staging},
+    state::{active, trusted_staging},
     sync_ops, takeover_ops, targets, vars_ops, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
         contract::{
             api::{Describe, OperationView, Version, API_VERSION},
-            Confirmation,
+            sha256_hex, Confirmation,
         },
         effects::{self as fx, Slot},
         secrets::{grants, publish},
@@ -196,6 +196,10 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
 /// the person edits (see `local_programs`). A mapping only says which local file a command
 /// name means; C3 binds that file's path and digest into the grant, so changing the mapping or
 /// the program makes the grant pending again until it is confirmed on this machine.
+///
+/// Mappings and versions are read when they are first needed under a lock, not here: this
+/// machine's files may change while a person confirms or a remote answers (`grants::refresh`).
+/// Here an unreadable `programs.toml` is only refused before anything is asked.
 pub(super) fn with_grant_host<T>(
     env: &ServiceEnv,
     method: &str,
@@ -218,12 +222,16 @@ pub(super) fn with_grant_host<T>(
     ) {
         return Ok(call());
     }
+    local_programs(env)?;
+    let env = env.clone();
+    Ok(grants::with_host_from(move || grant_host(&env), call))
+}
+
+fn grant_host(env: &ServiceEnv) -> Result<Rc<grants::Host>> {
     let mut host = grants::Host::new(env.adapters());
+    (host.programs, host.variables, host.mapping) = local_programs(env)?;
     host.versions = probed_versions(env).unwrap_or_default();
-    let (programs, variables) = local_programs(env)?;
-    host.programs = programs;
-    host.variables = variables;
-    Ok(grants::with_host(Rc::new(host), call))
+    Ok(Rc::new(host))
 }
 
 type Programs = BTreeMap<(String, String), std::path::PathBuf>;
@@ -238,7 +246,9 @@ type Variables = BTreeMap<(String, String), String>;
 /// [variables.desk]
 /// paper-token = "PAPER_TOKEN"           # secret ID -> native variable already provisioned
 /// ```
-fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables)> {
+///
+/// With the digest of the file they come from.
+fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<String>)> {
     use crate::v2::contract::error::Code;
     #[derive(serde::Deserialize, Default)]
     #[serde(deny_unknown_fields, default)]
@@ -246,8 +256,7 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables)> {
         programs: BTreeMap<String, BTreeMap<String, std::path::PathBuf>>,
         variables: BTreeMap<String, BTreeMap<String, String>>,
     }
-    let path = env.paths().config_dir().join("programs.toml");
-    let Some(text) = read_state(env, &path)? else {
+    let Some(text) = env.programs()? else {
         return Ok(Default::default());
     };
     let file: File = toml::from_str(&text).map_err(|_| {
@@ -280,7 +289,7 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables)> {
             variables.insert((target.clone(), secret), name);
         }
     }
-    Ok((programs, variables))
+    Ok((programs, variables, Some(sha256_hex(text.as_bytes()))))
 }
 
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
