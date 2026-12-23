@@ -1013,6 +1013,7 @@ impl Engine<'_> {
         moving: &BTreeSet<EntryKey>,
         confidential: &Confidential,
         absent: &Absent,
+        pins: &BTreeSet<EntryKey>,
         pending: Option<&BTreeMap<PathBuf, FileChange>>,
     ) -> Result<Rendered> {
         let mut out = Rendered {
@@ -1174,13 +1175,10 @@ impl Engine<'_> {
             });
             there.extend(here.map(|s| (&s.id, &s.instance)));
             let keep = grants::Keep {
-                released: grants::Released {
-                    live: ledger,
-                    host: self.host,
-                    paths: self.lock.paths(),
-                },
+                released: grants::Released::new(ledger, self.host, self.lock.paths()),
                 owned,
                 readers: grants::Readers::new(self.host, there),
+                pins: pins.clone(),
                 read: &|path| verify::read_node(self.lock.guard(), path),
             };
             let all: Vec<_> = plans.iter().map(|p| &p.plan).collect();
@@ -1753,6 +1751,23 @@ impl Engine<'_> {
                 method = "sync.decide";
                 let (all, whole) = Together::new(self.host, &l, &pairs, &owned)?.of(keys);
                 self.ready(&whole, &l, &pairs, &absent)?;
+                // A released value may still be in what the person edited where `k` is written.
+                let now = pairs.iter().chain(&approved_rendered);
+                let readers = grants::Readers::new(self.host, now.map(|(i, t)| (&t.id, i)));
+                let released = grants::Released::new(&l, self.host, self.lock.paths());
+                let read = |path: &Path| verify::read_node(self.lock.guard(), path);
+                let unsure = |k: &EntryKey| {
+                    let here = |path: &Path, f: &Fragment| {
+                        grants::connection(f).as_ref() == Some(&k.id)
+                            && readers.of(path, Some(f)).contains(&k.target)
+                    };
+                    let unsure = match k.slot {
+                        Slot::Mcp => released.unsure(&owned, &read, here),
+                        _ => None,
+                    };
+                    let item = serde_json::json!({ "item": k.to_string() });
+                    unsure.map(|unsure| unsure.refuses(item))
+                };
                 for k in &all {
                     let h = l
                         .held(k)
@@ -1783,6 +1798,11 @@ impl Engine<'_> {
                             details["item"] = serde_json::json!(k.to_string());
                         }
                         return Err(e);
+                    }
+                    if h.class == Class::Pause || hand.keys.contains_key(k) {
+                        if let Some(e) = unsure(k) {
+                            return Err(e);
+                        }
                     }
                     if h.class == Class::Pause {
                         return Err(Code::Blocked
@@ -1935,6 +1955,14 @@ impl Engine<'_> {
             (place.is_some() || !managed || rest.all(|rests| rests))
                 && agents.all(|landing| self.hooks.judged(landing))
         };
+
+        // What stays at an earlier version once this is applied.
+        let pins: BTreeSet<EntryKey> = (l.pins.iter())
+            .filter(|p| !pins_removed.contains(&p.key))
+            .chain(&undo_pins)
+            .map(|p| p.key.clone())
+            .collect();
+
         // Render the mixed state until no new entry is frozen, then check the worktree.
         let want = match (&commit, &head) {
             (Some(c), Some(h)) => c != h,
@@ -2023,6 +2051,7 @@ impl Engine<'_> {
                     &moving_keys,
                     &confidential,
                     &absent,
+                    &pins,
                     (!write).then_some(&copies),
                 )?;
                 forgotten.record(&mut rendered.native, &owned);
@@ -2038,6 +2067,11 @@ impl Engine<'_> {
                     for (tid, kind, id) in &rendered.dropped {
                         for k in keys_for(tid, *kind, id, |k| moving_keys.contains(k)) {
                             added |= tiers.add(&k, Reason::HandEdit);
+                        }
+                    }
+                    for tid in rendered.left.iter().flat_map(|left| &left.strangers) {
+                        for k in moving_keys.iter().filter(|k| &k.target == tid) {
+                            added |= tiers.add(k, Reason::HandEdit);
                         }
                     }
                     for tid in &rendered.blocked {
@@ -2090,7 +2124,8 @@ impl Engine<'_> {
                     let moves = |(t, kind, id): &(String, EntryKind, String)| {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     };
-                    left.remains || left.holds.iter().any(moves)
+                    let arrives = |k: &EntryKey| left.strangers.contains(&k.target);
+                    moving_keys.iter().any(arrives) || left.holds.iter().any(moves)
                 }) {
                     return Err(left.error.clone());
                 } else if !rendered.conflicts.is_empty() {
@@ -2118,11 +2153,23 @@ impl Engine<'_> {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     })
                 {
-                    return Err(Code::ExternalChange
-                        .err(
-                            "the native file was edited by hand; resolve that edit before applying",
-                        )
-                        .details(serde_json::json!({ "next": transforms::BY_RECLAIM })));
+                    let details = serde_json::json!({ "next": transforms::BY_RECLAIM });
+                    // A released value may still be in what the person edited.
+                    let moves = |_: &Path, f: &Fragment| {
+                        let server = grants::connection(f);
+                        let mut keys = moving_keys.iter().filter(|k| k.slot == Slot::Mcp);
+                        server.is_some_and(|server| keys.any(|k| k.id == server))
+                    };
+                    let released = grants::Released::new(&l, self.host, self.lock.paths());
+                    let read = |path: &Path| verify::read_node(self.lock.guard(), path);
+                    return Err(match released.unsure(&owned, &read, moves) {
+                        Some(unsure) => unsure.refuses(details),
+                        None => Code::ExternalChange
+                            .err(
+                                "the native file was edited by hand; resolve that edit before applying",
+                            )
+                            .details(details),
+                    });
                 } else if !rendered.blocked.is_empty()
                     && moving_keys
                         .iter()
@@ -2257,9 +2304,29 @@ impl Engine<'_> {
                 }
             }
         }
+        // A credential's record goes with its connection, unless the credential stays behind in
+        // what a person edited; then it goes once that is gone. Everybody who reads the file has
+        // one, also without the connection.
+        let released = grants::Released::new(&l, self.host, self.lock.paths());
+        let readers = grants::Readers::live(self.host, &next);
+        let read = |path: &Path| verify::read_node(self.lock.guard(), path);
+        let moving_away: BTreeSet<String> = moving.keys().map(EntryKey::to_string).collect();
+        next.released.retain(|key, _| {
+            let here = |(target, id): (&str, &str)| {
+                let mut all = recorded
+                    .iter()
+                    .flat_map(|(p, all)| all.iter().map(move |f| (p, f)));
+                all.any(|(path, f)| {
+                    f.sha256.is_some()
+                        && grants::server(f) == Some(id)
+                        && readers.of(path, Some(f)).contains(target)
+                })
+            };
+            !moving_away.contains(key) && key.split_once(":mcp:").is_some_and(here)
+                || released.lingers(key, &owned, &rendered.native, &read)
+        });
         let mut moved = Vec::new();
         for (k, target) in &moving {
-            next.released.remove(&k.to_string());
             let from = approved.get(k);
             let served_item = next
                 .landings

@@ -12,6 +12,7 @@ use super::{
     effective_ops,
     leaving::{self, Holding, Release},
     native_ops,
+    releases::Releases,
     repo_ops::{downcast, text},
     state::{expand_path, trusted_staging, Active},
     targets::{self, Approved, Live},
@@ -151,6 +152,15 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let ledger = effective_ops::ledger(ctx.env)?;
     let behind = left::left(&ledger, &inputs.writer.ownership()?, &inputs.host);
     let given_back = load_state(ctx.env.paths())?;
+    let releases = match ledger.released.is_empty() {
+        true => None,
+        false => Some(Releases::load(ctx.env, &ledger)?),
+    };
+    // What a person has to do about the secrets in the files of a landing.
+    let secrets = |target: &str| -> Vec<String> {
+        let steps = releases.iter().flat_map(|r| r.steps(&ledger, target));
+        steps.map(|(_, words)| words.to_owned()).collect()
+    };
     let mut rows = Vec::new();
     for (instance, target) in &inputs.pairs {
         let mut reviews = inputs.with(ctx, lock, |d| d.inspect(&target.id))?;
@@ -168,6 +178,11 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         for review in &reviews {
             let obstacle = inputs.with(ctx, lock, |d| d.obstacle(review))?;
             steps.extend(obstacle.map(|e| e.message));
+        }
+        for words in secrets(&target.id) {
+            // What keeps the file from being read is in there too.
+            steps.retain(|said| !words.contains(said.as_str()));
+            steps.insert(words);
         }
         let mut row = json!({
             "target": target.id,
@@ -189,7 +204,16 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let unavailable: Vec<Value> = (inputs.unavailable.iter())
         .map(|(id, e)| json!({"target": id, "error": {"code": e.code, "message": e.message, "details": e.details}}))
         .collect();
-    let left = left_rows(ctx, &inputs, lock, &ledger, &behind)?;
+    let mut left = left_rows(ctx, &inputs, lock, &ledger, &behind)?;
+    let mut told = BTreeSet::new();
+    for row in &mut left {
+        let target = row["target"].as_str().unwrap_or_default().to_owned();
+        let steps = row["manual_steps"].as_array_mut();
+        // One landing may have left several places.
+        if let Some(steps) = steps.filter(|_| told.insert(target.clone())) {
+            steps.extend(secrets(&target).into_iter().map(Value::from));
+        }
+    }
     let mut out = json!({"targets": rows, "unavailable": unavailable, "left": left});
     // Files that hold encrypted content and that another program opened to other users again.
     // This is not a hand edit: the next write makes them private.

@@ -45,6 +45,7 @@ use std::{
 };
 
 mod destination;
+mod found;
 mod keep;
 mod ledger;
 mod place;
@@ -53,7 +54,8 @@ mod program;
 mod publication;
 mod resolve;
 pub(crate) mod revoke;
-pub(crate) use keep::{server, Keep, Kept, Left, Readers, Released};
+pub(crate) use found::Found;
+pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
 pub use ledger::{rollback_plan, rollback_plan_except};
 use place::Route;
@@ -304,7 +306,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let id = params["id"].as_str().ok_or_else(pending)?;
     let target = params["target"].as_str().ok_or_else(pending)?;
     let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
-    let mut ledger = Ledger::load(ctx.env).map_err(|_| reason("grant_ledger"))?;
+    let mut ledger = Ledger::or_afresh(ctx.env)?;
     ledger.retain(&batch)?;
     let index = batch.find(target, id, params["entry"].as_str())?;
     let route = &batch.routes[index];
@@ -403,6 +405,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     {
         summary.push(format!("写入时把这个文件的权限从 {mode:04o} 收紧到 0600"));
     }
+    summary.extend(ledger.lost());
     Ok(Prepared {
         binding,
         effects,
