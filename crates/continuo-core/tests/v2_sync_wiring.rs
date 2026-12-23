@@ -71,6 +71,7 @@ impl Device {
         }
     }
     fn call(&self, m: &str, p: Value) -> Result<Value> {
+        grades::nobody_else(|caller| self.svc.call(caller, m, p.clone()));
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
         let result = self.svc.call(&caller, m, p);
         assert!(!format!("{result:?}").contains(PRIVATE));
@@ -1479,6 +1480,7 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
     let conflict = "<!-- continuo:start -->\nManual note without end marker.\n";
     fs::write(&instructions, conflict).unwrap();
     let result = grades::check("secret.grant", || {
+        grades::nobody_else(|caller| a.svc.call(caller, "secret.grant", grant.clone()));
         a.svc.call(&caller, "secret.grant", grant.clone())
     })
     .unwrap();

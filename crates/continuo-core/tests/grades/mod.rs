@@ -7,12 +7,27 @@
 //! `Owner` request. Nothing passes for a whole test or process, so a Presence grade that should
 //! be Owner fails the call (the double answers "unavailable"), and an Owner grade that should be
 //! Presence shows up as an extra dialog here. `tests/v2_owner_guard.rs` checks every row is used.
+//!
+//! Before the person's call, the same call is made by everybody else (`nobody_else`): the
+//! browser, an agent through MCP, the scheduled run and a script. None of them gets further
+//! than "a person at this machine has to confirm it" (M1 item 9). The answers are kept in
+//! `target/acceptance/m1/alone/<case>.json`.
 #![allow(dead_code)]
-use continuo_core::v2::contract::{
-    catalog,
-    owner::testing::{take_approved, take_shown},
-    Assurance::{self, Owner, Presence},
+use continuo_core::{
+    v2::contract::{
+        catalog,
+        owner::testing::{take_approved, take_shown},
+        Assurance::{self, Owner, Presence},
+        Caller, Policy,
+    },
+    Error,
 };
+use std::cell::Cell;
+
+thread_local! {
+    /// The row `check` is at, until the others have tried its call.
+    static UNTRIED: Cell<Option<&'static Row>> = const { Cell::new(None) };
+}
 
 pub struct Row {
     /// Name used by `check`; the operation, plus the case when one operation has several.
@@ -113,7 +128,12 @@ pub fn check<T>(case: &str, call: impl FnOnce() -> T) -> T {
         .unwrap_or_else(|| panic!("no grade row {case}"));
     take_approved();
     take_shown();
+    UNTRIED.set((!row.asks.is_empty()).then_some(row));
     let out = call();
+    assert!(
+        UNTRIED.take().is_none(),
+        "{case}: the helper that calls the service does not use `nobody_else`"
+    );
     let asked = take_approved();
     let expected: Vec<(String, Assurance)> =
         row.asks.iter().map(|(m, a)| (m.to_string(), *a)).collect();
@@ -133,4 +153,38 @@ pub fn check<T>(case: &str, call: impl FnOnce() -> T) -> T {
         );
     }
     out
+}
+
+/// Called by the helper through which a test calls the service, with that call. Inside `check`
+/// it is made by everybody who cannot confirm, with every permission there is.
+pub fn nobody_else<T: std::fmt::Debug>(call: impl Fn(&Caller) -> Result<T, Error>) {
+    let Some(row) = UNTRIED.take() else {
+        return;
+    };
+    let others = [
+        ("web", Caller::web(Policy::FULL)),
+        ("mcp", Caller::mcp(Policy::FULL)),
+        ("background", Caller::background(Policy::FULL)),
+        ("script", Caller::cli_batch(Policy::FULL)),
+    ];
+    let answers: std::collections::BTreeMap<_, _> = others
+        .iter()
+        .map(|(name, caller)| match call(caller) {
+            Ok(done) => panic!("{}: {name} did it: {done:?}", row.case),
+            Err(e) => (*name, e.code),
+        })
+        .collect();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let dir = dir.with_file_name("acceptance/m1/alone");
+    std::fs::create_dir_all(&dir).unwrap();
+    let record = serde_json::json!({"case": row.case, "method": row.asks[0].0, "answers": answers});
+    std::fs::write(
+        dir.join(format!("{}.json", row.case.replace(' ', "-"))),
+        format!("{record:#}\n"),
+    )
+    .unwrap();
+    for (name, code) in &answers {
+        assert_eq!(code, "needs_local_confirmation", "{}: {name}", row.case);
+    }
+    assert!(take_approved().is_empty() && take_shown().is_empty());
 }

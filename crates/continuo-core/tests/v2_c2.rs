@@ -145,6 +145,7 @@ impl Device {
         Vault::open(self.env()).unwrap()
     }
     fn run(&self, method: &str, params: Value) -> Result<Value> {
+        grades::nobody_else(|caller| self.as_caller(caller, method, params.clone()));
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(Yes));
         self.as_caller(&caller, method, params)
     }

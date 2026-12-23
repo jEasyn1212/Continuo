@@ -163,6 +163,7 @@ impl Lab {
         method: &str,
         params: Value,
     ) -> (Result<Value, Error>, Vec<ConfirmationRequest>) {
+        grades::nobody_else(|caller| self.service.call(caller, method, params.clone()));
         let approve = Arc::new(Approve::default());
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(Shared(approve.clone())));
         let result = self.service.call(&caller, method, params);
