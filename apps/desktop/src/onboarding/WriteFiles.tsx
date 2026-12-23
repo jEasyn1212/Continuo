@@ -9,6 +9,7 @@ import {
   useAgents,
   useLocalAction,
   useShell,
+  useTitle,
   type Landing,
 } from "../common";
 import { CatchUp } from "./CatchUp";
@@ -54,6 +55,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
   const run = useLocalAction();
   const change = useChange();
   const { id, agent, status } = landing;
+  const name = useTitle()(id);
   const plan = useFresh(
     status.state === "ready" && sync
       ? `${id}@${sync.head}@${sync.checkout}`
@@ -75,7 +77,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
     await change.go(() => run("local.apply", { target: id, plan: binding }));
   }
   return (
-    <li aria-label={id}>
+    <li aria-label={name}>
       <div className="ob-head">
         <LandingLabel agent={agent} landing={id} />
         {data && !files.length && (
@@ -89,7 +91,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
       )}
       {status.state === "pending" && (
         <p className="warn-text">
-          要先在本机设置 {status.missing.join("、")}，才能写入。
+          要先填上 {status.missing.join("、")}，才能写入。
         </p>
       )}
       {status.state === "blocked" && (
@@ -109,7 +111,7 @@ function Target({ landing, update }: { landing: Landing; update: Update }) {
       )}
       {files.length > 0 && <Files files={files} />}
       {!!data?.manual_steps.length && (
-        <ul className="ob-list" aria-label={`${id} 要留意的`}>
+        <ul className="ob-list" aria-label={`${name} 要留意的`}>
           {data.manual_steps.map((text, index) => (
             <li key={index}>
               <Said text={text} />

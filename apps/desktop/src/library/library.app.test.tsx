@@ -124,6 +124,7 @@ beforeEach(() => {
       layouts: ["main"],
     }),
     row("note", "spare", { title: "备用" }),
+    row("layout", "main", { title: "书桌" }),
   ];
   texts = {
     rules: "---\ntitle: 规矩\n---\nold\n",
@@ -722,6 +723,7 @@ test("Encryption names who reads it and warns about history, then hides the text
   expect(readers.textContent).toContain("one");
   const form = await manage();
   expect(form.textContent).toContain("加密以后照样能读到");
+  expect(form.textContent).toContain("用布局「书桌」的其他电脑");
   expect(form.textContent).toContain("历史里的明文仍然看得到");
   expect(form.textContent).toContain("写给 agent 的内容不变");
   expect(calls("library.preview").at(-1)!.params).toEqual({

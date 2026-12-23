@@ -1,10 +1,10 @@
 import { useState, type FormEvent } from "react";
 import {
-  agentName,
   ErrorNotice,
   Panel,
   useAgents,
   useConnection,
+  useNames,
   useTitle,
   visible,
   type Loaded,
@@ -483,8 +483,9 @@ function ThisDevice({
 
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
   const change = useChange(reread);
-  const { layout, titles } = useAgents();
+  const { layout } = useAgents();
   const title = useTitle();
+  const nameOf = useNames();
   const { can } = useConnection();
   const [name, setName] = useState("");
   const [target, setTarget] = useState("");
@@ -493,13 +494,6 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
     ...new Set([...list.published, ...list.local_only, ...list.drafts]),
   ].sort();
   const targets = layout?.targets ?? [];
-  const landing = (id: string) => {
-    const found = targets.find((t) => t.id === id);
-    if (titles.has(id)) return title(id);
-    if (!found) return visible(id);
-    const agent = agentName(found.agent);
-    return found.id === found.agent ? agent : `${agent}（${visible(id)}）`;
-  };
   const set = (id: string) =>
     change.change(
       () => change.run("secret.set", { id }),
@@ -513,7 +507,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
           target: to,
         }),
       (done: { targets?: string[] } | null) =>
-        `${visible(id)} 可以在这台电脑上给 ${(done?.targets?.length ? done.targets : [to]).map(landing).join("、")} 用了。到「本机应用」写入后生效。`,
+        `${visible(id)} 可以在这台电脑上给 ${(done?.targets?.length ? done.targets : [to]).map(title).join("、")} 用了。到「本机应用」写入后生效。`,
     );
   return (
     <Panel title="密钥" aside={<span className="muted">{ids.length} 个</span>}>
@@ -608,10 +602,10 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                             <li key={`${use.target}:${use.entry}`}>
                               <span>
                                 {[use.target, ...(use.with ?? [])]
-                                  .map(landing)
+                                  .map(title)
                                   .join("、")}
                                 {use.entry && (
-                                  <small>{visible(use.entry)}</small>
+                                  <small>{nameOf("mcp", use.entry)}</small>
                                 )}
                                 {!!use.with?.length && (
                                   <small>
@@ -650,7 +644,7 @@ function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
                           <option value="">选一个落点</option>
                           {targets.map((t) => (
                             <option key={t.id} value={t.id}>
-                              {landing(t.id)}
+                              {title(t.id)}
                             </option>
                           ))}
                         </select>

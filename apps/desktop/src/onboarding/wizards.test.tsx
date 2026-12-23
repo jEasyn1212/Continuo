@@ -1115,7 +1115,7 @@ test("A takeover that is refused shows every reason and can wait", async () => {
   render(<App />);
   await step("接管这台电脑上的 agent");
   await screen.findByText(/目录与文件互换/);
-  await screen.findByText("codex");
+  await screen.findByText("Codex");
   expect(screen.queryByRole("button", { name: "按这份计划接管" })).toBeNull();
   world.ready = true;
   await click("刷新");
@@ -1211,7 +1211,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
   });
 
   await step("预览并写入这台电脑");
-  const row = within(await screen.findByLabelText("claude-code"));
+  const row = within(await screen.findByLabelText("Claude Code"));
   expect((await row.findByText("新建")).closest("li")!.textContent).toContain(
     "~/claude-code.json",
   );
@@ -1229,7 +1229,7 @@ test("Restore: join, skip the key, choose, write, and say which connections do n
 
   await step("收尾");
   const list = screen.getByLabelText("暂时不能用的连接").textContent;
-  expect(list).toBe("galleryclaude-code、codex");
+  expect(list).toBe("galleryClaude Code、Codex");
   expect(screen.queryByRole("button", { name: "放行" })).toBeNull();
 
   // Later, with the passphrase: one sync, then each connection can be released.

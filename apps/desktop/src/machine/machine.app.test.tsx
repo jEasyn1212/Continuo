@@ -244,7 +244,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✔一致",
   ]);
   await click(/Frozen/);
-  expect((await region_("frozen")).textContent).toContain("rules");
+  expect((await region_("Frozen")).textContent).toContain("rules");
   expect(calls("local.plan")).toHaveLength(0);
   await click("去同步页");
   expect(openPage).toHaveBeenCalledWith("sync", "waiting");

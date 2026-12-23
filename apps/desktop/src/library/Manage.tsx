@@ -8,6 +8,7 @@ import {
   UnresolvedList,
   useAgents,
   useConnection,
+  useNames,
   useShell,
 } from "../common";
 import { Unfinished, useActing, type Acting, type Done } from "./acting";
@@ -41,6 +42,7 @@ export function Manage({
   const [task, setTask] = useState<Task | null>(null);
   const [newId, setNewId] = useState("");
   const acting = useActing(reread);
+  const nameOf = useNames();
   const { kind, id } = row;
   const name = `「${oneLine(row.title)}」`;
   const taken = entries.some((e) => e.kind === kind && e.id === newId);
@@ -177,13 +179,14 @@ export function Manage({
           </p>
           {!!row.layouts.length && (
             <p>
-              受影响的布局：{row.layouts.join("、")}
+              受影响的布局：
+              {row.layouts.map((l) => `「${nameOf("layout", l)}」`).join("、")}
               。用这些布局的其他设备，同步以后也不会再有它。
             </p>
           )}
           {!!row.required_by?.length && (
             <p className="warn-text">
-              技能 {row.required_by.join("、")}{" "}
+              技能 {row.required_by.map((s) => nameOf("skill", s)).join("、")}{" "}
               还需要它，要先去掉那边的依赖才能删。
             </p>
           )}
@@ -224,6 +227,7 @@ function Encrypt({
 }) {
   const { can } = useConnection();
   const { openPage } = useShell();
+  const nameOf = useNames();
   const may = can("library.encrypt");
   const { kind, id, version } = row;
   const impact = useImpact(
@@ -305,7 +309,8 @@ function Encrypt({
         )}
         {row.layouts.length > 0 && (
           <li>
-            用布局 {row.layouts.join("、")}{" "}
+            用布局
+            {row.layouts.map((l) => `「${nameOf("layout", l)}」`).join("、")}
             的其他电脑，要先在设备名单里，才能继续收到它的更新。
           </li>
         )}

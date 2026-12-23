@@ -9,7 +9,8 @@ import {
   useAgents,
   useShell,
   useTitle,
-  itemName,
+  useItemName,
+  useNames,
   isMove,
   isSameText,
   KeptPackages,
@@ -20,7 +21,7 @@ import { Can, Outcome, Unseen, useChange } from "./change";
 import {
   CHANGES,
   duration,
-  entryName,
+  useEntryName,
   readHeld,
   reasonText,
   time,
@@ -71,8 +72,9 @@ export function Waiting({
 
 /** `target:slot:id` on screen: what it is, and which agent it goes to. */
 export function ItemLabel({ item }: { item: string }) {
+  const title = useTitle();
   const { layout } = useAgents();
-  const { name, slot, target } = itemName(item);
+  const { name, slot, target } = useItemName()(item);
   const landing = layout?.targets.find((t) => t.id === target);
   return (
     <span className="sync-item">
@@ -81,7 +83,7 @@ export function ItemLabel({ item }: { item: string }) {
       {landing ? (
         <LandingLabel agent={landing.agent} landing={landing.id} />
       ) : (
-        target && <span className="muted">{visible(target)}</span>
+        target && <span className="muted">{title(target)}</span>
       )}
     </span>
   );
@@ -151,6 +153,7 @@ function Conflicts({
   reread: () => void;
 }) {
   const change = useChange(reread);
+  const entryName = useEntryName();
   const [chosen, setChosen] = useState<
     Record<string, { side: Choice; seen: string }>
   >({});
@@ -287,6 +290,7 @@ function Sets({
   /** Whether a set only this side has is kept by another choice on this page. */
   stays: (set: string) => boolean;
 }) {
+  const nameOf = useNames();
   const { sets } = sides[side];
   // An older service does not tell; sets and layouts are not in a set themselves.
   if (!sets || !/^(notes|skills|mcp)\//.test(entry)) return null;
@@ -320,7 +324,8 @@ function Sets({
           )}
           {keep.replaced.map((set) => (
             <li key={set.id}>
-              组合{named([set])}里已经改用「{visible(set.by)}
+              组合{named([set])}里已经改用「
+              {nameOf(entry.split("/")[0], set.by)}
               」，这一条不放回去
             </li>
           ))}
@@ -349,6 +354,7 @@ function HeldPanel({
   const change = useChange(reread);
   const { openPage } = useShell();
   const title = useTitle();
+  const itemName = useItemName();
   if (!list)
     return count ? (
       <Panel title="等你确认">
@@ -392,7 +398,7 @@ function HeldPanel({
       (data) => {
         if (decision !== "accept") return DECIDED[decision];
         const done = data as { applied?: unknown[]; with?: string[] } | null;
-        const others = byLanding(done?.with ?? []).map(
+        const others = byLanding(done?.with ?? [], itemName).map(
           ([id, names]) => `${title(id)} 的${brief(names)}`,
         );
         return [
@@ -488,7 +494,10 @@ function accepted(item: Held): string {
 }
 
 /** What `with` names, landing by landing. */
-function byLanding(items: string[]): [landing: string, names: string[]][] {
+function byLanding(
+  items: string[],
+  itemName: ReturnType<typeof useItemName>,
+): [landing: string, names: string[]][] {
   const found = new Map<string, string[]>();
   for (const item of items) {
     const { target = "", name } = itemName(item);
@@ -504,10 +513,11 @@ const brief = (names: string[]) =>
 
 function LandingName({ id }: { id: string }) {
   const landing = useAgents().layout?.targets.find((t) => t.id === id);
+  const title = useTitle();
   return landing ? (
     <LandingLabel agent={landing.agent} landing={id} />
   ) : (
-    visible(id)
+    title(id)
   );
 }
 
@@ -526,6 +536,7 @@ function HeldCard({
   const { openPage } = useShell();
   const edited = item.reasons.some((r) => r.reason === "hand_edit");
   const paused = item.class === "pause";
+  const itemName = useItemName();
   const { name } = itemName(item.item);
   // The folder stays, so nothing here may say that it goes.
   const stays = item.candidate === null && !!item.kept_packages?.length;
@@ -545,7 +556,7 @@ function HeldCard({
         <div className="inset">
           <strong>接受这一项，会一起接受另外 {others.length} 项</strong>
           <ul className="sync-items">
-            {byLanding(others).map(([id, names]) => (
+            {byLanding(others, itemName).map(([id, names]) => (
               <li key={id} className="sync-item">
                 <LandingName id={id} />
                 <span>{brief(names)}</span>

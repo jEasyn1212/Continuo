@@ -4,6 +4,8 @@ import {
   desktopAvailable,
   Page,
   useAgents,
+  useNames,
+  useTitle,
   useConnection,
   useLocalAction,
   useShell,
@@ -42,6 +44,8 @@ import type { EntryProps } from ".";
 export function ImportEntry({ onBack, onDone }: EntryProps) {
   const { sync } = useShell();
   const { layouts, layout, loading } = useAgents();
+  const nameOf = useNames();
+  const title = useTitle();
   const { can } = useConnection();
   const { progress, update } = useProgress("import");
   const [result, setResult] = useState<TakenOver>();
@@ -217,7 +221,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
                 ),
               ).map(
                 ([connection, agents]) =>
-                  `放行 ${connection} 的密钥（${agents.join("、")}）。`,
+                  `放行 ${nameOf("mcp", connection)} 的密钥（${agents.map(title).join("、")}）。`,
               )
             : []),
         ]}

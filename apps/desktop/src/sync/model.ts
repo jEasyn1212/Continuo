@@ -2,6 +2,7 @@ import {
   call,
   patient,
   ServiceError,
+  useNames,
   visible,
   type ConfirmationRequest,
   type HeldEntry,
@@ -166,11 +167,14 @@ const LAYERS: Record<string, string> = {
   vendor: "第三方技能",
 };
 /** `notes/x` as people read it. */
-export function entryName(entry: string): { name: string; layer: string } {
-  const [layer, ...rest] = entry.split("/");
-  return rest.length && LAYERS[layer]
-    ? { name: visible(rest.join("/")), layer: LAYERS[layer] }
-    : { name: visible(entry), layer: "" };
+export function useEntryName() {
+  const nameOf = useNames();
+  return (entry: string): { name: string; layer: string } => {
+    const [layer, ...rest] = entry.split("/");
+    return rest.length && LAYERS[layer]
+      ? { name: nameOf(layer, rest.join("/")), layer: LAYERS[layer] }
+      : { name: visible(entry), layer: "" };
+  };
 }
 
 export const CHANGES = { create: "新增", modify: "修改", remove: "删除" };

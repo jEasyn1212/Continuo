@@ -43,6 +43,8 @@ import type { EntryProps } from ".";
 export function RestoreEntry({ onBack, onDone }: EntryProps) {
   const { sync } = useShell();
   const { layout } = useAgents();
+  const nameOf = useNames();
+  const title = useTitle();
   const { progress, update } = useProgress("restore");
   const devices = useFresh(
     sync ? `devices@${sync.head}@${sync.remote}` : null,
@@ -208,11 +210,11 @@ export function RestoreEntry({ onBack, onDone }: EntryProps) {
           ...(locked
             ? byConnection(waiting).map(
                 ([connection, agents]) =>
-                  `${connection}（${agents.join("、")}）暂时不能用，要先输入恢复口令。`,
+                  `${nameOf("mcp", connection)}（${agents.map(title).join("、")}）暂时不能用，要先输入恢复口令。`,
               )
             : byConnection(waiting).map(
                 ([connection, agents]) =>
-                  `放行 ${connection} 的密钥（${agents.join("、")}）。`,
+                  `放行 ${nameOf("mcp", connection)} 的密钥（${agents.map(title).join("、")}）。`,
               )),
           ...(progress.written
             ? ["重新打开已经开着的 agent，让它读到新内容。"]

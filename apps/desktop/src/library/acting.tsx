@@ -5,6 +5,8 @@ import {
   Unknown,
   useLocalAction,
   useShell,
+  PathText,
+  useTitle,
   type LocalOutcome,
   type Method,
 } from "../common";
@@ -97,11 +99,12 @@ export function Receipt({
   onClose: () => void;
 }) {
   const { openPage, sync } = useShell();
+  const title = useTitle();
   const names = new Map(
     preview?.targets.map((t) => [t.target, landingName(t)]) ?? [],
   );
   const landings = (list: string[]) =>
-    [...new Set(list)].map((t) => names.get(t) ?? t).join("、");
+    [...new Set(list)].map((t) => names.get(t) ?? title(t)).join("、");
   if (!written)
     return (
       <div className="notice" role="status">
