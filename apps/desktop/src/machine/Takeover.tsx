@@ -3,6 +3,7 @@ import {
   call,
   Effects,
   ErrorNotice,
+  nothingToTake,
   Files,
   Fold,
   Listed,
@@ -187,7 +188,7 @@ export function Takeover({
               {opened === more ? "收起接管计划" : "再接管一次"}
             </button>
           </div>
-          {opened === more && <Preview round={round} change={change} />}
+          {opened === more && <Preview again round={round} change={change} />}
         </>
       )}
     </Panel>
@@ -204,7 +205,15 @@ const Paths = ({ paths }: { paths: string[] }) => (
   </ul>
 );
 
-function Preview({ round, change }: { round: number; change: Change }) {
+function Preview({
+  again,
+  round,
+  change,
+}: {
+  again?: boolean;
+  round: number;
+  change: Change;
+}) {
   const { can } = useConnection();
   const { data, error, loading, reload } = useLoad(`takeover#${round}`, () =>
     patient(() => call<TakeoverPreview>("local.takeover_preview")),
@@ -213,6 +222,8 @@ function Preview({ round, change }: { round: number; change: Change }) {
   if (error)
     return <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />;
   if (!data) return null;
+  if (again && nothingToTake(data))
+    return <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>;
   return (
     <>
       <TakeoverPlan

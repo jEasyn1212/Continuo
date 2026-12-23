@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import {
   call,
   ErrorNotice,
+  nothingToTake,
   Reload,
   ServiceError,
   TakeoverPlan,
@@ -38,10 +39,7 @@ export function Takeover({
     () => call<TakeoverPreview>("local.takeover_preview"),
   );
   const { data } = plan;
-  const settled =
-    !!again &&
-    !!data?.ready &&
-    data.resources.every((r) => r.before_sha256 === r.after_sha256);
+  const settled = !!again && !!data && nothingToTake(data);
   // Noted when it is shown: the takeover itself may be done in a terminal.
   useEffect(() => {
     if (data?.ready)

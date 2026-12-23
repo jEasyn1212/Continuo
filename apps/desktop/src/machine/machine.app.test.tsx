@@ -581,6 +581,47 @@ test("A machine that was taken over can be taken over once more, for a later imp
   expect(text()).toContain("先退最近一次，再退上一次");
   await click("收起接管计划");
   expect(screen.queryByRole("region", { name: "接管计划" })).toBeNull();
+
+  // Everything is written: a link that leads there already is not said to change.
+  const same = answers["local.takeover_preview"];
+  const link = `${HOME}/library/skills/x`;
+  const linked = (original_target?: string) => () => {
+    const { data, ...rest } = same({});
+    return {
+      ...rest,
+      data: {
+        ...(data as object),
+        ready: true,
+        blockers: [],
+        plan: "t1",
+        links: [
+          {
+            path: `${HOME}/.claude/skills/x`,
+            original_target: link,
+            new_target: link,
+          },
+          ...(original_target
+            ? [
+                {
+                  path: `${HOME}/.claude/skills/y`,
+                  original_target,
+                  new_target: link,
+                },
+              ]
+            : []),
+        ],
+      },
+    };
+  };
+  answers["local.takeover_preview"] = linked();
+  await click("再接管一次");
+  await screen.findByText("没有要换的，agent 的文件已经和知识库一致。");
+  expect(screen.queryByRole("button", { name: /^接管这/ })).toBeNull();
+  await click("收起接管计划");
+  answers["local.takeover_preview"] = linked("/old/y");
+  await click("再接管一次");
+  expect((await region_("接管计划")).textContent).toContain("1 个链接会改指向");
+  await screen.findByRole("button", { name: /^接管这/ });
 });
 
 test("Reverting asks about each changed file; none is kept unless chosen", async () => {

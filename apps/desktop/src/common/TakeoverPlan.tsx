@@ -61,6 +61,14 @@ export interface TakeoverPreview {
   unverified_native_capabilities: { agent: string; reason: string }[];
   backup_root?: string;
 }
+/** The service lists every link it answers for, also those that lead there already. */
+const moved = (plan: TakeoverPreview) =>
+  plan.links.filter((l) => l.original_target !== l.new_target);
+/** The agents have it all: taking over once more would write nothing. */
+export const nothingToTake = (plan: TakeoverPreview) =>
+  plan.ready &&
+  !moved(plan).length &&
+  plan.resources.every((r) => r.before_sha256 === r.after_sha256);
 /** `local.takeover`. */
 export interface TakenOver {
   batch_id: string;
@@ -115,6 +123,7 @@ export function TakeoverPlan({
           : ("modify" as const),
       note: replacedIn(r),
     }));
+  const links = moved(plan);
   // The same instructions come again among the steps; they belong to the tool.
   const steps = plan.manual_steps.filter(
     (step) =>
@@ -160,10 +169,10 @@ export function TakeoverPlan({
       </ul>
       <h3>会改这些文件</h3>
       <Files files={files} />
-      {plan.links.length > 0 && (
-        <Fold title={`${plan.links.length} 个链接会改指向`}>
+      {links.length > 0 && (
+        <Fold title={`${links.length} 个链接会改指向`}>
           <ul className="files">
-            {plan.links.map((link) => (
+            {links.map((link) => (
               <li key={link.path}>
                 <PathText path={link.path} />
                 <small>
