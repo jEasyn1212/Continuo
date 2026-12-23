@@ -183,7 +183,8 @@ const service: Record<string, (params: Json) => Answer> = {
       },
       ...(world.thisDevice && { this_device: { id: world.thisDevice } }),
     }),
-  "secret.list": () => ok({ published: ["import-1"] }),
+  "secret.list": () =>
+    ok({ published: ["import-1"], local_only: [], drafts: [] }),
   "import.batch_preview": ({ choices, sources, vendors }) => {
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
     const views = ((vendors ?? []) as Json[]).map((grant) => ({
