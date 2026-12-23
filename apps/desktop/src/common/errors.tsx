@@ -1,6 +1,7 @@
 import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS } from "../operations";
 import { useTitle } from "./agents";
+import { waitsForAgent } from "./stopped";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -249,10 +250,25 @@ export function describeError(
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  // Which agent, where it was looked for and what to do: core knows, and says it.
+  const said = typeof details.next === "string" ? details.next : "";
+  if (said && waitsForAgent([{ reason: String(details.reason) }]))
+    return {
+      title: message,
+      next: said,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "owner_paused")
     return {
-      title: "系统验证连续几次没有通过，暂时不再弹出，没有做任何改动",
-      next: `再等 ${minutes(Number(details.wait_seconds) || 300)}后重试。如果刚才那几次不是你点出来的，先查一下是哪个程序在请求。`,
+      title: details.damaged
+        ? "系统验证的次数记录坏过，先按失败太多次处理，暂时不再弹出，没有做任何改动"
+        : "系统验证连续几次没有通过，暂时不再弹出，没有做任何改动",
+      next: `再等 ${minutes(Number(details.wait_seconds) || 300)}后重试。${said}`,
+    };
+  if (details.reason === "owner_count_busy")
+    return {
+      title: "有别的程序正占着系统验证的次数记录，没有做任何改动",
+      next: said,
     };
   if (details.reason === "owner_count_unreadable")
     return {

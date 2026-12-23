@@ -168,6 +168,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         } else if !ledger.started(&target.id, instance) {
             row["not_started"] = json!(true);
         }
+        if let Some(stopped) = targets::stopped(ctx.env, instance) {
+            row["stopped"] = json!(stopped);
+        }
         rows.push(row);
     }
     let unavailable: Vec<Value> = (inputs.unavailable.iter())
@@ -435,9 +438,9 @@ fn requested<T>(
     let mut basis = basis(ctx, &inputs, &ledger, params)?;
     basis.choose(ctx, &mut inputs, &ledger)?;
     let mut review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
-    let mut pairs = inputs.pairs.iter();
-    if pairs.any(|(i, t)| t.id == review.region.target && inputs.host.silent(i)) {
-        return Err(ctx.env.probes().no_answer());
+    let landing = (inputs.pairs.iter()).find(|(_, t)| t.id == review.region.target);
+    if let Some(stopped) = landing.and_then(|(i, _)| targets::stopped(ctx.env, i)) {
+        return Err(inputs.host.refusal(&stopped));
     }
     let items = match &basis {
         Basis::Left(_) => Vec::new(),

@@ -83,6 +83,20 @@ test("A landing nobody applied yet is neither a failure nor a backlog", () => {
   expect(saveStates(sync(), one).written.tone).toBe("done");
 });
 
+test("An agent stopped by its version is that, and not so many places to look after", () => {
+  const all = local(["blocked", "blocked"], ["clean"]);
+  all.targets[0].stopped = {
+    agent: "codex",
+    reason: "version_unknown",
+    what: "认不出 Codex 的版本",
+    next: "",
+  };
+  expect(saveStates(sync(), all).written).toEqual({
+    tone: "warn",
+    text: "有 1 个 agent 因为版本的原因先不写",
+  });
+});
+
 test("What the library dropped but this machine still has is not called written", () => {
   const { tone, text } = saveStates(
     sync({ held: ["a"] }),

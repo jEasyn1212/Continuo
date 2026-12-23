@@ -16,7 +16,7 @@ use crate::{
     format_v1,
     v2::{
         adapter::{
-            host::{AdapterStatus, HostView, Program},
+            host::{AdapterStatus, HostView},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
             transforms::{self, marked, swap},
         },
@@ -28,7 +28,7 @@ use crate::{
         },
         diff::Differ,
         effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
-        effects::{self as fx, EntryKey, Slot},
+        effects::{self as fx, EntryKey, Reason, Slot},
         import::batch as import_batch,
         secrets::sealed::{Confidential, Reach},
         sync::{between, graded},
@@ -761,30 +761,19 @@ impl Takeover<'_> {
                     continue;
                 }
             }
+            if let Some(stopped) = self.host.stopped(&landing.instance) {
+                let (kind, then) = match stopped.reason {
+                    Reason::NoAnswer => (BlockerKind::AgentSilent, ""),
+                    _ => (BlockerKind::AdapterReadOnly, "改好以后重新预览。"),
+                };
+                let (what, next) = (stopped.what, stopped.next);
+                let detail = format!("{what}，整批停在预览。{next}{then}");
+                blockers.push(blocker(kind, Some(&tid), None, detail));
+                target_previews.push(preview_entry);
+                continue;
+            }
+
             let prepared_instance = self.host.prepare_instance(&landing.instance);
-            if self.host.silent(&landing.instance) {
-                blockers.push(blocker(
-                    BlockerKind::AgentSilent,
-                    Some(&tid),
-                    None,
-                    format!(
-                        "这次没有问到 `{}` 的版本，请稍后重新预览",
-                        landing.instance.agent
-                    ),
-                ));
-                target_previews.push(preview_entry);
-                continue;
-            }
-            if prepared_instance.read_only {
-                blockers.push(blocker(
-                    BlockerKind::AdapterReadOnly,
-                    Some(&tid),
-                    None,
-                    self.read_only(&landing.instance),
-                ));
-                target_previews.push(preview_entry);
-                continue;
-            }
 
             // Verify every third-party skill keeps BOTH lock.toml AND verified snapshot in `commit`
             // (never downgrade to source-only).
@@ -1983,44 +1972,6 @@ impl Takeover<'_> {
             ownership_before: real_owned,
             drivers: driver_snapshots,
         })
-    }
-
-    /// Why nothing is written for an agent whose version is not known or not supported, and what
-    /// to do about it.
-    fn read_only(&self, instance: &Instance) -> String {
-        let name = agent_name(&instance.agent);
-        match &instance.version {
-            Some(version) => {
-                let supported = crate::v2::adapter::builtin_manifest(&instance.agent)
-                    .ok()
-                    .and_then(|m| m.supported_versions)
-                    .unwrap_or_else(|| "别的版本".into());
-                format!(
-                    "这台电脑上的 {name} 是 {version}，Continuo 支持的是 {supported}，整批停在预览。把 {name} 或 Continuo 更新到对得上的版本，再重新预览"
-                )
-            }
-            None => {
-                let agent = &instance.agent;
-                let why = match self.host.program(agent) {
-                    Some(Program::Refused { path, why }) => format!(
-                        "{} 不能运行：{why}。改好以后再重新预览",
-                        path.display()
-                    ),
-                    Some(Program::Found { path }) => format!(
-                        "{} 答的不是版本号。更新或重装 {name}，再重新预览",
-                        path.display()
-                    ),
-                    _ if self.host.packaged(agent) => {
-                        format!("主目录里装的那一份读不出版本。更新或重装 {name}，再重新预览")
-                    }
-                    _ => format!(
-                        "这台电脑上有它的配置，但找不到它的程序：只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，在 ~/.local/bin 里放一个指向它的链接；已经卸载的，把 {} 移走，就会按没装跳过",
-                        instance.home.display()
-                    ),
-                };
-                format!("认不出 {name} 的版本，整批停在预览。{why}")
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]

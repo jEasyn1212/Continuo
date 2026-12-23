@@ -330,6 +330,7 @@ impl Service {
                 super::git::control::reading(|| {
                     handlers::with_grant_host(&env, method, || {
                         Self::run(&env, caller, method, params, |m| handlers::handler(m))
+                            .map_err(|e| env.adapters().explain(e))
                     })?
                 })
             })

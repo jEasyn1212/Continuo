@@ -72,8 +72,10 @@ enum Outcome {
     Verified,
     Failed,
     Cancelled,
-    /// The verification cannot run here, so no dialog appeared; the text says why.
+    /// The verification cannot run here; the text says why.
     Unavailable(&'static str),
+    /// The same, and macOS says that no dialog appeared.
+    NotShown(&'static str),
 }
 
 /// Whether a dialog may appear at all. Asked before the interface shows `request`, so nobody
@@ -102,8 +104,11 @@ pub(super) fn verify(request: &ConfirmationRequest) -> Result<()> {
     if let (Some(attempts), Some(shown)) = (&attempts, shown) {
         match outcome {
             Outcome::Verified => attempts.passed(),
-            Outcome::Failed | Outcome::Cancelled => attempts.refused(),
-            Outcome::Unavailable(_) => attempts.never_shown(shown),
+            Outcome::NotShown(_) => attempts.never_shown(shown),
+            // Whatever else macOS says, the dialog was asked for and may have been there.
+            Outcome::Failed | Outcome::Cancelled | Outcome::Unavailable(_) => {
+                attempts.refused(shown)
+            }
         }
     }
     match outcome {
@@ -120,7 +125,7 @@ pub(super) fn verify(request: &ConfirmationRequest) -> Result<()> {
             None,
             "the macOS verification was cancelled or timed out; nothing was changed",
         )),
-        Outcome::Unavailable(why) => Err(refused(
+        Outcome::Unavailable(why) | Outcome::NotShown(why) => Err(refused(
             &code,
             "unavailable",
             Some(why),
@@ -246,7 +251,7 @@ fn system(reason: &str, show: &mut dyn FnMut() -> Result<()>) -> Result<Outcome>
     let context = unsafe { LAContext::new() };
     if let Err(error) = unsafe { context.canEvaluatePolicy_error(policy) } {
         return Ok(match classify(error.code()) {
-            unavailable @ Outcome::Unavailable(_) => unavailable,
+            Outcome::Unavailable(why) | Outcome::NotShown(why) => Outcome::Unavailable(why),
             _ => Outcome::Unavailable("macOS cannot verify the device owner now"),
         });
     }
@@ -291,7 +296,7 @@ fn classify(code: isize) -> Outcome {
         | LAError::UserFallback => Outcome::Cancelled,
         LAError::PasscodeNotSet => Outcome::Unavailable("no login password is set on this Mac"),
         LAError::NotInteractive => {
-            Outcome::Unavailable("no graphical session can show the macOS dialog")
+            Outcome::NotShown("no graphical session can show the macOS dialog")
         }
         _ => Outcome::Unavailable("macOS cannot verify the device owner on this Mac"),
     }
@@ -334,6 +339,10 @@ pub mod testing {
         Fail,
         Cancel,
         Unavailable,
+        /// A dialog was asked for, and macOS says that there was none.
+        NotShown,
+        /// The dialog ends with something nobody knows the meaning of.
+        Unclear,
     }
 
     thread_local! {
@@ -438,7 +447,10 @@ pub mod testing {
             Outcome::Pass => super::Outcome::Verified,
             Outcome::Fail => super::Outcome::Failed,
             Outcome::Cancel => super::Outcome::Cancelled,
-            Outcome::Unavailable => super::Outcome::Unavailable("the test double has no answer"),
+            Outcome::Unavailable | Outcome::Unclear => {
+                super::Outcome::Unavailable("the test double has no answer")
+            }
+            Outcome::NotShown => super::Outcome::NotShown("the test double showed nothing"),
         })
     }
 }
@@ -496,7 +508,7 @@ mod tests {
         assert_eq!(classify(-4), Outcome::Cancelled);
         assert_eq!(classify(-9), Outcome::Cancelled);
         assert!(matches!(classify(-5), Outcome::Unavailable(_)));
-        assert!(matches!(classify(-1004), Outcome::Unavailable(_)));
+        assert!(matches!(classify(-1004), Outcome::NotShown(_)));
         assert!(matches!(classify(-12345), Outcome::Unavailable(_)));
     }
 }
