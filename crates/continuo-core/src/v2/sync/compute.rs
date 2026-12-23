@@ -11,7 +11,7 @@ use super::{
 use crate::{
     v2::{
         adapter::{
-            host::HostView,
+            host::{HostView, Stopped},
             planner::{
                 self,
                 beside::{wants, Place, Want},
@@ -1363,7 +1363,7 @@ impl Engine<'_> {
         let status = Status::load(paths)?;
         let head = self.staging.worktree_head(self.worktree)?;
         let approved = approved(&l);
-        let approved_rendered = self.approved_rendered(&l)?;
+        let mut approved_rendered = self.approved_rendered(&l)?;
         let mut owned = self.writer.ownership()?;
         // What landings left where they were before: what is gone from there loses its record
         // here, so a landing that comes back finds a free place.
@@ -1424,13 +1424,23 @@ impl Engine<'_> {
         };
         let by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
         let confidential = Confidential::load(self.staging);
-        // Targets whose agent did not say its version: they wait, and what is on record about
-        // them stays (an instance without a version would outlive the slow moment).
-        let silent: BTreeSet<String> = pairs
+        // Targets whose agent has no version Continuo writes for now: they wait, and what is on
+        // record about them stays (a version nobody writes for would outlive the moment).
+        let stopped: BTreeMap<String, Stopped> = pairs
             .iter()
-            .filter(|(i, _)| self.host.silent(i))
-            .map(|(_, t)| t.id.clone())
+            .filter_map(|(i, t)| Some((t.id.clone(), self.host.stopped(i)?)))
             .collect();
+        // Recorded with a version nobody writes for, while the agent had one for a time: what is
+        // approved is judged with the version it has again, or it would wait one more round.
+        for (recorded, target) in &mut approved_rendered {
+            let now = pairs.iter().find(|(_, t)| t.id == target.id);
+            if let Some((now, _)) = now.filter(|(now, _)| effective::same_place(recorded, now)) {
+                if !stopped.contains_key(&target.id) && self.host.stopped(recorded).is_some() {
+                    recorded.version = now.version.clone();
+                    recorded.read_only = now.read_only;
+                }
+            }
+        }
         let mut unbound = BTreeSet::new();
         let desired = match &commit {
             Some(c) => self.desired(&pairs, c, &mut unbound)?,
@@ -1550,8 +1560,8 @@ impl Engine<'_> {
                             tiers.add(k, Reason::Layout);
                         }
                     }
-                    if silent.contains(&k.target) {
-                        tiers.add(k, Reason::NoAnswer);
+                    if let Some(stopped) = stopped.get(&k.target) {
+                        tiers.add(k, stopped.reason.clone());
                     }
                     if self.mode == AutoApply::Off {
                         tiers.add(k, Reason::Off);
@@ -1573,7 +1583,11 @@ impl Engine<'_> {
                             }
                         }
                     }
-                    if let Some(reason) = hand.keys.get(k) {
+                    // Nothing can be told about its files for the same reason, which is said.
+                    let told = |r: &&Reason| {
+                        !stopped.contains_key(&k.target) || !matches!(r, Reason::Effect { .. })
+                    };
+                    if let Some(reason) = hand.keys.get(k).filter(told) {
                         tiers.add(k, reason.clone());
                         if reason == &Reason::HandEdit {
                             tiers.add(k, Reason::DoubleEdit);
@@ -1624,10 +1638,16 @@ impl Engine<'_> {
                     if !(runs && given_back.contains(&k.target)) {
                         standing(&k.target).check(&k.target)?;
                     }
-                    if silent.contains(&k.target) || h.reasons.contains(&Reason::NoAnswer) {
-                        return Err(Code::ProbeFailed
-                            .err("the agent of this target did not say its version; sync again")
-                            .details(serde_json::json!({ "target": k.target })));
+                    if let Some(stopped) = stopped.get(&k.target) {
+                        return Err(self.host.refusal(stopped));
+                    }
+                    if h.reasons.iter().any(Reason::of_the_agent) {
+                        return Err(Code::Blocked
+                            .err("这个 agent 的版本现在认得出了，没有做任何改动")
+                            .details(serde_json::json!({
+                                "target": k.target,
+                                "next": "再同步一次（sync.run）：不用问你的会自动写入，要问你的再来决定。",
+                            })));
                     }
                     // Which one it is: not always the entry that was chosen.
                     let which = || serde_json::json!({ "item": k.to_string() });
@@ -1713,6 +1733,12 @@ impl Engine<'_> {
                 }
                 for change in &r.changes {
                     standing(&change.key.target).check(&change.key.target)?;
+                }
+                // The version on record is the last one Continuo wrote for.
+                let landings = r.changes.iter().map(|c| l.landings.get(&c.key.target));
+                let mut landings = landings.flatten();
+                if let Some(s) = landings.find_map(|a| self.hooks.stopped(&a.instance)) {
+                    return Err(self.host.refusal(&s));
                 }
                 if *repository {
                     if status.source.is_some()
@@ -2019,7 +2045,7 @@ impl Engine<'_> {
             // and the next round lets it go when the layout did.
             let unknown = commit.is_none() && l.landings.contains_key(&s.id);
             let instance = match l.landings.get(&s.id) {
-                Some(known) if silent.contains(&s.id) => &known.instance,
+                Some(known) if stopped.contains_key(&s.id) => &known.instance,
                 _ => &s.instance,
             };
             let landing = Landing {

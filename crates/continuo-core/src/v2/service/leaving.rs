@@ -269,8 +269,8 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
     if targets::judged(env, place) {
         return None;
     }
-    if env.probes().silent(&place.instance.agent) {
-        return Some(env.probes().no_answer());
+    if let Some(stopped) = targets::stopped(env, &place.instance) {
+        return Some(env.adapters().refusal(&stopped));
     }
     let why = "the agent of this target cannot be judged on this machine now; what it left stays";
     Some(Code::Blocked.err(why).details(json!({

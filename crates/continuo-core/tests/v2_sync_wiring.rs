@@ -61,7 +61,14 @@ impl Device {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap().join("home");
-        fs::create_dir(&home).unwrap();
+        // What npm leaves: the version without starting a program.
+        let package = home.join(".local/lib/node_modules/@anthropic-ai/claude-code");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.143"}"#,
+        )
+        .unwrap();
         let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
         let s = Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone());
         Self {

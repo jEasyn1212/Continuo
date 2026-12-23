@@ -1,5 +1,6 @@
 import {
   AgentLogo,
+  AgentStops,
   besideStep,
   call,
   Degradations,
@@ -32,6 +33,7 @@ import { LocalEdit } from "./LocalEdit";
 import { keyOf, Outcome, ReceiptId, WritesOff } from "./parts";
 import {
   editsOf,
+  stoppedOf,
   givenBack,
   heldOf,
   notStarted,
@@ -70,7 +72,9 @@ export function LandingDetail({
   const fresh = notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
-  const edits = editsOf(regions, held);
+  const stopped = stoppedOf(status, id);
+  // Nothing can be told or done about its files before that.
+  const edits = stopped ? [] : editsOf(regions, held);
   const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
   const exposed =
     status?.readable_by_others?.paths.filter((path) =>
@@ -86,6 +90,7 @@ export function LandingDetail({
     landing.status.state === "ready" &&
     !unavailable &&
     !paused &&
+    !stopped &&
     !edits.length &&
     (fresh || !held.length);
 
@@ -94,6 +99,7 @@ export function LandingDetail({
       <Panel title={title(id)} aside={<AgentLogo agent={landing.agent} />}>
         <Outcome change={change} />
         {state.about && <p>{state.about}</p>}
+        {stopped && <AgentStops items={[stopped]} />}
         {landing.status.state === "blocked" && (
           <p className="muted">{oneLine(landing.status.reason)}</p>
         )}
@@ -107,7 +113,9 @@ export function LandingDetail({
             }
           />
         )}
-        {held.length > 0 && !writable && <Waits items={held} round={round} />}
+        {held.length > 0 && !writable && !stopped && (
+          <Waits items={held} round={round} />
+        )}
         <KeptPackages items={kept} />
         {exposed.length > 0 && (
           <div className="notice">

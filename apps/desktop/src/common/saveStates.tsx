@@ -1,3 +1,5 @@
+import type { Stopped } from "./stopped";
+
 /** `sync.status`. Times are seconds since 1970. */
 export interface SyncStatus {
   head: string;
@@ -53,6 +55,8 @@ export interface LocalStatus {
     given_back?: { batch_id: string; at: number };
     /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
     not_started?: boolean;
+    /** Nothing is written because of the version of the agent; nothing else is wrong. */
+    stopped?: Stopped;
   }[];
   unavailable: { target: string; error: { code: string; message: string } }[];
   held_back?: { items: string[] };
@@ -175,13 +179,21 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
         ? "你退回了接管，先不自动写"
         : "还没有写进 agent，应用或接管以后才会自动更新",
     };
-  const regions = targets.flatMap((t) => t.regions.map((r) => r.status));
+  const stopped = targets.filter((t) => t.stopped);
+  const regions = targets
+    .filter((t) => !t.stopped)
+    .flatMap((t) => t.regions.map((r) => r.status));
   const count = (...wanted: RegionStatus[]) =>
     regions.filter((status) => wanted.includes(status)).length;
   const trouble =
     count("edited", "conflict", "deleted", "blocked") +
     local.unavailable.length;
   if (trouble) return { tone: "warn", text: `有 ${trouble} 处要先处理` };
+  if (stopped.length)
+    return {
+      tone: "warn",
+      text: `有 ${stopped.length} 个 agent 因为版本的原因先不写`,
+    };
   const known = count(
     "clean",
     "converged",

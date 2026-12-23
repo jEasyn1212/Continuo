@@ -34,6 +34,15 @@ async function fixture(t, permissions = {}) {
   const home = path.join(dir, "home");
   await mkdir(path.join(home, ".claude"), { recursive: true });
   await writeFile(path.join(home, ".claude/CLAUDE.md"), "# Paper rules\n");
+  const installed = path.join(
+    home,
+    ".local/lib/node_modules/@anthropic-ai/claude-code",
+  );
+  await mkdir(installed, { recursive: true });
+  await writeFile(
+    path.join(installed, "package.json"),
+    '{"name":"@anthropic-ai/claude-code","version":"2.1.143"}',
+  );
   await mkdir(path.join(home, ".continuo"));
   await writeFile(path.join(home, ".continuo/sentinel.txt"), "0.7 data\n");
   const assets = path.join(dir, "assets");

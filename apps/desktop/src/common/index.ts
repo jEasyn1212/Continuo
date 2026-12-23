@@ -28,6 +28,7 @@ export * from "./patient";
 export * from "./requests";
 export * from "./saveStates";
 export * from "./shell";
+export * from "./stopped";
 export * from "./TakeoverPlan";
 export * from "./links";
 export * from "./ui";

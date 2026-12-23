@@ -395,6 +395,32 @@ test.each([
   },
 );
 
+test("An agent whose version is not known is named with what to do, and nothing is written", async () => {
+  const stopped = {
+    agent: "claude-code",
+    reason: "version_unknown",
+    what: "认不出 Claude Code 的版本",
+    next: "只找 ~/.local/bin。装在别处的，放一个链接。",
+  };
+  sync = { held: ["claude-code:always:rules"] };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "claude-code",
+      regions: [region("a.md", "blocked")],
+      stopped,
+    },
+  ];
+  await open();
+  await screen.findByText(/认不出 Claude Code 的版本，所以先不写它/);
+  expect(text()).toContain("只找 ~/.local/bin");
+  expect(text()).toContain("因为版本，先不写");
+  expect(text()).not.toContain("认不出这处内容");
+  expect(text()).not.toContain("在等你决定");
+  expect(screen.queryByRole("region", { name: /^处理/ })).toBeNull();
+  expect(calls("local.plan")).toHaveLength(0);
+});
+
 test("A landing that got another folder waits for a decision, not for a hand edit", async () => {
   const held = ["claude-code:always:rules", "claude-code:mcp:press"];
   sync = { held };

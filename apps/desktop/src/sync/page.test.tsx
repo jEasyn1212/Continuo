@@ -630,6 +630,44 @@ test("What cannot be accepted offers no accept button", async () => {
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
+const STOPPED = {
+  agent: "claude-code",
+  reason: "version_unknown",
+  what: "认不出 Claude Code 的版本",
+  next: "只找 ~/.local/bin、/opt/homebrew/bin 和 /usr/local/bin。装在别处的，放一个链接。",
+};
+
+test("An entry that waits for its agent says which one and what to do, and offers nothing to turn down", async () => {
+  const waiting = (id: string) => ({
+    ...HELD,
+    item: `claude-code:skill:${id}`,
+    key: { ...HELD.key, id },
+    class: "pause",
+    reasons: [{ reason: "version_unknown" }],
+    effects: [],
+  });
+  answers["sync.held"] = lists({
+    held: [waiting("one"), waiting("two"), HELD],
+    stopped: [{ ...STOPPED, target: "claude-code" }],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(screen.getAllByText(/^认不出 Claude Code 的版本/)).toHaveLength(1);
+  expect(panel()).toContain("只找 ~/.local/bin");
+  expect(panel()).toContain("内容没有问题");
+  const [one, two, other] = screen.getAllByRole("article");
+  for (const card of [one, two]) {
+    expect(within(card).queryAllByRole("button")).toHaveLength(0);
+    expect(card.textContent).toContain("现在不用你决定");
+    expect(card.textContent).toContain("认不出这个 agent 的版本");
+    expect(card.textContent).not.toContain("判断不了安不安全");
+  }
+  expect(within(other).getByRole("button", { name: "接受" })).toBeTruthy();
+  expect(
+    within(other).getByRole("button", { name: "不要这个候选" }),
+  ).toBeTruthy();
+});
+
 const LAYOUT = [{ reason: "layout" }];
 const layoutChange = (more: Partial<Held>): Held => ({
   ...HELD,

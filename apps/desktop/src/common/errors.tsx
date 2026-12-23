@@ -2,6 +2,7 @@ import { desktopAvailable, ServiceError } from "../api";
 import { OPERATIONS } from "../operations";
 import type { Part } from "./shell";
 import { useTitle } from "./agents";
+import { waitsForAgent } from "./stopped";
 
 export interface ErrorText {
   /** What happened, in one plain sentence. */
@@ -131,6 +132,9 @@ const OWNER: Record<string, [title: string, next: string]> = {
     "需要 macOS，设置了登录密码，并且在本机登录了桌面。",
   ],
 };
+
+const minutes = (seconds: number) =>
+  seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
 
 /** Why a round stopped before anything was sent: the private repository was not reached or not
  * trusted, or this computer's own copy cannot be read. */
@@ -305,6 +309,31 @@ export function describeError(
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  // Which agent, where it was looked for and what to do: core knows, and says it.
+  const said = typeof details.next === "string" ? details.next : "";
+  if (said && waitsForAgent([{ reason: String(details.reason) }]))
+    return {
+      title: message,
+      next: said,
+      detail: detailOf(code, message, details),
+    };
+  if (details.reason === "owner_paused")
+    return {
+      title: details.damaged
+        ? "系统验证的次数记录坏过，先按失败太多次处理，暂时不再弹出，没有做任何改动"
+        : "系统验证连续几次没有通过，暂时不再弹出，没有做任何改动",
+      next: `再等 ${minutes(Number(details.wait_seconds) || 300)}后重试。${said}`,
+    };
+  if (details.reason === "owner_count_busy")
+    return {
+      title: "有别的程序正占着系统验证的次数记录，没有做任何改动",
+      next: said,
+    };
+  if (details.reason === "owner_count_unreadable")
+    return {
+      title: "读写不了系统验证的次数记录，没有做任何改动",
+      next: `检查 ${String(details.file)} 和它所在文件夹的权限，或者把这个文件移走，再试一次。`,
+    };
   if (code === "confirmation_declined" && details.reason === "input_cancelled")
     return {
       title: "没有输入完，没有做任何改动",

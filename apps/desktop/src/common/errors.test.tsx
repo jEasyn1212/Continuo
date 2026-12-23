@@ -189,3 +189,38 @@ test("Why macOS did not verify the owner is told apart", () => {
   expect(new Set(titles).size).toBe(3);
   for (const title of titles) expect(title).toContain("没有做任何改动");
 });
+
+test("An agent that is not written because of its version is named, with what to do", () => {
+  for (const [code, reason] of [
+    ["blocked", "version_unknown"],
+    ["blocked", "version_unsupported"],
+    ["probe_failed", "no_answer"],
+  ]) {
+    const { title, next } = describeError(
+      new ServiceError(code, "认不出 Codex 的版本，没有做任何改动", {
+        reason,
+        agent: "codex",
+        next: "只找这三处。改好以后再试一次。",
+      }),
+    );
+    expect(title).toBe("认不出 Codex 的版本，没有做任何改动");
+    expect(next).toBe("只找这三处。改好以后再试一次。");
+  }
+});
+
+test("Why no system dialog appears is told apart, and nobody is sent to pass one", () => {
+  const about = (details: object) =>
+    describeError(
+      new ServiceError("needs_local_confirmation", "", { ...details }),
+    );
+  const next = "先找出并停掉那个程序，不要去通过它弹的框。";
+  const paused = { reason: "owner_paused", wait_seconds: 252, next };
+  expect(about(paused).title).toContain("连续几次没有通过");
+  expect(about(paused).next).toBe(`再等 5 分钟后重试。${next}`);
+  expect(about({ ...paused, damaged: true }).title).toContain("记录坏过");
+  const busy = about({ reason: "owner_count_busy", next: "看是谁占着。" });
+  expect(busy.title).toContain("正占着");
+  expect(busy.next).toBe("看是谁占着。");
+  const lock = { reason: "owner_count_unreadable", file: "~/x.lock" };
+  expect(about(lock).next).toContain("~/x.lock");
+});
