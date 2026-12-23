@@ -69,7 +69,7 @@ confirming(
     await click("去决定");
     const fold = await card("fold");
     expect(fold.textContent).toContain("换了位置，内容没变");
-    expect(fold.textContent).toContain("一起等着的 5 项会同时生效");
+    expect(fold.textContent).toContain("会一起接受另外 4 项");
     await click("接受", fold);
     await answer("去确认");
     await says(/接受了，已经写到新的目录/);
