@@ -30,7 +30,7 @@ mod order;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{between, fresh_effects, item_effects};
+pub(crate) use compute::{between, code_asks_again, fresh_effects, item_effects};
 pub(crate) use native::{graded, joined, standing};
 
 use crate::{

@@ -616,6 +616,32 @@ impl Reads {
     }
 }
 
+/// `files` with those first that the words of one of `mcps` name, by path or by file name.
+pub fn named_first<'a>(
+    mcps: impl IntoIterator<Item = &'a ResolvedMcp>,
+    files: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    fn texts<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
+        match value {
+            Value::String(text) => out.push(text),
+            Value::Array(all) => all.iter().for_each(|v| texts(v, out)),
+            Value::Object(all) => all.values().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    let mut said = Vec::new();
+    for mcp in mcps {
+        texts(&mcp.fields, &mut said);
+    }
+    let says = |part: &str| said.iter().any(|text| text.contains(part));
+    let mut files: Vec<String> = files.into_iter().collect();
+    files.sort_by_cached_key(|path| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        (!says(path), !says(name), path.clone())
+    });
+    files
+}
+
 /// A repository path holding code (anything an indirect loader could execute): everything but
 /// Markdown and the library's own TOML records outside packages. Those count as well for a
 /// connection that may run anything ([`runs_anything`]).

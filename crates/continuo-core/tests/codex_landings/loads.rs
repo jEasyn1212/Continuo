@@ -2,7 +2,7 @@
 //! this machine approved: nothing moves the approved commit over a change of it unless the
 //! person was told which connection loads it and which files changed.
 use super::{
-    decide::{round, waiting, LEDGER},
+    decide::{decide, round, waiting, LEDGER},
     *,
 };
 use std::collections::BTreeSet;
@@ -103,16 +103,75 @@ fn rolling_back_says_it_too() {
     let head = code(&lab, "two = 2\n");
     let mut last = apply(&lab, TARGET)["receipt"].clone();
     assert_eq!(approved(&lab, TARGET), head);
+    let stays = |notes: &Value| {
+        let notes = notes.as_array().unwrap().iter();
+        notes
+            .filter(|n| n.as_str().unwrap().starts_with("知识库里的代码没有变"))
+            .count()
+    };
     for commit in [&old, &head] {
         let params = json!({ "receipt": last });
         let preview = lab.ok("local.rollback_preview", params.clone());
         named(&preview["effects"]);
+        // The library keeps its code: going back to the older approval is asked about again.
+        let again = usize::from(commit == &old);
+        assert_eq!(stays(&preview["notes"]), again, "{preview:#}");
         let (result, shown) = grades::check("local.rollback script", || {
             lab.confirmed("local.rollback", params)
         });
+        assert_eq!(stays(&json!(shown[0].summary)), again);
         last = done((result, shown))["receipt"].clone();
         assert_eq!(approved(&lab, TARGET), *commit);
     }
+}
+
+/// The person does not want that code, by refusing it or by taking it back. Whatever else
+/// changes, it is not asked about again; the next change of the code is.
+#[test]
+fn a_refusal_lasts_until_the_code_is_another() {
+    let (lab, old) = loading();
+    let mut count = 0;
+    let mut else_changes = || {
+        count += 1;
+        let words = note("Desk", &format!("Fold it {count} times.\n"));
+        lab.reviewed(&[("notes/desk.md", words.as_bytes(), false)]);
+        round(&lab);
+    };
+    let waits = |what: &str, wanted: bool| {
+        assert_eq!(waiting(&lab).contains_key(CRANE), wanted, "{what}");
+        assert_eq!(approved(&lab, TARGET), old, "{what}");
+    };
+    code(&lab, "two = 2\n");
+    round(&lab);
+    let version = || {
+        let held = lab.ok("sync.held", json!({}))["held"].clone();
+        let mut rows = held.as_array().unwrap().iter();
+        rows.find(|h| h["item"] == CRANE).unwrap()["version"].clone()
+    };
+    let seen = version();
+    else_changes();
+    waits("the same question", true);
+    assert_eq!(version(), seen);
+    decide(&lab, CRANE, "revoke").0.unwrap();
+    waits("refused", false);
+    else_changes();
+    waits("refused, and something else changed", false);
+
+    code(&lab, "three = 3\n");
+    round(&lab);
+    waits("other code", true);
+    let record = done(decide(&lab, CRANE, "accept"))["record"].clone();
+    done(lab.confirmed("sync.undo_apply", json!({ "record": record })));
+    waits("taken back", false);
+    else_changes();
+    waits("taken back, and something else changed", false);
+    code(&lab, "four = 4\n");
+    round(&lab);
+    waits("other code after that", true);
+    done(decide(&lab, CRANE, "accept"));
+    assert_ne!(approved(&lab, TARGET), old);
+    else_changes();
+    assert!(!waiting(&lab).contains_key(CRANE));
 }
 
 /// Rounds, decisions about something else and another layout leave it where it is.

@@ -468,12 +468,17 @@ fn content_effects(
         let code = loaded_code(staging, worktree, home, a, Some(d))?;
         if !code.is_empty() {
             let short = |v: &Versioned| v.commit.chars().take(12).collect::<String>();
+            let named = match &d.item {
+                Item::Mcp(m) => readers::named_first([m], code),
+                _ => code,
+            };
             let detail = format!(
-                "连接「{}」会从知识库目录加载代码，从版本 {} 到 {}，这些文件变了：{}",
+                "连接「{}」会从知识库目录加载代码，从版本 {} 到 {} 有 {} 个文件变了：{}",
                 key.id,
                 short(a),
                 short(d),
-                code.join("、")
+                named.len(),
+                named.join("、")
             );
             effects.0.push(Effect {
                 kind: EffectKind::ExecutableContent,
@@ -560,6 +565,35 @@ pub(crate) fn between(
     Ok(effects.dedup())
 }
 
+/// Whether going from `now` to `then` takes back the approval of library code a connection
+/// loads, and the library still has other code at `head`: a round asks about it again.
+pub(crate) fn code_asks_again(
+    staging: &Staging,
+    worktree: &Path,
+    home: &Path,
+    now: &Ledger,
+    then: &Ledger,
+    head: &str,
+) -> Result<bool> {
+    let (now, then) = (approved(now), approved(then));
+    let other = |a: &Versioned, d: &Versioned| -> Result<bool> {
+        Ok(!loaded_code(staging, worktree, home, a, Some(d))?.is_empty())
+    };
+    for (key, next) in &then {
+        let Some(now) = now.get(key) else {
+            continue;
+        };
+        let there = Versioned {
+            commit: head.to_owned(),
+            ..next.clone()
+        };
+        if other(now, next)? && other(next, &there)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Engine<'_> {
     /// Desired entries of `commit`; a `${skill_dir:}` that names no skill of that commit
     /// leaves the connection unbound (`unknown`).
@@ -608,7 +642,25 @@ impl Engine<'_> {
         Ok(!code_between(self.staging, reads, from, to)?.is_empty())
     }
 
-    fn home(&self) -> &Path {
+    /// The version `d` is offered as to a landing that has `a`: with the library code it would
+    /// load, when that is another. The commit is not part of it, so that the same change is
+    /// not a new question whenever something else changes.
+    fn offered(&self, a: Option<&Versioned>, d: Option<&Versioned>) -> Result<Option<String>> {
+        let (Some(a), Some(to)) = (a, d) else {
+            return d.map(Versioned::version).transpose();
+        };
+        let version = to.version()?;
+        if loaded_code(self.staging, self.worktree, self.home(), a, d)?.is_empty() {
+            return Ok(Some(version));
+        }
+        let code = match to.reads(self.worktree, self.home()) {
+            Some(reads) => self.staging.picked(&to.commit, |path| reads.code(path))?,
+            None => Vec::new(),
+        };
+        digest_json(&(version, code)).map(Some)
+    }
+
+    pub(super) fn home(&self) -> &Path {
         self.lock.guard().home()
     }
 
@@ -1453,14 +1505,7 @@ impl Engine<'_> {
                         changed.insert(k.clone(), (va, Some(candidate), None));
                         continue;
                     }
-                    let mut vd = d.map(Versioned::version).transpose()?;
-                    let code = match a {
-                        Some(a) => loaded_code(self.staging, self.worktree, self.home(), a, d)?,
-                        None => Vec::new(),
-                    };
-                    if !code.is_empty() {
-                        vd = Some(digest_json(&(vd, c))?);
-                    }
+                    let vd = self.offered(a, d)?;
                     // The same version at another directory still has files to write and remove.
                     let moves = moved(&k.target);
                     if va == vd && !moves {
@@ -1511,14 +1556,7 @@ impl Engine<'_> {
                         }
                     }
                     content.insert(k.clone(), ce);
-                    let mut target = d.cloned();
-                    if !code.is_empty() {
-                        // Connection approved to read the code of this commit.
-                        if let Some(t) = &mut target {
-                            t.commit = c.clone();
-                        }
-                    }
-                    changed.insert(k.clone(), (va, vd, target));
+                    changed.insert(k.clone(), (va, vd, d.cloned()));
                 }
                 let logical: BTreeSet<String> = changed.keys().map(EntryKey::logical).collect();
                 offline = match (&status.summary, fetched_at) {
@@ -1597,16 +1635,10 @@ impl Engine<'_> {
                     let d = desired.get(k);
                     let target = d.cloned();
                     let va = a.map(Versioned::version).transpose()?;
-                    let mut vd = d.map(Versioned::version).transpose()?;
+                    let vd = self.offered(a, d)?;
                     let mut ce = self.content_effects(k, a, d)?;
                     if moved(&k.target) {
                         ce.0.push(elsewhere(k));
-                    }
-                    if let (Some(a), Some(c)) = (a, &commit) {
-                        if !loaded_code(self.staging, self.worktree, self.home(), a, d)?.is_empty()
-                        {
-                            vd = Some(digest_json(&(vd, c))?);
-                        }
                     }
                     if unbound.contains(k) {
                         return Err(Code::Blocked
@@ -1691,7 +1723,10 @@ impl Engine<'_> {
                     content.insert(ch.key.clone(), ce);
                     // With the text as it was, the order is what is undone.
                     let turned = earlier.get(&ch.key.target).filter(|_| vc == vr);
-                    let undone = turned.map_or_else(|| vc.clone(), |t| t.candidate.clone());
+                    let undone = match turned {
+                        Some(turned) => turned.candidate.clone(),
+                        None => self.offered(reverted.as_ref(), current)?,
+                    };
                     undo_pins.push(Pin {
                         key: ch.key.clone(),
                         undone,

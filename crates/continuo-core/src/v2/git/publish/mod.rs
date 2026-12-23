@@ -795,6 +795,21 @@ impl Staging {
         Ok(differ.into_keys().map(str::to_owned).collect())
     }
 
+    /// Path, mode and blob of the entries of `commit` that `wanted` picks.
+    pub fn picked(
+        &self,
+        commit: &str,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String, String)>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        Ok(ls_tree(&self.git, &self.dir, &commit)?
+            .into_iter()
+            .filter(|e| wanted(&e.path))
+            .map(|e| (e.path, e.mode, e.oid))
+            .collect())
+    }
+
     /// Regular files of `commit` as (path, executable).
     pub fn files(&self, commit: &str) -> Result<BTreeMap<String, bool>> {
         self.require()?;

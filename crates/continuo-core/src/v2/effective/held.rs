@@ -13,6 +13,7 @@
 use super::Item;
 use crate::{
     v2::{
+        adapter::transforms::swap::litter,
         contract::{
             digest_json, sha256_hex, Code, FileChange, LocalPaths, MemoryView, NodeState,
             ResolvedOnDemand, ResolvedSkill, SkillFile, SkillInstall,
@@ -22,8 +23,9 @@ use crate::{
     },
     Result,
 };
+use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -101,7 +103,7 @@ pub(crate) fn read_node(path: &Path) -> Result<Option<NodeState>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(unreadable(path)(e)),
     };
     let kind = meta.file_type();
     if kind.is_symlink() {
@@ -122,13 +124,31 @@ pub(crate) fn read_node(path: &Path) -> Result<Option<NodeState>> {
     };
     #[cfg(not(unix))]
     let mode = 0o600;
-    Ok(Some(NodeState::file_mode(fs::read(path)?, mode)))
+    Ok(Some(NodeState::file_mode(
+        fs::read(path).map_err(unreadable(path))?,
+        mode,
+    )))
 }
 
-fn tampered() -> crate::Error {
-    Code::ExternalChange.err(
-        "an approved held copy changed on disk; it was kept and nothing that reads it was applied",
-    )
+fn tampered(path: &Path) -> crate::Error {
+    Code::ExternalChange
+        .err(format!(
+            "an approved held copy changed on disk at {}; it was kept and nothing that reads it was applied",
+            path.display()
+        ))
+        .details(json!({ "path": path }))
+}
+
+/// Which place of a copy could not be read, for an error that does not say.
+fn unreadable(path: &Path) -> impl FnOnce(std::io::Error) -> crate::Error + '_ {
+    move |e| {
+        Code::Io
+            .err(format!(
+                "an approved held copy cannot be read at {}: {e}",
+                path.display()
+            ))
+            .details(json!({ "path": path }))
+    }
 }
 
 /// Repository path of the file `rel` of `skill`.
@@ -166,42 +186,51 @@ fn expected_skill(
 
 /// Verify an existing copy. `Ok(true)` when complete and intact, `Ok(false)` when absent,
 /// `external_change` when anything there differs (extra, missing or changed files). Its
-/// directories with no file in them are what a write that was taken back leaves: absent.
+/// directories with no file in them are what a write that was taken back leaves: absent. What
+/// Finder leaves counts for nothing ([`litter`]).
 fn verify_dir(dir: &Path, expected: &[(PathBuf, NodeState)]) -> Result<bool> {
     match read_node(dir)? {
         None => return Ok(false),
         Some(NodeState::Dir) => {}
-        Some(_) => return Err(tampered()),
+        Some(_) => return Err(tampered(dir)),
     }
     let wanted: BTreeSet<&Path> = expected.iter().map(|(p, _)| p.as_path()).collect();
-    let mut found = BTreeSet::new();
+    let mut found = BTreeMap::new();
     walk(dir, &mut found)?;
     let dirs: BTreeSet<PathBuf> = wanted
         .iter()
         .flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf))
         .filter(|p| p.starts_with(dir) && p != dir)
         .collect();
-    for path in &found {
-        if !wanted.contains(path.as_path()) && !dirs.contains(path) {
-            return Err(tampered());
+    for (path, is_dir) in &found {
+        let known = match is_dir {
+            true => dirs.contains(path),
+            false => {
+                wanted.contains(path.as_path())
+                    || read_node(path)?.is_some_and(|node| litter(path, &node))
+            }
+        };
+        if !known {
+            return Err(tampered(path));
         }
     }
-    if !found.iter().any(|path| wanted.contains(path.as_path())) {
+    if !found.keys().any(|path| wanted.contains(path.as_path())) {
         return Ok(false);
     }
     for (path, node) in expected {
-        if read_node(path)?.as_ref() != Some(node) {
-            return Err(tampered());
+        if !found.contains_key(path) || read_node(path)?.as_ref() != Some(node) {
+            return Err(tampered(path));
         }
     }
     Ok(true)
 }
 
-fn walk(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let meta = fs::symlink_metadata(&path)?;
-        out.insert(path.clone());
+/// Everything below `dir`, and whether it is a directory.
+fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, bool>) -> Result<()> {
+    for entry in fs::read_dir(dir).map_err(unreadable(dir))? {
+        let path = entry.map_err(unreadable(dir))?.path();
+        let meta = fs::symlink_metadata(&path).map_err(unreadable(&path))?;
+        out.insert(path.clone(), meta.is_dir());
         if meta.is_dir() {
             walk(&path, out)?;
         }
@@ -328,7 +357,7 @@ pub fn verify_skill(paths: &LocalPaths, skill: &ResolvedSkill) -> Result<PathBuf
             Some(NodeState::File { content, mode })
                 if sha256_hex(&content) == file.sha256
                     && (mode & 0o111 != 0) == file.executable => {}
-            _ => return Err(tampered()),
+            _ => return Err(tampered(&path)),
         }
     }
     Ok(dir)
@@ -642,5 +671,53 @@ mod tests {
         // A directory it does not have is somebody else's.
         fs::create_dir(copy.join("theirs")).unwrap();
         assert!(Code::ExternalChange.is(&verify_dir(&copy, &expected).unwrap_err()));
+    }
+
+    /// What Finder leaves is nobody's change; anything else is, and the error says where.
+    #[test]
+    #[cfg(unix)]
+    fn what_is_wrong_with_a_copy_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("skills-x").join("d");
+        let scripts = copy.join("scripts");
+        let run = scripts.join("run.sh");
+        let expected = vec![(run.clone(), file_node(b"echo".to_vec(), true))];
+        fs::create_dir_all(&scripts).unwrap();
+        for dir in [&copy, &scripts] {
+            fs::write(dir.join(".DS_Store"), b"Bud1").unwrap();
+        }
+        assert!(
+            !verify_dir(&copy, &expected).unwrap(),
+            "only what Finder left"
+        );
+        fs::write(&run, b"echo").unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_dir(&copy, &expected).unwrap());
+
+        let names = |code: Code, path: &Path| {
+            let e = verify_dir(&copy, &expected).unwrap_err();
+            assert!(code.is(&e), "{e}");
+            assert!(e.to_string().contains(path.to_str().unwrap()), "{e}");
+            assert_eq!(e.details.unwrap()["path"], json!(path));
+        };
+        // Only a file of that name is what Finder left.
+        let other = scripts.join(".DS_Store");
+        fs::remove_file(&other).unwrap();
+        std::os::unix::fs::symlink(&run, &other).unwrap();
+        names(Code::ExternalChange, &other);
+        fs::remove_file(&other).unwrap();
+        fs::create_dir(&other).unwrap();
+        names(Code::ExternalChange, &other);
+        fs::remove_dir(&other).unwrap();
+
+        let mode = |mode| fs::set_permissions(&scripts, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        names(Code::Io, &scripts);
+        mode(0o700);
+        assert!(verify_dir(&copy, &expected).unwrap());
+        fs::remove_dir_all(&scripts).unwrap();
+        fs::write(&scripts, b"echo").unwrap();
+        names(Code::ExternalChange, &scripts);
     }
 }

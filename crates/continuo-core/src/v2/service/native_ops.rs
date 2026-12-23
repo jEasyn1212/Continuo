@@ -44,7 +44,7 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{between, fresh_effects, graded, standing, Engine},
+        sync::{between, code_asks_again, fresh_effects, graded, standing, Engine},
         takeover::{
             store::{load_state, resume},
             verify,
@@ -978,6 +978,8 @@ struct WritePlan {
     kept: Vec<Kept>,
     /// Skills a rollback leaves as a whole although nothing uses them any more.
     packages: Vec<KeptPackage>,
+    /// What else a rollback does not take back.
+    notes: Vec<String>,
     reverts: Option<String>,
     /// A landing given back that is written by itself again once this is applied.
     resumes: Option<(String, Instance)>,
@@ -1033,6 +1035,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 files: left.preview.files,
                 kept: Vec::new(),
                 packages: Vec::new(),
+                notes: Vec::new(),
                 reverts: None,
                 resumes: None,
             }),
@@ -1076,6 +1079,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             files: planned.preview.files,
             kept: Vec::new(),
             packages: Vec::new(),
+            notes: Vec::new(),
             reverts: None,
             resumes,
         }),
@@ -1496,12 +1500,29 @@ fn returning(ctx: &Ctx, inverse: &Inverse, confidential: &Confidential) -> Resul
     )
 }
 
+/// A rollback that takes back which library code a connection may load.
+const CODE_STAYS: &str =
+    "知识库里的代码没有变，只退回这台电脑对它的批准记录；下一轮同步会重新问要不要用现在的代码";
+
 fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
     let inverse = inverse(ctx, writer, id)?;
     let confidential = confidential(ctx)?;
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
     let effects = returning(ctx, &inverse, &confidential)?;
+    let state = active(ctx.env)?.state;
+    let staging = trusted_staging(ctx.env, &state);
+    let asks_again = match staging.head()? {
+        Some(head) => code_asks_again(
+            &staging,
+            &state.repo,
+            ctx.env.home(),
+            &inverse.now,
+            &inverse.after,
+            &head,
+        )?,
+        None => false,
+    };
     let Inverse { settled, owned, .. } = inverse;
     let changes = settled.changes;
     let files = native_files(ctx, &changes, &owned, confidential);
@@ -1517,6 +1538,11 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
     }));
     let mut summary = summary_lines("把 agent 的文件恢复成那次写入之前的样子", &files);
     summary.extend(settled.stays);
+    let notes: Vec<String> = asks_again
+        .then(|| CODE_STAYS.to_owned())
+        .into_iter()
+        .collect();
+    summary.extend(notes.iter().cloned());
     Ok(Prepared {
         binding: ConfirmationBinding::new(
             "local.rollback",
@@ -1533,6 +1559,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
             files,
             kept: settled.kept,
             packages: settled.packages,
+            notes,
             reverts: Some(id.to_owned()),
             resumes: None,
         }),
@@ -1559,7 +1586,7 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
 pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
     let writer = writer(ctx);
     let chosen = choose(ctx, &writer, params)?;
-    let (binding, effects, files, kept, packages) = match &chosen {
+    let (binding, effects, files, kept, packages, notes) = match &chosen {
         Chosen::Round { record, .. } => {
             if record.is_empty() {
                 undo_round(ctx, record)?;
@@ -1569,14 +1596,29 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                 .pop()
                 .ok_or_else(|| Code::Internal.err("one undo preview"))??;
             let files = native_files(ctx, &undo.native, &owned, confidential(ctx)?);
-            (undo.binding, undo.effects, files, Vec::new(), undo.packages)
+            let none = Vec::new();
+            (
+                undo.binding,
+                undo.effects,
+                files,
+                Vec::new(),
+                undo.packages,
+                none,
+            )
         }
         Chosen::Receipt(id) => {
             let prepared = receipt_rollback(ctx, &writer, id)?;
             let binding = prepared.binding.digest()?;
             let effects = prepared.effects.clone();
             let plan: WritePlan = downcast(prepared)?;
-            (binding, effects, plan.files, plan.kept, plan.packages)
+            (
+                binding,
+                effects,
+                plan.files,
+                plan.kept,
+                plan.packages,
+                plan.notes,
+            )
         }
     };
     let mut out = json!({
@@ -1586,6 +1628,7 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
         "files": files,
         "kept": kept,
         "kept_packages": packages,
+        "notes": notes,
     });
     if let Chosen::Round { record, .. } = &chosen {
         out["record"] = json!(record);
