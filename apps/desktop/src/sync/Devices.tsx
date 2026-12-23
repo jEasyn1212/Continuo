@@ -512,6 +512,8 @@ function Release({
   const shared = (use.with ?? []).filter(takes);
   const readers = (use.with ?? []).filter((target) => !takes(target));
   const { status, manual_steps: steps = [] } = use;
+  // The line is only named where the value was found.
+  const stands = steps.find((step) => /第 [\d、 ]+ 行还有/.test(step));
   return (
     <li>
       <span>
@@ -535,7 +537,16 @@ function Release({
       <span className="actions">
         {status === "granted" && <span className="tag done">已放行</span>}
         {status === "lapsed" && <span className="tag warn">放行已失效</span>}
-        {status === "unknown" && <span className="tag">现在说不准</span>}
+        {status === "unknown" &&
+          (stands ? (
+            <span className="tag warn">
+              {stands.includes("被手工改过")
+                ? "被手工改过，密钥还在"
+                : "密钥还在"}
+            </span>
+          ) : (
+            <span className="tag">现在说不准</span>
+          ))}
         {(status === "pending" || status === "lapsed") && (
           <button type="button" disabled={busy} onClick={grant}>
             {status === "lapsed" ? "重新放行" : "放行"}

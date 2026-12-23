@@ -13,6 +13,7 @@ import {
   type Method,
   oneLine,
 } from "../common";
+import { StillPlain } from "./StillPlain";
 import type { Encrypted, Preview, Written } from "./types";
 import { landingName } from "./Impact";
 
@@ -158,10 +159,14 @@ export function Receipt({
     return (
       <div className="notice" role="status">
         <strong>{what}</strong>
-        {note && (
-          <p>
-            <Said text={note} />
-          </p>
+        {note && encrypted ? (
+          <StillPlain text={note} done />
+        ) : (
+          note && (
+            <p>
+              <Said text={note} />
+            </p>
+          )
         )}
         {encrypted && <Permissions of={encrypted} />}
         {sealed.length > 0 && (

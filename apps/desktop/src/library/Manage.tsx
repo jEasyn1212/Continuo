@@ -6,7 +6,6 @@ import {
   oneLine,
   Panel,
   PathText,
-  Said,
   ServiceError,
   UnresolvedList,
   useAgents,
@@ -14,6 +13,7 @@ import {
   useNames,
   useShell,
 } from "../common";
+import { StillPlain } from "./StillPlain";
 import { Unfinished, useActing, type Acting, type Done } from "./acting";
 import { reached, SealedFiles } from "./Impact";
 import { Proposal } from "./Proposal";
@@ -329,14 +329,10 @@ function Encrypt({
           <UnresolvedList items={preview.unresolved} />
         </>
       )}
+      {preview?.notice && <StillPlain text={preview.notice} />}
       <section>
         <p>加密前要知道：</p>
         <ul className="bullets" aria-label="加密前要知道">
-          {preview?.notice && (
-            <li className="warn-text">
-              <Said text={preview.notice} />
-            </li>
-          )}
           <li>加密后不能在这里改、删除，或者改回明文。</li>
           <li>其他电脑要先在设备名单里，才能继续收到它的更新。</li>
           <li>设备钥匙和恢复口令都丢了，就再也打不开。</li>
