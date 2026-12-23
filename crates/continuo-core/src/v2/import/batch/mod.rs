@@ -33,7 +33,7 @@ use std::{
 };
 
 pub use private::PrivateInputs;
-pub use state::incomplete;
+pub use state::{incomplete, sources};
 pub use suggest::{Basis, Suggestion};
 
 /// One selected instance. A persona is the host's proposed set for an
@@ -310,6 +310,15 @@ impl Batch<'_> {
             let prior = pending.clone();
             pending.extend(vendors.iter().cloned());
             state::save(lock, repo_id, &prior, &pending)?;
+            let checkouts = vendors
+                .iter()
+                .filter_map(|id| self.vendors.get(id))
+                .flatten();
+            let folders = checkouts.map(|c| match c.subdir.as_str() {
+                "." => c.checkout.clone(),
+                subdir => c.checkout.join(subdir),
+            });
+            state::approve(lock, repo_id, folders)?;
         }
         let published = if let Some(id) = preview.incomplete.first() {
             let item = Import::Incomplete { id: id.clone() };

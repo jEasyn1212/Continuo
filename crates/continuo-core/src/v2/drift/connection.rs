@@ -155,7 +155,8 @@ impl Drift<'_> {
                     return Err(stale());
                 }
             }
-            effects.extend(r.plan.effects);
+            // Only what this connection renders: the rest of each landing stays as it is.
+            effects.extend(super::effects_of(r.plan.effects, &edit.id));
         }
         Ok((
             RepoChangeset {

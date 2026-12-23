@@ -10,6 +10,7 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    leaving,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -17,13 +18,13 @@ use super::{
 use crate::{
     v2::{
         contract::{
-            digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
-            Effects, Instance, ResolvedTarget, TxLock,
+            api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
+            ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
             status::{SourceStop, Status},
-            Ledger, Record,
+            Landing, Ledger, Record,
         },
         effects::{AutoApply, EntryKey, Slot},
         git::publish::Staging,
@@ -113,6 +114,10 @@ impl Hooks for ServiceHooks<'_> {
             .unwrap_or_default())
     }
 
+    fn judged(&self, place: &Landing) -> bool {
+        targets::tellable(self.env, place)
+    }
+
     fn granted(&self, lock: &TxLock, target: &str, secret: &str) -> Result<bool> {
         sync::grants::granted(self.env, lock, target, secret)
     }
@@ -146,6 +151,8 @@ fn engine<T>(
     resolved: Option<RefCell<Resolved>>,
     f: impl FnOnce(&Engine<'_>) -> Result<T>,
 ) -> Result<T> {
+    // A round may follow a slow remote under the same lock.
+    crate::v2::secrets::grants::refresh();
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
@@ -211,7 +218,8 @@ pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Va
 }
 
 /// A round's report. `held` is everything that waits on this machine, so each row says whether
-/// it is `new`: not waiting before this round, or waiting for another version.
+/// it is `new`: not waiting before this round, or waiting for another version. `left` is what
+/// landings that are gone left behind and nobody took away yet.
 fn reported(
     env: &ServiceEnv,
     lock: &TxLock,
@@ -232,6 +240,7 @@ fn reported(
         row["item"] = json!(h.key.to_string());
         row["new"] = json!(!same);
     }
+    out["left"] = json!(leaving::summary(env, &ledger(env)?)?);
     Ok(out)
 }
 
@@ -249,6 +258,14 @@ fn entry_key(item: &str) -> Result<EntryKey> {
         _ => return Err(Code::InvalidParams.err("unknown slot in item")),
     };
     Ok(EntryKey::new(target, slot, id))
+}
+
+/// The entries that go with `key`, as `item`s.
+fn besides<'a>(key: &EntryKey, all: impl IntoIterator<Item = &'a EntryKey>) -> Vec<String> {
+    all.into_iter()
+        .filter(|k| *k != key)
+        .map(EntryKey::to_string)
+        .collect()
 }
 
 /// Records that carry `changes`; older ones have `null`.
@@ -313,14 +330,18 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                 .into_iter()
                 .map(|shown| shown.then(|| views.next()).flatten());
 
-            // `item` is what `sync.decide` takes, with `version` for what the person saw.
+            // `item` is what `sync.decide` takes, with `version` for what the person saw and
+            // `with` for what accepting it accepts besides.
+            let accepted = e.accepted_with(&ledger)?;
             let held = e
                 .held()?
                 .into_iter()
                 .map(|h| {
                     let mut v = serde_json::to_value(&h)?;
                     v["item"] = json!(h.key.to_string());
-                    v["version"] = json!(version(&ledger, &h.key)?);
+                    let all = &accepted[&h.key];
+                    v["version"] = json!(version(&ledger, all)?);
+                    v["with"] = json!(besides(&h.key, all));
                     v["changes"] = json!(changes.next().flatten());
                     Ok(v)
                 })
@@ -364,7 +385,7 @@ pub(super) fn current_stop<'a>(
 }
 
 enum Decision {
-    Accept(sync::Prepared),
+    Accept(EntryKey, sync::Prepared),
     Revoke(EntryKey),
     Defer(EntryKey),
 }
@@ -396,58 +417,62 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let decision = text(params, "decision").unwrap_or_default();
     let out = locked(ctx, |lock| {
         let ledger = ledger(ctx.env)?;
-        // What the person looked at, before anyone is asked: the candidate may have been
-        // replaced since, and the question would then be about something they never saw.
-        if let Some(seen) = text(params, "version") {
-            if ledger.held(&key).is_none() || version(&ledger, &key)? != seen {
-                return Err(Code::PlanChanged
-                    .err("this frozen change is not the one that was listed; list it again"));
+        with_engine(ctx.env, lock, |e| {
+            let accepted = e.accepted_with(&ledger)?.remove(&key);
+            // What the person looked at, before anyone is asked: the candidate may have been
+            // replaced since, and the question would then be about something they never saw.
+            if let Some(seen) = text(params, "version") {
+                let now = accepted.as_ref().map(|all| version(&ledger, all));
+                if now.transpose()?.as_deref() != Some(seen) {
+                    return Err(Code::PlanChanged
+                        .err("this frozen change is not the one that was listed; list it again"));
+                }
             }
-        }
-        with_engine(ctx.env, lock, |e| match decision {
-            "accept" => {
-                let mut out = prepared(
-                    e.prepare_decide(std::slice::from_ref(&key))?,
-                    Decision::Accept,
-                );
-                out.summary.extend(accepted_files(ctx, e, &ledger, &key)?);
-                Ok(out)
-            }
-            "revoke" | "defer" => {
-                let held = e
-                    .held()?
-                    .into_iter()
-                    .find(|h| h.key == key)
-                    .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
-                // Bound to the candidate shown: a newer arrival makes the decision stale.
-                let binding = ConfirmationBinding::new(
-                    "sync.decide",
-                    vec![key.to_string()],
-                    digest_json(&(&held.base, &held.candidate, &held.commits))?,
-                    decision,
-                    digest_json(&(decision, &held.candidate))?,
-                );
-                let summary = vec![if decision == "revoke" {
-                    format!(
-                        "不要这次改动，{}保持现在的版本，这份改动以后不再问",
-                        key.words()
-                    )
-                } else {
-                    format!("{}先不决定，继续用现在的版本", key.words())
-                }];
-                Ok(Prepared {
-                    binding,
-                    effects: Effects::none(),
-                    summary,
-                    details: Vec::new(),
-                    state: Box::new(if decision == "revoke" {
-                        Decision::Revoke(key.clone())
+            match decision {
+                "accept" => {
+                    let plan = e.prepare_decide(std::slice::from_ref(&key))?;
+                    let mut out = prepared(plan, |p| Decision::Accept(key.clone(), p));
+                    let accepted = accepted.unwrap_or_default();
+                    out.summary
+                        .extend(accepted_files(ctx, e, &ledger, &accepted)?);
+                    Ok(out)
+                }
+                "revoke" | "defer" => {
+                    let held = e
+                        .held()?
+                        .into_iter()
+                        .find(|h| h.key == key)
+                        .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                    // Bound to the candidate shown: a newer arrival makes the decision stale.
+                    let binding = ConfirmationBinding::new(
+                        "sync.decide",
+                        vec![key.to_string()],
+                        digest_json(&(&held.base, &held.candidate, &held.commits))?,
+                        decision,
+                        digest_json(&(decision, &held.candidate))?,
+                    );
+                    let summary = vec![if decision == "revoke" {
+                        format!(
+                            "不要这次改动，{}保持现在的版本，这份改动以后不再问",
+                            key.words()
+                        )
                     } else {
-                        Decision::Defer(key.clone())
-                    }),
-                })
+                        format!("{}先不决定，继续用现在的版本", key.words())
+                    }];
+                    Ok(Prepared {
+                        binding,
+                        effects: Effects::none(),
+                        summary,
+                        details: Vec::new(),
+                        state: Box::new(if decision == "revoke" {
+                            Decision::Revoke(key.clone())
+                        } else {
+                            Decision::Defer(key.clone())
+                        }),
+                    })
+                }
+                _ => Err(Code::InvalidParams.err("decision must be accept, defer or revoke")),
             }
-            _ => Err(Code::InvalidParams.err("decision must be accept, defer or revoke")),
         })
     })?;
     check_plan(params, &out.binding)?;
@@ -459,12 +484,12 @@ fn accepted_files(
     ctx: &Ctx,
     e: &Engine<'_>,
     ledger: &Ledger,
-    key: &EntryKey,
+    accepted: &BTreeSet<EntryKey>,
 ) -> Result<BTreeSet<String>> {
     let mut history = History::new(e.staging, ctx.env.home())?;
     let mut lines = BTreeSet::new();
-    for k in ledger.accepted_with(key) {
-        let Some(held) = ledger.held(&k) else {
+    for k in accepted {
+        let Some(held) = ledger.held(k) else {
             continue;
         };
         let moved = history.held(ledger, held);
@@ -482,7 +507,12 @@ pub(super) fn decide_commit(
 ) -> Result<Value> {
     let decision: Decision = downcast(prepared)?;
     with_engine(ctx.env, &tx.lock, |e| match decision {
-        Decision::Accept(p) => Ok(serde_json::to_value(e.commit(p, confirmation.as_ref())?)?),
+        Decision::Accept(key, p) => {
+            let report = e.commit(p, confirmation.as_ref())?;
+            let mut out = serde_json::to_value(&report)?;
+            out["with"] = json!(besides(&key, &report.applied));
+            Ok(out)
+        }
         Decision::Revoke(key) => {
             e.revoke(&key)?;
             Ok(json!({"item": key.to_string(), "decision": "revoke"}))
@@ -535,6 +565,7 @@ pub(super) struct UndoPreview {
     pub binding: String,
     pub effects: Effects,
     pub native: Changeset,
+    pub packages: Vec<KeptPackage>,
 }
 
 /// Previews of `undo_record`, one result per record, without recovering or writing anything.
@@ -549,6 +580,7 @@ pub(super) fn undo_previews(ctx: &Ctx, records: &[String]) -> Result<Vec<Result<
                         binding: p.binding.clone(),
                         effects: p.effects.clone(),
                         native: p.native().clone(),
+                        packages: p.kept_packages().to_vec(),
                     })
                 })
                 .collect())

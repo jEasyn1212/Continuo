@@ -12,7 +12,8 @@
 use super::legacy::LegacyEntry;
 use crate::{
     v2::contract::{
-        digest_json, node_sha256, redact::redact, Code, LocalPaths, NodeState, Ownership, TxLock,
+        digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Code, LocalPaths,
+        NodeState, Ownership, TxLock,
     },
     Result,
 };
@@ -81,7 +82,17 @@ pub struct BackedNode {
     pub before: Option<NodeState>,
     /// Expected `NodeState::sha256` after takeover (used for verification & revert conflict checks).
     pub after_sha256: Option<String>,
+    /// Permissions a directory has after takeover. Earlier backups do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_mode: Option<u32>,
     pub targets: Vec<String>,
+}
+
+impl BackedNode {
+    /// `node` is what the takeover left here.
+    pub fn left(&self, node: &Option<NodeState>) -> bool {
+        node_sha256(node) == self.after_sha256 && !dir_mode_changed(node.as_ref(), self.after_mode)
+    }
 }
 
 // Never dump raw bytes (which might hold pre-takeover native secrets) in Debug logs.

@@ -22,10 +22,12 @@
 //! and no byte was converted, then `write-tree`, `commit-tree` and `update-ref` with the old
 //! value. The last commit known to be on the remote is `state/git/remote.json`.
 use crate::{
+    format_v1::Set,
     v2::{
         contract::{
-            cancel, digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, LocalPaths,
-            PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, RoundLock, TxLock,
+            cancel, digest_json, sha256_hex, Code, Confirmation, ConfirmationBinding, EntryKind,
+            LocalPaths, PathGuard, RepoBlob, RepoChangeset, RepoEntry, RepoFileChange, RoundLock,
+            TxLock,
         },
         git::{
             control::{export_tree, failure, ls_tree, read, read_blobs, safe_relative, Entry, Git},
@@ -112,6 +114,7 @@ include!("cleanup.rs");
 include!("../history/recovery.rs");
 include!("../history/normalize.rs");
 include!("../conflict/entries.rs");
+include!("../conflict/kept.rs");
 include!("../incoming/receive.rs");
 
 fn trim(bytes: Vec<u8>) -> Result<String> {
@@ -708,6 +711,34 @@ impl Staging {
     /// it for anything that is committed, pushed or returned to a caller.
     pub(crate) fn clear(&self, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
         sealed::read(self.opener.as_deref(), path, &|p| self.show(commit, p))
+    }
+
+    /// [`Self::clear`] for the files of one package, read together; one that is not in `commit`
+    /// is left out.
+    pub(crate) fn clear_all(
+        &self,
+        commit: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let wanted: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut plain = ls_tree(&self.git, &self.dir, &commit)?;
+        plain.retain(|e| e.regular() && wanted.contains(e.path.as_str()));
+        let oids: Vec<&str> = plain.iter().map(|e| e.oid.as_str()).collect();
+        let blobs = read_blobs(&self.git, &self.dir, &oids, MAX_BLOB)?;
+        let mut out: BTreeMap<String, Vec<u8>> = plain
+            .iter()
+            .filter_map(|e| Some((e.path.clone(), blobs.get(&e.oid)?.clone())))
+            .collect();
+        for path in paths {
+            if !out.contains_key(path) {
+                if let Some(bytes) = self.clear(&commit, path)? {
+                    out.insert(path.clone(), bytes);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Ciphertext paths of every note and skill encrypted in any commit this repository has.

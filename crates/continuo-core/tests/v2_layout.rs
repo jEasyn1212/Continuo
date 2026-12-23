@@ -153,6 +153,7 @@ fn region(locator: Option<&str>, entry: &str, readers: &[&str], digest: &str) ->
         sources: vec![source(entry, Layer::Common)],
         readers: readers.iter().map(|r| (*r).into()).collect(),
         sha256: Some(digest.into()),
+        mode: None,
     }
 }
 

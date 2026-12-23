@@ -30,6 +30,8 @@ export interface Held extends HeldEntry {
   changes?: FileChange[] | null;
   /** Digest of exactly what is shown; the decision is refused when it moved. */
   version?: string;
+  /** The other items that accepting this one accepts too: `target:slot:id`. */
+  with?: string[];
 }
 export interface ApplyRecord {
   id: string;
@@ -85,6 +87,8 @@ export interface RunReport {
   apply: {
     applied?: unknown[];
     held?: unknown[];
+    /** Folders a landing left with something still in them. */
+    left?: { target: string; home: string; removable: boolean }[];
     disclosure?: string[] | null;
     error?: { code: string; message: string; details?: object };
   };
@@ -242,26 +246,6 @@ export const ruleText = (rule: string) =>
 export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
-}
-
-/** The part of a round that did happen here, whatever became of its push. */
-export const mergedText = ({
-  received,
-  applied,
-}: ServiceError["details"]): string =>
-  received === true
-    ? `取回的改动已经合进这台电脑${applied ? `，写进 agent 的有 ${applied} 项` : ""}。`
-    : "";
-
-const NO_ANSWER = ["connection_lost", "service_unavailable", "web_unavailable"];
-/** Nobody can tell whether the change happened: say so, read again, never repeat it. */
-export function outcomeUnknown(error: unknown): boolean {
-  return (
-    error instanceof ServiceError &&
-    (NO_ANSWER.includes(error.code) ||
-      error.details.publication === "unknown" ||
-      error.details.published === true)
-  );
 }
 
 export const readHeld = () => patient(() => call<HeldList>("sync.held"));
