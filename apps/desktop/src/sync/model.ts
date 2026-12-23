@@ -81,6 +81,11 @@ export interface RunReport {
   /** `null`: no remote is configured. */
   remote: string | null;
   pushed: boolean;
+  /** Commits this round pushed, and commits that are still only here. */
+  sent?: number;
+  unpushed?: number | null;
+  /** `false`: pushed, but this machine could not write that down; the next round does. */
+  recorded?: boolean;
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];

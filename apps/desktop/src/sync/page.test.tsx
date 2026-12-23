@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { OPERATIONS } from "../operations";
 import type { Conflict, Held, Status } from "./model";
+import { runText } from "./runText";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke }));
@@ -197,6 +198,84 @@ test("Pushed, applied and loaded are never told as one", async () => {
   expect(panel()).toContain("文件被其他程序改过");
   expect(panel()).not.toContain("两端");
 });
+
+test.each([
+  [
+    { sent: 1, unpushed: 1, recorded: true },
+    ["这次推了 1 次提交", "还有 1 次提交没推"],
+    ["已经是最新的", "补记"],
+  ],
+  [
+    { sent: 2, unpushed: 0, recorded: false },
+    ["这次推了 2 次提交", "下次同步会自动补记"],
+    ["还有", "已经是最新的"],
+  ],
+  [
+    { pushed: false, sent: 0, unpushed: 1, recorded: true },
+    ["这次没有推送", "还有 1 次提交没推"],
+    ["已经是最新的", "已经推到私有仓。"],
+  ],
+  [
+    { pushed: false, sent: 0, unpushed: 0, recorded: true },
+    ["私有仓里已经是最新的"],
+    ["还有", "这次推了"],
+  ],
+])(
+  "What was pushed and what is left are both said (%o)",
+  (more, says, never) => {
+    const text = runText({ ...REPORT, ...more });
+    for (const words of says) expect(text).toContain(words);
+    for (const words of never) expect(text).not.toContain(words);
+  },
+);
+
+test("A push this machine could not record is never told as not sent", async () => {
+  answers["sync.run"] = new No("blocked", {
+    publication: "published",
+    remote: "b".repeat(40),
+    sent: 2,
+    recorded: false,
+    received: true,
+    applied: 1,
+  });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("已经推到私有仓，推了 2 次提交，但本机没能记下来");
+  expect(panel()).toContain("取回的改动已经合进这台电脑，写进 agent 的有 1 项");
+  expect(panel()).not.toContain("没有做任何改动");
+  expect(panel()).not.toContain("没有推送上去");
+});
+
+test("A cancelled round says what it had merged before", async () => {
+  answers["sync.run"] = new No("cancelled", {
+    publication: "not_published",
+    received: true,
+    applied: 0,
+  });
+  await open();
+  await click("立即同步");
+  expect(panel()).toContain("已取消，没有推送");
+  expect(panel()).toContain("取回的改动已经合进这台电脑。");
+});
+
+test.each([
+  ["git_failed", "remote_unreachable", "连不上 GitHub"],
+  ["git_failed", "remote_unverified", "看不懂 GitHub 的回答"],
+  ["blocked", "github_login", "gh auth login"],
+  ["blocked", "repository_not_visible", "账号看不到它"],
+])(
+  "A repository that was not verified (%s, %s) says what to do",
+  async (code, reason, words) => {
+    answers["sync.run"] = new No(code, {
+      reason,
+      publication: "not_published",
+    });
+    await open();
+    await click("立即同步");
+    expect(panel()).toContain(words);
+    expect(panel()).toContain("没有推送上去，本机的改动都还在");
+  },
+);
 
 test("No remote is only said when the service says so", async () => {
   answers["sync.status"] = status({ remote: null, unpushed: 3 });
