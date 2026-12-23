@@ -4,7 +4,7 @@ use super::{
     effective_ops,
     handlers::with_grant_host,
     leaving,
-    repo_ops::{downcast, text},
+    repo_ops::{self, downcast, text},
     state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
     Ctx, Prepared, Tx,
@@ -267,20 +267,18 @@ pub(super) fn encrypt_commit(
         return Ok(out);
     };
     let round = with_grant_host(ctx.env, "sync.run", || {
-        effective_ops::round(ctx.env, lock, &commit, None)
+        repo_ops::followed(ctx, lock, &commit)
     });
-    let why = match round.and_then(|round| round) {
-        Ok(report) => {
-            out["apply"] = report;
+    let failed = |e: &crate::Error| json!({ "error": e });
+    let round = round.and_then(|round| round);
+    out["apply"] = round.map_or_else(|e| failed(&e), |mut round| round["apply"].take());
+    let why = match out["apply"]["error"]["message"].as_str() {
+        None => {
             let ledger = effective_ops::ledger(ctx.env)?;
             let moved = ledger.checkout.as_ref() == Some(&commit);
             (!moved).then(|| "还有改动在等你决定".to_owned())
         }
-        Err(e) => {
-            let why = e.message.clone();
-            out["apply"] = json!({ "error": e });
-            Some(why)
-        }
+        Some(why) => Some(why.to_owned()),
     };
     if let Some(why) = why.filter(|_| out["notice"] == encrypt::preview(false)) {
         out["notice"] = json!(encrypt::left_behind(&why));

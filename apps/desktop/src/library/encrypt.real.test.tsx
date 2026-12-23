@@ -58,13 +58,17 @@ test.runIf(ownerDouble())(
     });
     expect(closed.textContent).toContain(LIVE);
     expect(mode()).toBe(0o600);
-    // The plain text left the library at once, without another sync.
-    expect(() =>
-      lab.read("library/notes/claude-code-instructions.md"),
-    ).toThrow();
+    // The plain text is gone from the library of this machine without a sync.
     expect(lab.read("library/notes/claude-code-instructions.md.age")).toContain(
       "age-encryption",
     );
+    expect(() =>
+      lab.read("library/notes/claude-code-instructions.md"),
+    ).toThrow();
+
+    await click("同步");
+    await click("立即同步");
+    await says(/私有仓里已经是最新的/);
     expect(lab.read(LIVE)).toContain("Write the test first.");
     expect(mode()).toBe(0o600);
 

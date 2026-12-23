@@ -1475,6 +1475,113 @@ mod encrypting_an_entry_closes_the_files_that_hold_it {
         assert_eq!(ledger(&a), now, "the round after it has nothing to do");
     }
 
+    /// The person has read what automatic writing means.
+    fn explained() -> Device {
+        let a = open();
+        a.ok("sync.acknowledge", json!({"kind": "disclosure"}));
+        a
+    }
+    const NEWS: &str = "Paper is counted twice now.\n";
+    /// One more change, which every sync takes to those it may write to.
+    fn with_news(a: &Device) {
+        a.edit(&[("notes/hermes.md", Some(NEWS))]);
+        a.timed();
+    }
+    /// Which of the three files say it.
+    fn news(a: &Device) -> [bool; 3] {
+        all(a).map(|text| text.contains(NEWS))
+    }
+    /// What the round right after it did. The plain text is gone in any case.
+    fn encrypted(a: &Device) -> Value {
+        let done = a.ok("library.encrypt", encrypt());
+        assert!(done["apply"]["error"].is_null(), "{done}");
+        assert_eq!(done["notice"], encrypt::HISTORY_WARNING);
+        assert!(!a.root().join("notes/codex.md").exists());
+        assert!(a.root().join("notes/codex.md.age").exists());
+        done["apply"].clone()
+    }
+    fn codex(a: &Device, version: &str) {
+        let package = json!({"name": "@openai/codex", "version": version}).to_string();
+        let path = ".local/lib/node_modules/@openai/codex/package.json";
+        a.write(path, &package, 0o644);
+    }
+
+    /// Codex could not be written to when the change came, and now it can. Whether that is done
+    /// right after the encryption is up to what the person has read.
+    #[test]
+    fn and_nothing_else_is_written_before_automatic_writing_was_explained() {
+        for a in [open(), explained()] {
+            codex(&a, "0.99.0");
+            with_news(&a);
+            assert_eq!(news(&a), [true, false, true]);
+            codex(&a, "0.177.4");
+            let texts = all(&a);
+            let apply = encrypted(&a);
+            if apply["disclosure"].is_null() {
+                assert_eq!(news(&a), [true; 3], "{apply}");
+                continue;
+            }
+            assert_eq!(apply["applied"], json!([]), "{apply}");
+            assert_eq!(all(&a), texts);
+            a.ok("sync.acknowledge", json!({"kind": "disclosure"}));
+            a.timed();
+            assert_eq!(news(&a), [true; 3]);
+        }
+    }
+
+    #[test]
+    fn and_what_asks_goes_on_waiting_for_an_answer() {
+        let a = explained();
+        let asks = format!("{}See @~/desk/asks.md.\n", rules("claude-code", PLAIN));
+        a.edit(&[("notes/claude-code.md", Some(&asks))]);
+        with_news(&a);
+        let (texts, held) = (all(&a), a.held(""));
+        assert_eq!((news(&a), held.len()), ([true; 3], 3));
+        let apply = encrypted(&a);
+        assert_eq!(apply["held"].as_array().unwrap().len(), 3, "{apply}");
+        assert_eq!((all(&a), a.held("")), (texts, held));
+    }
+
+    #[test]
+    fn and_a_landing_nobody_applied_stays_empty() {
+        let a = explained();
+        a.write(".claude-desk/settings.json", "{}\n", 0o644);
+        let layout = fs::read_to_string(a.root().join("layouts/default.toml")).unwrap();
+        let more =
+            "\n[[targets]]\nid = \"desk\"\nagent = \"claude-code\"\nhome = \"~/.claude-desk\"\n";
+        a.edit(&[("layouts/default.toml", Some(&(layout + more)))]);
+        with_news(&a);
+        assert_eq!(news(&a), [true; 3]);
+        let apply = encrypted(&a);
+        assert_eq!(apply["not_started"], json!(["desk"]), "{apply}");
+        assert!(!a.home.join(".claude-desk/CLAUDE.md").exists());
+    }
+
+    #[test]
+    fn and_landings_that_were_given_back_are_left_alone() {
+        let a = explained();
+        let preview = a.ok("local.takeover_preview", json!({}));
+        assert_eq!(preview["ready"], true, "{}", preview["blockers"]);
+        let done = a.ok("local.takeover", json!({"plan": preview["plan"]}));
+        let batch = json!({"batch": done["batch_id"]});
+        a.ok("local.takeover_revert", batch);
+        let texts = all(&a);
+        with_news(&a);
+        let apply = encrypted(&a);
+        assert_eq!(apply["given_back"], json!(AGENTS), "{apply}");
+        assert_eq!(all(&a), texts);
+    }
+
+    #[test]
+    fn and_an_agent_of_a_version_nobody_knows_is_left_alone() {
+        let a = explained();
+        codex(&a, "0.99.0");
+        with_news(&a);
+        let apply = encrypted(&a);
+        assert_eq!(apply["stopped"][0]["target"], "codex", "{apply}");
+        assert_eq!(news(&a), [true, false, true]);
+    }
+
     #[test]
     fn once_it_is_published_and_no_rollback_opens_them_again() {
         let a = open();
