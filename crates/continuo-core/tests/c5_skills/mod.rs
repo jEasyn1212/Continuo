@@ -8,7 +8,7 @@ use super::{
 };
 use continuo_core::v2::{
     contract::Changeset,
-    takeover::{BlockerKind, TakeoverPreview},
+    takeover::{BlockerKind, LinkBehind, TakeoverPreview},
 };
 use std::{
     cell::Cell,
@@ -602,10 +602,13 @@ fn a_link_with_a_name_of_the_library_goes_when_checked_or_chosen() {
     assert!(preview
         .blockers
         .iter()
-        .all(|b| b.detail.contains("没有批准读取")));
+        .all(|b| b.behind == Some(LinkBehind::Unread) && b.detail.contains("没有批准读取")));
     lab.approved.push(other.clone());
     let preview = stopped(&lab, &[&installed, &second]);
-    assert!(preview.blockers.iter().all(|b| b.detail.contains("对不上")));
+    assert!(preview
+        .blockers
+        .iter()
+        .all(|b| b.behind == Some(LinkBehind::Different) && b.detail.contains("对不上")));
 
     lab.approved.pop();
     lab.chosen = links[1..].iter().map(|p| (*p).clone()).collect();

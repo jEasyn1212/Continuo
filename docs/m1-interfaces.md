@@ -1479,7 +1479,8 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 
 | 字段 | 内容 |
 |---|---|
-| `held[].version` | 这一项现在的摘要，由已批准版本、候选和是否删除算出，提交决定时带回去。布局改动是整个落点一起接受的，这时摘要包含同一落点的所有布局项 |
+| `held[].version` | 这一项现在的摘要，由已批准版本、候选和是否删除算出，提交决定时带回去。接受这一条会连带接受别的条目时（`with`，§12.17），摘要把它们都算在内 |
+| `held[].with` | 接受这一条时一起接受的其他条目，见 §12.17 |
 | `held[].changes` | `FileChange[]`，从这个落点现在生效的版本到最新候选。从组合里移除时，文件还在库里，但对这个落点是 `remove`。条目自己的文件没变时，列出引起变化的组合、布局或代码文件。历史里已经找不到旧版本时是 `null` |
 | `conflicts` | `[{entry, version, local, remote}]`，`local`、`remote` 是 `{deleted, files: [{path, text?, unavailable?}]}`，只列两边不同的文件，`text` 是脱敏后的全文。同一批冲突要一起决定，所以 `version` 都一样。没有冲突，或冲突之后库又变了，就是空数组 |
 | `records[].changes` | `FileChange[]`，这次应用改了什么。只有最新 20 条有，更早的和找不到版本的是 `null` |
@@ -1659,6 +1660,25 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 有矛盾就返回 `blocked`，不确认、不写入。`details.conflicts[]` 和同步轮次的格式相同：`kind: "install_mode"`、`path`、`targets`（两边的落点都列）、`detail`；`details.next` 说明先统一装法。
 - 库里已经不给这个技能的落点不算，它下次应用时自己退出。
 
+**接受时，共用同一处的落点一起接受**（`sync/together.rs`）
+
+几个落点读同一个技能目录、同一份 `AGENTS.md` 时，那里只能有一种内容。以前 `sync.decide` 一次只接受一个落点，另外几个仍是旧版本，于是每一条都互相挡着，返回 `blocked`，`local.apply` 又要求先决定，没有出路。换装法、改成整文件加密、技能脚本变了、共用文字里多了动态命令，都会这样。
+
+- 接受一条时，把其他落点里**同一位置、同一条目、等的是同一个版本**（内容和装法都相同）的等待项一起放进这次确认。确认摘要列出全部落点，绑定包含每个落点各自的版本，验证档位按合起来的效果算。一次事务写入，一起记为已接受；中途失败就一起退回，都继续等。
+- 只并入那一条。那些落点在等的其他条目不动，继续等。原来因为布局变化才等的，之后仍按布局变化等你决定，不会因为接受了一部分就自动应用。例外：落点整个换了目录时，只能整个落点一起接受。
+- 直接接受某个落点的布局变化，照旧是这个落点的所有布局项一起接受。其中每一项又各自并入共用同一处的其他落点。
+- `defer`、`revoke`、`sync.unpin` 不并入，只作用于选中的那一条。
+- 有落点在那里要别的内容或别的装法，照旧返回 `blocked`，不确认、不写入。`details.others[]` 逐个列出：`item`、`target`；`state` 是 `waiting`（它自己也在等决定）、`kept`（本机撤销过或不要那个候选，保持原样）或 `unchanged`；`wants` 是它现在要的：`{install?: "symlink"|"copy", same_content}`，要移除时是 `{removed: true}`，判断不了时是 `null`。`details.next` 说明怎么办，`details.conflicts` 和以前一样。
+- 人看确认框期间，其中任何一个落点等的版本变了，整次作废，都不写：版本变了返回 `confirmation_stale`；带了 `version` 而等待项变了返回 `plan_changed`；某个落点已经不再要这个版本，返回 `blocked` 并点名。
+- 这样接受的是一条应用记录。`sync.undo_apply` 撤销它，所有落点一起回到原样，各留一个钉住项。只解除其中一个再接受，会返回 `blocked`，`others` 里另外几个是 `kept`；都解除后就能再次一起接受。
+
+| 字段 | 内容 |
+|---|---|
+| `sync.held` 的 `held[].with` | 接受这一条时会一起接受的其他条目，格式同 `item`（`落点:槽位:ID`），没有就是空数组。包括同一落点的其他布局项、布局里接手同一处文件的落点，和共用同一处的落点。`version` 的摘要也把它们算在内 |
+| `sync.decide` 接受后的 `with` | 这次实际一起接受了哪些，格式相同。`revoke`、`defer` 没有这个字段 |
+
+用例：`v2_library_ops` 的 `codex_landings::decide`（换装法、一个落点要的不一样、确认期间变化、写入失败、脚本和共用文字）、`v2_sealed::a_package_several_landings_link_becomes_a_private_copy_for_all_at_once`（改成加密）。
+
 **给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
 
 **用例**：`v2_writer` 的 `writer_swap`（两个方向，在每个写入步骤真实退出进程再恢复，恢复过程也逐步中断）和 `writer_races`（空位上突然多出东西、写到一半目录被挪走或换掉）、`v2_c4` 的 `c4_swap`（轮次、决定、撤销、中断）、`v2_c4_wiring` 的 `local_ops::an_apply_swaps_a_linked_skill_and_a_copy_both_ways`。
@@ -1689,7 +1709,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | 链接 | 怎么办 |
 |---|---|
 | 指向的内容核对过，和库里现在或历史上的某个版本一致 | 自动换掉或移除，不用再问 |
-| 自己的名字和库里的技能或文字相同，但内容对不上，或者没法核对 | 停在预览，等人选。每个链接一条 `blockers`：`kind: "unverified_link"`，`path` 是链接的位置，`link` 是链接里写的目标原样（相对路径也不展开），`detail` 说明是没批准读、还是内容不同 |
+| 自己的名字和库里的技能或文字相同，但内容对不上，或者没法核对 | 停在预览，等人选。每个链接一条 `blockers`：`kind: "unverified_link"`，`path` 是链接的位置，`link` 是链接里写的目标原样（相对路径也不展开），`behind` 是固定值：`unread` 没批准读或读不到、没核对过，`different` 核对了但内容不同；`detail` 是同一件事的整句说明 |
 | 名字不同，只是它指向的目录或文件和库里的重名 | 保留，不拦接管，列在 `kept_links` 里 |
 
 - **包里的链接**（交叉审查 C）：以前核对技能包时，包内链接指到哪就读到哪。现在每个链接逐个按解析后的最终位置核对范围，中间再经过一个链接也一样；范围之外的不读，当作对不上。安装位置上、库里也有这个文件的，可以用 `replace_links` 选走；多出来的链接，以及别处同名目录里的链接，仍是 `hand_edit`。技能根目录本身在范围外时，里面什么都不看，由规划器拦下。

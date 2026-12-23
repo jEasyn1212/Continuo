@@ -4,6 +4,7 @@
 //! round does.
 use super::*;
 
+mod decide;
 mod install;
 mod rollback;
 

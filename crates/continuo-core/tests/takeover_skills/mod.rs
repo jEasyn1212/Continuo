@@ -424,6 +424,7 @@ fn a_dozen_links_of_each_agent_go_checked_or_chosen_and_come_back() {
         assert_eq!(b["kind"], "unverified_link", "{b:#}");
         let path = Path::new(b["path"].as_str().unwrap());
         assert_eq!(json!(fs::read_link(path).unwrap()), b["link"]);
+        assert_eq!(b["behind"], "unread");
         links.push(b["path"].clone());
     }
     assert_eq!(links.len(), 36);

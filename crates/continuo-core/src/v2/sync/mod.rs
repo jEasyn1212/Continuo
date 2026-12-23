@@ -26,6 +26,7 @@ pub mod grants;
 pub mod launchd;
 mod merge;
 pub mod readers;
+mod together;
 
 pub(crate) use compute::{fresh_effects, item_effects, note_effects};
 
