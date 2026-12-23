@@ -30,6 +30,7 @@ mod state;
 mod sync_ops;
 mod takeover_ops;
 mod targets;
+mod vars_ops;
 mod vendor_ops;
 
 use super::{
@@ -585,7 +586,7 @@ fn refuse_confirmation_params(value: &Value) -> Result<()> {
 /// Validator for the catalog's schema subset: object with `properties`, `required`,
 /// `additionalProperties: false`; strings (`minLength`, `enum`, `format: id | sha256`),
 /// integers (`minimum`, `maximum`), booleans, nested closed objects, typed maps, and arrays
-/// (`minItems`, `uniqueItems`, item `format`). Adapted from the 0.7 `api::validate`.
+/// (`minItems`, `uniqueItems`, item `format`); `type: ["string", "null"]`. Adapted from the 0.7 `api::validate`.
 /// Errors name only schema fields, never a caller-supplied name or value.
 pub fn validate(schema: &Value, params: &Value) -> Result<()> {
     let object = params
@@ -630,6 +631,14 @@ fn string_ok(spec: &Value, value: &str) -> bool {
 }
 
 fn value_ok(spec: &Value, value: &Value) -> bool {
+    if let Some(types) = spec["type"].as_array() {
+        // `["string", "null"]`: a value, or none.
+        return types.iter().any(|t| match t.as_str() {
+            Some("null") => value.is_null(),
+            Some("string") => value.as_str().is_some_and(|s| string_ok(spec, s)),
+            _ => false,
+        });
+    }
     match spec["type"].as_str() {
         Some("string") => value.as_str().is_some_and(|s| string_ok(spec, s)),
         Some("integer") => value.as_u64().is_some_and(|n| {

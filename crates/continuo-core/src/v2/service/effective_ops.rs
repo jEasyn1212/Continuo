@@ -203,14 +203,37 @@ pub(super) fn round(
     commit: &str,
     fetched_at: Option<u64>,
 ) -> Result<Value> {
-    let report = with_engine(env, lock, |e| e.round(commit, fetched_at))?;
-    Ok(serde_json::to_value(report)?)
+    reported(env, lock, |e| e.round(commit, fetched_at))
 }
 
 /// The same round when only the layout of this machine changed ([`Engine::list`]).
 pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Value> {
-    let report = with_engine(env, lock, |e| e.list(commit))?;
-    Ok(serde_json::to_value(report)?)
+    reported(env, lock, |e| e.list(commit))
+}
+
+/// A round's report. `held` is everything that waits on this machine, so each row says whether
+/// it is `new`: not waiting before this round, or waiting for another version.
+fn reported(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    run: impl FnOnce(&Engine) -> Result<sync::Report>,
+) -> Result<Value> {
+    let before = ledger(env)?;
+    let report = with_engine(env, lock, run)?;
+    let mut out = serde_json::to_value(&report)?;
+    for (row, h) in out["held"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .zip(&report.held)
+    {
+        let same = before
+            .held(&h.key)
+            .is_some_and(|b| (&b.base, &b.candidate) == (&h.base, &h.candidate));
+        row["item"] = json!(h.key.to_string());
+        row["new"] = json!(!same);
+    }
+    Ok(out)
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.

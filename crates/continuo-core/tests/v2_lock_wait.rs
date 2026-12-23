@@ -47,6 +47,8 @@ fn locked_reads() -> Vec<(&'static str, Value)> {
         ("sync.held", json!({})),
         // What leaves with the old layout comes from the receipts.
         ("layout.preview_switch", json!({"layout": "default"})),
+        ("compose.preview", json!({})),
+        ("layout.preview_vars", json!({"vars": {"desk": "~/desk"}})),
         ("local.plan", json!({})),
         ("local.status", json!({})),
         ("local.takeover_preview", json!({})),
@@ -377,8 +379,8 @@ fn only_locked_calls_run_out_and_only_after_their_limit() {
         ("system.version", json!({})),
         ("sync.status", json!({})),
         ("sync.check", json!({})),
-        ("compose.preview", json!({})),
         ("layout.list", json!({})),
+        ("layout.vars", json!({})),
         ("local.scan", json!({})),
         ("device.list", json!({})),
         ("secret.list", json!({})),

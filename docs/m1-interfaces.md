@@ -660,11 +660,9 @@ sequenceDiagram
 - **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码、摘要第一行和高风险效果的种类计数（§12.12），人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
 - **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。它能认出来：`system.version` 的 `owner_auth` 是 `test-double`（普通构建是 `macos`，非 macOS 是 `unavailable`），CLI 第一次确认前在 stderr 打一行警告（§12.12）。
 - **确认文本是转义过的**（§12.12）：名字里的控制字符、换行、方向和不可见字符都显示成 `\x1b`、`\n`、`\u{202e}` 这样的转义，过长截断。看起来怪的名字就是名字本身怪，不要当成 Continuo 自己的提示。预览和列表这类读接口（如 `sync.held`、接管预览）的 JSON 仍是原文，网页按文本显示，不是确认面。
-- **移除连接或技能只改了生效清单，没改原生文件**（§6 最后一行）：被删掉的 MCP 连接仍留在 agent 的配置里，会继续启动。补上之前，不要把 `library.delete` 或接受删除说成「agent 里已经没有了」。
-- **读操作会排队**：`library.list / read / preview`、`adapter.list`、`sync.held`、`layout.preview_switch`、`local.plan / status / receipts / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
+- **读操作会排队**：`library.list / read / preview`、`adapter.list`、`sync.held`、`compose.preview`、`layout.preview_switch / preview_vars`、`local.plan / status / receipts / rollback_preview / reclaim_preview / takeover_preview / takeover_revert_preview` 要拿全机唯一的独占锁，同时发起时一个接一个跑，负载高时后面的要等几秒。读之间共享锁暂不做：很多写入函数靠 `&TxLock` 证明自己是唯一的写入者，要逐个核对。
 - **联网时一直持锁**：`sync.run` 从取回、核对到推送都在同一次持锁里；`repo.remote`、`repo.join`、`sync.rebuild` 联网核对或取回时，以及发布密钥、批准设备、`library.encrypt` 等发布类操作取回和推送时也是。单条 git 命令最长 60 秒，网络慢时上面那些读操作会等满 10 秒后报 `busy`。`sync.status` 不拿锁，这时仍能读。
-- **等人输入时持锁**：确认框和 macOS 验证弹出时不持锁（`authorize` 在两次拿锁之间，`repo.join` 的两次核对也是）。但 `secret.set` 等人输入密钥值，`recovery.create` 等人输入或重打口令，都在 `commit` 里，这时持锁，上面那些读操作会等满 10 秒后报 `busy`。要改得在确认和拿锁之间加一个输入阶段，属于确认流程，未改。
-- **不拿锁的读操作**（`sync.status`、`compose.preview`、`layout.list` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
+- **不拿锁的读操作**（`sync.status`、`layout.list`、`layout.vars` 等）与写入同时进行时，几个字段可能来自写之前和写之后，或返回 `blocked`、`external_change` 一类的错误，写完后再读一次即可。
 
 ## 10. B1 格式与组合
 
@@ -1348,6 +1346,8 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 - `targets[].waiting`：本来就冻结或钉住的条目，这次写入不会让它生效。
 - `targets[].also`：`[{item, class, reasons}]`，这次没改到、但本机还没生效的条目，写入后那一轮会一起处理。刚导入、还没应用过时一定会有。`items` 为空的落点就是只因为它才列出来的。`files` 已经算上其中 `auto` 的部分。
 - `targets[].error`：这个落点算不出文件，附错误码和说明。
+- `items` 也会因为整个落点换了目录而为空：内容没变，`files` 里有新旧两处的路径。
+- `unresolved`：`[{target, title, agent, code, message, details}]`，现在算不出影响的落点和原因，例如缺变量、agent 不在。它们不影响 `targets` 里的其他落点。`targets` 为空而这里不为空时，页面写「暂时算不出影响」，不要写「没有影响」。自己停用的落点不列。确认正文里也有一行「暂时算不出影响的落点」。
 
 **`library.write`** `{kind, id, content | fields, path?, executable?, expected?, plan?}`；**`library.delete`** `{kind, id, expected, plan?}`；**`library.rename_id`** `{kind, id, new_id, expected?, plan?}`
 
@@ -1360,6 +1360,7 @@ const outcome = await run("layout.select", { layout, plan: preview.digest });
 
 - 只提交到本机，`sync.run` 才推送。内容没变时 `written: false`，没有新提交，`apply` 为 `null`。
 - 提交后在同一事务里跑一轮 C4：纯文字按现有规则自动生效，用 `apply.record` 可以 `sync.undo_apply`；其余冻结在 `apply.held`，到同步页处理。`apply.error` 表示已经提交、但那一轮没跑成，下次同步会补上。
+- `apply.held` 是这台电脑上**全部**在等决定的条目，不只这次保存造成的。每行有 `item`（传给 `sync.decide`）和 `new`：`true` 是这一轮才开始等，或者等的版本变了；`false` 是之前就在等。所有返回 `apply` 的操作都一样。
 - 所以高风险改动要确认两次：先确认写进库，再用 `sync.decide` 确认在本机生效。
 
 | 错误码 | 什么时候 | 页面怎么办 |
@@ -1977,3 +1978,72 @@ Codex 的根落点和各个 profile 读同一个 `AGENTS.md`、同一个技能�
 - 命令行：`continuo vendor update ID` 看差异，`continuo vendor update ID --commit OID` 更新。
 
 **还没做**　技能详情页里的更新入口（知识库页，D2b）；「本机改了第三方快照」时转成自有技能。
+
+### 12.26 布局变量：看、预览、设置
+
+布局里的 `${var:名}` 在每台电脑上可以有自己的值，存在 `local.toml` 的 `[vars]`，不进知识库、不同步。以前只能手改这个文件。
+
+| 操作 | 权限 | 确认 | 做什么 |
+|---|---|---|---|
+| `layout.vars` `{layout?}` | read + admin | 不需要 | 列出布局的变量、现在的值、谁在用。不拿锁 |
+| `layout.preview_vars` `{vars}` | read + admin | 不需要 | 预览改了以后的影响，不写任何东西 |
+| `layout.set_vars` `{vars, plan}` | write + admin | 本机确认（和 `layout.select` 同档） | 只改 `local.toml`，保留注释和顺序 |
+
+**`layout.vars`**　不传 `layout` 就是这台电脑正在用的布局。
+
+```json
+{"layout": "default", "selected": true, "vars": [
+  {"name": "code", "default": "~/Code", "local": null, "value": "/Users/…/Code",
+   "targets": ["claude-code", "trip"], "mcp": ["press"]},
+  {"name": "trip", "default": null, "local": null, "value": null, "targets": ["trip"], "mcp": []}]}
+```
+
+- `default` 是布局里写的默认值，`local` 是这台电脑设的，`value` 是最后得到的值（`~/` 和嵌套的变量已展开）。
+- `value` 为 `null` 就是缺值，用到它的落点写不了。换新电脑时要填的就是这些。
+- `targets`、`mcp`：用到它的落点和 MCP 连接，隔着别的变量用到的也算。两个都空就是没人用，只是在本机设过。
+
+**`layout.preview_vars`**　`vars` 是 `{"名": "新值"}`，传 `null` 就是去掉本机的值、改回布局的默认值。一次可以改几个。
+
+```json
+{"layout": "default", "head": "20a9…", "plan": "b65b…", "unchanged": false,
+ "tier": "confirm", "assurance": "presence", "effects": [{"kind": "layout_change", "detail": "…"}],
+ "vars": [{"name": "trip", "default": null, "before": {"local": null, "value": null},
+           "after": {"local": "~/away", "value": "/Users/…/away"}, "targets": ["trip"], "mcp": []}],
+ "targets": [],
+ "unresolved": []}
+```
+
+- `targets` 的每一行和 `library.preview` 的完全一样（§12.14），可以用同一个组件显示。
+- `unresolved` 也一样，多一个 `stops`：`true` 是本来能写、改了以后写不了。它的文件先留着，不会删。
+- `unchanged: true` 时，`layout.set_vars` 不用确认，什么都不写。
+
+**`layout.set_vars`**　返回
+
+```json
+{"layout": "default", "written": true, "vars": [{"name": "trip", "local": "~/away", "value": "/Users/…/away"}],
+ "apply": {"held": [{"item": "trip:always:claude-code-instructions", "new": true}]}, "next": "…"}
+```
+
+`apply` 和 `layout.select` 的一样（§12.21）：在同一事务里算一轮，不联网，也不动 agent 的文件。`apply.error` 是值已经存好，只是影响还没算出来，下次 `sync.run` 会列出来。
+
+**存好以后怎么应用**
+
+| 落点 | 用什么 |
+|---|---|
+| 从没写过（刚补上缺的变量） | `local.plan`，再 `local.apply`，一次确认整个落点 |
+| 写过，换了目录 | `sync.decide` 接受 `apply.held` 里这个落点的任一条：新目录写入、旧目录撤除，是一次确认 |
+| 目录没变，只有 MCP 连接变了 | 对那一条 `sync.decide`，高风险，验证机主 |
+
+**换新电脑**：`layout.select` 选布局，`layout.vars` 找出 `value` 为 `null` 的，请人填，`layout.preview_vars`、`layout.set_vars`，再逐个落点应用。`layout.list` 的 `needs` 只有落点目录要的变量，不含只有 MCP 连接用到的，所以以 `layout.vars` 为准。
+
+| 错误码 | 什么时候 |
+|---|---|
+| `invalid_params` | `vars` 为空、名字不合规、值为空或有换行（`details.variable`） |
+| `not_found` | 这台电脑还没选布局 |
+| `blocked` | 值像密钥（不回显值，请改用 `secret.*`）；这台电脑的知识库停在旧版本，要先处理等待的改动 |
+| `plan_changed` | 预览以后 `vars`、`local.toml`、知识库或影响变了 |
+| `needs_local_confirmation` | MCP、后台和浏览器不能自批 |
+
+命令行：`continuo layout vars [--layout ID]`；`continuo layout set trip=~/away` 看预览，加 `--plan <摘要>` 才设置；`--unset trip` 去掉。
+
+用例：`tests/layout_vars/mod.rs`。

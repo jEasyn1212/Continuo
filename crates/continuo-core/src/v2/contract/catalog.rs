@@ -101,6 +101,7 @@ pub fn title(method: &str) -> &str {
         "import.commit" => "导入",
         "import.batch_commit" => "批量导入",
         "layout.select" => "切换布局",
+        "layout.set_vars" => "设置布局变量",
         "layout.save_from_local" => "另存为布局",
         "sync.remove_path_backup" => "删除修复备份",
         "sync.repair" => "修复同步",
@@ -186,6 +187,12 @@ fn one_of(values: &[&str]) -> Value {
 }
 fn kind() -> Value {
     one_of(&["note", "skill", "mcp", "set", "layout"])
+}
+
+/// Variable name → value on this machine; `null` takes it away.
+fn vars() -> Value {
+    let value = json!({"type": ["string", "null"], "minLength": 1});
+    json!({"type": "object", "propertyNames": string(), "additionalProperties": value})
 }
 
 fn schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
@@ -436,6 +443,15 @@ fn build() -> Vec<Operation> {
         op("layout.select", "B2", WA, Risk,
             "Switch this machine to a layout from an exact preview",
             schema(&[("layout", id()), ("plan", sha256())], &["layout", "plan"])),
+        op("layout.vars", "B2", RA, Never,
+            "List the variables of a layout: its defaults, this machine's values and who needs them",
+            schema(&[("layout", id())], &[])),
+        op("layout.preview_vars", "B2", RA, Never,
+            "Preview giving layout variables a value on this machine: targets, connections and files that change",
+            schema(&[("vars", vars())], &["vars"])),
+        op("layout.set_vars", "B2", WA, Risk,
+            "Set or remove this machine's values of layout variables from an exact preview",
+            schema(&[("vars", vars()), ("plan", sha256())], &["vars", "plan"])),
         op("layout.save_from_local", "M2", WA, Risk,
             "Save this machine's differences as a new layout",
             schema(&[("layout", id())], &["layout"])),
