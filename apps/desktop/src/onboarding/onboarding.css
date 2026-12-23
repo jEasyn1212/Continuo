@@ -1,0 +1,198 @@
+.ob-steps {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ob-steps > li {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 18px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+}
+.ob-steps > .ob-now {
+  padding: 16px 18px;
+  background: var(--surface);
+  border-color: var(--line);
+  box-shadow: var(--shadow);
+}
+.ob-mark {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.ob-now > .ob-mark {
+  background: var(--accent);
+  color: var(--surface);
+}
+.ob-done > .ob-mark {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.ob-steps h2 {
+  line-height: 22px;
+}
+.ob-todo h2 {
+  color: var(--muted);
+  font-weight: 500;
+}
+.ob-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.ob-body,
+.ob-block {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ob-body {
+  margin-top: 12px;
+}
+.ob-field {
+  display: grid;
+  gap: 5px;
+}
+.ob-field label {
+  font-weight: 600;
+}
+.ob-ended {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.ob-ended > .notice {
+  width: 100%;
+}
+.ob-list {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.ob-list > li {
+  padding-left: 14px;
+  position: relative;
+}
+.ob-list > li::before {
+  content: "·";
+  position: absolute;
+  left: 3px;
+  color: var(--faint);
+}
+.ob-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  cursor: pointer;
+}
+.ob-check input {
+  margin-top: 3px;
+}
+.ob-check > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ob-check small {
+  display: block;
+}
+.ob-group {
+  display: grid;
+  gap: 6px;
+}
+.ob-items > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding: 11px 0;
+}
+.ob-items > li + li {
+  border-top: 1px solid var(--line);
+}
+.ob-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ob-more {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 11px;
+  margin-left: 23px;
+}
+.ob-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 11px;
+}
+.ob-body details > summary {
+  padding: 4px 0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.ob-body details > summary::before {
+  content: "▸ ";
+}
+.ob-body details[open] > summary::before {
+  content: "▾ ";
+  transform: none;
+}
+.ob-body details code {
+  display: block;
+}
+.ob-sources code {
+  color: var(--muted);
+}
+@media (max-width: 560px) {
+  .ob-steps > li {
+    padding-inline: 10px;
+    gap: 9px;
+  }
+  .ob-more {
+    margin-left: 0;
+  }
+  .ob-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.ob-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.ob-choices {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ob-check input[type="radio"] {
+  width: 14px;
+  min-height: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  box-shadow: none;
+  accent-color: var(--accent);
+}
+.ob-why {
+  width: 100%;
+}
+.ob-body summary {
+  list-style: none;
+  overflow-wrap: anywhere;
+}
