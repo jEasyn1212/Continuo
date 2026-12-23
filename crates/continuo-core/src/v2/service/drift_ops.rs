@@ -127,6 +127,8 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         let mut row = json!({"target": target.id, "agent": target.agent, "regions": reviews});
         if let Some(g) = given_back.given_back(&target.id, instance) {
             row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
+        } else if !ledger.started(&target.id, instance) {
+            row["not_started"] = json!(true);
         }
         rows.push(row);
     }

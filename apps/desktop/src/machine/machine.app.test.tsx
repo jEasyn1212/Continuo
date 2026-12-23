@@ -208,6 +208,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       landing("leaving"),
       landing("newer"),
       landing("mine"),
+      landing("untouched"),
     );
   const one = (target: string, state: string) => ({
     target,
@@ -217,13 +218,15 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   status = {
     targets: [
       one("fine", "clean"),
-      { target: "new", agent: "new", regions: [] },
+      { target: "new", agent: "new", regions: [], not_started: true },
       one("edited", "edited"),
       one("frozen", "clean"),
       one("old-tool", "clean"),
       one("leaving", "remove"),
       one("newer", "something_new"),
       one("mine", "edited"),
+      // It shares a file that another landing already writes.
+      { ...one("untouched", "update"), not_started: true },
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
@@ -247,6 +250,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "❄冻结中",
     "−会移除",
     "○还没写入",
+    "○还没写入",
     "✔一致",
   ]);
   await click(/Frozen/);
@@ -256,8 +260,20 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   expect(openPage).toHaveBeenCalledWith("sync", "waiting");
 });
 
+test("A landing whose agent has its own copy already is led to the takeover", async () => {
+  status.targets = [
+    { target: "claude-code", agent: "x", regions: [], not_started: true },
+  ];
+  answers["local.plan"] = () => no("blocked");
+  await open();
+  await screen.findByText(/下面的「接管」会替换它，并且先备份/);
+  expect(text()).toContain("应用或接管以后才会自动更新");
+});
+
 test("Cancelling writes nothing and keeps the preview; confirming shows the receipt", async () => {
-  status.targets = [{ target: "claude-code", agent: "x", regions: [] }];
+  status.targets = [
+    { target: "claude-code", agent: "x", regions: [], not_started: true },
+  ];
   answers["local.plan"] = () =>
     ok(
       plan([file(".claude/CLAUDE.md", "@@ -1 +1 @@\n-old\n+new\n")], {
@@ -412,7 +428,9 @@ test("A landing that got another folder waits for a decision, not for a hand edi
 
 test("A landing never written is written with one confirmation, whatever waits for it", async () => {
   sync = { held: ["claude-code:always:rules"] };
-  status.targets = [{ target: "claude-code", agent: "x", regions: [] }];
+  status.targets = [
+    { target: "claude-code", agent: "x", regions: [], not_started: true },
+  ];
   answers["local.plan"] = () =>
     ok(plan([file("a.md", "@@ -0,0 +1 @@\n+new", "create")]));
   await open();
@@ -509,8 +527,8 @@ test("A switch says what will go and what stays, then leads to deciding", async 
     held: [
       { base: "a", candidate: null },
       { base: "a", candidate: "b" },
-      { base: null, candidate: "b" },
     ],
+    not_started: ["claude-code"],
   });
   expect(
     [...preview.querySelectorAll(".files li")].map((li) => li.textContent),
@@ -1114,8 +1132,8 @@ test("A missing variable is filled in, previewed, confirmed, and nothing else mo
         held: [
           { base: "a", candidate: "b", new: false },
           { base: "a", candidate: "b", new: true },
-          { base: null, candidate: "b", new: true },
         ],
+        not_started: ["claude-code"],
       },
     });
   };
@@ -1128,7 +1146,7 @@ test("A missing variable is filled in, previewed, confirmed, and nothing else mo
   });
   // Only what this change made wait.
   expect(text()).toContain("有 1 项等你决定");
-  expect(text()).toContain("新的落点请在上面看过差异，再写入");
+  expect(text()).toContain("还没写过的落点请在上面看过差异，再写入");
   await screen.findByText("~/other");
   await click("去决定");
   expect(openPage).toHaveBeenCalledWith("sync", "waiting");

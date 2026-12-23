@@ -12,7 +12,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-const FOLD: &str = "---\nname: fold\ndescription: Fold\n---\n\nOnce.\n";
+pub(super) const FOLD: &str = "---\nname: fold\ndescription: Fold\n---\n\nOnce.\n";
 const CRANE: &str = "---\nname: crane\ndescription: Crane\n---\n\nTwice.\n";
 const TARGETS: [&str; 3] = ["claude-code", "codex", "hermes"];
 
@@ -98,7 +98,7 @@ impl House {
     }
 
     /// Another device pushes `text` as `path`.
-    fn pushed_by_another(&self, path: &str, text: &str) {
+    pub(super) fn pushed_by_another(&self, path: &str, text: &str) {
         let other = self.home.join("other-device");
         let git = Git::default();
         if !other.exists() {
@@ -125,7 +125,7 @@ impl House {
             .unwrap();
     }
 
-    fn times(&self, path: &str, text: &str) -> usize {
+    pub(super) fn times(&self, path: &str, text: &str) -> usize {
         self.read(path).matches(text).count()
     }
 }

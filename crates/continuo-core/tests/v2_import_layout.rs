@@ -6,6 +6,7 @@
 mod given_back;
 mod grades;
 mod not_installed;
+mod not_started;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},
@@ -946,7 +947,11 @@ fn a_new_agent_is_connected_without_importing_anything() {
     );
     assert_eq!(moved(&house, &before), ["layouts/default.toml"]);
     let plan = house.ok("local.plan", json!({"target": "codex"}));
-    assert_eq!(plan["tier"], "auto", "the import read this root: {plan}");
+    // The import read this root, so the place itself is nothing new: only the first write asks.
+    let effects = plan["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{plan}");
+    let detail = effects[0]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("第一次写进落点 codex"), "{plan}");
 }
 
 /// A connection that came with a secret is recognised without looking at the value.

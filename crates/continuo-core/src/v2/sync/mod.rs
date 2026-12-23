@@ -83,6 +83,9 @@ pub trait Hooks {
     fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
         false
     }
+    /// Whether a landing waits for the person's first `local.apply` or takeover
+    /// ([`Ledger::started`](crate::v2::effective::Ledger::started)) before a round writes it.
+    fn first_by_hand(&self) -> bool;
     /// Held copies somebody besides the ledger still reads.
     fn read_copies(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
@@ -153,6 +156,9 @@ pub struct Report {
     /// Landings this round left alone because the person gave them back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub given_back: Vec<String>,
+    /// Landings this round left alone because nobody applied them or took them over here yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_started: Vec<String>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,

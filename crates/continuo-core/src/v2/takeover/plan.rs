@@ -601,7 +601,7 @@ impl Takeover<'_> {
         let mut field_rules: Vec<FieldRule> = Vec::new();
         let mut mem_sources = MemoryView::new();
         let mut held_copy_changes: BTreeMap<PathBuf, FileChange> = BTreeMap::new();
-        let mut always_bodies_by_path: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        let mut always_by_path: BTreeMap<PathBuf, BTreeMap<String, String>> = BTreeMap::new();
         let mut symlink_marked_ops: Vec<(
             String,
             PathBuf,
@@ -1055,11 +1055,9 @@ impl Takeover<'_> {
             for planned_op in plan.ops {
                 if let FileOp::MarkedBlock { path, .. } = &planned_op.op {
                     let phys = resolver.resolve(path)?;
-                    let bodies = always_bodies_by_path.entry(phys.clone()).or_default();
+                    let notes = always_by_path.entry(phys.clone()).or_default();
                     for note in &rendered_target.always {
-                        if !bodies.iter().any(|b| b == &note.body) {
-                            bodies.push(note.body.clone());
-                        }
+                        notes.insert(note.id.clone(), note.body.clone());
                     }
                     if let Some(NodeState::Symlink {
                         target: link_target,
@@ -1454,7 +1452,8 @@ impl Takeover<'_> {
         changes.extend(found.removed.into_values());
 
         // Post-process MarkedBlock regular files: strip legacy `my-hub` / `my-skills` blocks and
-        // exact verbatim duplicates of imported always notes outside the managed block (so the
+        // exact verbatim duplicates of imported always notes outside the managed block, as they
+        // are now or were when they were imported: the library goes on before a takeover (so the
         // agent never reads imported content twice and no legacy markers remain after takeover!).
         let mut legacy_blocks_by_path: BTreeMap<PathBuf, Vec<LegacyBlock>> = BTreeMap::new();
         let mut deduped_by_path: BTreeMap<PathBuf, usize> = BTreeMap::new();
@@ -1530,10 +1529,16 @@ impl Takeover<'_> {
                         continue;
                     }
                 };
-            let bodies: Vec<&str> = always_bodies_by_path
-                .get(&change.path)
-                .map(|v| v.iter().map(String::as_str).collect())
-                .unwrap_or_default();
+            let mut bodies = BTreeSet::new();
+            for (id, body) in always_by_path.get(&change.path).into_iter().flatten() {
+                bodies.insert(body.clone());
+                if !outside_before.trim().is_empty() {
+                    bodies.extend(self.staging.past_notes(&commit, id)?);
+                }
+            }
+            // A version may be the beginning of a longer one.
+            let mut bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+            bodies.sort_by_key(|body| std::cmp::Reverse(body.len()));
             match strip_legacy_and_imported(&outside_before, &bodies) {
                 Ok((cleaned_outside, legacy_blocks, deduped)) => {
                     if !legacy_blocks.is_empty() || deduped > 0 {
@@ -1714,6 +1719,7 @@ impl Takeover<'_> {
                     },
                 });
             }
+            next_ledger.start(tid, &landing.instance);
             next_ledger.landings.insert(tid.clone(), landing.clone());
         }
         next_ledger.held.clear();

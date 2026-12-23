@@ -121,6 +121,10 @@ impl Hooks for ServiceHooks<'_> {
         self.takeover.given_back(target, instance).is_some()
     }
 
+    fn first_by_hand(&self) -> bool {
+        true
+    }
+
     fn read_copies(&self) -> BTreeSet<PathBuf> {
         self.takeover.fixed_copies()
     }

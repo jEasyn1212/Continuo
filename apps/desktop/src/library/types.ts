@@ -131,6 +131,8 @@ export interface Written {
       key: { target: string; slot: string; id: string };
       new?: boolean;
     }[];
+    /** Landings nobody applied or took over on this computer yet: left alone. */
+    not_started?: string[];
     error?: { code: string; message: string };
   } | null;
 }

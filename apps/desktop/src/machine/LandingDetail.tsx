@@ -31,6 +31,7 @@ import {
   editsOf,
   givenBack,
   heldOf,
+  notStarted,
   regionsOf,
   UNREADABLE,
   type State,
@@ -60,11 +61,11 @@ export function LandingDetail({
   const title = useTitle();
   const change = useChange(reread);
   const { id } = landing;
-  const regions = regionsOf(status, id);
+  // What others wrote to a file it shares is not its own yet.
+  const fresh = notStarted(status, id);
+  const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
   const edits = editsOf(regions, held);
-  // Never written: nothing here to protect, so all of it is previewed and confirmed at once.
-  const fresh = !!status && !regions.length;
   const kept = status?.targets.find((t) => t.target === id)?.kept_packages;
   const exposed =
     status?.readable_by_others?.paths.filter((path) =>
@@ -143,9 +144,10 @@ export function LandingDetail({
           <WritePlan
             target={id}
             back={back}
+            fresh={fresh}
             settled={
               !back &&
-              regions.length > 0 &&
+              !fresh &&
               regions.every((r) => ["clean", "kept"].includes(r.status))
             }
             round={round}
@@ -223,6 +225,7 @@ function WritePlan({
   target,
   settled,
   back,
+  fresh,
   round,
   change,
 }: {
@@ -231,6 +234,8 @@ function WritePlan({
   settled: boolean;
   /** Given back: writing it is what has it written by itself again. */
   back: boolean;
+  /** Never applied or taken over here. */
+  fresh: boolean;
   round: number;
   change: Change;
 }) {
@@ -242,17 +247,16 @@ function WritePlan({
   );
   if (loading) return <p role="status">正在预览…</p>;
   if (error) {
-    const waits =
-      error instanceof ServiceError &&
-      error.code === "blocked" &&
-      Array.isArray(error.details.items);
+    const blocked = error instanceof ServiceError && error.code === "blocked";
+    const waits = blocked && Array.isArray(error.details.items);
     return (
       <>
         {back && <h3>重新应用</h3>}
         <ErrorNotice error={error} retry={reload} retryLabel="重新预览" />
-        {back && !waits && (
+        {(back || (fresh && blocked)) && !waits && (
           <p className="muted">
-            多半是 agent 里原有的那份还在。重新接管会替换它，并且先备份。
+            多半是 agent 里原有的那份还在。
+            {back ? "重新接管" : "下面的「接管」"}会替换它，并且先备份。
           </p>
         )}
         {waits && (

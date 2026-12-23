@@ -183,6 +183,8 @@ pub enum Reason {
     /// The person gave the landing back with a takeover: only they write there. A preview says
     /// so; a round passes the landing over and holds nothing.
     GivenBack,
+    /// Nobody applied the landing or took it over on this machine yet. The same as above.
+    NotStarted,
     /// A reader of the active worktree cannot be redirected to the approved copy this round.
     Unisolated,
     /// Another target reads the same physical resource and holds it.
@@ -199,6 +201,7 @@ impl Reason {
             }
             | Reason::NoAnswer
             | Reason::GivenBack
+            | Reason::NotStarted
             | Reason::Unisolated => Class::Pause,
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
             Reason::Effect { .. }

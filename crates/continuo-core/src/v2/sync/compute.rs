@@ -88,6 +88,8 @@ pub(super) struct Planned {
     pub held: Vec<Held>,
     /// Landings left alone because the person gave them back.
     pub given_back: BTreeSet<String>,
+    /// Landings left alone because nobody applied them or took them over here yet.
+    pub not_started: BTreeSet<String>,
 }
 
 struct Next {
@@ -133,6 +135,15 @@ struct Rendered {
 fn waits_for_person(target: &str) -> crate::Error {
     Code::Blocked
         .err("你退回了这个落点的接管，这里先不自动写；要恢复，请对它重新应用或者重新接管")
+        .details(serde_json::json!({
+            "target": target,
+            "next": "local.apply for this target, or local.takeover",
+        }))
+}
+
+fn waits_for_first_apply(target: &str) -> crate::Error {
+    Code::Blocked
+        .err("还没有写进这个 agent；先应用到这个落点，或者接管，以后才会自动更新")
         .details(serde_json::json!({
             "target": target,
             "next": "local.apply for this target, or local.takeover",
@@ -683,13 +694,13 @@ impl Engine<'_> {
 
     /// Serve every next target: worktree-backed items from the worktree at `w` when it holds
     /// exactly that version, else from a held copy; copy installs always from a held copy;
-    /// `${skill_dir:}` from the bound copy. What was given back never reads the worktree again:
+    /// `${skill_dir:}` from the bound copy. What is left to the person never reads the worktree again:
     /// it could not follow. Returns the held copies still to write.
     fn serve(
         &self,
         next: Vec<(String, Next)>,
         at_w: &Entries,
-        given_back: &BTreeSet<String>,
+        by_hand: &BTreeSet<String>,
         copies: &mut BTreeMap<PathBuf, FileChange>,
         unservable: &mut BTreeSet<EntryKey>,
     ) -> Result<Vec<Served>> {
@@ -706,7 +717,7 @@ impl Engine<'_> {
                 commits.insert(effective::slot_key(slot, &id), v.commit.clone());
                 let in_worktree = match &item {
                     Item::Skill(s) if s.install == SkillInstall::Copy => None,
-                    _ if given_back.contains(&tid) => None,
+                    _ if by_hand.contains(&tid) => None,
                     Item::Skill(_) | Item::OnDemand(_) => self.worktree_source(&item, at_w)?,
                     _ => None,
                 };
@@ -1174,6 +1185,7 @@ impl Engine<'_> {
             Some(c) => self.hooks.absent(c)?,
             None => Absent::new(),
         };
+        let missing: BTreeSet<String> = absent.keys().cloned().collect();
         // Given back by the person: not rendered, and nothing of theirs is anyone's to remove.
         let mut given_back = BTreeSet::new();
         for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
@@ -1184,6 +1196,20 @@ impl Engine<'_> {
                 given_back.insert(id.clone());
             }
         }
+        // Never applied here: not rendered either, but nothing there is recorded as its own, so
+        // it holds no other landing back.
+        let mut not_started = BTreeSet::new();
+        if self.hooks.first_by_hand() {
+            for (instance, id) in (l.landings.iter().map(|(id, a)| (&a.instance, id)))
+                .chain(pairs.iter().map(|(i, t)| (i, &t.id)))
+            {
+                if !given_back.contains(id) && !l.started(id, instance) {
+                    absent.entry(id.clone()).or_default();
+                    not_started.insert(id.clone());
+                }
+            }
+        }
+        let by_hand: BTreeSet<String> = given_back.union(&not_started).cloned().collect();
         let confidential = Confidential::load(self.staging);
         // Targets whose agent did not say its version: they wait, and what is on record about
         // them stays (an instance without a version would outlive the slow moment).
@@ -1249,9 +1275,9 @@ impl Engine<'_> {
                 for k in keys.difference(later) {
                     let a = approved.get(k);
                     let d = desired.get(k);
-                    // The one thing of a landing given back that a round may not pass over: a
+                    // The one thing of a landing left to the person that a round may not pass over: a
                     // connection the agent still runs that would load other code.
-                    if given_back.contains(&k.target)
+                    if by_hand.contains(&k.target)
                         && !match a.map(|a| (&a.item, &a.commit)) {
                             Some((Item::Mcp(m), at)) if readers::opaque(m) => {
                                 self.code_changed(at, c)?
@@ -1406,6 +1432,9 @@ impl Engine<'_> {
                     let runs = matches!(approved.get(k).map(|a| &a.item), Some(Item::Mcp(m)) if readers::opaque(m));
                     if given_back.contains(&k.target) && !runs {
                         return Err(waits_for_person(&k.target));
+                    }
+                    if not_started.contains(&k.target) {
+                        return Err(waits_for_first_apply(&k.target));
                     }
                     if silent.contains(&k.target) || h.reasons.contains(&Reason::NoAnswer) {
                         return Err(Code::ProbeFailed
@@ -1595,11 +1624,10 @@ impl Engine<'_> {
                     .filter(|(k, _)| !held_by_tiers(&tiers, k))
                     .map(|(k, (_, _, t))| (k.clone(), t.clone()))
                     .collect();
-                let next =
-                    self.next_targets(&l, &pairs, &returning, &approved, &moving, &given_back);
+                let next = self.next_targets(&l, &pairs, &returning, &approved, &moving, &by_hand);
                 let mut copies = BTreeMap::new();
                 let mut unservable = BTreeSet::new();
-                let served = self.serve(next, &at_w, &given_back, &mut copies, &mut unservable)?;
+                let served = self.serve(next, &at_w, &by_hand, &mut copies, &mut unservable)?;
                 // An entry that moves but cannot be served is frozen (paused); an approved
                 // reader that cannot be redirected keeps the worktree where it is.
                 let mut added = false;
@@ -1802,6 +1830,29 @@ impl Engine<'_> {
                     left.push(old.place());
                 }
             }
+        }
+        // One nobody applied that the layout dropped leaves nothing behind.
+        next.landings.retain(|id, _| {
+            commit.is_none()
+                || !not_started.contains(id)
+                || desired_ids.contains(id.as_str())
+                || missing.contains(id)
+        });
+        // Whoever was written here goes on being written, under the name and at the place it has
+        // now; one that is only missing for the moment keeps its place.
+        let mut started: BTreeMap<String, Instance> = next
+            .landings
+            .iter()
+            .filter(|(id, a)| l.started(id, &a.instance) || moving.keys().any(|k| &k.target == *id))
+            .map(|(id, a)| (id.clone(), a.instance.clone()))
+            .collect();
+        for (id, at) in l.starts() {
+            if missing.contains(&id) {
+                started.entry(id).or_insert(at);
+            }
+        }
+        if l.started.is_some() || !started.is_empty() {
+            next.started = Some(started);
         }
         // Connections that read the worktree follow it while they stay.
         if let Some(w) = &w {
@@ -2032,6 +2083,7 @@ impl Engine<'_> {
             grants,
             held: held_list,
             given_back,
+            not_started,
         })
     }
 
@@ -2042,7 +2094,7 @@ impl Engine<'_> {
         returning: &[Landing],
         approved: &Entries,
         moving: &BTreeMap<EntryKey, Option<Versioned>>,
-        given_back: &BTreeSet<String>,
+        by_hand: &BTreeSet<String>,
     ) -> Vec<(String, Next)> {
         let mut ids: BTreeSet<String> = l.landings.keys().cloned().collect();
         ids.extend(moving.keys().map(|k| k.target.clone()));
@@ -2051,7 +2103,7 @@ impl Engine<'_> {
             let landing = l.landings.get(&tid);
             let desired = pairs.iter().find(|(_, t)| t.id == tid);
             let moves = moving.keys().any(|k| k.target == tid);
-            // Given back: left as it is, once nothing of it reads the active worktree or a copy
+            // Given back or never applied: left as it is, once nothing of it reads the active worktree or a copy
             // that is gone.
             let reads = |a: &Landing| {
                 let skills = a.target.skills.iter().map(|s| &s.source);
@@ -2059,7 +2111,7 @@ impl Engine<'_> {
                 let mut sources = skills.chain(notes);
                 sources.any(|path| path.starts_with(self.worktree) || !path.exists())
             };
-            if given_back.contains(&tid) && !moves && !landing.is_some_and(reads) {
+            if by_hand.contains(&tid) && !moves && !landing.is_some_and(reads) {
                 continue;
             }
             // Part of a layout change went along with another landing: the rest still waits as

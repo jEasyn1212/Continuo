@@ -11,9 +11,12 @@
 //!   previews, reports, or errors.
 use super::legacy::LegacyEntry;
 use crate::{
-    v2::contract::{
-        digest_json, node_sha256, paths::physical_path, plan::dir_mode_changed, redact::redact,
-        Code, Instance, LocalPaths, NodeState, Ownership, TxLock,
+    v2::{
+        contract::{
+            digest_json, node_sha256, plan::dir_mode_changed, redact::redact, Code, Instance,
+            LocalPaths, NodeState, Ownership, TxLock,
+        },
+        effective::same_place,
     },
     Result,
 };
@@ -263,12 +266,7 @@ pub struct GivenBack {
 
 impl GivenBack {
     fn is(&self, target: &str, at: &Instance) -> bool {
-        self.target == target
-            || self.instance.as_ref().is_some_and(|i| {
-                i.agent == at.agent
-                    && i.native_profile == at.native_profile
-                    && physical_path(&i.home) == physical_path(&at.home)
-            })
+        self.target == target || self.instance.as_ref().is_some_and(|i| same_place(i, at))
     }
 }
 

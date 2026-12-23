@@ -45,6 +45,8 @@ export interface LocalStatus {
     }[];
     /** Its takeover was given back: only the person writes there until they apply it. */
     given_back?: { batch_id: string; at: number };
+    /** Nobody applied it or took it over on this computer yet, so nothing is written by itself. */
+    not_started?: boolean;
   }[];
   unavailable: { target: string; error: { code: string; message: string } }[];
   held_back?: { items: string[] };
@@ -143,10 +145,15 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
       ? { tone: "done", text: "原生文件已写" }
       : { tone: "todo", text: "库里有更新还没写入" };
   }
-  // What the person gave back is not waiting for anything.
-  const targets = local.targets.filter((t) => !t.given_back);
+  // What only the person writes, given back or never applied, is not waiting for anything.
+  const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
   if (local.targets.length && !targets.length)
-    return { tone: "unknown", text: "你退回了接管，先不自动写" };
+    return {
+      tone: "unknown",
+      text: local.targets.some((t) => t.given_back)
+        ? "你退回了接管，先不自动写"
+        : "还没有写进 agent，应用或接管以后才会自动更新",
+    };
   const regions = targets.flatMap((t) => t.regions.map((r) => r.status));
   const count = (...wanted: RegionStatus[]) =>
     regions.filter((status) => wanted.includes(status)).length;

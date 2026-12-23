@@ -339,23 +339,16 @@ impl Lab {
         }
     }
 
-    /// Imported and published; that round already applied the plain text.
-    fn imported() -> Self {
+    /// Imported, applied and published.
+    fn live() -> Self {
         let lab = Self::empty();
         let mut source = json!({"agent": "claude-code", "root": "~/.claude"});
         source["preview"] = lab.ok("import.preview", source.clone())["digest"].clone();
         lab.ok("import.commit", source);
-        lab.ok("sync.run", json!({}));
-        assert_eq!(lab.remote.main(), lab.head());
-        lab
-    }
-
-    /// Imported, applied and published.
-    fn live() -> Self {
-        let lab = Self::imported();
         let plan = lab.ok("local.plan", json!({}))["binding"].clone();
         lab.ok("local.apply", json!({"plan": plan}));
         lab.ok("sync.run", json!({}));
+        assert_eq!(lab.remote.main(), lab.head());
         lab
     }
 
@@ -1174,7 +1167,7 @@ fn the_first_publication_goes_to_an_empty_remote_only() {
 /// the new baseline and changes nothing else.
 #[test]
 fn recording_a_push_keeps_what_another_process_wrote_meanwhile() {
-    let lab = Lab::imported();
+    let lab = Lab::live();
     lab.note("mine", "Mine.\n");
     let sent = lab.head();
     // Everything recorded on this machine except the baseline.

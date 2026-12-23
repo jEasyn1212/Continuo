@@ -665,7 +665,9 @@ fn files_with_encrypted_text_stay_private_and_commands_still_ask() {
     let (target, file) = (AGENTS[0], NATIVES[0]);
     // What it said before is encrypted now; only the managed block repeats it.
     a.write(file, "My own line.\n", 0o644);
-    a.apply(target);
+    for target in AGENTS {
+        a.apply(target);
+    }
     a.timed();
     landed(&a, 0);
     let version = |tail: &str| {
@@ -769,8 +771,14 @@ fn files_with_encrypted_text_stay_private_and_commands_still_ask() {
     a.timed();
     a.clean(&[target]);
     a.private();
-    // Copies of versions nothing uses any more are gone.
+    // Copies of versions nothing uses any more are gone: the other two still have the first.
     let copies = a.home.join(".config/continuo/out/held/skills-paper");
+    assert_eq!(fs::read_dir(&copies).unwrap().count(), 2);
+    for other in &AGENTS[1..] {
+        let item = format!("{other}:skill:paper");
+        a.ok("sync.decide", json!({"item":item,"decision":"accept"}));
+    }
+    a.timed();
     assert_eq!(fs::read_dir(copies).unwrap().count(), 1);
 
     // Without encrypted text the file keeps the permissions it has.
@@ -835,7 +843,9 @@ fn rollback_and_takeover_give_back_the_original_files() {
 #[test]
 fn damaged_or_replaced_ciphertext_keeps_the_approved_version() {
     let a = origin(SHARED);
-    a.apply("codex");
+    for target in AGENTS {
+        a.apply(target);
+    }
     a.timed();
     landed(&a, 1);
     let path = "notes/claude-code.md.age";
@@ -1100,7 +1110,9 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     let b = Device::joined(&a);
     b.select();
     b.timed();
-    assert!(b.held("").len() > 3, "every entry waits: {:?}", b.held(""));
+    let round = b.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["not_started"], json!(AGENTS));
+    assert_eq!(b.held(""), [""; 0]);
     for target in AGENTS {
         let plan = b.ok("local.plan", json!({"target":target}));
         assert_eq!(plan["tier"], "confirm", "{plan}");
@@ -1133,7 +1145,8 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     assert_eq!(b.held(""), [""; 0]);
     b.clean(&AGENTS);
 
-    // Written and then taken back, or no longer managed: decided entry by entry as before.
+    // Taking the first write back takes the start back too: all of it is confirmed again. One
+    // that is no longer managed is decided entry by entry as before.
     b.ok("local.rollback", json!({"target":"codex"}));
     let edited = b.text(NATIVES[2]).replace("Later.", "Now.");
     fs::write(b.home.join(NATIVES[2]), edited).unwrap();
@@ -1143,18 +1156,22 @@ fn the_first_write_of_a_target_is_confirmed_once() {
     commit(&a.remote(), &[("notes/codex.md", Some(note.into_bytes()))]);
     b.timed();
     println!("held {:?}", b.held(""));
-    for (i, target) in [(1, "codex"), (2, "hermes")] {
-        let native = b.home.join(NATIVES[i]);
-        let before = fs::read(&native).ok();
-        println!(
-            "{target}: {:?}",
-            b.call("local.plan", json!({"target":target}))
-        );
-        let e = b.call("local.apply", json!({"target":target}));
-        println!("{target}: {e:?}");
-        assert_eq!(e.unwrap_err().code, "blocked");
-        assert_eq!(fs::read(&native).ok(), before);
-    }
+    let round = b.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["not_started"], json!(["codex"]), "{round}");
+    assert_eq!(b.held("codex"), [""; 0]);
+    let codex = json!({"target":"codex"});
+    let alone = b.by(
+        &Caller::background(Policy::FULL),
+        "local.apply",
+        codex.clone(),
+    );
+    assert_eq!(alone.unwrap_err().code, "needs_local_confirmation");
+    assert!(!b.home.join(NATIVES[1]).exists());
+    let native = b.home.join(NATIVES[2]);
+    let before = fs::read(&native).ok();
+    let e = b.call("local.apply", json!({"target":"hermes"}));
+    assert_eq!(e.unwrap_err().code, "blocked");
+    assert_eq!(fs::read(&native).ok(), before);
 }
 
 /// Plain packages are installed as links. Returns two machines that both have one, both on the
@@ -1533,8 +1550,14 @@ fn no_operation_returns_the_text_of_an_encrypted_entry() {
         "{asked:?}"
     );
 
-    a.apply("claude-code");
-    a.apply("codex");
+    // The note read on demand arrives after the first apply, so undoing it takes it away.
+    let set = SHARED[0].1.unwrap();
+    let (before, _) = set.split_once("\n[[on_demand]]").unwrap();
+    a.edit(&[("sets/common.toml", Some(before))]);
+    for target in AGENTS {
+        a.apply(target);
+    }
+    a.edit(SHARED);
     a.timed();
     let version = |path, text: String| {
         push(

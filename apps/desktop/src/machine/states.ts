@@ -92,7 +92,7 @@ const NEVER: State = {
   rank: 13,
   mark: "○",
   text: "还没写入",
-  about: "这个 agent 还没有用上知识库里的内容。",
+  about: "还没有写进这个 agent，应用或接管以后才会自动更新。",
 };
 const DISABLED: State = {
   rank: 21,
@@ -163,9 +163,8 @@ export function stateOf(
   if (unavailable)
     return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
   if (givenBack(status, id)) return GIVEN_BACK;
+  if (notStarted(status, id)) return NEVER;
   const regions = regionsOf(status, id);
-  // What waits for a landing that was never written is the whole landing.
-  if (!regions.length && !status.held_back?.items.length) return NEVER;
   const held = heldOf(status, id, waiting);
   const states = regions
     .filter((r) => !held.length || !undecided(r))
@@ -175,7 +174,8 @@ export function stateOf(
         : (REGIONS[r.status] ?? UNKNOWN),
     );
   if (held.length) states.push(REGIONS.pending_review);
-  if (!states.length) return NEVER;
+  // Written once, and the library has nothing for it now.
+  if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
 }
 
@@ -191,6 +191,15 @@ export const givenBack = (
 ): boolean =>
   !!status?.takeover?.given_back?.some((row) => row.target === target) ||
   !!status?.targets.find((t) => t.target === target)?.given_back;
+
+/** Nobody applied this landing or took it over here yet: no round writes it. */
+export const notStarted = (
+  status: MachineStatus | undefined,
+  target: string,
+): boolean => {
+  const row = status?.targets.find((t) => t.target === target);
+  return !!status && (!row || !!row.not_started);
+};
 
 /** Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`. */
 export const heldOf = (

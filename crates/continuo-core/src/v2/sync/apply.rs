@@ -69,6 +69,7 @@ impl Engine<'_> {
             applied: p.moved.iter().map(|c| c.key.clone()).collect(),
             held: views(&p.ledger),
             given_back: p.given_back.iter().cloned().collect(),
+            not_started: p.not_started.iter().cloned().collect(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
             summary: p.offline.clone().or(status.summary.clone()),

@@ -741,14 +741,8 @@ fn after_a_switch_a_new_landing_is_written_and_a_leaving_one_is_decided() {
     let (listed, _) = switch(&lab, "travel");
     let items = held(&lab);
     assert!(items.iter().any(|i| i.starts_with("codex:")), "{items:?}");
-    assert!(items.iter().any(|i| i.starts_with("spare:")), "{items:?}");
-    assert!(
-        !items
-            .iter()
-            .any(|i| i.starts_with("claude-code:") || i.starts_with("hermes:")),
-        "{items:?}"
-    );
-
+    // The new one is not decided entry by entry: writing it is the person's to start.
+    assert!(items.iter().all(|i| i.starts_with("codex:")), "{items:?}");
     assert!(status(&lab, "spare").is_empty(), "nothing was written yet");
     let plan = lab.ok("local.plan", json!({"target": "spare"}));
     assert_eq!(changed(&lab, &plan, "remove"), set(&[]), "{plan}");
@@ -794,7 +788,7 @@ fn an_imported_landing_is_still_written_for_the_first_time_after_a_switch() {
             + &target("hermes", "hermes", ".hermes")),
     );
     switch(&lab, "travel");
-    assert!(!held(&lab).is_empty());
+    assert_eq!(held(&lab), Vec::<String>::new());
     for (target, root) in AGENTS.iter().zip(ROOTS) {
         let plan = lab.ok("local.plan", json!({ "target": target }));
         assert_eq!(plan["tier"], "confirm", "{plan}");

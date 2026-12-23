@@ -49,7 +49,7 @@ const edited = () =>
 
 test("An update is previewed as a real difference, written with that plan, and read again", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine();
   const detail = await panel("Claude Code");
@@ -79,7 +79,7 @@ test("An update is previewed as a real difference, written with that plan, and r
 
 test("A plan that is out of date is not written; the new one has to be looked at", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine();
   const detail = await panel("Claude Code");
@@ -107,7 +107,7 @@ test("A plan that is out of date is not written; the new one has to be looked at
 
 test("A lost answer is never called unchanged: the page reads again and shows what is there", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine();
   const detail = await panel("Claude Code");
@@ -126,7 +126,7 @@ test("A lost answer is never called unchanged: the page reads again and shows wh
 test("A new landing needs a confirmation a browser cannot give, and says so", async () => {
   lab.codex();
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   lab.reviewed({
     "layouts/default.toml": `${lab.read("library/layouts/default.toml")}\n[[targets]]\nid = "codex"\nagent = "codex"\nhome = "~/.codex"\n`,
   });
@@ -146,7 +146,7 @@ test("A new landing needs a confirmation a browser cannot give, and says so", as
 
 test("A hand edit comes first and stops the write", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   lab.put(
     ".claude/CLAUDE.md",
     lab.read(".claude/CLAUDE.md").replaceAll("Write the test", "Skip the test"),
@@ -161,7 +161,7 @@ test("A hand edit comes first and stops the write", async () => {
 
 test("Read-only admin sees the difference but gets no button", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   edited();
   await machine({ admin: true });
   const detail = await panel("Claude Code");
@@ -172,7 +172,7 @@ test("Read-only admin sees the difference but gets no button", async () => {
 
 test("Switching says what stays, what is left alone and why something is paused", async () => {
   lab.library();
-  lab.cli("apply");
+  lab.confirm("apply");
   lab.reviewed({
     "layouts/travel.toml":
       'title = "旅途轻装"\n\n[[targets]]\nid = "road"\nagent = "claude-code"\nhome = "${var:road}/cc"\n',

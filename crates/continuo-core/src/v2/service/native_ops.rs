@@ -217,6 +217,44 @@ fn refuse_waiting(ledger: &Ledger, writer: &Writer, target: &str) -> Result<()> 
         })))
 }
 
+/// The same for a place other landings read too: while one of them still waits for a decision
+/// about an entry this target has as well, or the person kept its old version, writing the new
+/// one here would hand it to that landing undecided, and no round could plan the two together.
+fn refuse_waiting_beside(
+    ledger: &Ledger,
+    target: &ResolvedTarget,
+    changes: &Changeset,
+    owned: &Ownership,
+    replaced: &BTreeSet<String>,
+) -> Result<()> {
+    let mut beside = BTreeSet::new();
+    for c in changes.changes.iter().filter(|c| !c.is_noop()) {
+        for was in owned.get(&c.path).into_iter().flatten() {
+            let moves = |f: &Fragment| f.locator == was.locator && f.sha256 != was.sha256;
+            if c.fragments.iter().any(moves) {
+                beside.extend(was.readers.iter());
+            }
+        }
+    }
+    beside.retain(|id| **id != target.id && !replaced.contains(*id));
+    let entries = effective::items(target);
+    let held = ledger.held.iter().map(|h| &h.key);
+    let waiting: Vec<String> = held
+        .chain(ledger.pins.iter().map(|p| &p.key))
+        .filter(|k| beside.contains(&k.target) && entries.contains_key(&(k.slot, k.id.clone())))
+        .map(|k| k.to_string())
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    Err(Code::Blocked
+        .err("another target reads the same place and its change there waits for a decision; nothing is written")
+        .details(json!({
+            "items": waiting,
+            "next": "decide it first (sync.held, sync.decide, or sync.unpin for one that was kept), then apply",
+        })))
+}
+
 /// Whether the ledger holds this landing as it resolves now (same agent, root, profile, layout
 /// target and options). Anything else is a new landing for this machine.
 fn approved_landing(ledger: &Ledger, resolved: &targets::Resolved) -> Result<bool> {
@@ -260,6 +298,10 @@ fn recorded(
         }
     }
     // The landings whose place this target takes are gone, with everything they waited for.
+    next.start(&resolved.target.id, &resolved.instance);
+    if let Some(started) = &mut next.started {
+        started.retain(|id, _| !replaced.contains(id));
+    }
     next.landings.retain(|id, _| !replaced.contains(id));
     next.held.retain(|h| !replaced.contains(&h.key.target));
     next.pins.retain(|p| !replaced.contains(&p.key.target));
@@ -418,7 +460,14 @@ fn check_readable(changes: &Changeset) -> Result<()> {
 /// A note whose text is still in the file outside the managed block is read twice by the
 /// agent until takeover (C5) replaces the original with the block. Only text outside the block
 /// counts: the markers and the block's own copy never do.
-fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> {
+/// So is one whose text was edited in the library since: the agent then reads both versions.
+fn duplicate_steps(
+    ctx: &Ctx,
+    target: &ResolvedTarget,
+    head: &str,
+    changes: &Changeset,
+) -> Result<Vec<String>> {
+    let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
     use transforms::marked::{splice, END, START};
     let mut steps = Vec::new();
     for c in &changes.changes {
@@ -439,10 +488,23 @@ fn duplicate_steps(target: &ResolvedTarget, changes: &Changeset) -> Vec<String> 
                     c.path.display(),
                     note.id
                 ));
+                continue;
+            }
+            let earlier = !outside.trim().is_empty()
+                && staging
+                    .past_notes(head, &note.id)?
+                    .iter()
+                    .any(|old| !old.trim().is_empty() && outside.contains(old.trim()));
+            if earlier {
+                steps.push(format!(
+                    "原文仍在，接管前会出现重复：{} 里还有「{}」以前的原文，在 Continuo 管的那一段外面，agent 会同时读到新旧两份；接管以后就只剩一份",
+                    c.path.display(),
+                    note.id
+                ));
             }
         }
     }
-    steps
+    Ok(steps)
 }
 
 fn retired_steps(retired: &Retired) -> Vec<String> {
@@ -688,7 +750,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let given_back = load_state(env.paths())?
         .given_back(&resolved.target.id, &resolved.instance)
         .is_some();
-    if held_back && given_back {
+    let started = ledger.started(&resolved.target.id, &resolved.instance);
+    if held_back && (given_back || !started) {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal());
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
     }
@@ -737,7 +800,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         &ledger,
         source.expansion.as_ref(),
     )?;
-    if !approved_landing(&ledger, &resolved)? {
+    refuse_waiting_beside(&ledger, &target, &changes, &owned, &replaced)?;
+    if started && !approved_landing(&ledger, &resolved)? {
         effects.push(
             EffectKind::LayoutChange,
             Some(target.home.display().to_string()),
@@ -756,12 +820,21 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
                 target.id
             ),
         );
+    } else if !started {
+        effects.push(
+            EffectKind::LayoutChange,
+            Some(target.home.display().to_string()),
+            format!(
+                "第一次写进落点 {}：这次应用成功以后，知识库里的文字改动会自动写进去",
+                target.id
+            ),
+        );
     }
     let mut effects = effects.dedup();
     confidential.screen(&mut effects);
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(tightened.iter().cloned());
-    manual_steps.extend(duplicate_steps(&target, &changes));
+    manual_steps.extend(duplicate_steps(ctx, &target, &head, &changes)?);
     manual_steps.extend(retired_steps(&retired));
     if held_back {
         manual_steps.push(
@@ -992,6 +1065,13 @@ fn rebased_ledger(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Option<Option<
             Some(landing) => rebased.landings.insert(t.clone(), landing.clone()),
             None => rebased.landings.remove(t),
         };
+        if let Some(landing) = after.landings.get(t) {
+            if !before.started(t, &landing.instance) {
+                let mut starts = rebased.starts();
+                starts.remove(t);
+                rebased.started = Some(starts);
+            }
+        }
     }
     if rebased == loaded.ledger {
         return Ok(Some(None));

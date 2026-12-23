@@ -1292,10 +1292,14 @@ impl Impact<'_> {
         let at = r.after.as_ref().or(r.before.as_ref()).map(|r| &r.instance);
         let taken = load_state(self.ctx.env.paths())?;
         let given_back = at.is_some_and(|at| taken.given_back(&r.id, at).is_some());
+        let started = at.is_none_or(|at| self.ledger.started(&r.id, at));
         let files = match &r.after {
-            _ if given_back => {
+            _ if given_back || !started => {
                 // Whatever moves, a round leaves this landing alone.
-                reasons = BTreeSet::from([Reason::GivenBack]);
+                reasons = BTreeSet::from([match given_back {
+                    true => Reason::GivenBack,
+                    false => Reason::NotStarted,
+                }]);
                 also.clear();
                 Ok((Vec::new(), Effects::none()))
             }
