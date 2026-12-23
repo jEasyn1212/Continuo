@@ -303,6 +303,7 @@ fn batch(commit: bool) -> Value {
         "vendors",
         json!({"type":"array","uniqueItems":true,"items":vendor}),
     ));
+    fields.push(("connect", json!({"type":"boolean"})));
     if commit {
         fields.push(("preview", sha256()));
         schema(&fields, &["sources", "choices", "preview"])

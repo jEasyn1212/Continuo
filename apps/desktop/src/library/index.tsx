@@ -158,6 +158,16 @@ export function LibraryPage() {
       help="你写给 agent 的规矩、资料、技能和 MCP 连接，都存在自己的私有仓库里。改一条，会写到所有用它的地方。"
       actions={
         <>
+          {editable && items.length > 0 && (
+            <button
+              type="button"
+              title="把这台电脑上新装的技能、新接的 agent 收进来"
+              onClick={() => openEntry("import_more")}
+            >
+              <Icon name="device" size={14} />
+              再导入
+            </button>
+          )}
           {editable && (
             <button
               type="button"

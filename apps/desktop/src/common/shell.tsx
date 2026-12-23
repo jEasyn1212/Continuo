@@ -3,8 +3,9 @@ import type { SyncStatus } from "./saveStates";
 
 export type PageId = "library" | "machine" | "sync";
 /** Where on a page to start; only the sync page has more than one place. */
-export type Part = "waiting";
-export type EntryId = "import" | "restore";
+export type Part = "waiting" | "disclosure";
+/** `import_more`: a later batch into a library that is in use. */
+export type EntryId = "import" | "import_more" | "restore";
 
 export interface Shell {
   /**
@@ -19,9 +20,12 @@ export interface Shell {
   /** Both ask about unsaved drafts first. */
   openPage: (page: PageId, part?: Part) => void;
   openEntry: (entry: EntryId) => void;
-  /** What the page now shown was opened for. */
-  part?: Part;
+  /** What the page now shown was opened for; another object each time it is opened. */
+  part?: { id: Part };
 }
+/** What acknowledging the first-use text starts, in the App only. */
+export const SYNCS_ITSELF =
+  "点「知道了」以后，App 会自己同步：打开时、每 5 分钟，还有保存后半分钟。";
 export const ShellContext = createContext<Shell | null>(null);
 export function useShell(): Shell {
   const shell = useContext(ShellContext);

@@ -1,4 +1,4 @@
-use super::*;
+use super::{held::Held, *};
 
 fn add_reference(set: &mut Set, row: &Candidate, choice: &Choice) -> Result<()> {
     let id = choice.id.as_str();
@@ -56,31 +56,6 @@ impl Batch<'_> {
         }
     }
 
-    fn identical(&self, row: &Candidate, content: &Content) -> Result<bool> {
-        let id = &row.id;
-        match content {
-            Content::Note(_) if self.library.contains(&format!("notes/{id}.md")) => {
-                Ok(self.library.note(id)?.2 == row.sha256)
-            }
-            Content::Package(files) if self.library.contains(&format!("skills/{id}/SKILL.md")) => {
-                let prior = self.library.skill_files(&format!("skills/{id}"))?;
-                Ok(prior.len() == files.len()
-                    && prior.iter().all(|f| {
-                        files.get(&f.path).is_some_and(|b| {
-                            b.executable == f.executable && b.entry().sha256 == f.sha256
-                        })
-                    }))
-            }
-            Content::Vendor(Import::Ready { plan, .. }) => Ok(plan.changes.is_empty()),
-            Content::Connection(fields, _)
-                if row.secrets.is_empty() && self.library.contains(&format!("mcp/{id}.toml")) =>
-            {
-                Ok(self.library.parse::<Value>(&format!("mcp/{id}.toml"))? == *fields)
-            }
-            _ => Ok(false),
-        }
-    }
-
     fn screen(&self, changes: &RepoChangeset, ledgers: &[SecretLedger]) -> Result<()> {
         for change in &changes.changes {
             let Some(blob) = &change.after else { continue };
@@ -127,6 +102,9 @@ impl Batch<'_> {
             parent: Some(self.parent.into()),
             changes: vec![],
         };
+        let held = Held::new(self.library)?;
+        let mut existing = vec![];
+        let mut differences = BTreeMap::new();
         let mut items = vec![];
         let mut skipped = inventory.skipped;
         let mut effects = Effects::none();
@@ -143,13 +121,18 @@ impl Batch<'_> {
             if !seen.insert(row.key.clone()) {
                 return Err(invalid());
             }
+            if let Some((id, compared)) = held.find(&row, &content)? {
+                skipped.extend(row.sources.iter().map(|loc| Skip {
+                    path: loc.source.path.clone(),
+                    reason: SkipReason::Existing,
+                }));
+                existing.push(held.existing(row, id, compared));
+                continue;
+            }
             if row.column != Column::Local && self.occupied(row.kind, &row.id) {
-                if self.identical(&row, &content)? {
-                    skipped.extend(row.sources.into_iter().map(|loc| Skip {
-                        path: loc.source.path,
-                        reason: SkipReason::Existing,
-                    }));
-                    continue;
+                if !matches!(content, Content::Vendor(_)) {
+                    let both = held.differences(&row, &content, &inventory.ledgers)?;
+                    differences.insert(row.key.clone(), both);
                 }
                 // A third-party skill keeps the name its source knows it by.
                 row.column = if matches!(content, Content::Vendor(_)) {
@@ -288,7 +271,7 @@ impl Batch<'_> {
         if choices.len() != used.len() {
             return Err(invalid());
         }
-        if !choices.is_empty() {
+        if !choices.is_empty() || self.connect {
             for name in self.personas {
                 if !sets.contains_key(name) && library.set(name)?.is_none() {
                     sets.insert(name.clone(), Set::default());
@@ -298,7 +281,10 @@ impl Batch<'_> {
         for (name, set) in sets {
             changes.changes.push(library.put_set(&name, &set)?);
         }
-        if let Some(layout) = self.layout.filter(|_| !changes.changes.is_empty()) {
+        let layout = self
+            .layout
+            .filter(|_| self.connect || !changes.changes.is_empty());
+        if let Some(layout) = layout {
             changes.changes.push(layout.clone());
         }
         if !incomplete.is_empty() {
@@ -343,6 +329,8 @@ impl Batch<'_> {
             digest: binding.digest()?,
             items,
             skipped,
+            existing,
+            differences,
             choices: choices.clone(),
             effects,
             changes: summaries,

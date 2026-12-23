@@ -419,6 +419,12 @@ main > * {
   background: var(--accent-soft);
   overflow-wrap: anywhere;
 }
+.shell-note {
+  grid-auto-flow: column;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+}
 .notice.error {
   background: var(--danger-soft);
   border-color: color-mix(in srgb, var(--danger) 30%, var(--line));

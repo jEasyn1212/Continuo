@@ -73,6 +73,14 @@ export interface TakeoverPreview {
   unverified_native_capabilities: { agent: string; reason: string }[];
   backup_root?: string;
 }
+/** The service lists every link it answers for, also those that lead there already. */
+const moved = (plan: TakeoverPreview) =>
+  plan.links.filter((l) => l.original_target !== l.new_target);
+/** The agents have it all: taking over once more would write nothing. */
+export const nothingToTake = (plan: TakeoverPreview) =>
+  plan.ready &&
+  !moved(plan).length &&
+  plan.resources.every((r) => r.before_sha256 === r.after_sha256);
 /** `local.takeover`. */
 export interface TakenOver {
   batch_id: string;
@@ -130,6 +138,7 @@ export function TakeoverPlan({
           : ("modify" as const),
       note: replacedIn(r),
     }));
+  const links = moved(plan).filter((link) => !chosen.has(link.path));
   // The same instructions come again among the steps; they belong to the tool.
   const steps = plan.manual_steps.filter(
     (step) =>
@@ -144,7 +153,6 @@ export function TakeoverPlan({
   ];
   // The links are asked about by `OldLinks`, above the plan.
   const blockers = plan.blockers.filter((b) => b.kind !== "unverified_link");
-  const links = plan.links.filter((link) => !chosen.has(link.path));
   // Said once, for all of them: these are links that go, not the agent's files.
   const effects = plan.effects.filter(
     (e) => e.kind !== "deletion" || !e.path || !chosen.has(e.path),

@@ -7,6 +7,7 @@ import {
   Fold,
   Listed,
   NotYet,
+  nothingToTake,
   OldLinks,
   oneLine,
   Panel,
@@ -90,6 +91,8 @@ export function Takeover({
   const which = batch ?? "takeover";
   const [opened, setOpened] = useState<string | null>(null);
   const open = opened === which;
+  // A later import may have brought in what an agent still has as files of its own.
+  const more = `more ${which}`;
   const revertable = can("local.takeover_revert_preview") === "ready";
   const toggle = (label: string) => (
     <div className="actions">
@@ -172,6 +175,24 @@ export function Takeover({
       ) : (
         <WritesOff />
       )}
+      {active && !incomplete && can("local.takeover_preview") === "ready" && (
+        <>
+          <p className="muted">
+            后来又导入过 agent 里原有的内容，或者新接了
+            agent：再接管一次，把原来的那份换成知识库里的。退回时先退最近一次，再退上一次。
+          </p>
+          <div className="actions">
+            <button
+              type="button"
+              aria-expanded={opened === more}
+              onClick={() => setOpened(opened === more ? null : more)}
+            >
+              {opened === more ? "收起接管计划" : "再接管一次"}
+            </button>
+          </div>
+          {opened === more && <Preview again round={round} change={change} />}
+        </>
+      )}
     </Panel>
   );
 }
@@ -186,7 +207,15 @@ const Paths = ({ paths }: { paths: string[] }) => (
   </ul>
 );
 
-function Preview({ round, change }: { round: number; change: Change }) {
+function Preview({
+  again,
+  round,
+  change,
+}: {
+  again?: boolean;
+  round: number;
+  change: Change;
+}) {
   const { can } = useConnection();
   const choice = useLinkChoice();
   const { params } = choice;
@@ -213,6 +242,8 @@ function Preview({ round, change }: { round: number; change: Change }) {
       </>
     );
   if (!data) return null;
+  if (again && nothingToTake(data))
+    return <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>;
   return (
     <>
       {links}

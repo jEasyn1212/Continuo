@@ -93,6 +93,8 @@ let world: {
   vendor?: (grant: Json) => { view: Json };
   /** The set the layout already gives every configuration. */
   bound?: string;
+  /** In the library since an earlier batch, and what the preview says about it. */
+  held?: { entries: Json[]; preview: Json };
   /** What a newer service adds. */
   facts: Json;
   thisDevice?: string;
@@ -112,6 +114,7 @@ const CONFIRMED = new Set([
   "local.takeover",
   "secret.grant",
   "recovery.create",
+  "sync.acknowledge",
 ]);
 const head = () => digest(world.commit);
 
@@ -178,6 +181,10 @@ const service: Record<string, (params: Json) => Answer> = {
     world.checkout = world.commit;
     return ok({ remote: world.pushed ? head() : null });
   },
+  "sync.acknowledge": () => {
+    world.facts = { ...world.facts, disclosure: null };
+    return ok({});
+  },
   "device.list": () =>
     ok({
       recipients: world.recipients && {
@@ -193,7 +200,8 @@ const service: Record<string, (params: Json) => Answer> = {
       paused: false,
     }),
   // Nothing in it yet, so 知识库 offers the import.
-  "library.list": () => ok({ head: head(), entries: [] }),
+  "library.list": () =>
+    ok({ head: head(), entries: world.held?.entries ?? [] }),
   "import.batch_preview": ({ choices, sources, vendors }) => {
     const picked = Object.values((choices ?? {}) as Record<string, Json>);
     const views = ((vendors ?? []) as Json[]).map((grant) => ({
@@ -203,6 +211,7 @@ const service: Record<string, (params: Json) => Answer> = {
     })) as Json[];
     const ready = (id: string) => views.find((v) => v.id === id && v.repo);
     return ok({
+      ...world.held?.preview,
       digest: digest(1000 + world.commit),
       vendors: views,
       items: world.items
@@ -547,6 +556,37 @@ test("Import: from nothing to a finished takeover, one step after another", asyn
   await screen.findByRole("heading", { level: 1, name: "知识库" });
   await reopen();
   await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
+test("What is applied without asking is read before the first sync", async () => {
+  const text = "撤回只能恢复配置";
+  const facts = { repo_id: "one", disclosure: [text] };
+  Object.assign(world, { library: true, facts });
+  render(<App />);
+  await click("从这台电脑导入");
+  await step("连上私有仓");
+  expect(now()).toContain(text);
+  expect(screen.queryByRole("button", { name: "核对并连接" })).toBeNull();
+  await type("私有仓地址", REMOTE);
+  await click("知道了");
+  await confirm();
+  expect(changes("sync.acknowledge")[0].params).toEqual({ kind: "disclosure" });
+  await click("核对并连接");
+  await confirm();
+  await step("挑选并导入内容");
+  expect(sent.filter((s) => s.method === "sync.run")).toHaveLength(1);
+
+  // The same for the copy of this machine that lags behind.
+  cleanup();
+  Object.assign(world, { layouts: true, selected: true, commit: 2, facts });
+  render(<App />);
+  await step("接管这台电脑上的 agent");
+  await screen.findByText(text);
+  expect(screen.queryByRole("button", { name: "同步" })).toBeNull();
+  await click("知道了");
+  await confirm();
+  await click("同步");
+  await waitFor(() => expect(world.checkout).toBe(2));
 });
 
 test("Closing in the middle leads back to the same step, and nothing is done twice", async () => {
@@ -1208,4 +1248,115 @@ test("What the service knows wins over what was typed", async () => {
   await reopen();
   await step("选布局");
   expect(screen.getByText("这台电脑能打开加密的内容。")).toBeTruthy();
+});
+
+/** A library in use, whose `press` is not the `press` of this machine. */
+async function inUse() {
+  Object.assign(world, {
+    library: true,
+    approved: true,
+    pushed: true,
+    layouts: true,
+    selected: true,
+    items: [
+      item("press", { column: { column: "attention", reason: "同名" } }),
+      item("crane"),
+    ],
+    held: {
+      entries: [{ id: "press", kind: "note", title: "press", sets: [] }],
+      preview: {
+        existing: [
+          {
+            kind: "note",
+            id: "rules",
+            found_as: "old-rules",
+            sources: item("rules").sources,
+            compared: "same",
+            sets: [{ set: "common", only: ["codex"] }],
+          },
+        ],
+        differences: {
+          "key-press": [
+            { path: "", library: "Ink.", found: "Fold.", omitted: null },
+          ],
+        },
+      },
+    },
+  });
+  render(<App />);
+  await click("再导入");
+  await step("挑选要加进来的");
+}
+
+test("Another batch: what is held is not offered, and a used name needs another one", async () => {
+  await inUse();
+  const held = await screen.findByRole("region", { name: "已在库里" });
+  expect(held.textContent).toContain("这台电脑上叫「old-rules」");
+  expect(held.textContent).toContain("只给 Codex");
+  expect(held.textContent).toContain("Claude Code 现在读不到库里这一份");
+  const box = within(held).getByRole<HTMLInputElement>("checkbox");
+  expect([box.checked, box.disabled]).toEqual([false, true]);
+
+  const both = screen.getByRole("region", { name: "press 的两份内容" });
+  expect(both.textContent).toMatch(/库里的Ink\..*这台电脑上的Fold\./);
+  await screen.findByText("已勾选 1 项");
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^press/ })),
+  );
+  await screen.findByText("已勾选 2 项");
+  // Its own name would be the library's entry: there is no way to replace that from here.
+  const next = await button("核对要导入的内容");
+  expect(next.hasAttribute("disabled")).toBe(true);
+  expect(now()).toContain("库里已经有这个名字");
+  await type("press 的名字", "press-here");
+  await click("核对要导入的内容");
+  await click("导入这 2 项");
+  await confirm();
+  await step("写进 agent");
+  const { params } = changes("import.batch_commit")[0];
+  expect(params.choices).toEqual({
+    "key-crane": { id: "crane", set: "common" },
+    "key-press": { id: "press-here", set: "common" },
+  });
+  expect(params).not.toHaveProperty("connect");
+
+  // Not now: what is still in the way, both ways on, and back.
+  await click("先不接管");
+  await step("收尾");
+  const left = await screen.findByLabelText("还没写进去的");
+  expect(left.textContent).toContain("有 1 个文件等着写入");
+  expect(left.textContent).toContain("会读到两遍");
+  await click("回去看接管计划");
+  await click("按这份计划接管");
+  await confirm();
+  await step("收尾");
+  expect(now()).toContain("已经写好");
+});
+
+test("Another batch with nothing to add still leads to what is not written yet", async () => {
+  await inUse();
+  await screen.findByText("已勾选 1 项");
+  await act(async () =>
+    fireEvent.click(screen.getByRole("checkbox", { name: /^crane/ })),
+  );
+  await click("这次不加，看写进 agent 还差什么");
+  await step("写进 agent");
+  await click("先不接管");
+  await screen.findByLabelText("还没写进去的");
+  expect(sent.some((s) => s.method === "import.batch_commit")).toBe(false);
+});
+
+test("Another batch on a machine that was taken over says it is taken over once more", async () => {
+  world.taken = true;
+  await inUse();
+  await screen.findByText("已勾选 1 项");
+  await click("核对要导入的内容");
+  await click("导入这 1 项");
+  await confirm();
+  await step("写进 agent");
+  await waitFor(() => expect(now()).toContain("这台电脑接管过了"));
+  await click("按这份计划接管");
+  await confirm();
+  await step("收尾");
+  expect(changes("local.takeover")).toHaveLength(1);
 });
