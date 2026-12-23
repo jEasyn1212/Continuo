@@ -137,6 +137,12 @@ export function describeError(error: unknown): ErrorText {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };
   }
+  if (code === "out_of_scope" && typeof details.link === "string")
+    return {
+      title: `${details.link} 是一个链接，Continuo 不会顺着它读写`,
+      next: "把它换成普通目录，里面放链接指向的内容，再试一次。",
+      detail: detailOf(code, message, details),
+    };
   const [title, next] = ERRORS[code] ?? ["这一步没有完成", RELOAD];
   if (code === "not_implemented")
     return {
