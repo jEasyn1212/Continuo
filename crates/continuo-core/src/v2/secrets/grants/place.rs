@@ -60,6 +60,9 @@ pub(super) struct Route {
     pub before: Option<NodeState>,
     pub owners: Vec<Fragment>,
     pub current: String,
+    /// For landings that are not to be written yet ([`super::ahead`]): nothing is known, or
+    /// asked, about what is in the file now.
+    pub ahead: bool,
 }
 
 impl Route {
@@ -80,6 +83,25 @@ impl Route {
             .chain(&self.others)
             .map(String::as_str)
             .collect()
+    }
+
+    /// Where the secret in `slots` goes. Not every place can hold the name of a variable: each
+    /// says what is written there.
+    pub fn placed(&self, slots: &[usize]) -> Vec<String> {
+        let config = self.path.display();
+        let mut places: BTreeMap<Option<&String>, Vec<String>> = BTreeMap::new();
+        for slot in slots.iter().map(|n| &self.asks.slots[*n]) {
+            let found = places.entry(slot.variable.as_ref()).or_default();
+            found.push(slot.words());
+        }
+        let lines = places.iter().map(|(variable, places)| {
+            let how = match variable {
+                Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
+                None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
+            };
+            format!("放在{}；{how}", places.join("、"))
+        });
+        lines.collect()
     }
 
     /// Landings the member is recorded for, with those that take it now.

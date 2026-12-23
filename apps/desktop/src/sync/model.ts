@@ -50,7 +50,7 @@ export interface ApplyRecord {
 }
 export interface Pin {
   item: string;
-  /** Empty when it was left by 「不要这个候选」 instead of an undo. */
+  /** Empty when it was left by 「不要这次改动」 instead of an undo. */
   record: string;
   at: number;
 }

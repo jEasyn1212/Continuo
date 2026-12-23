@@ -318,6 +318,9 @@ impl Staging {
                     e
                 } else if Code::RepoMismatch.is(&e) {
                     Code::RepoMismatch.err("library ID changed in history")
+                } else if scan::head_of(&e).is_some() {
+                    // Only the ID of the note and a line, in words of our own.
+                    e
                 } else {
                     Code::ScanRejected.err("isolated history failed the publication checks")
                 }

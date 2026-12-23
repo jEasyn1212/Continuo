@@ -10,6 +10,7 @@
 use super::{
     beside,
     effective_ops::{self, SwitchOwner},
+    handlers,
     import_ops::check_scope,
     installs::{self, Shared},
     leaving::{self, Applying},
@@ -86,6 +87,8 @@ struct NativePlan {
     stays: Vec<String>,
     /// Secrets this takes back, and what to do about them.
     withdrawn: Vec<String>,
+    /// Secrets released for this landing before it was to be written: this writes them.
+    due: Option<grants::Due>,
 }
 
 fn writer(ctx: &Ctx) -> Writer {
@@ -562,7 +565,9 @@ struct Materialized {
     /// What this installs anew or in another way at a place other landings read too.
     installs: Vec<Shared>,
     /// Secrets that have to be released again: a landing reads them now that did not before.
-    withdrawn: Vec<String>,
+    kept: grants::Kept,
+    /// Who reads what once this is written.
+    readers: grants::Readers,
     confidential: Confidential,
 }
 
@@ -711,6 +716,7 @@ fn materialize(
     forgotten.record(&mut changes, &owned);
     check_nodes(ctx, &changes)?;
     let tightened = confidential.tighten(&mut changes, &owned, Reach::All);
+    let readers = keep.readers;
     Ok(Materialized {
         plan,
         reported,
@@ -720,7 +726,8 @@ fn materialize(
         retired,
         replaced,
         installs,
-        withdrawn: kept.steps(),
+        kept,
+        readers,
         confidential,
     })
 }
@@ -929,10 +936,22 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         retired,
         replaced,
         installs,
-        withdrawn,
+        mut kept,
+        readers,
         confidential,
         ..
     } = m;
+    let mut due = match standing {
+        Standing::Open => None,
+        _ => handlers::due(env, &BTreeSet::from([resolved.target.id.clone()]))?,
+    };
+    if let Some(due) = &mut due {
+        due.settle(&[&plan], &readers)?;
+        kept.refilled(&due.places());
+        due.effects(&mut effects);
+    }
+    let mut withdrawn = kept.steps();
+    withdrawn.extend(due.iter().flat_map(grants::Due::steps));
     let target = resolved.target.clone();
     installs::check(
         ctx,
@@ -1001,7 +1020,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         before_digest(&changes, &owned)?,
         target.digest()?,
         // The files may stay the same while the code a connection loads does not.
-        digest_json(&(changes.digest()?, &effects))?,
+        match &due {
+            Some(due) => digest_json(&(changes.digest()?, &effects, due.digest()?))?,
+            None => digest_json(&(changes.digest()?, &effects))?,
+        },
     );
     let preview = PlanPreview {
         layout: target.layout.clone(),
@@ -1020,6 +1042,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         connections: retired.connections(),
         stays: retired.stays(),
         withdrawn,
+        due,
         preview,
         binding,
         changes,
@@ -1046,6 +1069,7 @@ struct WritePlan {
     /// What else stays, and what does not come back.
     manual_steps: Vec<String>,
     reverts: Option<String>,
+    due: Option<grants::Due>,
 }
 
 fn summary_lines(first: &str, files: &[FileSummary]) -> Vec<String> {
@@ -1101,6 +1125,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 packages: Vec::new(),
                 manual_steps: Vec::new(),
                 reverts: None,
+                due: None,
             }),
         });
     }
@@ -1115,6 +1140,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     summary.extend(planned.connections);
     summary.extend(planned.tightened);
     summary.extend(planned.withdrawn);
+    summary.extend(planned.due.iter().flat_map(grants::Due::summary));
     summary.extend(planned.stays);
     let live = effective_ops::ledger(ctx.env)?;
     let prior = live.landings.get(&planned.resolved.target.id);
@@ -1144,6 +1170,7 @@ pub(super) fn apply_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             packages: Vec::new(),
             manual_steps: Vec::new(),
             reverts: None,
+            due: planned.due,
         }),
     })
 }
@@ -1158,7 +1185,10 @@ pub(super) fn apply_commit(
     prepared: Prepared,
     _: Option<Confirmation>,
 ) -> Result<Value> {
-    let plan: WritePlan = downcast(prepared)?;
+    let mut plan: WritePlan = downcast(prepared)?;
+    if let Some(due) = plan.due.take() {
+        due.fill(&tx.lock, &mut plan.changes.changes)?;
+    }
     let receipt = {
         let _by_hand = tx.lock.by_hand();
         writer(ctx).apply(&tx.lock, &plan.changes)?
@@ -1642,6 +1672,7 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
             packages: settled.packages,
             manual_steps: settled.stays,
             reverts: Some(id.to_owned()),
+            due: None,
         }),
     })
 }

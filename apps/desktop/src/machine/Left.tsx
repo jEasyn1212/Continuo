@@ -43,7 +43,7 @@ export function Left({
   reread: () => void;
 }) {
   // Kept here: what was removed is no longer listed, and its receipt must not go with it.
-  const change = useChange(reread);
+  const change = useChange(reread, status && [status.left]);
   const rows = status?.left ?? [];
   const targets = [...new Set(rows.map((row) => row.target))];
   const stuck = unfinished(status);

@@ -43,7 +43,7 @@ export function Manage({
 }) {
   const [task, setTask] = useState<Task | null>(null);
   const [newId, setNewId] = useState("");
-  const acting = useActing(reread);
+  const acting = useActing(reread, [row, entries.map((e) => [e.kind, e.id])]);
   const nameOf = useNames();
   const { kind, id } = row;
   const name = `「${oneLine(row.title)}」`;

@@ -2,6 +2,7 @@
 //! `config.toml` (docs/m1-interfaces.md §12.32). The seven landings of a machine with three
 //! agents are imported and taken over through the service, with a connection over HTTP and one
 //! that runs a program, and both have a secret.
+mod ahead;
 mod same_secret;
 mod taken_back;
 use super::*;
@@ -267,16 +268,16 @@ impl Desk {
 
     /// Refused for what one place says; nothing is written.
     fn stopped(&self, target: &str, entry: &str) -> Value {
-        let before = self.files();
+        let before = self.found();
         let e = self.grant(target, entry).unwrap_err();
         assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
-        assert_eq!(self.files(), before);
+        assert_eq!(self.found(), before);
         e.details.unwrap()
     }
 
     /// Applying and syncing again writes nothing and asks nothing.
     fn settled(&self, targets: &[&str]) {
-        let before = self.files();
+        let before = self.found();
         self.asked();
         for target in targets {
             let done = self.ok("local.apply", json!({ "target": target }));
@@ -284,7 +285,7 @@ impl Desk {
         }
         self.d.timed().unwrap();
         assert_eq!(self.asked().len(), 0);
-        assert_eq!(self.files(), before);
+        assert_eq!(self.found(), before);
         let status = self.ok("local.status", json!({}));
         let rows = status["targets"].as_array().unwrap().iter();
         for region in rows.flat_map(|r| r["regions"].as_array().unwrap()) {

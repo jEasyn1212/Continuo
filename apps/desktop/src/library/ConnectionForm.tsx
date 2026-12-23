@@ -455,7 +455,7 @@ function NewSecret({
 }) {
   const { can } = useConnection();
   const [name, setName] = useState("");
-  const acting = useActing(reload);
+  const acting = useActing(reload, [drafts, taken]);
   const off = can("secret.set") === "off";
   const problem = taken.includes(name)
     ? "已经有这个名字了，直接在上面选它。"

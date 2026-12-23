@@ -73,7 +73,7 @@ export function Devices({
 
 /** A recipient list that arrived from the repository and nobody checked here yet. */
 function Review({ list, reread }: { list: DeviceList; reread: () => void }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const { review, recipients } = list;
   if (!review) return <Outcome of={change} />;
   const known = new Map(recipients?.devices.map((d) => [d.id, d.public_key]));
@@ -149,7 +149,7 @@ function Review({ list, reread }: { list: DeviceList; reread: () => void }) {
 }
 
 function Pending({ list, reread }: { list: DeviceList; reread: () => void }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const [name, setName] = useState("");
   const approve = async (device: string) => {
     const outcome = await change.change(
@@ -237,7 +237,7 @@ function Members({
   secrets?: SecretList;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const [asking, setAsking] = useState<string | null>(null);
   const nameOf = useNames();
   const named = (id: string) => secretName(id, secrets?.uses, nameOf);
@@ -346,7 +346,7 @@ function ThisDevice({
   list: DeviceList;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const [code, setCode] = useState<string | null>(null);
   const me = list.this_device;
   const started = list.recipients !== null;
@@ -548,7 +548,7 @@ function Release({
 }
 
 function Secrets({ list, reread }: { list: SecretList; reread: () => void }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list);
   const { layout } = useAgents();
   const title = useTitle();
   const nameOf = useNames();

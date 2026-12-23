@@ -100,7 +100,7 @@ function SummaryPanel({
   status: Status;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, [summary]);
   if (!summary) return <Outcome of={change} />;
   return (
     <Panel
@@ -156,7 +156,7 @@ function Conflicts({
   contents?: Conflict[];
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, status.conflicts);
   const entryName = useEntryName();
   const [chosen, setChosen] = useState<
     Record<string, { side: Choice; seen: string }>
@@ -465,7 +465,7 @@ function Sets({
 const DECIDED = {
   defer: "先放着。本机继续用原来的版本，它还会留在这里。",
   revoke:
-    "不用这个候选了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
+    "不要这次改动了，本机继续用原来的版本。想反悔，到「记录」里点「恢复跟随」。",
 };
 
 function HeldPanel({
@@ -477,7 +477,7 @@ function HeldPanel({
   count: number;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, list?.held);
   const { openPage } = useShell();
   const title = useTitle();
   const itemName = useItemName();
@@ -679,7 +679,7 @@ function HeldCard({
             ))}
           </ul>
           <p className="muted">
-            它们写在同一处，或者属于同一次布局变化，只能一起换。「暂缓」和「不要这个候选」只管这一项。
+            它们写在同一处，或者属于同一次布局变化，只能一起换。「暂缓」和「不要这次改动」只管这一项。
           </p>
         </div>
       )}
@@ -751,7 +751,7 @@ function HeldCard({
               disabled={busy}
               onClick={() => decide("revoke")}
             >
-              不要这个候选
+              不要这次改动
             </button>
             <button
               type="button"

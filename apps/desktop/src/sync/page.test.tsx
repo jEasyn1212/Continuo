@@ -534,7 +534,7 @@ test("A held change shows the difference with hidden characters spelled out", as
 
 test.each([
   ["暂缓", "defer", "先放着"],
-  ["不要这个候选", "revoke", "恢复跟随"],
+  ["不要这次改动", "revoke", "恢复跟随"],
 ])("%s keeps the old version", async (button, decision, text) => {
   answers["sync.held"] = lists({ held: [{ ...HELD, version: "v1" }] });
   answers["sync.decide"] = new Ask({});
@@ -686,7 +686,7 @@ test("An entry that waits for its agent says which one and what to do, and offer
   }
   expect(within(other).getByRole("button", { name: "接受" })).toBeTruthy();
   expect(
-    within(other).getByRole("button", { name: "不要这个候选" }),
+    within(other).getByRole("button", { name: "不要这次改动" }),
   ).toBeTruthy();
 });
 
@@ -1176,7 +1176,7 @@ test("A pinned entry follows again after confirming", async () => {
   answers["sync.unpin"] = new Ask({});
   await open();
   await tab(/^记录/);
-  expect(panel()).toContain("不要那个候选");
+  expect(panel()).toContain("不要那次改动");
   await click("恢复跟随");
   await click("去确认");
   expect(confirmed("sync.unpin")[0].params).toEqual({ item: HELD.item });

@@ -426,7 +426,7 @@ function Remote({
   noRemote: boolean;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, [status.remote, status.remote_configured]);
   const [remote, setRemote] = useState("");
   const [open, setOpen] = useState(false);
   const known = status.remote !== null || status.remote_configured === true;
@@ -499,7 +499,7 @@ function Disclosure({
   settled: boolean;
   reread: () => void;
 }) {
-  const change = useChange(reread);
+  const change = useChange(reread, [lines, settled]);
   const { connection } = useConnection();
   if (!lines?.length || settled)
     return change.result ? <Outcome of={change} /> : null;
@@ -783,11 +783,11 @@ function Repair({
   failure: unknown;
   reread: () => void;
 }) {
-  const change = useChange(reread);
   const { openEntry } = useShell();
   const action = repairOf(status, failure);
   const stuck = findingsOf(failure).filter((finding) => finding.commit);
   const backups = status.path_backups ?? [];
+  const change = useChange(reread, [action, stuck, backups]);
   if (!action && !stuck.length && !backups.length)
     return change.result ? <Outcome of={change} /> : null;
   const repair = action && action !== "abandon" ? REPAIRS[action] : null;

@@ -351,15 +351,16 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
             let Some(previous) = recorded.iter().find(|r| r.locator == fragment.locator) else {
                 continue;
             };
-            if fragment
-                .readers
-                .iter()
-                .any(|r| !previous.readers.contains(r))
-            {
+            let readers = fragment.readers.iter();
+            let more: Vec<&str> = readers
+                .filter(|r| !previous.readers.contains(r))
+                .map(String::as_str)
+                .collect();
+            if !more.is_empty() {
                 effects.push(
                     EffectKind::VisibilityExpansion,
                     at.clone(),
-                    "会有更多落点读到这一处",
+                    format!("会有更多落点读到这一处：{}", more.join("、")),
                 );
             }
         }

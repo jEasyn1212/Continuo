@@ -66,6 +66,13 @@ impl Ledger {
         }
     }
 
+    /// Whether the landing is [`Standing::Open`], for whoever knows only its name.
+    pub fn open_by_name(&self, target: &str, takeover: &TakeoverState) -> bool {
+        let mut starts = self.started.iter().flatten();
+        let mut back = takeover.given_back.iter();
+        starts.any(|(id, _)| id == target) && !back.any(|g| g.target == target && self.gave_back(g))
+    }
+
     /// Whether what `record` says was given back was not written again since.
     pub fn gave_back(&self, record: &GivenBack) -> bool {
         self.resumed.get(&record.target) != Some(&record.batch_id)

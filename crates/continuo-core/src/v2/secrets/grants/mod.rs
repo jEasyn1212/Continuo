@@ -46,6 +46,7 @@ use std::{
     rc::Rc,
 };
 
+mod ahead;
 mod destination;
 mod keep;
 mod ledger;
@@ -55,9 +56,10 @@ mod program;
 mod publication;
 mod resolve;
 pub(crate) mod revoke;
+pub use ahead::{due, waits, Due};
 pub(crate) use keep::{server, Keep, Kept, Left, Readers, Released};
 use ledger::Ledger;
-pub use ledger::{rollback_plan, rollback_plan_except};
+pub use ledger::{rollback_plan, rollback_plan_except, undone};
 use place::Route;
 pub use publication::{Publication, PublicationState};
 use resolve::Batch;
@@ -220,6 +222,26 @@ pub enum Status {
     Pending,
     #[serde(rename = "已放行")]
     Granted,
+    /// For a landing that is not to be written yet: applying it writes the secret.
+    #[serde(rename = "已记下")]
+    Recorded,
+}
+
+/// One use of a secret on this machine, and whether it is released.
+#[derive(Clone, Debug)]
+pub struct Use {
+    pub status: Status,
+    /// Who reads the place too once a landing that is not to be written yet is applied.
+    pub with: Option<BTreeSet<String>>,
+}
+
+/// What [`released`] says.
+#[derive(Default)]
+pub struct Uses {
+    /// By landing, connection and secret ID.
+    pub by: BTreeMap<(String, String, String), Use>,
+    /// Landings that are not to be written yet: what they take is only in `by`.
+    pub asleep: BTreeSet<String>,
 }
 
 /// Says nothing about any release: the library is moving, or an agent did not say its version.
@@ -242,7 +264,9 @@ pub fn inspect(
         Ok(batch) => {
             ledger.retain(&batch)?;
             match batch.find(target, id, Some(entry)) {
-                Ok(i) if ledger.ready(&batch.routes[i])? => Status::Granted,
+                Ok(i) if !batch.asleep.contains(target) && ledger.ready(&batch.routes[i])? => {
+                    Status::Granted
+                }
                 _ => Status::Pending,
             }
         }
@@ -260,40 +284,61 @@ pub fn inspect(
 /// machine. Unlike `inspect` it never writes. A use that is missing cannot be told right now:
 /// its connection has a change that waits for a decision, or the live library is not the
 /// published one. `None`: nothing is released, this device is not set up for it.
-pub fn released(env: &ServiceEnv) -> Result<Option<BTreeMap<(String, String, String), bool>>> {
+pub fn released(env: &ServiceEnv) -> Result<Option<Uses>> {
     let batch = match Batch::read(env, host(env)?) {
         Ok(batch) => batch,
-        Err(e) if unsettled(&e) => return Ok(Some(BTreeMap::new())),
+        Err(e) if unsettled(&e) => return Ok(Some(Uses::default())),
         // `inspect` drops every grant in this state.
         Err(_) => return Ok(None),
     };
     let mut ledger = Ledger::load(env)?;
     // What the next write would drop does not count now either.
     ledger.retain(&batch)?;
-    let mut out = BTreeMap::new();
-    for route in &batch.routes {
+    let mut out: BTreeMap<_, Use> = BTreeMap::new();
+    for route in batch.routes.iter().chain(&batch.ahead) {
         for (n, slot) in route.asks.slots.iter().enumerate() {
-            let approved = ledger.approved(route, n)?;
+            let status = match (ledger.approved(route, n)?, route.ahead) {
+                (false, _) => Status::Pending,
+                (true, false) => Status::Granted,
+                (true, true) => Status::Recorded,
+            };
             for (target, _) in route.takers.iter().filter(|(_, bound)| bound.is_some()) {
+                // One that is open has its own place, whatever is recorded for the others.
+                if route.ahead != batch.asleep.contains(target) {
+                    continue;
+                }
+                let with = route.ahead.then(|| {
+                    let all = route.readers().into_iter();
+                    all.filter(|id| id != target).map(str::to_owned).collect()
+                });
                 let key = (target.clone(), route.server.clone(), slot.id.clone());
                 // One secret may fill several places of a connection: all of them count.
-                *out.entry(key).or_insert(true) &= approved;
+                let use_ = out.entry(key).or_insert(Use { status, with });
+                if status == Status::Pending {
+                    use_.status = status;
+                }
             }
         }
     }
     // What was released where nothing can be judged for good is dropped with the next write.
     for stopped in batch.stopped.iter().filter(|s| !s.unsettled) {
         for (server, id) in &stopped.uses {
-            out.insert((stopped.target.clone(), server.clone(), id.clone()), false);
+            let (status, with) = (Status::Pending, None);
+            let key = (stopped.target.clone(), server.clone(), id.clone());
+            out.insert(key, Use { status, with });
         }
     }
-    Ok(Some(out))
+    Ok(Some(Uses {
+        by: out,
+        asleep: batch.asleep,
+    }))
 }
 
 pub fn handler() -> Handler {
     Handler::Mutate { prepare, commit }
 }
 struct Grant {
+    target: String,
     ledger: Ledger,
     batch: Batch,
     index: usize,
@@ -308,13 +353,14 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let batch = Batch::read(ctx.env, host(ctx.env)?).map_err(diagnostic)?;
     let mut ledger = Ledger::load(ctx.env).map_err(|_| reason("grant_ledger"))?;
     ledger.retain(&batch)?;
-    // First: what such a landing has on record does not follow the library, so no round would
-    // make the connection the one to release.
-    if batch.routes.iter().any(|r| r.takers.contains_key(target)) {
-        applied(ctx.env, &batch.effective.ledger, target)?;
+    // Nothing can be applied either until the record is back.
+    let takeover = load_state(ctx.env.paths()).map_err(|_| reason("takeover_state"))?;
+    if takeover.lost {
+        Standing::Lost.check(target)?;
     }
     let index = batch.find(target, id, params["entry"].as_str())?;
-    let route = &batch.routes[index];
+    let route = &batch.of(target)[index];
+    let ahead = route.ahead;
     // A connection may take the same secret in several places: they are shown and released
     // together.
     let all = &route.asks.slots;
@@ -323,12 +369,6 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         return Err(pending());
     }
     let config = route.path.display();
-    // Not every place can hold the name of a variable: each says what is written there.
-    let mut places: BTreeMap<Option<&String>, Vec<String>> = BTreeMap::new();
-    for n in &slots {
-        let found = places.entry(all[*n].variable.as_ref()).or_default();
-        found.push(all[*n].words());
-    }
     let readers = route.readers();
     let before = digest_json(&(
         ledger.revision(),
@@ -347,6 +387,9 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut scope = vec![target.into(), id.into(), route.server.clone()];
     scope.extend(slots.iter().map(|n| all[*n].label()));
     scope.extend(readers.iter().map(|id| format!("reader:{id}")));
+    if ahead {
+        scope.push("ahead".into());
+    }
     let binding = ConfirmationBinding::new("secret.grant", scope, before, &batch.head, operations);
     let mut effects = Effects::none();
     effects.push(
@@ -357,7 +400,10 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     effects.push(
         EffectKind::McpConnection,
         None,
-        "连接用到的密钥都放行以后，才写进 agent 的配置",
+        match ahead {
+            true => "现在不写 agent 的配置：连接用到的密钥都放行以后，应用或接管这个落点时一起写",
+            false => "连接用到的密钥都放行以后，才写进 agent 的配置",
+        },
     );
     let mut summary = vec![
         format!(
@@ -366,13 +412,13 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         ),
         format!("去向：{}", route.display),
     ];
-    summary.extend(places.iter().map(|(variable, places)| {
-        let how = match variable {
-            Some(name) => format!("{config} 里只写环境变量名 {name}，不写密钥"),
-            None => format!("密钥写进 {config}，这个文件只有你的账户能读"),
-        };
-        format!("放在{}；{how}", places.join("、"))
-    }));
+    if ahead {
+        summary.insert(
+            0,
+            format!("落点 {target} 还没有写进 agent：这次只记下放行，不改它的文件。应用或接管它的时候再写，那时的确认里会列出来；在那以前内容或位置变了，要重新放行"),
+        );
+    }
+    summary.extend(route.placed(&slots));
     let users = route.recorded();
     if users.len() > 1 {
         summary.push(format!(
@@ -416,32 +462,13 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         summary,
         details,
         state: Box::new(Grant {
+            target: target.to_owned(),
             ledger,
             batch,
             index,
             slots,
         }),
     })
-}
-/// A release writes the agent's configuration, so the landing has to be the person's to write
-/// first: applying it does not wait for any release.
-fn applied(env: &ServiceEnv, live: &effective::Ledger, target: &str) -> Result<()> {
-    let takeover = load_state(env.paths()).map_err(|_| reason("takeover_state"))?;
-    let Some(landing) = live.landings.get(target) else {
-        return Ok(());
-    };
-    match Standing::of(live, &takeover, target, &landing.instance) {
-        Standing::Open => Ok(()),
-        // Nothing can be applied either until the record is back.
-        Standing::Lost => Standing::Lost.check(target),
-        Standing::GivenBack | Standing::NotStarted => Err(Code::Blocked
-            .err("还没有写进这个 agent：先应用或接管这个落点，再来放行。应用不用等放行，没放行的连接先待配置，其他内容照常写")
-            .details(json!({
-                "reason": "not_applied",
-                "target": target,
-                "next": "local.apply for this target, or local.takeover; then secret.grant again",
-            }))),
-    }
 }
 fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) -> Result<Value> {
     if ctx.op.method != "secret.grant"
@@ -451,12 +478,16 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         return Err(Code::NeedsLocalConfirmation.err(WAIT));
     }
     let Grant {
+        target,
         mut ledger,
         mut batch,
         index,
         slots,
     } = *prepared.state.downcast::<Grant>().map_err(|_| pending())?;
-    let route = &batch.routes[index];
+    let route = match batch.asleep.contains(&target) {
+        true => &batch.ahead[index],
+        false => &batch.routes[index],
+    };
     batch.check_release(ctx.env, route).map_err(changed)?;
     let targets = json!(route.recorded());
     let entry = route.server.clone();
@@ -464,7 +495,12 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         ledger.approve(route, slot)?;
     }
     let mut change = private::Writes::default();
-    let status = if ledger.ready(route)? {
+    let status = if route.ahead {
+        match ledger.ready(route)? {
+            true => Status::Recorded,
+            false => Status::Pending,
+        }
+    } else if ledger.ready(route)? {
         let installed = batch
             .materialize(&tx.lock, route, &mut change)
             .map_err(diagnostic)?;

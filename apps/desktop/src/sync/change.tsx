@@ -8,12 +8,13 @@ import {
   Unknown,
   useConnection,
   useLocalAction,
+  useSettled,
   type LocalOutcome,
   type Method,
 } from "../common";
 
 type Result =
-  | { kind: "done" | "note"; text: string; steps?: string[] }
+  | { kind: "done" | "note" | "elsewhere"; text: string; steps?: string[] }
   | { kind: "failed"; error: unknown };
 
 /** What a round leaves for the person to do by hand; `sync.run` tells it with `apply`. */
@@ -26,11 +27,13 @@ function stepsOf(data: unknown): string[] | undefined {
 /**
  * One change at a time for one part of the page: runs it through the shared confirmation, keeps
  * how it ended on screen, and reads everything again whenever something may have moved. Nothing
- * is ever repeated on its own.
+ * is ever repeated on its own. `about` is what the page shows of the thing that is changed
+ * (`useSettled`).
  */
-export function useChange(reread: () => void) {
+export function useChange(reread: () => void, about?: unknown) {
   const run = useLocalAction();
   const [result, setResult] = useState<Result | null>(null);
+  useSettled(result?.kind === "elsewhere", about, () => setResult(null));
   const [busy, setBusy] = useState(false);
   const there = useRef(true);
   useEffect(() => {
@@ -61,7 +64,7 @@ export function useChange(reread: () => void) {
       });
     if (outcome.status === "elsewhere")
       setResult({
-        kind: "note",
+        kind: "elsewhere",
         text: "这里还没有做任何改动。在 App 或终端里做完后，点右上角「刷新」看结果。",
       });
     if (outcome.status === "failed")

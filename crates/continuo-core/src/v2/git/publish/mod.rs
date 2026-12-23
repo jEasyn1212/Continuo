@@ -864,7 +864,7 @@ impl Staging {
             .into_values()
             .filter_map(|bytes| {
                 let text = String::from_utf8(bytes).ok()?;
-                let (_, body) = crate::format_v1::split_note(&path, id, &text).ok()?;
+                let (_, body) = crate::format_v1::split_note(id, &text).ok()?;
                 Some(body.to_owned())
             })
             .collect())

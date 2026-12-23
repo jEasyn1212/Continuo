@@ -92,16 +92,23 @@ export function Effects({ effects }: { effects: Effect[] }) {
   const nameOf = useNames();
   if (!effects.length)
     return <p className="muted">只改文字，没有需要特别留意的影响。</p>;
+  // Two effects may differ in what is not shown: a file is named, and not the entry in it.
+  const rows = new Map(
+    effects.map(({ kind, detail, path, entry }) => {
+      const at = path ?? (entry && nameOf(null, entry));
+      return [JSON.stringify([kind, detail, at]), { kind, detail, at }];
+    }),
+  );
   return (
     <ul className="confirm-effects" aria-label="需要留意的影响">
-      {effects.map((effect, index) => (
-        <li key={index}>
-          <span className="tag warn">{effectName(effect.kind)}</span>
+      {[...rows].map(([key, { kind, detail, at }]) => (
+        <li key={key}>
+          <span className="tag warn">{effectName(kind)}</span>
           <span>
-            <Said text={effect.detail} />
-            {(effect.path || effect.entry) && (
+            <Said text={detail} />
+            {at && (
               <small>
-                <PathText path={effect.path ?? nameOf(null, effect.entry!)} />
+                <PathText path={at} />
               </small>
             )}
           </span>

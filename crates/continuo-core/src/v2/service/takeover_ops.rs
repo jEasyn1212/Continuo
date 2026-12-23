@@ -11,17 +11,18 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
-    import_ops,
+    handlers, import_ops,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
-        contract::{caller::Origin, error::Code, Confirmation, TxLock},
+        contract::{caller::Origin, error::Code, Changeset, Confirmation, TxLock},
         effective::exec,
         import::batch,
         layout::single::Selection,
+        secrets::grants,
         takeover::store::load_state,
         takeover::{
             self, Blocker, BlockerKind, CopyChoice, LandingReadiness, LegacyController,
@@ -229,6 +230,16 @@ impl takeover::Hooks for ServiceHooks<'_> {
 
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
         self.chosen.copies.clone()
+    }
+
+    fn due(&self, opening: &BTreeSet<String>) -> Result<Option<grants::Due>> {
+        handlers::due(self.env, opening)
+    }
+
+    fn undo(&self, writer: &Writer, receipt: &str) -> Result<Changeset> {
+        let mut plan = writer.rollback_plan(receipt)?;
+        grants::undone(self.env, receipt, &mut plan)?;
+        Ok(plan)
     }
 
     fn legacy(&self) -> &dyn LegacyController {

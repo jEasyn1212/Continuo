@@ -234,6 +234,14 @@ pub(super) fn with_grant_host<T>(
     Ok(grants::with_host_from(move || grant_host(&env), call))
 }
 
+/// What applying the landings `opening` writes of the secrets that were released for them.
+pub(super) fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<grants::Due>> {
+    match grants::waits(env, opening) {
+        true => with_grant_host(env, "secret.grant", || grants::due(env, opening))?,
+        false => Ok(None),
+    }
+}
+
 fn grant_host(env: &ServiceEnv) -> Result<Rc<grants::Host>> {
     let mut host = grants::Host::new(env.adapters());
     (host.programs, host.variables, host.mapping) = local_programs(env)?;
@@ -304,6 +312,10 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 /// release is for all of them. IDs only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
+    let pending = || grants::Use {
+        status: grants::Status::Pending,
+        with: None,
+    };
     let ledger = effective_ops::ledger(ctx.env)?;
     let mut uses = BTreeMap::new();
     for (target, landing) in &ledger.landings {
@@ -313,14 +325,24 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    if !uses.is_empty() {
+    let ids = out["published"].as_array();
+    if !uses.is_empty() || ids.is_some_and(|ids| !ids.is_empty()) {
         let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env))
             .and_then(|released| released)
             .unwrap_or(None);
+        if let Some(released) = &released {
+            // What such a landing has on record is from before: the library says what it takes.
+            uses.retain(|(target, _, _), _| !released.asleep.contains(target));
+            let ahead = released
+                .by
+                .keys()
+                .filter(|k| released.asleep.contains(&k.0));
+            uses.extend(ahead.map(|k| (k.clone(), None)));
+        }
         for (key, status) in &mut uses {
             *status = match &released {
-                Some(released) => released.get(key).copied(),
-                None => Some(false),
+                Some(released) => released.by.get(key).cloned(),
+                None => Some(pending()),
             };
         }
     }
@@ -333,7 +355,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
             for id in fx::secret_ids(&connection(&staging, commit, &h.key.id)?) {
                 uses.entry((h.key.target.clone(), h.key.id.clone(), id))
-                    .or_insert(Some(false));
+                    .or_insert(Some(pending()));
             }
         }
     }
@@ -371,15 +393,19 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     }
     let mut rows = Vec::new();
     for ((target, entry, id), status) in &uses {
+        let ahead = status.as_ref().and_then(|s| s.with.clone());
         rows.push(json!({
             "id": id,
-            "with": with.get(&(target, entry.as_str())).cloned().unwrap_or_default(),
+            "with": ahead.unwrap_or_else(|| {
+                with.get(&(target, entry.as_str())).cloned().unwrap_or_default()
+            }),
             "target": target,
             "entry": entry,
-            "status": match status {
-                Some(true) => "granted",
-                Some(false) if standing.contains(&(target.clone(), entry.as_str())) => "lapsed",
-                Some(false) => "pending",
+            "status": match status.as_ref().map(|s| s.status) {
+                Some(grants::Status::Granted) => "granted",
+                Some(grants::Status::Recorded) => "recorded",
+                Some(_) if standing.contains(&(target.clone(), entry.as_str())) => "lapsed",
+                Some(_) => "pending",
                 None => "unknown",
             },
         }));

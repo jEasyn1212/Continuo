@@ -538,12 +538,15 @@ impl Reviewed<'_> {
             if redact::suspect(text.as_bytes()).is_some() {
                 return Err(sealed::credential(&sealed));
             }
-            let (meta, body) =
-                format_v1::split_note(&path, id, text).map_err(|_| sealed::malformed(&sealed))?;
+            let (meta, body) = format_v1::split_note(id, text).map_err(|e| {
+                let mut out = sealed::malformed(&sealed);
+                out.message = format!("{}（{sealed}，加密的）", e.message);
+                out
+            })?;
             return Ok((meta, body.to_owned(), sha256_hex(text.as_bytes())));
         }
         let text = self.text(&path)?;
-        let (meta, body) = format_v1::split_note(&path, id, &text)?;
+        let (meta, body) = format_v1::split_note(id, &text)?;
         Ok((meta, body.to_owned(), self.entries[&path].sha256.clone()))
     }
 
@@ -957,7 +960,7 @@ impl Reviewed<'_> {
         let mut blob = self.read(path)?;
         if kind == EntryKind::Note {
             let text = self.text(path)?;
-            let (mut header, body) = format_v1::split_note(path, id, &text)?;
+            let (mut header, body) = format_v1::split_note(id, &text)?;
             if header.name.is_some() {
                 header.name = Some(to.into());
                 let yaml = serde_yaml::to_string(&header)

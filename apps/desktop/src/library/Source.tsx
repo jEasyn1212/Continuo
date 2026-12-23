@@ -50,7 +50,7 @@ export function Source({
     error?: unknown;
   } | null>(null);
   const [done, setDone] = useState<Done | null>(null);
-  const acting = useActing(reread);
+  const acting = useActing(reread, pins);
   const busy = asking || acting.busy;
   const wanted = branch.trim();
   const lookable = can("vendor.preview_update");

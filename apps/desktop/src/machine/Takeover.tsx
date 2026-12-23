@@ -88,8 +88,8 @@ export function Takeover({
 }) {
   const { can } = useConnection();
   const title = useTitle();
-  const change = useChange(reread);
   const takeover = status?.takeover;
+  const change = useChange(reread, status && [takeover]);
   const incomplete = takeover?.revert_incomplete;
   const active = takeover?.active;
   // The record stays after a batch was taken back: only a batch in force means taken over.

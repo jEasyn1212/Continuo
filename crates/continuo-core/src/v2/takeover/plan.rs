@@ -27,7 +27,10 @@ use crate::{
             ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
         diff::Differ,
-        effective::{self, exec, held, Bound, Change, Landing, Ledger, Record, RecordKind},
+        effective::{
+            self, exec, held, standing::Standing, Bound, Change, Landing, Ledger, Record,
+            RecordKind,
+        },
         effects::{self as fx, EntryKey, Reason, Slot},
         import::batch as import_batch,
         secrets::{
@@ -313,6 +316,8 @@ pub(super) struct Computed {
     pub original_links: BTreeMap<PathBuf, PathBuf>,
     pub ownership_before: Ownership,
     pub drivers: Vec<DriverSnapshot>,
+    /// Secrets to put into the files once it is confirmed.
+    pub due: Option<grants::Due>,
 }
 
 pub(super) fn blocker(
@@ -1722,6 +1727,17 @@ impl Takeover<'_> {
         let all: Vec<_> = target_plans.iter().map(|p| &p.plan).collect();
         let mut kept = keep.run(&all, &mut native_changeset, &|_| false)?;
         keep.settle(&mut native_changeset, &mut kept, &[])?;
+        let taken_before = load_state(self.paths)?;
+        let opening = logical_landings
+            .iter()
+            .filter(|(id, l)| Standing::of(live, &taken_before, id, &l.instance) != Standing::Open);
+        let mut due = self
+            .hooks
+            .due(&opening.map(|(id, _)| id.clone()).collect())?;
+        if let Some(due) = &mut due {
+            due.settle(&all, &keep.readers)?;
+            kept.refilled(&due.places());
+        }
         kept.say_left();
         for left in &kept.left {
             if left.remains {
@@ -1743,6 +1759,7 @@ impl Takeover<'_> {
         let tightened = confidential.tighten(&mut native_changeset, &real_owned, Reach::All);
         let mut manual_steps = manual_steps;
         manual_steps.extend(kept.steps());
+        manual_steps.extend(due.iter().flat_map(grants::Due::steps));
         manual_steps.extend(tightened.iter().cloned());
         for (path, (removed, left)) in &mut repeats_by_path {
             for r in removed.iter_mut().chain(left.iter_mut()) {
@@ -1784,6 +1801,9 @@ impl Takeover<'_> {
             None,
             "这台电脑上的 agent 配置以后由 Continuo 写",
         );
+        if let Some(due) = &due {
+            due.effects(&mut effects);
+        }
         if effects.tier() == Tier::Pause {
             blockers.push(blocker(
                 BlockerKind::UnknownEffect,
@@ -2052,6 +2072,7 @@ impl Takeover<'_> {
             held_digest,
             &logical_landings,
             &commit,
+            due.as_ref().map(grants::Due::digest).transpose()?,
         ))?;
         let binding = ConfirmationBinding::new(
             "local.takeover",
@@ -2110,6 +2131,8 @@ impl Takeover<'_> {
                 )));
             }
         }
+        summary.extend(due.iter().flat_map(grants::Due::summary));
+        summary.extend(due.iter().flat_map(grants::Due::steps));
         summary.extend(tightened);
 
         let preview = TakeoverPreview {
@@ -2148,6 +2171,7 @@ impl Takeover<'_> {
             original_links,
             ownership_before: real_owned,
             drivers: driver_snapshots,
+            due,
         })
     }
 
@@ -2263,6 +2287,7 @@ impl Takeover<'_> {
             original_links: BTreeMap::new(),
             ownership_before,
             drivers,
+            due: None,
         }
     }
 }

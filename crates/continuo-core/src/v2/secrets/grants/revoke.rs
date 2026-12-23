@@ -9,6 +9,48 @@ pub fn handler() -> Handler {
     Handler::Mutate { prepare, commit }
 }
 
+/// What is recorded for landings that are not to be written yet is only forgotten.
+struct Forget {
+    ledger: Ledger,
+    at: String,
+    target: String,
+}
+
+fn forget(ledger: Ledger, target: &str, id: &str, entry: Option<&str>) -> Result<Prepared> {
+    let found = ledger.recorded_with(target, id, entry);
+    let [(at, readers)] = found.as_slice() else {
+        return Err(ambiguous(Vec::<String>::new()));
+    };
+    let binding = ConfirmationBinding::new(
+        "secret.revoke",
+        vec![target.into(), id.into(), "ahead".into()],
+        ledger.revision().to_owned(),
+        "",
+        at.clone(),
+    );
+    let mut effects = Effects::none();
+    effects.push(
+        EffectKind::McpConnection,
+        None,
+        "取消记下的放行，应用或接管时不再写密钥",
+    );
+    let mut summary = vec![
+        format!("取消为落点 {target} 记下的放行：密钥「{id}」"),
+        "它还没写进任何文件，这次也不改 agent 的文件".to_owned(),
+    ];
+    if *readers > 1 {
+        summary.push("读同一处的其他落点，记下的也一起取消".into());
+    }
+    let (at, target) = (at.clone(), target.to_owned());
+    Ok(Prepared {
+        binding,
+        effects,
+        summary,
+        details: Vec::new(),
+        state: Box::new(Forget { ledger, at, target }),
+    })
+}
+
 struct Revoke {
     ledger: Option<Ledger>,
     effective: effective::Loaded,
@@ -29,6 +71,18 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let effective = effective::Ledger::load(ctx.env.paths(), &writer)
         .map_err(|_| reason("effective_ledger"))?;
     let live = &effective.ledger;
+    // Unreadable or not ours any more: nothing is known to fall back on, so nothing is lost.
+    let ledger = Ledger::load(ctx.env).ok();
+    let takeover = load_state(ctx.env.paths()).map_err(|_| reason("takeover_state"))?;
+    if !live.open_by_name(target, &takeover) {
+        match ledger {
+            Some(ledger) if !ledger.recorded_with(target, id, entry).is_empty() => {
+                return forget(ledger, target, id, entry);
+            }
+            _ => {}
+        }
+    }
+    let ledger = Ledger::load(ctx.env).ok();
     let host = ctx.env.adapters();
     let landing = live
         .landings
@@ -48,8 +102,6 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         });
         mine.map(move |f| (path, fragments, f))
     });
-    // Unreadable or not ours any more: nothing is known to fall back on, so nothing is lost.
-    let ledger = Ledger::load(ctx.env).ok();
     let mut found: Vec<_> = found.collect();
     if found.is_empty() {
         return Err(
@@ -182,6 +234,21 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
     {
         return Err(Code::NeedsLocalConfirmation.err(WAIT));
     }
+    let state = match prepared.state.downcast::<Forget>() {
+        Ok(state) => {
+            let Forget {
+                mut ledger,
+                at,
+                target,
+            } = *state;
+            ledger.drop_recorded(&at);
+            let receipt = ledger
+                .apply(ctx.env, &tx.lock, private::Writes::default())
+                .map_err(|_| reason("write_failed"))?;
+            return Ok(json!({"status": Status::Pending, "receipt": receipt, "targets": [target]}));
+        }
+        Err(state) => state,
+    };
     let Revoke {
         ledger,
         effective,
@@ -191,7 +258,7 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         server,
         readers,
         users,
-    } = *prepared.state.downcast::<Revoke>().map_err(|_| pending())?;
+    } = *state.downcast::<Revoke>().map_err(|_| pending())?;
     let mut writes = private::Writes::default();
     writes.0.changes.extend(change);
     let mut next = effective.ledger.clone();

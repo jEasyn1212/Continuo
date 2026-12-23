@@ -66,7 +66,6 @@ export function LandingDetail({
   const { can } = useConnection();
   const title = useTitle();
   const nameOf = useNames();
-  const change = useChange(reread);
   const { id } = landing;
   // What others wrote to a file it shares is not its own yet.
   const fresh = notStarted(status, id);
@@ -80,6 +79,8 @@ export function LandingDetail({
     status?.readable_by_others?.paths.filter((path) =>
       regions.some((r) => r.region.path === path),
     ) ?? [];
+  const row = status?.targets.find((t) => t.target === id);
+  const change = useChange(reread, status && [row, held, exposed]);
   const unavailable = status?.unavailable.find((u) => u.target === id);
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
