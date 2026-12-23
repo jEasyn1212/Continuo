@@ -3,6 +3,8 @@
 //! itself and without asking the person again.
 use super::*;
 
+mod ways_out;
+
 const VALUE: &str = "mock-paper-secret-for-rounds";
 
 /// Types a secret as well.
@@ -126,7 +128,11 @@ impl Desk {
             assert_eq!(details["operation"], method, "{refused}");
             assert_eq!(details["next"], "sync.run", "{refused}");
         }
-        assert_eq!(self.lab.ok("sync.status", json!({}))["repair"], Value::Null);
+        // The next sync is the way on, and giving it up is there for whoever does not want to.
+        let status = self.lab.ok("sync.status", json!({}));
+        assert_eq!(status["repair"], Value::Null);
+        assert_eq!(status["publication"]["operation"], method);
+        assert_eq!(status["publication"]["stop"], Value::Null);
         assert_eq!(self.lab.head(), head);
     }
 
@@ -198,7 +204,10 @@ fn a_push_that_never_arrived_is_sent_again_as_it_was_confirmed() {
         // The remote answers, but does not take it: still open.
         fs::remove_file(desk.lab.remote.gates.join("offline")).unwrap();
         let error = desk.lab.background().unwrap_err();
-        assert_eq!(error.details.unwrap()["publication"], "unknown", "{method}");
+        assert!(error.message.contains("推送权限"), "{error}");
+        let details = error.details.unwrap();
+        assert_eq!(details["publication"], "unknown", "{method}");
+        assert_eq!(details["reason"], "push_permission", "{method}");
         assert_eq!(desk.lab.head(), child);
         desk.online();
         let done = desk.round();

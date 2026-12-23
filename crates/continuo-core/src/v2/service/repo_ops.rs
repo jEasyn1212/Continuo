@@ -24,7 +24,7 @@ use crate::{
         },
         library::Library,
         secrets::grants::{Publication, PublicationState},
-        secrets::publish::Vault,
+        secrets::publish::{is_damaged, unfinished, Vault},
         sync,
     },
     Result,
@@ -499,7 +499,14 @@ fn repair_needed(
     staging: &Staging,
     head: &str,
     live: &str,
+    publication: &Result<Option<Value>>,
 ) -> Result<Option<&'static str>> {
+    match publication {
+        Err(e) if is_damaged(e) => return Ok(Some("rebuild_record")),
+        Err(e) => return Err(e.clone()),
+        Ok(Some(open)) if !open["stop"].is_null() => return Ok(Some("give_up")),
+        Ok(_) => {}
+    }
     // The next round settles it; a repair would get in its way.
     if crate::v2::secrets::publish::settled(ctx.env, head).is_err() {
         return Ok(None);
@@ -542,12 +549,14 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         Some(local) => AutoApply::from_local_toml(&local.text)?,
         None => AutoApply::Text,
     };
+    let publication = unfinished(ctx.env);
+    let repair = repair_needed(ctx, &active, &s, &head, &live, &publication)?;
     Ok(json!({
         "repo_id": active.state.repo_id,
         "remote_configured": url.is_some(),
         "remote_url": url.as_deref().map(shown_remote),
-        "repair": repair_needed(ctx, &active, &s, &head, &live)?
-            .map(|action| json!({"action": action})),
+        "repair": repair.map(|action| json!({"action": action})),
+        "publication": publication.ok().flatten(),
         "disclosure": sync::disclosure(mode, &status),
         "external_paths": external.iter().take(EXTERNAL_PATHS).collect::<Vec<_>>(),
         "head": head,

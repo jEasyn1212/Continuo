@@ -432,6 +432,83 @@ test("A repair the service reports by itself keeps its result on screen", async 
   expect(panel()).not.toContain("需要修复");
 });
 
+test("An operation that is still open can be given up, and nothing else is offered", async () => {
+  answers["sync.status"] = status({
+    publication: { title: "整份加密", stop: null },
+  });
+  answers["sync.repair"] = (_: Params, command: string) => {
+    if (command === "api_confirm")
+      answers["sync.status"] = status({ publication: null });
+    return new Ask({ kept: 0, certain: false });
+  };
+  await open();
+  expect(panel()).toContain("上次的「整份加密」还不知道有没有推上去");
+  for (const name of ["放弃这些内容", "再推一次"])
+    expect(screen.queryByRole("button", { name })).toBeNull();
+  await click("放弃这次操作");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({ action: "give_up" });
+  expect(panel()).toContain("已经回到「整份加密」之前");
+  expect(panel()).toContain("下次同步会告诉你");
+  expect(panel()).not.toContain("需要修复");
+});
+
+test("What was saved on top of it stays when it is given up", async () => {
+  answers["sync.status"] = status({
+    publication: { title: "整份加密", stop: "built_on" },
+    repair: { action: "give_up" },
+  });
+  answers["sync.repair"] = new Ask({ kept: 2, certain: true });
+  await open();
+  expect(panel()).toContain("后来保存的内容会留下");
+  expect(screen.queryByRole("button", { name: "放弃这些内容" })).toBeNull();
+  await click("放弃这次操作");
+  await click("去确认");
+  expect(panel()).toContain("后来保存的 2 个文件都留下了");
+  expect(panel()).not.toContain("下次同步会告诉你");
+});
+
+test("An operation somebody took back is pushed again only when the person says so", async () => {
+  const title = "发布密钥";
+  answers["sync.status"] = status({
+    publication: { title, stop: "taken_back" },
+    repair: { action: "give_up" },
+  });
+  answers["sync.repair"] = new Ask({
+    settled: { title, publication: "published" },
+  });
+  await open();
+  expect(panel()).toContain("推上去过，后来被退回了");
+  screen.getByRole("button", { name: "放弃这次操作" });
+  await click("再推一次");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({
+    action: "publish_again",
+  });
+  expect(panel()).toContain(`上次中断的「${title}」已经推到私有仓`);
+});
+
+test("A damaged record can be made anew, also when only the last sync says so", async () => {
+  await open();
+  answers["sync.run"] = new No("blocked", {
+    reason: "record_damaged",
+    file: "~/.config/continuo/state/secrets/device.json",
+    next: "sync.repair",
+    action: "rebuild_record",
+  });
+  answers["sync.repair"] = new Ask({ damaged_copy: "device.json.damaged-1" });
+  await click("立即同步");
+  expect(panel()).toContain("~/.config/continuo/state/secrets/device.json");
+  expect(screen.queryByRole("button", { name: "放弃这些内容" })).toBeNull();
+  await click("重建这份记录");
+  await click("去确认");
+  expect(confirmed("sync.repair")[0].params).toEqual({
+    action: "rebuild_record",
+  });
+  expect(panel()).toContain("device.json.damaged-1");
+  expect(panel()).toContain("按提示核对设备");
+});
+
 test("Rebuilding says what comes back", async () => {
   answers["sync.status"] = status({ unpushed: 2 });
   answers["sync.run"] = new No("scan_rejected", {

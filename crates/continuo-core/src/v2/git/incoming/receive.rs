@@ -147,7 +147,7 @@ impl Staging {
             .map_err(|_| Code::RepoMismatch.err("history needs one library root"))
     }
 
-    fn common_base(&self, local: &str, remote: &str) -> Result<String> {
+    pub(crate) fn common_base(&self, local: &str, remote: &str) -> Result<String> {
         if self.root_commit(local)? != self.root_commit(remote)? {
             return Err(Code::RepoMismatch.err("remote and local histories have different roots"));
         }

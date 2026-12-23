@@ -34,6 +34,7 @@ import {
   type RunReport,
   type Settled,
   type Status,
+  type Unfinished,
 } from "./model";
 import { runText, settledText } from "./runText";
 
@@ -702,7 +703,7 @@ function Findings({ findings }: { findings: Finding[] }) {
 }
 
 const REPAIRS: Record<
-  RepairAction,
+  "review_main" | "resume_import" | "normalize_paths",
   { title: string; what: string; button: string; done: string }
 > = {
   review_main: {
@@ -723,7 +724,25 @@ const REPAIRS: Record<
     button: "统一文件名",
     done: "文件名改好了。再点一次「立即同步」。",
   },
-  abandon: { title: "", what: "", button: "", done: "" },
+};
+
+/** What a person can do about an operation whose push was interrupted, by why it waits. */
+const UNFINISHED: Record<
+  "built_on" | "taken_back" | "open",
+  { title: (title: string) => string; what: string }
+> = {
+  open: {
+    title: (title) => `上次的「${title}」还不知道有没有推上去`,
+    what: "联网后点「立即同步」，会先核对它，没推上去的接着推。不想做了，可以放弃，回到做它之前。",
+  },
+  built_on: {
+    title: (title) => `上次的「${title}」没有推上去`,
+    what: "私有仓已经有别的改动，它推不上去了，本机后来又在它上面保存过内容。放弃这次操作才能继续：后来保存的内容会留下，这次操作需要的话再做一次。",
+  },
+  taken_back: {
+    title: (title) => `上次的「${title}」推上去过，后来被退回了`,
+    what: "有人把私有仓退回到这次操作之前。先弄清是不是你或你信任的人退回的，再选：放弃这次操作，还是把同样的内容再推一次。",
+  },
 };
 
 /** Which repair the service asks for; from its status, or from why the last sync stopped. */
@@ -732,13 +751,96 @@ function repairOf(status: Status, failure: unknown): RepairAction | null {
   if (!(failure instanceof ServiceError)) return null;
   const { code, details } = failure;
   if (details.next === "sync.repair")
-    return details.action === "normalize_paths"
-      ? "normalize_paths"
-      : "review_main";
+    return (details.action as RepairAction | undefined) ?? "review_main";
   // An import that was committed and not finished names its commit and nothing else.
   return code === "blocked" && Object.keys(details).join() === "commit"
     ? "resume_import"
     : null;
+}
+
+/** An operation whose push was interrupted: a sync settles it, or the person decides. */
+function GiveUp({
+  of: { title, stop },
+  change,
+}: {
+  of: Unfinished;
+  change: Change;
+}) {
+  type Done = { kept: number; certain: boolean };
+  const text = UNFINISHED[stop ?? "open"];
+  return (
+    <Can method="sync.repair">
+      <div className="inset">
+        <h3>{text.title(title)}</h3>
+        <p>{text.what}</p>
+        <div className="actions">
+          <button
+            type="button"
+            className="danger"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () => change.run<Done>("sync.repair", { action: "give_up" }),
+                ({ kept, certain }) =>
+                  `放弃了，已经回到「${title}」之前。${kept ? `后来保存的 ${kept} 个文件都留下了。` : ""}${certain ? "" : "还不能确定它有没有推上去，万一已经到了，下次同步会告诉你。"}`,
+              )
+            }
+          >
+            放弃这次操作
+          </button>
+          {stop === "taken_back" && (
+            <button
+              type="button"
+              disabled={change.busy}
+              onClick={() =>
+                void change.change(
+                  () =>
+                    change.run<{ settled: Settled }>("sync.repair", {
+                      action: "publish_again",
+                    }),
+                  ({ settled }) => settledText(settled),
+                )
+              }
+            >
+              再推一次
+            </button>
+          )}
+        </div>
+      </div>
+    </Can>
+  );
+}
+
+/** The file with what this machine approved and left unfinished cannot be read. */
+function Record({ change }: { change: Change }) {
+  type Done = { damaged_copy: string };
+  return (
+    <Can method="sync.repair">
+      <div className="inset">
+        <h3>本机的加密和设备记录坏了</h3>
+        <p>
+          同步、密钥和设备都要用它，所以先停着。重建以后，坏的那份会改名留在原处；没发布的密钥要重新填，能解开密钥的设备要重新核对一次。知识库里的内容不受影响。
+        </p>
+        <div className="actions">
+          <button
+            type="button"
+            className="primary"
+            disabled={change.busy}
+            onClick={() =>
+              void change.change(
+                () =>
+                  change.run<Done>("sync.repair", { action: "rebuild_record" }),
+                ({ damaged_copy }) =>
+                  `重建好了，坏的那份留着，叫 ${damaged_copy}。再点一次「立即同步」，按提示核对设备。`,
+              )
+            }
+          >
+            重建这份记录
+          </button>
+        </div>
+      </div>
+    </Can>
+  );
 }
 
 /** Shown only while the service reports something to repair. */
@@ -756,13 +858,19 @@ function Repair({
   const action = repairOf(status, failure);
   const stuck = findingsOf(failure).filter((finding) => finding.commit);
   const backups = status.path_backups ?? [];
-  if (!action && !stuck.length && !backups.length)
+  const unfinished = status.publication;
+  if (!action && !unfinished && !stuck.length && !backups.length)
     return change.result ? <Outcome of={change} /> : null;
-  const repair = action && action !== "abandon" ? REPAIRS[action] : null;
+  const repair =
+    action && action in REPAIRS
+      ? REPAIRS[action as keyof typeof REPAIRS]
+      : null;
   return (
     <Panel title="需要修复">
       <Outcome of={change} />
-      {action && (
+      {unfinished && <GiveUp of={unfinished} change={change} />}
+      {action === "rebuild_record" && <Record change={change} />}
+      {(repair || action === "abandon") && (
         <Can method="sync.repair">
           <div className="inset">
             {repair && (

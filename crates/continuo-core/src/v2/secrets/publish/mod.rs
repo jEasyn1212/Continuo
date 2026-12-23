@@ -31,16 +31,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod give_up;
 mod import;
 mod model;
 mod reader;
+mod record;
 mod restore;
 mod review;
 mod sealing;
 mod service;
 mod transaction;
+pub(crate) use give_up::GiveUp;
 use model::*;
 pub(super) use reader::Reader;
+pub(crate) use record::{is_damaged, NewRecord};
 pub(crate) use sealing::Sealing;
 pub(crate) use service::list;
 pub use service::{handler, with_local_input};
@@ -128,6 +132,11 @@ pub fn review_join(s: &Staging, r: &RecipientReview<'_>) -> Result<()> {
 
 impl<'a> Vault<'a> {
     pub fn open(env: &'a ServiceEnv) -> Result<Self> {
+        let (original, state) = record::load(env)?;
+        Self::with(env, original, state)
+    }
+
+    fn with(env: &'a ServiceEnv, original: Option<Vec<u8>>, state: State) -> Result<Self> {
         let guard = env.guard();
         let repo: Repo =
             parse(&identity::read(guard, &env.paths().repo_state(), true)?.ok_or_else(blocked)?)?;
@@ -147,11 +156,6 @@ impl<'a> Vault<'a> {
             return Err(Code::RepoMismatch.err("wrong library for this device"));
         }
         let config = identity::read(guard, &env.paths().local_toml(), true)?.map(|b| b.to_vec());
-        let original = identity::read(guard, &state_path(env), true)?.map(|b| b.to_vec());
-        let state = match &original {
-            Some(bytes) => serde_json::from_slice(bytes).map_err(|_| invalid())?,
-            None => State::default(),
-        };
         if state
             .approved
             .as_ref()
@@ -329,7 +333,7 @@ impl<'a> Vault<'a> {
     }
     fn require_trust(&self, head: &str, key: &Identity) -> Result<()> {
         if self.state.hold.is_some()
-            || self.state.pending.is_some()
+            || self.unsettled().is_some()
             || Some(&self.trust(head, &key.to_public().to_string())?)
                 != self.state.approved.as_ref()
         {
@@ -338,9 +342,15 @@ impl<'a> Vault<'a> {
         Ok(())
     }
 
-    /// No publication is open whose outcome nobody knows.
+    /// The publication whose outcome nobody knows. One the person gave up is none, once `main`
+    /// is back.
+    fn unsettled(&self) -> Option<&transaction::Attempt> {
+        let held = |p: &transaction::Attempt| self.head().map_or(true, |head| p.holds(&head));
+        self.state.pending.as_ref().filter(|p| p.open() || held(p))
+    }
+
     pub(crate) fn idle(&self) -> Result<()> {
-        match &self.state.pending {
+        match self.unsettled() {
             Some(open) => Err(open.unsettled()),
             None => Ok(()),
         }
@@ -438,11 +448,13 @@ impl<'a> Vault<'a> {
 
 /// The record of a publication whose outcome is not known. Reads nothing else.
 fn open_attempt(env: &ServiceEnv) -> Result<Option<transaction::Attempt>> {
-    let Some(bytes) = identity::read(env.guard(), &state_path(env), true)? else {
-        return Ok(None);
-    };
-    let state: State = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    Ok(state.pending)
+    Ok(record::load(env)?.1.pending)
+}
+
+/// The publication nobody knows the fate of, for `sync.status`; `stop` when only the person can
+/// go on with it.
+pub(crate) fn unfinished(env: &ServiceEnv) -> Result<Option<Value>> {
+    Ok(open_attempt(env)?.filter(|p| p.open()).map(|p| p.shown()))
 }
 
 /// Whether a round has a publication to [`settle`](Vault::settle).

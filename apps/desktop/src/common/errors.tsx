@@ -240,16 +240,39 @@ export function describeError(
     };
   const { code, message, details, method } = error;
   // The push began; only the private repository knows how it ended.
+  if (details.publication === "unknown" && details.reason === "push_permission")
+    return {
+      title: "能从私有仓取回，但推不上去",
+      next: `${mergedText(details)}本机的改动都还在。检查这台电脑用的账号有没有这个仓库的推送权限，有了权限再同步一次；不想等，可以到「同步」页放弃这次操作。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.publication === "unknown")
     return {
       title: `${code === "cancelled" ? "已取消；" : ""}还不能确定有没有推上去，下次同步会核对`,
       next: `${mergedText(details)}本机的改动都还在。下次同步会先查私有仓，已经推上去的不会再推一遍。`,
       detail: detailOf(code, message, details),
     };
-  if (details.reason === "publication_unsettled")
+  if (details.reason === "publication_unsettled") {
+    const operation = `上次的「${OPERATIONS[details.operation as keyof typeof OPERATIONS] ?? "敏感操作"}」`;
+    if (details.stop)
+      return {
+        title: `${operation}${details.stop === "taken_back" ? "推上去过，后来私有仓被退回去了" : "没有推上去，本机后来又在它上面保存过"}`,
+        next: "没有做任何改动。到「同步」页的「需要修复」里选怎么处理，处理完再来。",
+      };
     return {
-      title: `上次的「${OPERATIONS[details.operation as keyof typeof OPERATIONS] ?? "敏感操作"}」推送时断了，还不知道有没有推上去`,
-      next: "没有做任何改动。联网后到「同步」页点「立即同步」，核对完再来。",
+      title: `${operation}推送时断了，还不知道有没有推上去`,
+      next: "没有做任何改动。联网后到「同步」页点「立即同步」，核对完再来；不想做了，也可以在那里放弃这次操作。",
+    };
+  }
+  if (details.reason === "publication_arrived")
+    return {
+      title: "这次操作已经推上去过，放弃不了",
+      next: `先到「同步」页点「立即同步」把它收尾。${String(details.undo ?? "要撤销，另外做一次相反的操作")}。`,
+    };
+  if (details.reason === "record_damaged")
+    return {
+      title: `本机的加密和设备记录坏了，读不出来：${String(details.file)}`,
+      next: "没有做任何改动。到「同步」页点「重建这份记录」，坏的那份会另存；有好的备份，也可以自己放回去。",
     };
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;

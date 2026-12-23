@@ -7,6 +7,7 @@
 //! something takes.
 #![cfg(unix)]
 
+mod grades;
 mod unsettled;
 
 use age::secrecy::SecretString;

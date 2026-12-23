@@ -9,27 +9,50 @@ use sha2::{Digest, Sha256};
 pub(super) struct Attempt {
     /// What the person confirmed. Absent in a record of an earlier version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    operation: Option<String>,
-    parent: String,
+    pub(super) operation: Option<String>,
+    pub(super) parent: String,
     // Set only when the enrollment child was built off the remote
     // independently of the local branch. Reconciliation never resets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    enrollment: Option<String>,
+    pub(super) enrollment: Option<String>,
     remote: String,
     public: Option<String>,
     after: BTreeMap<String, Option<RepoEntry>>,
     clear_drafts: bool,
     #[serde(default)]
-    approved_id: Option<String>,
+    pub(super) approved_id: Option<String>,
     #[serde(default)]
     cleanup: Option<encrypt::Cleanup>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     local_imports: BTreeMap<String, Vec<u8>>,
+    /// A round found out how it stands, and only the person can decide what happens now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stop: Option<Stop>,
+    /// The person gave it up. The record only stays to tell when it arrived nevertheless;
+    /// `enrollment` names its commit then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) given_up: Option<GivenUp>,
 }
 type Edits = BTreeMap<String, Option<Vec<u8>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Stop {
+    /// It did not arrive, and commits made here later stand on it.
+    BuiltOn,
+    /// It arrived, and somebody took the remote back to the commit before it.
+    TakenBack,
+}
+
+/// `main` goes from one commit to the other, also when that was interrupted.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct GivenUp {
+    pub(super) from: String,
+    pub(super) to: String,
+}
+
 impl Attempt {
-    fn title(&self) -> &str {
+    pub(super) fn title(&self) -> &str {
         self.operation.as_deref().map_or("敏感操作", title)
     }
 
@@ -37,34 +60,66 @@ impl Attempt {
     /// One that has to go back would take what was built on it along, and one that arrived has
     /// not been finished here.
     pub(super) fn holds(&self, head: &str) -> bool {
-        self.enrollment.is_none() && self.parent != head
+        match &self.given_up {
+            Some(moves) => moves.from == head && moves.to != head,
+            None => self.enrollment.is_none() && self.parent != head,
+        }
+    }
+
+    /// Nobody knows yet what became of it, and the person did not give it up.
+    pub(super) fn open(&self) -> bool {
+        self.given_up.is_none()
+    }
+
+    /// For `sync.status`.
+    pub(super) fn shown(&self) -> Value {
+        json!({"operation": self.operation, "title": self.title(), "stop": self.stop})
     }
 
     pub(super) fn unsettled(&self) -> crate::Error {
-        Code::Blocked
-            .err(format!(
-                "上次的「{}」还没有核对出有没有推上去。联网后先同步一次，核对完再继续",
-                self.title()
-            ))
-            .details(json!({
-                "reason": "publication_unsettled",
-                "operation": self.operation,
-                "next": "sync.run",
-            }))
+        let title = self.title();
+        let said = match self.stop {
+            None => format!("上次的「{title}」还没有核对出有没有推上去。联网后先同步一次，核对完再继续；不想做了，可以放弃这次操作"),
+            Some(Stop::BuiltOn) => format!("上次的「{title}」没有推上去，私有仓已经有别的改动，本机后来又在它上面保存过。放弃这次操作才能继续，后来保存的内容会留下"),
+            Some(Stop::TakenBack) => format!("上次的「{title}」推上去过，后来私有仓被退回到这次操作之前。不会自动再推，要你决定：放弃，还是再推一次"),
+        };
+        let mut details = json!({
+            "reason": "publication_unsettled",
+            "operation": self.operation,
+            "next": "sync.run",
+        });
+        if let Some(stop) = self.stop {
+            details["next"] = json!("sync.repair");
+            details["action"] = json!("give_up");
+            details["stop"] = json!(stop);
+        }
+        Code::Blocked.err(said).details(details)
     }
 }
 
 /// What the approved remote says about the attempt on record.
-enum Found {
+pub(super) enum Found {
     /// Its commit was never made here, so nothing was sent either.
     Nothing,
     /// The remote has exactly the commit that was confirmed.
     Arrived(String),
     /// The remote is where it was before. A push that got no answer may still arrive.
     Waiting(String),
-    /// The remote went on without it. A push names the commit it replaces, so none that is
-    /// still on its way can arrive any more.
+    /// The remote is neither there nor has it: it went on, went back further or was replaced.
+    /// A push names the commit it replaces, so none that is still on its way can arrive.
     Passed(String),
+    /// It was there, and the remote is where it was before it again.
+    TakenBack,
+}
+
+/// The remote can be read and a push to it gets no answer, which is what a missing permission
+/// to push looks like.
+fn only_readable(e: crate::Error) -> crate::Error {
+    let mut details = e.details.unwrap_or_else(|| json!({}));
+    details["reason"] = json!("push_permission");
+    Code::GitFailed
+        .err("能从私有仓取回，但推不上去。请检查这台电脑用的账号有没有这个仓库的推送权限；有了权限再同步一次，不想等也可以放弃这次操作")
+        .details(details)
 }
 
 fn passed() -> crate::Error {
@@ -381,6 +436,8 @@ impl Vault<'_> {
                 .filter(|p| p.method == "device.approve")
                 .map(|p| p.id.clone()),
             local_imports,
+            stop: None,
+            given_up: None,
         });
         self.save(lock)?;
         let oid = match enrollment.map_or_else(|| self.s.commit(lock, change), Ok) {
@@ -405,7 +462,8 @@ impl Vault<'_> {
                 self.complete(lock, &oid)?;
                 Ok(oid)
             }
-            Ok(Found::Waiting(_)) if unanswered(&e) => Err(e),
+            Ok(Found::Waiting(_)) if unanswered(&e) => Err(only_readable(e)),
+            Ok(Found::TakenBack) => Err(self.stopped(lock, Stop::TakenBack)?),
             Ok(found) => {
                 self.withdraw(lock, &found)?;
                 Err(if unanswered(&e) { passed() } else { e })
@@ -439,7 +497,7 @@ impl Vault<'_> {
     }
 
     /// Whether `oid` is the commit of the attempt, byte for byte.
-    fn attempted(&self, pending: &Attempt, oid: &str) -> Result<bool> {
+    pub(super) fn attempted(&self, pending: &Attempt, oid: &str) -> Result<bool> {
         if self.s.parents(oid)? != [pending.parent.as_str()]
             || self.s.changed(&pending.parent, oid)? != pending.after.keys().cloned().collect()
         {
@@ -461,7 +519,7 @@ impl Vault<'_> {
 
     /// The commit of the attempt, when it was made: right after its parent on `main` = `head`,
     /// or beside it.
-    fn child(&self, pending: &Attempt, head: &str) -> Result<Option<String>> {
+    pub(super) fn child(&self, pending: &Attempt, head: &str) -> Result<Option<String>> {
         if pending.enrollment.is_some() || pending.parent == head {
             return Ok(pending.enrollment.clone());
         }
@@ -540,8 +598,10 @@ impl Vault<'_> {
     }
 
     /// Ask the approved remote what became of the attempt on record. A recipient list that
-    /// changed meanwhile pauses everything that uses it, whatever the answer.
-    fn look(&mut self, lock: &TxLock) -> Result<Found> {
+    /// changed meanwhile pauses everything that uses it, whatever the answer. An error means
+    /// that the remote did not answer: any answer, also of a remote whose history does not
+    /// continue the one trusted here, says what became of this one commit.
+    pub(super) fn look(&mut self, lock: &TxLock) -> Result<Found> {
         self.current(lock)?;
         let head = self.head()?;
         let remote = self.remote()?;
@@ -549,10 +609,6 @@ impl Vault<'_> {
         let Some(child) = self.child(pending, &head)? else {
             return Ok(Found::Nothing);
         };
-        let parent = pending.parent.clone();
-        // The person approved another remote since. What was confirmed for the old one is not
-        // sent there, but a copy of the library may have it already.
-        let elsewhere = pending.remote != remote;
         // This read resolves only the outcome of a single commit. It cannot authorize a merge
         // or any publication.
         let incoming = self.s.fetch_incoming(lock, &Drafts::new(), &|r| {
@@ -560,31 +616,66 @@ impl Vault<'_> {
                 return Err(blocked());
             }
             Ok(())
-        })?;
-        let tip = incoming.remote();
-        let git = Git::default();
-        let base = git.run(self.s.dir(), &["merge-base", &child, tip], None)?;
-        let base = std::str::from_utf8(&base).map_err(|_| blocked())?.trim();
-        let arrived = base == child;
-        if !arrived && base != parent && !elsewhere {
-            return Err(blocked());
+        });
+        let (tip, verified) = match incoming {
+            Ok(incoming) => (Some(incoming.remote().to_owned()), true),
+            Err(e) if Code::GitFailed.is(&e) || Code::Cancelled.is(&e) => return Err(e),
+            Err(e) => (self.s.remote_tip(lock).map_err(|_| e)?, false),
+        };
+        let found = self.judge(&child, tip.as_deref())?;
+        // The person approved another remote since. What was confirmed for the old one is not
+        // sent there, but a copy of the library may have it already.
+        let elsewhere = pending.remote != remote;
+        let arrived = matches!(found, Found::Arrived(_));
+        if let Some(tip) = tip.filter(|_| verified || elsewhere && arrived) {
+            let ours = if arrived { &child } else { &pending.parent };
+            if elsewhere || self.s.show(&tip, LIST)? != self.s.show(ours, LIST)? {
+                self.state.hold = Some(tip);
+            }
         }
-        let ours = if arrived { &child } else { &parent };
-        if elsewhere || self.s.show(tip, LIST)? != self.s.show(ours, LIST)? {
-            self.state.hold = Some(tip.into());
-        }
-        let waiting = tip == parent && !elsewhere;
         if elsewhere {
             self.state.pending.as_mut().ok_or_else(blocked)?.remote = remote;
         }
         if arrived {
             self.verify_child(&child)?;
         }
-        Ok(match (arrived, waiting) {
-            (true, _) => Found::Arrived(child),
-            (_, true) => Found::Waiting(child),
-            _ => Found::Passed(child),
+        Ok(found)
+    }
+
+    /// What a remote with this `main` says about the commit of the attempt. That it was there
+    /// once is known from the baseline: the last commit this device saw on the remote.
+    pub(super) fn judge(&self, child: &str, tip: Option<&str>) -> Result<Found> {
+        let pending = self.state.pending.as_ref().ok_or_else(blocked)?;
+        let within = |tip: Option<&str>| match tip {
+            Some(tip) => self.s.ancestor(child, tip),
+            None => Ok(false),
+        };
+        let child = child.to_owned();
+        if within(tip)? {
+            return Ok(Found::Arrived(child));
+        }
+        let elsewhere = pending.remote != self.remote()?;
+        let before = !elsewhere && tip == Some(&pending.parent);
+        let once = !elsewhere && within(self.s.anchor()?.as_deref())?;
+        Ok(match (once, before) {
+            (true, true) => Found::TakenBack,
+            // Nothing is left to find out. That the remote lost it since stops the round later,
+            // like for any other commit it had.
+            (true, false) => Found::Arrived(child),
+            (false, true) => Found::Waiting(child),
+            (false, false) => Found::Passed(child),
         })
+    }
+
+    /// Leave it to the person, and say so from now on wherever something waits for it.
+    fn stopped(&mut self, lock: &TxLock, stop: Stop) -> Result<crate::Error> {
+        let pending = self.state.pending.as_mut().ok_or_else(blocked)?;
+        let known = pending.stop.replace(stop) == Some(stop);
+        let error = pending.unsettled();
+        if !known {
+            self.save(lock)?;
+        }
+        Ok(error)
     }
 
     /// Back to before the attempt. Only its own commit is taken off `main`, never a remote ref
@@ -594,7 +685,7 @@ impl Vault<'_> {
         match found {
             Found::Waiting(child) | Found::Passed(child) if pending.enrollment.is_none() => {
                 if self.head()? != *child {
-                    return Err(Code::Blocked.err("这台电脑后来的提交建立在没推上去的内容上"));
+                    return Err(self.stopped(lock, Stop::BuiltOn)?);
                 }
                 self.s.reviewed_update(child, &pending.parent)?;
             }
@@ -613,10 +704,25 @@ impl Vault<'_> {
             return Ok(None);
         };
         let mut report = json!({"operation": pending.operation, "title": pending.title()});
+        if pending.given_up.is_some() {
+            let undo = give_up::opposite(pending.operation.as_deref().unwrap_or_default());
+            return Ok(self.let_go(lock)?.map(|child| {
+                report["undo"] = json!(undo);
+                report["publication"] = json!("published");
+                report["commit"] = json!(child);
+                report["given_up"] = json!(true);
+                report
+            }));
+        }
         let mut found = self.look(lock)?;
         let mut refused = None;
         if let Found::Waiting(child) = &found {
             let child = child.clone();
+            // The remote is back where the commit fits.
+            let pending = self.state.pending.as_mut().ok_or_else(blocked)?;
+            if pending.stop.take().is_some() {
+                self.save(lock)?;
+            }
             match self.send(lock, &child) {
                 Ok(()) => found = Found::Arrived(child),
                 Err(e) => {
@@ -624,11 +730,14 @@ impl Vault<'_> {
                     let final_answer = [Code::PushRejected, Code::ScanRejected];
                     if matches!(found, Found::Waiting(_)) && !final_answer.iter().any(|c| c.is(&e))
                     {
-                        return Err(e);
+                        return Err(if unanswered(&e) { only_readable(e) } else { e });
                     }
                     refused = Some(e);
                 }
             }
+        }
+        if matches!(found, Found::TakenBack) {
+            return Err(self.stopped(lock, Stop::TakenBack)?);
         }
         let Found::Arrived(child) = &found else {
             self.withdraw(lock, &found)?;
@@ -656,11 +765,14 @@ impl Vault<'_> {
     /// Settle by looking only: what did not arrive is withdrawn, never sent again.
     pub fn reconcile(&mut self, lock: &TxLock) -> Result<()> {
         self.current(lock)?;
-        if self.state.pending.is_none() {
-            return Ok(());
+        match &self.state.pending {
+            None => return Ok(()),
+            Some(pending) if !pending.open() => return self.let_go(lock).map(|_| ()),
+            Some(_) => {}
         }
         match self.look(lock)? {
             Found::Arrived(child) => self.complete(lock, &child),
+            Found::TakenBack => Err(self.stopped(lock, Stop::TakenBack)?),
             found => self.withdraw(lock, &found),
         }
     }
