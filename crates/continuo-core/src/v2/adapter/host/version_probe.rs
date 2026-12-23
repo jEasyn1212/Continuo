@@ -28,38 +28,18 @@ impl Answer {
     }
 }
 
-/// Hermes, installed by its own script: the program it puts in place is a link or a small script
-/// that leads into its directory, and what is there says the version. Any other program is
-/// asked itself; the directory alone counts only when there is no program at all.
+/// Hermes: the program says its version. It is mostly installed from its source, where the files
+/// beside the code that name a version are often one behind or ahead, so they count only when
+/// there is no program at all.
 pub(super) fn hermes(guard: &PathGuard, programs: &Programs, patience: Duration) -> Answer {
     let home = guard.home();
-    let root = home.join(HERMES);
-    let installed = || guard.verify(&root).ok().and_then(|_| metadata(home));
-    let program = match program(guard, programs, "hermes") {
-        Ok(Some(program)) => program,
-        Ok(None) => return Answer::known(installed()),
-        Err(Unusable) => return Answer::Unknown,
-    };
-    match leads_into(&program, &root).then(installed).flatten() {
-        Some(version) => Answer::Version(version),
-        None => probe_cli(&program, &programs.path(), patience),
-    }
-}
-
-/// Whether `program` is a file in the directory `root`, or a script that names one there.
-fn leads_into(program: &Path, root: &Path) -> bool {
-    use std::io::Read;
-    let Ok(real) = program.canonicalize() else {
-        return false;
-    };
-    if root.canonicalize().is_ok_and(|root| real.starts_with(root)) {
-        return true;
-    }
-    let mut text = Vec::new();
-    let read = std::fs::File::open(&real).map(|file| file.take(4096).read_to_end(&mut text));
-    let named = format!("{}/", root.display());
-    matches!(read, Ok(Ok(_))) && text.starts_with(b"#!") && {
-        String::from_utf8_lossy(&text).contains(&named)
+    match program(guard, programs, "hermes") {
+        Ok(Some(program)) => probe_cli(&program, &programs.path(), patience),
+        Ok(None) => {
+            let there = guard.verify(&home.join(HERMES)).ok();
+            Answer::known(there.and_then(|_| metadata(home)))
+        }
+        Err(Unusable) => Answer::Unknown,
     }
 }
 
@@ -689,20 +669,23 @@ mod tests {
         fs::create_dir_all(own.parent().unwrap()).unwrap();
         fs::write(root.join("VERSION"), "0.1.0\n").unwrap();
         assert_eq!(probe(), said("0.1.0"), "no program anywhere");
-        // Its own link, and its own script: the directory says the version, nothing is run.
-        fs::write(&own, "#!/bin/sh\nexit 1\n").unwrap();
+        // Its own link, and its own script: what runs says the version, not the files beside it.
+        fs::write(&own, "#!/bin/sh\necho 'Hermes Agent v0.2.0'\n").unwrap();
         mode(&own, 0o755);
         let link = home.join(".local/bin/hermes");
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(&own, &link).unwrap();
-        assert_eq!(probe(), said("0.1.0"));
+        assert_eq!(probe(), said("0.2.0"));
         fs::remove_file(&link).unwrap();
         launcher(
             &home,
             "hermes",
             &format!("exec \"{}\" \"$@\"", own.display()),
         );
-        assert_eq!(probe(), said("0.1.0"));
+        assert_eq!(probe(), said("0.2.0"));
+        // Without an answer they do not stand in for it.
+        fs::write(&own, "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(probe(), Answer::Silent("failed"));
         // Another program is in use now.
         launcher(&home, "hermes", "echo 'Hermes Agent v0.9.0'");
         assert_eq!(probe(), said("0.9.0"));

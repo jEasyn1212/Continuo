@@ -2010,7 +2010,7 @@ fn host_resolves_the_first_install_mode_only_when_the_layout_omits_it() {
 }
 
 #[test]
-fn scan_uses_install_metadata_then_a_local_launcher_and_unknown_is_read_only() {
+fn scan_asks_the_program_and_reads_the_installation_only_without_one() {
     use continuo_core::v2::{
         contract::{Caller, Policy},
         service::{Service, ServiceEnv},
@@ -2043,8 +2043,25 @@ fn scan_uses_install_metadata_then_a_local_launcher_and_unknown_is_read_only() {
     fs::write(&cli, "#!/bin/sh\necho 'Hermes v0.22.6'\n").unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     scan(Some("0.22.6"), false);
+    // Installed from its source, the files beside the code may name another version, also one
+    // that is not supported. The program that runs counts, and is written for.
     let install = env.hm.join("hermes-agent");
     fs::create_dir_all(install.join("hermes_cli")).unwrap();
+    let own = install.join("hermes");
+    fs::rename(&cli, &own).unwrap();
+    std::os::unix::fs::symlink(&own, &cli).unwrap();
+    for other in ["0.22.7", "0.22.4", "0.23.0"] {
+        fs::write(install.join("VERSION"), other).unwrap();
+        scan(Some("0.22.6"), false);
+    }
+    // One that does not say its version is not written for, whatever they name.
+    fs::write(install.join("VERSION"), "0.22.7").unwrap();
+    fs::write(&own, "#!/bin/sh\nexit 1\n").unwrap();
+    scan(None, true);
+    // Without a program they are what there is.
+    for gone in [&cli, &own, &install.join("VERSION")] {
+        fs::remove_file(gone).unwrap();
+    }
     fs::write(
         install.join("pyproject.toml"),
         "[project]\nname='hermes-agent'\nversion='0.22.7'\n",
