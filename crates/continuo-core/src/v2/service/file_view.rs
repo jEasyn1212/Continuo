@@ -30,6 +30,14 @@ pub(super) struct FileView {
     pub unavailable: Option<Unavailable>,
 }
 
+impl FileView {
+    /// Only that the file changes: its text is about to be encrypted.
+    pub fn conceal(&mut self) {
+        (self.diff, self.truncated) = (None, false);
+        self.unavailable = Some(Unavailable::Encrypted);
+    }
+}
+
 /// Whole-file ciphertext by its repository name.
 pub(super) fn encrypted(path: &str) -> bool {
     path.ends_with(".age")

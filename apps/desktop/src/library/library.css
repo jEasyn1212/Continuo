@@ -46,6 +46,52 @@
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 12px;
 }
+.library-look {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+.library-look label {
+  flex: 1 1 220px;
+}
+.library-scope {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.library-scope legend {
+  padding: 0 0 6px;
+  font-weight: 600;
+}
+.library-scope label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  overflow-wrap: anywhere;
+}
+.library-scope label small {
+  display: block;
+}
+.library-scope input {
+  flex-shrink: 0;
+  width: 14px;
+  min-height: 14px;
+  height: 14px;
+  margin: 3px 0 0;
+  padding: 0;
+  box-shadow: none;
+  accent-color: var(--accent);
+}
+.library-agents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding-left: 23px;
+}
 .library-proposal {
   gap: 12px;
   min-width: 0;

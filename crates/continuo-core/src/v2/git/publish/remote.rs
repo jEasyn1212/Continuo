@@ -319,6 +319,15 @@ impl Staging {
             .is_some_and(|r| r.approval.is_some() && r.commit == head))
     }
 
+    /// The approved destination as recorded on this machine: address, library and the identity of
+    /// the repository behind the address. Reads no remote; a push verifies it again.
+    pub(crate) fn destination(&self) -> Result<Option<String>> {
+        self.remote_record()?
+            .and_then(|r| r.approval)
+            .map(|approval| digest_json(&approval))
+            .transpose()
+    }
+
     pub(crate) fn has_remote_record(&self) -> Result<bool> {
         self.remote_record().map(|r| r.is_some())
     }

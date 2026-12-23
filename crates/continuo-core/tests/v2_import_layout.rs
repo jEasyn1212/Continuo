@@ -59,7 +59,7 @@ fn put(path: impl AsRef<Path>, text: &str) {
 }
 
 impl House {
-    fn new() -> Self {
+    fn empty() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap().join("home");
         fs::create_dir(&home).unwrap();
@@ -77,23 +77,40 @@ impl House {
             r#"{"name":"@openai/codex","version":"0.177.4"}"#,
         );
         house.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
-        let origin = house.home.join("origin.git");
-        fs::create_dir(&origin).unwrap();
-        Git::default()
-            .run(
-                &origin,
-                &["init", "--bare", "--template=", "--initial-branch=main"],
-                None,
-            )
-            .unwrap();
         house
-            .call(
-                "repo.init",
-                json!({"device": "paper-desk", "repo": "~/library", "remote": origin}),
-            )
-            .unwrap();
-        house.call("sync.run", json!({})).unwrap();
+    }
+
+    fn new() -> Self {
+        let house = Self::empty();
+        let origin = house.bare("origin.git");
+        house.ok(
+            "repo.init",
+            json!({"device": "paper-desk", "repo": "~/library", "remote": origin}),
+        );
+        house.ok("sync.run", json!({}));
         house
+    }
+
+    /// A library whose approved private repository is still empty.
+    fn unpublished() -> Self {
+        let house = Self::empty();
+        let origin = house.bare("origin.git");
+        house.ok(
+            "repo.init",
+            json!({"device": "paper-desk", "repo": "~/library"}),
+        );
+        // The first round leaves records of its own; a later one only pushes.
+        house.ok("sync.run", json!({}));
+        house.ok("repo.remote", json!({"remote": origin}));
+        house
+    }
+
+    fn bare(&self, name: &str) -> PathBuf {
+        let path = self.home.join(name);
+        fs::create_dir(&path).unwrap();
+        let args = ["init", "--bare", "--template=", "--initial-branch=main"];
+        Git::default().run(&path, &args, None).unwrap();
+        path
     }
 
     fn put(&self, path: &str, text: &str) {
@@ -531,4 +548,150 @@ fn an_existing_layout_is_completed_and_never_overwritten() {
     assert_eq!(preview["layout"]["targets"], json!([]));
     let now = house.at_main("layouts/default.toml").unwrap();
     assert_eq!(now.replacen("set = \"work\"\n", "", 1), layout);
+}
+
+/// Something else happens on this machine while the person reads the first confirmation.
+struct Meanwhile {
+    act: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    shown: Approve,
+}
+
+impl LocalConfirmer for Meanwhile {
+    fn confirm(&self, request: &ConfirmationRequest) -> Decision {
+        if let Some(act) = self.act.lock().unwrap().take() {
+            act();
+        }
+        self.shown.confirm(request)
+    }
+}
+
+impl House {
+    /// `main` in one of the bare repositories.
+    fn pushed(&self, bare: &str) -> Option<String> {
+        let args = ["for-each-ref", "--format=%(objectname)", "refs/heads/main"];
+        let out = Git::default()
+            .run(&self.home.join(bare), &args, None)
+            .unwrap();
+        let tip = String::from_utf8(out).unwrap().trim().to_owned();
+        (!tip.is_empty()).then_some(tip)
+    }
+
+    /// One Claude root with every suggestion taken, previewed and ready to commit.
+    fn batch(&self) -> Value {
+        let mut params = json!({"sources": [{"agent": "claude-code", "root": "~/paper/cc-desk"}]});
+        let found = self.ok("import.batch_preview", params.clone());
+        params["choices"] = self.suggested(&found);
+        params["preview"] = self.ok("import.batch_preview", params.clone())["digest"].clone();
+        params
+    }
+
+    /// Confirm `params` while a second process of this machine does `act`. Nothing of the batch
+    /// may be stored; gives back the first line that was confirmed.
+    fn refused_after(&self, params: &Value, act: impl FnOnce(&Self) + Send + 'static) -> String {
+        let env = ServiceEnv::new(self.home.clone(), LegacyDirs::new(&self.home, None)).unwrap();
+        let other = Self {
+            _tmp: tempfile::tempdir().unwrap(),
+            home: self.home.clone(),
+            staging: Staging::new(env.paths(), Git::default()).with_guard(env.guard().clone()),
+            service: Service::new(env),
+        };
+        let shown = Approve::default();
+        let confirmer = Meanwhile {
+            act: Mutex::new(Some(Box::new(move || act(&other)))),
+            shown: shown.clone(),
+        };
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(confirmer));
+        let head = self.staging.head().unwrap();
+        let result = self
+            .service
+            .call(&caller, "import.batch_commit", params.clone());
+        let error = result.expect_err("the batch went where nobody confirmed it");
+        assert_eq!(error.code, "plan_changed", "{error} {:?}", error.details);
+        assert_eq!(self.staging.head().unwrap(), head);
+        let shown = shown.0.lock().unwrap();
+        assert_eq!(shown.len(), 1);
+        shown[0].summary[0].clone()
+    }
+
+    /// Preview again and confirm: where the batch is said to go, and what came back.
+    fn again(&self, stale: &Value) -> (String, Value) {
+        let params = self.batch();
+        assert_eq!(params["choices"], stale["choices"]);
+        assert_ne!(params["preview"], stale["preview"]);
+        let (done, asked) = self.asked("import.batch_commit", params);
+        let done = done.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+        (asked[0].summary[0].clone(), done)
+    }
+}
+
+#[test]
+fn a_batch_confirmed_for_this_computer_is_not_pushed_after_a_first_push_meanwhile() {
+    let house = House::unpublished();
+    house.furnish(false);
+    let params = house.batch();
+    let head = house.staging.head().unwrap();
+    let said = house.refused_after(&params, |other| {
+        assert_eq!(other.ok("sync.run", json!({}))["pushed"], true);
+    });
+    assert!(said.contains("先不推送"), "{said}");
+    // The first push took what was there before, and nothing of the batch.
+    assert_eq!(house.pushed("origin.git"), head);
+
+    let (said, done) = house.again(&params);
+    assert!(said.contains("并推送到私有仓"), "{said}");
+    assert_eq!(done["published"], true);
+    assert_eq!(house.pushed("origin.git"), house.staging.head().unwrap());
+}
+
+#[test]
+fn a_batch_confirmed_for_the_private_repository_is_not_kept_here_after_it_changed_meanwhile() {
+    let house = House::new();
+    house.furnish(false);
+    let second = house.bare("second.git");
+    let params = house.batch();
+    let head = house.staging.head().unwrap();
+    let said = house.refused_after(&params, move |other| {
+        other.ok("repo.remote", json!({"remote": second}));
+    });
+    assert!(said.contains("并推送到私有仓"), "{said}");
+    assert_eq!(house.pushed("origin.git"), head);
+
+    let (said, done) = house.again(&params);
+    assert!(said.contains("先不推送"), "{said}");
+    assert_eq!(done["published"], false);
+    assert_ne!(house.staging.head().unwrap(), head);
+    assert_eq!(house.pushed("origin.git"), head);
+    assert_eq!(house.pushed("second.git"), None);
+}
+
+#[test]
+fn a_batch_is_confirmed_for_one_repository_and_its_verified_commit() {
+    // The same address, approved again as another repository.
+    let house = House::unpublished();
+    house.furnish(false);
+    let params = house.batch();
+    let said = house.refused_after(&params, |other| {
+        fs::rename(other.home.join("origin.git"), other.home.join("old.git")).unwrap();
+        let origin = other.bare("origin.git");
+        other.ok("repo.remote", json!({"remote": origin}));
+    });
+    assert!(said.contains("先不推送"), "{said}");
+    assert_eq!(house.again(&params).1["published"], false);
+
+    // Earlier commits of this machine were pushed meanwhile.
+    let house = House::new();
+    house.furnish(false);
+    house.ok(
+        "library.write",
+        json!({"kind": "note", "id": "ribbon", "content": "Tie it twice.\n"}),
+    );
+    let params = house.batch();
+    let head = house.staging.head().unwrap();
+    let said = house.refused_after(&params, |other| {
+        assert_eq!(other.ok("sync.run", json!({}))["pushed"], true);
+    });
+    assert!(said.contains("并推送到私有仓"), "{said}");
+    assert_eq!(house.pushed("origin.git"), head);
+    assert_eq!(house.again(&params).1["published"], true);
+    assert_eq!(house.pushed("origin.git"), house.staging.head().unwrap());
 }

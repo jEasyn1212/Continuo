@@ -16,7 +16,6 @@ use super::{
 };
 use crate::{
     v2::{
-        adapter::host::AdapterHost,
         contract::{
             digest_json, error::Code, redact::redact, Changeset, Confirmation, ConfirmationBinding,
             Effects, Instance, ResolvedTarget, TxLock,
@@ -150,7 +149,7 @@ fn engine<T>(
     let active = active(env)?;
     let staging = trusted_staging(env, &active.state);
     let writer = Writer::new(env.paths());
-    let host = AdapterHost::new(env.home());
+    let host = env.adapters();
     let (selection, local) = match &active.local {
         Some(l) => (Some(l.selection.clone()), Some(l.text.clone())),
         None => (None, None),

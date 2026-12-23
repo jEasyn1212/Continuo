@@ -11,6 +11,7 @@
 mod grades;
 mod local_ops;
 mod retire;
+mod version_probe;
 use continuo_core::{
     v2::{
         contract::{

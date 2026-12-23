@@ -342,7 +342,7 @@ fn build() -> Vec<Operation> {
         op("library.preview", "B1", RA, Never,
             "Preview a library write, deletion or ID change: files, targets, native diffs and budget",
             schema(&[
-                ("action", one_of(&["write", "delete", "rename_id"])),
+                ("action", one_of(&["write", "delete", "rename_id", "encrypt"])),
                 ("kind", kind()),
                 ("id", id()),
                 ("content", string()),

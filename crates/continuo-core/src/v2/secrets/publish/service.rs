@@ -304,11 +304,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 }
                 cleanup = Some(data.cleanup);
             } else {
-                effects.push(
-                    EffectKind::Deletion,
-                    None,
-                    "存入密文的同时移除知识库里的明文",
-                );
+                effects.push(EffectKind::Deletion, None, sealing::REMOVES_PLAIN);
                 scope.extend(data.tracked);
             }
             destinations.push(data.path);
@@ -412,7 +408,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     effects.push(
         EffectKind::SecretDestination,
         None,
-        "决定谁能解开密钥和加密内容",
+        sealing::DECIDES_READERS,
     );
     let remote = if method == "secret.set" {
         None

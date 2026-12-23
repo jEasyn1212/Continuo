@@ -75,6 +75,10 @@ export const ERRORS: Record<string, [title: string, next: string]> = {
     "上一次写入中断了，有文件要先处理",
     "按下面列出的文件逐个核对，处理完再试。",
   ],
+  probe_failed: [
+    "有 agent 没有回答自己的版本，没有做任何改动",
+    "电脑忙的时候会这样，重新预览一次就好。一直这样的话，在终端里运行它看看能不能打开。",
+  ],
   busy: ["另一个 Continuo 操作正在进行", "等它结束后再试。"],
   syncing: ["正在同步", "这一轮取回或推送结束后再试。"],
   not_found: ["没有找到要看的内容", "它可能已被删除或改名，刷新后再看。"],
@@ -150,6 +154,16 @@ const REMOTE: Record<string, [title: string, next: string]> = {
   ],
 };
 
+interface Version {
+  agent: string;
+  before: string;
+  now: string | null;
+}
+const versionText = ({ agent, before, now }: Version) =>
+  now
+    ? `${agent} 的版本从 ${before} 变成了 ${now}`
+    : `${agent} 的版本原来是 ${before}，现在认不出了`;
+
 export function describeError(error: unknown): ErrorText {
   if (!(error instanceof ServiceError))
     return {
@@ -167,10 +181,19 @@ export function describeError(error: unknown): ErrorText {
       title: "没有输入完，没有做任何改动",
       next: "准备好密钥或口令后，再来一次。",
     };
-  if (code === "plan_changed" && details.typed === "discarded")
+  if (details.typed === "discarded")
     return {
-      title: "输入的时候内容变了，没有做任何改动",
+      title:
+        code === "probe_failed"
+          ? ERRORS.probe_failed[0]
+          : "输入的时候内容变了，没有做任何改动",
       next: "刚才输入的没有保存；如果那时显示过新的恢复口令，它也作废了。请重新来一次。",
+    };
+  const versions = details.versions as Version[] | undefined;
+  if (code !== "probe_failed" && Array.isArray(versions) && versions.length)
+    return {
+      title: `${versions.map(versionText).join("，")}，没有做任何改动`,
+      next: "写入的方式可能跟着变。重新预览，核对后再继续。",
     };
   const [title, next] = REMOTE[String(details.reason)] ??
     ERRORS[code] ?? ["这一步没有完成", RELOAD];

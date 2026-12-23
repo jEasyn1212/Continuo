@@ -20,7 +20,7 @@ test("Every code of the service and of the local Web has Chinese words and a nex
       /"([a-z]+_[a-z_]+)"/g,
     ),
   ].map((m) => m[1]);
-  expect(core).toHaveLength(27);
+  expect(core).toHaveLength(28);
   expect(web.length).toBeGreaterThan(3);
   for (const code of [...core, ...web]) {
     expect(Object.keys(ERRORS)).toContain(code);
@@ -72,6 +72,20 @@ test("Each reason a private repository could not be used has its own words", () 
   });
   expect(new Set(said).size).toBe(5);
   expect(said).not.toContain(ERRORS.blocked[0]);
+});
+
+test("An agent's new version is named, and told apart from one that did not answer", () => {
+  const versions = [{ agent: "codex", before: "0.177.4", now: "0.178.0" }];
+  for (const code of ["confirmation_stale", "plan_changed"]) {
+    const { title } = describeError(new ServiceError(code, "", { versions }));
+    expect(title).toContain("codex 的版本从 0.177.4 变成了 0.178.0");
+    expect(title).toContain("没有做任何改动");
+  }
+  const { title } = describeError(
+    new ServiceError("probe_failed", "", { agents: { codex: "timeout" } }),
+  );
+  expect(title).toContain("没有回答");
+  expect(title).not.toContain("变");
 });
 
 test("Why macOS did not verify the owner is told apart", () => {
