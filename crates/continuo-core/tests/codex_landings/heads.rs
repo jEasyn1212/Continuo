@@ -137,12 +137,17 @@ fn another_import_in_when_to_read_a_note_waits() {
     apply(&lab, TARGET);
     let was = text(&lab, SHOWN);
     assert!(was.contains("@~/one.md"), "{was}");
-    for (when, waits) in [
-        ("Before tidying, see @~/two.md", true),
-        ("Before tidying, see @~/one.md\u{2028}@~/two.md", true),
-        ("After tidying, see @~/one.md", false),
+    for (when, body, waits) in [
+        ("Before tidying, see @~/two.md", "Blue.", true),
+        (
+            "Before tidying, see @~/one.md\u{2028}@~/two.md",
+            "Blue.",
+            true,
+        ),
+        ("After tidying, see @~/one.md", "Blue.", true),
+        ("Before tidying, see @~/one.md", "Green.", false),
     ] {
-        said(when, "Blue.");
+        said(when, body);
         lab.ok("sync.run", json!({}));
         assert_eq!(text(&lab, SHOWN) == was, waits, "{when}");
     }
