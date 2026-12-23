@@ -9,7 +9,7 @@ import {
   screen,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 import { Lab } from "./common/lab.testing";
 
@@ -94,6 +94,20 @@ test("With a library there are three pages that show what the service says", asy
   expect(screen.getByText("已存到本机")).toBeTruthy();
   expect(screen.getByText(/还没推送过/)).toBeTruthy();
   await screen.findByText("还没有写入过");
+});
+
+test("What the App fetched by itself is shown without asking for it", async () => {
+  library();
+  await open({ admin: true });
+  await heading("知识库");
+  await click("同步");
+  const count = () =>
+    Number(/本机有 (\d+) 次提交/.exec(document.body.textContent!)?.[1]);
+  await screen.findByText(/还没推送过/);
+  const before = count();
+  lab.reviewed({ "notes/ink.md": "---\ntitle: 墨水\n---\n先试色。\n" });
+  await act(async () => window.dispatchEvent(new Event("continuo:checked")));
+  await vi.waitFor(() => expect(count()).toBe(before + 1), 30_000);
 });
 
 test("A browser sees the request but can never confirm it", async () => {
