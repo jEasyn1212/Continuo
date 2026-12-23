@@ -861,6 +861,55 @@ test("Each item says why it goes where, can be changed, and shows where it lands
   expect((sources as Json[])[1].persona).toBe("work");
 });
 
+test("What may not be in use is listed with the reason, and only read once ticked", async () => {
+  const claude = (name: string, aside?: string) => ({
+    agent: "claude-code",
+    home: `${HOME}/${name}`,
+    read_only: false,
+    ...(aside && { aside }),
+  });
+  const table: [string, string | undefined, string][] = [
+    [".claude", undefined, ""],
+    [".claude-personal", undefined, ""],
+    [".claude-personal copy", "backup", "名字像备份或副本，默认不勾"],
+    [".claude-20261223", "dated", "名字带日期，像备份，默认不勾"],
+    [".claude-mem", "other_tool", "名字像别的工具的文件夹，默认不勾"],
+    [".claude-quiet", "unclear", "看不出是不是在用，默认不勾"],
+  ];
+  world.agents = [
+    ...table.map(([name, aside]) => claude(name, aside)),
+    {
+      ...{ agent: "codex", home: `${HOME}/.codex`, read_only: false },
+      ...{ native_profile: "work-old", aside: "backup" },
+    },
+  ];
+  await connected();
+  const rows = [
+    ...screen
+      .getByRole("region", { name: "这台电脑上的 agent" })
+      .querySelectorAll("li"),
+  ];
+  const box = (at: number) =>
+    rows[at].querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  for (const [at, [, aside, why]] of table.entries()) {
+    expect(box(at).checked).toBe(!aside);
+    expect(box(at).disabled).toBe(false);
+    if (why) expect(rows[at].textContent).toContain(why);
+    else expect(rows[at].textContent).not.toContain("默认不勾");
+  }
+  expect(box(6).checked).toBe(false);
+  const roots = () =>
+    (
+      sent.filter((s) => s.method === "import.batch_preview").at(-1)!.params
+        .sources as Json[]
+    ).map((s) => s.root);
+  await waitFor(() =>
+    expect(roots()).toEqual([`${HOME}/.claude`, `${HOME}/.claude-personal`]),
+  );
+  await act(async () => fireEvent.click(box(5)));
+  await waitFor(() => expect(roots()).toContain(`${HOME}/.claude-quiet`));
+});
+
 test("Configurations of one agent: old copies wait to be ticked, a shared skills directory is said", async () => {
   const claude = (name: string, more: Json = {}) => ({
     agent: "claude-code",
@@ -900,7 +949,7 @@ test("Configurations of one agent: old copies wait to be ticked, a shared skills
     true,
   ]);
   expect(roots()).toEqual([own, personal, `${HOME}/.codex`]);
-  expect(rows()[2].textContent).toContain("文件夹名像备份，默认不勾");
+  expect(rows()[2].textContent).toContain("名字像备份或副本，默认不勾");
 
   // Known before anything is chosen, on both rows; and one of them alone is not enough.
   for (const at of [0, 1])

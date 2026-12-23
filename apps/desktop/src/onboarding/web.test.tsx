@@ -2,7 +2,7 @@
 // HOME with fictional agents. A browser can never confirm, so this covers what it can do alone,
 // what the service really answers, and where it leads instead. Needs the CLI:
 // cargo build -p continuo-cli
-import { existsSync } from "node:fs";
+import { existsSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import {
   act,
@@ -108,6 +108,38 @@ test("A browser makes the library, finds the content, and leaves the import to t
     "# Paper rules\n\nWrite the test first.\n",
   );
   expect(lab.sent.filter((s) => s.method === "repo.init")).toHaveLength(1);
+});
+
+test("Only the configurations surely in use are ticked, each other one says why", async () => {
+  // Two in use, one skills directory; a copy, another program's folder, and one nobody can tell.
+  lab.put(".claude/skills/fold/SKILL.md", "---\nname: fold\n---\nOnce.\n");
+  lab.put(".claude-personal/CLAUDE.md", "# Home\n");
+  lab.put(".claude-personal/.claude.json", "{}");
+  symlinkSync(
+    path.join(lab.home, ".claude/skills"),
+    path.join(lab.home, ".claude-personal/skills"),
+  );
+  lab.put(".claude-personal copy/.claude.json", "{}");
+  lab.put(".claude-mem/settings.json", "{}");
+  lab.put(".claude-quiet/settings.json", "{}");
+  await open({ writes: true, admin: true });
+  await click(/从这台电脑导入/);
+  await screen.findAllByRole("checkbox", { name: /Claude Code/ }, patient);
+  const found = [
+    ...screen
+      .getByRole("region", { name: "这台电脑上的 agent" })
+      .querySelectorAll("li"),
+  ].map((row) => [
+    row.querySelector<HTMLInputElement>("input")!.checked,
+    /名字像备份|别的工具|看不出/.exec(row.textContent!)?.[0],
+  ]);
+  expect(found).toEqual([
+    [true, undefined],
+    [false, "别的工具"],
+    [true, undefined],
+    [false, "名字像备份"],
+    [false, "看不出"],
+  ]);
 });
 
 test("A read-only browser says what is off instead of offering the step", async () => {

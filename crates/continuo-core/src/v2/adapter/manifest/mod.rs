@@ -247,6 +247,11 @@ impl DeclarativeAdapter {
         (&self.spec.default_home, self.spec.siblings.as_ref())
     }
 
+    /// The instructions file, relative to the configuration root of an agent without profiles.
+    pub(super) fn instructions_file(&self) -> &str {
+        &self.spec.base.instructions.file
+    }
+
     /// Active MCP codec for `version`, if `[mcp]` is declared.
     pub fn mcp_codec(&self, version: Option<&str>) -> Option<McpCodec> {
         self.effective(version).0.mcp.map(|m| m.codec)

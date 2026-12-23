@@ -25,8 +25,9 @@ export interface Instance {
   read_only: boolean;
   /** The agent did not say its version this time. Looking again is all it takes. */
   no_answer?: boolean;
-  /** Its folder is named like a copy put away (`backup`) or with a date (`dated`). */
-  aside?: "backup" | "dated";
+  /** Why it may not be one in use, told by names alone: a copy (`backup`, `dated`), the folder of
+   * another program, or nothing in it that says the agent ran with it. Not ticked by itself. */
+  aside?: "backup" | "dated" | "other_tool" | "unclear";
   /** The configuration its skills directory belongs to, when it only has a link to it. */
   skills_home?: string;
   /** Other configurations of the agent that read the same skills directory. */

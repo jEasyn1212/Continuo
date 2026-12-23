@@ -83,7 +83,7 @@ impl AdapterHost {
     fn roots_of(&self, adapter: &DeclarativeAdapter) -> Result<Vec<PathBuf>> {
         let (default, siblings) = adapter.roots();
         let mut others = Vec::new();
-        if let Some(Siblings { prefix, marks }) = siblings {
+        if let Some(Siblings { prefix, marks, .. }) = siblings {
             for entry in fs::read_dir(&self.user_home)? {
                 let entry = entry?;
                 let named = entry.file_name().to_str().is_some_and(|name| {

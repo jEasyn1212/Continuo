@@ -38,7 +38,13 @@ import { isId } from "./validate";
 
 export const sourceKey = (i: Instance) =>
   `${i.agent}#${i.home}#${i.native_profile ?? ""}`;
-/** An old copy is only read when the person says so, everything else unless they say no. */
+const ASIDE: Record<NonNullable<Instance["aside"]>, string> = {
+  backup: "名字像备份或副本",
+  dated: "名字带日期，像备份",
+  other_tool: "名字像别的工具的文件夹",
+  unclear: "看不出是不是在用",
+};
+/** What may not be in use is only read when the person says so, the rest unless they say no. */
 const reads = (i: Instance, { excluded, added }: Progress) =>
   !i.refused &&
   (i.aside ? added.includes(sourceKey(i)) : !excluded.includes(sourceKey(i)));
@@ -217,9 +223,7 @@ export function FoundAgents({
                     )}
                     {instance.aside && (
                       <span className="tag">
-                        {instance.aside === "backup"
-                          ? "文件夹名像备份，默认不勾"
-                          : "文件夹名带日期，像备份，默认不勾"}
+                        {ASIDE[instance.aside]}，默认不勾
                       </span>
                     )}
                     {instance.read_only && (

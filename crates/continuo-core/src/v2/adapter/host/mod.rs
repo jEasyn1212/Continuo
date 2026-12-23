@@ -7,6 +7,7 @@ mod json_splice;
 mod materialize;
 pub mod probes;
 mod shared;
+mod usage;
 mod version_probe;
 
 pub use filter::{SecretBytes, SecretLedger, SecretRecord};
