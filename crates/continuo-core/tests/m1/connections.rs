@@ -139,6 +139,15 @@ fn released(case: &mut Case) -> Pair {
     pair
 }
 
+/// `m` follows `layout` from now on: what the person was asked.
+fn follow(m: &Machine, layout: &str) -> String {
+    let switch = m.ok("layout.preview_switch", json!({"layout": layout}));
+    m.asked();
+    let chosen = json!({"layout": layout, "plan": switch["digest"]});
+    m.ok("layout.select", chosen);
+    m.asked().pop().unwrap().text().body.join("\n")
+}
+
 /// The three landings are the same in another layout, but a credential was released to them
 /// where they were: nothing is taken out or asked in the background, words still arrive, and
 /// each is released again.
@@ -154,10 +163,7 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
     pair.by_hand(&[("layouts/travel.toml", &layout)]);
     a.ok("sync.run", json!({}));
     let before = a.agents();
-    let switch = a.ok("layout.preview_switch", json!({"layout": "travel"}));
-    let chosen = json!({"layout": "travel", "plan": switch["digest"]});
-    a.ok("layout.select", chosen);
-    let said = a.asked().pop().unwrap().text().body.join("\n");
+    let said = follow(a, "travel");
     let again = "切换以后有 6 处密钥要重新放行：gate、press。在那之前，agent 文件里原来的密钥还在";
     assert!(said.contains(again), "{said}");
     a.alone();
@@ -174,6 +180,21 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
         let step = row["manual_steps"][0].as_str().unwrap();
         assert!(step.contains("换了布局") && step.contains("还在"), "{row}");
     }
+
+    // Back at once: what was released there counts again, and the question says so.
+    let said = follow(a, "default");
+    let counts = "以前给布局「default」放行过的 6 处密钥会重新算数，不用再放行：gate、press";
+    assert!(said.contains(counts), "{said}");
+    assert!(!said.contains("要重新放行"), "{said}");
+    for entry in ["gate", "press"] {
+        case.fact(
+            &format!("{entry}: back in the first layout"),
+            json!(vec!["granted"; 3]),
+            json!(uses(a, entry)),
+        );
+    }
+    let said = follow(a, "travel");
+    assert!(said.contains(again), "{said}");
 
     b.write("note", "rules", None, "Label every drawer.\n");
     b.ok("sync.run", json!({}));
@@ -204,6 +225,18 @@ fn another_layout_leaves_the_credentials_and_asks_for_each_again() {
         json!(["granted", "lapsed", "lapsed"]),
         json!(uses(a, "gate")),
     );
+
+    // That release took the place of those for the layout before.
+    let said = follow(a, "default");
+    let again = "切换以后有 1 处密钥要重新放行：gate。";
+    assert!(said.contains(again) && !said.contains("重新算数"), "{said}");
+    for entry in ["gate", "press"] {
+        case.fact(
+            &format!("{entry}: back in the first layout after a release"),
+            json!(vec!["lapsed"; 3]),
+            json!(uses(a, entry)),
+        );
+    }
 }
 
 #[test]

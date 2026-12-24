@@ -69,6 +69,8 @@ pub enum When<'a> {
     Renewed(&'a BTreeSet<String>),
     /// Once another list of devices is the trusted one.
     Relisted,
+    /// Once this machine follows another layout.
+    Following(&'a str),
 }
 
 pub(super) struct Batch {
@@ -150,7 +152,10 @@ impl Batch {
         Vault::open(env)?;
         let local = local_inputs(env).map_err(|_| device_error())?;
         let repo: Repo = super::super::parse(&local[0])?;
-        let cfg: crate::format_v1::Local = super::super::parse(&local[1])?;
+        let mut cfg: crate::format_v1::Local = super::super::parse(&local[1])?;
+        if let When::Following(layout) = when {
+            cfg.layout = layout.to_owned();
+        }
         let anchor: Anchor = serde_json::from_slice(&local[2])?;
         let device: Device = serde_json::from_slice(&local[3])?;
         let approval = &device.approved;

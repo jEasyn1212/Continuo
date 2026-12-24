@@ -261,18 +261,30 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     );
     let from = local.map(|l| l.layout.as_str());
     // A release counts for the layout it was given in.
-    let mut again = BTreeSet::new();
     if from.is_some_and(|from| from != to) {
-        again = released(ctx.env, When::Now);
-        again.retain(|(target, _)| preview.kept.iter().any(|k| &k.target.id == target));
-    }
-    if !again.is_empty() {
-        let entries: BTreeSet<&str> = again.iter().map(|(_, entry)| entry.as_str()).collect();
-        summary.push(format!(
-            "切换以后有 {} 处密钥要重新放行：{}。在那之前，agent 文件里原来的密钥还在",
-            again.len(),
-            Vec::from_iter(entries).join("、"),
-        ));
+        let now = released(ctx.env, When::Now);
+        let then = released(ctx.env, When::Following(to));
+        let names = |uses: &[&(String, String)]| {
+            let entries: BTreeSet<&str> = uses.iter().map(|(_, entry)| entry.as_str()).collect();
+            Vec::from_iter(entries).join("、")
+        };
+        let kept = |id: &String| preview.kept.iter().any(|k| &k.target.id == id);
+        let over: Vec<_> = now.difference(&then).filter(|(id, _)| kept(id)).collect();
+        if !over.is_empty() {
+            summary.push(format!(
+                "切换以后有 {} 处密钥要重新放行：{}。在那之前，agent 文件里原来的密钥还在",
+                over.len(),
+                names(&over),
+            ));
+        }
+        let back: Vec<_> = then.difference(&now).collect();
+        if !back.is_empty() {
+            summary.push(format!(
+                "以前给布局「{to}」放行过的 {} 处密钥会重新算数，不用再放行：{}",
+                back.len(),
+                names(&back),
+            ));
+        }
     }
     summary.push("现在只改这个选择；agent 的文件要到下次应用时才会变".into());
     Ok(Prepared {
