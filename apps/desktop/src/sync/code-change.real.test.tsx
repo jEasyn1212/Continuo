@@ -7,7 +7,7 @@ import {
   screen,
   within,
 } from "@testing-library/react";
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { act } from "react";
 import { afterEach, expect, test, vi } from "vitest";
@@ -69,10 +69,13 @@ async function house() {
 async function waiting() {
   cleanup();
   render(<App />);
+  await toDecide();
+}
+async function toDecide() {
   await click("同步");
   const tab = await screen.findByRole("tab", { name: "等你处理 (1)" }, LONG);
   await act(async () => fireEvent.click(tab));
-  await says("变了 1 个文件");
+  await screen.findAllByText("变了 1 个文件", {}, LONG);
 }
 const decided = () =>
   invoke.mock.calls.filter(
@@ -172,5 +175,49 @@ test.runIf(ownerDouble())(
     expect(page()).toContain("没有做任何改动");
     expect(copies()).toEqual(Array(5).fill("one"));
     expect(lab.read(`library/${RUN}`)).toContain("echo one");
+  },
+);
+
+test.runIf(ownerDouble())(
+  "One place that cannot be read keeps every connection on the old code, and nobody is asked",
+  async () => {
+    await house();
+    const codex = path.join(lab.home, ".codex");
+    chmodSync(codex, 0o000);
+    try {
+      await ask("sync.run");
+      // The four copies of the skill elsewhere are all somebody can decide now.
+      await waiting();
+      expect(page()).toContain("等你确认要决定 1 次，共 4 项");
+      expect(page()).toContain("别处也有用到这些代码的，现在换不了");
+      expect(page()).toContain("24 项，不用你确认");
+      const still = await screen.findByRole("article", {
+        name: "先不换的一处代码",
+      });
+      expect(still.textContent).toContain("crane、kite、press");
+      expect(still.textContent).toContain("~/.codex 没有权限读这个目录");
+      expect(within(still).queryAllByRole("button")).toHaveLength(0);
+      await click("本机应用");
+      await click(/^Hermes · 工作/);
+      await says(/这里的 crane、kite、press 先用旧的，现在不用你决定/);
+
+      await toDecide();
+      await click("看过了，全部接受");
+      await answer("去确认");
+      await says(/都接受了/);
+      await screen.findByRole("tab", { name: "等你处理" }, LONG);
+      expect(page()).not.toMatch(/等你确认|等你决定/);
+      expect(copies()).toEqual(["two", "two", "one", "two", "two"]);
+      expect(lab.read(`library/${RUN}`)).toContain("echo one");
+    } finally {
+      chmodSync(codex, 0o755);
+    }
+    await ask("sync.run");
+    await waiting();
+    await click("看过了，全部接受");
+    await answer("去确认");
+    await screen.findByRole("tab", { name: "等你处理" }, LONG);
+    expect(copies()).toEqual(Array(5).fill("two"));
+    expect(lab.read(`library/${RUN}`)).toContain("echo two");
   },
 );

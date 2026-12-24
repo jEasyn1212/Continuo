@@ -155,7 +155,10 @@ export function Receipt({
   const landings = (list: string[]) =>
     [...new Set(list)].map((t) => names.get(t) ?? title(t)).join("、");
   // What waited before is not of this encryption.
-  const sealed = byWaiting(encrypted?.apply?.held?.filter((h) => h.new)).decide;
+  const sealed = byWaiting(
+    encrypted?.apply?.held,
+    encrypted?.apply?.code_changes,
+  ).decide.filter((h) => h.new);
   if (!written)
     return (
       <div className="notice" role="status">
@@ -209,13 +212,19 @@ export function Receipt({
   const mine = (key: { target: string; slot: string; id: string }) =>
     !items || items.has(`${key.target}:${key.slot}:${key.id}`);
   const wrote = written.apply?.applied ?? [];
-  const { decide: waiting, version, parked } = byWaiting(written.apply?.held);
+  const {
+    decide: waiting,
+    version,
+    parked,
+  } = byWaiting(written.apply?.held, written.apply?.code_changes);
   const applied = wrote.filter(mine);
   const held = waiting.filter((h) => h.new ?? mine(h.key)).map((h) => h.key);
   const landingsOfMine = (rows: typeof waiting) =>
     rows.filter((h) => h.new ?? mine(h.key)).map((h) => h.key.target);
-  const stopped = landingsOfMine(version);
-  const barred = landingsOfMine(parked);
+  const stopped = landingsOfMine(version.filter((h) => !h.tied));
+  const barred = landingsOfMine(parked.filter((h) => !h.tied));
+  // What runs the same copy of the code as those can only be written with them.
+  const tied = landingsOfMine([...version, ...parked].filter((h) => h.tied));
   const earlier = waiting.length - held.length;
   const caughtUp = wrote.length - applied.length;
   if (!written.written)
@@ -283,6 +292,15 @@ export function Receipt({
             </span>
           </li>
         )}
+        {tied.length > 0 && (
+          <li>
+            <span className="tag">先不写</span>
+            <span>
+              用同一份代码的只能一起换，所以也还没写进 {landings(tied)}
+              ，不用你确认。
+            </span>
+          </li>
+        )}
         {caughtUp > 0 && (
           <li>
             <span className="tag">顺带写入</span>
@@ -321,6 +339,7 @@ export function Receipt({
           !held.length &&
           !stopped.length &&
           !barred.length &&
+          !tied.length &&
           !written.apply?.error && (
             <li>
               <span className="tag">没有写进 agent</span>

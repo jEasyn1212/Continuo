@@ -615,6 +615,37 @@ test.each([
   },
 );
 
+test("A landing that runs the same copy as one that stands still says which, and asks nobody", async () => {
+  const items = ["claude-code:mcp:crane", "codex:mcp:crane"];
+  sync = { held: items };
+  status.targets = [
+    { target: "claude-code", agent: "claude-code", regions: [] },
+  ];
+  const unreachable = {
+    ...{ target: "codex", agent: "codex", path: "~/.codex" },
+    reason: "没有权限读这个目录",
+  };
+  answers["sync.held"] = () =>
+    ok({
+      held: [
+        { item: items[0], reasons: [{ reason: "effect" }] },
+        { item: items[1], reasons: [], unreachable },
+      ],
+      code_changes: [
+        {
+          items: items.map((item) => ({ item })),
+          ...{ together: [items], connections: ["crane"], skills: [] },
+          ...{ targets: [], files: { total: 1, paths: ["run.sh"] } },
+        },
+      ],
+    });
+  await open();
+  await screen.findByText(/这里的 crane 先用旧的，现在不用你决定/);
+  expect(text()).toContain("有一处代码要和别的落点一起换，那边现在停着");
+  expect(text()).toContain("~/.codex 没有权限读这个目录");
+  expect(text()).not.toMatch(/等你决定|去同步页决定|去再同步一次/);
+});
+
 test("What waits for the version of its agent alone is not said to wait for a person", async () => {
   sync = { held: ["claude-code:mcp:crane"] };
   status.targets = [

@@ -1,6 +1,7 @@
 import {
   byWaiting,
   oneLine,
+  type CodeChange,
   type DeclinedHere,
   type HeldEntry,
   type Landing,
@@ -96,6 +97,11 @@ const HELD_BACK: State = {
 const HELD: State = {
   ...REGIONS.pending_review,
   about: "有改动还没有写进来，这里保持上次批准的样子。",
+};
+/** The landing is fine, but another one that runs the same copy of the code stands still. */
+const TIED: State = {
+  ...REGIONS.pending_review,
+  about: "有一处代码要和别的落点一起换，那边现在停着，所以这里先用旧的。",
 };
 /** What was undone here goes on as it was, until the person has it follow the library again. */
 const STAYS: State = {
@@ -193,7 +199,7 @@ export function stateOf(
   status: MachineStatus | undefined,
   otherwise: State,
   waiting: string[] = [],
-  entries?: HeldEntry[],
+  list?: { held: HeldEntry[]; code_changes?: CodeChange[] },
   declined?: DeclinedHere[],
   unreached?: Unreached[],
 ): State {
@@ -245,10 +251,20 @@ export function stateOf(
     );
   const [old] = declinedAt(declined, id);
   if (held.some((item) => waiting.includes(item))) {
-    const { decide, version } = byWaiting(
-      entries?.filter((e) => held.includes(e.item)),
+    const { decide, version, parked } = byWaiting(
+      list?.held,
+      list?.code_changes,
     );
-    states.unshift(decide.length ? DECIDE : version.length ? HELD_BACK : HELD);
+    const here = (e: HeldEntry) => held.includes(e.item);
+    states.unshift(
+      decide.some(here)
+        ? DECIDE
+        : version.some((e) => here(e) && !e.tied)
+          ? HELD_BACK
+          : [...version, ...parked].some((e) => here(e) && e.tied)
+            ? TIED
+            : HELD,
+    );
   } else if (held.length && !old) states.push(STAYS);
   // It has what was approved here, which is not what the library has.
   if (old)

@@ -28,7 +28,6 @@ import {
   duration,
   useEntryName,
   findingsOf,
-  leftOf,
   ruleText,
   time,
   type DeviceList,
@@ -208,7 +207,7 @@ function After({
   openTab: (tab: TabId) => void;
 }) {
   const { openPage } = useShell();
-  const { times, decide } = countsOf(leftOf(apply), apply.code_changes);
+  const { times, decide } = countsOf(apply.held ?? [], apply.code_changes);
   return (
     <>
       {apply.error && (

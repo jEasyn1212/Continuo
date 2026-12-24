@@ -22,6 +22,8 @@ import {
   patient,
   Said,
   ServiceError,
+  SAME_COPY,
+  StandsStill,
   SyncAgain,
   StillOld,
   ToDecide,
@@ -76,14 +78,20 @@ export function LandingDetail({
   const { can } = useConnection();
   const title = useTitle();
   const nameOf = useNames();
+  const itemName = useItemName();
   const change = useChange(reread);
   const { id } = landing;
   // What others wrote to a file it shares is not its own yet.
   const fresh = notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
-  const { decide, version } = byWaiting(
-    waits?.held.filter((h) => held.includes(h.item)),
+  const sorted = byWaiting(waits?.held, waits?.code_changes);
+  const here = (h: HeldEntry) => held.includes(h.item);
+  const decide = sorted.decide.filter(here);
+  const version = sorted.version.filter((h) => here(h) && !h.tied);
+  // Nothing is wrong here: what runs the same copy of the code stands still elsewhere.
+  const tied = [...sorted.version, ...sorted.parked].filter(
+    (h) => here(h) && h.tied,
   );
   const barred = sync?.last_error?.landings.some((l) => l.target === id);
   // Where the reasons cannot be read, the sync page says why.
@@ -151,6 +159,18 @@ export function LandingDetail({
               <p key={said}>{said}</p>
             ))}
             <SyncAgain />
+          </div>
+        )}
+        {tied.length > 0 && (
+          <div className="notice">
+            <p>
+              知识库里的一处代码变了，这里的{" "}
+              {tied.map((h) => itemName(h.item).name).join("、")}{" "}
+              先用旧的，现在不用你决定。
+            </p>
+            <StandsStill rows={tied} />
+            <p>{SAME_COPY}</p>
+            {tied.some((h) => !h.tied!.unreachable) && <SyncAgain />}
           </div>
         )}
         <StillOld changes={declinedAt(sync?.declined, id)} />

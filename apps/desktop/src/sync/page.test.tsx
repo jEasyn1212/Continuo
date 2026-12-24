@@ -854,6 +854,55 @@ test("A version, a place and one change of code are three different things", asy
   expect(part("先停着").textContent).toContain("1 项，不用你确认");
 });
 
+const AWAY = {
+  target: "claude-code",
+  agent: "claude-code",
+  path: "~/.claude/skills",
+  reason: "没有权限读这个目录；改回权限就能继续",
+};
+test.each([
+  ["place", { unreachable: AWAY }, "先停着", AWAY.reason],
+  [
+    "version",
+    { reasons: [{ reason: "version_unknown" }] },
+    "因为版本，先不写",
+    "codex：agent 的版本现在不能用",
+  ],
+] as const)(
+  "Connections that run one copy of the code wait together for the %s of one of them",
+  async (_, why, title, said) => {
+    const one = (target: string, more: Partial<Held> = {}): Held => ({
+      ...{ ...HELD, ...more },
+      item: `${target}:mcp:crane`,
+      key: { target, slot: "mcp", id: "crane" },
+    });
+    const held = [one("codex", why as Partial<Held>), one("hermes")];
+    const items = held.map((h) => h.item);
+    answers["sync.status"] = status({ held: items });
+    answers["sync.held"] = lists({
+      held,
+      code_changes: [
+        {
+          items: items.map((item) => ({ item, version: "v" })),
+          ...{ together: [items], connections: ["crane"], skills: [] },
+          targets: ["codex", "hermes"],
+          files: { total: 1, paths: ["skills/git-flow/run.sh"] },
+        },
+      ],
+    });
+    await open();
+    await tab(/^等你处理$/);
+    const part = screen.getByRole("region", { name: title });
+    expect(part.textContent).toContain("2 项，不用你确认");
+    const card = within(part).getByRole("article");
+    expect(card.textContent).toContain("先停着，现在不用你决定");
+    expect(card.textContent).toContain(said);
+    expect(card.textContent).toContain("只能一起换");
+    expect(within(card).queryAllByRole("button")).toHaveLength(0);
+    expect(panel()).not.toMatch(/等你确认|等你决定/);
+  },
+);
+
 const LAYOUT = [{ reason: "layout" }];
 const layoutChange = (more: Partial<Held>): Held => ({
   ...HELD,
@@ -2000,12 +2049,6 @@ test("Operations the service does not have yet are said, not offered", async () 
   expect(screen.queryByRole("button", { name: "填写新密钥" })).toBeNull();
 });
 
-const AWAY = {
-  target: "claude-code",
-  agent: "claude-code",
-  path: "~/.claude/skills",
-  reason: "没有权限读这个目录；改回权限就能继续",
-};
 test("One landing that stands still is named with what helps, and the sync did not fail", async () => {
   answers["sync.status"] = status({
     held: [HELD.item, "codex:skill:git-flow"],
@@ -2034,7 +2077,12 @@ test("One landing that stands still is named with what helps, and the sync did n
       applied: [HELD.key],
       held: [
         { ...HELD, unreachable: AWAY },
-        { ...HELD, key: { ...HELD.key, target: "codex" }, unreachable: AWAY },
+        {
+          ...HELD,
+          item: "codex:skill:git-flow",
+          key: { ...HELD.key, target: "codex" },
+          unreachable: AWAY,
+        },
       ],
       unreachable: [AWAY, { ...AWAY, path: "~/.claude" }],
     },

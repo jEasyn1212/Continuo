@@ -1,4 +1,4 @@
-import type { Unresolved } from "../common";
+import type { CodeChange, Unresolved } from "../common";
 
 /** What the page lists; `set` and `layout` only say where these are used. */
 export type Kind = "note" | "skill" | "mcp";
@@ -139,11 +139,13 @@ export interface Written {
     applied?: { target: string; slot: string; id: string }[];
     /** Everything that waits on this machine; `new`: only since this change. */
     held?: {
+      item: string;
       key: { target: string; slot: string; id: string };
       new?: boolean;
       reasons?: { reason: string }[];
       unreachable?: object;
     }[];
+    code_changes?: CodeChange[] | null;
     /** Landings nobody applied or took over on this computer yet: left alone. */
     not_started?: string[];
     error?: { code: string; message: string };

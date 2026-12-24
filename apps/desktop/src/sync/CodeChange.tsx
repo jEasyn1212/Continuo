@@ -10,6 +10,9 @@ import {
   useShell,
   useTitle,
   type CodeChange,
+  SAME_COPY,
+  type Sorted,
+  StandsStill,
 } from "../common";
 import { Can } from "./change";
 import { reasonText, time, type Decision, type Held } from "./model";
@@ -46,11 +49,14 @@ export function useOpenedFor(items: string[]) {
  */
 export function CodeChangeCard({
   change,
+  parked,
   held,
   busy,
   decide,
 }: {
   change: CodeChange;
+  /** Others load the code too, and stand still. */
+  parked: boolean;
   /** The rows of `sync.held`, for what each of them changes and brings along. */
   held: Held[];
   busy: boolean;
@@ -113,6 +119,11 @@ export function CodeChangeCard({
         下面的连接和技能会用到这些代码。新代码会在你的电脑上运行，所以要你看过再换；决定之前，它们都用原来的代码。
       </p>
       <About change={change} />
+      {parked && (
+        <p className="muted">
+          别处也有用到这些代码的，现在换不了，列在下面，先不用管。
+        </p>
+      )}
       {texts.length > 0 ? (
         <Fold title="看看代码改了什么" open={files.total <= SHOWN}>
           <Changes changes={texts} missing="" />
@@ -166,6 +177,41 @@ export function CodeChangeCard({
           )}
         </div>
       </Can>
+    </article>
+  );
+}
+
+/** The same for entries nobody can decide now: what they are, and what holds them up. */
+export function StillCode({
+  change,
+  rows,
+}: {
+  change: CodeChange;
+  rows: Sorted<Held>[];
+}) {
+  const card = useOpenedFor(rows.map((h) => h.item));
+  return (
+    <article
+      ref={card}
+      tabIndex={-1}
+      className="sync-card"
+      aria-label="先不换的一处代码"
+    >
+      <header>
+        <strong>知识库里的一处代码变了，先不换</strong>
+        <span className="muted">
+          {time(Math.min(...rows.map((h) => h.since)))} 起
+        </span>
+      </header>
+      <p>
+        <strong>先停着，现在不用你决定。</strong>
+      </p>
+      <About change={change} />
+      <div>
+        <h3>为什么停着</h3>
+        <StandsStill rows={rows} />
+        <p>{SAME_COPY}</p>
+      </div>
     </article>
   );
 }

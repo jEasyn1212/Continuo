@@ -45,6 +45,23 @@ export function together(
 export const decisions = (...given: Parameters<typeof together>) =>
   together(...given).length;
 
+/** The change with only these of its entries, and who loads the code among them. */
+export function within(change: CodeChange, some: string[]): CodeChange {
+  const items = change.items.filter(({ item }) => some.includes(item));
+  const has = (part: string) =>
+    items.some(({ item }) => `:${item}:`.includes(`:${part}:`));
+  return {
+    ...change,
+    items,
+    together: change.together.filter((g) => g.every((i) => some.includes(i))),
+    connections: change.connections.filter((id) => has(`mcp:${id}`)),
+    skills: change.skills.filter((id) => has(`skill:${id}`)),
+    targets: change.targets.filter((id) =>
+      items.some(({ item }) => item.startsWith(`${id}:`)),
+    ),
+  };
+}
+
 /** What can be answered by itself: each group that goes together, and every other entry. */
 export function separable({ items, together: tied }: CodeChange): string[][] {
   const bound = new Set(tied.flat());

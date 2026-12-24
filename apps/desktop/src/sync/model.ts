@@ -147,7 +147,7 @@ export interface RunReport {
   takeover?: { alerts?: unknown[]; error?: unknown };
   apply: {
     applied?: unknown[];
-    held?: (Pick<Held, "key" | "unreachable"> & Waits)[];
+    held?: (Pick<Held, "unreachable"> & Waits)[];
     /** `null`: could not be worked out this time. */
     code_changes?: CodeChange[] | null;
     /** Agents that were not written although there is something new for them. */
@@ -326,13 +326,6 @@ export function findingsOf(error: unknown): Finding[] {
   const found = error instanceof ServiceError && error.details.findings;
   return Array.isArray(found) ? (found as Finding[]) : [];
 }
-
-/** What a round left waiting, named the way the list names it. */
-export const leftOf = ({ held = [] }: RunReport["apply"]) =>
-  held.map((h) => ({
-    ...h,
-    item: `${h.key.target}:${h.key.slot}:${h.key.id}`,
-  }));
 
 /** Only the list says what each entry waits for, so nothing is known before it is read. */
 export const waitingCounts = (

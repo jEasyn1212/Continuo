@@ -25,6 +25,8 @@ import {
   useTitle,
   visible,
   waitsForAgent,
+  type Sorted,
+  within,
 } from "../common";
 import { Can, Outcome, Unseen, useChange } from "./change";
 import {
@@ -44,7 +46,13 @@ import {
   type Status,
 } from "./model";
 import { Changes } from "./Changes";
-import { About, CodeChangeCard, LandingName, useOpenedFor } from "./CodeChange";
+import {
+  About,
+  CodeChangeCard,
+  LandingName,
+  StillCode,
+  useOpenedFor,
+} from "./CodeChange";
 import { compare } from "./compare";
 import { runText } from "./runText";
 
@@ -577,7 +585,7 @@ function HeldPanel({
         </Can>
       </Panel>
     ) : null;
-  const { decide: entries } = byWaiting(list.held);
+  const { decide: entries } = byWaiting(list.held, list.code_changes);
   if (!entries.length) return <Outcome of={change} />;
 
   const decide = (item: Held, decision: Decision) =>
@@ -614,12 +622,15 @@ function HeldPanel({
       },
     );
 
-  const groups = changesOf(
-    list.code_changes,
-    entries.map((h) => h.item),
+  const waiting = entries.map((h) => h.item);
+  const groups = changesOf(list.code_changes, waiting).map((whole) => {
+    const change = within(whole, waiting);
+    return { change, parked: whole.items.length > change.items.length };
+  });
+  const grouped = new Set(
+    groups.flatMap((g) => g.change.items.map((i) => i.item)),
   );
-  const grouped = new Set(groups.flatMap((g) => g.items.map((i) => i.item)));
-  const times = decisions(entries, groups);
+  const times = decisions(entries, list.code_changes);
   const decideAll = (
     group: CodeChange,
     items: CodeChange["items"],
@@ -660,10 +671,11 @@ function HeldPanel({
       <p>本机还在用原来的版本。你决定之前，这些改动不会写到 agent 里。</p>
       <Can method="sync.decide" />
       <Outcome of={change} />
-      {groups.map((group) => (
+      {groups.map(({ change: group, parked }) => (
         <CodeChangeCard
           key={group.items.map((i) => i.item).join()}
           change={group}
+          parked={parked}
           held={list.held}
           busy={change.busy}
           decide={(items, decision) => void decideAll(group, items, decision)}
@@ -694,24 +706,55 @@ function HeldPanel({
     </Panel>
   );
 }
+/** Entries without a decision: one card for a change of code that holds several, one for others. */
+function StillCards({
+  rows,
+  changes,
+}: {
+  rows: Sorted<Held>[];
+  changes?: CodeChange[];
+}) {
+  const groups = changesOf(
+    changes,
+    rows.filter((h) => h.tied).map((h) => h.item),
+  ).map((whole) =>
+    within(
+      whole,
+      rows.map((h) => h.item),
+    ),
+  );
+  const of = (group: CodeChange) =>
+    rows.filter((h) => group.items.some((i) => i.item === h.item));
+  const grouped = new Set(groups.flatMap(of));
+  return (
+    <>
+      {groups.map((group) => (
+        <StillCode key={group.items[0].item} change={group} rows={of(group)} />
+      ))}
+      {rows
+        .filter((h) => !grouped.has(h))
+        .map((item) => (
+          <HeldCard key={item.item} item={item} others={[]} busy />
+        ))}
+    </>
+  );
+}
 /** Nothing to decide: they go on by themselves once the place is right again. */
 function ParkedPanel({ held: list }: { held?: HeldList }) {
-  const { parked } = byWaiting(list?.held);
+  const { parked } = byWaiting(list?.held, list?.code_changes);
   if (!parked.length) return null;
   return (
     <Panel
       title="先停着"
       aside={<span className="muted">{parked.length} 项，不用你确认</span>}
     >
-      {parked.map((item) => (
-        <HeldCard key={item.item} item={item} others={[]} busy />
-      ))}
+      <StillCards rows={parked} changes={list?.code_changes} />
     </Panel>
   );
 }
 /** What waits for the version of its agent: nothing to decide, so no buttons and no count. */
 function VersionPanel({ held: list }: { held?: HeldList }) {
-  const { version } = byWaiting(list?.held);
+  const { version } = byWaiting(list?.held, list?.code_changes);
   const stopped = list?.stopped?.filter(
     (s) => version.length > 0 || s.reason !== "asking",
   );
@@ -726,9 +769,7 @@ function VersionPanel({ held: list }: { held?: HeldList }) {
       }
     >
       <AgentStops items={stopped} />
-      {version.map((item) => (
-        <HeldCard key={item.item} item={item} others={[]} busy />
-      ))}
+      <StillCards rows={version} changes={list?.code_changes} />
       {version.length > 0 && (
         <div className="actions">
           <SyncAgain />

@@ -1,7 +1,9 @@
+import type { ReactNode } from "react";
 import { PathText } from "./PathText";
 import { useNames, useTitle } from "./agents";
 import { changesOf, type CodeChange, type Declined } from "./decisions";
 import { useShell } from "./shell";
+import type { Sorted } from "./stopped";
 import { visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
@@ -134,6 +136,39 @@ export function UnreachedLandings({
     </div>
   );
 }
+
+/**
+ * What holds up entries that are not decided now, each place or agent once.
+ */
+export function StandsStill({ rows }: { rows: Sorted<HeldEntry>[] }) {
+  const title = useTitle();
+  const lines = new Map<string, ReactNode>();
+  for (const { item, unreachable } of rows.map((r) => r.tied ?? r)) {
+    const target = unreachable?.target ?? item.split(":")[0];
+    lines.set(
+      `${target} ${unreachable?.path}`,
+      <>
+        {title(target)}：
+        {unreachable ? (
+          <>
+            <PathText path={unreachable.path} /> {visible(unreachable.reason)}。
+          </>
+        ) : (
+          "agent 的版本现在不能用，所以先不写它。"
+        )}
+      </>,
+    );
+  }
+  return (
+    <ul className="bullets">
+      {[...lines].map(([key, line]) => (
+        <li key={key}>{line}</li>
+      ))}
+    </ul>
+  );
+}
+export const SAME_COPY =
+  "它们用的是同一份代码，只能一起换，所以有一处停着，别处也先用旧的。处理好以后，下一次同步会先问你。";
 
 /**
  * Where what stops a landing is decided: each change of library code has a button that leads

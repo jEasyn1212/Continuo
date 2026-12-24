@@ -19,28 +19,48 @@ export interface Stopped {
 const REASONS = ["no_answer", "version_unknown", "version_unsupported"];
 
 export interface Waits {
+  /** `target:slot:id`. */
+  item: string;
   reasons?: { reason: string }[];
   /** It stands still because of a place on this machine. */
   unreachable?: object;
 }
 /** Whether an entry waits for its agent, not for a decision. */
-export const waitsForAgent = ({ reasons }: Waits) =>
+export const waitsForAgent = ({ reasons }: Pick<Waits, "reasons">) =>
   !!reasons?.some((r) => REASONS.includes(r.reason));
 /** It does, and once the version is known somebody is asked all the same. */
-export const asksAfterwards = (entry: Waits) =>
+export const asksAfterwards = (entry: Pick<Waits, "reasons">) =>
   waitsForAgent(entry) &&
   entry.reasons!.some((r) => !REASONS.includes(r.reason));
 
+/** `tied`: the entry that stands still, and this one can only be accepted together with it. */
+export type Sorted<T> = T & { tied?: T };
 /**
  * Entries somebody can decide now, those that wait for the version of their agent, and those
- * that stand still because of a place on this machine.
+ * that stand still because of a place on this machine. What runs the same copy of the code as
+ * one that cannot be accepted cannot be either: it goes where that one is. Sort all entries,
+ * then pick: the one that stands still may be of another landing.
  */
-export function byWaiting<T extends Waits>(entries: T[] = []) {
-  const parked = entries.filter((e) => e.unreachable);
-  const rest = entries.filter((e) => !e.unreachable);
+export function byWaiting<T extends Waits>(
+  entries: T[] = [],
+  changes?: CodeChange[] | null,
+) {
+  const leads = new Map<string, T>();
+  for (const group of changes?.flatMap((c) => c.together) ?? []) {
+    const rows = entries.filter((e) => group.includes(e.item));
+    const lead = rows.find((e) => e.unreachable) ?? rows.find(waitsForAgent);
+    if (lead) for (const item of group) leads.set(item, lead);
+  }
+  const rows = entries.map((e): Sorted<T> => {
+    const tied = leads.get(e.item);
+    return !tied || e.unreachable || waitsForAgent(e) ? e : { ...e, tied };
+  });
+  const why = (e: Sorted<T>) => e.tied ?? e;
+  const parked = rows.filter((e) => why(e).unreachable);
+  const rest = rows.filter((e) => !why(e).unreachable);
   return {
-    decide: rest.filter((e) => !waitsForAgent(e)),
-    version: rest.filter(waitsForAgent),
+    decide: rest.filter((e) => !waitsForAgent(why(e))),
+    version: rest.filter((e) => waitsForAgent(why(e))),
     parked,
   };
 }
@@ -53,10 +73,10 @@ export interface Counts {
 }
 /** The one way to count them, wherever a number is said. */
 export function countsOf(
-  entries: (Waits & { item: string })[],
+  entries: Waits[],
   changes?: CodeChange[] | null,
 ): Counts {
-  const { decide, version, parked } = byWaiting(entries);
+  const { decide, version, parked } = byWaiting(entries, changes);
   return {
     times: decisions(decide, changes),
     decide: decide.length,
@@ -66,7 +86,7 @@ export function countsOf(
 }
 
 /** What becomes of an entry that waits for its agent: the same words on every page. */
-export const agentText = (entry: Waits) =>
+export const agentText = (entry: Pick<Waits, "reasons">) =>
   `先停着，现在不用你决定。版本对了再同步一次，${asksAfterwards(entry) ? "之后会先问你" : "就会自动写入"}。`;
 export function SyncAgain() {
   const { openPage } = useShell();

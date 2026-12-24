@@ -81,7 +81,7 @@ export function MachinePage() {
         status.data,
         status.loading ? READING : UNREAD,
         sync?.held,
-        waits.data?.held,
+        waits.data,
         sync?.declined,
         unreached,
       ),
