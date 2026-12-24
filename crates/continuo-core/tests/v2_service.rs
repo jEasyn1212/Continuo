@@ -978,7 +978,7 @@ fn paused_unknown_and_unsupported_local_choices_stop_the_plan() {
     let text = fs::read_to_string(&local).unwrap();
     fs::write(&local, format!("{text}disabled = [\"claude-code\"]\n")).unwrap();
     let e = lab.fail("local.apply", json!({}), "blocked");
-    assert!(e.message.contains("paused"), "{e}");
+    assert!(e.message.contains("停用了"), "{e}");
     // D1 follows B2: a choice for a target the layout no longer has is a stale-local notice,
     // never a reason to stop the targets that do exist.
     fs::write(&local, format!("{text}disabled = [\"nowhere\"]\n")).unwrap();
