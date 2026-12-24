@@ -497,15 +497,25 @@ fn a_write_that_dies_leaves_no_value_nobody_released() {
                 writer.clone().with_fault(fault).apply(&lock, &changes)
             }));
             assert!(died.is_err());
-            // The record of what is live is one of the three files.
-            match desk.call("secret.list", json!({})) {
-                Ok(_) => {
-                    let (state, said) = row(&desk, "codex", "press");
-                    assert_eq!(state, "unknown");
-                    says(&said, &["中途停了", "同步"]);
-                }
-                Err(e) => assert_eq!(e.code, "journal_pending", "{e}"),
-            }
+            // The record of what is live is one of the three files: it is told all the same.
+            let (state, said) = row(&desk, "codex", "press");
+            assert_eq!(state, "unknown");
+            says(&said, &["中途停了", "运行一次同步，它会先把那次写入处理完"]);
+            // Somebody changes the file before that: only they can say what it is to be.
+            let path = desk.d.home.join(CONFIG);
+            let there = desk.text(CONFIG);
+            fs::write(&path, format!("{there}# by hand\n")).unwrap();
+            let words = ["~/.codex/config.toml", "又被改过"];
+            let what = "改回你动手以前的样子";
+            let (state, said) = row(&desk, "codex", "press");
+            assert_eq!(state, "unknown");
+            says(&said, &words);
+            says(&said, &[what]);
+            let e = desk.d.timed().unwrap_err();
+            assert_eq!(e.code, "journal_pending", "{e}");
+            says(&e.message, &words);
+            says(e.details.unwrap()["next"].as_str().unwrap(), &[what]);
+            fs::write(&path, there).unwrap();
             desk.d.timed().unwrap();
         };
         let is = |value: bool| {

@@ -702,9 +702,7 @@ impl Takeover<'_> {
         let own =
             |s: &Switch| state.revert_incomplete.is_some() && s.kind.starts_with("local.takeover");
         if state.pending.is_some() || leftover.as_ref().is_some_and(|s| !own(s)) {
-            return Err(
-                Code::JournalPending.err("an earlier transaction is still pending; recover first")
-            );
+            return Err(Code::JournalPending.err(crate::v2::writer::UNFINISHED));
         }
         let (backup, fixed) = self.to_restore(batch_id)?;
         let backup_path = store::backup_file(self.paths, batch_id)?;

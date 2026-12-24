@@ -1618,7 +1618,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - `lapsed`：以前的放行已经失效（程序换了、读者变多、权限被放宽……），但文件里还留着放行时写进去的密钥。两条出路：`secret.grant` 重新放行，或者 `secret.revoke` 现在就收回，`manual_steps` 里写着。
 - `unknown`：现在说不准，原生文件里可能还留着以前放行的值，所以不写成 `pending`。三种情况：
   - 有过放行，但这条连接被手改过、改了名字、不归 Continuo 管了，或者整个文件读不懂（例如 YAML 最外层有两个 `mcp_servers`）。`manual_steps` 写明哪个文件、哪条连接、第几行、怎么办（§12.32「手改过的连接」）。
-  - 上一次写入中途停了，还没有恢复。先运行一次同步。生效清单也正好写了一半时，整个 `secret.list` 返回 `journal_pending`。
+  - 上一次写入中途停了，还没有恢复。`manual_steps` 写明先运行一次同步；那以后文件又被人改过，同步也处理不了时，写明是哪个文件，要先改回动手以前的样子。生效清单正好写了一半时也照常列出，每一行都是 `unknown`。
   - 这个连接有改动在等决定，或者本机的库和已发布的不一致，例如还没推送。`manual_steps` 是空的。也可以用 `secret.revoke` 收回。
 
 **`secret.revoke`**（收回放行）：参数 `{id, target, entry?}`，`entry` 是连接的 ID。需要机主验证，和放行同一档。把文件里的密钥换回密钥的名字，并取消这一处的放行；只看本机写过什么，所以库在变、程序换了、设备还没设置好时也能用。返回 `{status: "待配置", receipt, targets, notice?}`，`targets` 是有这条连接、从此用不了它的落点。它不能回滚，也不出现在 `local.receipts` 里：要再用就重新放行。

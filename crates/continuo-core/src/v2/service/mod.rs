@@ -636,34 +636,24 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
         }
     };
     if let Recovery::Blocked { paths: blocked } = &writer.action {
-        let home = env.home();
-        let shown = |paths: &[PathBuf]| -> Vec<String> {
-            let show = |p: &PathBuf| match p.strip_prefix(home) {
-                Ok(rest) => format!("~/{}", rest.display()),
-                Err(_) => p.display().to_string(),
-            };
-            paths.iter().map(show).collect()
-        };
-        let moved = Writer::new(paths).displaced()?;
-        let mut next = "each listed file holds bytes that match neither the state before nor \
-                        after the interrupted write. Put back the bytes you want (the backup \
-                        under the writer state keeps the earlier version), or move away what \
-                        was not there before, then run the command again; nothing else is \
-                        changed until then"
-            .to_owned();
+        let moved = shown(env, &Writer::new(paths).displaced()?);
+        let blocked = shown(env, blocked);
+        let mut next = format!("{PUT_BACK}，再试一次。在那以前什么都不会再写");
         if !moved.is_empty() {
             next = format!(
-                "the directories in `moved` are not the ones the interrupted write was made in: \
-                 they were moved, replaced or removed meanwhile, and what is in them cannot be \
-                 confirmed. Move the original directory back to its place. For the rest, {next}"
+                "{} 不是写入时的那个目录：它被挪走、换掉或者删掉了，里面有什么没法确认。先把原来的目录放回原处。别的文件：{next}",
+                moved.join("、")
             );
         }
         return Err(Code::JournalPending
-            .err("an interrupted write left files in an unknown state; resolve them first")
+            .err(format!(
+                "上一次写入中途停了，后来 {} 又被改过，分不清该写完还是退回",
+                blocked.join("、")
+            ))
             .details(json!({
                 "journal": writer.journal,
-                "paths": shown(blocked),
-                "moved": shown(&moved),
+                "paths": blocked,
+                "moved": moved,
                 "next": next,
             })));
     }
@@ -684,6 +674,19 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
         takeover_ops::catch_up(env, lock)?;
     }
     Ok(writer)
+}
+
+/// What a person does with a file that was changed after a write to it was cut off.
+const PUT_BACK: &str =
+    "把这些文件改回你动手以前的样子（用编辑器的撤销或你自己的备份），原来没有、后来才出现的先挪走";
+
+/// Paths as a person reads them.
+fn shown(env: &ServiceEnv, paths: &[PathBuf]) -> Vec<String> {
+    let show = |p: &PathBuf| match p.strip_prefix(env.home()) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => p.display().to_string(),
+    };
+    paths.iter().map(show).collect()
 }
 
 /// What a failed operation left half written goes back at once, not with the next call: until
@@ -713,11 +716,11 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
     let said = match ended() {
         Ok(false) => {
             details["rolled_back"] = json!(true);
-            "writing stopped halfway and everything is back as it was"
+            "写到一半停了，所有文件都退回了原样"
         }
         Ok(true) => {
             details["finished"] = json!(true);
-            "writing was interrupted and has been finished; read the state again before trying once more"
+            "写到一半停了，后来已经写完；先重新看一下状态，再决定要不要重试"
         }
         Err(stuck) => {
             let mut details = stuck.details.unwrap_or_else(|| json!({}));
@@ -725,7 +728,7 @@ pub(super) fn put_back(env: &ServiceEnv, lock: &TxLock, cause: Error) -> Error {
             return Error::new(&stuck.code, stuck.message).details(details);
         }
     };
-    Error::new(&cause.code, format!("{said}: {}", cause.message)).details(details)
+    Error::new(&cause.code, format!("{said}：{}", cause.message)).details(details)
 }
 
 fn permitted(op: &Operation, caller: &Caller) -> bool {

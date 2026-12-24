@@ -22,10 +22,25 @@ pub(super) struct Releases {
     /// (landing, connection) → what its file still has.
     found: BTreeMap<(String, String), There>,
     /// A write was cut off and nobody finished it yet: nothing on record is certain.
-    unfinished: bool,
+    unfinished: Option<String>,
 }
 
-const UNFINISHED: &str = "上一次写入中途停了，还没有恢复，现在说不准文件里有没有密钥。运行一次同步，它会先把那次写入处理完";
+/// What a person does about a write that was cut off.
+fn unfinished(env: &ServiceEnv, writer: &Writer) -> Option<String> {
+    writer.settled().err()?;
+    let stuck = writer.stuck().unwrap_or_default();
+    let why = "现在说不准文件里有没有密钥";
+    Some(match stuck.is_empty() {
+        true => {
+            format!("上一次写入中途停了，还没有恢复，{why}。运行一次同步，它会先把那次写入处理完")
+        }
+        false => format!(
+            "上一次写入中途停了，后来 {} 又被改过，所以同步也处理不了，{why}。{}，然后运行一次同步",
+            super::shown(env, &stuck).join("、"),
+            super::PUT_BACK
+        ),
+    })
+}
 
 /// A released value in a file, and what a person can do when its release does not count.
 #[derive(Clone)]
@@ -38,7 +53,7 @@ enum There {
 impl Releases {
     pub fn load(env: &ServiceEnv, ledger: &Ledger) -> Result<Self> {
         let writer = Writer::new(env.paths());
-        let unfinished = writer.settled().is_err();
+        let unfinished = unfinished(env, &writer);
         let owned = writer.ownership()?;
         let counts = with_grant_host(env, "secret.grant", || grants::released(env))
             .and_then(|released| released)
@@ -88,8 +103,8 @@ impl Releases {
     /// The status of one use in `secret.list`, and what to do about it. A `frozen` connection
     /// takes nothing before it is accepted.
     pub fn status(&self, key: &Use, frozen: bool) -> (&'static str, Vec<&str>) {
-        if self.unfinished {
-            return ("unknown", vec![UNFINISHED]);
+        if let Some(what) = &self.unfinished {
+            return ("unknown", vec![what.as_str()]);
         }
         let there = self.found.get(&(key.0.clone(), key.1.clone()));
         let counts = match frozen {
