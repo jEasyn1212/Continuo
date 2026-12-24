@@ -6,6 +6,7 @@ import {
   byWaiting,
   call,
   countsOf,
+  cutShort,
   describeError,
   ErrorNotice,
   mergedText,
@@ -316,7 +317,21 @@ function Todos({
   const counts = waitingCounts(status, held);
   const { times = 0, decide = 0, version = 0 } = counts ?? {};
   const { can } = useConnection();
+  const { openPage } = useShell();
   const rows: [text: string, action: string, go?: () => void][] = [];
+  // Every other write waits for it.
+  if (status.interrupted) {
+    const { method, changed } = status.interrupted;
+    rows.push([
+      `${cutShort(method)}，${
+        changed
+          ? `有 ${changed} 个文件后来又被改过，要你看过再决定`
+          : "下次同步会先把它收好，也可以现在就处理"
+      }`,
+      "去本机应用",
+      () => openPage("machine"),
+    ]);
+  }
   if (status.conflicts.length)
     rows.push([
       `${status.conflicts.length} 项两边都改了，选完才能继续同步`,

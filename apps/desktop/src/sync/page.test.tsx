@@ -1320,8 +1320,8 @@ test("Code that was turned down stays in sight, is not counted, and is asked aga
   // Entry by entry it cannot be taken back.
   await tab(/^记录/);
   expect(screen.queryByRole("button", { name: "恢复跟随" })).toBeNull();
-  screen.getByRole("tab", { name: "等你处理" });
-  await tab(/^等你处理/);
+  expect(panel()).toContain("这几项不能单独恢复，要一起重新决定");
+  await click("重新决定");
   const card = within(
     screen.getByRole("article", { name: "还在用旧代码的一处" }),
   );
@@ -1330,6 +1330,30 @@ test("Code that was turned down stays in sight, is not counted, and is asked aga
   expect(confirmed("sync.unpin")).toHaveLength(1);
   expect(made("sync.unpin")[0].params).toEqual({ items: DECLINED.items });
   expect(panel()).toContain("回到「等你确认」里了");
+});
+
+test("A write that stopped halfway is the first thing on the overview", async () => {
+  const cut = (changed: number) =>
+    status({
+      interrupted: { method: "sync.run", changed },
+      notices: [{ record: "r1", at: 1, entries: [HELD.item] }],
+    });
+  answers["sync.status"] = cut(0);
+  await open();
+  const first = () => document.querySelector(".sync-todo")!;
+  expect(first().textContent).toContain(
+    "上次「同步」写到一半停了，下次同步会先把它收好",
+  );
+  expect(panel()).toContain("上次写到一半停了，要先收好");
+  cleanup();
+
+  answers["sync.status"] = cut(2);
+  await open();
+  expect(first().textContent).toContain(
+    "有 2 个文件后来又被改过，要你看过再决定",
+  );
+  await click("去本机应用", within(first() as HTMLElement));
+  await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
 test("Where it cannot be asked again right away, the page says to sync first", async () => {

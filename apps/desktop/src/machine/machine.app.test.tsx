@@ -1957,7 +1957,7 @@ test("A fixed copy somebody edited is said, and a revert asks which content to k
   // Neither is chosen for the person, and without a choice there is nothing to confirm.
   for (const radio of within(preview).getAllByRole("radio"))
     expect((radio as HTMLInputElement).checked).toBe(false);
-  expect(preview.textContent).toContain("上面每一处都有了决定");
+  expect(preview.textContent).toContain("都处理好或者有了决定");
   expect(screen.queryByRole("button", { name: "整批退回接管前" })).toBeNull();
   await pick("radio", /换回原来的内容/);
   await click("整批退回接管前");
@@ -2036,7 +2036,7 @@ test("A place that cannot be written is not called changed, and can stay as well
   expect(changed()).toContain("CLAUDE.md");
   expect(changed()).not.toContain("SOUL.md");
   await pick("checkbox", /SOUL/);
-  await pick("checkbox", /CLAUDE/);
+  await pick("radio", /留现在的/);
   // Chosen, it is still said for what it is.
   await screen.findByRole("button", { name: "整批退回接管前" });
   expect(stuck()).toContain(why);
@@ -2139,6 +2139,18 @@ test("A write that stopped halfway comes first and is settled around what others
   expect(calls("local.recover")[0].params).toEqual({ plan: "p1" });
   expect(text()).toContain("重新做一次原来那一步就好");
   await waitFor(() => expect(text()).not.toContain("先在最上面把它处理好"));
+});
+
+test("Why the library folder stays back is said here, and where to go for it", async () => {
+  const next = "`items` 里有 2 个连接跑的是知识库文件夹里的同一份代码";
+  const item = "claude-code:mcp:crane";
+  status.held_back = { items: [item], next };
+  await open();
+  const said = await region_("知识库文件夹停在旧的一版");
+  expect(said.textContent).toContain("有 2 个连接跑的是");
+  expect(said.textContent).not.toContain("items");
+  await click("去同步页", said);
+  expect(openPage).toHaveBeenLastCalledWith("sync", "waiting", item);
 });
 
 test("A sync cut short is settled here though the layouts cannot be read, and says what is next", async () => {

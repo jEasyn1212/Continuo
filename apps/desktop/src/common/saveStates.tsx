@@ -1,3 +1,4 @@
+import { OPERATIONS, type Method } from "../operations";
 import {
   standStill,
   type DeclinedHere,
@@ -47,9 +48,16 @@ export interface SyncStatus {
     landings: Unreached[];
   } | null;
   remote_configured?: boolean;
+  /** As in `LocalStatus`; also left out while another operation is at work. */
+  interrupted?: { method: string; changed: number };
   /** What is applied without asking, until the person has acknowledged it once. */
   disclosure?: string[] | null;
 }
+/** Named by what it was part of. */
+export const cutShort = (method: string | undefined) => {
+  const name = method && OPERATIONS[method as Method];
+  return `上次${name ? `「${name}」` : ""}写到一半停了`;
+};
 /** Why no sync writes a landing, by the reason a preview gives: the person starts it. */
 export const BY_HAND: Record<string, string> = {
   given_back: "你退回了它的接管，重新应用或重新接管以后才写",
@@ -115,7 +123,12 @@ export interface LocalStatus {
     regions: { region: { path: string } }[];
   }[];
   /** The library of this machine stays at an earlier version. `links`: those that keep it there. */
-  held_back?: { items: string[]; links?: LinkInTheWay[] };
+  held_back?: {
+    items: string[];
+    /** What lets the library's folder go on, for the person. */
+    next?: string;
+    links?: LinkInTheWay[];
+  };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };
   /** A write that stopped halfway. One of a takeover that needs the person is in `takeover`. */
@@ -223,6 +236,8 @@ function native(
   local?: LocalStatus,
   held?: HeldEntry[],
 ): SaveState {
+  if (sync.interrupted)
+    return { tone: "warn", text: "上次写到一半停了，要先收好" };
   if (!local) {
     if (!sync.applied) return { tone: "unknown", text: "还没有写入记录" };
     return sync.applied === sync.head && !sync.held.length

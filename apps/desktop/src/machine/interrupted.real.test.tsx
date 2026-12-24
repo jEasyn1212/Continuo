@@ -38,6 +38,10 @@ test.runIf(ownerDouble())(
     for (const file of FILES) expect(lab.read(file)).toContain("动手之前");
 
     await machine();
+    // The overview says it first, and leads here.
+    await click("同步");
+    await says(/上次「同步」写到一半停了，下次同步会先把它收好/);
+    await click("去本机应用");
     const cut = await region("中断的写入");
     await says("上次「同步」写到一半停了");
     expect(page()).toContain("这里才会列出各个落点");
@@ -50,6 +54,7 @@ test.runIf(ownerDouble())(
     await click("同步");
     await click("立即同步", await region("备份到私有仓"));
     await says(/本机应用了/);
+    expect(page()).not.toContain("写到一半停了");
     for (const file of FILES) expect(lab.read(file)).toContain("动手之前");
     await machine();
     await region("接管");

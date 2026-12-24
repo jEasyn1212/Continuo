@@ -412,11 +412,18 @@ function Revert({
           setFates({});
         throw failed;
       });
-      setSeen(
+      const reasonOf = (
+        rows: { path: string; reason?: string }[] = [],
+        path = "",
+      ) => rows.find((row) => row.path === path)?.reason;
+      setSeen((old) =>
         preview.external_conflicts.map((path) => ({
           path,
           back: !!preview.restorable?.includes(path),
-          reason: preview.unwritable?.find((u) => u.path === path)?.reason,
+          reason:
+            reasonOf(preview.unwritable, path) ??
+            // Once it is kept nothing is in its way any more.
+            (kept.includes(path) ? reasonOf(old, path) : undefined),
         })),
       );
       setTouched(preview.edited_copies ?? []);

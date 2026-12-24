@@ -161,6 +161,40 @@ test.runIf(ownerDouble())(
 );
 
 test.runIf(ownerDouble())(
+  "What was turned down together is asked again together from the records, and is then accepted",
+  async () => {
+    await house();
+    await waiting();
+    await click("都不要");
+    await answer("去确认");
+    await says(/没有换，继续用旧代码/);
+    const records = await screen.findByRole("tab", { name: /^记录/ }, LONG);
+    await act(async () => fireEvent.click(records));
+    await says(/这几项不能单独恢复，要一起重新决定/);
+    expect(screen.queryByRole("button", { name: "恢复跟随" })).toBeNull();
+    await click("重新决定");
+    const card = await screen.findByRole(
+      "article",
+      { name: "还在用旧代码的一处" },
+      LONG,
+    );
+    await click("重新决定", card);
+    await answer("去确认");
+    await says(/回到「等你确认」里了/);
+    expect(copies()).toEqual(Array(5).fill("one"));
+
+    await waiting();
+    await click("看过了，全部接受");
+    await answer("去确认");
+    await screen.findByRole("tab", { name: "等你处理" }, LONG);
+    expect(copies()).toEqual(Array(5).fill("two"));
+    expect(lab.read(`library/${RUN}`)).toContain("echo two");
+    const { held, pins, declined } = await ask("sync.held");
+    expect([held, pins, declined]).toEqual([[], [], []]);
+  },
+);
+
+test.runIf(ownerDouble())(
   "A connection changed by hand keeps the new code out, and is named",
   async () => {
     await house();

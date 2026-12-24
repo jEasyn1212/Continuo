@@ -11,6 +11,7 @@ import {
   ErrorNotice,
   LandingLabel,
   LinksInTheWay,
+  StaysBack,
   Page,
   Panel,
   patient,
@@ -37,7 +38,7 @@ import { Variables } from "./Variables";
 export function MachinePage() {
   const { can } = useConnection();
   const title = useTitle();
-  const { sync, refresh, refreshing, openEntry } = useShell();
+  const { sync, refresh, refreshing, openEntry, openPage } = useShell();
   const { layout, layouts, layoutsError, loading } = useAgents();
   const [round, setRound] = useState(0);
   const [picked, setPicked] = useState<string | null>(null);
@@ -129,6 +130,18 @@ export function MachinePage() {
       ) : (
         <>
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
+          <StaysBack back={status.data?.held_back}>
+            {!!status.data?.held_back?.items.length && (
+              <button
+                type="button"
+                onClick={() =>
+                  openPage("sync", "waiting", status.data!.held_back!.items[0])
+                }
+              >
+                去同步页
+              </button>
+            )}
+          </StaysBack>
           <LinksInTheWay status={status.data} action={<SyncAgain />} />
           {layout && (
             <div className="machine-landings">
