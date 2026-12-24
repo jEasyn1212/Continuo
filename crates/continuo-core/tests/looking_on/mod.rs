@@ -292,10 +292,24 @@ fn a_skill_asks_the_same() {
 #[test]
 fn giving_back_says_who_reads_along() {
     let house = furnished();
+    // Codex is here twice, and reads the same file for both: that is said once.
+    house.put("paper/cx/work.config.toml", "model = \"paper-1\"\n");
+    let layout = house.at_main("layouts/default.toml").unwrap();
+    let more = layout.replacen(
+        "id = \"codex\"\n",
+        "id = \"codex\"\nnative_profiles = { work = \"work\" }\n",
+        1,
+    );
+    assert_ne!(more, layout);
+    house.pushed_by_another("sets/work.toml", "always = []\n");
+    house.pushed_by_another("layouts/default.toml", &more);
+    house.round();
     house.remove_codex_program();
     let plan = house.without("codex");
     let with = json!({"plan": plan["plan"], "skip": ["codex"]});
     let batch = json!({"batch": house.ok("local.takeover", with)["batch_id"]});
+    let landings = house.ok("local.status", json!({}))["targets"].clone();
+    assert_eq!(landings.as_array().unwrap().len(), 4, "{landings:#}");
     let along = |preview: &Value| -> Vec<String> {
         let lines = preview["summary"].as_array().unwrap().iter();
         let lines = lines.map(|l| l.as_str().unwrap().to_owned());
@@ -303,6 +317,7 @@ fn giving_back_says_who_reads_along() {
     };
     let preview = house.ok("local.takeover_revert_preview", batch.clone());
     assert_eq!(along(&preview), Vec::<String>::new());
+    assert!(preview.get("read_along").is_none(), "{preview:#}");
 
     let rules = "paper/cx/AGENTS.md";
     house.becomes(rules, SHARED);
@@ -315,6 +330,7 @@ fn giving_back_says_who_reads_along() {
     let [line] = &lines[..] else {
         panic!("{preview:#}");
     };
+    assert_eq!(preview["read_along"], json!(lines));
     for word in [SHARED, "Codex", rules, "经链接"] {
         assert!(line.contains(word), "{word}: {line}");
     }

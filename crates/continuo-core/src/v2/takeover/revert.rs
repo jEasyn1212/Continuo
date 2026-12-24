@@ -722,10 +722,10 @@ impl Takeover<'_> {
         let ledger = Ledger::load(self.paths, self.writer)?.ledger;
         let agent_of = |id: &String| Some(ledger.landings.get(id)?.instance.agent.as_str());
         let given = gives_back.iter().cloned().collect();
-        let mut out = Vec::new();
+        // Two landings of one agent may read the same file: it is told once.
+        let (mut said, mut out) = (BTreeSet::new(), Vec::new());
         for o in self.hooks.onlookers(&given, &ledger, owned)? {
             let name = agent_name(&o.agent);
-            let mut said = BTreeSet::new();
             for c in &changed {
                 let records = owned.get(&c.path).into_iter().flatten();
                 let readers = records.chain(&c.fragments).flat_map(|f| &f.readers);
@@ -856,6 +856,7 @@ impl Takeover<'_> {
             legacy_entries_to_restore: paused,
             legacy_entries_manual: manual,
             gives_back,
+            read_along: Vec::new(),
             fixed_links,
             edited_copies,
             backup_path: store::backup_file(self.paths, batch_id)?,
@@ -930,7 +931,8 @@ impl Takeover<'_> {
                 preview.gives_back.join("、")
             ));
         }
-        preview.summary.extend(along);
+        preview.summary.extend(along.iter().cloned());
+        preview.read_along = along;
         preview.summary.extend(preview.fixed_links.iter().map(|p| {
             format!(
                 "原来的链接指向知识库检出，改为指向一份固定副本，内容和接管前一样，以后同步不会改变它：{}",

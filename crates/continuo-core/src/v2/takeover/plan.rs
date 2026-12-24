@@ -2266,10 +2266,11 @@ impl Takeover<'_> {
 
         let mut told = BTreeSet::new();
         let taken = landings.iter().map(|l| l.target.id.clone()).collect();
+        // Two landings of one agent may read the same file: it is told once.
+        let mut said = BTreeSet::new();
         for o in self.hooks.onlookers(&taken, ledger, owned)? {
             let name = agent_name(&o.agent);
             let skipped = left.get(o.agent.as_str());
-            let mut said = BTreeSet::new();
             for (path, writers) in &places {
                 let own = || {
                     let home = skipped.is_some() && path.starts_with(&o.home);

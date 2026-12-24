@@ -559,6 +559,11 @@ function Revert({
               先不自动写，知识库照常同步。重新应用或者重新接管以后才恢复。
             </p>
           )}
+          {data.read_along?.map((said) => (
+            <p key={said} className="warn-text">
+              <Said text={said} />
+            </p>
+          ))}
           {!!data.fixed_links?.length && (
             <>
               <h3>会改为指向一份固定副本的链接</h3>

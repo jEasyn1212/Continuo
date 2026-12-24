@@ -267,6 +267,9 @@ pub struct RevertPreview {
     /// them or takes them over again.
     #[serde(default)]
     pub gives_back: Vec<String>,
+    /// Agents nothing is written for whose own file is a link to one that goes back, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_along: Vec<String>,
     /// Links that led into the active worktree: put back leading to a held copy with the same
     /// content, since the worktree follows the library again.
     #[serde(default)]

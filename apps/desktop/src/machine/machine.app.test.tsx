@@ -1690,6 +1690,9 @@ test("Reverting asks about each changed file: it stays, or goes back, only when 
       restore_paths,
       restorable: [claude, soul],
       taken_back: [`${HOME}/.codex/config.toml`],
+      read_along: [
+        `${HOME}/.claude/CLAUDE.md 退回以后，Codex 读到的也跟着变：它读的 ${HOME}/.codex/AGENTS.md 经链接指到这里`,
+      ],
       fixed_links: [link],
     });
   };
@@ -1719,6 +1722,8 @@ test("Reverting asks about each changed file: it stays, or goes back, only when 
     name: "上次写到一半停了，要先恢复这些文件",
   });
   expect(preview.textContent).toContain("~/.codex/config.toml");
+  // Nothing is written for Codex, and it reads the file all the same.
+  expect(preview.textContent).toContain("Codex 读到的也跟着变");
   // A folder is never swapped for a file: it can only stay.
   expect(of(/skills/).getAllByRole("radio")).toHaveLength(1);
   // Only what Continuo stopped is started again; the rest was never stopped.

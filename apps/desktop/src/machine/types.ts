@@ -186,6 +186,8 @@ export interface RevertPreview {
   legacy_entries_to_restore: LegacyEntry[];
   /** Landings nothing is written to by itself afterwards. */
   gives_back?: string[];
+  /** Agents nothing is written for that read one of these files through a link, in words. */
+  read_along?: string[];
   /** Links into the library's checkout that are put back leading to a copy of their own. */
   fixed_links?: string[];
   /** Such copies somebody edited since: each link needs a choice. */
