@@ -446,6 +446,13 @@ pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>>
     if !takeover::store::load_state(env.paths())?.catch_up {
         return Ok(None);
     }
+    // An agent nobody asked yet is asked once the lock is free; whoever recovers comes back.
+    for agent in super::effective_ops::agents(env) {
+        env.probes().ask(&agent, env.guard());
+    }
+    if !env.probes().needed().is_empty() {
+        return Ok(None);
+    }
     let run = || -> Result<Value> {
         let active = active(env)?;
         let staging = trusted_staging(env, &active.state);
@@ -459,7 +466,6 @@ pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>>
                 .err("review the unrecognized staging tip before syncing")
                 .details(json!({"commit": head, "next": "sync.repair"})));
         }
-        env.probes().settle(env.guard(), false, Code::PlanChanged)?;
         super::effective_ops::round(env, lock, &head, None)
     };
     let report = run().unwrap_or_else(|e| json!({"error": e}));

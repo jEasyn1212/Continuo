@@ -29,7 +29,7 @@ use crate::{
         },
         effects::{AutoApply, EntryKey, Reason, Slot},
         git::publish::Staging,
-        layout::single::Selection,
+        layout::single::{expand::Status as Bound, Selection},
         sync::{self, Absent, Engine, Hooks},
         takeover::store::{load_state, TakeoverState},
         writer::{SwitchReceipt, Writer},
@@ -54,6 +54,9 @@ struct ServiceHooks<'a> {
     unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
+    /// Per commit already resolved, the landings its layout dropped whose agent has no version
+    /// Continuo writes for now.
+    dropped: RefCell<BTreeMap<String, BTreeMap<String, Stopped>>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -90,6 +93,9 @@ impl Hooks for ServiceHooks<'_> {
                 self.absent
                     .borrow_mut()
                     .insert(commit.to_owned(), landed.absent);
+                self.dropped
+                    .borrow_mut()
+                    .insert(commit.to_owned(), landed.stopped);
                 landed.ready
             }
         };
@@ -117,6 +123,18 @@ impl Hooks for ServiceHooks<'_> {
         }
         Ok(self
             .absent
+            .borrow()
+            .get(commit)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn dropped(&self, commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        if !self.dropped.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        Ok(self
+            .dropped
             .borrow()
             .get(commit)
             .cloned()
@@ -198,6 +216,7 @@ fn engine<T>(
         local,
         unopened: RefCell::default(),
         absent: RefCell::default(),
+        dropped: RefCell::default(),
         resolved,
         takeover: load_state(env.paths())?,
     };
@@ -284,6 +303,23 @@ fn reported(
     }
     out["left"] = json!(leaving::summary(env, &ledger)?);
     Ok(out)
+}
+
+/// The agents a round of this machine asks about: those of what is live here, of what landings
+/// left behind and of the selected layout. Read without the lock: one that is missing is only
+/// not asked for this time, and nothing is written for it.
+pub(super) fn agents(env: &ServiceEnv) -> BTreeSet<String> {
+    let ledger = ledger(env).unwrap_or_default();
+    let known = ledger.landings.into_values().chain(ledger.left);
+    let mut all: BTreeSet<String> = known.map(|l| l.instance.agent).collect();
+    let selected = || -> Result<Vec<String>> {
+        let (approved, _) = targets::Approved::readable(env)?;
+        let expansion = approved.expansion(env, &approved.view()?)?;
+        let ready = (expansion.landings.into_iter()).filter(|l| l.status == Bound::Ready);
+        Ok(ready.map(|l| l.agent).collect())
+    };
+    all.extend(selected().unwrap_or_default());
+    all
 }
 
 /// The landings that have entries waiting because of their agent, with what is wrong with it now

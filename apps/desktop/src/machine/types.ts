@@ -6,6 +6,7 @@ import type {
   KeptPackage,
   LegacyEntry,
   LocalStatus,
+  Stopped,
 } from "../common";
 
 /** `local.plan`. `binding` is the `plan` of `local.apply`. */
@@ -124,6 +125,8 @@ export interface LeftBehind {
   regions: Region[];
   kept_packages?: KeptPackage[];
   manual_steps: string[];
+  /** Only while `state` is `waiting`: it waits for the version of its agent, not for a decision. */
+  stopped?: Stopped;
   /** Only while its agent cannot be judged. */
   error?: { code: string; message: string };
 }
