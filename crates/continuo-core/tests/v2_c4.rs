@@ -971,7 +971,8 @@ fn fragment_undo_keeps_later_changes_and_retention() {
     assert_eq!(r.held[0].class, Class::Ask);
     assert!(!b.claude_md().contains("REMOTE"));
     // Same entry changed twice, the older change undone: compared three ways.
-    ctx.engine().unpin(&key(Slot::Always, "rules")).unwrap();
+    let pinned = BTreeSet::from([key(Slot::Always, "rules")]);
+    ctx.engine().unpin(&pinned).unwrap();
     ctx.round().unwrap();
     a.publish(&[(
         "notes/rules.md",

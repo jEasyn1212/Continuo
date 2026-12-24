@@ -13,7 +13,9 @@
 //! One change of library code can stop many entries that have nothing to do with each other: a
 //! script the skills with it, and every connection that may load it, in each landing. As far
 //! as they wait for nothing else, one decision may cover them ([`Engine::one_change`]), all or
-//! some. Each of them still accepts what it accepts by itself.
+//! some. Each of them still accepts what it accepts by itself. The connections that load it from
+//! the checkout are in it whatever else they wait for: there it is one change for all of them
+//! ([`super::checkout`]).
 use super::{
     compute::{approved, Versioned},
     readers, Engine,
@@ -24,10 +26,14 @@ use crate::{
         contract::{Instance, Ownership, ResolvedMcp, ResolvedTarget},
         effective::{Held, Item, Ledger},
         effects::{EntryKey, Reason, Slot},
+        git::publish::Staging,
     },
     Result,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub(super) fn layout(h: &Held) -> bool {
     h.reasons.contains(&Reason::Layout)
@@ -171,11 +177,13 @@ impl<'a> Together<'a> {
 /// What accepting each frozen entry accepts, itself included.
 pub type With = BTreeMap<EntryKey, BTreeSet<EntryKey>>;
 
-/// Entries that wait for nothing but one change of library code.
+/// Entries that wait for one change of library code, and for nothing else unless they load it
+/// from the checkout.
+#[derive(Default)]
 pub struct OneChange {
     /// Each with the library files that are other code to it now.
     pub entries: BTreeMap<EntryKey, BTreeSet<String>>,
-    mcps: Vec<ResolvedMcp>,
+    pub(super) mcps: Vec<ResolvedMcp>,
 }
 
 impl OneChange {
@@ -205,6 +213,11 @@ impl Engine<'_> {
             }
             free = rest;
         }
+        let mut whole = Self::whole(l);
+        if whole.len() < 2 {
+            whole.clear();
+        }
+        free.extend(&whole);
         let Some(to) = l.applied.as_ref().filter(|_| free.len() > 1) else {
             return Ok(Vec::new());
         };
@@ -215,7 +228,14 @@ impl Engine<'_> {
             let Some(now) = approved.get(key) else {
                 continue;
             };
-            let files = self.other_code(now, to, &mut between)?;
+            let files = other_code(
+                self.staging,
+                self.worktree,
+                self.home(),
+                now,
+                to,
+                &mut between,
+            )?;
             let mut all = OneChange {
                 entries: BTreeMap::from([(key.clone(), files.clone())]),
                 mcps: Vec::new(),
@@ -233,43 +253,12 @@ impl Engine<'_> {
             out.push(all);
         }
         // One of them alone may bring the others along already.
-        out.retain(|c| (c.entries.keys()).all(|k| with[k].len() < c.entries.len()));
+        let alone = |k: &EntryKey, all: &OneChange| with[k].len() >= all.entries.len();
+        out.retain(|c| {
+            let whole = c.entries.keys().any(|k| whole.contains(k));
+            whole || !c.entries.keys().any(|k| alone(k, c))
+        });
         out.sort_by(|a, b| a.entries.keys().cmp(b.entries.keys()));
-        Ok(out)
-    }
-
-    /// Library files that are other code to `now` at `to`. `between` keeps what differs
-    /// between two commits: most entries were approved at the same one.
-    fn other_code(
-        &self,
-        now: &Versioned,
-        to: &str,
-        between: &mut BTreeMap<String, BTreeSet<String>>,
-    ) -> Result<BTreeSet<String>> {
-        let mut differ = |from: &str| -> Result<BTreeSet<String>> {
-            if let Some(known) = between.get(from) {
-                return Ok(known.clone());
-            }
-            let files = self.staging.changed(from, to)?;
-            between.insert(from.to_owned(), files.clone());
-            Ok(files)
-        };
-        let inside = |root: &str, path: &str| {
-            let rest = path.strip_prefix(root.trim_end_matches('/'));
-            rest.is_some_and(|rest| rest.starts_with('/')) && readers::code_path(path)
-        };
-        let mut out = differ(&now.commit)?;
-        match &now.item {
-            Item::Skill(s) => out.retain(|path| inside(&s.root, path)),
-            _ => match now.reads(self.worktree, self.home()) {
-                Some(reads) => out.retain(|path| reads.code(path)),
-                None => out.clear(),
-            },
-        }
-        for bound in &now.bound {
-            let files = differ(&bound.commit)?.into_iter();
-            out.extend(files.filter(|path| inside(&bound.skill.root, path)));
-        }
         Ok(out)
     }
 
@@ -295,4 +284,41 @@ impl Engine<'_> {
             })
             .collect())
     }
+}
+
+/// Library files that are other code to `now` at `to`. `between` keeps what differs between two
+/// commits: most entries were approved at the same one.
+pub(super) fn other_code(
+    staging: &Staging,
+    worktree: &Path,
+    home: &Path,
+    now: &Versioned,
+    to: &str,
+    between: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<BTreeSet<String>> {
+    let mut differ = |from: &str| -> Result<BTreeSet<String>> {
+        if let Some(known) = between.get(from) {
+            return Ok(known.clone());
+        }
+        let files = staging.changed(from, to)?;
+        between.insert(from.to_owned(), files.clone());
+        Ok(files)
+    };
+    let inside = |root: &str, path: &str| {
+        let rest = path.strip_prefix(root.trim_end_matches('/'));
+        rest.is_some_and(|rest| rest.starts_with('/')) && readers::code_path(path)
+    };
+    let mut out = differ(&now.commit)?;
+    match &now.item {
+        Item::Skill(s) => out.retain(|path| inside(&s.root, path)),
+        _ => match now.reads(worktree, home) {
+            Some(reads) => out.retain(|path| reads.code(path)),
+            None => out.clear(),
+        },
+    }
+    for bound in &now.bound {
+        let files = differ(&bound.commit)?.into_iter();
+        out.extend(files.filter(|path| inside(&bound.skill.root, path)));
+    }
+    Ok(out)
 }

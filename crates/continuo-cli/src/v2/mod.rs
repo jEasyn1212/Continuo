@@ -51,7 +51,7 @@ continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
 continuo sync repair --action review_main|resume_import|abandon|normalize_paths
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
-continuo unpin --item TARGET:SLOT:ID
+continuo unpin --item TARGET:SLOT:ID [--item ITEM]...
 continuo acknowledge [--kind notices|summary|disclosure]
 continuo held
 continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]
@@ -128,6 +128,19 @@ fn require(params: &Map<String, Value>, keys: &[&str]) -> Result<()> {
         Ok(())
     } else {
         Err(usage("a required flag is missing; see --help"))
+    }
+}
+
+/// `item` when `--item` was given once, else `items`.
+fn item_or_items(params: &mut Map<String, Value>) {
+    let Some(Value::Array(mut items)) = params.remove("item") else {
+        return;
+    };
+    if items.len() == 1 {
+        params.insert("item".into(), items.remove(0));
+    } else {
+        let items = items.into_iter().map(|item| json!({ "item": item }));
+        params.insert("items".into(), items.collect());
     }
 }
 
@@ -358,8 +371,9 @@ pub fn parse(args: &[String]) -> Result<Command> {
             (method, (params, set))
         }
         "unpin" => {
-            let parsed = flags(rest, &[("--item", "item", false)], &[])?;
+            let mut parsed = flags(rest, &[("--item", "item", true)], &[])?;
             require(&parsed.0, &["item"])?;
+            item_or_items(&mut parsed.0);
             ("sync.unpin", parsed)
         }
         "acknowledge" => (
@@ -387,18 +401,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[],
             )?;
             require(&parsed.0, &["item", "decision"])?;
-            let Some(Value::Array(mut items)) = parsed.0.remove("item") else {
-                return Err(usage("name what to decide with --item"));
-            };
-            if items.len() == 1 {
-                parsed.0.insert("item".into(), items.remove(0));
-            } else if parsed.0.contains_key("version") {
+            item_or_items(&mut parsed.0);
+            if parsed.0.contains_key("items") && parsed.0.contains_key("version") {
                 return Err(usage(
                     "--version goes with one --item; use --plan for several",
                 ));
-            } else {
-                let items = items.into_iter().map(|item| json!({ "item": item }));
-                parsed.0.insert("items".into(), items.collect());
             }
             ("sync.decide", parsed)
         }
@@ -681,9 +688,16 @@ mod tests {
             json!({"paths": ["notes/a.md", "notes/b.md"]})
         );
         assert_eq!(
-            parse(&args("unpin --item x:always:y")).unwrap().method,
-            "sync.unpin"
+            parse(&args("unpin --item x:always:y")).unwrap().params,
+            json!({"item": "x:always:y"})
         );
+        let both = parse(&args("unpin --item a:mcp:y --item b:mcp:y")).unwrap();
+        assert_eq!(both.method, "sync.unpin");
+        assert_eq!(
+            both.params,
+            json!({"items": [{"item": "a:mcp:y"}, {"item": "b:mcp:y"}]})
+        );
+        assert!(parse(&args("unpin")).is_err());
         assert_eq!(
             parse(&args("acknowledge --kind notices")).unwrap().method,
             "sync.acknowledge"

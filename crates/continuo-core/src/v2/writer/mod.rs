@@ -545,17 +545,24 @@ impl Writer {
             });
         }
         self.checkpoint("recover", "verified")?;
+        // One that cannot go back, or go away, does not keep the others from it.
+        let mut stuck = Vec::new();
         for (tmp, node) in temps {
-            self.replace("cleanup", &tmp, &node, &None, "", Some(&places))?;
+            match self.replace("cleanup", &tmp, &node, &None, "", Some(&places)) {
+                Err(e) if e.message == INTERRUPTED => return Err(e),
+                Err(e) => stuck.push((tmp, e)),
+                Ok(()) => {}
+            }
         }
         let action = if complete {
+            if !stuck.is_empty() {
+                return Err(not_back(&j.receipt.id, &stuck));
+            }
             self.verify_backups(&j)?;
             Recovery::Completed {
                 receipt: j.receipt.id.clone(),
             }
         } else {
-            // One that cannot go back does not keep the others from it.
-            let mut stuck = Vec::new();
             for i in order.into_iter().rev() {
                 let Some(current) = undo.get(&i) else {
                     continue;

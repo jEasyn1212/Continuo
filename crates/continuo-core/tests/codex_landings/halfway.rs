@@ -359,12 +359,8 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     assert_eq!(fs::read(copy.join("lib/29.md")).unwrap(), b"two");
 }
 
-/// The same for the library checkout: Git removed the old note and could not write either one.
-#[test]
-fn a_checkout_that_cannot_go_back_either() {
-    let lab = house();
-    apply(&lab, TARGET);
-    let was = tree(&lab);
+/// Git runs `command` while it writes `notes/house.md` in the library checkout.
+fn while_checking_out(lab: &Lab, command: &str) {
     let staging = lab.staging();
     fs::create_dir_all(staging.join("info")).unwrap();
     fs::write(
@@ -372,8 +368,17 @@ fn a_checkout_that_cannot_go_back_either() {
         "notes/house.md filter=other\n",
     )
     .unwrap();
-    let smudge = |command: &str| git(&staging, &["config", "filter.other.smudge", command]);
-    smudge("sh -c 'chmod 500 notes; cat'");
+    let smudge = format!("sh -c '{command}; cat'");
+    git(&staging, &["config", "filter.other.smudge", &smudge]);
+}
+
+/// The same for the library checkout: Git removed the old note and could not write either one.
+#[test]
+fn a_checkout_that_cannot_go_back_either() {
+    let lab = house();
+    apply(&lab, TARGET);
+    let was = tree(&lab);
+    while_checking_out(&lab, "chmod 500 notes");
     let body = note("House rules", "Label every folder.\n");
     let (_, call) = lab.previewed(
         "write",
@@ -388,9 +393,69 @@ fn a_checkout_that_cannot_go_back_either() {
     assert!(tree(&lab) == was, "the agents' files are back");
     let notes = lab.library().join("notes");
     fs::set_permissions(notes, fs::Permissions::from_mode(0o755)).unwrap();
-    smudge("cat");
+    while_checking_out(&lab, ":");
     round(&lab);
     lab.ok("local.status", json!({}));
     assert!(fs::read_to_string(&file).unwrap().contains("Label every"));
     assert!(text(&lab, ".claude-desk/CLAUDE.md").contains("Label every folder"));
+}
+
+/// Git is killed in the middle of the checkout and leaves its lock there. Nobody has to look for
+/// that file: the next round removes it and goes on, but not while a Git is at work in the library.
+#[test]
+fn a_git_that_is_killed() {
+    let lab = house();
+    apply(&lab, TARGET);
+    let was = tree(&lab);
+    let admin = lab.staging().join("worktrees/library");
+    let lock = admin.join("index.lock");
+    let write = |line: &str| {
+        let body = note("House rules", line);
+        let (_, call) = lab.previewed(
+            "write",
+            json!({"kind": "note", "id": "house", "content": body}),
+        );
+        lab.ok("library.write", call)["apply"]["error"].clone()
+    };
+    // Any Git in the library, whoever started it. This one waits for its input.
+    let mut busy = std::process::Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .current_dir(lab.library())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let locked = |details: &Value| {
+        let file = lock.strip_prefix(&lab.home).unwrap().display();
+        assert_eq!(details["paths"], json!([format!("~/{file}")]));
+        assert_eq!(details["git"], json!([{"pid": busy.id(), "name": "git"}]));
+        assert!(details["next"].as_str().unwrap().contains("`paths`"));
+    };
+    fs::write(&lock, "").unwrap();
+    let e = write("Label every folder.\n");
+    assert_eq!(e["code"], "git_failed", "{e:#}");
+    assert_eq!(e["details"]["rolled_back"], true, "{e:#}");
+    locked(&e["details"]);
+    assert!(lock.exists());
+    assert!(tree(&lab) == was);
+    fs::remove_file(&lock).unwrap();
+
+    while_checking_out(&lab, "kill -9 0");
+    let e = write("Label every shelf.\n");
+    assert_eq!(e["code"], "journal_pending", "{e:#}");
+    fs::write(&lock, "").unwrap();
+    let e = lab.batch("sync.run", json!({}));
+    let e = serde_json::to_value(e.unwrap_err()).unwrap();
+    assert_eq!(e["code"], "journal_pending", "{e:#}");
+    locked(&e["details"]);
+    assert!(lock.exists());
+    drop(busy.stdin.take());
+    busy.wait().unwrap();
+    while_checking_out(&lab, ":");
+    round(&lab);
+    assert!(!lock.exists());
+    lab.ok("local.status", json!({}));
+    let file = fs::read_to_string(lab.library().join("notes/house.md")).unwrap();
+    assert!(file.contains("Label every shelf"));
+    assert!(text(&lab, ".claude-desk/CLAUDE.md").contains("Label every shelf"));
 }

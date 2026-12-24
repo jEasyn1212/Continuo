@@ -324,6 +324,13 @@ pub struct Held {
     /// at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub only_code: bool,
+    /// A connection that loads code from the library checkout, for which the library has other
+    /// code. There is one checkout, so all of these are decided together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loads: bool,
+    /// One of these that loads nothing from there any more once it is accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unloads: bool,
 }
 
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,
@@ -335,6 +342,10 @@ pub struct Pin {
     pub undone: Option<String>,
     pub record: String,
     pub at: u64,
+    /// For a connection that loads code from the library checkout, the code that was refused or
+    /// taken back. It goes on being refused when the connection changes in another way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// One entry moved by a record.

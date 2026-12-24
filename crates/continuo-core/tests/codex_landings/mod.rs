@@ -11,9 +11,11 @@ mod halfway;
 mod heads;
 mod install;
 mod loads;
+mod one_code;
 mod returns;
 mod rollback;
 mod standing;
+mod whole;
 
 const HOUSE: &str = "Write the test first.\nLabel every folder.\n";
 const DESK: &str = "Use the blue swatches.\nTrim before noon.\n";

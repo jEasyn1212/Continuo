@@ -46,7 +46,7 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{between, code_asks_again, fresh_effects, graded, standing, Engine},
+        sync::{between, fresh_effects, graded, not_as_approved, standing, Engine, Holding},
         takeover::{
             store::{load_state, resume},
             verify,
@@ -1530,6 +1530,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
         .map(|(_, l)| l.place())
         .collect();
     let mut next = after.clone();
+    code_as_it_is(&mut next, &now.ledger);
     let recorded = left::after(&owned, &settled.changes);
     left::keep(&mut next, gone, &recorded, &ctx.env.adapters());
     if next != after {
@@ -1559,12 +1560,68 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     {
         return Err(Code::NotFound.err("nothing to roll back"));
     }
+    code_is_there(ctx, &owned, &now.ledger, &next)?;
     Ok(Inverse {
         settled,
         owned,
         now: now.ledger,
-        after,
+        after: next,
     })
+}
+
+/// A connection that is the same before and after keeps the library code it is approved with now:
+/// that code was no part of what is rolled back, and it is what the library checkout has.
+fn code_as_it_is(then: &mut Ledger, now: &Ledger) {
+    for (id, landing) in &mut then.landings {
+        let Some(now) = now.landings.get(id) else {
+            continue;
+        };
+        for m in landing
+            .target
+            .mcp
+            .iter()
+            .filter(|m| now.target.mcp.contains(m))
+        {
+            let key = effective::slot_key(fx::Slot::Mcp, &m.id);
+            if let Some(commit) = now.commits.get(&key) {
+                landing.commits.insert(key, commit.clone());
+            }
+        }
+    }
+}
+
+/// A rollback leaves the library checkout where it is. A connection that goes back to an
+/// approval of other code would run what is there now all the same, so it does not go back.
+fn code_is_there(ctx: &Ctx, owned: &Ownership, now: &Ledger, then: &Ledger) -> Result<()> {
+    let state = active(ctx.env)?.state;
+    let staging = trusted_staging(ctx.env, &state);
+    let Some(head) = staging.worktree_head(&state.repo)? else {
+        return Ok(());
+    };
+    let odd =
+        |l: &Ledger, at: &str| not_as_approved(&staging, &state.repo, ctx.env.home(), owned, l, at);
+    let back = &odd(then, &head)? - &odd(now, &head)?;
+    let Some(first) = back.first() else {
+        return Ok(());
+    };
+    let mut holding: Vec<_> = back
+        .iter()
+        .map(|k| Holding::item(k, "它退回以后批准的是以前的代码，知识库目录里已经是后来的"))
+        .collect();
+    let commit =
+        (then.landings.get(&first.target)).and_then(|l| l.commit_of(first.slot, &first.id));
+    if let Some(commit) = commit {
+        let others = &odd(now, commit)? - &back;
+        let why = "它在用知识库目录里现在的代码";
+        holding.extend(others.iter().map(|k| Holding::item(k, why)));
+    }
+    Err(Code::Blocked
+        .err("代码现在退不回去，所以这次没有撤回，什么都没改")
+        .details(json!({
+            "item": first.to_string(),
+            "holding": holding,
+            "next": "undo the later decision that accepted the new code first (sync.undo_apply), then roll this back",
+        })))
 }
 
 /// Files of the agents only: the ledger node an apply recorded is reverted with it, but it is
@@ -1613,32 +1670,13 @@ fn returning(ctx: &Ctx, inverse: &Inverse, confidential: &Confidential) -> Resul
     )
 }
 
-/// A rollback that takes back which library code a connection may load.
-const CODE_STAYS: &str =
-    "知识库里的代码没有变，只退回这台电脑对它的批准记录；下一轮同步会重新问要不要用现在的代码";
-
 fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
     let inverse = inverse(ctx, writer, id)?;
     let confidential = confidential(ctx)?;
     // A rollback restores recorded bytes; it is authorized by its real effects (a deletion of a
     // file the apply created needs local confirmation).
     let effects = returning(ctx, &inverse, &confidential)?;
-    let state = active(ctx.env)?.state;
-    let staging = trusted_staging(ctx.env, &state);
-    let asks_again = match staging.head()? {
-        Some(head) => code_asks_again(
-            &staging,
-            &state.repo,
-            ctx.env.home(),
-            &inverse.now,
-            &inverse.after,
-            &head,
-        )?,
-        None => false,
-    };
-    let Inverse {
-        mut settled, owned, ..
-    } = inverse;
+    let Inverse { settled, owned, .. } = inverse;
     let changes = settled.changes;
     let files = native_files(ctx, &changes, &owned, confidential);
     let mut details = vec![format!("那次写入的编号 {id}")];
@@ -1652,9 +1690,6 @@ fn receipt_rollback(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Prepared> {
         )
     }));
     let mut summary = summary_lines("把 agent 的文件恢复成那次写入之前的样子", &files);
-    if asks_again {
-        settled.stays.push(CODE_STAYS.to_owned());
-    }
     summary.extend(settled.stays.iter().cloned());
     Ok(Prepared {
         binding: ConfirmationBinding::new(

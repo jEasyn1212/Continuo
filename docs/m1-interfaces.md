@@ -1032,7 +1032,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
 | `sync.status` | 读 | 区分 `head`、`checkout`、`applied` 和上次可信 `remote`。报告未推数量、最早时间、最近成功收取、待审外改数、双改和冻结 |
 | `sync.check` | 读，管理权限 | 离线检查未发布历史及带工作树外改的候选快照。不会暂存、提交或更新远端 |
 | `sync.resolve` | 变更，`Always` | `entry` 取自 `sync.status.conflicts`，`choice` 选 `local`、`remote` 或 `merged`。仅双方都存在的明文笔记可用 `merged` 并提供 `content`。多项双改用 `others` 按条目补齐其余本机或远端选择。重叠草稿先另行审阅。合并后仍由 C4 独立分级。可选的 `version` 核对人看到的是不是这一批冲突（§12.15） |
-| `sync.unpin` | 变更，`Always` | `item` 来自 `sync.held.pins`。解除后留给下轮重新分级 |
+| `sync.unpin` | 变更，`Always` | `item`（可带 `version`）来自 `sync.held.pins`，或者 `items: [{item, version}]` 一次解除几条，见 §12.17「都不要以后」。因为代码改动钉住的，做完马上重新等你决定；其他的留给下轮重新分级 |
 | `sync.acknowledge` | 变更，`Always` | `kind` 取 `notices`（默认，事后通知）、`summary`（离线或大批量摘要）、`disclosure`（首次告知）。确认摘要后下轮仍按风险分级 |
 
 - **生效清单取代 `targets.toml`**：落点批准就是清单里的落点身份（agent、根、原生配置、目标形状）。`import.commit` 在写 `local.toml` 之前记一个只有身份的落点。`local.plan` 和 `local.apply` 遇到没有批准或身份变了的落点，会加一条 `layout_change` 效果，必须本机确认，不再直接 `blocked`。`local.apply` 在同一个写入事务里把每个条目记成当前 `main` 的提交，并更新 `applied`、`checkout`。
@@ -1048,7 +1048,7 @@ C4 的引擎（`sync::Engine`）在 `service/effective_ops.rs` 里接进服务�
   ```
 
   命令名不能带 `/`，路径必须是绝对路径，变量名只能用字母、数字和下划线，未知表一律拒绝。格式错误返回 `invalid_format_v1`，而且在弹出任何确认之前就返回。
-- **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]`、`continuo undo --record ID [--revert-repository]`、`continuo sync status`、`continuo sync check`、`continuo sync resolve --entry 类别/ID --choice local|remote [--version SHA256]`、`continuo unpin --item 目标:槽位:ID`、`continuo acknowledge [--kind notices|summary|disclosure]`，以及 `sync --background`（后台调用者，从不确认）。
+- **CLI**：新增 `continuo held`、`continuo decide --item 目标:槽位:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]`、`continuo undo --record ID [--revert-repository]`、`continuo sync status`、`continuo sync check`、`continuo sync resolve --entry 类别/ID --choice local|remote [--version SHA256]`、`continuo unpin --item 目标:槽位:ID`（可以给多个）、`continuo acknowledge [--kind notices|summary|disclosure]`，以及 `sync --background`（后台调用者，从不确认）。
 - **验证**：
   - `crates/continuo-core/tests/v2_c4_wiring.rs`：apply 在同一事务里记落点，没有新变化的轮次不改清单，回滚时清单一起回退；动态命令被轮次冻结，`local.apply` 被挡住，`sync.decide` 只有能本机确认的调用者才能接受，`local.rollback` 把这轮转成撤回并留下钉住项，再回滚一次就回到 `local.apply` 之前的字节，清单只退回 apply 记的落点，钉住项和记录保留；`${skill_dir:}` 连接在 apply 时绑定到已核实副本，下一轮不再冻结；`revoke` 和过期的 `plan`；`programs.toml` 的格式检查。整个文件用经符号链接的临时 HOME。
   - `v2_smoke::secret_grant_and_held_through_the_binary`：真实二进制下，批处理得到 `needs_local_confirmation`，控制终端能走到 C3，`programs.toml` 格式错误时直接返回 `invalid_format_v1`，不弹确认；另测 `held`、`undo`。
@@ -1109,15 +1109,21 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 用例：`v2_c4_wiring::applying_what_is_already_live_needs_no_confirmation_and_writes_nothing`；`three_agents_are_taken_over_and_reverted_through_the_service` 在接管后逐个目标用批处理调用者应用，均为零写入。
 - **M5 间接加载按白名单判断**：
   - 只有同时满足以下条件的 stdio 连接才算直接：程序是固定的绝对路径（或 `${skill_dir:ID}/…` 的已核实副本），不是解释器或包装器（名单含 `env`、各类脚本语言、包管理器启动器、`exec`/`xargs`/`nohup`/`timeout`/`sudo`/`ssh`/`docker` 等）；没有 `cwd`；环境里没有以 `PATH`、`OPTIONS`、`PRELOAD`、`LIB`、`OPT` 结尾的键，没有 `DYLD_*`、`LD_*` 或已知加载键；参数和环境值里没有库路径（相对路径、`~`、`..`、带扩展名的裸文件名），程序、参数、环境值里的绝对路径也都不通到知识库目录里。
-  - 判断时变量（`${var:名}`）已经换成本机的值，所以固定程序后面跟一个绝对路径，照样可能是库里的代码。绝对路径看它最后通到哪个目录，不看写法：软链、`..`、大小写、变量值里的 `~` 和 `${home}` 都归到同一处；写在 `--参数=` 后面、冒号隔开的列表里、引号里的也找出来。库里还没有的文件，看它上面已有的目录。
+  - 判断时变量（`${var:名}`）已经换成本机的值，所以固定程序后面跟一个绝对路径，照样可能是库里的代码。绝对路径看它最后通到哪个目录，不看写法：软链、`..`、大小写、变量值里的 `~` 和 `${home}` 都归到同一处；写在 `--参数=` 后面、冒号隔开的列表里、引号里的也找出来。库里还没有的文件，看它上面已有的目录。`${home}` 只在变量的值里会展开；直接写在连接的参数、程序、环境值里的 `${home}` 原样留着，按下面「看不出通到哪里」算（`${home}/tools` 一律会问，要写成变量）。
   - **看不出通到哪里的也算间接**，不逐个写法去认：
     - 没有权限看、断掉的软链、路径里夹着密钥、`${env:名}` 和 `$名`，以及知识库目录本身读不了。
     - 绝对路径里有 `*`、`?`、`[`、`{` 或反斜杠（`/…/lib*/skills/tool/serve.py`）。`#` 和 `?` 另外再当作路径的结尾看一次，两种读法有一种落在库里就算（`/…/library#tool`）。网址里的 `?` 不算。
     - 一个值里超过 100 段路径、100 个词或 20 个 `..`。先数再查磁盘，不会因为一个很长的参数卡住。
   - 不算的：整个值就是一个密钥，或网址里夹着密钥；不带 `/` 和扩展名的单词。
   - 其余一律按间接加载处理，库内代码一变就连同凭据冻结。`local.apply`、回滚、接管也按同样的规则问；说明文字（Markdown）变了问不问，也见 §12.16。
+  - **用 `npx`、`uvx` 启动的，带通配或变量时改笔记不问**（以前每改一篇都要机主验证一次）。条件都要满足：
+    - 启动的是包或容器：`npx`、`npm`、`pnpm`、`pnpx`、`yarn`、`bunx`、`uvx`、`pipx`、`docker`、`podman`、`nerdctl`。程序和参数里没有别的解释器或 shell（`sh`、`python`、`tsx`、`uv`、`watch` 等），也没有 `-c`、`--call`。
+    - 没有写 `cwd`，或者它在知识库外面。
+    - 那个参数整个就是一个 `${env:名}`；或者里面有 `*`、`?`、`[ ]`、`<`、`>`、`!`，但没有斜杠、没有空格、没有 `.md`（`*`、`paper-server[cli]>=1.2`）。
+    - 满足的只按「可能加载代码」算：改库里的脚本照旧问。差一条就照旧按所有文件算，改笔记也问：`skills/*`、`*.md`、`{run,x}`、`$名`、`${home}`、`Authorization:${env:名}`（只有一部分是变量）、`npx -c "paper *"`、`npx tsx ${env:名}`。
+    - 边界：变量的值、通配最后对上什么，Continuo 看不到。包自己把它展开成知识库里的 Markdown 再当代码运行的，会漏。包名带 `@组织/` 又带通配的（`@paper/server@*`）有斜杠，照旧问。环境值里的通配（`ALLOW=*`）这次没放宽，照旧问。
   - **已知边界，不会问**：参数是知识库的上级目录（`--root=~`），或者是外面的一个目录、里面有软链通到知识库（`~/plugins`，其中 `tool` 是软链）。要认出来就得把 `HOME=主目录` 这种也算上，或者遍历外面的目录。路径用 `%72` 这类编码写、前面又没有 `file:` 的，照字面当文件名，也不问。程序自己决定去读知识库、参数和环境里一个字没提的，也看不出来。
-  - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例；`absolute_paths_into_the_library_are_opaque`（各种写法的表）；`codex_landings/loads.rs` 的 `a_path_that_leads_into_the_library`。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
+  - 用例：`sync::readers::tests::only_fixed_programs_without_loaders_are_direct`，含 `PATH`、名单外解释器等反例；`absolute_paths_into_the_library_are_opaque`（各种写法的表）；`words_count_when_it_is_not_certain`（改笔记问不问的表）；`codex_landings/loads.rs` 的 `a_path_that_leads_into_the_library`、`a_note_is_nothing_to_a_package_that_gets_a_pattern`。`v2_c4` 的样例连接改为绝对路径程序，裸名现在算间接。
 - **M6 SKILL.md 头部**：
   - 解析前去掉 BOM，`\r\n` 和 `\r` 归一成 `\n`。
   - 以 `---` 开头但读不出完整头部的，按权限变更处理（高风险）。
@@ -1583,7 +1589,9 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 |---|---|
 | `held[].version` | 这一项现在的摘要，由已批准版本、候选和是否删除算出，提交决定时带回去。接受这一条会连带接受别的条目时（`with`，§12.17），摘要把它们都算在内 |
 | `held[].with` | 接受这一条时一起接受的其他条目，见 §12.17 |
+| `held[].loads`、`held[].unloads` | 只有连接有，为 `true` 时才出现。`loads`：它直接读知识库目录里的代码，那里的新代码在等决定，只能和其他这样的连接一起决定。`unloads`：接受这一条以后它就不再读那里的代码，可以单独接受 |
 | `code_changes` | 同一处代码变化挡住了多项时，可以一次决定的那几组，见 §12.17「同一处代码变化一次决定」 |
+| `declined` | 你选了不要、或者接受后又撤回的代码改动，那几条连接和技能还在用旧的。不算进等你决定的数字，见 §12.17「都不要以后」 |
 | `held[].changes` | `FileChange[]`，从这个落点现在生效的版本到最新候选。从组合里移除时，文件还在库里，但对这个落点是 `remove`。条目自己的文件没变时，列出引起变化的组合、布局或代码文件。历史里已经找不到旧版本时是 `null` |
 | `conflicts` | `[{entry, version, local, remote, keep}]`，`local`、`remote` 是 `{deleted, files: [{path, text?, unavailable?}], sets: [{id, title}]}`，只列两边不同的文件，`text` 是脱敏后的全文，`sets` 是这一边现在还有哪些组合在用它，没有标题时 `title` 就是编号。`keep` 见下面「一边删、一边改」，两边都还有这一条时是 `null`。同一批冲突要一起决定，所以 `version` 都一样。没有冲突，或冲突之后库又变了，就是空数组 |
 | `records[].changes` | `FileChange[]`，这次应用改了什么。只有最新 20 条有，更早的和找不到版本的是 `null` |
@@ -1624,6 +1632,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `repair` | `null` 或 `{action}`，`action` 直接交给 `sync.repair`：`review_main`（本机历史有没审过的提交）、`resume_import`（导入记录和历史对不上，但能回到那次导入）、`abandon`（回不去，只能放弃）、`normalize_paths`（技能文件名要改成标准写法，能改才提示）。导入只是中断了、重跑同一次导入就能接上时是 `null` |
 | `disclosure` | `null` 或字符串数组：还没确认过的「自动应用」首次告知，确认用 `sync.acknowledge {kind: "disclosure"}` |
 | `external_paths` | 工作树里没审过的改动，最多列 200 个路径；总数看 `external_changes` |
+| `declined` | 和 `sync.held` 的 `declined` 一样，只是没有 `files` 和每条的 `version`（这个操作不需要读知识库的权限）。没有就是 `[]`，这次算不出来是 `null` |
 
 **`sync.run`** 因为本机历史没审过而返回 `blocked` 时，`details.findings` 和 `sync.check` 列的一样：`[{path, rule, commit}]`；检查没发现问题就是空数组。
 
@@ -1675,11 +1684,15 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。访达留下的 `.DS_Store`（普通文件，和 §12.21 同一个判断 `swap::litter`）在副本目录里不算东西：只剩它时按空目录处理，和副本文件放在一起时也不算改过；同名的软链或目录照旧算。
   - 副本被改过（`external_change`）或读不了（`io_error`，如没有读权限）时，报错里写明是哪个文件或目录，`details.path` 也有。子目录被换成文件，点名的是那个子目录。
   - 用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`、`effective::held` 的 `what_is_wrong_with_a_copy_is_named`。
-- **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半进程被杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
+- **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半 Continuo 或 Git 被强杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
+  - Git 被强杀（`kill -9`、断电）会留下锁文件：自己仓库里的 `staging/worktrees/<名>/index.lock`，以及 `HEAD.lock`、`ORIG_HEAD.lock`。拿到自己的事务锁、又确认没有 Git 在这个检出目录里工作以后，Continuo 自己清掉再接着做，不用人去找隐藏文件。只清这个目录的这三个文件，用户别的仓库不碰。
+  - 怎么确认：列出正在运行的程序，名字里带 `git`、工作目录在检出目录里（或查不到在哪）的都算正在用，不管是谁启动的，包括服务被杀后还在跑的 Git，和用户在知识库里打开的提交编辑框。先等 3 秒，还在就不清，也不开始换。
+  - 确认不了时返回 `git_failed`，写到一半的返回 `journal_pending`：`paths` 是锁文件，`git: [{pid, name}]` 是占着它的程序（列不出程序时为空），`next` 写明什么情况下可以手工删。等那些程序结束，再同步一次就好。
+  - **第一次建检出目录**时 Git 被强杀，留下的是一个缺文件的目录。以前会当成已经建好，缺的文件像是有人删的；现在没有索引文件的检出目录算没建完（`worktree_head` 返回空），下次把缺的补齐，`repo.init` 和 `repo.join` 重来时也认得它。期间有人放进去的不同内容不覆盖，返回 `external_change`。
   - 换的时候有人改了其中一个文件：以前整个都不换回去，`HEAD` 却停在新版本，下一轮就当成已经换好了。现在那个文件留着，放在 `details.kept`，其余换回旧版本，`HEAD` 也回去；下一轮再换时返回 `external_change`，点名那个文件。
   - 换回去也失败：报错里点名没换回去的文件，这一轮留着没做完。恢复时不看 `HEAD` 停在哪，而是把两个版本之间变过的文件逐个核对，该接着换的接着换（`Staging::resume`）。Git 是先删旧文件再写新的，所以可能缺文件，或只写了开头；恢复时这样的文件算 Git 停下的地方，不算有人改过。平时的检出（`Staging::checkout`）遇到缺文件，照旧当作有人删的。
   - agent 的文件已经退回、只有检出目录退不回去的，下次恢复从检出目录接着做。以前会把那张已经退掉的回执当成还算数，从此一直停着。
-  - 用例：`v2_git` 的 `a_checkout_goes_back_around_a_file_somebody_else_wrote`、`a_checkout_that_cannot_go_back_either_is_not_taken_for_done`。
+  - 用例：`v2_git` 的 `a_checkout_goes_back_around_a_file_somebody_else_wrote`、`a_checkout_that_cannot_go_back_either_is_not_taken_for_done`、`a_git_that_is_killed_locks_nobody_out`、`a_lock_that_is_held_stays`、`a_first_checkout_that_is_killed_is_made_again`；`codex_landings::halfway::a_git_that_is_killed`。
 
 **回滚**
 
@@ -1780,17 +1793,18 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 首次应用、接管这些本来就要确认的，也照样列全。已经写进去、没有变的内容，再应用时不重复问。
 - **连接从知识库目录加载的代码**：间接加载的连接（§12.9 的 M5）运行的是知识库目录里的文件，所以生效清单给它记下批准时的提交号。它的定义没变、要写的文件也没变，但两个提交号之间有代码文件变了，就算这个连接变了：列一条 `executable_content`，写明是哪个连接、从哪个版本到哪个版本、共几个文件、哪些文件（连接里点了名的排在前面，太长会截断，所以先写总数），要机主验证；带密钥的再列一条 `secret_destination`。没有这次确认，记下的提交号不动。
   - 判断在 `sync::content_effects` 里，表里每个会改生效清单的入口都经过它，提交号往回走（回滚、撤回）也一样列。以前只有同步轮次会查：`local.apply` 不提这件事，却把提交号移到最新，之后的轮次就不再问。
-  - 回滚退回这种批准时，知识库里的代码不会变。库里现在还是别的代码的话，确认摘要和 `local.rollback_preview`、`local.rollback` 的 `manual_steps` 会写「知识库里的代码没有变，只退回这台电脑对它的批准记录；下一轮同步会重新问要不要用现在的代码」。
+  - 知识库目录只有一份，所以直接读它的连接，批准记录里的代码始终等于目录里的那一份（`sync/checkout.rs`），见 §12.17「同一处代码变化一次决定」。
+  - `local.rollback` 不动知识库目录，所以也不退这部分批准：定义没变的连接继续用目录里现在的代码；要退回去的那一份批准的是别的代码时，返回 `blocked`，`details.holding` 点名。要回到旧代码，用 `sync.undo_apply` 撤回接受它的那一次。
   - 同步以后，同一处代码变化挡住的条目可以一次决定，见 §12.17。
   - `layout.select` 和等待决定期间的 `local.apply` 不移动提交号；接受别的条目、换别的落点也不会带着它走。
   - 不知道连接具体加载哪个文件，所以知识库里除 Markdown 和条目自己的 TOML 以外的文件都算。用裸名启动的连接（如 `npx`）也属于间接加载，改了任何一个技能脚本都会问到它们，和同步轮次一致。
   - **Markdown 只在有把握时才不算**。下面几种情况，连接可能把 Markdown 当脚本跑，又说不准是哪一个，知识库里的所有文件就都算，改一篇笔记也会问：
     - 有一行命令交给 shell：程序或参数里有 `sh`、`bash`、`npx` 一类，又有 `-c`（`-lc`、`--command` 也算）；`env -S`；程序本身写成带空格的一行。
-    - 程序、参数、工作目录里有通配、引号、`;`、`|` 这类 shell 认的符号，或者有没展开的变量。环境值里有通配或变量也算。
+    - 程序、参数、工作目录里有通配、引号、`;`、`|` 这类 shell 认的符号，或者有没展开的变量。环境值里有通配或变量也算。用 `npx`、`uvx` 这类启动的有例外，见 §12.9 的 M5。
     - 点了名的文件是 `.md`、`.markdown`，或知识库自己的 TOML。写出来的文字里有 `.md` 就算（`run.md#L1`、`--code=run.md`、JSON 里的也是）；不带 `.md` 的，顺着软链走到的文件是 `.md` 也算（`sh ~/words`，`words` 是指向 `run.md` 的软链）。相对路径从工作目录、知识库和主目录各看一次。
     - 看不出通到哪里的路径，和上面 M5 说的一样。
   - 其余的不问：`python3 …/serve.py`、`sh …/run.sh`、`npx -y 包名`、`docker run …`、网址里带 `?a=b&c=d` 的，改说明文字照旧自动写。只点了目录的不算点名。
-  - 整个环境值就是一个 `${env:名}` 的（`REGION = "${env:REGION}"`），只按间接加载算：改脚本会问，改说明文字不问。写在参数里的算「没展开的变量」，都会问。这个变量正好指向知识库里的 `.md` 时会漏。
+  - 整个环境值就是一个 `${env:名}` 的（`REGION = "${env:REGION}"`），只按间接加载算：改脚本会问，改说明文字不问。写在参数里的，除了用 `npx`、`uvx` 这类启动的，算「没展开的变量」，都会问。这个变量正好指向知识库里的 `.md` 时会漏。
   - 所以不能说「代码变了一定会问」：没问的，是按上面的规则有把握没有关系的；已知边界见 §12.9 的 M5。
   - `local.apply` 的确认绑定了这些效果：预览以后代码又变了，返回 `plan_changed`。
   - 用例：`codex_landings/loads.rs`。
@@ -1864,7 +1878,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 接受一条时，把其他落点里**同一位置、同一条目、等的是同一个版本**（内容和装法都相同）的等待项一起放进这次确认。确认摘要列出全部落点，绑定包含每个落点各自的版本，验证档位按合起来的效果算。一次事务写入，一起记为已接受；中途失败就一起退回，都继续等。
 - 只并入那一条。那些落点在等的其他条目不动，继续等。原来因为布局变化才等的，之后仍按布局变化等你决定，不会因为接受了一部分就自动应用。例外：落点整个换了目录时，只能整个落点一起接受。
 - 直接接受某个落点的布局变化，照旧是这个落点的所有布局项一起接受。其中每一项又各自并入共用同一处的其他落点。
-- `defer`、`revoke`、`sync.unpin` 不并入，只作用于选中的那一条。
+- `defer`、`revoke`、`sync.unpin` 不并入，只作用于选中的那几条。例外是直接读知识库目录的连接，它们只能一起决定，见下面「同一处代码变化一次决定」。
 - 有落点在那里要别的内容或别的装法，照旧返回 `blocked`，不确认、不写入。`details.others[]` 逐个列出：`item`、`target`；`state` 是 `waiting`（它自己也在等决定）、`kept`（本机撤销过或不要那个候选，保持原样）或 `unchanged`；`wants` 是它现在要的：`{install?: "symlink"|"copy", same_content}`，要移除时是 `{removed: true}`，判断不了时是 `null`。`details.next` 说明怎么办，`details.conflicts` 和以前一样。
 - 人看确认框期间，其中任何一个落点等的版本变了，整次作废，都不写：版本变了返回 `confirmation_stale`；带了 `version` 而等待项变了返回 `plan_changed`；某个落点已经不再要这个版本，返回 `blocked` 并点名。
 - 这样接受的是一条应用记录。`sync.undo_apply` 撤销它，所有落点一起回到原样，各留一个钉住项。只解除其中一个再接受，会返回 `blocked`，`others` 里另外几个是 `kept`；都解除后就能再次一起接受。
@@ -1884,7 +1898,8 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 ```
 {
-  items: [{item, version}],                 // 直接传给 sync.decide；version 和 held[] 里那一行的相同
+  items: [{item, version, more?}],          // 直接传给 sync.decide；version 和 held[] 里那一行的相同
+  together: [["codex:mcp:crane", "claude-desk:mcp:crane"]],   // 每个数组里的必须一起决定
   connections: ["crane"], skills: ["fold"], targets: ["claude-desk", "codex"],
   files: {total: 62, paths: ["skills/tool/server.py", …]}   // 最多列 50 个，连接里点了名的在前；total 是全部
 }
@@ -1898,27 +1913,60 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 `sync.decide` 的参数：`item`（可带 `version`）和 `items: [{item, version?}]` 二选一，`decision` 和 `plan` 不变。
 
-- `items` 可以是整组，也可以只挑一部分，但必须都在同一组里。三种决定都能用：`accept` 接受，`revoke` 全部不要，`defer` 先不决定。每次都是一次确认、一个事务，一起成一条应用记录；接受要机主验证。
-- 哪些进组：等待的原因**只有**代码变化。连接的定义和批准时一样；技能除了代码文件，其余文件、装法、说明都一样。还改了定义或文字、被手改过、布局变了、密钥没放行、排法变了、新装、要移除的，都不进组，照旧一条一条决定。一条接受时会带上不在组里的条目（`with`），它也不进组。
+- **读同一份代码的连接是一个整体**。知识库在这台电脑上只有一份目录，直接读它的连接跑的永远是同一份代码，做不到一条用新的、另一条用旧的。所以对同一处代码变化，它们一起接受、一起不要、一起先不决定、一起撤回。`together` 列出这些条目，页面可以显示成一行。
+  - 没列到的可以单独决定：技能自己的文件，和命令里用 `${skill_dir:}` 的连接（它们读批准时留下的副本）。没有必须一起的就是 `[]`。
+  - 只传其中一部分，返回 `invalid_params`，不弹确认，什么都不改，也不自动补齐。三种决定都一样，用 `item` 单条传也一样。`details.missing` 是缺的 `item`；`details.together` 是整个数组的 `[{item, version}]`，可以直接当 `items` 重新提交。接受时会被带上的（`with`）不算缺。
+  - 其中有的除了代码还在等别的，比如定义也改了。它照样要一起决定，所以也在 `items` 里，那一行带 `more: true`，等的是什么看 `held[]` 里同一个 `item`。`items` 的行原样传回即可，`more` 会被忽略。
+  - 接受以后不再读知识库目录的（`held[].unloads`，例如改成了 `${skill_dir:}`，或者这条被删了），可以单独接受。
+- 除了上面这一条，`items` 可以是整组，也可以只挑一部分，但必须都在同一组里。三种决定都能用：`accept` 接受，`revoke` 全部不要，`defer` 先不决定。每次都是一次确认、一个事务，一起成一条应用记录；接受要机主验证。
+- 哪些进组：等待的原因**只有**代码变化，或者属于上面说的整体。连接的定义和批准时一样；技能除了代码文件，其余文件、装法、说明都一样。还改了定义或文字、被手改过、布局变了、密钥没放行、排法变了、新装、要移除的，都不进组，照旧一条一条决定。一条接受时会带上不在组里的条目（`with`），它也不进组。
 - 按共同变了的文件分组：两处代码分别改、没有任何一项同时受两处影响时，是两组。只剩一项，或者接受其中任何一项本来就带上整组时，不列。
 - 共用同一处的落点还是上面那一套：只挑其中一个落点，另外几个照样一起接受，写在返回的 `with` 里。
-- 确认框先写「一次接受同一处代码改动：连接 3 个、技能 1 个、落点 7 个，共 28 项」，再写「变了 N 个文件：…」，然后每条连接、每个技能一行，后面是它的落点。连接的命令和「会加载哪些变过的代码」各只说一次；带密钥的连接照旧另列一条「密钥会交给变过的代码」。
+- 确认框先写「一次接受同一处代码改动：连接 3 个、技能 1 个、落点 7 个，共 28 项」，再写「变了 N 个文件：…」，然后每条连接、每个技能一行，后面是它的落点。连接的命令和「会加载哪些变过的代码」各只说一次；带密钥的连接照旧另列一条「密钥会交给变过的代码」。文件很多时正文里截短，详情里是全部，一行太长就分成几行。
+- **确认以后跑的是哪一份**，确认框里有一句（版本号是知识库提交号的前 12 位）：
+  - 接受：「知识库目录从版本 X 换到 Y，从那里加载代码的连接都跑那一版的代码」。撤回时是「从版本 X 退回到 Y」。
+  - 接受的只是连接的定义，那里的新代码以前选过不要：「从知识库目录加载代码的连接跑那里现在的代码（版本 X），不是知识库里更新的那一版」。
+  - 只接受了技能：「从知识库目录加载代码的连接还没决定，继续跑那里现在的代码（版本 X）」。
+  - 不要、先不决定：「知识库目录不动，从那里加载代码的连接继续跑现在的代码（版本 X）」。
+- **接受就要真的换到新代码**。写入、批准记录和知识库目录在一个事务里，有一样到不了就都不算：返回 `blocked`，什么都不改，`details.holding` 是 `[{item 或 path, reason}]`，写明谁挡着。会挡住的有：整体里有一条被手改过、停用了或者现在算不出来；知识库目录里有没提交的改动。因为手改挡住时错误码是 `external_change`，另带 `details.item`。这时仍然可以选不要。
 - 看确认框期间，其中任何一项变了，整次作废，什么都不写：版本变了是 `confirmation_stale` 或 `plan_changed`，多了别的改动是 `invalid_params`，已经被决定掉是 `not_found`。写到一半失败，全部退回，都继续等。
-- 只接受一部分时，知识库检出目录留在旧提交，因为没接受的还在读旧代码。已经接受的连接要等其余的也有了决定，才真正跑到新代码；技能不受影响。
+
+**没决定之前，知识库目录不换**。只要有一条连接会读到的代码变了，不管那个技能装没装到落点上，目录都停在旧提交，等决定了再动。改动来自页面保存、别的设备推送、`import.commit`、`import.batch_commit` 都一样；批次导入以前提交完就直接换目录，等于没批准的代码已经能跑。人自己在知识库目录里改文件是例外：连接马上就会读到，Continuo 不还原，下一次决定时会点名。
+
+旧版本允许只接受其中一条，于是批准记录是新的、跑的还是旧的。更新后的第一轮同步把这样的记录改回它实际在跑的那一版，新代码重新和其他几条一起问。
 
 | 错误 | 什么时候 |
 |---|---|
 | `invalid_params` | `item` 和 `items` 同时给或都没给、`items` 是空的或有重复；有的条目不在同一组里，`details.items` 点名，`details.next` 说明 |
+| `invalid_params`，带 `details.missing` | 只传了必须一起决定的一部分，见上 |
+| `blocked` 或 `external_change`，带 `details.holding` | 知识库目录换不到新代码，见上 |
 | `not_found` | 有的条目已经不在等待，`details.items` 点名 |
 | `plan_changed` | 带了 `version` 而这一项变了，`details.item` 点名 |
 
-返回：`accept` 和以前一样是轮次报告，另有 `with`（`items` 以外又带上了哪些）和 `items`；`revoke`、`defer` 是 `{items, decision}`。传 `item` 时返回不变。命令行是 `continuo decide --item A --item B … --decision accept`，多个 `--item` 时不能带 `--version`，用 `--plan`。
+返回：`accept` 和以前一样是轮次报告，另有 `with`（`items` 以外又带上了哪些）和 `items`；`revoke`、`defer` 是 `{items, decision}`。传 `item` 时返回不变。命令行里多个 `--item` 时不能带 `--version`，用 `--plan`。
 
 旧版本写下的生效清单没有记「只有代码变化」，更新后要先同步一轮，才会出现分组。
 
-**「不要」以后不再问**：等待项的版本以前把知识库的提交号也算进去，所以不要一处代码改动以后，知识库再有任何提交，同一份改动又会冒出来。现在按这条连接会加载的代码算：代码没再变就不问，再变才问。撤回（`sync.undo_apply`）以后也一样；以前撤回过的连接，代码再怎么变都不会再问。
+**都不要以后**
 
-用例：`codex_landings::at_once`（一次接受、全部不要、只挑一部分、带着别的改动的、各种错误、确认期间变化、写入失败、文件很多）、`codex_landings::loads::a_refusal_lasts_until_the_code_is_another`。
+- **不再问**：等待项的版本以前把知识库的提交号也算进去，所以不要一处代码改动以后，知识库再有任何提交，同一份改动又会冒出来。现在按这条连接会加载的代码算：代码没再变就不问，再变才问。撤回（`sync.undo_apply`）以后也一样；以前撤回过的连接，代码再怎么变都不会再问。
+- **一直看得见**：知识库目录留在旧代码，这些连接还在用旧的，`sync.held` 和 `sync.status` 的 `declined` 一直列着，不算进 `held` 和 `code_changes`。每一项是一次决定，形状和 `code_changes[]` 一样，多三个字段：
+
+  | 字段 | 内容 |
+  |---|---|
+  | `at` | 什么时候选的，秒 |
+  | `by` | `revoke`：点了不要；`undo`：接受以后又撤回 |
+  | `record` | `undo` 时是撤回的那条应用记录，`revoke` 时是 `null` |
+
+  代码再变、重新在问了，或者代码改回去以后，自己消失。
+- **重新决定**：把这一项的 `items` 原样传给 `sync.unpin`，只确认一次。只传 `together` 的一部分是 `invalid_params`，和 `sync.decide` 一样；`version` 对不上是 `plan_changed`；哪条没被钉住是 `not_found`；后两种 `details.item` 点名。做完马上回到 `code_changes` 里等决定，新代码不会因此生效。返回 `{method, scope, items, code_changes}`；`code_changes` 是 `null` 时（当场算不出来，或者解除的和代码无关），以 `sync.held` 为准，再不行先同步一次。
+- 目录留在旧代码期间，第一次应用新落点、导入、换布局需要知识库里最新的那一版，会返回 `blocked`，`details.next` 指向 `declined` 和 `sync.unpin`。以前也拒绝，只是没说为什么。
+
+**撤回也按整体**：`sync.undo_apply` 撤回接受代码的那一次时，连接的定义、批准记录和知识库目录在一个事务里一起回到写入前，目录退回到旧提交。后来又有别的条目用上了新代码、旧提交在 `main` 里已经找不到、目录里有没提交的改动，都会退不回去：返回 `blocked`，`details.holding` 点名，什么都不改。`local.rollback` 选中同步轮次时走的也是这一套；选中普通应用时不动目录，见 §12.16。
+
+命令行：`continuo decide --item A --item B … --decision accept`，`continuo unpin --item A --item B …`。
+
+用例：`codex_landings::at_once`（一次接受、全部不要、只传一部分、带着别的改动的、各种错误、确认期间变化、写入失败、文件很多）、`codex_landings::whole`（目录换不过去就不算接受、整体撤回、后来的条目用上了新代码、不要以后一直看得见、旧版本留下的状态、几种入口都不提前换目录）、`codex_landings::loads::a_refusal_lasts_until_the_code_is_another`、`codex_landings::one_code`（随机操作和进程被杀，每一步之后核对：每条连接实际读到的代码，等于账上它批准的那一份）。
 
 **给其他包**：把一批节点放在一起核对时，用 `Writer::digest_among(&managed, path)`，不要用 `node_digest`。同一批里上层是链接时，它把下面的路径当成不存在，不会顺着链接去读。
 
@@ -2250,7 +2298,7 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
   - 网页弹窗把「详情」折叠起来，点开能看全。
   - 系统验证框：`确认「<title>」（确认码 …）：<summary 第一行>；需要机主验证：<高风险种类计数>`。
 - **不丢关键信息**：
-  - 超过 400 个字符的行在正文里截短，末尾写「（太长，全文见详情）」，全文（最多 16 KiB）在详情里。
+  - 超过 400 个字符的行在正文里截短，末尾写「（太长，全文见详情）」，全文在详情里，一行太长就分成几行，最多 256 行。
   - 连接变了（保存、同步决定、接管）时，每一项设置逐条写「原来 → 现在」；命令、地址和带密钥的设置就算没变也写出来，因为密钥会交给新的命令或地址。改动前后的完整设置在详情里。
   - 放行密钥（`secret.grant`）时，写明去向（程序、参数、工作目录或地址）、放在哪里，和这个连接其余的每一项设置；完整设置在详情里。
   - 接受远端改动、接管、退回、导入，都按条目和落点说清会改哪些东西。
@@ -2662,7 +2710,7 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 
 **界面**　本机应用页的落点标「已退回接管」，详情里有「重新应用到这个 agent」和「重新接管」；接管一栏写明哪些落点暂停。
 
-**用例**：`v2_import_layout` 的 `given_back`（退回后本机和别的设备都有新提交；取消、MCP、被挡住都不恢复，应用或接管成功才恢复；撤回、换编号、去掉落点都不写；指向检出的链接接管退回两次内容不变；进程死在检出退回之后），`v2_c5` 的 `c5_revert`（每一步失败或被杀，暂停记录和文件一致）。
+**用例**：`v2_import_layout` 的 `given_back`（退回后本机和别的设备都有新提交；取消、MCP、被挡住都不恢复，应用或接管成功才恢复；撤回、换编号、去掉落点都不写；指向检出的链接接管退回两次内容不变；库里的笔记先后已经换过再退回，文件保持退回后的先后；进程死在检出退回之后），`v2_c5` 的 `c5_revert`（每一步失败或被杀，暂停记录和文件一致）。
 
 ### 12.30 接管时跳过没装的 agent（`m1-after-revert`）
 

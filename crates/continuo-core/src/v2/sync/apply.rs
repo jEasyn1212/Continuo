@@ -50,7 +50,14 @@ fn paused_by(detail: &str, library: Option<&Path>, cause: &crate::Error) -> crat
         .iter()
         .map(|path| serde_json::json!({"path": path, "code": cause.code, "reason": cause.message}))
         .collect();
-    paused(detail).details(serde_json::json!({ "detail": detail, "paths": paths, "stuck": stuck }))
+    let mut details = serde_json::json!({ "detail": detail, "paths": paths, "stuck": stuck });
+    // What the cause knows better than the general advice.
+    for key in ["git", "next"] {
+        if let Some(value) = cause.details.as_ref().and_then(|d| d.get(key)) {
+            details[key] = value.clone();
+        }
+    }
+    paused(detail).details(details)
 }
 
 impl Engine<'_> {

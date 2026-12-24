@@ -1386,6 +1386,138 @@ fn a_checkout_that_was_cut_short_goes_on() {
     assert!(skill.ends_with("Two\n"));
 }
 
+#[cfg(unix)]
+fn locks(device: &Device) -> Vec<PathBuf> {
+    let admin = fs::read_dir(device.dir().join("worktrees/continuo-home")).unwrap();
+    let mut locks: Vec<PathBuf> = admin.map(|e| e.unwrap().path()).collect();
+    locks.retain(|path| path.extension().is_some_and(|e| e == "lock"));
+    locks
+}
+
+/// A Git of somebody else's, or of a service that is gone, in a group of its own.
+#[cfg(unix)]
+fn another_checkout(tree: &Path, commit: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    Command::new("git")
+        .current_dir(tree)
+        .args(["checkout", "--quiet", "--detach", commit])
+        .process_group(0)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// `kill -9` leaves the lock of the index behind. Nobody has to know about that file.
+#[cfg(unix)]
+#[test]
+fn a_git_that_is_killed_locks_nobody_out() {
+    let device = Device::new();
+    let tree = device.worktree();
+    let (first, second) = two_commits(&device);
+    // Git and what it started, but not the service.
+    let once = "test -e ../killed || { touch ../killed; kill -9 0; }";
+    while_checking_out(&device, once);
+    let err = device.checkout(&second).unwrap_err();
+    assert_eq!(err.code, "git_failed", "{err}");
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), first);
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(locks(&device), Vec::<PathBuf>::new());
+    for (at, other) in [(&first, &second), (&second, &first)] {
+        // With the service: nothing goes back by itself.
+        while_checking_out(&device, "kill -9 0");
+        let killed = another_checkout(&tree, &second).wait().unwrap();
+        assert!(killed.code().is_none());
+        assert_eq!(locks(&device).len(), 1);
+        assert!(!tree.join("notes/rules.md").exists());
+        while_checking_out(&device, ":");
+        let lock = device.lock();
+        (device.staging)
+            .resume(&lock, &tree, at, Some(other))
+            .unwrap();
+        assert_eq!(&raw_text(&tree, &["rev-parse", "HEAD"]), at);
+        assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+        assert_eq!(locks(&device), Vec::<PathBuf>::new());
+    }
+}
+
+/// The lock of a Git that is still at work stays, whoever started it: the error names the file
+/// and the program. A lock of any other repository is nobody's business here.
+#[cfg(unix)]
+#[test]
+fn a_lock_that_is_held_stays() {
+    let device = Device::new();
+    let tree = device.worktree();
+    let (first, second) = two_commits(&device);
+    let other = device.tmp.path().join("home/other");
+    fs::create_dir_all(&other).unwrap();
+    raw(&other, &["init", "--quiet"]);
+    let theirs = other.join(".git/index.lock");
+    fs::write(&theirs, "").unwrap();
+    while_checking_out(
+        &device,
+        "touch ../there; while [ ! -e ../go ]; do sleep 0.05; done",
+    );
+    let mut git = another_checkout(&tree, &second);
+    while !tree.join("../there").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let resume = || {
+        let lock = device.lock();
+        (device.staging).resume(&lock, &tree, &first, Some(&second))
+    };
+    let err = resume().unwrap_err();
+    assert_eq!(err.code, "git_failed", "{err}");
+    let details = err.details.unwrap();
+    let held = locks(&device);
+    assert_eq!(held.len(), 1, "{details:#}");
+    assert_eq!(details["paths"], serde_json::json!(held));
+    let pids: Vec<_> = (details["git"].as_array().unwrap().iter())
+        .map(|git| git["pid"].as_u64().unwrap())
+        .collect();
+    assert_eq!(pids, [u64::from(git.id())], "{details:#}");
+    assert!(details["next"].is_string());
+    fs::write(tree.join("../go"), "").unwrap();
+    assert!(git.wait().unwrap().success());
+    resume().unwrap();
+    assert_eq!(raw_text(&tree, &["rev-parse", "HEAD"]), first);
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+    assert!(theirs.exists());
+}
+
+/// The same for the checkout that makes the directory.
+#[cfg(unix)]
+#[test]
+fn a_first_checkout_that_is_killed_is_made_again() {
+    let device = Device::new();
+    let tree = device.worktree();
+    device.init();
+    let files = [("notes/new.md", "New.\n"), ("notes/rules.md", "One.\n")];
+    let first = device
+        .commit(&changeset(
+            "add: notes",
+            files
+                .map(|(path, text)| new_file(path, text.as_bytes()))
+                .into(),
+        ))
+        .unwrap();
+    while_checking_out(&device, "kill -9 0");
+    let err = device.checkout(&first).unwrap_err();
+    assert_eq!(err.code, "git_failed", "{err}");
+    assert_eq!(device.staging.worktree_head(&tree).unwrap(), None);
+    while_checking_out(&device, ":");
+    // What somebody wrote there meanwhile is no leftover.
+    fs::write(tree.join("notes/rules.md"), "Mine.\n").unwrap();
+    let err = device.checkout(&first).unwrap_err();
+    assert_eq!(err.code, "external_change", "{err}");
+    fs::remove_file(tree.join("notes/rules.md")).unwrap();
+    device.checkout(&first).unwrap();
+    for (path, text) in files {
+        assert_eq!(fs::read_to_string(tree.join(path)).unwrap(), text);
+    }
+    assert_eq!(raw_text(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(locks(&device), Vec::<PathBuf>::new());
+}
+
 #[test]
 fn remotes_with_credentials_are_refused_without_echo() {
     let device = Device::new();

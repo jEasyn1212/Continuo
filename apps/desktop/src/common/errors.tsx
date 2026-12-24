@@ -198,6 +198,18 @@ function otherText({ target, state, wants }: Other, title: Title) {
   return `${title(target)} ${what || "要的和这次不同"}${STATE[state] ?? ""}`;
 }
 
+/** What keeps the library folder at the code it has (`details.holding`): an entry, as
+ * `target:slot:id`, or a file; `reason` is said by core. */
+interface Holding {
+  item?: string;
+  path?: string;
+  reason: string;
+}
+function entryText(item: string, title: Title): string {
+  const [target, , id] = item.split(":");
+  return id ? `${title(target)} 的 ${id}` : item;
+}
+
 interface Version {
   agent: string;
   before: string;
@@ -303,6 +315,20 @@ export function describeError(
       detail: detailOf(code, message, details),
     };
   const paths = names(details.paths);
+  // A lock of Git in the library, and the programs that may hold it.
+  if (Array.isArray(details.git)) {
+    const programs = (details.git as { pid: number; name: string }[]).map(
+      ({ pid, name }) => `${name}（进程 ${pid}）`,
+    );
+    return {
+      title:
+        code === "journal_pending"
+          ? "知识库被别的程序占着，写到一半的内容还没退完"
+          : "知识库被别的程序占着，没有做任何改动",
+      next: `${programs.length ? `等它们结束，或者关掉：${some(programs)}` : "先关掉正在用这个知识库的 Git 程序"}。然后到「同步」页同步一次，会先把没做完的做完，留下的锁也会清掉。要手工删 ${some(paths)}，先确认没有程序在用这个知识库。`,
+      detail: detailOf(code, message, details),
+    };
+  }
   if (code === "journal_pending" && Array.isArray(details.stuck))
     return {
       title: "写到一半没有成功，有文件退不回去，别的都已退回",
@@ -372,6 +398,27 @@ export function describeError(
     return {
       title: "写入中途出过错，后来已经写完",
       next: RELOAD,
+      detail: detailOf(code, message, details),
+    };
+  const holding = details.holding as Holding[] | undefined;
+  if (Array.isArray(holding) && holding.length)
+    return {
+      // A connection that cannot be written says so in the service's own words.
+      title: `${/[一-鿿]/.test(message) ? message.split("，")[0] : "有东西挡着，这份代码现在换不了"}，没有做任何改动`,
+      next: `${holding
+        .map(({ item, path, reason }) => {
+          const what = item ? entryText(item, title) : (path ?? "");
+          return `${what}：${plainText(reason)}`;
+        })
+        .join("；")}。先处理这些，再试一次。`,
+      detail: detailOf(code, message, details),
+    };
+  // Connections that load the same code were not all named.
+  const missing = names(details.missing);
+  if (Array.isArray(details.together) && missing.length)
+    return {
+      title: "这些连接跑的是同一份代码，只能一起决定，没有做任何改动",
+      next: `还要一起选上：${missing.map((item) => entryText(item, title)).join("、")}。`,
       detail: detailOf(code, message, details),
     };
   const conflicts = details.conflicts as

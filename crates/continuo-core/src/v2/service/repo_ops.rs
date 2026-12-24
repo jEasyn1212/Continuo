@@ -100,6 +100,7 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut recorded = false;
     let mut head = None;
     let mut live = None;
+    let mut begun = false;
     if resume && fs::read_dir(s.dir())?.next().is_some() {
         initial_id = s.staged_repo_id()?;
         head = s.head()?;
@@ -109,8 +110,9 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             return Err(Code::Blocked.err("resume with the originally approved remote"));
         }
         live = s.worktree_head(&repo)?;
+        begun = s.owns(&repo)?;
     }
-    if live.is_none() {
+    if !begun {
         check_target(&repo)?;
     }
     let remote = text(params, "remote").map(str::to_owned);
@@ -546,6 +548,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "applied": ledger.applied,
         "held": ledger.held.iter().map(|h| h.key.to_string()).collect::<Vec<_>>(),
         "pins": ledger.pins.iter().map(|p| p.key.to_string()).collect::<Vec<_>>(),
+        "declined": super::effective_ops::declined(ctx.env, &active.state, &ledger, false).ok(),
         "external_changes": external.len(),
         "conflicts": source.map(|s| s.conflicts.clone()).unwrap_or_default(),
         "source": source,

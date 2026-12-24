@@ -1,0 +1,487 @@
+//! The checkout of the library is one directory, so this machine has one version of its code at
+//! a time. Every connection that loads code from there ([`super::readers`]) runs that version,
+//! whatever was said about any of them alone. So this holds after every step: the code each of
+//! them was approved with is the code that is there.
+//!
+//! * A change of that code is one question for all of them ([`Held::loads`]). Once accepted the
+//!   checkout goes to it with all of them; when it cannot, nothing is accepted and what keeps it
+//!   is named ([`Holding`]).
+//! * Once refused ([`Pin::code`]) the checkout stays. What else becomes of such a connection, and
+//!   a new one, is offered with the code that is there.
+//! * Taken back, the checkout goes back with them, or nothing does.
+//!
+//! What has its own files is no part of it: skills, and connections that only start a program of
+//! one (`${skill_dir:}`).
+use super::{
+    compute::{approved, Entries, Versioned},
+    together::other_code,
+    Engine, OneChange, With,
+};
+use crate::{
+    format_v1::nfc,
+    v2::{
+        contract::{EntryKind, Fragment, Ownership},
+        effective::{slot_key, Item, Ledger, Pin},
+        effects::{EntryKey, Slot},
+        git::publish::Staging,
+    },
+    Result,
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs, io,
+    path::Path,
+};
+
+/// What keeps the checkout where it is: an entry, or a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Holding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub reason: String,
+}
+
+impl Holding {
+    pub fn item(key: &EntryKey, reason: impl Into<String>) -> Self {
+        Self {
+            item: Some(key.to_string()),
+            path: None,
+            reason: reason.into(),
+        }
+    }
+
+    /// A file on this machine, its home directory as `~`.
+    pub(super) fn file(path: &Path, home: &Path, reason: &str) -> Self {
+        let shown = match path.strip_prefix(home) {
+            Ok(rest) => Path::new("~").join(rest),
+            Err(_) => path.to_owned(),
+        };
+        Self {
+            item: None,
+            path: Some(shown.display().to_string()),
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+/// Of `entries`, the connections for which `at` has other library code than they were approved
+/// with. One is none of them while every file it was written to is gone: no agent starts it.
+fn unlike(
+    staging: &Staging,
+    worktree: &Path,
+    home: &Path,
+    owned: &Ownership,
+    entries: &Entries,
+    at: &str,
+) -> Result<BTreeSet<EntryKey>> {
+    let gone = |key: &EntryKey| {
+        let its = |f: &Fragment| {
+            let is = |id: &str, kind| kind == EntryKind::Mcp && id == key.id;
+            f.readers.contains(&key.target) && f.sources.iter().any(|s| is(&s.id, s.kind))
+        };
+        let mut files = owned.iter().filter(|(_, all)| all.iter().any(its));
+        let missing = |path: &Path| {
+            fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        };
+        files.clone().next().is_some() && files.all(|(path, _)| missing(path))
+    };
+    // Most were approved at the same commit.
+    let mut changed: BTreeMap<&str, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut out = BTreeSet::new();
+    for (key, v) in entries {
+        if key.slot != Slot::Mcp || v.commit.is_empty() || v.commit == at {
+            continue;
+        }
+        let Some(reads) = v.reads(worktree, home) else {
+            continue;
+        };
+        let files = changed
+            .entry(&v.commit)
+            .or_insert_with(|| staging.changed(&v.commit, at).ok());
+        // A commit that cannot be compared may have had anything.
+        let other = files
+            .as_ref()
+            .is_none_or(|all| all.iter().any(|path| reads.code(path)));
+        if other && !gone(key) {
+            out.insert(key.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The connections of `l` that would load other library code at `at` than they were approved
+/// with: with the checkout there, the ledger would say something that is not so.
+pub(crate) fn not_as_approved(
+    staging: &Staging,
+    worktree: &Path,
+    home: &Path,
+    owned: &Ownership,
+    l: &Ledger,
+    at: &str,
+) -> Result<BTreeSet<EntryKey>> {
+    unlike(staging, worktree, home, owned, &approved(l), at)
+}
+
+/// How the connections that load code from the checkout stand to the code the library has.
+#[derive(Default)]
+pub(super) struct Stand {
+    /// Those for which it is other code.
+    pub other: BTreeSet<EntryKey>,
+    /// It is refused for every one of them: the commit whose code stays.
+    pub stays: Option<String>,
+    /// Those of them whose other changes were refused with it.
+    pub refused: BTreeSet<EntryKey>,
+}
+
+impl Stand {
+    /// Whether `key` waits for that code, with all the others.
+    pub fn asks(&self, key: &EntryKey) -> bool {
+        self.stays.is_none() && self.other.contains(key)
+    }
+}
+
+/// `v` with the library code of `commit`.
+pub(super) fn with_code(v: &Versioned, commit: &str) -> Versioned {
+    Versioned {
+        commit: commit.to_owned(),
+        ..v.clone()
+    }
+}
+
+impl Engine<'_> {
+    pub(super) fn unlike(
+        &self,
+        owned: &Ownership,
+        entries: &Entries,
+        at: &str,
+    ) -> Result<BTreeSet<EntryKey>> {
+        unlike(self.staging, self.worktree, self.home(), owned, entries, at)
+    }
+
+    /// Whether the checkout may simply go to `to`: nothing this machine approved reads something
+    /// else there, neither a connection nor a link to a skill or a note.
+    pub fn may_follow(&self, to: &str) -> Result<bool> {
+        let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
+        let owned = self.writer.ownership()?;
+        if !self.unlike(&owned, &approved(&l), to)?.is_empty() {
+            return Ok(false);
+        }
+        let Some(from) = self.staging.worktree_head(self.worktree)? else {
+            return Ok(true);
+        };
+        let linked = l.landings.values().flat_map(|a| {
+            let skills = a.target.skills.iter().map(|s| &s.source);
+            skills.chain(a.target.on_demand.iter().map(|n| &n.path))
+        });
+        let mut linked = linked.filter_map(|path| path.strip_prefix(self.worktree).ok());
+        let changed = self.staging.changed(&from, to)?;
+        Ok(!linked.any(|rel| changed.iter().any(|path| Path::new(path).starts_with(rel))))
+    }
+
+    /// The library code that `v`, a connection, would load at `to`, as [`Pin::code`] keeps it.
+    fn code(&self, v: &Versioned, to: &str) -> Result<Option<String>> {
+        self.offered(Some(v), Some(&with_code(v, to)))
+    }
+
+    /// The library code each connection waits for that loads some from the checkout.
+    pub(super) fn codes(&self, l: &Ledger) -> Result<BTreeMap<EntryKey, String>> {
+        let approved = approved(l);
+        let mut out = BTreeMap::new();
+        for key in Self::whole(l) {
+            if let (Some(v), Some(to)) = (approved.get(&key), &l.applied) {
+                out.extend(self.code(v, to)?.map(|code| (key, code)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// An earlier version let one connection accept newer code while the checkout stayed at
+    /// `head` for others. It still runs what is there, as before, so that is what it is approved
+    /// with, and the newer code waits for all of them.
+    pub(super) fn as_it_runs(&self, l: &mut Ledger, owned: &Ownership, head: &str) -> Result<()> {
+        let all = approved(l);
+        let ahead = self.unlike(owned, &all, head)?;
+        for key in &ahead {
+            let commit = &all[key].commit;
+            let kept = !self.unlike(owned, &all, commit)?.is_subset(&ahead);
+            if kept && self.staging.ancestor(head, commit)? {
+                if let Some(landing) = l.landings.get_mut(&key.target) {
+                    let entry = slot_key(key.slot, &key.id);
+                    landing.commits.insert(entry, head.to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `head` is where the checkout is, `to` what the library has now.
+    pub(super) fn stand(
+        &self,
+        l: &Ledger,
+        owned: &Ownership,
+        desired: &Entries,
+        head: Option<&str>,
+        to: &str,
+    ) -> Result<Stand> {
+        let approved = approved(l);
+        let mut out = Stand {
+            other: self.unlike(owned, &approved, to)?,
+            ..Stand::default()
+        };
+        let mut all = !out.other.is_empty();
+        for key in &out.other {
+            let a = &approved[key];
+            let code = self.code(a, to)?;
+            match l.pin(key) {
+                Some(pin) if pin.code == code || pin.code.is_none() && pin.undone == code => {
+                    if pin.undone == self.offered(Some(a), desired.get(key))? {
+                        out.refused.insert(key.clone());
+                    }
+                }
+                _ => all = false,
+            }
+        }
+        if let Some(first) = out.other.first().filter(|_| all) {
+            // Where the checkout is, as long as that is what they were approved with.
+            let head = match head {
+                Some(head) if self.unlike(owned, &approved, head)?.is_empty() => Some(head),
+                _ => None,
+            };
+            let stays = head.unwrap_or(&approved[first].commit);
+            out.stays = Some(stays.to_owned());
+        }
+        Ok(out)
+    }
+
+    /// The code at `to` was refused: that holds for the connection `v` as well, which is new or
+    /// another one and got the code that stayed.
+    pub(super) fn refused_too(
+        &self,
+        l: &Ledger,
+        stand: &Stand,
+        key: &EntryKey,
+        v: &Versioned,
+        to: &str,
+    ) -> Result<Option<Pin>> {
+        let mut refused = stand.other.iter().filter_map(|k| l.pin(k));
+        let (Some(_), Some(pin)) = (&stand.stays, refused.next()) else {
+            return Ok(None);
+        };
+        let code = self.code(v, to)?;
+        Ok((code != Some(v.version()?)).then(|| Pin {
+            key: key.clone(),
+            undone: code.clone(),
+            code,
+            ..pin.clone()
+        }))
+    }
+
+    /// What `v` ran before it was taken back from `from` is refused for it from now on, or else
+    /// what was refused for all of them.
+    pub(super) fn refused_with(
+        &self,
+        stand: &Stand,
+        v: &Versioned,
+        from: Option<&Versioned>,
+        to: Option<&str>,
+    ) -> Result<Option<String>> {
+        if v.reads(self.worktree, self.home()).is_none() {
+            return Ok(None);
+        }
+        let version = v.version()?;
+        let taken = from.map(|from| self.code(v, &from.commit)).transpose()?;
+        if let Some(code) = taken.flatten().filter(|code| code != &version) {
+            return Ok(Some(code));
+        }
+        match to.filter(|_| stand.stays.is_some()) {
+            Some(to) => Ok(self.code(v, to)?.filter(|code| code != &version)),
+            None => Ok(None),
+        }
+    }
+
+    /// Where the checkout may go, the best first and where it is last: to `commit`; to where the
+    /// connections were approved, when it is somewhere else; and for an undo to where they were
+    /// before. `after` is what becomes of the entries that change.
+    pub(super) fn ways<'v>(
+        &self,
+        commit: &Option<String>,
+        head: &Option<String>,
+        owned: &Ownership,
+        approved: &Entries,
+        after: impl Iterator<Item = (&'v EntryKey, Option<&'v Versioned>)>,
+        undo: bool,
+        holding: &mut Vec<Holding>,
+    ) -> Result<VecDeque<Option<String>>> {
+        let mut ways = VecDeque::new();
+        if !undo {
+            ways.push_back(commit.clone());
+        }
+        if let Some(head) = head {
+            let mut then = approved.clone();
+            for (key, v) in after.filter(|_| undo) {
+                match v {
+                    Some(v) => then.insert(key.clone(), v.clone()),
+                    None => then.remove(key),
+                };
+            }
+            for key in self.unlike(owned, &then, head)? {
+                let to = Some(then[&key].commit.clone());
+                if ways.contains(&to) {
+                    continue;
+                }
+                match to.as_deref().is_some_and(|to| self.may_return(to)) {
+                    true => ways.push_back(to),
+                    false => holding.push(Holding::item(
+                        &key,
+                        "它要用的那一版知识库，这台电脑上已经换不回去了",
+                    )),
+                }
+            }
+        }
+        if ways.back() != Some(head) {
+            ways.push_back(head.clone());
+        }
+        Ok(ways)
+    }
+
+    /// Which library code the connections run once `moving` is done and the checkout went from
+    /// `from` to `to`, for the person who confirms it.
+    pub(super) fn runs_then(
+        &self,
+        owned: &Ownership,
+        then: &Entries,
+        moving: &BTreeMap<EntryKey, Option<Versioned>>,
+        stand: &Stand,
+        [from, to]: [&Option<String>; 2],
+        undo: bool,
+    ) -> Result<Option<String>> {
+        let (Some(from), Some(to)) = (from, to) else {
+            return Ok(None);
+        };
+        let short = |commit: &str| commit.chars().take(12).collect::<String>();
+        if from != to {
+            let how = if undo { "退回" } else { "换" };
+            let other = !self.unlike(owned, then, from)?.is_empty();
+            return Ok(other.then(|| {
+                format!(
+                    "知识库目录从版本 {} {how}到 {}，从那里加载代码的连接都跑那一版的代码",
+                    short(from),
+                    short(to)
+                )
+            }));
+        }
+        if stand.other.is_empty() {
+            return Ok(None);
+        }
+        let at = short(to);
+        let loads = |v: &Versioned| v.reads(self.worktree, self.home()).is_some();
+        Ok(if moving.values().flatten().any(loads) {
+            Some(format!(
+                "从知识库目录加载代码的连接跑那里现在的代码（版本 {at}），不是知识库里更新的那一版"
+            ))
+        } else if stand.stays.is_none() && moving.keys().any(|k| k.slot == Slot::Skill) {
+            Some(format!(
+                "从知识库目录加载代码的连接还没决定，继续跑那里现在的代码（版本 {at}）"
+            ))
+        } else {
+            None
+        })
+    }
+
+    /// Whether the checkout can go back to `commit`: `main` still has it, and no name in it is
+    /// one that was repaired since (`git::history::normalize`).
+    fn may_return(&self, commit: &str) -> bool {
+        let kept = || -> Result<bool> {
+            let Some(main) = self.staging.head()? else {
+                return Ok(false);
+            };
+            let files = self.staging.files(commit)?;
+            Ok(files.keys().all(|path| &nfc(path) == path)
+                && self.staging.ancestor(commit, &main)?)
+        };
+        kept().unwrap_or(false)
+    }
+
+    /// Why each of `keys` keeps the checkout where it is.
+    pub(super) fn kept_by(l: &Ledger, keys: &BTreeSet<EntryKey>) -> Vec<Holding> {
+        let why = |key: &EntryKey| {
+            if l.held(key).is_some_and(|h| h.loads) {
+                "它也从知识库目录加载代码，那里的新代码还在等你决定"
+            } else if l.pin(key).is_some_and(|p| p.code.is_some()) {
+                "它也从知识库目录加载代码，那里的新代码你选了不要"
+            } else {
+                "它也从知识库目录加载代码，用的是另一份"
+            }
+        };
+        keys.iter().map(|k| Holding::item(k, why(k))).collect()
+    }
+
+    /// The connections that can only be decided together: the library has other code for all of
+    /// them, in the one checkout they load it from.
+    pub fn whole(l: &Ledger) -> BTreeSet<EntryKey> {
+        let held = l.held.iter().filter(|h| h.loads);
+        held.map(|h| h.key.clone()).collect()
+    }
+
+    /// What a decision about `keys` leaves out although it can only be about all or none of it:
+    /// connections that load the same code. `with` is what accepting takes along; `None` for a
+    /// decision that takes nothing. One that loads no code any more once it is accepted can go
+    /// alone.
+    pub fn left_out(
+        l: &Ledger,
+        keys: &BTreeSet<EntryKey>,
+        with: Option<&With>,
+    ) -> BTreeSet<EntryKey> {
+        let whole = Self::whole(l);
+        let mut all = keys.clone();
+        if let Some(with) = with {
+            all.extend(keys.iter().filter_map(|k| with.get(k)).flatten().cloned());
+        }
+        let leaves = |k: &EntryKey| with.is_some() && l.held(k).is_some_and(|h| h.unloads);
+        match whole.intersection(&all).all(leaves) {
+            true => BTreeSet::new(),
+            false => whole.difference(&all).cloned().collect(),
+        }
+    }
+}
+
+/// Entries that keep their version while the library has other code for them, because the
+/// person refused it or took it back. The second are the connections among them that load it
+/// from the checkout: they can only be asked about again together.
+pub fn declined(
+    staging: &Staging,
+    worktree: &Path,
+    home: &Path,
+    l: &Ledger,
+) -> Result<(OneChange, BTreeSet<EntryKey>)> {
+    let (mut out, mut whole) = (OneChange::default(), BTreeSet::new());
+    let Some(to) = l.applied.as_ref().filter(|_| !l.pins.is_empty()) else {
+        return Ok((out, whole));
+    };
+    let approved = approved(l);
+    let mut between = BTreeMap::new();
+    for pin in &l.pins {
+        let Some(now) = approved.get(&pin.key) else {
+            continue;
+        };
+        let loads = now.reads(worktree, home).is_some();
+        if l.held(&pin.key).is_some_and(|h| h.loads || !loads) {
+            continue;
+        }
+        let files = other_code(staging, worktree, home, now, to, &mut between)?;
+        if files.is_empty() {
+            continue;
+        }
+        if let Item::Mcp(m) = &now.item {
+            out.mcps.push(m.clone());
+        }
+        out.entries.insert(pin.key.clone(), files);
+        if loads {
+            whole.insert(pin.key.clone());
+        }
+    }
+    Ok((out, whole))
+}

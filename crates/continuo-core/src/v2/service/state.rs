@@ -139,13 +139,18 @@ pub(super) struct HeldBack {
 impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
     pub fn refusal(&self) -> Error {
+        let next = match self.ledger.held.is_empty() {
+            false => "list them with sync.held and accept or revoke each with sync.decide, or at once what one change of library code stopped (`code_changes`); local.status, local.plan and local.reclaim keep working on everything else",
+            // All of it was decided: what was refused or taken back keeps it.
+            true => "what was refused or taken back keeps the active library where it is: `declined` in sync.held lists such code, and sync.unpin with those `items` asks about it again; local.status, local.plan and local.reclaim keep working on everything else",
+        };
         Code::Blocked
             .err("changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first")
             .details(json!({
                 "commit": self.head,
                 "checkout": self.checkout,
                 "items": self.ledger.waiting(None),
-                "next": "list them with sync.held and accept or revoke each with sync.decide, or at once what one change of library code stopped (`code_changes`); local.status, local.plan and local.reclaim keep working on everything else",
+                "next": next,
             }))
     }
 }
