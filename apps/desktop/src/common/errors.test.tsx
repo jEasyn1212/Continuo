@@ -196,6 +196,44 @@ test("What keeps the library folder at its code is named, and so is what has to 
   );
 });
 
+test("What has to be taken back first is named with its time, its entries and where", () => {
+  const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
+  const said = (first: object[]) =>
+    describeError(
+      new ServiceError("blocked", "raw", {
+        // What it says besides is in the details for troubleshooting.
+        holding: [{ item: "codex:mcp:press", reason: "raw" }],
+        targets: ["codex"],
+        first,
+      }),
+      named,
+    );
+  const at = new Date(2026, 11, 24, 10, 35).getTime() / 1000;
+  const round = {
+    kind: "round",
+    record: "r",
+    at,
+    items: ["codex:always:house", "claude-desk:always:house"],
+  };
+  const one = said([round]);
+  expect(one.title).toBe("后来还有 1 次写入要先撤回，没有做任何改动");
+  expect(one.next).toBe(
+    "2026年12月24日 10:35 的同步后写入（Codex 的 house、claude-desk 的 house），到「同步」页「最近的应用记录」里撤回。然后再来撤回这一次。",
+  );
+  const two = said([
+    { kind: "takeover", batch: "b", at, items: ["codex:skill:fold"] },
+    { kind: "apply", receipt: "a", items: ["codex:always:house"] },
+  ]);
+  expect(two.title).toContain("还有 2 次写入");
+  expect(two.next).toMatch(/^从最近的一次开始：2026年12月24日 10:35 的接管/);
+  const many = said(Array.from({ length: 5 }, () => round));
+  expect(many.title).toContain("还有 5 次写入");
+  expect(many.next.split("同步后写入")).toHaveLength(4);
+  expect(many.next).toContain("；再往前还有 2 次，");
+  // No time is known for this one.
+  expect(two.next).toContain("整批退回；写入（Codex 的 house），");
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));

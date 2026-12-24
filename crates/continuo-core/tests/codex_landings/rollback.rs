@@ -339,6 +339,9 @@ fn a_change_of_install_others_followed_is_not_taken_back_alone() {
             );
             let path = conflicts[0]["path"].as_str().unwrap();
             assert!(path.ends_with(".agents/skills/fold"), "{path}");
+            let first = details["first"].as_array().unwrap().iter();
+            let first: Vec<_> = first.map(|row| &row["receipt"]).collect();
+            assert_eq!(first, [&third["receipt"], &second["receipt"]]);
         }
         assert_eq!(is_link(&edge), linked);
         assert_eq!(text(&lab, ".config/continuo/effective.json"), ledger);

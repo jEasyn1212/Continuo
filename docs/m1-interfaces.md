@@ -1758,11 +1758,17 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - `latest: true` 的那条就是不传 `receipt` 时 `local.rollback` 会选的。最多一条，接管批次永远不是。
 - `at` 是 1970 年起的秒数，只用来显示。`apply` 取回执文件的写入时间，拷贝过状态目录就不准。
 - 预览返回 `external_change`：文件在那之后被改过，不会覆盖。`not_found`：没有可退的，或者那次写入的备份已经到期清掉（§12.40）。
+- **先退哪一次**：因为后来的写入才退不回去时，`local.rollback_preview`、`local.rollback` 和 `sync.undo_apply` 的报错多一项 `details.first`，按要撤回的顺序排，最近的在前：`[{kind, receipt?, record?, batch?, at?, items}]`。`kind`、`at` 和 `local.receipts` 的一样；`items` 是其中挡住这次的条目，`落点:位置:条目` 的写法。`apply` 用 `receipt` 调 `local.rollback`，`round` 用 `record` 调 `sync.undo_apply`，`takeover` 用 `batch` 调 `local.takeover_revert`。照着退完，再退这一次。
+  - 只多了提示，能不能退的规则、错误码和其他字段都不变。
+  - 只有说得准、而且列出的每一次都没退过、备份和记录也都在时才给：文件是人手改的，挡住的不是后来的写入（例如目录里有没提交的改动），或者其中一次已经退不了（备份到期、应用记录已经清掉、那一轮没有记录），都不给 `first`，照旧看 `targets`、`holding`、`next`。
+  - 同一个落点后来又写过同一个文件（`external_change`）、别的落点后来加入或批准了新内容、改了装法、用上了新代码、后来的同步又改了同一行，都按这个说。
+  - 命令行一次打印一行：要运行的命令、多久以前、哪些条目。App 写明时间、条目和在哪一页退，超过三次时先写最近的三次。
+  - 用例 `codex_landings::first`、`codex_landings::whole::what_came_later_keeps_the_new_code`。
 - **别的落点也在用的文件**：退回以前的写入时，按现在的归属和其他落点现在生效的版本重新算，不照那张回执原样倒回去。
   - 那次写入新建、后来又有别的落点开始用的文字、链接或配置键：留着不动，只去掉这次退回的落点。预览的 `kept: [{path, targets}]` 列出文件和还在用它的落点，确认里也写明。
   - 那次写入只登记了读者、没改字节的，同样只去掉这个落点，后来加入的登记都保留。最后一个落点退掉时，这段内容一起移除（`deletion`）。
   - 最后一个落点退掉时，技能目录里有陌生或手改的文件：整个目录留下，`kept_packages` 列出是哪几个文件（形状见 §12.21），确认摘要里也写明。
-  - 要还原的是更早的内容，而别的落点在那之后按新内容加入，或者批准了新内容：两边没法同时满足，返回 `blocked`，`details` 带 `targets`、`paths`、`next`，什么都不写；`local.receipts` 也不列这一条。先退那些落点后来的写入，再退这次。
+  - 要还原的是更早的内容，而别的落点在那之后按新内容加入，或者批准了新内容：两边没法同时满足，返回 `blocked`，`details` 带 `targets`、`paths`、`items`、`next`，什么都不写；`local.receipts` 也不列这一条。先退 `first` 列出的写入，再退这次。
   - 要把共用位置的装法改回去（链接换回副本，或副本换回链接），而别的落点后来批准了现在这种装法：同样返回 `blocked`，不替它们改。`details.conflicts[]` 是 `install_mode`，写明 `path` 和 `targets`（要先处理哪些落点），`details.next` 说明怎么办。预览和 `local.rollback` 报的一样，不会先弹确认再失败。
 
 **手改**
@@ -2015,7 +2021,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **重新决定**：把这一项的 `items` 原样传给 `sync.unpin`，只确认一次。只传 `together` 的一部分是 `invalid_params`，和 `sync.decide` 一样；`version` 对不上是 `plan_changed`；哪条没被钉住是 `not_found`；后两种 `details.item` 点名。做完马上回到 `code_changes` 里等决定，新代码不会因此生效。返回 `{method, scope, items, code_changes}`；`code_changes` 是 `null` 时（当场算不出来，或者解除的和代码无关），以 `sync.held` 为准，再不行先同步一次。
 - 目录留在旧代码期间，第一次应用新落点、导入、换布局需要知识库里最新的那一版，会返回 `blocked`，`details.next` 指向 `declined` 和 `sync.unpin`。以前也拒绝，只是没说为什么。
 
-**撤回也按整体**：`sync.undo_apply` 撤回接受代码的那一次时，连接的定义、批准记录和知识库目录在一个事务里一起回到写入前，目录退回到旧提交。后来又有别的条目用上了新代码、旧提交在 `main` 里已经找不到、目录里有没提交的改动，都会退不回去：返回 `blocked`，`details.holding` 点名，什么都不改。`local.rollback` 选中同步轮次时走的也是这一套；选中普通应用时不动目录，见 §12.16。
+**撤回也按整体**：`sync.undo_apply` 撤回接受代码的那一次时，连接的定义、批准记录和知识库目录在一个事务里一起回到写入前，目录退回到旧提交。后来又有别的条目用上了新代码、旧提交在 `main` 里已经找不到、目录里有没提交的改动，都会退不回去：返回 `blocked`，`details.holding` 点名，什么都不改；是后来的写入挡着时，`details.first` 写明先撤回哪几次（§12.16）。`local.rollback` 选中同步轮次时走的也是这一套；选中普通应用时不动目录，见 §12.16。
 
 命令行：`continuo decide --item A --item B … --decision accept`，`continuo unpin --item A --item B …`。
 

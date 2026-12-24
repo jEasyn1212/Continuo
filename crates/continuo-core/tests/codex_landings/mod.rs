@@ -8,6 +8,7 @@ mod at_once;
 mod copies;
 mod decide;
 mod doors;
+mod first;
 mod halfway;
 mod heads;
 mod install;

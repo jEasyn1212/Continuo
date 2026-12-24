@@ -10,6 +10,7 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
+    later::{self, Back},
     leaving,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
@@ -566,7 +567,7 @@ fn stops(env: &ServiceEnv, ledger: &Ledger) -> Vec<Value> {
 }
 
 /// `item` of `sync.decide`: the key as `sync.held` shows it, `target:slot:id`.
-fn entry_key(item: &str) -> Result<EntryKey> {
+pub(super) fn entry_key(item: &str) -> Result<EntryKey> {
     let mut parts = item.splitn(3, ':');
     let (Some(target), Some(slot), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(Code::InvalidParams.err("item must be target:slot:id as sync.held lists it"));
@@ -1019,7 +1020,7 @@ pub(super) fn undo_record(ctx: &Ctx, record: &str) -> Result<Prepared> {
 }
 
 fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
-    locked(ctx, |lock| {
+    let prepared = locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let p = if repository {
                 e.prepare_revert(record)?
@@ -1034,7 +1035,8 @@ fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
                 state: Box::new(Undo(p)),
             })
         })
-    })
+    });
+    prepared.map_err(|e| later::named(ctx, Back::Record(record), e))
 }
 
 /// What undoing one apply record on this machine would do.

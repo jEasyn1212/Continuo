@@ -2111,11 +2111,11 @@ impl Engine<'_> {
                     let reverted = if vc == to.as_ref().map(Versioned::version).transpose()? {
                         from
                     } else {
-                        Some(super::merge::revert_note(
-                            current,
-                            to.as_ref(),
-                            from.as_ref(),
-                        )?)
+                        let note = super::merge::revert_note(current, to.as_ref(), from.as_ref());
+                        let items = [ch.key.to_string()];
+                        let named =
+                            |e: crate::Error| e.details(serde_json::json!({ "items": items }));
+                        Some(note.map_err(named)?)
                     };
                     let vr = reverted.as_ref().map(Versioned::version).transpose()?;
                     let ce = self.content_effects(&ch.key, current, reverted.as_ref())?;

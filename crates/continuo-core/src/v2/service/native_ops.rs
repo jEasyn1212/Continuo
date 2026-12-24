@@ -11,6 +11,7 @@ use super::{
     effective_ops::{self, SwitchOwner},
     import_ops::check_scope,
     installs::{self, Shared},
+    later::{self, Back},
     leaving::{self, Applying},
     releases::Releases,
     repo_ops::{downcast, text},
@@ -1250,7 +1251,7 @@ pub(super) fn apply_commit(
 
 /// The effective ledger as receipt `receipts[at]` left it: what the next write of the ledger
 /// backed up, or the one there is now.
-fn ledger_after(
+pub(super) fn ledger_after(
     writer: &Writer,
     receipts: &[Receipt],
     at: usize,
@@ -1810,7 +1811,8 @@ pub(super) fn rollback_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let writer = writer(ctx);
     let prepared = match choose(ctx, &writer, params)? {
         Chosen::Round { record, .. } => undo_round(ctx, &record)?,
-        Chosen::Receipt(id) => receipt_rollback(ctx, &writer, &id)?,
+        Chosen::Receipt(id) => receipt_rollback(ctx, &writer, &id)
+            .map_err(|e| later::named(ctx, Back::Receipt(&id), e))?,
     };
     let binding = prepared.binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != binding) {
@@ -1834,7 +1836,8 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             let owned = writer.ownership()?;
             let undo = effective_ops::undo_previews(ctx, std::slice::from_ref(record))?
                 .pop()
-                .ok_or_else(|| Code::Internal.err("one undo preview"))??;
+                .ok_or_else(|| Code::Internal.err("one undo preview"))?
+                .map_err(|e| later::named(ctx, Back::Record(record), e))?;
             let files = native_files(ctx, &undo.native, &owned, confidential(ctx)?);
             let steps = undo.manual_steps;
             (
@@ -1847,7 +1850,8 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             )
         }
         Chosen::Receipt(id) => {
-            let prepared = receipt_rollback(ctx, &writer, id)?;
+            let prepared = receipt_rollback(ctx, &writer, id)
+                .map_err(|e| later::named(ctx, Back::Receipt(id), e))?;
             let binding = prepared.binding.digest()?;
             let effects = prepared.effects.clone();
             let plan: WritePlan = downcast(prepared)?;
