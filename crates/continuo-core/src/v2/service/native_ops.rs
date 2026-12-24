@@ -15,6 +15,7 @@ use super::{
     leaving::{self, Applying},
     releases::Releases,
     repo_ops::{downcast, text},
+    retention,
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
     targets, Ctx, Prepared, ServiceEnv, Tx,
@@ -53,7 +54,7 @@ use crate::{
             store::{load_state, resume},
             verify,
         },
-        writer::{check_permissions, Writer},
+        writer::{check_permissions, Side, Writer},
     },
     Result,
 };
@@ -1455,13 +1456,44 @@ fn live_record(ledger: &Ledger, record: &str, target: Option<&str>) -> bool {
     })
 }
 
+/// What `r` replaced was cleared after its time (`retention`), and what can be done instead.
+fn expired(ctx: &Ctx, writer: &Writer, receipts: &[Receipt], r: &Receipt) -> crate::Error {
+    let released = retention::released(receipts, &grants::record_path(ctx.env.paths()));
+    let mut entries = r.entries.iter().enumerate();
+    let secret = entries.any(|(index, e)| {
+        !writer.has_backup(e) && released.contains(&(r.id.as_str(), index, Side::Before))
+    });
+    let again = "重新应用这个落点（命令行是 local.apply）";
+    let (why, next) = match secret {
+        true => (
+            format!(
+                "那次写的文件里放行过密钥，这样的备份只留 30 天。要把密钥从文件里拿掉，收回放行\
+                 （命令行是 secret.revoke）；要让文件回到知识库里的内容，{again}"
+            ),
+            "take the release back with secret.revoke, or write the landing with local.apply",
+        ),
+        false => (
+            format!("要让文件回到知识库里的内容，{again}"),
+            "write the landing with local.apply",
+        ),
+    };
+    Code::NotFound
+        .err(format!(
+            "那次写入的备份已经到期，不能逐字节退回，什么都没改。{why}"
+        ))
+        .details(json!({"reason": "backup_expired", "receipt": r.id, "next": next}))
+}
+
 fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
     let repo = active(ctx.env)?.state.repo;
     let config = ctx.env.paths().config_dir().to_path_buf();
     let target = text(params, "target");
     let receipts = writer.receipts()?;
+    let records = records(ctx.env.paths());
+    let stored = |r: &Receipt| undoable(writer, &receipts, r, &records);
     let Some(id) = text(params, "receipt") else {
         let ledger = effective_ops::ledger(ctx.env)?;
+        let mut cleared = None;
         for r in candidates(&receipts, &repo, &config) {
             match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
                 // A takeover is reverted as a whole batch, never one receipt at a time.
@@ -1475,18 +1507,16 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
                         });
                     }
                 }
+                None if target.is_some_and(|t| !reads(r, t)) => {}
+                None if stored(r) => return Ok(Chosen::Receipt(r.id.clone())),
                 // One whose backups were cleared can no longer be undone.
-                None => {
-                    let records = records(ctx.env.paths());
-                    if target.is_none_or(|t| reads(r, t))
-                        && undoable(writer, &receipts, r, &records)
-                    {
-                        return Ok(Chosen::Receipt(r.id.clone()));
-                    }
-                }
+                None => _ = cleared.get_or_insert(r),
             }
         }
-        return Err(Code::NotFound.err("nothing to roll back"));
+        return Err(match cleared {
+            Some(r) => expired(ctx, writer, &receipts, r),
+            None => Code::NotFound.err("nothing to roll back"),
+        });
     };
     // A named receipt must belong wholly to the named target.
     let named = receipts.iter().find(|r| r.id == id);
@@ -1532,6 +1562,9 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
         if !owned {
             return Err(Code::NotFound.err("that receipt does not belong to that target"));
         }
+    }
+    if let Some(r) = named.filter(|r| !stored(r)) {
+        return Err(expired(ctx, writer, &receipts, r));
     }
     Ok(Chosen::Receipt(id.to_owned()))
 }

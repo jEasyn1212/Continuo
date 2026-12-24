@@ -7,8 +7,8 @@
 //! * the copy a hand edit is compared with now;
 //! * the copy that says which released secret may still be in a file somebody edited.
 //!
-//! One with text of an encrypted entry goes after 30 days: neither the count nor a rollback
-//! keeps it, only the other three do.
+//! One with text of an encrypted entry, or of a file a secret was released in, goes after 30
+//! days: neither the count nor a rollback keeps it, only the other three do.
 //!
 //! It runs after an operation that writes, after every sync round whatever came of it, and
 //! after the first operation of an opened App. The operation is over by then: a failure, or
@@ -21,7 +21,9 @@ use super::{
 };
 use crate::{
     v2::{
-        contract::{receipt::tightened, Caller, FragmentSource, LocalPaths, Origin, Receipt},
+        contract::{
+            receipt::tightened, Caller, Fragment, FragmentSource, LocalPaths, Origin, Receipt,
+        },
         effective::{self, held, Ledger, KEEP_RECORDS},
         secrets::{grants, sealed::Confidential},
         takeover::store,
@@ -103,15 +105,67 @@ fn clear(env: &ServiceEnv, now: u64, limit: usize) -> Result<usize> {
     };
     let (mut out, old) = history.unneeded(&ordinary, &batches);
     if !old.is_empty() {
+        let released = released(&receipts, &grants::record_path(paths));
+        let (mut first, old): (Vec<_>, Vec<_>) = (old.into_iter())
+            .partition(|(r, index, side)| released.contains(&(r.id.as_str(), *index, *side)));
         let confidential = Confidential::load(&trusted_staging(env, &library));
         // Not known now: the next operation asks again.
         if !confidential.unknown() {
-            let mut first = history.encrypted(&writer, old, &confidential);
-            first.append(&mut out);
-            out = first;
+            first.extend(history.encrypted(&writer, old, &confidential));
         }
+        first.append(&mut out);
+        out = first;
     }
     Ok(left + writer.discard(&lock, out, limit - left)?)
+}
+
+/// Copies of agents' files a released secret may be in: from the write that released one there
+/// to the one that took it back, `grants` being the record both write. Only those two know what
+/// they look for and leave nothing of it. After anything else (the connection changed, went, got
+/// another name, or is nobody's any more) a person may have put the value elsewhere in the
+/// file, and it counts as there until the file goes.
+pub(super) fn released<'a>(
+    receipts: &'a [Receipt],
+    grants: &Path,
+) -> BTreeSet<(&'a str, usize, Side)> {
+    let mut last: BTreeMap<&Path, &[Fragment]> = BTreeMap::new();
+    let mut there: BTreeMap<&Path, BTreeSet<Option<&str>>> = BTreeMap::new();
+    // Digests of connections: any that is on record, and those with a value.
+    let (mut known, mut values) = (BTreeSet::new(), BTreeSet::new());
+    let mut out = BTreeSet::new();
+    for r in receipts {
+        let grant = r.entries.iter().any(|e| e.written && e.path == grants);
+        for (index, e) in r.entries.iter().enumerate() {
+            let was = last.insert(&e.path, &e.fragments).unwrap_or_default();
+            let regions = there.entry(&e.path).or_default();
+            if !regions.is_empty() {
+                out.insert((r.id.as_str(), index, Side::Before));
+            }
+            for f in e.fragments.iter().filter(|f| grants::server(f).is_some()) {
+                let Some(digest) = f.sha256.as_deref() else {
+                    continue;
+                };
+                // Writes without that record have the name of a secret, or what was released.
+                if known.insert(digest) && grant {
+                    values.insert(digest);
+                }
+                let mut before = was.iter().filter(|w| w.locator == f.locator);
+                let had = before.any(|w| w.sha256.as_deref().is_some_and(|d| values.contains(d)));
+                if values.contains(digest) {
+                    regions.insert(f.locator.as_deref());
+                } else if grant && had {
+                    regions.remove(&f.locator.as_deref());
+                }
+            }
+            if e.after.is_none() {
+                regions.clear();
+            }
+            if !regions.is_empty() {
+                out.insert((r.id.as_str(), index, Side::After));
+            }
+        }
+    }
+    out
 }
 
 /// One stored copy: its receipt, the entry in it, and which of the two.
@@ -153,10 +207,10 @@ impl<'a> History<'a> {
     }
 
     /// Copies nothing needs, oldest first, and those of receipts 30 days old that stay for now
-    /// unless they hold encrypted text. `ordinary` are the receipts `local.rollback` would undo
-    /// from their own copies, `batches` the receipts of takeovers that can still be given back:
-    /// what a revert reads is in neither list, and neither is what drift compares or what tells
-    /// a released secret in a file now.
+    /// unless they hold encrypted text or a released secret. `ordinary` are the receipts
+    /// `local.rollback` would undo from their own copies, `batches` the receipts of takeovers
+    /// that can still be given back: what a revert reads is in neither list, and neither is what
+    /// drift compares or what tells a released secret in a file now.
     fn unneeded(
         &self,
         ordinary: &BTreeSet<&str>,
@@ -412,6 +466,115 @@ mod tests {
                 (true, vec![]),
             ]),
             [(false, true), (true, false), (false, false)]
+        );
+    }
+
+    /// Which copies of one file may have a released secret in them, write by write. A write is
+    /// what it recorded of each connection there (`-`: the connection went) and whether it wrote
+    /// the record of grants; without connections: the file went.
+    fn secret(writes: &[(&[(&str, &str)], bool)]) -> Vec<(bool, bool)> {
+        let entry = |path: &str, fragments: Vec<Fragment>, there: bool| ReceiptEntry {
+            path: path.into(),
+            before: None,
+            after: there.then(String::new),
+            before_mode: None,
+            after_mode: None,
+            backup: None,
+            baseline: None,
+            written: true,
+            fragments,
+        };
+        let connection = |(id, digest): &(&str, &str)| {
+            let mut f = region(Some(&format!("/mcp/{id}")), id, false);
+            f.sources[0].kind = EntryKind::Mcp;
+            f.sha256 = (*digest != "-").then(|| (*digest).to_owned());
+            f
+        };
+        let receipts: Vec<Receipt> = (writes.iter().enumerate())
+            .map(|(n, (all, grant))| {
+                let fragments = all.iter().map(connection).collect();
+                let file = entry("/agent/config", fragments, !all.is_empty());
+                let record = grant.then(|| entry("/grants", vec![], true));
+                Receipt {
+                    id: n.to_string(),
+                    changeset: String::new(),
+                    writes: 1,
+                    entries: record.into_iter().chain([file]).collect(),
+                    reverts: None,
+                    tightens: false,
+                }
+            })
+            .collect();
+        let found = released(&receipts, Path::new("/grants"));
+        assert!(found.iter().all(|(id, index, _)| {
+            let r: &Receipt = &receipts[id.parse::<usize>().unwrap()];
+            r.entries[*index].path.ends_with("config")
+        }));
+        let has = |r: &Receipt, side| found.contains(&(r.id.as_str(), r.entries.len() - 1, side));
+        (receipts.iter())
+            .map(|r| (has(r, Side::Before), has(r, Side::After)))
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_counts_from_the_release_to_the_write_that_took_it_back() {
+        let (no, yes) = ((false, false), (true, true));
+        let (put, took) = ((false, true), (true, false));
+        let press = |digest: &'static str| [("press", digest), ("fold", "f")];
+        // Nothing was released: whatever the connection becomes, no copy counts.
+        let never: [&[_]; 3] = [&press("name"), &press("other"), &[("fold", "f")]];
+        assert_eq!(secret(&never.map(|w| (w, false))), [no, no, no]);
+        // One of two secrets of a connection was confirmed: nothing is in the file yet.
+        assert_eq!(
+            secret(&[
+                (&press("name"), false),
+                (&press("name"), true),
+                (&press("value"), true),
+                (&press("value"), false),
+                (&press("name"), true),
+                (&press("name"), false),
+            ]),
+            [no, no, put, yes, took, no]
+        );
+        // Another value, and another connection that keeps its own.
+        assert_eq!(
+            secret(&[
+                (&[("press", "name"), ("fold", "f")], false),
+                (&[("press", "value"), ("fold", "f")], true),
+                (&[("press", "value"), ("fold", "g")], true),
+                (&[("press", "next"), ("fold", "g")], true),
+                (&[("press", "name"), ("fold", "g")], true),
+                (&[("press", "name"), ("fold", "f")], true),
+                (&[("press", "value"), ("fold", "f")], true),
+            ]),
+            [no, put, yes, yes, yes, took, put]
+        );
+        // Not taken back: the connection was written anew, went, or is no longer on record.
+        // Only the file going ends that, or a release that was taken back since.
+        let since: [&[_]; 4] = [&press("other"), &press("-"), &[("fold", "f")], &[]];
+        for next in since {
+            let writes = [
+                (&press("name") as &[_], false),
+                (&press("value"), true),
+                (next, false),
+                (&press("name"), false),
+                (&press("name"), true),
+            ];
+            let left = match next.is_empty() {
+                true => [no, put, took, no, no],
+                false => [no, put, yes, yes, yes],
+            };
+            assert_eq!(secret(&writes), left, "{next:?}");
+        }
+        assert_eq!(
+            secret(&[
+                (&press("name"), false),
+                (&press("value"), true),
+                (&press("other"), false),
+                (&press("again"), true),
+                (&press("other"), true),
+            ]),
+            [no, put, yes, yes, took]
         );
     }
 

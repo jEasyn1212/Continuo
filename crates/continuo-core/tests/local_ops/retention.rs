@@ -145,14 +145,20 @@ fn a_copy_goes_past_both_limits_and_only_when_nothing_needs_it() {
     // The file is as the first apply left it again, but that one can not be undone any more:
     // it is not offered, not picked, and refused by name before anything is written.
     assert_eq!(lab.mine(), json!({"receipts": []}));
-    lab.refuses("local.rollback", json!({"target": CLAUDE}), "not_found");
+    let e = lab.refuses("local.rollback", json!({"target": CLAUDE}), "not_found");
+    assert_eq!(e.details.unwrap()["receipt"], first, "it says which one");
     lab.fail(
         "local.rollback_preview",
         json!({"target": CLAUDE}),
         "not_found",
     );
     let e = lab.refuses("local.rollback", json!({"receipt": first}), "not_found");
-    assert!(e.message.contains("no longer stored"), "{e}");
+    assert!(e.message.contains("备份已经到期，不能逐字节退回"), "{e}");
+    assert!(e.message.contains("local.apply"), "{e}");
+    assert!(
+        !e.message.contains("secret.revoke"),
+        "nothing was released: {e}"
+    );
     assert_eq!(lab.claude_md(), once);
     lab.sentinel_intact();
 }

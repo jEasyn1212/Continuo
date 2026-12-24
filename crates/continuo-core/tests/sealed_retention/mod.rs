@@ -3,10 +3,7 @@
 //! rolled back. Only a takeover that was not given back, and what drift compares, keep them.
 use super::*;
 use crate::stored;
-use continuo_core::v2::{
-    contract::{NodeState, Receipt},
-    writer::Writer,
-};
+use continuo_core::v2::{contract::Receipt, writer::Writer};
 
 const WRITER: &str = ".config/continuo/state/writer";
 const DESK: &str = "sets/desk.toml";
@@ -33,22 +30,11 @@ impl Device {
     fn receipts(&self) -> Vec<Receipt> {
         Writer::new(self.svc.env().paths()).receipts().unwrap()
     }
-    /// Stored copies of files that hold `text`.
     fn copies_with(&self, text: &str) -> BTreeSet<String> {
-        let mut names = self.stored();
-        names.retain(|name| {
-            let bytes = fs::read(self.home.join(WRITER).join(name)).unwrap();
-            !name.starts_with("receipt-") && content(&bytes).contains(text)
-        });
-        names
+        stored::with(self.svc.env().paths(), text)
     }
-    /// What each file is compared with now: the newest copy of what was left there.
     fn compared(&self) -> BTreeSet<String> {
-        let mut newest = std::collections::BTreeMap::new();
-        for e in self.receipts().into_iter().flat_map(|r| r.entries) {
-            newest.insert(e.path, e.baseline);
-        }
-        newest.into_values().flatten().collect()
+        stored::compared(self.svc.env().paths())
     }
     fn listed(&self) -> Vec<String> {
         let rows = self.ok("local.receipts", json!({}));
@@ -66,15 +52,6 @@ impl Device {
         for (path, agent) in NATIVES.iter().zip(AGENTS) {
             self.write(path, &format!("My own words for {agent}.\n"), 0o644);
         }
-    }
-}
-
-/// The text of a stored file.
-fn content(record: &[u8]) -> String {
-    let record: Value = serde_json::from_slice(record).unwrap();
-    match serde_json::from_value(record["data"].clone()) {
-        Ok(NodeState::File { content, .. }) => String::from_utf8(content).unwrap(),
-        _ => String::new(),
     }
 }
 
@@ -141,7 +118,10 @@ fn encrypted_text_goes_after_a_month_and_plain_text_does_not() {
     for m in ["local.rollback_preview", "local.rollback"] {
         let e = a.call(m, json!({"receipt": sealed.id})).unwrap_err();
         assert_eq!(e.code, "not_found", "{m}: {e}");
-        assert!(e.message.contains("no longer stored"), "{m}: {e}");
+        assert!(
+            e.message.contains("备份已经到期，不能逐字节退回"),
+            "{m}: {e}"
+        );
     }
     assert_eq!(a.text(NATIVES[0]), native);
 
