@@ -38,6 +38,8 @@ struct Walk {
     texts: usize,
     /// Whether the person agreed in this step to have something written.
     agreed: bool,
+    /// Another device pushed, and no round fetched it yet.
+    behind: bool,
 }
 
 impl Drop for Walk {
@@ -96,6 +98,7 @@ impl Walk {
             batches: Vec::new(),
             texts: 0,
             agreed: false,
+            behind: false,
         };
         let layout = walk.house.at_main(LAYOUT).unwrap();
         walk.push_light(&layout);
@@ -174,6 +177,7 @@ impl Walk {
         assert_eq!(done["head"], done["apply"]["checkout"], "{done:#}");
         let status = self.house.ok("sync.status", json!({}));
         assert_eq!(status["failure"], Value::Null, "{status:#}");
+        self.behind = false;
     }
 
     /// The next round, whatever this step left, gets through as well. Everything is put back
@@ -190,7 +194,9 @@ impl Walk {
         };
         copy(&home, &saved);
         self.log("  and a round");
+        let behind = self.behind;
         self.round();
+        self.behind = behind;
         self.steps.pop();
         copy(&saved, &home);
     }
@@ -323,6 +329,7 @@ impl Walk {
         }
         let was = self.house.at_main(path).unwrap_or_default();
         self.house.pushed_by_another(path, &change(&was));
+        self.behind = true;
     }
 
     fn text(&mut self) -> String {
@@ -540,6 +547,11 @@ impl Walk {
                     self.log(format!("push {id} {text:?}"));
                     self.push(&path, |_| text.clone());
                 } else {
+                    if self.behind {
+                        // Two texts of one note stop at `sync.resolve`, which is another walk.
+                        self.log("  (sync first)");
+                        self.round();
+                    }
                     self.log(format!("write {id} {text:?}"));
                     self.house.write_note(id, &text);
                 }
