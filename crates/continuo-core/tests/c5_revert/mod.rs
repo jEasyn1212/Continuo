@@ -1,7 +1,10 @@
 //! `local.takeover_revert` when it does not go through at once: a failure in the middle, a
 //! process that dies, files changed since the takeover, and the retry that finishes it.
 use super::*;
-use continuo_core::v2::takeover::{RevertPreview, RevertReport};
+use continuo_core::v2::{
+    takeover::{RevertPreview, RevertReport},
+    writer::SwitchReceipt,
+};
 use std::{
     cell::Cell,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -847,4 +850,106 @@ fn a_revert_stopped_after_any_write_goes_on() {
 #[test]
 fn a_takeover_stopped_after_any_write_can_be_given_back() {
     stopped_halfway(true);
+}
+
+thread_local!(static SEEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) });
+
+/// The process dies at the `at`-th place where the writer's own files differ from the place
+/// before; without `at`, the places are counted: all of them, and up to the last agent's file.
+fn cut(lab: &mut Lab, at: Option<usize>) {
+    LEFT.set(at.unwrap_or(0));
+    SEEN.set((0, 0));
+    lab.writer = lab.env.writer().with_fault(|phase, step| {
+        // Before the receipt of the switch, only the record of the takeover itself is new.
+        let differs = ["rename", "remove", "mkdir"].contains(&step) || step == "receipt";
+        if !differs {
+            return false;
+        }
+        let (all, files) = SEEN.get();
+        SEEN.set((all + 1, if phase == "node" { all + 1 } else { files }));
+        assert_ne!(all + 1, LEFT.get(), "the process dies here");
+        false
+    });
+}
+
+/// Dead at each place between the last file and the record of the batch. Whatever is on disk by
+/// then, a takeover is in force afterwards: it is given back as a whole, and an old tool that
+/// writes again is noticed. A revert is through. Once the switch has its receipt, a file somebody
+/// changes in between is an edit, not a reason to forget what was done.
+fn stopped_at_the_end(taking: bool) {
+    let mut lab = Lab::new();
+    let before = lab.machine();
+    let batch = (!taking).then(|| lab.take_over());
+    let saved = Saved::of(&lab);
+    let run = |lab: &Lab| match &batch {
+        Some(batch) => drop(lab.revert(batch, &[], |_| false).unwrap()),
+        None => drop(lab.take_over()),
+    };
+    cut(&mut lab, None);
+    run(&lab);
+    let ((all, files), mut closed) = (SEEN.get(), 0);
+    assert!(all > files && files > 0, "{all} {files}");
+    for (at, edit) in (files + 1..=all).flat_map(|at| [(at, false), (at, true)]) {
+        if edit && closed == 0 {
+            // `stopped_halfway` has these.
+            continue;
+        }
+        let case = format!("taking over {taking}, {at} of {files} to {all}, edited {edit}");
+        saved.put_back(&mut lab);
+        cut(&mut lab, Some(at));
+        assert!(catch_unwind(AssertUnwindSafe(|| run(&lab))).is_err());
+        lab.writer = lab.env.writer();
+        let journal = lab.state().pending.expect(&case);
+        let receipts = lab.writer.switch_receipts().unwrap();
+        let its = |r: &SwitchReceipt| Some(&r.switch.id) == journal.switch_id.as_ref();
+        closed += usize::from(!edit && receipts.iter().any(its));
+        let edited = lab.claude_md();
+        if edit {
+            fs::write(&edited, EDIT).unwrap();
+        }
+        let done = lab.with(|_| false, |t, lock| t.recover(lock));
+        assert!(
+            matches!(done, Ok(Some(RecoveryOutcome::Completed { .. }))),
+            "{case}: {done:?}"
+        );
+        let batch = journal.batch_id;
+        assert!(lab.writer.switch_pending().unwrap().is_none(), "{case}");
+        if taking {
+            let state = lab.state();
+            assert_eq!(state.active_batch.as_ref(), Some(&batch), "{case}");
+            assert_eq!(state.batch(&batch).unwrap().status, BatchStatus::Active);
+            assert!(state.pending.is_none() && state.writer_switched && !state.background_paused);
+            let now = fs::read(&edited).unwrap();
+            let marked = format!("{MY_HUB_START}\nold\n{MY_HUB_END}\n");
+            fs::write(&edited, [&now[..], marked.as_bytes()].concat()).unwrap();
+            let seen = lab.with(|_| false, |t, _| t.writeback().unwrap());
+            assert_eq!(seen.paused_targets, ["claude-work"], "{case}");
+            fs::write(&edited, now).unwrap();
+            let keep = match edit {
+                true => std::slice::from_ref(&edited),
+                false => &[],
+            };
+            let conflicts = lab.preview(&batch, &[]).unwrap().external_conflicts;
+            assert_eq!(conflicts, keep, "{case}");
+            lab.revert(&batch, keep, |_| false).unwrap();
+        }
+        let mut now = lab.machine();
+        if edit {
+            assert_eq!(fs::read_to_string(&edited).unwrap(), EDIT, "{case}");
+            now.0.insert(edited.clone(), before.0[&edited].clone());
+        }
+        assert_eq!(now, before, "{case}");
+        lab.closed(&batch);
+    }
+    assert!(closed > 1, "{closed}");
+}
+
+#[test]
+fn a_takeover_stopped_before_its_batch_is_on_record_is_in_force() {
+    stopped_at_the_end(true);
+}
+
+#[test]
+fn a_revert_stopped_before_it_is_on_record_is_through() {
+    stopped_at_the_end(false);
 }

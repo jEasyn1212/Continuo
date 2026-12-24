@@ -1423,7 +1423,10 @@ impl Takeover<'_> {
             .switch_pending()?
             .filter(|s| Some(&s.id) == journal.switch_id.as_ref());
         let batch_id = journal.batch_id.clone();
-        if self.check_restored(&backup, &left)?.ok() {
+        // Everything was back and checked when the receipt was written: a file that is different
+        // now was changed since, and the landings are given back all the same.
+        let whole = self.completed_switch(journal)?;
+        if whole || self.check_restored(&backup, &left)?.ok() {
             if let Some(switch) = &switch {
                 self.writer
                     .finish_switch(lock, switch, SwitchOutcome::Completed, self.now)?;

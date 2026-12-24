@@ -3088,6 +3088,8 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
 一次写入的回执已经落盘、只差删掉日志时，后来的改动是普通的手改，不算第二种。
 
+接管和整批退回也一样：切换的回执写着已完成，就按已完成收尾，不再看文件。接管补记这一批并标成在用，整批照样能退回，旧工具写回来照样报警；退回就算退完。回执以后有人改过文件，按普通的手改处理。
+
 | 停下来的是 | 在哪里看 | 用什么收 |
 |---|---|---|
 | 接管或整批退回，备份已经建好 | `local.status.takeover.revert_incomplete`，`local.takeover_revert_preview` | `local.takeover_revert`，改过的文件放进 `keep` 或 `restore` |
@@ -3117,7 +3119,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 
 `local.status.interrupted` 是 `{method, changed}`，`changed` 是被改过的文件数；没有就是空。
 
-**用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改过的文件轮流留着和换回）、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
+**用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改过的文件轮流留着和换回）、`a_takeover_stopped_before_its_batch_is_on_record_is_in_force`、`a_revert_stopped_before_it_is_on_record_is_through`（文件写完到批次记下之间，每个写入点断一次，回执以后再各加一遍手改）、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
 
 ### 12.41 发布时断线：下一轮同步自己了结（`m1-settle-publish`）
 

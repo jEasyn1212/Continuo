@@ -1002,6 +1002,35 @@ impl Takeover<'_> {
             }))
     }
 
+    /// Whether a switch receipt says that the attempt `journal` is of wrote and checked everything.
+    fn completed_switch(&self, journal: &TakeoverJournal) -> Result<bool> {
+        let receipts = self.writer.switch_receipts()?;
+        Ok(receipts.iter().any(|r| {
+            Some(&r.switch.id) == journal.switch_id.as_ref()
+                && r.outcome == SwitchOutcome::Completed
+        }))
+    }
+
+    /// The takeover `backup` is of was interrupted with everything written: it is in force.
+    fn record(
+        &self,
+        lock: &TxLock,
+        state: &mut TakeoverState,
+        sync_status: &mut Status,
+        backup: &store::TakeoverBackup,
+        backup_path: &Path,
+    ) -> Result<()> {
+        state.writer_switched = true;
+        state.active_batch = Some(backup.batch_id.clone());
+        state.background_paused = false;
+        state.legacy_paused = true;
+        state.pending = None;
+        upsert_batch(state, backup, backup_path, BatchStatus::Active, self.now);
+        store::save_state(lock, state)?;
+        sync_status.paused = None;
+        sync_status.save(lock)
+    }
+
     /// Recover an interrupted takeover or revert journal after a crash/restart, reusing A3
     /// `Writer::recover` and C4 `Switch` recovery.
     pub fn recover(&self, lock: &TxLock) -> Result<Option<RecoveryOutcome>> {
@@ -1056,6 +1085,20 @@ impl Takeover<'_> {
 
         match journal.kind {
             JournalKind::Takeover => {
+                let whole = self.completed_switch(&journal)?;
+                if let Some(backup) = backup.as_ref().filter(|_| whole) {
+                    // Everything had been read back when the receipt was written: only the batch
+                    // is not on record yet, and what changed since is an edit like any other.
+                    if let Some(sw) = &pending_sw {
+                        let outcome = SwitchOutcome::Completed;
+                        self.writer.finish_switch(lock, sw, outcome, self.now)?;
+                    }
+                    self.record(lock, &mut state, &mut sync_status, backup, &backup_path)?;
+                    return Ok(Some(RecoveryOutcome::Completed {
+                        batch_id: journal.batch_id,
+                        kind: JournalKind::Takeover,
+                    }));
+                }
                 if let (Some(sw), Some(mut backup)) = (pending_sw, backup) {
                     let receipts = self.writer.receipts()?;
                     let done = receipts
@@ -1089,21 +1132,7 @@ impl Takeover<'_> {
                                 SwitchOutcome::Completed,
                                 self.now,
                             )?;
-                            state.writer_switched = true;
-                            state.active_batch = Some(journal.batch_id.clone());
-                            state.background_paused = false;
-                            state.legacy_paused = true;
-                            state.pending = None;
-                            upsert_batch(
-                                &mut state,
-                                &backup,
-                                &backup_path,
-                                BatchStatus::Active,
-                                self.now,
-                            );
-                            store::save_state(lock, &state)?;
-                            sync_status.paused = None;
-                            sync_status.save(lock)?;
+                            self.record(lock, &mut state, &mut sync_status, &backup, &backup_path)?;
                             return Ok(Some(RecoveryOutcome::Completed {
                                 batch_id: journal.batch_id,
                                 kind: JournalKind::Takeover,
