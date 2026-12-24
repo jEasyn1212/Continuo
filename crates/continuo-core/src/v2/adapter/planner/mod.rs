@@ -295,7 +295,7 @@ pub fn plan<'a>(
     )?;
     if !outcome.conflicts.is_empty() {
         return Err(Code::Blocked
-            .err("shared resource planning found conflicts; nothing will be written")
+            .err("几个落点对同一个位置的要求不一样，什么都没写")
             .details(json!({ "conflicts": outcome.conflicts })));
     }
     Ok(outcome.merged.expect("no conflicts implies a merged plan"))

@@ -7,7 +7,8 @@
 //!   rewritten in place, never removed and then installed again.
 //! * Several landings can read one place (a skill directory, a shared text). It holds one
 //!   thing, so an entry there is accepted for all of them that wait for the same version of
-//!   it, also when none of them has it yet and it joins a text they all read. What else those
+//!   it, also when none of them has it yet and it joins a text they all read, or is the first
+//!   one in a file they all read. What else those
 //!   landings wait for goes on waiting. One that wants something else
 //!   there is not taken along, and the plan is refused.
 //! * A place the agent has something of its own at is given up once, as a whole: every entry
@@ -15,8 +16,14 @@
 use super::Engine;
 use crate::{
     v2::{
-        adapter::{host::AdapterHost, planner::retire::Users},
-        contract::{EntryKind, Instance, Ownership, ResolvedTarget},
+        adapter::{
+            host::AdapterHost,
+            planner::{
+                retire::{Region, Users},
+                PhysicalPaths,
+            },
+        },
+        contract::{EntryKind, Instance, Ownership, Plan, PlanOp, ResolvedTarget},
         effective::{Held, Ledger},
         effects::{EntryKey, Reason, Slot},
     },
@@ -26,6 +33,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn layout(h: &Held) -> bool {
     h.reasons.contains(&Reason::Layout)
+}
+
+/// The parts of files `plan` writes notes to.
+fn places_of_texts(plan: &Plan) -> Result<BTreeSet<Region>> {
+    let paths = PhysicalPaths::from_fs();
+    let notes = |op: &&PlanOp| op.sources.iter().any(|s| s.kind == EntryKind::Note);
+    let ops = plan.ops.iter().filter(notes);
+    ops.map(|op| Ok((paths.resolve(op.op.path())?, op.op.locator())))
+        .collect()
 }
 
 pub(super) struct Together<'a> {
@@ -71,13 +87,6 @@ impl<'a> Together<'a> {
             .filter(|h| h.base.is_none() && !twins(h).is_empty())
             .map(|h| h.key.target.as_str())
             .collect();
-        let mut users = Users::default();
-        for (i, t) in pairs {
-            if changing.contains(t.id.as_str()) || arriving.contains(t.id.as_str()) {
-                let plan = host.render(i, t)?.plan;
-                users.add(&t.id, Some(&plan), &t.skills);
-            }
-        }
         // A text none of them has yet joins the one they all read.
         let newcomers = |h: &Held| -> Vec<&'a EntryKey> {
             let new = |h: &Held| h.base.is_none() && h.candidate.is_some();
@@ -93,6 +102,25 @@ impl<'a> Together<'a> {
             .map(|h| (h, newcomers(h)))
             .filter(|(_, others)| !others.is_empty())
             .collect();
+        let joins: BTreeSet<&str> = (joining.iter())
+            .map(|(h, _)| h.key.target.as_str())
+            .collect();
+        let mut users = Users::default();
+        // Where the texts of those that get a new one go, also in a file that has none yet.
+        let mut texts: BTreeMap<&str, BTreeSet<Region>> = BTreeMap::new();
+        for (i, t) in pairs {
+            let id = t.id.as_str();
+            if changing.contains(id) || arriving.contains(id) {
+                let plan = host.render(i, t)?.plan;
+                users.add(id, Some(&plan), &t.skills);
+            }
+            if joins.contains(id) {
+                // One that cannot be written now is not asked for its places either.
+                if let Ok(rendered) = host.render(i, t) {
+                    texts.insert(id, places_of_texts(&rendered.plan)?);
+                }
+            }
+        }
         // (gives the region up, is about to write it)
         let mut handed = BTreeSet::new();
         let mut shared: BTreeMap<&EntryKey, BTreeSet<&EntryKey>> = BTreeMap::new();
@@ -101,6 +129,17 @@ impl<'a> Together<'a> {
             .map(|h| (h, twins(h)))
             .filter(|(_, twins)| !twins.is_empty())
             .collect();
+        for (h, others) in &joining {
+            let Some(at) = texts.get(h.key.target.as_str()) else {
+                continue;
+            };
+            let meets = |k: &&&EntryKey| {
+                let there = texts.get(k.target.as_str());
+                there.is_some_and(|there| !there.is_disjoint(at))
+            };
+            let there = others.iter().filter(meets);
+            shared.entry(&h.key).or_default().extend(there);
+        }
         for (path, fragments) in owned {
             for f in fragments.iter().filter(|f| f.sha256.is_some()) {
                 let reads = |t: &str| f.readers.iter().any(|r| r == t);

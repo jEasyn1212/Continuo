@@ -94,8 +94,14 @@ test("Landings that want something else at one place are named with what they wa
   expect(said.next).toContain(
     "codex/home 要副本，要的内容是另一个版本，它自己也在等你决定；",
   );
-  expect(said.next).toContain("codex/trip 要移除这一项，因为");
+  expect(said.next).toContain(
+    "codex/trip 没有这一项，因为你在这台电脑上选过不要这次改动",
+  );
+  expect(said.next).toContain("点「恢复跟随」");
   expect(said.next).toContain("codex/desk 要什么现在还判断不了，");
+  expect(text({ conflicts, others: others.slice(0, 2) }).next).toContain(
+    "或者先决定它们在等的改动",
+  );
   // One landing applied by itself has no `others`.
   expect(text({ conflicts }).next).toContain("codex、codex/work");
   const other = [{ kind: "content", targets: ["codex"], path: "~/a" }];
