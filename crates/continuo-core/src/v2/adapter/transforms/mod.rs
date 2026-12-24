@@ -513,6 +513,10 @@ pub fn fragment_effects(changes: &Changeset, owned: &Ownership) -> Effects {
                 .iter()
                 .find(|f| f.locator == previous.locator && f.sha256.is_some());
             let Some(next) = next else {
+                // A file that goes whole is told by the diff, and may be the agent's own.
+                if previous.locator.is_none() && c.before.is_some() && c.after.is_none() {
+                    continue;
+                }
                 effects.push(
                     EffectKind::Deletion,
                     at.clone(),
