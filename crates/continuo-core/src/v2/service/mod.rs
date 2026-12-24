@@ -531,10 +531,15 @@ fn ends_in_round(op: &Operation, params: &Value) -> bool {
     }
 }
 
+/// Every look but the last finds an agent that was not asked before, and there are three whose
+/// version is asked for.
+const LOOKS: usize = 5;
+
 /// What `look` finds under the lock, once it needs no version of an agent that was not asked
 /// yet: until then the lock is given back, the agents are asked and it looks again. It must be
-/// free of side effects besides recovery.
+/// free of side effects besides recovery. One that keeps finding somebody to ask gives up.
 fn asked_first<T>(env: &ServiceEnv, mut look: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut looks = 1;
     loop {
         let seen = look();
         let needed = env.probes().needed();
@@ -543,6 +548,10 @@ fn asked_first<T>(env: &ServiceEnv, mut look: impl FnMut() -> Result<T>) -> Resu
         }
         // Whatever it holds, the lock included.
         drop(seen);
+        if looks == LOOKS {
+            return Err(env.probes().no_answer());
+        }
+        looks += 1;
         env.probes().ask_anew(&needed, env.guard())?;
         super::secrets::grants::refresh();
     }
@@ -1019,6 +1028,39 @@ fn value_ok(spec: &Value, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that has to be asked is asked once and looked at again. A look that never has
+    /// what it needs ends with who did not answer, not by going on for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_always_finds_somebody_to_ask_gives_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let program = home.join(".local/bin/hermes");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "#!/bin/sh\necho 'Hermes Agent v0.22.5'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let looks = |again: bool| {
+            let (env, mut looks) = (env.for_operation("library.write"), 0);
+            let seen = asked_first(&env, || {
+                looks += 1;
+                if again && looks > 1 {
+                    env.probes().forget("hermes");
+                }
+                env.probes().ask("hermes", env.guard());
+                Ok(env.probes().silence())
+            });
+            (looks, seen)
+        };
+        let (count, seen) = looks(false);
+        assert_eq!((count, seen.unwrap().len()), (2, 0));
+        let (count, seen) = looks(true);
+        let e = seen.unwrap_err();
+        assert_eq!((count, e.code.as_str()), (LOOKS, "probe_failed"));
+        assert_eq!(e.details.unwrap()["agents"], json!({"hermes": "unasked"}));
+    }
 
     /// Everything that writes and uses the network is listed, so a new operation has to be
     /// judged: does it publish, or touch what a sync round relies on?

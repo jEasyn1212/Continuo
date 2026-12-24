@@ -286,6 +286,12 @@ impl Probes {
         }
     }
 
+    /// As if `agent` had not been asked in this operation.
+    #[cfg(test)]
+    pub(crate) fn forget(&self, agent: &str) {
+        self.heard().unwrap().remove(agent);
+    }
+
     /// The agents that said something of this kind.
     fn saying(&self, kind: impl Fn(&Answer) -> bool) -> BTreeSet<String> {
         let heard = self.heard();
