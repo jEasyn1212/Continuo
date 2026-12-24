@@ -206,6 +206,7 @@ function Pins({ pins, reread }: { pins: Pin[]; reread: () => void }) {
 }
 
 const KINDS = { auto: "自动应用", confirmed: "你确认后应用", undo: "撤回" };
+const kindOf = (r: ApplyRecord) => (r.batch ? "接管" : KINDS[r.kind]);
 
 function History({
   records,
@@ -255,11 +256,11 @@ function History({
         <article
           key={record.id}
           className="sync-card"
-          aria-label={`${KINDS[record.kind]} ${time(record.at)}`}
+          aria-label={`${kindOf(record)} ${time(record.at)}`}
         >
           <header>
             <span>
-              <strong>{KINDS[record.kind]}</strong>{" "}
+              <strong>{kindOf(record)}</strong>{" "}
               <span className="muted">{time(record.at)}</span>
             </span>
             {record.kind !== "undo" &&
@@ -276,7 +277,12 @@ function History({
             <summary>改了什么</summary>
             <Changes changes={record.changes} missing="当时改了哪些字，" />
           </details>
-          {record.kind !== "undo" && !record.undo && (
+          {record.batch && !record.undo && (
+            <p className="muted">
+              接管写的只能整批退回，在本机应用页的「接管」里。
+            </p>
+          )}
+          {record.kind !== "undo" && !record.undo && !record.batch && (
             <Can method="sync.undo_apply" quiet>
               {asking === record.id ? (
                 <div className="inset" role="group" aria-label="撤回这次应用">

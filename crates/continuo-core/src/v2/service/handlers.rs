@@ -7,7 +7,7 @@
 use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
-    import_ops, library_ops, native_ops,
+    import_ops, interrupted, library_ops, native_ops,
     releases::Releases,
     repo_ops, round_ops,
     state::{active, trusted_staging},
@@ -108,6 +108,11 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         "local.rollback" => Handler::Mutate {
             prepare: native_ops::rollback_prepare,
             commit: native_ops::rollback_commit,
+        },
+        "local.recover_preview" => Handler::LockedRead(interrupted::preview),
+        "local.recover" => Handler::Mutate {
+            prepare: interrupted::prepare,
+            commit: interrupted::commit,
         },
         "sync.status" => Handler::Read(repo_ops::status),
         "sync.check" => Handler::Read(repo_ops::check),

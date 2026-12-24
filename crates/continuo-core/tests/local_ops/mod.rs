@@ -699,13 +699,42 @@ fn what_continuo_wrote_since_a_takeover_is_no_external_edit() {
     // Not what our last write left: still the person's decision.
     let again = lab.look("local.takeover_revert_preview", json!({"batch": batch}));
     assert_eq!(again["ready"], false, "{again}");
-    fs::write(&claude, &before[0]).unwrap();
-    let ready = lab.look("local.takeover_revert_preview", json!({"batch": batch}));
+    // Somebody put a link of their own in place of one Continuo installed since.
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&claude, &link).unwrap();
+    let mut ask = json!({"batch": batch, "restore": ["~/.claude/CLAUDE.md"]});
+    let open = lab.look("local.takeover_revert_preview", ask.clone());
+    assert_eq!(open["ready"], false, "{open}");
+    let changed = open["external_conflicts"].as_array().unwrap();
+    assert!(changed
+        .iter()
+        .any(|p| p.as_str().unwrap().ends_with("/skills/fold")));
+    assert_eq!(open["restorable"], open["external_conflicts"], "{open}");
+    let e = lab.refuses("local.takeover_revert", ask.clone(), "external_change");
+    let left = e.details.unwrap()["paths"].clone();
+    assert_eq!(left.as_array().unwrap().len(), changed.len() - 1, "{left}");
+    // Both back as they were: the file with its earlier text, the link gone.
+    ask["restore"] = json!(changed);
+    let ready = lab.look("local.takeover_revert_preview", ask.clone());
     assert_eq!(ready["ready"], true, "{ready}");
-    lab.does(
+    ask["plan"] = ready["plan"].clone();
+    lab.fail(
         "local.takeover_revert",
-        json!({"batch": batch, "plan": ready["plan"]}),
+        ask.clone(),
+        "needs_local_confirmation",
     );
+    let (result, shown) = grades::check("local.takeover_revert restore", || {
+        lab.confirmed("local.takeover_revert", ask)
+    });
+    let report = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let said = shown[0].summary.join("\n");
+    let home = lab.home.canonicalize().unwrap();
+    for path in changed {
+        let path = Path::new(path.as_str().unwrap());
+        let path = path.strip_prefix(&home).unwrap().display().to_string();
+        assert!(said.contains(&format!("~/{path}")), "{said}");
+    }
+    assert_eq!(report["replaced"].as_array().unwrap().len(), changed.len());
     assert_eq!(native(&lab), before);
     assert!(fs::symlink_metadata(&link).is_err());
     lab.sentinel_intact();

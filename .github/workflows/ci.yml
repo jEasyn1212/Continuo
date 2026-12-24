@@ -17,6 +17,12 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked --no-fail-fast
+      # What every acceptance case expected and found (docs/acceptance-m1.md §6).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-${{ matrix.os }}
+          path: target/acceptance
   desktop-renderer:
     runs-on: ubuntu-latest
     steps:
@@ -38,7 +44,7 @@ jobs:
         working-directory: apps/desktop
       # What only the device owner may do needs a CLI with the owner test double. Every
       # `*.real.test.tsx` runs with it, so a new one needs no change here.
-      - run: cargo build -p continuo-cli --locked --features continuo-core/test-owner-auth --target-dir target/owner-double
+      - run: cargo build -p continuo-cli --locked --features continuo-core/test-owner-auth,continuo-core/test-halfway --target-dir target/owner-double
       - name: Real tests with the owner test double, none skipped
         working-directory: apps/desktop
         env:
@@ -50,8 +56,15 @@ jobs:
           if [ -n "$misnamed" ]; then echo "Rename to *.real.test.tsx: $misnamed"; exit 1; fi
           npx vitest run .real.test. --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/real.json"
           jq -e '.numTotalTests > 0 and .numPassedTests == .numTotalTests' "$RUNNER_TEMP/real.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-ui
+          path: target/acceptance
       # The text the job on macOS looks for in what is shipped; here it has to be there.
-      - run: grep -qa CONTINUO_TEST_OWNER_AUTH target/owner-double/debug/continuo
+      - run: |
+          grep -qa CONTINUO_TEST_OWNER_AUTH target/owner-double/debug/continuo
+          grep -qa CONTINUO_TEST_HALFWAY target/owner-double/debug/continuo
   desktop-native:
     runs-on: macos-latest
     steps:
@@ -74,12 +87,14 @@ jobs:
           cli=target/release/continuo
           test -d "$app/Contents/MacOS"
           test "$("$cli" version | jq -r .data.owner_auth)" = macos
-          if grep -ra CONTINUO_TEST_OWNER_AUTH "$app" "$cli"; then echo "The test double is in there"; exit 1; fi
-          # And a release build that asks for it does not compile.
-          if cargo check --release -p continuo-core --locked --features test-owner-auth 2> "$RUNNER_TEMP/refused"; then
-            echo "A release build accepted the test double"; exit 1
-          fi
-          grep -q "can never be part of a release build" "$RUNNER_TEMP/refused"
+          if grep -raE "CONTINUO_TEST_(OWNER_AUTH|HALFWAY)" "$app" "$cli"; then echo "A test feature is in there"; exit 1; fi
+          # And a release build that asks for one does not compile.
+          for feature in test-owner-auth test-halfway; do
+            if cargo check --release -p continuo-core --locked --features "$feature" 2> "$RUNNER_TEMP/refused"; then
+              echo "A release build accepted $feature"; exit 1
+            fi
+            grep -q "can never be part of a release build" "$RUNNER_TEMP/refused"
+          done
       # A quiet round that one of them checked in full is short for the other one, too.
       - name: The App and the CLI have the same number of rules
         run: |

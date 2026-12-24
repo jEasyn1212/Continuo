@@ -3,6 +3,7 @@ import {
   AgentStops,
   agentText,
   byWaiting,
+  besideStep,
   call,
   changesOf,
   type CodeChange,
@@ -15,6 +16,7 @@ import {
   isMove,
   isSameText,
   KeptPackages,
+  type Beside,
   type Landing,
   Listed,
   Panel,
@@ -46,6 +48,7 @@ import {
   heldOf,
   notStarted,
   regionsOf,
+  unfinished,
   UNREADABLE,
   type State,
 } from "./states";
@@ -111,8 +114,7 @@ export function LandingDetail({
   const steps =
     status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const paused = status?.takeover?.paused_targets?.includes(id);
-  // Nothing else can be previewed or written before that is finished.
-  const stuck = !!status?.takeover?.revert_incomplete;
+  const stuck = unfinished(status);
   const back = !stuck && givenBack(status, id);
   const writable =
     status &&
@@ -190,9 +192,7 @@ export function LandingDetail({
             </ul>
           </div>
         )}
-        {stuck && (
-          <p>上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。</p>
-        )}
+        {stuck && <p>{stuck}</p>}
         {back && can("local.takeover_preview") === "ready" && (
           <div className="actions">
             <button type="button" onClick={takeOver}>
@@ -331,6 +331,7 @@ export function WritePlan({
   change: Change;
 }) {
   const { can } = useConnection();
+  const { openPage } = useShell();
   const { data, error, loading, reload } = useLoad(
     can("local.plan") === "ready" ? `${target}#${round}` : null,
     () => patient(() => call<Plan>("local.plan", { target })),
@@ -338,7 +339,11 @@ export function WritePlan({
   if (loading) return <p role="status">正在预览…</p>;
   if (error) {
     const blocked = error instanceof ServiceError && error.code === "blocked";
-    const waits = blocked && Array.isArray(error.details.items);
+    const beside = blocked ? (error.details.beside as Beside[]) : undefined;
+    // Held back by its own entries, or by what another landing has at the same place.
+    const step = beside?.length ? besideStep(beside) : null;
+    const details = blocked ? error.details : {};
+    const waits = !!beside?.length || Array.isArray(details.items);
     return (
       <>
         {back && <h3>重新应用</h3>}
@@ -349,12 +354,32 @@ export function WritePlan({
             {back ? "重新接管" : "下面的「接管」"}会替换它，并且先备份。
           </p>
         )}
-        {waits && (
-          <ToDecide
-            items={error.details.items as string[]}
-            changes={error.details.code_changes as CodeChange[] | undefined}
-          />
-        )}
+        {waits &&
+          (beside?.length && !step ? (
+            <button type="button" onClick={() => openPage("library")}>
+              去知识库
+            </button>
+          ) : step && step !== "waiting" ? (
+            <button
+              type="button"
+              onClick={() =>
+                step === "records"
+                  ? openPage("sync", "records")
+                  : openPage("sync")
+              }
+            >
+              去同步页
+            </button>
+          ) : step ? (
+            <button type="button" onClick={() => openPage("sync", "waiting")}>
+              去同步页决定
+            </button>
+          ) : (
+            <ToDecide
+              items={details.items as string[]}
+              changes={details.code_changes as CodeChange[] | undefined}
+            />
+          ))}
       </>
     );
   }

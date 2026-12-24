@@ -228,7 +228,16 @@ fn what_stayed_for_a_file_of_the_person_goes_once_it_is_moved_away() {
     assert_eq!(listed(&round(&lab)), BTreeMap::new());
 
     // Taken back, it is what it was: something a landing left.
-    does(&lab, "local.rollback", json!({"receipt": done["receipt"]}));
+    let params = json!({"receipt": done["receipt"]});
+    let refused = lab.batch("local.rollback", params.clone()).unwrap_err();
+    assert_eq!(refused.code, "needs_local_confirmation");
+    let (result, shown) = lab.confirmed("local.rollback", params);
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let effects = format!("{:?}", shown[0].effects);
+    assert!(
+        effects.contains("把落点 hermes 离开时留下的内容放回去"),
+        "{effects}"
+    );
     assert_eq!(natives(&lab), full);
     assert_eq!(judged(&lab, &place(&lab)), all("remove"));
     assert_eq!(listed(&round(&lab)), sees("hermes", true));

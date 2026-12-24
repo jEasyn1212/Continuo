@@ -1,5 +1,8 @@
 import { useState, type FormEvent } from "react";
 import {
+  type Beside,
+  besideStep,
+  besideText,
   call,
   countsOf,
   describeError,
@@ -99,6 +102,13 @@ export function Overview({
   };
 
   const waits = held?.held ?? (status.held.length ? undefined : []);
+  // Why the last round wrote nothing, unless an answer below says it already.
+  const whole =
+    !status.last_error?.landings.length &&
+    !failure &&
+    !last?.error &&
+    !report?.apply.error &&
+    status.last_error;
   return (
     <>
       <SaveStates states={saveStates(status, local, waits)} />
@@ -109,14 +119,12 @@ export function Overview({
         devices={devices}
         openTab={openTab}
         failure={failure}
+        told={!!whole}
+        start={() => void start()}
       />
       <StillOld changes={status.declined} />
       <UnreachedLandings items={status.last_error?.landings} held={waits} />
-      {status.last_error &&
-        !status.last_error.landings.length &&
-        !failure &&
-        !last?.error &&
-        !report?.apply.error && <WholeRound error={status.last_error} />}
+      {whole && <WholeRound error={whole} />}
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
         {last?.error && !sync.result && (
@@ -284,6 +292,8 @@ function Todos({
   devices,
   openTab,
   failure,
+  told,
+  start,
 }: {
   status: Status;
   held?: HeldList;
@@ -291,8 +301,11 @@ function Todos({
   devices?: DeviceList;
   openTab: (tab: TabId) => void;
   failure: unknown;
+  /** Why nothing was written stands below. */
+  told: boolean;
+  /** Sync now: what failed twice is only tried again when the person asks. */
+  start: () => void;
 }) {
-  const { openPage } = useShell();
   const counts = waitingCounts(status, held);
   const { times = 0, decide = 0, version = 0 } = counts ?? {};
   const rows: [text: string, action: string, go: () => void][] = [];
@@ -346,18 +359,44 @@ function Todos({
       "去看记录",
       () => openTab("records"),
     ]);
-  if (status.failure && !failure)
+  if (status.failure && !failure) {
+    const { error } = status.failure;
     rows.push([
-      `写入本机连续失败了 ${status.failure.count} 次`,
-      "去本机应用",
-      () => openPage("machine"),
+      error && !told
+        ? describeError(
+            new ServiceError(error.code, error.message, error.details),
+          ).title
+        : "上次写入本机没有写成，已经退回原样",
+      "立即同步",
+      start,
     ]);
-  if (!rows.length && !status.external_changes) return null;
+  }
+  const apart = status.disagreeing ?? [];
+  if (!rows.length && !status.external_changes && !apart.length) return null;
   return (
     <Panel title="等你处理">
       {rows.map(([text, action, go]) => (
         <Todo key={text} text={text} action={action} onClick={go} />
       ))}
+      {apart.length > 0 && (
+        <div role="group" aria-label="对不上的落点">
+          <p className="warn-text">
+            有落点共用同一个文件，要的内容却不一样。文件现在是其中一个的样子，对上之前
+            Continuo 不会动它：
+          </p>
+          <ul className="rows">
+            {apart.map((one, index) => (
+              <li key={index}>
+                <span>
+                  <PathText path={one.path} />
+                  <small>{besideText(one)}。</small>
+                </span>
+                <Step of={one} openTab={openTab} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {status.external_changes > 0 && (
         <div>
           <p>
@@ -380,6 +419,25 @@ function Todos({
         </div>
       )}
     </Panel>
+  );
+}
+
+/** The first thing to do about one of them; a plain sync has its own button below. */
+function Step({ of, openTab }: { of: Beside; openTab: (tab: TabId) => void }) {
+  const { openPage } = useShell();
+  const step = besideStep([of]);
+  if (step === "overview") return null;
+  return step === null ? (
+    <button type="button" onClick={() => openPage("library")}>
+      去知识库
+    </button>
+  ) : (
+    <button
+      type="button"
+      onClick={() => openTab(step === "records" ? "records" : "waiting")}
+    >
+      {step === "records" ? "去记录" : "去确认"}
+    </button>
   );
 }
 

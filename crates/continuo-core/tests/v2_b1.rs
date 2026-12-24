@@ -817,7 +817,9 @@ fn malformed_metadata_and_missing_variant_are_never_installed() {
         "skills/folio/SKILL.md",
         "---\nname: incomplete\n---\n",
     );
-    assert!(resolve(root, None).is_err());
+    let c = resolve(root, None).unwrap();
+    assert!(c.target.skills.iter().all(|s| s.id != "folio"));
+    assert!(c.unreadable.contains_key("folio"));
 }
 
 #[test]

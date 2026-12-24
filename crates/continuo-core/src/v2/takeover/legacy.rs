@@ -17,6 +17,7 @@ use crate::{
     Result,
 };
 use serde::{Deserialize, Serialize};
+use std::{cmp::Reverse, ops::Range};
 
 /// Legacy `my-hub` identity block markers (core-model-v2 §4, B7 `discover.rs`).
 pub const MY_HUB_START: &str = "<!-- my-hub:identity:start -->";
@@ -230,73 +231,137 @@ pub fn find_legacy_blocks(text: &str) -> Result<Vec<LegacyBlock>> {
     Ok(found)
 }
 
-/// Strip legacy `my-hub` / `my-skills` blocks and exact verbatim copies of imported `always`
-/// note bodies from `outside_text` so takeover replaces imported text cleanly without duplicating
-/// it outside `<!-- continuo:start/end -->` while preserving all unrelated user-authored text.
-pub fn strip_legacy_and_imported(
-    outside_text: &str,
-    imported_always_bodies: &[&str],
-) -> Result<(String, Vec<LegacyBlock>, usize)> {
-    let blocks = find_legacy_blocks(outside_text)?;
-    let mut cleaned = outside_text.to_owned();
+/// A text of a resident note, as the library has it now or had it before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    pub note: String,
+    pub text: String,
+    /// The library's present version of the note.
+    pub current: bool,
+}
+
+/// The same text outside the managed block, in one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repeat {
+    pub note: String,
+    /// `None`: the note is encrypted in the library, its text is not shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub places: usize,
+}
+
+/// What a file has outside the managed block once a takeover has cleaned it.
+#[derive(Debug, Default)]
+pub struct Stripped {
+    pub text: String,
+    pub blocks: Vec<LegacyBlock>,
+    /// Imported text that goes, everywhere it stood.
+    pub removed: Vec<Repeat>,
+    /// Earlier versions that are too short to say whose they are: they stay, and are named.
+    pub left: Vec<Repeat>,
+}
+
+/// One line, or a few words: somebody may as well have written it themselves.
+pub fn too_short(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains('\n') || text.chars().count() < 40
+}
+
+/// Where `text` has `body` on lines of its own, with nothing else on them.
+pub fn places(text: &str, body: &str) -> Vec<Range<usize>> {
+    let body = body.trim();
+    let mut found = Vec::new();
+    let Some(first) = body.chars().next() else {
+        return found;
+    };
+    let mut from = 0;
+    while let Some(at) = text[from..].find(body) {
+        let (start, end) = (from + at, from + at + body.len());
+        let rest = &text[end..];
+        let alone = (start == 0 || text[..start].ends_with('\n'))
+            && (rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n"));
+        if alone {
+            found.push(start..end);
+            from = end;
+        } else {
+            from = start + first.len_utf8();
+        }
+    }
+    found
+}
+
+/// Strip legacy `my-hub` / `my-skills` blocks and every verbatim copy of an imported resident
+/// note from `outside`, the text around `<!-- continuo:start/end -->`, so that no agent reads
+/// it twice after a takeover (m1-interfaces §6). Only whole lines go, and an earlier version
+/// that is [`too_short`] stays; everything else the person wrote is kept as it is.
+pub fn strip_legacy_and_imported(outside: &str, imported: &[Imported]) -> Result<Stripped> {
+    let blocks = find_legacy_blocks(outside)?;
+    let mut text = outside.to_owned();
     for (_, start, end) in LEGACY_PAIRS {
-        if marked::extract(&cleaned, start, end)?.is_some() {
-            cleaned = marked::splice(Some(&cleaned), start, end, None)?;
+        if marked::extract(&text, start, end)?.is_some() {
+            text = marked::splice(Some(&text), start, end, None)?;
         }
     }
     // Check no stray legacy marker lines remain (e.g. an unknown `<!-- my-hub:other -->`).
-    if !scan_legacy_markers(&cleaned).is_empty() {
+    if !scan_legacy_markers(&text).is_empty() {
         return Err(Code::Blocked.err(
             "the instruction file contains an unsupported or malformed legacy marker; resolve it by hand before takeover",
         ));
     }
-    // Remove exact verbatim occurrences of imported resident note bodies outside the managed block
-    // (m1-interfaces §6: prevent duplicate reading after takeover). Only exact body matches are
-    // removed; any unrelated user text outside stays intact.
-    let mut deduped = 0usize;
-    for body in imported_always_bodies {
-        let needle = body.trim();
-        if needle.is_empty() {
-            continue;
+    // A version may be the beginning of a longer one.
+    let mut imported: Vec<&Imported> = imported.iter().collect();
+    imported.sort_by_key(|i| (Reverse(i.text.trim().len()), !i.current));
+    let (short, whole): (Vec<_>, Vec<_>) = imported
+        .into_iter()
+        .partition(|i| !i.current && too_short(&i.text));
+    let repeat = |i: &Imported, places: usize| Repeat {
+        note: i.note.clone(),
+        text: Some(i.text.trim().to_owned()),
+        places,
+    };
+    let mut removed = Vec::new();
+    for i in whole {
+        let at = places(&text, &i.text);
+        if !at.is_empty() {
+            removed.push(repeat(i, at.len()));
         }
-        if let Some(next) = remove_exact_paragraph(&cleaned, needle) {
-            cleaned = next;
-            deduped += 1;
+        for at in at.into_iter().rev() {
+            cut(&mut text, at);
         }
     }
-    // Trim purely empty whitespace left after removing legacy/imported blocks, without altering
-    // non-empty user content.
-    if cleaned.trim().is_empty() {
-        cleaned.clear();
+    let mut left: Vec<Repeat> = Vec::new();
+    for i in short {
+        let at = places(&text, &i.text).len();
+        let told = |l: &Repeat| l.text.as_deref() == Some(i.text.trim());
+        if at > 0 && !left.iter().any(told) {
+            left.push(repeat(i, at));
+        }
     }
-    Ok((cleaned, blocks, deduped))
+    // Nothing but the space left between what went: no text of anybody.
+    if text.trim().is_empty() {
+        text.clear();
+    }
+    Ok(Stripped {
+        text,
+        blocks,
+        removed,
+        left,
+    })
 }
 
-fn remove_exact_paragraph(text: &str, needle: &str) -> Option<String> {
-    let idx = text.find(needle)?;
-    let before_ok = idx == 0 || text[..idx].ends_with('\n');
-    let end = idx + needle.len();
-    let after_ok =
-        end == text.len() || text[end..].starts_with('\n') || text[end..].starts_with("\r\n");
-    if !before_ok || !after_ok {
-        return None;
+/// Take the lines at `at` out of `text`, and the empty line that would then follow another.
+fn cut(text: &mut String, at: Range<usize>) {
+    let mut end = at.end;
+    for newline in ["\r\n", "\n"] {
+        if text[end..].starts_with(newline) {
+            end += newline.len();
+            break;
+        }
     }
-    let mut tail_start = end;
-    if text[tail_start..].starts_with("\r\n") {
-        tail_start += 2;
-    } else if text[tail_start..].starts_with('\n') {
-        tail_start += 1;
+    if text[..at.start].ends_with("\n\n") && text[end..].starts_with('\n') {
+        end += 1;
     }
-    let head = &text[..idx];
-    let tail = &text[tail_start..];
-    let mut out = String::with_capacity(head.len() + tail.len());
-    out.push_str(head);
-    if head.ends_with("\n\n") && tail.starts_with('\n') {
-        out.push_str(&tail[1..]);
-    } else {
-        out.push_str(tail);
-    }
-    Some(out)
+    text.replace_range(at.start..end, "");
 }
 
 /// Detect any legacy marker lines (`my-hub` / `my-skills`) in a managed file (used both during
@@ -350,15 +415,57 @@ mod tests {
     #[test]
     fn strip_legacy_and_imported_preserves_user_text_and_removes_duplicates() {
         let raw = "User intro.\n\n<!-- my-hub:identity:start -->\nOld identity\n<!-- my-hub:identity:end -->\n\n<!-- my-skills:rules:start -->\nOld rules\n<!-- my-skills:rules:end -->\n\n# Rules\nKeep short.\n\nUser footer.\n";
-        let (cleaned, blocks, deduped) =
-            strip_legacy_and_imported(raw, &["# Rules\nKeep short."]).unwrap();
-        assert_eq!(blocks.len(), 2);
-        assert_eq!(deduped, 1);
+        let stripped =
+            strip_legacy_and_imported(raw, &[imported("# Rules\nKeep short.", true)]).unwrap();
+        let cleaned = stripped.text;
+        assert_eq!(stripped.blocks.len(), 2);
+        assert_eq!(stripped.removed.len(), 1);
         assert!(cleaned.contains("User intro."));
         assert!(cleaned.contains("User footer."));
         assert!(!cleaned.contains("my-hub"));
         assert!(!cleaned.contains("my-skills"));
         assert!(!cleaned.contains("Keep short."));
         assert!(scan_legacy_markers(&cleaned).is_empty());
+    }
+
+    fn imported(text: &str, current: bool) -> Imported {
+        Imported {
+            note: "house".into(),
+            text: text.into(),
+            current,
+        }
+    }
+
+    /// Every copy goes, also behind one in the middle of a line, which is not a copy.
+    #[test]
+    fn every_copy_on_lines_of_its_own_goes() {
+        let old = "# Rules\nKeep every answer to the point, please.\n";
+        let raw = "I quote # Rules\nKeep every answer to the point, please.\n\nMine.\n\n# Rules\nKeep every answer to the point, please.\n\nMine too.\r\n# Rules\nKeep every answer to the point, please.";
+        let stripped = strip_legacy_and_imported(raw, &[imported(old, false)]).unwrap();
+        assert_eq!(
+            stripped.text,
+            "I quote # Rules\nKeep every answer to the point, please.\n\nMine.\n\nMine too.\r\n"
+        );
+        let [gone] = &stripped.removed[..] else {
+            panic!("{:?}", stripped.removed);
+        };
+        assert_eq!((gone.places, gone.text.as_deref()), (2, Some(old.trim())));
+        assert!(stripped.left.is_empty());
+    }
+
+    /// A line the person may have written themselves stays, unless it is the note as it is now.
+    #[test]
+    fn a_short_earlier_version_stays_and_is_named() {
+        let raw = "Mine.\nBe brief.\nMine too.\nBe brief.\n";
+        for short in ["Be brief.", "Be brief.\nMine too."] {
+            let stripped = strip_legacy_and_imported(raw, &[imported(short, false)]).unwrap();
+            assert_eq!(stripped.text, raw);
+            assert!(stripped.removed.is_empty());
+            assert_eq!(stripped.left[0].places, raw.matches(short).count());
+            let stripped = strip_legacy_and_imported(raw, &[imported(short, true)]).unwrap();
+            assert!(!stripped.text.contains(short) && stripped.left.is_empty());
+        }
+        assert!(places("x Be brief.\nBe brief. x\n", "Be brief.").is_empty());
+        assert!(places("anything", " \n").is_empty());
     }
 }

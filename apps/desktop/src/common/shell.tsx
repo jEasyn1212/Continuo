@@ -3,7 +3,7 @@ import type { SyncStatus } from "./saveStates";
 
 export type PageId = "library" | "machine" | "sync";
 /** Where on a page to start; only the sync page has more than one place. */
-export type Part = "overview" | "waiting" | "disclosure";
+export type Part = "overview" | "waiting" | "records" | "disclosure";
 /** `import_more`: a later batch into a library that is in use. */
 export type EntryId = "import" | "import_more" | "restore";
 

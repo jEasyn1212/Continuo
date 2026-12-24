@@ -71,6 +71,8 @@ fn previews() -> Vec<(&'static str, Value, &'static str, &'static str)> {
             "blocked",
             "ok",
         ),
+        // Nothing was interrupted: an empty answer, under the lock.
+        ("local.recover_preview", json!({}), "ok", "ok"),
         // No takeover happened here: found under the lock, like everything else.
         (
             "local.takeover_revert_preview",

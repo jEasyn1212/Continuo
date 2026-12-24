@@ -27,7 +27,7 @@ use crate::{
         },
         diff::Differ,
         drift::left::{self, Found, Left},
-        effective::{held::read_node, Landing, Ledger},
+        effective::{held::read_node, standing::Standing, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
         sync::{graded, links_into},
@@ -157,7 +157,7 @@ pub(super) fn fates(
     };
     let given_back = load_state(env.paths())?;
     // Landings that keep their files although the layout drops them: they cannot be rendered
-    // now, this machine never approved them, the person gave them back, or a landing that is not
+    // now, this machine never approved them or they are not open to it, or a landing that is not
     // ready uses the same root.
     let mut stuck: BTreeSet<String> = leaving
         .iter()
@@ -177,7 +177,7 @@ pub(super) fn fates(
                 })
             });
             if taken
-                || given_back.given_back(id, &landing.instance).is_some()
+                || Standing::of(&ledger, &given_back, id, &landing.instance) != Standing::Open
                 || !targets::judged(env, landing)
             {
                 stuck.insert(id.clone());
@@ -462,6 +462,10 @@ pub(super) struct Holding {
     pub reason: String,
     pub next: String,
 }
+
+/// What the person does when no entry waits for a decision, only links do.
+pub(super) const BY_LINKS: &str =
+    "没有要决定的条目：照 `links` 里每一条的 `next` 处理好，再同步一次";
 
 pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>> {
     let state = active(env)?.state;

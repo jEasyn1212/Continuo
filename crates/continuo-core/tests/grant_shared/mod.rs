@@ -190,6 +190,7 @@ impl Desk {
     }
 
     fn by(&self, person: &Person, method: &str, params: Value) -> Result<Value> {
+        grades::nobody_else(|caller| self.d.svc.call(caller, method, params.clone()));
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
         let result = self.d.svc.call(&caller, method, params);
         assert!(!format!("{result:?}").contains(PRIVATE), "{method}");

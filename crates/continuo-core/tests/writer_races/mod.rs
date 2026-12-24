@@ -314,36 +314,86 @@ fn what_is_left_alone_stays_so_however_often_going_back_is_interrupted() {
 /// was staged cannot go away, which is said, and the first file goes back all the same.
 #[test]
 fn a_staged_file_that_cannot_go_away_does_not_keep_the_others_from_going_back() {
-    let h = Home::new();
-    let shut = h.root.join("shut");
-    fs::create_dir(&shut).unwrap();
-    let mode =
-        |dir: &Path, mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
-    let mut batch = h.batch(1);
-    batch
-        .changes
-        .push(change(shut.join("b.md"), None, file("b")));
-    let old = state(&h.root);
-    let dir = shut.clone();
-    meanwhile(&h, ("node", "fsync", 2), move || mode(&dir, 0o500))
-        .apply(&h.lock, &batch)
-        .unwrap_err();
-    let staged: Vec<_> = fs::read_dir(&shut).unwrap().collect();
-    let staged = staged.into_iter().next().unwrap().unwrap().path();
-    for _ in 0..2 {
-        let e = h.writer.recover(&h.lock).unwrap_err();
-        assert_eq!(e.code, "journal_pending", "{e}");
-        assert_eq!(e.details.unwrap()["paths"], serde_json::json!([staged]));
-        assert_eq!(h.writer.unfinished().unwrap(), [staged.clone()]);
-        let now = state(&h.root);
-        let first = &batch.changes[0].path;
-        assert_eq!(now.get(first), old.get(first));
+    for unfinished in [false, true] {
+        let h = Home::new();
+        let shut = h.root.join("shut");
+        fs::create_dir(&shut).unwrap();
+        let mode =
+            |dir: &Path, mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        let mut batch = h.batch(1);
+        batch
+            .changes
+            .push(change(shut.join("b.md"), None, file("b")));
+        let old = state(&h.root);
+        let dir = shut.clone();
+        meanwhile(&h, ("node", "fsync", 2), move || mode(&dir, 0o500))
+            .apply(&h.lock, &batch)
+            .unwrap_err();
+        let staged: Vec<_> = fs::read_dir(&shut).unwrap().collect();
+        let staged = staged.into_iter().next().unwrap().unwrap().path();
+        if unfinished {
+            mode(&staged, 0);
+        }
+        for _ in 0..2 {
+            let e = h.writer.recover(&h.lock).unwrap_err();
+            assert_eq!(e.code, "journal_pending", "{e}");
+            assert_eq!(e.details.unwrap()["paths"], serde_json::json!([staged]));
+            assert_eq!(h.remains(), [staged.clone()]);
+            let first = &batch.changes[0].path;
+            assert_eq!(fs::read(first).unwrap(), old[first].1);
+        }
+        mode(&shut, 0o755);
+        let report = h.writer.recover(&h.lock).unwrap();
+        assert_eq!(report.action, Recovery::RolledBack);
+        assert_eq!(state(&h.root), old);
+        assert!(h.remains().is_empty());
     }
-    mode(&shut, 0o755);
-    let report = h.writer.recover(&h.lock).unwrap();
-    assert_eq!(report.action, Recovery::RolledBack);
-    assert_eq!(state(&h.root), old);
-    assert!(h.writer.unfinished().unwrap().is_empty());
+}
+
+/// The name of the temporary file for node `i` of the pending transaction.
+fn temporary_of(h: &Home, batch: &Changeset, i: usize) -> PathBuf {
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(h.journal()).unwrap()).unwrap();
+    let id = journal["data"]["receipt"]["id"].as_str().unwrap();
+    let name = format!(".continuo-{id}-{i}.tmp");
+    batch.changes[i].path.with_file_name(name)
+}
+
+/// A temporary file that was not finished goes away whatever became of the file it was for. It
+/// is no sign that this one was never written: going back stages the old file the same way.
+#[test]
+fn an_unfinished_temporary_file_says_nothing_about_the_file_it_was_for() {
+    for (step, written) in [("temp", false), ("dirsync", true)] {
+        let h = Home::new();
+        let batch = h.batch(2);
+        let old = state(&h.root);
+        interrupt(&h, "node", step, 2)
+            .apply(&h.lock, &batch)
+            .unwrap_err();
+        let second = batch.changes[1].path.clone();
+        let temp = temporary_of(&h, &batch, 1);
+        fs::write(&temp, b"0").unwrap();
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0)).unwrap();
+        fs::write(&second, THEIRS).unwrap();
+        let report = h.writer.recover(&h.lock).unwrap();
+        if written {
+            let paths = vec![second.clone()];
+            assert_eq!(report.action, Recovery::Blocked { paths });
+            assert!(temp.symlink_metadata().is_ok());
+            fs::write(&second, &old[&second].1).unwrap();
+            let report = h.writer.recover(&h.lock).unwrap();
+            assert_eq!(report.action, Recovery::RolledBack);
+            assert_eq!(state(&h.root), old);
+        } else {
+            assert_eq!(report.action, Recovery::RolledBack);
+            assert_eq!(report.kept, [second.clone()]);
+            let mut now = state(&h.root);
+            let theirs = now.insert(second.clone(), old[&second].clone()).unwrap();
+            assert_eq!(theirs.1, THEIRS);
+            assert_eq!(now, old);
+        }
+        assert!(temp.symlink_metadata().is_err());
+    }
 }
 
 /// A new directory that somebody else put a file of the batch into stays with that file, and so
@@ -375,7 +425,7 @@ fn a_new_directory_stays_with_somebody_elses_file() {
     fs::remove_file(&extra).unwrap();
     let report = h.writer.recover(&h.lock).unwrap();
     assert_eq!(report.action, Recovery::RolledBack);
-    assert_eq!(report.kept, [theirs.clone(), lib, dir.clone()]);
+    assert_eq!(report.kept, [dir.clone(), lib, theirs.clone()]);
     assert!(!dir.join("a.md").exists());
     assert_eq!(fs::read(&theirs).unwrap(), THEIRS);
     fs::remove_dir_all(&dir).unwrap();

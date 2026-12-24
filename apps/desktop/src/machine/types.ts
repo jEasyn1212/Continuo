@@ -1,6 +1,7 @@
 /** What the `local.*` operations answer, as far as this page reads it. */
 import type {
   Degradation,
+  EditedCopy,
   Effect,
   FileSummary,
   KeptPackage,
@@ -37,6 +38,7 @@ export interface Applied {
 /** `local.receipts`: the newest first, only those that can still be rolled back. */
 export interface Receipt {
   id: string;
+  /** Whose apply it was. One listed for another landing wrote a file that one reads too. */
   targets: string[];
   files: { path: string; change: FileSummary["change"] }[];
   /** `round`: written after a sync; `takeover`: undone as a whole batch only. */
@@ -47,6 +49,8 @@ export interface Receipt {
 /** `local.rollback_preview`. `binding` is the `plan` of `local.rollback`. */
 export interface RollbackPreview {
   receipt: string;
+  /** The landings whose apply it takes back. */
+  targets?: string[];
   binding: string;
   effects: Effect[];
   files: FileSummary[];
@@ -105,6 +109,10 @@ export interface TakeoverStatus {
   } | null;
   /** Given back with a takeover and not written since. */
   given_back: { target: string; batch_id: string; at: number }[];
+  /** The record is gone, and with it which landings were given back: none is written. */
+  lost: boolean;
+  /** Links into a copy a revert made, whose content somebody edited: no library has that. */
+  edited_copies: EditedCopy[];
   revert_incomplete: {
     batch_id: string;
     reason: string;
@@ -141,12 +149,34 @@ export interface MachineStatus extends Omit<
   left?: LeftBehind[];
 }
 
+/** `local.recover_preview`. Without `plan` nothing was interrupted. */
+export interface Interruption {
+  method?: string;
+  /** Every file is written; only the record is missing. */
+  complete?: boolean;
+  files: { path: string; state: "written" | "not_written" | "changed" }[];
+  /** Directories it wrote in that are not in their place any more. */
+  moved?: string[];
+  plan?: string;
+  effects?: Effect[];
+}
+export interface Settled {
+  /** Every file had been written: the record was completed and no file changed. */
+  finished: boolean;
+  restored: string[];
+  kept: string[];
+}
+
 /** `local.takeover_revert_preview`. */
 export interface RevertPreview {
   batch_id: string;
   ready: boolean;
-  /** Changed by something else since the takeover; never overwritten. */
+  /** Changed by something else since the takeover; overwritten only when chosen. */
   external_conflicts: string[];
+  /** Those of them that can go back to what they were before it. */
+  restorable?: string[];
+  /** Written by an attempt that stopped: put back first, as before that write. */
+  taken_back?: string[];
   plan: string;
   effects: Effect[];
   restore_paths: string[];
@@ -160,12 +190,16 @@ export interface RevertPreview {
   gives_back?: string[];
   /** Links into the library's checkout that are put back leading to a copy of their own. */
   fixed_links?: string[];
+  /** Such copies somebody edited since: each link needs a choice. */
+  edited_copies?: EditedCopy[];
   /** Only a person runs these; Continuo never stopped them. */
   legacy_entries_manual: LegacyEntry[];
 }
 export interface Reverted {
   restored_paths: string[];
   kept_paths: string[];
+  /** Changed files that went back, and where what they held is kept. */
+  replaced?: { path: string; backup: string | null }[];
   legacy_restored: boolean;
   backup_preserved: string;
   /** The round that brings the checkout to the latest commit again; the revert stands. */

@@ -441,9 +441,15 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                     .details(details))
             }
             (Some(_), None) => {
+                let mut details = at();
+                details["next"] = serde_json::json!(BY_RECLAIM);
+                let gone = match locator {
+                    Some(_) => format!("{} 里由 Continuo 写的那一段", path.display()),
+                    None => format!("Continuo 写的 {}", path.display()),
+                };
                 return Err(Code::ExternalChange
-                    .err("a managed region was removed by hand since Continuo wrote it; nothing was written")
-                    .details(at()))
+                    .err(format!("{gone}已经不在了，这次什么都没写；先决定放回去还是不要它"))
+                    .details(details))
             }
             (None, Some(_)) => {
                 return Err(Code::Blocked

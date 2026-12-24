@@ -114,14 +114,21 @@ impl Batch<'_> {
         let mut used = BTreeSet::new();
         let mut seen = BTreeSet::new();
         let mut stored = 0u64;
-        for Found {
-            mut row, content, ..
-        } in inventory.found
-        {
+        for found in inventory.found {
+            let quoted = found.quoted();
+            let Found {
+                mut row,
+                mut content,
+                ..
+            } = found;
             if !seen.insert(row.key.clone()) {
                 return Err(invalid());
             }
-            if let Some((id, compared)) = held.find(&row, &content)? {
+            let mut known = held.find(&row, &content)?;
+            if let (None, Some(files)) = (&known, &quoted) {
+                known = held.find(&row, &Content::Package(files.clone()))?;
+            }
+            if let Some((id, compared)) = known {
                 skipped.extend(row.sources.iter().map(|loc| Skip {
                     path: loc.source.path.clone(),
                     reason: SkipReason::Existing,
@@ -143,6 +150,17 @@ impl Batch<'_> {
                 };
             }
             if let Some(choice) = choices.get(&row.key) {
+                match quoted {
+                    Some(files) if choice.quote_description => content = Content::Package(files),
+                    None if !choice.quote_description => {}
+                    Some(_) => {
+                        return Err(Code::InvalidParams.err(format!(
+                            "技能「{}」要先给说明加上引号才能导入：选中它时带上 quote_description",
+                            row.id
+                        )))
+                    }
+                    None => return Err(invalid()),
+                }
                 let id = &choice.id;
                 if !row.selectable
                     || !is_id(id)
