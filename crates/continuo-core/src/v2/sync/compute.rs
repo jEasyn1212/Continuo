@@ -1201,7 +1201,11 @@ impl Engine<'_> {
             view.materializer(),
             sources.as_deref(),
             owned,
-        )?;
+        )
+        .map_err(|e| {
+            let now = served.iter().map(|s| (&s.id, &s.instance));
+            ledger.renamed(self.host, now, e)
+        })?;
         out.conflicts = outcome.conflicts;
         if let Some(merged) = outcome.merged {
             out.native = merged.changeset;

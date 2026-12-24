@@ -8,6 +8,7 @@ mod edited;
 mod known;
 mod left;
 mod new_value;
+mod renamed;
 mod same_secret;
 mod taken_back;
 use super::*;

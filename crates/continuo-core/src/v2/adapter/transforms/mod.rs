@@ -396,6 +396,9 @@ fn widened(effects: &mut Effects, at: &Option<String>, before: u32, after: u32, 
 pub const BY_RECLAIM: &str =
     "先看改了什么、能怎么处理（local.status），处理掉那处手改（local.reclaim），再试一次";
 
+/// Continuo wrote what is there at some time, and this machine has no record of it.
+pub const NO_RECORD: &str = "no_record";
+
 /// Every managed region the plan writes must still be what this machine last wrote there,
 /// judged per path and locator against the newest recorded fragment:
 ///
@@ -447,9 +450,11 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                     .details(at()))
             }
             (None, Some(_)) => {
+                let mut details = at();
+                details["reason"] = serde_json::json!(NO_RECORD);
                 return Err(Code::Blocked
                     .err("文件里已经有一段 Continuo 的内容，但这台电脑没有写过它的记录，所以没有写")
-                    .details(at()))
+                    .details(details));
             }
             (None, None) => {}
         }

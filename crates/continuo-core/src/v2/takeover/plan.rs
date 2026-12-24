@@ -1319,6 +1319,8 @@ impl Takeover<'_> {
             Ok(outcome) => outcome,
             Err(err) => {
                 let ledger = Ledger::load(self.paths, self.writer)?.ledger;
+                let now = landings.iter().map(|l| (&l.target.id, &l.instance));
+                let err = ledger.renamed(self.host, now, err);
                 let released =
                     grants::Released::new(&ledger, self.host, self.paths, self.staging.env());
                 let read = |path: &Path| read_node(self.guard, path);
