@@ -10,11 +10,13 @@ import {
   Empty,
   ErrorNotice,
   LandingLabel,
+  LinksInTheWay,
   Page,
   Panel,
   patient,
   Reload,
   sharersOf,
+  SyncAgain,
   useAgents,
   useConnection,
   useLoad,
@@ -116,6 +118,10 @@ export function MachinePage() {
       ) : (
         <>
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
+          <LinksInTheWay
+            links={status.data?.held_back?.links}
+            action={<SyncAgain />}
+          />
           {layout && (
             <div className="machine-landings">
               <Panel

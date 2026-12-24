@@ -2241,6 +2241,28 @@ test("What waits for a decision is counted without what stands still", async () 
   expect(card("先停着")).toHaveLength(1);
 });
 
+test("Each link that keeps the library back is told with why and what helps", async () => {
+  answers["local.status"] = {
+    targets: [],
+    unavailable: [],
+    held_back: {
+      items: [],
+      links: ["a", "b"].map((name) => ({
+        path: `/Users/me/bin/${name}`,
+        reason: `${name} 读不到`,
+        next: `删掉 ${name}`,
+      })),
+    },
+  };
+  await open();
+  const part = await screen.findByRole("region", { name: "挡着更新的链接" });
+  expect(part.textContent).toContain("有 2 条链接还指着知识库的文件夹");
+  for (const name of ["a", "b"])
+    expect(part.textContent).toContain(
+      `~/bin/${name}：${name} 读不到。怎么处理：删掉 ${name}。`,
+    );
+});
+
 test("A round that wrote nothing at all says why, once", async () => {
   answers["sync.status"] = status({
     last_error: {
