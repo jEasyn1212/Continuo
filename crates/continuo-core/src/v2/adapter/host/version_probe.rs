@@ -3,7 +3,7 @@
 use super::HostView;
 use crate::v2::{
     adapter::manifest::version::Version,
-    contract::{NodeKind, PathGuard, PathScope, ReadOnlyView},
+    contract::{cancel, NodeKind, PathGuard, PathScope, ReadOnlyView},
     programs::{Program, Programs},
 };
 use std::{
@@ -53,6 +53,8 @@ pub(super) struct Question {
 /// else. While it stays the same, so does the version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Basis {
+    /// Where it was found.
+    program: PathBuf,
     files: Vec<(PathBuf, Option<[i128; 5]>)>,
     commit: Option<String>,
 }
@@ -75,7 +77,7 @@ impl Question {
             // Slow with the rest, but the version is there: Hermes looks for updates after it.
             Ok(Said::Part(line)) => line
                 .and_then(|line| said(&line))
-                .map_or(Answer::Silent("timeout"), Answer::Version),
+                .map_or(Answer::Silent(TIMEOUT), Answer::Version),
             Err(why) => Answer::Silent(why),
         }
     }
@@ -83,8 +85,27 @@ impl Question {
     /// `None` when a later version could look the same from here: a script that starts something
     /// else, or code that is no Git checkout.
     pub fn basis(&self) -> Option<Basis> {
+        let (basis, whole) = self.look();
+        whole.then_some(basis)
+    }
+
+    /// The program as it is now, without running it, and whether that is all its version can
+    /// depend on. Takes a moment only, so it can be done under the lock.
+    pub fn look(&self) -> (Basis, bool) {
+        let mut basis = Basis {
+            program: self.program.clone(),
+            files: Vec::new(),
+            commit: None,
+        };
+        let whole = self.look_into(&mut basis).unwrap_or(false);
+        (basis, whole)
+    }
+
+    fn look_into(&self, basis: &mut Basis) -> Option<bool> {
         let real = self.program.canonicalize().ok()?;
-        let mut files = vec![(real.clone(), Some(stat(&real)?))];
+        let file = stat(&real);
+        basis.files.push((real.clone(), file));
+        file?;
         let start = first_bytes(&real)?;
         let code = self.code.as_ref().filter(|root| {
             root.canonicalize().is_ok_and(|root| real.starts_with(root))
@@ -92,23 +113,19 @@ impl Question {
                     && String::from_utf8_lossy(&start).contains(&format!("{}/", root.display()))
         });
         let Some(root) = code else {
-            let whole = executable(&start) && !super::stopped::forwards(&self.program);
-            return whole.then_some(Basis {
-                files,
-                commit: None,
-            });
+            return Some(executable(&start) && !super::stopped::forwards(&self.program));
         };
         // The version files next to the code, and where Git keeps the tags the version may be
         // counted from.
         let beside = FILES.iter().chain(&[".git/packed-refs", ".git/refs/tags"]);
-        files.extend(beside.map(|file| root.join(file)).map(|path| {
-            let now = stat(&path);
-            (path, now)
-        }));
-        Some(Basis {
-            files,
-            commit: Some(commit(root)?),
-        })
+        basis
+            .files
+            .extend(beside.map(|file| root.join(file)).map(|path| {
+                let now = stat(&path);
+                (path, now)
+            }));
+        basis.commit = commit(root);
+        Some(basis.commit.is_some())
     }
 }
 
@@ -411,6 +428,11 @@ fn ask_codex(program: PathBuf, search: String) -> Question {
     }
 }
 
+/// It ran out of time.
+pub(super) const TIMEOUT: &str = "timeout";
+/// Nobody waits for the answer any more: the call it was for was cancelled.
+pub(super) const CANCELLED: &str = "cancelled";
+
 /// The first line a program printed, if it printed one.
 enum Said {
     All(Option<String>),
@@ -421,7 +443,7 @@ enum Said {
 /// First line `<program> --version` prints, run with `search` as PATH, nothing else of the
 /// environment and a throwaway HOME (and `<home_var>`), killed as a process group after
 /// `patience`. It is left to finish until then: a program that looks for updates may be in the
-/// middle of something. `Err` when it failed.
+/// middle of something. `Err` when it failed, or the call was cancelled.
 #[cfg(unix)]
 fn launcher_line(
     program: &Path,
@@ -432,11 +454,18 @@ fn launcher_line(
     use std::{
         io::{ErrorKind, Read},
         os::{fd::AsRawFd, unix::process::CommandExt},
-        process::{Command, Stdio},
+        process::{Child, Command, Stdio},
         time::Instant,
     };
     const PAUSE: Duration = Duration::from_millis(10);
     const FAILED: &str = "failed";
+    let end = |child: &mut Child| {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     let temp = tempfile::tempdir().map_err(|_| FAILED)?;
     let start = Instant::now();
     let mut child = loop {
@@ -465,13 +494,13 @@ fn launcher_line(
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break true,
             Ok(Some(_)) => return Err(FAILED),
+            Ok(None) if cancel::cancelled() => {
+                end(&mut child);
+                return Err(CANCELLED);
+            }
             Ok(None) if start.elapsed() < patience => std::thread::sleep(PAUSE),
             _ => {
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                end(&mut child);
                 break false;
             }
         }

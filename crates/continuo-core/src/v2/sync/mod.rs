@@ -85,6 +85,11 @@ pub trait Hooks {
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
     }
+    /// Landings the layout of `commit` dropped whose agent has no version Continuo writes for
+    /// now, with why. Taking them away waits for the version like writing would.
+    fn dropped(&self, _commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        Ok(BTreeMap::new())
+    }
     /// Whether what is still recorded for `place`, which its landing left, can be judged on this
     /// machine now. Without an answer nothing there is taken for gone.
     fn judged(&self, _place: &Landing) -> bool {

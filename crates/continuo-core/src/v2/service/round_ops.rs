@@ -3,7 +3,8 @@
 //!
 //! 1. locked: recover, the checks before any sync, the recorded approval and baseline;
 //! 2. network: recognize the remote, fetch its `main` to a ref of its own, and look once more
-//!    whether both are still the same;
+//!    whether both are still the same. Then the agents are asked for their versions, all at the
+//!    same time and without the transaction lock;
 //! 3. locked, no network: judge that commit against the head, approval and baseline of now,
 //!    merge, run the effective round and decide exactly which commit to publish;
 //! 4. network: publish that commit;
@@ -13,7 +14,7 @@
 //! anywhere needs no record of its own: a fetched ref is only a cache, an integrated `main` is
 //! published by the next round, and a push that was not recorded is found on the remote.
 use super::{
-    recover,
+    asked_first, effective_ops, recover,
     repo_ops::{applied, settled, sync_plan, SyncPlan},
     state::{active, trusted_staging},
     unchanged::Unchanged,
@@ -59,20 +60,17 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
         false => NETWORK,
     });
     let (s, approval) = {
-        let lock = ctx.env.lock()?.with_round(round.clone());
-        recover(ctx.env, &lock)?;
+        let lock = asked_first(ctx.env, || {
+            let lock = ctx.env.lock()?.with_round(round.clone());
+            recover(ctx.env, &lock)?;
+            Ok(lock)
+        })?;
         let plan = sync_plan(ctx)?;
         let s = trusted_staging(ctx.env, &plan.state);
         let Some(url) = &plan.remote else {
             s.check_sync(&plan.head, None, None)?;
-            ctx.caller.cancel().check()?;
-            return cancel::uncancellable(|| {
-                let mut value = applied(ctx, &lock, &plan.head, None)?;
-                value["head"] = json!(plan.head);
-                value["remote"] = Value::Null;
-                value["pushed"] = json!(false);
-                Ok(value)
-            });
+            drop(lock);
+            return alone(ctx, &round);
         };
         // An interrupted device request is settled first, in one piece like the request itself:
         // the one time a round looks at the remote under the transaction lock.
@@ -88,7 +86,9 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
 
     // A person's operation goes first: a background round that finds one gives up here (its
     // environment never waits), with nothing changed but the fetched ref.
-    let lock = lock_while_fresh(ctx, &round, &s, &approval, observed.as_deref(), &mut left)?;
+    let news = observed.as_deref().filter(|tip| approval.is_news(tip));
+    let confirm = news.map(|tip| || s.confirm(&round, &approval, tip).map(drop));
+    let lock = lock_while_fresh(ctx, confirm, &mut left)?;
     // Written in one piece. A cancellation counts again after it: what was not sent stays here.
     let Received {
         mut value,
@@ -152,6 +152,22 @@ pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
     })
 }
 
+/// A round of a library that has no remote. The round lock is held, so it cannot get one
+/// meanwhile.
+fn alone(ctx: &Ctx, round: &Arc<RoundLock>) -> Result<Value> {
+    let confirm = None::<fn() -> Result<()>>;
+    let lock = lock_while_fresh(ctx, confirm, &mut { Duration::ZERO })?.with_round(round.clone());
+    let plan = sync_plan(ctx)?;
+    trusted_staging(ctx.env, &plan.state).check_sync(&plan.head, None, None)?;
+    cancel::uncancellable(|| {
+        let mut value = applied(ctx, &lock, &plan.head, None)?;
+        value["head"] = json!(plan.head);
+        value["remote"] = Value::Null;
+        value["pushed"] = json!(false);
+        Ok(value)
+    })
+}
+
 /// `e`, and what is known besides.
 pub(super) fn with(e: crate::Error, facts: &Value) -> crate::Error {
     let mut details = e.details.clone().unwrap_or_else(|| json!({}));
@@ -169,29 +185,39 @@ fn within<T>(left: &mut Duration, step: impl FnOnce() -> T) -> T {
     result
 }
 
-/// The transaction lock for step 3, with the remote verified at most `FRESH` before it. Others
-/// may keep this machine busy; then the round gives up like any operation that waits too long.
+/// The transaction lock for step 3, with the remote verified at most `FRESH` before it
+/// (`confirm`, when it has something new) and every agent asked for its version before it. Under
+/// the lock only the programs that answered are looked at: one that was replaced meanwhile is
+/// asked once more without the lock, and when that happens again its targets wait. Others may
+/// keep this machine busy; then the round gives up like any operation that waits too long.
 fn lock_while_fresh(
     ctx: &Ctx,
-    round: &RoundLock,
-    s: &Staging,
-    approval: &Approval,
-    observed: Option<&str>,
+    confirm: Option<impl Fn() -> Result<()>>,
     left: &mut Duration,
 ) -> Result<TxLock> {
+    let (env, probes) = (ctx.env, ctx.env.probes());
+    let mut seen = Instant::now();
+    let mut asked_again = false;
+    probes.ask_anew(&effective_ops::agents(env), env.guard())?;
     for _ in 0..3 {
-        let start = Instant::now();
-        let lock = ctx.env.lock()?;
-        recover(ctx.env, &lock)?;
+        if let Some(confirm) = confirm.as_ref().filter(|_| seen.elapsed() > FRESH) {
+            within(left, confirm)?;
+            seen = Instant::now();
+        }
+        let lock = env.lock()?;
+        recover(env, &lock)?;
         ctx.caller.cancel().check()?;
-        let Some(tip) = observed.filter(|tip| approval.is_news(tip)) else {
-            return Ok(lock);
-        };
-        if start.elapsed() <= FRESH {
+        let replaced = probes.replaced(env.guard());
+        let settled = replaced.is_empty() || asked_again;
+        if settled && (confirm.is_none() || seen.elapsed() <= FRESH) {
+            probes.give_up(replaced);
             return Ok(lock);
         }
         drop(lock);
-        within(left, || s.confirm(round, approval, tip))?;
+        if !settled {
+            asked_again = true;
+            probes.ask_anew(&replaced, env.guard())?;
+        }
     }
     Err(Code::Busy.err("other operations of this machine kept the round waiting"))
 }

@@ -66,7 +66,13 @@ pub fn time_left(limit: Duration) -> Duration {
     })
 }
 
-fn swap<T>(token: Option<Cancel>, call: impl FnOnce() -> T) -> T {
+/// The thread's current token, for another thread that works for the same call ([`within`]).
+pub(crate) fn current() -> Option<Cancel> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Run `call` with `token` as the thread's current one.
+pub(crate) fn within<T>(token: Option<Cancel>, call: impl FnOnce() -> T) -> T {
     struct Restore(Option<Cancel>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -79,12 +85,12 @@ fn swap<T>(token: Option<Cancel>, call: impl FnOnce() -> T) -> T {
 
 /// Run `call` with `token` as the thread's current cancellation token.
 pub fn scope<T>(token: &Cancel, call: impl FnOnce() -> T) -> T {
-    swap(Some(token.clone()), call)
+    within(Some(token.clone()), call)
 }
 
 /// Run `call` with no current token (a committing transaction).
 pub fn uncancellable<T>(call: impl FnOnce() -> T) -> T {
-    swap(None, call)
+    within(None, call)
 }
 
 /// True when the thread's current call was cancelled. Long-running steps (Git subprocesses)

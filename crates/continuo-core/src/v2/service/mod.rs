@@ -7,12 +7,16 @@
 //! 4. `Confirm::Always` operations from callers that cannot confirm → `needs_local_confirmation`;
 //! 5. no registered handler → `not_implemented`;
 //! 6. read handlers run. Mutating handlers `prepare` (no side effects) and `authorize` decides
-//!    from the real plan; then the service takes the one `TxLock`, recovers any unfinished
-//!    writer or Git transaction, asks the agents once more whether they still have the versions
-//!    the plan was made for (each was asked only once until then, see `adapter::host::probes`),
-//!    runs `prepare` again under the lock and requires the same binding and effects
+//!    from the real plan; then the service asks the agents once more whether they still have the
+//!    versions the plan was made for (each was asked only once until then, see
+//!    `adapter::host::probes`), takes the one `TxLock`, makes sure that the programs that
+//!    answered are still there, recovers any unfinished writer or Git transaction, runs
+//!    `prepare` again under the lock and requires the same binding and effects
 //!    (`confirmation_stale` when a confirmation was given, `plan_changed` otherwise), and only
 //!    then calls `commit` with the lock and the confirmation proof.
+//!
+//! No agent is ever waited for while the `TxLock` is held: what needs a version nobody asked
+//! for yet gives the lock back, asks and starts over (`asked_first`).
 //!
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod adapter_ops;
@@ -55,8 +59,9 @@ use crate::{Error, Result};
 use serde_json::{json, Value};
 use std::{
     any::Any,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -203,8 +208,10 @@ impl ServiceEnv {
             Some(HandlerKind::Read) => Want::Known { recent: self.page },
             _ => Want::Fresh,
         };
+        // A plain read holds no lock and may wait where it is.
+        let ahead = !matches!(handlers::handler(method), Some(Handler::Read(_)));
         Self {
-            probes: self.probes.next_operation(want),
+            probes: self.probes.next_operation(want, ahead),
             ..self.clone()
         }
     }
@@ -445,14 +452,16 @@ impl Service {
                     return read(&ctx, &params);
                 }
                 // Everything is read under the lock, never a part of it before waiting.
-                let lock = env.lock()?;
-                read(
-                    &Ctx {
-                        lock: Some(&lock),
-                        ..ctx
-                    },
-                    &params,
-                )
+                asked_first(env, || {
+                    let lock = env.lock()?;
+                    read(
+                        &Ctx {
+                            lock: Some(&lock),
+                            ..ctx
+                        },
+                        &params,
+                    )
+                })
             }
             Handler::Join if op.method == "repo.join" && op.confirm == Confirm::Always => {
                 sync_ops::join(&ctx, &params)
@@ -496,6 +505,87 @@ fn excludes_rounds(op: &Operation) -> bool {
         || op.method == "device.confirm_recipient"
 }
 
+/// Operations that end in a round over every landing of this machine, also those their own plan
+/// says nothing about.
+fn ends_in_round(op: &Operation, params: &Value) -> bool {
+    match op.method {
+        "local.reclaim" => params["action"] == "reclaim",
+        "layout.select"
+        | "layout.set_vars"
+        | "library.delete"
+        | "library.rename_id"
+        | "library.write"
+        | "local.takeover_revert"
+        | "sync.resolve"
+        | "vendor.update" => true,
+        _ => false,
+    }
+}
+
+/// What `look` finds under the lock, once it needs no version of an agent that was not asked
+/// yet: until then the lock is given back, the agents are asked and it looks again. It must be
+/// free of side effects besides recovery.
+fn asked_first<T>(env: &ServiceEnv, mut look: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        let seen = look();
+        let needed = env.probes().needed();
+        if needed.is_empty() {
+            return seen;
+        }
+        // Whatever it holds, the lock included.
+        drop(seen);
+        env.probes().ask_anew(&needed, env.guard())?;
+        super::secrets::grants::refresh();
+    }
+}
+
+/// The lock to write under. The agents are asked again before it (`Probes::settle`), and under
+/// it nothing is started any more: only the programs that answered are compared with what is
+/// there now. One that was replaced in between is asked once more, without the lock; when that
+/// happens again, nothing is written for it. The result says whether an agent the plan was made
+/// for does not answer any more.
+fn lock_to_write(
+    ctx: &Ctx,
+    params: &Value,
+    confirmed: bool,
+    changed: Code,
+) -> Result<(TxLock, bool)> {
+    let (env, probes) = (ctx.env, ctx.env.probes());
+    let also = match ends_in_round(ctx.op, params) {
+        true => effective_ops::agents(env),
+        false => BTreeSet::new(),
+    };
+    let round = match excludes_rounds(ctx.op) {
+        true => Some(Arc::new(env.round()?)),
+        false => None,
+    };
+    let lock = || -> Result<TxLock> {
+        let lock = env.lock()?;
+        Ok(match &round {
+            Some(round) => lock.with_round(round.clone()),
+            None => lock,
+        })
+    };
+    let settle = || probes.settle(env.guard(), confirmed, changed, &also);
+    let mut silenced = settle()?;
+    let held = lock()?;
+    if probes.replaced(env.guard()).is_empty() {
+        return Ok((held, silenced));
+    }
+    drop(held);
+    silenced |= settle()?;
+    let held = lock()?;
+    let replaced = probes.replaced(env.guard());
+    if !replaced.is_empty() {
+        probes.give_up(replaced);
+        if confirmed {
+            return Err(probes.no_answer());
+        }
+        silenced = true;
+    }
+    Ok((held, silenced))
+}
+
 /// Prepare, confirm, ask for what has to be typed, then prepare again under the lock and commit.
 fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let Change {
@@ -509,25 +599,28 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // An interrupted transaction is finished (or reported) before anything is
     // planned, so no plan is ever judged against half-written bytes. Nothing is
     // created on a machine without local state.
-    let early = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
-        let lock = env.lock_for(op)?;
-        let report = recover(env, &lock)?;
-        Some((lock, report))
-    } else {
-        None
-    };
-    let prepared = prepare(
-        &Ctx {
-            lock: early.as_ref().map(|(lock, _)| lock),
-            ..*ctx
-        },
-        params,
-    )?;
-    // Never held while a person reads and answers the confirmation.
-    let early = early.map(|(lock, report)| {
-        drop(lock);
-        report
-    });
+    // The lock is never held while a person reads and answers the confirmation, or while an
+    // agent is asked for its version.
+    let mut early: Option<RecoveryReport> = None;
+    let prepared = asked_first(env, || {
+        let lock = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
+            let lock = env.lock_for(op)?;
+            let report = recover(env, &lock)?;
+            if report.action != Recovery::None {
+                early = Some(report);
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        prepare(
+            &Ctx {
+                lock: lock.as_ref(),
+                ..*ctx
+            },
+            params,
+        )
+    })?;
     let (effects, summary) = readable(env.home(), &prepared.effects, &prepared.summary);
     let confirmation: Option<Confirmation> = authorize_with(
         op.confirm,
@@ -545,13 +638,6 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // waits for a person. Checked again below like the confirmation itself.
     let typed = ask.map(|ask| ask(ctx, &prepared)).transpose()?;
     caller.cancel().check()?;
-    let lock = env.lock_for(op)?;
-    let mut writer = recover(env, &lock)?;
-    if writer.action == Recovery::None {
-        if let Some(early) = early.filter(|r| r.action != Recovery::None) {
-            writer = early;
-        }
-    }
     // What refuses the plan after this point also throws away what was typed for it.
     let discarded = |e: Error| match (&typed, e.details.clone()) {
         (None, _) => e,
@@ -567,10 +653,17 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         true => Code::ConfirmationStale,
         false => Code::PlanChanged,
     };
-    let silenced = env
-        .probes()
-        .settle(env.guard(), confirmation.is_some(), changed)
-        .map_err(discarded)?;
+    let (lock, silenced) =
+        lock_to_write(ctx, params, confirmation.is_some(), changed).map_err(|e| {
+            match changed.is(&e) || Code::ProbeFailed.is(&e) {
+                true => discarded(e),
+                false => e,
+            }
+        })?;
+    let mut writer = recover(env, &lock)?;
+    if let (Recovery::None, Some(early)) = (&writer.action, early) {
+        writer = early;
+    }
     let again = prepare(
         &Ctx {
             lock: Some(&lock),

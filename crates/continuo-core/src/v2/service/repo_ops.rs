@@ -353,11 +353,9 @@ pub(super) fn applied(
         Ok(None) => {}
         Err(e) => value["takeover"] = local(e)?,
     }
-    // The remote may have kept this round waiting; an agent that did not answer in time only
+    // The agents were asked before the lock was taken; one that did not answer in time only
     // holds back its own targets.
-    let settled = (ctx.env.probes()).settle(ctx.env.guard(), false, Code::PlanChanged);
-    let round = settled.and_then(|_| super::effective_ops::round(ctx.env, lock, head, fetched_at));
-    value["apply"] = match round {
+    value["apply"] = match super::effective_ops::round(ctx.env, lock, head, fetched_at) {
         Ok(report) => report,
         Err(e) => local(e)?,
     };
