@@ -60,6 +60,7 @@ export const OPERATIONS = {
   "secret.forget": "移除密钥",
   "secret.publish": "发布密钥",
   "secret.grant": "放行密钥",
+  "secret.grant_again": "一起重新放行",
   "secret.revoke": "收回放行",
   "device.list": "列出设备",
   "device.setup": "设置本机钥匙",

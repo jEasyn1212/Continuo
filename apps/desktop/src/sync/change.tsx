@@ -13,7 +13,7 @@ import {
 } from "../common";
 
 type Result =
-  | { kind: "done" | "note"; text: string; steps?: string[] }
+  | { kind: "done" | "note"; text: string; steps?: string[]; failed?: string[] }
   | { kind: "failed"; error: unknown };
 
 /** What a round leaves for the person to do by hand; `sync.run` tells it with `apply`. */
@@ -40,7 +40,8 @@ export function useChange(reread: () => void) {
 
   async function change<T>(
     start: () => Promise<LocalOutcome<T>>,
-    done: string | ((data: T) => string),
+    /** `failed`: the parts of it that did not happen, each with why. */
+    done: string | ((data: T) => string | { text: string; failed: string[] }),
   ): Promise<LocalOutcome<T> | null> {
     if (busy) return null;
     setBusy(true);
@@ -48,12 +49,14 @@ export function useChange(reread: () => void) {
     const outcome = await start();
     if (!there.current) return outcome;
     setBusy(false);
-    if (outcome.status === "done")
+    if (outcome.status === "done") {
+      const said = typeof done === "string" ? done : done(outcome.data);
       setResult({
         kind: "done",
-        text: typeof done === "string" ? done : done(outcome.data),
+        ...(typeof said === "string" ? { text: said } : said),
         steps: stepsOf(outcome.data),
       });
+    }
     if (outcome.status === "stale")
       setResult({
         kind: "note",
@@ -89,6 +92,7 @@ export function Outcome({
     return (
       <div className="notice" role="status">
         <p>{result.text}</p>
+        <Listed title="这些没有做成" items={result.failed ?? []} />
         <Listed title="还要你自己做" items={result.steps ?? []} />
       </div>
     );

@@ -136,6 +136,12 @@ const OWNER: Record<string, [title: string, next: string]> = {
 const minutes = (seconds: number) =>
   seconds < 60 ? `${seconds} 秒` : `${Math.ceil(seconds / 60)} 分钟`;
 
+/** Why nothing was released; what to do about it is in the service's own words. */
+const RELEASES: Record<string, string> = {
+  none_together: "没有能一起重新放行的",
+  not_lapsed: "有一条现在不用重新放行，请刷新再看",
+  secret_too_common: "这个密钥太短，或者和别的文字分不开，不能放行",
+};
 /** Why a round stopped before anything was sent: the private repository was not reached or not
  * trusted, or this computer's own copy cannot be read. */
 const REMOTE: Record<string, [title: string, next: string]> = {
@@ -439,6 +445,13 @@ export function describeError(
     return {
       title: `连接「${String(details.entry)}」在文件里可能还有放行过的密钥，没有写入`,
       next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
+  const refused = RELEASES[String(details.reason)];
+  if (refused && code === "blocked")
+    return {
+      title: `${refused}，没有做任何改动`,
+      next: `${plainText(message).replace(/。$/, "")}。`,
       detail: detailOf(code, message, details),
     };
   if (details.reason === "special_permissions")
