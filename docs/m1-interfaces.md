@@ -1745,7 +1745,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - 确认不了时返回 `git_failed`，写到一半的返回 `journal_pending`：`paths` 是锁文件，`git: [{pid, name}]` 是占着它的程序（列不出程序时为空），`next` 写明什么情况下可以手工删。等那些程序结束，再同步一次就好。
   - **第一次建检出目录**时 Git 被强杀，留下的是一个缺文件的目录。以前会当成已经建好，缺的文件像是有人删的；现在没有索引文件的检出目录算没建完（`worktree_head` 返回空），下次把缺的补齐，`repo.init` 和 `repo.join` 重来时也认得它。期间有人放进去的不同内容不覆盖，返回 `external_change`。
   - 换的时候有人改了其中一个文件：以前整个都不换回去，`HEAD` 却停在新版本，下一轮就当成已经换好了。现在那个文件留着，放在 `details.kept`，其余换回旧版本，`HEAD` 也回去；下一轮再换时返回 `external_change`，点名那个文件。
-  - 换回去也失败：报错里点名没换回去的文件，这一轮留着没做完。恢复时不看 `HEAD` 停在哪，而是把两个版本之间变过的文件逐个核对，该接着换的接着换（`Staging::resume`）。Git 是先删旧文件再写新的，所以可能缺文件，或只写了开头；恢复时这样的文件算 Git 停下的地方，不算有人改过。平时的检出（`Staging::checkout`）遇到缺文件，照旧当作有人删的。
+  - 换回去也失败：报错里点名没换回去的文件，这一轮留着没做完。恢复时不看 `HEAD` 停在哪，而是把两个版本之间变过的文件逐个核对，该接着换的接着换（`Staging::resume`）。Git 是先删旧文件再写新的，所以可能缺文件，或只写了开头（后面可以跟着空字节，长度不超过原文，和写入器的临时文件用同一条规则 `writer::begun`）；恢复时这样的文件算 Git 停下的地方，不算有人改过。平时的检出（`Staging::checkout`）遇到缺文件，照旧当作有人删的。
   - agent 的文件已经退回、只有检出目录退不回去的，下次恢复从检出目录接着做。以前会把那张已经退掉的回执当成还算数，从此一直停着。
   - 用例：`v2_git` 的 `a_checkout_goes_back_around_a_file_somebody_else_wrote`、`a_checkout_that_cannot_go_back_either_is_not_taken_for_done`、`a_git_that_is_killed_locks_nobody_out`、`a_lock_that_is_held_stays`、`a_first_checkout_that_is_killed_is_made_again`；`codex_landings::halfway::a_git_that_is_killed`。
 
