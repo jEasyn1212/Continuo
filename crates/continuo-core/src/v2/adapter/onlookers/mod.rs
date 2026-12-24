@@ -1,11 +1,14 @@
-//! Agents on this machine that Continuo does not write for now, and what they read all the same:
-//! their own files may be links to those of another agent, one entry at a time or a whole folder,
-//! or one file under two names (docs/m1-interfaces.md, "跳过").
+//! What the agents on this machine read besides what Continuo writes for them: their own files may
+//! be links to those of another agent, one entry at a time or a whole folder, or one file under two
+//! names (docs/m1-interfaces.md, "跳过").
 //!
 //! [`Reads`] follows every place an agent reads to where it really is, with nothing but `lstat`,
 //! `readlink` and directory listings: no file is opened. A place is known by what it is on the
 //! disk, so another spelling of its path, or a second name of the same file, is the same place.
-use crate::v2::contract::{paths::identity, Effect, EffectKind, FileChange, NodeState, PathScope};
+use crate::v2::contract::{
+    paths::{identity, names_of},
+    Effect, EffectKind, FileChange, NodeState, PathScope,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
@@ -64,11 +67,13 @@ pub struct Reads {
     unsure: Option<PathBuf>,
 }
 
-/// An agent that reads here without being written to, or without being written to now.
+/// An agent that reads here without being written to.
 #[derive(Debug)]
 pub struct Onlooker {
     pub agent: String,
     pub home: PathBuf,
+    /// Continuo writes it now, at other places.
+    pub written: bool,
     scopes: Vec<PathScope>,
     reads: Reads,
 }
@@ -89,20 +94,10 @@ fn of_the_system(_: &Metadata) -> bool {
     false
 }
 
-#[cfg(unix)]
-fn names_of_file(meta: &Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::nlink(meta)
-}
-
-#[cfg(not(unix))]
-fn names_of_file(_: &Metadata) -> u64 {
-    1
-}
-
 /// How many names the file at `path` has; 0 when there is none.
 pub fn names_at(path: &Path) -> u64 {
     fs::symlink_metadata(path).map_or(0, |meta| match meta.is_file() {
-        true => names_of_file(&meta),
+        true => names_of(&meta),
         false => 1,
     })
 }
@@ -238,7 +233,7 @@ impl Walk<'_> {
                 if (self.enter)(&place) {
                     self.below(&place, &called, scope, how);
                 }
-            } else if names_of_file(&meta) > 1 {
+            } else if names_of(&meta) > 1 {
                 self.found(&meta, &place, &called, how);
             }
         }
@@ -296,7 +291,7 @@ impl Reads {
                 let above = || self.above.get(&id).filter(|_| n == 0);
                 if let Some(seen) = self.at.get(&id).or_else(above) {
                     let mut seen = seen.clone();
-                    let one_of_two = meta.is_file() && names_of_file(&meta) > 1;
+                    let one_of_two = meta.is_file() && names_of(&meta) > 1;
                     if n == 0 && one_of_two && seen.how == How::Direct && seen.through != path {
                         seen.how = How::SameFile;
                     }
@@ -323,6 +318,7 @@ impl Onlooker {
         Self {
             agent: agent.to_owned(),
             home: home.to_path_buf(),
+            written: false,
             scopes,
             reads,
         }

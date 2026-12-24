@@ -342,10 +342,9 @@ fn a_no_of_the_other_landing_is_named_with_the_way_back() {
         assert!(e.message.contains(other), "{e}");
         assert!(e.message.contains("选过不要"), "{e}");
         let next = details["next"].as_str().unwrap();
-        assert!(
-            next.contains(other) && next.contains("sync.unpin"),
-            "{next}"
-        );
+        let commands = format!("continuo unpin --item {other}");
+        assert!(next.contains(&commands), "{next}");
+        assert!(!next.contains("sync."), "{next}");
         assert_eq!(details["others"][0]["state"], "kept", "{details:#}");
         house.ok("sync.unpin", json!({"item": other}));
         house.follows();

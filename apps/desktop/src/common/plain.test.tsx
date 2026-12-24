@@ -17,7 +17,7 @@ const CORE = [
   "/Users/me/x 现在是一个链接，记录先留着；确定不要了，就对落点 codex 的 /Users/me/x 选「不再管理这一处」（命令行是 local.reclaim，path 写这个路径，action 写 unmanage），文件和链接都不动",
   "处理好以后，对落点 codex 再写入一次（命令行是 local.apply），能移除的会列出来等你确认",
   "/Users/me/.codex/config.toml 里有放行过的密钥（连接「a」），但它的权限是 0644，别的账户也能读；这个文件这次不写。先把权限改成 0600（终端里 chmod 600 /Users/me/.codex/config.toml），再看这些连接要不要重新放行",
-  "把密钥 [import-82c575ae11223344] 交给 MCP 连接「fold」",
+  "MCP 连接「fold」要用密钥 [import-82c575ae11223344]，放行以后才写进去",
 ];
 
 test("no operation, parameter or flag of the command line is said on a page", () => {
@@ -28,7 +28,9 @@ test("no operation, parameter or flag of the command line is said on a page", ()
       /(?:local|sync|secret)\.[a-z_]+|命令行|--\w+|chmod|unmanage|import-|\/Users\//,
     );
   }
-  expect(plainText(CORE.at(-1)!)).toBe("把导入的密钥交给 MCP 连接「fold」");
+  expect(plainText(CORE.at(-1)!)).toBe(
+    "MCP 连接「fold」要用导入的密钥，放行以后才写进去",
+  );
 });
 
 test("why a landing cannot be taken over keeps what to do about it", () => {

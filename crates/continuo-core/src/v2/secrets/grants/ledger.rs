@@ -15,7 +15,7 @@ struct Record {
     /// Landing → how it was bound. One that leaves is forgotten: it is confirmed anew when it
     /// comes back.
     readers: BTreeMap<String, String>,
-    /// Those nothing is written for who read the file through a link (`Route::beside`).
+    /// Those who read the file through a link of their own (`Route::beside`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     beside: BTreeSet<String>,
     /// Slot fingerprint → the entry that was there.
@@ -44,7 +44,7 @@ fn place(r: &Route) -> Result<String> {
         false => at(&r.path, &r.pointer),
     }
 }
-fn hashed(id: &str) -> String {
+pub(super) fn hashed(id: &str) -> String {
     sha256_hex(id.as_bytes())
 }
 fn at(path: &Path, pointer: &str) -> Result<String> {
@@ -191,18 +191,18 @@ impl Ledger {
         self.waiting(target).any(|(_, _, a)| a.entry == entry)
     }
     /// Those of `target` that have secret `id`, for `entry` or for any connection: where each is
-    /// on record, and for how many landings.
+    /// on record, for how many landings, and the connection ([`hashed`]).
     pub fn recorded_with(
         &self,
         target: &str,
         id: &str,
         entry: Option<&str>,
-    ) -> Vec<(String, usize)> {
+    ) -> Vec<(String, usize, String)> {
         let (id, entry) = (hashed(id), entry.map(hashed));
         self.waiting(target)
             .filter(|(_, _, a)| a.secrets.contains(&id))
             .filter(|(_, _, a)| entry.as_ref().is_none_or(|e| e == &a.entry))
-            .map(|(at, r, _)| (at.clone(), r.readers.len()))
+            .map(|(at, r, a)| (at.clone(), r.readers.len(), a.entry.clone()))
             .collect()
     }
     pub fn drop_recorded(&mut self, at: &str) {

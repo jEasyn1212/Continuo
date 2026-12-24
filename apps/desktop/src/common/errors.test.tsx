@@ -171,6 +171,15 @@ test("What stands in the way of a release or of taking it back is told in plain 
     [{ why: "own" }, "不是 Continuo 写的", "接管", "~/.codex/config.toml"],
     [{ why: "not_applied" }, "还没有对它应用过", "应用这个落点"],
     [{ why: "edited" }, "手改过", "选好留哪一份", "~/.codex/config.toml"],
+    [
+      {
+        reason: "native_mode",
+        why: "hard_link",
+        says: "它在别处还有一个硬链接",
+      },
+      ...["它的配置文件现在不能写", "它在别处还有一个硬链接。"],
+    ],
+    [{ reason: "native_mode" }, "它的配置文件现在不能写", "是不是你自己的"],
     [{ reason: "no_route" }, "没有用到这个密钥", "不用放行"],
     [{ reason: "no_route", why: "not_here" }, "停用", "放回布局"],
   ] as [object, ...string[]][]) {
@@ -179,6 +188,12 @@ test("What stands in the way of a release or of taking it back is told in plain 
     for (const word of words) expect(title + next).toContain(word);
   }
   expect(why({ why: "own" }).title).toContain("「press」");
+  const link =
+    "/Users/ann/.claude 是一个链接，指到 /Users/ann/b。把它换掉，再试一次";
+  expect(said("out_of_scope", link, { why: "link" })).toMatchObject({
+    title: "要读写的地方有一个链接，没有做任何改动",
+    next: "~/.claude 是一个链接，指到 ~/b。把它换掉，再试一次。",
+  });
   const note = "笔记「desk」第 3 行读不了";
   expect(said("invalid_format_v1", note, { reason: "note_head" }).next).toBe(
     `${note}。改好以后再试一次。`,

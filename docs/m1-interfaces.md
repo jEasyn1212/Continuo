@@ -1649,9 +1649,11 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 都不读私钥，不会触发钥匙串。
 - 这一版之前发出、还没批准的申请没有本机记录，不显示 `pairing_code`，用当时 `device.request` 返回的码核对。
 
-**`secret.list`** 的 `uses`：`[{id, target, entry, status, with, beside, newcomers}]`，`entry` 是连接的 ID，只有标识没有值。`with` 是也读得到这一处的其他落点（几个 Codex 落点共用 `config.toml`），没有这条连接、只是读同一个文件的也算，没有就是空数组：密钥写进去以后，它们都读得到。其中用这条连接的，放行一个就是放行全部，`status` 一起变（§12.32）。
+**`secret.list`** 的 `uses`：`[{id, target, entry, status, with, beside, newcomers, why}]`，`entry` 是连接的 ID，只有标识没有值。`with` 是也读得到这一处的其他落点（几个 Codex 落点共用 `config.toml`），没有这条连接、只是读同一个文件的也算，没有就是空数组：密钥写进去以后，它们都读得到。其中用这条连接的，放行一个就是放行全部，`status` 一起变（§12.32）。
 
-`beside` 是 Continuo 现在不写、但经自己的链接也读得到这一处的 agent，每项一句话，可以直接显示；`newcomers` 是其中放行以后才出现的，因为它们，原来的放行不算数（§12.42）。都说不准时是 `null`。
+`beside` 是经自己的链接也读得到这一处的 agent，Continuo 在写的和现在不写的都算，每项一句话，写明是哪一种，可以直接显示；`newcomers` 是其中放行以后才出现的，因为它们，原来的放行不算数（§12.42）。都说不准时是 `null`。
+
+`why` 是这个文件要先怎么处理才能放行（它是链接、有硬链接、权限不对），一句话，可以直接显示，没有就是 `null`。已经放行过、后来才变成这样的，`status` 是 `lapsed`，`why` 就是原因。
 
 - `granted`：已放行。
 - `recorded`：放行已经记下，还没写进文件：这个落点还没应用过，或者已经退回。应用或接管它时一起写（§12.42）。可以用 `secret.revoke` 取消。
@@ -1863,11 +1865,11 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 几个落点读同一个技能目录、同一份 `AGENTS.md` 时，那里只能有一种内容。以前 `sync.decide` 一次只接受一个落点，另外几个仍是旧版本，于是每一条都互相挡着，返回 `blocked`，`local.apply` 又要求先决定，没有出路。换装法、改成整文件加密、技能脚本变了、共用文字里多了动态命令，都会这样。
 
 - 接受一条时，把其他落点里**同一位置、同一条目、等的是同一个版本**（内容和装法都相同）的等待项一起放进这次确认。确认摘要列出全部落点，绑定包含每个落点各自的版本，验证档位按合起来的效果算。一次事务写入，一起记为已接受；中途失败就一起退回，都继续等。
-- 一条笔记对几个落点都是新的、要写进同一处时也算共用，那个文件里还没有托管文字时同样算（按各落点将要写的位置比）。
+- 一条笔记对几个落点都是新的、要写进同一处时也算共用，那个文件里还没有托管文字时同样算（按各落点将要写的位置比）。比的是同一条笔记写到哪里：两个 Codex 各有自己的 `AGENTS.md`、只共用技能目录的，按需笔记一起接受，常驻笔记各自决定。
 - 只并入那一条。那些落点在等的其他条目不动，继续等。原来因为布局变化才等的，之后仍按布局变化等你决定，不会因为接受了一部分就自动应用。例外：落点整个换了目录时，只能整个落点一起接受。
 - 直接接受某个落点的布局变化，照旧是这个落点的所有布局项一起接受。其中每一项又各自并入共用同一处的其他落点。
 - `defer`、`revoke`、`sync.unpin` 不并入，只作用于选中的那一条。
-- 有落点在那里要别的内容或别的装法，照旧返回 `blocked`，不确认、不写入。`details.others[]` 逐个列出：`item`、`target`；`state` 是 `waiting`（它自己也在等决定）、`kept`（本机撤销过或不要那个候选，保持原样）或 `unchanged`；`wants` 是它现在要的：`{install?: "symlink"|"copy", same_content}`，要移除时是 `{removed: true}`，判断不了时是 `null`。`details.next` 说明怎么办，`details.conflicts` 和以前一样。有落点是 `kept` 时，`message` 点名是哪一条选过不要，`next` 是先对它 `sync.unpin`、同步一次、再一起接受。
+- 有落点在那里要别的内容或别的装法，照旧返回 `blocked`，不确认、不写入。`details.others[]` 逐个列出：`item`、`target`；`state` 是 `waiting`（它自己也在等决定）、`kept`（本机撤销过或不要那个候选，保持原样）或 `unchanged`；`wants` 是它现在要的：`{install?: "symlink"|"copy", same_content}`，要移除时是 `{removed: true}`，判断不了时是 `null`。`details.next` 说明怎么办，`details.conflicts` 和以前一样。有落点是 `kept` 时，`message` 点名是哪一条选过不要，`next` 写明先对它恢复跟随、同步一次、再接受，带着能直接照抄的命令。
 - 人看确认框期间，其中任何一个落点等的版本变了，整次作废，都不写：版本变了返回 `confirmation_stale`；带了 `version` 而等待项变了返回 `plan_changed`；某个落点已经不再要这个版本，返回 `blocked` 并点名。
 - 这样接受的是一条应用记录。`sync.undo_apply` 撤销它，所有落点一起回到原样，各留一个钉住项。只解除其中一个再接受，会返回 `blocked`，`others` 里另外几个是 `kept`；都解除后就能再次一起接受。
 
@@ -3257,21 +3259,30 @@ MCP、后台、批处理不能替人接受，只得到 `needs_local_confirmation
 - `secret.revoke` 对还没写的落点只取消记录，不改文件。
 - 没有被管理的落点有自己的同名连接，或者对不上，只影响它自己，不挡别的落点放行，也不清掉它们的放行。
 
-**链接过来的也算读者**　Continuo 现在不写的 agent（没开始、已退回、停着的落点，和布局里没有的），它自己的配置文件可能是指到这个文件的链接，密钥写进去它就读得到。判断和 §12.37 用同一份（`adapter::onlookers`）。
+**链接过来的也算读者**　别的 agent 自己的配置文件可能是指到这个文件的链接，密钥写进去它就读得到。Continuo 现在不写的（没开始、已退回、停着的落点，和布局里没有的）和正在写的都算；只有本来就读这个文件的落点不算，它们已经在「都读」那份名单里。判断和 §12.37 用同一份（`adapter::onlookers`）。
 
-- 放行、应用和接管的确认里逐个写明，一个一行：「Continuo 现在不写它，但它也读 …，同样读得到密钥：Codex（它读的 … 经链接指到这里）」。名单进绑定，也记进放行记录。确认框开着时才出现的，返回 `confirmation_stale`，不写。
+- 放行、应用和接管的确认里逐个写明，一个一行：「它也读 …，同样读得到密钥：Codex（Continuo 现在不写它；它读的 … 经链接指到这里）」，正在写的那家写「Continuo 也在写它」。名单进绑定，也记进放行记录。确认框开着时才出现的，返回 `confirmation_stale`，不写。
 - 放行以后才出现的，原来的放行不算数。已经写进文件的密钥不会自动拿掉，因为拿掉会让正在用的连接断开；`secret.list` 变成 `lapsed`，`newcomers` 写明是谁。重新放行就是同意它读；不同意，去掉那个链接，放行就恢复，也可以收回。还没写的，应用时只写名字。
 - 判断时要走一遍这些 agent 的目录，只在有带密钥的连接时做。
 
-**为什么放行不了**　`secret.grant` 返回 `blocked` 时，下面两种 `message` 可以直接显示，`details` 里 `for` 是落点，`entry` 是连接，`next` 是下一步：
+**为什么放行不了**　`secret.grant` 返回 `blocked` 时，下面三种 `message` 可以直接显示，`details` 里 `for` 是落点，`entry` 是连接，`next` 是下一步：
 
 | `reason` | `why` | 意思 | 下一步 |
 |---|---|---|---|
 | `native_changed` | `own` | `path` 里已经有一条同名的，不是 Continuo 写的 | 接管 |
 | | `not_applied` | 还没有对这个落点应用过这条连接 | 应用 |
 | | `edited` | Continuo 写的那一条被手改过 | `local.reclaim_preview` 选留哪一份 |
+| `native_mode` | `hard_link` | `path` 在别处还有一个硬链接 | 另存一份再放回原处 |
+| | `link` | `path` 或上面的文件夹是链接。它读的是那边的文件，那里有密钥它就读得到 | 换成真的文件或文件夹 |
+| | `mode`、`owner` | 权限像程序，或者是别的账户的文件 | 改权限，或者换成自己的 |
 | `no_route` | `not_here` | 落点不在这台电脑现在用的布局里，或者停用了 | 不用放行 |
 | | 没有 | 落点没有用到这个密钥 | 不用放行 |
+
+`native_mode` 的 `details.says` 是其中说原因和做法的那一句，和 `secret.list` 的 `why` 一样。
+
+**写的地方有链接**　配置目录或配置文件是链接、配置文件有硬链接时，`local.plan`、`local.apply` 停下，`message` 是中文，写明是哪一个、指到哪里、怎么办；`details` 有 `path` 和 `why`（`link`、`hard_link`）。
+
+**收回时没说是哪条连接**　还没写的落点也一样：`ambiguous_route` 的 `entries` 列出记下过的连接。
 
 **笔记的头部写错**　见 §12.43。报错写明是哪篇笔记第几行：`details` 有 `reason: "note_head"`、`note`、`line`，`message` 可以直接显示。编号看着像密钥的不点名。
 
@@ -3281,7 +3292,7 @@ MCP、后台、批处理不能替人接受，只得到 `needs_local_confirmation
 
 - 只认文件系统上的共用，和 §12.37 一样。它把整个文件复制走，或者以别的方式读，看不出来。
 
-**用例**：`v2_sync_wiring` 的 `grant_shared::ahead`（接管、逐个应用、内容或读者变了、取消、没被管理的不挡别人）、`grant_shared::beside`（放行时写明、后来才出现、确认期间出现、记下以后出现），`v2_import_layout` 的 `looking_on::giving_back_says_who_reads_along`，界面 `sync/page.test.tsx`、`common/errors.test.tsx`。
+**用例**：`v2_sync_wiring` 的 `grant_shared::ahead`（接管、逐个应用、内容或读者变了、取消、没被管理的不挡别人）、`grant_shared::beside`（放行时写明、后来才出现、确认期间出现、记下以后出现；三种 agent 正在写时各用五种链接指过来），`grant_shared::in_the_way`（链接、硬链接、权限挡住时说的话，收回时列出连接），`v2_import_layout` 的 `looking_on::giving_back_says_who_reads_along`，界面 `sync/page.test.tsx`、`common/errors.test.tsx`。
 
 ### 12.43 头部读不了的笔记只挡它自己（`m1-bad-note`）
 
