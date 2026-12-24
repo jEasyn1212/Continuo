@@ -68,6 +68,24 @@ impl House {
         assert!(told, "{row:#}");
     }
 
+    /// `item` waits, and says that Codex has it already through `through`.
+    fn has_already(&self, item: &str, through: &str, words: &str) {
+        let held = self.waiting();
+        let row = held.iter().find(|row| row["item"] == item);
+        let row = row.unwrap_or_else(|| panic!("{held:#?}"));
+        let file = self.home.join(through);
+        let said: Vec<&str> = (row["effects"].as_array().unwrap().iter())
+            .map(|e| e["detail"].as_str().unwrap())
+            .filter(|detail| detail.contains("Codex"))
+            .collect();
+        let [only] = &said[..] else {
+            panic!("{row:#}");
+        };
+        for word in ["直接读着知识库文件夹", file.to_str().unwrap(), words] {
+            assert!(only.contains(word), "{word}: {only}");
+        }
+    }
+
     fn round(&self) {
         let round = self.ok("sync.run", json!({}));
         assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
@@ -141,6 +159,11 @@ fn nor_one_that_reads_the_same_skills() {
     ] {
         house.becomes(path, to);
         house.shared_with(path);
+        let plan = house.without("codex");
+        let blockers = plan["blockers"].as_array().unwrap().iter();
+        let said: Vec<&Value> = blockers.map(|b| &b["detail"]).collect();
+        let once: std::collections::BTreeSet<_> = said.iter().map(|d| d.as_str()).collect();
+        assert_eq!(once.len(), said.len(), "{said:#?}");
         fs::remove_file(house.home.join(path)).unwrap();
         assert_eq!(house.without("codex")["ready"], true, "{path}");
     }
@@ -254,6 +277,52 @@ fn a_skill_asks_the_same() {
         assert_eq!(house.waiting(), Vec::<Value>::new());
         assert!(house.read(at).contains(&more));
     }
+}
+
+/// A link that leads into the library's folder itself, like a copy of the one Continuo made for
+/// Claude Code: what waits here is what Codex reads already, and that is what is said.
+#[test]
+fn who_reads_the_library_itself_has_it_before_anybody_confirms() {
+    let house = furnished();
+    house.remove_codex_program();
+    let plan = house.without("codex");
+    let with = json!({"plan": plan["plan"], "skip": ["codex"]});
+    house.ok("local.takeover", with);
+    let (skill, rules) = ("paper/cx/skills/fold", "paper/cx/AGENTS.md");
+    let (fold, note) = (
+        "claude-code:skill:fold",
+        "claude-code:always:claude-code-instructions",
+    );
+    let new = "它已经读到新内容";
+    house.becomes(skill, "library/skills/fold");
+    let ours = "paper/cc/skills/fold/SKILL.md";
+    let before = house.read(ours);
+    house.pushed_by_another("skills/fold/SKILL.md", &FOLD.replace("Once.", "Twice."));
+    for _ in 0..2 {
+        house.round();
+        house.has_already(fold, skill, new);
+        assert_eq!(house.read(ours), before);
+        assert!(house.read(&format!("{skill}/SKILL.md")).contains("Twice."));
+    }
+    house.accept(fold);
+    assert_eq!(house.waiting(), Vec::<Value>::new());
+
+    // Told of the text; code that comes later names who has it as well.
+    house.pushed_by_another("skills/fold/run.sh", "#!/bin/sh\necho fold\n");
+    house.round();
+    house.has_already(fold, skill, new);
+    assert!(house.home.join(skill).join("run.sh").exists());
+    assert!(!house.home.join("paper/cc/skills/fold/run.sh").exists());
+    house.accept(fold);
+
+    house.becomes(rules, &format!("library/{NOTE}"));
+    house.pushed_by_another(NOTE, "Desk rules, second.\nRun !`date` first.\n");
+    house.round();
+    house.has_already(note, rules, new);
+    assert_eq!(house.times(rules, "Desk rules, second."), 1);
+    assert_eq!(house.times(SHARED, "Desk rules, second."), 0);
+    house.accept(note);
+    assert_eq!(house.times(SHARED, "Desk rules, second."), 1);
 }
 
 /// Applying one landing says it too, once.

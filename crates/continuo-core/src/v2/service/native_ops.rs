@@ -23,7 +23,7 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
-            onlookers::{alters, effect, names_at, Onlooker, Told},
+            onlookers::{alters, effect, names_at, Ahead, Onlooker, Told},
             planner::{
                 self,
                 own::{self, Own},
@@ -36,6 +36,7 @@ use crate::{
             digest_json,
             error::Code,
             node_sha256,
+            paths::physical_path,
             receipt::tightened,
             Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
             Instance, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery, ResolvedSkill,
@@ -852,7 +853,9 @@ pub(super) fn impact(
     if m.changes.changes.iter().any(alters) {
         let found = beside(ctx, resolved, ledger, expansion, &m.owned)?;
         let agent = |_: &str| Some(resolved.instance.agent.clone());
-        for (k, list) in noticed(&m.changes, &m.owned, moving, &agent, &found) {
+        let library = physical_path(&active(ctx.env)?.state.repo);
+        let folder = (library.as_path(), Ahead::Reads);
+        for (k, list) in noticed(&m.changes, &m.owned, moving, &agent, &found, folder) {
             let new = list.into_iter().filter(|n| !ledger.told.contains(&n.told));
             let of = effects.entry(k).or_default();
             of.0.extend(new.map(|n| n.effect));

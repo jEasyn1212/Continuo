@@ -3,12 +3,15 @@
 //! more than the landings it is for.
 use super::compute::reached;
 use crate::v2::{
-    adapter::onlookers::{alters, effect, Onlooker, Told},
+    adapter::onlookers::{alters, effect, effect_straight, Ahead, Onlooker, Told},
     contract::{Changeset, Effect, NodeState, Ownership},
     effects::EntryKey,
     takeover::agent_name,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Noticed {
@@ -17,12 +20,14 @@ pub(crate) struct Noticed {
 }
 
 /// Per entry that moves, who else reads it from now on. `agent_of` names the agent of a landing.
+/// Who reads the library's folder, at `folder.0`, by itself has it from there: `folder.1`.
 pub(crate) fn noticed(
     native: &Changeset,
     owned: &Ownership,
     moving: &BTreeSet<EntryKey>,
     agent_of: &dyn Fn(&str) -> Option<String>,
     onlookers: &[Onlooker],
+    folder: (&Path, Ahead),
 ) -> BTreeMap<EntryKey, Vec<Noticed>> {
     let mut out: BTreeMap<EntryKey, Vec<Noticed>> = BTreeMap::new();
     for c in &native.changes {
@@ -60,8 +65,12 @@ pub(crate) fn noticed(
             let Some(seen) = places.find_map(|path| o.meets(path, &writers)) else {
                 continue;
             };
+            let name = agent_name(&o.agent);
             let found = Noticed {
-                effect: effect(&c.path, &agent_name(&o.agent), &seen, None),
+                effect: match seen.place.starts_with(folder.0) {
+                    true => effect_straight(&name, &seen, folder.1),
+                    false => effect(&c.path, &name, &seen, None),
+                },
                 told: o.told(seen),
             };
             for k in &keys {

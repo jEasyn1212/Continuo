@@ -13,7 +13,7 @@ use crate::{
     v2::{
         adapter::{
             host::{HostView, Stopped},
-            onlookers::Onlooker,
+            onlookers::{effect_straight, straight, Ahead, How, Onlooker},
             planner::{
                 self,
                 beside::{stands, wants, Place, Want},
@@ -44,7 +44,7 @@ use crate::{
             grants,
             sealed::{self, Confidential, Reach},
         },
-        takeover::verify,
+        takeover::{agent_name, verify},
     },
     Result,
 };
@@ -2198,6 +2198,11 @@ impl Engine<'_> {
         };
         // Looked for when there is something to write, once: nothing is written while this runs.
         let mut onlookers: Option<Vec<Onlooker>> = None;
+        let library = physical_path(self.worktree);
+        let ahead = |w: &Option<String>| match commit.is_none() || *w == commit {
+            true => Ahead::Reads,
+            false => Ahead::Soon,
+        };
         let agent_of = |id: &str| {
             let now = pairs.iter().find(|(_, t)| t.id == id).map(|(i, _)| i);
             let known = now.or_else(|| Some(&l.landings.get(id)?.instance));
@@ -2305,7 +2310,15 @@ impl Engine<'_> {
                                 onlookers.insert(self.hooks.onlookers(at, &l, owned)?)
                             }
                         };
-                        noticed(&rendered.native, owned, &moving_keys, &agent_of, looking)
+                        let folder = (library.as_path(), ahead(&w));
+                        noticed(
+                            &rendered.native,
+                            owned,
+                            &moving_keys,
+                            &agent_of,
+                            looking,
+                            folder,
+                        )
                     }
                 };
                 let news = |list: &[Noticed]| -> Vec<Effect> {
@@ -2507,6 +2520,47 @@ impl Engine<'_> {
             }
         }
 
+        let looked = onlookers.is_some();
+        if let (Request::Round { .. }, Some(c)) = (request, &commit) {
+            // What waits is not kept from an agent that reads the library's folder by itself.
+            let mut waiting: BTreeMap<String, Vec<(&EntryKey, bool)>> = BTreeMap::new();
+            for (k, (_, _, to)) in changed.iter().filter(|(k, _)| tiers.held(k)) {
+                let item = to.as_ref().or_else(|| approved.get(k)).map(|v| &v.item);
+                if let Some(file) = item.and_then(Item::file) {
+                    waiting.entry(file).or_default().push((k, to.is_none()));
+                }
+            }
+            if !waiting.is_empty() {
+                let known = match onlookers.take() {
+                    Some(known) => known,
+                    None => self.hooks.onlookers(Some(c), &l, &owned)?,
+                };
+                let there: BTreeSet<String> = self.staging.files(c)?.into_keys().collect();
+                let files = waiting.keys().map(String::as_str);
+                for (file, o, seen) in straight(&known, &library, files) {
+                    let below = format!("{file}/");
+                    let there = there.iter().any(|p| p == file || p.starts_with(&below));
+                    for (k, gone) in &waiting[file] {
+                        let now = match (gone, there) {
+                            (true, false) if ahead(&w) == Ahead::Reads => Ahead::Lost,
+                            // Encrypted since: the folder has nothing they could read.
+                            (_, false) => continue,
+                            _ => ahead(&w),
+                        };
+                        if seen.how == How::Unsure {
+                            continue;
+                        }
+                        let e = effect_straight(&agent_name(&o.agent), &seen, now);
+                        let said = content.entry((*k).clone()).or_default();
+                        if !said.0.contains(&e) {
+                            said.0.push(e);
+                        }
+                    }
+                }
+                onlookers = Some(known);
+            }
+        }
+
         // Effects of what moves (shown for a decide or an undo).
         let (mut said, mut rest) = (Effects::none(), Effects::none());
         for k in moving.keys() {
@@ -2589,7 +2643,7 @@ impl Engine<'_> {
             }
         }
         next.started = Some(started);
-        if let Some(onlookers) = &onlookers {
+        if let Some(onlookers) = onlookers.as_ref().filter(|_| looked) {
             next.told
                 .retain(|told| onlookers.iter().any(|o| o.still(told)));
             next.told
