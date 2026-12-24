@@ -269,17 +269,26 @@ impl Machine {
         self.ok("library.write", params);
     }
 
-    /// Accept everything that waits. One answer may settle several landings that read one place.
+    /// Accept everything that waits, the way the Sync page does: a change of code that several
+    /// connections run is one question, and one answer may settle several landings that read
+    /// one place.
     pub fn accept(&self) {
-        let waiting = || self.ok("sync.held", json!({}))["held"].clone();
-        let mut held = waiting();
-        assert_ne!(held, json!([]), "nothing waits");
-        while held != json!([]) {
-            let item = held[0]["item"].clone();
-            self.ok("sync.decide", json!({"item": item, "decision": "accept"}));
+        let waiting = || self.ok("sync.held", json!({}));
+        let mut now = waiting();
+        assert_ne!(now["held"], json!([]), "nothing waits");
+        while now["held"] != json!([]) {
+            let mut answer = match now["code_changes"].get(0) {
+                Some(change) => json!({"items": change["items"]}),
+                None => json!({"item": now["held"][0]["item"]}),
+            };
+            answer["decision"] = json!("accept");
+            self.ok("sync.decide", answer.clone());
             let left = waiting();
-            assert_ne!(left, held, "{item} was accepted and still waits");
-            held = left;
+            assert_ne!(
+                left["held"], now["held"],
+                "accepted and still waits: {answer}"
+            );
+            now = left;
         }
     }
 

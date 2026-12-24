@@ -173,7 +173,7 @@
 | G1 | 主线：甲首次导入 → 接管 → 改一条 → 推；乙全新 HOME 用口令恢复 → 选布局 → 写入 → 改一条推回 → 甲收到。两边每个受管文件比对字节，加密条目和待批技能一起带上 | `crates/continuo-core/tests/m1/mainline.rs` | 已过，Codex 带密钥的那条也过了 |
 | G2 | 同样的输入走 App、Web、CLI、MCP，各用一份相同的 HOME 副本，比返回和文件；目录里每个会写的操作，MCP、Web、后台都只拿到 `needs_local_confirmation` | `crates/continuo-cli/tests/m1_interfaces.rs`、`apps/desktop/src/m1.real.test.tsx` | 已过 |
 | G3 | 改共用和工作正文前后，比整个 HOME；走 App 的两个命令 | `apps/desktop/src/m1.real.test.tsx` | 已过 |
-| G4 | 一次接管 7 个落点、自有技能、第三方快照、MCP；分别让三家真的写不进去（目录设只读），整批回到原样；假任务仓的驱动和自动记忆哨兵不变 | `m1/takeover.rs` | 已过 |
+| G4 | 一次接管 7 个落点、自有技能、第三方快照、MCP；确认期间分别让三家的目录变成只读，写之前就拦下、点名目录、什么都没写；三家都写过以后最后一处写不进去，整批回到原样；假任务仓的驱动和自动记忆哨兵不变 | `m1/takeover.rs` | 已过 |
 | G5 | 接管后旧标记写回：另两家、软链指回旧仓、`.my-hub-generated` | `m1/takeover.rs` | 已过；其中「暂停的落点不写」按现状记着，等 P16 |
 | G6 | 七个落点各回滚一次，比字节和权限位，含技能和 MCP | `m1/files.rs` | 已过 |
 | G7 | `apply` 写到一半真的杀掉进程，下一次调用恢复 | `m1/killed.rs` | 已过 |

@@ -91,7 +91,9 @@ fn preview(m: &Machine) -> Value {
 }
 
 /// Seven places for text, a skill of the person's own, a snapshot of somebody else's and a
-/// connection. While the person confirms, the folder of one agent is closed for writing.
+/// connection. While the person confirms, the folder of one agent is closed for writing: that
+/// is seen before anything is written. The record of what is live is written last, and nobody
+/// looks before whether it can be: by then all three agents have been written.
 #[test]
 fn everything_is_taken_over_at_once_or_not_at_all() {
     let mut case = Case::new("G4");
@@ -103,26 +105,54 @@ fn everything_is_taken_over_at_once_or_not_at_all() {
     connect(&pair);
     import(a, &original);
 
-    for (agent, folder) in [
+    // Would be made first, and stop it there.
+    let copies = a.home.join(".config/continuo/out/held");
+    fs::create_dir_all(&copies).unwrap();
+    for dir in [copies.parent().unwrap(), &copies] {
+        crate::lab::chmod(dir, 0o700);
+    }
+
+    let texts = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".hermes/SOUL.md"];
+    // What is put back keeps the time it was written at.
+    let times = || texts.map(|file| fs::metadata(a.home.join(file)).unwrap().modified().unwrap());
+    for (what, folder) in [
         ("Claude Code", ".claude"),
         ("Codex", ".codex"),
         ("Hermes", ".hermes"),
+        ("the record", ".config/continuo"),
     ] {
         let plan = preview(a);
         a.asked();
+        let was = times();
         let dir = a.home.join(folder);
         a.meanwhile(move || crate::lab::chmod(&dir, 0o555));
         let refused = a.call("local.takeover", plan);
         a.chmod(folder, 0o755);
-        case.fact(&format!("{agent}: asked"), json!(1), json!(a.asked().len()));
-        let error = case.refused(&format!("{agent}: cannot be written"), "io_error", refused);
+        case.fact(&format!("{what}: asked"), json!(1), json!(a.asked().len()));
+        let last = what == "the record";
+        let code = if last { "io_error" } else { "blocked" };
+        let error = case.refused(&format!("{what}: cannot be written"), code, refused);
+        let details = error.details.unwrap();
+        match last {
+            true => case.fact(
+                "said to be put back",
+                json!(true),
+                details["rolled_back"].clone(),
+            ),
+            false => case.fact(
+                &format!("{what}: the folder is named"),
+                json!(a.home.join(folder)),
+                details["blockers"][0]["path"].clone(),
+            ),
+        }
+        let now = times();
         case.fact(
-            &format!("{agent}: said to be put back"),
-            json!(true),
-            error.details.unwrap()["rolled_back"].clone(),
+            &format!("{what}: which agents had been written"),
+            json!(vec![last; 3]),
+            json!([0, 1, 2].map(|i| now[i] != was[i])),
         );
         case.tree(
-            &format!("{agent}: all of them are as they were"),
+            &format!("{what}: all of them are as they were"),
             &original,
             &a.agents(),
         );
@@ -130,7 +160,7 @@ fn everything_is_taken_over_at_once_or_not_at_all() {
         let rows = status["targets"].as_array().unwrap().iter();
         let regions = rows.flat_map(|r| r["regions"].as_array().unwrap());
         case.fact(
-            &format!("{agent}: nothing was taken over"),
+            &format!("{what}: nothing was taken over"),
             json!([null, 0]),
             json!([status["takeover"]["active"], regions.count()]),
         );

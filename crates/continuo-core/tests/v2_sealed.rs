@@ -2053,7 +2053,7 @@ fn sweep(d: &Device, wanted: impl Fn(&str) -> bool) -> Reached {
     reached
 }
 
-/// Giving up a hand edit shows what the text written back does, and nothing of the rest of the
+/// Giving up a hand edit shows what comes back with the text, and nothing of the rest of the
 /// landing. What an encrypted entry refers to or sets is not quoted, to anyone.
 #[test]
 fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
@@ -2062,12 +2062,12 @@ fn restoring_encrypted_text_shows_its_own_effects_and_quotes_nothing() {
     a.timed();
     let doc = format!("{}/SKILL.md", SKILLS[0]);
     let run = format!("{}/scripts/run.sh", SKILLS[0]);
+    let reference = format!("@{REFERENCE}.md");
+    // Also in the person's own lines, which come first. With it there nothing would come back.
+    let own = a.text(NATIVES[0]).replacen(&reference, "the shelf", 1);
+    fs::write(a.home.join(NATIVES[0]), own).unwrap();
     for (file, from, kinds) in [
-        (
-            NATIVES[0],
-            "Paper rules of codex",
-            vec!["external_reference"],
-        ),
+        (NATIVES[0], &*reference, vec!["external_reference"]),
         (&doc, "Fold it", vec!["tool_permission"]),
         (&run, "echo", vec!["executable_bit", "executable_content"]),
     ] {
