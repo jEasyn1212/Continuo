@@ -96,8 +96,9 @@ fn rules() -> Option<&'static str> {
     (!env!("CONTINUO_RULES").is_empty()).then_some(RULES)
 }
 
+/// One version of one file: writing it again, even the same bytes, gives another.
 #[cfg(unix)]
-fn identity(meta: &Metadata) -> Option<String> {
+pub(super) fn identity(meta: &Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     Some(format!(
         "{} {} {:o} {} {}.{} {}.{}",
@@ -113,7 +114,7 @@ fn identity(meta: &Metadata) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn identity(_: &Metadata) -> Option<String> {
+pub(super) fn identity(_: &Metadata) -> Option<String> {
     None
 }
 

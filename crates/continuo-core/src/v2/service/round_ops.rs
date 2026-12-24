@@ -47,8 +47,10 @@ pub(super) const UNANSWERED: &str =
 /// What the remote said last is only used this long after it: a longer wait for the transaction
 /// lock gives the lock back and asks again.
 const FRESH: Duration = Duration::from_secs(3);
-/// How long a background round looks for a free moment to record what it pushed.
-const RECORD: Duration = Duration::from_secs(10);
+/// How long a round looks for a free moment to record what it pushed. Until that is on record no
+/// secret can be released here, so it waits longer than anything else does for the lock. Whoever
+/// has it meanwhile does not wait for this round: what needs both locks takes this one's first.
+pub(super) const RECORD: Duration = Duration::from_secs(60);
 
 pub(super) fn run(ctx: &Ctx, _: &Value) -> Result<Value> {
     // What became of an interrupted publication is told whatever else the round comes to.
@@ -131,7 +133,7 @@ fn round(ctx: &Ctx, publication: &mut Value) -> Result<Value> {
             facts
         };
         if let Some(out) = &out {
-            let record = lock_to_record(ctx, background).and_then(|lock| s.record_sent(&lock, out));
+            let record = lock_to_record(ctx).and_then(|lock| s.record_sent(&lock, out));
             match record {
                 Ok(()) => {}
                 // It is on the remote either way; the next round finds it there.
@@ -200,9 +202,10 @@ fn within<T>(left: &mut Duration, step: impl FnOnce() -> T) -> T {
 
 /// The transaction lock for step 3, with the remote verified at most `FRESH` before it
 /// (`confirm`, when it has something new) and every agent asked for its version before it. Under
-/// the lock only the programs that answered are looked at: one that was replaced meanwhile is
-/// asked once more without the lock, and when that happens again its targets wait. Others may
-/// keep this machine busy; then the round gives up like any operation that waits too long.
+/// the lock only the programs that answered are looked at: one that was replaced meanwhile, or
+/// that only the recovery of an interrupted revert needs, is asked once more without the lock,
+/// and when that happens again its targets wait. Others may keep this machine busy; then the
+/// round gives up like any operation that waits too long.
 fn lock_while_fresh(
     ctx: &Ctx,
     confirm: Option<impl Fn() -> Result<()>>,
@@ -225,7 +228,9 @@ fn lock_while_fresh(
         recover(env, &lock)?;
         ctx.caller.cancel().check()?;
         let replaced = probes.replaced(env.guard());
-        let settled = replaced.is_empty() || asked_again;
+        let mut again = probes.needed();
+        again.extend(replaced.iter().cloned());
+        let settled = again.is_empty() || asked_again;
         if settled && (confirm.is_none() || seen.elapsed() <= FRESH) {
             probes.give_up(replaced);
             return Ok(lock);
@@ -233,7 +238,7 @@ fn lock_while_fresh(
         drop(lock);
         if !settled {
             asked_again = true;
-            probes.ask_anew(&replaced, env.guard())?;
+            probes.ask_anew(&again, env.guard())?;
         }
         look_again(&mut seen)?;
     }
@@ -352,13 +357,14 @@ fn publish(
     }
 }
 
-/// A background round never stands in line in front of a person: it only looks, now and then,
-/// whether the lock is free.
-fn lock_to_record(ctx: &Ctx, background: bool) -> Result<TxLock> {
-    let until = Instant::now() + RECORD;
+/// The lock to record a push under. A round somebody asked for waits in line each time; a
+/// background one never stands there in front of a person, it only looks now and then whether the
+/// lock is free.
+fn lock_to_record(ctx: &Ctx) -> Result<TxLock> {
+    let until = Instant::now() + ctx.env.record_wait;
     loop {
         match ctx.env.lock() {
-            Err(e) if background && Code::Busy.is(&e) && Instant::now() < until => {
+            Err(e) if Code::Busy.is(&e) && Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(100));
             }
             other => return other,

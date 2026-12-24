@@ -7,7 +7,7 @@
 use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
-    import_ops, interrupted, library_ops, native_ops,
+    import_ops, interrupted, library_ops, native_ops, receipts,
     releases::Releases,
     repo_ops, round_ops,
     state::{active, trusted_staging},
@@ -104,7 +104,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
             prepare: native_ops::apply_prepare,
             commit: native_ops::apply_commit,
         },
-        "local.receipts" => Handler::LockedRead(native_ops::receipts),
+        "local.receipts" => Handler::Read(receipts::receipts),
         "local.rollback_preview" => Handler::LockedRead(native_ops::rollback_preview),
         "local.rollback" => Handler::Mutate {
             prepare: native_ops::rollback_prepare,

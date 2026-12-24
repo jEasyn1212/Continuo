@@ -163,7 +163,10 @@ impl Drop for Turn {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::super::version_probe::{self, Source};
+    use super::super::{
+        probes::Probes,
+        version_probe::{self, Source},
+    };
     use super::*;
     use crate::v2::{
         contract::{LegacyDirs, PathGuard},
@@ -266,6 +269,30 @@ mod tests {
         assert_eq!(desk.ask(KNOWN), said("0.22.5"));
         assert_eq!(desk.ask(Want::Fresh), said("0.22.5"));
         assert_eq!(desk.starts(), 3);
+    }
+
+    /// A page that looks under the lock starts nothing there: it says that the answer is still
+    /// to come, and the program is asked once the lock is free.
+    #[test]
+    fn a_page_starts_nothing_before_it_gave_the_lock_back() {
+        let desk = Desk::new();
+        desk.put("open", "");
+        let program = desk.question().program().to_owned();
+        let page = || Probes::default().next_operation(Want::Shown, true);
+        let probes = page();
+        let told = probes.ask("hermes", &desk.guard);
+        assert_eq!(told, Some(Answer::Silent(ASKING)));
+        assert!(!slots().contains_key(&program));
+        assert!(probes.needed().is_empty());
+
+        probes.start_asking(&desk.guard);
+        assert!(slots().contains_key(&program));
+        while page().ask("hermes", &desk.guard) != Some(said("0.22.5")) {
+            thread::sleep(LOOK);
+        }
+        // Whoever has its answer asks nobody afterwards.
+        page().start_asking(&desk.guard);
+        assert_eq!(desk.starts(), 1);
     }
 
     #[test]

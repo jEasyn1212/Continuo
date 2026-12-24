@@ -28,7 +28,8 @@ use crate::{
         adapter::{host::AdapterHost, onlookers::Told, transforms},
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
-            NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
+            NodeState, Receipt, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
+            ResolvedTarget,
         },
         effects::{Class, EntryKey, Reason, Slot},
         writer::Writer,
@@ -549,18 +550,20 @@ impl Ledger {
 
     /// Read and verify against the newest writer receipt for the ledger path.
     pub fn load(paths: &LocalPaths, writer: &Writer) -> Result<Loaded> {
+        Self::load_among(paths, writer, &writer.receipts()?)
+    }
+
+    /// [`Self::load`] with all receipts (oldest first) read already.
+    pub fn load_among(paths: &LocalPaths, writer: &Writer, receipts: &[Receipt]) -> Result<Loaded> {
         let path = ledger_path(paths);
         let mut node = read_private(&path)?;
-        let latest = writer
-            .receipts()?
-            .into_iter()
+        let latest = receipts
+            .iter()
             .rev()
-            .find_map(|r| r.entries.into_iter().find(|e| e.path == path));
+            .find_map(|r| r.entries.iter().find(|e| e.path == path));
         let trusted = |node: &Option<NodeState>| {
             let actual = node.as_ref().map(NodeState::sha256);
-            latest
-                .as_ref()
-                .map_or(actual.is_none(), |e| e.after == actual)
+            latest.map_or(actual.is_none(), |e| e.after == actual)
         };
         if !trusted(&node) {
             // An interrupted transaction got as far as the ledger: until it is finished, the

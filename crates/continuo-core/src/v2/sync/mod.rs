@@ -35,7 +35,7 @@ pub use together::{OneChange, With};
 
 pub(crate) use apply::note_stop;
 pub(crate) use checkout::{declined, not_as_approved, Holding};
-pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
+pub(crate) use compute::{between, fresh_effects, item_effects, links_into, Back};
 pub(crate) use native::{graded, joined, standing};
 pub(crate) use noticed::noticed;
 

@@ -37,7 +37,6 @@ use crate::{
             error::Code,
             node_sha256,
             paths::physical_path,
-            receipt::tightened,
             Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
             Instance, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery, ResolvedSkill,
             ResolvedTarget, ScopedView, SkillInstall, TxLock,
@@ -64,7 +63,7 @@ use crate::{
             store::{load_state, TakeoverState},
             verify,
         },
-        writer::{check_permissions, Writer},
+        writer::{check_permissions, SwitchReceipt, Writer},
     },
     Result,
 };
@@ -1436,7 +1435,7 @@ fn reads(receipt: &Receipt, target: &str) -> bool {
 /// Receipts a rollback may revert, newest first: they wrote native bytes, are not themselves
 /// rollbacks, were not rolled back, are neither library nor bookkeeping writes, and did more
 /// than take permissions from other accounts.
-fn candidates<'a>(
+pub(super) fn candidates<'a>(
     receipts: &'a [Receipt],
     repo: &'a Path,
     config: &'a Path,
@@ -1478,7 +1477,7 @@ fn undo_round(ctx: &Ctx, record: &str) -> Result<Prepared> {
 }
 
 /// What `local.rollback` undoes for a request.
-enum Chosen {
+pub(super) enum Chosen {
     /// An ordinary receipt, restored byte for byte.
     Receipt(String),
     /// A C4 round, undone as its apply record.
@@ -1486,7 +1485,7 @@ enum Chosen {
 }
 
 impl Chosen {
-    fn receipt(&self) -> &str {
+    pub(super) fn receipt(&self) -> &str {
         match self {
             Self::Receipt(id) | Self::Round { receipt: id, .. } => id,
         }
@@ -1494,11 +1493,36 @@ impl Chosen {
 }
 
 /// An apply record that `local.rollback` may still undo for `target`.
-fn live_record(ledger: &Ledger, record: &str, target: Option<&str>) -> bool {
+pub(super) fn live_record(ledger: &Ledger, record: &str, target: Option<&str>) -> bool {
     ledger.record(record).is_some_and(|rec| {
         rec.kind != RecordKind::Undo
             && rec.undo.is_none()
             && target.is_none_or(|t| rec.changes.iter().any(|c| c.key.target == t))
+    })
+}
+
+/// The write `local.rollback` takes back when no receipt is named.
+pub(super) fn newest(
+    receipts: &[Receipt],
+    switches: &[SwitchReceipt],
+    ledger: &Ledger,
+    target: Option<&str>,
+    repo: &Path,
+    config: &Path,
+) -> Option<Chosen> {
+    candidates(receipts, repo, config).find_map(|r| {
+        let receipt = r.id.clone();
+        match effective_ops::switch_owner(switches, &r.changeset) {
+            // A takeover is reverted as a whole batch, never one receipt at a time.
+            Some(SwitchOwner::Takeover) => None,
+            // The newest live C4 record for this target is undone as a record.
+            Some(SwitchOwner::Round(record)) => {
+                live_record(ledger, &record, target).then_some(Chosen::Round { receipt, record })
+            }
+            None => target
+                .is_none_or(|t| reads(r, t))
+                .then_some(Chosen::Receipt(receipt)),
+        }
     })
 }
 
@@ -1509,27 +1533,9 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
     let receipts = writer.receipts()?;
     let Some(id) = text(params, "receipt") else {
         let ledger = effective_ops::ledger(ctx.env)?;
-        for r in candidates(&receipts, &repo, &config) {
-            match effective_ops::record_of_receipt(ctx.env, &r.changeset)? {
-                // A takeover is reverted as a whole batch, never one receipt at a time.
-                Some(SwitchOwner::Takeover) => {}
-                // The newest live C4 record for this target is undone as a record.
-                Some(SwitchOwner::Round(record)) => {
-                    if live_record(&ledger, &record, target) {
-                        return Ok(Chosen::Round {
-                            receipt: r.id.clone(),
-                            record,
-                        });
-                    }
-                }
-                None => {
-                    if target.is_none_or(|t| reads(r, t)) {
-                        return Ok(Chosen::Receipt(r.id.clone()));
-                    }
-                }
-            }
-        }
-        return Err(Code::NotFound.err("没有可以退回的写入"));
+        let switches = writer.switch_receipts()?;
+        return newest(&receipts, &switches, &ledger, target, &repo, &config)
+            .ok_or_else(|| Code::NotFound.err("没有可以退回的写入"));
     };
     // A named receipt must belong wholly to the named target.
     let named = receipts.iter().find(|r| r.id == id);
@@ -1577,7 +1583,7 @@ fn choose(ctx: &Ctx, writer: &Writer, params: &Value) -> Result<Chosen> {
 
 /// The landings receipt `receipts[at]` was the apply of, from what it changed in the ledger.
 /// `None` when it did not write the ledger: a landing held back at what is approved already.
-fn applied(
+pub(super) fn applied(
     ctx: &Ctx,
     writer: &Writer,
     receipts: &[Receipt],
@@ -1614,7 +1620,7 @@ fn standings(
 }
 
 /// An ordinary receipt taken back.
-struct Inverse {
+pub(super) struct Inverse {
     settled: Settled,
     owned: Ownership,
     /// Landings that are not here any more and have something left behind with this again.
@@ -1644,7 +1650,7 @@ fn changed_since(ctx: &Ctx, e: crate::Error) -> crate::Error {
 
 /// The inverse of an ordinary receipt as it can be applied now, with the recorded ownership.
 /// Places other landings came to read since stay with them (`shared`).
-fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
+pub(super) fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     // C3: a rollback never brings back an old native secret value; connections whose grant
     // changed are rebuilt from the verified earlier source, or the rollback pauses. Held copies
     // stay: they are content-addressed, may serve later landings, and a removed copy would
@@ -2048,124 +2054,6 @@ pub(super) fn rollback_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
         out["record"] = json!(record);
     }
     Ok(out)
-}
-
-/// `local.receipts`: what can still be rolled back on this machine, newest first. An apply
-/// whose files changed since, a round already undone and a takeover already reverted are not
-/// listed. `latest` marks what `local.rollback` picks when no receipt is named.
-pub(super) fn receipts(ctx: &Ctx, params: &Value) -> Result<Value> {
-    let writer = writer(ctx);
-    writer.settled()?;
-    let repo = active(ctx.env)?.state.repo;
-    let config = ctx.env.paths().config_dir().to_path_buf();
-    let target = text(params, "target");
-    let all = writer.receipts()?;
-    let switches = writer.switch_receipts()?;
-    let ledger = effective_ops::ledger(ctx.env)?;
-    let batches = crate::v2::takeover::store::load_state(ctx.env.paths())?.batches;
-    let latest = match choose(ctx, &writer, &json!({ "target": target })) {
-        Ok(chosen) => Some(chosen.receipt().to_owned()),
-        Err(e) if Code::NotFound.is(&e) => None,
-        Err(e) => return Err(e),
-    };
-    let mut rows = Vec::new();
-    let mut rounds = Vec::new();
-    let live: BTreeSet<&str> = candidates(&all, &repo, &config)
-        .map(|r| r.id.as_str())
-        .collect();
-    for (i, r) in all.iter().enumerate().rev() {
-        // A takeover's own record says whether it is live: an attempt to give it back that
-        // failed and was undone leaves a receipt that reverts it.
-        let batch = batches
-            .iter()
-            .find(|b| b.receipt_id.as_ref() == Some(&r.id) && b.revertible());
-        if batch.is_none() && !live.contains(r.id.as_str()) {
-            continue;
-        }
-        let mut targets: BTreeSet<String> = r
-            .entries
-            .iter()
-            .flat_map(|e| &e.fragments)
-            .flat_map(|f| f.readers.iter().cloned())
-            .collect();
-        let mut row = json!({
-            "id": r.id,
-            "files": r.entries.iter()
-                .filter(|e| e.written && !e.path.starts_with(&config))
-                .map(|e| json!({
-                    "path": e.path,
-                    "change": Change::between(e.before.is_some(), e.after.is_some(), false),
-                }))
-                .collect::<Vec<_>>(),
-            "latest": latest.as_deref() == Some(r.id.as_str()),
-        });
-        match effective_ops::switch_owner(&switches, &r.changeset) {
-            Some(SwitchOwner::Takeover) => {
-                // Only the batch as a whole can be given back (`local.takeover_revert`).
-                let Some(batch) = batch else {
-                    continue;
-                };
-                targets = batch.targets.iter().cloned().collect();
-                row["kind"] = json!("takeover");
-                row["batch"] = json!(batch.batch_id);
-                row["at"] = json!(batch.created_at);
-            }
-            Some(SwitchOwner::Round(record)) => {
-                let Some(found) = ledger
-                    .record(&record)
-                    .filter(|_| live_record(&ledger, &record, target))
-                else {
-                    continue;
-                };
-                targets = found.changes.iter().map(|c| c.key.target.clone()).collect();
-                row["kind"] = json!("round");
-                row["at"] = json!(found.at);
-                row["record"] = json!(record);
-                rounds.push((rows.len(), record));
-            }
-            None => {
-                // Cheap test first: a later write to the same file rules this one out.
-                let managed = r.entries.iter().map(|e| e.path.as_path()).collect();
-                let intact = r
-                    .entries
-                    .iter()
-                    .filter(|e| e.written && !e.path.starts_with(&config))
-                    .all(|e| {
-                        writer.digest_among(&managed, &e.path).is_ok_and(|now| {
-                            now == e.after || now == tightened(&all[i + 1..], &e.path, &e.after)
-                        })
-                    });
-                let Some(back) = intact.then(|| inverse(ctx, &writer, &r.id).ok()).flatten() else {
-                    continue;
-                };
-                if target.is_some_and(|t| !targets.contains(t) && !back.of.contains(t)) {
-                    continue;
-                }
-                targets = back.of;
-                row["kind"] = json!("apply");
-                if let Some(at) = writer.stored_at(&r.id)? {
-                    row["at"] = json!(at);
-                }
-            }
-        }
-        let of_target = target.is_none_or(|t| targets.contains(t));
-        if !of_target && row["kind"] != "apply" {
-            continue;
-        }
-        row["targets"] = json!(targets);
-        rows.push(Some(row));
-    }
-    // A round whose entries were edited by hand since cannot be undone now.
-    let records: Vec<String> = rounds.iter().map(|(_, record)| record.clone()).collect();
-    if !records.is_empty() {
-        let previews = effective_ops::undo_previews(ctx, &records)?;
-        for ((at, _), preview) in rounds.iter().zip(previews) {
-            if preview.is_err() {
-                rows[*at] = None;
-            }
-        }
-    }
-    Ok(json!({"receipts": rows.into_iter().flatten().collect::<Vec<_>>()}))
 }
 
 pub(super) fn rollback_commit(

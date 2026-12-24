@@ -585,7 +585,8 @@ pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>>
     if !takeover::store::load_state(env.paths())?.catch_up {
         return Ok(None);
     }
-    // An agent nobody asked yet is asked once the lock is free; whoever recovers comes back.
+    // An agent nobody asked yet is asked once the lock is free; whoever recovers comes back in
+    // the same call.
     for agent in super::effective_ops::agents(env) {
         env.probes().ask(&agent, env.guard());
     }

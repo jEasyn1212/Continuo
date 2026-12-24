@@ -35,6 +35,7 @@ mod leaving;
 mod library_ops;
 mod native_ops;
 mod onlookers;
+mod receipts;
 mod releases;
 mod repo_ops;
 mod round_ops;
@@ -100,6 +101,7 @@ pub struct ServiceEnv {
     mirrors: BTreeMap<String, String>,
     lock_wait: Duration,
     round_wait: Duration,
+    record_wait: Duration,
     network: Option<Duration>,
     probes: Probes,
     page: bool,
@@ -140,6 +142,7 @@ impl ServiceEnv {
             mirrors: BTreeMap::new(),
             lock_wait: LOCK_WAIT,
             round_wait: ROUND_WAIT,
+            record_wait: round_ops::RECORD,
             network: None,
             probes: Probes::default(),
             page: false,
@@ -186,6 +189,12 @@ impl ServiceEnv {
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;
         self.round_wait = wait;
+        self
+    }
+
+    /// The same machine with another limit on waiting to record a push that arrived. For tests.
+    pub fn with_record_wait(mut self, wait: Duration) -> Self {
+        self.record_wait = wait;
         self
     }
 
@@ -453,20 +462,20 @@ impl Service {
             Handler::LockedRead(read) => {
                 // Before a machine has a library there is nothing to read, and taking the lock
                 // would create state for it: the handler says so itself.
-                if state::RepoState::load(env)?.is_none() {
-                    return read(&ctx, &params);
-                }
+                let library = state::RepoState::load(env)?.is_some();
                 // Everything is read under the lock, never a part of it before waiting.
-                asked_first(env, || {
-                    let lock = env.lock()?;
+                let seen = asked_first(env, || {
+                    let lock = library.then(|| env.lock()).transpose()?;
                     read(
                         &Ctx {
-                            lock: Some(&lock),
+                            lock: lock.as_ref(),
                             ..ctx
                         },
                         &params,
                     )
-                })
+                });
+                env.probes().start_asking(env.guard());
+                seen
             }
             Handler::Join if op.method == "repo.join" && op.confirm == Confirm::Always => {
                 sync_ops::join(&ctx, &params)
@@ -523,6 +532,7 @@ fn ends_in_round(op: &Operation, params: &Value) -> bool {
         | "library.encrypt"
         | "library.rename_id"
         | "library.write"
+        | "local.recover"
         | "local.takeover_revert"
         | "sync.resolve"
         | "sync.unpin"
@@ -531,10 +541,15 @@ fn ends_in_round(op: &Operation, params: &Value) -> bool {
     }
 }
 
+/// Every look but the last finds an agent that was not asked before, and there are three whose
+/// version is asked for.
+const LOOKS: usize = 5;
+
 /// What `look` finds under the lock, once it needs no version of an agent that was not asked
 /// yet: until then the lock is given back, the agents are asked and it looks again. It must be
-/// free of side effects besides recovery.
+/// free of side effects besides recovery. One that keeps finding somebody to ask gives up.
 fn asked_first<T>(env: &ServiceEnv, mut look: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut looks = 1;
     loop {
         let seen = look();
         let needed = env.probes().needed();
@@ -543,6 +558,10 @@ fn asked_first<T>(env: &ServiceEnv, mut look: impl FnMut() -> Result<T>) -> Resu
         }
         // Whatever it holds, the lock included.
         drop(seen);
+        if looks == LOOKS {
+            return Err(env.probes().no_answer());
+        }
+        looks += 1;
         env.probes().ask_anew(&needed, env.guard())?;
         super::secrets::grants::refresh();
     }
@@ -662,14 +681,28 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         true => Code::ConfirmationStale,
         false => Code::PlanChanged,
     };
-    let (lock, silenced) =
+    let write = || {
         lock_to_write(ctx, params, confirmation.is_some(), changed).map_err(|e| {
             match changed.is(&e) || Code::ProbeFailed.is(&e) {
                 true => discarded(e),
                 false => e,
             }
-        })?;
+        })
+    };
+    let (mut lock, mut silenced) = write()?;
     let mut writer = interrupted::settle(ctx, params, &lock)?;
+    // A revert was cut off meanwhile, and its round needs agents this operation never asked.
+    let needed = env.probes().needed();
+    if !needed.is_empty() {
+        drop(lock);
+        env.probes().ask_anew(&needed, env.guard())?;
+        let (held, silent) = write()?;
+        (lock, silenced) = (held, silenced || silent);
+        let report = interrupted::settle(ctx, params, &lock)?;
+        if report.action != Recovery::None {
+            writer = report;
+        }
+    }
     if let (Recovery::None, Some(early)) = (&writer.action, early) {
         writer = early;
     }
@@ -1130,6 +1163,39 @@ fn value_ok(spec: &Value, value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that has to be asked is asked once and looked at again. A look that never has
+    /// what it needs ends with who did not answer, not by going on for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_always_finds_somebody_to_ask_gives_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let program = home.join(".local/bin/hermes");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "#!/bin/sh\necho 'Hermes Agent v0.22.5'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = ServiceEnv::new(home.clone(), LegacyDirs::new(&home, None)).unwrap();
+        let looks = |again: bool| {
+            let (env, mut looks) = (env.for_operation("library.write"), 0);
+            let seen = asked_first(&env, || {
+                looks += 1;
+                if again && looks > 1 {
+                    env.probes().forget("hermes");
+                }
+                env.probes().ask("hermes", env.guard());
+                Ok(env.probes().silence())
+            });
+            (looks, seen)
+        };
+        let (count, seen) = looks(false);
+        assert_eq!((count, seen.unwrap().len()), (2, 0));
+        let (count, seen) = looks(true);
+        let e = seen.unwrap_err();
+        assert_eq!((count, e.code.as_str()), (LOOKS, "probe_failed"));
+        assert_eq!(e.details.unwrap()["agents"], json!({"hermes": "unasked"}));
+    }
 
     /// Everything that writes and uses the network is listed, so a new operation has to be
     /// judged: does it publish, or touch what a sync round relies on?
