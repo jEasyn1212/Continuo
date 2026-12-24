@@ -58,12 +58,8 @@ test("A directory that was moved during a write is named", () => {
       new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
     );
   expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
-  expect(pending(["~/.claude/skills"]).next).not.toContain("删掉");
+  expect(pending(["~/.claude/skills"]).next).toContain("「本机应用」页");
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
-  const aside = "~/.config/continuo/state/writer/places.json";
-  const gone = { paths: ["~/a"], moved: ["~/a"], aside };
-  const said = describeError(new ServiceError("journal_pending", "", gone));
-  expect(said.next).toContain(`把 ${aside} 挪到别的文件夹再同步`);
 });
 
 test("A write that failed halfway says what became of the files", () => {
@@ -117,6 +113,7 @@ test("A file changed after it was written says what to put back, and where that 
     { path: "~/c", was: "nothing" },
   ]);
   expect(title).toContain("后来又被改过");
+  expect(next).toContain("到「本机应用」页最上面处理：改过的留着，其余的退回");
   expect(next).toContain("那次写入之前的样子");
   expect(next).toContain(`raw -o - ${kept} | base64 -D > ~/'my notes/a.md'；`);
   expect(next).toContain("（权限 0644）用终端放回");
@@ -194,6 +191,25 @@ test("What keeps the library folder at its code is named, and so is what has to 
   expect(part.next).toBe(
     "还要一起选上：Codex 的 press、claude-desk 的 press。",
   );
+});
+
+test("Why a landing is not written has its own words, and what to do", () => {
+  const standing = read("crates/continuo-core/src/v2/effective/standing.rs");
+  for (const reason of [
+    "given_back",
+    "not_started",
+    "takeover_lost",
+    "not_applied",
+    "takeover_record",
+  ]) {
+    if (!["not_applied", "takeover_record"].includes(reason))
+      expect(standing).toContain(`"${reason}"`);
+    const { title, next } = describeError(
+      new ServiceError("blocked", "raw words", { reason, target: "codex" }),
+    );
+    expect(title).not.toBe(ERRORS.blocked[0]);
+    expect(next).toContain("本机应用页");
+  }
 });
 
 test("A shared connection that cannot be released says what differs or what is missing", () => {

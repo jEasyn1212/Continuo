@@ -17,6 +17,7 @@
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod adapter_ops;
 mod batch_ops;
+mod beside;
 mod drift_ops;
 mod effective_ops;
 mod entry_ops;
@@ -25,9 +26,11 @@ mod handlers;
 mod history_view;
 mod import_ops;
 mod installs;
+mod interrupted;
 mod leaving;
 mod library_ops;
 mod native_ops;
+mod onlookers;
 mod releases;
 mod repo_ops;
 mod round_ops;
@@ -244,7 +247,8 @@ impl ServiceEnv {
 
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        let lock =
+            TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?.asking_standing();
         state::sweep(&lock);
         super::secrets::grants::refresh();
         Ok(lock)
@@ -512,7 +516,7 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // created on a machine without local state.
     let early = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
         let lock = env.lock_for(op)?;
-        let report = recover(env, &lock)?;
+        let report = interrupted::settle(ctx, params, &lock)?;
         Some((lock, report))
     } else {
         None
@@ -547,7 +551,7 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let typed = ask.map(|ask| ask(ctx, &prepared)).transpose()?;
     caller.cancel().check()?;
     let lock = env.lock_for(op)?;
-    let mut writer = recover(env, &lock)?;
+    let mut writer = interrupted::settle(ctx, params, &lock)?;
     if writer.action == Recovery::None {
         if let Some(early) = early.filter(|r| r.action != Recovery::None) {
             writer = early;
@@ -708,14 +712,16 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
                 row
             })
             .collect();
-        let mut next = "each listed file was changed after the interrupted write, or it is not \
-                        known that it was not. Keep a copy of what you want of it, then make it \
-                        what it was before that write, with the same permissions; no other \
-                        content will do. `before` says what that was: `nothing` means move away \
-                        what is there now; of a `file` the `backup` holds the bytes as base64 \
-                        in `data.content`, of a `link` where it led in `data.target`. Then run \
-                        the command again; nothing else is changed until then"
-            .to_owned();
+        let way = interrupted::way_out(env, lock)?;
+        let mut next = format!(
+            "each listed file was changed after the interrupted write, or it is not known that it \
+             was not. {way} on this machine leaves them as they are and takes the rest of that \
+             write back. Or keep a copy of what you want of each, then make it what it was before \
+             that write, with the same permissions; no other content will do. `before` says what \
+             that was: `nothing` means move away what is there now; of a `file` the `backup` holds \
+             the bytes as base64 in `data.content`, of a `link` where it led in `data.target`. \
+             Then run the command again; nothing else is changed until then"
+        );
         let mut details = json!({
             "journal": writer.journal,
             "paths": shown(blocked),
@@ -756,14 +762,15 @@ fn not_in_place(env: &ServiceEnv, details: &mut Value) -> Result<Option<String>>
     details["moved"] = shortened(env.home(), json!(moved));
     let mut how = "the directories in `moved` are not the ones the interrupted write was made in: \
                    they were moved, replaced or removed meanwhile, and what is in them cannot be \
-                   confirmed. Move the original ones back to their place, then run sync.run"
+                   confirmed. Move the original ones back to their place, then run sync.run. When \
+                   one is gone for good, local.recover (for a takeover local.takeover_revert) on \
+                   this machine leaves it alone and takes the rest back"
         .to_owned();
     if let Some(file) = writer.places_file()? {
         details["aside"] = json!(below_home(env.home(), &file));
         how.push_str(
-            ". When one is gone for good, move the file `aside` out of its directory instead and \
-             run sync.run: it then goes by what is at each path now, and names what else has to \
-             be put back",
+            "; or move the file `aside` out of its directory and run sync.run: it then goes by \
+             what is at each path now, and names what else has to be put back",
         );
     }
     Ok(Some(how))
@@ -813,7 +820,8 @@ fn left_open(env: &ServiceEnv, error: Error) -> Error {
         None => json!(
             "run sync.run: it finishes the interrupted write or takes it back before anything \
              else. When it cannot, first undo what keeps the files in `paths` from going back: \
-             missing permissions, a locked file or a later edit"
+             missing permissions or a locked file. Files changed since stay as they are with \
+             local.recover, or local.takeover_revert when it was a takeover"
         ),
     };
     Code::JournalPending
@@ -826,7 +834,8 @@ fn left_open(env: &ServiceEnv, error: Error) -> Error {
 fn settled(env: &ServiceEnv) -> Result<()> {
     let writer = Writer::new(env.paths());
     writer.settled().map_err(|e| {
-        let paths = writer.unfinished().unwrap_or_default();
+        let halfway = writer.unfinished(env.guard()).ok().flatten();
+        let paths = halfway.map(|h| h.remains()).unwrap_or_default();
         left_open(env, e.details(json!({ "paths": paths })))
     })
 }

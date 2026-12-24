@@ -1802,6 +1802,78 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         .contains("manual.example.invalid"));
 }
 
+/// Neither waits for the other: a landing nobody applied, or that was given back, is applied
+/// first, without the release; then the secret is released.
+#[test]
+fn a_secret_is_released_after_the_landing_is_applied() {
+    let a = Device::new();
+    a.publish();
+    fs::create_dir(a.home.join(".claude")).unwrap();
+    fs::write(a.home.join(".claude/CLAUDE.md"), RULES).unwrap();
+    let mut params = json!({"agent":"claude-code","root":"~/.claude"});
+    params["preview"] = a.call("import.preview", params.clone()).unwrap()["digest"].clone();
+    a.call("import.commit", params).unwrap();
+    a.timed().unwrap();
+    setup_device(&a);
+    a.call("secret.set", json!({"id":"paper-token"})).unwrap();
+    a.call("secret.publish", json!({})).unwrap();
+    a.reviewed(
+        "mcp/paper.toml",
+        "transport='http'\nurl='https://paper.example.invalid/mcp'\n[headers]\nAuthorization='Bearer ${secret:paper-token}'\n",
+    );
+    a.reviewed(
+        "sets/common.toml",
+        "always=['claude-code-instructions']\nmcp=['paper']\n",
+    );
+    a.timed().unwrap();
+    let native = a.home.join(".claude.json");
+    let connections = || fs::read_to_string(&native).unwrap_or_default();
+    let grant = json!({"target":"claude-code","id":"paper-token"});
+    let refused = || {
+        let (rules, before) = (a.instructions(), connections());
+        let e = a.call("secret.grant", grant.clone()).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e:?}");
+        assert_eq!(
+            e.details.as_ref().unwrap()["reason"],
+            "not_applied",
+            "{e:?}"
+        );
+        assert!(e.message.contains("先应用或接管这个落点"), "{e}");
+        assert_eq!((a.instructions(), connections()), (rules, before));
+        a.timed().unwrap();
+    };
+    let releases = || {
+        assert!(a.instructions().contains("continuo:start"));
+        a.call("secret.grant", grant.clone()).unwrap();
+        assert!(connections().contains(PRIVATE), "{}", connections());
+        a.timed().unwrap();
+        assert!(connections().contains(PRIVATE));
+        assert_eq!(a.call("sync.held", json!({})).unwrap()["held"], json!([]));
+    };
+
+    // Nobody applied it.
+    refused();
+    a.call("local.apply", json!({})).unwrap();
+    assert!(
+        !connections().contains(PRIVATE),
+        "it waits, the rest does not"
+    );
+    releases();
+
+    // Taken over and given back: the files are as they were, with what was released then.
+    let plan = a.call("local.takeover_preview", json!({})).unwrap();
+    assert_eq!(plan["ready"], true, "{:#}", plan["blockers"]);
+    let taken = a
+        .call("local.takeover", json!({"plan":plan["plan"]}))
+        .unwrap();
+    let batch = json!({"batch":taken["batch_id"]});
+    a.call("local.takeover_revert", batch).unwrap();
+    a.timed().unwrap();
+    refused();
+    a.call("local.apply", json!({})).unwrap();
+    releases();
+}
+
 const DECOMPOSED: &str = "skills/tidy/cafe\u{301}.md";
 const COMPOSED: &str = "skills/tidy/café.md";
 
@@ -2130,6 +2202,30 @@ fn a_held_back_worktree_freezes_only_the_waiting_entries() {
     b.quiet();
     let layouts = b.call("layout.list", json!({})).unwrap();
     assert!(layouts.get("held_back").is_none(), "{layouts}");
+}
+
+/// The status is judged from what is live then, and still says which skill cannot be read.
+#[test]
+fn a_held_back_worktree_does_not_hide_an_unreadable_skill() {
+    let (a, b) = Device::held_back_pair();
+    let head = "---\nname: tool\ndescription: Use when: folding\n---\nRun it.\n";
+    a.reviewed("skills/tool/SKILL.md", head);
+    a.reviewed(
+        "sets/common.toml",
+        "always = [\"claude-code-instructions\"]\nmcp = [\"desk\"]\nskills = [\"tool\"]\n",
+    );
+    a.timed().unwrap();
+    b.timed().unwrap();
+    let status = b.call("local.status", json!({})).unwrap();
+    assert!(status["held_back"]["items"].is_array(), "{status:#}");
+    let rows = status["targets"].as_array().unwrap().iter();
+    let mut skills = rows.filter_map(|row| row["unreadable"][0].as_object());
+    let skill = skills.next().unwrap_or_else(|| panic!("{status:#}"));
+    assert_eq!(skill["id"], "tool");
+    assert!(
+        skill["why"].as_str().unwrap().contains("第 3 行"),
+        "{skill:?}"
+    );
 }
 
 /// Review B N3: the round a reclaim runs moves the reclaimed entry without recording it as an

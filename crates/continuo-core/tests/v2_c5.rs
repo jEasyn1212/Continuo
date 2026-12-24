@@ -17,7 +17,9 @@ use continuo_core::{
             RepoEntry, RepoFileChange, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill,
             ResolvedTarget, SkillFile, SkillInstall, TxLock,
         },
-        effective::{exec::MergeDriver, status::Status, Ledger, State as EffectiveState},
+        effective::{
+            exec::MergeDriver, standing::Standing, status::Status, Ledger, State as EffectiveState,
+        },
         effects::{AutoApply, EntryKey, Slot},
         git::{control::Git, publish::Staging, scan::Host as ScanHost},
         library::Library,
@@ -1008,6 +1010,8 @@ struct TestHooks<'a> {
     approved: Vec<PathBuf>,
     /// Links the person chose to have moved away.
     chosen: BTreeSet<PathBuf>,
+    /// Changed files the person wants back as they were before the takeover.
+    restore: BTreeSet<PathBuf>,
     on_fault: Option<Box<dyn Fn(&str) -> bool + 'a>>,
 }
 
@@ -1022,6 +1026,7 @@ impl<'a> TestHooks<'a> {
             driver_checks: env.driver_checks(),
             approved: env.approved(),
             chosen: BTreeSet::new(),
+            restore: BTreeSet::new(),
             on_fault: None,
         }
     }
@@ -1052,6 +1057,9 @@ impl Hooks for TestHooks<'_> {
     fn replace_links(&self) -> BTreeSet<PathBuf> {
         self.chosen.clone()
     }
+    fn restore(&self) -> BTreeSet<PathBuf> {
+        self.restore.clone()
+    }
     fn fault(&self, step: &str) -> bool {
         self.on_fault.as_ref().is_some_and(|f| f(step))
     }
@@ -1062,8 +1070,8 @@ struct StubSyncHooks {
 }
 
 impl SyncHooks for StubSyncHooks {
-    fn first_by_hand(&self) -> bool {
-        false
+    fn standing(&self, _: &Ledger, _: &str, _: &Instance) -> Standing {
+        Standing::Open
     }
 
     fn landings(&self, _commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {

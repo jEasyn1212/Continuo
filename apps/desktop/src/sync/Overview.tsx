@@ -1,5 +1,8 @@
 import { useState, type FormEvent } from "react";
 import {
+  type Beside,
+  besideStep,
+  besideText,
   byWaiting,
   call,
   describeError,
@@ -335,12 +338,32 @@ function Todos({
       start,
     ]);
   }
-  if (!rows.length && !status.external_changes) return null;
+  const apart = status.disagreeing ?? [];
+  if (!rows.length && !status.external_changes && !apart.length) return null;
   return (
     <Panel title="等你处理">
       {rows.map(([text, action, go]) => (
         <Todo key={text} text={text} action={action} onClick={go} />
       ))}
+      {apart.length > 0 && (
+        <div role="group" aria-label="对不上的落点">
+          <p className="warn-text">
+            有落点共用同一个文件，要的内容却不一样。文件现在是其中一个的样子，对上之前
+            Continuo 不会动它：
+          </p>
+          <ul className="rows">
+            {apart.map((one, index) => (
+              <li key={index}>
+                <span>
+                  <PathText path={one.path} />
+                  <small>{besideText(one)}。</small>
+                </span>
+                <Step of={one} openTab={openTab} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {status.external_changes > 0 && (
         <div>
           <p>
@@ -363,6 +386,25 @@ function Todos({
         </div>
       )}
     </Panel>
+  );
+}
+
+/** The first thing to do about one of them; a plain sync has its own button below. */
+function Step({ of, openTab }: { of: Beside; openTab: (tab: TabId) => void }) {
+  const { openPage } = useShell();
+  const step = besideStep([of]);
+  if (step === "overview") return null;
+  return step === null ? (
+    <button type="button" onClick={() => openPage("library")}>
+      去知识库
+    </button>
+  ) : (
+    <button
+      type="button"
+      onClick={() => openTab(step === "records" ? "records" : "waiting")}
+    >
+      {step === "records" ? "去记录" : "去确认"}
+    </button>
   );
 }
 

@@ -36,6 +36,7 @@ use crate::{
             ScopedView, SkillInstall, SkipReason,
         },
         effective::{held, Landing},
+        library::head,
     },
     Result,
 };
@@ -84,6 +85,9 @@ struct Seen {
     node: Option<NodeState>,
     /// What an agent reads there: the file, or the file a link leads to, when that may be read.
     entry: Option<RepoEntry>,
+    /// A `SKILL.md` that lacks nothing but quotes around its description, with them: what the
+    /// library has of it when the import put them there.
+    quoted: Option<RepoEntry>,
 }
 
 impl Seen {
@@ -732,6 +736,7 @@ impl Shelf<'_> {
                     path,
                     node: None,
                     entry: None,
+                    quoted: None,
                 });
                 continue;
             }
@@ -755,13 +760,24 @@ impl Shelf<'_> {
                 },
                 _ => None,
             };
+            let mut quoted = None;
             let entry = match entry.as_ref().or(node.as_ref()) {
                 Some(file @ NodeState::File { content, .. }) => {
+                    let fixed = std::str::from_utf8(content)
+                        .ok()
+                        .filter(|_| leaf(&path) == "SKILL.md")
+                        .and_then(head::quoted);
+                    quoted = fixed.map(|f| RepoEntry::of(f.text.as_bytes(), file.executable()));
                     Some(RepoEntry::of(content, file.executable()))
                 }
                 _ => None,
             };
-            out.push(Seen { path, node, entry });
+            out.push(Seen {
+                path,
+                node,
+                entry,
+                quoted,
+            });
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
@@ -820,7 +836,8 @@ fn compare(dir: &Path, tree: &[Seen], package: &Package) -> Vec<PathBuf> {
         }
         let rel = seen.path.strip_prefix(dir).ok().and_then(Path::to_str);
         let expected = rel.and_then(|rel| package.get(rel));
-        if expected.is_none() || expected != seen.entry.as_ref() {
+        let same = |entry: &Option<RepoEntry>| entry.is_some() && expected == entry.as_ref();
+        if !same(&seen.entry) && !same(&seen.quoted) {
             out.push(seen.path.clone());
         }
     }

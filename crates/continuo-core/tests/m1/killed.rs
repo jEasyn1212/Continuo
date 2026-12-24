@@ -258,6 +258,10 @@ fn a_switch_cut_short_never_shows_an_agent_what_waits() {
         }
         case.tree(&step("read"), &approved, &now);
     }
+    // Settled by the person instead of the next round: it counts all the same, and once.
+    b.ok("local.recover", json!({}));
+    let ended = unfinished(b);
+    case.fact("the person settles it", json!([false, false]), json!(ended));
     let error = refused_before(&mut case, b, 2);
     let path = error["details"]["path"].as_str().unwrap();
     assert!(path.starts_with("~/.claude/skills/s"), "{error}");

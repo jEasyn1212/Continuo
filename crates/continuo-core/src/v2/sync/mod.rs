@@ -27,6 +27,7 @@ pub mod grants;
 pub mod launchd;
 mod merge;
 mod native;
+mod noticed;
 mod order;
 pub mod readers;
 mod together;
@@ -36,11 +37,13 @@ pub(crate) use apply::note_stop;
 pub(crate) use checkout::{declined, not_as_approved, Holding};
 pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
 pub(crate) use native::{graded, joined, standing};
+pub(crate) use noticed::noticed;
 
 use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView, Obstacle, Readers, Stopped},
+            onlookers::Onlooker,
             planner::{
                 retire::{package, Users},
                 KnownReader,
@@ -49,11 +52,12 @@ use crate::{
         },
         contract::{
             api::KeptPackage, authorize_with, redact::redact, view, Caller, Code, Confirm,
-            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, ResolvedTarget, TxLock,
+            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, Ownership,
+            ResolvedTarget, TxLock,
         },
         effective::{
-            exec::MergeDriver, status::Status, status::Summary, status::Unreachable, Held, Landing,
-            Ledger, Pin, Record, State,
+            exec::MergeDriver, standing::Standing, status::Status, status::Summary,
+            status::Unreachable, Held, Landing, Ledger, Pin, Record, State,
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
@@ -70,6 +74,9 @@ use std::{
 
 /// Landings a layout has that are not rendered here → their root, when it is known.
 pub type Absent = BTreeMap<String, Option<PathBuf>>;
+
+/// Skills whose `SKILL.md` cannot be read → why, and the version of the entry that is about.
+pub type Unreadable = BTreeMap<EntryKey, (String, String)>;
 
 /// What the integrator supplies.
 pub trait Hooks {
@@ -94,6 +101,11 @@ pub trait Hooks {
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
     }
+    /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
+    /// Never taken for removed: the version this machine approved stays, everything else goes on.
+    fn unreadable(&self, _commit: &str) -> Result<Unreadable> {
+        Ok(Unreadable::new())
+    }
     /// Whether what is still recorded for `place`, which its landing left, can be judged on this
     /// machine now. Without an answer nothing there is taken for gone.
     fn judged(&self, _place: &Landing) -> bool {
@@ -111,14 +123,9 @@ pub trait Hooks {
     fn drivers(&self) -> Result<Vec<MergeDriver>> {
         Ok(Vec::new())
     }
-    /// The person gave this landing back with a takeover and did not apply it since: nothing
-    /// writes there by itself, and what is there is theirs.
-    fn given_back(&self, _target: &str, _instance: &Instance) -> bool {
-        false
-    }
-    /// Whether a landing waits for the person's first `local.apply` or takeover
-    /// ([`Ledger::started`](crate::v2::effective::Ledger::started)) before a round writes it.
-    fn first_by_hand(&self) -> bool;
+    /// Whether this landing may be written here without the person ([`Standing::of`]). One that
+    /// may not is left alone: what is there is theirs.
+    fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing;
     /// Held copies somebody besides the ledger still reads.
     fn read_copies(&self) -> BTreeSet<PathBuf> {
         BTreeSet::new()
@@ -126,6 +133,16 @@ pub trait Hooks {
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
+    }
+    /// Agents of this machine nothing is written for at `commit`, with what they read. Asked
+    /// only when something is about to be written.
+    fn onlookers(
+        &self,
+        _commit: Option<&str>,
+        _ledger: &Ledger,
+        _owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        Ok(Vec::new())
     }
     /// Contract-test interruption points: `native`, `checkout`, `receipt`.
     #[doc(hidden)]
@@ -198,6 +215,9 @@ pub struct Report {
     /// Landings this round left alone because the person gave them back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub given_back: Vec<String>,
+    /// This round wrote no landing: the takeover record that says which are the person's is gone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub takeover_lost: bool,
     /// Landings this round left alone because nobody applied them or took them over here yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_started: Vec<String>,

@@ -69,6 +69,7 @@ pub(super) fn compose_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
                     "mcp": t.mcp.iter().map(|m| &m.id).collect::<Vec<_>>(),
                     "budget": c.budget,
                     "sources": sources,
+                    "unreadable": c.unreadable.iter().map(|(id, skill)| json!({"id": id, "why": skill.words(id)})).collect::<Vec<_>>(),
                 })
             }
             Err(e) => {

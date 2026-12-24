@@ -7,7 +7,7 @@ use crate::{
             redact, Budget, Code, EntryKind, FragmentSource, Layer, LoadMode, ResolvedMcp,
             ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget, SkillFile,
         },
-        library::Reviewed,
+        library::{head::BadHead, Reviewed},
     },
     Result,
 };
@@ -29,6 +29,24 @@ pub struct Composition {
     /// Project-relative globs to preserve or degrade to hints during rendering.
     pub on_demand_paths: BTreeMap<String, Vec<String>>,
     pub budget: Budget,
+    /// Skills left out of `target`, which would have them: their `SKILL.md` cannot be read.
+    pub unreadable: Unreadable,
+}
+
+/// By skill ID. Only these wait; what this machine installed of them stays.
+pub type Unreadable = BTreeMap<String, UnreadableSkill>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableSkill {
+    pub why: BadHead,
+    /// Version of the entry this is about.
+    pub sha256: String,
+}
+
+impl UnreadableSkill {
+    pub fn words(&self, id: &str) -> String {
+        format!("技能「{id}」先不写进 agent：{}", self.why.words())
+    }
 }
 
 impl Composition {
@@ -199,6 +217,7 @@ pub fn resolve(
         target,
         origins: state.origins,
         on_demand_paths,
+        unreadable: state.unreadable,
     })
 }
 
@@ -238,6 +257,7 @@ struct State {
     /// Skills the sets of this target keep from its agent.
     denied: BTreeSet<String>,
     names: BTreeMap<String, Vec<SkillFile>>,
+    unreadable: Unreadable,
     connections: BTreeMap<String, Value>,
     accounts: BTreeMap<String, Vec<(String, String)>>,
 }
@@ -305,7 +325,16 @@ impl State {
                 Visit::Emit(id, root, sha256) => {
                     visiting.remove(&id);
                     let files = view.skill_files(&root)?;
-                    let name = view.skill_name(&root)?;
+                    let name = match view.skill_head(&root)? {
+                        Ok((name, _)) => name,
+                        Err(why) => {
+                            if scope.emit {
+                                let one = UnreadableSkill { why, sha256 };
+                                self.unreadable.insert(id, one);
+                            }
+                            continue;
+                        }
+                    };
                     if self.names.get(&name).is_some_and(|other| other != &files) {
                         return Err(Code::Blocked.err("same skill name has different content"));
                     }

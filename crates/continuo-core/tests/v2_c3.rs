@@ -278,6 +278,9 @@ impl Rig {
             skills_home: None,
             skills_with: Vec::new(),
         };
+        // The person applied it: a secret is released to a landing Continuo writes (§12.38).
+        let started = loaded.ledger.started.get_or_insert_default();
+        started.insert(target.id.clone(), instance.clone());
         loaded.ledger.landings.insert(
             target.id.clone(),
             Landing {
@@ -287,9 +290,11 @@ impl Rig {
                 bound: Default::default(),
             },
         );
+        // Outside the service, whose lock lets nothing but an apply open a landing.
+        let lock = TxLock::acquire(self.env().guard(), paths).unwrap();
         writer
             .apply(
-                &self.lock(),
+                &lock,
                 &Changeset {
                     changes: vec![loaded.ledger.change(paths, &loaded.node).unwrap()],
                     ..Default::default()

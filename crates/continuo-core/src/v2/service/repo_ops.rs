@@ -620,6 +620,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "error": status.refusal(ctx.env.home()),
         })),
         "last_error": status.last_error,
+        "disagreeing": super::beside::status(ctx, &ledger),
     }))
 }
 

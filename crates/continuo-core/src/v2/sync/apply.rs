@@ -8,10 +8,11 @@
 //! * the writer transaction completed (its receipt exists): the ledger must be at its new
 //!   bytes, the worktree is moved to the new commit, and the switch completes; when the
 //!   checkout is refused, the native half is rolled back through the writer instead;
-//! * it did not: every native node and the ledger must be back at their old bytes, the
-//!   worktree returns to the old commit, and the switch is closed as rolled back;
-//! * anything else (bytes nobody journaled, a refused rollback) pauses with the journal kept,
-//!   and nothing is overwritten.
+//! * it did not: the writer has taken back what it wrote, so a native file with other bytes was
+//!   changed by somebody else and stays. The ledger must be at its old bytes, the worktree
+//!   returns to the old commit, and the switch is closed as rolled back;
+//! * anything else (another ledger, a refused rollback) pauses with the journal kept, and
+//!   nothing is overwritten.
 //!
 //! A plan whose switch rolled back twice in a row is only attempted again when a person asks.
 use super::{compute::Planned, Engine, Path, Report};
@@ -136,7 +137,8 @@ impl Engine<'_> {
             applied: p.moved.iter().map(|c| c.key.clone()).collect(),
             held: self.views(&p.ledger)?,
             manual_steps: p.manual_steps.clone(),
-            given_back: p.given_back.iter().cloned().collect(),
+            given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
+            takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),
             unreachable: p.unreachable.clone(),
             checkout: p.to.clone(),
@@ -200,7 +202,10 @@ impl Engine<'_> {
         self.writer.begin_switch(self.lock, &switch)?;
         let written = || -> Result<()> {
             self.fault("native")?;
-            self.writer.apply(self.lock, &changeset)?;
+            {
+                let _by_hand = (!p.brought_back.is_empty()).then(|| self.lock.by_hand());
+                self.writer.apply(self.lock, &changeset)?;
+            }
             self.fault("checkout")?;
             if moves_worktree {
                 let to = p.to.as_deref().unwrap_or_default();
@@ -293,9 +298,11 @@ impl Engine<'_> {
             };
             let followed = sw.to.as_deref().map(|to| moved(to, from));
             if followed.is_some_and(|moved| moved.is_err()) {
-                // The worktree cannot follow: return the native half.
+                // The worktree cannot follow: return the native half, but for what somebody
+                // changed since.
                 let edited = |e| paused_by("native files changed after the apply", None, &e);
-                let rollback = self.writer.rollback_plan(&receipt.id).map_err(edited)?;
+                let rollback = self.writer.rollback_plan_keeping(&receipt.id);
+                let rollback = rollback.map_err(edited)?;
                 self.writer.apply(self.lock, &rollback).map_err(edited)?;
                 if let Some(from) = from {
                     moved(from, sw.to.as_deref()).map_err(|e| {
@@ -326,17 +333,6 @@ impl Engine<'_> {
             status.succeeded();
             status.save(self.lock)?;
             return Ok(Some(SwitchOutcome::Completed));
-        }
-        let managed = sw.nodes.iter().map(|n| n.path.as_path()).collect();
-        for node in &sw.nodes {
-            // What somebody else made of a file before it was written stays; the entry it belongs
-            // to is reported as edited from now on.
-            let now = self.writer.digest_among(&managed, &node.path)?;
-            if now != node.before && now == node.after && !report.kept.contains(&node.path) {
-                let detail = "a native file is new although the apply has no receipt";
-                return Err(paused(detail)
-                    .details(serde_json::json!({ "detail": detail, "paths": [node.path] })));
-            }
         }
         if ledger_now != sw.ledger.before {
             return Err(paused("the effective ledger is not at its old bytes"));

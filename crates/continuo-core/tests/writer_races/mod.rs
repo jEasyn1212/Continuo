@@ -338,7 +338,7 @@ fn a_staged_file_that_cannot_go_away_does_not_keep_the_others_from_going_back() 
             let e = h.writer.recover(&h.lock).unwrap_err();
             assert_eq!(e.code, "journal_pending", "{e}");
             assert_eq!(e.details.unwrap()["paths"], serde_json::json!([staged]));
-            assert_eq!(h.writer.unfinished().unwrap(), [staged.clone()]);
+            assert_eq!(h.remains(), [staged.clone()]);
             let first = &batch.changes[0].path;
             assert_eq!(fs::read(first).unwrap(), old[first].1);
         }
@@ -346,7 +346,7 @@ fn a_staged_file_that_cannot_go_away_does_not_keep_the_others_from_going_back() 
         let report = h.writer.recover(&h.lock).unwrap();
         assert_eq!(report.action, Recovery::RolledBack);
         assert_eq!(state(&h.root), old);
-        assert!(h.writer.unfinished().unwrap().is_empty());
+        assert!(h.remains().is_empty());
     }
 }
 
@@ -425,7 +425,7 @@ fn a_new_directory_stays_with_somebody_elses_file() {
     fs::remove_file(&extra).unwrap();
     let report = h.writer.recover(&h.lock).unwrap();
     assert_eq!(report.action, Recovery::RolledBack);
-    assert_eq!(report.kept, [theirs.clone(), lib, dir.clone()]);
+    assert_eq!(report.kept, [dir.clone(), lib, theirs.clone()]);
     assert!(!dir.join("a.md").exists());
     assert_eq!(fs::read(&theirs).unwrap(), THEIRS);
     fs::remove_dir_all(&dir).unwrap();
