@@ -156,8 +156,8 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         },
         "adapter.list" => Handler::LockedRead(adapter_ops::list),
         "compose.preview" => Handler::LockedRead(library_ops::compose_preview),
-        "layout.list" => Handler::Read(library_ops::layout_list),
-        "layout.vars" => Handler::Read(vars_ops::list),
+        "layout.list" => Handler::LockedRead(library_ops::layout_list),
+        "layout.vars" => Handler::LockedRead(vars_ops::list),
         "layout.preview_vars" => Handler::LockedRead(vars_ops::preview),
         "layout.set_vars" => Handler::Mutate {
             prepare: vars_ops::set_prepare,
