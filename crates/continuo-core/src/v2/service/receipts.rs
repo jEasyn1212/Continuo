@@ -188,7 +188,7 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                         now == e.after || now == tightened(&all[i + 1..], &e.path, &e.after)
                     })
                 });
-                // Where only secrets went in or out the record says the same before and after.
+                // Where only secrets went in or out the record names the same sources after it.
                 // A release that was taken back does not come back, so these few are worked out.
                 if !intact || (records.silent.contains(&i) && inverse(ctx, writer, &r.id).is_err())
                 {
@@ -220,7 +220,7 @@ struct Records<'a> {
     writer: &'a Writer,
     /// The regions of each file as the newest receipt that lists it says.
     owned: BTreeMap<&'a Path, &'a [Fragment]>,
-    /// Receipts that wrote to the agents' files and changed nothing on record about them.
+    /// Receipts that wrote to the agents' files nothing but secrets, as far as the record says.
     silent: BTreeSet<usize>,
     /// Whether a region still holds what was written there last.
     seen: RefCell<BTreeMap<(&'a Path, Option<&'a str>), bool>>,
@@ -229,7 +229,14 @@ struct Records<'a> {
 impl<'a> Records<'a> {
     fn new(ctx: &'a Ctx<'a>, writer: &'a Writer, all: &'a [Receipt], config: &Path) -> Self {
         fn said(all: &[Fragment]) -> impl Iterator<Item = impl PartialEq + '_> {
-            all.iter().map(|f| (&f.locator, &f.sha256, &f.readers))
+            all.iter().map(|f| {
+                // The digest of a connection moves with the secret in it, its sources do not.
+                let (sha256, sources) = match grants::server(f) {
+                    Some(_) => (None, Some(&f.sources)),
+                    None => (Some(&f.sha256), None),
+                };
+                (&f.locator, sha256, sources, &f.readers)
+            })
         }
         let mut owned: BTreeMap<&Path, &[Fragment]> = BTreeMap::new();
         let mut silent = BTreeSet::new();

@@ -17,7 +17,10 @@ fn text_of(lines: [&str; 2]) -> String {
 }
 
 fn write(lab: &Lab, lines: [&str; 2]) {
-    let entry = json!({"kind": "note", "id": "house", "content": text_of(lines)});
+    let version = lab.read("note", "house")["version"].clone();
+    let entry = json!({
+        "kind": "note", "id": "house", "content": text_of(lines), "expected": version,
+    });
     let done = lab.ok("library.write", entry);
     assert!(done["apply"]["record"].is_string(), "{done:#}");
 }
