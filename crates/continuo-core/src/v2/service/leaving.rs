@@ -500,6 +500,8 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
             continue;
         }
         let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
+        // Something else is where its directory was, or nobody may look into it.
+        let instead = path.parent().and_then(|dir| host.root_obstacle(dir));
         let (reason, next) = match (link, leads) {
             (Some(link), _) => (
                 format!("{} 现在是一个链接，Continuo 不顺着它改里面的东西", shown(&link)),
@@ -511,7 +513,10 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
             ),
             (None, None) => (
                 "它现在读不到，没法判断指向哪里".to_owned(),
-                "先让它能正常读取，或者删掉它".to_owned(),
+                match instead {
+                    Some(o) => host.words(&o),
+                    None => "先让它能正常读取，或者删掉它".to_owned(),
+                },
             ),
             (None, Some(_)) => (
                 "它没有落点在用，Continuo 这次也没能替它换成固定副本：它被改过，或者那里的 agent 现在没法判断"

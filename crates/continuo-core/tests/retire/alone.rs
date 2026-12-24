@@ -948,3 +948,48 @@ fn accept_the_rest(lab: &Lab) {
         accept(lab, item["item"].as_str().unwrap());
     }
 }
+
+/// A link nobody can look at because of what is in the place of its directory: the message is
+/// about the directory, and does not ask to delete something that is not there.
+#[test]
+fn what_is_to_mend_is_where_the_directory_was() {
+    let lab = furnished();
+    let [at, link] = ["~/.claude/skills", ".claude/skills/fold"];
+    let here = lab.home.join(".claude/skills");
+    let away = lab.home.join("away");
+    for why in [FILE, CLOSED] {
+        let was = fs::metadata(&here).unwrap().permissions().mode() & 0o777;
+        if why == FILE {
+            fs::rename(&here, &away).unwrap();
+            fs::write(&here, "mine\n").unwrap();
+        } else {
+            mode(&lab, ".claude/skills", 0);
+        }
+        let text = format!("News, {}", if why == FILE { "a file" } else { "closed" });
+        news(&lab, &text);
+        round(&lab);
+        accept_the_rest(&lab);
+        round(&lab);
+        let back = lab.ok("local.status", json!({}))["held_back"].clone();
+        let links = back["links"].as_array().unwrap();
+        assert_eq!(links.len(), 1, "{back:#}");
+        assert!(links[0]["path"].as_str().unwrap().ends_with(link));
+        let next = links[0]["next"].as_str().unwrap();
+        names(&links[0]["next"], [at, why]);
+        assert!(!next.contains("fold") && !next.contains("删掉"), "{next}");
+        // Once: the place is told by its link.
+        assert!(back["unreachable"].is_null(), "{back:#}");
+        let switch = json!({"layout": "default"});
+        let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+        names(&json!(e.message), [at, why]);
+
+        if why == FILE {
+            fs::remove_file(&here).unwrap();
+            fs::rename(&away, &here).unwrap();
+        } else {
+            mode(&lab, ".claude/skills", was);
+        }
+        round(&lab);
+        all_told(&lab, &text);
+    }
+}
