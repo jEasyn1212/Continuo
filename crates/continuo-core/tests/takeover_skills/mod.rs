@@ -480,3 +480,34 @@ fn a_dozen_links_of_each_agent_go_checked_or_chosen_and_come_back() {
     assert_eq!(a.agents(), before);
     assert_eq!(tree(&a.at("hub")), hub);
 }
+
+/// A link to a directory with a part Codex keeps to itself (`skills/.system`): that part is not
+/// read, not even to find out that it is what the library has.
+#[test]
+fn what_an_agent_keeps_to_itself_is_not_read_through_a_link() {
+    let a = Device::with_agents();
+    let (place, shelf) = (a.at(".claude/skills/guide"), a.at(".codex/skills"));
+    fs::create_dir_all(&place).unwrap();
+    fs::write(place.join("SKILL.md"), GUIDE).unwrap();
+    a.import_all(&[]);
+    fs::remove_dir_all(&place).unwrap();
+    fs::create_dir_all(&shelf).unwrap();
+    fs::write(shelf.join("SKILL.md"), GUIDE).unwrap();
+    symlink(&shelf, &place).unwrap();
+    let preview = |a: &Device| a.call("local.takeover_preview", json!({})).unwrap();
+    let same = preview(&a);
+    assert_eq!(same["ready"], true, "{:#}", same["blockers"]);
+
+    a.reviewed("skills/guide/.system/card.md", CARD);
+    fs::create_dir(shelf.join(".system")).unwrap();
+    fs::write(shelf.join(".system/card.md"), CARD).unwrap();
+    let before = a.agents();
+    let kept = preview(&a);
+    assert_eq!(kept["ready"], false, "{kept:#}");
+    let blockers = kept["blockers"].as_array().unwrap();
+    assert_eq!(blockers.len(), 1, "{blockers:#?}");
+    assert_eq!(blockers[0]["kind"], "unverified_link");
+    assert_eq!(blockers[0]["path"], json!(place));
+    assert_eq!(blockers[0]["behind"], "different");
+    assert_eq!(a.agents(), before);
+}
