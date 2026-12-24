@@ -426,7 +426,7 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     } else {
         Some(v.remote()?)
     };
-    let before = digest_json(&(&head, &v.repo.repo, &v.original, &v.config, &remote))?;
+    let before = digest_json(&(&head, &v.repo.repo, &v.original, &v.settings()?, &remote))?;
     let operations = digest_json(&(
         params, &scope, &source, &effects, &target, &summary, &details, &cleanup, &tighten,
     ))?;
@@ -461,8 +461,9 @@ pub(super) enum Typed {
 /// Ask for the value or passphrase the confirmed plan needs. The lock is held only to check
 /// first, before anybody types, that the plan still stands (for a recovery passphrase with a
 /// fetch, so that nobody writes down one that cannot be used), never while the person types.
-/// That fetch excludes a sync round like the transaction does. Nothing is written. `commit`
-/// checks everything again.
+/// That fetch excludes a sync round like the transaction does. Nothing is written but where the
+/// key is, when `local.toml` does not say it yet ([`Vault::settings`]). `commit` checks
+/// everything again.
 fn ask(ctx: &Ctx, prepared: &Prepared) -> Result<Box<dyn Any>> {
     let plan: &Plan = prepared.state.downcast_ref().ok_or_else(invalid)?;
     let input = input()?;
@@ -509,7 +510,7 @@ impl Vault<'_> {
             &plan.head,
             &self.repo.repo,
             &self.original,
-            &self.config,
+            &self.settings()?,
             &remote,
         ))?;
         Ok(self.head()? == plan.head && self.idle().is_ok() && binding.before == now)

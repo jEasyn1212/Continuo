@@ -540,6 +540,59 @@ fn local_only_never_uses_a_file_or_publishes_a_partial_batch_and_discard_omits_t
     }
 }
 
+/// Types a secret, and counts how often.
+#[derive(Clone, Default)]
+struct Types(Arc<Mutex<Vec<String>>>);
+impl LocalConfirmer for Types {
+    fn confirm(&self, r: &ConfirmationRequest) -> Decision {
+        continuo_core::v2::contract::owner::testing::approve(r)
+    }
+    fn local_input(&self) -> Option<Arc<dyn LocalInput + Send + Sync>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+impl LocalInput for Types {
+    fn retype(&self, _: &SecretString) -> Result<SecretString> {
+        unreachable!()
+    }
+    fn passphrase(&self) -> Result<SecretString> {
+        unreachable!()
+    }
+    fn value(&self, id: &str) -> Result<Secret> {
+        self.0.lock().unwrap().push(id.to_owned());
+        Yes.value(id)
+    }
+}
+
+/// An import leaves a placeholder for the place of the key, and the first use of the key puts
+/// the place there. That is no reason to have the first secret typed again.
+#[test]
+fn the_first_secret_after_an_import_is_typed_once() {
+    let a = Device::new();
+    a.publish();
+    setup_device(&a);
+    a.call("import.batch_commit", private_batch(&a)).unwrap();
+    let settings = || fs::read_to_string(a.svc.env().paths().local_toml()).unwrap();
+    let imported = settings();
+    assert!(imported.contains("key = \"keychain:continuo\""));
+    let person = Types::default();
+    for (n, id) in ["paper-token", "ink-token"].into_iter().enumerate() {
+        let caller = Caller::cli_interactive(Policy::FULL, Box::new(person.clone()));
+        let done = a.svc.call(&caller, "secret.set", json!({ "id": id }));
+        done.unwrap();
+        assert_eq!(person.0.lock().unwrap().len(), n + 1);
+        assert_eq!(*person.0.lock().unwrap().last().unwrap(), id);
+    }
+    // Only the place of the key is another one.
+    let now = settings();
+    assert_eq!(now.lines().count(), imported.lines().count());
+    let other = |(was, is): &(&str, &str)| was != is;
+    let changed: Vec<_> = imported.lines().zip(now.lines()).filter(other).collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].1.contains("keys/device.key"), "{changed:?}");
+    a.call("secret.publish", json!({})).unwrap();
+}
+
 const PAPER: &str = "notes/claude-code-instructions.md";
 const RULES: &str = "# Paper\n\nStart with a pencil.\n";
 const UPDATED: &str = "# Paper\n\nStart with ink.\n";

@@ -134,14 +134,7 @@ fn a_value_that_was_replaced_since_is_still_looked_for() {
         ("secret.publish", json!({})),
     ] {
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(Renews));
-        let call = || desk.d.svc.call(&caller, method, params.clone());
-        // The first use of the key after an import writes down where it is, which is a change of
-        // `local.toml`: what was typed is asked for again.
-        let done = call().or_else(|e| match e.code == "plan_changed" {
-            true => call(),
-            false => Err(e),
-        });
-        done.unwrap();
+        desk.d.svc.call(&caller, method, params).unwrap();
     }
     desk.d.timed().unwrap();
     desk.accept_all();
