@@ -94,6 +94,16 @@ impl Item {
         digest_json(&plain)
     }
 
+    /// The file or directory of the library a note or a skill is, relative to its root.
+    pub fn file(&self) -> Option<String> {
+        match self {
+            Item::Always(n) => Some(format!("notes/{}.md", n.id)),
+            Item::OnDemand(n) => Some(format!("notes/{}.md", n.id)),
+            Item::Skill(s) => Some(s.root.clone()),
+            Item::Mcp(_) => None,
+        }
+    }
+
     /// Backed by a file or directory of the active worktree (read through a path).
     pub fn worktree_backed(&self) -> bool {
         matches!(self, Item::OnDemand(_) | Item::Skill(_))

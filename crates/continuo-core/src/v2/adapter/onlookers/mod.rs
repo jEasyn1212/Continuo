@@ -119,8 +119,8 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// Follow `path` from the root, recording every link on the way and where it ends. The
-    /// directory it ends at, if it is one.
-    fn follow(&mut self, path: &Path, through: &Path) -> Option<PathBuf> {
+    /// directory it ends at, if it is one, and how it got there; `how` it got to `path`.
+    fn follow(&mut self, path: &Path, through: &Path, mut how: How) -> Option<(PathBuf, How)> {
         let parts = |p: &Path| -> Vec<OsString> {
             let kept = |c: Component| match c {
                 Component::Normal(part) => Some(part.to_owned()),
@@ -131,7 +131,7 @@ impl Walk<'_> {
         };
         let mut rest: VecDeque<OsString> = parts(path).into();
         let mut at = PathBuf::from("/");
-        let (mut hops, mut how) = (0, How::Direct);
+        let mut hops = 0;
         while let Some(part) = rest.pop_front() {
             if part == ".." {
                 at.pop();
@@ -185,7 +185,7 @@ impl Walk<'_> {
             let seen = self.seen(through, at.clone(), how);
             self.out.above.entry(identity(&meta)).or_insert(seen);
         }
-        meta.is_dir().then_some(at)
+        meta.is_dir().then_some((at, how))
     }
 
     fn seen(&self, through: &Path, place: PathBuf, how: How) -> Seen {
@@ -203,7 +203,7 @@ impl Walk<'_> {
 
     /// Everything below the directory at `at`, which the agent calls `through`. Only what leads
     /// away from it is recorded: the rest is known by the directory.
-    fn below(&mut self, at: &Path, through: &Path, scope: &PathScope) {
+    fn below(&mut self, at: &Path, through: &Path, scope: &PathScope, how: How) {
         let Ok(meta) = fs::metadata(at) else {
             return;
         };
@@ -229,15 +229,15 @@ impl Walk<'_> {
                 continue;
             };
             if meta.file_type().is_symlink() {
-                if let Some(to) = self.follow(&place, &called) {
-                    self.below(&to, &called, scope);
+                if let Some((to, how)) = self.follow(&place, &called, how) {
+                    self.below(&to, &called, scope, how);
                 }
             } else if meta.is_dir() {
                 if (self.enter)(&place) {
-                    self.below(&place, &called, scope);
+                    self.below(&place, &called, scope, how);
                 }
             } else if names_of_file(&meta) > 1 {
-                self.found(&meta, &place, &called, How::Direct);
+                self.found(&meta, &place, &called, how);
             }
         }
     }
@@ -258,7 +258,7 @@ impl Reads {
             listed: HashSet::new(),
         };
         for path in more {
-            walk.follow(path, path);
+            walk.follow(path, path, How::Direct);
         }
         let below = |scope: &PathScope, rel: &str| {
             let parts = rel.split('/').filter(|part| !part.is_empty());
@@ -267,14 +267,14 @@ impl Reads {
         for scope in scopes {
             for file in &scope.files {
                 let path = below(scope, file);
-                walk.follow(&path, &path);
+                walk.follow(&path, &path, How::Direct);
             }
         }
         for scope in scopes {
             for tree in &scope.trees {
                 let path = below(scope, tree);
-                if let Some(at) = walk.follow(&path, &path) {
-                    walk.below(&at, &path, scope);
+                if let Some((at, how)) = walk.follow(&path, &path, How::Direct) {
+                    walk.below(&at, &path, scope, how);
                 }
             }
         }
@@ -363,6 +363,52 @@ impl Onlooker {
     }
 }
 
+/// Who reads which of `files` of the library's folder at `root` straight from there, through a
+/// link of its own: nothing that waits for the person stands between them and what the folder
+/// holds. A directory stands for everything in it. One of whom that cannot be told is in the list
+/// too ([`How::Unsure`]).
+pub fn straight<'a, 'f>(
+    onlookers: &'a [Onlooker],
+    root: &Path,
+    files: impl IntoIterator<Item = &'f str>,
+) -> Vec<(&'f str, &'a Onlooker, Seen)> {
+    let mut out = Vec::new();
+    for file in files {
+        let path = root.join(file);
+        let all = onlookers.iter();
+        out.extend(all.filter_map(|o| Some((file, o, o.meets(&path, &BTreeSet::new())?))));
+    }
+    out
+}
+
+/// What an agent that reads the library's folder straight has of a change there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ahead {
+    /// The new content, already.
+    Reads,
+    /// Nothing any more: it is deleted there.
+    Lost,
+    /// The new content as soon as the folder moves on, which it cannot for now.
+    Soon,
+}
+
+/// Like [`effect`] for a place in the library's folder: confirming does not decide what the
+/// agent reads.
+pub fn effect_straight(name: &str, seen: &Seen, ahead: Ahead) -> Effect {
+    let (through, place) = (seen.through.display(), seen.place.display());
+    let now = match ahead {
+        Ahead::Reads => "它已经读到新内容，不等这里确认",
+        Ahead::Lost => "那里已经删掉，它现在就读不到了，不等这里确认",
+        Ahead::Soon => "那个文件夹一更新，它就读到新内容，不等这里确认",
+    };
+    Effect {
+        kind: EffectKind::VisibilityExpansion,
+        path: seen.place.to_str().map(str::to_owned),
+        entry: None,
+        detail: format!("{name} 直接读着知识库文件夹：它读的 {through} 经链接指到 {place}。{now}"),
+    }
+}
+
 /// Whether writing `change` can alter what is read there: permissions of a directory do not.
 pub fn alters(change: &FileChange) -> bool {
     let modes = matches!(
@@ -380,7 +426,7 @@ pub fn effect(path: &Path, name: &str, seen: &Seen, entry: Option<String>) -> Ef
     let through = seen.through.display();
     let how = match seen.how {
         How::Direct => format!("它读的 {through} 就在这里"),
-        How::Link => format!("它读的 {through} 是指到这里的链接"),
+        How::Link => format!("它读的 {through} 经链接指到这里"),
         How::SameFile => format!("它读的 {through} 和这里是同一个文件（硬链接）"),
         How::Unsure => format!("{through} 里的内容太多，没有看完，说不准它读不读这里"),
     };
