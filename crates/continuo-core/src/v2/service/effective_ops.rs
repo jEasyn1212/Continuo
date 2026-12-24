@@ -994,6 +994,7 @@ mod tests {
             files: Vec::new(),
             undo: None,
             left: Vec::new(),
+            replaced: Vec::new(),
         };
         let state = TakeoverState {
             batches: vec![batch("t7")],
