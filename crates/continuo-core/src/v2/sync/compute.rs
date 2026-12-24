@@ -16,7 +16,7 @@ use crate::{
             onlookers::Onlooker,
             planner::{
                 self,
-                beside::{wants, Place, Want},
+                beside::{stands, wants, Place, Want},
                 own::{self, Own},
                 retire::{retire, Users},
                 PhysicalPaths, PlanConflict, TargetPlan,
@@ -1291,6 +1291,22 @@ impl Engine<'_> {
             return Ok(out);
         }
         let view = HostView::open(&scopes, &fields)?;
+        // A landing that is not open is here to have its links lead to copies, nothing else: what
+        // is not there any more is not put back, whatever the ledger still says of it (a
+        // rollback of an earlier version brought such a record back).
+        for plan in plans.iter_mut().filter(|p| by_hand.contains(&p.target_id)) {
+            let target = &plan.target_id;
+            if moving.iter().any(|k| &k.target == target) {
+                continue;
+            }
+            let mut stay = Vec::new();
+            for op in std::mem::take(&mut plan.plan.ops) {
+                if stands(&op, target, owned, &view.materializer())? {
+                    stay.push(op);
+                }
+            }
+            plan.plan.ops = stay;
+        }
         let paths = PhysicalPaths::from_fs();
         let returned = own::returned(&receipts);
         for p in &mut plans {

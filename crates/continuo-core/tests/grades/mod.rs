@@ -64,6 +64,10 @@ pub const TABLE: &[Row] = &[
         "local.takeover_revert keep",
         &[("local.takeover_revert", Owner)],
     ),
+    row(
+        "local.takeover_revert restore",
+        &[("local.takeover_revert", Owner)],
+    ),
     // Writing a layout and taking it back are graded by what they do to the native files.
     // The first one of a landing starts the automatic writes there: that alone is confirmed.
     row("local.apply first", &[("local.apply", Presence)]),

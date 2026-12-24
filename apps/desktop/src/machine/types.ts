@@ -36,6 +36,7 @@ export interface Applied {
 /** `local.receipts`: the newest first, only those that can still be rolled back. */
 export interface Receipt {
   id: string;
+  /** Whose apply it was. One listed for another landing wrote a file that one reads too. */
   targets: string[];
   files: { path: string; change: FileSummary["change"] }[];
   /** `round`: written after a sync; `takeover`: undone as a whole batch only. */
@@ -46,6 +47,8 @@ export interface Receipt {
 /** `local.rollback_preview`. `binding` is the `plan` of `local.rollback`. */
 export interface RollbackPreview {
   receipt: string;
+  /** The landings whose apply it takes back. */
+  targets?: string[];
   binding: string;
   effects: Effect[];
   files: FileSummary[];
@@ -166,8 +169,12 @@ export interface Settled {
 export interface RevertPreview {
   batch_id: string;
   ready: boolean;
-  /** Changed by something else since the takeover; never overwritten. */
+  /** Changed by something else since the takeover; overwritten only when chosen. */
   external_conflicts: string[];
+  /** Those of them that can go back to what they were before it. */
+  restorable?: string[];
+  /** Written by an attempt that stopped: put back first, as before that write. */
+  taken_back?: string[];
   plan: string;
   effects: Effect[];
   restore_paths: string[];
@@ -189,6 +196,8 @@ export interface RevertPreview {
 export interface Reverted {
   restored_paths: string[];
   kept_paths: string[];
+  /** Changed files that went back, and where what they held is kept. */
+  replaced?: { path: string; backup: string | null }[];
   legacy_restored: boolean;
   backup_preserved: string;
   /** The round that brings the checkout to the latest commit again; the revert stands. */

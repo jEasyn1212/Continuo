@@ -263,8 +263,11 @@ fn apply_records_its_landing_and_rollback_reverts_it_with_the_files() {
     assert_eq!(synced["apply"]["applied"], json!([]), "{synced}");
     assert_eq!(synced["apply"]["held"], json!([]), "{synced}");
     // ... so the rollback reverts the native file and the ledger together; the count is
-    // native files.
-    let rolled = lab.ok("local.rollback", json!({}));
+    // native files. The landing is as if never applied, which nobody decides alone.
+    lab.fail("local.rollback", json!({}), "needs_local_confirmation");
+    let (rolled, asked) = lab.confirmed("local.rollback", json!({}));
+    let rolled = rolled.unwrap();
+    assert_eq!(asked[0].effects.0[0].kind, EffectKind::LayoutChange);
     assert_eq!(rolled["writes"], 1, "{rolled}");
     assert!(
         rolled["files"]

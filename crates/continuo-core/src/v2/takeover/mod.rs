@@ -74,6 +74,15 @@ use std::{
 };
 
 const REVERT_INCOMPLETE_LABEL: &str = "退回未完成";
+/// The same for a takeover that stopped halfway: it goes on with giving the batch back too.
+const TAKEOVER_INCOMPLETE_LABEL: &str = "接管未完成";
+
+fn label(kind: JournalKind) -> &'static str {
+    match kind {
+        JournalKind::Takeover => TAKEOVER_INCOMPLETE_LABEL,
+        JournalKind::Revert => REVERT_INCOMPLETE_LABEL,
+    }
+}
 
 /// Host-supplied inputs for takeover (mirroring C4 `sync::Hooks`).
 pub trait Hooks {
@@ -126,6 +135,11 @@ pub trait Hooks {
     /// ([`EditedCopy`]): what the person chose for each.
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
         BTreeMap::new()
+    }
+    /// Files a revert finds changed since the takeover that the person wants back as they were
+    /// before it ([`RevertPreview::restorable`]); what they hold now is kept as a backup.
+    fn restore(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
     }
     /// Agents a complete takeover has to include when this machine has them (default: all three
     /// M1 first-party agents).
@@ -210,8 +224,19 @@ pub struct RevertPreview {
     pub batch_id: String,
     pub ready: bool,
     /// Paths that are neither as the takeover left them nor as they were before it; NEVER
-    /// overwritten. The revert is ready once each is put back or named in `keep`.
+    /// overwritten unless the person asks for exactly that one. The revert is ready once each
+    /// is put back or named in `keep` or `restore`.
     pub external_conflicts: Vec<PathBuf>,
+    /// Those of `external_conflicts` that `restore` may name: files whose earlier content can
+    /// take the place of what is there now.
+    #[serde(default)]
+    pub restorable: Vec<PathBuf>,
+    /// The requested `restore`: what they hold now goes to the backup of this revert.
+    #[serde(default)]
+    pub replaced: Vec<PathBuf>,
+    /// Files an interrupted write has written, which go back to what they were before it first.
+    #[serde(default)]
+    pub taken_back: Vec<PathBuf>,
     /// Files the takeover changed that are already back as they were before it.
     #[serde(default)]
     pub already_restored: Vec<PathBuf>,
@@ -245,6 +270,14 @@ pub struct RevertPreview {
     pub backup_path: PathBuf,
 }
 
+/// A file whose content a revert replaced on request, and where that content is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaced {
+    pub path: PathBuf,
+    /// `None` when there was no file any more.
+    pub backup: Option<PathBuf>,
+}
+
 /// Result of a completed, verified explicit revert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevertReport {
@@ -254,6 +287,10 @@ pub struct RevertReport {
     pub restored_paths: Vec<PathBuf>,
     #[serde(default)]
     pub kept_paths: Vec<PathBuf>,
+    /// Files changed since the takeover whose earlier content the person asked for, each with
+    /// the local backup of what it held.
+    #[serde(default)]
+    pub replaced: Vec<Replaced>,
     pub legacy_restored: bool,
     pub drivers_verified: usize,
     pub backup_preserved: PathBuf,
@@ -958,7 +995,7 @@ impl Takeover<'_> {
             .filter(|h| !h.unknown.is_empty())
             .map(|h| RevertIncomplete {
                 batch_id: journal.batch_id,
-                label: REVERT_INCOMPLETE_LABEL.into(),
+                label: label(journal.kind).into(),
                 reason: INTERRUPTED.into(),
                 paths: h.unknown,
                 recorded_at: journal.started_at,
@@ -975,9 +1012,10 @@ impl Takeover<'_> {
 
         if let Recovery::Blocked { paths } = report.action {
             // Marked before, or the write of another operation: nothing of it is decided here.
-            let Some(batch_id) = state.pending.as_ref().map(|j| j.batch_id.clone()) else {
+            let Some(journal) = state.pending.take() else {
                 return Ok(None);
             };
+            let (batch_id, label) = (journal.batch_id, label(journal.kind));
             if let Some(backup) = store::load_backup(self.paths, &batch_id)? {
                 let at = store::backup_file(self.paths, &batch_id)?;
                 let status = BatchStatus::RevertIncomplete;
@@ -985,26 +1023,24 @@ impl Takeover<'_> {
             }
             state.background_paused = true;
             state.legacy_paused = true;
-            state.pending = None;
             state.revert_incomplete = Some(RevertIncomplete {
                 batch_id: batch_id.clone(),
-                label: REVERT_INCOMPLETE_LABEL.into(),
+                label: label.into(),
                 reason: INTERRUPTED.into(),
                 paths: paths.clone(),
                 recorded_at: self.now,
             });
             store::save_state(lock, &state)?;
-            sync_status.paused = Some(format!(
-                "{REVERT_INCOMPLETE_LABEL}：重启恢复遇外部改动，两边自动写入保持暂停"
-            ));
+            sync_status.paused = Some(format!("{label}：重启恢复遇外部改动，两边自动写入保持暂停"));
             sync_status.save(lock)?;
-            return Err(Code::ExternalChange
+            return Err(Code::JournalPending
                 .err(format!(
-                    "{REVERT_INCOMPLETE_LABEL}：恢复遇外部改动，已保护现场"
+                    "{label}：写到一半停下以后，有文件被别处改过。先什么都不动，用整批退回收尾"
                 ))
                 .details(serde_json::json!({
-                    "status": REVERT_INCOMPLETE_LABEL,
+                    "status": label,
                     "batch_id": batch_id,
+                    "next": "local.takeover_revert",
                     "paths": paths,
                     "background_paused": true,
                     "legacy_paused": true,

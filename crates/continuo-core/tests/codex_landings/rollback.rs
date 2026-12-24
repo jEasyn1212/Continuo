@@ -70,7 +70,10 @@ fn what_a_later_landing_reads_stays() {
 
     let preview = back(&lab, &first);
     assert_eq!(changed(&preview), []);
-    assert_eq!(preview["effects"], json!([]));
+    // No byte changes, but no round writes for it any more.
+    let effects = preview["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{preview:#}");
+    assert_eq!(effects[0]["kind"], "layout_change");
     let kept = preview["kept"].as_array().unwrap();
     assert_eq!(kept.len(), 1, "{preview:#}");
     assert!(kept[0]["path"].as_str().unwrap().ends_with(AGENTS));

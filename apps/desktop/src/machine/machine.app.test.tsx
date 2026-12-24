@@ -723,6 +723,32 @@ test("Rolling back is previewed and bound to that preview", async () => {
   ]);
 });
 
+test("Whose apply goes back is said, when another landing wrote the shared file", async () => {
+  const receipt = {
+    id: "r-3",
+    targets: ["codex"],
+    files: [{ path: "a", change: "modify" }],
+    kind: "apply",
+    latest: true,
+  };
+  answers["local.receipts"] = () => ok({ receipts: [receipt] });
+  answers["local.rollback_preview"] = () =>
+    ok({
+      receipt: "r-3",
+      targets: ["codex"],
+      binding: "b1",
+      effects: [],
+      files: [file("a.md", "@@ -1 +1 @@\n-new\n+old")],
+    });
+  await open();
+  const history = await region_("回滚");
+  expect(history.textContent).toContain("写的是 codex");
+  expect(history.textContent).not.toContain("同时写了");
+  await click("预览退回", history);
+  const shown = await region_("退回预览");
+  expect(shown.textContent).toContain("退的是写到 codex 的那一次");
+});
+
 test("A hand edit is shown first, settled only by a choice, and its receipt tells the rest", async () => {
   status.targets = [
     {
@@ -790,11 +816,16 @@ const ACTIVE = {
   },
   revert_incomplete: null,
 };
-const revert = (conflicts: string[], keep: string[] = []) => ({
+const revert = (
+  conflicts: string[],
+  keep: string[] = [],
+  restore: string[] = [],
+) => ({
   batch_id: "batch-1",
-  ready: conflicts.every((c) => keep.includes(c)),
-  external_conflicts: conflicts.filter((c) => !keep.includes(c)),
-  plan: `with-${keep.length}`,
+  ready: conflicts.every((c) => keep.includes(c) || restore.includes(c)),
+  external_conflicts: conflicts,
+  restorable: conflicts,
+  plan: `with-${keep.length}-${restore.length}`,
   effects: [],
   restore_paths: [`${HOME}/.codex/AGENTS.md`],
   already_restored: [],
@@ -1533,20 +1564,32 @@ test("What was given back says so, and is applied or taken over again from there
   await waitFor(() => expect(text()).not.toContain("已退回"));
 });
 
-test("Reverting asks about each changed file; none is kept unless chosen", async () => {
-  const changed = [`${HOME}/.claude/CLAUDE.md`, `${HOME}/.hermes/SOUL.md`];
+test("Reverting asks about each changed file: it stays, or goes back, only when chosen", async () => {
+  const changed = [
+    `${HOME}/.claude/CLAUDE.md`,
+    `${HOME}/.hermes/SOUL.md`,
+    `${HOME}/.hermes/skills`,
+  ];
+  const [claude, soul, folder] = changed;
   status.takeover = ACTIVE;
   const link = `${HOME}/.claude/skills/x`;
-  answers["local.takeover_revert_preview"] = ({ keep }) => {
-    const plan = revert(changed, keep as string[]);
+  answers["local.takeover_revert_preview"] = ({ keep, restore }) => {
+    const plan = revert(changed, keep as string[], restore as string[]);
     const restore_paths = [...plan.restore_paths, link];
-    return ok({ ...plan, restore_paths, fixed_links: [link] });
+    return ok({
+      ...plan,
+      restore_paths,
+      restorable: [claude, soul],
+      taken_back: [`${HOME}/.codex/config.toml`],
+      fixed_links: [link],
+    });
   };
   answers["local.takeover_revert"] = () => needs("local.takeover_revert");
   confirmed = () =>
     ok({
       restored_paths: ["x"],
-      kept_paths: changed,
+      kept_paths: [claude, folder],
+      replaced: [{ path: soul, backup: `${HOME}/.config/backup-1.json` }],
       legacy_restored: true,
       backup_preserved: `${HOME}/.config/continuo/backups/t1`,
     });
@@ -1554,12 +1597,21 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   await click("预览整批退回");
   const preview = await region_("整批退回预览");
   await within(preview).findByText("~/.claude/CLAUDE.md");
-  const boxes = () =>
-    within(preview).getAllByRole("checkbox") as HTMLInputElement[];
-  expect(boxes().map((b) => b.checked)).toEqual([false, false]);
-  expect(preview.textContent).toContain(
-    "保留现状的文件以后不归 Continuo 管，备份仍然留着",
-  );
+  const of = (name: RegExp) =>
+    within(within(preview).getByRole("group", { name }));
+  const chosen = () =>
+    (within(preview).getAllByRole("radio") as HTMLInputElement[])
+      .filter((radio) => radio.checked)
+      .map((radio) => radio.name);
+  expect(chosen()).toEqual([]);
+  expect(preview.textContent).toContain("留现在的，以后不归 Continuo 管");
+  // Said before anything is touched: what the stopped attempt wrote goes back first.
+  within(preview).getByRole("heading", {
+    name: "上次写到一半停了，要先恢复这些文件",
+  });
+  expect(preview.textContent).toContain("~/.codex/config.toml");
+  // A folder is never swapped for a file: it can only stay.
+  expect(of(/skills/).getAllByRole("radio")).toHaveLength(1);
   // Only what Continuo stopped is started again; the rest was never stopped.
   expect(preview.textContent).toContain("会重新启用：定时同步");
   expect(preview.textContent).toContain("me sync 要你自己运行");
@@ -1571,16 +1623,17 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   const go = () => screen.queryByRole("button", { name: "整批退回接管前" });
   expect(go()).toBeNull();
 
-  await pick("checkbox", /CLAUDE/);
+  fireEvent.click(of(/CLAUDE/).getByRole("radio", { name: "留现在的" }));
   await waitFor(() =>
     expect(calls("local.takeover_revert_preview").at(-1)!.params.keep).toEqual([
-      changed[0],
+      claude,
     ]),
   );
-  // Choosing one does not choose the other, and the chosen one stays in the list.
-  expect(boxes().map((b) => b.checked)).toEqual([true, false]);
+  // Choosing one does not choose the others, and the chosen one stays in the list.
+  expect(chosen()).toEqual([`fate ${claude}`]);
   expect(go()).toBeNull();
-  await pick("checkbox", /SOUL/);
+  fireEvent.click(of(/SOUL/).getByRole("radio", { name: "换回接管前的" }));
+  fireEvent.click(of(/skills/).getByRole("radio"));
   await click("整批退回接管前");
   const dialog = await screen.findByRole("dialog");
   // The service keeps the record of the batch, but none is in force any more.
@@ -1591,9 +1644,11 @@ test("Reverting asks about each changed file; none is kept unless chosen", async
   expect(text()).not.toContain("已接管");
   expect(calls("local.takeover_revert")[0].params).toEqual({
     batch: "batch-1",
-    keep: changed,
-    plan: "with-2",
+    keep: [claude, folder],
+    restore: [soul],
+    plan: "with-2-1",
   });
+  expect(text()).toContain("换掉的内容在 ~/.config/backup-1.json");
 });
 
 test("A fixed copy somebody edited is said, and a revert asks which content to keep", async () => {
@@ -1689,8 +1744,10 @@ test("An unfinished revert says what happened and opens the way to finish it", a
     },
   };
   let conflicts = [path];
-  answers["local.takeover_revert_preview"] = ({ keep }) =>
-    ok(revert(conflicts, keep as string[]));
+  answers["local.takeover_revert_preview"] = ({ keep = [] }) =>
+    (keep as string[]).every((path) => conflicts.includes(path))
+      ? ok(revert(conflicts, keep as string[]))
+      : no("invalid_params", { allowed: conflicts });
   await open();
   const takeover = await region_("接管");
   expect(takeover.textContent).toContain("退回没有做完");
@@ -1699,12 +1756,14 @@ test("An unfinished revert says what happened and opens the way to finish it", a
   expect(text()).toContain("先在下面的「接管」里做完，再处理这里");
   for (const method of ["local.plan", "local.receipts"])
     expect(calls(method)).toHaveLength(0);
-  await within(takeover).findByRole("checkbox");
-  // Put back by hand: checked again, nothing is left to choose.
+  await within(takeover).findAllByRole("radio");
+  await pick("radio", /留现在的/);
+  await screen.findByRole("button", { name: "整批退回接管前" });
+  // Put back by hand after that choice: checked again, nothing is left to choose.
   conflicts = [];
   await click("重新核对", takeover);
+  await waitFor(() => expect(screen.queryByRole("radio")).toBeNull());
   await screen.findByRole("button", { name: "整批退回接管前" });
-  expect(screen.queryByRole("checkbox")).toBeNull();
 });
 
 test("A write that stopped halfway comes first and is settled around what others changed", async () => {

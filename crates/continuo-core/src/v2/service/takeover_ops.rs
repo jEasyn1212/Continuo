@@ -63,6 +63,7 @@ struct Chosen {
     /// Agents to go on without.
     skip: BTreeSet<String>,
     copies: BTreeMap<PathBuf, CopyChoice>,
+    restore: BTreeSet<PathBuf>,
 }
 
 impl ServiceHooks<'_> {
@@ -255,6 +256,10 @@ impl takeover::Hooks for ServiceHooks<'_> {
         self.chosen.copies.clone()
     }
 
+    fn restore(&self) -> BTreeSet<PathBuf> {
+        self.chosen.restore.clone()
+    }
+
     fn legacy(&self) -> &dyn LegacyController {
         &ManualOnlyLegacy
     }
@@ -444,8 +449,8 @@ fn paths(ctx: &Ctx, list: &Value) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-/// The requested batch, the inconsistent files to leave as they are, and what a link with an
-/// edited copy is to show.
+/// The requested batch, the inconsistent files to leave as they are and those to have as they
+/// were, and what a link with an edited copy is to show.
 fn revert_request(ctx: &Ctx, params: &Value) -> Result<Batch> {
     let copies = params["copies"].as_object().into_iter().flatten();
     let copies = copies.map(|(link, choice)| {
@@ -457,6 +462,7 @@ fn revert_request(ctx: &Ctx, params: &Value) -> Result<Batch> {
         keep: paths(ctx, &params["keep"])?,
         chosen: Chosen {
             copies: copies.collect::<Result<_>>()?,
+            restore: paths(ctx, &params["restore"])?.into_iter().collect(),
             ..Chosen::default()
         },
     })
@@ -471,6 +477,19 @@ pub(super) fn revert_preview(ctx: &Ctx, params: &Value) -> Result<Value> {
             Ok(serde_json::to_value(t.preview_revert(&id, &keep)?)?)
         })
     })
+}
+
+/// How the batch an interrupted write belongs to is finished: the files somebody changed since,
+/// each to `keep` or, when `restorable`, to `restore`, and the links to choose `copies` for.
+pub(super) fn way_out(env: &ServiceEnv, lock: &TxLock, batch: &str) -> Result<Value> {
+    let shown = with_takeover(env, lock, |t| t.preview_revert(batch, &[]))?;
+    Ok(json!({
+        "batch": batch,
+        "paths": shown.external_conflicts,
+        "restorable": shown.restorable,
+        "edited_copies": shown.edited_copies,
+        "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
+    }))
 }
 
 struct Batch {
@@ -493,11 +512,12 @@ pub(super) fn revert_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .details(json!({
                 "batch": batch,
                 "paths": preview.external_conflicts.iter()
-                    .filter(|p| !preview.kept.contains(p))
+                    .filter(|p| !preview.kept.contains(p) && !preview.replaced.contains(p))
                     .collect::<Vec<_>>(),
+                "restorable": preview.restorable,
                 "edited_copies": preview.edited_copies,
                 "summary": preview.summary,
-                "next": "put each file back as it was before or right after the takeover, or name it in keep to leave it as it is; for each of edited_copies, say in copies whether its link shows the edited copy or the original; local.takeover_revert_preview shows the result",
+                "next": "put each file back as it was before or right after the takeover, or name it in keep to leave it as it is, or, when it is listed in restorable, in restore to have it as it was before the takeover; for each of edited_copies, say in copies whether its link shows the edited copy or the original; local.takeover_revert_preview shows the result",
             })));
     }
     let binding = preview

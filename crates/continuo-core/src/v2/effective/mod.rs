@@ -605,14 +605,15 @@ impl Ledger {
     }
 
     /// Entries of `target` that wait for a decision on this machine or that it undid: C4
-    /// keeps them at their approved version, and nothing else may overwrite them.
+    /// keeps them at their approved version, and nothing else may overwrite them. One that does
+    /// both is named once.
     pub fn waiting(&self, target: Option<&str>) -> Vec<String> {
-        self.held
-            .iter()
-            .map(|h| &h.key)
-            .chain(self.pins.iter().map(|p| &p.key))
+        let held = self.held.iter().map(|h| &h.key);
+        let mut seen = BTreeSet::new();
+        held.chain(self.pins.iter().map(|p| &p.key))
             .filter(|k| target.is_none_or(|t| k.target == t))
             .map(|k| k.to_string())
+            .filter(|k| seen.insert(k.clone()))
             .collect()
     }
 
