@@ -188,7 +188,9 @@ pub(crate) fn list(ctx: &Ctx, _: &Value) -> Result<Value> {
             "this_device": this_device,
         }));
     }
-    let manifest = v.manifest(&head)?;
+    // What a publication nobody finished has put on `main` is not published yet.
+    let known = v.unsettled().filter(|open| open.holds(&head));
+    let manifest = v.manifest(known.map_or(&head, |open| &open.parent))?;
     let ids: Vec<_> = manifest
         .files
         .iter()

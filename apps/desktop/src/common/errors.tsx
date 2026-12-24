@@ -162,7 +162,7 @@ const REMOTE: Record<string, [title: string, next: string]> = {
   ],
   remote_empty: [
     "私有仓里什么都没有，不能往里推",
-    "这台电脑记着以前那个私有仓的收件人名单，要对得上才能推。到「同步」页点「更换私有仓…」，换回原来那个，或者换成它的一份完整副本，再同步一次。",
+    "这台电脑记着以前那个私有仓的收件人名单，要对得上才能推。到「同步」页点「更换私有仓…」，换回原来那个，或者换成它的一份完整副本，再同步一次；再填一次这个空的没有用。原来那个没了、也没有副本的话，这一版还不能在空仓里重新开始，本机的内容都还在。",
   ],
   local_git: [
     "这台电脑上保存的知识库历史读不出来，可能少了文件或文件坏了",
@@ -320,6 +320,12 @@ export function describeError(
       next: `${mergedText(details)}本机的改动都还在。检查这台电脑用的账号有没有这个仓库的推送权限，有了权限再同步一次；不想等，可以到「同步」页放弃这次操作。`,
       detail: detailOf(code, message, details),
     };
+  if (details.reason === "publication_unfinished")
+    return {
+      title: "已经推上去了，但收尾前没能再问一次私有仓",
+      next: "本机还没有收尾，原来的内容都还在。联网后再同步一次，会接着收尾，不会再推一遍。",
+      detail: detailOf(code, message, details),
+    };
   if (details.publication === "unknown")
     return {
       title: `${code === "cancelled" ? "已取消；" : ""}还不能确定有没有推上去，下次同步会核对`,
@@ -338,9 +344,14 @@ export function describeError(
       next: "没有做任何改动。联网后到「同步」页点「立即同步」，核对完再来；不想做了，也可以在那里放弃这次操作。",
     };
   }
+  if (details.reason === "publication_unasked")
+    return {
+      title: "现在连不上私有仓，还不能决定",
+      next: "这次操作推上去过，看不出它还在不在，所以没有做任何改动。联网后到「同步」页点「立即同步」：还在就会收尾，不在了再来决定。",
+    };
   if (details.reason === "publication_arrived")
     return {
-      title: "这次操作已经推上去过，放弃不了",
+      title: "这次操作已经推上去了，放弃不了",
       next: `先到「同步」页点「立即同步」把它收尾。${String(details.undo ?? "要撤销，另外做一次相反的操作")}。`,
     };
   if (details.reason === "record_damaged")

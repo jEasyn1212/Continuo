@@ -247,6 +247,13 @@ test("Each way an interrupted push can end says what the person can do", () => {
   }
   const undo = "要取消信任，另外移除这台设备";
   expect(said({ reason: "publication_arrived", undo })).toContain(undo);
+  expect(said({ reason: "publication_unasked" })).toContain("连不上私有仓");
+  const asked = said({
+    publication: "unknown",
+    reason: "publication_unfinished",
+  });
+  expect(asked).toContain("已经推上去了");
+  expect(asked).not.toContain("不能确定");
   const file = "~/.config/continuo/state/secrets/device.json";
   const damaged = said({ reason: "record_damaged", file });
   expect(damaged).toContain(file);

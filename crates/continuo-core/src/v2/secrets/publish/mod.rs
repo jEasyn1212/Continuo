@@ -457,7 +457,7 @@ impl<'a> Vault<'a> {
 /// The list can only be checked against a history that has it, so nothing starts anew here.
 fn nothing_there() -> crate::Error {
     Code::Blocked
-        .err("私有仓里什么都没有，而这台电脑记着以前那个私有仓的收件人名单，所以不往空仓里推。请重新设置私有仓：换回原来那个，或者换成它的一份完整副本，再同步一次")
+        .err("私有仓里什么都没有，而这台电脑记着以前那个私有仓的收件人名单，所以不往空仓里推，再批准一次这个空仓也不行。请重新设置私有仓：换回原来那个，或者换成它的一份完整副本，再同步一次。原来那个没了、也没有副本的，这一版还做不到在空仓里重新开始，本机的内容都还在")
         .details(json!({"reason": "remote_empty", "next": "repo.remote"}))
 }
 
