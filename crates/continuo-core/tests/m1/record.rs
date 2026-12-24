@@ -55,7 +55,12 @@ pub fn walk(home: &Path, path: &Path, tree: &mut Tree) {
             walk(home, &entry.unwrap().path(), tree);
         }
     } else if !meta.is_symlink() {
-        tree.insert(name, Node::File(fs::read(path).unwrap(), mode));
+        // So is a file, which is what a write cut short leaves behind.
+        let bytes = match mode {
+            0 => format!("closed, {} bytes", meta.len()).into_bytes(),
+            _ => fs::read(path).unwrap(),
+        };
+        tree.insert(name, Node::File(bytes, mode));
     }
 }
 
