@@ -396,6 +396,13 @@ export function describeError(
       next: `${plainText(message)}。`,
       detail: detailOf(code, message, details),
     };
+  if (details.reason === "special_permissions")
+    return {
+      title:
+        "这个文件的权限带特殊位，改了就没法原样还原，所以没有动它，没有做任何改动",
+      next: `先去掉 ${String(details.path)} 的特殊权限位，或者允许自己写入它（例如在终端运行 chmod u-s,g-s,-t,u+rwX），再试一次。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "native_changed")
     return {
       title: "这条连接在文件里被手改过，没有动它",

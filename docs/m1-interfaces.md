@@ -146,7 +146,7 @@
 |---|---|---|
 | 新方法 | — | `PathGuard::verify_node(path)`：给写入器要替换的原生节点用（例如 `~/.claude.json`）。父目录链按 `verify` 核验，但父目录里**可以有** 0.7 目录作同级（home 下同时有 `.claude.json` 和 `.continuo`）；叶子本身可以是软链（被替换，不被跟随）；叶子不得是 0.7 目录、不得在里面、不得包含它（`legacy_path_refused`）。`verify` 不变，仍用于目录、远端路径和工作树 |
 | 写入器核验 | `lock.guard().verify(path)` | `lock.guard().verify_node(path)`；`recover` 里核验失败（父目录被换成链接等）的路径进 `Blocked { paths }`，日志保留，不报错退出 |
-| 写入器权限 | 按 `after.mode` 写 | 同左，另外 `mode & 0o7000 != 0`（setuid、setgid、sticky）→ `blocked`，一个字节都不写 |
+| 写入器权限 | 按 `after.mode` 写 | 同左，另外要改、要删的文件或目录，原来或之后带 `0o7000`（setuid、setgid、sticky）的 → `blocked`，一个字节都不写。不改的文件带着没关系。预览时就查，见 §12.16 |
 | 写入器状态 | — | 回执、日志、备份、基线文件都是 0600；`apply` 先存 `after` 基线再存回执（基线存失败 → 回执不存、日志保留，`recover` 补完） |
 | `rollback_plan` | 写过的节点：`before` = 记录的 `after`，`after` = 备份 | 写过的节点同左，但**生成计划时**当前字节已不是记录的 `after` → `external_change`；没写过的节点（只改了所有权）若片段和该回执之前一样就跳过，否则 `before = after =` 当前节点、`fragments` = 该回执之前的所有权，只回退所有权 |
 | A1 `entry()` | — | `Library` 内部按字节和 Unix 执行位读出 `RepoEntry`（50 MB 上限），`put_*` 和 `materialize` 都按它比对 `before` |
@@ -1672,6 +1672,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 例外：整个值都是 Continuo 写入的说明文字的键（现在只有 Codex 的 `developer_instructions`）给文字 diff，键名写在 hunk 头后面：`@@ -1,2 +1,3 @@ /developer_instructions`。同一个文件里其他键照旧只有键名，排在后面。`edit` 也一样。
 - 所有 diff 出自同一处（`v2::diff::Differ::show`）：两边先遮掉凭据再逐行比较；主目录写成 `~`，其他本机路径写成 `[local path]`；两边只差被遮掉的内容时，diff 只写一行 `\ Only screened content … differs`。
 - **大小上限**：单个文件 64 KiB，一次返回合计 512 KiB，按行截断。`truncated: true` 表示截断了，或太大没有生成 diff。
+- **改不了的权限先说**：文件带 setuid、setgid 或 sticky 位，改了或删了就没法原样还原；目录不让属主写入也一样。`local.plan`、`local.apply`、`local.rollback_preview`、`local.rollback`、`local.reclaim_preview`、`local.reclaim`、`sync.run`（`apply.error`）、`sync.decide`、`sync.undo_apply` 都在问人之前返回 `blocked`，`details` 是 `{path, reason: "special_permissions"}`，什么都不写。去掉特殊位再试一次就行。接管照旧在预览的 `blockers` 里列出（§12.18）。用例 `codex_landings::permissions`、`v2_writer` 的权限用例。
 - **写到一半失败**：当场退回，不留给下一次调用。`local.apply`、`local.rollback`、`local.reclaim`、`sync.decide`、`sync.undo_apply`、同步轮次（`apply.error`）和其他会写文件的操作都一样，只有一处实现（`service::put_back`）；接管和整批退回照旧自己退。返回原来的错误码，另有 `details`：
   - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
   - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。

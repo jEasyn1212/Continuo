@@ -221,6 +221,12 @@ test("What stands in the way of a release or of taking it back is told in plain 
     expect(title).toContain("要先手工改");
     expect(next).toBe(`${own}。`);
   }
+  const special = said("blocked", "raw words", {
+    ...{ reason: "special_permissions", path: "~/.codex/run" },
+  });
+  expect(special.title).toContain("没有做任何改动");
+  expect(special.next).toContain("~/.codex/run 的特殊权限位");
+  expect(special.title + special.next).not.toContain("raw words");
   const edited = said("blocked", "native_changed", {
     ...{ reason: "native_changed", path: "/tmp/config.toml" },
   });

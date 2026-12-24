@@ -12,6 +12,7 @@ mod heads;
 mod install;
 mod loads;
 mod one_code;
+mod permissions;
 mod returns;
 mod rollback;
 mod standing;

@@ -157,11 +157,6 @@ impl Writer {
             if !same(&nodes::read_among(&managed, &c.path)?, &c.before) {
                 return Err(changed());
             }
-            if let Some(NodeState::File { mode, .. } | NodeState::DirMode { mode }) = &c.after {
-                if mode & 0o7000 != 0 {
-                    return Err(Code::Blocked.err("setuid, setgid and sticky bits are not written"));
-                }
-            }
             for node in [&c.before, &c.after] {
                 if let Some(NodeState::Symlink { target }) = node {
                     if target.to_str().is_none()
@@ -172,7 +167,7 @@ impl Writer {
                     }
                 }
             }
-            check_directory(c)?;
+            check_permissions(c)?;
         }
         validate_tree(changes)?;
         self.checkpoint("apply", "verified")?;
@@ -679,6 +674,33 @@ fn is_dir(node: &Option<NodeState>) -> bool {
     node.as_ref().is_some_and(NodeState::is_dir)
 }
 
+/// Whether the writer can put these permissions there and bring back the ones it finds. What
+/// plans a write asks too, so that a preview does not promise what `apply` refuses.
+pub fn check_permissions(c: &FileChange) -> Result<()> {
+    if c.is_noop() {
+        return Ok(());
+    }
+    let special = |node: &Option<NodeState>| match node {
+        Some(NodeState::File { mode, .. }) => mode & 0o7000 != 0,
+        _ => false,
+    };
+    let after_dir = matches!(&c.after, Some(NodeState::DirMode { mode }) if mode & 0o7000 != 0);
+    if special(&c.before) || special(&c.after) || after_dir {
+        return Err(special_permissions(
+            c,
+            "setuid, setgid and sticky bits are neither written nor brought back",
+        ));
+    }
+    check_directory(c)
+}
+
+fn special_permissions(c: &FileChange, message: &str) -> crate::Error {
+    Code::Blocked.err(message).details(serde_json::json!({
+        "path": c.path,
+        "reason": "special_permissions",
+    }))
+}
+
 /// What the writer can do with a directory: create it, remove it when it is empty, give it other
 /// permissions, and let it and a link take each other's place when its permissions are known. It
 /// can only come back when its owner may write into it.
@@ -690,9 +712,10 @@ fn check_directory(c: &FileChange) -> Result<()> {
         Some(NodeState::DirMode { mode })
             if !c.is_noop() && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
         {
-            Err(Code::Blocked
-                .err("the permissions of a directory this would change cannot be restored")
-                .details(serde_json::json!({ "path": c.path })))
+            Err(special_permissions(
+                c,
+                "the permissions of a directory this would change cannot be brought back",
+            ))
         }
         _ => Ok(()),
     }
