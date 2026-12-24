@@ -130,10 +130,11 @@ fn nobody_new_reads(case: Case) {
     let done = match copy {
         true => {
             let e = desk.call("secret.revoke", params.clone()).unwrap_err();
-            let why = e.details.unwrap();
+            let why = e.details.clone().unwrap();
             assert_eq!(why["reason"], "value_remains", "{why}");
             assert_eq!(why["lines"], json!([line(&edited, "# copy")]), "{why}");
             says(&e.message, &words);
+            assert!(e.message.ends_with("，再试一次"), "{e}");
             assert!(desk.asked().is_empty());
             assert_eq!(desk.text(CONFIG), edited);
             fs::write(&path, &whole).unwrap();
@@ -360,6 +361,49 @@ fn a_value_that_stays_behind_is_told_until_it_is_gone() {
     let list = desk.ok("secret.list", json!({}));
     let mut uses = list["uses"].as_array().unwrap().iter();
     assert!(uses.all(|u| u["target"] != home), "{list:#}");
+}
+
+/// Two connections in one file have the same value, and one gets another name by hand. Taking the
+/// other one back does not lose what is under the new name: nothing is taken back while a copy
+/// stays, both say where it is, and the renamed one goes first.
+#[test]
+fn a_renamed_connection_is_told_while_another_with_its_value_is_taken_back() {
+    let desk = solo();
+    for entry in ["fold", "press"] {
+        desk.release("codex/work", entry);
+    }
+    let edited = desk
+        .text(CONFIG)
+        .replace("mcp_servers.press", "mcp_servers.mine");
+    fs::write(desk.d.home.join(CONFIG), &edited).unwrap();
+    let mine = edited
+        .lines()
+        .position(|l| l.starts_with("[mcp_servers.mine"));
+    let mut below = edited.lines().enumerate().skip(mine.unwrap());
+    let at = below.find(|(_, l)| l.contains(PRIVATE)).unwrap().0 + 1;
+    let told = || {
+        let (state, said) = row(&desk, "codex/work", "press");
+        assert_eq!(state, "unknown");
+        let at = format!("第 {at} 行");
+        says(&said, &["「press」", CONFIG, &at, "还有放行过的密钥"]);
+    };
+    told();
+    let revoke = |entry: &str| {
+        let params = json!({"target": "codex/work", "id": desk.secret(entry), "entry": entry});
+        desk.call("secret.revoke", params)
+    };
+    let e = revoke("fold").unwrap_err();
+    let details = e.details.as_ref().unwrap();
+    assert_eq!(details["reason"], "value_remains", "{e}");
+    assert_eq!(details["lines"], json!([at]), "{e}");
+    says(&e.message, &["把那一份删掉，再试一次；或者先收回「press」"]);
+    assert_eq!(desk.text(CONFIG), edited, "nothing was written");
+    told();
+    for entry in ["press", "fold"] {
+        revoke(entry).unwrap();
+        assert_eq!(row(&desk, "codex/work", entry).0, "pending");
+    }
+    assert!(!desk.text(CONFIG).contains(PRIVATE));
 }
 
 /// One that reads the file already and now takes the connection too: that is another use of the

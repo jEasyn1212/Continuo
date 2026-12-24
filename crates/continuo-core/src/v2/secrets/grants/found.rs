@@ -56,6 +56,8 @@ impl Apart {
 pub(super) struct Rest {
     /// The lines that keep the value in the file. None: it is gone.
     pub lines: Vec<usize>,
+    /// Another connection that was released with the value; taking it back clears these lines.
+    pub first: Option<String>,
     pub apart: Apart,
 }
 
@@ -420,7 +422,32 @@ impl Released<'_> {
             }
             apart = left.apart;
         }
-        Rest { lines, apart }
+        let first = self.first(path, f, now, &lines);
+        Rest {
+            lines,
+            first,
+            apart,
+        }
+    }
+
+    /// The connection beside `f` whose release answers for all of `lines` and can be taken back:
+    /// somebody changed it, so nobody can say whose value it is while `f` has the same.
+    fn first(
+        &self,
+        path: &Path,
+        f: &Fragment,
+        now: Option<&NodeState>,
+        lines: &[usize],
+    ) -> Option<String> {
+        let now = Ok(Some(now.filter(|_| !lines.is_empty())?.clone()));
+        let others = self.here().iter();
+        let mut others = others.filter(|(p, g)| p == path && g.locator != f.locator);
+        others.find_map(|(_, g)| match self.found(path, g, &now) {
+            Found::Unsure(it) if it.named.is_some() => {
+                (lines.iter().all(|line| it.lines.contains(line))).then_some(it.server)
+            }
+            _ => None,
+        })
     }
 
     /// Where `tokens`, the values of the connection at `here`, stand in `text`.

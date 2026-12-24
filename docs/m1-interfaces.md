@@ -1672,7 +1672,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `blocked`，`reason: ambiguous_route` | 这个落点有几条放行过的连接用同一个密钥，没说是哪条。`details.entries` 列出它们的 ID，带上 `entry` 再调一次。只有一条放行过时不用说 |
 | `blocked`，`reason: native_changed` | 这一项被手改过，密钥不能准确拿掉，所以不动。`details` 有 `path`、`entry` 和 `lines`（密钥在第几行，从 1 数；空数组是说不准），`message` 可以直接显示 |
 | `blocked`，`reason: duplicate_key`、`unusual_format` | YAML 里同一张表有重复的名字，或者写法认不出来（§12.33）。`details.path` 是哪个文件，`message` 可以直接显示 |
-| `blocked`，`reason: value_remains` | 换回名字以后，文件里别的地方还找得到这个密钥，例如注释里，所以没有写。`details` 有 `path`、`entry` 和 `lines`，`message` 可以直接显示。`secret.grant` 也会返回它：放行以前，另一条连接里看不出是密钥的地方已经有同样的内容，放行以后没法收干净，所以不写 |
+| `blocked`，`reason: value_remains` | 换回名字以后，文件里别的地方还找得到这个密钥，例如注释里，所以没有写。`details` 有 `path`、`entry` 和 `lines`，`message` 可以直接显示。那一份在另一条放行过、又被手改过的连接里时（两条的密钥相同，其中一条改了名字），分不清是谁的，`message` 会加一句可以先收回哪一条。`secret.grant` 也会返回它：放行以前，另一条连接里看不出是密钥的地方已经有同样的内容，放行以后没法收干净，所以不写 |
 
 ### 12.16 本机应用页的后端：回滚预览、手改差异、整批退回
 

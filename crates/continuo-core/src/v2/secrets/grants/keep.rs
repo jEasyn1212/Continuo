@@ -846,9 +846,11 @@ pub(super) fn says_where(e: &crate::Error) -> bool {
 pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
     let at = numbers(&rest.lines.iter().copied().collect());
     let path_text = path.display();
+    let first = rest.first.as_ref();
+    let first = first.map_or(String::new(), |other| format!("；或者先收回「{other}」"));
     Code::Blocked
         .err(format!(
-            "连接「{server}」的密钥收不回来：{path_text} 第 {at} 行另有一份同样的内容，所以没有写。打开这个文件，把那一份删掉，再试一次"
+            "连接「{server}」的密钥收不回来：{path_text} 第 {at} 行另有一份同样的内容，所以没有写。打开这个文件，把那一份删掉，再试一次{first}"
         ))
         .details(json!({
             "reason": REMAINS, "path": path, "entry": server, "lines": rest.lines,
