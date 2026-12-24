@@ -26,16 +26,19 @@ pub mod grants;
 pub mod launchd;
 mod merge;
 mod native;
+mod noticed;
 pub mod readers;
 mod together;
 
 pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
 pub(crate) use native::{graded, joined};
+pub(crate) use noticed::noticed;
 
 use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView, Stopped},
+            onlookers::Onlooker,
             planner::{
                 retire::{package, Users},
                 KnownReader,
@@ -44,7 +47,8 @@ use crate::{
         },
         contract::{
             api::KeptPackage, authorize_with, redact::redact, view, Caller, Code, Confirm,
-            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, ResolvedTarget, TxLock,
+            Confirmation, Effect, Effects, EntryKind, Fragment, Instance, Ownership,
+            ResolvedTarget, TxLock,
         },
         effective::{
             exec::MergeDriver, standing::Standing, status::Status, status::Summary, Held, Landing,
@@ -66,6 +70,9 @@ use std::{
 /// Landings a layout has that are not rendered here → their root, when it is known.
 pub type Absent = BTreeMap<String, Option<PathBuf>>;
 
+/// Skills whose `SKILL.md` cannot be read → why, and the version of the entry that is about.
+pub type Unreadable = BTreeMap<EntryKey, (String, String)>;
+
 /// What the integrator supplies.
 pub trait Hooks {
     /// Every landing of this machine resolved at `commit`: library at that commit → layout →
@@ -84,6 +91,11 @@ pub trait Hooks {
     /// theirs: leaving them out is never a request to delete.
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
+    }
+    /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
+    /// Never taken for removed: the version this machine approved stays, everything else goes on.
+    fn unreadable(&self, _commit: &str) -> Result<Unreadable> {
+        Ok(Unreadable::new())
     }
     /// Whether what is still recorded for `place`, which its landing left, can be judged on this
     /// machine now. Without an answer nothing there is taken for gone.
@@ -112,6 +124,16 @@ pub trait Hooks {
     /// Agents that read shared paths without being a landing.
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
+    }
+    /// Agents of this machine nothing is written for at `commit`, with what they read. Asked
+    /// only when something is about to be written.
+    fn onlookers(
+        &self,
+        _commit: Option<&str>,
+        _ledger: &Ledger,
+        _owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        Ok(Vec::new())
     }
     /// Contract-test interruption points: `native`, `checkout`, `receipt`.
     #[doc(hidden)]

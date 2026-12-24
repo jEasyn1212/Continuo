@@ -87,6 +87,14 @@ export function EntryView({
           编号 {id}
           {row.description && ` · ${oneLine(row.description)}`}
         </p>
+        {row.unreadable && (
+          <p className="warn-text">
+            {row.unreadable}。改好之前先不写进 agent，agent 里现有的那份不动。
+            {row.vendor
+              ? "第三方技能要和来源一致，这里不能改，等来源改好再更新。"
+              : ""}
+          </p>
+        )}
         {read.error !== undefined && !gone && (
           <ErrorNotice error={read.error} retry={read.reload} />
         )}

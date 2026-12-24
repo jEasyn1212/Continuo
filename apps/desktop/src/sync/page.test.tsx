@@ -721,6 +721,28 @@ test("What cannot be accepted offers no accept button", async () => {
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
 });
 
+test("A skill that cannot be read says which line, and is no removal", async () => {
+  const detail = "技能「git-flow」先不写进 agent：SKILL.md 第 3 行读不了";
+  answers["sync.held"] = lists({
+    held: [
+      {
+        ...HELD,
+        class: "pause",
+        reasons: [{ reason: "unreadable" }],
+        effects: [{ kind: "unknown", detail }],
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain(detail);
+  expect(panel()).toContain("agent 里现有的那份不动，也不会删");
+  expect(panel()).not.toContain("接受后");
+  expect(screen.queryByRole("button", { name: "接受" })).toBeNull();
+  await click("去知识库改");
+  await screen.findByRole("heading", { level: 1, name: "知识库" });
+});
+
 const SCRIPT = { reason: "effect", kind: "executable_content" };
 const STOPPED = {
   agent: "claude-code",

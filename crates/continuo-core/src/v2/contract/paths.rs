@@ -309,6 +309,19 @@ impl PathGuard {
         &self.legacy
     }
 
+    /// Whether a place met by following somebody's links may be looked at: not a 0.7 directory,
+    /// nor anything in one. The places have to be spelled without links.
+    pub(crate) fn outside_legacy(&self) -> impl Fn(&Path) -> bool + '_ {
+        let ids: Vec<_> = (self.legacy.dirs().iter())
+            .filter_map(|dir| Some(identity(&fs::metadata(dir).ok()?)))
+            .collect();
+        move |path| {
+            let legacy = |meta: fs::Metadata| ids.contains(&identity(&meta));
+            !self.legacy.dirs().iter().any(|dir| path.starts_with(dir))
+                && !fs::symlink_metadata(path).is_ok_and(legacy)
+        }
+    }
+
     /// Lexical check only, no I/O.
     pub fn refuse(&self, path: &Path) -> Result<()> {
         self.legacy.refuse(path)

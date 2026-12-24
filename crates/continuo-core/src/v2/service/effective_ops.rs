@@ -10,17 +10,17 @@
 use super::{
     file_view::FileView,
     history_view::{version, History},
-    leaving,
+    leaving, onlookers,
     repo_ops::{downcast, text},
     state::{active, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
-        adapter::host::Stopped,
+        adapter::{host::Stopped, onlookers::Onlooker},
         contract::{
             api::KeptPackage, digest_json, error::Code, redact::redact, Changeset, Confirmation,
-            ConfirmationBinding, Effects, Instance, ResolvedTarget, TxLock,
+            ConfirmationBinding, Effects, Instance, Ownership, ResolvedTarget, TxLock,
         },
         effective::{
             exec,
@@ -58,6 +58,10 @@ struct ServiceHooks<'a> {
     unopened: RefCell<BTreeMap<String, BTreeMap<String, String>>>,
     /// Per commit already resolved, the landings its layout has that are not rendered here.
     absent: RefCell<BTreeMap<String, Absent>>,
+    /// Per commit already resolved, the skills whose library version cannot be read.
+    unreadable: RefCell<BTreeMap<String, sync::Unreadable>>,
+    /// Per commit already resolved, the landings its layout has and the instances written here.
+    listed: RefCell<BTreeMap<String, (BTreeMap<String, Instance>, Vec<(String, Instance)>)>>,
     /// Landings already resolved, by commit. Kept only while nothing is written (several undo
     /// previews in one call resolve the same commit).
     resolved: Option<RefCell<Resolved>>,
@@ -94,7 +98,22 @@ impl Hooks for ServiceHooks<'_> {
                 self.absent
                     .borrow_mut()
                     .insert(commit.to_owned(), landed.absent);
-                landed.ready
+                let skills = landed.ready.iter().flat_map(|r| {
+                    r.unreadable.iter().map(|(id, skill)| {
+                        let key = EntryKey::new(&r.target.id, Slot::Skill, id);
+                        (key, (skill.words(id), skill.sha256.clone()))
+                    })
+                });
+                self.unreadable
+                    .borrow_mut()
+                    .insert(commit.to_owned(), skills.collect());
+                let ready = landed.ready.iter();
+                let ready = ready.map(|r| (r.target.id.clone(), r.instance.clone()));
+                self.listed
+                    .borrow_mut()
+                    .insert(commit.to_owned(), (landed.listed, ready.collect()));
+                let ready = landed.ready.into_iter();
+                ready.map(|r| (r.instance, r.target)).collect()
             }
         };
         if let Some(known) = known {
@@ -127,6 +146,14 @@ impl Hooks for ServiceHooks<'_> {
             .unwrap_or_default())
     }
 
+    fn unreadable(&self, commit: &str) -> Result<sync::Unreadable> {
+        if !self.unreadable.borrow().contains_key(commit) {
+            self.landings(commit)?;
+        }
+        let known = self.unreadable.borrow();
+        Ok(known.get(commit).cloned().unwrap_or_default())
+    }
+
     fn judged(&self, place: &Landing) -> bool {
         targets::judged(self.env, place)
     }
@@ -141,6 +168,31 @@ impl Hooks for ServiceHooks<'_> {
 
     fn read_copies(&self) -> BTreeSet<PathBuf> {
         self.takeover.fixed_copies()
+    }
+
+    fn onlookers(
+        &self,
+        commit: Option<&str>,
+        ledger: &Ledger,
+        owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        let (mut listed, ready) = match commit {
+            None => Default::default(),
+            Some(commit) => {
+                if !self.listed.borrow().contains_key(commit) {
+                    self.landings(commit)?;
+                }
+                let known = self.listed.borrow();
+                known.get(commit).cloned().unwrap_or_default()
+            }
+        };
+        let open = |(id, at): &&(String, Instance)| {
+            self.standing(ledger, id, at) == Standing::Open && self.stopped(at).is_none()
+        };
+        let written: BTreeSet<String> = ready.iter().filter(open).map(|r| r.0.clone()).collect();
+        listed.extend(ready);
+        let places = onlookers::places(&listed, ledger, |id| written.contains(id));
+        onlookers::onlookers(self.env, places, owned)
     }
 
     fn granted(&self, lock: &TxLock, target: &str, entry: &str, secret: &str) -> Result<bool> {
@@ -198,6 +250,8 @@ fn engine<T>(
         local,
         unopened: RefCell::default(),
         absent: RefCell::default(),
+        unreadable: RefCell::default(),
+        listed: RefCell::default(),
         resolved,
         takeover: load_state(env.paths())?,
     };

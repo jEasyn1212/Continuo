@@ -13,6 +13,7 @@ use super::{
     import_ops::check_scope,
     installs::{self, Shared},
     leaving::{self, Applying},
+    onlookers,
     repo_ops::{downcast, text},
     shared::{self, Kept, Settled},
     state::{active, trusted_staging},
@@ -22,6 +23,7 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterHost, HostView},
+            onlookers::{alters, effect, names_at, Ahead, Onlooker, Told},
             planner::{
                 self,
                 retire::{retire, Retired},
@@ -33,6 +35,7 @@ use crate::{
             digest_json,
             error::Code,
             node_sha256,
+            paths::physical_path,
             receipt::tightened,
             Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
             Instance, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery, ResolvedSkill,
@@ -51,8 +54,9 @@ use crate::{
             grants,
             sealed::{Confidential, Reach},
         },
-        sync::{between, fresh_effects, graded, Engine},
+        sync::{between, fresh_effects, graded, noticed, Engine},
         takeover::{
+            agent_name,
             legacy::{places, too_short},
             store::{load_state, TakeoverState},
             verify,
@@ -197,6 +201,8 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
         resolved: targets::Resolved {
             instance: landing.instance.clone(),
             target: landing.target.clone(),
+            unreadable: Default::default(),
+            kept: BTreeMap::new(),
         },
         head: live.back.head.clone(),
         expansion: None,
@@ -210,7 +216,11 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
 /// nothing was approved for under this ID, as after the layout gave its place a new one: there
 /// is no version of an entry that would have to stay.
 fn refuse_waiting(ledger: &Ledger, target: &str) -> Result<()> {
-    let waiting = ledger.waiting(Some(target));
+    let mut waiting = ledger.waiting(Some(target));
+    // Nobody can decide about a skill that cannot be read; the plan leaves it as it is.
+    let undecidable = ledger.held.iter().filter(|h| h.unreadable());
+    let undecidable: BTreeSet<String> = undecidable.map(|h| h.key.to_string()).collect();
+    waiting.retain(|item| !undecidable.contains(item));
     let approved = ledger.landings.get(target);
     let nothing = approved.is_none_or(|l| effective::items(&l.target).is_empty())
         && ledger.pins.iter().all(|p| p.key.target != target)
@@ -254,13 +264,19 @@ fn recorded(
     bound: &BTreeMap<String, Vec<effective::Bound>>,
     replaced: &BTreeSet<String>,
     owned: &Ownership,
+    told: impl IntoIterator<Item = Told>,
 ) -> Result<Option<FileChange>> {
     let paths = ctx.env.paths();
     let loaded = Ledger::load(paths, &writer(ctx))?;
     let mut next = loaded.ledger.clone();
+    next.told.extend(told);
     let commits = effective::items(&resolved.target)
         .keys()
-        .map(|(slot, id)| (effective::slot_key(*slot, id), head.to_owned()))
+        .map(|(slot, id)| {
+            let kept = resolved.kept.get(id).filter(|_| *slot == fx::Slot::Skill);
+            let commit = kept.map_or(head, String::as_str);
+            (effective::slot_key(*slot, id), commit.to_owned())
+        })
         .collect();
     // A connection that leaves takes the record of its installed credential with it.
     let stays = effective::items(&resolved.target);
@@ -311,15 +327,22 @@ fn recorded(
 /// Entries that are never read from the worktree are served from verified local copies (C4
 /// `held`): skills installed as copies, and encrypted on-demand notes, whose text exists on
 /// disk only there. Points `target` at them and returns the copies still to write.
-fn serve_copies(ctx: &Ctx, target: &mut ResolvedTarget, head: &str) -> Result<Vec<FileChange>> {
+fn serve_copies(
+    ctx: &Ctx,
+    resolved: &mut targets::Resolved,
+    head: &str,
+) -> Result<Vec<FileChange>> {
+    let targets::Resolved { target, kept, .. } = resolved;
     let paths = ctx.env.paths();
     let root = held::root(paths);
     let state = active(ctx.env)?.state;
     let staging = trusted_staging(ctx.env, &state);
     let mut changes = Vec::new();
     for skill in &mut target.skills {
-        if skill.install == SkillInstall::Copy {
-            let copy = held::skill(paths, &staging, head, skill)?;
+        let older = kept.get(&skill.id);
+        if skill.install == SkillInstall::Copy || older.is_some() {
+            let commit = older.map_or(head, String::as_str);
+            let copy = held::skill(paths, &staging, commit, skill)?;
             skill.source = copy.path;
             changes.extend(copy.changes);
         }
@@ -341,13 +364,14 @@ fn serve_copies(ctx: &Ctx, target: &mut ResolvedTarget, head: &str) -> Result<Ve
 #[allow(clippy::type_complexity)]
 fn bind_skill_dirs(
     ctx: &Ctx,
-    target: &ResolvedTarget,
+    resolved: &targets::Resolved,
     head: &str,
 ) -> Result<(
     ResolvedTarget,
     BTreeMap<String, Vec<effective::Bound>>,
     Vec<FileChange>,
 )> {
+    let target = &resolved.target;
     let mut rendered = target.clone();
     let mut bound = BTreeMap::new();
     let mut copies = BTreeMap::new();
@@ -365,13 +389,18 @@ fn bind_skill_dirs(
         let mut list = Vec::new();
         for id in fx::skill_dir_ids(&m.fields) {
             let skill = target.skills.iter().find(|s| s.id == id).ok_or_else(|| {
+                if let Some(skill) = resolved.unreadable.get(&id) {
+                    return Code::Blocked
+                        .err(format!("连接「{}」要用的{}", m.id, skill.words(&id)))
+                        .details(json!({"mcp": m.id, "skill": id}));
+                }
                 Code::Blocked
                     .err("a connection names a skill this target does not install; nothing is written")
                     .details(json!({"mcp": m.id, "skill": id}))
             })?;
             list.push(effective::Bound {
                 skill: skill.clone(),
-                commit: head.to_owned(),
+                commit: resolved.kept.get(&id).cloned().unwrap_or(head.to_owned()),
             });
         }
         if list.is_empty() {
@@ -787,6 +816,17 @@ pub(super) fn impact(
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
     let served = shown.skills.iter().map(|s| s.source.clone()).collect();
     let mut effects = Engine::derived(&m.changes, &m.owned, &adapter, &served, moving);
+    if m.changes.changes.iter().any(alters) {
+        let found = beside(ctx, resolved, ledger, expansion, &m.owned)?;
+        let agent = |_: &str| Some(resolved.instance.agent.clone());
+        let library = physical_path(&active(ctx.env)?.state.repo);
+        let folder = (library.as_path(), Ahead::Reads);
+        for (k, list) in noticed(&m.changes, &m.owned, moving, &agent, &found, folder) {
+            let new = list.into_iter().filter(|n| !ledger.told.contains(&n.told));
+            let of = effects.entry(k).or_default();
+            of.0.extend(new.map(|n| n.effect));
+        }
+    }
     for e in effects.values_mut() {
         m.confidential.screen(e);
     }
@@ -824,6 +864,58 @@ fn arriving(
     graded(&m.changes, &m.owned, entries, rest, &m.confidential)
 }
 
+/// Agents nothing is written for now that read what `m` writes, where the person was not told.
+fn looking(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    ledger: &Ledger,
+    expansion: Option<&Expansion>,
+    m: &Materialized,
+) -> Result<Vec<(Effect, Told)>> {
+    let mut out: Vec<(Effect, Told)> = Vec::new();
+    let written: Vec<_> = m.changes.changes.iter().filter(|c| alters(c)).collect();
+    if written.is_empty() {
+        return Ok(out);
+    }
+    let found = beside(ctx, resolved, ledger, expansion, &m.owned)?;
+    let writers = BTreeSet::from([resolved.instance.agent.as_str()]);
+    for c in written {
+        for o in &found {
+            let Some(seen) = o.meets(&c.path, &writers) else {
+                continue;
+            };
+            let effect = effect(&c.path, &agent_name(&o.agent), &seen, None);
+            let told = o.told(seen);
+            if !ledger.told.contains(&told) && out.iter().all(|(_, known)| known != &told) {
+                out.push((effect, told));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The agents that only look on while the landing `resolved` is written.
+fn beside(
+    ctx: &Ctx,
+    resolved: &targets::Resolved,
+    ledger: &Ledger,
+    expansion: Option<&Expansion>,
+    owned: &Ownership,
+) -> Result<Vec<Onlooker>> {
+    let takeover = load_state(ctx.env.paths())?;
+    let mut listed = expansion.map(onlookers::listed).unwrap_or_default();
+    listed.insert(resolved.target.id.clone(), resolved.instance.clone());
+    let open = |id: &str| {
+        let at = ledger.landings.get(id).map(|l| &l.instance);
+        at.is_some_and(|at| {
+            Standing::of(ledger, &takeover, id, at) == Standing::Open
+                && targets::stopped(ctx.env, at).is_none()
+        })
+    };
+    let written = |id: &str| id == resolved.target.id || open(id);
+    onlookers::onlookers(ctx.env, onlookers::places(&listed, ledger, written), owned)
+}
+
 /// Effects of the entries that arrive when the ledger goes from `now` to `then`.
 fn entries(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<Effects> {
     if now.landings == then.landings {
@@ -853,6 +945,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         standing.check(&resolved.target.id)?;
     }
     let started = ledger.started(&resolved.target.id, &resolved.instance);
+    resolved.keep(&ledger, given_back);
     if held_back && standing != Standing::Open {
         let waiting = targets::Live::load(env)?.map(|live| live.back.refusal(env));
         return Err(waiting.unwrap_or_else(|| Code::PlanChanged.err("preview again")));
@@ -870,8 +963,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let (shown, bound, copies) = match source.live {
         Some((shown, bound)) => (shown, bound, Vec::new()),
         None => {
-            let mut copies = serve_copies(ctx, &mut resolved.target, &head)?;
-            let (shown, bound, more) = bind_skill_dirs(ctx, &resolved.target, &head)?;
+            let mut copies = serve_copies(ctx, &mut resolved, &head)?;
+            let (shown, bound, more) = bind_skill_dirs(ctx, &resolved, &head)?;
             // The same version may be installed as a copy and run by a connection.
             copies.extend(more);
             let mut seen = BTreeSet::new();
@@ -889,15 +982,28 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         !held_back,
         confidential(ctx)?,
     )?;
+    let two_names = |c: &&FileChange| alters(c) && names_at(&c.path) > 1;
+    if let Some(c) = m.changes.changes.iter().find(two_names) {
+        return Err(Code::Blocked
+            .err("a file this writes has another name (a hard link), which would keep the old content; make it a file of its own first")
+            .details(json!({ "path": c.path })));
+    }
     // Held back: the landing is the ledger's own, and the checkout stays where the round left it.
     let after = left::after(&m.owned, &m.changes);
+    let looking = looking(ctx, &resolved, &ledger, source.expansion.as_ref(), &m)?;
     let record = match held_back {
         true => None,
-        false => recorded(ctx, &resolved, &head, &bound, &m.replaced, &after)?,
+        false => {
+            let told = looking.iter().map(|(_, told)| told.clone());
+            recorded(ctx, &resolved, &head, &bound, &m.replaced, &after, told)?
+        }
     };
     let next = record.as_ref().map(|c| Ledger::parse(&c.after));
     let next = next.transpose()?;
     let mut effects = arriving(ctx, &ledger, next.as_ref(), &resolved.target.id, &m)?;
+    effects
+        .0
+        .extend(looking.into_iter().map(|(effect, _)| effect));
     let Materialized {
         plan,
         changes,
@@ -949,6 +1055,12 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         );
     }
     let mut manual_steps = plan.manual_steps;
+    manual_steps.extend(
+        resolved
+            .unreadable
+            .iter()
+            .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id))),
+    );
     let linked = changes.linked(env.home());
     manual_steps.extend(linked.iter().cloned());
     manual_steps.extend(tightened.iter().cloned());

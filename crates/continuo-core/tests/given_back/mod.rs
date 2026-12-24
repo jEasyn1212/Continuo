@@ -26,7 +26,7 @@ impl LocalConfirmer for Refuse {
 }
 
 /// Three agents with a text each and one skill that is a folder of Claude Code's own.
-fn desk() -> Value {
+pub(super) fn desk() -> Value {
     json!([
         {"agent": "claude-code", "root": "~/paper/cc"},
         {"agent": "codex", "root": "~/paper/cx"},

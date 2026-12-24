@@ -25,6 +25,7 @@ pub mod status;
 
 use crate::{
     v2::{
+        adapter::onlookers::Told,
         contract::{
             digest_json, paths::physical_path, Code, Effects, FileChange, Instance, LocalPaths,
             NodeState, ResolvedMcp, ResolvedNote, ResolvedOnDemand, ResolvedSkill, ResolvedTarget,
@@ -91,6 +92,16 @@ impl Item {
             _ => {}
         }
         digest_json(&plain)
+    }
+
+    /// The file or directory of the library a note or a skill is, relative to its root.
+    pub fn file(&self) -> Option<String> {
+        match self {
+            Item::Always(n) => Some(format!("notes/{}.md", n.id)),
+            Item::OnDemand(n) => Some(format!("notes/{}.md", n.id)),
+            Item::Skill(s) => Some(s.root.clone()),
+            Item::Mcp(_) => None,
+        }
     }
 
     /// Backed by a file or directory of the active worktree (read through a path).
@@ -327,6 +338,13 @@ pub struct Held {
     pub effects: Effects,
 }
 
+impl Held {
+    /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
+    pub fn unreadable(&self) -> bool {
+        self.reasons.contains(&Reason::Unreadable)
+    }
+}
+
 /// An entry undone on this machine: it stays at the restored version until it is unpinned,
 /// and any newer candidate asks first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,6 +444,10 @@ pub struct Ledger {
     /// entries (`drift::left`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Agents that read through a link of their own what is written for another one, as the
+    /// person was told and went on (`adapter::onlookers`). Only what is new is asked about.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub told: BTreeSet<Told>,
 }
 
 /// The ledger as loaded, with the node it was read from (the writer's `before`).

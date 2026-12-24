@@ -51,6 +51,7 @@ use crate::{
     v2::{
         adapter::{
             host::AdapterHost,
+            onlookers::Onlooker,
             planner::KnownReader,
             transforms::{self, swap},
         },
@@ -105,6 +106,16 @@ pub trait Hooks {
     fn known_readers(&self) -> Vec<KnownReader> {
         Vec::new()
     }
+    /// Agents of this machine that are not taken over with `taken`, with what they read. Asked
+    /// after [`Self::landings`].
+    fn onlookers(
+        &self,
+        _taken: &BTreeSet<String>,
+        _ledger: &Ledger,
+        _owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        Ok(Vec::new())
+    }
     /// Folders the person let an import of this library read on this machine: what a link leads
     /// to may be compared there too.
     fn approved_sources(&self, _repo_id: &str) -> Result<Vec<PathBuf>> {
@@ -113,6 +124,11 @@ pub trait Hooks {
     /// Links the person chose to have moved away although nobody could check them, as the
     /// blockers of a preview name them.
     fn replace_links(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
+    }
+    /// Agents the person goes on without this time. Counts only for one whose blocker has
+    /// [`Blocker::may_skip`]; nothing of it is written.
+    fn skip(&self) -> BTreeSet<String> {
         BTreeSet::new()
     }
     /// For links a revert points at a copy of their own whose content was edited since
@@ -137,6 +153,7 @@ pub trait Hooks {
         Ok(Without::Blocked {
             target: None,
             detail: format!("缺少必需的 agent 落点：{agent}"),
+            leftover: None,
         })
     }
     /// Deterministic test interruption points (`after_pause`, `after_wait_idle`, `after_backup`,

@@ -99,7 +99,12 @@ fn approved(
         if plan.blocked() {
             continue;
         }
-        let resolved = targets::Resolved { instance, target };
+        let resolved = targets::Resolved {
+            instance,
+            target,
+            unreadable: Default::default(),
+            kept: BTreeMap::new(),
+        };
         if managed {
             let mut skills = resolved.target.skills.clone();
             native_ops::exclude_unmanaged(ctx, &resolved, &mut plan, &mut skills)?;

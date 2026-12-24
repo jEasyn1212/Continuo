@@ -212,6 +212,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       landing("newer"),
       landing("mine"),
       landing("untouched"),
+      landing("skipping"),
     );
   const one = (target: string, state: string) => ({
     target,
@@ -230,6 +231,11 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       one("mine", "edited"),
       // It shares a file that another landing already writes.
       { ...one("untouched", "update"), not_started: true },
+      // Only that skill stays as it is; the landing can still be written.
+      {
+        ...one("skipping", "clean"),
+        unreadable: [{ id: "fold", why: "SKILL.md 第 3 行读不了" }],
+      },
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
@@ -245,7 +251,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
         },
       },
     ],
-    held_back: { items: ["frozen:note:rules"] },
+    held_back: { items: ["frozen:note:rules", "skipping:skill:fold"] },
     takeover: {
       alerts: [],
       paused_targets: ["old-tool"],
@@ -264,6 +270,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "✎本机改过",
     "❄冻结中",
     "−会移除",
+    "⚠有技能读不了",
     "○还没写入",
     "○还没写入",
     "✔一致",
@@ -1294,6 +1301,72 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
   expect(text()).toContain("~/.config/continuo/backups/t1");
   expect(calls("local.takeover")[0].params).toEqual({ plan: "t0" });
   await screen.findByRole("button", { name: "预览整批退回" });
+});
+
+test("An agent that does not work can be left out this time, and put back in", async () => {
+  const detail = "按你的选择这次先跳过 Codex";
+  answers["local.takeover_preview"] = ({ skip }) =>
+    ok({
+      ready: !!skip,
+      blockers: skip
+        ? []
+        : [
+            {
+              kind: "adapter_read_only",
+              target: "codex",
+              detail: "认不出 Codex 的版本",
+              may_skip: "codex",
+            },
+            { kind: "x", detail: "别的原因" },
+          ],
+      skipped: skip
+        ? [{ agent: "codex", targets: ["codex"], detail, chosen: true }]
+        : [],
+      plan: skip ? "t2" : "",
+      effects: [],
+      targets: [],
+      resources: [
+        {
+          path: `${HOME}/.claude/CLAUDE.md`,
+          targets: ["claude-code"],
+          before_sha256: "1",
+          after_sha256: "2",
+          legacy_blocks_replaced: [],
+          imported_duplicates_removed: 0,
+        },
+      ],
+      links: [],
+      legacy_entries: [],
+      manual_steps: [],
+      reload_required: [],
+      unverified_native_capabilities: [],
+    });
+  answers["local.takeover"] = () => needs("local.takeover", "owner");
+  await open();
+  await click("预览接管");
+  expect((await region_("接管计划")).textContent).toContain(
+    "它的文件一个字不动",
+  );
+  expect(screen.getAllByRole("button", { name: /^这次先跳过/ })).toHaveLength(
+    1,
+  );
+  await click("这次先跳过 Codex");
+  await screen.findByRole("button", { name: /^接管这/ });
+  expect((await region_("接管计划")).textContent).toContain(detail);
+  await click("不跳过 Codex");
+  await click("这次先跳过 Codex");
+  await click(/^接管这/);
+  await screen.findByRole("dialog");
+  expect(calls("local.takeover")[0].params).toEqual({
+    plan: "t2",
+    skip: ["codex"],
+  });
+  expect(calls("local.takeover_preview").map((c) => c.params)).toEqual([
+    {},
+    { skip: ["codex"] },
+    {},
+    { skip: ["codex"] },
+  ]);
 });
 
 // What an older tool left: links the service asks about, `more` are blockers of another kind.

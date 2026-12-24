@@ -202,6 +202,9 @@ pub enum Reason {
     GivenBack,
     /// Nobody applied the landing or took it over on this machine yet. The same as above.
     NotStarted,
+    /// The `SKILL.md` of the library's version has no head that can be read: only this skill
+    /// waits, until the library's is corrected.
+    Unreadable,
     /// The takeover record is gone, so nobody knows which landings were given back.
     TakeoverLost,
     /// A reader of the active worktree cannot be redirected to the approved copy this round.
@@ -233,6 +236,7 @@ impl Reason {
             | Reason::VersionUnsupported
             | Reason::GivenBack
             | Reason::NotStarted
+            | Reason::Unreadable
             | Reason::TakeoverLost
             | Reason::Unisolated => Class::Pause,
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,

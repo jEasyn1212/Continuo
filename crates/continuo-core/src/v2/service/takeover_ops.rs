@@ -11,17 +11,19 @@
 //! claims to disable an earlier tool. Confirmation goes through the service pipeline with the
 //! preview's own binding; C5 checks the proof again under the lock before anything moves.
 use super::{
-    import_ops,
+    import_ops, onlookers,
     repo_ops::{downcast, text},
     state::{active, expand_path, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
-        contract::{caller::Origin, error::Code, Confirmation, TxLock},
-        effective::exec,
+        adapter::onlookers::Onlooker,
+        contract::{caller::Origin, error::Code, Confirmation, Instance, Ownership, TxLock},
+        effective::{exec, Ledger},
         import::batch,
         layout::single::Selection,
+        takeover::store::load_state,
         takeover::{
             self, Blocker, BlockerKind, CopyChoice, LandingReadiness, LegacyController,
             ManualOnlyLegacy, Takeover, TakeoverLanding, Without,
@@ -49,21 +51,19 @@ struct ServiceHooks<'a> {
     chosen: Chosen,
     /// Landings of the commit last asked for that did not come out, with the reason.
     failed: RefCell<Vec<targets::Failed>>,
+    /// Every landing the layout of that commit has.
+    listed: RefCell<BTreeMap<String, Instance>>,
 }
 
 /// What the person chose for places the preview could not decide by itself.
 #[derive(Default, Clone)]
 struct Chosen {
+    /// Links to have moved away.
     replace_links: BTreeSet<PathBuf>,
+    /// Agents to go on without.
+    skip: BTreeSet<String>,
     copies: BTreeMap<PathBuf, CopyChoice>,
     restore: BTreeSet<PathBuf>,
-}
-
-fn moving(replace_links: BTreeSet<PathBuf>) -> Chosen {
-    Chosen {
-        replace_links,
-        ..Chosen::default()
-    }
 }
 
 impl ServiceHooks<'_> {
@@ -136,10 +136,22 @@ impl takeover::Hooks for ServiceHooks<'_> {
             return Ok(Vec::new());
         };
         let landed = targets::landed_at(self.env, self.lock, self.state, selection, commit)?;
+        let ledger = super::effective_ops::ledger(self.env)?;
+        let taken = load_state(self.env.paths())?;
         let mut out: Vec<TakeoverLanding> = landed
             .ready
             .into_iter()
-            .map(|(instance, target)| TakeoverLanding::ready(instance, target))
+            .map(|mut r| {
+                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
+                r.keep(&ledger, given_back);
+                TakeoverLanding {
+                    unreadable: (r.unreadable.iter())
+                        .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id)))
+                        .collect(),
+                    kept: r.kept,
+                    ..TakeoverLanding::ready(r.instance, r.target)
+                }
+            })
             .collect();
         // An encrypted entry this machine cannot open stops its landing with the reason,
         // instead of the landing silently missing.
@@ -149,6 +161,8 @@ impl takeover::Hooks for ServiceHooks<'_> {
             readiness: LandingReadiness::Blocked {
                 reason: u.error.message,
             },
+            unreadable: Vec::new(),
+            kept: BTreeMap::new(),
         }));
         // Nor one whose skills directory cannot be written.
         out.extend(landed.unplaced.into_iter().map(|u| TakeoverLanding {
@@ -157,8 +171,11 @@ impl takeover::Hooks for ServiceHooks<'_> {
             },
             instance: u.instance,
             target: u.target,
+            unreadable: Vec::new(),
+            kept: BTreeMap::new(),
         }));
         // A folder alone is not an agent: its landing is not one to take over.
+        self.listed.replace(landed.listed);
         let mut failed = landed.failed;
         for agent in self.required_agents() {
             let own = |l: &&TakeoverLanding| l.instance.agent == agent;
@@ -190,19 +207,37 @@ impl takeover::Hooks for ServiceHooks<'_> {
             });
         }
         let name = takeover::agent_name(agent);
+        // Taken off this machine, and its configuration is what is left.
+        let leftover = self
+            .env
+            .adapters()
+            .not_here(agent)
+            .then(|| own.iter().map(|f| f.id.clone()).collect());
         let reasons: Vec<String> = own.iter().map(|f| stopped(f, &name)).collect();
         Ok(match &own[..] {
             [first, ..] => Without::Blocked {
                 target: Some(first.id.clone()),
                 detail: reasons.join("；"),
+                leftover,
             },
             [] => Without::Blocked {
                 target: None,
                 detail: format!(
                     "缺少必需的 agent 落点：{agent}。这台电脑上有 {name}，布局里还没有接它。先在知识库页「再导入」，把它接进布局，再重新预览"
                 ),
+                leftover,
             },
         })
+    }
+
+    fn onlookers(
+        &self,
+        taken: &BTreeSet<String>,
+        ledger: &Ledger,
+        owned: &Ownership,
+    ) -> Result<Vec<Onlooker>> {
+        let places = onlookers::places(&self.listed.borrow(), ledger, |id| taken.contains(id));
+        onlookers::onlookers(self.env, places, owned)
     }
 
     fn approved_sources(&self, repo_id: &str) -> Result<Vec<PathBuf>> {
@@ -211,6 +246,10 @@ impl takeover::Hooks for ServiceHooks<'_> {
 
     fn replace_links(&self) -> BTreeSet<PathBuf> {
         self.chosen.replace_links.clone()
+    }
+
+    fn skip(&self) -> BTreeSet<String> {
+        self.chosen.skip.clone()
     }
 
     fn copies(&self) -> BTreeMap<PathBuf, CopyChoice> {
@@ -267,6 +306,7 @@ fn with_choices<T>(
         local: active.local.as_ref().map(|l| l.text.clone()),
         chosen,
         failed: RefCell::default(),
+        listed: RefCell::default(),
     };
     let takeover = Takeover {
         paths: env.paths(),
@@ -295,21 +335,29 @@ fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Result<T> {
     }
 }
 
-/// `replace_links`: nobody but the person may let a link go that could not be checked.
-fn replace_links(ctx: &Ctx, params: &Value) -> Result<BTreeSet<PathBuf>> {
-    let links = paths(ctx, &params["replace_links"])?;
-    if !links.is_empty() && matches!(ctx.caller.origin(), Origin::Mcp | Origin::Background) {
-        return Err(Code::NeedsLocalConfirmation
-            .err("only the person at this machine can choose links to move away"));
+/// `replace_links` and `skip`: nobody but the person may let a link go that could not be
+/// checked, or go on without an agent.
+fn chosen(ctx: &Ctx, params: &Value) -> Result<Chosen> {
+    let skip = params["skip"].as_array().into_iter().flatten();
+    let chosen = Chosen {
+        replace_links: paths(ctx, &params["replace_links"])?.into_iter().collect(),
+        skip: skip.filter_map(Value::as_str).map(str::to_owned).collect(),
+        ..Chosen::default()
+    };
+    let any = !chosen.replace_links.is_empty() || !chosen.skip.is_empty();
+    if any && matches!(ctx.caller.origin(), Origin::Mcp | Origin::Background) {
+        return Err(Code::NeedsLocalConfirmation.err(
+            "only the person at this machine can choose links to move away or agents to skip",
+        ));
     }
-    Ok(links.into_iter().collect())
+    Ok(chosen)
 }
 
 /// `local.takeover_preview`: the single page to confirm, or what blocks it.
 pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
-    let links = replace_links(ctx, params)?;
+    let chosen = chosen(ctx, params)?;
     locked(ctx, |lock| {
-        with_choices(ctx.env, lock, moving(links), |t| {
+        with_choices(ctx.env, lock, chosen, |t| {
             Ok(serde_json::to_value(t.preview()?)?)
         })
     })
@@ -318,13 +366,13 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
 /// The plan the person previewed; `execute` checks it against the proof again under the lock.
 struct Plan {
     digest: String,
-    links: BTreeSet<PathBuf>,
+    chosen: Chosen,
 }
 
 pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
-    let links = replace_links(ctx, params)?;
+    let chosen = chosen(ctx, params)?;
     let preview = locked(ctx, |lock| {
-        with_choices(ctx.env, lock, moving(links.clone()), |t| t.preview())
+        with_choices(ctx.env, lock, chosen.clone(), |t| t.preview())
     })?;
     if !preview.ready {
         let silent = |b: &Blocker| b.kind == BlockerKind::AgentSilent;
@@ -354,7 +402,7 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             .collect(),
         state: Box::new(Plan {
             digest: preview.plan,
-            links,
+            chosen,
         }),
     })
 }
@@ -365,11 +413,11 @@ pub(super) fn takeover_commit(
     prepared: Prepared,
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
-    let Plan { digest, links } = downcast(prepared)?;
+    let Plan { digest, chosen } = downcast(prepared)?;
     let proof = confirmation.ok_or_else(|| {
         Code::NeedsLocalConfirmation.err("a takeover is always confirmed locally")
     })?;
-    with_choices(ctx.env, &tx.lock, moving(links), |t| {
+    with_choices(ctx.env, &tx.lock, chosen, |t| {
         Ok(serde_json::to_value(t.execute(&tx.lock, &digest, &proof)?)?)
     })
 }

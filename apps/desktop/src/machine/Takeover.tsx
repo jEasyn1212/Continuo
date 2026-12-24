@@ -16,6 +16,7 @@ import {
   PathText,
   patient,
   Said,
+  skipParams,
   type TakenOver,
   TakeoverPlan,
   type TakeoverPreview,
@@ -269,8 +270,10 @@ function Preview({
   change: Change;
 }) {
   const { can } = useConnection();
+  const [agents, setAgents] = useState<string[]>([]);
+  const skip = { agents, set: setAgents };
   const choice = useLinkChoice();
-  const { params } = choice;
+  const params = { ...skipParams(skip), ...choice.params };
   const { data, error, loading, reload } = useLoad(
     `takeover#${round}#${JSON.stringify(params)}`,
     () =>
@@ -298,7 +301,7 @@ function Preview({
     return (
       <>
         <p role="status">没有要换的，agent 的文件已经和知识库一致。</p>
-        <Skipped plan={data} />
+        <Skipped plan={data} skip={skip} />
       </>
     );
   return (
@@ -306,6 +309,7 @@ function Preview({
       {links}
       <TakeoverPlan
         plan={data}
+        skip={skip}
         retry={
           <button type="button" onClick={reload}>
             重新预览
