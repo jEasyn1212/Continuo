@@ -92,10 +92,15 @@ pub(super) type Entries = BTreeMap<EntryKey, Versioned>;
 /// What landings could not write, found while this call planned or wrote.
 pub(super) type Stuck = BTreeMap<String, Vec<Obstacle>>;
 
+/// `Planned::method` of a round.
+pub(super) const ROUND: &str = "sync.run";
+
 /// Result of a computation, ready to execute.
 pub(super) struct Planned {
     pub inverse: Option<crate::v2::contract::RepoChangeset>,
     pub method: &'static str,
+    /// A round that puts nothing off.
+    pub whole: bool,
     pub loaded: Option<NodeState>,
     pub ledger: Ledger,
     pub from: Option<String>,
@@ -1921,7 +1926,7 @@ impl Engine<'_> {
                 fetched_at,
                 later,
             } => {
-                method = "sync.run";
+                method = ROUND;
                 let mut keys: BTreeSet<EntryKey> = approved.keys().cloned().collect();
                 keys.extend(desired.keys().chain(unreadable.keys()).cloned());
                 for k in keys.difference(later) {
@@ -3219,6 +3224,7 @@ impl Engine<'_> {
         Ok(Planned {
             inverse,
             method,
+            whole: matches!(request, Request::Round { later, .. } if later.is_empty()),
             loaded: node,
             ledger: next,
             from: head,

@@ -1740,8 +1740,8 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - **同一处改动连续两次没写成**：之后只有人在 App 的「同步」页点「立即同步」，或在终端运行 `continuo sync`，才再试一次。后台、网页、MCP 和没有终端的命令行不再试，照样取回、合并和推送。每次再试都先把上次没写完的收好；人可以一直试，不设总次数。再试还是没写成，`apply.error` 也是下面这个错误，次数加一。
   - 错误是 `blocked`，`details` 为 `{reason: "failed_before", count, path?, cause?, next}`。`path` 是停在哪个文件（`~/` 开头），`cause: {code, message}` 是那次写入报的错；没有 `cause` 说明是写到一半程序被关掉了。
   - `sync.run` 的 `apply.error`、`sync.status` 的 `failure.error`、还有因此停下的 `local.status`、`local.plan`、`local.apply`，返回的是同一个错误，都指向「立即同步」。
-  - 又有新的改动时按新的一次算，重新从零计数。只是某个落点的一处写不了时不算在内：那个落点停下，别的照常写（§12.42）。
-  - 用例 `m1::killed::what_failed_twice_is_only_tried_again_for_the_person`、`a_switch_cut_short_never_shows_an_agent_what_waits`。
+  - 「同一处」是停在的那个文件，加上要写给它的内容。只有它写成了，或者一整轮里已经没有它了，才不再算。别的操作成功（例如 MCP 撤回另一条）、别的内容又来了新的，都不重新计数；要写给这个文件的内容变了，才从头算。只是某个落点的一处写不了时不算在内：那个落点停下，别的照常写（§12.42）。
+  - 用例 `m1::killed::what_failed_twice_is_only_tried_again_for_the_person`、`what_works_meanwhile_does_not_start_the_count_again`、`a_switch_cut_short_never_shows_an_agent_what_waits`。
 - **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。访达留下的 `.DS_Store`（普通文件，和 §12.21 同一个判断 `swap::litter`）在副本目录里不算东西：只剩它时按空目录处理，和副本文件放在一起时也不算改过；同名的软链或目录照旧算。
   - 副本被改过（`external_change`）或读不了（`io_error`，如没有读权限）时，报错里写明是哪个文件或目录，`details.path` 也有。子目录被换成文件，点名的是那个子目录。
   - 用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`、`effective::held` 的 `what_is_wrong_with_a_copy_is_named`。
