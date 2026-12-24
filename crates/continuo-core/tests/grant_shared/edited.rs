@@ -300,6 +300,68 @@ fn what_a_landing_left_behind_keeps_new_readers_out() {
     assert!(!left(&desk).contains("放行过的密钥"));
 }
 
+/// A landing leaves, and the value it was given stays behind for now: that is told wherever the
+/// file goes meanwhile, until the value is gone.
+#[test]
+fn a_value_that_stays_behind_is_told_until_it_is_gone() {
+    let (desk, home) = (Desk::new(), "claude-code-personal");
+    let path = desk.d.home.join(FILES[1]);
+    let root = path.parent().unwrap().to_owned();
+    let aside = desk.d.home.join("aside");
+    desk.release(home, "press");
+    desk.layout(|text| {
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let targets = doc["targets"].as_array_of_tables_mut().unwrap();
+        targets.retain(|t| t["id"].as_str() != Some(home));
+        doc.to_string()
+    });
+    let told = |state: &str, words: &[&str]| {
+        let status = desk.ok("local.status", json!({}));
+        let mut left = status["left"].as_array().unwrap().iter();
+        let left = left.find(|l| l["target"] == home).unwrap();
+        assert_eq!(left["state"], state);
+        says(&left["manual_steps"].to_string(), words);
+        let (status, said) = row(&desk, home, "press");
+        assert_eq!(status, "unknown");
+        says(&said, words);
+        assert!(!said.contains("手工改过"), "{said}");
+    };
+    let there = [
+        "「press」",
+        ".claude.json",
+        "放行过的密钥还在里面",
+        "secret.revoke",
+    ];
+    let hidden = ["「press」", "现在读不到", "可能还有放行过的密钥"];
+    told("waiting", &there);
+    // Closed, and open again.
+    let mode = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    told("waiting", &hidden);
+    mode(0o755);
+    told("waiting", &there);
+    // The disk it is on is taken out, and the landing gone from here for good.
+    fs::rename(&root, &aside).unwrap();
+    told("waiting", &hidden);
+    desk.accept_all();
+    told("left", &hidden);
+    desk.d.timed().unwrap();
+    told("left", &hidden);
+    fs::rename(&aside, &root).unwrap();
+    let at = format!("第 {} 行", line(&desk.text(FILES[1]), PRIVATE));
+    let left = ["「press」", ".claude.json", at.as_str(), "已经没有落点用它"];
+    told("left", &left);
+    desk.d.timed().unwrap();
+    told("left", &left);
+    desk.ok("local.apply", json!({ "target": home }));
+    assert!(!desk.text(FILES[1]).contains(PRIVATE));
+    let said = desk.ok("local.status", json!({}))["left"].to_string();
+    assert!(!said.contains("放行过的密钥"), "{said}");
+    let list = desk.ok("secret.list", json!({}));
+    let mut uses = list["uses"].as_array().unwrap().iter();
+    assert!(uses.all(|u| u["target"] != home), "{list:#}");
+}
+
 /// One that reads the file already and now takes the connection too: that is another use of the
 /// secret, so it is confirmed anew, for both.
 #[test]

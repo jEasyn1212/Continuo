@@ -4,6 +4,7 @@ use super::{handlers::with_grant_host, ServiceEnv};
 use crate::{
     v2::{
         effective::Ledger,
+        effects::Slot,
         secrets::grants::{self, Found},
         takeover::verify,
         writer::Writer,
@@ -21,6 +22,8 @@ pub(super) struct Releases {
     counts: Option<BTreeMap<Use, bool>>,
     /// (landing, connection) → what its file still has.
     found: BTreeMap<(String, String), There>,
+    /// Uses that are over, with something of them still in a file.
+    over: BTreeSet<Use>,
     /// A write was cut off and nobody finished it yet: nothing on record is certain. What to do.
     unfinished: Option<String>,
 }
@@ -46,6 +49,8 @@ fn unfinished(env: &ServiceEnv, writer: &Writer) -> Option<String> {
 #[derive(Clone)]
 enum There {
     Whole(String),
+    /// As it was written, and the connection only waits for somebody to accept that it goes.
+    Leaves(String),
     /// May be there, or is not where it was written.
     Unsure(String),
 }
@@ -60,7 +65,16 @@ impl Releases {
             .unwrap_or(None);
         let host = env.adapters();
         let released = grants::Released::new(ledger, &host, env.paths(), Some(env));
-        let mut found = BTreeMap::new();
+        let leaves = |target: &String, entry: &String| {
+            let mut held = ledger.held.iter().filter(|h| h.candidate.is_none());
+            held.any(|h| (h.key.slot, &h.key.target, &h.key.id) == (Slot::Mcp, target, entry))
+        };
+        let takes = |target: &String, entry: &String| {
+            let landing = ledger.landings.get(target);
+            let mut all = landing.iter().flat_map(|l| &l.target.mcp);
+            all.any(|m| &m.id == entry)
+        };
+        let (mut found, mut over) = (BTreeMap::new(), BTreeSet::new());
         for (path, f) in released.places(&owned) {
             let Some(entry) = grants::connection(&f) else {
                 continue;
@@ -68,6 +82,13 @@ impl Releases {
             let node = verify::read_node(env.guard(), &path);
             let (targets, there) = match released.found(&path, &f, &node) {
                 Found::Nothing(_) => continue,
+                Found::Standing(targets) if targets.iter().all(|t| leaves(t, &entry)) => {
+                    let words = format!(
+                        "连接「{entry}」写在 {}，这里已经用不到它了，放行过的密钥还在里面。接受移除就一起拿掉（命令行是 sync.decide），也可以现在就收回放行（secret.revoke）",
+                        path.display()
+                    );
+                    (targets, There::Leaves(words))
+                }
                 Found::Standing(targets) => {
                     let words = format!(
                         "连接「{entry}」写在 {}，以前的放行已经不算数，但密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",
@@ -77,6 +98,10 @@ impl Releases {
                 }
                 Found::Unsure(unsure) => (f.readers.clone(), There::Unsure(unsure.words())),
             };
+            for target in targets.iter().filter(|target| !takes(target, &entry)) {
+                let ids = released.secrets(&path, &f).into_iter();
+                over.extend(ids.map(|id| (target.clone(), entry.clone(), id)));
+            }
             for target in targets {
                 let key = (target, entry.clone());
                 // Of two places the one nobody can be sure about says more.
@@ -88,6 +113,7 @@ impl Releases {
         Ok(Self {
             counts,
             found,
+            over,
             unfinished,
         })
     }
@@ -113,18 +139,23 @@ impl Releases {
         };
         match (counts, there) {
             (Some(true), _) => ("granted", vec![]),
-            (_, Some(There::Unsure(words))) => ("unknown", vec![words]),
+            (_, Some(There::Unsure(words) | There::Leaves(words))) => ("unknown", vec![words]),
             (Some(false), Some(There::Whole(words))) => ("lapsed", vec![words]),
             (Some(false), None) => ("pending", vec![]),
             (None, _) => ("unknown", vec![]),
         }
     }
 
+    /// What was released for a landing that left or gave the connection up, until it is gone.
+    pub fn over(&self) -> &BTreeSet<Use> {
+        &self.over
+    }
+
     /// What a person has to do about the connections of `target`: (connection, words).
     pub fn steps(&self, ledger: &Ledger, target: &str) -> BTreeSet<(&str, &str)> {
         let mine = self.found.iter().filter(|((id, _), _)| id == target);
         mine.filter_map(|((_, entry), there)| match there {
-            There::Unsure(words) => Some((entry.as_str(), words.as_str())),
+            There::Unsure(words) | There::Leaves(words) => Some((entry.as_str(), words.as_str())),
             There::Whole(words) => {
                 let landing = ledger.landings.get(target)?;
                 let m = landing.target.mcp.iter().find(|m| &m.id == entry)?;

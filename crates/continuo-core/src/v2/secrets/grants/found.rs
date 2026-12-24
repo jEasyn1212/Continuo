@@ -8,7 +8,10 @@ use super::{
     spots::{replaced, spots, Spot},
     *,
 };
-use crate::v2::contract::{Ownership, StructFormat};
+use crate::v2::{
+    adapter::planner::retire::away,
+    contract::{Ownership, StructFormat},
+};
 use zeroize::Zeroizing;
 
 /// What stands where a secret was released.
@@ -272,9 +275,12 @@ impl Released<'_> {
             apart: Apart::default(),
         };
         let node = match node {
-            Ok(None) => return Found::Nothing(Apart::default()),
             Ok(Some(node)) => node,
-            Err(_) => {
+            Ok(None) if away(&Ownership::new(), path).is_none() => {
+                return Found::Nothing(Apart::default())
+            }
+            // Of a directory that is not there nobody can say what is in it.
+            _ => {
                 unsure.how = How::Unread;
                 return Found::Unsure(unsure);
             }
@@ -288,6 +294,15 @@ impl Released<'_> {
             }
         }
         self.look(op.as_ref().map(|op| &op.op), path, f, node, unsure)
+    }
+
+    /// The secrets `f` was released for, as far as anybody can say.
+    pub fn secrets(&self, path: &Path, f: &Fragment) -> BTreeSet<String> {
+        let known = self.known(path, f);
+        let names = known.tokens.iter().map(|t| t.name.clone());
+        let mut all: BTreeSet<String> = names.filter(|name| !name.is_empty()).collect();
+        all.extend(self.uses(f));
+        all
     }
 
     /// What is known about the first of the places `wanted` that somebody changed and that a

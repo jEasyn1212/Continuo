@@ -335,7 +335,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    if uses.is_empty() {
+    if uses.is_empty() && ledger.released.is_empty() {
         out["uses"] = json!([]);
         return Ok(out);
     }
@@ -357,6 +357,9 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         }
     }
     let releases = Releases::load(ctx.env, &ledger)?;
+    for key in releases.over() {
+        uses.entry(key.clone()).or_insert(false);
+    }
     let rows = uses.iter().map(|(key, frozen)| {
         let (target, entry, id) = key;
         let (status, steps) = releases.status(key, *frozen);
