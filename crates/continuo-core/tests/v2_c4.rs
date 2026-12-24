@@ -822,6 +822,14 @@ fn exit_11_interrupted_switches_return_to_a_consistent_state_or_pause() {
     let err = ctx.engine().round(&b.head(), None).unwrap_err();
     assert!(Code::Blocked.is(&err));
     assert!(!b.claude_md().contains("Rules again"));
+    // Except for a person who asks for it, each time.
+    *ctx.lib.fault.borrow_mut() = Some("native");
+    assert!(ctx.engine().round_asked(&b.head(), None).is_err());
+    let err = ctx.engine().round(&b.head(), None).unwrap_err();
+    assert_eq!(err.details.unwrap()["count"], 3);
+    ctx.engine().round_asked(&b.head(), None).unwrap();
+    assert!(b.claude_md().contains("Rules again"));
+    assert_eq!(ctx.engine().status().unwrap().failure, None);
     drop(ctx);
 
     // c) A whole-batch rollback meets a third-party write: kept, paused, journal kept.

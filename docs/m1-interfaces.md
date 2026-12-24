@@ -1631,6 +1631,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `remote_url` | 给人看的远端地址，没有就是 `null`。去掉了用户名、口令、查询参数和片段；本机目录只写「本机目录」；认不出来的写「无法识别的地址」 |
 | `repair` | `null` 或 `{action}`，`action` 直接交给 `sync.repair`：`review_main`（本机历史有没审过的提交）、`resume_import`（导入记录和历史对不上，但能回到那次导入）、`abandon`（回不去，只能放弃）、`normalize_paths`（技能文件名要改成标准写法，能改才提示）、`give_up` 和 `rebuild_record`（§12.36）。导入只是中断了、重跑同一次导入就能接上时是 `null` |
 | `publication` | `null` 或 `{operation, title, stop}`：推送时断了、还没核对完的操作，见 §12.36 |
+| `failure` | `null` 或 `{plan, count, error}`：上一次写入本机没写成，`count` 是连续第几次。第二次起 `error` 不是 `null`，就是 §12.16「同一处改动连续两次没写成」的那个错误 |
 | `disclosure` | `null` 或字符串数组：还没确认过的「自动应用」首次告知，确认用 `sync.acknowledge {kind: "disclosure"}` |
 | `external_paths` | 工作树里没审过的改动，最多列 200 个路径；总数看 `external_changes` |
 
@@ -1676,6 +1677,11 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
   - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。
   - 连退回也做不到（刚写的文件又被别的程序改了，或目录被挪走）：返回 `journal_pending`，`paths` 是卡住的文件，`moved` 是不在原处的目录，`next` 是处理办法，`cause: {code, message}` 是最初的原因。处理完之前，别的改动都会返回同样的错误。
+- **同一处改动连续两次没写成**：之后只有人在 App 的「同步」页点「立即同步」，或在终端运行 `continuo sync`，才再试一次。后台、网页、MCP 和没有终端的命令行不再试，照样取回、合并和推送。每次再试都先把上次没写完的收好；人可以一直试，不设总次数。再试还是没写成，`apply.error` 也是下面这个错误，次数加一。
+  - 错误是 `blocked`，`details` 为 `{reason: "failed_before", count, path?, cause?, next}`。`path` 是停在哪个文件（`~/` 开头），`cause: {code, message}` 是那次写入报的错；没有 `cause` 说明是写到一半程序被关掉了。
+  - `sync.run` 的 `apply.error`、`sync.status` 的 `failure.error`、还有因此停下的 `local.status`、`local.plan`、`local.apply`，返回的是同一个错误，都指向「立即同步」。
+  - 又有新的改动时按新的一次算，重新从零计数。
+  - 用例 `m1::killed::what_failed_twice_is_only_tried_again_for_the_person`、`a_switch_cut_short_never_shows_an_agent_what_waits`。
 - **退回后留下的空目录**：`out/held` 里只剩目录、一个文件都没有的副本按「没有」处理，下次重新写入。以前会当成有人改过副本，`local.apply` 和同步轮次从此一直返回 `external_change`。少了部分文件、内容不同或多出东西的，照旧拒绝。用例 `codex_landings::halfway::a_copy_that_was_taken_back_is_written_again`。
 - **知识库检出目录**要么整个到新版本，要么留在原来的版本。Git 遇到替换不了的文件只给警告，照样移动 `HEAD`；检出后会逐个核对内容，对不上就把这次换过的文件换回去再报错。换到一半进程被杀的，下次接着换；其中有人改成别的内容的，不覆盖，返回 `external_change`。
 

@@ -9,7 +9,7 @@ use crate::{
     format_v1,
     v2::{
         contract::{error::Code, is_id, paths, sha256_hex, RepoChangeset, TxLock},
-        effective::Ledger,
+        effective::{status::Status, Ledger},
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
@@ -118,6 +118,10 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
         // Review B N2: C4 keeping the worktree back is not an unfinished import.
         if let Some(back) = held_back(env, state)? {
             return Err(back.refusal(env));
+        }
+        // What it waits for failed twice; only a person has it tried again.
+        if let Some(refusal) = Status::load(env.paths())?.refusal(env.home()) {
+            return Err(refusal);
         }
         return Err(Code::Blocked
             .err("the active worktree is not at the library's latest commit; run sync, or the import that stopped, again to finish it")

@@ -4,8 +4,8 @@ use crate::{
     lab::{git, Machine, Pair, SHARED, TWO},
     record::{and_empty, changed, Case, Node, Tree},
 };
-use continuo_core::v2::contract::LocalPaths;
-use serde_json::json;
+use continuo_core::v2::contract::{Caller, LocalPaths, Policy};
+use serde_json::{json, Value};
 use std::fs;
 
 /// Pages or skills enough that a write takes a while.
@@ -113,6 +113,105 @@ fn read(m: &Machine) -> Tree {
         .collect()
 }
 
+/// Nobody but the person has it tried again, and everybody is told the same: the answer.
+fn refused_before(case: &mut Case, m: &Machine, count: usize) -> Value {
+    let error = m.unattended().unwrap()["apply"]["error"].clone();
+    let status = m.ok("sync.status", json!({}));
+    let step = |who: &str| format!("failed {count} times: {who}");
+    case.fact(
+        &step("the page"),
+        error.clone(),
+        status["failure"]["error"].clone(),
+    );
+    case.fact(
+        &step("background"),
+        json!(["blocked", "failed_before", count]),
+        json!([
+            error["code"],
+            error["details"]["reason"],
+            error["details"]["count"]
+        ]),
+    );
+    let next = error["details"]["next"].as_str().unwrap();
+    assert!(next.contains("立即同步"), "{next}");
+    for (who, caller) in [
+        ("web", Caller::web(Policy::FULL)),
+        ("mcp", Caller::mcp(Policy::FULL)),
+        ("a script", Caller::cli_batch(Policy::FULL)),
+    ] {
+        let round = m.by(caller, "sync.run", json!({})).unwrap();
+        case.fact(&step(who), error.clone(), round["apply"]["error"].clone());
+    }
+    let target = json!({"target": "claude-code"});
+    for (method, params) in [
+        ("local.status", json!({})),
+        ("local.plan", target.clone()),
+        ("local.apply", target),
+    ] {
+        let refused = m.call(method, params).unwrap_err();
+        case.fact(&step(method), error.clone(), json!(refused));
+    }
+    error
+}
+
+/// A folder that cannot be written: said with the file and the reason after the second time.
+#[test]
+fn what_failed_twice_is_only_tried_again_for_the_person() {
+    let mut case = Case::new("G12-refused");
+    let pair = Pair::sharing(&SHARED, &TWO);
+    let (a, b) = (&pair.a, &pair.b);
+    pair.by_hand(&[("notes/rules.md", "Label every folder twice.\n")]);
+    b.chmod(".hermes", 0o500);
+    let before = b.agents();
+    for n in 1..=2 {
+        let round = b.unattended().unwrap();
+        assert!(!round["apply"]["error"].is_null(), "{round}");
+        case.tree(&format!("failed {n}: as before"), &before, &b.agents());
+    }
+    for (count, person) in [(2, true), (3, false)] {
+        let error = refused_before(&mut case, b, count);
+        case.fact(
+            &format!("failed {count} times: where and why"),
+            json!(["~/.hermes/SOUL.md", "io_error"]),
+            json!([error["details"]["path"], error["details"]["cause"]["code"]]),
+        );
+        case.tree("not tried", &before, &b.agents());
+        if person {
+            let round = b.ok("sync.run", json!({}));
+            case.fact(
+                "the person asks and it fails again",
+                json!(["failed_before", 3]),
+                json!([
+                    round["apply"]["error"]["details"]["reason"],
+                    round["apply"]["error"]["details"]["count"]
+                ]),
+            );
+            case.tree("failed again: as before", &before, &b.agents());
+        }
+    }
+    b.chmod(".hermes", 0o755);
+    b.unattended().unwrap();
+    let before = {
+        let mut tree = before;
+        tree.extend(
+            b.agents()
+                .into_iter()
+                .filter(|(path, _)| path == "~/.hermes"),
+        );
+        tree
+    };
+    case.tree("nobody asked", &before, &b.agents());
+    let round = b.ok("sync.run", json!({}));
+    assert!(round["apply"]["error"].is_null(), "{round}");
+    a.ok("sync.run", json!({}));
+    case.tree("the person asks", &a.agents(), &b.agents());
+    case.fact(
+        "nothing is left of it",
+        json!(null),
+        b.ok("sync.status", json!({}))["failure"].clone(),
+    );
+}
+
 /// Forty scripts change on the other machine. Here every link moves to a copy of what was
 /// approved, the library goes on, and then it is written down that it did.
 #[test]
@@ -150,7 +249,7 @@ fn a_switch_cut_short_never_shows_an_agent_what_waits() {
     );
     let head = || fs::read_to_string(&head).unwrap();
 
-    // Twice while the links move: undone each time, then left to the person.
+    // Twice while the links move: undone each time, then only tried when the person asks.
     publish("B");
     for links in [1, MANY / 2] {
         let step = |what: &str| format!("killed after {links} links: {what}");
@@ -158,18 +257,21 @@ fn a_switch_cut_short_never_shows_an_agent_what_waits() {
         case.fact(&step("not ended"), json!(true), json!(unfinished(b)[1]));
         case.tree(&step("read"), &approved, &read(b));
     }
-    let third = b.ok("sync.run", json!({}));
+    let error = refused_before(&mut case, b, 2);
+    let path = error["details"]["path"].as_str().unwrap();
+    assert!(path.starts_with("~/.claude/skills/s"), "{error}");
+    let said = error["message"].as_str().unwrap();
+    assert!(said.contains("程序被关掉了"), "{said}");
+    case.tree("not tried: read", &approved, &read(b));
+    let asked = b.ok("sync.run", json!({}));
     let status = b.ok("sync.status", json!({}));
     case.fact(
-        "a third time: not tried",
-        json!(["blocked", 2]),
-        json!([third["apply"]["error"]["code"], status["failure"]["count"]]),
+        "the person asks: written",
+        json!([null, null]),
+        json!([asked["apply"]["error"], status["failure"]]),
     );
-    // P17 in docs/acceptance-m1.md: this page sends the person back to where they came from, and
-    // only another commit helps.
-    let machine = b.call("local.status", json!({}));
-    case.refused("a third time: this machine", "blocked", machine);
-    case.tree("a third time: read", &approved, &read(b));
+    b.ok("local.status", json!({}));
+    case.tree("the person asks: read", &approved, &read(b));
 
     // After the library went on, before that is on record.
     let (mut hit, mut last) = (false, String::new());

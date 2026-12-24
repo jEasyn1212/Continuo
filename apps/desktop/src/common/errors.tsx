@@ -289,6 +289,21 @@ export function describeError(
       title: `本机的加密和设备记录坏了，读不出来：${String(details.file)}`,
       next: "没有做任何改动。到「同步」页点「重建这份记录」，坏的那份会另存；有好的备份，也可以自己放回去。",
     };
+  // The same write failed twice; only the person has it tried again.
+  if (details.reason === "failed_before") {
+    const { cause, path } = details as {
+      cause?: { code: string; message: string };
+      path?: string;
+    };
+    const why = cause
+      ? describeError(new ServiceError(cause.code, cause.message))
+      : { title: "写到一半程序被关掉了", next: "" };
+    return {
+      title: `同一处改动连续 ${String(details.count)} 次没有写成，已经退回原样${path ? `；停在 ${path}` : ""}`,
+      next: `${why.title}。${why.next}${cause ? "处理好以后，" : ""}${String(details.next)}。`,
+      detail: detailOf(code, message, details),
+    };
+  }
   if (code === "confirmation_declined" && details.assurance === "owner") {
     const [title, next] = OWNER[String(details.reason)] ?? OWNER.failed;
     return { title, next };

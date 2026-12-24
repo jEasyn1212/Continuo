@@ -238,6 +238,16 @@ pub(super) fn round(
     reported(env, lock, |e| e.round(commit, fetched_at))
 }
 
+/// The same for a person who asked for a sync just now ([`Engine::round_asked`]).
+pub(super) fn round_asked(
+    env: &ServiceEnv,
+    lock: &TxLock,
+    commit: &str,
+    fetched_at: Option<u64>,
+) -> Result<Value> {
+    reported(env, lock, |e| e.round_asked(commit, fetched_at))
+}
+
 /// The same round when only the layout of this machine changed ([`Engine::list`]).
 pub(super) fn listed(env: &ServiceEnv, lock: &TxLock, commit: &str) -> Result<Value> {
     reported(env, lock, |e| e.list(commit))
@@ -263,7 +273,14 @@ fn reported(
             })));
     }
     let before = ledger(env)?;
-    let report = with_engine(env, lock, run).map_err(|cause| super::put_back(env, lock, cause))?;
+    let failed = Status::load(env.paths())?.failure;
+    let report = with_engine(env, lock, run).map_err(|cause| {
+        let cause = super::put_back(env, lock, cause);
+        // Not tried again by itself from now on: which file, why and what to do.
+        let status = Status::load(env.paths()).ok();
+        let stopped = status.filter(|s| s.failure != failed);
+        stopped.and_then(|s| s.refusal(env.home())).unwrap_or(cause)
+    })?;
     let mut out = serde_json::to_value(&report)?;
     for (row, h) in out["held"]
         .as_array_mut()

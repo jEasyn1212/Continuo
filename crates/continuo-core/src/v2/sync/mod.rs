@@ -29,6 +29,7 @@ mod native;
 pub mod readers;
 mod together;
 
+pub(crate) use apply::note_stop;
 pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
 pub(crate) use native::{graded, joined};
 
@@ -376,6 +377,16 @@ impl Engine<'_> {
     /// plain text moves; everything else is frozen and listed. `fetched_at` is the time of the
     /// successful remote check that preceded it (offline summary).
     pub fn round(&self, commit: &str, fetched_at: Option<u64>) -> Result<Report> {
+        self.rounded(commit, fetched_at, false)
+    }
+
+    /// The same round for a person who asked for it just now: what failed twice in a row is
+    /// tried once more, after what is left of the last time went back.
+    pub fn round_asked(&self, commit: &str, fetched_at: Option<u64>) -> Result<Report> {
+        self.rounded(commit, fetched_at, true)
+    }
+
+    fn rounded(&self, commit: &str, fetched_at: Option<u64>, asked: bool) -> Result<Report> {
         let recovered = self.recover()?;
         let request = Request::Round {
             commit: commit.to_owned(),
@@ -383,7 +394,7 @@ impl Engine<'_> {
             later: BTreeSet::new(),
         };
         let planned = self.compute(&request, true)?;
-        let mut report = self.execute(planned)?;
+        let mut report = self.execute(planned, asked)?;
         report.recovered = recovered;
         Ok(report)
     }
@@ -401,7 +412,7 @@ impl Engine<'_> {
             };
             let planned = self.compute(&request, true)?;
             if planned.moved.is_empty() {
-                let mut report = self.execute(planned)?;
+                let mut report = self.execute(planned, false)?;
                 report.recovered = recovered;
                 return Ok(report);
             }
@@ -511,7 +522,8 @@ impl Engine<'_> {
                     "summary": prepared.summary,
                 })));
         }
-        self.execute(again)
+        // Asked for this one time, and never repeated by itself.
+        self.execute(again, true)
     }
 
     /// Keep the approved version and do not offer this candidate again (`sync.decide`

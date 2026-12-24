@@ -627,6 +627,7 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
         takeover_ops::recover(env, lock)?;
     }
     let writer = if paths.writer_state().exists() {
+        super::sync::note_stop(&Writer::new(paths), lock, None);
         Writer::new(paths).recover(lock)?
     } else {
         RecoveryReport {

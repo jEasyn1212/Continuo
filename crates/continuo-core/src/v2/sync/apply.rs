@@ -13,16 +13,16 @@
 //! * anything else (bytes nobody journaled, a refused rollback) pauses with the journal kept,
 //!   and nothing is overwritten.
 //!
-//! A plan whose switch rolled back twice in a row is not attempted again.
+//! A plan whose switch rolled back twice in a row is only attempted again when a person asks.
 use super::{compute::Planned, Engine, Report};
 use crate::{
     v2::{
-        contract::{plan::node_sha256, Changeset, Code, NodeState, Recovery},
+        contract::{plan::node_sha256, Changeset, Code, NodeState, Recovery, TxLock},
         effective::{
-            status::{Notice, Status},
+            status::{Cause, Notice, Status, Stop},
             RecordKind,
         },
-        writer::{Switch, SwitchLink, SwitchNode, SwitchOutcome},
+        writer::{Switch, SwitchLink, SwitchNode, SwitchOutcome, Writer},
     },
     Result,
 };
@@ -33,14 +33,41 @@ fn paused(detail: &str) -> crate::Error {
         .details(serde_json::json!({ "detail": detail }))
 }
 
+/// Write down where an unfinished switch stopped, before its files go back: with `cause` when the
+/// write itself said it, without when the program was ended. It is only told to the person, so
+/// not being able to write it down stops nothing.
+pub(crate) fn note_stop(writer: &Writer, lock: &TxLock, cause: Option<&crate::Error>) {
+    let note = || -> Result<()> {
+        let pending = writer.switch_pending()?;
+        let Some(sw) = pending.filter(|sw| sw.kind.starts_with("sync.")) else {
+            return Ok(());
+        };
+        let mut status = Status::load(lock.paths())?;
+        if cause.is_none() && status.stop.as_ref().is_some_and(|s| s.switch == sw.id) {
+            return Ok(());
+        }
+        status.stop = Some(Stop {
+            switch: sw.id,
+            path: writer.stopped_at()?,
+            cause: cause.map(|e| Cause {
+                code: e.code.clone(),
+                message: e.message.clone(),
+            }),
+        });
+        status.save(lock)
+    };
+    let _ = note();
+}
+
 impl Engine<'_> {
-    pub(super) fn execute(&self, mut p: Planned) -> Result<Report> {
+    /// `asked`: a person asked for exactly this just now, so it is tried whatever came of it
+    /// before.
+    pub(super) fn execute(&self, mut p: Planned, asked: bool) -> Result<Report> {
         let paths = self.lock.paths();
         let mut status = Status::load(paths)?;
-        if status.stopped(&p.plan) {
-            return Err(Code::Blocked.err(
-                "this change failed twice in a row and is not retried automatically; review it on this machine",
-            ));
+        if !asked && status.stopped(&p.plan) {
+            let refusal = status.refusal(self.lock.guard().home());
+            return Err(refusal.unwrap_or_else(|| Code::Internal.err("missing failure record")));
         }
         let mut revert = None;
         if let Some(inverse) = &p.inverse {
@@ -131,18 +158,26 @@ impl Engine<'_> {
             record: p.record.clone(),
         };
         self.writer.begin_switch(self.lock, &switch)?;
-        self.fault("native")?;
-        self.writer.apply(self.lock, &changeset)?;
-        self.fault("checkout")?;
-        if moves_worktree {
-            let to = p.to.as_deref().unwrap_or_default();
-            self.staging.checkout(self.lock, self.worktree, to)?;
+        let written = || -> Result<()> {
+            self.fault("native")?;
+            self.writer.apply(self.lock, &changeset)?;
+            self.fault("checkout")?;
+            if moves_worktree {
+                let to = p.to.as_deref().unwrap_or_default();
+                self.staging.checkout(self.lock, self.worktree, to)?;
+            }
+            if let Some(commit) = &revert {
+                self.staging.finish_inverse(self.lock, commit)?;
+            }
+            self.fault("receipt")
+        };
+        if let Err(cause) = written() {
+            note_stop(self.writer, self.lock, Some(&cause));
+            return Err(cause);
         }
-        if let Some(commit) = revert {
-            self.staging.finish_inverse(self.lock, &commit)?;
-            report.commit = Some(commit);
+        if revert.is_some() {
+            report.commit = revert;
         }
-        self.fault("receipt")?;
         self.writer
             .finish_switch(self.lock, &switch, SwitchOutcome::Completed, self.now)?;
         self.settle(&mut status, &p)?;
@@ -152,7 +187,7 @@ impl Engine<'_> {
 
     /// Bookkeeping after a completed (or empty) switch.
     fn settle(&self, status: &mut Status, p: &Planned) -> Result<()> {
-        status.failure = None;
+        status.succeeded();
         status.paused = None;
         if let Some(at) = p.fetched_at {
             status.last_remote_check = Some(at);
@@ -188,6 +223,7 @@ impl Engine<'_> {
 
     /// Complete or roll back an interrupted switch. `None` when nothing was pending.
     pub fn recover(&self) -> Result<Option<SwitchOutcome>> {
+        note_stop(self.writer, self.lock, None);
         let report = self.writer.recover(self.lock)?;
         if let Recovery::Blocked { paths } = &report.action {
             return Err(Code::ExternalChange
@@ -255,7 +291,7 @@ impl Engine<'_> {
             }
             self.writer
                 .finish_switch(self.lock, &sw, SwitchOutcome::Completed, self.now)?;
-            status.failure = None;
+            status.succeeded();
             status.save(self.lock)?;
             return Ok(Some(SwitchOutcome::Completed));
         }

@@ -32,11 +32,11 @@
 | ⑧ 换地址前不给密钥 | 已证明 | | G11 已过 | |
 | ⑨ 四个入口结果一致 | 自动能验的已证明 | 真窗口 | G2 已过 | 乙 7.1 7.5 |
 | ⑩ 自动应用、撤回、冻结 | 自动能验的已证明 | 真 App 开着等一轮 | G9 已过 | 乙 7.4 |
-| ⑪ 三种中断后重启 | 已证明 | 同一处连续两次被打断以后绕不出来（P17） | G9 G12 已过 | |
+| ⑪ 三种中断后重启 | 已证明 | | G9 G12 已过 | |
 | 失败矩阵 7 行 | 已证明 | 见 §4 | G9 G12 G14–G19 已过 | |
 | C5 接管演练 | 自动能验的已证明 | 见 §5，P16 没修 | G4 G5 已过 | 乙 7.7 |
 
-查出的产品问题在 §9，其中 P1、P2、P8、P9、P10 会挡住真机切换：都已经在 `m1-ui`。P16、P17、P20 还没改完。
+查出的产品问题在 §9，其中 P1、P2、P8、P9、P10 会挡住真机切换：都已经在 `m1-ui`。P16、P20 还没改完。
 
 ## 3. 退出项 ①–⑪
 
@@ -81,7 +81,7 @@
 |---|---|---|---|
 | 回滚先预览，只执行预览过的那次 | `v2_c4_wiring::local_ops::a_rollback_is_previewed_and_only_the_previewed_one_runs`、`v2_c4_wiring::apply_records_its_landing_and_rollback_reverts_it_with_the_files`；页面 `machine/machine.real` | | |
 | 七个落点各自回滚，字节和权限位都还原 | Claude Code：`v2_smoke`；Codex：`v2_sealed::rollback_and_takeover…`；七个落点、两个技能和连接，按写入的倒序一个个退：`m1::files::every_landing_is_taken_back_to_what_was_there` | 退回以后，Continuo 建的空 `skills` 目录会留下，已同意不改 | G6 |
-| 写到一半进程被杀，下次调用自动恢复 | 真的杀掉进程：`m1::killed::a_write_cut_short_is_undone_or_finished_by_the_next_one`（写第 1 个文件时、写到一半时；查出 P19，已修） | 同一处连续两次被打断以后绕不出来（P17）。恢复后同样会留下空的 `skills` 目录 | G7 |
+| 写到一半进程被杀，下次调用自动恢复 | 真的杀掉进程：`m1::killed::a_write_cut_short_is_undone_or_finished_by_the_next_one`（写第 1 个文件时、写到一半时；查出 P19，已修） | 恢复后同样会留下空的 `skills` 目录 | G7 |
 | 恢复不了时说清是哪个文件、下一步做什么 | `v2_service::an_unresolvable_interrupted_write_says_where_and_what_next` | | |
 
 ### ⑥ 两台电脑经同一个仓
@@ -147,7 +147,7 @@
 | F1 按最终效果分级 | 同一正文，在普通指令里和在按需技能里分级不同；权限头、执行位、导入路径、依赖、MCP 参数、最后一条引用都要问 | 动态命令、连接、脚本见 ⑩；最后一条引用：`v2_service::removing_the_last_reference_is_a_deletion_that_waits_for_confirmation`；外部导入：`sync/service`；逐项：`m1::grading::only_words_come_in_by_themselves`、`a_hand_edit_and_an_unreadable_file_come_first` | 同一条命令写在普通指令里和按需技能里，现在两处都问（按最严的算）。启动时不带绝对路径的连接，技能里非 Markdown 的文件变了也会一起等 | G14 |
 | F2 确认过期 | 确认后内容、本机文件或范围变了，一律作废 | 应用、回滚、收回、导入、裁决、删除：`v2_lock_wait::nothing_is_locked_while_a_person_decides_and_the_plan_is_checked_again`、`v2_c4_wiring::version_probe` 等；确认时真的改文件或内容：`m1::stale` 三条（接管、切布局、撤回一条） | | G15 |
 | F3 A 生效、B 改脚本、C 改说明 | 展示 A→C，所有读者仍读 A；清缓存、关自动、插件缺失都不会放行 | 工作树留在旧版时只冻结待批条目：`v2_sync_wiring::a_held_back_worktree_freezes_only_the_waiting_entries`；展示和读者：`m1::freeze::a_script_and_a_command_from_the_other_machine_wait_for_this_one`；清缓存、关自动、agent 版本认不出、固定副本被改过：`m1::freeze::nothing_but_an_answer_lets_it_through` | | G9 G19 |
-| F4 链接切换中断、回执没写成、退回遇外改 | 重启补完或退回，同一计划连续失败两次就停 | 退回遇外改见 ⑪；另两种：`m1::killed` 两条 | 连续失败两次会停，但停了以后没有出路（P17） | G12 |
+| F4 链接切换中断、回执没写成、退回遇外改 | 重启补完或退回，同一计划连续失败两次就停 | 退回遇外改见 ⑪；另两种：`m1::killed` 两条 | | G12 |
 | F5 周一改共用、周二改人格、周三只撤周一 | 周二的保留；记录至少留 50 次且至少 30 天 | 仓库层面：`v2_sync_wiring::confirmed_repository_undo…`；只撤本机、50 次和 30 天的边界：`m1::undo` 两条 | | G16 |
 | F6 两边都改 | 整批停止，本机的都存好；原生手改只停那一个；撤销通知不被挡住 | `v2_sync_wiring::source_resolution…`、`drafts_hold_the_whole_batch…`、`local_choice_and_other_conflicts…`；手改：`v2_library_ops::a_hand_edited_target_is_reported_and_left_alone`；撤销：`v2_c2::pairing_code_and_local_approval_precede_rotation_then_revoke_before_ordinary_conflict`；技能说明对脚本：`m1::conflicts::a_skill_is_one_thing`；快照对锁：`m1::conflicts::a_snapshot_and_its_lock_are_one_thing` | | G17 |
 | F7 离线 8 天、7×24 小时、30/31 项 | 到阈值就留着等人看，关自动也绕不过 | `v2_sync_wiring::offline_fetch_waits_for_summary_and_merged_text_still_needs_effect_review`；边界是单元测试 `offline_summary_thresholds`；边界、重启、关自动：`m1::offline` 两条 | | G18 |
@@ -364,7 +364,7 @@ G2 的「不能自批」不另写一遍场景：`tests/grades` 里每一行确�
 | P14 | 同一个密钥被同一个落点的两个连接用到时，`secret.grant` 放行不了 | 实测：回「待配置」，原因是 `ambiguous_route`，参数里又没有地方指定是哪个连接 | 导入时每个连接各建一个密钥，平时碰不到；手工让两个连接共用一个才会 | 加密那条线，已改：9eeefc3（`entry` 指定连接），已进 `m1-ui` |
 | P15 | Codex 从 `~/.agents` 读技能时，接管失败以后文件都回到原样，却留下为它建的空文件夹 | 实测，G4 分别让三家写失败 | 只多几个空文件夹 | 我，已改：本分支 e142a17，用例 `m1::takeover::everything_is_taken_over_at_once_or_not_at_all` |
 | P16 | 说是「已暂停」的落点照样会被写 | 实测，G5：旧工具写回以后报警说这个落点停了，下一轮后台同步和保存后的自动应用仍然写它；`m1::takeover` 里按现状记着 | 和旧工具互相覆盖；和界面说的不符 | 我：等 `m1-not-started` 进 `m1-ui` 以后做 |
-| P17 | 同一处改动连续两次被打断以后，没有出路 | 实测，G12：第三次 `sync.run` 说 `blocked`，「在这台电脑上看一下」；`local.status`、`local.plan`、`local.apply` 却说「先同步」。只有再改一条内容、多一个提交才走得出来 | 少见，但碰上了页面上没有能点的 | 我，在改：人点的「立即同步」再试一次，后台、MCP 照旧停着 |
+| P17 | 同一处改动连续两次被打断以后，没有出路 | 实测，G12：第三次 `sync.run` 说 `blocked`，「在这台电脑上看一下」；`local.status`、`local.plan`、`local.apply` 却说「先同步」。只有再改一条内容、多一个提交才走得出来 | 少见，但碰上了页面上没有能点的 | 我，已改：本分支。只有人点的「立即同步」再试，写明哪个文件、为什么、怎么办，三个 `local.*` 也指到同一处：`m1::killed::what_failed_twice_is_only_tried_again_for_the_person` |
 | P18 | 切换布局以后，留下来的落点下一次改普通文字时会多问一次 | 实测，G21：原因写的是 `layout`；判断落点是不是同一个时，把布局的编号也算进去了（`effective::identity`） | 只会多问一次 | 我，已改：本分支。两个布局里一样的落点算同一个，旧记录升级后也认得出（`v2_c4_wiring::retire::switched` 四条）。密钥放行仍绑着布局：确认框先写明几处要重新放行，重新放行之前文件里原来的密钥还在（`m1::connections::another_layout_leaves_the_credentials_and_asks_for_each_again`） |
 | P19 | 写到一半被强行结束，留下的临时文件恢复时认不出，整台电脑停住 | 实测，G7：杀 20 多次里有一两次，macOS 已经给文件加好长度，内容却是一串 0，或者系统缓存里别的字节 | 这时强行退出或断电，就要手工删文件才能再写 | 我，已改：本分支 6c474b1 和 63cc833。临时文件写完以前谁也打不开（权限 000），恢复靠这一点认，不看内容。动了恢复的判断，要复核 |
 | P20 | `local.receipts` 太慢，读的时候别的操作都得等 | 实测，G22：七个落点的电脑上一次要几秒到几十秒，一直占着独占锁。数据和复现步骤见 §9.1 | 打开「记录」页时，后台同步拿不到锁，让掉这一轮；人点的同步推上去了，却来不及记下推到哪（`recorded: false`），到下一轮之前 `secret.list` 显示 `unknown`、放行不了密钥 | 做 `m1-ask-first` 的那位（占锁时间一起改） |

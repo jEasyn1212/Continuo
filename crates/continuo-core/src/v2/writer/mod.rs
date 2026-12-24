@@ -196,6 +196,22 @@ impl Writer {
         Ok(Some(j.receipt))
     }
 
+    /// The first node of an unfinished write that is not at its new state. `None` when none is
+    /// unfinished, or all of them are written.
+    pub fn stopped_at(&self) -> Result<Option<PathBuf>> {
+        let Some(j) = self.journal()? else {
+            return Ok(None);
+        };
+        let managed = managed(&j.changes);
+        for i in execution_order(&j.changes) {
+            let c = &j.changes.changes[i];
+            if !same(&nodes::read_among(&managed, &c.path)?, &c.after) {
+                return Ok(Some(c.path.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     fn next_seq(&self) -> Result<u64> {
         self.receipt_files()?
             .last()

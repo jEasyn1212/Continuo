@@ -203,6 +203,35 @@ test("Pushed, applied and loaded are never told as one", async () => {
   expect(panel()).not.toContain("两端");
 });
 
+test("What failed twice names the file and is tried again from here", async () => {
+  const error = {
+    code: "blocked",
+    message: "raw",
+    details: {
+      reason: "failed_before",
+      count: 2,
+      path: "~/.hermes/SOUL.md",
+      cause: { code: "io_error", message: "Permission denied" },
+      next: "在 App 的「同步」页点「立即同步」",
+    },
+  };
+  const waits = () => document.querySelector(".sync-todo")!;
+  answers["sync.status"] = status({ failure: { count: 1, error: null } });
+  await open();
+  expect(waits().textContent).toContain("上次写入本机没有写成");
+  cleanup();
+
+  answers["sync.status"] = status({ failure: { count: 2, error } });
+  answers["sync.run"] = { ...REPORT, apply: { error } };
+  await open();
+  expect(waits().textContent).toContain("连续 2 次");
+  expect(waits().textContent).toContain("~/.hermes/SOUL.md");
+  await click("立即同步", within(waits() as HTMLElement));
+  expect(made("sync.run")).toHaveLength(1);
+  expect(panel()).toContain("检查磁盘空间和文件权限");
+  expect(panel()).toContain("处理好以后，在 App 的「同步」页点「立即同步」");
+});
+
 test.each([
   [
     { sent: 1, unpushed: 1, recorded: true },
