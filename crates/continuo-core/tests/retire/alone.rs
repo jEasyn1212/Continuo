@@ -364,6 +364,10 @@ fn the_library_says_which_directory_it_waits_for() {
             assert_eq!(places[0]["target"], target);
             assert_eq!(places[0]["path"], at);
         }
+        let plan = lab.ok("local.plan", json!({"target": "hermes"}));
+        let steps = &plan["manual_steps"];
+        names(steps, [at, "再同步一次就继续，不用你决定什么"]);
+        assert!(!steps.to_string().contains("等你决定"), "{steps:#}");
         let switch = json!({"layout": "default"});
         let e = lab.batch("layout.preview_switch", switch).unwrap_err();
         assert_eq!(e.code, "blocked", "{e}");

@@ -147,6 +147,7 @@ fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
         head: approved.head.clone(),
         expansion: Some(expansion),
         live: None,
+        waits: Vec::new(),
     })
 }
 
@@ -159,6 +160,8 @@ struct Source {
     /// While C4 holds the active worktree back: the landing rendered as the last round rendered
     /// it, and what its connections are bound to (review B N2).
     live: Option<(ResolvedTarget, BTreeMap<String, Vec<effective::Bound>>)>,
+    /// What the worktree waits for then ([`super::state::HeldBack::steps`]).
+    waits: Vec<String>,
 }
 
 /// While C4 holds the active worktree back, a target is what this machine has live: its
@@ -198,6 +201,7 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
         head: live.back.head.clone(),
         expansion: None,
         live: Some((shown, landing.bound.clone())),
+        waits: live.back.steps(env),
     })
 }
 
@@ -991,11 +995,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     manual_steps.extend(withdrawn.iter().cloned());
     manual_steps.extend(duplicate_steps(ctx, &target, &head, &changes)?);
     manual_steps.extend(retired_steps(&retired));
-    if held_back {
-        manual_steps.push(
-            "这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".into(),
-        );
-    }
+    manual_steps.extend(source.waits);
     let mut scope: Vec<String> = vec![target.id.clone()];
     scope.extend(replaced.iter().map(|id| format!("replaces:{id}")));
     manual_steps.extend(replaced.iter().map(|id| {

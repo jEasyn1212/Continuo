@@ -227,6 +227,28 @@ impl HeldBack {
         }
         out
     }
+
+    /// `manual_steps` of a plan meanwhile: that it only writes what is approved, and what a
+    /// person does so that the library goes on.
+    pub fn steps(&self, env: &ServiceEnv) -> Vec<String> {
+        let links = super::leaving::holding(env, self).unwrap_or_default();
+        let (decide, places) = self.waits(env, &links);
+        let mut out = Vec::new();
+        if decide || places.is_empty() && links.is_empty() {
+            out.push("这台电脑还有改动在等你决定，所以这次按已经批准的版本写；后来对知识库和布局的改动，要等它们有了决定才应用（命令行是 sync.held 和 sync.decide）".to_owned());
+        }
+        if !places.is_empty() {
+            out.push(format!(
+                "知识库先停在这台电脑确认过的版本，所以这次按那个版本写；这些位置处理好，再同步一次就继续，不用你决定什么：{}",
+                shown(&places)
+            ));
+        }
+        if !links.is_empty() {
+            let held = super::leaving::held_by(env, &links);
+            out.push(format!("这次按已经批准的版本写。{held}"));
+        }
+        out
+    }
 }
 
 /// Each place in the way with what is wrong there.

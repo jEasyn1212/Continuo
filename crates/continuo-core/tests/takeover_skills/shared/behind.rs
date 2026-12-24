@@ -296,6 +296,7 @@ fn a_link_the_person_put_on_the_way_is_named_until_it_is_dealt_with() {
     a.swap(OWN);
     a.all_back_but(&made_there());
     fs::remove_dir_all(a.at(DIR).join("guide")).unwrap();
+    a.applied_alone("codex");
     let ten = CRANE.replace("Nine", "Ten");
     a.write("skill", "crane", json!({ "content": ten }));
     a.round();
@@ -307,6 +308,15 @@ fn a_link_the_person_put_on_the_way_is_named_until_it_is_dealt_with() {
     let links = &status["held_back"]["links"];
     assert_eq!(links.as_array().unwrap().len(), 1, "{status:#}");
     assert_eq!(links[0]["path"], json!(a.at(LINK).join("crane")));
+    // A landing that is written meanwhile says the same. There is nothing to decide.
+    let plan = a.call("local.plan", json!({ "target": "codex" })).unwrap();
+    let steps = plan["manual_steps"].to_string();
+    assert!(
+        steps.contains(links[0]["next"].as_str().unwrap()),
+        "{plan:#}"
+    );
+    assert!(!steps.contains("等你决定"), "{plan:#}");
+    assert!(!steps.contains("sync."), "{plan:#}");
     let e = a.call("local.apply", json!({ "target": a.first }));
     let e = e.unwrap_err();
     assert_eq!(e.code, "blocked");
