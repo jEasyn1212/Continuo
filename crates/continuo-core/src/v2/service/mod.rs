@@ -62,6 +62,7 @@ use std::{
 };
 
 pub use handlers::Handler;
+pub(super) use library_ops::released_again;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandlerKind {

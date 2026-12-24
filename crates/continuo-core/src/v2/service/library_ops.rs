@@ -7,7 +7,7 @@ use super::{
     repo_ops::{self, downcast, text},
     state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
-    Ctx, Prepared, Tx,
+    Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
@@ -21,7 +21,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolution of each target of the selected layout (or the one named): notes, skills and
 /// servers it would receive, where each came from, and the resident and index budget.
@@ -145,14 +145,41 @@ pub(super) fn preview_switch(ctx: &Ctx, params: &Value) -> Result<Value> {
     Ok(serde_json::to_value(preview(ctx, &approved, to)?)?)
 }
 
-/// (landing, connection) of what counts as released now; nothing when that cannot be told.
-fn released(ctx: &Ctx) -> BTreeSet<(String, String)> {
-    let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env));
+/// (landing, connection) of what counts as released once the secrets `renewed` were published
+/// with a new value, which may be none; nothing when that cannot be told.
+fn released(env: &ServiceEnv, renewed: &BTreeSet<String>) -> BTreeSet<(String, String)> {
+    let released = || grants::released_after(env, renewed);
+    let released = with_grant_host(env, "secret.grant", released);
     let released = released.and_then(|released| released).unwrap_or(None);
     let released = released.into_iter().flatten().filter(|(_, counts)| *counts);
     released
         .map(|((target, entry, _), _)| (target, entry))
         .collect()
+}
+
+/// What the person has to release again after publishing a new value of `ids`, as one line of
+/// the confirmation: judged the way the releases are when it is published. `None`: nothing.
+pub(in crate::v2) fn released_again(env: &ServiceEnv, ids: BTreeSet<String>) -> Option<String> {
+    let mut over = released(env, &BTreeSet::new());
+    if over.is_empty() {
+        return None;
+    }
+    let left = released(env, &ids);
+    over.retain(|one| !left.contains(one));
+    let mut places = BTreeMap::<&str, Vec<&str>>::new();
+    for (target, entry) in &over {
+        places.entry(entry).or_default().push(target);
+    }
+    let places = places
+        .iter()
+        .map(|(entry, at)| format!("{entry}（{}）", at.join("、")));
+    let places = Vec::from_iter(places).join("、");
+    (!over.is_empty()).then(|| {
+        format!(
+            "发布以后有 {} 处密钥要重新放行：{places}。在那之前，agent 用的还是文件里现在的值",
+            over.len()
+        )
+    })
 }
 
 struct SelectPlan {
@@ -225,7 +252,7 @@ pub(super) fn select_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // A release counts for the layout it was given in.
     let mut again = BTreeSet::new();
     if from.is_some_and(|from| from != to) {
-        again = released(ctx);
+        again = released(ctx.env, &BTreeSet::new());
         again.retain(|(target, _)| preview.kept.iter().any(|k| &k.target.id == target));
     }
     if !again.is_empty() {

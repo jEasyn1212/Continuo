@@ -128,6 +128,14 @@ fn uses(m: &ResolvedMcp) -> Vec<(String, String)> {
 }
 impl Batch {
     pub fn read(env: &ServiceEnv, host: Rc<Host>) -> Result<Self> {
+        Self::read_after(env, host, &BTreeSet::new())
+    }
+    /// As it will be once the secrets `renewed` were published with a new value.
+    pub fn read_after(
+        env: &ServiceEnv,
+        host: Rc<Host>,
+        renewed: &BTreeSet<String>,
+    ) -> Result<Self> {
         let device_error = || reason("device_or_library");
         if host.adapters.user_home() != env.home() {
             return Err(device_error());
@@ -219,6 +227,9 @@ impl Batch {
                 }
             }
         }
+        // No release was given for a value nobody has yet.
+        let replaced = ciphers.iter_mut().filter(|(id, _)| renewed.contains(*id));
+        replaced.for_each(|(_, sha256)| sha256.clear());
         let mut result = Self {
             routes: vec![],
             stopped: vec![],

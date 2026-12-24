@@ -16,7 +16,7 @@ use crate::{
             publish::{Drafts, RecipientReview, Staging},
             scan::Host,
         },
-        service::{Ctx, Handler, Prepared, ServiceEnv, Tx},
+        service::{released_again, Ctx, Handler, Prepared, ServiceEnv, Tx},
         writer::Writer,
     },
     Result,

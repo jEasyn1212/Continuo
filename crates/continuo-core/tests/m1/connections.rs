@@ -1,6 +1,6 @@
 //! G11: a credential goes to the address or the program it was released to, and nowhere else.
 use crate::{
-    lab::{for_three, git, Machine, Pair, THREE, TOKEN},
+    lab::{chmod, for_three, git, Machine, Pair, THREE, TOKEN},
     record::{Case, Node, Tree},
 };
 use continuo_core::v2::contract::{Caller, Policy};
@@ -104,7 +104,10 @@ fn released(case: &mut Case) -> Pair {
     for id in ["paper-token", "press-token"] {
         a.ok("secret.set", json!({"id": id}));
     }
+    a.asked();
     a.ok("secret.publish", json!({}));
+    let said = a.asked()[0].text().body.join("\n");
+    assert!(!said.contains("重新放行"), "nothing was released: {said}");
     a.write("mcp", "press", None, PRESS);
     a.ok(
         "library.write",
@@ -280,5 +283,111 @@ fn a_changed_address_or_program_gets_no_credential_until_it_is_released_again() 
             assert!(said.contains(to), "{what}: {target}: {to} not in {said}");
         }
         case.tree(&format!("{what}: released again"), &after, &native(a));
+    }
+}
+
+/// The remote takes the next push, and nobody hears of it: the connection is gone until
+/// `back_online`.
+fn cut_after_the_push(pair: &Pair) {
+    let hooks = pair.remote.join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("reference-transaction");
+    let (here, away) = (pair.remote.display(), pair.remote.with_extension("away"));
+    let text = format!(
+        "#!/bin/sh\ncat >/dev/null\n[ \"$1\" = committed ] || exit 0\n\
+         mv \"{here}\" \"{}\" && kill -9 $PPID\n",
+        away.display()
+    );
+    fs::write(&hook, text).unwrap();
+    chmod(&hook, 0o755);
+}
+
+fn back_online(pair: &Pair) {
+    fs::rename(pair.remote.with_extension("away"), &pair.remote).unwrap();
+    fs::remove_file(pair.remote.join("hooks/reference-transaction")).unwrap();
+}
+
+/// A release is for one version of a secret. Whether its successor is known to be published at
+/// once or a round finds out later, the same releases end, and the same is said about them.
+#[test]
+fn a_secret_published_without_an_answer_ends_the_same_releases_later() {
+    let mut case = Case::new("G11-unanswered");
+    let pair = released(&mut case);
+    let a = &pair.a;
+    let told = |entry: &str| {
+        let uses = a.ok("secret.list", json!({}))["uses"].clone();
+        let uses = uses.as_array().unwrap().iter();
+        let steps = uses.filter(|u| u["entry"] == entry);
+        steps
+            .map(|u| u["manual_steps"].to_string().replace(entry, "<entry>"))
+            .collect::<Vec<_>>()
+    };
+    // What the confirmation says has to be released again.
+    let ends = |entry: &str| {
+        let at = THREE.join("、");
+        format!("发布以后有 3 处密钥要重新放行：{entry}（{at}）。在那之前，agent 用的还是文件里现在的值")
+    };
+    let before = a.agents();
+
+    a.ok("secret.set", json!({"id": "press-token"}));
+    a.asked();
+    a.ok("secret.publish", json!({}));
+    let said = a.asked()[0].text().body;
+    assert!(said.contains(&ends("press")), "{said:?}");
+    a.alone();
+    case.fact(
+        "published at once: its releases ended",
+        json!(vec!["lapsed"; 3]),
+        json!(uses(a, "press")),
+    );
+    let at_once = told("press");
+    for step in &at_once {
+        assert!(step.contains("还在里面"), "{step}");
+    }
+    case.fact(
+        "published at once: those of the other secret did not",
+        json!(vec!["granted"; 3]),
+        json!(uses(a, "gate")),
+    );
+
+    a.ok("secret.set", json!({"id": "paper-token"}));
+    cut_after_the_push(&pair);
+    a.asked();
+    let error = a.call("secret.publish", json!({})).unwrap_err();
+    let said = a.asked()[0].text().body;
+    assert!(said.contains(&ends("gate")), "{said:?}");
+    case.fact(
+        "no answer",
+        json!("unknown"),
+        error.details.unwrap()["publication"].clone(),
+    );
+    a.unattended().unwrap_err();
+    back_online(&pair);
+    a.asked();
+    let round = a.alone();
+    case.fact(
+        "the next round finds out",
+        json!({"operation": "secret.publish", "publication": "published"}),
+        json!({
+            "operation": round["settled"]["operation"],
+            "publication": round["settled"]["publication"],
+        }),
+    );
+    case.fact(
+        "found out later: its releases ended",
+        json!(vec!["lapsed"; 3]),
+        json!(uses(a, "gate")),
+    );
+    assert_eq!(told("gate"), at_once);
+    case.tree("nothing was taken out or written", &before, &a.agents());
+    assert_eq!(a.asked().len(), 0);
+
+    for (id, entry) in [("press-token", "press"), ("paper-token", "gate")] {
+        a.ok("secret.grant", json!({"id": id, "target": THREE[0]}));
+        case.fact(
+            &format!("{entry}: released again"),
+            json!(["granted", "lapsed", "lapsed"]),
+            json!(uses(a, entry)),
+        );
     }
 }

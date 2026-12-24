@@ -357,6 +357,8 @@ pub(crate) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 return Err(blocked());
             }
             destinations.extend(v.state.drafts.keys().map(|id| format!("secrets/{id}.age")));
+            let ids = v.state.drafts.keys().cloned().collect();
+            summary.extend(released_again(v.env, ids));
         }
         "recovery.create" => {
             summary.push(
