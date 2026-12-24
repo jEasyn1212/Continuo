@@ -612,7 +612,7 @@ sequenceDiagram
 | C4 接线 | `local.apply` 写的回执里带生效清单节点。之后只要 C4 的轮次、决定或撤回改写过清单，这张回执就不能逐字节回滚 | 已落实：`Writer::rollback_plan_except` 和 `grants::rollback_plan_except` 跳过清单节点。原生回滚一律不动 `out/held/` 下的副本：副本按内容寻址，可能被后来的落点共用，删掉文件还会留下空目录，下次核验会当成被改动（回收由上面 `out/held/` 那一行负责：只要落点不再引用，副本就按回执核验后清掉）。`local.rollback` 从下一张写清单的回执的备份里取出这次 apply 写下的清单，核对摘要，把它改过的落点退回 apply 之前的样子，套到当前清单上；冻结项、钉住项、记录和 `applied` 属于后来的轮次，原样保留，之后仍先问本机。原生文件照旧按回执逐字节核对，被轮次改过就返回 `external_change`。清单没被改写时走原来的完整逆操作。用例 `a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round` |
 | C4 接线 | HOME 经过符号链接时（macOS 临时目录 `/var` → `/private/var`），`local.apply` 用写入时的路径记所有权，C4 的规划器用解析后的物理路径查记录，于是把 `local.apply` 写的受管块当成「本机没有记录」，报 `blocked` | 已落实：`ServiceEnv::new` 和 `with_paths` 先把 HOME 规范成物理路径（`contract::paths::physical_path`：最深的已存在前缀做规范化，不存在的尾部原样保留），写入器、规划器、C4、C5 用同一种写法记录和比对；旧目录防护另加上物理写法（`LegacyDirs::with_physical`）。服务报出的路径因此都是物理路径。`v2_c4_wiring` 改回经符号链接的临时 HOME；`v2_smoke`、`v2_service`、`v2_contract` 按物理路径比对，冒烟用例检查同步库里两种写法都不出现 |
 | C4 接线 | `local.apply` 往生效清单记落点时，`bound`（MCP 的 `${skill_dir}` 等绑定）留空 | 已落实：`local.apply` 照 C4 轮次和 C5 接管的做法，把 `${skill_dir:ID}` 展开到该提交的已核实副本（`held::skill`），原生配置里跑的是副本，不是活动工作树；缺的副本和清单同批写入，落点记下 `bound`。引用了本落点没装的技能时返回 `blocked`，什么都不写。下一轮看到的版本相同，不再冻结。用例 `a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round` |
-| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。（2026-12-23 起在三处找程序，链接看最终文件，见 §12.30。）启动检查与 Hermes 共用：属主是本人或 root、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
+| C5 接线 | 宿主没有 Codex 版本探测（只有 `version_probe::hermes`），而 Codex 清单 `require_version = true`，所以服务里的 Codex 落点一律只读：`local.apply` 写不了 Codex，`local.takeover` 停在 `adapter_read_only` | 已落实（先后顺序后来改了：以正在用的程序为准，见 §12.27）：`version_probe::codex` 先读安装元数据 `~/.local/lib/node_modules/@openai/codex/package.json` 或 `~/.npm-global/lib/node_modules/@openai/codex/package.json`（包名必须是 `@openai/codex`，经路径防护和只读视图读取）；没有再跑固定启动器 `~/.local/bin/codex --version`，有时限（见 §12.27）。（2026-12-23 起在三处找程序，链接看最终文件，见 §12.30。）启动检查与 Hermes 共用：属主是本人或 root、组和他人不可写、清空环境、临时 HOME 和 `CODEX_HOME`、超时杀整个进程组、输出有上限。不查 PATH，不执行清单或数据仓给出的命令。探不到或版本不受支持时照旧只读 |
 | C5 接线 | 经过服务的完整接管和退回流程只在 `v2_c5` 里直接驱动协调器测过；服务层用例只覆盖预览、拦截和确认规则（受上一行限制） | 已落实：`v2_c4_wiring::three_agents_are_taken_over_and_reverted_through_the_service`（三家、临时 HOME、虚构配置、假的 `codex` 启动器）和 `legacy_write_back_after_a_takeover_is_reported_and_never_overwritten` |
 | 第二批审查 B M3 | 能自开伪终端的进程（`pty.fork`、`script`、`expect`）可以让自己的 pty 成为控制终端并处在前台，于是 CLI 的本机确认可以被脚本化；Tauri 的 `api_confirm` 收到的 `binding` 也来自 webview。上面 A6 那一行的 D1 部分只覆盖了别的程序接到 stdin 上的伪终端 | 已落实（§12.11）：按效果分档，高风险确认在 `contract::authorize` 里走 macOS 系统验证（Touch ID 或登录密码），只对这一个绑定摘要有效、一次性；CLI 高风险不再问 y；App 的 `api_confirm` 先由 Rust 弹原生对话框显示自己算出的摘要，webview 只能发起；MCP、Web、后台、批处理永远只拿到 `needs_local_confirmation`。剩余风险见 §9 |
 | 第二批审查 B L1 | 接管预览在默认 `install = symlink` 下要把真实目录换成链接时，只给一条泛泛的 `unknown_effect`，没写路径，也没说「改 copy 或手动移走」（`takeover/plan.rs`） | 已落实（§12.18）：和库里一致的目录直接换；不一致的逐个文件给出 `path` 和原因 |
@@ -693,7 +693,7 @@ sequenceDiagram
 - **终端的 y 只证明有个终端**：D1 已只认本会话的控制终端且在前台（§12.4），但自开伪终端的脚本（包括在终端里跑的 agent 会话）仍能回低风险确认（改文字、切布局、删除、还原）的 y。高风险确认不问 y，改由 macOS 验证机主（§12.11）。
 - **macOS 验证证明的是机主，不是意图**（审查 B M3）：能远程操控这台 Mac 的桌面、又知道登录密码（或录了指纹）的人能通过验证；系统框只显示操作名、确认码、摘要第一行和高风险效果的种类计数（§12.12），人要自己核对确认码和终端或 App 里显示的一致。它信任 macOS 的 LocalAuthentication 本身。非 macOS 上没有这一步，高风险一律不能确认，只能到 Mac 上做。
 - **系统验证的次数限制只防反复弹框，不是权限**（§12.11）：次数记在本机的 `state/owner-checks.json`。以你的身份运行的程序能改或删掉这个文件，也能不经过 Continuo 自己弹出系统验证框，这两样都拦不住；验证本身仍要本人通过。反过来，程序故意弹三次又取消，也能让你等 5 分钟才能做高风险操作；到期只放行一次，它一直抢，你就一直等。所以提示里写的是先找出并停掉那个程序，不要为了解除限制去通过它弹的框。低风险操作不受影响。等待时间按开机以来的时间算，改系统时钟没有用；重启以后分不清关机了多久，按开机满 5 分钟算到期。
-- **装了几份 agent 时，认的可能不是正在用的那一份**（§12.27、§12.30）：Continuo 不看 PATH，只找三处。平时用的在 nvm 里（比如 3.5.0），而 Homebrew 或全局 npm 里还留着一份旧的（比如 2.0.1），认到的就是旧的那份，按旧版本的格式写。写之前显示的版本是它认到的版本，对不上就在 `~/.local/bin` 放一个指向正在用的那份的链接，那里最先找。Codex 另有一条：主目录里有它的 npm 包，就先读包里的版本，再看程序。
+- **装了几份 agent 时，认的可能不是正在用的那一份**（§12.27、§12.30）：Continuo 不看 PATH，只找三处。平时用的在 nvm 里（比如 3.5.0），而 Homebrew 或全局 npm 里还留着一份旧的（比如 2.0.1），认到的就是旧的那份，按旧版本的格式写。写之前显示的版本是它认到的版本，对不上就在 `~/.local/bin` 放一个指向正在用的那份的链接，那里最先找。
 - **测试构建带替身**：`cargo test` 编出的 `target/debug/continuo` 带 `owner::testing` 替身（默认拒绝，设了 `CONTINUO_TEST_OWNER_AUTH=pass` 才放行）。它只是调试产物：`cargo build` 会重新编出不带替身的版本，release 构建带上替身无法编译（§12.11）。不要把测试编出的二进制当工具用。它能认出来：`system.version` 的 `owner_auth` 是 `test-double`（普通构建是 `macos`，非 macOS 是 `unavailable`），CLI 第一次确认前在 stderr 打一行警告（§12.12）。
 - **确认文本是转义过的**（§12.12）：名字里的控制字符、换行、方向和不可见字符都显示成 `\x1b`、`\n`、`\u{202e}` 这样的转义，过长截断。看起来怪的名字就是名字本身怪，不要当成 Continuo 自己的提示。预览和列表这类读接口（如 `sync.held`、接管预览）的 JSON 仍是原文，网页按文本显示，不是确认面。
 - **GitHub 仓库的身份每次都重新核实**：按仓库 ID 批准的远端，每次取回和推送前都用 `gh` 查一遍，查不成就不取回、不应用、不推送，也不沿用上一次的结论。`details.reason` 说明原因：`remote_unreachable`（连不上、超时、限流或 GitHub 出错，`git_failed`，稍后重试）、`remote_unverified`（回答无法识别，`git_failed`；没有 HTTP 状态、也看不出是连接失败的都算这一类）、`github_cli_missing`（没有找到能用的 `gh`，`blocked`，去安装）、`github_login`（没登录或登录失效，`blocked`，去登录）、`repository_not_visible`（仓库不存在，或当前账号看不到，`blocked`）。变成公开或换了 ID 仍是 `blocked`。批准时查不到、由人声明是私有仓的远端没有 ID 可比，只在 `gh` 明确说它是公开仓或给出了 ID 时停下，其余情况由后面的 Git 访问决定成败。请人声明时，确认文本写出查不到的原因。
@@ -1240,6 +1240,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 按这台电脑的这个账户算：记录在账户自己主目录的 `~/.config/continuo/state/owner-checks.json`，把 HOME 指到别处也还是这一份。App 和 CLI 共用。演练用的临时 HOME 如果真的弹出了系统验证框，也会写这一份。
   - 时间用开机以来的时间（含睡眠），改系统时钟不影响；重启后按开机满 5 分钟算到期。
   - 记录坏了、认不出，就从现在起停 5 分钟，到期自己恢复。说的是「记录坏过，不知道之前有几次」，不说「连续 3 次没有通过」，详情多一项 `damaged: true`。
+  - 弹框开着时次数文件被移走，再取消，按第一次算。上一版写的次数文件（格式 1、`failures / boot / at / id` 四项齐全、没有多余的）当作没有记录，不停 5 分钟；差一点都照旧算坏。
   - 读写不了时返回 `reason: "owner_count_unreadable"`，`file` 是真出问题的那一个：`owner-checks.json`，或锁文件 `owner-checks.lock`。锁文件被占着时另报 `reason: "owner_count_busy"`，最多等 5 秒，`next` 写怎么查是谁占着。锁文件必须是普通文件，打开时不等待，换成管道也不会卡住。
   - 界面显示还要等多久，可以再试，不会让人改去终端做。
   - 用例：`attempts` 单测；`v2_owner` 的 `three_dialogs_in_a_row_that_do_not_pass_are_followed_by_a_pause`、`what_never_became_a_dialog_does_not_count`、`a_dialog_counts_unless_macos_says_there_was_none`；`v2_smoke::a_new_process_does_not_bring_the_dialog_back`；Tauri `after_three_refusals_no_dialog_comes_up_for_a_while`。
@@ -1530,7 +1531,7 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 ```
 
 - `name` 来自适配器清单。库里带的适配器 `source: "library"`、`trusted: false`，只列名字，不会运行。
-- `support`：`supported`、`unsupported`（能导入，不能写）、`unknown`（没读到版本号）、`no_answer`（装着，但这次没答上来，再读一次就好，见 §12.27）。
+- `support`：`supported`、`unsupported`（能导入，不能写）、`unknown`（没读到版本号）、`asking`（页面还在等它答，见 §12.27）、`no_answer`（装着，但这次没答上来，再读一次就好，见 §12.27）。
 - `landings` 是当前布局里的落点。同一个 agent 只有一个落点时，标题就是 agent 名；有几个时加上组合标题或 profile，如「Claude Code · 工作」；还分不清再加 ID。
 - 没有库时也能用，`layout` 为 `null`，`landings` 为空。
 
@@ -2515,15 +2516,27 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 | 没答上来 | `probe_failed`，`details.agents = {agent: "timeout" \| "failed"}` | 这个 agent 的落点这次不写，其余照常 |
 
 - **找到了程序但不能用**（断掉的链接、别人能改、没有执行权限），就是 `Unknown`，三家都一样：不拿 npm 目录里的旧包顶上，那不一定是现在用的那份。
-- **Claude Code**：先照 §12.30 找到 `claude`，看它真正在哪。npm 装的是一个链接，指进包 `@anthropic-ai/claude-code`，读那个包的 `package.json`，不启动程序，全局目录在哪都行（包括 Homebrew 的 npm）。原生安装是单个可执行文件，运行 `claude --version`，条件和 Codex 一样，临时目录另设成 `CLAUDE_CONFIG_DIR`。一个程序都找不到，才看主目录下两个 npm 目录里的包：从 npm 换到原生安装后旧包可能还在，不能拿它当现在的版本。清单范围是 `>=1.0, <3.0`，1.x 和 2.x 都能写。
-- 原生安装的 `claude` 很久没用时，第一次启动可能要将近 2 秒，会赶上时限，按「没答上来」处理，下一次就好。
+- **以正在用的程序为准，三家一样**（`m1-probe-limit-2`）。先照 §12.30 找到程序，看它真正在哪：
+  - **Claude Code、Codex**：npm 装的是一个链接，指进包 `@anthropic-ai/claude-code` 或 `@openai/codex`，读那个包的 `package.json`，不启动程序，全局目录在哪都行（包括 Homebrew 的 npm）。单个可执行文件就运行 `--version`，条件和 §12.30 一样，临时目录另设成 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME`。
+  - **Hermes**：有程序就运行 `hermes --version`，条件一样，临时目录另设成 `HERMES_HOME`。它多半从源码装，`~/.hermes/hermes-agent` 里的版本文件和程序差一个小版本是常事，所以程序指进这个目录时也问程序，不看那些文件；程序的版本受支持就能写、能接管。
+  - 一个程序都找不到，才看主目录下的安装目录（两个 npm 目录里的包，或 `~/.hermes/hermes-agent`）。换过安装方式以后旧包、旧目录可能还在，程序在就不看它们；程序没答上来也不拿它们顶上。以前 Codex 和 Hermes 是先看安装目录，留着的旧包会盖过正在用的程序。
+  - Claude Code 的清单范围是 `>=1.0, <3.0`，1.x 和 2.x 都能写。
+- `0.22.5+19732.ga428f53` 这样带构建信息的，按 `0.22.5` 判断，后面是哪次构建不算另一个版本；`-rc.1` 这样的预发布仍然认不出。
 - 版本变了就停，即使重算出来的计划一样。绑定的内容没有改。
 - 从头就没答上来的 agent：它自己的改动不能接受、不能写入、不能接管（`probe_failed`，接管预览的阻断类型是 `agent_silent`），不会弹确认。别的 agent 照常。它在生效清单里的记录保持原样。
 - `sync.run`：它的改动冻结，类别是暂停，原因见下面「先不写入的三种原因」；下一轮就恢复。取回远端之后、应用之前会再核对一次版本。
 - 密钥放行：答不上来时算「待配置」，但已放行的记录不动。
 - 预览和执行是两次调用时，执行那次没问到就报 `probe_failed`，不报「计划变了」。
-- 时限：只读操作 2 秒，会写的操作 8 秒（本机锁等 10 秒）。
+- 时限：读和写都是 10 秒。源码装的 Hermes 在忙的电脑上要将近 3 秒，它答完版本还会看有没有更新，断网时可能更慢。时限到了才停掉它：答案那一行已经完整印出来的，照样算数；只印了半行的，算没答上来。
 - `local.scan` 的实例带 `no_answer: true`；`adapter.list` 的 `support` 是 `no_answer`。
+
+**页面不等，程序没变就不再问**（`adapter::host::asks`，`m1-probe-limit-2`）
+
+- 同一时间，一个程序只问一次，别的操作等同一个答案。会写的操作例外：它要在自己开始之后问到的，所以等前一次问完，再问一次。
+- 问到的版本记在内存里，不落盘。程序没变，只读操作就不再问。「没变」看的是程序文件本身；它启动的是 `~/.hermes/hermes-agent` 里的代码时，还看那里 Git 的当前提交、标签和几个版本文件。只有自己带着全部代码的可执行文件，和这种 Git 装的 Hermes 能记住。别的启动脚本、volta 和 asdf 的转发程序、不是 Git 目录的安装，看不出变没变，每次都问。没答上来的也不记。
+- 会写的操作从不用记住的答案，写入之前照旧现问。
+- App 和 Web（`ServiceEnv::for_page`）的 `local.scan`、`local.status`、`adapter.list`、`library.list`、`library.read`、`secret.list`、`sync.held` 只用来显示，不等答案，也就不会占着本机锁：还没问到的 agent 先标成正在问，别的照常。结果最外层的 `asking` 列出还在问的 agent，`stopped.reason` 是 `asking`，实例带 `asking: true`，`support` 是 `asking`。页面隔 1 秒再读，直到没有 `asking`；刚问到的答案（包括没答上来）10 秒内的下一次读都用它。`sync.status` 本来就不问版本。
+- 命令行和 MCP 等到有答案为止，不会看到 `asking`。同步一轮、写入和接管的结果里也没有它。
 
 探测本身还修了两处：启动器已经成功退出，但管道的另一端还被别的进程拿着时，已经读到的版本不再丢掉；启动器正在被写入（Linux 的 `ETXTBSY`，更新时会这样）时，在时限内等它写完。
 
@@ -2542,10 +2555,14 @@ Mac 上用 Finder 打开过的文件夹都会有这个文件，它不是谁的�
 - `sync.run`：`apply.stopped = [{target, agent, reason, what, next, version?}]`，没有就不出现；它的条目在 `apply.held` 里，`reason` 相同。
 - `sync.held`：同样的 `stopped`。
 - `local.status`：`targets[].stopped`。
-- `local.plan`、`local.apply`、`sync.decide`、`local.reclaim`、撤回：报上表的错误，`message` 是 `what`，`details` 是同一份，不弹确认，什么都没写。这一条先于「有条目在等决定」。
+- `local.plan`、`local.apply`、`sync.decide`、`local.reclaim`：报上表的错误，`message` 是 `what`，`details` 是同一份，不弹确认，什么都没写。这一条先于「有条目在等决定」。
 - App 对这些条目不给任何按钮，只在上面写一次怎么办；终端把同样的话写到 stderr。
 
-版本恢复以后，下一轮同步就写入，不用等两轮。停着的时候，生效清单里留着最后一次认得出的版本。Continuo 升级、支持的范围变了，也按这次问到的版本判断，不受清单里旧记录的影响。
+**回滚和撤回是例外**　`local.rollback` 和 `sync.undo_apply` 不等版本：它们写回的是这台电脑上原来就有的内容，不带进新东西，是人发现写坏了以后的退路。版本出问题的时候往往正是需要退回的时候，这时拦住，人就只能自己改文件。按生效清单里记着的版本（最后一次写它时认得出的）写，确认的档位、绑定和手改的保护都不变，仍要人自己发起；撤回过的内容，版本恢复以后也不会自动写回来。`local.reclaim` 的「换回库里的」会写进库里现在的内容，和应用一样要等版本。
+
+**App 的说法**：因为版本停着的条目不算进「等你确认」的数量，在「等你处理」里单独一块，没有按钮。没应用过或已退回接管的落点，写「改好以后也不会自动写，要你自己应用或者接管」。条目除了版本还有别的原因（带命令、`@` 引用、新连接、固定过等，在同一个 `reasons` 里），写「之后会先问你」，不写「自动写入」。
+
+版本恢复以后，只差版本的条目下一轮同步就写入，不用等两轮。停着的时候，生效清单里留着最后一次认得出的版本。Continuo 升级、支持的范围变了，也按这次问到的版本判断，不受清单里旧记录的影响。
 
 volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf which` 能看到在哪）。它们的转发程序在这里问不出版本；已经链到转发程序的，提示会直接说出来。
 
@@ -2563,7 +2580,7 @@ volta、asdf 的提示写的是链到真正的程序（`volta which`、`asdf whi
 - 上面说的「再问一遍」只管一次 `Service::call` 之内。App 里「看预览」和「点确认」是两次调用，这之间版本变了怎么办，见上面的口径。
 - 有连接用到密钥的 agent 没答上来的那一轮，其他 agent 里用到密钥的连接改动也会先冻结为「待配置」，下一轮恢复。
 
-**用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本；`stopped` 是三家各三种原因、每个操作说法一致、一轮恢复）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 的单测。
+**用例**：`v2_c4_wiring::version_probe`（可编排的假 codex，指定第几次启动变慢、失败、占住管道或换版本；`stopped` 是三家各三种原因、每个操作说法一致、一轮恢复）、`v2_c3::an_agent_that_does_not_answer_leaves_every_release_on_record`、`version_probe` 和 `asks` 的单测（3 秒、9 秒才答，一直不答，答了一半，源码装的整段输出，并发只问一次，提交变了才再问）、`v2_c4_wiring::version_probe::a_slow_agent_keeps_no_page_waiting`。
 
 ### 12.28 App 自己的后台检查（`checking.rs`）
 

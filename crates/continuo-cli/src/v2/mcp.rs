@@ -69,7 +69,8 @@ struct Server {
 
 pub fn serve(env: ServiceEnv, options: Options) -> Result<()> {
     let mut server = Server {
-        env,
+        // The browser reads again; an agent that calls a tool wants the answer.
+        env: if options.web { env.for_page() } else { env },
         options,
         output: Arc::new(Mutex::new(std::io::stdout())),
         flights: Arc::default(),

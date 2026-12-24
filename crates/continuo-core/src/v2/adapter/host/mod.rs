@@ -1,6 +1,7 @@
 //! B3 · adapter host: manifest registry, hash-pinned trust, missing-plugin / unknown-version
 //! read-only enforcement, and pre-adapter field filtering + secret handle substitution for both
 //! `import` and `render`.
+mod asks;
 pub mod filter;
 pub mod filter_view;
 mod materialize;
@@ -96,6 +97,11 @@ impl AdapterHost {
     /// instance waits, and nothing about it is recorded.
     pub fn silent(&self, instance: &Instance) -> bool {
         instance.version.is_none() && self.probes.silent(&instance.agent)
+    }
+
+    /// The same, but the answer is still to come.
+    pub fn asking(&self, instance: &Instance) -> bool {
+        instance.version.is_none() && self.probes.asking().contains(&instance.agent)
     }
 
     /// Whether nothing of `agent` itself is on this machine: no program where Continuo looks for

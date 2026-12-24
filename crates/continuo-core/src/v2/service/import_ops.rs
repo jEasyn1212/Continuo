@@ -128,7 +128,11 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
     }
     let instances = detected(ctx.env, roots)?;
     let host = ctx.env.adapters();
-    let silent: Vec<bool> = instances.iter().map(|i| host.silent(i)).collect();
+    let says = |i: &Instance| match host.asking(i) {
+        true => Some("asking"),
+        false => host.silent(i).then_some("no_answer"),
+    };
+    let silent: Vec<_> = instances.iter().map(says).collect();
     let refused: Vec<Option<Value>> = (instances.iter())
         .map(|i| match host.own_skills(i, ctx.env.guard()) {
             Err(e) if Code::OutOfScope.is(&e) => Ok(e.details),
@@ -148,8 +152,10 @@ pub(super) fn scan(ctx: &Ctx, params: &Value) -> Result<Value> {
         .collect::<Result<_>>()?;
     let mut out = serde_json::to_value(Scan { instances })?;
     // Not the same as a version nobody can tell: looking again is all it takes.
-    for (n, _) in silent.iter().enumerate().filter(|(_, silent)| **silent) {
-        out["instances"][n]["no_answer"] = json!(true);
+    for (n, why) in silent.iter().enumerate() {
+        if let Some(why) = why {
+            out["instances"][n][*why] = json!(true);
+        }
     }
     // An import leaves these out, so whoever ticks them can be told before.
     for (n, why) in refused.into_iter().enumerate() {
