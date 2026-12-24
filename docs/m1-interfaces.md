@@ -1674,7 +1674,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 - 例外：整个值都是 Continuo 写入的说明文字的键（现在只有 Codex 的 `developer_instructions`）给文字 diff，键名写在 hunk 头后面：`@@ -1,2 +1,3 @@ /developer_instructions`。同一个文件里其他键照旧只有键名，排在后面。`edit` 也一样。
 - 所有 diff 出自同一处（`v2::diff::Differ::show`）：两边先遮掉凭据再逐行比较；主目录写成 `~`，其他本机路径写成 `[local path]`；两边只差被遮掉的内容时，diff 只写一行 `\ Only screened content … differs`。
 - **大小上限**：单个文件 64 KiB，一次返回合计 512 KiB，按行截断。`truncated: true` 表示截断了，或太大没有生成 diff。
-- **改不了的权限先说**：文件带 setuid、setgid 或 sticky 位，改了或删了就没法原样还原；目录不让属主写入也一样。`local.plan`、`local.apply`、`local.rollback_preview`、`local.rollback`、`local.reclaim_preview`、`local.reclaim`、`sync.run`（`apply.error`）、`sync.decide`、`sync.undo_apply` 都在问人之前返回 `blocked`，`details` 是 `{path, reason: "special_permissions"}`，什么都不写。去掉特殊位再试一次就行。接管照旧在预览的 `blockers` 里列出（§12.18）。用例 `codex_landings::permissions`、`v2_writer` 的权限用例。
+- **改不了的权限先说**：文件带 setuid、setgid 或 sticky 位，改了或删了就没法原样还原；目录不让属主写入也一样。`local.plan`、`local.apply`、`local.rollback_preview`、`local.rollback`、`local.reclaim_preview`、`local.reclaim`、`sync.run`（`apply.error`）、`sync.decide`、`sync.undo_apply` 都在问人之前返回 `blocked`，`details` 是 `{path, reason: "special_permissions"}`，什么都不写。去掉特殊位再试一次就行。该放链接的位置上是人自己的真实目录时不看它的权限，照旧说是它挡着（`details.path`，没有 `reason`），要走接管。接管照旧在预览的 `blockers` 里列出（§12.18）。用例 `codex_landings::permissions`、`v2_writer` 的权限用例。
 - **写到一半失败**：当场退回，不留给下一次调用。`local.apply`、`local.rollback`、`local.reclaim`、`sync.decide`、`sync.undo_apply`、同步轮次（`apply.error`）和其他会写文件的操作都一样，只有一处实现（`service::put_back`）；接管和整批退回照旧自己退。返回原来的错误码，另有 `details`：
   - `rolled_back: true`：写过的文件、生效清单和知识库检出目录都回到这次操作之前。排除原因后可以直接再来一次。
   - `finished: true`：出错的是收尾，恢复时发现文件其实都写好了，就把它做完。重新读一次状态再决定。
@@ -1825,7 +1825,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `local.rollback` | 用 | 选中同步轮次时走 `sync.undo_apply` |
 | 已离开布局的落点的 `local.apply`、`sync.decide` | 用 | 只撤除（§12.21），所以只有删除，没有新内容可列 |
 | `local.reclaim` 的 `restore` | 用 | 只列这一处的效果，同一落点别处的不列。放回一个技能文件时，文件里有的命令、引用和设置都列，不管这次手改有没有碰到。一直要本机确认，MCP 和后台做不了 |
-| `local.reclaim` 的 `reclaim` | 用 | 收回笔记按改了什么列；收回技能副本另外照旧，只要文件里有命令或 `@` 就问 |
+| `local.reclaim` 的 `reclaim` | 用 | 收回笔记和技能副本都按改了什么列，说明写到哪一行。技能副本会从一个 agent 的目录进到所有用它的落点和设备，所以另外照旧更严：文件里原来就有命令或 `@`、开头的设置有任何改动、改了可执行标记、不是 `.md` 的文件，都问；两套都算到的，只列说得更具体的那条。用例 `codex_landings::copies` |
 | `local.takeover_preview`、`local.takeover` | 用 | 一直要机主验证 |
 | `local.takeover_revert` | 用 | 整批退回固定带 `takeover`，一直要机主验证；写回去的原文、技能和连接里比现在多出来的也列出来，说不出是哪一条的写文件名 |
 | 导入 | 用 | 看的是要导入的那一份，和「没有」比。预览不引用原文：命令、引用和设置都只说有这一类，同一类只列一次 |

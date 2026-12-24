@@ -5,6 +5,7 @@
 use super::*;
 
 mod at_once;
+mod copies;
 mod decide;
 mod doors;
 mod halfway;

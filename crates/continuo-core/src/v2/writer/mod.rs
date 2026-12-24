@@ -167,6 +167,10 @@ impl Writer {
                     }
                 }
             }
+            // What plans a write names what is in the way there (see `transforms::check_owned`).
+            if c.swaps_kind() && !c.checked_swap() {
+                return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
+            }
             check_permissions(c)?;
         }
         validate_tree(changes)?;
@@ -688,7 +692,9 @@ fn is_dir(node: &Option<NodeState>) -> bool {
     node.as_ref().is_some_and(NodeState::is_dir)
 }
 
-/// Whether the writer can put these permissions there and bring back the ones it finds. What
+/// Whether the writer can put these permissions there and bring back the ones it finds: it can
+/// create a directory, remove it when it is empty, give it other permissions, and let it and a
+/// link take each other's place, but it only comes back when its owner may write into it. What
 /// plans a write asks too, so that a preview does not promise what `apply` refuses.
 pub fn check_permissions(c: &FileChange) -> Result<()> {
     if c.is_noop() {
@@ -705,27 +711,8 @@ pub fn check_permissions(c: &FileChange) -> Result<()> {
             "setuid, setgid and sticky bits are neither written nor brought back",
         ));
     }
-    check_directory(c)
-}
-
-fn special_permissions(c: &FileChange, message: &str) -> crate::Error {
-    Code::Blocked.err(message).details(serde_json::json!({
-        "path": c.path,
-        "reason": "special_permissions",
-    }))
-}
-
-/// What the writer can do with a directory: create it, remove it when it is empty, give it other
-/// permissions, and let it and a link take each other's place when its permissions are known. It
-/// can only come back when its owner may write into it.
-fn check_directory(c: &FileChange) -> Result<()> {
-    if c.swaps_kind() && !c.checked_swap() {
-        return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
-    }
     match &c.before {
-        Some(NodeState::DirMode { mode })
-            if !c.is_noop() && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
-        {
+        Some(NodeState::DirMode { mode }) if mode & 0o700 != 0o700 || mode & 0o7000 != 0 => {
             Err(special_permissions(
                 c,
                 "the permissions of a directory this would change cannot be brought back",
@@ -733,6 +720,13 @@ fn check_directory(c: &FileChange) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+fn special_permissions(c: &FileChange, message: &str) -> crate::Error {
+    Code::Blocked.err(message).details(serde_json::json!({
+        "path": c.path,
+        "reason": "special_permissions",
+    }))
 }
 
 /// Every node but those in `kept` is at its old (`before`) or new state.

@@ -138,13 +138,16 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
 pub(super) fn append(path: &Path, start: bool, text: &str) -> Result<()> {
     validate(path)?;
     let dir = directory(path.parent().ok_or_else(unsafe_path)?, false)?.ok_or_else(changed)?;
-    let start = if start {
+    let new = if start {
         libc::O_CREAT | libc::O_TRUNC
     } else {
         0
     };
     let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
-    let mut file = open_at(&dir, &leaf, libc::O_WRONLY | libc::O_APPEND | start)?;
+    let mut file = open_at(&dir, &leaf, libc::O_WRONLY | libc::O_APPEND | new)?;
+    if start {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     Ok(file.write_all(text.as_bytes())?)
 }
 
