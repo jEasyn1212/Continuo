@@ -3,6 +3,8 @@ use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
+    service::onlookers,
+    takeover::agent_name,
 };
 use place::{bound, differences, recorded, Asks, At, Layouts, Stopped, Taker};
 use program::Program;
@@ -282,7 +284,7 @@ impl Batch {
             device.backend,
         ))?;
         let takeover = load_state(env.paths()).map_err(|_| reason("takeover_state"))?;
-        let mut everywhere = Vec::new();
+        let mut everywhere = BTreeMap::new();
         for target in expansion.ready().filter_map(|l| l.ready()) {
             let at = instance(&host, target);
             let live = &result.effective.ledger;
@@ -292,7 +294,7 @@ impl Batch {
                 result.asleep.insert(target.id.clone());
             }
             result.here.insert(target.id.clone());
-            everywhere.push((target.id.clone(), at));
+            everywhere.insert(target.id.clone(), at);
         }
         // Each landing says what it wants where. What cannot be judged stops there.
         let mut places: BTreeMap<At, Vec<Taker>> = BTreeMap::new();
@@ -333,8 +335,33 @@ impl Batch {
         // Whoever reads the files once every landing is applied.
         let live = result.effective.ledger.landings.iter();
         let live = live.map(|(id, l)| (id, &l.instance));
-        let everywhere = everywhere.iter().map(|(id, at)| (id, at));
-        let everywhere = Readers::new(&host.adapters, live.chain(everywhere));
+        let open = |(id, _): &(&String, &Instance)| !result.asleep.contains(*id);
+        let open = everywhere.iter().filter(open);
+        let open = open.map(|(id, at)| (id.clone(), at.clone())).collect();
+        let onlookers = match places.is_empty() {
+            true => vec![],
+            false => {
+                let live = &result.effective.ledger;
+                onlookers::besides(env, &expansion, live, &open, &owned)?
+            }
+        };
+        let agent_of = |id: &String| {
+            let live = result.effective.ledger.landings.get(id);
+            let at = everywhere.get(id).or(live.map(|l| &l.instance))?;
+            Some(at.agent.clone())
+        };
+        let beside = |path: &Path, readers: &BTreeSet<String>| {
+            let agents: BTreeSet<String> = readers.iter().filter_map(agent_of).collect();
+            let agents = agents.iter().map(String::as_str).collect();
+            let all = onlookers.iter();
+            all.filter_map(|o| {
+                let seen = o.meets(path, &agents)?;
+                let words = format!("{}（{}）", agent_name(&o.agent), seen.words());
+                Some(digest_json(&o.told(seen)).map(|id| (id, words)))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()
+        };
+        let everywhere = Readers::new(&host.adapters, live.chain(&everywhere));
         for ((path, pointer), takers) in places {
             let (asleep, takers): (Vec<_>, Vec<_>) = takers
                 .into_iter()
@@ -350,7 +377,9 @@ impl Batch {
                 let server = group[0].asks.mcp.id.clone();
                 let at = (path.clone(), pointer.clone());
                 let others = everywhere.of(&path, None);
+                let beside = beside(&path, &others)?;
                 let open: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
+                let others = (others, beside);
                 match result.ahead(&local_binding, &mut layouts, at, group, &open, others) {
                     Ok(route) => result.ahead.push(route),
                     Err(e) => stopped.extend(ids.into_iter().map(|(target, uses)| Stopped {
@@ -384,6 +413,7 @@ impl Batch {
                 .map(|t| (t.target.id.clone(), uses(&t.asks.mcp)))
                 .collect();
             let waits = blocked.is_some_and(|s| s.unsettled);
+            let beside = beside(&path, &everybody)?;
             let route = match blocked {
                 Some(s) => Err(about(s.error.clone(), "target", json!(s.target))),
                 None => result.route(
@@ -392,7 +422,7 @@ impl Batch {
                     &mut layouts,
                     (path, pointer),
                     takers,
-                    others,
+                    (others, beside),
                     owners,
                 ),
             };
@@ -610,7 +640,7 @@ impl Batch {
         layouts: &mut Layouts,
         (path, pointer): At,
         takers: Vec<Taker>,
-        mut others: BTreeSet<String>,
+        (mut others, beside): (BTreeSet<String>, BTreeMap<String, String>),
         owners: Vec<Fragment>,
     ) -> Result<Route> {
         let mut bindings = BTreeMap::new();
@@ -654,6 +684,7 @@ impl Batch {
             server: asks.mcp.id.clone(),
             takers: bindings,
             others,
+            beside,
             path,
             pointer,
             asks,
@@ -676,7 +707,7 @@ impl Batch {
         (path, pointer): At,
         group: Vec<Taker>,
         open: &[&Taker],
-        mut others: BTreeSet<String>,
+        (mut others, beside): (BTreeSet<String>, BTreeMap<String, String>),
     ) -> Result<Route> {
         let all: Vec<&Taker> = group.iter().chain(open.iter().copied()).collect();
         if let Some(differs) = differences(&all)? {
@@ -694,6 +725,7 @@ impl Batch {
             fingerprint: self.fingerprint(local_binding, &path, &pointer, &asks)?,
             takers,
             others,
+            beside,
             path,
             pointer,
             asks,

@@ -3,6 +3,7 @@
 //! agents are imported and taken over through the service, with a connection over HTTP and one
 //! that runs a program, and both have a secret.
 mod ahead;
+mod beside;
 mod same_secret;
 mod taken_back;
 use super::*;

@@ -15,6 +15,9 @@ struct Record {
     /// Landing → how it was bound. One that leaves is forgotten: it is confirmed anew when it
     /// comes back.
     readers: BTreeMap<String, String>,
+    /// Those nothing is written for who read the file through a link (`Route::beside`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    beside: BTreeSet<String>,
     /// Slot fingerprint → the entry that was there.
     grants: BTreeMap<String, String>,
     /// The receipt whose rollback left this record alone.
@@ -79,13 +82,21 @@ impl Record {
         };
         Ok(Self {
             readers,
+            beside: r.beside.keys().cloned().collect(),
             ahead,
             ..Self::default()
         })
     }
 
-    /// Everybody who reads the place now was confirmed, as it is bound now. One that is switched
-    /// off or leaves asks for nothing, so having been confirmed is enough.
+    /// Who reads the file through a link now and was not there when this was confirmed: nothing
+    /// here counts until the person says so again, or the link is gone.
+    fn newcomers<'a>(&self, r: &'a Route) -> Vec<&'a str> {
+        let all = r.beside.iter().filter(|(id, _)| !self.beside.contains(*id));
+        all.map(|(_, words)| words.as_str()).collect()
+    }
+
+    /// Every landing that reads the place now was confirmed, as it is bound now. One that is
+    /// switched off or leaves asks for nothing, so having been confirmed is enough.
     fn knows(&self, r: &Route) -> bool {
         r.readers().into_iter().all(|id| {
             let confirmed = self.readers.get(&hashed(id));
@@ -94,6 +105,10 @@ impl Record {
                 _ => confirmed.is_some(),
             }
         })
+    }
+
+    fn counts(&self, r: &Route) -> bool {
+        self.knows(r) && self.newcomers(r).is_empty()
     }
 }
 pub(super) struct Ledger {
@@ -196,7 +211,10 @@ impl Ledger {
 
     /// Whether `readers` are among those who were confirmed to read `r`.
     pub fn confirmed(&self, r: &Route, readers: &BTreeSet<String>) -> Result<bool> {
-        let record = self.grants.get(&place(r)?).filter(|record| record.knows(r));
+        let record = self
+            .grants
+            .get(&place(r)?)
+            .filter(|record| record.counts(r));
         Ok(record.is_some_and(|record| {
             let mut all = readers.iter();
             all.all(|id| record.readers.contains_key(&hashed(id)))
@@ -274,6 +292,7 @@ impl Ledger {
             };
             let readers: BTreeSet<String> = r.readers().into_iter().map(hashed).collect();
             record.readers.retain(|id, _| readers.contains(id));
+            record.beside.retain(|id| r.beside.contains_key(id));
             let keys = (0..r.asks.slots.len())
                 .map(|n| r.key(n))
                 .collect::<Result<BTreeSet<_>>>()?;
@@ -302,7 +321,7 @@ impl Ledger {
     pub fn approve(&mut self, r: &Route, n: usize) -> Result<()> {
         let at = place(r)?;
         // What was confirmed for other readers does not count for these.
-        let mut record = match self.grants.remove(&at).filter(|record| record.knows(r)) {
+        let mut record = match self.grants.remove(&at).filter(|record| record.counts(r)) {
             Some(record) => record,
             None => Record::new(r)?,
         };
@@ -311,9 +330,17 @@ impl Ledger {
         Ok(())
     }
     pub fn approved(&self, r: &Route, n: usize) -> Result<bool> {
-        let record = self.grants.get(&place(r)?).filter(|record| record.knows(r));
+        let record = self
+            .grants
+            .get(&place(r)?)
+            .filter(|record| record.counts(r));
         let key = r.key(n)?;
         Ok(record.is_some_and(|record| record.grants.get(&key) == Some(&r.current)))
+    }
+    /// In words, who has come to read `r` through a link since it was released.
+    pub fn newcomers<'a>(&self, r: &'a Route) -> Result<Vec<&'a str>> {
+        let record = self.grants.get(&place(r)?).filter(|record| record.knows(r));
+        Ok(record.map_or_else(Vec::new, |record| record.newcomers(r)))
     }
     pub fn ready(&self, r: &Route) -> Result<bool> {
         for n in 0..r.asks.slots.len() {
@@ -530,6 +557,7 @@ fn a_takeover_that_fails_leaves_every_release_as_it_was() {
             });
             let record = Record {
                 readers: one.clone(),
+                beside: BTreeSet::new(),
                 grants: one,
                 kept: None,
                 ahead: ahead.filter(|_| id.starts_with("waits")),

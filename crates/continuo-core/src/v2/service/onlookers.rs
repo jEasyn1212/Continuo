@@ -1,7 +1,7 @@
 //! Which agents of this machine only look on while Continuo writes: a landing nobody applied or
 //! that was given back, one whose agent is stopped or paused, and an agent the layout does not
 //! have. What they read is worked out by `adapter::onlookers`.
-use super::{import_ops, ServiceEnv};
+use super::{import_ops, targets, ServiceEnv};
 use crate::{
     v2::{
         adapter::{
@@ -53,6 +53,21 @@ pub(super) fn places(
         written: written(id),
     };
     listed.iter().chain(recorded).map(place).collect()
+}
+
+/// Everybody but the landings of `open` whose agent runs here.
+pub(crate) fn besides(
+    env: &ServiceEnv,
+    expansion: &Expansion,
+    ledger: &Ledger,
+    open: &BTreeMap<String, Instance>,
+    owned: &Ownership,
+) -> Result<Vec<Onlooker>> {
+    let writes = |id: &str| {
+        let at = open.get(id);
+        at.is_some_and(|at| targets::stopped(env, at).is_none())
+    };
+    onlookers(env, places(&listed(expansion), ledger, writes), owned)
 }
 
 pub(super) fn onlookers(

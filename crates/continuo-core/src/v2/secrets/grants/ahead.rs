@@ -49,10 +49,13 @@ pub fn due(env: &ServiceEnv, opening: &BTreeSet<String>) -> Result<Option<Due>> 
                     let more = (0..route.asks.slots.len())
                         .map(|n| ledger.approved(route, n))
                         .collect::<Result<Vec<_>>>()?;
-                    steps.insert(route.not_now(match more.contains(&true) {
-                        true => "它还有别的密钥没放行",
-                        false => CHANGED,
-                    }));
+                    let new = ledger.newcomers(route)?;
+                    steps.insert(match (more.contains(&true), new.is_empty()) {
+                        (_, false) => route
+                            .not_now(&format!("放行以后多了也读这个文件的：{}", new.join("、"))),
+                        (true, _) => route.not_now("它还有别的密钥没放行"),
+                        (false, _) => route.not_now(CHANGED),
+                    });
                 }
             }
             for stopped in batch.stopped.iter().filter(|s| opening.contains(&s.target)) {
@@ -160,6 +163,7 @@ impl Due {
                     readers.join("、")
                 ));
             }
+            out.extend(route.looking_on());
         }
         out
     }
@@ -196,7 +200,10 @@ impl Due {
     pub(crate) fn digest(&self) -> Result<String> {
         let batch = self.batch.as_ref();
         let found: Vec<_> = (self.found.iter())
-            .filter_map(|(n, readers)| Some((&batch?.ahead.get(*n)?.fingerprint, readers)))
+            .filter_map(|(n, readers)| {
+                let route = batch?.ahead.get(*n)?;
+                Some((&route.fingerprint, readers, &route.beside))
+            })
             .collect();
         digest_json(&(found, &self.steps))
     }

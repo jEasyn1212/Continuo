@@ -421,15 +421,21 @@ pub fn alters(change: &FileChange) -> bool {
     !change.is_noop() && !modes
 }
 
+impl Seen {
+    pub fn words(&self) -> String {
+        let through = self.through.display();
+        match self.how {
+            How::Direct => format!("它读的 {through} 就在这里"),
+            How::Link => format!("它读的 {through} 经链接指到这里"),
+            How::SameFile => format!("它读的 {through} 和这里是同一个文件（硬链接）"),
+            How::Unsure => format!("{through} 里的内容太多，没有看完，说不准它读不读这里"),
+        }
+    }
+}
+
 /// `name` is what the person calls the agent.
 pub fn effect(path: &Path, name: &str, seen: &Seen, entry: Option<String>) -> Effect {
-    let through = seen.through.display();
-    let how = match seen.how {
-        How::Direct => format!("它读的 {through} 就在这里"),
-        How::Link => format!("它读的 {through} 经链接指到这里"),
-        How::SameFile => format!("它读的 {through} 和这里是同一个文件（硬链接）"),
-        How::Unsure => format!("{through} 里的内容太多，没有看完，说不准它读不读这里"),
-    };
+    let how = seen.words();
     Effect {
         kind: EffectKind::VisibilityExpansion,
         path: path.to_str().map(str::to_owned),

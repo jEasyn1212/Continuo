@@ -309,13 +309,10 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
 /// live or frozen on this machine, and `with` which other landings read the same place: one
-/// release is for all of them. IDs only.
+/// release is for all of them. `beside`: agents nothing is written for that read it too, in
+/// words, and `newcomers` those the release does not count for. IDs only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
-    let pending = || grants::Use {
-        status: grants::Status::Pending,
-        with: None,
-    };
     let ledger = effective_ops::ledger(ctx.env)?;
     let mut uses = BTreeMap::new();
     let mut here = None;
@@ -344,7 +341,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         for (key, status) in &mut uses {
             *status = match &released {
                 Some(released) => released.by.get(key).cloned(),
-                None => Some(pending()),
+                None => Some(grants::Use::pending()),
             };
         }
     }
@@ -357,7 +354,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
             for id in fx::secret_ids(&connection(&staging, commit, &h.key.id)?) {
                 uses.entry((h.key.target.clone(), h.key.id.clone(), id))
-                    .or_insert(Some(pending()));
+                    .or_insert(Some(grants::Use::pending()));
             }
         }
     }
@@ -402,11 +399,14 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             continue;
         }
         let ahead = status.as_ref().and_then(|s| s.with.clone());
+        let beside = |of: fn(&grants::Use) -> &BTreeSet<String>| status.as_ref().map(of);
         rows.push(json!({
             "id": id,
             "with": ahead.unwrap_or_else(|| {
                 with.get(&(target, entry.as_str())).cloned().unwrap_or_default()
             }),
+            "beside": beside(|s| &s.beside),
+            "newcomers": beside(|s| &s.newcomers),
             "target": target,
             "entry": entry,
             "status": match status.as_ref().map(|s| s.status) {

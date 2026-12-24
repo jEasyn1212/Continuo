@@ -52,6 +52,9 @@ pub(super) struct Route {
     /// Who reads the file too: a landing that is switched off or leaves, waits for a decision,
     /// or has no such connection.
     pub others: BTreeSet<String>,
+    /// Agents nothing is written for that read the file all the same, through a link of their
+    /// own: which one and how (its digest) → in words.
+    pub beside: BTreeMap<String, String>,
     pub path: PathBuf,
     pub pointer: String,
     pub asks: Asks,
@@ -102,6 +105,13 @@ impl Route {
             format!("放在{}；{how}", places.join("、"))
         });
         lines.collect()
+    }
+
+    /// Who else has the secret once it is written, one line for each.
+    pub fn looking_on(&self) -> impl Iterator<Item = String> + '_ {
+        let config = self.path.display();
+        let all = self.beside.values();
+        all.map(move |who| format!("Continuo 现在不写它，但它也读 {config}，同样读得到密钥：{who}"))
     }
 
     /// Landings the member is recorded for, with those that take it now.

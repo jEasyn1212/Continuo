@@ -6,7 +6,7 @@ const WORK: &str = "codex/work";
 
 impl Desk {
     /// Everything given back: no landing is to be written.
-    fn given_back(self) -> Self {
+    pub fn given_back(self) -> Self {
         self.ok("local.takeover_revert", json!({ "batch": self.batch }));
         assert!(self.found() == self.original);
         self.asked();
@@ -21,7 +21,7 @@ impl Desk {
     }
 
     /// Recorded, with nothing written.
-    fn record(&self, target: &str, entry: &str) -> ConfirmationRequest {
+    pub fn record(&self, target: &str, entry: &str) -> ConfirmationRequest {
         let before = self.found();
         self.asked();
         let done = self.grant(target, entry);
@@ -36,13 +36,13 @@ impl Desk {
         self.uses()[&(target.to_owned(), entry.to_owned())].clone()
     }
 
-    fn said(&self) -> String {
+    pub fn said(&self) -> String {
         let asked = self.asked().pop().unwrap();
         asked.summary.join("\n")
     }
 
     /// How often the secret is in `path`.
-    fn values(&self, path: &str) -> usize {
+    pub fn values(&self, path: &str) -> usize {
         self.text(path).matches(PRIVATE).count()
     }
 
@@ -51,7 +51,7 @@ impl Desk {
     }
 }
 
-fn says(text: &str, words: &[&str]) {
+pub fn says(text: &str, words: &[&str]) {
     for word in words {
         assert!(text.contains(word), "{word}: {text}");
     }

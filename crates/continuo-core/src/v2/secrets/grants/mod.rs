@@ -276,6 +276,21 @@ pub struct Use {
     pub status: Status,
     /// Who reads the place too once a landing that is not to be written yet is applied.
     pub with: Option<BTreeSet<String>>,
+    /// Agents nothing is written for that read the file too through a link, in words.
+    pub beside: BTreeSet<String>,
+    /// Those of them who were not there when it was released: the release does not count.
+    pub newcomers: BTreeSet<String>,
+}
+
+impl Use {
+    pub fn pending() -> Self {
+        Self {
+            status: Status::Pending,
+            with: None,
+            beside: BTreeSet::new(),
+            newcomers: BTreeSet::new(),
+        }
+    }
 }
 
 /// What [`released`] says.
@@ -358,7 +373,13 @@ pub fn released(env: &ServiceEnv) -> Result<Option<Uses>> {
                 });
                 let key = (target.clone(), route.server.clone(), slot.id.clone());
                 // One secret may fill several places of a connection: all of them count.
-                let use_ = out.entry(key).or_insert(Use { status, with });
+                let words = |all: Vec<&str>| all.into_iter().map(str::to_owned).collect();
+                let use_ = out.entry(key).or_insert(Use {
+                    status,
+                    with,
+                    beside: route.beside.values().cloned().collect(),
+                    newcomers: words(ledger.newcomers(route)?),
+                });
                 if status == Status::Pending {
                     use_.status = status;
                 }
@@ -368,9 +389,8 @@ pub fn released(env: &ServiceEnv) -> Result<Option<Uses>> {
     // What was released where nothing can be judged for good is dropped with the next write.
     for stopped in batch.stopped.iter().filter(|s| !s.unsettled) {
         for (server, id) in &stopped.uses {
-            let (status, with) = (Status::Pending, None);
             let key = (stopped.target.clone(), server.clone(), id.clone());
-            out.insert(key, Use { status, with });
+            out.insert(key, Use::pending());
         }
     }
     Ok(Some(Uses {
@@ -430,10 +450,12 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         &route.asks.entry,
         &route.takers,
         &readers,
+        &route.beside,
     ))?;
     let mut scope = vec![target.into(), id.into(), route.server.clone()];
     scope.extend(slots.iter().map(|n| all[*n].label()));
     scope.extend(readers.iter().map(|id| format!("reader:{id}")));
+    scope.extend(route.beside.keys().map(|id| format!("beside:{id}")));
     if ahead {
         scope.push("ahead".into());
     }
@@ -482,6 +504,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             only.join("、")
         ));
     }
+    summary.extend(route.looking_on());
     // The connection is released as a whole: what else it sends or is given is said too.
     for (name, value) in settings(&route.asks.entry) {
         if !["命令", "地址", "工作目录"].contains(&name.as_str()) {
