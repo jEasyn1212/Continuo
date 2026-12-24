@@ -1194,6 +1194,7 @@ impl Engine<'_> {
         l: &Ledger,
         pairs: &[(Instance, ResolvedTarget)],
         absent: &Absent,
+        stopped: &BTreeMap<String, Stopped>,
     ) -> Result<()> {
         // A landing of this layout that is not rendered here keeps its place.
         for id in group {
@@ -1210,6 +1211,14 @@ impl Engine<'_> {
             {
                 if let Some(o) = self.host.root_obstacle(old) {
                     return Err(self.host.barred(id, &o));
+                }
+                if let Some(stopped) = stopped.get(by) {
+                    let mut e = self.host.refusal(stopped);
+                    if let Some(details) = e.details.as_mut() {
+                        details["target"] = serde_json::json!(id);
+                        details["waits_for"] = serde_json::json!(by);
+                    }
+                    return Err(e);
                 }
                 let (message, next) = if by == id {
                     (
@@ -1836,10 +1845,13 @@ impl Engine<'_> {
         let confidential = Confidential::load(self.staging);
         // Targets whose agent has no version Continuo writes for now: they wait, and what is on
         // record about them stays (a version nobody writes for would outlive the moment).
-        let stopped: BTreeMap<String, Stopped> = pairs
+        let mut stopped: BTreeMap<String, Stopped> = pairs
             .iter()
             .filter_map(|(i, t)| Some((t.id.clone(), self.host.stopped(i)?)))
             .collect();
+        if let Some(c) = &commit {
+            stopped.extend(self.hooks.dropped(c)?);
+        }
         // Recorded with a version nobody writes for, while the agent had one for a time: what is
         // approved is judged with the version it has again, or it would wait one more round.
         for (recorded, target) in &mut approved_rendered {
@@ -2054,7 +2066,12 @@ impl Engine<'_> {
                     let mut details = e.details.clone().unwrap_or_else(|| serde_json::json!({}));
                     details["item"] = serde_json::json!(k.to_string());
                     if stand.asks(k) {
-                        let reason = details["reason"].as_str().map(str::to_owned);
+                        // About a version the reason is a code, and the sentence is in `what`.
+                        let said = |key: &str| details[key].as_str().map(str::to_owned);
+                        let reason = match Code::ProbeFailed.is(&e) {
+                            true => None,
+                            false => said("what").or_else(|| said("reason")),
+                        };
                         let why = match hand.keys.get(k) {
                             Some(Reason::Effect { .. }) => {
                                 "现在判断不了它在这台电脑上的样子（agent 不在，或者版本认不出）"
@@ -2068,7 +2085,8 @@ impl Engine<'_> {
                 };
                 for id in &whole {
                     let group = BTreeSet::from([*id]);
-                    self.ready(&group, &l, &pairs, &absent).map_err(|e| {
+                    let ready = self.ready(&group, &l, &pairs, &absent, &stopped);
+                    ready.map_err(|e| {
                         let its = |k: &&EntryKey| &k.target == id;
                         let mut its = all.iter().filter(its);
                         let first = its.clone().find(|k| stand.asks(k)).or_else(|| its.next());

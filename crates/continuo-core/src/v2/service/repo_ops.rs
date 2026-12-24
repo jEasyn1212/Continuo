@@ -394,14 +394,9 @@ fn applied_by(ctx: &Ctx, lock: &TxLock, round: impl FnOnce() -> Result<Value>) -
         Ok(None) => {}
         Err(e) => value["takeover"] = local(e)?,
     }
-    // The remote may have kept this round waiting; an agent that did not answer in time only
+    // The agents were asked before the lock was taken; one that did not answer in time only
     // holds back its own targets.
-    let settled = (ctx.env.probes()).settle(ctx.env.guard(), false, Code::PlanChanged);
-    let round = match settled {
-        Ok(_) => round(),
-        Err(e) => super::effective_ops::remember(ctx.env, lock, Err(&e)).and(Err(e)),
-    };
-    value["apply"] = match round {
+    value["apply"] = match round() {
         Ok(report) => report,
         Err(e) => local(e)?,
     };

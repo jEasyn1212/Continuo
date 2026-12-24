@@ -3,6 +3,7 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+mod ahead;
 mod stopped;
 
 const FAKE: &str = r#"#!/bin/sh
@@ -15,6 +16,7 @@ case "${mode:-$(cat "$d/default")}" in
   fail) exit 3 ;;
   pipe) sleep 1 & ;;
   new) echo 'codex-cli 9.9.9'; exit ;;
+  moved) cp "$0" "$0.new"; mv "$0.new" "$0" ;;
 esac
 echo 'codex-cli 0.177.4'
 "#;

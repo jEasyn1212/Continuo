@@ -585,6 +585,8 @@ pub(super) struct Landed {
     /// paused, agent missing, shadowed or unopened. Also those it no longer has whose agent
     /// cannot be judged now.
     pub absent: BTreeMap<String, Option<PathBuf>>,
+    /// Those the layout no longer has whose agent has no version Continuo writes for now.
+    pub stopped: BTreeMap<String, Stopped>,
     /// Those of `absent` that are neither `unopened` nor `unplaced`, with the reason.
     pub failed: Vec<Failed>,
     /// Every landing of the layout, whatever became of it.
@@ -634,9 +636,13 @@ pub(super) fn landed_at(
             (id.clone(), target.map(|t| t.home.clone()))
         })
         .collect();
+    let mut stopped = BTreeMap::new();
     for (id, landing) in &effective_ops::ledger(env)?.landings {
         if expansion.get(id).is_none() && !judged(env, landing) {
             absent.insert(id.clone(), Some(landing.instance.home.clone()));
+            if let Some(why) = self::stopped(env, &landing.instance) {
+                stopped.insert(id.clone(), why);
+            }
         }
     }
     let (closed, failed): (Vec<_>, Vec<_>) = failed
@@ -688,6 +694,7 @@ pub(super) fn landed_at(
         unopened,
         unplaced,
         absent,
+        stopped,
         failed,
         listed: onlookers::listed(&expansion),
     })

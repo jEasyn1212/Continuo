@@ -101,6 +101,11 @@ pub trait Hooks {
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
     }
+    /// Landings the layout of `commit` dropped whose agent has no version Continuo writes for
+    /// now, with why. Taking them away waits for the version like writing would.
+    fn dropped(&self, _commit: &str) -> Result<BTreeMap<String, Stopped>> {
+        Ok(BTreeMap::new())
+    }
     /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
     /// Never taken for removed: the version this machine approved stays, everything else goes on.
     fn unreadable(&self, _commit: &str) -> Result<Unreadable> {

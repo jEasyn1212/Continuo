@@ -1172,6 +1172,31 @@ test("A removal the person undid leads to the records, where it can be followed 
   expect(openPage).toHaveBeenCalledWith("sync", undefined);
 });
 
+test("A removal that waits for the version of its agent says so and asks for no decision", async () => {
+  sync = { held: ["hermes:always:rules"] };
+  status.left = [
+    behind({
+      state: "waiting",
+      waiting: ["hermes:always:rules"],
+      stopped: {
+        agent: "hermes",
+        reason: "version_unsupported",
+        what: "这台电脑上的 Hermes 是 9.9.9，Continuo 支持的是 >=0.22.5, <0.23.0",
+        next: "把 Hermes 或 Continuo 更新到对得上的版本。",
+      },
+    }),
+  ];
+  await open();
+  const row = await region_("hermes 留下的内容");
+  expect(row.textContent).toContain("9.9.9");
+  expect(row.textContent).toContain("现在还不能移除");
+  expect(row.textContent).toContain("一共 1 项要移除，现在不用你决定");
+  expect(row.textContent).not.toContain("等你决定");
+  expect(
+    within(row).queryByRole("button", { name: "去同步页决定" }),
+  ).toBeNull();
+});
+
 test("Nothing is removed while it waits, belongs to a landing, cannot be judged or a revert is open", async () => {
   sync = { held: ["hermes:always:rules", "hermes:skills:fold"] };
   status.left = [

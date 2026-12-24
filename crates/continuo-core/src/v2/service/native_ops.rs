@@ -142,7 +142,10 @@ fn reviewed_target(ctx: &Ctx, params: &Value) -> Result<Source> {
     let expansion = approved.expansion(ctx.env, &view)?;
     if let Some(id) = text(params, "target").filter(|id| expansion.get(id).is_none()) {
         let ledger = effective_ops::ledger(ctx.env)?;
-        if ledger.landings.contains_key(id) {
+        if let Some(landing) = ledger.landings.get(id) {
+            if let Some(stopped) = targets::stopped(ctx.env, &landing.instance) {
+                return Err(ctx.env.adapters().refusal(&stopped));
+            }
             return Err(Code::Blocked
                 .err("the layout no longer has this target; that it leaves waits for a decision on this machine")
                 .details(json!({

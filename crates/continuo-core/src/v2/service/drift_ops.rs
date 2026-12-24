@@ -339,7 +339,7 @@ fn left_rows(
                     ));
                 }
             }
-            rows.push(json!({
+            let mut row = json!({
                 "target": id,
                 "agent": landing.instance.agent,
                 "home": landing.instance.home,
@@ -349,7 +349,11 @@ fn left_rows(
                 "regions": reviews,
                 "kept_packages": [],
                 "manual_steps": steps,
-            }));
+            });
+            if let Some(stopped) = targets::stopped(ctx.env, &landing.instance) {
+                row["stopped"] = json!(stopped);
+            }
+            rows.push(row);
         }
     }
     for place in leaving::places(ctx.env, ledger)? {
