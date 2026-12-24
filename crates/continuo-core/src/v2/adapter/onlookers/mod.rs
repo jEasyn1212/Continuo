@@ -162,7 +162,9 @@ impl Walk<'_> {
                     how = How::Link;
                 }
                 hops += 1;
-                if hops > HOPS || (self.ours)(&next) {
+                // Also under the agent's own name for it: the folder it is in may have moved.
+                let ours = (self.ours)(&next) || next == path && (self.ours)(through);
+                if hops > HOPS || ours {
                     return None;
                 }
                 let to = fs::read_link(&next).ok()?;
