@@ -10,8 +10,11 @@ use super::{
 };
 use crate::{
     v2::{
-        contract::{receipt::tightened, Code, NodeState, Receipt},
-        effective::{self, items, Ledger, RecordKind},
+        contract::{
+            receipt::{tightened, ReceiptEntry},
+            Code, NodeState, Receipt,
+        },
+        effective::{self, items, Item, Ledger, RecordKind},
         effects::{EntryKey, Slot},
         takeover::store::{load_state, BatchRecord},
         writer::{SwitchReceipt, Writer},
@@ -20,8 +23,8 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
 };
 
 const NEXT: &str = "take back what `first` names, in that order, then try again: a round with \
@@ -49,6 +52,8 @@ pub(super) fn named(ctx: &Ctx, back: Back, e: Error) -> Error {
 }
 
 type Keys = BTreeSet<EntryKey>;
+/// What a write made of something: its version or digest before and after, `None` = absent.
+type Step = (Option<String>, Option<String>);
 
 /// Everything written on this machine that is still on record.
 struct Writes<'a> {
@@ -102,21 +107,34 @@ impl<'a> Writes<'a> {
         let Some(mut left) = self.blocking(at, details)? else {
             return Ok(None);
         };
-        let wanted = left.clone();
+        // What each of them is once the writes named so far are back.
+        let mut then = BTreeMap::new();
+        for key in &left {
+            then.insert(key.clone(), version(&self.now, key)?);
+        }
         let mut out = Vec::new();
         for i in (at + 1..self.receipts.len()).rev() {
-            let hit = &self.changed(i)? & &wanted;
+            let mut hit = self.changed(i)?;
+            hit.retain(|k, _| then.contains_key(k));
             if hit.is_empty() {
                 continue;
             }
             match self.way(i)? {
                 Way::Done => continue,
                 Way::None => return Ok(None),
-                Way::Back(row) => out.push(with_items(row, &hit)),
+                Way::Back(row) => out.push(with_items(row, hit.keys())),
             }
-            left.retain(|k| !hit.contains(k));
+            if !back_from(&mut then, &hit) {
+                return Ok(None);
+            }
+            left.retain(|k| !hit.contains_key(k));
         }
-        Ok(left.is_empty().then_some(out))
+        let own = self.changed(at)?;
+        let there = own.iter().all(|(k, (_, after))| match then.get(k) {
+            Some(now) => now == after,
+            None => true,
+        });
+        Ok((there && left.is_empty()).then_some(out))
     }
 
     /// The entries that are in the way, as the refusal names them. `None` when something is that
@@ -138,7 +156,7 @@ impl<'a> Writes<'a> {
                 let path = Path::new(c["path"].as_str().unwrap_or_default());
                 let there = owned.get(path).into_iter().flatten();
                 let there: Vec<_> = there.flat_map(|f| &f.sources).collect();
-                let moved = own.iter().filter(|k| {
+                let moved = own.keys().filter(|k| {
                     there
                         .iter()
                         .any(|s| s.kind == k.slot.kind() && s.id == k.id)
@@ -146,7 +164,9 @@ impl<'a> Writes<'a> {
                 let moved: Vec<_> = moved.collect();
                 for target in list(&c["targets"]).filter_map(Value::as_str) {
                     let theirs = moved.iter().map(|k| EntryKey::new(target, k.slot, &k.id));
-                    out.extend(theirs.filter(|k| !own.contains(k) && self.now.item(k).is_some()));
+                    out.extend(
+                        theirs.filter(|k| !own.contains_key(k) && self.now.item(k).is_some()),
+                    );
                 }
             }
         }
@@ -155,16 +175,20 @@ impl<'a> Writes<'a> {
 
     /// The entries write `i` changed for a landing: what its record says, or how the approved
     /// state differs before and after it.
-    fn changed(&self, i: usize) -> Result<Keys> {
+    fn changed(&self, i: usize) -> Result<BTreeMap<EntryKey, Step>> {
         let r = &self.receipts[i];
         if let Some(SwitchOwner::Round(record)) = self.owner(r) {
             if let Some(record) = self.now.record(&record) {
-                return Ok(record.changes.iter().map(|c| c.key.clone()).collect());
+                let of = |item: &Option<Item>| item.as_ref().map(Item::version).transpose();
+                let changes = record.changes.iter();
+                return changes
+                    .map(|c| Ok((c.key.clone(), (of(&c.from)?, of(&c.to)?))))
+                    .collect();
             }
         }
         let path = effective::ledger_path(self.ctx.env.paths());
         if !r.entries.iter().any(|e| e.written && e.path == path) {
-            return Ok(Keys::new());
+            return Ok(BTreeMap::new());
         }
         let before = Ledger::parse(&self.writer.backed_up(&r.id, &path)?)?;
         let after = ledger_after(&self.writer, &self.receipts, i, &path, &self.node)?;
@@ -184,39 +208,44 @@ impl<'a> Writes<'a> {
             };
             l.landings.iter().flat_map(of).collect()
         };
-        let mut out = &all(&before) | &all(&after);
-        out.retain(|key| has(&before, key) != has(&after, key));
-        Ok(out)
+        let mut moved = &all(&before) | &all(&after);
+        moved.retain(|key| has(&before, key) != has(&after, key));
+        let step = |key: EntryKey| {
+            let step = (version(&before, &key)?, version(&after, &key)?);
+            Ok((key, step))
+        };
+        moved.into_iter().map(step).collect()
     }
 
     /// Later writes of the files write `at` left, when nobody else changed those since.
     fn over(&self, at: usize) -> Result<Option<Vec<Value>>> {
         let config = self.ctx.env.paths().config_dir();
-        let later = &self.receipts[at + 1..];
         let entries = &self.receipts[at].entries;
         let managed = entries.iter().map(|e| e.path.as_path()).collect();
-        let mut over: BTreeSet<&PathBuf> = BTreeSet::new();
+        let left = |i: usize, e: &ReceiptEntry| {
+            let after = tightened(&self.receipts[i + 1..], &e.path, &e.after);
+            (e.path.clone(), after)
+        };
+        let mut own = BTreeMap::new();
+        // What each of them is once the writes named so far are back.
+        let mut then = BTreeMap::new();
         for e in entries
             .iter()
             .filter(|e| e.written && !e.path.starts_with(config))
         {
             let now = self.writer.digest_among(&managed, &e.path)?;
-            if now == e.after || now == tightened(later, &e.path, &e.after) {
-                continue;
+            let (path, after) = left(at, e);
+            if now != e.after && now != after {
+                then.insert(path.clone(), now);
+                own.insert(path, after);
             }
-            let mut writes = later.iter().rev().flat_map(|r| &r.entries);
-            let last = writes.find(|l| l.written && l.path == e.path);
-            if last.is_none_or(|last| last.after != now) {
-                return Ok(None);
-            }
-            over.insert(&e.path);
         }
         let mut out = Vec::new();
         for i in (at + 1..self.receipts.len()).rev() {
             let entries = self.receipts[i].entries.iter();
-            let here = entries.filter(|e| e.written && over.contains(&e.path));
-            let fragments: Vec<_> = here.flat_map(|e| &e.fragments).collect();
-            if fragments.is_empty() {
+            let here = entries.filter(|e| e.written && then.contains_key(&e.path));
+            let here: Vec<_> = here.collect();
+            if here.is_empty() {
                 continue;
             }
             let row = match self.way(i)? {
@@ -224,8 +253,16 @@ impl<'a> Writes<'a> {
                 Way::None => return Ok(None),
                 Way::Back(row) => row,
             };
+            let steps = here.iter().map(|e| {
+                let (path, after) = left(i, e);
+                (path, (e.before.clone(), after))
+            });
+            if !back_from(&mut then, &steps.collect()) {
+                return Ok(None);
+            }
+            let changed = self.changed(i)?;
             let mut keys = Keys::new();
-            for f in fragments {
+            for f in here.iter().flat_map(|e| &e.fragments) {
                 for reader in &f.readers {
                     let slots = |kind| Slot::of(kind).iter();
                     let sources = f.sources.iter();
@@ -234,13 +271,23 @@ impl<'a> Writes<'a> {
                     }));
                 }
             }
-            let changed = &self.changed(i)? & &keys;
+            // Where it left nothing of its own, that is what went.
+            let bare = |e: &&ReceiptEntry| e.fragments.iter().all(|f| f.sources.is_empty());
+            if here.iter().any(bare) {
+                let gone = changed.iter().filter(|(_, (_, after))| after.is_none());
+                keys.extend(gone.map(|(k, _)| k.clone()));
+            }
             // A file that was put back has the entries it had.
-            keys.retain(|k| self.now.item(k).is_some());
-            let hit = if changed.is_empty() { keys } else { changed };
-            out.push(with_items(row, &hit));
+            keys.retain(|k| self.now.item(k).is_some() || changed.contains_key(k));
+            if keys.iter().any(|k| changed.contains_key(k)) {
+                keys.retain(|k| changed.contains_key(k));
+            }
+            if keys.is_empty() {
+                return Ok(None);
+            }
+            out.push(with_items(row, &keys));
         }
-        Ok(Some(out))
+        Ok((then == own).then_some(out))
     }
 
     fn way(&self, i: usize) -> Result<Way> {
@@ -302,7 +349,24 @@ fn list(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 
-fn with_items(mut row: Value, keys: &Keys) -> Value {
-    row["items"] = keys.iter().map(EntryKey::to_string).collect();
+fn with_items<'k>(mut row: Value, keys: impl IntoIterator<Item = &'k EntryKey>) -> Value {
+    row["items"] = keys.into_iter().map(EntryKey::to_string).collect();
     row
+}
+
+fn version(l: &Ledger, key: &EntryKey) -> Result<Option<String>> {
+    l.item(key).map(|item| item.version()).transpose()
+}
+
+/// Takes `steps` back in `then`. `false` when one of them is no longer as the write left it: the
+/// write cannot be taken back either.
+fn back_from<K: Ord + Clone>(
+    then: &mut BTreeMap<K, Option<String>>,
+    steps: &BTreeMap<K, Step>,
+) -> bool {
+    steps.iter().all(|(k, (before, after))| {
+        let as_left = then.get(k) == Some(after);
+        then.insert(k.clone(), before.clone());
+        as_left
+    })
 }

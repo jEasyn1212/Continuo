@@ -219,3 +219,78 @@ fn an_apply_after_a_decision_is_named_too() {
     done(lab.confirmed("sync.undo_apply", undo));
     assert!(edge.symlink_metadata().unwrap().is_symlink());
 }
+
+/// A skill became a copy and then a link again, so its place looks as the first apply left it and
+/// that one can go back at once. The two in between cannot any more, and neither of them is named
+/// for the other then.
+#[test]
+fn a_round_that_cannot_go_back_itself_is_not_named() {
+    let (lab, edge) = folded();
+    let first = apply(&lab, "codex");
+    let turned = ["copy", "symlink"].map(|way| {
+        install(
+            &lab,
+            &["codex", "codex/personal", "codex/work"].map(|t| (t, way)),
+        );
+        round(&lab);
+        done(decide(&lab, &fold("codex"), "accept"))["record"].clone()
+    });
+    let undo = json!({ "record": turned[0] });
+    let details = refused(&lab, "sync.undo_apply", undo.clone(), "blocked");
+    let items = [fold("codex")];
+    let last = json!([{ "kind": "round", "record": turned[1], "items": items }]);
+    assert_eq!(named(&details), last, "{details:#}");
+
+    done(lab.confirmed("local.rollback", json!({"receipt": first["receipt"]})));
+    assert!(edge.symlink_metadata().is_err());
+    for record in &turned {
+        let undo = json!({ "record": record });
+        let details = refused(&lab, "sync.undo_apply", undo, "blocked");
+        assert_eq!(details["first"], Value::Null, "{details:#}");
+    }
+}
+
+/// The same with a text that was changed and changed back.
+#[test]
+fn an_apply_that_cannot_go_back_itself_is_not_named() {
+    let lab = house();
+    let first = apply(&lab, "codex");
+    let original = fs::read(lab.library().join("notes/house.md")).unwrap();
+    rules(&lab, "Sweep first.\n");
+    let second = apply(&lab, "codex");
+    lab.reviewed(&[("notes/house.md", &original, false)]);
+    let third = apply(&lab, "codex");
+    let details = rollback(&lab, &second, "external_change");
+    let house = ["codex:always:house"];
+    assert_eq!(named(&details), json!([applied(&third, &house)]));
+
+    done(lab.confirmed("local.rollback", json!({"receipt": first["receipt"]})));
+    assert!(!lab.home.join(AGENTS).exists());
+    let details = rollback(&lab, &second, "external_change");
+    assert_eq!(details["first"], Value::Null, "{details:#}");
+}
+
+/// One of the later writes took the text away: it is named like the one that brought another.
+#[test]
+fn a_later_removal_is_named_too() {
+    let lab = house();
+    let first = apply(&lab, "codex");
+    let set = fs::read(lab.library().join("sets/common.toml")).unwrap();
+    lab.reviewed(&[("sets/common.toml", b"title = \"Shared\"\n", false)]);
+    let second = apply(&lab, "codex");
+    assert!(!text(&lab, AGENTS).contains("Label every folder."));
+    lab.reviewed(&[("sets/common.toml", &set, false)]);
+    rules(&lab, "Sweep first.\n");
+    let third = apply(&lab, "codex");
+
+    let details = rollback(&lab, &first, "external_change");
+    let house = ["codex:always:house"];
+    assert_eq!(
+        named(&details),
+        json!([applied(&third, &house), applied(&second, &house)]),
+        "{details:#}"
+    );
+    follow(&lab, &details);
+    done(lab.confirmed("local.rollback", json!({"receipt": first["receipt"]})));
+    assert!(!lab.home.join(AGENTS).exists());
+}
