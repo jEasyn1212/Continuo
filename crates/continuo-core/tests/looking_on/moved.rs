@@ -1,0 +1,268 @@
+//! Codex is not written for now, and its folder or its link was moved since Continuo made it. What
+//! arrives for Claude Code is asked about when Codex would read it as well, and only then.
+use super::*;
+use continuo_core::{format_v1::Set, v2::contract::ConfirmationRequest};
+
+const AT: &str = ".agents/skills";
+const OURS: &str = ".agents/skills/fold";
+const CLAUDE: &str = "paper/cc/skills/fold";
+
+/// Claude Code and Codex have the same skill, both with Continuo's link to it.
+fn both() -> (House, Value) {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    for agent in ["paper/cc", "paper/cx"] {
+        house.put(&format!("{agent}/skills/fold/SKILL.md"), FOLD);
+    }
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.import_all();
+    let batch = house.take_over();
+    assert_eq!(house.leads(OURS), house.home.join("library/skills/fold"));
+    (house, batch)
+}
+
+/// The program of Codex goes, and its folder of skills stays where it is.
+fn stopped() -> House {
+    let (house, _) = both();
+    fs::remove_dir_all(house.home.join(".local/lib/node_modules/@openai")).unwrap();
+    house.round();
+    house
+}
+
+/// Codex keeps its skills elsewhere. The takeover was given back as a whole, and Claude Code alone
+/// was applied again.
+fn given_back() -> House {
+    let (house, batch) = both();
+    house.moves_away();
+    let ask = |with: &Value| house.ok("local.takeover_revert_preview", with.clone());
+    let keep = ask(&json!({"batch": batch}))["external_conflicts"].clone();
+    let mut with = json!({"batch": batch, "keep": keep});
+    with["plan"] = ask(&with)["plan"].clone();
+    house.ok("local.takeover_revert", with);
+    fs::remove_dir_all(house.home.join(CLAUDE)).unwrap();
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    house.round();
+    house
+}
+
+impl House {
+    fn leads(&self, path: &str) -> PathBuf {
+        fs::read_link(self.home.join(path)).unwrap()
+    }
+
+    fn moves_away(&self) {
+        fs::create_dir_all(self.home.join("far")).unwrap();
+        fs::rename(self.home.join(AT), self.home.join("far/skills")).unwrap();
+        symlink(self.home.join("far/skills"), self.home.join(AT)).unwrap();
+    }
+
+    fn arrives(&self, text: &str) {
+        let skill = FOLD.replace("Once.", text);
+        self.pushed_by_another("skills/fold/SKILL.md", &skill);
+        self.round();
+    }
+
+    fn reads(&self, skill: &str, text: &str) -> bool {
+        self.read(&format!("{skill}/SKILL.md")).contains(text)
+    }
+
+    /// The links that keep the library's folder where it is.
+    fn holding(&self) -> Vec<String> {
+        let back = self.ok("local.status", json!({}))["held_back"].clone();
+        let links = back["links"].as_array().cloned().unwrap_or_default();
+        let shown = |l: Value| {
+            let path = Path::new(l["path"].as_str().unwrap());
+            path.strip_prefix(&self.home).unwrap().display().to_string()
+        };
+        links.into_iter().map(shown).collect()
+    }
+
+    fn row(&self, item: &str) -> Option<Value> {
+        self.waiting().into_iter().find(|row| row["item"] == item)
+    }
+
+    /// Accept what waits; the box the person saw.
+    fn confirms(&self, item: &str) -> ConfirmationRequest {
+        let with = json!({"item": item, "decision": "accept"});
+        let (done, mut asked) = self.asked("sync.decide", with);
+        done.unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        asked.remove(0)
+    }
+
+    /// `details` say once that Codex reads along, and through what.
+    fn names_codex<'a>(&self, details: impl IntoIterator<Item = &'a str>) {
+        let of_codex = details.into_iter().filter(|d| d.contains("Codex"));
+        let said: Vec<&str> = of_codex.collect();
+        assert!(
+            matches!(said[..], [only] if only.contains(OURS)),
+            "{said:?}"
+        );
+    }
+
+    fn waits_and_names_codex(&self, item: &str) {
+        let row = self.row(item).unwrap();
+        let effects = row["effects"].as_array().unwrap().iter();
+        self.names_codex(effects.map(|e| e["detail"].as_str().unwrap()));
+    }
+
+    fn box_names_codex(&self, item: &str) {
+        let shown = self.confirms(item);
+        self.names_codex(shown.effects.0.iter().map(|e| e.detail.as_str()));
+    }
+}
+
+/// The link in the folder that moved is still Continuo's, and no plan can point it at a copy. So
+/// the library's folder stays where it is: Codex goes on reading what it had, and there is nothing
+/// to ask about.
+#[test]
+fn what_is_still_ours_in_a_folder_that_moved_neither_asks_nor_changes() {
+    let house = given_back();
+    let library = house.home.join("library/skills/fold");
+    // A script waits for Claude Code. Codex does not get it, so nobody says it does.
+    house.pushed_by_another("skills/fold/run.sh", "#!/bin/sh\necho fold\n");
+    house.round();
+    let row = house.row("claude-code:skill:fold").unwrap();
+    assert!(!row["effects"].to_string().contains("Codex"), "{row:#}");
+    assert_eq!(house.holding(), [OURS]);
+    let shown = house.confirms("claude-code:skill:fold");
+    assert!(!format!("{shown:?}").contains("Codex"), "{shown:?}");
+    house.round();
+    assert!(house.home.join(CLAUDE).join("run.sh").exists());
+    assert!(!house.home.join(OURS).join("run.sh").exists());
+    assert!(house.reads(OURS, "Once."));
+
+    for text in ["Twice.", "Three times."] {
+        house.arrives(text);
+        assert_eq!(house.waiting(), Vec::<Value>::new());
+        assert!(house.reads(CLAUDE, text));
+        assert!(house.reads(OURS, "Once."));
+        assert_eq!(house.holding(), [OURS]);
+        // The person makes the same link again.
+        house.becomes("far/skills/fold", "library/skills/fold");
+        assert_eq!(house.leads(OURS), library);
+    }
+
+    // Back in its place, the link gets a copy of its own and holds nothing any more.
+    fs::remove_file(house.home.join(AT)).unwrap();
+    fs::rename(house.home.join("far/skills"), house.home.join(AT)).unwrap();
+    house.round();
+    assert_eq!(house.holding(), Vec::<String>::new());
+    assert_ne!(house.leads(OURS), library);
+    assert!(house.reads(OURS, "Once."));
+}
+
+/// The person pointed Continuo's link, at `link` now, at the skill of another agent, `theirs`: it
+/// is theirs now, and what arrives there reaches Codex too.
+fn asks_for_codex(house: &House, link: &str, (item, theirs): (&str, &str)) {
+    house.becomes(link, theirs);
+    house.arrives("Twice.");
+    for _ in 0..2 {
+        house.waits_and_names_codex(item);
+        assert!(house.reads(theirs, "Once.") && house.reads(OURS, "Once."));
+        house.round();
+    }
+    house.box_names_codex(item);
+    assert!(house.reads(theirs, "Twice.") && house.reads(OURS, "Twice."));
+
+    // Told once: the next text asks nothing.
+    house.arrives("Three times.");
+    assert_eq!(house.row(item), None);
+    assert!(house.reads(theirs, "Three times.") && house.reads(OURS, "Three times."));
+
+    // A script waits anyway. The list and the box say again who gets it.
+    house.pushed_by_another("skills/fold/run.sh", "#!/bin/sh\necho fold\n");
+    house.round();
+    house.waits_and_names_codex(item);
+    assert!(!house.home.join(OURS).join("run.sh").exists());
+    house.box_names_codex(item);
+    assert!(house.home.join(OURS).join("run.sh").exists());
+}
+
+const OF_CLAUDE: (&str, &str) = ("claude-code:skill:fold", CLAUDE);
+const OF_HERMES: (&str, &str) = ("hermes:skill:fold", "paper/hm/skills/fold");
+
+#[test]
+fn a_link_pointed_elsewhere_in_a_folder_that_moved_asks() {
+    asks_for_codex(&given_back(), "far/skills/fold", OF_CLAUDE);
+}
+
+#[test]
+fn a_link_pointed_elsewhere_where_it_was_made_asks() {
+    asks_for_codex(&stopped(), OURS, OF_CLAUDE);
+}
+
+/// Codex was applied by itself before the takeover, so giving that back leaves Continuo's link
+/// there. Hermes, which has copies, is applied again.
+fn applied_before() -> House {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.import_all();
+    house.pushed_by_another("skills/fold/SKILL.md", FOLD);
+    let mut set: Set = toml::from_str(&house.at_main("sets/common.toml").unwrap()).unwrap();
+    set.skills.push("fold".into());
+    let both = ["codex", "hermes"].map(str::to_owned).to_vec();
+    set.only.skills.insert("fold".into(), both);
+    let set = toml_edit::ser::to_string(&set).unwrap();
+    house.pushed_by_another("sets/common.toml", &set);
+    house.round();
+    house.ok("local.apply", json!({"target": "codex"}));
+    let batch = house.take_over();
+    house.give_back(&batch);
+    house.ok("local.apply", json!({"target": "hermes"}));
+    // Continuo's still, to the library or to a copy of what is there.
+    assert_ne!(house.leads(OURS), house.home.join(OF_HERMES.1));
+    assert!(house.reads(OURS, "Once."));
+    house
+}
+
+#[test]
+fn nor_is_a_link_somebody_replaced_ours_after_a_takeover_was_given_back() {
+    let house = applied_before();
+    asks_for_codex(&house, OURS, OF_HERMES);
+}
+
+#[test]
+fn also_when_its_folder_moved_since() {
+    let house = applied_before();
+    house.moves_away();
+    // As Continuo made it: Hermes goes on, and Codex keeps what it had.
+    house.arrives("Zero times.");
+    assert_eq!(house.waiting(), Vec::<Value>::new());
+    assert!(house.reads(OF_HERMES.1, "Zero times.") && house.reads(OURS, "Once."));
+    house.arrives("Once.");
+    asks_for_codex(&house, "far/skills/fold", OF_HERMES);
+}
+
+/// Codex keeps its skills elsewhere while it has a landing: that place stops and is named, and
+/// everybody else goes on.
+fn stops_alone(house: &House) {
+    house.moves_away();
+    for text in ["Twice.", "Three times."] {
+        house.arrives(text);
+        assert!(house.reads(CLAUDE, text));
+        assert!(house.reads(OURS, "Once."));
+        assert_eq!(house.holding(), [OURS]);
+        let rows = house.waiting();
+        assert!(
+            matches!(&rows[..], [row] if row["item"] == "codex:skill:fold"),
+            "{rows:#?}"
+        );
+    }
+    house.pushed_by_another(NOTE, "Desk rules, second.\n");
+    house.round();
+    assert_eq!(house.times("paper/cc/CLAUDE.md", "Desk rules, second."), 1);
+}
+
+#[test]
+fn a_folder_of_a_stopped_agent_that_moved_stops_only_itself() {
+    stops_alone(&stopped());
+}
+
+#[test]
+fn nor_does_one_of_an_agent_that_is_written() {
+    stops_alone(&both().0);
+}

@@ -350,8 +350,9 @@ impl Engine<'_> {
                     continue;
                 };
                 let targets = f.readers.clone();
-                let kept = package(&view.materializer(), &owned, path, targets)?;
-                if let Some(kept) = kept {
+                // What cannot be looked at, like a place behind a link the person made, says
+                // nothing here, and stops nobody else.
+                if let Ok(Some(kept)) = package(&view.materializer(), &owned, path, targets) {
                     out.entry(h.key.clone()).or_default().push(kept);
                 }
             }

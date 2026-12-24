@@ -471,9 +471,8 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let (host, given_back) = (env.adapters(), load_state(env.paths())?);
     let mut live: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
     for (instance, target) in back.ledger.rendered(env.paths())? {
-        if !back.ledger.started(&target.id, &instance)
-            || given_back.given_back(&target.id, &instance).is_some()
-        {
+        let standing = Standing::of(&back.ledger, &given_back, &target.id, &instance);
+        if matches!(standing, Standing::GivenBack | Standing::NotStarted) {
             continue;
         }
         let away = host.left_skills(&instance)?;
@@ -488,10 +487,12 @@ pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>>
     let mut out = Vec::new();
     for (path, leads) in links {
         let source = leads.as_ref().map(|rel| state.repo.join(rel));
-        if source.is_some_and(|source| live.contains(&(path.clone(), source))) {
+        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
+        // No decision writes behind a link the person made.
+        let follows = |source| link.is_none() && live.contains(&(path.clone(), source));
+        if source.is_some_and(follows) {
             continue;
         }
-        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
         let (reason, next) = match (link, leads) {
             (Some(link), _) => (
                 format!("{} 现在是一个链接，Continuo 不顺着它改里面的东西", shown(&link)),

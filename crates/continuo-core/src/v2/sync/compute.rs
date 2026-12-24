@@ -4,7 +4,7 @@
 //! rendered effects back to entries until nothing new is frozen, and decide whether the active
 //! worktree may advance.
 use super::{
-    noticed::{noticed, Noticed},
+    noticed::{along, noticed, Noticed},
     readers::{self, Reads},
     together::{layout, Together},
     Absent, Engine, Request, Unreadable,
@@ -305,6 +305,11 @@ fn touches(changed: &BTreeSet<String>, rel: &str) -> bool {
             .any(|p| p == rel || p.starts_with(&format!("{rel}/")))
 }
 
+/// `path` is seen only through a link the person made.
+fn behind_a_link(home: &Path, path: &Path) -> bool {
+    link_on_the_way(home, path).is_some_and(|link| link != path)
+}
+
 /// Whatever is on record and may be a link into `worktree` at something `changed` names, by its
 /// path: where it leads there, or `None` when it cannot be read. One seen through another link
 /// is judged where it really is, if that is on record too.
@@ -315,9 +320,8 @@ pub(crate) fn links_into(
     home: &Path,
 ) -> BTreeMap<PathBuf, Option<String>> {
     let elsewhere = |path: &Path| {
-        let behind = link_on_the_way(home, path).is_some_and(|link| link != path);
         let real = || Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?));
-        behind && real().is_some_and(|real| owned.contains_key(&real))
+        behind_a_link(home, path) && real().is_some_and(|real| owned.contains_key(&real))
     };
     let mut out = BTreeMap::new();
     for path in owned.keys() {
@@ -1454,7 +1458,7 @@ impl Engine<'_> {
         if changed.is_empty() {
             return Ok(Vec::new());
         }
-        let mut receipts = None;
+        let receipts = self.writer.receipts()?;
         for (path, rel) in links_into(self.worktree, &changed, owned, home) {
             let planned = r.native.changes.iter().position(|c| c.path == path);
             let settled = planned.is_some_and(|at| !r.native.changes[at].is_noop());
@@ -1468,20 +1472,7 @@ impl Engine<'_> {
             let Some(node) = held::read_node(&path)? else {
                 continue;
             };
-            // As Continuo made it, also where the person no longer has it managed.
-            let sha256 = node.sha256();
-            let live = fragments.iter_mut().find(|f| f.sha256.is_some());
-            let ours = match &live {
-                Some(f) => f.sha256.as_ref() == Some(&sha256),
-                None => {
-                    if receipts.is_none() {
-                        receipts = Some(self.writer.receipts()?);
-                    }
-                    let mut all = receipts.iter().flatten().flat_map(|r| &r.entries);
-                    all.any(|e| e.written && e.path == path && e.after.as_ref() == Some(&sha256))
-                }
-            };
-            let kept = match ours {
+            let kept = match transforms::swap::made(owned, &path, &node, &receipts) {
                 true => held::anything(paths, self.staging, h, &rel)?,
                 false => None,
             };
@@ -1489,7 +1480,7 @@ impl Engine<'_> {
                 continue;
             };
             let after = NodeState::Symlink { target: copy.path };
-            if let Some(f) = live {
+            if let Some(f) = fragments.iter_mut().find(|f| f.sha256.is_some()) {
                 f.sha256 = Some(after.sha256());
             }
             r.steps.push(format!(
@@ -1562,6 +1553,12 @@ impl Engine<'_> {
                 Some(rel) => links.insert(c.path.clone(), Some(rel)),
                 None => links.remove(&c.path),
             };
+        }
+        // One behind a link the person made is on record under a name nothing is written at: no
+        // plan points it at a copy, whoever else is served what it leads to.
+        let behind = |path: &PathBuf| behind_a_link(self.lock.guard().home(), path);
+        if links.keys().any(behind) {
+            return Ok(false);
         }
         let served = |path: &Path, rel: &str| {
             worktree_sources.contains(&self.worktree.join(rel)) && !r.out_of_reach.contains(path)
@@ -2347,7 +2344,14 @@ impl Engine<'_> {
                         .err("the adapter for this target is unavailable; it stays paused"));
                 } else {
                     for (k, list) in &beside {
-                        derived.entry(k.clone()).or_default().0.extend(news(list));
+                        let of = derived.entry(k.clone()).or_default();
+                        // Known readers ask nothing again, but where something asks they are named.
+                        let asks =
+                            !of.0.is_empty() || content.get(k).is_some_and(|e| !e.0.is_empty());
+                        of.0.extend(match asks {
+                            true => list.iter().map(|n| n.effect.clone()).collect(),
+                            false => news(list),
+                        });
                     }
                 }
                 break Some((served, rendered, moving, derived, beside, copies));
@@ -2397,7 +2401,8 @@ impl Engine<'_> {
                     waiting.entry(file).or_default().push((k, to.is_none()));
                 }
             }
-            if !waiting.is_empty() {
+            let held: BTreeSet<&EntryKey> = changed.keys().filter(|k| tiers.held(k)).collect();
+            if !held.is_empty() {
                 let known = match onlookers.take() {
                     Some(known) => known,
                     None => self.hooks.onlookers(Some(c), &l, &owned)?,
@@ -2421,6 +2426,29 @@ impl Engine<'_> {
                         let said = content.entry((*k).clone()).or_default();
                         if !said.0.contains(&e) {
                             said.0.push(e);
+                        }
+                    }
+                }
+                // Whatever it waits for: who would read it along with the landing it is for.
+                for (i, t) in pairs.iter().chain(&approved_rendered) {
+                    if !held.iter().any(|k| k.target == t.id) {
+                        continue;
+                    }
+                    let Ok(rendered) = self.host.render(i, t) else {
+                        continue;
+                    };
+                    for op in &rendered.plan.ops {
+                        let along = along(op.op.path(), &i.agent, &known, &library);
+                        let its = op.sources.iter();
+                        for k in
+                            its.flat_map(|s| keys_for(&t.id, s.kind, &s.id, |k| held.contains(k)))
+                        {
+                            let said = &mut content.entry(k).or_default().0;
+                            for e in &along {
+                                if said.iter().all(|s| s.detail != e.detail) {
+                                    said.push(e.clone());
+                                }
+                            }
                         }
                     }
                 }

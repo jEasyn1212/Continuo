@@ -12,7 +12,7 @@ use crate::{
         contract::{
             api::{KeptFile, KeptReason},
             plan::dir_mode_changed,
-            Changeset, EntryKind, FileChange, Fragment, NodeState, Ownership,
+            Changeset, EntryKind, FileChange, Fragment, NodeState, Ownership, Receipt,
         },
         secrets::sealed,
     },
@@ -34,6 +34,22 @@ pub fn owns(owned: &Ownership, path: &Path, node: &NodeState) -> bool {
             .iter()
             .any(|f| f.locator.is_none() && f.sha256.as_ref() == Some(&node.sha256()))
     })
+}
+
+/// The whole `node` at `path` is as Continuo made it: what is on record or, where the person no
+/// longer has it managed, what a receipt says was written there.
+pub fn made(owned: &Ownership, path: &Path, node: &NodeState, receipts: &[Receipt]) -> bool {
+    let Some(recorded) = owned.get(path) else {
+        return false;
+    };
+    let sha256 = node.sha256();
+    let mut live = recorded.iter().filter(|f| f.locator.is_none());
+    if let Some(live) = live.find_map(|f| f.sha256.as_ref()) {
+        return *live == sha256;
+    }
+    // Nothing may be left of the record but that there was one.
+    let mut written = receipts.iter().flat_map(|r| &r.entries);
+    written.any(|e| e.written && e.path == path && e.after.as_ref() == Some(&sha256))
 }
 
 /// The whole node Continuo recorded at `path`, if it still has one there.

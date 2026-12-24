@@ -7,6 +7,8 @@ use super::{
 };
 use std::os::unix::fs::symlink;
 
+mod moved;
+
 const SHARED: &str = "paper/cc/CLAUDE.md";
 const SOUL: &str = "paper/hm/SOUL.md";
 const NOTE: &str = "notes/claude-code-instructions.md";
