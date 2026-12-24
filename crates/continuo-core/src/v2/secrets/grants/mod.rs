@@ -58,8 +58,6 @@ pub(crate) mod revoke;
 mod spots;
 pub(crate) use found::Found;
 pub(crate) use keep::{connection, server, Keep, Kept, Left, Readers, Released};
-#[cfg(any(test, feature = "test-owner-auth"))]
-pub use ledger::testing;
 use ledger::Ledger;
 pub use ledger::{rollback_plan, rollback_plan_except};
 use place::Route;
