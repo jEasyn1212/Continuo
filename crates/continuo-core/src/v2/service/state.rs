@@ -23,7 +23,6 @@ use crate::{
         library::Library,
         secrets::sealed::Opener,
         sync::not_as_approved,
-        writer::Writer,
     },
     Error, Result,
 };
@@ -239,7 +238,6 @@ impl HeldBack {
             &trusted_staging(env, &state),
             &state.repo,
             env.home(),
-            &Writer::new(env.paths()).ownership()?,
             &self.ledger,
             &self.head,
         )

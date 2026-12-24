@@ -338,7 +338,8 @@ fn left_rows(
             let mut reviews = inputs.among(ctx, lock, &approved, |d| d.inspect(id))?;
             let mut steps = Vec::new();
             for r in &mut reviews {
-                let edited = !r.actions.is_empty();
+                // What is gone already does not keep the rest here.
+                let edited = !r.actions.is_empty() && r.status != Status::Deleted;
                 r.actions.retain(|a| *a == Action::Restore);
                 if waiting(ledger, r).is_empty() {
                     r.actions.clear();
@@ -574,11 +575,29 @@ fn requested<T>(
         basis.choose(ctx, &mut inputs, &ledger)?;
         review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
     } else if !items.is_empty() && action.is_some() {
+        // What was refused is not in the list of what waits.
+        let waits = ledger
+            .held
+            .iter()
+            .any(|h| items.contains(&h.key.to_string()));
+        let (why, then) = match waits {
+            true => (
+                "知识库的新版本还在等你决定",
+                "再接受或者不要（sync.held、sync.decide）",
+            ),
+            false => (
+                "知识库的新版本你选了不要",
+                "想要新版本，再让它重新问你一次（sync.held 的 declined、sync.unpin）",
+            ),
+        };
         return Err(Code::Blocked
-            .err("这一条还有改动在等你决定，在那以前只能换回确认过的内容")
+            .err(format!("这一处{why}，现在只能恢复成批准的那份，没有做任何改动"))
             .details(json!({
                 "items": items,
-                "next": format!("撤掉手改（action 写 restore）以后，{}", ledger.settle(Some(&review.region.target))),
+                "next": format!(
+                    "先恢复（local.reclaim 的 restore），{then}。恢复会换掉你手改的内容，想留着先自己另存一份；恢复以前的整个文件会备份在 {}",
+                    super::below_home(ctx.env.home(), &ctx.env.paths().writer_state())
+                ),
             })));
     }
     inputs
@@ -714,11 +733,19 @@ pub(super) fn reclaim_commit(
             Some(&inputs.active.state.repo),
         )
     })?;
+    // The file as it was, with what was edited.
+    let region = &plan.review.region;
+    let mut written = resolution.receipt.iter().flat_map(|r| &r.entries);
+    let backup = written
+        .find(|e| e.path == region.path)
+        .and_then(|e| e.backup.as_ref())
+        .map(|name| super::below_home(ctx.env.home(), &ctx.env.paths().writer_state().join(name)));
     let mut out = json!({
         "action": plan.action,
-        "target": plan.review.region.target,
+        "target": region.target,
         "commit": resolution.commit,
         "receipt": resolution.receipt.as_ref().map(|r| &r.id),
+        "backup": backup,
         "next": "收回的内容已经按这台电脑的规则应用，下一次同步才会推送",
     });
     // Review B M2: the confirmed reclaim commit goes through C4 in the same transaction, so

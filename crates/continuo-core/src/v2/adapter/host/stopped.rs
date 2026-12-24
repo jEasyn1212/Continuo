@@ -62,7 +62,8 @@ impl AdapterHost {
             .details(Value::Object(details))
     }
 
-    pub(super) fn name(&self, agent: &str) -> String {
+    /// What people call `agent`.
+    pub(in crate::v2) fn name(&self, agent: &str) -> String {
         match self.resolve(agent) {
             AdapterStatus::Available(adapter) => Adapter::info(&adapter).name.clone(),
             AdapterStatus::Missing { .. } => agent.to_owned(),

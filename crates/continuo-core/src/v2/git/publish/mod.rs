@@ -37,6 +37,7 @@ use crate::{
         },
         secrets::sealed::{self, Opener},
         service::ServiceEnv,
+        writer::begun,
     },
     Result,
 };
@@ -1140,7 +1141,7 @@ impl Staging {
     }
 
     /// Git stopped while it was writing `path` of `commit`: the old file is gone and nothing, or
-    /// only the beginning of the new one, is there.
+    /// the new one only [`begun`], is there. The whole of it with other permissions is an edit.
     fn cut_short(&self, worktree: &Path, commit: &str, path: &str) -> bool {
         let file = worktree.join(path);
         let meta = match fs::symlink_metadata(&file) {
@@ -1151,7 +1152,7 @@ impl Staging {
         meta.is_file()
             && fs::read(&file).is_ok_and(|now| {
                 let whole = self.git.run(&self.dir, &["cat-file", "blob", &blob], None);
-                whole.is_ok_and(|whole| now.len() < whole.len() && whole.starts_with(&now))
+                whole.is_ok_and(|whole| now != whole && begun(&now, &whole))
             })
     }
 

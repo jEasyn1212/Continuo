@@ -33,6 +33,7 @@ mod recovery;
 mod state;
 mod switch;
 
+pub(in crate::v2) use recovery::begun;
 pub use recovery::{Found, Unfinished};
 pub use state::Earlier;
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
@@ -338,7 +339,7 @@ impl Writer {
             let current = nodes::read_among(&managed, &entry.path)?;
             let after = if entry.written {
                 if !entry.left(&current) && !self.only_tightened(id, entry, &current)? {
-                    return Err(changed());
+                    return Err(changed().details(serde_json::json!({ "path": entry.path })));
                 }
                 self.backup(id, index, entry)?
             } else {

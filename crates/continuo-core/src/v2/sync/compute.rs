@@ -199,6 +199,9 @@ struct Rendered {
     barred: BTreeMap<String, Obstacle>,
 }
 
+/// Why nobody can say what a connection is in the file of its agent now.
+const UNREAD: &str = "现在读不出它在 agent 的文件里是什么样：文件打不开、内容坏了，或者认不出这个 agent 的版本；修好以后再来决定";
+
 /// The checkout cannot go where the connections of a decision or an undo need it.
 fn cannot_move(holding: &[Holding], item: &EntryKey, undo: bool) -> crate::Error {
     let mut seen = Vec::new();
@@ -913,6 +916,10 @@ impl Engine<'_> {
     /// returned too: the person wrote them, so the round's apply record leaves them out and
     /// undoing the round never takes their text back (review B N3).
     ///
+    /// What is gone from the file of an entry that `leaves` converged as well. That entry stays in
+    /// the record: nobody wrote it by hand. Where the whole file is not there it is not gone: it
+    /// is back with the file, so as long as the landing goes on it waits for that.
+    ///
     /// What a landing left `behind` where it was before says nothing about where it is now, nor
     /// does a place that cannot be read.
     fn hand_edits(
@@ -922,8 +929,10 @@ impl Engine<'_> {
         behind: &[left::Left],
         owned: &Ownership,
         known: &dyn Fn(&EntryKey) -> bool,
+        leaves: &dyn Fn(&EntryKey) -> bool,
     ) -> Result<HandEdits> {
         let mut out = HandEdits::default();
+        let goes = |keys: &BTreeSet<EntryKey>| !keys.is_empty() && keys.iter().all(leaves);
         let drift = Drift {
             host: self.host,
             writer: self.writer,
@@ -939,6 +948,10 @@ impl Engine<'_> {
             let mut converged: Option<Converged> = None;
             let left_skills = self.host.left_skills(instance)?;
             let hidden = self.host.obstacles(&t.id, instance, owned, &[])?;
+            let goes_on = candidate.iter().any(|(_, c)| c.id == t.id);
+            let file_away = |(path, locator): &Region| {
+                goes_on && locator.is_some() && self.host.not_there(owned, path).is_some()
+            };
             for review in drift.inspect(&t.id)? {
                 let region = (review.region.path.clone(), review.region.locator.clone());
                 let elsewhere =
@@ -951,6 +964,10 @@ impl Engine<'_> {
                 {
                     continue;
                 }
+                let sources = review.candidates.iter();
+                let keys: BTreeSet<EntryKey> = sources
+                    .flat_map(|s| keys_for(&review.region.target, s.kind, &s.id, known))
+                    .collect();
                 let reason = match review.status {
                     DriftStatus::Clean
                     | DriftStatus::Update
@@ -963,16 +980,20 @@ impl Engine<'_> {
                             None => converged.insert(self.converged(&next, t, known)?),
                         };
                         if converged.regions.contains(&region) {
-                            let mut keys = BTreeSet::new();
-                            for source in &review.candidates {
-                                let target = &review.region.target;
-                                keys.extend(keys_for(target, source.kind, &source.id, known));
-                            }
                             out.reclaimed.extend(keys.iter().cloned());
                             out.converged.entry(region).or_default().extend(keys);
                             continue;
                         }
                         Reason::HandEdit
+                    }
+                    // Gone already, and it is to go: taking it away writes nothing over an edit.
+                    DriftStatus::Deleted
+                        if goes(&keys)
+                            && !file_away(&region)
+                            && self.unused(candidate, &region)? =>
+                    {
+                        out.converged.entry(region).or_default().extend(keys);
+                        continue;
                     }
                     DriftStatus::Deleted | DriftStatus::PendingReview => Reason::HandEdit,
                     DriftStatus::Blocked => Reason::Effect {
@@ -981,12 +1002,10 @@ impl Engine<'_> {
                 };
                 out.regions.insert(region);
                 let obstacle = drift.obstacle(&review)?;
-                for source in &review.candidates {
-                    for key in keys_for(&review.region.target, source.kind, &source.id, known) {
-                        out.obstacles
-                            .extend(obstacle.clone().map(|e| (key.clone(), e)));
-                        out.keys.insert(key, reason.clone());
-                    }
+                for key in keys {
+                    out.obstacles
+                        .extend(obstacle.clone().map(|e| (key.clone(), e)));
+                    out.keys.insert(key, reason.clone());
                 }
             }
             if let Some(c) = converged {
@@ -995,6 +1014,27 @@ impl Engine<'_> {
         }
         out.reclaimed.retain(|k| !out.keys.contains_key(k));
         Ok(out)
+    }
+
+    /// Whether no landing of `candidate` is about to write this region. One that takes over from
+    /// another writes in the same place.
+    fn unused(
+        &self,
+        candidate: &[(Instance, ResolvedTarget)],
+        (path, locator): &Region,
+    ) -> Result<bool> {
+        for (instance, t) in candidate {
+            if !view::allowed(&self.host.scope(instance)?.write, path) {
+                continue;
+            }
+            let plan = self.host.render(instance, t).ok().map(|r| r.plan);
+            let mut users = Users::default();
+            users.add(&t.id, plan.as_ref(), &t.skills);
+            if !users.dropped(&t.id, path, locator) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Regions of `approved`'s target `t` whose native bytes equal what the same target
@@ -1225,20 +1265,26 @@ impl Engine<'_> {
                     }
                     return Err(e);
                 }
-                let (message, next) = if by == id {
+                let (message, reason, next) = if by == id {
                     (
                         "这台电脑现在没法判断这个落点，它的文件都不动",
-                        "让它的 agent 恢复正常，或者重新启用这个落点（缺什么看 adapter.list 和 layout.list），运行一次同步（sync.run），再决定一次",
+                        format!(
+                            "这个落点停用了，或者找不到它的 agent。恢复以后同步一次，再来决定；真的不用了，把它移出布局，再把它的目录 {} 挪走或者删掉，同步一次，就能接受移除",
+                            self.host.shown(old)
+                        ),
+                        "让它的 agent 恢复正常，或者重新启用这个落点（缺什么看 adapter.list 和 layout.list），运行一次同步（sync.run），再决定一次；真的不用了，先移出布局，再把它的目录挪走",
                     )
                 } else {
                     (
                         "布局里另一个落点用同一个目录，它在这台电脑上还没准备好，所以文件都不动",
+                        format!("落点 {by} 和它用同一个目录，现在停着；{by} 恢复以后，再来决定"),
                         "先启用那个落点，或者解决它停着的原因（看 layout.list），再决定一次",
                     )
                 };
                 return Err(Code::Blocked.err(message).details(serde_json::json!({
                     "target": id,
                     "waits_for": by,
+                    "reason": reason,
                     "next": next,
                 })));
             }
@@ -1684,6 +1730,7 @@ impl Engine<'_> {
         served: &[Served],
         approved: &[(Instance, ResolvedTarget)],
         by_hand: &BTreeSet<String>,
+        dropped: &dyn Fn(&str, &Instance) -> bool,
         owned: &Ownership,
     ) -> Result<Vec<Holding>> {
         let changed = self.staging.changed(h, c)?;
@@ -1692,7 +1739,7 @@ impl Engine<'_> {
         }
         let list: Vec<String> = changed.iter().cloned().collect();
         let mut out = Vec::new();
-        let mut hold = |path: &Path, why| out.push(Holding::file(path, self.home(), why));
+        let mut hold = |path: &Path, why: &str| out.push(Holding::file(path, self.home(), why));
         let edited = self.staging.unreviewed(self.worktree, h, &list)?;
         for path in self.staging.conflicts(self.worktree, &list)? {
             if !edited.contains(&path) {
@@ -1763,11 +1810,24 @@ impl Engine<'_> {
             }
         }
         // A link in a directory that is away comes back with it, and leads there then.
-        for (_, place) in self.links_away(approved, by_hand, owned)? {
+        for (id, place) in self.links_away(approved, by_hand, owned)? {
+            let mut reason =
+                "这个目录现在不在，里面有指向知识库的技能链接，它回来时会读到那里的内容".to_owned();
+            // The record of a landing the layout dropped goes first, and with it what may come
+            // back here.
+            let its = approved.iter().find(|(_, t)| t.id == id);
+            let its = its.filter(|(instance, _)| dropped(&id, instance));
+            let first = its.and_then(|(_, t)| effective::items(t).into_keys().next());
+            if let Some((slot, first)) = first {
+                let first = key_of(&id, slot, &first);
+                reason += &format!(
+                    "。落点 {id} 已经移出布局：先单独接受移除它（例如 {first}），再接受其余的"
+                );
+            }
             out.push(Holding {
                 item: None,
                 path: Some(place),
-                reason: "这个目录现在不在，里面有指向知识库的技能链接".into(),
+                reason,
             });
         }
         Ok(out)
@@ -1789,7 +1849,7 @@ impl Engine<'_> {
         let head = self.staging.worktree_head(self.worktree)?;
         let mut owned = self.writer.ownership()?;
         if let (Request::Round { .. }, Some(head)) = (request, &head) {
-            self.as_it_runs(&mut l, &owned, head)?;
+            self.as_it_runs(&mut l, head)?;
         }
         let approved = approved(&l);
         let mut approved_rendered = self.approved_rendered(&l)?;
@@ -1916,7 +1976,7 @@ impl Engine<'_> {
         // An undo is about what the last round found.
         let library = commit.as_deref().or(l.applied.as_deref());
         let stand = match library {
-            Some(to) => self.stand(&l, &owned, &desired, head.as_deref(), to)?,
+            Some(to) => self.stand(&l, &desired, head.as_deref(), to)?,
             None => Stand::default(),
         };
         // The code was refused: whatever else they wait for comes with the code that stays.
@@ -1948,7 +2008,16 @@ impl Engine<'_> {
             detail: "这个落点换了目录：写到新的目录，这里的移除".into(),
         };
         let known = |k: &EntryKey| approved.contains_key(k) || desired.contains_key(k);
-        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known)?;
+        // The library has it no more, or the layout the landing: not one that is only missing now.
+        let leaves = |k: &EntryKey| {
+            commit.is_some() && !desired.contains_key(k) && !missing.contains(&k.target)
+        };
+        // The layout has the landing no more, nor another one in its place.
+        let dropped = |id: &str, at: &Instance| {
+            let here = |(i, t): &(Instance, ResolvedTarget)| t.id == id || i.home == at.home;
+            commit.is_some() && !missing.contains(id) && !pairs.iter().any(here)
+        };
+        let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known, &leaves)?;
 
         // Classify.
         let mut tiers = Tiers::default();
@@ -2110,18 +2179,12 @@ impl Engine<'_> {
                     let mut details = e.details.clone().unwrap_or_else(|| serde_json::json!({}));
                     details["item"] = serde_json::json!(k.to_string());
                     if stand.asks(k) {
-                        // About a version the reason is a code, and the sentence is in `what`.
-                        let said = |key: &str| details[key].as_str().map(str::to_owned);
-                        let reason = match Code::ProbeFailed.is(&e) {
-                            true => None,
-                            false => said("what").or_else(|| said("reason")),
-                        };
-                        let why = match hand.keys.get(k) {
-                            Some(Reason::Effect { .. }) => {
-                                "现在判断不了它在这台电脑上的样子（agent 不在，或者版本认不出）"
-                            }
-                            Some(_) => "它在 agent 的文件里被手改过，要先决定留哪一份",
-                            None => reason.as_deref().unwrap_or(&e.message),
+                        let said = |name: &str| details[name].as_str().map(str::to_owned);
+                        // Some reasons are words for programs.
+                        let reason = said("reason").filter(|reason| !reason.is_ascii());
+                        let why = match (said("what"), said("next")) {
+                            (Some(what), Some(next)) => format!("{what}。{next}"),
+                            _ => reason.unwrap_or_else(|| e.message.clone()),
                         };
                         details["holding"] = serde_json::json!([Holding::item(k, why)]);
                     }
@@ -2136,6 +2199,17 @@ impl Engine<'_> {
                         let first = its.clone().find(|k| stand.asks(k)).or_else(|| its.next());
                         first.map_or(e.clone(), |k| named(k, e))
                     })?;
+                }
+                // Nobody can say what an agent has of the ones whose file is not there. One of a
+                // landing that is in the layout no more may leave all the same.
+                let away = self.away(
+                    &l,
+                    &owned,
+                    (all.iter())
+                        .filter(|k| hand.keys.contains_key(k) || stand.asks(k) && !leaves(k)),
+                )?;
+                if !away.is_empty() {
+                    return Err(self.without(&away, false));
                 }
                 // A released value may still be in what the person edited where `k` is written.
                 let now = pairs.iter().chain(&approved_rendered);
@@ -2189,10 +2263,14 @@ impl Engine<'_> {
                     }
                     if h.class == Class::Pause {
                         let unknown = |e: &&Effect| e.kind == EffectKind::Unknown;
+                        let effects = redacted(&h.effects);
+                        let why = effects.0.iter().find(unknown).map(|e| e.detail.as_str());
+                        let unread = matches!(hand.keys.get(k), Some(Reason::Effect { .. }));
+                        let why = why.or(unread.then_some(UNREAD));
                         let mut details = which();
-                        if let Some(e) = redacted(&h.effects).0.iter().find(unknown) {
-                            details["reason"] = serde_json::json!(e.detail);
-                        }
+                        details["reason"] = serde_json::json!(
+                            why.unwrap_or("现在判断不了这次改动会带来什么，先停着")
+                        );
                         return Err(Code::Blocked
                             .err("判断不了这个改动会带来什么，先停在这里")
                             .details(details));
@@ -2205,13 +2283,16 @@ impl Engine<'_> {
                             return Err(Code::Blocked.err(
                                 "这台电脑现在没法判断这一条（agent 不在，或者认不出版本），先保持原样",
                             )
-                            .details(which()))
+                            .details(serde_json::json!({ "item": k.to_string(), "reason": UNREAD })))
                         }
                         Some(_) => {
                             return Err(Code::ExternalChange.err(
                                 "agent 的文件被手工改过，先处理那处手改，再接受",
                             )
-                            .details(serde_json::json!({ "next": transforms::BY_RECLAIM })))
+                            .details(serde_json::json!({
+                                "reason": self.edited(),
+                                "next": "先换回批准的那份（local.reclaim 的 restore），再来接受；手改会被换掉，想留着先自己另存一份",
+                            })))
                         }
                         None => {}
                     }
@@ -2268,6 +2349,13 @@ impl Engine<'_> {
                 }
                 for change in &r.changes {
                     standing(&change.key.target).check(&change.key.target)?;
+                }
+                // What goes with it is back with its file. A landing whose directory is not there
+                // waits as a whole, below.
+                let mut away = self.away(&l, &owned, r.changes.iter().map(|c| &c.key))?;
+                away.retain(|a| !a.directory);
+                if !away.is_empty() {
+                    return Err(self.without(&away, true));
                 }
                 // Taking back is the person's way out, so it does not wait for a version: it is
                 // written for the one on record, the last one Continuo wrote for.
@@ -2387,7 +2475,7 @@ impl Engine<'_> {
         let mut ways = {
             let after = changed.iter().map(|(k, (_, _, v))| (k, v.as_ref()));
             let undo = matches!(request, Request::Undo { .. });
-            self.ways(&commit, &head, &owned, &approved, after, undo, &mut holding)?
+            self.ways(&commit, &head, &approved, after, undo, &mut holding)?
         };
         // The orders a decision accepts, with the ones they replace. Any other stays out of it.
         let mut turned: BTreeMap<String, Turned> = BTreeMap::new();
@@ -2716,6 +2804,15 @@ impl Engine<'_> {
                         !keys_for(t, *kind, id, |k| moving_keys.contains(k)).is_empty()
                     })
                 {
+                    let dropped = |k: &&EntryKey| {
+                        let mut all = rendered.dropped.iter();
+                        all.any(|(t, kind, id)| !keys_for(t, *kind, id, |of| of == *k).is_empty())
+                    };
+                    let away = self.away(&l, &owned, moving_keys.iter().filter(dropped))?;
+                    if !away.is_empty() {
+                        let undo = matches!(request, Request::Undo { .. });
+                        return Err(self.without(&away, undo));
+                    }
                     let details = serde_json::json!({ "next": transforms::BY_RECLAIM });
                     // A released value may still be in what the person edited.
                     let moves = |_: &Path, f: &Fragment| {
@@ -2763,7 +2860,7 @@ impl Engine<'_> {
             }
             // Those that would run other code there than they are approved with.
             let odd = match &w {
-                Some(w) => self.unlike(&owned, &then, w)?,
+                Some(w) => self.unlike(&then, w)?,
                 None => BTreeSet::new(),
             };
             let (own, others): (BTreeSet<_>, BTreeSet<_>) =
@@ -2785,6 +2882,7 @@ impl Engine<'_> {
                         &served,
                         &approved_rendered,
                         &by_hand,
+                        &dropped,
                         &owned,
                     )?;
                     if !kept.is_empty() {
@@ -3108,7 +3206,8 @@ impl Engine<'_> {
                         since: previous.map_or(self.now, |h| h.since),
                         effects,
                         loads: stand.asks(k),
-                        unloads: stand.asks(k) && desired.get(k).is_none_or(|v| reads(v).is_none()),
+                        unloads: stand.asks(k)
+                            && (desired.get(k)).map_or(leaves(k), |v| reads(v).is_none()),
                         unreachable: paused.then(place).flatten().cloned(),
                     });
                 }
@@ -3237,7 +3336,13 @@ impl Engine<'_> {
         }
         if !matches!(request, Request::Round { .. }) {
             let undo = matches!(request, Request::Undo { .. });
-            summary.extend(self.runs_then(&owned, &then, &moving, &stand, [&head, &w], undo)?);
+            summary.extend(self.runs_then(&then, &moving, &stand, [&head, &w], undo)?);
+            // It is taken off the record while the agent may still have it.
+            let gone = |k: &&EntryKey| moving[*k].is_none();
+            let loads = |k: &EntryKey| approved.get(k).and_then(reads).is_some();
+            for a in self.away(&l, &owned, moving.keys().filter(gone))? {
+                summary.push(a.stays(loads));
+            }
         }
         for t in turned.keys() {
             let landing = next.landings.get(t);

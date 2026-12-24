@@ -574,9 +574,17 @@ fn size(node: &Option<NodeState>) -> Option<usize> {
     }
 }
 
+/// Whether `content` is what a process that ended while it was writing `whole` leaves: a prefix of
+/// it, and where the size was there before the bytes, zeros up to where it got.
+pub(in crate::v2) fn begun(content: &[u8], whole: &[u8]) -> bool {
+    let filled = content.iter().zip(whole).take_while(|(a, b)| a == b);
+    content.len() <= whole.len() && content[filled.count()..].iter().all(|byte| *byte == 0)
+}
+
 /// A temporary file an earlier version was still filling when the process ended: created
-/// private (at most 0600) or already at the final mode, holding a prefix of the journaled
-/// bytes. Its bytes are known, so recovery may remove it; anything else stays and blocks.
+/// private (at most 0600) or already at the final mode, and no more than [`begun`]. All of that is
+/// known, so recovery may remove it; anything else stays and blocks. This version lets nobody
+/// open such a file before it is whole ([`nodes::unfinished`]).
 fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
     match (temp, journaled) {
         (
@@ -585,7 +593,7 @@ fn partial(temp: &Option<NodeState>, journaled: &Option<NodeState>) -> bool {
                 content: full,
                 mode: target,
             }),
-        ) => full.starts_with(content) && (mode == target || mode & !0o600 == 0),
+        ) => begun(content, full) && (mode == target || mode & !0o600 == 0),
         // Created private, not yet at the final permissions, and nothing is put in it.
         (Some(NodeState::DirMode { mode }), Some(NodeState::DirMode { .. })) => mode & !0o700 == 0,
         _ => false,
