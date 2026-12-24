@@ -735,7 +735,8 @@ impl Batch {
                 let secret = envelope::decrypt(&bytes, &key)?;
                 expected.push(sha256_hex(&secret));
                 let text = std::str::from_utf8(&secret).map_err(|_| pending())?;
-                lost |= common(route, text);
+                let around = route.asks.entry.to_string();
+                lost |= known::common([&around, &route.pointer], text);
                 slot.fill(&route.asks.codec, entry, text)?;
             }
         }
@@ -796,17 +797,6 @@ impl Batch {
         change.fragments = fragments;
         Ok(installed)
     }
-}
-
-/// A value shorter than this is easily a part of something else.
-const SHORT: usize = 8;
-
-/// Nobody finds this value again among other text: it is a word like any other, or one of those
-/// Continuo writes around it.
-fn common(route: &Route, value: &str) -> bool {
-    let around = route.asks.entry.to_string();
-    let texts = [around.as_str(), route.pointer.as_str()];
-    value.chars().count() < SHORT || texts.iter().any(|text| text.contains(value))
 }
 
 fn too_common(route: &Route) -> crate::Error {

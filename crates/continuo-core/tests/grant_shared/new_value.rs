@@ -364,6 +364,67 @@ fn a_value_that_is_not_published_yet_is_found_without_the_copies() {
     by_hand(TOML, false, false);
 }
 
+/// The new value is a word like any other, and the file has it where it is none: the person is
+/// told that it is their new value, not to delete what is no secret, and another one helps.
+#[test]
+fn a_new_value_like_any_other_word_is_what_is_in_the_way() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    let whole = desk.text(CONFIG);
+    let start = Kept::of(&desk);
+    for word in ["paper", "a"] {
+        start.back(&desk);
+        draft(&desk, "press", word);
+        let way = ["「press」", "还没发布的新值", "太短或太常见", "secret.set"];
+        let (done, _) = TOML.revoke(&desk);
+        let e = done.unwrap_err().message;
+        says(&e, &way);
+        assert!(!e.contains("另有一份同样的内容"), "{e}");
+        let there = Kept::of(&desk);
+        desk.spare();
+        let e = desk.call("local.apply", json!({"target": "codex/spare"}));
+        let e = e.unwrap_err().message;
+        says(&e, &way);
+        assert!(!e.contains("另有一份同样的内容"), "{e}");
+        assert_eq!(desk.text(CONFIG), whole);
+        // The same once the connection was edited as well.
+        there.back(&desk);
+        let edited = whole.replace("press.paper.invalid/mcp", "press.paper.invalid/mine");
+        TOML.write(&desk, &edited);
+        let (_, said) = row(&desk, "codex/work", "press");
+        says(&said, &way);
+
+        // As it says.
+        there.back(&desk);
+        draft(&desk, "press", NEW);
+        let (done, asked) = TOML.revoke(&desk);
+        done.unwrap();
+        says(&asked, &["密钥不再留在这个文件里"]);
+        assert!(!desk.text(CONFIG).contains(PRIVATE));
+    }
+}
+
+/// The value was taken out of the connection by hand, and another setting says what the short new
+/// value says: that word is not replaced by the name of the secret.
+#[test]
+fn a_short_new_value_is_not_taken_out_of_another_setting() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    draft(&desk, "press", "plum");
+    let edited = desk.text(CONFIG).replace(PRIVATE, "nothing");
+    let edited = TOML.beside(&edited, "plum");
+    TOML.write(&desk, &edited);
+    let way = ["「press」", "还没发布的新值", "太短或太常见", "secret.set"];
+    says(&row(&desk, "codex/work", "press").1, &way);
+    let (done, _) = TOML.revoke(&desk);
+    says(&done.unwrap_err().message, &way);
+    assert_eq!(desk.text(CONFIG), edited);
+
+    draft(&desk, "press", NEW);
+    assert_eq!(row(&desk, "codex/work", "press").0, "pending");
+    assert_eq!(desk.text(CONFIG), edited);
+}
+
 /// Kept here, and this device cannot open it now.
 #[test]
 fn a_value_that_is_not_published_yet_and_nobody_can_open_is_not_called_gone() {
