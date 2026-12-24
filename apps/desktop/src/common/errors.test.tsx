@@ -195,6 +195,47 @@ test("Why macOS did not verify the owner is told apart", () => {
   for (const title of titles) expect(title).toContain("没有做任何改动");
 });
 
+test("An operation whose push was interrupted is named, with the one step that helps", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw words", {
+      reason: "publication_unsettled",
+      operation: "library.encrypt",
+      next: "sync.run",
+    }),
+  );
+  expect(title).toContain("「整份加密」");
+  expect(next).toContain("立即同步");
+});
+
+test("Each way an interrupted push can end says what the person can do", () => {
+  const said = (details: Record<string, unknown>) => {
+    const text = describeError(
+      new ServiceError("blocked", "raw words", details),
+    );
+    expect(JSON.stringify(text.title + text.next)).not.toContain("raw words");
+    return `${text.title}。${text.next}`;
+  };
+  const reason = "publication_unsettled";
+  for (const [stop, what] of [
+    ["built_on", "没有推上去"],
+    ["taken_back", "私有仓被退回去了"],
+    ["replaced", "现在里面没有它"],
+  ]) {
+    const text = said({ reason, stop, operation: "device.approve" });
+    expect(text).toContain(what);
+    expect(text).toContain("「需要修复」");
+    expect(text).not.toContain("立即同步");
+  }
+  const undo = "要取消信任，另外移除这台设备";
+  expect(said({ reason: "publication_arrived", undo })).toContain(undo);
+  const file = "~/.config/continuo/state/secrets/device.json";
+  const damaged = said({ reason: "record_damaged", file });
+  expect(damaged).toContain(file);
+  expect(damaged).toContain("重建这份记录");
+  const denied = { publication: "unknown", reason: "push_permission" };
+  expect(said(denied)).toContain("推送权限");
+});
+
 test("An agent that is not written because of its version is named, with what to do", () => {
   for (const [code, reason] of [
     ["blocked", "version_unknown"],

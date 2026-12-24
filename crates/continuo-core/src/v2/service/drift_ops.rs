@@ -456,7 +456,9 @@ fn requested<T>(
     let action = action(params)?;
     let ledger = effective_ops::ledger(ctx.env)?;
     if matches!(action, Some(Action::Reclaim)) {
-        crate::v2::secrets::publish::Vault::open(ctx.env)?.require_member()?;
+        let vault = crate::v2::secrets::publish::Vault::open(ctx.env)?;
+        vault.require_member()?;
+        vault.idle()?;
     }
     let mut basis = basis(ctx, &inputs, &ledger, params)?;
     basis.choose(ctx, &mut inputs, &ledger)?;
