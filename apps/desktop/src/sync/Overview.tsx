@@ -13,6 +13,7 @@ import {
   NotYet,
   Panel,
   PathText,
+  Said,
   patient,
   SaveStates,
   saveStates,
@@ -599,10 +600,28 @@ function Reason({ error, openTab }: Stop) {
   const details = error instanceof ServiceError ? error.details : {};
   const code = error instanceof ServiceError ? error.code : "";
   const findings = findingsOf(error);
+  if (details.reason === "note_head" && details.from === "remote")
+    return (
+      <div className="notice error" role="alert">
+        <strong>取回来的改动里有一篇笔记读不了，没有合进来</strong>
+        <p>
+          <Said text={(error as Error).message} />。
+        </p>
+        <p>
+          它是在别的电脑上直接用 Git
+          推上去的。历史里的每次提交都要检查，所以在那边改好再推，这里还是会停下，这一版还没有办法跳过那一次。这台电脑上的内容没有变，照常能用。
+        </p>
+      </div>
+    );
   if (findings.length)
     return (
       <div className="notice error" role="alert">
         <strong>有内容不该进仓库，已经拦下，没有推送</strong>
+        {details.reason === "note_head" && (
+          <p>
+            <Said text={(error as Error).message} />。
+          </p>
+        )}
         <Findings findings={findings} />
         <p>处理完后，点「只检查，不推送」再看一次。</p>
       </div>

@@ -190,11 +190,16 @@ export interface SecretList {
     target: string;
     entry?: string;
     /** `lapsed`: the release no longer holds, and the value still stands in the file.
-     * `unknown`: cannot be told now, a change waits; an earlier value may still stand there. */
-    status: "granted" | "pending" | "lapsed" | "unknown";
+     * `unknown`: cannot be told now, a change waits; an earlier value may still stand there.
+     * `recorded`: nothing is written yet, the apply or takeover of the landing writes it. */
+    status: "granted" | "recorded" | "pending" | "lapsed" | "unknown";
     /** Other landings that read the same file, also those without this connection. The ones with
      * it have their own row, and are released and taken back together with this one. */
     with?: string[];
+    /** Agents Continuo does not write for now that read the file through a link, in words. */
+    beside?: string[];
+    /** Those of them who came after the release, which does not count for them. */
+    newcomers?: string[];
   }[];
 }
 
@@ -267,7 +272,7 @@ const EFFECT_REASONS: Record<string, string> = {
 const REASONS: Record<string, string> = {
   off: "你设置了不自动应用这类改动。",
   pinned: "你在本机撤回过它，之后的改动都先问你。",
-  own: "那个位置上已经有 agent 自己的内容。选「不要这个候选」，就一直留着它。",
+  own: "那个位置上已经有 agent 自己的内容。选「不要这次改动」，就一直留着它。",
   hand_edit: "本机的原生文件被手工改过，自动写入会盖掉那份改动。",
   double_edit: "两台电脑都改过这一项。",
   layout: "这个落点是新的、被去掉了，或者它的位置和设置变了。",

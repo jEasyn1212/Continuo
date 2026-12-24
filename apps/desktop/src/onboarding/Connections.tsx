@@ -1,4 +1,5 @@
 import {
+  ReadsAlong,
   call,
   LandingLabel,
   useLocalAction,
@@ -97,6 +98,9 @@ interface Use {
   status?: string;
   /** Other landings that read the same file, also those without this connection. */
   with?: string[];
+  /** See `SecretList`. */
+  beside?: string[];
+  newcomers?: string[];
 }
 
 export const byConnection = (dependents: Dependent[]) => {
@@ -132,7 +136,9 @@ function Release({
           <LandingLabel agent={agent} landing={target} />
         </span>
         {granted ? (
-          <span className="tag done">上次在这里放行过</span>
+          <span className="tag done">
+            {use?.status === "recorded" ? "已记下" : "上次在这里放行过"}
+          </span>
         ) : (
           <button
             type="button"
@@ -168,6 +174,11 @@ function Release({
           </button>
         )}
       </div>
+      {use?.status === "recorded" && (
+        <p className="muted">
+          还没写进配置：应用或接管这个落点时一起写，那时的确认里会列出来。
+        </p>
+      )}
       {!granted && use?.status === "lapsed" && (
         <p className="warn-text">以前的放行已失效，文件里还留着密钥。</p>
       )}
@@ -177,6 +188,7 @@ function Release({
           也读得到这个文件，其中用这条连接的会一起放行。
         </p>
       )}
+      <ReadsAlong use={use} />
       <Ended
         change={change}
         now="这个连接还没有显示放行成功，先当作不能用。重新放行一次是安全的。"

@@ -108,11 +108,9 @@ test("Why a landing is not written has its own words, and what to do", () => {
     "given_back",
     "not_started",
     "takeover_lost",
-    "not_applied",
     "takeover_record",
   ]) {
-    if (!["not_applied", "takeover_record"].includes(reason))
-      expect(standing).toContain(`"${reason}"`);
+    if (reason !== "takeover_record") expect(standing).toContain(`"${reason}"`);
     const { title, next } = describeError(
       new ServiceError("blocked", "raw words", { reason, target: "codex" }),
     );
@@ -157,6 +155,28 @@ test("What stands in the way of a release or of taking it back is told in plain 
   expect(edited.title).toContain("手改过");
   expect(edited.next).toContain("/tmp/config.toml");
   expect(edited.title + edited.next).not.toContain("native_changed");
+  // For a release: which agent, which connection, and what has to be done first.
+  const why = (more: object) =>
+    said("blocked", "raw", {
+      ...{ reason: "native_changed", for: "codex/work", entry: "press" },
+      ...{ path: "/Users/ann/.codex/config.toml", ...more },
+    });
+  for (const [more, ...words] of [
+    [{ why: "own" }, "不是 Continuo 写的", "接管", "~/.codex/config.toml"],
+    [{ why: "not_applied" }, "还没有对它应用过", "应用这个落点"],
+    [{ why: "edited" }, "手改过", "选好留哪一份", "~/.codex/config.toml"],
+    [{ reason: "no_route" }, "没有用到这个密钥", "不用放行"],
+    [{ reason: "no_route", why: "not_here" }, "停用", "放回布局"],
+  ] as [object, ...string[]][]) {
+    const { title, next } = why(more);
+    expect(title).toContain("codex/work");
+    for (const word of words) expect(title + next).toContain(word);
+  }
+  expect(why({ why: "own" }).title).toContain("「press」");
+  const note = "笔记「desk」第 3 行读不了";
+  expect(said("invalid_format_v1", note, { reason: "note_head" }).next).toBe(
+    `${note}。改好以后再试一次。`,
+  );
   expect(
     said("blocked", "raw", { reason: "ambiguous_route", entries: ["a", "b"] })
       .title,

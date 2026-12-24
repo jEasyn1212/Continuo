@@ -3,6 +3,7 @@ import { OPERATIONS } from "../operations";
 import type { Part } from "./shell";
 import { useTitle } from "./agents";
 import { plainText } from "./plain";
+import { place } from "./visible";
 import { waitsForAgent } from "./stopped";
 
 export interface ErrorText {
@@ -239,10 +240,6 @@ export const besideStep = (beside: Beside[]): Part | "overview" | null => {
 
 /** Why nothing is written into a landing, or released for it (`details.reason`). */
 const CLOSED: Record<string, [title: string, next: string]> = {
-  not_applied: [
-    "还没有写进这个 agent，所以没有放行",
-    "先到本机应用页应用这个落点，或者接管，再回来放行。应用不用等放行：没放行的连接先待配置，其他内容照常写。",
-  ],
   takeover_record: [
     "这是接管写进去的，没有撤回",
     "接管动过的文件只能整批退回：到本机应用页的「接管」里点「预览整批退回」。",
@@ -302,6 +299,40 @@ const STOPS: Record<string, string> = {
 const IN_FILE = ["duplicate_key", "unusual_format", "value_remains"];
 
 type Title = (landing: string) => string;
+
+/** Why a secret is not released for one landing (`details.for`), and what comes first. */
+function notReleased(
+  { reason, why, entry, path }: ServiceError["details"],
+  landing: string,
+): [title: string, next: string] {
+  const connection = entry ? `连接「${String(entry)}」` : "连接";
+  const file = path ? ` ${place(String(path))} 里` : "";
+  if (reason === "no_route")
+    return why === "not_here"
+      ? [
+          `${landing} 不在这台电脑现在用的布局里，或者在这里停用了，没有放行`,
+          "它现在没有要放行的连接。要用它，先把它放回布局，或者重新启用。",
+        ]
+      : [
+          `${landing} 没有用到这个密钥的${connection}，不用放行`,
+          "刷新以后，看列出来的是哪些连接。",
+        ];
+  if (why === "own")
+    return [
+      `${landing} 的${connection}没有放行：已经有一条同名的，不是 Continuo 写的`,
+      `它在${file || "它自己的配置里"}。先到「本机应用」页接管这个 agent，把它交给 Continuo，再回来放行。`,
+    ];
+  if (why === "not_applied")
+    return [
+      `${landing} 的${connection}没有放行：还没有对它应用过这条连接`,
+      "先到「本机应用」页应用这个落点，再回来放行。",
+    ];
+  return [
+    `${landing} 的${connection}没有放行：文件里这一条被手改过`,
+    `先到「本机应用」页看清${file}改了什么，选好留哪一份，再回来放行。`,
+  ];
+}
+
 export function describeError(
   error: unknown,
   title: Title = (landing) => landing,
@@ -432,6 +463,20 @@ export function describeError(
       next: `${plainText(message)}。`,
       detail: detailOf(code, message, details),
     };
+  if (details.reason === "note_head")
+    return {
+      title: "有一篇笔记的开头读不了，没有做任何改动",
+      next: `${plainText(message)}。改好以后再试一次。`,
+      detail: detailOf(code, message, details),
+    };
+  if (typeof details.for === "string") {
+    const [why, next] = notReleased(details, title(details.for));
+    return {
+      title: why,
+      next,
+      detail: detailOf(code, message, details),
+    };
+  }
   if (details.reason === "native_changed")
     return {
       title: "这条连接在文件里被手改过，没有动它",

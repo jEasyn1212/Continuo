@@ -86,6 +86,21 @@ test("a secret an import named is known by the connections that use it", () => {
   );
 });
 
+test("effects that look the same are one line, for two files they are two", () => {
+  const effect = (path: string | null, entry: string) =>
+    ({ kind: "external_import", detail: "引用外部文件", path, entry }) as never;
+  render(
+    <Effects
+      effects={[
+        effect("/Users/me/a.md", "x"),
+        effect("/Users/me/a.md", "y"),
+        effect("/Users/me/b.md", "x"),
+      ]}
+    />,
+  );
+  expect(screen.getAllByRole("listitem")).toHaveLength(2);
+});
+
 test("the path of an effect starts its own line", () => {
   render(
     <Effects
