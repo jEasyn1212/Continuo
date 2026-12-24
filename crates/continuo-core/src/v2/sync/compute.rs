@@ -1450,7 +1450,38 @@ impl Engine<'_> {
         Ok(out)
     }
 
-    /// Readers of paths the switch from `h` to `c` changes stay on the approved version.
+    /// The managed links into the worktree that would lead to something new after the switch, which
+    /// changes what `changed` names, and that `r` does not serve: nobody approved that for who
+    /// reads them.
+    fn unserved(
+        &self,
+        changed: &BTreeSet<String>,
+        r: &Rendered,
+        served: &[Served],
+        owned: &Ownership,
+    ) -> BTreeSet<PathBuf> {
+        let mut links = links_into(self.worktree, changed, owned, self.lock.guard().home());
+        for c in &r.native.changes {
+            match leads_into(self.worktree, changed, &c.after) {
+                Some(rel) => links.insert(c.path.clone(), Some(rel)),
+                None => links.remove(&c.path),
+            };
+        }
+        let sources: BTreeSet<PathBuf> = served
+            .iter()
+            .flat_map(|s| s.rendered.skills.iter().map(|k| k.source.clone()))
+            .filter(|p| p.starts_with(self.worktree))
+            .collect();
+        links.retain(|path, rel| {
+            let rel = rel.as_ref();
+            r.out_of_reach.contains(path)
+                || rel.is_none_or(|rel| !sources.contains(&self.worktree.join(rel)))
+        });
+        links.into_keys().collect()
+    }
+
+    /// Readers of paths the switch from `h` to `c` changes stay on the approved version. `links`
+    /// are the links that keep it from that.
     fn isolated(
         &self,
         h: &str,
@@ -1461,11 +1492,13 @@ impl Engine<'_> {
         staying: &[Reads],
         by_hand: &BTreeSet<String>,
         owned: &Ownership,
+        links: &mut BTreeSet<PathBuf>,
     ) -> Result<bool> {
         let changed = self.staging.changed(h, c)?;
         if changed.is_empty() {
             return Ok(true);
         }
+        *links = self.unserved(&changed, r, served, owned);
         if changed.iter().any(|p| staying.iter().any(|r| r.code(p))) {
             return Ok(false);
         }
@@ -1475,11 +1508,6 @@ impl Engine<'_> {
         {
             return Ok(false);
         }
-        let worktree_sources: BTreeSet<PathBuf> = served
-            .iter()
-            .flat_map(|s| s.rendered.skills.iter().map(|k| k.source.clone()))
-            .filter(|p| p.starts_with(self.worktree))
-            .collect();
         // Targets that could not be rendered keep reading whatever they read now.
         for (_, t) in approved.iter().filter(|(_, t)| r.blocked.contains(&t.id)) {
             let paths = t
@@ -1495,23 +1523,9 @@ impl Engine<'_> {
                 }
             }
         }
-        // Every managed link into the worktree after the switch must be one this plan serves.
-        let mut links = links_into(self.worktree, &changed, owned, self.lock.guard().home());
-        for c in &r.native.changes {
-            match leads_into(self.worktree, &changed, &c.after) {
-                Some(rel) => links.insert(c.path.clone(), Some(rel)),
-                None => links.remove(&c.path),
-            };
-        }
-        // One in a directory that is away comes back with it, and leads there then.
-        if !self.links_away(approved, by_hand, owned)?.is_empty() {
-            return Ok(false);
-        }
-        let served = |path: &Path, rel: &str| {
-            worktree_sources.contains(&self.worktree.join(rel)) && !r.out_of_reach.contains(path)
-        };
-        let mut links = links.iter();
-        if !links.all(|(path, rel)| rel.as_ref().is_some_and(|rel| served(path, rel))) {
+        // Every managed link into the worktree after the switch must be one this plan serves. One
+        // in a directory that is away comes back with it, and leads there then.
+        if !links.is_empty() || !self.links_away(approved, by_hand, owned)?.is_empty() {
             return Ok(false);
         }
         for driver in self.hooks.drivers()? {
@@ -2052,6 +2066,7 @@ impl Engine<'_> {
             (None, _) => false,
         };
         let mut advance = want && !matches!(request, Request::Undo { .. });
+        let mut unserved = BTreeSet::new();
         let held_by_tiers = |tiers: &Tiers, k: &EntryKey| -> bool {
             matches!(request, Request::Round { .. }) && tiers.held(k)
         };
@@ -2344,6 +2359,7 @@ impl Engine<'_> {
                         &staying,
                         &by_hand,
                         &owned,
+                        &mut unserved,
                     )? {
                         advance = false;
                         continue;
@@ -2507,12 +2523,21 @@ impl Engine<'_> {
             });
         }
         if want && !advance {
-            let links = self.links_away(&approved_rendered, &by_hand, &owned)?;
+            let away = self.links_away(&approved_rendered, &by_hand, &owned)?;
             for place in &mut places {
-                if links.contains(&(place.target.clone(), place.path.clone())) {
-                    place.library = true;
-                    place.reason += "。这里有指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，放回来就一起继续";
-                }
+                // A link that is still there, behind what stands in the place of its directory.
+                let behind = |link: &PathBuf| {
+                    let mut all = owned.get(link).into_iter().flatten();
+                    all.any(|f| f.readers.contains(&place.target))
+                        && link.ancestors().any(|at| self.host.shown(at) == place.path)
+                };
+                let then = match away.contains(&(place.target.clone(), place.path.clone())) {
+                    true => "放回来",
+                    false if unserved.iter().any(behind) => "处理好",
+                    false => continue,
+                };
+                place.library = true;
+                place.reason += &format!("。这里有指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，{then}就一起继续");
             }
         }
         // Frozen entries: the first approved version stays the base, the candidate follows.

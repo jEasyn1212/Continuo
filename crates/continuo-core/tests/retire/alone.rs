@@ -844,3 +844,107 @@ fn a_write_that_is_asked_for_is_refused_whole() {
         assert!(!says(&lab, file, text), "{target}");
     }
 }
+
+/// A skill directory that became a link has a link into the library behind it, and Continuo does
+/// not follow it to change that one: the library waits for it like for one that is away. Every
+/// place it waits for is named, once, and no other; the library goes on when those are mended.
+#[test]
+fn the_library_waits_for_a_directory_that_became_a_link() {
+    let [claude, codex, hermes] = ["~/.claude/skills", "~/.agents/skills", "~/.hermes/skills"];
+    let lab = furnished();
+    let here = |at: &str| lab.home.join(at.trim_start_matches("~/"));
+    let away = |at: &str| lab.home.join(at.replace(['~', '/'], "-"));
+    let library = || git(&lab.library(), &["rev-parse", "HEAD"]);
+    // What became of each, and whether the library waits for it.
+    for bent in [
+        [(codex, "link", true), (hermes, "gone", false)],
+        [(codex, "link", true), (claude, "gone", true)],
+        [(codex, "link", true), (claude, "link", true)],
+        [(codex, "gone", true), (claude, "link", true)],
+    ] {
+        println!("{bent:?}");
+        for (at, how, _) in bent {
+            fs::rename(here(at), away(at)).unwrap();
+            if how == "link" {
+                symlink(away(at), here(at)).unwrap();
+            }
+        }
+        let text = format!("News with {bent:?}").replace('"', "");
+        news(&lab, &text);
+        let stays = library();
+        round(&lab);
+        accept_the_rest(&lab);
+        round(&lab);
+        assert_eq!(library(), stays, "the library waits");
+        for (at, ..) in bent {
+            names(&last_error(&lab)["message"], [at, at]);
+        }
+
+        let only = |said: &str| {
+            for (at, _, waits) in bent {
+                assert_eq!(said.contains(at), waits, "{at}: {said}");
+            }
+            assert!(!said.contains("等你决定"), "{said}");
+        };
+        for method in ["local.status", "layout.list"] {
+            let back = lab.ok(method, json!({}))["held_back"].clone();
+            let rows = |of: &str| back[of].as_array().cloned().unwrap_or_default();
+            let mut all = Vec::new();
+            for place in rows("unreachable") {
+                assert_eq!(place["library"], true, "{method}: {place:#}");
+                all.push(place["path"].as_str().unwrap().to_owned());
+            }
+            all.extend(rows("links").iter().map(|l| {
+                let dir = Path::new(l["path"].as_str().unwrap()).parent().unwrap();
+                let home = lab.home.canonicalize().unwrap();
+                format!("~/{}", dir.strip_prefix(home).unwrap().display())
+            }));
+            all.sort();
+            let mut want: Vec<_> = bent.iter().filter(|b| b.2).map(|b| b.0).collect();
+            want.sort();
+            assert_eq!(all, want, "{method}: {back:#}");
+        }
+        let switch = json!({"layout": "default"});
+        let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+        only(&e.message);
+        for (at, how, _) in bent.into_iter().filter(|b| b.2) {
+            let ways = match how {
+                "link" => ["换回原来的目录", "原来的目录放回来"],
+                _ => ["把它放回来", "放回来就一起继续"],
+            };
+            let said = ways.iter().any(|way| e.message.contains(way));
+            assert!(said, "{at}: {e}");
+        }
+
+        // Only what is named is mended.
+        let back = |at: &str| {
+            let _ = fs::remove_file(here(at));
+            fs::rename(away(at), here(at)).unwrap();
+        };
+        for (at, ..) in bent.into_iter().filter(|b| b.2) {
+            back(at);
+        }
+        round(&lab);
+        accept_the_rest(&lab);
+        round(&lab);
+        assert_ne!(library(), stays, "it goes on");
+        let held_back = lab.ok("local.status", json!({}))["held_back"].clone();
+        assert!(held_back.is_null(), "{held_back:#}");
+        for (at, ..) in bent.into_iter().filter(|b| !b.2) {
+            back(at);
+        }
+        round(&lab);
+        all_told(&lab, &text);
+    }
+}
+
+/// Decides everything a person can decide on now.
+fn accept_the_rest(lab: &Lab) {
+    loop {
+        let all = lab.ok("sync.held", json!({}));
+        let all = all["held"].as_array().unwrap();
+        let next = all.iter().find(|h| h["unreachable"].is_null());
+        let Some(item) = next else { break };
+        accept(lab, item["item"].as_str().unwrap());
+    }
+}

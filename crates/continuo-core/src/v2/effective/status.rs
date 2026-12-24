@@ -91,7 +91,8 @@ pub struct Unreachable {
     pub path: String,
     /// What is wrong there and what helps, for the person.
     pub reason: String,
-    /// The library waits for this place as well: links into it went away with the directory.
+    /// The library waits for this place as well: links into it went away with the directory, or
+    /// are behind what stands in its place now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub library: bool,
 }

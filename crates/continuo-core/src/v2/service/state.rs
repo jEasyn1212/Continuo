@@ -183,8 +183,14 @@ impl HeldBack {
             all.iter()
                 .any(|p| (&p.target, &p.path) == (&place.target, &place.path))
         };
+        // Its link says what to do there.
+        let told = |place: &Unreachable| {
+            let at = expand_path(env, &place.path);
+            at.is_ok_and(|at| links.iter().any(|link| link.path.starts_with(&at)))
+        };
         let (mut library, mut others) = (Vec::new(), Vec::new());
-        for place in last.into_iter().filter(|p| p.library).chain(waiting) {
+        let all = last.into_iter().filter(|p| p.library).chain(waiting);
+        for place in all.filter(|place| !told(place)) {
             let out = match place.library {
                 true => &mut library,
                 false => &mut others,
