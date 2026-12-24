@@ -30,7 +30,7 @@ mod noticed;
 pub mod readers;
 mod together;
 
-pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
+pub(crate) use compute::{between, declined, fresh_effects, item_effects, links_into};
 pub(crate) use native::{graded, joined};
 pub(crate) use noticed::noticed;
 
@@ -59,7 +59,7 @@ use crate::{
         secrets::sealed::Confidential,
         writer::{SwitchOutcome, Writer},
     },
-    Result,
+    Error, Result,
 };
 use serde::Serialize;
 use std::{
@@ -406,6 +406,16 @@ impl Engine<'_> {
         let mut report = self.execute(planned)?;
         report.recovered = recovered;
         Ok(report)
+    }
+
+    /// What a round to `commit` fails on now, without writing anything.
+    pub fn stopped_by(&self, commit: &str) -> Option<Error> {
+        let request = Request::Round {
+            commit: commit.to_owned(),
+            fetched_at: None,
+            later: BTreeSet::new(),
+        };
+        self.compute(&request, false).err()
     }
 
     /// A round that leaves the agents' files alone: it records what waits for a decision. What

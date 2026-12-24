@@ -447,7 +447,10 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
             }
             (None, Some(_)) => {
                 return Err(Code::Blocked
-                    .err("the file already has a managed region this machine has no record of; taking it over is not supported yet")
+                    .err(format!(
+                        "{} 里这个位置的内容不是这台电脑上的 Continuo 写的，没有做任何改动",
+                        path.display()
+                    ))
                     .details(at()))
             }
             (None, None) => {}

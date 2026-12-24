@@ -9,6 +9,8 @@
 //!   thing, so an entry there is accepted for all of them that wait for the same version of
 //!   it. What else those landings wait for goes on waiting. One that wants something else
 //!   there is not taken along, and the plan is refused.
+//! * A place the agent has something of its own at is given up once, as a whole: every entry
+//!   that waits for it is accepted together, whichever landing it is of.
 use super::Engine;
 use crate::{
     v2::{
@@ -161,6 +163,16 @@ impl<'a> Together<'a> {
                     .filter(|t| self.elsewhere.contains(t)),
             );
             out.extend(along.into_iter().cloned());
+            let given: BTreeSet<_> = (self.held.iter())
+                .filter(|h| out.contains(&h.key))
+                .flat_map(|h| h.reasons.iter().filter_map(Reason::place))
+                .collect();
+            for h in self.held {
+                let mut places = h.reasons.iter().filter_map(Reason::place);
+                if places.any(|p| given.contains(&p)) {
+                    out.insert(h.key.clone());
+                }
+            }
             if (whole.len(), out.len()) == before {
                 return (out, whole);
             }

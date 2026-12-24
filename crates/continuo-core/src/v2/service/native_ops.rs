@@ -26,6 +26,7 @@ use crate::{
             onlookers::{alters, effect, names_at, Onlooker, Told},
             planner::{
                 self,
+                own::{self, Own},
                 retire::{retire, Retired},
             },
             transforms::{self, swap},
@@ -216,8 +217,10 @@ fn held_back_target(env: &ServiceEnv, live: targets::Live, params: &Value) -> Re
 /// is no version of an entry that would have to stay.
 fn refuse_waiting(ledger: &Ledger, target: &str) -> Result<()> {
     let mut waiting = ledger.waiting(Some(target));
-    // Nobody can decide about a skill that cannot be read; the plan leaves it as it is.
-    let undecidable = ledger.held.iter().filter(|h| h.unreadable());
+    // Nobody can decide about a skill that cannot be read; the plan leaves it as it is. What
+    // only waits for a place the agent has something of its own at is decided by applying: the
+    // plan says what of the agent's goes.
+    let undecidable = (ledger.held.iter()).filter(|h| h.unreadable() || h.only_own());
     let undecidable: BTreeSet<String> = undecidable.map(|h| h.key.to_string()).collect();
     waiting.retain(|item| !undecidable.contains(item));
     let approved = ledger.landings.get(target);
@@ -571,13 +574,18 @@ struct Materialized {
     installs: Vec<Shared>,
     /// Secrets that have to be released again: a landing reads them now that did not before.
     withdrawn: Vec<String>,
+    /// What of the agent's own goes for this.
+    claimed: Vec<Own>,
+    /// And what stays, so this does not write there.
+    left_out: Vec<Own>,
     confidential: Confidential,
 }
 
 /// Render `shown` (sources served, `${skill_dir:}` expanded) for `resolved` and hold it against
 /// this machine's files. `copies` are held copies it reads that are not written yet, and
 /// `expansion` the layout it belongs to (`None` for what is approved). `clears` also takes away
-/// what this landing left where it was before. Writes nothing.
+/// what this landing left where it was before, and takes the places where the agent has
+/// something of its own; without it those are left out, as a round does. Writes nothing.
 fn materialize(
     ctx: &Ctx,
     resolved: &targets::Resolved,
@@ -617,14 +625,7 @@ fn materialize(
     for s in &scope.write {
         check_scope(env, s)?;
     }
-    planner::expand_copies(
-        &mut plan,
-        &skills,
-        &scope.write,
-        Some(&held::sources(&skills, copies)?),
-    )?;
     let view = HostView::open(&scope.write, &scope.fields)?;
-    let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     let mut owned = writer(ctx).ownership()?;
     // What this landing left before and is gone since is no edit of anything, and what is there
     // as it left it is its own.
@@ -656,6 +657,36 @@ fn materialize(
         instance,
         |path, locator| users.renders(id, path, locator),
     );
+    let (mut claimed, mut left_out) = (Vec::new(), Vec::new());
+    let returned = own::returned(&receipts);
+    let own = own::find(
+        &plan.ops,
+        &skills,
+        &owned,
+        &returned,
+        |_| false,
+        &view.materializer(),
+    )?;
+    for own in own {
+        if clears {
+            own::claim(&mut owned, &own, &view.materializer())?;
+            claimed.push(own);
+        } else {
+            own::without(
+                &mut plan.ops,
+                &own.place,
+                &planner::PhysicalPaths::from_fs(),
+            )?;
+            left_out.push(own);
+        }
+    }
+    planner::expand_copies(
+        &mut plan,
+        &skills,
+        &scope.write,
+        Some(&held::sources(&skills, copies)?),
+    )?;
+    let mut changes = transforms::changeset(&plan, &scope.write, view.materializer())?;
     let blocking = swap::complete(&mut changes, &view.materializer(), &owned)?;
     if !blocking.is_empty() {
         return Err(Code::ExternalChange
@@ -667,6 +698,7 @@ fn materialize(
     // A managed region edited by hand, removed by hand, or present without a record on this
     // machine is never overwritten.
     transforms::check_owned(&plan, &changes, &owned)?;
+    own::clear(&mut changes, &claimed, &view.materializer())?;
     let installs = installs::shared(&target.id, &plan, &changes, &users);
     keep_readers(&mut changes, &owned, &replaced);
     let guard = env.guard();
@@ -727,6 +759,8 @@ fn materialize(
         replaced,
         installs,
         withdrawn: kept.steps(),
+        claimed,
+        left_out,
         confidential,
     })
 }
@@ -925,7 +959,7 @@ fn entries(ctx: &Ctx, now: &Ledger, then: &Ledger) -> Result<Effects> {
 
 fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let env = ctx.env;
-    let source = reviewed_target(ctx, params)?;
+    let source = reviewed_target(ctx, params).map_err(|e| effective_ops::named(ctx, e))?;
     let (mut resolved, head) = (source.resolved, source.head);
     let ledger = effective_ops::ledger(env)?;
     let held_back = source.live.is_some();
@@ -1010,6 +1044,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
         replaced,
         installs,
         withdrawn,
+        claimed,
+        left_out,
         confidential,
         ..
     } = m;
@@ -1051,7 +1087,14 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
             ),
         );
     }
+    for own in &claimed {
+        if let Some(goes) = own.goes() {
+            let path = own.place.0.to_str().map(str::to_owned);
+            effects.push(EffectKind::Takeover, path, goes);
+        }
+    }
     let mut manual_steps = plan.manual_steps;
+    manual_steps.extend(left_out.iter().map(Own::words));
     manual_steps.extend(
         resolved
             .unreadable

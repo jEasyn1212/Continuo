@@ -1255,8 +1255,8 @@ impl Takeover<'_> {
         //   hand-edited Continuo-managed region with `Code::ExternalChange`.
         // * Pre-claim explicitly previewed pre-takeover legacy nodes (legacy skill symlinks/files,
         //   legacy MCP keys, legacy Codex `developer_instructions` keys) that have NO prior
-        //   Continuo ownership record, while NEVER pre-claiming an unrecorded `<!-- continuo:start -->`
-        //   block.
+        //   Continuo ownership record, and an unrecorded `<!-- continuo:start -->` block, which the
+        //   summary names.
         // * Pre-claim an existing skill directory only when every node in it is what the library
         //   holds for that skill (`takeover::skills`); the same package elsewhere goes away.
         let view = match HostView::open(&write_scopes, &field_rules) {
@@ -1323,14 +1323,13 @@ impl Takeover<'_> {
                 list.push(claim);
             }
         }
+        // Text between Continuo's markers that this machine did not write: an old tool's, another
+        // machine's or a backup's. It goes for the library's like everything else that was there.
+        let mut old_marks: BTreeSet<PathBuf> = BTreeSet::new();
         for tp in &target_plans {
             for planned_op in &tp.plan.ops {
                 let phys = resolver.resolve(planned_op.op.path())?;
                 let loc = planned_op.op.locator();
-                // Never pre-claim an unrecorded Continuo marked block!
-                if loc.as_deref() == Some(marked::START) {
-                    continue;
-                }
                 let already_recorded = real_owned.get(&phys).is_some_and(|frags| {
                     frags.iter().any(|f| f.locator == loc && f.sha256.is_some())
                 });
@@ -1359,6 +1358,9 @@ impl Takeover<'_> {
                         }
                     };
                 if let Some(curr_sha) = curr_sha {
+                    if loc.as_deref() == Some(marked::START) {
+                        old_marks.insert(phys.clone());
+                    }
                     let list = takeover_owned.entry(phys.clone()).or_default();
                     if !list.iter().any(|f| f.locator == loc) {
                         list.push(Fragment {
@@ -1929,6 +1931,7 @@ impl Takeover<'_> {
                 .collect(),
             undo: None,
             left: Vec::new(),
+            replaced: Vec::new(),
         });
         next_ledger.prune(self.now);
 
@@ -2134,6 +2137,12 @@ impl Takeover<'_> {
                 r.path.display(),
                 r.targets.join("、")
             )));
+            if old_marks.contains(&r.path) {
+                summary.push(redact(&format!(
+                    "{} 里已有一段带 Continuo 标记的内容，不是这台电脑写的（可能来自旧工具、别的电脑或备份），换成知识库的，原来的会备份",
+                    r.path.display()
+                )));
+            }
             if r.imported_duplicates_removed > 0 {
                 summary.push(redact(&format!(
                     "在 {} 里删掉 {} 处已经导入过知识库的原文，全文在细节里",

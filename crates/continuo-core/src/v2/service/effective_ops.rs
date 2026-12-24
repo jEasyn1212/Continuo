@@ -12,7 +12,7 @@ use super::{
     history_view::{version, History},
     leaving, onlookers,
     repo_ops::{downcast, text},
-    state::{active, trusted_staging, RepoState},
+    state::{active, trusted_staging, RepoState, BEHIND},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
@@ -38,7 +38,7 @@ use crate::{
         },
         writer::{SwitchReceipt, Writer},
     },
-    Result,
+    Error, Result,
 };
 use serde_json::{json, Value};
 use std::{
@@ -280,6 +280,51 @@ pub(super) fn locked<T>(ctx: &Ctx, f: impl FnOnce(&TxLock) -> Result<T>) -> Resu
             f(&own)
         }
     }
+}
+
+/// `e` with the place that really stops this machine, when it is refused because the library went
+/// on and the round after that did not finish: syncing again would only stop there again.
+pub(super) fn named(ctx: &Ctx, e: Error) -> Error {
+    let behind = e.details.as_ref().filter(|d| d["reason"] == BEHIND);
+    let Some(commit) = behind.and_then(|d| d["commit"].as_str()) else {
+        return e;
+    };
+    let cause = locked(ctx, |lock| {
+        with_engine(ctx.env, lock, |engine| Ok(engine.stopped_by(commit)))
+    });
+    let cause = match cause {
+        Ok(Some(cause)) => cause,
+        Err(cause) if !Code::Busy.is(&cause) => cause,
+        _ => return e,
+    };
+    let place = cause.details.as_ref().and_then(|d| d["path"].as_str());
+    let place = place.map(PathBuf::from).or_else(|| closed(ctx));
+    let place = place.map(|path| path.display().to_string());
+    let place = place.filter(|path| !cause.message.contains(path));
+    let place = place.map_or_else(String::new, |path| format!("（{path}）"));
+    Code::Blocked
+        .err(format!(
+            "知识库的新内容还没写完，卡在这一处：{}{place}。先处理它，再同步一次",
+            cause.message
+        ))
+        .details(json!({
+            "reason": BEHIND,
+            "commit": commit,
+            "cause": {"code": cause.code, "message": cause.message, "details": cause.details},
+            "next": "deal with `cause`, then sync.run",
+        }))
+}
+
+/// The directory of a landing here that cannot be looked into: the system's own error does not
+/// say which one it is about.
+fn closed(ctx: &Ctx) -> Option<PathBuf> {
+    let ledger = ledger(ctx.env).ok()?;
+    let homes = ledger.landings.into_values().map(|l| l.instance.home);
+    let shut = |home: &PathBuf| match std::fs::read_dir(home) {
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    homes.into_iter().find(shut)
 }
 
 /// Even without selected landings, a round can safely advance a clean checkout.

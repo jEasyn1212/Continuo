@@ -629,6 +629,19 @@ impl Takeover<'_> {
         if !record.revertible() {
             return Err(Code::Blocked.err("only an active takeover batch can be reverted"));
         }
+        // A later takeover backed up what this one had written, so they go back in turn: this
+        // one alone would take that one's files along without its backup.
+        let after = state.batches.iter().skip_while(|b| b.batch_id != batch_id);
+        let after = after.skip(1).filter(|b| b.status == BatchStatus::Active);
+        if let Some(last) = after.last() {
+            return Err(Code::Blocked
+                .err("这次接管之后又接管过，要从最后一次开始退回。先退回后来那次，再退回这次")
+                .details(serde_json::json!({
+                    "batch_id": batch_id,
+                    "later": last.batch_id,
+                    "next": "local.takeover_revert the batch `later` first",
+                })));
+        }
         Ok(())
     }
 
