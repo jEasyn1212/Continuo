@@ -21,7 +21,7 @@ pub(super) struct Releases {
     counts: Option<BTreeMap<Use, bool>>,
     /// (landing, connection) → what its file still has.
     found: BTreeMap<(String, String), There>,
-    /// A write was cut off and nobody finished it yet: nothing on record is certain.
+    /// A write was cut off and nobody finished it yet: nothing on record is certain. What to do.
     unfinished: Option<String>,
 }
 
@@ -59,7 +59,7 @@ impl Releases {
             .and_then(|released| released)
             .unwrap_or(None);
         let host = env.adapters();
-        let released = grants::Released::new(ledger, &host, env.paths());
+        let released = grants::Released::new(ledger, &host, env.paths(), Some(env));
         let mut found = BTreeMap::new();
         for (path, f) in released.places(&owned) {
             let Some(entry) = grants::connection(&f) else {
@@ -67,7 +67,7 @@ impl Releases {
             };
             let node = verify::read_node(env.guard(), &path);
             let (targets, there) = match released.found(&path, &f, &node) {
-                Found::Nothing => continue,
+                Found::Nothing(_) => continue,
                 Found::Standing(targets) => {
                     let words = format!(
                         "连接「{entry}」写在 {}，以前的放行已经不算数，但密钥还在里面。还要用就重新放行一次，不用了就收回放行（命令行是 secret.grant 和 secret.revoke）",

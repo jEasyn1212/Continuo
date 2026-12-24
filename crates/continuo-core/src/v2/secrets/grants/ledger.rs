@@ -3,11 +3,8 @@
 //! ledger and native file together.
 //! Restoring an old ledger file cannot grant access: the latest writer
 //! receipt must match, and after a rollback only the records this module left for it count.
-use super::{
-    keep::{leftover, remains},
-    *,
-};
-use crate::v2::takeover::verify::read_node;
+use super::{keep::remains, *};
+use crate::v2::{contract::LocalPaths, takeover::verify::read_node};
 
 /// What was confirmed for one place (`Route`).
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -79,7 +76,10 @@ pub(super) struct Ledger {
     afresh: bool,
 }
 fn path(env: &ServiceEnv) -> PathBuf {
-    env.paths().config_dir().join("grants.json")
+    file(env.paths())
+}
+pub(super) fn file(paths: &LocalPaths) -> PathBuf {
+    paths.config_dir().join("grants.json")
 }
 impl Ledger {
     pub fn load(env: &ServiceEnv) -> Result<Self> {
@@ -380,6 +380,9 @@ pub fn rollback_plan_except(
         return Ok(plan);
     }
     let mut batch = None;
+    let host_of = env.adapters();
+    let live = effective::Ledger::load(env.paths(), &writer)?.ledger;
+    let released = Released::new(&live, &host_of, env.paths(), Some(env));
     for change in &mut plan.changes {
         let entry = receipt
             .entries
@@ -418,11 +421,11 @@ pub fn rollback_plan_except(
             let backup = private::Node(change.after.take());
             change.after =
                 transforms::materialize(op, backup.0.as_ref()).map_err(|e| theirs(e, pending))?;
-            for was in [&change.before, &backup.0] {
-                let left = leftover(op, was.as_ref(), change.after.as_ref());
-                if let Some(lines) = left.map_err(|_| pending())? {
-                    return Err(remains(&change.path, &route.server, &lines));
-                }
+            let (now, after) = (change.before.as_ref(), change.after.as_ref());
+            let more = [(op, now), (op, backup.0.as_ref())];
+            let rest = released.rest(&change.path, previous, now, after, &more);
+            if !rest.lines.is_empty() {
+                return Err(remains(&change.path, &route.server, &rest));
             }
             previous.sha256 =
                 transforms::fragment_sha256(op, change.after.as_ref()).map_err(|_| pending())?;

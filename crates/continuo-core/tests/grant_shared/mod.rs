@@ -2,7 +2,9 @@
 //! `config.toml` (docs/m1-interfaces.md §12.32). The seven landings of a machine with three
 //! agents are imported and taken over through the service, with a connection over HTTP and one
 //! that runs a program, and both have a secret.
+mod by_hand;
 mod edited;
+mod known;
 mod same_secret;
 mod taken_back;
 use super::*;

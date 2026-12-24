@@ -304,7 +304,7 @@ fn recorded(
     // A connection that leaves takes the record of its installed credential with it, unless the
     // credential stays behind in what a person edited.
     let host = ctx.env.adapters();
-    let released = grants::Released::new(&loaded.ledger, &host, paths);
+    let released = grants::Released::new(&loaded.ledger, &host, paths, Some(ctx.env));
     let read = |path: &Path| verify::read_node(ctx.env.guard(), path);
     let stays = effective::items(&resolved.target);
     for id in replaced.iter().chain([&resolved.target.id]) {
@@ -674,8 +674,9 @@ fn materialize(
     // machine is never overwritten.
     let guard = env.guard();
     let read = |path: &Path| verify::read_node(guard, path);
-    transforms::check_owned(&plan, &changes, &owned)
-        .map_err(|e| grants::Released::new(ledger, &host, env.paths()).edited(&owned, &read, e))?;
+    transforms::check_owned(&plan, &changes, &owned).map_err(|e| {
+        grants::Released::new(ledger, &host, env.paths(), Some(env)).edited(&owned, &read, e)
+    })?;
     let installs = installs::shared(&target.id, &plan, &changes, &users);
     keep_readers(&mut changes, &owned, &replaced);
     let keep = keeping(env, ledger, &owned, &host, &read, |there| {
@@ -757,7 +758,7 @@ fn keeping<'a>(
         .collect();
     then(&mut there);
     grants::Keep {
-        released: grants::Released::new(live, host, env.paths()),
+        released: grants::Released::new(live, host, env.paths(), Some(env)),
         owned,
         readers: grants::Readers::new(host, there),
         pins: live.pins.iter().map(|p| p.key.clone()).collect(),
@@ -1511,6 +1512,7 @@ fn inverse(ctx: &Ctx, writer: &Writer, id: &str) -> Result<Inverse> {
     keep.strangers(&mut settled.changes, &mut kept)?;
     keep.restored(&after, &mut settled.changes, &mut kept)?;
     kept.all_written()?;
+    keep.tell(&settled.changes, &mut kept);
     settled.stays.extend(kept.steps());
     // Something of a landing that leaves with this may stay.
     let leaves = |id: &String, l: &effective::Landing| {

@@ -2,7 +2,7 @@
 //! release. Rests on what this machine wrote only, so it also works when nothing can be
 //! released: the library is moving, a program was replaced, the device is not set up.
 use super::found::{holds, numbers};
-use super::keep::{elsewhere, leftover, remains, server};
+use super::keep::{released_as, remains};
 use super::*;
 use crate::v2::takeover::verify;
 
@@ -16,11 +16,11 @@ struct Revoke {
     change: Option<FileChange>,
     path: PathBuf,
     pointer: String,
-    server: String,
-    readers: BTreeSet<String>,
-    /// Those of them that have the connection.
+    /// The releases that are over.
+    over: BTreeSet<String>,
+    /// The landings that have the connection.
     users: BTreeSet<String>,
-    notice: Option<&'static str>,
+    notice: Option<String>,
 }
 
 const BACKUPS: &str = "Continuo 的备份里还有旧的密钥，只有这个账户能读，不会自动删。要彻底作废，得去服务那边换一个新密钥";
@@ -34,57 +34,74 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         .map_err(|_| reason("effective_ledger"))?;
     let live = &effective.ledger;
     let host = ctx.env.adapters();
-    let landing = live
-        .landings
-        .get(target)
-        .ok_or_else(|| Code::NotFound.err("this landing is not on this machine"))?;
-    let takes = |server: &str| {
-        let mut all = landing.target.mcp.iter();
-        entry.is_none_or(|e| e == server)
-            && all.any(|m| m.id == server && secret_ids(&m.fields).contains(id))
-    };
     let owned = writer.ownership()?;
-    let released = Released::new(live, &host, ctx.env.paths());
-    // What the person took out of Continuo's hands, too: only the value goes.
-    let gone = released.places(&owned).into_iter();
-    let gone: Vec<_> = gone.filter(|(_, f)| f.sha256.is_none()).collect();
+    let released = Released::new(live, &host, ctx.env.paths(), Some(ctx.env));
+    let places = released.places(&owned);
+    let landing = live.landings.get(target);
+    let takes = |server: &str| {
+        let mut all = landing.iter().flat_map(|l| &l.target.mcp);
+        all.any(|m| m.id == server && secret_ids(&m.fields).contains(id))
+    };
+    // One that left, or gave the connection up, may have left the value behind.
+    let had = |server: &str| {
+        entry == Some(server) && !takes(server) && released.evidence(target, server).is_some()
+    };
+    let mine = |f: &Fragment| {
+        let name = connection(f).filter(|_| f.readers.iter().any(|r| r == target))?;
+        let named = entry.is_none_or(|e| e == name) && (takes(&name) || had(&name));
+        named.then_some(name)
+    };
+    if landing.is_none() && !places.iter().any(|(_, f)| mine(f).is_some()) {
+        return Err(Code::NotFound.err("this landing is not on this machine"));
+    }
+    let on_record = |path: &Path, f: &Fragment| {
+        let mut places = places.iter();
+        places.any(|(p, g)| p == path && g.locator == f.locator)
+    };
     let ours = (owned.iter())
         .flat_map(|(path, all)| all.iter().map(move |f| (path, f)))
-        .filter(|(_, f)| f.sha256.is_some());
-    let found = ours.chain(gone.iter().map(|(path, f)| (path, f)));
-    let found = found
-        .filter(|(_, f)| f.readers.iter().any(|r| r == target) && server(f).is_some_and(takes));
+        .filter(|(path, f)| f.sha256.is_some() && !on_record(path, f));
+    let all = places.iter().map(|(path, f)| (path, f)).chain(ours);
+    let mut all: Vec<_> = all
+        .filter_map(|(path, f)| Some((path, f, mine(f)?)))
+        .collect();
     // A value goes even when no record can be kept: releasing it again says what is wrong.
     let ledger = Ledger::or_afresh(ctx.env).ok();
-    let mut found: Vec<_> = found.collect();
-    if found.is_empty() {
+    if all.is_empty() {
         return Err(
             Code::NotFound.err("no connection of this landing has this secret in a file here")
         );
     }
-    if found.len() > 1 {
+    if all.len() > 1 {
         // Where nothing was released there is nothing to take back.
-        found.retain(|(path, f)| {
+        all.retain(|(path, f, _)| {
             let at = f.locator.as_deref().unwrap_or_default();
             released.has(f) || ledger.as_ref().is_some_and(|l| l.has(path, at))
         });
     }
-    let servers: BTreeSet<&str> = found.iter().filter_map(|(_, f)| server(f)).collect();
+    let servers: BTreeSet<&str> = all.iter().map(|(.., name)| name.as_str()).collect();
     if servers.len() > 1 {
         return Err(ambiguous(servers));
     }
-    let Some(&(path, f)) = found.first() else {
+    // Of two files with it, one that still has the value goes first.
+    let look = |path: &Path, f: &Fragment| {
+        let before = verify::read_node(ctx.env.guard(), path);
+        let found = released.found(path, f, &before);
+        (before, found)
+    };
+    let has = |(path, f, _): &&(&PathBuf, &Fragment, String)| {
+        !matches!(look(path, f).1, Found::Nothing(_))
+    };
+    let Some((path, f, name)) = all.iter().find(has).or_else(|| all.first()).cloned() else {
         return Err(Code::NotFound.err("this secret is not released for this landing"));
     };
-    let name = server(f).ok_or_else(pending)?.to_owned();
     let pointer = f.locator.clone().unwrap_or_default();
     let readers = Readers::live(&host, live).of(path, Some(f));
 
     let fragments = owned.get(path).cloned().unwrap_or_default();
     let written = path.display();
-    let before = verify::read_node(ctx.env.guard(), path);
+    let (before, found) = look(path, f);
     let evidence = released.has(f);
-    let found = released.found(path, f, &before);
     let node = before.as_ref().ok().and_then(Option::as_ref);
     let was = released.op(path, f).and_then(|op| {
         let raw = transforms::fragment_sha256(&op.op, node).ok()?;
@@ -92,46 +109,65 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         let ours = intact || matches!(found, Found::Standing(_));
         ours.then_some((op, raw))
     });
-    // Names of variables are no secrets: none of them is in a backup.
-    let mut written_once = evidence;
-    let nothing = match evidence {
-        true => format!("{written} 里已经没有这个密钥，只取消放行记录"),
-        false => "密钥还没写进文件，只取消已经确认过的部分".to_owned(),
-    };
-    let (after, named, said) = match (was, found) {
-        (Some((op, raw)), _) => {
+    // Nothing to do where the name stands already.
+    let swap = match was {
+        Some((op, raw)) => {
             let after = transforms::materialize(&op.op, node)
                 .map_err(|e| theirs(e, || about(reason("native_changed"), "path", json!(path))))?;
             let named = transforms::fragment_sha256(&op.op, after.as_ref())?;
-            if named == raw {
-                (None, named, nothing)
-            } else {
-                written_once = holds(&op.op, node);
-                if let Some(lines) = leftover(&op.op, node, after.as_ref())? {
-                    return Err(remains(path, &name, &lines));
-                }
-                let rest = match elsewhere(&op.op, node, after.as_ref())? {
-                    true => "这个文件的别的设置里还有同样的内容，那不是这个连接的，不动",
-                    false => "密钥不再留在这个文件里",
-                };
-                (
-                    after,
-                    named,
-                    format!("修改 {written}：换回密钥的名字，{rest}"),
-                )
+            (named != raw).then_some((op, after, named))
+        }
+        None => None,
+    };
+    // Names of variables are no secrets: none of them is in a backup.
+    let mut written_once = evidence;
+    let mut apart = Vec::new();
+    let (after, named, said) = match (swap, found) {
+        (Some((op, after, named)), _) => {
+            written_once = holds(&op.op, node);
+            let rest = released.rest(path, f, node, after.as_ref(), &[(&op.op, node)]);
+            if !rest.lines.is_empty() {
+                return Err(remains(path, &name, &rest));
             }
-        }
-        (None, Found::Unsure(unsure)) => {
-            let Some((after, named)) = unsure.named() else {
-                return Err(unsure.error());
+            apart = rest.apart.words();
+            let rest = match apart.is_empty() {
+                true => "密钥不再留在这个文件里".to_owned(),
+                false => apart.join("；"),
             };
-            let said = format!(
-                "修改 {written}：只把第 {} 行里的密钥换回它的名字。这一条的其他内容不是 Continuo 写的，都留着",
-                numbers(unsure.lines())
-            );
-            (Some(after.clone()), Some(named.to_owned()), said)
+            (
+                after,
+                named,
+                format!("修改 {written}：换回密钥的名字，{rest}"),
+            )
         }
-        (None, _) => (None, None, nothing),
+        (None, Found::Unsure(unsure)) => match (unsure.asks(), unsure.named()) {
+            (Some(asks), _) => (None, None, asks),
+            (None, Some((after, named))) => {
+                apart = unsure.apart().words();
+                let mut said = format!(
+                    "修改 {written}：只把第 {} 行里的密钥换回它的名字。这一条的其他内容不是 Continuo 写的，都留着",
+                    numbers(&unsure.lines().iter().copied().collect())
+                );
+                for words in &apart {
+                    said = format!("{said}；{words}");
+                }
+                (Some(after.clone()), Some(named.to_owned()), said)
+            }
+            (None, None) => return Err(unsure.error()),
+        },
+        (None, Found::Nothing(rest)) if evidence => {
+            apart = rest.words();
+            let said = match apart.is_empty() {
+                true => format!("{written} 里已经没有这个密钥，只取消放行记录"),
+                false => format!("只取消放行记录，不改 {written}；{}", apart.join("；")),
+            };
+            (None, None, said)
+        }
+        _ => (
+            None,
+            None,
+            "密钥还没写进文件，只取消已经确认过的部分".to_owned(),
+        ),
     };
     let before = before.unwrap_or_default();
     let change = after.map(|mut after| {
@@ -154,24 +190,55 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         return Err(Code::NotFound.err("this secret is not released for this connection"));
     }
 
+    // Where the value is in another file too, that release is not over.
+    let mut over: BTreeSet<String> = readers.iter().map(|r| released_as(r, &name)).collect();
+    let mut others = BTreeSet::new();
+    for (other, g) in &places {
+        let same = other == path && g.locator == f.locator;
+        let keys = g.readers.iter().map(|r| released_as(r, &name));
+        let keys: Vec<String> = keys.filter(|key| over.contains(key)).collect();
+        if same || keys.is_empty() || connection(g).as_ref() != Some(&name) {
+            continue;
+        }
+        if !matches!(look(other, g).1, Found::Nothing(_)) {
+            others.insert(other.display().to_string());
+            over.retain(|key| !keys.contains(key));
+        }
+    }
+
     // Others only read the file: they lose nothing they had.
     let users: BTreeSet<String> = f.readers.iter().cloned().collect();
     let all: Vec<&str> = users.iter().map(String::as_str).collect();
     let mut summary = vec![
         format!("收回落点 {target} 的 MCP 连接「{name}」的密钥"),
-        said,
+        said.clone(),
     ];
-    let used = secret_ids(&landing_fields(landing, &name));
+    if !others.is_empty() {
+        let others: Vec<String> = others.into_iter().collect();
+        summary.push(format!(
+            "这个连接还写在 {}，那里的密钥要再收回一次",
+            others.join("、")
+        ));
+    }
+    let used = landing.map(|l| secret_ids(&landing_fields(l, &name)));
+    let used = used.unwrap_or_default();
     if used.len() > 1 {
         let used: Vec<&str> = used.iter().map(String::as_str).collect();
         summary.push(format!("这个连接用到的密钥一起收回：{}", used.join("、")));
     }
-    summary.push(format!(
-        "重新放行以前，这几个落点用不了这个连接：{}",
-        all.join("、")
-    ));
-    let notice = written_once.then_some(BACKUPS);
-    summary.extend(notice.map(str::to_owned));
+    if takes(&name) {
+        summary.push(format!(
+            "重新放行以前，这几个落点用不了这个连接：{}",
+            all.join("、")
+        ));
+    }
+    summary.extend(written_once.then(|| BACKUPS.to_owned()));
+    // What stays is said again once it is done.
+    let stays = (!apart.is_empty()).then(|| format!("{written} {}", apart.join("；")));
+    let notice: Vec<String> = (stays.into_iter())
+        .chain(written_once.then(|| BACKUPS.to_owned()))
+        .collect();
+    let notice = (!notice.is_empty()).then(|| notice.join("。"));
     summary.extend(ledger.as_ref().and_then(Ledger::lost));
     let mut effects = Effects::none();
     effects.push(
@@ -189,7 +256,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             &fragments,
         ))?,
         "",
-        digest_json(&(path, &pointer, &named, &readers))?,
+        digest_json(&(path, &pointer, &named, &readers, &over, &said))?,
     );
     let details = vec![format!("在配置里的位置 {pointer}")];
     let (path, change) = (path.clone(), change);
@@ -204,8 +271,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             change,
             path,
             pointer,
-            server: name,
-            readers,
+            over,
             users,
             notice,
         }),
@@ -230,18 +296,14 @@ fn commit(ctx: &Ctx, tx: Tx, prepared: Prepared, proof: Option<Confirmation>) ->
         change,
         path,
         pointer,
-        server,
-        readers,
+        over,
         users,
         notice,
     } = *prepared.state.downcast::<Revoke>().map_err(|_| pending())?;
     let mut writes = private::Writes::default();
     writes.0.changes.extend(change);
     let mut next = effective.ledger.clone();
-    for reader in &readers {
-        let key = EntryKey::new(reader, EntrySlot::Mcp, &server);
-        next.released.remove(&key.to_string());
-    }
+    next.released.retain(|key, _| !over.contains(key));
     if next != effective.ledger {
         let change = next.change(ctx.env.paths(), &effective.node)?;
         writes.0.changes.push(change);
