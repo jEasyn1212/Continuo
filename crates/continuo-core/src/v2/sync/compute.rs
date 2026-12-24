@@ -2327,8 +2327,14 @@ impl Engine<'_> {
                     return Err(Code::Blocked
                         .err("the adapter for this target is unavailable; it stays paused"));
                 } else {
+                    // Asked anyway: whom the person was told of before has this too.
+                    let all = matches!(request, Request::Decide { .. });
+                    let shown = |list: &[Noticed]| match all {
+                        true => list.iter().map(|n| n.effect.clone()).collect(),
+                        false => news(list),
+                    };
                     for (k, list) in &beside {
-                        derived.entry(k.clone()).or_default().0.extend(news(list));
+                        derived.entry(k.clone()).or_default().0.extend(shown(list));
                     }
                 }
                 break Some((served, rendered, moving, derived, beside, copies));

@@ -11,7 +11,10 @@
 //! The landings it gives back are on record before anything is written ([`store::GivenBack`]):
 //! from then on only the person writes there again.
 use super::*;
-use crate::v2::{effective::held, secrets::sealed::Confidential, sync::graded, writer::Found};
+use crate::v2::{
+    adapter::onlookers::alters, effective::held, secrets::sealed::Confidential, sync::graded,
+    writer::Found,
+};
 use std::{collections::BTreeMap, path::Component};
 
 /// A link of the person's own that led into the active worktree, and the held copy it is put
@@ -632,13 +635,52 @@ impl Takeover<'_> {
         Ok(())
     }
 
+    /// Who reads one of the files that go back without being one of `gives_back`, in words: its
+    /// own file is a link to that one.
+    fn read_along(
+        &self,
+        gives_back: &[String],
+        plan: &Changeset,
+        owned: &Ownership,
+    ) -> Result<Vec<String>> {
+        let at = Ledger::path(self.paths);
+        let changed = plan.effective().filter(|c| alters(c) && c.path != at);
+        let changed: Vec<&FileChange> = changed.collect();
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ledger = Ledger::load(self.paths, self.writer)?.ledger;
+        let agent_of = |id: &String| Some(ledger.landings.get(id)?.instance.agent.as_str());
+        let given = gives_back.iter().cloned().collect();
+        let mut out = Vec::new();
+        for o in self.hooks.onlookers(&given, &ledger, owned)? {
+            let name = agent_name(&o.agent);
+            let mut said = BTreeSet::new();
+            for c in &changed {
+                let records = owned.get(&c.path).into_iter().flatten();
+                let readers = records.chain(&c.fragments).flat_map(|f| &f.readers);
+                let writers = readers.filter_map(agent_of).collect();
+                let Some(seen) = o.meets(&c.path, &writers) else {
+                    continue;
+                };
+                if said.insert(o.told(seen.clone())) {
+                    let (path, how) = (c.path.display(), seen.words());
+                    out.push(format!("{path} 退回以后，{name} 读到的也跟着变：{how}"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn revert_binding(
         &self,
         backup: &store::TakeoverBackup,
         fixed: &[Fixed],
         plan: &RevertPlan,
         gives_back: &[String],
-    ) -> Result<ConfirmationBinding> {
+    ) -> Result<(ConfirmationBinding, Vec<String>)> {
+        let owned = self.writer.ownership()?;
+        let along = self.read_along(gives_back, &plan.changes, &owned)?;
         let ledger = Ledger::path(self.paths);
         let paths: BTreeSet<&PathBuf> = backup
             .nodes
@@ -662,16 +704,17 @@ impl Takeover<'_> {
                 .iter()
                 .map(|c| (&c.path, node_sha256(&c.before)))
                 .collect::<Vec<_>>(),
-            self.writer.ownership()?,
+            &owned,
             &plan.from,
         ))?;
-        Ok(ConfirmationBinding::new(
+        let binding = ConfirmationBinding::new(
             "local.takeover_revert",
             scope,
             before,
             backup.batch_id.clone(),
-            digest_json(&(plan.changes.digest()?, &plan.left, &plan.to))?,
-        ))
+            digest_json(&(plan.changes.digest()?, &plan.left, &plan.to, &along))?,
+        );
+        Ok((binding, along))
     }
 
     /// Read-only preview of giving a takeover batch back (`local.takeover_revert`), also after an
@@ -776,7 +819,7 @@ impl Takeover<'_> {
             None,
             "这些 agent 配置交还给原来的工具",
         );
-        let binding = self.revert_binding(&backup, &fixed, &plan, &preview.gives_back)?;
+        let (binding, along) = self.revert_binding(&backup, &fixed, &plan, &preview.gives_back)?;
         preview.ready = true;
         preview.plan = binding.digest()?;
         preview.binding = Some(binding);
@@ -791,6 +834,7 @@ impl Takeover<'_> {
                 preview.gives_back.join("、")
             ));
         }
+        preview.summary.extend(along);
         preview.summary.extend(preview.fixed_links.iter().map(|p| {
             format!(
                 "原来的链接指向知识库检出，改为指向一份固定副本，内容和接管前一样，以后同步不会改变它：{}",
@@ -918,7 +962,7 @@ impl Takeover<'_> {
             )?);
         }
         let undecided = |f: &Fixed| f.undecided() && !plan.left.contains(&f.link);
-        let binding = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
+        let (binding, _) = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
         if fixed.iter().any(undecided) || binding.digest()? != proof.binding() {
             return Err(Code::ConfirmationStale
                 .err("the revert plan changed after confirmation; preview again"));
@@ -940,7 +984,7 @@ impl Takeover<'_> {
                 self.writer.recover_keeping(lock)?;
                 let (backup, fixed) = self.to_restore(batch_id)?;
                 let plan = self.plan_revert(&backup, &fixed, keep)?;
-                let now = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
+                let (now, _) = self.revert_binding(&backup, &fixed, &plan, &gives_back)?;
                 if now.digest()? != proof.binding() {
                     return Err(Code::ConfirmationStale
                         .err("the revert plan changed after confirmation; preview again"));

@@ -2277,10 +2277,8 @@ impl Takeover<'_> {
                     continue;
                 }
                 let Some(target) = skipped else {
-                    if !ledger.told.contains(&known) {
-                        effects.0.push(effect(path, &name, &seen, None));
-                        told.insert(known);
-                    }
+                    effects.0.push(effect(path, &name, &seen, None));
+                    told.insert(known);
                     continue;
                 };
                 let with: Vec<String> = writers.iter().map(|agent| agent_name(agent)).collect();

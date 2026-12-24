@@ -871,15 +871,22 @@ fn arriving(
     graded(&m.changes, &m.owned, entries, rest, &m.confidential)
 }
 
-/// Agents nothing is written for now that read what `m` writes, where the person was not told.
+struct Looking {
+    effect: Effect,
+    told: Told,
+    /// The person was told before.
+    known: bool,
+}
+
+/// Agents nothing is written for now that read what `m` writes.
 fn looking(
     ctx: &Ctx,
     resolved: &targets::Resolved,
     ledger: &Ledger,
     expansion: Option<&Expansion>,
     m: &Materialized,
-) -> Result<Vec<(Effect, Told)>> {
-    let mut out: Vec<(Effect, Told)> = Vec::new();
+) -> Result<Vec<Looking>> {
+    let mut out: Vec<Looking> = Vec::new();
     let written: Vec<_> = m.changes.changes.iter().filter(|c| alters(c)).collect();
     if written.is_empty() {
         return Ok(out);
@@ -893,8 +900,13 @@ fn looking(
             };
             let effect = effect(&c.path, &agent_name(&o.agent), &seen, None);
             let told = o.told(seen);
-            if !ledger.told.contains(&told) && out.iter().all(|(_, known)| known != &told) {
-                out.push((effect, told));
+            if out.iter().all(|known| known.told != told) {
+                let known = ledger.told.contains(&told);
+                out.push(Looking {
+                    effect,
+                    told,
+                    known,
+                });
             }
         }
     }
@@ -1001,16 +1013,17 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let record = match held_back {
         true => None,
         false => {
-            let told = looking.iter().map(|(_, told)| told.clone());
+            let told = looking.iter().map(|l| l.told.clone());
             recorded(ctx, &resolved, &head, &bound, &m.replaced, &after, told)?
         }
     };
     let next = record.as_ref().map(|c| Ledger::parse(&c.after));
     let next = next.transpose()?;
     let mut effects = arriving(ctx, &ledger, next.as_ref(), &resolved.target.id, &m)?;
-    effects
-        .0
-        .extend(looking.into_iter().map(|(effect, _)| effect));
+    // One the person knows of is no reason to ask, but is named when something else is.
+    let asked = !effects.is_empty() || looking.iter().any(|l| !l.known);
+    let named = looking.into_iter().filter(|l| asked || !l.known);
+    effects.0.extend(named.map(|l| l.effect));
     let Materialized {
         plan,
         changes,
