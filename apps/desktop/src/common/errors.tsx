@@ -518,6 +518,14 @@ export function describeError(
       next: `还要一起选上：${missing.map((item) => entryText(item, title)).join("、")}。`,
       detail: detailOf(code, message, details),
     };
+  // Landings that came to use what an earlier write left there.
+  const users = names(details.targets).map(title).join("、");
+  if (code === "blocked" && users && Array.isArray(details.paths))
+    return {
+      title: `${users} 也在用那次写入的内容，不能单独退回，没有做任何改动`,
+      next: `先把 ${users} 后来的写入退回，再退这一次；或者在知识库里改成要的样子，再写入。`,
+      detail: detailOf(code, message, details),
+    };
   const conflicts = details.conflicts as
     { kind: string; targets?: string[] }[] | undefined;
   const others = details.others as Other[] | undefined;

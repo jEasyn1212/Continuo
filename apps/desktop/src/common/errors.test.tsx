@@ -165,6 +165,19 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("A write that other landings came to use says whose writes go back first", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "other targets need what this receipt wrote", {
+      targets: ["codex/work"],
+      paths: ["~/.agents/skills/fold"],
+    }),
+  );
+  expect(title).toBe(
+    "codex/work 也在用那次写入的内容，不能单独退回，没有做任何改动",
+  );
+  expect(next).toContain("先把 codex/work 后来的写入退回，再退这一次");
+});
+
 test("What keeps the library folder at its code is named, and so is what has to come along", () => {
   const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
   const said = (code: string, message: string, details: object) =>
