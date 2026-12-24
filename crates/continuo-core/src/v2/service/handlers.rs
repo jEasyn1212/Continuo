@@ -183,6 +183,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         // N1 is closed by C4: a connection that loads library code indirectly is frozen
         // whenever that code changes, until this machine confirms (docs/m1-interfaces.md §6).
         "secret.grant" => grants::handler(),
+        "secret.grant_again" => grants::again::handler(),
         "secret.revoke" => grants::revoke::handler(),
         "secret.list" => Handler::Read(secret_list),
         "library.encrypt" => Handler::Mutate {
@@ -216,6 +217,7 @@ pub(super) fn with_grant_host<T>(
     if !matches!(
         method,
         "secret.grant"
+            | "secret.grant_again"
             | "local.receipts"
             | "local.rollback_preview"
             | "local.rollback"
@@ -303,7 +305,8 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
 /// live or frozen on this machine, `with` which other landings read the same place (one release
 /// is for all of them), and `manual_steps` what to do where a release does not count any more.
-/// IDs and paths only.
+/// `again` are the places `secret.grant_again` releases together, `alone` those that lapsed and
+/// have to be asked about one by one. IDs and paths only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
     // A write that was cut off may have left the ledger half done: every use says so then.
@@ -335,6 +338,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
+    (out["again"], out["alone"]) = (json!([]), json!([]));
     if uses.is_empty() && ledger.released.is_empty() {
         out["uses"] = json!([]);
         return Ok(out);
@@ -373,6 +377,8 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
         })
     });
     out["uses"] = rows.collect();
+    let (again, alone) = releases.lapsed();
+    (out["again"], out["alone"]) = (json!(again), json!(alone));
     Ok(out)
 }
 

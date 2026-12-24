@@ -8,6 +8,7 @@ use crate::v2::{
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
 };
+use ledger::Basis;
 use place::{bound, differences, recorded, Asks, At, History, Stopped, Taker};
 use program::Program;
 use sealed::Opener;
@@ -69,6 +70,9 @@ pub(super) struct Batch {
     pub effective: effective::Loaded,
     pub head: String,
     pub generation: u64,
+    /// See [`Basis`].
+    device: String,
+    list: String,
     staging: Staging,
     remote: String,
     inventory: BTreeMap<String, RepoEntry>,
@@ -230,6 +234,14 @@ impl Batch {
             stopped: vec![],
             effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
                 .map_err(|_| reason("effective_ledger"))?,
+            device: digest_json(&(
+                &approval.remote,
+                &repo.repo_id,
+                &repo.device,
+                &approval.public,
+                device.backend,
+            ))?,
+            list: digest_json(&(&approval.list, approval.generation))?,
             staging,
             remote: anchor.remote,
             inventory: entries,
@@ -647,25 +659,12 @@ impl Batch {
             .iter()
             .map(|s| format!("secrets/{}.age", s.id))
             .collect();
-        let mut args = vec![
-            "rev-list",
-            "--full-history",
-            &self.head,
-            "--",
-            &mcp_path,
-            LIST,
-        ];
-        args.extend(more);
-        args.extend(cipher_paths.iter().map(String::as_str));
+        let mut paths = vec![mcp_path.as_str(), LIST];
+        paths.extend(more);
+        paths.extend(cipher_paths.iter().map(String::as_str));
         let program_paths = asks.program.history_paths();
-        args.extend(program_paths.iter().map(String::as_str));
-        // Hash the full set of relevant commits, independently of author
-        // dates and traversal order. A later revert adds to this set.
-        let history = Git::default().run(self.staging.dir(), &args, None)?;
-        let touch: BTreeSet<_> = std::str::from_utf8(&history)
-            .map_err(|_| pending())?
-            .lines()
-            .collect();
+        paths.extend(program_paths.iter().map(String::as_str));
+        let touch = self.touched(&paths)?;
         digest_json(&(&self.local, path, pointer, asks, keys, touch))
     }
 
@@ -673,6 +672,64 @@ impl Batch {
     /// ended a release, whatever it was about.
     pub fn earlier(&self, r: &Route) -> Result<String> {
         self.rests_on(&r.path, &r.pointer, &r.asks, Some("sets/"))
+    }
+
+    /// The commits that changed one of `paths`: all of them, independently of author dates and
+    /// traversal order. A later revert adds to this set.
+    fn touched(&self, paths: &[&str]) -> Result<BTreeSet<String>> {
+        let mut args = vec!["rev-list", "--full-history", &self.head, "--"];
+        args.extend(paths);
+        let history = Git::default().run(self.staging.dir(), &args, None)?;
+        let history = std::str::from_utf8(&history).map_err(|_| pending())?;
+        Ok(history.lines().map(str::to_owned).collect())
+    }
+
+    /// What a release of `route` rests on now.
+    pub fn basis(&self, route: &Route) -> Result<Basis> {
+        let asks = &route.asks;
+        let mut secrets = BTreeMap::new();
+        let each = |of: fn(&place::Bound) -> &String| {
+            let all = route.bound.iter();
+            all.map(|(id, bound)| (sha256_hex(id.as_bytes()), of(bound).clone()))
+                .collect()
+        };
+        for slot in &asks.slots {
+            let cipher = self.ciphers.get(&slot.id).ok_or_else(pending)?;
+            secrets.insert(sha256_hex(slot.id.as_bytes()), cipher.clone());
+        }
+        let mcp_path = format!("mcp/{}.toml", asks.mcp.id);
+        let program_paths = asks.program.history_paths();
+        let mut paths = vec![mcp_path.as_str()];
+        paths.extend(program_paths.iter().map(String::as_str));
+        Ok(Basis {
+            device: self.device.clone(),
+            list: self.list.clone(),
+            connection: digest_json(&(
+                &asks.mcp,
+                &asks.op,
+                &asks.codec,
+                &asks.rule,
+                &asks.slots,
+                &asks.entry,
+            ))?,
+            program: digest_json(&asks.program)?,
+            version: digest_json(&asks.version)?,
+            edits: digest_json(&self.touched(&paths)?)?,
+            readers: ledger::readers(route)?,
+            layouts: each(|bound| &bound.earlier),
+            sets: each(|bound| &bound.sets),
+            secrets,
+        })
+    }
+
+    /// The secret `id` as the library has it now, encrypted.
+    pub fn cipher(&self, id: &str) -> Result<Vec<u8>> {
+        let path = format!("secrets/{id}.age");
+        let bytes = (self.staging.show(&self.head, &path)?).ok_or_else(pending)?;
+        match self.ciphers.get(id) == Some(&sha256_hex(&bytes)) {
+            true => Ok(bytes),
+            false => Err(pending()),
+        }
     }
 
     /// The connection of `target` that takes secret `id`: `entry`, or the only one there is.
@@ -725,10 +782,16 @@ impl Batch {
         }
         Ok(())
     }
-    pub fn check_release(&self, env: &ServiceEnv, route: &Route) -> Result<()> {
+    /// Everything `routes` rest on is still what it was when this was read.
+    pub fn check_release<'r>(
+        &self,
+        env: &ServiceEnv,
+        routes: impl IntoIterator<Item = &'r Route>,
+    ) -> Result<()> {
         self.recheck(env)?;
         Library::open(&self.repo)?.reviewed(&self.inventory)?;
-        route.asks.program.recheck(env)
+        let mut routes = routes.into_iter();
+        routes.try_for_each(|route| route.asks.program.recheck(env))
     }
     pub fn materialize(
         &self,
@@ -749,17 +812,11 @@ impl Batch {
                 return Err(pending());
             }
             for slot in route.asks.slots.iter().filter(|s| s.variable.is_none()) {
-                let bytes = self
-                    .staging
-                    .show(&self.head, &format!("secrets/{}.age", slot.id))?
-                    .ok_or_else(pending)?;
-                if self.ciphers.get(&slot.id) != Some(&sha256_hex(&bytes)) {
-                    return Err(pending());
-                }
-                let secret = envelope::decrypt(&bytes, &key)?;
+                let secret = envelope::decrypt(&self.cipher(&slot.id)?, &key)?;
                 expected.push(sha256_hex(&secret));
                 let text = std::str::from_utf8(&secret).map_err(|_| pending())?;
-                lost |= common(route, text);
+                let around = route.asks.entry.to_string();
+                lost |= known::common([&around, &route.pointer], text);
                 slot.fill(&route.asks.codec, entry, text)?;
             }
         }
@@ -820,17 +877,6 @@ impl Batch {
         change.fragments = fragments;
         Ok(installed)
     }
-}
-
-/// A value shorter than this is easily a part of something else.
-const SHORT: usize = 8;
-
-/// Nobody finds this value again among other text: it is a word like any other, or one of those
-/// Continuo writes around it.
-fn common(route: &Route, value: &str) -> bool {
-    let around = route.asks.entry.to_string();
-    let texts = [around.as_str(), route.pointer.as_str()];
-    value.chars().count() < SHORT || texts.iter().any(|text| text.contains(value))
 }
 
 fn too_common(route: &Route) -> crate::Error {

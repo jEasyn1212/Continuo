@@ -2015,6 +2015,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
         "repo.remote" => vec![json!({"remote":d.home.join("other.git")})],
         "secret.set" | "secret.forget" => vec![json!({"id":"lamp"})],
         "secret.grant" | "secret.revoke" => vec![json!({"id":"lamp","target":"claude-code"})],
+        "secret.grant_again" => vec![none],
         "device.setup" => vec![json!({"backend":"file"})],
         "device.approve" | "device.revoke" => vec![json!({"device":"bravo"})],
         "device.confirm_recipient" => vec![json!({"generation":1})],

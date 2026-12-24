@@ -12,6 +12,7 @@ use crate::{
     },
     Result,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// (landing, connection, secret)
@@ -29,6 +30,7 @@ pub(super) struct Releases {
     over: BTreeSet<Use>,
     /// A write was cut off and nobody finished it yet: nothing on record is certain. What to do.
     unfinished: Option<String>,
+    lapsed: Vec<grants::again::Lapsed>,
 }
 
 /// What a person does about a write that was cut off.
@@ -63,9 +65,10 @@ impl Releases {
         let writer = Writer::new(env.paths());
         let unfinished = unfinished(env, &writer);
         let owned = writer.ownership()?;
-        let counts = with_grant_host(env, "secret.grant", || grants::released(env))
+        let mut state = with_grant_host(env, "secret.grant", || grants::released(env))
             .and_then(|released| released)
-            .unwrap_or(None);
+            .unwrap_or_default();
+        let counts = state.uses.take();
         let host = env.adapters();
         let released = grants::Released::new(ledger, &host, env.paths(), Some(env));
         let leaves = |target: &String, entry: &String| {
@@ -149,12 +152,14 @@ impl Releases {
                 }
             }
         }
+        state.compare(&released);
         Ok(Self {
             counts,
             found,
             behind,
             over,
             unfinished,
+            lapsed: state.lapsed,
         })
     }
 
@@ -198,6 +203,14 @@ impl Releases {
                 .map(String::as_str),
         );
         (status, words)
+    }
+
+    /// What can be released again together, and what only alone.
+    pub fn lapsed(&self) -> (Vec<Value>, Vec<Value>) {
+        match self.unfinished {
+            Some(_) => Default::default(),
+            None => grants::again::rows(&self.lapsed),
+        }
     }
 
     /// What was released for a landing that left or gave the connection up, until it is gone.

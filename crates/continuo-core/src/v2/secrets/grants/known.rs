@@ -108,6 +108,15 @@ pub(super) fn member(
     Some((member, sha256))
 }
 
+/// A value shorter than this is easily a part of something else.
+const SHORT: usize = 8;
+
+/// Nobody finds `value` again among other text: it is a word like any other, or one of those
+/// Continuo writes `around` it.
+pub(super) fn common(around: [&str; 2], value: &str) -> bool {
+    value.chars().count() < SHORT || around.iter().any(|text| text.contains(value))
+}
+
 fn named(member: &Value) -> bool {
     !mcp_codec::find_secret_handles(member).is_empty()
 }
@@ -463,6 +472,11 @@ impl<'e> Library<'e> {
     fn reader(&self) -> Option<&Reader> {
         let open = || Reader::open(self.env).ok();
         self.reader.get_or_init(open).as_ref()
+    }
+
+    /// This device's key, if it was needed before in this operation.
+    pub fn opened(&self) -> Option<&Reader> {
+        self.reader.get()?.as_ref()
     }
 
     /// The new value of the secret `id` that waits here to be published, if there is one. An

@@ -637,6 +637,8 @@ sequenceDiagram
 | `m1-probe-limit` 复核 | 用 nvm、fnm 装的 agent 找不到程序，要人自己在 `~/.local/bin` 放一个指向它的链接，每换一次 Node 版本就要重放。以后直接去认它们的目录（`~/.nvm/versions/node/*/bin`、fnm 的 `node-versions/*/installation/bin`），同时装着几个版本时怎么选要先定好 | 以后；M1 靠提示里的链接 |
 | `m1-settle-publish` 复核 | **断线期间挡得偏宽**：操作推到一半断了网，联网核对之前，保存、导入、应用都停着，和那次操作无关的也不行。要只挡相关的，得像「申请加入」那样把那个提交放在 `main` 旁边，`main` 不动。这一版不做：正在加密的条目以前同步过的，期间的修改会带着明文推出去，这一条必须单独挡住；普通推送先走一步，原来的提交就再也推不上去，所以要先了结再推；了结后还要多合一次，多一处冲突。现在等不及的可以放弃那次操作（§12.36），不联网也行 | 以后单独做 |
 | `m1-hardlink-preview` 复核 | **agent 的目录改了名字，不自动认出来**：没有记过目录的身份（设备号、inode 之类），只看内容像不像是猜，所以不认，也不另排这件。报错写明新旧两个目录和怎么改回去（§12.21） | `m1-own-copy` 合进来以后，新目录里的内容列出来由人接受，旧处的记录用 `unmanage` 去掉；`v2_sync_wiring` 的 `grant_shared::renamed` 有三条先关着的用例，那时打开 |
+| 密钥放行 | 设备名单一变（批准或撤销设备、换恢复口令、确认新名单），本机所有放行都失效，要逐条重新放行、逐条验证 | 已落实（§12.15 `secret.grant_again`）：以前放行过、连接没变的，一次确认、一次验证一起重新放行。绑定没有放宽 |
+| 密钥放行 | 放行现在绑着 agent 的版本：agent 更新很频繁，每更新一次就要重新放行一次 | 以后单独评估要不要继续绑；M1 不动，更新以后可以一起重新放行 |
 
 > A5 后续三项按协调人的分配记为 C1（名单代数）、C2（隔离区）、C3（结果未知复检）；它们和 C1「拉取与合并」、C2/C3「密钥」之间的接口由第二批集成人 D1 对齐。
 
@@ -644,7 +646,7 @@ sequenceDiagram
 
 - 目录里每个操作的 `owner` 就是将来实现它的包（`B1 / B2 / B3 / B8 / C1–C5 / M2 / M3`）。处理函数统一由集成人注册到 `V/service/handlers.rs`；没注册之前调用得到 `not_implemented`，`system.describe` 里 `implemented: false`。
 - 第二批新增模块（`adapter/host/`、`adapter/planner/`、`compose/`、`drift/`、`vendor/`、`secrets/`、`effects/`、`effective/`、`sync/`、`takeover/`、`git/{incoming,history,conflict}/`、`first_party/{codex,hermes}/`）的 `mod` 声明和 `include_str!` 登记都由集成人加。
-- `Confirm::Always` 的操作（`secret.set`、`secret.grant`、`device.approve`、`device.confirm_recipient`、`recovery.create`、`merge_driver.register`、`adapter.install`、`adapter.trust`、`local.takeover`、`local.takeover_revert`）在服务层入口就拦掉不能确认的调用方。密钥值和恢复口令永远不作参数，由能确认的入口在本机收集。
+- `Confirm::Always` 的操作（`secret.set`、`secret.grant`、`secret.grant_again`、`device.approve`、`device.confirm_recipient`、`recovery.create`、`merge_driver.register`、`adapter.install`、`adapter.trust`、`local.takeover`、`local.takeover_revert`）在服务层入口就拦掉不能确认的调用方。密钥值和恢复口令永远不作参数，由能确认的入口在本机收集。
 
 ## 8. 和计划不一样的地方
 
@@ -1218,7 +1220,7 @@ C5 的协调器（`takeover::Takeover`）在 `service/takeover_ops.rs` 里接进
   - 要验证机主（`Owner`）的效果：
     - 动态命令、外部引用、工具权限字段、执行位和可执行内容（脚本）；
     - MCP 连接变化，包括带密钥的连接改地址；
-    - 凭据去向：`secret.grant`、收件人、设备信任和配对、恢复密钥、整文件加密。C2 这些操作都报 `secret_destination`；
+    - 凭据去向：`secret.grant`、`secret.grant_again`、收件人、设备信任和配对、恢复密钥、整文件加密。C2 这些操作都报 `secret_destination`；
     - 换远端（`remote_change`）；
     - 接管和退回：新增 `takeover` 效果，C5 的接管预览和退回预览各报一条。
   - 只要 `Presence` 的：改文字（没有效果）、切布局、删除、可见范围扩大、仓库还原。
@@ -1660,6 +1662,37 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
   - 上一次写入中途停了，还没有恢复。`manual_steps` 写明先运行一次同步；那以后文件又被人改过，同步也处理不了时，写明是哪个文件，要先改回动手以前的样子。生效清单正好写了一半时也照常列出，每一行都是 `unknown`。
   - 这个落点已经移出布局，或者不再用这条连接，但放行过的密钥还在文件里。还没接受移除时，`manual_steps` 写着接受移除就一起拿掉，也可以现在就收回；移出以后，写着在第几行、怎么清理。这样的行一直在，直到密钥真的不在文件里了，所以 `target` 可能是布局里已经没有的落点。`local.status` 的 `left[].manual_steps` 里是同一句。
   - 这个连接有别的改动在等决定，或者本机的库和已发布的不一致，例如还没推送。`manual_steps` 是空的。也可以用 `secret.revoke` 收回。
+
+**`secret.list`** 的 `again` 和 `alone`：以前放行过、现在不算数、密钥还在文件里的，每处一行，没有就是空数组。`again` 是能用 `secret.grant_again` 一起重新放行的，`alone` 是要各自用 `secret.grant` 放行的。一次写入中途停了、还没恢复时，两个都是空的。
+
+- 共有的：`{target, with, entry, ids, message}`。`target` 是用这条连接的落点，`with` 是也读得到这一处的其他落点，`ids` 是这条连接用到的密钥；`message` 可以直接显示。
+- `again` 另有 `because`，失效原因的数组，`message` 是同样的意思：
+
+| `because` | 什么变了 |
+|---|---|
+| `device_list` | 设备名单：批准或撤销设备、换恢复口令、确认新名单 |
+| `layout` | 布局：换了布局，或者这个落点在布局里、布局的变量改过 |
+| `secret` | 名单没变，密钥重新发布过 |
+| `agent_version` | agent 的版本 |
+| `library` | 这条连接经过组合到这个落点的方式（换了由哪个组合列它、只给哪些 agent，或者拿掉又加回），或者连接、它的脚本改过；这条连接现在和放行时一样。别的条目进出组合不算（§12.32） |
+| `permissions` | 配置文件别人也读得到了，写的时候收紧到 0600 |
+| `meanwhile` | 中间变过，又变了回来 |
+
+- `again` 还有 `new_value`：`true` 是密钥换了新值，`false` 是和文件里的一样，`null` 是说不准（这次没有解开，或者解不开）。列表不专门为它解密：找手写的值时已经解开了才比，确认框里一定是比过的。
+- `alone` 另有 `reason`：`by_hand`（文件里是手写的新值）、`no_record`（记录是旧版本写的，或者丢过，说不出哪里变了；单独放行一次以后就有了）、`device`（这台机器的钥匙、设备名或远端换过）、`connection`（命令、地址或别的设置不一样）、`program`（程序或脚本换过）、`reader`（有落点从没放行过）、`not_there`（文件里不是上次放行写的那一份）、`not_now`（现在还放行不了，例如共用的落点要的不一样）。
+
+**`secret.grant_again`**（一起重新放行）：参数 `{items?: [{target, entry}]}`，不传就是 `again` 里的全部，人去掉几条时传留下的那些，`target` 可以是 `with` 里的。需要机主验证，和 `secret.grant` 同一档，整批只验证一次；MCP、网页、后台和批处理只得到 `needs_local_confirmation`。
+
+- 只收以前放行过、现在不算数的。没放行过的连接、落点或密钥，连接、程序换过的，人手写过新值的，都不会夹带进来。
+- 确认框逐条写：哪个密钥、给哪条连接、哪几个落点、去向、写进哪个文件的什么位置、为什么不算数。这时才解开重新加密过的密钥和文件里的比，换了值的另起一行标「【新值】」，不写出值。解不开的（`closed`）、新值太短或太常见的（`secret_too_common`）、新值有写不进配置的字符的（`unusual_value`）不进这一批，和 `alone` 里的一样写明「不在这一批，要单独放行」和原因。
+- 确认以后、开始写之前，任何一条变了（命令、地址、程序、文件、名单、布局、密文、agent 版本），整批都不写，返回 `confirmation_stale`。
+- 一处一个写入事务：原生文件、生效清单和放行记录一起写，断电以后要么这一处都写好，要么都没写。同一个文件里有几处时，前一处写的不影响后一处；别人在中间改了这个文件，后一处停下。
+- 返回 `{results: [{target, entry, ids, targets, status, receipt, message?}]}`，每处一行。写不了的那一处 `status` 是「待配置」，`message` 写明原因，可以直接显示，别的照常放行。所以调用成功不等于全部放行，要看每一行。
+
+| 错误 | 什么时候 |
+|---|---|
+| `blocked`，`reason: none_together` | 没有能一起放行的。`details.alone` 和列表里的一样，`message` 写明原因 |
+| `blocked`，`reason: not_lapsed` | `items` 里有一条没有失效的放行：已经算数，或者从没放行过。`details` 有 `target`、`entry` |
 
 **`secret.revoke`**（收回放行）：参数 `{id, target, entry?}`，`entry` 是连接的 ID。需要机主验证，和放行同一档。把文件里的密钥换回密钥的名字，并取消这一处的放行；不依赖库现在的样子，所以库在变、程序换了、设备还没设置好时也能用。落点已经移出布局、换了配置目录、或者不再用这条连接，只要密钥还在原来的文件里，带上 `entry` 就能收回：那一处只把密钥换回名字，别的内容都留着，落点现在的目录不动。文件真的被手改过时，按手改处理（§12.32）。返回 `{status: "待配置", receipt, targets, notice?}`，`targets` 是有这条连接、从此用不了它的落点。它不能回滚，也不出现在 `local.receipts` 里：要再用就重新放行。
 
@@ -2843,13 +2876,15 @@ Codex 的几个 profile（`codex`、`codex/work`、`codex/personal`）共用一�
 
 以前的版本把放行绑在整个 `sets/` 上，加一条普通笔记也会让所有放行失效。升级后第一次同步，或者第一次在知识库里改内容、删除、改名之前，那时按旧规则还算数的记录换成新的记法，不用重新放行，也不改别的文件；已经失效的不换，照旧要重新放行。升级时停用着的落点，再启用时要重新放行一次。
 
+每处另记上次放行依据的几样东西各自的摘要（`was`）：设备名单、本机身份和远端、布局、程序、连接、agent 版本、有关的提交、密文。放行失效以后它还在，只用来说出哪里变了、能不能和别的一起重新放行（`secret.grant_again`，§12.15），不算放行。没有一个是密钥值的摘要：短的值能从摘要猜出来。以前写的记录没有它，第一次要单独放行。
+
 这份记录丢了或者坏了，以前放行过的都显示成 `lapsed`，可以重新放行，也可以收回：从这次操作起重新记，坏的那份另存为同一目录下的 `grants.damaged-<摘要前 12 位>.json`（仅本人可读），确认框写明。那个位置不是普通文件（例如被换成了目录）时不动它：收回照常，放行返回 `blocked`、`reason: grant_ledger`，写明先把它移走。
 
 撤回「接受换地址」以后，连接钉在以前的地址上，这时放行不了：返回的 `manual_steps` 第一步是先让这条连接恢复跟随（`sync.unpin`），再重新放行。
 
 **其他操作**：接管、应用、换布局、撤除、回滚、退回接管都按读者名单处理，共用的连接只写一次、删一次。查的时候发现再次接管会把已放行的密钥全部换回密钥名，和几个读者无关；现在和 `local.apply` 一样保留。
 
-**用例**：`v2_sync_wiring` 的 `grant_shared`：七个落点、一条 HTTP 和一条本地命令的连接，都带密钥，导入、接管和放行走真实服务。没有这条连接的新读者、失效以后的显示和收回、回滚一次放行，在 `grant_shared::taken_back`；随机手改（改名、挪位置、复制、注释、转义、换引号、写进地址、删一份改一份、写坏文件、删掉副本，混着来）在 `grant_shared::by_hand`：每一步都只看文件原文判断，还有密钥时没放行过的新读者进不来、状态不是 `pending`、没有地方说「已经没有」，没有了新读者就能进来；知识库里换过值、人抢先手写新值的（TOML、JSON、YAML 各一遍，原地改、改完再改名、旧值不动另写一处，副本在和不在），以及换过值又解不开的，在 `grant_shared::new_value`；太短、太常见的密钥和一个包含另一个的，在 `grant_shared::alike`；手改过的连接（改地址、改程序、改名字、注释里另有一份，各走一遍应用、接管、换布局、接受、收回）、不再管理和留在原处的、记录丢了、写到一半进程被杀，在 `grant_shared::edited`。
+**用例**：`v2_sync_wiring` 的 `grant_shared`：七个落点、一条 HTTP 和一条本地命令的连接，都带密钥，导入、接管和放行走真实服务。没有这条连接的新读者、失效以后的显示和收回、回滚一次放行，在 `grant_shared::taken_back`；随机手改（改名、挪位置、复制、注释、转义、换引号、写进地址、删一份改一份、写坏文件、删掉副本，混着来）在 `grant_shared::by_hand`：每一步都只看文件原文判断，还有密钥时没放行过的新读者进不来、状态不是 `pending`、没有地方说「已经没有」，没有了新读者就能进来；知识库里换过值、人抢先手写新值的（TOML、JSON、YAML 各一遍，原地改、改完再改名、旧值不动另写一处，副本在和不在），以及换过值又解不开的，在 `grant_shared::new_value`；太短、太常见的密钥和一个包含另一个的，在 `grant_shared::alike`；手改过的连接（改地址、改程序、改名字、注释里另有一份，各走一遍应用、接管、换布局、接受、收回）、不再管理和留在原处的、记录丢了、写到一半进程被杀，在 `grant_shared::edited`；一起重新放行（换名单、换新值、同一个文件两处、确认时又变了、一处写不了、别人中间改了文件、写到一半断电、每种原因、每种要单独放行的），在 `grant_shared::again`。
 
 ### 12.33 写配置只改那一项
 

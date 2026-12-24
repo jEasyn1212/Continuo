@@ -158,6 +158,8 @@ pub(super) struct Bound {
     /// As versions before this one recorded it, without the sets: they bound a release to every
     /// change below `sets/`.
     pub earlier: String,
+    /// The part of the sets.
+    pub sets: String,
 }
 
 /// How `target` is bound, and which way connection `mcp` comes to it: which sets it goes
@@ -180,8 +182,9 @@ pub(super) fn bound(
     ))?;
     let sets = history.sets(target, mcp, common)?;
     Ok(Bound {
-        now: digest_json(&("by set", &earlier, common, sets))?,
+        now: digest_json(&("by set", &earlier, common, &sets))?,
         earlier,
+        sets: digest_json(&(common, sets))?,
     })
 }
 
