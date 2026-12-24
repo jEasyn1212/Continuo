@@ -122,14 +122,9 @@ impl Takeover<'_> {
             })?));
         }
         let own = |s: &Switch| Some(&s.id) == backup.switch_id.as_ref();
-        let switch = match self.writer.switch_pending()?.filter(own) {
-            Some(switch) => Some(switch),
-            None => self
-                .writer
-                .switch_receipts()?
-                .into_iter()
-                .map(|r| r.switch)
-                .find(own),
+        let switch = match (self.writer.switch_pending()?.filter(own), &backup.switch_id) {
+            (None, Some(id)) => self.writer.switch_receipt(id)?.map(|r| r.switch),
+            (switch, _) => switch,
         };
         match switch {
             Some(switch) => self.completed(&switch),
@@ -145,6 +140,30 @@ impl Takeover<'_> {
             .into_iter()
             .skip(switch.receipts_before)
             .find(|r| r.changeset == switch.changeset))
+    }
+
+    /// [`Self::completed`], unless what it wrote was taken back since.
+    pub(super) fn standing(&self, switch: &Switch) -> Result<Option<Receipt>> {
+        fn taken_back(all: &[Receipt], id: &str) -> bool {
+            all.iter()
+                .any(|r| r.reverts.as_deref() == Some(id) && !taken_back(all, &r.id))
+        }
+        let Some(receipt) = self.completed(switch)? else {
+            return Ok(None);
+        };
+        let all = self.writer.receipts()?;
+        Ok((!taken_back(&all, &receipt.id)).then_some(receipt))
+    }
+
+    /// Clear the journal an earlier attempt left, as its receipt has it when there is one.
+    fn close_earlier(&self, lock: &TxLock, old: &Switch) -> Result<()> {
+        let outcome = match self.writer.switch_receipt(&old.id)? {
+            Some(told) => told.outcome,
+            None if self.standing(old)?.is_some() => SwitchOutcome::Completed,
+            None => SwitchOutcome::RolledBack,
+        };
+        self.writer.finish_switch(lock, old, outcome, self.now)?;
+        Ok(())
     }
 
     /// The ledger as it was before the takeover, from the writer's own backups.
@@ -1147,11 +1166,7 @@ impl Takeover<'_> {
             .replace("整体退回执行中，两边自动写入保持暂停".into());
         sync_status.save(lock)?;
         if let Some(old) = leftover {
-            let outcome = match self.completed(&old)? {
-                Some(_) => SwitchOutcome::Completed,
-                None => SwitchOutcome::RolledBack,
-            };
-            self.writer.finish_switch(lock, &old, outcome, self.now)?;
+            self.close_earlier(lock, &old)?;
         }
 
         // Write C4 Switch journal for the revert.
@@ -1357,7 +1372,7 @@ impl Takeover<'_> {
             }
             paths
         };
-        if let Some(receipt) = self.completed(switch).map_err(unknown)? {
+        if let Some(receipt) = self.standing(switch).map_err(unknown)? {
             let _by_hand = lock.by_hand();
             self.writer
                 .rollback_plan(&receipt.id)
@@ -1477,12 +1492,23 @@ impl Takeover<'_> {
     ) -> Result<Option<RecoveryOutcome>> {
         let (backup, _) = self.to_restore(&journal.batch_id)?;
         let left: BTreeSet<PathBuf> = journal.keep.iter().cloned().collect();
-        let switch = self
-            .writer
-            .switch_pending()?
-            .filter(|s| Some(&s.id) == journal.switch_id.as_ref());
+        let own = |s: &Switch| Some(&s.id) == journal.switch_id.as_ref();
+        let mut switch = self.writer.switch_pending()?;
+        // Interrupted before the journal of the attempt before it was cleared.
+        let earlier = |s: &Switch| !own(s) && s.kind.starts_with("local.takeover");
+        if let Some(old) = switch.take_if(|s| earlier(s)) {
+            self.close_earlier(lock, &old)?;
+        }
+        let switch = switch.filter(own);
         let batch_id = journal.batch_id.clone();
-        if self.check_restored(&backup, &left)?.ok() {
+        // Everything was checked when the receipt was written: a file that is different now was
+        // changed since, and the landings are what the receipt says all the same.
+        let told = self.told(journal)?;
+        let whole = match told {
+            Some(outcome) => outcome == SwitchOutcome::Completed,
+            None => self.check_restored(&backup, &left)?.ok(),
+        };
+        if whole {
             if let Some(switch) = &switch {
                 self.writer
                     .finish_switch(lock, switch, SwitchOutcome::Completed, self.now)?;
@@ -1497,7 +1523,9 @@ impl Takeover<'_> {
             }));
         }
         if let Some(switch) = &switch {
-            if let Err(paths) = self.undo_revert(lock, switch) {
+            if let Some(outcome) = told {
+                self.writer.finish_switch(lock, switch, outcome, self.now)?;
+            } else if let Err(paths) = self.undo_revert(lock, switch) {
                 return Err(self.mark_revert_incomplete(
                     lock,
                     state,

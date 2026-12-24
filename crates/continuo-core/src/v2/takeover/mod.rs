@@ -896,13 +896,7 @@ impl Takeover<'_> {
         // 2. C4 switch recovery: if the A3 native transaction had completed (receipt exists),
         // roll it back through A3 `rollback_plan` + `apply` so native files & ledger return to `before`.
         if let Some(pending_sw) = self.writer.switch_pending()? {
-            let receipts = self.writer.receipts()?;
-            let done = receipts
-                .iter()
-                .skip(pending_sw.receipts_before)
-                .find(|r| r.changeset == pending_sw.changeset)
-                .cloned();
-            if let Some(receipt) = done {
+            if let Some(receipt) = self.standing(&pending_sw)? {
                 match self.hooks.undo(self.writer, &receipt.id) {
                     Ok(rollback) => {
                         let _by_hand = lock.by_hand();
@@ -1029,6 +1023,35 @@ impl Takeover<'_> {
             }))
     }
 
+    /// What became of the attempt `journal` is of, when its switch has a receipt: written once
+    /// everything is on disk and checked, or once everything is back and checked.
+    fn told(&self, journal: &TakeoverJournal) -> Result<Option<SwitchOutcome>> {
+        let Some(id) = &journal.switch_id else {
+            return Ok(None);
+        };
+        Ok(self.writer.switch_receipt(id)?.map(|r| r.outcome))
+    }
+
+    /// The takeover `backup` is of was interrupted with everything written: it is in force.
+    fn record(
+        &self,
+        lock: &TxLock,
+        state: &mut TakeoverState,
+        sync_status: &mut Status,
+        backup: &store::TakeoverBackup,
+        backup_path: &Path,
+    ) -> Result<()> {
+        state.writer_switched = true;
+        state.active_batch = Some(backup.batch_id.clone());
+        state.background_paused = false;
+        state.legacy_paused = true;
+        state.pending = None;
+        upsert_batch(state, backup, backup_path, BatchStatus::Active, self.now);
+        store::save_state(lock, state)?;
+        sync_status.paused = None;
+        sync_status.save(lock)
+    }
+
     /// Recover an interrupted takeover or revert journal after a crash/restart, reusing A3
     /// `Writer::recover` and C4 `Switch` recovery.
     pub fn recover(&self, lock: &TxLock) -> Result<Option<RecoveryOutcome>> {
@@ -1079,18 +1102,29 @@ impl Takeover<'_> {
         };
         let backup = store::load_backup(self.paths, &journal.batch_id)?;
         let backup_path = store::backup_file(self.paths, &journal.batch_id)?;
-        let pending_sw = self.writer.switch_pending()?;
 
         match journal.kind {
             JournalKind::Takeover => {
-                if let (Some(sw), Some(mut backup)) = (pending_sw, backup) {
-                    let receipts = self.writer.receipts()?;
-                    let done = receipts
-                        .iter()
-                        .skip(sw.receipts_before)
-                        .find(|r| r.changeset == sw.changeset)
-                        .cloned();
-                    if let Some(receipt) = done {
+                let own = |s: &Switch| Some(&s.id) == journal.switch_id.as_ref();
+                let mut pending_sw = self.writer.switch_pending()?.filter(own);
+                let told = self.told(&journal)?;
+                if let Some(outcome) = told {
+                    if let Some(sw) = pending_sw.take() {
+                        self.writer.finish_switch(lock, &sw, outcome, self.now)?;
+                    }
+                }
+                let whole = told == Some(SwitchOutcome::Completed);
+                if let Some(backup) = backup.as_ref().filter(|_| whole) {
+                    // Everything had been read back when the receipt was written: only the batch
+                    // is not on record yet, and what changed since is an edit like any other.
+                    self.record(lock, &mut state, &mut sync_status, backup, &backup_path)?;
+                    return Ok(Some(RecoveryOutcome::Completed {
+                        batch_id: journal.batch_id,
+                        kind: JournalKind::Takeover,
+                    }));
+                }
+                if let (Some(sw), Some(mut backup)) = (pending_sw, backup.clone()) {
+                    if let Some(receipt) = self.standing(&sw)? {
                         // Native transaction succeeded before crash: finish checkout & verify,
                         // or roll back cleanly if checkout/verification fails.
                         let checkout_ok = if let Some(to) = &sw.to {
@@ -1116,21 +1150,7 @@ impl Takeover<'_> {
                                 SwitchOutcome::Completed,
                                 self.now,
                             )?;
-                            state.writer_switched = true;
-                            state.active_batch = Some(journal.batch_id.clone());
-                            state.background_paused = false;
-                            state.legacy_paused = true;
-                            state.pending = None;
-                            upsert_batch(
-                                &mut state,
-                                &backup,
-                                &backup_path,
-                                BatchStatus::Active,
-                                self.now,
-                            );
-                            store::save_state(lock, &state)?;
-                            sync_status.paused = None;
-                            sync_status.save(lock)?;
+                            self.record(lock, &mut state, &mut sync_status, &backup, &backup_path)?;
                             return Ok(Some(RecoveryOutcome::Completed {
                                 batch_id: journal.batch_id,
                                 kind: JournalKind::Takeover,
@@ -1148,7 +1168,13 @@ impl Takeover<'_> {
                             Code::Io.err("interrupted takeover rolled back on recovery"),
                         )?;
                     } else {
-                        // Native transaction did not complete; verify pre-takeover state & restore legacy.
+                        // Native transaction did not complete, or was taken back already and only
+                        // the worktree is left; verify pre-takeover state & restore legacy.
+                        let head = self.staging.worktree_head(&sw.worktree)?;
+                        if let Some(from) = sw.from.as_ref().filter(|_| head != sw.from) {
+                            // The verification says so when it stays where it is.
+                            let _ = self.staging.checkout(lock, &sw.worktree, from);
+                        }
                         let check = verify::verify_full_restore(
                             self.guard,
                             self.paths,
@@ -1211,13 +1237,18 @@ impl Takeover<'_> {
                         }));
                     }
                 } else {
-                    // Crashed before switch began (nothing native written yet): restore legacy.
+                    // Crashed before switch began (nothing native written yet), or once all of it
+                    // was back: restore legacy.
                     self.hooks
                         .legacy()
                         .restore_controllable(&journal.pre_legacy_entries)?;
                     state.background_paused = journal.pre_background_paused;
                     state.legacy_paused = false;
                     state.pending = None;
+                    if let Some(backup) = backup.filter(|_| told.is_some()) {
+                        let status = BatchStatus::RolledBack;
+                        upsert_batch(&mut state, &backup, &backup_path, status, self.now);
+                    }
                     store::save_state(lock, &state)?;
                     sync_status.paused = None;
                     sync_status.save(lock)?;
