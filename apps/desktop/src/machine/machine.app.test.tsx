@@ -310,7 +310,7 @@ test("What stays the agent's own is named where the library's can be put there",
     agent: "x",
     regions: [region(".claude/CLAUDE.md", "clean")],
   };
-  status.targets = [{ ...row, own: [{ ...place, state: "declined" }] }];
+  status.targets = [{ ...row, own: [{ ...place, state: "found" }] }];
   answers["local.plan"] = () =>
     ok(
       plan([file(".claude/skills/crane")], {
@@ -324,6 +324,23 @@ test("What stays the agent's own is named where the library's can be put there",
   expect(text()).toContain(why);
   expect(text()).toContain("用下面的预览写入，原来的先备份");
   await screen.findByRole("button", { name: "写入到这个 agent" });
+});
+
+test("What the person said no to is asked again on the sync page", async () => {
+  const why = ".claude/skills/crane 由 agent 自己管，没有动它";
+  const own = { path: ".claude/skills/crane", returned: false, why, next: "x" };
+  status.targets = [
+    {
+      target: "claude-code",
+      agent: "x",
+      regions: [region(".claude/CLAUDE.md", "clean")],
+      own: [{ ...own, items: ["claude-code:skill:crane"], state: "declined" }],
+    },
+  ];
+  await open();
+  expect(text()).toContain(why);
+  expect(text()).toContain("点「恢复跟随」，同步一次再接受");
+  expect(text()).not.toContain("用下面的预览写入");
 });
 
 test("What waits for an answer is not listed as left to the agent", async () => {

@@ -223,7 +223,9 @@ function OwnPlaces({
         ))}
       </ul>
       <p>
-        {places.every((place) => place.stuck)
+        {places.some((place) => place.state === "declined")
+          ? "想留着就不用做什么。说过不要的，想换成知识库里的，先到同步页「本机保持不变的项」里点「恢复跟随」，同步一次再接受，原来的会先备份。"
+          : places.every((place) => place.stuck)
             ? "想留着就不用做什么。想换成知识库里的，照上面说的处理好，再同步一次。"
             : writable
               ? "要换成知识库里的，用下面的预览写入，原来的先备份。想留着就不用做什么。"

@@ -39,9 +39,8 @@ impl Engine<'_> {
         let paths = self.lock.paths();
         let mut status = Status::load(paths)?;
         if status.stopped(&p.plan) {
-            return Err(Code::Blocked.err(
-                "this change failed twice in a row and is not retried automatically; review it on this machine",
-            ));
+            return Err(Code::Blocked
+                .err("同一处改动连续失败了两次，不再自动重试。先同步一次，再重新做一遍"));
         }
         let mut revert = None;
         if let Some(inverse) = &p.inverse {

@@ -3149,7 +3149,7 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 | `state` | 意思 | 怎么走通 |
 |---|---|---|
 | `waiting` | 在 `sync.held` 里等决定 | `sync.decide` |
-| `declined` | 人选了留着 agent 那份 | 不用做什么；想换时 `local.apply`，或者 `sync.unpin` 以后同步一次再决定 |
+| `declined` | 人选了留着 agent 那份 | 不用做什么；想换时先 `sync.unpin`，同步一次，再 `sync.decide` 接受。直接 `local.apply` 会被拒，说的也是这个做法 |
 | `found` | 上次同步以后才出现，还没有列进等决定 | `sync.run`，或者 `local.apply` |
 
 **三种选择**

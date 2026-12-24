@@ -54,7 +54,7 @@ impl Row {
             State::Waiting if stuck => "do what `why` says, then sync.run; or sync.decide with revoke leaves it to the agent",
             State::Found if stuck => "do what `why` says, then sync.run",
             State::Waiting => "sync.decide with accept puts the library's version there, with revoke leaves it to the agent",
-            State::Declined => "local.apply puts the library's version there after a confirmation; sync.unpin has the next sync.run ask again",
+            State::Declined => "for the library's version sync.unpin its items, then sync.run, then sync.decide with accept",
             State::Found => "sync.run lists it in sync.held; local.apply puts the library's version there after a confirmation",
         };
         Self {
