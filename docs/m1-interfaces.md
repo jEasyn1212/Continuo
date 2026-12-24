@@ -1533,7 +1533,7 @@ const outcome = await run("library.write", { ...edit, plan: preview.plan });
 - 每个文件单独写，走同一个写入器，有自己的备份、日志和回执。一个写不了不影响别的。
 - `library.encrypt` 的返回多两个字段：`tightened: [path]`；`not_tightened: [{path, reason}]`，`reason` 是 `edited`（确认以后内容或权限变了、被删掉或换成了别的）、`denied`（系统不让改）或 `failed`（其他）。没收紧的文件会出现在 `local.status` 的 `readable_by_others` 里，下次 `local.apply` 再收紧；被手改过的先按手改处理。
 - 推送失败或结果不明时不给这两个字段。已经发布、只是删本机原文没成功的错误（`details.published: true`），两个字段在 `details` 里。
-- 发布成功以后，在同一把锁里接着跑一轮本机应用（和 `sync.run` 的后半段是同一段代码，不取回、不推送），返回里的 `apply` 就是那一轮的结果。库工作目录当场前进到加密后的提交，原文文件随之删掉；以明文等待决定的那一份，也当场从本机清单（`effective.json`）里去掉。这一轮守的门槛和后台自动同步一样（`repo_ops::followed`）：还没确认过「自动应用」说明时，只清明文，agent 的文件一个都不写，本来会自动写的留给下一次同步；没应用过或已退回的落点、版本不支持的 agent、内容要人确认的条目，都照旧不写。那一轮出错，或者工作目录没能前进时，加密照样算成功，`notice` 改成写明这次没清掉、原因是什么，下一次同步成功后才没有；出错时 `apply` 是 `{error}`。
+- 发布成功以后，在同一把锁里接着跑一轮本机应用（和 `sync.run` 的后半段是同一段代码，不取回、不推送），返回里的 `apply` 就是那一轮的结果。库工作目录当场前进到加密后的提交，原文文件随之删掉；以明文等待决定的那一份，也当场从本机清单（`effective.json`）里去掉。这一轮守的门槛和后台自动同步一样（`repo_ops::followed`）：还没确认过「自动应用」说明时，只清明文，agent 的文件一个都不写，本来会自动写的留给下一次同步；没应用过或已退回的落点、版本不支持的 agent、内容要人确认的条目，都照旧不写。那一轮出错，或者工作目录没能前进时，加密照样算成功，`notice` 改成写明这次没清掉、什么时候才没有：出错时是下一次同步成功后，后面附上出错的原因，`apply` 是 `{error}`；有别的改动在等决定时，是决定以后。
 - 这种回执带 `tightens: true`，普通回滚不选它，指定它返回 `not_found`，`local.receipts` 不列。更早的写入照常可以回滚，见 §12.20 的「文件权限」。
 
 已经加密的条目、第三方快照返回 `blocked`；`note`、`skill` 以外的种类返回 `invalid_params`。这台电脑还不是批准过的成员设备时返回 `blocked`，`details` 是 `{"reason": "no_recipients", "next": "recovery.create"}`。
