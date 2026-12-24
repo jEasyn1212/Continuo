@@ -30,6 +30,8 @@ export interface Progress {
   remote: string;
   /** Agent configurations left out, and the choices by item. */
   excluded: string[];
+  /** Configurations read although the service doubts that they are in use. */
+  added: string[];
   /** What each configuration is used for, where the person said so. */
   personas: Record<string, string>;
   /** Only what the person changed; the rest follows the service's suggestion. */
@@ -57,6 +59,7 @@ const fresh = (entry: EntryId): Progress => ({
   device: "",
   remote: "",
   excluded: [],
+  added: [],
   personas: {},
   picks: {},
   vendors: {},

@@ -30,6 +30,7 @@ import {
   validId,
   without,
   type SetFields,
+  reasonTexts,
 } from "./words";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -1227,4 +1228,14 @@ test("An update that no longer matches what was shown has to be looked at again"
       within(source).queryByRole("button", { name: "更新到这一版" }),
     ).toBeNull(),
   );
+});
+
+test("What waits for a version is written by itself only when nothing else asks", () => {
+  const version = { reason: "version_unknown" };
+  expect(reasonTexts([version])).toEqual([
+    "认不出 agent 的版本，版本对了以后，同步时自动写入",
+  ]);
+  const asks = reasonTexts([version, { reason: "not_granted" }]);
+  expect(asks[0]).toBe("认不出 agent 的版本，版本对了以后会先问你");
+  expect(asks.join()).not.toContain("自动写入");
 });

@@ -156,6 +156,7 @@ impl Open {
                 fragments,
             }],
             reverts: None,
+            links: Vec::new(),
         };
         if let Err(e) = writer.apply(lock, &changes) {
             writer.recover(lock)?;

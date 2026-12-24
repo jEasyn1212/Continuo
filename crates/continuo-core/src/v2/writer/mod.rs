@@ -35,8 +35,8 @@ pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
-        plan::Fragment, receipt::tightened, Changeset, Code, FileChange, LocalPaths, NodeState,
-        Ownership, Receipt, ReceiptEntry, Recovery, RecoveryReport, TxLock,
+        plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange, LocalPaths,
+        NodeState, Ownership, Receipt, ReceiptEntry, Recovery, RecoveryReport, TxLock,
     },
     Result,
 };
@@ -147,6 +147,7 @@ impl Writer {
         self.check_lock(lock)?;
         self.check_pending()?;
         self.checkpoint("apply", "locked")?;
+        changes.links.iter().try_for_each(DirLink::verify)?;
         let mut paths = BTreeSet::new();
         let managed = managed(changes);
         for c in &changes.changes {
@@ -285,6 +286,7 @@ impl Writer {
         let mut changes = Changeset {
             changes: Vec::new(),
             reverts: Some(id.to_owned()),
+            links: Vec::new(),
         };
         let managed = receipt.entries.iter().map(|e| e.path.as_path()).collect();
         for (index, entry) in receipt.entries.iter().enumerate().rev() {
@@ -445,6 +447,9 @@ impl Writer {
         // Files under a directory that is not the one written in say nothing about it.
         let (places, displaced) = self.places(&j)?;
         let mut paths = displaced.clone();
+        // Nor does what a landing read through a link that leads elsewhere by now.
+        let away = j.changes.links.iter().filter(|l| !l.leads());
+        paths.extend(away.map(|l| l.link.clone()));
         let mut complete = true;
         // What is at each node that has to go back.
         let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();

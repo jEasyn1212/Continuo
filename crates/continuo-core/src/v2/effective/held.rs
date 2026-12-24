@@ -454,6 +454,10 @@ pub(crate) fn collect(
             keep.insert(skill_dir(paths, &b.skill.id, &b.skill.files)?);
         }
     }
+    // A link nobody writes any more may still be read.
+    let on_record = writer.ownership()?;
+    let links = on_record.keys().filter_map(|p| fs::read_link(p).ok());
+    keep.extend(links.filter(|to| to.starts_with(root(paths))));
     sweep(lock, writer, &keep)
 }
 
@@ -549,6 +553,7 @@ fn sweep(
             &crate::v2::contract::Changeset {
                 changes,
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
     }
@@ -591,6 +596,7 @@ mod tests {
                 &Changeset {
                     changes,
                     reverts: None,
+                    links: Vec::new(),
                 },
             )
             .unwrap();

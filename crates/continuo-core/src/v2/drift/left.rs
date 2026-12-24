@@ -48,6 +48,23 @@ fn writes(host: &AdapterHost, instance: &Instance) -> Vec<PathScope> {
     host.scope(instance).map(|s| s.write).unwrap_or_default()
 }
 
+/// The places of `ledger` something may be recorded at that nobody has now, the oldest first:
+/// those landings left, and those of landings nobody writes. On such a one only a takeover that
+/// was given back without it can have left anything.
+fn places(ledger: &Ledger) -> Vec<Landing> {
+    let mut all = ledger.left.clone();
+    for (_, landing) in ledger.landings.iter().filter(|(id, l)| idle(ledger, id, l)) {
+        if !all.iter().any(|p| p.same_place(landing)) {
+            all.push(landing.place());
+        }
+    }
+    all
+}
+
+fn idle(ledger: &Ledger, id: &str, landing: &Landing) -> bool {
+    !ledger.started(id, &landing.instance)
+}
+
 /// Where the landings of this machine write now, by ID.
 struct Now(BTreeMap<String, Vec<PathScope>>);
 
@@ -56,6 +73,7 @@ impl Now {
         let landings = ledger.landings.iter();
         Self(
             landings
+                .filter(|(id, l)| !idle(ledger, id, l))
                 .map(|(id, l)| (id.clone(), writes(host, &l.instance)))
                 .collect(),
         )
@@ -83,15 +101,25 @@ fn within(place: &Landing, was: &[PathScope], path: &Path) -> bool {
 /// first.
 pub fn left(ledger: &Ledger, owned: &Ownership, host: &AdapterHost) -> Vec<Left> {
     let mut out: Vec<Left> = Vec::new();
-    if ledger.left.is_empty() {
+    let all = places(ledger);
+    if all.is_empty() {
         return out;
     }
     let now = Now::new(ledger, host);
-    for place in ledger.left.iter().rev() {
+    let places: Vec<_> = (all.iter().rev())
+        .map(|place| (place, writes(host, &place.instance)))
+        .collect();
+    for (place, was) in &places {
         let id = &place.target.id;
-        let was = writes(host, &place.instance);
+        // One root may have been left twice, with its skills in another directory each time.
+        let others = |path: &Path| {
+            let its =
+                |(p, was): &(&Landing, Vec<_>)| &p.target.id == id && view::allowed(was, path);
+            !view::allowed(was, path) && places.iter().any(its)
+        };
         let mut regions = BTreeSet::new();
-        for (path, fragments) in owned.iter().filter(|(p, _)| within(place, &was, p)) {
+        let within = |p: &Path| within(place, was, p) && !others(p);
+        for (path, fragments) in owned.iter().filter(|(p, _)| within(p)) {
             let live = fragments.iter().filter(|f| f.sha256.is_some());
             regions.extend(
                 live.filter(|f| f.readers.contains(id) && !now.used(path, f))
@@ -103,7 +131,7 @@ pub fn left(ledger: &Ledger, owned: &Ownership, host: &AdapterHost) -> Vec<Left>
         }
         if !regions.is_empty() {
             out.push(Left {
-                place: place.clone(),
+                place: (*place).clone(),
                 regions,
             });
         }
@@ -132,9 +160,9 @@ pub fn keep(
         next.left.push(place);
     }
     if !next.left.is_empty() {
-        let mut still = left(next, owned, host);
-        still.reverse();
-        next.left = still.into_iter().map(|l| l.place).collect();
+        let still = left(next, owned, host).into_iter().rev();
+        let still: Vec<_> = still.map(|l| l.place).collect();
+        next.left.retain(|p| still.contains(p));
     }
 }
 
@@ -296,7 +324,7 @@ pub fn forget(
 ) -> Forgotten {
     let mut out = Forgotten::default();
     let asked = |place: &Landing| target.is_none_or(|t| t == place.target.id);
-    if !ledger.left.iter().any(asked) {
+    if !places(ledger).iter().any(asked) {
         return out;
     }
     let now = Now::new(ledger, host);

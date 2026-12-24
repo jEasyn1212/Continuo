@@ -131,6 +131,14 @@ impl takeover::Hooks for ServiceHooks<'_> {
                 reason: u.error.message,
             },
         }));
+        // Nor one whose skills directory cannot be written.
+        out.extend(landed.unplaced.into_iter().map(|u| TakeoverLanding {
+            readiness: LandingReadiness::Blocked {
+                reason: targets::unplaced(&u.error).unwrap_or(u.error.message),
+            },
+            instance: u.instance,
+            target: u.target,
+        }));
         // A folder alone is not an agent: its landing is not one to take over.
         let mut failed = landed.failed;
         for agent in self.required_agents() {
@@ -444,6 +452,7 @@ pub(super) fn catch_up(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>>
         let head = staging
             .head()?
             .ok_or_else(|| Code::NotFound.err("no staging history"))?;
+        crate::v2::secrets::publish::settled(env, &head)?;
         // Only what was live or reviewed here: another tip waits for the person, as in a sync.
         if !staging.reviewed(&head) && !staging.is_trusted_tip(&head)? {
             return Err(Code::Blocked

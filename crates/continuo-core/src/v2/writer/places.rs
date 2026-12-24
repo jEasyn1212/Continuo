@@ -13,7 +13,7 @@
 //! The record is a file of its own because a directory may be gone for good. Whoever knows that
 //! moves the file away, and recovery then goes by what is at each path.
 use super::{is_dir, nodes, state::Journal, Result, Writer};
-use crate::v2::contract::Changeset;
+use crate::v2::contract::{Changeset, DirLink};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,6 +61,10 @@ impl Places {
             .map(|c| c.path.as_path())
             .collect();
         let mut dirs = BTreeMap::new();
+        for DirLink { dir, dev, ino, .. } in &changes.links {
+            let (dev, ino) = (*dev, *ino);
+            dirs.insert(dir.clone(), DirId { dev, ino });
+        }
         for change in changes.effective() {
             for dir in change.path.ancestors().skip(1) {
                 if passing.contains(dir) {

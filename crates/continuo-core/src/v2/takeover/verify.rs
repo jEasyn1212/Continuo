@@ -67,12 +67,13 @@ pub fn read_among(
     managed: &BTreeSet<&Path>,
     path: &Path,
 ) -> Result<Option<NodeState>> {
-    let detached = path.ancestors().skip(1).any(|above| {
+    let stands = |above: &&Path| {
         managed.contains(above) && fs::symlink_metadata(above).is_ok_and(|meta| !meta.is_dir())
-    });
-    match detached {
-        true => Ok(None),
-        false => read_node(guard, path),
+    };
+    match path.ancestors().skip(1).filter(stands).last() {
+        // It may be seen through a link nobody follows; then nothing is known here.
+        Some(above) => guard.verify_node(above).map(|()| None),
+        None => read_node(guard, path),
     }
 }
 

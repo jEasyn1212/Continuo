@@ -13,7 +13,7 @@
 //! What has its own files is no part of it: skills, and connections that only start a program of
 //! one (`${skill_dir:}`).
 use super::{
-    compute::{approved, Entries, Versioned},
+    compute::{approved, links_into, Entries, Versioned},
     together::other_code,
     Engine, OneChange, With,
 };
@@ -162,7 +162,8 @@ impl Engine<'_> {
     }
 
     /// Whether the checkout may simply go to `to`: nothing this machine approved reads something
-    /// else there, neither a connection nor a link to a skill or a note.
+    /// else there, neither a connection nor a link to a skill or a note, and no link that stayed
+    /// where nobody writes any more.
     pub fn may_follow(&self, to: &str) -> Result<bool> {
         let l = Ledger::load(self.lock.paths(), self.writer)?.ledger;
         let owned = self.writer.ownership()?;
@@ -178,7 +179,10 @@ impl Engine<'_> {
         });
         let mut linked = linked.filter_map(|path| path.strip_prefix(self.worktree).ok());
         let changed = self.staging.changed(&from, to)?;
-        Ok(!linked.any(|rel| changed.iter().any(|path| Path::new(path).starts_with(rel))))
+        Ok(
+            !linked.any(|rel| changed.iter().any(|path| Path::new(path).starts_with(rel)))
+                && links_into(self.worktree, &changed, &owned, self.home()).is_empty(),
+        )
     }
 
     /// The library code that `v`, a connection, would load at `to`, as [`Pin::code`] keeps it.

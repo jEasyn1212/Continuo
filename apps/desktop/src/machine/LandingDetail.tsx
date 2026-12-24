@@ -99,7 +99,12 @@ export function LandingDetail({
       <Panel title={title(id)} aside={<AgentLogo agent={landing.agent} />}>
         <Outcome change={change} />
         {state.about && <p>{state.about}</p>}
-        {stopped && <AgentStops items={[stopped]} />}
+        {stopped && (
+          <AgentStops
+            items={[stopped]}
+            byHand={fresh || givenBack(status, id)}
+          />
+        )}
         {landing.status.state === "blocked" && (
           <p className="muted">
             <Said text={landing.status.reason} />

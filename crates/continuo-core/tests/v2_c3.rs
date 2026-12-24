@@ -275,6 +275,8 @@ impl Rig {
             native_profile: None,
             version: None,
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         loaded.ledger.landings.insert(
             target.id.clone(),
@@ -451,6 +453,8 @@ fn credential_free_plans_and_plugin_import_after_a_native_write() {
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let view = a.host.adapters.open_read_view(&instance).unwrap();
     let visible = view.read(&a.file()).unwrap().unwrap();
@@ -923,7 +927,7 @@ fn an_agent_that_does_not_answer_leaves_every_release_on_record() {
     fs::create_dir_all(&bin).unwrap();
     fs::write(bin.join("codex"), b"#!/bin/sh\nexit 3\n").unwrap();
     fs::set_permissions(bin.join("codex"), fs::Permissions::from_mode(0o700)).unwrap();
-    let probes = Probes::for_operation(true);
+    let probes = Probes::for_operation();
     let answer = probes.ask("codex", a.env().guard());
     assert_eq!(answer, Some(Answer::Silent("failed")));
     let hears = a.host.adapters.clone();

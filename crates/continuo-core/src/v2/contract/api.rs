@@ -65,7 +65,7 @@ pub struct Init {
 }
 
 /// `local.scan`. An instance whose agent did not say its version this time also carries
-/// `no_answer: true`.
+/// `no_answer: true`; for a page that does not wait it may be `asking: true` first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scan {
     pub instances: Vec<Instance>,

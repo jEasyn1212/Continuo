@@ -35,11 +35,21 @@ export interface Loaded<T> {
   reload: () => void;
 }
 
+/** How soon an answer that some agents' versions are still missing from is asked for again. */
+const AGAIN = 1000;
+/**
+ * Asking an agent for its version can take seconds, and the service does not keep a page
+ * waiting for it: `asking` names the agents whose version is still to come.
+ */
+const incomplete = (data: unknown) =>
+  !!(data as { asking?: string[] } | null | undefined)?.asking?.length;
+
 /**
  * Loads what `key` names and reloads when it changes. An answer is only ever shown under the
  * key it was asked for, so a slow answer for the previous entry never replaces the new one,
  * and the previous entry's data is gone in the same render the key changes. `null` loads
- * nothing.
+ * nothing. An answer that is still missing versions is on screen at once and replaced as they
+ * come, without the page looking busy.
  */
 export function useLoad<T>(
   key: string | null,
@@ -67,6 +77,25 @@ export function useLoad<T>(
     );
     return () => latest.invalidate();
   }, [key, round, latest]);
+  useEffect(() => {
+    if (state.key !== key || state.loading || !incomplete(state.data)) return;
+    let stale = false;
+    const answer = (next: { data?: T; error?: unknown }) => {
+      if (!stale) setState({ key, ...next, loading: false });
+    };
+    const timer = setTimeout(
+      () =>
+        loader.current().then(
+          (data) => answer({ data }),
+          (error) => answer({ error }),
+        ),
+      AGAIN,
+    );
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [key, state]);
   const reload = useCallback(() => setRound((n) => n + 1), []);
   const fresh = state.key === key;
   return {

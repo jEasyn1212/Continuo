@@ -793,10 +793,12 @@ impl Drift<'_> {
         let mut native = Changeset {
             changes: vec![change],
             reverts: None,
+            links: Vec::new(),
         };
         // A restored file is written like any other apply: private when it holds encrypted text.
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
+        native.links = (self.host).links([&self.target(&region.target)?.0], &native)?;
         native.changes.iter().try_for_each(check_permissions)?;
         let mut rest = transforms::derive_effects(&native, &owned);
         if action != Action::Unmanage {

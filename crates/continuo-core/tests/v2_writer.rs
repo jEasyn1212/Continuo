@@ -24,6 +24,7 @@ use std::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod writer_links;
 mod writer_races;
 mod writer_swap;
 
@@ -82,6 +83,7 @@ impl Home {
         Changeset {
             changes,
             reverts: None,
+            links: Vec::new(),
         }
     }
 
@@ -113,6 +115,7 @@ fn batch_of(changes: Vec<FileChange>) -> Changeset {
     Changeset {
         changes,
         reverts: None,
+        links: Vec::new(),
     }
 }
 
@@ -332,6 +335,7 @@ fn files_links_and_owned_directories_round_trip_without_following_links() {
             ),
             change(old.clone(), file("saved"), None),
         ],
+        links: Vec::new(),
     };
     let r = h.apply(&batch);
     assert_eq!(r.writes, 4);

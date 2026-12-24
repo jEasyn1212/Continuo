@@ -59,7 +59,15 @@ export interface LocalStatus {
     /** Nothing is written because of the version of the agent; nothing else is wrong. */
     stopped?: Stopped;
   }[];
-  unavailable: { target: string; error: { code: string; message: string } }[];
+  unavailable: {
+    target: string;
+    error: {
+      code: string;
+      message: string;
+      /** For the person, when the service has it: what is in the way, and why. */
+      details?: { path?: string; reason?: string } | null;
+    };
+  }[];
   held_back?: { items: string[] };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };
@@ -175,11 +183,14 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
     count("edited", "conflict", "deleted", "blocked") +
     local.unavailable.length;
   if (trouble) return { tone: "warn", text: `有 ${trouble} 处要先处理` };
-  if (stopped.length)
+  const asking = stopped.filter((t) => t.stopped!.reason === "asking").length;
+  if (stopped.length > asking)
     return {
       tone: "warn",
-      text: `有 ${stopped.length} 个 agent 因为版本的原因先不写`,
+      text: `有 ${stopped.length - asking} 个 agent 因为版本的原因先不写`,
     };
+  if (asking)
+    return { tone: "unknown", text: `正在问 ${asking} 个 agent 的版本` };
   const known = count(
     "clean",
     "converged",

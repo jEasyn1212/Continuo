@@ -294,11 +294,11 @@ fn what_an_earlier_version_accepted_alone() {
         next.held.retain(|h| !accepted(&h.key));
         let landing = next.landings.get_mut("codex").unwrap();
         landing.commits.insert("mcp:crane".into(), lab.head());
-        let changes = vec![next.change(&paths, &loaded.node).unwrap()];
-        let reverts = None;
-        writer
-            .apply(&lock, &Changeset { changes, reverts })
-            .unwrap();
+        let changes = Changeset {
+            changes: vec![next.change(&paths, &loaded.node).unwrap()],
+            ..Changeset::default()
+        };
+        writer.apply(&lock, &changes).unwrap();
     };
     mixed();
     assert!(!odd(&lab).is_empty());

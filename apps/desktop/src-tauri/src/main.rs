@@ -81,7 +81,7 @@ fn env() -> Result<ServiceEnv> {
         .filter(|h| h.is_absolute())
         .ok_or_else(|| Error::new("out_of_scope", "HOME must be an absolute path"))?;
     let legacy = LegacyDirs::from_env(&home);
-    ServiceEnv::new(home, legacy)
+    Ok(ServiceEnv::new(home, legacy)?.for_page())
 }
 
 fn present(env: ServiceEnv, method: &str, params: Value) -> Value {
