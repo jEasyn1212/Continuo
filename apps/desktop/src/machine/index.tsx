@@ -118,10 +118,7 @@ export function MachinePage() {
       ) : (
         <>
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
-          <LinksInTheWay
-            links={status.data?.held_back?.links}
-            action={<SyncAgain />}
-          />
+          <LinksInTheWay status={status.data} action={<SyncAgain />} />
           {layout && (
             <div className="machine-landings">
               <Panel

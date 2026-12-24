@@ -219,7 +219,8 @@ export function AgentLabel({
       <AgentLogo agent={agent} />
       <span>
         <strong>{agentName(agent)}</strong>
-        {landing && landing !== agent && <small>{landing}</small>}
+        {/* Apart also where both are on one line. */}
+        {landing && landing !== agent && <small> {landing}</small>}
       </span>
     </span>
   );

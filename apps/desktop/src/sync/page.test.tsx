@@ -2241,26 +2241,37 @@ test("What waits for a decision is counted without what stands still", async () 
   expect(card("先停着")).toHaveLength(1);
 });
 
-test("Each link that keeps the library back is told with why and what helps", async () => {
+test("Each link that keeps the library back is told with its agent, why and what helps", async () => {
+  const at = (path: string) => ({ region: { path } });
   answers["local.status"] = {
-    targets: [],
+    targets: [
+      { target: "codex", agent: "codex", regions: [at("/Users/me/.codex/a")] },
+    ],
+    left: [
+      {
+        ...{ target: "claude-two", agent: "claude-code" },
+        ...{ home: "/Users/me/.claude-two", regions: [] },
+      },
+    ],
     unavailable: [],
     held_back: {
       items: [],
-      links: ["a", "b"].map((name) => ({
-        path: `/Users/me/bin/${name}`,
-        reason: `${name} 读不到`,
-        next: `删掉 ${name}`,
-      })),
+      links: ["/Users/me/.codex/a", "/Users/me/.claude-two/b", "/opt/c"].map(
+        (path) => ({ path, reason: "它现在读不到", next: "删掉它" }),
+      ),
     },
   };
   await open();
   const part = await screen.findByRole("region", { name: "挡着更新的链接" });
-  expect(part.textContent).toContain("有 2 条链接还指着知识库的文件夹");
-  for (const name of ["a", "b"])
-    expect(part.textContent).toContain(
-      `~/bin/${name}：${name} 读不到。怎么处理：删掉 ${name}。`,
-    );
+  const rows = within(part)
+    .getAllByRole("listitem")
+    .map((row) => row.textContent);
+  expect(rows).toHaveLength(3);
+  expect(rows[0]).toMatch(/^codex 的 ~\/\.codex\/a/i);
+  expect(rows[1]).toMatch(/^Claude Code（claude-two） 的 ~\/\.claude-two\/b/);
+  expect(rows[2]).toMatch(/^\/opt\/c/);
+  for (const row of rows)
+    expect(row).toMatch(/为什么停着：.*但 它现在读不到。怎么处理：删掉它。$/);
 });
 
 test("A round that wrote nothing at all says why, once", async () => {
