@@ -19,6 +19,7 @@ pub(super) const TRIO: [&str; 3] = ["claude-desk", "claude-trip", "codex"];
 pub(super) fn file_of(target: &str) -> String {
     match target {
         "codex" => ".codex/config.toml".into(),
+        "hermes-desk" => ".hermes/config.yaml".into(),
         claude => format!(".{claude}/.claude.json"),
     }
 }
@@ -124,6 +125,7 @@ fn odd_in(lab: &Lab, seen: &mut Seen) -> Vec<String> {
             let commit = landing["commits"][format!("skill:{id}")].as_str().unwrap();
             let root = match target.as_str() {
                 "codex" => ".agents".to_owned(),
+                "hermes-desk" => ".hermes".to_owned(),
                 claude => format!(".{claude}"),
             };
             let has = text(lab, &format!("{root}/skills/{id}/scripts/run.sh"));
@@ -150,6 +152,10 @@ fn native(lab: &Lab, target: &str, id: &str) -> Value {
     if target == "codex" {
         let config: toml::Value = toml::from_str(&text).unwrap();
         return serde_json::to_value(&config["mcp_servers"][id]).unwrap();
+    }
+    if target == "hermes-desk" {
+        let config: Value = serde_yaml::from_str(&text).unwrap();
+        return config["mcp_servers"][id].clone();
     }
     let config: Value = serde_json::from_str(&text).unwrap();
     config["mcpServers"][id].clone()

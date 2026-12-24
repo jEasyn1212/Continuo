@@ -23,7 +23,7 @@ use crate::{
     format_v1::nfc,
     v2::{
         adapter::host::Obstacle,
-        contract::{view, Code, EntryKind, Fragment, Ownership},
+        contract::{view, Code, Fragment, Ownership},
         effective::{slot_key, Item, Ledger, Pin},
         effects::{EntryKey, Slot},
         git::publish::Staging,
@@ -69,7 +69,7 @@ impl Holding {
     }
 }
 
-/// Connections of a landing in a file that is not there now.
+/// Connections or texts of a landing in a file that is not there now.
 pub(crate) struct Away {
     pub keys: BTreeSet<EntryKey>,
     /// The name of the agent, and its file with the home directory as `~`.
@@ -77,6 +77,8 @@ pub(crate) struct Away {
     pub file: String,
     /// What is not there, the file or a directory it is in, and the ways on.
     place: Obstacle,
+    /// It is a directory: what is in there stays on record when a landing leaves it.
+    pub directory: bool,
 }
 
 impl Away {
@@ -84,6 +86,34 @@ impl Away {
     pub fn ids(&self) -> String {
         let ids: Vec<&str> = self.keys.iter().map(|k| k.id.as_str()).collect();
         ids.join("、")
+    }
+
+    /// For who confirms that they leave: none of them can be taken out of the file, and which of
+    /// them load code from the checkout.
+    pub fn stays(&self, loads: impl Fn(&EntryKey) -> bool) -> String {
+        let what = match self.keys.iter().all(|k| k.slot == Slot::Mcp) {
+            true => "连接",
+            false => "文字",
+        };
+        let after = match self.directory {
+            true => "哪天放回来，它们还在里面，「本机应用」页会列出来，在那里拿掉",
+            false => "哪天放回来，它们还在里面，Continuo 不再管，要你自己删",
+        };
+        let ids = self.keys.iter().filter(|k| loads(k)).map(|k| k.id.as_str());
+        let ids: Vec<&str> = ids.collect();
+        let runs = match ids.is_empty() {
+            true => String::new(),
+            false => format!(
+                "；其中 {} 跑的是那时知识库目录里的代码，不会再问你",
+                ids.join("、")
+            ),
+        };
+        format!(
+            "{} 的文件 {} 现在不在，里面的{what} {} 拿不掉。{after}{runs}",
+            self.agent,
+            self.file,
+            self.ids()
+        )
     }
 
     /// Why nothing may go on without the file, in the words of [`AdapterHost::words`].
@@ -169,7 +199,8 @@ impl Engine<'_> {
         unlike(self.staging, self.worktree, self.home(), entries, at)
     }
 
-    /// Those of `keys`, connections of `l`, whose file is not there now, by that file.
+    /// Those of `keys`, entries of `l`, that are a part of a file which is not there now, by that
+    /// file.
     pub(crate) fn away<'k>(
         &self,
         l: &Ledger,
@@ -184,13 +215,12 @@ impl Engine<'_> {
             // Not where the landing was before it went to another root.
             let scope = self.host.scope(&landing.instance)?;
             let its = |f: &Fragment| {
-                let is = |id: &str, kind| kind == EntryKind::Mcp && id == key.id;
-                f.readers.contains(&key.target) && f.sources.iter().any(|s| is(&s.id, s.kind))
+                f.locator.is_some()
+                    && f.readers.contains(&key.target)
+                    && (f.sources.iter()).any(|s| s.kind == key.slot.kind() && s.id == key.id)
             };
             let files = owned.iter().filter(|(path, all)| {
-                key.slot == Slot::Mcp
-                    && all.iter().any(its)
-                    && view::allowed(&scope.write, path.as_path())
+                all.iter().any(its) && view::allowed(&scope.write, path.as_path())
             });
             for (path, _) in files {
                 let Some(place) = self.host.not_there(owned, path) else {
@@ -200,6 +230,7 @@ impl Engine<'_> {
                     keys: BTreeSet::new(),
                     agent: self.host.name(&landing.instance.agent),
                     file: self.host.shown(path),
+                    directory: &place.at != path,
                     place,
                 });
                 known.keys.insert(key.clone());
@@ -229,7 +260,7 @@ impl Engine<'_> {
             .details(serde_json::json!({
                 "item": away.iter().find_map(|a| a.keys.first()).map(EntryKey::to_string),
                 "holding": holding,
-                "next": "放回来再试一次；真的不用这个 agent 了，就把它的落点移出布局，同步一次，再接受移除（sync.held、sync.decide）",
+                "next": "放回来再试一次；真的不用这个 agent 了，就把它的落点移出布局，同步一次，再接受移除（sync.held、sync.decide）；原来的文件已经没有了，用 local.reclaim 的 restore 新建一个，里面只有知识库的内容",
             }))
     }
 

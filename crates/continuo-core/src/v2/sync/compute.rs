@@ -798,7 +798,8 @@ impl Engine<'_> {
     /// undoing the round never takes their text back (review B N3).
     ///
     /// What is gone from the file of an entry that `leaves` converged as well. That entry stays in
-    /// the record: nobody wrote it by hand.
+    /// the record: nobody wrote it by hand. Where the whole file is not there it is not gone: it
+    /// is back with the file, so as long as the landing goes on it waits for that.
     ///
     /// What a landing left `behind` where it was before says nothing about where it is now, nor
     /// does a place that cannot be read.
@@ -828,6 +829,10 @@ impl Engine<'_> {
             let mut converged: Option<Converged> = None;
             let left_skills = self.host.left_skills(instance)?;
             let hidden = self.host.obstacles(&t.id, instance, owned, &[])?;
+            let goes_on = candidate.iter().any(|(_, c)| c.id == t.id);
+            let file_away = |(path, locator): &Region| {
+                goes_on && locator.is_some() && self.host.not_there(owned, path).is_some()
+            };
             for review in drift.inspect(&t.id)? {
                 let region = (review.region.path.clone(), review.region.locator.clone());
                 let elsewhere =
@@ -863,7 +868,11 @@ impl Engine<'_> {
                         Reason::HandEdit
                     }
                     // Gone already, and it is to go: taking it away writes nothing over an edit.
-                    DriftStatus::Deleted if goes(&keys) && self.unused(candidate, &region)? => {
+                    DriftStatus::Deleted
+                        if goes(&keys)
+                            && !file_away(&region)
+                            && self.unused(candidate, &region)? =>
+                    {
                         out.converged.entry(region).or_default().extend(keys);
                         continue;
                     }
@@ -1562,6 +1571,7 @@ impl Engine<'_> {
         served: &[Served],
         approved: &[(Instance, ResolvedTarget)],
         by_hand: &BTreeSet<String>,
+        dropped: &dyn Fn(&str, &Instance) -> bool,
         owned: &Ownership,
     ) -> Result<Vec<Holding>> {
         let changed = self.staging.changed(h, c)?;
@@ -1570,7 +1580,7 @@ impl Engine<'_> {
         }
         let list: Vec<String> = changed.iter().cloned().collect();
         let mut out = Vec::new();
-        let mut hold = |path: &Path, why| out.push(Holding::file(path, self.home(), why));
+        let mut hold = |path: &Path, why: &str| out.push(Holding::file(path, self.home(), why));
         let edited = self.staging.unreviewed(self.worktree, h, &list)?;
         for path in self.staging.conflicts(self.worktree, &list)? {
             if !edited.contains(&path) {
@@ -1637,10 +1647,19 @@ impl Engine<'_> {
                     && matches!(held::read_node(path), Ok(None))
             });
             if let Some(why) = links.find_map(|(path, _)| away(owned, path)) {
-                hold(
-                    why.path(),
-                    "这里现在看不到，里面有链到知识库目录的链接，它回来时会读到那里的内容",
-                );
+                let mut words =
+                    "这里现在看不到，里面有链到知识库目录的链接，它回来时会读到那里的内容"
+                        .to_owned();
+                // Its record goes first, and with it what may come back here.
+                let first = effective::items(t).into_keys().next();
+                if let Some((slot, id)) = first.filter(|_| dropped(&t.id, instance)) {
+                    let first = key_of(&t.id, slot, &id);
+                    words += &format!(
+                        "。落点 {} 已经移出布局：先单独接受移除它（例如 {first}），再接受其余的",
+                        t.id
+                    );
+                }
+                hold(why.path(), &words);
             }
         }
         for driver in self.hooks.drivers()? {
@@ -1819,6 +1838,11 @@ impl Engine<'_> {
         let leaves = |k: &EntryKey| {
             commit.is_some() && !desired.contains_key(k) && !missing.contains(&k.target)
         };
+        // The layout has the landing no more, nor another one in its place.
+        let dropped = |id: &str, at: &Instance| {
+            let here = |(i, t): &(Instance, ResolvedTarget)| t.id == id || i.home == at.home;
+            commit.is_some() && !missing.contains(id) && !pairs.iter().any(here)
+        };
         let hand = self.hand_edits(&approved_rendered, &pairs, &behind, &owned, &known, &leaves)?;
 
         // Classify.
@@ -1987,12 +2011,13 @@ impl Engine<'_> {
                         first.map_or(e.clone(), |k| named(k, e))
                     })?;
                 }
-                // Nobody can say what an agent has of the ones whose file is not there.
+                // Nobody can say what an agent has of the ones whose file is not there. One of a
+                // landing that is in the layout no more may leave all the same.
                 let away = self.away(
                     &l,
                     &owned,
                     (all.iter())
-                        .filter(|k| stand.asks(k) && (!leaves(k) || hand.keys.contains_key(k))),
+                        .filter(|k| hand.keys.contains_key(k) || stand.asks(k) && !leaves(k)),
                 )?;
                 if !away.is_empty() {
                     return Err(self.without(&away, false));
@@ -2137,6 +2162,13 @@ impl Engine<'_> {
                     (r.changes.iter()).find(|c| given_back.contains(&c.key.target))
                 {
                     return Err(waits_for_person(&change.key.target));
+                }
+                // What goes with it is back with its file. A landing whose directory is not there
+                // waits as a whole, below.
+                let mut away = self.away(&l, &owned, r.changes.iter().map(|c| &c.key))?;
+                away.retain(|a| !a.directory);
+                if !away.is_empty() {
+                    return Err(self.without(&away, true));
                 }
                 // Taking back is the person's way out, so it does not wait for a version: it is
                 // written for the one on record, the last one Continuo wrote for.
@@ -2592,6 +2624,7 @@ impl Engine<'_> {
                         &served,
                         &approved_rendered,
                         &by_hand,
+                        &dropped,
                         &owned,
                     )?;
                     if !kept.is_empty() {
@@ -2959,15 +2992,9 @@ impl Engine<'_> {
             summary.extend(self.runs_then(&then, &moving, &stand, [&head, &w], undo)?);
             // It is taken off the record while the agent may still have it.
             let gone = |k: &&EntryKey| moving[*k].is_none();
-            let loads = |k: &&EntryKey| approved.get(*k).and_then(reads).is_some();
-            let leaving = moving.keys().filter(gone).filter(loads);
-            for a in self.away(&l, &owned, leaving)? {
-                summary.push(format!(
-                    "{} 的文件 {} 现在不在，里面的连接 {} 拿不掉。哪天放回来，它们跑的是那时知识库目录里的代码，不会再问你",
-                    a.agent,
-                    a.file,
-                    a.ids()
-                ));
+            let loads = |k: &EntryKey| approved.get(k).and_then(reads).is_some();
+            for a in self.away(&l, &owned, moving.keys().filter(gone))? {
+                summary.push(a.stays(loads));
             }
         }
         for t in turned.keys() {

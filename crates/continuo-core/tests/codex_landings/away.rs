@@ -10,32 +10,39 @@ use super::{
 };
 use continuo_core::v2::contract::NodeState;
 
-const ASIDE: &str = "aside";
+pub(super) const ASIDE: &str = "aside";
 /// The file alone, or the whole directory of the agent.
 const PLACES: [(&str, &str); 2] = [
     (".codex/config.toml", "这个文件现在不在"),
     (".codex", "这个目录现在不在"),
 ];
-const WAYS: [&str; 2] = ["把它放回来", "把这个落点移出布局，再接受移除"];
+pub(super) const WAYS: [&str; 2] = ["把它放回来", "把这个落点移出布局，再接受移除"];
 
-fn aside(lab: &Lab, path: &str) {
+pub(super) fn aside(lab: &Lab, path: &str) {
     fs::rename(lab.home.join(path), lab.home.join(ASIDE)).unwrap();
 }
 
-fn back(lab: &Lab, path: &str) {
+pub(super) fn back(lab: &Lab, path: &str) {
     fs::rename(lab.home.join(ASIDE), lab.home.join(path)).unwrap();
 }
 
 /// Another device sends new code.
-fn sent(lab: &Lab, n: u32) {
+pub(super) fn sent(lab: &Lab, n: u32) {
     lab.landed(&[(SERVER, format!("n = {n}\n").as_bytes(), false)]);
 }
 
-/// The landing `codex` is in the layout no more.
-fn leave(lab: &Lab) {
-    let at = LAYOUT.find("[[targets]]\nid = \"codex\"").unwrap();
-    let end = at + 1 + LAYOUT[at + 1..].find("[[targets]]").unwrap();
-    let layout = format!("{}{}", &LAYOUT[..at], &LAYOUT[end..]);
+/// The landings `ids` are in the layout no more.
+pub(super) fn leave(lab: &Lab, ids: &[&str]) {
+    let mut parts = LAYOUT.split("[[targets]]\n");
+    let mut layout = parts.next().unwrap().to_owned();
+    for part in parts {
+        if !ids
+            .iter()
+            .any(|id| part.starts_with(&format!("id = \"{id}\"\n")))
+        {
+            layout += &format!("[[targets]]\n{part}");
+        }
+    }
     lab.landed(&[("layouts/default.toml", layout.as_bytes(), false)]);
 }
 
@@ -43,7 +50,7 @@ fn runs(lab: &Lab) -> String {
     text(lab, &format!("library/{SERVER}"))
 }
 
-fn all(lab: &Lab) -> Vec<Value> {
+pub(super) fn all(lab: &Lab) -> Vec<Value> {
     asked(lab).into_values().collect()
 }
 
@@ -59,7 +66,7 @@ fn state(lab: &Lab) -> impl PartialEq {
 
 /// Refused before anybody is asked, with nothing changed, and `holding` says it in the words of
 /// a person.
-fn held_up(lab: &Lab, code: &str, call: impl FnOnce() -> Decided) -> Vec<String> {
+pub(super) fn held_up(lab: &Lab, code: &str, call: impl FnOnce() -> Decided) -> Vec<String> {
     let was = state(lab);
     let out = call();
     assert!(out.1.is_empty(), "nobody is asked: {:#?}", out.1);
@@ -71,7 +78,7 @@ fn held_up(lab: &Lab, code: &str, call: impl FnOnce() -> Decided) -> Vec<String>
         .collect()
 }
 
-fn says(all: &[String], words: &[&str]) {
+pub(super) fn says(all: &[String], words: &[&str]) {
     for word in words {
         assert!(all.iter().any(|s| s.contains(word)), "{word} in {all:#?}");
     }
@@ -168,7 +175,7 @@ fn a_landing_that_is_gone_for_good_leaves_the_layout() {
             } else {
                 held_up(&lab, "blocked", || all_of(&lab, all(&lab), "accept"));
             }
-            leave(&lab);
+            leave(&lab, &["codex"]);
             round(&lab);
             assert_eq!(checkout(&lab), old);
 
@@ -178,7 +185,7 @@ fn a_landing_that_is_gone_for_good_leaves_the_layout() {
             says(summary, &["移除落点 codex 的 MCP 连接「crane」"]);
             says(
                 summary,
-                &["Codex 的文件 ~/.codex/config.toml 现在不在，里面的连接 crane、kite 拿不掉"],
+                &["Codex 的文件 ~/.codex/config.toml 现在不在，里面的连接 crane、kite、press 拿不掉"],
             );
             assert!(ledger(&lab)["landings"]["codex"].is_null());
             assert!(!lab.home.join(path).exists());
@@ -219,7 +226,7 @@ fn an_agent_that_was_uninstalled_leaves_with_its_directory() {
     round(&lab);
     let named = held_up(&lab, "blocked", || all_of(&lab, all(&lab), "accept"));
     says(&named, &["Codex 的 ~/.codex/config.toml", WAYS[1]]);
-    leave(&lab);
+    leave(&lab, &["codex"]);
     round(&lab);
     let named = held_up(&lab, "blocked", || all_of(&lab, all(&lab), "accept"));
     says(&named, &["把它的目录 ~/.codex 挪走或者删掉"]);
