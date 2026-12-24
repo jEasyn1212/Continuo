@@ -425,6 +425,38 @@ fn a_short_new_value_is_not_taken_out_of_another_setting() {
     assert_eq!(desk.text(CONFIG), edited);
 }
 
+/// A new record in place of a damaged one takes the new values with it that were not published:
+/// one that was written by hand is nobody's then. The person is told before, and what helps does.
+#[test]
+fn a_new_record_forgets_the_value_that_was_not_published() {
+    let desk = solo();
+    desk.release("codex/work", "press");
+    draft(&desk, "press", NEW);
+    let edited = desk.text(CONFIG).replace(PRIVATE, NEW);
+    TOML.write(&desk, &edited);
+    let mine = |desk: &Desk| row(desk, "codex/work", "press");
+    says(&mine(&desk).1, &[&line(&edited), "还没发布的新值"]);
+
+    let record = ".config/continuo/state/secrets/device.json";
+    fs::write(desk.d.home.join(record), "{broken").unwrap();
+    desk.asked();
+    desk.ok("sync.repair", json!({"action": "rebuild_record"}));
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    let way = ["还没发布的密钥要重新填", "手写进", "认不出", "同一个值"];
+    says(&asked, &way);
+    let details = desk.d.timed().unwrap_err().details.unwrap();
+    assert_eq!(details["next"], "device.confirm_recipient", "{details}");
+    let generation = json!({"generation": details["generation"]});
+    desk.ok("device.confirm_recipient", generation);
+    assert!(!mine(&desk).1.contains("新值"), "{:?}", mine(&desk));
+
+    draft(&desk, "press", NEW);
+    says(&mine(&desk).1, &[&line(&edited), "还没发布的新值"]);
+    let (done, _) = TOML.revoke(&desk);
+    done.unwrap();
+    assert!(!desk.text(CONFIG).contains(NEW));
+}
+
 /// Kept here, and this device cannot open it now.
 #[test]
 fn a_value_that_is_not_published_yet_and_nobody_can_open_is_not_called_gone() {
