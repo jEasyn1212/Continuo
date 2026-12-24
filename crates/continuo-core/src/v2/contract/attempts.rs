@@ -87,6 +87,19 @@ pub(super) struct Shown {
     id: String,
 }
 
+/// The record as the version before wrote it: open dialogs were part of `failures`, and nobody
+/// can tell them apart. It says nothing any more, and is no damage either.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct Earlier {
+    format: u32,
+    failures: u32,
+    boot: String,
+    at: u64,
+    id: uuid::Uuid,
+}
+
 impl Record {
     fn new(failures: u32, now: &Now) -> Self {
         Self {
@@ -196,9 +209,13 @@ impl Attempts {
         // Counted already when it appeared.
         let _ = self.held(|| {
             let now = now()?;
-            let record = self.read()?.flatten().and_then(|r| r.at(&now));
-            let Some(mut record) = record else {
-                return self.write(&Record::damaged(&now));
+            let mut record = match self.read()? {
+                // Moved away while the dialog was open: this one is the first.
+                None => Record::new(0, &now),
+                Some(record) => match record.and_then(|r| r.at(&now)) {
+                    Some(record) => record,
+                    None => return self.write(&Record::damaged(&now)),
+                },
             };
             record.open.retain(|o| o.id != shown.id);
             record.failures = record.failures.saturating_add(1);
@@ -241,7 +258,9 @@ impl Attempts {
     /// `None`: there is no record. `Some(None)`: there is one, but not one of ours.
     fn read(&self) -> Result<Option<Option<Record>>> {
         match read_private(&self.guard, &self.file()) {
-            Ok(text) => Ok(text.map(|text| serde_json::from_str(&text).ok())),
+            Ok(text) => Ok(text
+                .filter(|text| !serde_json::from_str::<Earlier>(text).is_ok_and(|e| e.format == 1))
+                .map(|text| serde_json::from_str(&text).ok())),
             Err(e) if Code::InvalidFormat.is(&e) || Code::TooLarge.is(&e) => Ok(Some(None)),
             Err(e) => Err(e),
         }
@@ -569,6 +588,58 @@ mod tests {
         }
         let e = attempts.open().unwrap_err();
         assert!(e.message.contains("连续 3 次"), "{e}");
+    }
+
+    /// Moved away on purpose while a dialog is open, that dialog is the first one again.
+    #[test]
+    fn a_record_moved_away_during_a_dialog_is_no_damage() {
+        let (_tmp, attempts) = lab();
+        attempts.refused(attempts.show().unwrap());
+        let shown = attempts.show().unwrap();
+        fs::remove_file(attempts.file()).unwrap();
+        attempts.refused(shown);
+        assert_eq!(count(&attempts), 1);
+        attempts.open().unwrap();
+        // One that was made unreadable meanwhile is damage as before.
+        let shown = attempts.show().unwrap();
+        fs::write(attempts.file(), "{}").unwrap();
+        attempts.refused(shown);
+        assert!(attempts.open().unwrap_err().message.contains("记录坏过"));
+    }
+
+    /// Only exactly what the version before wrote counts as no record.
+    #[test]
+    fn the_record_of_the_version_before_is_no_record() {
+        let (_tmp, attempts) = lab();
+        attempts.show().unwrap();
+        let now = clock().unwrap();
+        let earlier = json!({
+            "format": 1, "failures": LIMIT, "boot": now.boot, "at": now.at,
+            "id": uuid::Uuid::new_v4(),
+        });
+        let write = |record: &serde_json::Value| {
+            fs::write(attempts.file(), record.to_string()).unwrap();
+        };
+        write(&earlier);
+        attempts.open().unwrap();
+        attempts.refused(attempts.show().unwrap());
+        assert_eq!(count(&attempts), 1);
+        for (field, value) in [
+            ("format", json!(2)),
+            ("id", json!("x")),
+            ("failures", json!(-1)),
+            ("more", json!(1)),
+        ] {
+            let mut other = earlier.clone();
+            other[field] = value;
+            write(&other);
+            let e = attempts.open().unwrap_err();
+            assert!(e.message.contains("记录坏过"), "{field}: {e}");
+        }
+        let mut short = earlier;
+        short.as_object_mut().unwrap().remove("boot");
+        write(&short);
+        wait(attempts.open());
     }
 
     #[cfg(unix)]

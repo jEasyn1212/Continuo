@@ -522,6 +522,7 @@ fn a_write_that_dies_leaves_no_value_nobody_released() {
             let changes = Changeset {
                 changes: changes.collect(),
                 reverts: None,
+                links: Vec::new(),
             };
             let died = catch_unwind(AssertUnwindSafe(|| {
                 let lock = env().lock().unwrap();

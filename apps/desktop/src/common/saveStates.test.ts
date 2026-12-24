@@ -97,6 +97,20 @@ test("An agent stopped by its version is that, and not so many places to look af
   });
 });
 
+test("An agent that is still being asked for its version is not a problem", () => {
+  const all = local(["clean"], ["clean"]);
+  all.targets[0].stopped = {
+    agent: "hermes",
+    reason: "asking",
+    what: "正在问 Hermes 的版本",
+    next: "",
+  };
+  expect(saveStates(sync(), all).written).toEqual({
+    tone: "unknown",
+    text: "正在问 1 个 agent 的版本",
+  });
+});
+
 test("What the library dropped but this machine still has is not called written", () => {
   const { tone, text } = saveStates(
     sync({ held: ["a"] }),

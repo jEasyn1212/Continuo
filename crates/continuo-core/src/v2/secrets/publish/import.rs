@@ -32,7 +32,8 @@ impl Vault<'_> {
             return Err(invalid());
         }
         self.current(lock)?;
-        if self.state.pending.is_some() || self.state.hold.is_some() {
+        self.idle()?;
+        if self.state.hold.is_some() {
             return Err(blocked());
         }
         self.s.commit(lock, change)

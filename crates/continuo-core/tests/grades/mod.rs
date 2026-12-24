@@ -86,6 +86,12 @@ pub const TABLE: &[Row] = &[
     row("sync.acknowledge", &[("sync.acknowledge", Presence)]),
     row("sync.resolve", &[("sync.resolve", Presence)]),
     row("sync.repair", &[("sync.repair", Presence)]),
+    row("sync.repair give up", &[("sync.repair", Presence)]),
+    // Accepts that the remote went back, or sends to it once more.
+    row("sync.repair give up taken back", &[("sync.repair", Owner)]),
+    row("sync.repair publish again", &[("sync.repair", Owner)]),
+    // Takes the devices this machine approved from the library's list.
+    row("sync.repair rebuild record", &[("sync.repair", Owner)]),
     row("sync.rebuild", &[("sync.rebuild", Presence)]),
     row(
         "sync.remove_path_backup",

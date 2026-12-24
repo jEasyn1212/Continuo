@@ -7,6 +7,9 @@
 //! something takes.
 #![cfg(unix)]
 
+mod grades;
+mod unsettled;
+
 use age::secrecy::SecretString;
 use continuo_core::{
     v2::{

@@ -387,6 +387,8 @@ impl Batch {
             native_profile: resolved.native_profile.clone(),
             version: host.versions.get(&resolved.id).cloned(),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         // Where a secret goes depends on the version; one slow answer must not cost a release.
         if host.adapters.silent(&instance) {

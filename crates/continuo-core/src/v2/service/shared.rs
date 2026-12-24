@@ -256,6 +256,7 @@ pub(super) fn settle(
     let mut out = Changeset {
         changes: Vec::new(),
         reverts: changes.reverts.clone(),
+        links: changes.links,
     };
     let mut kept = Vec::new();
     let mut refused: Vec<Kept> = Vec::new();
@@ -425,6 +426,7 @@ pub(super) fn settle(
                 .cloned()
                 .collect(),
             reverts: None,
+            links: Vec::new(),
         };
         effects = transforms::fragment_effects(&gone, owned);
         out.changes.extend(restored);

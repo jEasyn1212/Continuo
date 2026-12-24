@@ -33,8 +33,8 @@ pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
-        plan::Fragment, receipt::tightened, Changeset, Code, FileChange, LocalPaths, NodeState,
-        Ownership, Receipt, ReceiptEntry, Recovery, RecoveryReport, TxLock,
+        plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange, LocalPaths,
+        NodeState, Ownership, Receipt, ReceiptEntry, Recovery, RecoveryReport, TxLock,
     },
     Result,
 };
@@ -137,6 +137,7 @@ impl Writer {
         self.check_lock(lock)?;
         self.check_pending()?;
         self.checkpoint("apply", "locked")?;
+        changes.links.iter().try_for_each(DirLink::verify)?;
         let mut paths = BTreeSet::new();
         let managed = managed(changes);
         for c in &changes.changes {
@@ -255,6 +256,7 @@ impl Writer {
         let mut changes = Changeset {
             changes: Vec::new(),
             reverts: Some(id.to_owned()),
+            links: Vec::new(),
         };
         let managed = receipt.entries.iter().map(|e| e.path.as_path()).collect();
         for (index, entry) in receipt.entries.iter().enumerate().rev() {
@@ -399,13 +401,15 @@ impl Writer {
     }
 
     /// For a read, what keeps an unfinished transaction from being recovered: the directories
-    /// of [`Self::displaced`], and the files somebody changed since. [`Self::recover`] looks
-    /// again, and closer.
+    /// of [`Self::displaced`], and the links and files somebody changed since.
+    /// [`Self::recover`] looks again, and closer.
     pub fn stuck(&self) -> Result<Vec<PathBuf>> {
         let Some(j) = self.journal()? else {
             return Ok(Vec::new());
         };
         let mut paths = self.places(&j).1;
+        let away = j.changes.links.iter().filter(|l| !l.leads());
+        paths.extend(away.map(|l| l.link.clone()));
         let managed = managed(&j.changes);
         for c in &j.changes.changes {
             if paths.iter().any(|dir| c.path.starts_with(dir)) {
@@ -433,6 +437,9 @@ impl Writer {
         // Files under a directory that is not the one written in say nothing about it.
         let (places, displaced) = self.places(&j);
         let mut paths = displaced.clone();
+        // Nor does what a landing read through a link that leads elsewhere by now.
+        let away = j.changes.links.iter().filter(|l| !l.leads());
+        paths.extend(away.map(|l| l.link.clone()));
         let mut complete = true;
         // What is at each node that has to go back.
         let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();

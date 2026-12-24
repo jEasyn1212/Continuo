@@ -1715,7 +1715,7 @@ enum PushResult {
 
 /// A push that was started and ended without the remote's answer. The remote may have all of it
 /// and move `main` later, so that nothing is there yet proves nothing.
-fn no_answer(e: crate::Error) -> crate::Error {
+pub(crate) fn no_answer(e: crate::Error) -> crate::Error {
     let error = match Code::Cancelled.is(&e) {
         true => Code::Cancelled.err("已取消；还不能确定有没有推上去，下次同步会核对"),
         false => Code::GitFailed.err("推送没有得到回答；还不能确定有没有推上去，下次同步会核对"),

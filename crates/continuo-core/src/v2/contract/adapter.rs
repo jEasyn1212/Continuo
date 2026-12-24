@@ -12,7 +12,10 @@ use super::{
 };
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// Outer identity of an adapter manifest (format v1 section 7 checks the same three fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +55,20 @@ pub struct Instance {
     /// Unknown version or missing capability: import allowed, writes refused.
     #[serde(default)]
     pub read_only: bool,
+    /// The other configuration root this one has its skills in: its own skills directory is a
+    /// link there. Skills are read and written at that root, never through the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills_home: Option<PathBuf>,
+    /// The other configuration roots that read the same skills directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills_with: Vec<PathBuf>,
+}
+
+impl Instance {
+    /// The configuration root its skills are in.
+    pub fn skills_root(&self) -> &Path {
+        self.skills_home.as_deref().unwrap_or(&self.home)
+    }
 }
 
 /// Everything the host may expose for one instance. Scopes may span several roots, e.g. Claude

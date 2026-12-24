@@ -73,6 +73,7 @@ impl Vault<'_> {
             &Changeset {
                 changes,
                 reverts: None,
+                links: Vec::new(),
             },
         )?;
         verify(lock, &root, &files)?;

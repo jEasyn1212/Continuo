@@ -1,4 +1,4 @@
-import type { Landing, RegionStatus } from "../common";
+import { oneLine, type Landing, type RegionStatus } from "../common";
 import type { MachineStatus, Region } from "./types";
 
 export interface State {
@@ -127,6 +127,13 @@ const STOPPED: State = {
   text: "因为版本，先不写",
   about: "",
 };
+/** The answer comes by itself; the words of the service stand below it. */
+const ASKING: State = {
+  rank: 14,
+  mark: "…",
+  text: "正在问版本",
+  about: "",
+};
 export const UNREADABLE: State = {
   rank: 2,
   mark: "⚠",
@@ -167,11 +174,21 @@ export function stateOf(
   if (!status) return otherwise;
   if (status.takeover?.paused_targets?.includes(id)) return PAUSED;
   const unavailable = status.unavailable.find((u) => u.target === id);
-  if (unavailable)
-    return unavailable.error.code === "not_found" ? ABSENT : UNREADABLE;
+  if (unavailable) {
+    const { code, details } = unavailable.error;
+    // Without a place the reason is a code, not a sentence.
+    if (details?.path && details.reason)
+      return {
+        ...UNREADABLE,
+        text: "停着，没有写",
+        about: oneLine(`${details.path}：${details.reason}`),
+      };
+    return code === "not_found" ? ABSENT : UNREADABLE;
+  }
   if (givenBack(status, id)) return GIVEN_BACK;
-  if (stoppedOf(status, id)) return STOPPED;
   if (notStarted(status, id)) return NEVER;
+  const stopped = stoppedOf(status, id);
+  if (stopped) return stopped.reason === "asking" ? ASKING : STOPPED;
   const regions = regionsOf(status, id);
   const held = heldOf(status, id, waiting);
   const states = regions
