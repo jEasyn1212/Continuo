@@ -60,6 +60,9 @@ pub(super) struct Rest {
     pub lines: Vec<usize>,
     /// Another connection that was released with the value; taking it back clears these lines.
     pub first: Option<String>,
+    /// Those of the lines that have a longer value the value is a part of, by the connection
+    /// that was released with it: that one goes first.
+    pub longer: BTreeMap<String, BTreeSet<usize>>,
     /// The library had yet another value and nobody here can open it: it may be there.
     pub closed: bool,
     pub apart: Apart,
@@ -75,6 +78,8 @@ pub(crate) struct Unsure {
     lines: Vec<usize>,
     /// Those of the lines that have a value nobody released yet: the library has it since.
     ahead: BTreeSet<usize>,
+    /// As [`Rest::longer`].
+    longer: BTreeMap<String, BTreeSet<usize>>,
     /// Nothing on this machine says what the value was.
     unknown: bool,
     /// As [`Rest::closed`].
@@ -151,9 +156,10 @@ impl Unsure {
     /// Where it is, what is known about it and what to do.
     pub fn words(&self) -> String {
         let place = format!("连接「{}」写在 {}", self.server, self.path.display());
-        let lines = self.lines.iter();
+        let theirs: BTreeSet<usize> = self.longer.values().flatten().copied().collect();
+        let mine = self.lines.iter().filter(|line| !theirs.contains(line));
         let (ahead, old): (BTreeSet<usize>, BTreeSet<usize>) =
-            lines.partition(|line| self.ahead.contains(line));
+            mine.partition(|line| self.ahead.contains(line));
         let mut there = Vec::new();
         if !old.is_empty() {
             there.push(format!("第 {} 行还有放行过的密钥", numbers(&old)));
@@ -162,6 +168,7 @@ impl Unsure {
             let at = numbers(&ahead);
             there.push(format!("第 {at} 行有这个密钥在知识库里换过的值"));
         }
+        there.extend(longer(&self.longer));
         if there.is_empty() {
             there.push(match self.closed {
                 true => "可能还有这个密钥".to_owned(),
@@ -197,6 +204,9 @@ impl Unsure {
             false => "",
         };
         let place = format!("{place}，{how}，{there}{perhaps}");
+        if old.is_empty() && ahead.is_empty() && !theirs.is_empty() {
+            return format!("{place}，再处理这一条");
+        }
         if self.again {
             return format!(
                 "{place}。还要用就重新放行一次（命令行是 secret.grant），不用了就收回放行（secret.revoke），只去掉密钥，别的内容都留着"
@@ -241,6 +251,17 @@ impl Unsure {
         }
         Code::Blocked.err(self.words()).details(details)
     }
+}
+
+/// What a person is told about the lines whose value is a part of another connection's.
+pub(super) fn longer(all: &BTreeMap<String, BTreeSet<usize>>) -> Vec<String> {
+    let each = all.iter().map(|(server, lines)| {
+        format!(
+            "第 {} 行是连接「{server}」放行过的密钥，里面包含这一个，不要删，先收回「{server}」（命令行是 secret.revoke）",
+            numbers(lines)
+        )
+    });
+    each.collect()
 }
 
 pub(super) fn numbers(lines: &BTreeSet<usize>) -> String {
@@ -289,6 +310,7 @@ fn text(node: Option<&NodeState>) -> Option<Zeroizing<String>> {
 struct Seen {
     /// Which value, and where: what a release answers for.
     rest: Vec<(usize, Spot)>,
+    longer: BTreeMap<String, BTreeSet<usize>>,
     apart: Apart,
 }
 
@@ -323,6 +345,7 @@ impl Released<'_> {
             },
             lines: Vec::new(),
             ahead: BTreeSet::new(),
+            longer: BTreeMap::new(),
             unknown: false,
             closed: false,
             again: false,
@@ -429,8 +452,9 @@ impl Released<'_> {
         unsure.lines = lines.into_iter().collect();
         let ahead = seen.rest.iter().filter(|(n, _)| known.tokens[*n].ahead);
         unsure.ahead = ahead.map(|(_, spot)| spot.line).collect();
+        unsure.longer = seen.longer;
         // Without a landing there is no release left to take back.
-        let known_ones = known.sure && !unsure.guessed;
+        let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty();
         if let (Some(op), None, true) = (op, &unsure.error, known_ones) {
             unsure.named = names(op, format, node, &text, &known, seen.rest);
         }
@@ -470,6 +494,7 @@ impl Released<'_> {
                 let mut seen = self.seen((path, &at), format, text, &known.tokens);
                 let more = self.seen((path, &at), format, text, &all);
                 seen.rest.extend(more.rest);
+                seen.longer.extend(more.longer);
                 seen.apart.own.extend(more.apart.own);
                 seen.apart.used.extend(more.apart.used);
                 seen
@@ -480,11 +505,19 @@ impl Released<'_> {
                 let now = text(now).map(|now| look(&now));
                 let now = now.filter(|now| !now.rest.is_empty());
                 let seen = now.as_ref().unwrap_or(&left);
-                out.lines = seen.lines(&at).into_iter().collect();
+                let lines = seen.lines(&at);
+                out.longer.clone_from(&seen.longer);
+                for there in out.longer.values_mut() {
+                    there.retain(|line| lines.contains(line));
+                }
+                out.longer.retain(|_, there| !there.is_empty());
+                out.lines = lines.into_iter().collect();
             }
             out.apart = left.apart;
         }
-        out.first = self.first(path, f, now, &out.lines);
+        if out.longer.is_empty() {
+            out.first = self.first(path, f, now, &out.lines);
+        }
         out
     }
 
@@ -553,6 +586,29 @@ impl Released<'_> {
         // A part of another value of the same connection is that one.
         let all: Vec<Spot> = out.rest.iter().map(|(_, spot)| spot.clone()).collect();
         out.rest.retain(|(_, spot)| !inside(spot, &all));
+        if out.rest.is_empty() {
+            return out;
+        }
+        let others = self.here().iter();
+        for (_, g) in others.filter(|(p, g)| p == here.0 && g.locator.as_deref() != Some(here.1)) {
+            let known = self.known(here.0, g);
+            for token in &known.tokens {
+                let part = |(n, _): &&(usize, Spot)| {
+                    let value = &*tokens[*n].text;
+                    token.text.len() > value.len() && token.text.contains(value)
+                };
+                let mine: Vec<&Spot> = out.rest.iter().filter(part).map(|(_, s)| s).collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                let theirs = spots(format, text, &token.text);
+                let lines = mine.into_iter().filter(|spot| inside(spot, &theirs));
+                let lines: BTreeSet<usize> = lines.map(|spot| spot.line).collect();
+                if let Some(server) = connection(g).filter(|_| !lines.is_empty()) {
+                    out.longer.entry(server).or_default().extend(lines);
+                }
+            }
+        }
         out
     }
 

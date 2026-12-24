@@ -6,7 +6,7 @@ use crate::v2::{
     adapter::planner::retire::Region,
     contract::{EntryKind, FieldRule, LocalPaths, Ownership, Plan, Receipt},
 };
-use found::{numbers, Apart, Rest};
+use found::{longer, numbers, Apart, Rest};
 use known::{Known, Library};
 use std::cell::OnceCell;
 
@@ -863,12 +863,22 @@ pub(super) fn remains(path: &Path, server: &str, rest: &Rest) -> crate::Error {
             ))
             .details(details);
     }
-    let at = numbers(&rest.lines.iter().copied().collect());
+    let theirs: BTreeSet<usize> = rest.longer.values().flatten().copied().collect();
+    let extra = rest.lines.iter().copied().filter(|l| !theirs.contains(l));
+    let extra: BTreeSet<usize> = extra.collect();
+    let mut said = longer(&rest.longer);
+    if !extra.is_empty() {
+        said.push(format!(
+            "第 {} 行另有一份同样的内容，打开这个文件，把那一份删掉",
+            numbers(&extra)
+        ));
+    }
     let first = rest.first.as_ref();
     let first = first.map_or(String::new(), |other| format!("；或者先收回「{other}」"));
     Code::Blocked
         .err(format!(
-            "连接「{server}」的密钥收不回来，所以没有写 {file}：第 {at} 行另有一份同样的内容，打开这个文件，把那一份删掉，再试一次{first}"
+            "连接「{server}」的密钥收不回来，所以没有写 {file}：{}，再试一次{first}",
+            said.join("；")
         ))
         .details(details)
 }
