@@ -1,5 +1,5 @@
 //! Random sequences of everything that moves a landing between the states of
-//! docs/m1-interfaces.md §12.34: Codex and one of its profiles, which share a file, and Hermes.
+//! docs/m1-interfaces.md §12.38: Codex and one of its profiles, which share a file, and Hermes.
 //! After each step no landing was written that the person did not have written, a round always
 //! gets through, and whatever a refusal or a status says to do next leads out.
 //!

@@ -65,6 +65,8 @@ pub(super) struct Batch {
     /// Landings that are not to be written: nobody applied them, or they were given back. They
     /// have no say in what is released to the others.
     pub asleep: BTreeSet<String>,
+    /// The landings of the layout that work on this machine.
+    pub here: BTreeSet<String>,
     /// Where a secret goes once such a landing is applied ([`super::ahead`]), for everybody who
     /// takes the same there.
     pub ahead: Vec<Route>,
@@ -134,6 +136,8 @@ fn instance(host: &Host, target: &ResolvedTarget) -> Instance {
         native_profile: target.native_profile.clone(),
         version: host.versions.get(&target.id).cloned(),
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     }
 }
 /// (connection, secret ID) of every secret `m` asks for.
@@ -238,6 +242,7 @@ impl Batch {
             routes: vec![],
             stopped: vec![],
             asleep: BTreeSet::new(),
+            here: BTreeSet::new(),
             ahead: vec![],
             effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
                 .map_err(|_| reason("effective_ledger"))?,
@@ -286,6 +291,7 @@ impl Batch {
             {
                 result.asleep.insert(target.id.clone());
             }
+            result.here.insert(target.id.clone());
             everywhere.push((target.id.clone(), at));
         }
         // Each landing says what it wants where. What cannot be judged stops there.
@@ -626,14 +632,22 @@ impl Batch {
         let owner = owners.iter().find(|f| f.locator.as_ref() == Some(&pointer));
         others.retain(|id| !bindings.get(id).is_some_and(Option::is_some));
         let known = recorded(&owners, &pointer);
-        if owner.and_then(|f| f.sha256.as_ref()) != current.as_ref()
-            || known.is_some_and(|f| {
-                bindings
-                    .iter()
-                    .any(|(id, how)| how.is_some() && !f.readers.contains(id))
+        let written = owner.and_then(|f| f.sha256.as_ref());
+        let why = if written != current.as_ref() {
+            Some(match written {
+                None => "own",
+                Some(_) => "edited",
             })
-        {
-            return Err(reason("native_changed"));
+        } else {
+            let here = |f: &Fragment| {
+                let mut all = bindings.iter().filter(|(_, how)| how.is_some());
+                all.all(|(id, _)| f.readers.contains(id))
+            };
+            known.is_some_and(|f| !here(f)).then_some("not_applied")
+        };
+        if let Some(why) = why {
+            let e = about(reason("native_changed"), "path", json!(path));
+            return Err(about(e, "why", json!(why)));
         }
         let fingerprint = self.fingerprint(local_binding, &path, &pointer, &asks)?;
         Ok(Route {
@@ -765,8 +779,15 @@ impl Batch {
             return Err(ambiguous(servers));
         }
         let Some(i) = found else {
-            let why = stopped.first().map(|(_, e)| (*e).clone());
-            return Err(why.unwrap_or_else(|| reason("no_route")));
+            let why = stopped.first();
+            let why = why.map(|(server, e)| about((*e).clone(), "entry", json!(server)));
+            return Err(why.unwrap_or_else(|| {
+                let e = about(reason("no_route"), "entry", json!(entry));
+                match self.here.contains(target) {
+                    true => e,
+                    false => about(e, "why", json!("not_here")),
+                }
+            }));
         };
         let route = &routes[i];
         if route.takers[target].is_none() {

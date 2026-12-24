@@ -275,8 +275,10 @@ impl Rig {
             native_profile: None,
             version: None,
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
-        // The person applied it: a secret is released to a landing Continuo writes (§12.34).
+        // The person applied it: a secret is released to a landing Continuo writes (§12.38).
         let started = loaded.ledger.started.get_or_insert_default();
         started.insert(target.id.clone(), instance.clone());
         loaded.ledger.landings.insert(
@@ -454,6 +456,8 @@ fn credential_free_plans_and_plugin_import_after_a_native_write() {
         native_profile: None,
         version: None,
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     };
     let view = a.host.adapters.open_read_view(&instance).unwrap();
     let visible = view.read(&a.file()).unwrap().unwrap();

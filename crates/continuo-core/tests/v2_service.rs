@@ -1054,6 +1054,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
                 &Changeset {
                     changes: vec![change],
                     reverts: None,
+                    links: Vec::new(),
                 },
             )
             .unwrap_err();
@@ -1117,6 +1118,7 @@ impl Lab {
         let changes = Changeset {
             changes: changes.collect(),
             reverts: None,
+            links: Vec::new(),
         };
         LEFT.set(writes);
         let writer = Writer::new(env.paths()).with_fault(|phase, step| {

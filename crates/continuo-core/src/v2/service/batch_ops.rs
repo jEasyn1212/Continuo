@@ -1,19 +1,20 @@
 //! B7's source bytes and private inputs stay in the host. The service carries
 //! only a selection and digest across the local confirmation boundary.
 use super::{
-    import_ops::{approve_roots, check_scope, instances_at},
+    import_ops::{self, approve_roots, check_scope, instances_at},
     repo_ops::{approved_remote, downcast, text},
     state::{
         active, check_commit_identity, checked, expand_path, local_toml, trusted_staging,
         write_private, PendingImport, DEFAULT_LAYOUT,
     },
-    targets, vendor_ops, Ctx, Prepared, Tx,
+    targets, vendor_ops, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
     v2::{
         adapter,
         contract::{
-            caller::Origin, digest_json, Code, Confirmation, RepoBlob, RepoFileChange, TxLock,
+            caller::Origin, digest_json, Code, Confirmation, Instance, RepoBlob, RepoFileChange,
+            TxLock,
         },
         git::publish::Staging,
         import::batch::{Batch, Destination, Preview, Selection, Source},
@@ -21,13 +22,13 @@ use crate::{
         secrets::publish::Vault,
         writer::Writer,
     },
-    Result,
+    Error, Result,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Where this machine's library stores a batch. Judged once per plan and part of the context
@@ -179,6 +180,7 @@ struct Landings {
     /// The layout as it will be on this machine.
     planned: Expansion,
     sources: Vec<SourceView>,
+    refused: Vec<Refused>,
     /// What was found for each third-party skill the person named a folder for.
     vendors: Vec<Value>,
 }
@@ -196,6 +198,46 @@ struct SourceView {
     shared: bool,
     /// The layout has a landing for it already.
     bound: bool,
+    /// Other roots that read the same skills directory.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shares_skills: Vec<String>,
+    /// The one of them that directory belongs to; this root has a link to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills_of: Option<String>,
+}
+
+/// A ticked root this machine does not read, and why. The others go on without it.
+#[derive(Debug, Clone, Serialize)]
+struct Refused {
+    /// Which of the sources asked for.
+    source: usize,
+    agent: String,
+    root: String,
+    native_profile: Option<String>,
+    path: String,
+    reason: String,
+}
+
+impl Refused {
+    /// `source` is the root `agent` was asked for at, and which one of them.
+    fn of(
+        env: &ServiceEnv,
+        source: (usize, &Path),
+        agent: &str,
+        profile: Option<&str>,
+        e: &Error,
+    ) -> Self {
+        let said = |name: &str| e.details.as_ref()?.get(name)?.as_str().map(str::to_owned);
+        let root = import_ops::portable(env.home(), source.1);
+        Self {
+            source: source.0,
+            agent: agent.to_owned(),
+            native_profile: profile.map(str::to_owned),
+            path: said("path").unwrap_or_else(|| root.clone()),
+            root,
+            reason: said("reason").unwrap_or_else(|| "它不在允许读取的范围里".into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -221,6 +263,25 @@ struct Reach<'a> {
 }
 
 impl Landings {
+    /// Roots with a link to the skills directory of another one that has no landing here: they
+    /// stay unwritten until it has.
+    fn alone(&self, home: &Path) -> Vec<String> {
+        let ready = |agent: &str, root: &str| {
+            (self.planned.landings.iter())
+                .filter(|l| l.agent == agent)
+                .filter_map(|l| l.ready())
+                .any(|t| import_ops::portable(home, &t.home) == root)
+        };
+        let of = |s: &SourceView| {
+            let of = s.skills_of.clone().filter(|of| !ready(&s.agent, of))?;
+            Some(format!(
+                "{} 和 {of} 共用技能目录，布局里还没有 {of}：把那个也加进来之前，{} 先不写",
+                s.root, s.root
+            ))
+        };
+        self.sources.iter().filter_map(of).collect()
+    }
+
     /// A landing takes the common set and its own persona; the persona increment of a shared
     /// root leaves the common entries to the root. Landings that wait or are paused count as
     /// nothing written.
@@ -258,6 +319,30 @@ fn portable(home: &Path, root: &Path) -> Option<String> {
     let rest = root.strip_prefix(home).ok()?;
     let rest = rest.to_str()?;
     (!rest.is_empty()).then(|| format!("~/{rest}"))
+}
+
+/// The instance of `agent` at `root`, once everything it reads may be read.
+fn readable(
+    env: &ServiceEnv,
+    agent: &str,
+    root: &PathBuf,
+    profile: Option<&str>,
+) -> Result<Instance> {
+    checked(env, root)?;
+    let adapter = adapter::builtin(agent)?;
+    let instance = instances_at(env, adapter.as_ref(), root)?
+        .into_iter()
+        .find(|i| i.native_profile.as_deref() == profile)
+        .ok_or_else(|| Code::NotFound.err("no matching native instance at the selected root"))?;
+    env.adapters().own_skills(&instance, env.guard())?;
+    let scope = adapter.scope(&instance)?;
+    for part in &scope.read {
+        check_scope(env, part)?;
+    }
+    for rule in &scope.fields {
+        checked(env, &rule.path)?;
+    }
+    Ok(instance)
 }
 
 fn with_batch<T>(
@@ -307,24 +392,23 @@ fn with_batch<T>(
     let mut views = vec![];
     let mut roots = vec![];
     let mut selected = BTreeSet::new();
-    for source in params["sources"].as_array().ok_or_else(invalid)? {
+    let mut refused: Vec<(Refused, Error)> = vec![];
+    let asked = params["sources"].as_array().ok_or_else(invalid)?;
+    for (n, source) in asked.iter().enumerate() {
         let root = expand_path(env, text(source, "root").ok_or_else(invalid)?)?;
-        checked(env, &root)?;
         let agent = text(source, "agent").ok_or_else(invalid)?;
-        let adapter = adapter::builtin(agent)?;
         let profile = text(source, "native_profile");
-        let instance = instances_at(env, adapter.as_ref(), &root)?
-            .into_iter()
-            .find(|i| i.native_profile.as_deref() == profile)
-            .ok_or_else(|| {
-                Code::NotFound.err("no matching native instance at the selected root")
-            })?;
         if !selected.insert((agent, root.clone(), profile)) {
             return Err(invalid());
         }
-        for scope in adapter.scope(&instance)?.read {
-            check_scope(env, &scope)?;
-        }
+        let instance = match readable(env, agent, &root, profile) {
+            Ok(instance) => instance,
+            Err(e) if Code::OutOfScope.is(&e) => {
+                refused.push((Refused::of(env, (n, &root), agent, profile, &e), e));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let home = portable(env.home(), &root);
         let shared = rules.shared_instructions.contains(agent);
         let mut imported = ImportedRoot {
@@ -381,12 +465,21 @@ fn with_batch<T>(
             from,
             shared: shared && profile.is_none(),
             bound: covered,
+            shares_skills: (instance.skills_with.iter())
+                .map(|p| import_ops::portable(env.home(), p))
+                .collect(),
+            skills_of: (instance.skills_home.as_ref()).map(|p| import_ops::portable(env.home(), p)),
         });
         if home.is_some() {
             roots.push(imported);
         }
         sources.push(Source { instance, persona });
     }
+    // Nothing is left to go on with.
+    if sources.is_empty() && !refused.is_empty() {
+        return Err(refused.remove(0).1);
+    }
+    let refused: Vec<Refused> = refused.into_iter().map(|(r, _)| r).collect();
     let choices: Selection = match params.get("choices") {
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| invalid())?,
         None => Selection::new(),
@@ -396,7 +489,7 @@ fn with_batch<T>(
         approved_remote(ctx, record, url)?;
     }
     let store = Store::of(&s)?;
-    let context = digest_json(&(Vault::open(env)?.import_context()?, &live, &store))?;
+    let context = digest_json(&(Vault::open(env)?.import_context()?, &live, &store, &refused))?;
     let bound = single::bind_roots(&layout, existing.as_deref(), env.home(), &machine, &roots)?;
     let text = bound.text.clone().or_else(|| existing.clone());
     let personas = match &text {
@@ -446,6 +539,7 @@ fn with_batch<T>(
         store,
         planned,
         sources: views,
+        refused,
         vendors: granted.views,
     };
     let host = env.adapters();
@@ -530,6 +624,7 @@ pub(super) fn preview(ctx: &Ctx, params: &Value) -> Result<Value> {
         out["local_only"] = json!({"needs_remote": NeedsRemote::of(&p)});
     }
     out["sources"] = serde_json::to_value(&landings.sources)?;
+    out["refused"] = serde_json::to_value(&landings.refused)?;
     out["vendors"] = json!(landings.vendors);
     out["reach"] = serde_json::to_value(landings.reach(&p, &common))?;
     Ok(out)
@@ -574,6 +669,13 @@ pub(super) fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             )
         }
     }];
+    summary.extend(landings.refused.iter().map(|r| {
+        format!(
+            "{} 的 {} 这次不导入。{}：{}",
+            r.agent, r.root, r.path, r.reason
+        )
+    }));
+    summary.extend(landings.alone(ctx.env.home()));
     let mut details = Vec::new();
     if let Some(base) = &landings.store.base {
         details.push(format!("私有仓上核验过的提交 {base}"));

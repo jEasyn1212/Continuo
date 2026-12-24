@@ -13,6 +13,17 @@ exclude            = ["projects", ".credentials.json", "history.jsonl", "session
 
 [detect]
 home = "~/.claude"
+# Other configuration roots (`CLAUDE_CONFIG_DIR`): directories right below HOME.
+[detect.siblings]
+prefix = ".claude-"
+marks  = ["CLAUDE.md", "settings.json", "skills", ".claude.json"]
+# Claude Code writes it into the root it runs with. The other names also occur elsewhere.
+used   = [".claude.json"]
+# claude-mem, claude-flow, claude-code-router and the like keep their own files there.
+others = [
+  "mem", "flow", "server", "router", "proxy", "squad", "swarm", "monitor", "trace", "mcp",
+  "worktrees", "templates", "plugins", "cache", "logs",
+]
 
 [instructions]
 file            = "CLAUDE.md"

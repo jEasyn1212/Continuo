@@ -318,6 +318,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     };
     let ledger = effective_ops::ledger(ctx.env)?;
     let mut uses = BTreeMap::new();
+    let mut here = None;
     for (target, landing) in &ledger.landings {
         for m in &landing.target.mcp {
             for id in fx::secret_ids(&m.fields) {
@@ -338,6 +339,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
                 .keys()
                 .filter(|k| released.asleep.contains(&k.0));
             uses.extend(ahead.map(|k| (k.clone(), None)));
+            here.clone_from(&released.here);
         }
         for (key, status) in &mut uses {
             *status = match &released {
@@ -393,6 +395,12 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     }
     let mut rows = Vec::new();
     for ((target, entry, id), status) in &uses {
+        // It left the layout: there is nothing to release, only something to take back.
+        if here.as_ref().is_some_and(|here| !here.contains(target))
+            && !standing.contains(&(target.clone(), entry.as_str()))
+        {
+            continue;
+        }
         let ahead = status.as_ref().and_then(|s| s.with.clone());
         rows.push(json!({
             "id": id,

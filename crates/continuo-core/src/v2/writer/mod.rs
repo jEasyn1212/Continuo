@@ -37,8 +37,8 @@ pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
-        plan::Fragment, receipt::tightened, Changeset, Code, FileChange, LocalPaths, NodeState,
-        Ownership, PathGuard, Receipt, ReceiptEntry, TxLock,
+        plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange, LocalPaths,
+        NodeState, Ownership, PathGuard, Receipt, ReceiptEntry, TxLock,
     },
     Result,
 };
@@ -145,6 +145,7 @@ impl Writer {
         self.check_lock(lock)?;
         self.check_pending()?;
         self.checkpoint("apply", "locked")?;
+        changes.links.iter().try_for_each(DirLink::verify)?;
         let mut paths = BTreeSet::new();
         let managed = managed(changes);
         for c in &changes.changes {
@@ -264,6 +265,7 @@ impl Writer {
         let mut changes = Changeset {
             changes: Vec::new(),
             reverts: Some(id.to_owned()),
+            links: Vec::new(),
         };
         let managed = receipt.entries.iter().map(|e| e.path.as_path()).collect();
         for (index, entry) in receipt.entries.iter().enumerate().rev() {

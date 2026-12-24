@@ -131,6 +131,10 @@
   gap: 11px;
   margin-left: 23px;
 }
+small.ob-more {
+  display: block;
+  margin-left: 23px;
+}
 .ob-use {
   display: flex;
   flex-wrap: wrap;

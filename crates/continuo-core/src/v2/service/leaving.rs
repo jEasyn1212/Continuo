@@ -4,10 +4,10 @@
 //! the same rule as a round and `sync.decide` do (`planner::retire`).
 use super::{
     effective_ops,
-    import_ops::check_scope,
+    import_ops::{check_scope, portable},
     native_ops,
     repo_ops::text,
-    state::{active, expand_path, held_back},
+    state::{active, expand_path, held_back, trusted_staging, HeldBack},
     targets::{self, Approved},
     Ctx, ServiceEnv,
 };
@@ -21,21 +21,22 @@ use crate::{
         contract::{
             api::{Change, KeptPackage, PlanPreview},
             digest_json,
-            paths::physical_path,
-            view, Changeset, Code, ConfirmationBinding, EffectKind, Effects, FileChange, Fragment,
-            Instance, InstanceScope, Ownership, PathScope, Plan, ResolvedSkill,
+            paths::{link_on_the_way, physical_path},
+            view, Changeset, Code, ConfirmationBinding, EffectKind, Effects, FileChange, FileOp,
+            Fragment, Instance, InstanceScope, Ownership, PathScope, Plan, ResolvedSkill,
         },
         diff::Differ,
         drift::left::{self, Found, Left},
         effective::{held::read_node, standing::Standing, Landing, Ledger},
         layout::single::{self, Expansion, Fate, Retire, Selection},
         library::Reviewed,
-        sync::graded,
+        sync::{graded, links_into},
         takeover::store::load_state,
         writer::Writer,
     },
     Result,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -263,6 +264,8 @@ pub(super) struct Place {
     pub unseen: BTreeMap<Region, Unseen>,
     /// Why nothing here can be judged now.
     pub waits: Option<crate::Error>,
+    /// The landing is still there and nobody writes it: a takeover was given back without this.
+    pub rests: bool,
 }
 
 /// Why nothing at `place` may be taken away now; `None` when it may.
@@ -283,7 +286,7 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
 
 /// What of `scope` this machine may open and can. The rest is not looked at, and what is
 /// recorded there stays.
-fn openable(env: &ServiceEnv, scope: InstanceScope) -> InstanceScope {
+pub(super) fn openable(env: &ServiceEnv, scope: InstanceScope) -> InstanceScope {
     let part = |s: &PathScope, files: Vec<String>, trees: Vec<String>| PathScope {
         files,
         trees,
@@ -331,6 +334,7 @@ pub(super) fn take(
             unseen: found.iter().filter_map(unseen).collect(),
             retired: Retired::default(),
             waits: None,
+            rests: (ledger.landings.get(target)).is_some_and(|l| l.same_place(&left.place)),
             left,
         };
         // Whatever the agent is now, nothing of this place can be seen.
@@ -362,7 +366,7 @@ pub(super) fn take(
 impl Place {
     /// Something here can go now, once somebody confirms it.
     pub fn removable(&self) -> bool {
-        !self.retired.removed.is_empty()
+        !self.rests && !self.retired.removed.is_empty()
     }
 
     /// What stays, and what the person can do about it.
@@ -382,7 +386,21 @@ impl Place {
             }
             step
         }));
-        if !steps.is_empty() {
+        if self.rests {
+            let seen = self.left.regions.iter();
+            let seen = seen.filter(|region| !self.unseen.contains_key(region));
+            let paths: BTreeSet<&Path> = seen.map(|(path, _)| path.as_path()).collect();
+            let inside = |path: &Path| path.ancestors().skip(1).any(|up| paths.contains(up));
+            steps.extend(paths.iter().filter(|path| !inside(path)).map(|path| {
+                format!(
+                    "{} 是接管时写的，整批退回时没动，记录还留着；不要了就自己删掉，下一次同步会去掉记录",
+                    path.display()
+                )
+            }));
+            steps.push(format!(
+                "想接着用，就对落点 {target} 重新应用（命令行是 local.apply）或者重新接管"
+            ));
+        } else if !steps.is_empty() {
             steps.push(format!(
                 "处理好以后，对落点 {target} 再写入一次（命令行是 local.apply），能移除的会列出来等你确认"
             ));
@@ -405,9 +423,6 @@ impl Place {
 /// What every landing that is gone from a place left there, as it could be taken away now.
 pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<Place>> {
     let mut out = Vec::new();
-    if ledger.left.is_empty() {
-        return Ok(out);
-    }
     let host = env.adapters();
     let mut owned = Writer::new(env.paths()).ownership()?;
     left::forget(
@@ -418,9 +433,13 @@ pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<Place>> {
         |place| targets::judged(env, place),
         |_| false,
     );
+    let left = left::left(ledger, &owned, &host);
+    if left.is_empty() {
+        return Ok(out);
+    }
     let users = users(env, ledger)?;
     let mut seen = BTreeSet::new();
-    for l in left::left(ledger, &owned, &host) {
+    for l in left {
         let id = l.place.target.id;
         if seen.insert(id.clone()) {
             let mut changes = Changeset::default();
@@ -428,6 +447,87 @@ pub(super) fn places(env: &ServiceEnv, ledger: &Ledger) -> Result<Vec<Place>> {
         }
     }
     Ok(out)
+}
+
+/// A link that keeps the active worktree at the version this machine approved, although nothing
+/// may wait for a decision: a newer one would change what is read there, nobody writes it, and
+/// a round could not point it at a copy either.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct Holding {
+    pub path: PathBuf,
+    pub reason: String,
+    pub next: String,
+}
+
+pub(super) fn holding(env: &ServiceEnv, back: &HeldBack) -> Result<Vec<Holding>> {
+    let state = active(env)?.state;
+    let changed = trusted_staging(env, &state).changed(&back.checkout, &back.head)?;
+    let owned = Writer::new(env.paths()).ownership()?;
+    let links = links_into(&state.repo, &changed, &owned, env.home());
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    // What the landings rounds write have there, and from where: those follow the decisions.
+    let (host, given_back) = (env.adapters(), load_state(env.paths())?);
+    let mut live: BTreeSet<(PathBuf, PathBuf)> = BTreeSet::new();
+    for (instance, target) in back.ledger.rendered(env.paths())? {
+        if !back.ledger.started(&target.id, &instance)
+            || given_back.given_back(&target.id, &instance).is_some()
+        {
+            continue;
+        }
+        let away = host.left_skills(&instance)?;
+        let ops = host.render(&instance, &target)?.plan.ops.into_iter();
+        live.extend(ops.filter_map(|p| match p.op {
+            FileOp::Symlink { path, target } => Some((path, target)),
+            _ => None,
+        }));
+        live.retain(|(path, _)| away.as_ref().is_none_or(|dir| !path.starts_with(dir)));
+    }
+    let shown = |path: &Path| portable(env.home(), path);
+    let mut out = Vec::new();
+    for (path, leads) in links {
+        let source = leads.as_ref().map(|rel| state.repo.join(rel));
+        if source.is_some_and(|source| live.contains(&(path.clone(), source))) {
+            continue;
+        }
+        let link = link_on_the_way(env.home(), &path).filter(|link| *link != path);
+        let (reason, next) = match (link, leads) {
+            (Some(link), _) => (
+                format!("{} 现在是一个链接，Continuo 不顺着它改里面的东西", shown(&link)),
+                format!(
+                    "把 {} 移走、原来的目录放回来，或者删掉 {}",
+                    shown(&link),
+                    shown(&path)
+                ),
+            ),
+            (None, None) => (
+                "它现在读不到，没法判断指向哪里".to_owned(),
+                "先让它能正常读取，或者删掉它".to_owned(),
+            ),
+            (None, Some(_)) => (
+                "它没有落点在用，Continuo 这次也没能替它换成固定副本：它被改过，或者那里的 agent 现在没法判断"
+                    .to_owned(),
+                "删掉它，或者让它指到别处；agent 暂时不能用的，先让它恢复正常".to_owned(),
+            ),
+        };
+        out.push(Holding { path, reason, next });
+    }
+    Ok(out)
+}
+
+/// `links` in one sentence for the person.
+pub(super) fn held_by(env: &ServiceEnv, links: &[Holding]) -> String {
+    let each = links.iter().map(|l| {
+        let path = portable(env.home(), &l.path);
+        format!("{path}（{}。{}）", l.reason, l.next)
+    });
+    let each: Vec<String> = each.collect();
+    format!(
+        "知识库的新版本先没有在这台电脑上生效：有 {} 个以前装的链接还指着它，更新会改掉那里读到的内容。处理好再同步一次：{}",
+        links.len(),
+        each.join("；")
+    )
 }
 
 /// [`places`] in a round's report: where something still is, and whether it can go now.
@@ -514,6 +614,7 @@ pub(super) fn release(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
     let changes = Changeset {
         changes: changes.into_values().collect(),
         reverts: None,
+        links: Vec::new(),
     };
     let mut effects = Effects::none();
     let mut summary = vec![format!(

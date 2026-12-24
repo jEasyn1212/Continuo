@@ -114,6 +114,7 @@ impl House {
         let set = Changeset {
             changes: vec![write],
             reverts: None,
+            links: Vec::new(),
         };
         writer.apply(&env.lock().unwrap(), &set).unwrap();
     }

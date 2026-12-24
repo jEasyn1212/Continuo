@@ -1,5 +1,5 @@
 //! What landings want at the places they share: every Codex profile reads one `AGENTS.md` and
-//! one skill directory. Such a place holds one content (docs/m1-interfaces.md §12.34).
+//! one skill directory. Such a place holds one content (docs/m1-interfaces.md §12.38).
 use super::{super::host::MaterializeView, PhysicalPaths};
 use crate::{
     v2::{

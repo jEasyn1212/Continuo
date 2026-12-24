@@ -587,8 +587,8 @@ impl Landings {
 }
 
 /// An edit after which a landing no longer resolves (conflicting load modes, a missing
-/// trigger) is refused: this machine could not render it.
-/// So is one after which a skill there cannot be read any more.
+/// trigger, the root whose skills directory it shares gone) is refused: this machine could not
+/// render it. So is one after which a skill there cannot be read any more.
 fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
     let unreadable = after.ready.iter().flat_map(|now| {
         let old = before.ready.iter().find(|r| r.target.id == now.target.id);
@@ -606,19 +606,30 @@ fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
             })
         })
     });
-    let broken: Vec<Value> = after
+    let failed: Vec<_> = after
         .failed
         .iter()
         .filter(|(id, _)| before.ready.iter().any(|r| r.target.id == *id))
+        .collect();
+    let broken: Vec<Value> = failed
+        .iter()
         .map(|(id, e)| json!({"target": id, "code": e.code, "message": e.message}))
         .chain(unreadable)
         .collect();
     if broken.is_empty() {
         return Ok(());
     }
+    let mut details = json!({ "targets": broken });
+    let unplaced: Vec<String> = (failed.iter().filter_map(|(_, e)| targets::unplaced(e))).collect();
+    if !unplaced.is_empty() {
+        details["reason"] = json!(format!(
+            "{}。要把那个移出布局，先移出这个",
+            unplaced.join("；")
+        ));
+    }
     Err(Code::Blocked
         .err("this machine could not render these targets after the edit; nothing was written")
-        .details(json!({"targets": broken})))
+        .details(details))
 }
 
 /// Compare the landings of both sides entry by entry, with the effects of each move.

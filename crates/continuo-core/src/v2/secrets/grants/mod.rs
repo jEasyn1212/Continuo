@@ -85,7 +85,50 @@ fn ambiguous(entries: impl Serialize) -> crate::Error {
 }
 /// `e` says why a secret cannot be released.
 pub(crate) fn refused(e: &crate::Error) -> bool {
-    e.message == WAIT && Code::Blocked.is(e)
+    Code::Blocked.is(e) && (e.message == WAIT || SAID.contains(&why(e)))
+}
+/// The reasons [`said`] has words for.
+const SAID: [&str; 2] = ["native_changed", "no_route"];
+fn why(e: &crate::Error) -> &str {
+    let details = e.details.as_ref();
+    details.and_then(|d| d["reason"].as_str()).unwrap_or("")
+}
+/// Why `target` is given nothing, with the landing, the connection, the file and what to do.
+fn said(mut e: crate::Error, target: &str, id: &str) -> crate::Error {
+    if !refused(&e) || !SAID.contains(&why(&e)) {
+        return e;
+    }
+    let details = e.details.clone().unwrap_or_default();
+    let of = |key: &str| details[key].as_str().unwrap_or_default().to_owned();
+    let (entry, path) = (of("entry"), of("path"));
+    let connection = match entry.is_empty() {
+        true => "连接".to_owned(),
+        false => format!("连接「{entry}」"),
+    };
+    let (message, next) = match (why(&e), of("why").as_str()) {
+        ("no_route", "not_here") => (
+            format!("落点 {target} 不在这台电脑现在用的布局里，或者在这里停用了，没有要放行的连接"),
+            "sync.status",
+        ),
+        ("no_route", _) => (
+            format!("落点 {target} 没有用到密钥「{id}」的{connection}，不用放行"),
+            "secret.list",
+        ),
+        (_, "own") => (
+            format!("落点 {target} 的{connection}没有放行：{path} 里已经有一条同名的，不是 Continuo 写的。先接管，把它交给 Continuo，再放行"),
+            "local.takeover_preview",
+        ),
+        (_, "not_applied") => (
+            format!("落点 {target} 的{connection}没有放行：还没有对这个落点应用过这条连接。先应用，再放行"),
+            "local.apply for this target",
+        ),
+        _ => (
+            format!("落点 {target} 的{connection}没有放行：{path} 里这一条被改过，和 Continuo 上次写的不一样。先选好留哪一份，再放行"),
+            "local.reclaim_preview for this target and path",
+        ),
+    };
+    e.message = message;
+    about(about(e, "for", json!(target)), "next", json!(next))
 }
 /// What a person has to change in a file first is said as it is; everything else is `other`.
 fn theirs(e: crate::Error, other: impl FnOnce() -> crate::Error) -> crate::Error {
@@ -242,6 +285,8 @@ pub struct Uses {
     pub by: BTreeMap<(String, String, String), Use>,
     /// Landings that are not to be written yet: what they take is only in `by`.
     pub asleep: BTreeSet<String>,
+    /// Landings of the layout that work on this machine; `None` when that cannot be told now.
+    pub here: Option<BTreeSet<String>>,
 }
 
 /// Says nothing about any release: the library is moving, or an agent did not say its version.
@@ -331,6 +376,7 @@ pub fn released(env: &ServiceEnv) -> Result<Option<Uses>> {
     Ok(Some(Uses {
         by: out,
         asleep: batch.asleep,
+        here: Some(batch.here),
     }))
 }
 
@@ -358,7 +404,8 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if takeover.lost {
         Standing::Lost.check(target)?;
     }
-    let index = batch.find(target, id, params["entry"].as_str())?;
+    let found = batch.find(target, id, params["entry"].as_str());
+    let index = found.map_err(|e| said(e, target, id))?;
     let route = &batch.of(target)[index];
     let ahead = route.ahead;
     // A connection may take the same secret in several places: they are shown and released

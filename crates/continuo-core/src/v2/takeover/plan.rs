@@ -28,6 +28,7 @@ use crate::{
             ReadOnlyView, ResolvedSkill, ResolvedTarget, ScopedView, SkillInstall, Tier, TxLock,
         },
         diff::Differ,
+        drift::left,
         effective::{
             self, exec, held, standing::Standing, Bound, Change, Landing, Ledger, Record,
             RecordKind,
@@ -1707,6 +1708,7 @@ impl Takeover<'_> {
         let mut native_changeset = Changeset {
             changes,
             reverts: None,
+            links: Vec::new(),
         };
         // What an earlier takeover wrote and was released since stays released.
         let loaded_ledger = Ledger::load(self.paths, self.writer)?;
@@ -1779,6 +1781,8 @@ impl Takeover<'_> {
         }
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
+        let instances = logical_landings.values().map(|l| &l.instance);
+        native_changeset.links = self.host.links(instances, &native_changeset)?;
         let mut taken = loaded_ledger.ledger.clone();
         taken.landings.extend(logical_landings.clone());
         let entries = between(
@@ -1900,6 +1904,7 @@ impl Takeover<'_> {
 
         let takeover = load_state(self.paths)?;
         let mut ledger_changes = Vec::new();
+        let mut moved = Vec::new();
         for (tid, landing) in &logical_landings {
             let prev_items = loaded_ledger
                 .ledger
@@ -1925,8 +1930,12 @@ impl Takeover<'_> {
                 });
             }
             next_ledger.open(tid, &landing.instance, &takeover);
-            next_ledger.landings.insert(tid.clone(), landing.clone());
+            let old = next_ledger.landings.insert(tid.clone(), landing.clone());
+            let old = old.filter(|old| old.moved_to(&landing.instance));
+            moved.extend(old.map(|old| old.place()));
         }
+        let recorded = left::after(&real_owned, &native_changeset);
+        left::keep(&mut next_ledger, moved, &recorded, self.host);
         next_ledger.records.push(Record {
             id: uuid::Uuid::new_v4().to_string(),
             kind: RecordKind::Confirmed,
@@ -2154,6 +2163,7 @@ impl Takeover<'_> {
                 )));
             }
         }
+        summary.extend(native_changeset.linked(self.host.user_home()));
         summary.extend(due.iter().flat_map(grants::Due::summary));
         summary.extend(due.iter().flat_map(grants::Due::steps));
         summary.extend(tightened);

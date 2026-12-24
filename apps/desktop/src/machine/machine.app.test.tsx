@@ -205,6 +205,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   landings = ["fine", "new", "edited", "frozen", "broken"]
     .map((id) => landing(id))
     .concat(
+      landing("linked"),
       landing("unset", { state: "pending", missing: ["desk"] }),
       landing("old-tool"),
       landing("leaving"),
@@ -238,6 +239,17 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     ],
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
+      {
+        target: "linked",
+        error: {
+          code: "out_of_scope",
+          message: "x",
+          details: {
+            path: "~/.claude-personal/skills",
+            reason: "它指向的目录不存在",
+          },
+        },
+      },
     ],
     held_back: { items: ["frozen:note:rules", "skipping:skill:fold"] },
     takeover: {
@@ -251,6 +263,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
   expect([...rows].map((r) => r.querySelector(".tag")!.textContent)).toEqual([
     "⚠旧工具写回，已暂停",
     "⚠读不出来",
+    "⚠停着，没有写",
     "⚠要先设置 desk",
     "–已退回接管",
     "?状态看不懂",
@@ -262,6 +275,10 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "○还没写入",
     "✔一致",
   ]);
+  await click(/Linked/);
+  expect((await region_("Linked")).textContent).toContain(
+    "~/.claude-personal/skills：它指向的目录不存在",
+  );
   await click(/Frozen/);
   expect((await region_("Frozen")).textContent).toContain("rules");
   expect(calls("local.plan")).toHaveLength(0);

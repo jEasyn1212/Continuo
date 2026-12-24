@@ -1,6 +1,6 @@
 //! Landings that share a place: every Codex profile reads one `AGENTS.md` and one skill
 //! directory. The place holds one content, so all open landings that render it have to want the
-//! same there (docs/m1-interfaces.md §12.34).
+//! same there (docs/m1-interfaces.md §12.38).
 //!
 //! What is compared is the content itself: what a landing's approved version renders there
 //! against what is about to be written, or against what is there. Which list an entry is on

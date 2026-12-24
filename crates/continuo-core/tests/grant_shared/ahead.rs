@@ -92,13 +92,18 @@ fn a_takeover_writes_what_was_released_while_nothing_was_managed() {
     // What names the connection waits for a release: those of the places nothing goes into.
     let waits = |entry: &str, path: &str| {
         let mut all = preview["effects"].as_array().unwrap().iter();
+        let path = desk.d.home.join(path).canonicalize().unwrap();
         all.any(|e| {
             e["kind"] == "secret_destination"
                 && e["entry"] == entry
-                && e["path"].as_str().unwrap().ends_with(path)
+                && e["path"] == path.to_str().unwrap()
         })
     };
-    assert!(!waits("fold", CONFIG) && !waits("press", ACCOUNT));
+    assert!(
+        !waits("fold", CONFIG) && !waits("press", ACCOUNT),
+        "{:#}",
+        preview["effects"]
+    );
     assert!(waits("press", CONFIG), "{:#}", preview["effects"]);
     let done = desk.ok("local.takeover", json!({"plan": preview["plan"]}));
     says(
@@ -263,4 +268,12 @@ fn landings_that_are_not_managed_do_not_stop_a_release() {
     // Theirs is another one: it cannot be recorded for the same place.
     let details = desk.stopped(WORK, "fold");
     assert_eq!(details["reason"], "readers_differ", "{details:#}");
+    // Nor does one that is installed later, by hand, take what is released from anybody.
+    let own = desk
+        .text(ACCOUNT)
+        .replace("press.paper.invalid", "own.paper.invalid");
+    fs::write(desk.d.home.join(ACCOUNT), own).unwrap();
+    desk.d.timed().unwrap();
+    assert_eq!(desk.has("press"), all(&["hermes-work"]));
+    assert_eq!(desk.has("fold"), all(&["codex"]));
 }

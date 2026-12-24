@@ -369,7 +369,7 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     // The undone record is no longer live: the next rollback reaches the native apply, whose
     // ledger node the rounds rewrote since. The file goes back to its original bytes, the
     // landing to what import approved, and the records of the rounds stay. Nobody applied the
-    // landing any more, so nothing of it is kept as it is either (§12.34).
+    // landing any more, so nothing of it is kept as it is either (§12.38).
     let records = lab.ledger()["records"].clone();
     let (result, _) = lab.confirmed("local.rollback", json!({}));
     let rolled = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));

@@ -164,7 +164,10 @@ impl House {
                 vec![ask]
             }
             // `v2_sealed` releases to a landing nobody started, with a device and a secret.
-            "secret.grant" => vec![json!({"id": "paper-key", "target": "hermes"})],
+            // What was released is taken back where this machine wrote it, never here.
+            "secret.grant" | "secret.revoke" => {
+                vec![json!({"id": "paper-key", "target": "hermes"})]
+            }
             // These never have an agent's file in their plan; the writer would refuse it.
             "repo.init" | "repo.join" | "repo.remote" | "vendor.update" | "sync.repair"
             | "sync.rebuild" | "sync.remove_path_backup" | "sync.acknowledge" | "sync.resolve"
@@ -334,6 +337,7 @@ fn the_writer_itself_refuses_a_closed_landing() {
                 }],
             }],
             reverts: None,
+            links: Vec::new(),
         };
         let done = writer.apply(&env.lock().unwrap(), &set);
         assert_eq!(done.is_ok(), open, "{target}: {done:?}");
