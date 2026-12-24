@@ -101,6 +101,8 @@ enum Op {
 struct Clause {
     op: Op,
     version: Version,
+    /// The number as the manifest writes it: `1.0`, not `1.0.0`.
+    text: String,
 }
 
 impl Clause {
@@ -155,7 +157,8 @@ impl VersionReq {
             let version = Version::parse(rest).ok_or_else(|| {
                 Code::InvalidParams.err("version constraint contains an invalid version number")
             })?;
-            clauses.push(Clause { op, version });
+            let text = rest.trim().to_owned();
+            clauses.push(Clause { op, version, text });
         }
         Ok(Self {
             raw: trimmed.to_string(),
@@ -165,6 +168,38 @@ impl VersionReq {
 
     pub fn as_str(&self) -> &str {
         &self.raw
+    }
+
+    /// For the person, without signs: `0.177.4`, `1.0 到 3.0（不含 3.0）`.
+    pub fn words(&self) -> String {
+        if let [Clause {
+            op: from @ (Op::Ge | Op::Gt),
+            text: low,
+            ..
+        }, Clause {
+            op: to @ (Op::Lt | Op::Le),
+            text: high,
+            ..
+        }] = self.clauses.as_slice()
+        {
+            let without = match (from, to) {
+                (Op::Gt, Op::Lt) => format!("（不含 {low} 和 {high}）"),
+                (Op::Gt, _) => format!("（不含 {low}）"),
+                (_, Op::Lt) => format!("（不含 {high}）"),
+                _ => String::new(),
+            };
+            return format!("{low} 到 {high}{without}");
+        }
+        let one = |Clause { op, text, .. }: &Clause| match op {
+            Op::Eq => text.clone(),
+            Op::Ne => format!("{text} 以外的版本"),
+            Op::Lt => format!("低于 {text} 的版本"),
+            Op::Le => format!("{text} 或更低的版本"),
+            Op::Gt => format!("高于 {text} 的版本"),
+            Op::Ge => format!("{text} 或更高的版本"),
+        };
+        let all: Vec<String> = self.clauses.iter().map(one).collect();
+        all.join("，并且是 ")
     }
 
     pub fn matches(&self, version: Version) -> bool {
@@ -177,5 +212,26 @@ impl VersionReq {
     /// Parse `version_str` and evaluate the requirement; unparseable versions never match.
     pub fn matches_str(&self, version_str: &str) -> bool {
         Version::parse(version_str).is_some_and(|v| self.matches(v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_is_told_without_signs() {
+        for (raw, words) in [
+            ("=0.177.4", "0.177.4"),
+            ("0.177.4", "0.177.4"),
+            (">=0.22.5, <0.23.0", "0.22.5 到 0.23.0（不含 0.23.0）"),
+            (">=1.0, <3.0", "1.0 到 3.0（不含 3.0）"),
+            (">=1.0,<=3.0", "1.0 到 3.0"),
+            (">1.0, <3.0", "1.0 到 3.0（不含 1.0 和 3.0）"),
+            (">= 1.2", "1.2 或更高的版本"),
+            (">=1.2, !=1.4", "1.2 或更高的版本，并且是 1.4 以外的版本"),
+        ] {
+            assert_eq!(VersionReq::parse(raw).unwrap().words(), words, "{raw}");
+        }
     }
 }

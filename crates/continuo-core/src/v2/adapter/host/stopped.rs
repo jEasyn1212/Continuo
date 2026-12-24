@@ -91,7 +91,7 @@ impl AdapterHost {
         } else if !adapter.is_version_read_only(version.as_deref()) {
             return None;
         } else if let Some(version) = version {
-            let supported = adapter.supported_versions().unwrap_or("别的版本");
+            let supported = (adapter.supported_versions()).unwrap_or_else(|| "别的版本".into());
             (
                 Reason::VersionUnsupported,
                 format!("这台电脑上的 {name} 是 {version}，Continuo 支持的是 {supported}"),

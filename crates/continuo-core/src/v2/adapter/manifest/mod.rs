@@ -200,9 +200,9 @@ impl DeclarativeAdapter {
         &self.spec.mcp_x
     }
 
-    /// The versions this manifest is written for, as it says them.
-    pub fn supported_versions(&self) -> Option<&str> {
-        self.spec.supported_versions.as_ref().map(|v| v.as_str())
+    /// The versions this manifest is written for, in words for the person.
+    pub fn supported_versions(&self) -> Option<String> {
+        self.spec.supported_versions.as_ref().map(|v| v.words())
     }
 
     /// True when the version is unknown/unsupported or selects a read-only variant.

@@ -208,7 +208,7 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
     let (blocker, detail) = house.blocked();
     assert_eq!(blocker["kind"], "adapter_read_only");
     assert!(
-        detail.contains("9.9.9") && detail.contains("支持的是"),
+        detail.contains("是 9.9.9，Continuo 支持的是 0.177.4"),
         "{detail}"
     );
 
