@@ -48,7 +48,8 @@ continuo vendor update ID [--branch NAME] [--commit OID [--plan SHA256]]
 continuo sync [--background]
 continuo sync status | check
 continuo sync resolve --entry KIND/ID --choice local|remote [--version SHA256]
-continuo sync repair --action review_main|resume_import|abandon|normalize_paths
+continuo sync repair --action review_main|resume_import|abandon|normalize_paths|
+                          give_up|publish_again|rebuild_record
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
 continuo unpin --item TARGET:SLOT:ID
