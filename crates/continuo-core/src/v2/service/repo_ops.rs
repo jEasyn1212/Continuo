@@ -580,7 +580,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let mode = auto_apply(&active)?;
     let publication = unfinished(ctx.env);
     let repair = repair_needed(ctx, &active, &s, &head, &live, &publication)?;
-    Ok(json!({
+    let mut out = json!({
         "repo_id": active.state.repo_id,
         "remote_configured": url.is_some(),
         "remote_url": url.as_deref().map(shown_remote),
@@ -616,7 +616,11 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         })),
         "last_error": status.last_error,
         "disagreeing": super::beside::status(ctx, &ledger),
-    }))
+    });
+    if let Some(write) = super::interrupted::seen(ctx.env)? {
+        out["interrupted"] = write;
+    }
+    Ok(out)
 }
 
 pub(super) fn check(ctx: &Ctx, _: &Value) -> Result<Value> {

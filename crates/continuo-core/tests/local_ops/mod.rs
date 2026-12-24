@@ -815,6 +815,11 @@ fn an_unfinished_revert_from_an_earlier_release_is_retried_through_the_service()
     assert_eq!(mark["recorded_at"], 1_800_000_000, "{status}");
     assert_eq!(mark["paths"].as_array().unwrap().len(), 1);
     assert!(mark["reason"].is_string());
+    let overview = || lab.ok("sync.status", json!({}))["interrupted"].clone();
+    assert_eq!(
+        overview(),
+        json!({"method": "local.takeover_revert", "changed": 1})
+    );
     let preview = lab.look("local.takeover_preview", json!({}));
     assert_eq!(preview["ready"], false);
     // Still refused while the file is neither, and nothing moves.
@@ -832,6 +837,7 @@ fn an_unfinished_revert_from_an_earlier_release_is_retried_through_the_service()
         json!({"batch": batch, "plan": preview["plan"]}),
     );
     assert_eq!(native(&lab), before);
+    assert_eq!(overview(), Value::Null);
     let status = lab.takeover_status();
     assert_eq!(status["revert_incomplete"], Value::Null, "{status}");
     assert_eq!(status["active"], Value::Null, "{status}");

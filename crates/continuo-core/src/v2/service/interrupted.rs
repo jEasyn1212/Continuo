@@ -26,7 +26,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 /// The interrupted write of this machine.
 struct Interrupted {
@@ -59,10 +59,7 @@ fn look(env: &ServiceEnv, lock: &TxLock) -> Result<Look> {
     let reverts = halfway.as_ref().is_some_and(|h| h.reverts.is_some());
     let method = match (switch, pending) {
         (Some(switch), _) => switch.kind,
-        (None, Some(journal)) => match journal.kind {
-            JournalKind::Takeover => "local.takeover".into(),
-            JournalKind::Revert => "local.takeover_revert".into(),
-        },
+        (None, Some(journal)) => method_of(journal.kind).into(),
         (None, None) if reverts => "local.rollback".into(),
         (None, None) => "local.apply".into(),
     };
@@ -70,6 +67,13 @@ fn look(env: &ServiceEnv, lock: &TxLock) -> Result<Look> {
         method,
         halfway: halfway.unwrap_or(nothing_written),
     }))
+}
+
+fn method_of(kind: JournalKind) -> &'static str {
+    match kind {
+        JournalKind::Takeover => "local.takeover",
+        JournalKind::Revert => "local.takeover_revert",
+    }
 }
 
 /// The service's lock, or a short one of its own; a machine without a library has no write to
@@ -122,12 +126,36 @@ pub(super) fn settle(ctx: &Ctx, params: &Value, lock: &TxLock) -> Result<Recover
 /// `local.status` says that there is one, and what it was.
 pub(super) fn status(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> {
     Ok(match look(env, lock)? {
-        Look::Write(write) => Some(json!({
-            "method": write.method,
-            "changed": write.halfway.unknown.len(),
-        })),
+        Look::Write(write) => Some(row(&write.method, write.halfway.unknown.len())),
         _ => None,
     })
+}
+
+/// The same for `sync.status`, which waits for nobody: whoever has the lock may be writing just
+/// now, and that write is no interrupted one. A takeover or a revert that is not through is in
+/// here as well; `local.status` has more about it (`takeover.revert_incomplete`).
+pub(super) fn seen(env: &ServiceEnv) -> Result<Option<Value>> {
+    let state = load_state(env.paths())?;
+    if Writer::new(env.paths()).settled().is_ok()
+        && state.pending.is_none()
+        && state.revert_incomplete.is_none()
+    {
+        return Ok(None);
+    }
+    let lock = match TxLock::acquire_within(env.guard(), env.paths(), Duration::ZERO) {
+        Err(e) if e.code == Code::Busy.as_str() => return Ok(None),
+        lock => lock?,
+    };
+    if let Some(open) = takeover_ops::cut_off(env, &lock)? {
+        let pending = load_state(env.paths())?.pending;
+        let method = method_of(pending.map_or(JournalKind::Revert, |p| p.kind));
+        return Ok(Some(row(method, open.paths.len())));
+    }
+    status(env, &lock)
+}
+
+fn row(method: &str, changed: usize) -> Value {
+    json!({ "method": method, "changed": changed })
 }
 
 /// Files in plan order, without what is below one that stays and without Continuo's own records.

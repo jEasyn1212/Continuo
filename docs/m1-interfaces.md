@@ -1683,6 +1683,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 | `external_paths` | 工作树里没审过的改动，最多列 200 个路径；总数看 `external_changes` |
 | `declined` | 和 `sync.held` 的 `declined` 一样，只是没有 `files` 和每条的 `version`（这个操作不需要读知识库的权限）。没有就是 `[]`，这次算不出来是 `null` |
 | `last_error` | `null`，或上一轮没写成的内容和原因，见 §12.42 |
+| `interrupted` | `{method, changed}`，和 `local.status` 的一样（§12.39）：写到一半停了、还没收好。没有中断就没有这一项；另一个操作正拿着锁时也没有，因为那可能就是它正在写，下次刷新再看 |
 
 **`sync.run`** 因为本机历史没审过而返回 `blocked` 时，`details.findings` 和 `sync.check` 列的一样：`[{path, rule, commit}]`；检查没发现问题就是空数组。
 
@@ -3398,6 +3399,8 @@ YAML 写之前和写之后都重新解析：同一张表里有两个同样的名
 已经退完的批次再退一次，`details.reason` 是 `reverted`；没做成、已经恢复原样的接管是 `rolled_back`。
 
 `interrupted` 是 `{method, changed}`：是哪一步中断的，`changed` 是被改过的文件数。写入还停在半路时在 `local.status` 报错的 `details` 里，因为这时列出来的落点说不准；文件都收好了、只差接管的记录时，状态照常列出，`interrupted` 在里面。没有中断就没有这一项。
+
+`sync.status` 也带同一个 `interrupted`，而且从不因为中断报错，概览看它就够了。`method` 是 `local.takeover` 或 `local.takeover_revert` 时，是接管或整批退回没做完。`changed` 是 0 时不用人管，下一次同步自己收好；大于 0 时要人到本机应用页看过再决定（上表的两个操作）。
 
 **用例**：`v2_writer` 的 `writer_keeping`（子进程在每个写入步骤真的退出，每次再配上几种外部改动）；`v2_c5` 的 `a_revert_stopped_after_any_write_goes_on`、`a_takeover_stopped_after_any_write_can_be_given_back`（每写完一个文件断一次，有外部改动和没有的各一遍，改的是写过的和还没写到的都有，改过的文件轮流留着和换回）、`a_takeover_stopped_before_its_batch_is_on_record_is_in_force`、`a_revert_stopped_before_it_is_on_record_is_through`（文件写完到批次记下之间，每个写入点断一次，回执以后再各加一遍手改）、`a_failed_takeover_stopped_while_going_back_is_undone`、`a_failed_revert_stopped_while_going_back_leaves_the_takeover_in_force`（没做成、复原的最后一段每个写入点断一次，有手改和没有的各一遍）、`a_batch_marked_with_a_closed_attempt_is_given_back`、`only_a_damaged_receipt_of_its_own_stops_the_recovery`、`the_journal_of_another_switch_is_left_alone`、`a_changed_file_goes_back_when_the_person_says_so`（换回的那次自己也在每次写入后断一遍）；`v2_service` 的 `an_interrupted_write_…` 两条（谁能确认、摘要过期、目录被挪走）；`v2_c4::exit_11_…` 的 c 段。界面用例用 `CONTINUO_TEST_HALFWAY=<第几次写入>:<文件>` 让 CLI 固定停在那一次写入之后，等文件被删掉再继续；这个变量只在带 `test-halfway` 特性的构建里有，发布构建编译不了这个特性。
 

@@ -25,8 +25,8 @@ use crate::{
         layout::single::Selection,
         takeover::store::load_state,
         takeover::{
-            self, Blocker, BlockerKind, CopyChoice, LandingReadiness, LegacyController,
-            ManualOnlyLegacy, Takeover, TakeoverLanding, Without, NOT_YET,
+            self, store::RevertIncomplete, Blocker, BlockerKind, CopyChoice, LandingReadiness,
+            LegacyController, ManualOnlyLegacy, Takeover, TakeoverLanding, Without, NOT_YET,
         },
         writer::Writer,
     },
@@ -625,12 +625,16 @@ pub(super) fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<Option<Value>> 
 
 /// The batch only `local.takeover_revert` goes on with ([`Takeover::stopped`]).
 pub(super) fn unsettled(env: &ServiceEnv, lock: &TxLock) -> Result<Option<String>> {
+    Ok(cut_off(env, lock)?.map(|r| r.batch_id))
+}
+
+/// The same with the files somebody changed since.
+pub(super) fn cut_off(env: &ServiceEnv, lock: &TxLock) -> Result<Option<RevertIncomplete>> {
     let state = takeover::store::load_state(env.paths())?;
     if state.pending.is_none() {
-        return Ok(state.revert_incomplete.map(|r| r.batch_id));
+        return Ok(state.revert_incomplete);
     }
-    let stopped = with_takeover(env, lock, |t| t.stopped())?;
-    Ok(stopped.map(|r| r.batch_id))
+    with_takeover(env, lock, |t| t.stopped())
 }
 
 /// Record legacy write-back after a takeover (sync path): alerts and paused landings.

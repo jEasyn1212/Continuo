@@ -1196,6 +1196,12 @@ fn an_interrupted_write_is_taken_back_around_what_somebody_changed() {
             e.details.unwrap()["interrupted"],
             json!({"method": "local.apply", "changed": 1})
         );
+        // The overview says the same, and nothing while somebody is at work.
+        let overview = || lab.ok("sync.status", json!({}))["interrupted"].clone();
+        assert_eq!(overview(), json!({"method": "local.apply", "changed": 1}));
+        let busy = lab.env().lock().unwrap();
+        assert!(overview().is_null());
+        drop(busy);
         let seen = lab.ok("local.recover_preview", json!({}));
         assert_eq!(
             seen["files"],
@@ -1246,6 +1252,7 @@ fn an_interrupted_write_is_taken_back_around_what_somebody_changed() {
         assert_eq!(lab.native("last.md"), "Last.\n");
         assert!(!lab.config().join("state/writer/journal.json").exists());
         assert!(lab.ok("local.status", json!({}))["interrupted"].is_null());
+        assert!(overview().is_null());
     }
     assert_eq!(
         fs::metadata(&fold).unwrap().permissions().mode() & 0o777,
