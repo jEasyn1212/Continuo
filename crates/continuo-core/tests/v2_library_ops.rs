@@ -172,6 +172,7 @@ impl Lab {
         method: &str,
         params: Value,
     ) -> (Result<Value, Error>, Vec<ConfirmationRequest>) {
+        grades::nobody_else(|caller| self.service.call(caller, method, params.clone()));
         let approve = Arc::new(Approve::default());
         let caller = Caller::cli_interactive(Policy::FULL, Box::new(Shared(approve.clone())));
         let result = self.service.call(&caller, method, params);
@@ -199,20 +200,46 @@ impl Lab {
         fs::read_to_string(self.home.join(".claude/CLAUDE.md")).unwrap()
     }
 
-    /// Reviewed files in one commit, as a later sync would land them (`true` = executable).
+    /// Reviewed files in one commit, as a later sync would land them (`true` = executable). The
+    /// checkout goes along, unless this machine keeps it behind.
     fn reviewed(&self, files: &[(&str, &[u8], bool)]) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let library = self.library();
+        if git(&library, &["rev-parse", "HEAD"]) != self.head() {
+            return self.landed(files);
+        }
+        self.committed(&library, files)
+    }
+
+    /// The same commit as another device sends it: the checkout is left to the next round.
+    fn landed(&self, files: &[(&str, &[u8], bool)]) -> String {
+        let desk = self._tmp.path().join("desk");
+        let at = desk.to_str().unwrap();
+        let staging = self.staging();
+        git(
+            &staging,
+            &["worktree", "add", "--quiet", "--detach", at, "main"],
+        );
+        let head = self.committed(&desk, files);
+        git(&staging, &["worktree", "remove", "--force", at]);
+        // As receiving it does: the round is to go on from there.
+        git(&staging, &["update-ref", "refs/continuo/reviewed", &head]);
+        head
+    }
+
+    fn committed(&self, checkout: &Path, files: &[(&str, &[u8], bool)]) -> String {
+        use std::os::unix::fs::PermissionsExt;
         for (path, bytes, executable) in files {
-            let file = library.join(path);
+            let file = checkout.join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, bytes).unwrap();
             let mode = if *executable { 0o755 } else { 0o644 };
             fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-            git(&library, &["add", "--", path]);
         }
-        git(&library, &["commit", "--quiet", "-m", "edit: reviewed"]);
-        let head = git(&library, &["rev-parse", "HEAD"]);
+        let mut add = vec!["add", "--"];
+        add.extend(files.iter().map(|(path, ..)| *path));
+        git(checkout, &add);
+        git(checkout, &["commit", "--quiet", "-m", "edit: reviewed"]);
+        let head = git(checkout, &["rev-parse", "HEAD"]);
         git(&self.staging(), &["update-ref", "refs/heads/main", &head]);
         head
     }

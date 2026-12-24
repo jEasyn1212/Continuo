@@ -187,16 +187,19 @@ fn ordered_keys(t: &ResolvedTarget) -> Vec<(Slot, String)> {
     keys
 }
 
-/// Identity of a landing apart from its entries: a change here is a layout change.
+/// Identity of a landing apart from its entries: a change here is a layout change. Which layout
+/// lists it is no part of it, so one that stays when the person follows another is the same.
 pub fn identity(instance: &Instance, target: &ResolvedTarget) -> Result<String> {
     let mut shape = target.clone();
+    shape.layout.clear();
+    shape.home = physical_path(&target.home);
     shape.always.clear();
     shape.on_demand.clear();
     shape.skills.clear();
     shape.mcp.clear();
     digest_json(&(
         &instance.agent,
-        &instance.home,
+        physical_path(&instance.home),
         &instance.native_profile,
         &shape,
     ))
@@ -336,6 +339,21 @@ pub struct Held {
     /// Effects that hold it (details redacted when shown).
     #[serde(default)]
     pub effects: Effects,
+    /// Nothing but library code is another one: what one change of it stopped can be decided
+    /// at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_code: bool,
+    /// A connection that loads code from the library checkout, for which the library has other
+    /// code. There is one checkout, so all of these are decided together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loads: bool,
+    /// One of these that loads nothing from there any more once it is accepted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unloads: bool,
+    /// It only waits for this place to be mended: nobody has to decide. `target` is another
+    /// landing when that one has the place and this entry is shared with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<status::Unreachable>,
 }
 
 impl Held {
@@ -354,6 +372,10 @@ pub struct Pin {
     pub undone: Option<String>,
     pub record: String,
     pub at: u64,
+    /// For a connection that loads code from the library checkout, the code that was refused or
+    /// taken back. It goes on being refused when the connection changes in another way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// One entry moved by a record.
@@ -401,6 +423,18 @@ pub struct Record {
     /// entries: an undo finds here where their entries go back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<Landing>,
+    /// Landings that got their notes in another order: an undo puts the old one back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub order: BTreeMap<String, Turned>,
+}
+
+/// A new order of the notes of a landing that was accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Turned {
+    /// Its notes in the order before.
+    pub before: Vec<(Slot, String)>,
+    /// What was accepted, as [`Held::candidate`].
+    pub candidate: Option<String>,
 }
 
 /// Records and backups are kept for at least the 50 newest and at least 30 days.
@@ -614,6 +648,19 @@ impl Ledger {
             .map(|k| k.to_string())
             .filter(|k| seen.insert(k.clone()))
             .collect()
+    }
+
+    /// What the person does about the entries `waiting` lists. One they kept at its old version
+    /// has its decision already: nothing is left to accept, it follows the library again.
+    pub fn settle(&self, target: Option<&str>) -> &'static str {
+        let here = |k: &EntryKey| target.is_none_or(|t| k.target == t);
+        let held = self.held.iter().any(|h| here(&h.key));
+        let kept = self.pins.iter().any(|p| here(&p.key));
+        match (held, kept) {
+            (true, true) => "accept or revoke each entry under `held` in sync.held with sync.decide; let each one under `pins`, which this machine keeps at an earlier version, follow the library again with sync.unpin",
+            (false, true) => "this machine keeps an earlier version of these (`pins` in sync.held); let each follow the library again with sync.unpin",
+            _ => "list them with sync.held and accept or revoke each with sync.decide",
+        }
     }
 
     /// Approved item of a key.

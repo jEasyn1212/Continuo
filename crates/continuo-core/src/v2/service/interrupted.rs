@@ -19,6 +19,7 @@ use crate::{
             RecoveryReport, TxLock,
         },
         git::publish::Staging,
+        sync::note_stop,
         takeover::{store::load_state, JournalKind},
         writer::{Found, Unfinished, Writer},
     },
@@ -114,6 +115,7 @@ pub(super) fn settle(ctx: &Ctx, params: &Value, lock: &TxLock) -> Result<Recover
     Ok(RecoveryReport {
         journal: None,
         action: Recovery::None,
+        kept: Vec::new(),
     })
 }
 
@@ -278,7 +280,10 @@ pub(super) fn commit(
     _: Option<Confirmation>,
 ) -> Result<Value> {
     let write: Interrupted = downcast(prepared)?;
-    let (report, kept) = Writer::new(ctx.env.paths()).recover_keeping(&tx.lock)?;
+    let writer = Writer::new(ctx.env.paths());
+    // Where a round stopped is not to be seen any more once its files are back.
+    note_stop(&writer, &tx.lock, None);
+    let report = writer.recover_keeping(&tx.lock)?;
     // The rest of what it belonged to: a sync round, a takeover.
     recover(ctx.env, &tx.lock)?;
     let restored: Vec<PathBuf> = match report.action {
@@ -296,6 +301,6 @@ pub(super) fn commit(
         "method": write.method,
         "finished": matches!(report.action, Recovery::Completed { .. }),
         "restored": restored,
-        "kept": kept,
+        "kept": report.kept,
     }))
 }

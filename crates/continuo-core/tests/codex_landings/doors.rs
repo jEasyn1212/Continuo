@@ -385,7 +385,7 @@ fn ready(way: &str) -> Lab {
     lab
 }
 
-fn effects(value: &Value) -> Vec<Effect> {
+pub(super) fn effects(value: &Value) -> Vec<Effect> {
     serde_json::from_value(value["effects"].clone()).unwrap()
 }
 

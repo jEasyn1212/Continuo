@@ -410,6 +410,18 @@ function AppliedReceipt({
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
       )}
+      {!!done.kept?.length && (
+        <p>
+          这些文件那时被其他程序改过，留着没动：
+          {done.kept.map((path, i) => (
+            <span key={path}>
+              {i > 0 && "、"}
+              <PathText path={path} />
+            </span>
+          ))}
+          。
+        </p>
+      )}
       {done.writes > 0 && (
         <>
           <Files files={done.files.map(({ diff: _, ...file }) => file)} />

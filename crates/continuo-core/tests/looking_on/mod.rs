@@ -345,7 +345,11 @@ fn applying_one_landing_says_who_reads_along() {
     fs::hard_link(house.home.join(SOUL), house.home.join("copy.md")).unwrap();
     let e = house.call("local.plan", hermes.clone()).unwrap_err();
     assert_eq!(e.code, "blocked");
-    assert!(e.message.contains("hard link"), "{e}");
+    let details = e.details.unwrap();
+    assert!(
+        details["reason"].as_str().unwrap().contains("硬链接"),
+        "{details}"
+    );
     fs::remove_file(house.home.join("copy.md")).unwrap();
 
     let plan = house.ok("local.plan", hermes.clone());

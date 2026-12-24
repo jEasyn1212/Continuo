@@ -11,7 +11,7 @@ fn edit(text: &str, change: impl Fn(&mut toml_edit::DocumentMut)) -> String {
 }
 
 /// `press` is for `codex/work` alone; its file is read by every Codex profile.
-fn solo() -> Desk {
+pub(super) fn solo() -> Desk {
     let desk = Desk::new();
     let common = fs::read_to_string(desk.d.root().join("sets/common.toml")).unwrap();
     let common = edit(&common, |doc| {
@@ -45,10 +45,29 @@ fn press(desk: &Desk) -> (String, Vec<String>) {
 }
 
 fn status(desk: &Desk, target: &str, entry: &str) -> String {
-    desk.uses()[&(target.to_owned(), entry.to_owned())].clone()
+    row(desk, target, entry).0
 }
 
-fn says(text: &str, words: &[&str]) {
+/// One landing's use of `entry`: its status and what is said about it.
+pub(super) fn row(desk: &Desk, target: &str, entry: &str) -> (String, String) {
+    let list = desk.ok("secret.list", json!({}));
+    let mut rows = list["uses"].as_array().unwrap().iter();
+    let row = rows.find(|u| u["target"] == target && u["entry"] == entry);
+    let row = row.unwrap_or_else(|| panic!("{target} {entry}: {list:#}"));
+    let steps = row["manual_steps"].as_array().unwrap().iter();
+    let steps: Vec<_> = steps.map(|s| s.as_str().unwrap()).collect();
+    (row["status"].as_str().unwrap().to_owned(), steps.join("\n"))
+}
+
+/// What `local.status` leaves to the person for `target`.
+pub(super) fn steps(desk: &Desk, target: &str) -> String {
+    let status = desk.ok("local.status", json!({}));
+    let mut rows = status["targets"].as_array().unwrap().iter();
+    let row = rows.find(|r| r["target"] == target).unwrap();
+    row["manual_steps"].to_string()
+}
+
+pub(super) fn says(text: &str, words: &[&str]) {
     for word in words {
         assert!(text.contains(word), "{word}: {text}");
     }
@@ -220,6 +239,17 @@ fn a_lapsed_release_says_so_until_it_is_taken_back() {
     assert_eq!(fold(&desk), ["lapsed"; 3]);
     assert_eq!(status(&desk, "hermes-work", "fold"), "pending");
     assert!(desk.text(CONFIG).contains("bin/fold"));
+    let words = [
+        "「fold」",
+        CONFIG,
+        "以前的放行已经不算数",
+        "重新放行",
+        "收回放行",
+    ];
+    says(&row(&desk, "codex/work", "fold").1, &words);
+    says(&steps(&desk, "codex/work"), &words);
+    let plan = desk.ok("local.plan", json!({"target": "codex/work"}));
+    says(&plan["manual_steps"].to_string(), &words);
 
     let params = json!({"target": "codex/personal", "id": desk.fold});
     desk.asked();
@@ -265,16 +295,6 @@ fn a_lapsed_release_says_so_until_it_is_taken_back() {
     desk.ok("secret.revoke", params.clone());
     assert_eq!(fold(&desk), ["pending"; 3]);
     assert_eq!(desk.text(CONFIG).matches(PRIVATE).count(), 1);
-
-    // An edited one is the person's.
-    desk.release("codex", "fold");
-    let edited = desk.text(CONFIG).replace("--even", "--odd");
-    fs::write(desk.d.home.join(CONFIG), &edited).unwrap();
-    let e = desk.call("secret.revoke", params).unwrap_err();
-    let why = e.details.unwrap();
-    assert_eq!(why["reason"], "native_changed", "{why}");
-    says(why["path"].as_str().unwrap(), &[CONFIG]);
-    assert_eq!(desk.text(CONFIG), edited);
 }
 
 /// Taking one release back leaves every other one alone, also when it was not the last.

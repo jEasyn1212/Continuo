@@ -26,7 +26,7 @@ use crate::{
         takeover::store::load_state,
         takeover::{
             self, Blocker, BlockerKind, CopyChoice, LandingReadiness, LegacyController,
-            ManualOnlyLegacy, Takeover, TakeoverLanding, Without,
+            ManualOnlyLegacy, Takeover, TakeoverLanding, Without, NOT_YET,
         },
         writer::Writer,
     },
@@ -379,9 +379,7 @@ pub(super) fn takeover_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         if preview.blockers.iter().any(silent) {
             return Err(ctx.env.probes().no_answer());
         }
-        return Err(Code::Blocked
-            .err("the takeover preview is blocked; resolve every blocker and preview again")
-            .details(json!({"blockers": preview.blockers})));
+        return Err(preview.refused(NOT_YET));
     }
     let binding = preview
         .binding

@@ -24,7 +24,7 @@ use crate::{
         },
         diff::document,
         effective::{held, Item},
-        effects::{note_effects, same_lines, Side, Slot},
+        effects::{file_effects, note_effects, same_lines, EntryKey, Side, Slot},
         secrets::sealed::{hide, Confidential},
     },
     Result,
@@ -72,13 +72,17 @@ fn root(changes: &Changeset, owned: &Ownership, path: &Path) -> PathBuf {
     let above = path.parent().unwrap_or(path);
     if own.is_empty() {
         // The person's own files, which come back with a revert: into the place Continuo had a
-        // package at, or next to the `SKILL.md` that comes with them.
-        let starts = |dir: &&Path| {
+        // package at, or next to the `SKILL.md` that comes with them. A skill can hold another
+        // one, which is no package of its own.
+        let comes = |dir: &&Path| {
             let doc = dir.join("SKILL.md");
-            !entries(dir).is_empty() || changes.changes.iter().any(|c| c.path == doc)
+            changes.changes.iter().any(|c| c.path == doc)
         };
-        let start = above.ancestors().find(starts).unwrap_or(above);
-        return start.to_path_buf();
+        let had = above.ancestors().filter(|dir| !entries(dir).is_empty());
+        let start = had
+            .last()
+            .or_else(|| above.ancestors().filter(comes).last());
+        return start.unwrap_or(above).to_path_buf();
     }
     above
         .ancestors()
@@ -119,46 +123,144 @@ fn content(node: Option<&NodeState>, path: &Path, at: &str) -> Result<Option<Val
     Ok(get_pointer(&doc, at)?.cloned())
 }
 
-/// The text of a region by the note each part belongs to; `None` for what nothing names, such as
-/// a block from before notes were told apart, when it holds more than one. `ids` are the notes
-/// on record there.
-fn parts(text: &str, ids: &BTreeSet<&str>) -> BTreeMap<Option<String>, String> {
-    let mut sections: Vec<(Option<&str>, Vec<&str>)> = vec![(None, Vec::new())];
-    for line in text.lines() {
-        match marked_note(line) {
-            Some(id) => sections.push((Some(id), Vec::new())),
-            None => sections.last_mut().into_iter().for_each(|s| s.1.push(line)),
-        }
+/// The note each line of a region is from; `None` for what nothing names, such as a block from
+/// before notes were told apart, when it holds more than one. `ids` are the notes on record
+/// there.
+fn owners(lines: &[&str], ids: &BTreeSet<&str>) -> Vec<Option<String>> {
+    let mut id = None;
+    let mut out: Vec<Option<&str>> = Vec::with_capacity(lines.len());
+    for line in lines {
+        id = marked_note(line).or(id);
+        out.push(id);
     }
     // Notes read on demand have a line each at the end, under whatever note comes last.
-    let own: BTreeSet<&str> = sections.iter().filter_map(|s| s.0).collect();
+    let own: BTreeSet<&str> = out.iter().copied().flatten().collect();
     let mut listed: BTreeSet<&str> = ids.difference(&own).copied().collect();
-    let mut index = Vec::new();
-    if let Some((_, lines)) = sections.last_mut() {
-        while let Some(id) = lines.last().and_then(|line| {
-            let line = line.strip_prefix("- ")?.strip_suffix(".md)")?;
-            listed
-                .iter()
-                .copied()
-                .find(|id| line.ends_with(&format!("/{id}")))
-        }) {
-            listed.remove(id);
-            index.extend(lines.pop().map(|line| (Some(id), vec![line])));
-        }
+    let mut end = lines.len();
+    while let Some(id) = end.checked_sub(1).and_then(|at| {
+        let line = lines[at].strip_prefix("- ")?.strip_suffix(".md)")?;
+        let mut listed = listed.iter().copied();
+        listed.find(|id| line.ends_with(&format!("/{id}")))
+    }) {
+        end -= 1;
+        listed.remove(id);
+        out[end] = Some(id);
     }
     if !listed.is_empty() && !own.is_empty() {
         // Some line of the last note may be another's.
-        sections.last_mut().into_iter().for_each(|s| s.0 = None);
+        let last = out[..end].iter().rposition(|of| *of != id);
+        out[last.map_or(0, |at| at + 1)..end].fill(None);
     }
     let only = (ids.len() == 1).then(|| ids.first().copied()).flatten();
+    out.into_iter()
+        .map(|id| id.filter(|id| ids.contains(id)).or(only))
+        .map(|id| id.map(str::to_owned))
+        .collect()
+}
+
+/// The text of a region by the note each part belongs to ([`owners`]).
+fn parts(text: &str, ids: &BTreeSet<&str>) -> BTreeMap<Option<String>, String> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out: BTreeMap<Option<String>, String> = BTreeMap::new();
-    for (id, lines) in sections.into_iter().chain(index) {
-        let id = id.filter(|id| ids.contains(id)).or(only).map(str::to_owned);
-        let text = out.entry(id).or_default();
-        lines.iter().for_each(|line| {
+    for (line, id) in lines.iter().zip(owners(&lines, ids)) {
+        if marked_note(line).is_none() {
+            let text = out.entry(id).or_default();
             text.push_str(line);
             text.push('\n');
-        });
+        }
+    }
+    out
+}
+
+/// A file agents read as one text, and what they may act on in it after a change that they do
+/// not now, with everything where it will stand.
+pub(crate) struct Standing<'a> {
+    path: &'a Path,
+    /// Who has text there, and what reads it.
+    sources: Vec<&'a FragmentSource>,
+    pub readers: BTreeSet<&'a str>,
+    effects: Effects,
+}
+
+impl Standing<'_> {
+    /// Whether `key` has text there.
+    pub fn has(&self, key: &EntryKey) -> bool {
+        self.readers.contains(key.target.as_str())
+            && self
+                .sources
+                .iter()
+                .any(|s| s.id == key.id && s.kind == key.slot.kind())
+    }
+
+    /// The effects as they may be shown.
+    pub fn shown(&self, confidential: &Confidential) -> Effects {
+        let mut effects = self.effects.clone();
+        if confidential.withholds(self.sources.iter().copied()) {
+            let unnamed = effects.0.iter_mut().filter(|e| e.entry.is_none());
+            unnamed.for_each(hide);
+        }
+        confidential.screen(&mut effects);
+        effects
+    }
+}
+
+/// The files of notes among `changes` in which something starts to act. What a note itself
+/// brings is among it; so is a line nobody touched that stands behind something else now.
+pub(crate) fn standing<'a>(changes: &'a Changeset, owned: &'a Ownership) -> Vec<Standing<'a>> {
+    let mut out = Vec::new();
+    for c in changes.effective() {
+        let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
+        let mut regions: BTreeMap<&str, Vec<&Fragment>> = BTreeMap::new();
+        for f in recorded.iter().chain(&c.fragments) {
+            if let Some(at) = &f.locator {
+                regions.entry(at).or_default().push(f);
+            }
+        }
+        for (at, fragments) in regions {
+            let sources: Vec<_> = fragments.iter().flat_map(|f| &f.sources).collect();
+            if sources.iter().any(|s| s.kind != EntryKind::Note) {
+                continue;
+            }
+            let ids: BTreeSet<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+            let marked = at == marked::START;
+            let whole = |node: &Option<NodeState>| match marked {
+                true => Some(text(node.as_ref()).into_owned()),
+                // What cannot be read is reported where the region itself is judged.
+                false => match content(node.as_ref(), &c.path, at) {
+                    Ok(Some(Value::String(text))) => Some(text),
+                    _ => None,
+                },
+            };
+            let Some(then) = whole(&c.after) else {
+                continue;
+            };
+            let now = whole(&c.before).unwrap_or_default();
+            let file = c.path.file_name().unwrap_or_default().to_string_lossy();
+            let effects = file_effects(&file, (&now, &then), |lines| {
+                let edge = |mark| lines.iter().position(|l| l.trim() == mark);
+                let region = match marked {
+                    true => edge(marked::START)
+                        .zip(edge(marked::END))
+                        .map_or(0..0, |(start, end)| start + 1..end.max(start + 1)),
+                    false => 0..lines.len(),
+                };
+                let mut whose = vec![None; region.start];
+                whose.extend(owners(&lines[region], &ids));
+                whose
+            });
+            if !effects.is_empty() {
+                out.push(Standing {
+                    path: &c.path,
+                    sources,
+                    readers: fragments
+                        .iter()
+                        .flat_map(|f| &f.readers)
+                        .map(String::as_str)
+                        .collect(),
+                    effects,
+                });
+            }
+        }
     }
     out
 }
@@ -215,8 +317,7 @@ fn native_effects(
     known: &Effects,
     confidential: &Confidential,
 ) -> Result<Effects> {
-    let mut out = Effects::none();
-    let mut add = |found: Effects, sources: &[&FragmentSource], at: &Path| {
+    let add = |out: &mut Effects, found: Effects, sources: &[&FragmentSource], at: &Path| {
         for mut e in found.0 {
             let ours = |id: &str| match &e.entry {
                 Some(entry) => entry == id,
@@ -240,6 +341,7 @@ fn native_effects(
             out.0.push(e);
         }
     };
+    let mut out = Effects::none();
     let mut packages: BTreeMap<PathBuf, Package> = BTreeMap::new();
     for c in changes.effective().filter(|c| !swap::swept(c)) {
         let recorded = owned.get(&c.path).map(Vec::as_slice).unwrap_or_default();
@@ -292,7 +394,7 @@ fn native_effects(
                 let own = own.unwrap_or_default();
                 let mut found = note_effects(&file, Some(&text(c.before.as_ref())), Some(&own));
                 found.0.iter_mut().for_each(|e| e.entry = None);
-                add(found, &[], &c.path);
+                add(&mut out, found, &[], &c.path);
             }
             let side = |node: &Option<NodeState>| content(node.as_ref(), &c.path, at);
             let (now, then) = match (side(&c.before), side(&c.after)) {
@@ -305,7 +407,7 @@ fn native_effects(
                         entry: None,
                         detail: e.message,
                     };
-                    add(Effects(vec![unknown]), &sources, &c.path);
+                    add(&mut out, Effects(vec![unknown]), &sources, &c.path);
                     continue;
                 }
             };
@@ -322,7 +424,7 @@ fn native_effects(
                     if ids.len() != 1 {
                         found.0.iter_mut().for_each(|e| e.entry = None);
                     }
-                    add(found, &sources, &c.path);
+                    add(&mut out, found, &sources, &c.path);
                     continue;
                 }
             };
@@ -340,7 +442,7 @@ fn native_effects(
                 if part.is_none() {
                     found.0.iter_mut().for_each(|e| e.entry = None);
                 }
-                add(found, &sources, &c.path);
+                add(&mut out, found, &sources, &c.path);
             }
         }
     }
@@ -365,8 +467,15 @@ fn native_effects(
             if ids.len() != 1 {
                 e.entry = None;
             }
-            add(Effects(vec![e]), &p.sources, &at);
+            add(&mut out, Effects(vec![e]), &p.sources, &at);
         }
+    }
+    for mut s in standing(changes, owned) {
+        let here = |o: &&Effect| o.path.as_deref() == s.path.to_str();
+        let said: Vec<&Effect> = out.0.iter().filter(here).collect();
+        let new = |e: &Effect| !said.iter().any(|o| o.entry == e.entry && same_lines(o, e));
+        s.effects.0.retain(new);
+        add(&mut out, s.effects, &s.sources, s.path);
     }
     Ok(out)
 }

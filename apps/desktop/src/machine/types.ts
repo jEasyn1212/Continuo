@@ -31,6 +31,8 @@ export interface Applied {
   writes: number;
   files: FileSummary[];
   recovery?: unknown;
+  /** What that recovery left as somebody else changed it. */
+  kept?: string[];
 }
 
 /** `local.receipts`: the newest first, only those that can still be rolled back. */

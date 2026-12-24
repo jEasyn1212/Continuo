@@ -70,7 +70,6 @@ let status: {
   unavailable: object[];
   held_back?: object;
   takeover?: object;
-  interrupted?: object;
   left?: object[];
 };
 let landings: object[];
@@ -148,7 +147,7 @@ const plan = (files: object[], more: object = {}) => ({
   ...more,
 });
 
-async function open() {
+async function open(first = "接管") {
   render(
     <ConnectionProvider
       connection={{
@@ -188,7 +187,7 @@ async function open() {
       </LocalConfirmation>
     </ConnectionProvider>,
   );
-  await screen.findByRole("region", { name: "接管" });
+  await screen.findByRole("region", { name: first });
 }
 const region_ = (name: string) => screen.findByRole("region", { name });
 const click = async (name: string | RegExp, where?: HTMLElement) => {
@@ -1821,7 +1820,13 @@ test("An unfinished revert says what happened and opens the way to finish it", a
 });
 
 test("A write that stopped halfway comes first and is settled around what others changed", async () => {
-  status.interrupted = { method: "local.apply", changed: 1 };
+  // The landings are not listed meanwhile, only what stopped.
+  const listed = answers["local.status"];
+  answers["local.status"] = () =>
+    no("journal_pending", {
+      paths: ["~/.claude/CLAUDE.md"],
+      interrupted: { method: "local.apply", changed: 1 },
+    });
   const file = (name: string, state: string) => ({
     path: `${HOME}/.claude/${name}`,
     state,
@@ -1841,7 +1846,7 @@ test("A write that stopped halfway comes first and is settled around what others
   answers["local.recover_preview"] = () => ok(left);
   answers["local.recover"] = () => needs("local.recover", "presence");
   confirmed = () => {
-    status.interrupted = undefined;
+    answers["local.status"] = listed;
     return ok({
       method: "local.apply",
       finished: false,
@@ -1849,7 +1854,7 @@ test("A write that stopped halfway comes first and is settled around what others
       kept: [left.files[1].path],
     });
   };
-  await open();
+  await open("中断的写入");
   const notice = await region_("中断的写入");
   const lists = within(notice).getAllByRole("list");
   expect(lists.map((l) => l.textContent)).toEqual([
@@ -1859,6 +1864,8 @@ test("A write that stopped halfway comes first and is settled around what others
   ]);
   // Everything else would only answer that this comes first.
   expect(text()).toContain("先在最上面把它处理好，再处理这里");
+  expect(text()).toContain("没有读取");
+  expect(screen.queryByRole("region", { name: "接管" })).toBeNull();
   for (const method of ["local.plan", "local.receipts"])
     expect(calls(method)).toHaveLength(0);
   await click("恢复其他的，留着改过的", notice);

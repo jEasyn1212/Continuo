@@ -16,7 +16,15 @@ export interface SyncStatus {
   notices: { record: string; at: number; entries: string[] }[];
   summary: { offline: number; entries: string[]; at: number } | null;
   paused: string | null;
-  failure: { count: number } | null;
+  /** `error`: it failed so often that only the person has it tried again. */
+  failure: {
+    count: number;
+    error?: {
+      code: string;
+      message: string;
+      details?: Record<string, unknown>;
+    } | null;
+  } | null;
   remote_configured?: boolean;
   /** What is applied without asking, until the person has acknowledged it once. */
   disclosure?: string[] | null;

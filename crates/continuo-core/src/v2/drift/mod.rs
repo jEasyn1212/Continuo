@@ -14,7 +14,7 @@ use super::{
         host::{AdapterHost, AdapterStatus, HostView},
         manifest::on_demand_head,
         planner::retire::{by_hand, package, removal},
-        transforms::{self, swap::whole},
+        transforms::{self, marked, swap::whole},
     },
     contract::{
         api::{FileSummary, KeptPackage},
@@ -26,7 +26,7 @@ use super::{
     git::publish::Staging,
     secrets::sealed::{Confidential, Reach},
     sync::{graded, item_effects, joined},
-    writer::Writer,
+    writer::{check_permissions, Writer},
 };
 use crate::Result;
 pub(crate) use connection::digest as connection_digest;
@@ -145,6 +145,8 @@ struct Snapshot {
     obstacle: Option<crate::Error>,
     change: Option<FileChange>,
     effects: Effects,
+    /// What the library's text of a copied skill file does ([`skills::written`]).
+    written: Effects,
     candidate: Option<Candidate>,
 }
 
@@ -194,6 +196,31 @@ fn effects_of(rendered: Effects, id: &str) -> Effects {
     Effects(rendered.0.into_iter().filter(its).collect())
 }
 
+/// What a person took out of Continuo's hands on this machine, with its last record.
+pub(crate) fn unmanaged(receipts: &[Receipt]) -> BTreeMap<(PathBuf, Option<String>), Fragment> {
+    let mut detached = BTreeMap::new();
+    let mut previous: BTreeMap<&PathBuf, &[Fragment]> = BTreeMap::new();
+    for receipt in receipts {
+        // Giving a write back is not opting out: what it no longer owns was not owned before.
+        let detaches = receipt.reverts.is_none();
+        for entry in &receipt.entries {
+            let now = &entry.fragments;
+            if !entry.written && detaches {
+                for old in previous.get(&entry.path).copied().unwrap_or_default() {
+                    if old.sha256.is_some() && !now.iter().any(|f| f.locator == old.locator) {
+                        detached.insert((entry.path.clone(), old.locator.clone()), old.clone());
+                    }
+                }
+            }
+            for f in now {
+                detached.remove(&(entry.path.clone(), f.locator.clone()));
+            }
+            previous.insert(&entry.path, now);
+        }
+    }
+    detached
+}
+
 fn stale() -> crate::Error {
     Code::PlanChanged.err("the managed fragment or its inputs changed; preview again")
 }
@@ -235,27 +262,8 @@ impl Drift<'_> {
     /// A zero-write removal of ownership is an explicit local opt-out. It survives
     /// even a missing native file, until rollback or a new approved takeover.
     pub fn exclude_unmanaged(&self, plan: &mut Plan, copies: &mut [ResolvedSkill]) -> Result<()> {
-        let mut detached = BTreeSet::new();
-        let mut previous = Ownership::new();
-        for receipt in self.writer.receipts()? {
-            // Giving a write back is not opting out: what it no longer owns was not owned before.
-            let detaches = receipt.reverts.is_none();
-            for entry in receipt.entries {
-                if !entry.written && detaches {
-                    for old in previous.get(&entry.path).into_iter().flatten() {
-                        if old.sha256.is_some()
-                            && !entry.fragments.iter().any(|f| f.locator == old.locator)
-                        {
-                            detached.insert((entry.path.clone(), old.locator.clone()));
-                        }
-                    }
-                }
-                for f in &entry.fragments {
-                    detached.remove(&(entry.path.clone(), f.locator.clone()));
-                }
-                previous.insert(entry.path, entry.fragments);
-            }
-        }
+        let detached = unmanaged(&self.writer.receipts()?);
+        let detached: BTreeSet<_> = detached.into_keys().collect();
         // The planner expands copy directories after render, using its own
         // copy of the approved file list. Filter those child operations too.
         for op in &plan.ops {
@@ -311,7 +319,7 @@ impl Drift<'_> {
         }
         let (instance, _) = self.target(target)?;
         let scope = self.host.scope(instance)?;
-        let view = HostView::open(&scope.write, &scope.fields)?;
+        let view = HostView::open_each(&scope.write, &scope.fields)?;
         let owned = self.writer.ownership()?;
         let mut out = Vec::new();
         for r in reviews.iter().filter(|r| leaves(r)) {
@@ -414,6 +422,7 @@ impl Drift<'_> {
             obstacle: None,
             change: None,
             effects: Effects::none(),
+            written: Effects::none(),
             candidate: None,
         };
         // Fail closed per fragment. A malformed or credential-bearing file does
@@ -436,7 +445,7 @@ impl Drift<'_> {
         };
         self.lock.guard().verify_node(&region.path)?;
         let rendered = self.host.render(instance, target)?;
-        let view = HostView::open(&rendered.scope.read, &rendered.scope.fields)?;
+        let view = HostView::open_each(&rendered.scope.read, &rendered.scope.fields)?;
         if region.locator.is_some()
             && view
                 .stat(&region.path)?
@@ -469,7 +478,7 @@ impl Drift<'_> {
             return Ok(());
         }
         let original = std::mem::replace(&mut plan.ops, vec![op.clone()]);
-        let write_view = HostView::open(&rendered.scope.write, &rendered.scope.fields)?;
+        let write_view = HostView::open_each(&rendered.scope.write, &rendered.scope.fields)?;
         let mut changes =
             transforms::changeset(&plan, &rendered.scope.write, write_view.materializer())?;
         let mut change = changes.changes.pop().ok_or_else(stale)?;
@@ -542,7 +551,7 @@ impl Drift<'_> {
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
         snapshot.effects = effects_at(plan.effects, &op);
-        snapshot.effects.extend(skills::written(&plan.ops, &op)?);
+        snapshot.written = skills::written(&plan.ops, &op)?;
         Ok(())
     }
 
@@ -568,7 +577,7 @@ impl Drift<'_> {
         let op =
             removal(&region.path, region.locator.as_deref(), &scope.fields).ok_or_else(stale)?;
         plan.ops = vec![op.clone().into()];
-        let view = HostView::open(&scope.write, &scope.fields)?;
+        let view = HostView::open_each(&scope.write, &scope.fields)?;
         // What this file does not let go of alone can still be left to the person.
         let mut removes = true;
         let mut change = match transforms::changeset(&plan, &scope.write, view.materializer()) {
@@ -755,6 +764,16 @@ impl Drift<'_> {
             }
             Action::Restore => {
                 effects = snapshot.effects;
+                // The adapter knows what the text says, not what the file has of it already.
+                // `graded` and `led_to` compare the two and name what comes back.
+                let (_, target) = self.target(&region.target)?;
+                let note = target.on_demand.iter().any(|n| n.path == region.path);
+                if note || region.locator.as_deref() == Some(marked::START) {
+                    let text = [EffectKind::DynamicCommand, EffectKind::ExternalReference];
+                    let whole = |e: &Effect| e.entry.is_some() && text.contains(&e.kind);
+                    effects.0.retain(|e| !whole(e));
+                }
+                effects.extend(snapshot.written);
                 fragments[idx] = replacement;
             }
             Action::Reclaim => {
@@ -773,10 +792,11 @@ impl Drift<'_> {
                     }
                     Candidate::Copy(file) => {
                         effects = snapshot.effects;
-                        source = Some(self.reclaim_copy(file, &mut effects)?);
+                        source = Some(self.reclaim_copy(file, &snapshot.written, &mut effects)?);
                     }
                     Candidate::Converged => {
                         effects = snapshot.effects;
+                        effects.extend(snapshot.written);
                         // Equal renderings need only an ownership receipt.
                         replacement.sha256.clone_from(&review.current);
                         fragments[idx] = replacement;
@@ -794,6 +814,7 @@ impl Drift<'_> {
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
         native.links = (self.host).links([&self.target(&region.target)?.0], &native)?;
+        native.changes.iter().try_for_each(check_permissions)?;
         let mut rest = transforms::derive_effects(&native, &owned);
         if action != Action::Unmanage {
             rest.extend(transforms::fragment_effects(&native, &owned));

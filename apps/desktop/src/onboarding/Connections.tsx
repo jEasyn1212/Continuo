@@ -169,7 +169,10 @@ function Release({
         )}
       </div>
       {!granted && use?.status === "lapsed" && (
-        <p className="warn-text">以前的放行已失效，文件里还留着密钥。</p>
+        <p className="warn-text">
+          换了布局，或者连接、读它的 agent 有了变化，要重新放行；在那之前，agent
+          文件里原来的密钥还在。
+        </p>
       )}
       {!granted && !!use?.with?.length && (
         <p className="muted">

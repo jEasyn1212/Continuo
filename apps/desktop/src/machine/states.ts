@@ -1,4 +1,9 @@
-import { oneLine, type Landing, type RegionStatus } from "../common";
+import {
+  oneLine,
+  ServiceError,
+  type Landing,
+  type RegionStatus,
+} from "../common";
 import type { MachineStatus, Region } from "./types";
 
 export interface State {
@@ -186,6 +191,7 @@ export function stateOf(
     };
   if (ready.state === "blocked") return REGIONS.blocked;
   if (!status) return otherwise;
+  if (status.interrupted && !status.targets.length) return UNREAD;
   if (status.takeover?.paused_targets?.includes(id)) return PAUSED;
   const unavailable = status.unavailable.find((u) => u.target === id);
   if (unavailable) {
@@ -230,6 +236,13 @@ export const regionsOf = (
 ): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
 
 /** The person gave this landing back and did not have it written since. */
+/** `local.status` refuses to list the landings while a write is open, and names that write. */
+export function stoppedWrite(error: unknown): MachineStatus | undefined {
+  if (!(error instanceof ServiceError)) return;
+  const write = error.details.interrupted as MachineStatus["interrupted"];
+  return write && { targets: [], unavailable: [], interrupted: write };
+}
+
 /** What has to be finished before anything else can be previewed or written, and where. */
 export const unfinished = (status?: MachineStatus) =>
   status?.interrupted
@@ -251,7 +264,7 @@ export const notStarted = (
   target: string,
 ): boolean => {
   const row = status?.targets.find((t) => t.target === target);
-  return !!status && (!row || !!row.not_started);
+  return !!status && !status.interrupted && (!row || !!row.not_started);
 };
 
 const unreadableOf = (status: MachineStatus | undefined, target: string) =>

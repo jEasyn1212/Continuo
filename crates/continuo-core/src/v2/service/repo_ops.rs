@@ -100,6 +100,7 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let mut recorded = false;
     let mut head = None;
     let mut live = None;
+    let mut begun = false;
     if resume && fs::read_dir(s.dir())?.next().is_some() {
         initial_id = s.staged_repo_id()?;
         head = s.head()?;
@@ -109,8 +110,9 @@ pub(super) fn init_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             return Err(Code::Blocked.err("resume with the originally approved remote"));
         }
         live = s.worktree_head(&repo)?;
+        begun = s.owns(&repo)?;
     }
-    if live.is_none() {
+    if !begun {
         check_target(&repo)?;
     }
     let remote = text(params, "remote").map(str::to_owned);
@@ -348,18 +350,43 @@ pub(super) fn settled(ctx: &Ctx, lock: &TxLock, at: u64) -> Result<()> {
 /// The effective round of the integrated `head`: the report every sync starts with. What stops
 /// an agent's part is said in the report; `Err` when the local Git repository did not give what
 /// it should have, a missing or damaged object for one. Then nothing that depends on it counts,
-/// and nothing is sent.
+/// and nothing is sent. `asked`: by a person who pressed or typed it just now.
 pub(super) fn applied(
     ctx: &Ctx,
     lock: &TxLock,
     head: &str,
     fetched_at: Option<u64>,
+    asked: bool,
 ) -> Result<Value> {
+    let round = match asked {
+        true => super::effective_ops::round_asked,
+        false => super::effective_ops::round,
+    };
+    let round = || round(ctx.env, lock, head, fetched_at);
+    let mut value = applied_by(ctx, lock, round)?;
+    value["fetched_at"] = json!(fetched_at);
+    Ok(value)
+}
+
+/// The round right after something else that a person confirmed here moved the library to
+/// `head`. Nobody asked for whatever else waits, so it goes by what holds for a scheduled sync:
+/// before the person has seen what automatic writing means the library moves on alone, and what
+/// would be written is left for the next sync.
+pub(super) fn followed(ctx: &Ctx, lock: &TxLock, head: &str) -> Result<Value> {
+    let mode = auto_apply(&active(ctx.env)?)?;
+    let status = Status::load(ctx.env.paths())?;
+    applied_by(ctx, lock, || match sync::disclosure(mode, &status) {
+        None => super::effective_ops::round(ctx.env, lock, head, None),
+        Some(_) => super::effective_ops::listed(ctx.env, lock, head),
+    })
+}
+
+fn applied_by(ctx: &Ctx, lock: &TxLock, round: impl FnOnce() -> Result<Value>) -> Result<Value> {
     let local = |e: crate::Error| match Code::GitFailed.is(&e) {
         true => Err(with(e, &json!({"reason": "local_git"}))),
         false => Ok(json!({"error":e})),
     };
-    let mut value = json!({"fetched_at":fetched_at});
+    let mut value = json!({});
     // C5 writeback detection precedes C4. This round never accepts a frozen
     // change, even when the user has just confirmed a source merge.
     match super::takeover_ops::writeback(ctx.env, lock) {
@@ -370,7 +397,10 @@ pub(super) fn applied(
     // The remote may have kept this round waiting; an agent that did not answer in time only
     // holds back its own targets.
     let settled = (ctx.env.probes()).settle(ctx.env.guard(), false, Code::PlanChanged);
-    let round = settled.and_then(|_| super::effective_ops::round(ctx.env, lock, head, fetched_at));
+    let round = match settled {
+        Ok(_) => round(),
+        Err(e) => super::effective_ops::remember(ctx.env, lock, Err(&e)).and(Err(e)),
+    };
     value["apply"] = match round {
         Ok(report) => report,
         Err(e) => local(e)?,
@@ -401,7 +431,7 @@ fn resolve(
     }
     let at = super::effective_ops::now();
     settled(ctx, &tx.lock, at)?;
-    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at)).map_err(|e| {
+    let mut value = applied(ctx, &tx.lock, &plan.head, Some(at), false).map_err(|e| {
         let facts = json!({"received": true, "publication": "not_published"});
         with(e, &facts)
     })?;
@@ -531,6 +561,13 @@ fn repair_needed(
     Ok((!known).then_some("review_main"))
 }
 
+fn auto_apply(active: &Active) -> Result<AutoApply> {
+    match &active.local {
+        Some(local) => AutoApply::from_local_toml(&local.text),
+        None => Ok(AutoApply::Text),
+    }
+}
+
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let active = active(ctx.env)?;
     let s = trusted_staging(ctx.env, &active.state);
@@ -545,10 +582,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     let source = super::effective_ops::current_stop(&s, &status)?;
     let url = s.remote()?;
     let (live, external) = s.external_paths(&active.state.repo)?;
-    let mode = match &active.local {
-        Some(local) => AutoApply::from_local_toml(&local.text)?,
-        None => AutoApply::Text,
-    };
+    let mode = auto_apply(&active)?;
     let publication = unfinished(ctx.env);
     let repair = repair_needed(ctx, &active, &s, &head, &live, &publication)?;
     Ok(json!({
@@ -573,13 +607,19 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "applied": ledger.applied,
         "held": ledger.held.iter().map(|h| h.key.to_string()).collect::<Vec<_>>(),
         "pins": ledger.pins.iter().map(|p| p.key.to_string()).collect::<Vec<_>>(),
+        "declined": super::effective_ops::declined(ctx.env, &active.state, &ledger, false).ok(),
         "external_changes": external.len(),
         "conflicts": source.map(|s| s.conflicts.clone()).unwrap_or_default(),
         "source": source,
         "summary": status.summary,
         "notices": status.notices,
         "paused": status.paused,
-        "failure": status.failure,
+        "failure": status.failure.as_ref().map(|f| json!({
+            "plan": f.plan,
+            "count": f.count,
+            "error": status.refusal(ctx.env.home()),
+        })),
+        "last_error": status.last_error,
         "disagreeing": super::beside::status(ctx, &ledger),
     }))
 }

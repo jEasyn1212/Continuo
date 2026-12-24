@@ -224,8 +224,9 @@ describe.runIf(ownerDouble())("With the owner test double", () => {
       await machine();
       await click("预览整批退回");
       await screen.findByRole("button", { name: "整批退回接管前" }, LONG);
-      // It stops after its first write, always at the same place, and the file changes there.
-      lab.midway(HERMES, OTHER);
+      // It stops once the last of the files is written, and that one changes. One it had not
+      // come to would be in nobody's way.
+      lab.midway(HERMES, OTHER, { writes: FILES.length });
       await click("整批退回接管前");
       await answer("去确认");
       await says("上次退回没有做完，两边的自动写入都停着");

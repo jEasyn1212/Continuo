@@ -4,14 +4,21 @@
 //! round does.
 use super::*;
 
+mod at_once;
+mod copies;
 mod decide;
 mod doors;
 mod halfway;
 mod heads;
+mod hints;
 mod install;
 mod loads;
+mod one_code;
+mod permissions;
 mod returns;
 mod rollback;
+mod standing;
+mod whole;
 
 const HOUSE: &str = "Write the test first.\nLabel every folder.\n";
 const DESK: &str = "Use the blue swatches.\nTrim before noon.\n";

@@ -134,7 +134,7 @@ test.runIf(ownerDouble())(
 
     program("other");
     const third = await row();
-    expect(third.textContent).toContain("放行已失效，文件里还留着密钥");
+    expect(third.textContent).toContain("原来的密钥还在");
     within(third).getByRole("button", { name: "重新放行" });
     await click("现在就收回", third);
     await answer("去确认");
@@ -143,7 +143,7 @@ test.runIf(ownerDouble())(
     expect(page()).toContain("要再用就重新放行");
     // Read again: not released, and nothing of it is left.
     await screen.findByRole("button", { name: "放行" }, LONG);
-    expect(page()).not.toContain("放行已失效");
+    expect(page()).not.toContain("原来的密钥还在");
   },
 );
 

@@ -24,7 +24,7 @@ import { LandingDetail } from "./LandingDetail";
 import { Layouts } from "./Layouts";
 import { Left } from "./Left";
 import "./machine.css";
-import { READING, stateOf, UNREAD } from "./states";
+import { READING, stateOf, stoppedWrite, UNREAD } from "./states";
 import { Alerts, Takeover } from "./Takeover";
 import type { MachineStatus } from "./types";
 import { Variables } from "./Variables";
@@ -45,6 +45,8 @@ export function MachinePage() {
     layout && readable === "ready" ? layout.id : null,
     () => patient(() => call<MachineStatus>("local.status")),
   );
+  // While a write is open the service says what stopped, not how the landings are.
+  const machine = status.data ?? stoppedWrite(status.error);
   const { reload } = status;
   const again = useCallback(() => {
     reload();
@@ -65,7 +67,7 @@ export function MachinePage() {
       landing,
       state: stateOf(
         landing,
-        status.data,
+        machine,
         status.loading ? READING : UNREAD,
         sync?.held,
       ),
@@ -97,7 +99,7 @@ export function MachinePage() {
         <ErrorNotice error={layoutsError} />
       ) : (
         <>
-          <Interrupted status={status.data} round={round} reread={reread} />
+          <Interrupted status={machine} round={round} reread={reread} />
           {status.data?.takeover && <Alerts takeover={status.data.takeover} />}
           {layout && (
             <div className="machine-landings">
@@ -111,7 +113,9 @@ export function MachinePage() {
                     Web 并加上 --allow-admin 就能看到。
                   </p>
                 )}
-                {!!status.error && <ErrorNotice error={status.error} />}
+                {!machine && !!status.error && (
+                  <ErrorNotice error={status.error} />
+                )}
                 <ul className="machine-list" ref={list}>
                   {rows.map(({ landing, state }) => (
                     <li key={landing.id}>
@@ -150,7 +154,7 @@ export function MachinePage() {
                     key={shown.landing.id}
                     landing={shown.landing}
                     state={shown.state}
-                    status={status.data}
+                    status={machine}
                     round={round}
                     reread={reread}
                     takeOver={() => setWanted((n) => n + 1)}

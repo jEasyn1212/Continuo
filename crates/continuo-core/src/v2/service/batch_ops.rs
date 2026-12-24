@@ -874,7 +874,7 @@ fn finish(ctx: &Ctx, lock: &TxLock, live: &str, oid: &str, pushed: bool) -> Resu
             .err(format!("{done}，本机检出已改变，请核对"))
             .details(json!({"published":pushed,"commit":oid})));
     }
-    s.checkout(lock, &record.repo, oid).map_err(|e| {
+    super::effective_ops::follow(ctx.env, lock, oid).map_err(|e| {
         Code::ExternalChange
             .err(format!("{done}，本机检出未完成，请核对原文件"))
             .details(json!({"published":pushed,"commit":oid,"checkout_error":e.code}))

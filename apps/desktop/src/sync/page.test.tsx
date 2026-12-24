@@ -204,6 +204,35 @@ test("Pushed, applied and loaded are never told as one", async () => {
   expect(panel()).not.toContain("两端");
 });
 
+test("What failed twice names the file and is tried again from here", async () => {
+  const error = {
+    code: "blocked",
+    message: "raw",
+    details: {
+      reason: "failed_before",
+      count: 2,
+      path: "~/.hermes/SOUL.md",
+      cause: { code: "io_error", message: "Permission denied" },
+      next: "在 App 的「同步」页点「立即同步」",
+    },
+  };
+  const waits = () => document.querySelector(".sync-todo")!;
+  answers["sync.status"] = status({ failure: { count: 1, error: null } });
+  await open();
+  expect(waits().textContent).toContain("上次写入本机没有写成");
+  cleanup();
+
+  answers["sync.status"] = status({ failure: { count: 2, error } });
+  answers["sync.run"] = { ...REPORT, apply: { error } };
+  await open();
+  expect(waits().textContent).toContain("连续 2 次");
+  expect(waits().textContent).toContain("~/.hermes/SOUL.md");
+  await click("立即同步", within(waits() as HTMLElement));
+  expect(made("sync.run")).toHaveLength(1);
+  expect(panel()).toContain("检查磁盘空间和文件权限");
+  expect(panel()).toContain("处理好以后，在 App 的「同步」页点「立即同步」");
+});
+
 test.each([
   [
     { sent: 1, unpushed: 1, recorded: true },
@@ -621,6 +650,34 @@ test("A held change shows the difference with hidden characters spelled out", as
     version: "v1",
   });
   expect(panel()).toContain("新版本已经写到本机");
+});
+
+test("Texts that only change places are not told as a new version", async () => {
+  const detail =
+    "文字「plans」里有一处没改，但前后的写法变了，现在可能会读入别的文件：@~/x.md";
+  const reasons = [
+    { reason: "effect", kind: "external_reference" },
+    { reason: "order" },
+  ];
+  const held = {
+    ...HELD,
+    item: "claude-code:always:plans",
+    version: "v1",
+    reasons,
+    effects: [{ kind: "external_reference", entry: "plans", detail }],
+  };
+  const set = {
+    path: "sets/common.toml",
+    change: "modify",
+    diff: '-always = ["house", "plans"]\n+always = ["plans", "house"]\n',
+  };
+  answers["sync.held"] = lists({ held: [{ ...held, changes: [set] }] });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain("几篇文字换成新的先后，内容不变");
+  expect(panel()).toContain("几篇文字换了先后，这样排会让其中某一行开始起作用");
+  expect(panel()).toContain("@~/x.md");
+  expect(panel()).not.toContain("换成新版本");
 });
 
 test.each([
@@ -1593,7 +1650,8 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     within(row(name))
       .queryAllByRole("button")
       .map((b) => b.textContent);
-  expect(row("press").textContent).toContain("放行已失效，文件里还留着密钥");
+  for (const words of ["换了布局", "要重新放行", "原来的密钥还在"])
+    expect(row("press").textContent).toContain(words);
   expect(row("press").textContent).toMatch(/personal.* 也读得到这个文件/);
   expect(row("press").textContent).not.toContain("放行一次就都能用");
   expect(row("mirror").textContent).not.toContain("还留着");

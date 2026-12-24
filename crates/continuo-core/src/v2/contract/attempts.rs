@@ -364,9 +364,9 @@ fn seconds(clock: libc::clockid_t) -> Result<u64> {
     u64::try_from(time.tv_sec).map_err(|_| Code::Internal.err("the computer's clock is wrong"))
 }
 
-/// Since the computer started, sleep included. Setting the time does not move it.
+/// Names this start of the computer: another one has another name.
 #[cfg(target_os = "macos")]
-fn clock() -> Result<Now> {
+pub(crate) fn boot() -> Result<String> {
     let mut buffer = [0u8; 64];
     let mut len = buffer.len();
     // SAFETY: the name ends in NUL; sysctl writes at most `len` bytes into the live buffer.
@@ -383,8 +383,25 @@ fn clock() -> Result<Now> {
         return Err(std::io::Error::last_os_error().into());
     }
     let boot = String::from_utf8_lossy(&buffer[..len]);
+    Ok(boot.trim_end_matches('\0').to_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn boot() -> Result<String> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Ok(boot.trim().to_owned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn boot() -> Result<String> {
+    Err(Code::NotImplemented.err("this system does not say when it started"))
+}
+
+/// Since the computer started, sleep included. Setting the time does not move it.
+#[cfg(target_os = "macos")]
+fn clock() -> Result<Now> {
     Ok(Now {
-        boot: boot.trim_end_matches('\0').to_owned(),
+        boot: boot()?,
         at: seconds(libc::CLOCK_MONOTONIC_RAW)?,
     })
 }
@@ -392,9 +409,7 @@ fn clock() -> Result<Now> {
 #[cfg(target_os = "linux")]
 fn clock() -> Result<Now> {
     Ok(Now {
-        boot: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .to_owned(),
+        boot: boot()?,
         at: seconds(libc::CLOCK_BOOTTIME)?,
     })
 }

@@ -103,14 +103,6 @@ fn names_of_file(_: &Metadata) -> u64 {
     1
 }
 
-/// How many names the file at `path` has; 0 when there is none.
-pub fn names_at(path: &Path) -> u64 {
-    fs::symlink_metadata(path).map_or(0, |meta| match meta.is_file() {
-        true => names_of_file(&meta),
-        false => 1,
-    })
-}
-
 /// Whether the link on record at a path, which now leads to the second one, is one Continuo
 /// keeps: what it leads to does not change under its reader. One somebody pointed elsewhere is not.
 pub type Ours<'a> = &'a dyn Fn(&Path, &Path) -> bool;

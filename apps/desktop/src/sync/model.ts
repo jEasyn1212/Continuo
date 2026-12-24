@@ -277,6 +277,7 @@ const REASONS: Record<string, string> = {
   unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
+  order: "几篇文字换了先后，这样排会让其中某一行开始起作用。",
   summary: "它是离线期间积下的改动，要先看过汇总。",
 };
 

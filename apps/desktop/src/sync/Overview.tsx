@@ -106,6 +106,7 @@ export function Overview({
         devices={devices}
         openTab={openTab}
         failure={failure}
+        start={() => void start()}
       />
       <Panel title="备份到私有仓">
         <Facts status={status} noRemote={noRemote} />
@@ -270,6 +271,7 @@ function Todos({
   devices,
   openTab,
   failure,
+  start,
 }: {
   status: Status;
   local?: LocalStatus;
@@ -277,8 +279,9 @@ function Todos({
   devices?: DeviceList;
   openTab: (tab: TabId) => void;
   failure: unknown;
+  /** Sync now: what failed twice is only tried again when the person asks. */
+  start: () => void;
 }) {
-  const { openPage } = useShell();
   const { decide, version } = waitingCounts(status, held, local);
   const rows: [text: string, action: string, go: () => void][] = [];
   if (status.conflicts.length)
@@ -323,12 +326,18 @@ function Todos({
       "去看记录",
       () => openTab("records"),
     ]);
-  if (status.failure && !failure)
+  if (status.failure && !failure) {
+    const { error } = status.failure;
     rows.push([
-      `写入本机连续失败了 ${status.failure.count} 次`,
-      "去本机应用",
-      () => openPage("machine"),
+      error
+        ? describeError(
+            new ServiceError(error.code, error.message, error.details),
+          ).title
+        : "上次写入本机没有写成，已经退回原样",
+      "立即同步",
+      start,
     ]);
+  }
   const apart = status.disagreeing ?? [];
   if (!rows.length && !status.external_changes && !apart.length) return null;
   return (

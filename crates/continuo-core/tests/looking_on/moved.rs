@@ -270,11 +270,11 @@ fn stops_alone(house: &House) {
         assert!(house.reads(CLAUDE, text));
         assert!(house.reads(OURS, "Once."));
         assert_eq!(house.holding(), [OURS]);
+        // A landing with a place nobody can read waits as a whole.
         let rows = house.waiting();
-        assert!(
-            matches!(&rows[..], [row] if row["item"] == "codex:skill:fold"),
-            "{rows:#?}"
-        );
+        let items: Vec<_> = rows.iter().map(|r| r["item"].as_str().unwrap()).collect();
+        assert!(items.contains(&"codex:skill:fold"), "{rows:#?}");
+        assert!(items.iter().all(|i| i.starts_with("codex:")), "{rows:#?}");
     }
     house.pushed_by_another(NOTE, "Desk rules, second.\n");
     house.round();
