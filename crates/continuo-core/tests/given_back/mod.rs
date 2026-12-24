@@ -364,10 +364,10 @@ fn a_link_into_the_checkout_keeps_its_content_after_a_revert() {
     }
 }
 
-/// The round that belongs to a revert cannot write another landing: it is tried once, its files
-/// are back as they were, and the next sync writes them when it can.
-#[test]
-fn a_round_after_a_revert_that_cannot_write_is_tried_once() {
+/// Codex waits for a new text while `dir` cannot be written, and hermes is given back: that works,
+/// and the round that belongs to it answers what `stopped` looks at, as one alone does. The next
+/// one writes what is left.
+fn given_back_while_nothing_can_be_written_in(dir: &str, stopped: impl Fn(&Value)) {
     let house = House::new();
     house.uninstall("hermes");
     house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
@@ -379,26 +379,44 @@ fn a_round_after_a_revert_that_cannot_write_is_tried_once() {
     house.import_all();
     let batch = house.take_over();
 
-    let dir = house.home.join("paper/cx");
+    let dir = house.home.join(dir);
     let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
     house.pushed_by_another("notes/codex-instructions.md", "New codex rules.\n");
     mode(0o500);
-    let stopped = |apply: &Value| {
-        let error = &apply["error"];
-        assert_eq!(error["details"]["rolled_back"], true, "{error:#}");
-    };
-    stopped(&house.ok("sync.run", json!({}))["apply"]);
+    // A sync says itself that the local Git repository failed it.
+    let alone = house.call("sync.run", json!({}));
+    stopped(&alone.unwrap_or_else(|e| json!({"apply": {"error": e}})));
     let (_, done) = house.give_back(&batch);
-    stopped(&done["apply"]);
+    stopped(&done);
     mode(0o755);
     assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 0);
-    // Once would not have been enough to give up on it.
     let round = house.ok("sync.run", json!({}));
     assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
     house.follows();
     assert_eq!(house.left(), ["hermes"]);
     assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 1);
     assert_eq!(house.read("paper/hm/SOUL.md"), "Soul.\n");
+}
+
+/// The round that belongs to a revert cannot follow the library: it is tried once, its files are
+/// back as they were, and the next one follows. More than that would have given up on it.
+#[test]
+fn a_round_after_a_revert_that_fails_is_tried_once() {
+    given_back_while_nothing_can_be_written_in("library/notes", |round| {
+        let error = &round["apply"]["error"];
+        assert_eq!(error["details"]["rolled_back"], true, "{error:#}");
+    });
+}
+
+/// Nothing can be written for another agent: that is seen before anything is written, so only
+/// that agent waits, and there is no error.
+#[test]
+fn a_round_after_a_revert_leaves_out_an_agent_it_cannot_write() {
+    given_back_while_nothing_can_be_written_in("paper/cx", |round| {
+        assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
+        let text = round["apply"].to_string();
+        assert!(text.contains("这个目录现在不能写"), "{round:#}");
+    });
 }
 
 /// Only what a revert asks of the host.
