@@ -113,6 +113,12 @@ const GIVEN_BACK: State = {
   about:
     "你退回了这里的接管，所以 Continuo 先不自动写它，知识库照常同步。要恢复，可以重新应用，或者重新接管。",
 };
+const LOST: State = {
+  rank: 1,
+  mark: "⚠",
+  text: "接管记录不见了",
+  about: "分不清这个落点你有没有退回过，所以先不写它。在下面的「接管」里处理。",
+};
 const ABSENT: State = {
   rank: 5,
   mark: "⚠",
@@ -185,6 +191,7 @@ export function stateOf(
       };
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
+  if (status.takeover?.lost) return LOST;
   if (givenBack(status, id)) return GIVEN_BACK;
   if (notStarted(status, id)) return NEVER;
   const stopped = stoppedOf(status, id);
@@ -214,6 +221,14 @@ export const regionsOf = (
 ): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
 
 /** The person gave this landing back and did not have it written since. */
+/** What has to be finished before anything else can be previewed or written, and where. */
+export const unfinished = (status?: MachineStatus) =>
+  status?.interrupted
+    ? "上次的写入中断了。先在最上面把它处理好，再处理这里。"
+    : status?.takeover?.revert_incomplete
+      ? "上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。"
+      : null;
+
 export const givenBack = (
   status: MachineStatus | undefined,
   target: string,

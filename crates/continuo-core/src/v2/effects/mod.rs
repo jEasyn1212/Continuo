@@ -202,6 +202,8 @@ pub enum Reason {
     GivenBack,
     /// Nobody applied the landing or took it over on this machine yet. The same as above.
     NotStarted,
+    /// The takeover record is gone, so nobody knows which landings were given back.
+    TakeoverLost,
     /// A reader of the active worktree cannot be redirected to the approved copy this round.
     Unisolated,
     /// Another target reads the same physical resource and holds it.
@@ -231,6 +233,7 @@ impl Reason {
             | Reason::VersionUnsupported
             | Reason::GivenBack
             | Reason::NotStarted
+            | Reason::TakeoverLost
             | Reason::Unisolated => Class::Pause,
             Reason::HandEdit | Reason::DoubleEdit | Reason::Pinned => Class::Ask,
             Reason::Effect { .. }

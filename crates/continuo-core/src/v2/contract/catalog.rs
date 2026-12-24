@@ -95,6 +95,7 @@ pub fn title(method: &str) -> &str {
         "vendor.update" => "更新第三方技能",
         "local.apply" => "应用到本机",
         "local.rollback" => "回滚",
+        "local.recover" => "处理中断的写入",
         "local.reclaim" => "处理本机改动",
         "local.takeover" => "接管",
         "local.takeover_revert" => "退回接管前",
@@ -198,6 +199,11 @@ fn kind() -> Value {
 fn vars() -> Value {
     let value = json!({"type": ["string", "null"], "minLength": 1});
     json!({"type": "object", "propertyNames": string(), "additionalProperties": value})
+}
+
+/// Link → which copy it leads to after a revert.
+fn copies() -> Value {
+    json!({"type": "object", "propertyNames": string(), "additionalProperties": one_of(&["edited", "original"])})
 }
 
 fn schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
@@ -411,6 +417,12 @@ fn build() -> Vec<Operation> {
         op("local.rollback", "A6", WA, Risk,
             "Restore native files from a receipt; external edits are kept and block the rollback",
             schema(&[("target", string()), ("receipt", string()), ("plan", sha256())], &[])),
+        op("local.recover_preview", "A6", RA, Never,
+            "Preview what an interrupted write left: files it wrote, files it did not reach, files somebody else changed since, and the binding to pass to local.recover as plan. No files when nothing was interrupted",
+            none()),
+        op("local.recover", "A6", WA, Always,
+            "Settle an interrupted write: files it wrote go back to what they were before it, files somebody else changed since stay as they are; always confirmed on this machine. An interrupted takeover or revert that met such files goes on with local.takeover_revert",
+            schema(&[("plan", sha256())], &[])),
         op("local.reclaim_preview", "B8", RA, Never,
             "Preview resolving a native hand edit: the edit itself, what the native file and the library would become, and the binding to pass to local.reclaim as plan. Without an action, the edit alone",
             schema(&[("target", string()), ("path", string()), ("locator", string()), ("action", one_of(&["reclaim", "restore", "unmanage"]))], &["target", "path"])),
@@ -425,10 +437,10 @@ fn build() -> Vec<Operation> {
             schema(&[("plan", sha256()), ("replace_links", strings())], &["plan"])),
         op("local.takeover_revert_preview", "C5", RA, Never,
             "Preview giving one takeover batch back, also after an unfinished revert: files to restore, already restored and changed since, and the binding to confirm",
-            schema(&[("batch", string()), ("keep", strings())], &["batch"])),
+            schema(&[("batch", string()), ("keep", strings()), ("restore", strings()), ("copies", copies())], &["batch"])),
         op("local.takeover_revert", "C5", WA, Always,
-            "Roll one takeover batch back to the recorded earlier state, or finish an unfinished revert. `keep` names files the preview lists as changed since the takeover, to leave as they are",
-            schema(&[("batch", string()), ("keep", strings()), ("plan", sha256())], &["batch"])),
+            "Roll one takeover batch back to the recorded earlier state, or finish an unfinished revert. `keep` names files the preview lists as changed since the takeover, to leave as they are, `restore` those of its `restorable` to have as they were before it, with what they hold now kept as a local backup; `copies` says for each link of its `edited_copies` which content the link shows",
+            schema(&[("batch", string()), ("keep", strings()), ("restore", strings()), ("copies", copies()), ("plan", sha256())], &["batch"])),
         // Import
         op("import.preview", "A4", RA, Never,
             "Preview importing one agent root: sources, target repository paths and content digests",

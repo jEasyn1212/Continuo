@@ -3,10 +3,14 @@
 //! against a temporary HOME with fictional configurations.
 #![cfg(unix)]
 
+mod beside;
 mod given_back;
 mod grades;
 mod not_installed;
 mod not_started;
+mod repeats;
+mod standing;
+mod walk;
 use continuo_core::{
     v2::{
         contract::{Caller, ConfirmationRequest, Decision, LegacyDirs, LocalConfirmer, Policy},

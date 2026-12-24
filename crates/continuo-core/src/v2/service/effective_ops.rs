@@ -24,6 +24,7 @@ use crate::{
         },
         effective::{
             exec,
+            standing::Standing,
             status::{SourceStop, Status},
             Held, Landing, Ledger, Record,
         },
@@ -31,7 +32,10 @@ use crate::{
         git::publish::Staging,
         layout::single::Selection,
         sync::{self, Absent, Engine, Hooks},
-        takeover::store::{load_state, TakeoverState},
+        takeover::{
+            store::{load_state, TakeoverState},
+            BatchRecord,
+        },
         writer::{SwitchReceipt, Writer},
     },
     Result,
@@ -131,12 +135,8 @@ impl Hooks for ServiceHooks<'_> {
         targets::stopped(self.env, instance)
     }
 
-    fn given_back(&self, target: &str, instance: &Instance) -> bool {
-        self.takeover.given_back(target, instance).is_some()
-    }
-
-    fn first_by_hand(&self) -> bool {
-        true
+    fn standing(&self, ledger: &Ledger, target: &str, instance: &Instance) -> Standing {
+        Standing::of(ledger, &self.takeover, target, instance)
     }
 
     fn read_copies(&self) -> BTreeSet<PathBuf> {
@@ -358,6 +358,7 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let ledger = ledger(ctx.env)?;
+            let takeover = load_state(ctx.env.paths())?;
             let mut records = e.records()?;
             records.reverse();
             let status = e.status()?;
@@ -406,7 +407,13 @@ pub(super) fn held(ctx: &Ctx, _: &Value) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?;
             let records: Vec<Value> = records
                 .iter()
-                .map(|r| record_view(r, changes.next().flatten()))
+                .map(|r| {
+                    let mut row = record_view(r, changes.next().flatten());
+                    if let Some(batch) = takeover_of(&takeover, &ledger, r) {
+                        row["batch"] = json!(batch);
+                    }
+                    row
+                })
                 .collect();
             let conflicts = match current_stop(e.staging, &status)? {
                 Some(stop) => history.conflicts(stop)?,
@@ -600,7 +607,35 @@ pub(super) fn undo_record(ctx: &Ctx, record: &str) -> Result<Prepared> {
     prepare_undo(ctx, record, false)
 }
 
+/// The takeover that wrote apply record `r`. It moved files the record does not know about, so
+/// it is given back as a whole batch. The record carries the name of its batch; one written
+/// before it did is told by its time and commit.
+fn takeover_of(state: &TakeoverState, ledger: &Ledger, r: &Record) -> Option<String> {
+    let of = |b: &&BatchRecord| {
+        b.batch_id == r.id
+            || r.kind == crate::v2::effective::RecordKind::Confirmed
+                && b.created_at == r.at
+                && Some(&b.commit) == r.commit.as_ref()
+                && ledger.record(&b.batch_id).is_none()
+    };
+    state.batches.iter().find(of).map(|b| b.batch_id.clone())
+}
+
 fn prepare_undo(ctx: &Ctx, record: &str, repository: bool) -> Result<Prepared> {
+    let ledger = ledger(ctx.env)?;
+    let state = load_state(ctx.env.paths())?;
+    if let Some(batch) = ledger
+        .record(record)
+        .and_then(|r| takeover_of(&state, &ledger, r))
+    {
+        return Err(Code::Blocked
+            .err("this was written by a takeover, which is given back as a whole")
+            .details(json!({
+                "reason": "takeover_record",
+                "batch": batch,
+                "next": "local.takeover_revert_preview for this batch, then local.takeover_revert",
+            })));
+    }
     locked(ctx, |lock| {
         with_engine(ctx.env, lock, |e| {
             let p = if repository {
@@ -661,9 +696,20 @@ pub(super) fn undo_commit(
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
     let Undo(p) = downcast(prepared)?;
-    with_engine(ctx.env, &tx.lock, |e| {
+    let staging = trusted_staging(ctx.env, &active(ctx.env)?.state);
+    let head = staging.head()?;
+    let mut out = with_engine(ctx.env, &tx.lock, |e| {
         Ok(serde_json::to_value(e.commit(p, confirmation.as_ref())?)?)
-    })
+    })?;
+    // The library has a commit more: it is live here like any other edit of the library, or
+    // nothing could be read until the next sync.
+    if let Some(now) = staging.head()?.filter(|now| Some(now) != head.as_ref()) {
+        out["apply"] = match round(ctx.env, &tx.lock, &now, None) {
+            Ok(report) => report,
+            Err(e) => json!({"error": e}),
+        };
+    }
+    Ok(out)
 }
 
 /// Who wrote a writer receipt through a switch.
@@ -818,4 +864,51 @@ pub(super) fn release_commit(
         }
         Ok(json!({"method":ctx.op.method,"scope":scope}))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v2::{effective::RecordKind, takeover::BatchStatus};
+
+    /// An apply confirmed in the second of a takeover, from the same commit, is not part of it.
+    #[test]
+    fn an_apply_in_the_second_of_a_takeover_is_not_taken_for_it() {
+        let batch = |id: &str| BatchRecord {
+            batch_id: id.into(),
+            layout: "default".into(),
+            commit: "c1".into(),
+            targets: vec!["codex".into()],
+            status: BatchStatus::Active,
+            created_at: 7,
+            updated_at: 7,
+            receipt_id: None,
+            switch_id: None,
+            backup_path: "backup.json".into(),
+        };
+        let record = |id: &str| Record {
+            id: id.into(),
+            kind: RecordKind::Confirmed,
+            at: 7,
+            commit: Some("c1".into()),
+            changes: Vec::new(),
+            files: Vec::new(),
+            undo: None,
+            left: Vec::new(),
+        };
+        let state = TakeoverState {
+            batches: vec![batch("t7")],
+            ..TakeoverState::default()
+        };
+        let mut ledger = Ledger {
+            records: vec![record("t7"), record("apply")],
+            ..Ledger::default()
+        };
+        let of = |ledger: &Ledger, id: &str| takeover_of(&state, ledger, &record(id));
+        assert_eq!(of(&ledger, "t7").as_deref(), Some("t7"));
+        assert_eq!(of(&ledger, "apply"), None);
+        // A takeover of before the record carried its name.
+        ledger.records = vec![record("old")];
+        assert_eq!(of(&ledger, "old").as_deref(), Some("t7"));
+    }
 }

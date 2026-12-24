@@ -17,7 +17,10 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -688,6 +691,19 @@ pub struct TxLock {
     paths: LocalPaths,
     /// Released after the transaction lock, by an operation that needed both.
     round: Option<Arc<RoundLock>>,
+    /// The writer asks whether each landing may be written (`effective::standing`).
+    asks_standing: bool,
+    by_hand: AtomicBool,
+}
+
+/// While it lives, what is written under the lock is what the person confirmed for the landing
+/// itself.
+pub(in crate::v2) struct ByHand<'a>(&'a AtomicBool);
+
+impl Drop for ByHand<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 impl TxLock {
@@ -707,6 +723,8 @@ impl TxLock {
             guard: guard.clone(),
             paths: paths.clone(),
             round: None,
+            asks_standing: false,
+            by_hand: AtomicBool::new(false),
         })
     }
 
@@ -714,6 +732,23 @@ impl TxLock {
     pub fn with_round(mut self, round: impl Into<Arc<RoundLock>>) -> Self {
         self.round = Some(round.into());
         self
+    }
+
+    /// The lock of the service: no landing is written that the person did not start here.
+    pub(in crate::v2) fn asking_standing(mut self) -> Self {
+        self.asks_standing = true;
+        self
+    }
+
+    pub(in crate::v2) fn asks_standing(&self) -> bool {
+        self.asks_standing && !self.by_hand.load(Ordering::Relaxed)
+    }
+
+    /// Only `local.apply`, a takeover and its revert, around the write the person confirmed or
+    /// the one that takes it back.
+    pub(in crate::v2) fn by_hand(&self) -> ByHand<'_> {
+        self.by_hand.store(true, Ordering::Relaxed);
+        ByHand(&self.by_hand)
     }
 
     pub(crate) fn round(&self) -> Option<&RoundLock> {

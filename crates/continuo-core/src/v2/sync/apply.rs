@@ -8,10 +8,11 @@
 //! * the writer transaction completed (its receipt exists): the ledger must be at its new
 //!   bytes, the worktree is moved to the new commit, and the switch completes; when the
 //!   checkout is refused, the native half is rolled back through the writer instead;
-//! * it did not: every native node and the ledger must be back at their old bytes, the
-//!   worktree returns to the old commit, and the switch is closed as rolled back;
-//! * anything else (bytes nobody journaled, a refused rollback) pauses with the journal kept,
-//!   and nothing is overwritten.
+//! * it did not: the writer has taken back what it wrote, so a native file with other bytes was
+//!   changed by somebody else and stays. The ledger must be at its old bytes, the worktree
+//!   returns to the old commit, and the switch is closed as rolled back;
+//! * anything else (another ledger, a refused rollback) pauses with the journal kept, and
+//!   nothing is overwritten.
 //!
 //! A plan whose switch rolled back twice in a row is not attempted again.
 use super::{compute::Planned, Engine, Report};
@@ -70,7 +71,8 @@ impl Engine<'_> {
             applied: p.moved.iter().map(|c| c.key.clone()).collect(),
             held: self.views(&p.ledger)?,
             manual_steps: p.manual_steps.clone(),
-            given_back: p.given_back.iter().cloned().collect(),
+            given_back: (p.given_back.iter().filter(|_| !p.lost).cloned()).collect(),
+            takeover_lost: p.lost,
             not_started: p.not_started.iter().cloned().collect(),
             checkout: p.to.clone(),
             advanced: moves_worktree,
@@ -132,7 +134,10 @@ impl Engine<'_> {
         };
         self.writer.begin_switch(self.lock, &switch)?;
         self.fault("native")?;
-        self.writer.apply(self.lock, &changeset)?;
+        {
+            let _by_hand = (!p.brought_back.is_empty()).then(|| self.lock.by_hand());
+            self.writer.apply(self.lock, &changeset)?;
+        }
         self.fault("checkout")?;
         if moves_worktree {
             let to = p.to.as_deref().unwrap_or_default();
@@ -213,10 +218,11 @@ impl Engine<'_> {
             if head != sw.to {
                 if let Some(to) = &sw.to {
                     if self.staging.checkout(self.lock, &sw.worktree, to).is_err() {
-                        // The worktree cannot follow: return the native half.
+                        // The worktree cannot follow: return the native half, but for what
+                        // somebody changed since.
                         let rollback = self
                             .writer
-                            .rollback_plan(&receipt.id)
+                            .rollback_plan_keeping(&receipt.id)
                             .map_err(|_| paused("native files changed after the apply"))?;
                         self.writer
                             .apply(self.lock, &rollback)
@@ -258,14 +264,6 @@ impl Engine<'_> {
             status.failure = None;
             status.save(self.lock)?;
             return Ok(Some(SwitchOutcome::Completed));
-        }
-        let managed = sw.nodes.iter().map(|n| n.path.as_path()).collect();
-        for node in &sw.nodes {
-            if self.writer.digest_among(&managed, &node.path)? != node.before {
-                return Err(paused(
-                    "a native file is neither at its old nor its new bytes",
-                ));
-            }
         }
         if ledger_now != sw.ledger.before {
             return Err(paused("the effective ledger is not at its old bytes"));

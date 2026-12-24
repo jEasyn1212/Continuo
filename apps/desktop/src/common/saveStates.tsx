@@ -25,6 +25,7 @@ export interface SyncStatus {
 export const BY_HAND: Record<string, string> = {
   given_back: "你退回了它的接管，重新应用或重新接管以后才写",
   not_started: "还没有写进这个 agent，应用或接管以后才会自动更新",
+  takeover_lost: "这台电脑的接管记录不见了，先不写任何落点",
 };
 export type RegionStatus =
   | "clean"
@@ -71,6 +72,8 @@ export interface LocalStatus {
   held_back?: { items: string[] };
   /** Files with encrypted content that other accounts can read; the next write tightens them. */
   readable_by_others?: { paths: string[] };
+  /** A write that stopped halfway. One of a takeover that needs the person is in `takeover`. */
+  interrupted?: { method: string; changed: number };
   /** Only on a machine where a takeover was made or tried. */
   takeover?: TakeoverStatus;
 }
@@ -96,6 +99,10 @@ export interface TakeoverStatus {
   } | null;
   /** Landings of batches that were given back and not written since. */
   given_back?: { target: string; batch_id: string; at: number }[];
+  /** The record is gone, and with it which landings were given back: none is written. */
+  lost?: boolean;
+  /** Links into a copy a revert made, whose content somebody edited: no library has that. */
+  edited_copies?: EditedCopy[];
   /** 退回未完成: retry with `local.takeover_revert` for the same batch. */
   revert_incomplete: {
     batch_id: string;
@@ -103,6 +110,13 @@ export interface TakeoverStatus {
     paths: string[];
     recorded_at: number;
   } | null;
+}
+
+export interface EditedCopy {
+  link: string;
+  copy: string;
+  files: string[];
+  choice?: "edited" | "original";
 }
 
 export interface SaveState {
@@ -164,6 +178,8 @@ function native(sync: SyncStatus, local?: LocalStatus): SaveState {
       ? { tone: "done", text: "原生文件已写" }
       : { tone: "todo", text: "库里有更新还没写入" };
   }
+  if (local.takeover?.lost)
+    return { tone: "warn", text: "接管记录不见了，先不写任何落点" };
   // What only the person writes, given back or never applied, is not waiting for anything.
   const targets = local.targets.filter((t) => !t.given_back && !t.not_started);
   if (local.targets.length && !targets.length)

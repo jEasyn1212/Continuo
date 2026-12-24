@@ -29,13 +29,6 @@ fn reads(lab: &Lab) -> Vec<&'static str> {
     codex.into_iter().filter(reads).collect()
 }
 
-fn listed(lab: &Lab) -> Vec<String> {
-    let rows = lab.ok("local.receipts", json!({}));
-    let rows = rows["receipts"].as_array().unwrap();
-    let id = |r: &Value| r["id"].as_str().unwrap().to_owned();
-    rows.iter().map(id).collect()
-}
-
 /// Previews and runs the rollback of the receipt of `done`.
 fn back(lab: &Lab, applied: &Value) -> Value {
     let receipt = &applied["receipt"];
@@ -77,7 +70,10 @@ fn what_a_later_landing_reads_stays() {
 
     let preview = back(&lab, &first);
     assert_eq!(changed(&preview), []);
-    assert_eq!(preview["effects"], json!([]));
+    // No byte changes, but no round writes for it any more.
+    let effects = preview["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{preview:#}");
+    assert_eq!(effects[0]["kind"], "layout_change");
     let kept = preview["kept"].as_array().unwrap();
     assert_eq!(kept.len(), 1, "{preview:#}");
     assert!(kept[0]["path"].as_str().unwrap().ends_with(AGENTS));
@@ -120,7 +116,7 @@ fn a_receipt_that_only_added_a_reader_takes_only_that_reader_back() {
     // The text moved on since: what is recorded is the text that is there.
     let work = apply(&lab, "codex/work");
     house_rules(&lab, "Sweep first.\n");
-    apply(&lab, "codex");
+    lab.ok("sync.run", json!({}));
     let shared = text(&lab, AGENTS);
     assert!(shared.contains("Sweep first."));
     back(&lab, &work);
@@ -128,8 +124,8 @@ fn a_receipt_that_only_added_a_reader_takes_only_that_reader_back() {
     assert_eq!(text(&lab, AGENTS), shared);
 }
 
-/// Two landings read the file in both versions. It has one text, so the older one comes back
-/// only while nobody else approved the newer.
+/// Two landings read the file. It has one text, so one of them alone moves it neither on nor
+/// back; a round moves both.
 #[test]
 fn a_newer_text_another_landing_approved_is_not_taken_back() {
     let lab = house();
@@ -138,34 +134,19 @@ fn a_newer_text_another_landing_approved_is_not_taken_back() {
     }
     let old = text(&lab, AGENTS);
     house_rules(&lab, "Sweep first.\n");
-    let newer = apply(&lab, "codex");
-    assert_ne!(text(&lab, AGENTS), old);
-    // The profile still stands at the older text.
-    back(&lab, &newer);
+    let e = lab.fail("local.apply", json!({"target": "codex"}), "blocked");
+    let beside = e.details.unwrap()["beside"][0].clone();
+    assert_eq!(beside["target"], "codex/work");
+    assert_eq!(beside["why"], "behind");
+    assert_eq!(beside["items"], json!(["codex/work:always:house"]));
     assert_eq!(text(&lab, AGENTS), old);
+    lab.ok("sync.run", json!({}));
+    assert!(text(&lab, AGENTS).contains("Sweep first."));
+    apply(&lab, "codex");
+    apply(&lab, "codex/work");
     assert_eq!(reads(&lab), ["codex", "codex/work"]);
 
-    let newer = apply(&lab, "codex");
-    let work = apply(&lab, "codex/work");
-    let new = text(&lab, AGENTS);
-    let receipt = newer["receipt"].as_str().unwrap().to_owned();
-    assert!(!listed(&lab).contains(&receipt));
-    for method in ["local.rollback_preview", "local.rollback"] {
-        let e = lab.fail(method, json!({ "receipt": receipt }), "blocked");
-        let details = e.details.unwrap();
-        assert_eq!(details["targets"], json!(["codex/work"]));
-        let paths = details["paths"].as_array().unwrap();
-        assert_eq!(paths.len(), 1);
-        assert!(paths[0].as_str().unwrap().ends_with(AGENTS));
-    }
-    assert_eq!(text(&lab, AGENTS), new);
-    // Newest first, it works.
-    back(&lab, &work);
-    assert!(listed(&lab).contains(&receipt));
-    back(&lab, &newer);
-    assert_eq!(text(&lab, AGENTS), old);
-
-    // A landing that joined at the newer text, over an older one: also refused.
+    // A landing that joined at the newer text: the older one does not come back under it.
     let lab = house();
     apply(&lab, "codex");
     house_rules(&lab, "Sweep first.\n");

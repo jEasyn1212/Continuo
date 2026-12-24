@@ -7,7 +7,7 @@
 //! Pure read-only: `build_plan` NEVER writes to disk, NEVER mutates native files or Git,
 //! NEVER touches Hermes `memories/`, and NEVER leaks raw secrets in any output.
 use super::{
-    legacy::{strip_legacy_and_imported, LegacyBlock, LegacyEntry},
+    legacy::{strip_legacy_and_imported, Imported, LegacyBlock, LegacyEntry, Repeat, Stripped},
     store::{load_state, root, BackedNode, DriverSnapshot, TakeoverState},
     verify::{is_link, read_node, snapshot_drivers},
     Takeover,
@@ -196,6 +196,9 @@ pub struct ResourcePreview {
     pub after_mode: Option<u32>,
     pub legacy_blocks_replaced: Vec<LegacyBlock>,
     pub imported_duplicates_removed: usize,
+    /// The texts these were, and in how many places each stood.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_duplicates: Vec<Repeat>,
     pub fragments: Vec<Fragment>,
     /// Screened diff (`v2::diff`): a structured file lists the keys that change; `None` for a
     /// link, a directory and binary content.
@@ -571,12 +574,12 @@ impl Takeover<'_> {
             match self.hooks.without(agent)? {
                 Without::NotInstalled { targets } => {
                     let next = match targets.is_empty() {
-                        true => "装好以后，先在知识库页「再导入」，把它接进布局，再接管一次",
-                        false => "装好并运行过以后，再接管一次",
+                        true => "它在这台电脑上能用以后，先在知识库页「再导入」，把它接进布局，再接管一次",
+                        false => "它在这台电脑上能用以后，再接管一次",
                     };
                     skipped.push(Skipped {
                         agent: agent.clone(),
-                        detail: format!("这台电脑上没装 {}，跳过；{next}", agent_name(agent)),
+                        detail: format!("没找到 {}，这次跳过；{next}", agent_name(agent)),
                         targets,
                     });
                 }
@@ -1450,7 +1453,7 @@ impl Takeover<'_> {
         // are now or were when they were imported: the library goes on before a takeover (so the
         // agent never reads imported content twice and no legacy markers remain after takeover!).
         let mut legacy_blocks_by_path: BTreeMap<PathBuf, Vec<LegacyBlock>> = BTreeMap::new();
-        let mut deduped_by_path: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut repeats_by_path: BTreeMap<PathBuf, (Vec<Repeat>, Vec<Repeat>)> = BTreeMap::new();
         for change in &mut changes {
             let has_continuo_block = change
                 .fragments
@@ -1523,19 +1526,29 @@ impl Takeover<'_> {
                         continue;
                     }
                 };
-            let mut bodies = BTreeSet::new();
+            let mut imported = Vec::new();
             for (id, body) in always_by_path.get(&change.path).into_iter().flatten() {
-                bodies.insert(body.clone());
+                let text = |text: String, current| Imported {
+                    note: id.clone(),
+                    text,
+                    current,
+                };
+                imported.push(text(body.clone(), true));
                 if !outside_before.trim().is_empty() {
-                    bodies.extend(self.staging.past_notes(&commit, id)?);
+                    let past = self.staging.past_notes(&commit, id)?;
+                    imported.extend(past.into_iter().map(|old| text(old, false)));
                 }
             }
-            // A version may be the beginning of a longer one.
-            let mut bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
-            bodies.sort_by_key(|body| std::cmp::Reverse(body.len()));
-            match strip_legacy_and_imported(&outside_before, &bodies) {
-                Ok((cleaned_outside, legacy_blocks, deduped)) => {
-                    if !legacy_blocks.is_empty() || deduped > 0 {
+            match strip_legacy_and_imported(&outside_before, &imported) {
+                Ok(Stripped {
+                    text: cleaned_outside,
+                    blocks: legacy_blocks,
+                    removed,
+                    left,
+                }) => {
+                    let strips = !legacy_blocks.is_empty() || !removed.is_empty();
+                    repeats_by_path.insert(change.path.clone(), (removed, left));
+                    if strips {
                         let base = if cleaned_outside.is_empty() {
                             None
                         } else {
@@ -1549,7 +1562,6 @@ impl Takeover<'_> {
                                     mode: *mode,
                                 });
                                 legacy_blocks_by_path.insert(change.path.clone(), legacy_blocks);
-                                deduped_by_path.insert(change.path.clone(), deduped);
                             }
                             Err(err) => {
                                 blockers.push(blocker(
@@ -1651,6 +1663,21 @@ impl Takeover<'_> {
         let mut manual_steps = manual_steps;
         manual_steps.extend(kept.steps());
         manual_steps.extend(tightened.iter().cloned());
+        for (path, (removed, left)) in &mut repeats_by_path {
+            for r in removed.iter_mut().chain(left.iter_mut()) {
+                let sealed = confidential.holds(EntryKind::Note, &r.note);
+                r.text = r.text.take().filter(|_| !sealed).map(|text| redact(&text));
+            }
+            manual_steps.extend(left.iter().map(|r| {
+                format!(
+                    "{} 里有 {} 处和笔记「{}」以前的版本一样的文字{}。太短，分不清是不是你自己写的，没有删；不要的话自己删",
+                    path.display(),
+                    r.places,
+                    r.note,
+                    r.text.as_ref().map(|text| format!("：「{text}」")).unwrap_or_default()
+                )
+            }));
+        }
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
         let instances = logical_landings.values().map(|l| &l.instance);
@@ -1743,6 +1770,7 @@ impl Takeover<'_> {
         next_ledger.applied = Some(commit.clone());
         next_ledger.checkout = Some(commit.clone());
 
+        let takeover = load_state(self.paths)?;
         let mut ledger_changes = Vec::new();
         let mut moved = Vec::new();
         for (tid, landing) in &logical_landings {
@@ -1769,16 +1797,16 @@ impl Takeover<'_> {
                     },
                 });
             }
-            next_ledger.start(tid, &landing.instance);
+            next_ledger.open(tid, &landing.instance, &takeover);
             let old = next_ledger.landings.insert(tid.clone(), landing.clone());
             let old = old.filter(|old| old.moved_to(&landing.instance));
             moved.extend(old.map(|old| old.place()));
         }
         let recorded = left::after(&real_owned, &native_changeset);
         left::keep(&mut next_ledger, moved, &recorded, self.host);
-        next_ledger.held.clear();
         next_ledger.records.push(Record {
-            id: uuid::Uuid::new_v4().to_string(),
+            // The batch by name: an apply in the same second looks the same otherwise.
+            id: active_batch_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToOwned::to_owned),
             kind: RecordKind::Confirmed,
             at: self.now,
             commit: Some(commit.clone()),
@@ -1853,6 +1881,9 @@ impl Takeover<'_> {
                 continue;
             }
             let shown = differ.file(c, &real_owned);
+            let imported_duplicates = repeats_by_path
+                .remove(&c.path)
+                .map_or_else(Vec::new, |(removed, _)| removed);
             resources.push(ResourcePreview {
                 path: c.path.clone(),
                 targets,
@@ -1861,7 +1892,8 @@ impl Takeover<'_> {
                 before_mode: c.before.as_ref().and_then(NodeState::mode),
                 after_mode: c.after.as_ref().and_then(NodeState::mode),
                 legacy_blocks_replaced: legacy_blocks_by_path.remove(&c.path).unwrap_or_default(),
-                imported_duplicates_removed: deduped_by_path.remove(&c.path).unwrap_or(0),
+                imported_duplicates_removed: imported_duplicates.iter().map(|r| r.places).sum(),
+                imported_duplicates,
                 fragments: c.fragments.clone(),
                 diff: shown.diff,
                 truncated: shown.truncated,
@@ -1987,6 +2019,13 @@ impl Takeover<'_> {
                 r.path.display(),
                 r.targets.join("、")
             )));
+            if r.imported_duplicates_removed > 0 {
+                summary.push(redact(&format!(
+                    "在 {} 里删掉 {} 处已经导入过知识库的原文，全文在细节里",
+                    r.path.display(),
+                    r.imported_duplicates_removed
+                )));
+            }
         }
         summary.extend(native_changeset.linked(self.host.user_home()));
         summary.extend(tightened);

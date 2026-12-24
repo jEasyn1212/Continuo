@@ -26,7 +26,7 @@ use crate::{
             left::{self, Left},
             Action, Drift, Review, Status,
         },
-        effective::{Landing, Ledger},
+        effective::{standing::Standing, Landing, Ledger},
         secrets::sealed::Confidential,
         takeover::store::load_state,
         writer::Writer,
@@ -150,7 +150,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
     let ledger = effective_ops::ledger(ctx.env)?;
     let behind = left::left(&ledger, &inputs.writer.ownership()?, &inputs.host);
-    let given_back = load_state(ctx.env.paths())?;
+    let takeover = load_state(ctx.env.paths())?;
     let mut rows = Vec::new();
     for (instance, target) in &inputs.pairs {
         let mut reviews = inputs.with(ctx, lock, |d| d.inspect(&target.id))?;
@@ -176,10 +176,14 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "kept_packages": kept,
             "manual_steps": steps,
         });
-        if let Some(g) = given_back.given_back(&target.id, instance) {
-            row["given_back"] = json!({"batch_id": g.batch_id, "at": g.at});
-        } else if !ledger.started(&target.id, instance) {
-            row["not_started"] = json!(true);
+        match Standing::of(&ledger, &takeover, &target.id, instance) {
+            // The whole takeover says so (`takeover.lost`).
+            Standing::Open | Standing::Lost => {}
+            Standing::GivenBack => {
+                let g = takeover.given_back(&target.id, instance);
+                row["given_back"] = json!(g.map(|g| json!({"batch_id": g.batch_id, "at": g.at})));
+            }
+            Standing::NotStarted => row["not_started"] = json!(true),
         }
         if let Some(stopped) = targets::stopped(ctx.env, instance) {
             row["stopped"] = json!(stopped);
@@ -214,6 +218,9 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     // write-back; this only looks.
     if let Some(report) = super::takeover_ops::status(ctx.env, lock)? {
         out["takeover"] = report;
+    }
+    if let Some(write) = super::interrupted::status(ctx.env, lock)? {
+        out["interrupted"] = write;
     }
     Ok(out)
 }

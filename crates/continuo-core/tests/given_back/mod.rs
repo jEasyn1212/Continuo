@@ -34,9 +34,12 @@ fn desk() -> Value {
     ])
 }
 
+/// Long enough that an earlier version of it is surely the imported one (§12.31).
+pub(super) const DESK: &str = "Desk rules.\nKeep the blue paper in the second drawer.\n";
+
 pub(super) fn furnished() -> House {
     let house = House::new();
-    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/CLAUDE.md", DESK);
     house.put("paper/cc/skills/fold/SKILL.md", FOLD);
     house.put("paper/cx/AGENTS.md", "Codex rules.\n");
     house.put("paper/hm/SOUL.md", "Soul.\n");
@@ -62,7 +65,7 @@ impl House {
         self.ok("local.takeover", json!({"plan": plan["plan"]}))["batch_id"].clone()
     }
 
-    fn give_back(&self, batch: &Value) -> (Value, Value) {
+    pub(super) fn give_back(&self, batch: &Value) -> (Value, Value) {
         let shown = self.ok("local.takeover_revert_preview", json!({"batch": batch}));
         let done = self.ok(
             "local.takeover_revert",
@@ -108,6 +111,9 @@ impl House {
         }
         git.run(&other, &["pull", "--quiet", "--ff-only"], None)
             .unwrap();
+        if fs::read_to_string(other.join(path)).is_ok_and(|was| was == text) {
+            return;
+        }
         put(other.join(path), text);
         git.run(&other, &["add", "--", path], None).unwrap();
         let commit = [
@@ -314,6 +320,89 @@ fn a_link_into_the_checkout_keeps_its_content_after_a_revert() {
         assert!(library.contains(text));
         assert_eq!(house.read("paper/cc/skills/fold/SKILL.md"), FOLD);
     }
+}
+
+/// The copy is the person's to edit: that is said, it stops nothing but that one link, and both
+/// ways out of it work.
+#[test]
+fn an_edited_copy_is_the_persons_to_decide() {
+    let house = furnished();
+    let link = house.home.join("paper/cc/skills/fold");
+    let shown = "paper/cc/skills/fold/SKILL.md";
+    fs::remove_dir_all(&link).unwrap();
+    let to_the_library = || {
+        let _ = fs::remove_file(&link);
+        symlink(house.home.join("library/skills/fold"), &link).unwrap();
+    };
+    let edited = || {
+        let status = house.ok("local.status", json!({}));
+        status["takeover"]["edited_copies"].clone()
+    };
+    to_the_library();
+    let batch = house.take_over();
+    house.give_back(&batch);
+    let copy = fs::read_link(&link).unwrap();
+    assert_eq!(edited(), Value::Null);
+    // Finder looks into it: nobody edited anything.
+    fs::write(copy.join(".DS_Store"), "x").unwrap();
+    assert_eq!(edited(), Value::Null);
+    let mine = FOLD.replace("Once.", "As I like it.");
+    house.put(shown, &mine);
+    fs::write(copy.join("own.txt"), "Mine.").unwrap();
+    let files = json!([copy.join("SKILL.md"), copy.join("own.txt")]);
+    let told = json!([{"link": link, "copy": copy, "files": files}]);
+    assert_eq!(edited(), told);
+    // Neither a round nor an apply minds.
+    house.follows();
+
+    for (choice, content) in [("original", FOLD), ("edited", &mine)] {
+        to_the_library();
+        let batch = house.take_over();
+        let ask = |choice: Option<&str>| {
+            let mut params = json!({"batch": batch});
+            if let Some(choice) = choice {
+                params["copies"] = json!({link.to_str().unwrap(): choice});
+            }
+            params
+        };
+        let plan = house.ok("local.takeover_revert_preview", ask(None));
+        assert_eq!(plan["ready"], false, "{plan:#}");
+        assert_eq!(plan["external_conflicts"], json!([]));
+        assert_eq!(plan["edited_copies"], told, "{plan:#}");
+        let before = everything(&house);
+        let e = house.call("local.takeover_revert", ask(None)).unwrap_err();
+        assert_eq!(e.details.unwrap()["edited_copies"], told);
+        assert_eq!(everything(&house), before);
+
+        let plan = house.ok("local.takeover_revert_preview", ask(Some(choice)));
+        assert_eq!(plan["ready"], true, "{plan:#}");
+        let mut params = ask(Some(choice));
+        params["plan"] = plan["plan"].clone();
+        let (done, asked) = house.asked("local.takeover_revert", params);
+        done.unwrap();
+        let summary = asked[0].summary.join("\n");
+        assert!(summary.contains("固定副本被改过"), "{summary}");
+        assert_eq!(house.read(shown), content);
+        assert_eq!(house.read("paper/hm/SOUL.md"), "Soul.\n");
+        // What the person wrote is nowhere overwritten.
+        assert_eq!(fs::read_to_string(copy.join("SKILL.md")).unwrap(), mine);
+        let again = if choice == "edited" {
+            told.clone()
+        } else {
+            Value::Null
+        };
+        assert_eq!(edited(), again);
+        house.follows();
+        assert_eq!(house.read(shown), content);
+    }
+    // A choice for something that needs none is no request.
+    to_the_library();
+    let batch = house.take_over();
+    let e = house.call(
+        "local.takeover_revert_preview",
+        json!({"batch": batch, "copies": {"~/paper/hm/SOUL.md": "edited"}}),
+    );
+    assert_eq!(e.unwrap_err().code, "invalid_params");
 }
 
 /// Only what a revert asks of the host.

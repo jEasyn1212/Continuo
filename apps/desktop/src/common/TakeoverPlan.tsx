@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AgentLabel, LandingLabel, useTitle } from "./agents";
+import { AgentLabel, agentName, LandingLabel, useTitle } from "./agents";
 import {
   Bullets,
   Degradations,
@@ -12,7 +12,7 @@ import {
 import { Fold } from "./Fold";
 import { PathText } from "./PathText";
 import { Said } from "./plain";
-import { oneLine } from "./visible";
+import { oneLine, visible } from "./visible";
 
 export interface LegacyEntry {
   id: string;
@@ -63,6 +63,8 @@ export interface TakeoverPreview {
     after_sha256: string | null;
     legacy_blocks_replaced: { tool: string }[];
     imported_duplicates_removed: number;
+    /** Which texts, and in how many places; no text when the library has it encrypted. */
+    imported_duplicates?: { note: string; text?: string; places: number }[];
     diff?: string;
     truncated?: boolean;
   }[];
@@ -127,7 +129,7 @@ const replacedIn = (r: TakeoverPreview["resources"][number]) =>
   [
     ...r.legacy_blocks_replaced.map((b) => `${oneLine(b.tool)} 写的一段`),
     ...(r.imported_duplicates_removed
-      ? [`${r.imported_duplicates_removed} 段已经导入知识库的原文`]
+      ? [`${r.imported_duplicates_removed} 处已经导入知识库的原文`]
       : []),
   ].join("、");
 
@@ -188,6 +190,9 @@ export function TakeoverPlan({
           : ("modify" as const),
       note: replacedIn(r),
     }));
+  const repeats = plan.resources.flatMap((r) =>
+    (r.imported_duplicates ?? []).map((d) => ({ ...d, path: r.path })),
+  );
   const links = moved(plan).filter((link) => !chosen.has(link.path));
   // The same instructions come again among the steps; they belong to the tool.
   const steps = plan.manual_steps.filter(
@@ -251,6 +256,31 @@ export function TakeoverPlan({
         </div>
       ) : (
         <p className="muted">上面的都解决以后，才能列出会改哪些文件。</p>
+      )}
+      {repeats.length > 0 && (
+        <Fold
+          title={`会删掉 ${repeats.reduce((n, r) => n + r.places, 0)} 处重复的原文`}
+        >
+          <p className="muted">
+            它们和知识库里的文字一模一样，或者是它以前的版本。留着的话 agent
+            会读两遍。备份里有原来的文件。
+          </p>
+          <ul className="files" aria-label="会删掉的原文">
+            {repeats.map((r, index) => (
+              <li key={index}>
+                <PathText path={r.path} />
+                <small>
+                  {r.places} 处，笔记「{r.note}」
+                </small>
+                {r.text ? (
+                  <pre>{visible(r.text)}</pre>
+                ) : (
+                  <small>它在知识库里是加密的，这里不显示原文。</small>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Fold>
       )}
       {replaced.length > 0 && (
         <p>

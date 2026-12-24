@@ -17,6 +17,7 @@
 //! Error messages are fixed strings; caller-supplied names and values never appear in them.
 mod adapter_ops;
 mod batch_ops;
+mod beside;
 mod drift_ops;
 mod effective_ops;
 mod entry_ops;
@@ -25,6 +26,7 @@ mod handlers;
 mod history_view;
 mod import_ops;
 mod installs;
+mod interrupted;
 mod leaving;
 mod library_ops;
 mod native_ops;
@@ -243,7 +245,8 @@ impl ServiceEnv {
 
     /// Take the one local transaction lock, waiting for another holder up to the limit.
     pub fn lock(&self) -> Result<TxLock> {
-        let lock = TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?;
+        let lock =
+            TxLock::acquire_within(&self.guard, &self.paths, self.lock_wait)?.asking_standing();
         state::sweep(&lock);
         super::secrets::grants::refresh();
         Ok(lock)
@@ -511,7 +514,7 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     // created on a machine without local state.
     let early = if env.paths().writer_state().exists() || env.paths().git_state().exists() {
         let lock = env.lock_for(op)?;
-        let report = recover(env, &lock)?;
+        let report = interrupted::settle(ctx, params, &lock)?;
         Some((lock, report))
     } else {
         None
@@ -546,7 +549,7 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
     let typed = ask.map(|ask| ask(ctx, &prepared)).transpose()?;
     caller.cancel().check()?;
     let lock = env.lock_for(op)?;
-    let mut writer = recover(env, &lock)?;
+    let mut writer = interrupted::settle(ctx, params, &lock)?;
     if writer.action == Recovery::None {
         if let Some(early) = early.filter(|r| r.action != Recovery::None) {
             writer = early;
@@ -689,12 +692,14 @@ fn recover(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
             paths.iter().map(show).collect()
         };
         let moved = Writer::new(paths).displaced()?;
-        let mut next = "each listed file holds bytes that match neither the state before nor \
-                        after the interrupted write. Put back the bytes you want (the backup \
-                        under the writer state keeps the earlier version), or move away what \
-                        was not there before, then run the command again; nothing else is \
-                        changed until then"
-            .to_owned();
+        let way = interrupted::way_out(env, lock)?;
+        let mut next = format!(
+            "each listed file holds bytes that match neither the state before nor after the \
+             interrupted write. {way} on this machine leaves them as they are and takes the rest \
+             of that write back. Or put back the bytes you want (the backup under the writer \
+             state keeps the earlier version), or move away what was not there before, then run \
+             the command again; nothing else is changed until then"
+        );
         if !moved.is_empty() {
             next = format!(
                 "the directories in `moved` are not the ones the interrupted write was made in: \

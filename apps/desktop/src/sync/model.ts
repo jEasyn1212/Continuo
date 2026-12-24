@@ -1,4 +1,5 @@
 import {
+  type Beside,
   byWaiting,
   call,
   patient,
@@ -45,6 +46,8 @@ export interface ApplyRecord {
   entries: string[];
   /** For an undo the record it undid, otherwise the undo that undid this one. */
   undo?: string | null;
+  /** The takeover that wrote it: given back as a whole, never undone by itself. */
+  batch?: string;
   changes?: FileChange[];
 }
 export interface Pin {
@@ -110,6 +113,8 @@ export type Status = SyncStatus & {
   repair?: { action: RepairAction } | null;
   publication?: Unfinished | null;
   external_paths?: string[];
+  /** Landings that share a file and want different things in it, from an earlier version. */
+  disagreeing?: Beside[];
 };
 /** What became of an operation whose push had been interrupted. */
 export interface Settled {

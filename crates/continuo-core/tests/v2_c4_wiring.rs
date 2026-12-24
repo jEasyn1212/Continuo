@@ -263,8 +263,11 @@ fn apply_records_its_landing_and_rollback_reverts_it_with_the_files() {
     assert_eq!(synced["apply"]["applied"], json!([]), "{synced}");
     assert_eq!(synced["apply"]["held"], json!([]), "{synced}");
     // ... so the rollback reverts the native file and the ledger together; the count is
-    // native files.
-    let rolled = lab.ok("local.rollback", json!({}));
+    // native files. The landing is as if never applied, which nobody decides alone.
+    lab.fail("local.rollback", json!({}), "needs_local_confirmation");
+    let (rolled, asked) = lab.confirmed("local.rollback", json!({}));
+    let rolled = rolled.unwrap();
+    assert_eq!(asked[0].effects.0[0].kind, EffectKind::LayoutChange);
     assert_eq!(rolled["writes"], 1, "{rolled}");
     assert!(
         rolled["files"]
@@ -368,8 +371,8 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
     // The undone record is no longer live: the next rollback reaches the native apply, whose
     // ledger node the rounds rewrote since. The file goes back to its original bytes, the
-    // landing to what import approved, and what the rounds recorded (the pin, the records)
-    // stays.
+    // landing to what import approved, and the records of the rounds stay. Nobody applied the
+    // landing any more, so nothing of it is kept as it is either (§12.38).
     let records = lab.ledger()["records"].clone();
     let (result, _) = lab.confirmed("local.rollback", json!({}));
     let rolled = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
@@ -384,7 +387,7 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     );
     assert_eq!(ledger["records"], records, "{ledger}");
     let listed = lab.ok("sync.held", json!({}));
-    assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
+    assert_eq!(listed["pins"], json!([]), "{listed}");
     // Status still trusts the ledger, and nothing is left to roll back.
     lab.ok("local.status", json!({}));
     let (result, _) = lab.confirmed("local.rollback", json!({}));
