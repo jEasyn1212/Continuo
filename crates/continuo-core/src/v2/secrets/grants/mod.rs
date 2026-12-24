@@ -88,7 +88,7 @@ pub(crate) fn refused(e: &crate::Error) -> bool {
     Code::Blocked.is(e) && (e.message == WAIT || SAID.contains(&why(e)))
 }
 /// The reasons [`said`] has words for.
-const SAID: [&str; 2] = ["native_changed", "no_route"];
+const SAID: [&str; 3] = ["native_changed", "no_route", "native_mode"];
 fn why(e: &crate::Error) -> &str {
     let details = e.details.as_ref();
     details.and_then(|d| d["reason"].as_str()).unwrap_or("")
@@ -114,6 +114,14 @@ fn said(mut e: crate::Error, target: &str, id: &str) -> crate::Error {
             format!("落点 {target} 没有用到密钥「{id}」的{connection}，不用放行"),
             "secret.list",
         ),
+        ("native_mode", _) => {
+            let words = match of("says") {
+                words if words.is_empty() => "它的配置文件现在读不了，或者不能写".to_owned(),
+                words => words,
+            };
+            let message = format!("落点 {target} 的{connection}没有放行：{words}");
+            (message, "secret.grant")
+        }
         (_, "own") => (
             format!("落点 {target} 的{connection}没有放行：{path} 里已经有一条同名的，不是 Continuo 写的。先接管，把它交给 Continuo，再放行"),
             "local.takeover_preview",
@@ -276,10 +284,12 @@ pub struct Use {
     pub status: Status,
     /// Who reads the place too once a landing that is not to be written yet is applied.
     pub with: Option<BTreeSet<String>>,
-    /// Agents nothing is written for that read the file too through a link, in words.
+    /// Agents that read the file too through a link of their own, in words.
     pub beside: BTreeSet<String>,
     /// Those of them who were not there when it was released: the release does not count.
     pub newcomers: BTreeSet<String>,
+    /// What the person has to do about the file before anything can be released into it.
+    pub why: Option<String>,
 }
 
 impl Use {
@@ -289,6 +299,7 @@ impl Use {
             with: None,
             beside: BTreeSet::new(),
             newcomers: BTreeSet::new(),
+            why: None,
         }
     }
 }
@@ -379,6 +390,7 @@ pub fn released(env: &ServiceEnv) -> Result<Option<Uses>> {
                     with,
                     beside: route.beside.values().cloned().collect(),
                     newcomers: words(ledger.newcomers(route)?),
+                    why: None,
                 });
                 if status == Status::Pending {
                     use_.status = status;
@@ -388,9 +400,13 @@ pub fn released(env: &ServiceEnv) -> Result<Option<Uses>> {
     }
     // What was released where nothing can be judged for good is dropped with the next write.
     for stopped in batch.stopped.iter().filter(|s| !s.unsettled) {
+        let details = stopped.error.details.as_ref();
+        let says = details.and_then(|d| d["says"].as_str());
         for (server, id) in &stopped.uses {
             let key = (stopped.target.clone(), server.clone(), id.clone());
-            out.insert(key, Use::pending());
+            let mut now = Use::pending();
+            now.why = says.map(str::to_owned);
+            out.insert(key, now);
         }
     }
     Ok(Some(Uses {

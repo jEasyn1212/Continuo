@@ -1320,7 +1320,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
         },
       ],
       manual_steps: [],
-      reload_required: ["codex"],
+      reload_required: ["work（claude-code）"],
       unverified_native_capabilities: [],
       backup_root: `${HOME}/.config/continuo/backups`,
     });
@@ -1345,6 +1345,7 @@ test("A takeover is confirmed as one plan, and the receipt says where the backup
     "原来指向 /old/x，以后指向 /new/x",
     "先备份到 ~/.config/continuo/backups",
     "以后不要再运行它",
+    "重新打开 work，让它读到新内容",
   ])
     expect(shown).toContain(part);
   await click(/^接管这/);

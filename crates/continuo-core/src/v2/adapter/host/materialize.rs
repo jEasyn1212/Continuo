@@ -4,7 +4,7 @@ use super::HostView;
 use crate::{
     v2::{
         adapter::transforms,
-        contract::{Code, FileOp, NodeKind, NodeState, ReadOnlyView},
+        contract::{paths::no_file, Code, FileOp, NodeKind, NodeState, ReadOnlyView},
     },
     Result,
 };
@@ -70,7 +70,11 @@ impl MaterializeView<'_> {
             return Ok(None);
         };
         if stat.kind != NodeKind::File {
-            return Err(Code::Blocked.err("structured key target is not a regular file"));
+            let node = transforms::current_node(self.view, path)?;
+            return Err(match node {
+                Some(node) => no_file(path, &node),
+                None => Code::ExternalChange.err("file vanished while reading"),
+            });
         }
         let (real, content) = host
             .read_raw(path)?

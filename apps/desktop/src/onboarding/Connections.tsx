@@ -101,6 +101,7 @@ interface Use {
   /** See `SecretList`. */
   beside?: string[];
   newcomers?: string[];
+  why?: string;
 }
 
 export const byConnection = (dependents: Dependent[]) => {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
+    contract::paths::InTheWay,
     git::control::{ls_tree, read_blobs},
     library::Reviewed,
     service::onlookers,
@@ -90,6 +91,11 @@ fn read(env: &ServiceEnv, path: &Path) -> Result<Vec<u8>> {
         .ok_or_else(pending)?
         .to_vec())
 }
+/// The folder of the library.
+pub(super) fn library(env: &ServiceEnv) -> Result<PathBuf> {
+    let repo: Repo = super::super::parse(&read(env, &env.paths().repo_state())?)?;
+    Ok(repo.repo)
+}
 fn local_inputs(env: &ServiceEnv) -> Result<[Vec<u8>; 4]> {
     let paths = env.paths();
     Ok([
@@ -108,9 +114,22 @@ fn options(agent: &str, raw: &toml::Table) -> Result<serde_json::Map<String, Val
         .adapters
         .validate_target_extension(agent, map)
 }
+/// A file no secret is put into as it is: `words` say which and what to do.
+fn unfit(path: &Path, why: &str, words: String) -> crate::Error {
+    let details = json!({"reason": "native_mode", "path": path, "why": why, "says": words});
+    Code::Blocked.err(WAIT).details(details)
+}
 fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
     if !path.starts_with(env.home()) || path.starts_with(env.paths().config_dir()) {
         return Err(pending());
+    }
+    if let Some((why, words)) = InTheWay::at(env.home(), path) {
+        let words = match why {
+            // Its agent reads that file, whatever is released to whom.
+            InTheWay::Link => format!("{words}。它读的就是那边的文件，那里有密钥，它就读得到"),
+            InTheWay::HardLink => words,
+        };
+        return Err(unfit(path, why.code(), words));
     }
     let Some(bytes) = identity::read(env.guard(), path, false)? else {
         return Ok(None);
@@ -119,9 +138,18 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
     {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_file() || meta.mode() & 0o7111 != 0 || meta.uid() != unsafe { libc::geteuid() }
-        {
+        let shown = path.display();
+        if !meta.is_file() {
             return Err(reason("native_mode"));
+        }
+        if meta.uid() != unsafe { libc::geteuid() } {
+            let words = format!("{shown} 是别的账户的文件。先把它换成你自己的，再放行");
+            return Err(unfit(path, "owner", words));
+        }
+        if meta.mode() & 0o7111 != 0 {
+            let mode = meta.mode() & 0o7777;
+            let words = format!("{shown} 的权限是 {mode:04o}，像程序，不像配置文件。先把权限改成 0600（终端里 chmod 600 {shown}），再放行");
+            return Err(unfit(path, "mode", words));
         }
         Ok(Some(NodeState::file_mode(bytes.to_vec(), meta.mode())))
     }
@@ -353,10 +381,16 @@ impl Batch {
         let beside = |path: &Path, readers: &BTreeSet<String>| {
             let agents: BTreeSet<String> = readers.iter().filter_map(agent_of).collect();
             let agents = agents.iter().map(String::as_str).collect();
-            let all = onlookers.iter();
+            // Of one agent's profiles that read the same file those that are written come last, and
+            // say so.
+            let all = onlookers.iter().rev();
             all.filter_map(|o| {
                 let seen = o.meets(path, &agents)?;
-                let words = format!("{}（{}）", agent_name(&o.agent), seen.words());
+                let state = match o.written {
+                    true => "Continuo 也在写它",
+                    false => "Continuo 现在不写它",
+                };
+                let words = format!("{}（{state}；{}）", agent_name(&o.agent), seen.words());
                 Some(digest_json(&o.told(seen)).map(|id| (id, words)))
             })
             .collect::<Result<BTreeMap<_, _>>>()
@@ -652,7 +686,10 @@ impl Batch {
         if let Some(differs) = differences(&live)? {
             return Err(about(reason("readers_differ"), "differs", json!(differs)));
         }
-        let before = native(env, &path).map_err(|_| reason("native_mode"))?;
+        let before = native(env, &path).map_err(|e| match why(&e) {
+            "native_mode" => e,
+            _ => reason("native_mode"),
+        })?;
         // Landings whose live version is another one have no say in what is there.
         let index = takers.iter().position(|t| t.active).unwrap_or(0);
         let Taker { display, asks, .. } = takers.into_iter().nth(index).ok_or_else(pending)?;
