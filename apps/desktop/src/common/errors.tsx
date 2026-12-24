@@ -142,7 +142,7 @@ const minutes = (seconds: number) =>
 const RELEASES: Record<string, string> = {
   none_together: "没有能一起重新放行的",
   not_lapsed: "有一条现在不用重新放行，请刷新再看",
-  secret_too_common: "这个密钥太短，或者和别的文字分不开，不能放行",
+  secret_too_common: "这个密钥和文件里别的文字分不清，不能放行",
 };
 /** Nobody can tell which of the two it is. */
 export const AWAY =
