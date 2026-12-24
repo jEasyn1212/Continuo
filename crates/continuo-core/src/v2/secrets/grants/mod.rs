@@ -99,7 +99,7 @@ fn diagnostic(e: crate::Error) -> crate::Error {
         || Code::ProbeFailed.is(&e)
         || refused(&e)
         || transforms::in_their_hands(&e)
-        || keep::says_where(&e)
+        || keep::says_what(&e)
     {
         e
     } else if Code::PlanChanged.is(&e) || Code::ExternalChange.is(&e) {

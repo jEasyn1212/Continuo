@@ -841,10 +841,13 @@ fn open_to_others(path: &Path, mode: u32, servers: &[String]) -> String {
 
 /// The value stands in lines only the person can change, which `lines` names.
 pub(super) const REMAINS: &str = "value_remains";
+/// The value is too much like other text to be released.
+pub(super) const COMMON: &str = "secret_too_common";
 
-pub(super) fn says_where(e: &crate::Error) -> bool {
+/// `e` tells the person what to change about a value.
+pub(super) fn says_what(e: &crate::Error) -> bool {
     let details = e.details.as_ref();
-    details.is_some_and(|d| d["reason"] == REMAINS)
+    details.is_some_and(|d| d["reason"] == REMAINS || d["reason"] == COMMON)
 }
 
 /// Why the value of `server` is not taken out, or why nobody can say that it is.

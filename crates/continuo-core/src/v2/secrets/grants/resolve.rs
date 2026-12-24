@@ -715,6 +715,7 @@ impl Batch {
         };
         let entry = value.insert(route.asks.entry.clone());
         let mut expected = Vec::new();
+        let mut lost = false;
         if route.asks.slots.iter().any(|s| s.variable.is_none()) {
             let key = identity::load(lock, self.backend, &self.account, false)?;
             if key.to_public().to_string() != self.public {
@@ -730,11 +731,9 @@ impl Batch {
                 }
                 let secret = envelope::decrypt(&bytes, &key)?;
                 expected.push(sha256_hex(&secret));
-                slot.fill(
-                    &route.asks.codec,
-                    entry,
-                    std::str::from_utf8(&secret).map_err(|_| pending())?,
-                )?;
+                let text = std::str::from_utf8(&secret).map_err(|_| pending())?;
+                lost |= common(route, text);
+                slot.fill(&route.asks.codec, entry, text)?;
             }
         }
         if !mcp_codec::find_secret_handles(entry).is_empty() {
@@ -762,7 +761,10 @@ impl Batch {
                 true => Err(pending()),
                 false => Ok(()),
             });
-            filtered.map_err(|e| in_plain_sight(route, &ledger).unwrap_or(e))?;
+            filtered.map_err(|e| match lost {
+                true => too_common(route),
+                false => in_plain_sight(route, &ledger).unwrap_or(e),
+            })?;
             let prefix = format!("{}/", route.pointer);
             for record in ledger
                 .records()
@@ -774,7 +776,7 @@ impl Batch {
                 }
             }
             if !expected.is_empty() {
-                return Err(pending());
+                return Err(if lost { too_common(route) } else { pending() });
             }
         }
         let digest = transforms::fragment_sha256(&op.0, after.as_ref())?;
@@ -791,6 +793,29 @@ impl Batch {
         change.fragments = fragments;
         Ok(installed)
     }
+}
+
+/// A value shorter than this is easily a part of something else.
+const SHORT: usize = 8;
+
+/// Nobody finds this value again among other text: it is a word like any other, or one of those
+/// Continuo writes around it.
+fn common(route: &Route, value: &str) -> bool {
+    let around = route.asks.entry.to_string();
+    let texts = [around.as_str(), route.pointer.as_str()];
+    value.chars().count() < SHORT || texts.iter().any(|text| text.contains(value))
+}
+
+fn too_common(route: &Route) -> crate::Error {
+    Code::Blocked
+        .err(format!(
+            "连接「{}」的密钥太短或太常见，{} 里别的文字也会和它一样，放行以后分不清哪里是密钥，所以没有放行。换一个密钥（命令行是 secret.set 和 secret.publish），再放行",
+            route.server,
+            route.path.display()
+        ))
+        .details(json!({
+            "reason": keep::COMMON, "path": route.path, "entry": route.server,
+        }))
 }
 
 /// The value of a secret stands in the file where nothing says it is one, as the text of
