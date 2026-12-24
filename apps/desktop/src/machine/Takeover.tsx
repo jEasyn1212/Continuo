@@ -23,6 +23,7 @@ import {
   useConnection,
   useLinkChoice,
   useLoad,
+  useReopen,
   useTitle,
   type EditedCopy,
 } from "../common";
@@ -342,6 +343,7 @@ function Preview({
 }
 
 function TakenOverReceipt({ done }: { done: TakenOver }) {
+  const reopen = useReopen();
   return (
     <>
       <strong>接管完成，写了 {done.written_paths.length} 个文件</strong>
@@ -349,7 +351,7 @@ function TakenOverReceipt({ done }: { done: TakenOver }) {
         原来的文件备份在 <PathText path={done.backup_path} />
       </p>
       <Listed title="接下来要你自己做" items={done.manual_steps} />
-      <Listed title="要重新加载" items={done.reload_required} />
+      <Listed title="要重新加载" items={done.reload_required.map(reopen)} />
       <Fold title="接管编号">
         <code>{done.batch_id}</code>
       </Fold>

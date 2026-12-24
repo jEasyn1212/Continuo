@@ -309,8 +309,9 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
 /// live or frozen on this machine, and `with` which other landings read the same place: one
-/// release is for all of them. `beside`: agents nothing is written for that read it too, in
-/// words, and `newcomers` those the release does not count for. IDs only.
+/// release is for all of them. `beside`: agents that read it too through a link of their own,
+/// in words, and `newcomers` those the release does not count for. `why`: what to do about the file
+/// before anything can be released into it. IDs only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
     let ledger = effective_ops::ledger(ctx.env)?;
@@ -407,6 +408,7 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }),
             "beside": beside(|s| &s.beside),
             "newcomers": beside(|s| &s.newcomers),
+            "why": status.as_ref().and_then(|s| s.why.as_ref()),
             "target": target,
             "entry": entry,
             "status": match status.as_ref().map(|s| s.status) {

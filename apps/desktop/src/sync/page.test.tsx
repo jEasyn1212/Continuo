@@ -1671,7 +1671,8 @@ test("Landings that read one place are one row, and one release is for all of th
   );
 });
 
-const LINKED = "Codex（它读的 /Users/ann/.codex/config.toml 经链接指到这里）";
+const LINKED =
+  "Codex（Continuo 也在写它；它读的 /Users/ann/.codex/config.toml 经链接指到这里）";
 test("A release that no longer holds is told apart, and can be renewed or taken back", async () => {
   const use = (entry: string, status: string, more: object = {}) => ({
     ...{ id: "github-token", target: "codex", entry, status, with: [] },
@@ -1685,12 +1686,17 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
     uses: [
       // Personal reads the file and does not have the connection.
       use("press", "lapsed", { with: ["codex/personal"] }),
-      use("mirror", "pending"),
+      use("mirror", "pending", {
+        why: "/Users/ann/.codex/config.toml 在别处还有一个硬链接，只改这里，那边会停在旧内容",
+      }),
       use("github", "granted"),
       use("mail", "unknown"),
       use("desk", "recorded"),
       use("fold", "lapsed", {
-        beside: ["Hermes（它读的 /Users/ann/a 经链接指到这里）", LINKED],
+        beside: [
+          "Hermes（Continuo 现在不写它；它读的 /Users/ann/a 经链接指到这里）",
+          LINKED,
+        ],
         newcomers: [LINKED],
       }),
     ],
@@ -1722,10 +1728,16 @@ test("A release that no longer holds is told apart, and can be renewed or taken 
   expect(buttons("desk")).toEqual(["收回"]);
   // Who reads the file through a link, and who of them came after the release.
   expect(row("fold").textContent).toMatch(
-    /多了一个读得到密钥的：Codex（它读的 ~\/\.codex\/config\.toml 经链接/,
+    /多了一个读得到密钥的：Codex（Continuo 也在写它；它读的 ~\/\.codex\/config\.toml 经链接/,
   );
-  expect(row("fold").textContent).toMatch(/它也读得到这个文件：Hermes/);
-  expect(row("mirror").textContent).not.toContain("它也读得到");
+  expect(row("fold").textContent).toMatch(
+    /还有 agent 也读得到这个文件：Hermes/,
+  );
+  expect(row("mirror").textContent).not.toContain("也读得到");
+  // What to do about the file before anything can be released into it.
+  expect(row("mirror").textContent).toMatch(
+    /现在不能放行：~\/\.codex\/config\.toml 在别处还有一个硬链接/,
+  );
 
   await click("现在就收回", within(row("press")));
   await click("去确认");

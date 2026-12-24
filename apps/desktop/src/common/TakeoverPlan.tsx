@@ -1,5 +1,11 @@
 import type { ReactNode } from "react";
-import { AgentLabel, agentName, LandingLabel, useTitle } from "./agents";
+import {
+  AgentLabel,
+  agentName,
+  LandingLabel,
+  useReopen,
+  useTitle,
+} from "./agents";
 import {
   Bullets,
   Degradations,
@@ -204,6 +210,7 @@ export function TakeoverPlan({
   /** More about the blockers. */
   why?: ReactNode;
 }) {
+  const reopen = useReopen();
   const replaced = plan.replaced_links ?? [];
   const kept = plan.kept_links ?? [];
   const chosen = new Set(replaced.map((link) => link.path));
@@ -238,9 +245,12 @@ export function TakeoverPlan({
   const without = [...new Set(unreleased.flatMap((e) => e.path ?? []))];
   // The links are asked about by `OldLinks`, above the plan.
   const blockers = plan.blockers.filter((b) => b.kind !== "unverified_link");
-  // Said once, for all of them: these are links that go, not the agent's files.
+  // Said once, for all of them: these are links that go, not the agent's files. Nor does a secret
+  // go anywhere before it is released, which `waiting` says.
   const effects = plan.effects.filter(
-    (e) => e.kind !== "deletion" || !e.path || !chosen.has(e.path),
+    (e) =>
+      !unreleased.includes(e) &&
+      (e.kind !== "deletion" || !e.path || !chosen.has(e.path)),
   );
   return (
     <section className="plan" aria-label="接管计划">
@@ -440,7 +450,10 @@ export function TakeoverPlan({
         </>
       )}
       <Listed title="要你自己做的" items={steps} />
-      <Listed title="接管后要重新加载" items={plan.reload_required} />
+      <Listed
+        title="接管后要重新加载"
+        items={plan.reload_required.map(reopen)}
+      />
       {plan.unverified_native_capabilities.length > 0 && (
         <Fold title="还没有在真实 agent 上验证过的地方">
           <Bullets
