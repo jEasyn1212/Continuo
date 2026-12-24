@@ -278,6 +278,54 @@ fn interrupted_init_and_destination_change_require_real_local_review() {
     assert_eq!(git(&other, &["rev-parse", "main"], None), head);
 }
 
+/// Git is killed while it makes the library directory. Doing it again makes the rest, instead of
+/// taking the files that are missing for something a person deleted.
+#[test]
+fn a_library_directory_that_was_half_made_is_finished_by_doing_it_again() {
+    let a = Device::new();
+    let b = Device::new();
+    let while_making = |device: &Device, act: &str| {
+        let staging = device.s.dir();
+        fs::create_dir_all(staging.join("info")).unwrap();
+        fs::write(staging.join("info/attributes"), "sets/* filter=other\n").unwrap();
+        let smudge = format!("sh -c '{act}; cat'");
+        git(staging, &["config", "filter.other.smudge", &smudge], None);
+    };
+    bare(&a.remote());
+    let remote = a.remote();
+    let steps = [
+        (
+            &a,
+            "repo.init",
+            json!({"device": "alpha", "repo": "~/library"}),
+        ),
+        (
+            &b,
+            "repo.join",
+            json!({"device": "bravo", "repo": "~/library", "remote": remote}),
+        ),
+    ];
+    for (device, method, params) in steps {
+        let lock = device.svc.env().lock().unwrap();
+        device.s.init(&lock).unwrap();
+        drop(lock);
+        while_making(device, "kill -9 0");
+        let stopped = device.call(method, params.clone()).unwrap_err();
+        assert_eq!(stopped.code, "git_failed", "{method}: {stopped}");
+        assert!(device.root().join(".git").exists(), "{method}");
+        assert!(!device.root().join("sets/common.toml").exists(), "{method}");
+        while_making(device, ":");
+        device.call(method, params).unwrap();
+        assert!(device.root().join("sets/common.toml").exists(), "{method}");
+        let set = |url: &Path| a.call("repo.remote", json!({ "remote": url })).unwrap();
+        if method == "repo.init" {
+            set(&remote);
+        }
+        device.call("sync.run", json!({})).unwrap();
+        assert_eq!(git(&device.root(), &["status", "--porcelain"], None), "");
+    }
+}
+
 #[test]
 fn quarantine_then_rebuild_from_trusted_base_without_replaying_unselected_files() {
     let a = Device::new();
@@ -1628,7 +1676,7 @@ fn third_clone_added_header_stays_frozen_until_decide_then_grant() {
         "sync.decide",
         "{blocked:?}"
     );
-    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status,"with":[]}]);
+    let uses = |status: &str| json!([{"id":"paper-token","target":"claude-code","entry":"paper","status":status,"with":[],"manual_steps":[]}]);
     let secrets = || a.call("secret.list", json!({})).unwrap()["uses"].clone();
     assert_eq!(secrets(), uses("pending"));
     a.call("sync.decide", decision.clone()).unwrap();

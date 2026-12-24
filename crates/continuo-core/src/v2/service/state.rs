@@ -14,6 +14,7 @@ use crate::{
         layout::single::Selection,
         library::Library,
         secrets::sealed::Opener,
+        sync::declined,
     },
     Error, Result,
 };
@@ -144,22 +145,36 @@ impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
     pub fn refusal(&self, env: &ServiceEnv) -> Error {
         let items = self.ledger.waiting(None);
+        let links = leaving::holding(env, self).unwrap_or_default();
+        let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
+        let next = if !items.is_empty() {
+            format!("{}; what one change of library code stopped (`code_changes`) can be decided at once; local.status, local.plan and local.reclaim keep working on everything else", self.ledger.settle(None))
+        } else if links.is_empty() || self.declined(env) {
+            // All of it was decided: what was refused or taken back keeps it.
+            "what was refused or taken back keeps the active library where it is: `declined` in sync.held lists such code, and sync.unpin with those `items` asks about it again; local.status, local.plan and local.reclaim keep working on everything else".to_owned()
+        } else {
+            message = leaving::held_by(env, &links);
+            leaving::BY_LINKS.to_owned()
+        };
         let mut details = json!({
             "commit": self.head,
             "checkout": self.checkout,
             "items": items,
-            "next": format!("{}; local.status, local.plan and local.reclaim keep working on everything else", self.ledger.settle(None)),
+            "next": next,
         });
-        let links = leaving::holding(env, self).unwrap_or_default();
-        let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
         if !links.is_empty() {
             details["links"] = json!(links);
-            if items.is_empty() {
-                details["next"] = json!(leaving::BY_LINKS);
-                message = leaving::held_by(env, &links);
-            }
         }
         Code::Blocked.err(message).details(details)
+    }
+
+    /// Code was refused or taken back that connections load from the active worktree.
+    fn declined(&self, env: &ServiceEnv) -> bool {
+        let whole = active(env).and_then(|a| {
+            let staging = trusted_staging(env, &a.state);
+            declined(&staging, &a.state.repo, env.home(), &self.ledger)
+        });
+        whole.is_ok_and(|(_, whole)| !whole.is_empty())
     }
 }
 

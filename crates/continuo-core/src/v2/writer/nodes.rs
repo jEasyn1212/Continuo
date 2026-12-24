@@ -5,7 +5,8 @@
 use super::{
     changed,
     places::{DirId, Places},
-    same, Code, NodeState, Result, Writer,
+    progress::BEGAN,
+    same, Code, NodeState, Result, Step, Writer,
 };
 use std::{
     collections::BTreeSet,
@@ -42,9 +43,13 @@ fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
 // (never a slash or ".."). No lookup traverses a caller-supplied symlink.
 fn open_at(dir: &File, leaf: &CStr, flags: i32) -> io::Result<File> {
     let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-    // SAFETY: fd and string outlive the call. The variadic mode, only used for a new file, is
-    // promoted to int: nobody may open what is not finished, see `unfinished`.
-    let fd = check(unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, 0) })?;
+    // Nobody may open a new temporary file before it is finished, see `unfinished`.
+    let mode = match flags & libc::O_EXCL {
+        0 => 0o600,
+        _ => 0,
+    };
+    // SAFETY: fd and string outlive the call. The variadic mode is promoted to int.
+    let fd = check(unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, mode) })?;
     // SAFETY: openat returned a new, owned descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
@@ -136,6 +141,30 @@ pub(super) fn private_dir(path: &Path) -> Result<()> {
         dir.set_permissions(fs::Permissions::from_mode(0o700))?;
         dir.sync_all()?;
     }
+    Ok(())
+}
+
+/// Add `text` to a file of the writer's own, or `start` it.
+pub(super) fn append(path: &Path, start: bool, text: &str) -> Result<()> {
+    validate(path)?;
+    let dir = directory(path.parent().ok_or_else(unsafe_path)?, false)?.ok_or_else(changed)?;
+    let new = if start {
+        libc::O_CREAT | libc::O_TRUNC
+    } else {
+        0
+    };
+    let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
+    let mut file = open_at(&dir, &leaf, libc::O_WRONLY | libc::O_APPEND | new)?;
+    if start {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file.write_all(text.as_bytes())?)
+}
+
+/// Makes the directory `path` is in, and those above it.
+pub(super) fn make_parent(path: &Path) -> Result<()> {
+    validate(path)?;
+    directory(path.parent().ok_or_else(unsafe_path)?, true)?;
     Ok(())
 }
 
@@ -360,10 +389,9 @@ fn rename_new(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
-/// The directory of `path` is not where it was when it was opened, or when this transaction
-/// began. What was written into it went along.
-fn displaced(path: &Path) -> crate::Error {
-    let dir = path.parent().unwrap_or(path);
+/// Directory `dir` is not where it was when it was opened, or when this transaction began. What
+/// was written into it went along.
+pub(super) fn displaced(dir: &Path) -> crate::Error {
     Code::ExternalChange
         .err("a directory was moved or replaced while it was being written in; the journal is kept")
         .details(serde_json::json!({ "paths": [dir], "moved": [dir] }))
@@ -399,22 +427,27 @@ impl Writer {
     /// Take away the temporary file `path`, still as [`unfinished`] as recovery found it.
     pub(super) fn discard(&self, path: &Path, most: usize, places: &Places) -> Result<()> {
         validate(path)?;
-        let dir = directory(path.parent().ok_or_else(unsafe_path)?, false)?.ok_or_else(changed)?;
-        if !places.hold(path, id(&dir)?) {
-            return Err(displaced(path));
-        }
+        let above = path.parent().ok_or_else(unsafe_path)?;
+        let dir = directory(above, false)?.ok_or_else(changed)?;
+        let opened = id(&dir)?;
+        let in_place = || match places.hold(path, opened) {
+            true => Ok(()),
+            false => Err(displaced(above)),
+        };
         if !unfinished_at(&dir, path, most)? {
             return Err(changed());
         }
         self.checkpoint("cleanup", "publish")?;
+        in_place()?;
         let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
         unlink(&dir, &leaf, false)?;
         self.checkpoint("cleanup", "remove")?;
         dir.sync_all()?;
-        self.checkpoint("cleanup", "dirsync")
+        self.checkpoint("cleanup", "dirsync")?;
+        in_place()
     }
 
-    /// `places` is where the transaction writes; `None` for this writer's own files.
+    /// `step` belongs to the transaction; `None` for this writer's own files.
     pub(super) fn replace(
         &self,
         phase: &str,
@@ -422,7 +455,7 @@ impl Writer {
         before: &Option<NodeState>,
         after: &Option<NodeState>,
         temp: &str,
-        places: Option<&Places>,
+        step: Option<Step<'_>>,
     ) -> Result<()> {
         validate(path)?;
         let dir = directory(
@@ -433,9 +466,15 @@ impl Writer {
         let leaf = name(path.file_name().ok_or_else(unsafe_path)?)?;
         let tmp = name(OsStr::new(temp))?;
         let opened = id(&dir)?;
-        let in_place = || match places {
-            Some(places) if !places.hold(path, opened) => Err(displaced(path)),
+        let in_place = || match &step {
+            Some(step) if !step.places.hold(path, opened) => {
+                Err(displaced(path.parent().unwrap_or(path)))
+            }
             _ => Ok(()),
+        };
+        let begin = || match step.as_ref().and_then(|step| step.begins) {
+            Some(index) => self.note(BEGAN, index),
+            None => Ok(()),
         };
         if let (Some(NodeState::DirMode { .. }), Some(NodeState::DirMode { mode })) =
             (before, after)
@@ -445,6 +484,7 @@ impl Writer {
                 return Err(changed());
             }
             let node = open_at(&dir, &leaf, libc::O_DIRECTORY)?;
+            begin()?;
             in_place()?;
             node.set_permissions(fs::Permissions::from_mode(*mode))?;
             self.checkpoint(phase, "chmod")?;
@@ -510,10 +550,19 @@ impl Writer {
             std::mem::forget(staged);
             return Err(changed());
         }
+        // Somebody else changed the node meanwhile: the new one stays staged next to it, which
+        // tells recovery that it never took its place.
+        let theirs = |staged: Option<Temp<'_>>| {
+            if phase == "node" {
+                std::mem::forget(staged);
+            }
+        };
         // Re-check late, after potentially slow staging and immediately before publication.
         if !same(&read_at(&dir, &leaf)?, before) {
-            return Err(changed());
+            theirs(staged);
+            return Err(changed().details(serde_json::json!({ "paths": [path] })));
         }
+        begin()?;
         self.checkpoint(phase, "publish")?;
         in_place()?;
         if let Some(staged) = staged {
@@ -526,7 +575,12 @@ impl Writer {
                 in_place()?;
             }
             if swap || before.is_none() {
-                rename_new(&dir, &tmp, &leaf).map_err(|e| not_placed(path, e))?;
+                if let Err(e) = rename_new(&dir, &tmp, &leaf) {
+                    if e.raw_os_error() == Some(libc::EEXIST) {
+                        theirs(Some(staged));
+                    }
+                    return Err(not_placed(path, e));
+                }
             } else {
                 rename_over(&dir, &tmp, &leaf)?;
             }

@@ -4,6 +4,7 @@
 //! a file that is not what they confirmed any more is left alone, and the entry stays encrypted.
 use crate::{
     v2::{
+        adapter::host::{twice, TWICE},
         contract::{Changeset, Code, FileChange, NodeState, Ownership, TxLock},
         secrets::sealed::{open_to_others, OTHERS},
         service::ServiceEnv,
@@ -73,9 +74,15 @@ impl Tighten {
         self.0.is_empty()
     }
 
-    /// `tightens` of the preview.
+    /// `tightens` of the preview. One with `why` cannot be closed as it is now.
     pub fn rows(&self) -> Vec<Value> {
-        let row = |f: &Open| json!({"path": f.path, "from": octal(f.mode)});
+        let row = |f: &Open| {
+            let mut row = json!({"path": f.path, "from": octal(f.mode)});
+            if twice(&f.path) {
+                row["why"] = json!(TWICE);
+            }
+            row
+        };
         self.0.iter().map(row).collect()
     }
 
@@ -83,7 +90,10 @@ impl Tighten {
     pub fn lines(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.0.iter().map(|f| {
             let (path, from, to) = (f.path.display(), octal(f.mode), octal(f.mode & !OTHERS));
-            let line = format!("推送成功后把 {path} 的权限从 {from} 收紧为 {to}，只有你能读");
+            let line = match twice(&f.path) {
+                true => format!("{path} 的权限是 {from}，收不紧，别的账户还能读：{TWICE}"),
+                false => format!("推送成功后把 {path} 的权限从 {from} 收紧为 {to}，只有你能读"),
+            };
             (path.to_string(), line)
         })
     }
@@ -103,9 +113,15 @@ impl Tighten {
                     continue;
                 }
                 Ok(false) => "edited",
+                // Taking permissions from one name would take them from the other.
+                Err(_) if twice(&file.path) => "hard_link",
                 Err(e) => reason(&e),
             };
-            (out.not_tightened).push(json!({"path": file.path, "reason": reason}));
+            let mut row = json!({"path": file.path, "reason": reason});
+            if reason == "hard_link" {
+                row["why"] = json!(TWICE);
+            }
+            out.not_tightened.push(row);
         }
         out
     }

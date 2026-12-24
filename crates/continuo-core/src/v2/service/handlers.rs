@@ -7,7 +7,9 @@
 use super::{
     adapter_ops, batch_ops, drift_ops, effective_ops, entry_ops,
     history_view::connection,
-    import_ops, library_ops, native_ops, repo_ops, round_ops,
+    import_ops, library_ops, native_ops,
+    releases::Releases,
+    repo_ops, round_ops,
     state::{active, trusted_staging},
     sync_ops, takeover_ops, targets, vars_ops, Ctx, Prepared, Service, ServiceEnv, Tx,
 };
@@ -19,7 +21,6 @@ use crate::{
         },
         effects::{self as fx, Slot},
         secrets::{grants, publish},
-        takeover::verify,
         writer::Writer,
     },
     Result,
@@ -183,6 +184,10 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         "secret.grant" => grants::handler(),
         "secret.revoke" => grants::revoke::handler(),
         "secret.list" => Handler::Read(secret_list),
+        "library.encrypt" => Handler::Mutate {
+            prepare: publish::prepare,
+            commit: library_ops::encrypt_commit,
+        },
         other => return publish::handler(other),
     })
 }
@@ -294,32 +299,21 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
     Ok((programs, variables, Some(sha256_hex(text.as_bytes()))))
 }
 
-/// A release that does not count any more is no secret taken back.
-const LAPSED: &str = "以前的放行不算数了：换了布局，或者连接、程序、读它的 agent 有了变化。要接着用就重新放行；在那之前，agent 文件里原来的密钥还在";
-
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
-/// live or frozen on this machine, and `with` which other landings read the same place: one
-/// release is for all of them. IDs only.
+/// live or frozen on this machine, `with` which other landings read the same place (one release
+/// is for all of them), and `manual_steps` what to do where a release does not count any more.
+/// IDs and paths only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
-    let ledger = effective_ops::ledger(ctx.env)?;
+    // A write that was cut off may have left the ledger half done: that is what is wrong then.
+    let ledger = effective_ops::ledger(ctx.env)
+        .map_err(|e| Writer::new(ctx.env.paths()).settled().err().unwrap_or(e))?;
     let mut uses = BTreeMap::new();
     for (target, landing) in &ledger.landings {
         for m in &landing.target.mcp {
             for id in fx::secret_ids(&m.fields) {
-                uses.insert((target.clone(), m.id.clone(), id), None);
+                uses.insert((target.clone(), m.id.clone(), id), false);
             }
-        }
-    }
-    if !uses.is_empty() {
-        let released = with_grant_host(ctx.env, "secret.grant", || grants::released(ctx.env))
-            .and_then(|released| released)
-            .unwrap_or(None);
-        for (key, status) in &mut uses {
-            *status = match &released {
-                Some(released) => released.get(key).copied(),
-                None => Some(false),
-            };
         }
     }
     // A frozen connection cannot take a secret before it is accepted.
@@ -330,28 +324,24 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
                 continue;
             }
             for id in fx::secret_ids(&connection(&staging, commit, &h.key.id)?) {
-                uses.entry((h.key.target.clone(), h.key.id.clone(), id))
-                    .or_insert(Some(false));
+                let key = (h.key.target.clone(), h.key.id.clone(), id);
+                uses.entry(key).or_insert(true);
             }
         }
     }
-    // Where each connection is written, who reads it there, and whether a release that does not
-    // count any more is still in the file.
+    if uses.is_empty() {
+        out["uses"] = json!([]);
+        return Ok(out);
+    }
+    // Who else reads each connection where it is written.
     let owned = Writer::new(ctx.env.paths()).ownership()?;
-    let host = ctx.env.adapters();
-    let readers = grants::Readers::live(&host, &ledger);
-    let released = grants::Released {
-        live: &ledger,
-        host: &host,
-        paths: ctx.env.paths(),
-    };
+    let readers = grants::Readers::live(&ctx.env.adapters(), &ledger);
     let mut with: BTreeMap<(&String, &str), BTreeSet<String>> = BTreeMap::new();
-    let mut standing = BTreeSet::new();
-    for (path, f) in owned
+    let all = owned
         .iter()
-        .flat_map(|(p, all)| all.iter().map(move |f| (p, f)))
-    {
-        let Some(entry) = grants::server(f).filter(|_| f.sha256.is_some()) else {
+        .flat_map(|(p, all)| all.iter().map(move |f| (p, f)));
+    for (path, f) in all.filter(|(_, f)| f.sha256.is_some()) {
+        let Some(entry) = grants::server(f) else {
             continue;
         };
         for target in &f.readers {
@@ -359,33 +349,21 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             all.extend(readers.of(path, Some(f)));
             all.remove(target);
         }
-        let node = verify::read_node(ctx.env.guard(), path).unwrap_or_default();
-        for target in released
-            .standing(path, f, node.as_ref())
-            .unwrap_or_default()
-        {
-            standing.insert((target, entry));
-        }
     }
-    let mut rows = Vec::new();
-    for ((target, entry, id), status) in &uses {
-        let standing = standing.contains(&(target.clone(), entry.as_str()));
-        let lapsed = *status == Some(false) && standing;
-        rows.push(json!({
+    let releases = Releases::load(ctx.env, &ledger)?;
+    let rows = uses.iter().map(|(key, frozen)| {
+        let (target, entry, id) = key;
+        let (status, steps) = releases.status(key, *frozen);
+        json!({
             "id": id,
             "with": with.get(&(target, entry.as_str())).cloned().unwrap_or_default(),
             "target": target,
             "entry": entry,
-            "status": match status {
-                Some(true) => "granted",
-                Some(false) if standing => "lapsed",
-                Some(false) => "pending",
-                None => "unknown",
-            },
-            "manual_steps": if lapsed { vec![LAPSED] } else { vec![] },
-        }));
-    }
-    out["uses"] = json!(rows);
+            "status": status,
+            "manual_steps": steps,
+        })
+    });
+    out["uses"] = rows.collect();
     Ok(out)
 }
 

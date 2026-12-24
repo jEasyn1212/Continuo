@@ -2,10 +2,7 @@
 //! process that dies, files changed since the takeover, and the retry that finishes it.
 use super::*;
 use continuo_core::v2::takeover::{RevertPreview, RevertReport};
-use std::{
-    cell::Cell,
-    panic::{catch_unwind, AssertUnwindSafe},
-};
+use std::{cell::Cell, os::unix::process::ExitStatusExt, process::Command};
 
 const STEPS: [&str; 3] = [
     "before_revert_apply",
@@ -32,9 +29,66 @@ pub(super) type Machine = (
     Option<String>,
 );
 
+/// The directory a child process works in, the library there, what to do and where to die.
+const CHILD: [&str; 5] = [
+    "CONTINUO_C5_CHILD",
+    "CONTINUO_C5_REPO",
+    "CONTINUO_C5_COMMIT",
+    "CONTINUO_C5_RUNS",
+    "CONTINUO_C5_STEP",
+];
+
+/// Not a test of its own: the process [`Lab::killed`] starts.
+#[test]
+fn a_process_to_be_killed() {
+    let [Some(root), Some(repo), Some(commit), Some(runs), Some(step)] =
+        CHILD.map(|name| std::env::var(name).ok())
+    else {
+        return;
+    };
+    let mut env = ThreeAgentEnv::at(Path::new(&root));
+    (env.repo_id, env.commit) = (repo, commit);
+    let lab = Lab::of(env);
+    match runs.as_str() {
+        "takeover" => super::c5_skills::die_while_taking_over(lab, &step),
+        batch => drop(lab.revert(batch, &[], |s| s == step && die()).unwrap()),
+    }
+    std::process::exit(0);
+}
+
+/// Ends this process like a power cut: nothing is closed, unlocked or cleaned up by it.
+pub(super) fn die() -> bool {
+    // SAFETY: raise has no preconditions, and nothing runs after SIGKILL.
+    unsafe { libc::raise(libc::SIGKILL) };
+    unreachable!()
+}
+
 impl Lab {
     pub fn new() -> Self {
-        let env = ThreeAgentEnv::new();
+        Self::of(ThreeAgentEnv::new())
+    }
+
+    /// Runs a `takeover`, or the revert of a batch, on this machine in a process of its own that
+    /// is killed at `step`. Whether it came that far.
+    pub fn killed(&self, runs: &str, step: &str) -> bool {
+        let env = &self.env;
+        let root = env.home.parent().unwrap().to_str().unwrap();
+        let values = [root, &env.repo_id, &env.commit, runs, step];
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("c5_revert::a_process_to_be_killed")
+            .env("HOME", &env.home)
+            .envs(CHILD.into_iter().zip(values))
+            .output()
+            .unwrap();
+        match (out.status.code(), out.status.signal()) {
+            (None, Some(libc::SIGKILL)) => true,
+            (Some(0), None) => false,
+            _ => panic!("{runs} {step}: {out:?}"),
+        }
+    }
+
+    fn of(env: ThreeAgentEnv) -> Self {
         let writer = env.writer();
         Self {
             approved: env.approved(),
@@ -218,14 +272,6 @@ fn a_failed_revert_puts_the_whole_batch_back_and_can_be_tried_again() {
     lab.closed(&batch);
 }
 
-/// The record as it is on disk, while the lock is held.
-fn recorded(lab: &Lab) -> Vec<String> {
-    let state = continuo_core::v2::takeover::store::load_state(&lab.env.paths).unwrap();
-    let mut out: Vec<String> = state.given_back.into_iter().map(|g| g.target).collect();
-    out.sort();
-    out
-}
-
 /// The process dies at each step. Recovery finishes the revert or puts it back whole; either
 /// way the batch ends as it was before the takeover.
 #[test]
@@ -237,16 +283,9 @@ fn a_revert_killed_at_any_step_is_recovered_whole() {
         let taken = lab.machine();
         let all = lab.targets(&batch);
         assert_eq!(lab.given_back(), Vec::<String>::new());
-        let died = catch_unwind(AssertUnwindSafe(|| {
-            lab.revert(&batch, &[], |s| {
-                // On record before the first file is written.
-                assert_eq!(recorded(&lab), all, "{s}");
-                assert_ne!(s, step, "the process dies here");
-                false
-            })
-        }));
-        assert!(died.is_err(), "{step}");
+        assert!(lab.killed(&batch, step), "{step}");
         assert!(lab.state().pending.is_some(), "{step}");
+        // On record before the first file is written.
         assert_eq!(lab.given_back(), all, "{step}");
         match lab.with(|_| false, |t, lock| t.recover(lock)).unwrap() {
             // Everything was back already when it died.

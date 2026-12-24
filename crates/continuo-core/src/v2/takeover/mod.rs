@@ -50,7 +50,7 @@ use revert::paused_by;
 use crate::{
     v2::{
         adapter::{
-            host::AdapterHost,
+            host::{self, AdapterHost},
             planner::KnownReader,
             transforms::{self, swap},
         },
@@ -73,6 +73,7 @@ use std::{
 };
 
 const REVERT_INCOMPLETE_LABEL: &str = "退回未完成";
+pub(in crate::v2) const NOT_YET: &str = "还不能接管，解决这些以后再重新预览";
 
 /// Host-supplied inputs for takeover (mirroring C4 `sync::Hooks`).
 pub trait Hooks {
@@ -240,6 +241,13 @@ fn check_lock(paths: &LocalPaths, guard: &PathGuard, lock: &TxLock) -> Result<()
     Ok(())
 }
 
+/// The files an error of the writer says it is stuck on.
+fn named(err: &crate::Error) -> Vec<PathBuf> {
+    let paths = err.details.as_ref().and_then(|d| d["paths"].as_array());
+    let texts = paths.into_iter().flatten().filter_map(|p| p.as_str());
+    texts.map(PathBuf::from).collect()
+}
+
 fn redact_effects(effects: &Effects) -> Effects {
     Effects(
         effects
@@ -292,9 +300,7 @@ impl Takeover<'_> {
         preview: &TakeoverPreview,
     ) -> Result<Confirmation> {
         if !preview.ready {
-            return Err(Code::Blocked
-                .err("takeover preview is blocked; resolve all blockers before confirming")
-                .details(serde_json::json!({ "blockers": preview.blockers })));
+            return Err(preview.refused(NOT_YET));
         }
         let binding = preview
             .binding
@@ -461,9 +467,7 @@ impl Takeover<'_> {
             return abort_before_write(
                 &mut state,
                 &mut sync_status,
-                Code::Blocked
-                    .err("锁内复核发现阻断项，整体中止接管，未写入任何原生文件")
-                    .details(serde_json::json!({ "blockers": computed.preview.blockers })),
+                (computed.preview).refused("锁内复核发现阻断项，整体中止接管，未写入任何原生文件"),
             );
         }
         if computed.preview.plan != expected_plan || computed.preview.plan != proof.binding() {
@@ -583,10 +587,12 @@ impl Takeover<'_> {
         }
 
         // Step 7: Execute atomic A3 write + worktree checkout + full readback verification.
+        let readers = host::readers(&unified, &computed.ownership_before);
         let exec_result = (|| -> Result<Option<String>> {
             self.fault("after_switch_begin")?;
             self.fault("before_apply")?;
-            let receipt = self.writer.apply(lock, &unified)?;
+            let receipt = self.writer.apply(lock, &unified);
+            let receipt = receipt.map_err(|e| self.host.placed(e, &readers))?;
             let receipt_id = receipt.map(|r| r.id);
             self.fault("after_apply")?;
             if moves_worktree {
@@ -765,7 +771,7 @@ impl Takeover<'_> {
             Err(err) => {
                 return mark_incomplete(
                     format!("writer recovery failed: {}", err.message),
-                    Vec::new(),
+                    named(&err),
                 );
             }
         }
@@ -803,18 +809,16 @@ impl Takeover<'_> {
                 }
             }
             // Restore active worktree back to `from` commit if it had advanced.
-            let current_head = self.staging.worktree_head(&pending_sw.worktree)?;
-            if current_head != pending_sw.from {
-                if let Some(from) = &pending_sw.from {
-                    if let Err(err) = self.staging.checkout(lock, &pending_sw.worktree, from) {
-                        return mark_incomplete(
-                            format!(
-                                "worktree failed to return to pre-takeover commit: {}",
-                                err.message
-                            ),
-                            vec![pending_sw.worktree.clone()],
-                        );
-                    }
+            if let Some(from) = &pending_sw.from {
+                let to = pending_sw.to.as_deref();
+                if let Err(err) = self.staging.resume(lock, &pending_sw.worktree, from, to) {
+                    return mark_incomplete(
+                        format!(
+                            "worktree failed to return to pre-takeover commit: {}",
+                            err.message
+                        ),
+                        vec![pending_sw.worktree.clone()],
+                    );
                 }
             }
         }
@@ -870,17 +874,29 @@ impl Takeover<'_> {
         sync_status.paused = None;
         sync_status.save(lock)?;
 
+        let mut details = serde_json::json!({
+            "batch_id": backup.batch_id,
+            "rolled_back": true,
+            "legacy_restored": true,
+            "cause_code": cause.code,
+        });
+        // Which place it was, and what helps there, when it was just one.
+        let of = |name: &str| cause.details.as_ref()?.get(name)?.as_str();
+        let why = match (of("path"), of("reason")) {
+            (Some(path), Some(reason)) => {
+                details["target"] = serde_json::json!(of("target"));
+                details["path"] = serde_json::json!(path);
+                details["reason"] = serde_json::json!(reason);
+                format!("{path}：{reason}")
+            }
+            _ => cause.message.clone(),
+        };
         Err(Code::Io
             .err(format!(
                 "接管写入失败，已整批恢复并复验字节、模式、所有权、链接与驱动，旧入口已恢复（未撤回导入提交）：{}",
-                redact(&cause.message)
+                redact(&why)
             ))
-            .details(serde_json::json!({
-                "batch_id": backup.batch_id,
-                "rolled_back": true,
-                "legacy_restored": true,
-                "cause_code": cause.code,
-            })))
+            .details(details))
     }
 
     /// Recover an interrupted takeover or revert journal after a crash/restart, reusing A3
@@ -945,13 +961,8 @@ impl Takeover<'_> {
                         // Native transaction succeeded before crash: finish checkout & verify,
                         // or roll back cleanly if checkout/verification fails.
                         let checkout_ok = if let Some(to) = &sw.to {
-                            if self.staging.worktree_head(&sw.worktree)?.as_deref()
-                                != Some(to.as_str())
-                            {
-                                self.staging.checkout(lock, &sw.worktree, to).is_ok()
-                            } else {
-                                true
-                            }
+                            let from = sw.from.as_deref();
+                            self.staging.resume(lock, &sw.worktree, to, from).is_ok()
                         } else {
                             true
                         };

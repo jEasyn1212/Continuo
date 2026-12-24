@@ -21,22 +21,26 @@
 //! decision or an undo with effects needs `authorize` with a local confirmer.
 mod apply;
 pub mod cadence;
+mod checkout;
 mod compute;
 pub mod grants;
 pub mod launchd;
 mod merge;
 mod native;
+mod order;
 pub mod readers;
 mod together;
+pub use together::{OneChange, With};
 
 pub(crate) use apply::note_stop;
+pub(crate) use checkout::{declined, not_as_approved, Holding};
 pub(crate) use compute::{between, fresh_effects, item_effects, links_into};
-pub(crate) use native::{graded, joined};
+pub(crate) use native::{graded, joined, standing};
 
 use crate::{
     v2::{
         adapter::{
-            host::{AdapterHost, HostView, Stopped},
+            host::{AdapterHost, HostView, Obstacle, Readers, Stopped},
             planner::{
                 retire::{package, Users},
                 KnownReader,
@@ -48,13 +52,13 @@ use crate::{
             Confirmation, Effect, Effects, EntryKind, Fragment, Instance, ResolvedTarget, TxLock,
         },
         effective::{
-            exec::MergeDriver, status::Status, status::Summary, Held, Landing, Ledger, Pin, Record,
-            State,
+            exec::MergeDriver, status::Status, status::Summary, status::Unreachable, Held, Landing,
+            Ledger, Pin, Record, State,
         },
         effects::{AutoApply, Class, EntryKey, Reason, Slot, AUTO_APPLY_DISCLOSURE},
         git::publish::Staging,
         secrets::sealed::Confidential,
-        writer::{SwitchOutcome, Writer},
+        writer::{refused_node, SwitchOutcome, Writer},
     },
     Result,
 };
@@ -78,6 +82,10 @@ pub trait Hooks {
     /// they are never taken for a landing the library removed.
     fn unopened(&self, _commit: &str) -> Result<BTreeMap<String, String>> {
         Ok(BTreeMap::new())
+    }
+    /// Those of [`Self::unopened`] that have a place nobody can read or write now.
+    fn unreachable(&self, _commit: &str) -> Result<Vec<Unreachable>> {
+        Ok(Vec::new())
     }
     /// Landings the layout of `commit` has that are not rendered on this machine (paused, agent
     /// missing, shadowed, unopened), and those it dropped whose agent cannot be judged now, with
@@ -170,6 +178,9 @@ pub struct HeldView {
     pub effects: Effects,
     /// Skills this takes away whose folder stays as a whole when it is accepted now.
     pub kept_packages: Vec<KeptPackage>,
+    /// See [`Held::unreachable`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<Unreachable>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -190,6 +201,9 @@ pub struct Report {
     /// Landings this round left alone because nobody applied them or took them over here yet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_started: Vec<String>,
+    /// Landings that wait as a whole because one of their places cannot be read or written.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<Unreachable>,
     /// Active worktree commit after the switch.
     pub checkout: Option<String>,
     pub advanced: bool,
@@ -300,6 +314,7 @@ impl Engine<'_> {
             since: h.since,
             effects: said(&h.effects),
             kept_packages: kept.remove(&h.key).unwrap_or_default(),
+            unreachable: h.unreachable.clone(),
         };
         Ok(l.held.iter().map(shown).collect())
     }
@@ -320,11 +335,16 @@ impl Engine<'_> {
                         .any(|s| s.kind == EntryKind::Skill && s.id == h.key.id)
             };
             let scope = self.host.scope(&landing.instance)?;
-            let view = HostView::open(&scope.write, &scope.fields)?;
-            // Nobody looks through a link that took the place of the directory it wrote.
+            let view = HostView::open_each(&scope.write, &scope.fields)?;
+            // Nobody looks through a link that took the place of the directory it wrote, or into
+            // what is closed.
             let left = self.host.left_skills(&landing.instance)?;
+            let (id, instance) = (&h.key.target, &landing.instance);
+            let hidden = self.host.obstacles(id, instance, &owned, &[])?;
             let its_place = |p: &&PathBuf| {
-                view::allowed(&scope.write, p) && !left.as_ref().is_some_and(|l| p.starts_with(l))
+                view::allowed(&scope.write, p)
+                    && !left.as_ref().is_some_and(|l| p.starts_with(l))
+                    && !hidden.iter().any(|o| o.hides(p))
             };
             for path in owned.keys().filter(its_place) {
                 let Some(f) = swap::whole(&owned, path).filter(its) else {
@@ -393,10 +413,46 @@ impl Engine<'_> {
             fetched_at,
             later: BTreeSet::new(),
         };
-        let planned = self.compute(&request, true)?;
-        let mut report = self.execute(planned, asked)?;
-        report.recovered = recovered;
-        Ok(report)
+        let mut stuck = compute::Stuck::new();
+        loop {
+            let planned = self.compute(&request, true, stuck.clone())?;
+            let readers = planned.readers.clone();
+            match self.execute(planned, asked) {
+                Ok(mut report) => {
+                    report.recovered = recovered;
+                    return Ok(report);
+                }
+                // What was written goes back, then everything is written again without the
+                // landings that have this place.
+                Err(e) => {
+                    let (o, ids) = self.put_back(e, &readers)?;
+                    let mut again = false;
+                    for id in &ids {
+                        let known = stuck.entry(id.clone()).or_default();
+                        if known.iter().all(|k| k.at != o.at) {
+                            known.push(o.clone());
+                            again = true;
+                        }
+                    }
+                    // Something that goes there without any of them, like a secret to take out.
+                    if !again {
+                        let target = ids.first().map_or("", String::as_str);
+                        return Err(self.host.barred(target, &o));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Give back at once what a failed switch had written, when it failed at a node of some
+    /// landings alone: that node and those landings. Any other failure is returned.
+    fn put_back(&self, e: crate::Error, readers: &Readers) -> Result<(Obstacle, BTreeSet<String>)> {
+        let at = refused_node(&e).and_then(|at| readers.get_key_value(&at));
+        let Some((path, ids)) = at.filter(|(_, ids)| !ids.is_empty()) else {
+            return Err(self.host.placed(e, readers));
+        };
+        self.recover()?;
+        Ok((Obstacle::failed(path, &e), ids.clone()))
     }
 
     /// A round that leaves the agents' files alone: it records what waits for a decision. What
@@ -410,7 +466,7 @@ impl Engine<'_> {
                 fetched_at: None,
                 later: later.clone(),
             };
-            let planned = self.compute(&request, true)?;
+            let planned = self.compute(&request, true, compute::Stuck::new())?;
             if planned.moved.is_empty() {
                 let mut report = self.execute(planned, false)?;
                 report.recovered = recovered;
@@ -450,7 +506,7 @@ impl Engine<'_> {
             record: record.to_owned(),
             repository: false,
         };
-        let planned = self.compute(&request, false)?;
+        let planned = self.compute(&request, false, compute::Stuck::new())?;
         self.prepared(request, Confirm::IfHighRisk, planned)
     }
 
@@ -467,7 +523,7 @@ impl Engine<'_> {
     }
 
     fn prepare(&self, request: Request, confirm: Confirm) -> Result<Prepared> {
-        let planned = self.compute(&request, true)?;
+        let planned = self.compute(&request, true, compute::Stuck::new())?;
         self.prepared(request, confirm, planned)
     }
 
@@ -506,7 +562,7 @@ impl Engine<'_> {
     /// any change since the preview makes the confirmation stale.
     pub fn commit(&self, prepared: Prepared, proof: Option<&Confirmation>) -> Result<Report> {
         self.recover()?;
-        let again = self.compute(&prepared.request, true)?;
+        let again = self.compute(&prepared.request, true, compute::Stuck::new())?;
         if again.binding.digest()? != prepared.binding {
             return Err(Code::ConfirmationStale
                 .err("the change was confirmed against an older state; preview again")
@@ -522,38 +578,47 @@ impl Engine<'_> {
                     "summary": prepared.summary,
                 })));
         }
-        // Asked for this one time, and never repeated by itself.
-        self.execute(again, true)
+        // Only what was confirmed is written: all of it, or nothing. Asked for this one time, and
+        // never repeated by itself.
+        let readers = again.readers.clone();
+        let placed = |e| self.host.placed(e, &readers);
+        self.execute(again, true).map_err(placed)
     }
 
-    /// Keep the approved version and do not offer this candidate again (`sync.decide`
+    /// Keep the approved versions and do not offer these candidates again (`sync.decide`
     /// revoke). A later, different candidate asks first.
-    pub fn revoke(&self, key: &EntryKey) -> Result<()> {
+    pub fn revoke(&self, keys: &BTreeSet<EntryKey>) -> Result<()> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
-        let held = l
-            .held(key)
-            .cloned()
-            .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
-        l.held.retain(|h| &h.key != key);
-        l.pins.retain(|p| &p.key != key);
-        l.pins.push(Pin {
-            key: key.clone(),
-            undone: held.candidate,
-            record: String::new(),
-            at: self.now,
-        });
+        let codes = self.codes(&l)?;
+        for key in keys {
+            let held = l
+                .held(key)
+                .cloned()
+                .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+            // Refusing what else a connection waits for leaves its code as it was refused.
+            let before = l.pin(key).and_then(|p| p.code.clone());
+            l.held.retain(|h| &h.key != key);
+            l.pins.retain(|p| &p.key != key);
+            l.pins.push(Pin {
+                key: key.clone(),
+                undone: held.candidate,
+                record: String::new(),
+                at: self.now,
+                code: codes.get(key).cloned().or(before),
+            });
+        }
         self.write_ledger(&l, &loaded.node)
     }
 
-    /// Release a pin; the next round classifies the entry again.
-    pub fn unpin(&self, key: &EntryKey) -> Result<()> {
+    /// Release pins; the next round classifies the entries again.
+    pub fn unpin(&self, keys: &BTreeSet<EntryKey>) -> Result<()> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
-        if !l.pins.iter().any(|p| &p.key == key) {
+        if keys.iter().any(|key| l.pin(key).is_none()) {
             return Err(Code::NotFound.err("this entry is not pinned"));
         }
-        l.pins.retain(|p| &p.key != key);
+        l.pins.retain(|p| !keys.contains(&p.key));
         self.write_ledger(&l, &loaded.node)
     }
 

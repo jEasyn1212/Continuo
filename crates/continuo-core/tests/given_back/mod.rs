@@ -8,7 +8,7 @@ use continuo_core::v2::{
     writer::Writer,
 };
 use std::{
-    os::unix::fs::symlink,
+    os::unix::fs::{symlink, PermissionsExt},
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
@@ -304,6 +304,54 @@ fn decisions_and_layout_changes_leave_what_was_given_back_alone() {
     assert_eq!(everything(&house), files);
 }
 
+/// The library has the notes of a landing in another order by the time it is given back. The round
+/// that belongs to the revert leads its links to approved copies, and writes the file no other way
+/// than it was: the new order comes with the person's own apply.
+#[test]
+fn the_order_of_what_was_given_back_stays() {
+    let house = House::new();
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cc/skills/fold/SKILL.md", FOLD);
+    house.import_all();
+    let (one, other) = ("\"claude-code-instructions\",", "\"extra\",");
+    let set = house.at_main("sets/common.toml").unwrap();
+    house.pushed_by_another("notes/extra.md", "---\ntitle: Extra\n---\n\nMore rules.\n");
+    house.pushed_by_another(
+        "sets/common.toml",
+        &set.replacen(one, &format!("{one} {other}"), 1),
+    );
+    house.follows();
+    // In use before the takeover, so the notes are still Continuo's after the revert.
+    fs::remove_dir_all(house.home.join("paper")).unwrap();
+    fs::create_dir_all(house.home.join("paper/cc")).unwrap();
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    let text = house.read("paper/cc/CLAUDE.md");
+    let at = |text: &str, line| text.find(line).unwrap();
+    assert!(at(&text, "Desk rules.") < at(&text, "More rules."));
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.follows();
+    house.import_all();
+    let batch = house.take_over();
+    house.follows();
+
+    let set = house.at_main("sets/common.toml").unwrap();
+    let turned = (set.replacen(one, "one", 1).replacen(other, one, 1)).replacen("one", other, 1);
+    house.pushed_by_another("sets/common.toml", &turned);
+    house.follows();
+    let now = house.read("paper/cc/CLAUDE.md");
+    assert!(at(&now, "More rules.") < at(&now, "Desk rules."));
+    house.give_back(&batch);
+    assert_eq!(house.read("paper/cc/CLAUDE.md"), text);
+    let link = fs::read_link(house.home.join("paper/cc/skills/fold")).unwrap();
+    assert!(!link.starts_with(house.home.join("library")), "{link:?}");
+    house.follows();
+    assert_eq!(house.read("paper/cc/CLAUDE.md"), text);
+    assert_eq!(house.left(), TARGETS);
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    assert_eq!(house.read("paper/cc/CLAUDE.md"), now);
+}
+
 /// A link of the person's own that led into the library's checkout: the checkout moves on, what
 /// the link shows does not, and a second takeover and revert keep it so.
 #[test]
@@ -328,6 +376,61 @@ fn a_link_into_the_checkout_keeps_its_content_after_a_revert() {
         assert!(library.contains(text));
         assert_eq!(house.read("paper/cc/skills/fold/SKILL.md"), FOLD);
     }
+}
+
+/// Codex waits for a new text while `dir` cannot be written, and hermes is given back: that works,
+/// and the round that belongs to it answers what `stopped` looks at, as one alone does. The next
+/// one writes what is left.
+fn given_back_while_nothing_can_be_written_in(dir: &str, stopped: impl Fn(&Value)) {
+    let house = House::new();
+    house.uninstall("hermes");
+    house.put("paper/cc/CLAUDE.md", "Desk rules.\n");
+    house.put("paper/cx/AGENTS.md", "Codex rules.\n");
+    house.import_all();
+    house.take_over();
+    house.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
+    house.put("paper/hm/SOUL.md", "Soul.\n");
+    house.import_all();
+    let batch = house.take_over();
+
+    let dir = house.home.join(dir);
+    let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+    house.pushed_by_another("notes/codex-instructions.md", "New codex rules.\n");
+    mode(0o500);
+    // A sync says itself that the local Git repository failed it.
+    let alone = house.call("sync.run", json!({}));
+    stopped(&alone.unwrap_or_else(|e| json!({"apply": {"error": e}})));
+    let (_, done) = house.give_back(&batch);
+    stopped(&done);
+    mode(0o755);
+    assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 0);
+    let round = house.ok("sync.run", json!({}));
+    assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
+    house.follows();
+    assert_eq!(house.left(), ["hermes"]);
+    assert_eq!(house.times("paper/cx/AGENTS.md", "New codex rules."), 1);
+    assert_eq!(house.read("paper/hm/SOUL.md"), "Soul.\n");
+}
+
+/// The round that belongs to a revert cannot follow the library: it is tried once, its files are
+/// back as they were, and the next one follows. More than that would have given up on it.
+#[test]
+fn a_round_after_a_revert_that_fails_is_tried_once() {
+    given_back_while_nothing_can_be_written_in("library/notes", |round| {
+        let error = &round["apply"]["error"];
+        assert_eq!(error["details"]["rolled_back"], true, "{error:#}");
+    });
+}
+
+/// Nothing can be written for another agent: that is seen before anything is written, so only
+/// that agent waits, and there is no error.
+#[test]
+fn a_round_after_a_revert_leaves_out_an_agent_it_cannot_write() {
+    given_back_while_nothing_can_be_written_in("paper/cx", |round| {
+        assert_eq!(round["apply"]["error"], Value::Null, "{round:#}");
+        let text = round["apply"].to_string();
+        assert!(text.contains("这个目录现在不能写"), "{round:#}");
+    });
 }
 
 /// Only what a revert asks of the host.

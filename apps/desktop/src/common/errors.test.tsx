@@ -58,7 +58,12 @@ test("A directory that was moved during a write is named", () => {
       new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
     );
   expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
+  expect(pending(["~/.claude/skills"]).next).not.toContain("删掉");
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
+  const aside = "~/.config/continuo/state/writer/places.json";
+  const gone = { paths: ["~/a"], moved: ["~/a"], aside };
+  const said = describeError(new ServiceError("journal_pending", "", gone));
+  expect(said.next).toContain(`把 ${aside} 挪到别的文件夹再同步`);
 });
 
 test("A write that failed halfway says what became of the files", () => {
@@ -69,6 +74,64 @@ test("A write that failed halfway says what became of the files", () => {
   expect(back.next).toBe(ERRORS.io_error[1]);
   expect(said("io_error", { finished: true }).title).toContain("已经写完");
   expect(said("io_error", {}).title).toBe(ERRORS.io_error[0]);
+
+  const kept = said("external_change", {
+    rolled_back: true,
+    kept: ["~/.claude/CLAUDE.md"],
+  });
+  expect(kept.title).toContain("那份改动留着没动");
+  expect(kept.next).toContain("~/.claude/CLAUDE.md");
+  const lib = [1, 2, 3, 4, 5].map((n) => `~/lib/${n}.md`);
+  const stuck = said("journal_pending", {
+    paths: lib,
+    stuck: lib.map((path) => ({ path, code: "io_error", reason: "denied" })),
+  });
+  expect(stuck.title).toContain("有文件退不回去");
+  expect(stuck.next).toContain("~/lib/3.md 等 5 个");
+  expect(stuck.next).toContain("「同步」页");
+  expect(stuck.detail).toContain("~/lib/5.md");
+
+  const lock = "~/.config/continuo/staging/worktrees/library/index.lock";
+  const held = {
+    paths: [lock],
+    stuck: [{ path: lock, code: "git_failed", reason: "locked" }],
+    git: [{ pid: 71, name: "git" }],
+    next: "wait",
+  };
+  const waits = said("journal_pending", held);
+  expect(waits.title).toContain("知识库被别的程序占着");
+  expect(waits.next).toContain("git（进程 71）");
+  expect(waits.next).toContain(`要手工删 ${lock}，先确认没有程序在用`);
+  const unknown = said("git_failed", { paths: [lock], git: [] });
+  expect(unknown.title).toContain("没有做任何改动");
+  expect(unknown.next).toContain("先关掉正在用这个知识库的 Git 程序");
+});
+
+test("A file changed after it was written says what to put back, and where that is", () => {
+  const said = (before: object[]) =>
+    describeError(new ServiceError("journal_pending", "raw", { before }));
+  const kept = "~/.config/continuo/state/writer/backup-1.json";
+  const { title, next } = said([
+    { path: "~/my notes/a.md", was: "file", mode: "0644", backup: kept },
+    { path: "~/b", was: "link", backup: kept },
+    { path: "~/c", was: "nothing" },
+  ]);
+  expect(title).toContain("后来又被改过");
+  expect(next).toContain("那次写入之前的样子");
+  expect(next).toContain(`raw -o - ${kept} | base64 -D > ~/'my notes/a.md'；`);
+  expect(next).toContain("（权限 0644）用终端放回");
+  expect(next).toContain(`~/b 那时是一个链接，指向哪里写在 ${kept}`);
+  expect(next).toContain("~/c 那时还没有，把现在的移走");
+});
+
+test("The state of this computer is not shown while a write is still open", () => {
+  const said = (paths: string[]) =>
+    describeError(
+      new ServiceError("journal_pending", "", { paths }, "local.status"),
+    );
+  expect(said(["~/a"]).title).toContain("停在一半");
+  expect(said(["~/a"]).next).toContain("还没退回的文件：~/a。");
+  expect(said([]).next).not.toContain("还没退回的文件");
 });
 
 test("Landings that want something else at one place are named with what they want", () => {
@@ -102,6 +165,37 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("What keeps the library folder at its code is named, and so is what has to come along", () => {
+  const named = (landing: string) => ({ codex: "Codex" })[landing] ?? landing;
+  const said = (code: string, message: string, details: object) =>
+    describeError(new ServiceError(code, message, { ...details }), named);
+  const holds = said("blocked", "知识库目录现在换不到这份代码，所以……", {
+    item: "codex:mcp:crane",
+    next: "deal with what `holding` names",
+    holding: [
+      { item: "codex:mcp:press", reason: "它被手改过" },
+      { path: "~/library/skills/tool/server.py", reason: "里面有改动" },
+    ],
+  });
+  expect(holds.title).toBe("知识库目录现在换不到这份代码，没有做任何改动");
+  expect(holds.next).toBe(
+    "Codex 的 press：它被手改过；~/library/skills/tool/server.py：里面有改动。先处理这些，再试一次。",
+  );
+  const edited = said("external_change", "the native file was edited", {
+    holding: [{ item: "codex:mcp:press", reason: "它被手改过" }],
+  });
+  expect(edited.title).toContain("这份代码现在换不了，没有做任何改动");
+  expect(edited.next).toContain("Codex 的 press：它被手改过。");
+  const part = said("invalid_params", "raw", {
+    missing: ["codex:mcp:press", "claude-desk:mcp:press"],
+    together: [{ item: "codex:mcp:crane", version: "a" }],
+  });
+  expect(part.title).toContain("只能一起决定");
+  expect(part.next).toBe(
+    "还要一起选上：Codex 的 press、claude-desk 的 press。",
+  );
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));
@@ -132,6 +226,12 @@ test("What stands in the way of a release or of taking it back is told in plain 
     expect(title).toContain("要先手工改");
     expect(next).toBe(`${own}。`);
   }
+  const special = said("blocked", "raw words", {
+    ...{ reason: "special_permissions", path: "~/.codex/run" },
+  });
+  expect(special.title).toContain("没有做任何改动");
+  expect(special.next).toContain("~/.codex/run 的特殊权限位");
+  expect(special.title + special.next).not.toContain("raw words");
   const edited = said("blocked", "native_changed", {
     ...{ reason: "native_changed", path: "/tmp/config.toml" },
   });

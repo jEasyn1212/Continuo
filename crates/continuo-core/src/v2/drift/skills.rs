@@ -1,7 +1,10 @@
 //! Never use a native link as a read capability. Check only the independently
 //! reviewed source root, rejecting new links, files, missing files and mode changes.
 use super::*;
-use crate::v2::{effects::skill_effects, secrets::sealed};
+use crate::v2::{
+    effects::{skill_effects, skill_text_effects},
+    secrets::sealed,
+};
 
 fn source(skill: &ResolvedSkill, guard: &PathGuard) -> Result<ScopedView> {
     guard.verify(&skill.source)?;
@@ -221,6 +224,7 @@ impl Drift<'_> {
     pub(super) fn reclaim_copy(
         &self,
         file: RepoFileChange,
+        held: &Effects,
         effects: &mut Effects,
     ) -> Result<RepoChangeset> {
         let parent = self.staging.head()?.ok_or_else(stale)?;
@@ -233,48 +237,64 @@ impl Drift<'_> {
         }
         let text = std::str::from_utf8(&after.content).map_err(|_| stale())?;
         self.check_portable(text)?;
-        let path = Some(file.path.clone());
-        if after.executable != entry.executable {
-            effects.push(
-                EffectKind::ExecutableBit,
-                path.clone(),
-                "改了技能文件的可执行标记",
-            );
-        }
-        if after.executable || !file.path.ends_with(".md") {
-            effects.push(
-                EffectKind::ExecutableContent,
-                path.clone(),
-                "改了技能里的脚本或资源",
-            );
-        }
-        if file.path.ends_with("/SKILL.md") {
-            let header = |s: &str| {
-                s.split_once("\n---\n")
-                    .map(|(h, _)| sha256_hex(h.as_bytes()))
-            };
-            if header(text) != header(std::str::from_utf8(&existing).map_err(|_| stale())?) {
-                effects.push(
-                    EffectKind::ToolPermission,
-                    path.clone(),
-                    "改了技能开头的设置",
-                );
+        let inside = file.path.strip_prefix("skills/").ok_or_else(stale)?;
+        let (id, name) = inside.split_once('/').ok_or_else(stale)?;
+        let old = std::str::from_utf8(&existing).ok();
+        let mut found = skill_text_effects(id, name, old, text);
+        // The edit goes from the directory of one agent to every landing and device that uses the
+        // skill. So what the file already held counts here too, and so does every setting.
+        let had = |kind| held.0.iter().any(|e| e.kind == kind);
+        let header = |s: &str| s.split_once("\n---\n").map(|(h, _)| h.to_owned());
+        let head = file.path.ends_with("/SKILL.md") && old.and_then(header) != header(text);
+        use EffectKind::*;
+        for (there, kind, what) in [
+            (
+                after.executable != entry.executable,
+                ExecutableBit,
+                "改了可执行标记",
+            ),
+            (
+                after.executable || !file.path.ends_with(".md"),
+                ExecutableContent,
+                "是脚本、程序或其他非文字文件",
+            ),
+            (head, ToolPermission, "改了开头的设置"),
+            (
+                had(ToolPermission),
+                ToolPermission,
+                "开头原来就有权限之类的设置",
+            ),
+            (
+                had(DynamicCommand),
+                DynamicCommand,
+                "里原来就有可能会运行的命令",
+            ),
+            (
+                text.contains("!`"),
+                DynamicCommand,
+                "里有 !`，可能会运行命令",
+            ),
+            (
+                had(ExternalReference),
+                ExternalReference,
+                "里原来就有可能会读入别的文件的写法",
+            ),
+            (
+                text.contains('@'),
+                ExternalReference,
+                "里有 @，可能会读入别的文件",
+            ),
+        ] {
+            if there && found.0.iter().all(|e| e.kind != kind) {
+                found.0.push(Effect {
+                    kind,
+                    path: Some(format!("{id}/{name}")),
+                    entry: Some(id.to_owned()),
+                    detail: format!("技能「{id}」的 {name} {what}"),
+                });
             }
         }
-        if text.contains("!`") {
-            effects.push(
-                EffectKind::DynamicCommand,
-                path.clone(),
-                "技能里有会运行的命令",
-            );
-        }
-        if text.contains('@') {
-            effects.push(
-                EffectKind::ExternalReference,
-                path,
-                "技能里可能引用了外部文件",
-            );
-        }
+        effects.extend(found);
         Ok(RepoChangeset {
             parent: Some(parent),
             message: "reclaim: edited skill copy".into(),

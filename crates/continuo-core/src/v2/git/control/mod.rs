@@ -10,6 +10,7 @@
 //! The bounded read loop and the process-group cleanup are extracted from
 //! `K/sync/control.rs @ fb30d4a` (`SyncRun::output`, `Process`); that module is neither called
 //! nor edited. Unix only, like the original.
+pub(crate) mod holders;
 #[cfg(all(test, unix))]
 mod outlived;
 mod plumbing;

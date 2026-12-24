@@ -4,7 +4,7 @@ use super::{
     effective_ops,
     handlers::with_grant_host,
     leaving,
-    repo_ops::{downcast, text},
+    repo_ops::{self, downcast, text},
     state::{local_toml, trusted_staging, write_private, RepoState},
     targets::{self, Approved},
     Ctx, Prepared, Tx,
@@ -15,7 +15,7 @@ use crate::{
             digest_json, error::Code, Confirmation, ConfirmationBinding, EffectKind, Effects,
         },
         layout::single::{self, select_in_local, Selection},
-        secrets::grants,
+        secrets::{encrypt, grants, publish},
         writer::Writer,
     },
     Result,
@@ -284,4 +284,38 @@ pub(super) fn select_commit(
         ),
     };
     Ok(json!({"layout": plan.layout, "apply": apply, "next": next}))
+}
+
+/// `library.encrypt`, then one round on what it published: this machine's library moves on at
+/// once, so neither its worktree nor what waits for a decision holds the plain text any longer.
+/// The entry is encrypted and sent, whatever becomes of that.
+pub(super) fn encrypt_commit(
+    ctx: &Ctx,
+    tx: Tx,
+    prepared: Prepared,
+    proof: Option<Confirmation>,
+) -> Result<Value> {
+    let lock = tx.lock;
+    let mut out = publish::commit(ctx, tx, prepared, proof)?;
+    let Some(commit) = out["commit"].as_str().map(str::to_owned) else {
+        return Ok(out);
+    };
+    let round = with_grant_host(ctx.env, "sync.run", || {
+        repo_ops::followed(ctx, lock, &commit)
+    });
+    let failed = |e: &crate::Error| json!({ "error": e });
+    let round = round.and_then(|round| round);
+    out["apply"] = round.map_or_else(|e| failed(&e), |mut round| round["apply"].take());
+    let why = match out["apply"]["error"]["message"].as_str() {
+        None => {
+            let ledger = effective_ops::ledger(ctx.env)?;
+            let moved = ledger.checkout.as_ref() == Some(&commit);
+            (!moved).then(|| "还有改动在等你决定".to_owned())
+        }
+        Some(why) => Some(why.to_owned()),
+    };
+    if let Some(why) = why.filter(|_| out["notice"] == encrypt::preview(false)) {
+        out["notice"] = json!(encrypt::left_behind(&why));
+    }
+    Ok(out)
 }

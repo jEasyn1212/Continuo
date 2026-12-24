@@ -64,7 +64,12 @@ pub fn cut_short(case: &mut Case, pair: &Pair) {
         cut(pages);
         // Looking changes nothing.
         let torn = b.agents();
-        b.ok("local.status", json!({}));
+        let half = b.call("local.status", json!({})).unwrap_err();
+        case.fact(
+            &step("looking says so"),
+            json!("journal_pending"),
+            json!(half.code),
+        );
         assert_eq!(changed(&torn, &b.agents()), [""; 0], "{pages}");
         b.ok(next, params);
         case.fact(
@@ -154,25 +159,24 @@ fn refused_before(case: &mut Case, m: &Machine, count: usize) -> Value {
     error
 }
 
-/// A folder that cannot be written: said with the file and the reason after the second time.
+/// A folder of the library here that cannot be written, which holds back every landing: said
+/// with the file and the reason after the second time.
 #[test]
 fn what_failed_twice_is_only_tried_again_for_the_person() {
     let mut case = Case::new("G12-refused");
     let pair = Pair::sharing(&SHARED, &TWO);
     let (a, b) = (&pair.a, &pair.b);
     pair.by_hand(&[("notes/rules.md", "Label every folder twice.\n")]);
-    b.chmod(".hermes", 0o500);
+    b.chmod("library/notes", 0o500);
     let before = b.agents();
-    for n in 1..=2 {
-        let round = b.unattended().unwrap();
-        assert!(!round["apply"]["error"].is_null(), "{round}");
-        case.tree(&format!("failed {n}: as before"), &before, &b.agents());
-    }
+    let error = b.unattended().unwrap_err();
+    case.fact("failed once", json!("git_failed"), json!(error.code));
+    case.tree("failed once: as before", &before, &b.agents());
     for (count, person) in [(2, true), (3, false)] {
         let error = refused_before(&mut case, b, count);
         case.fact(
             &format!("failed {count} times: where and why"),
-            json!(["~/.hermes/SOUL.md", "io_error"]),
+            json!(["~/library/notes/rules.md", "git_failed"]),
             json!([error["details"]["path"], error["details"]["cause"]["code"]]),
         );
         case.tree("not tried", &before, &b.agents());
@@ -189,17 +193,8 @@ fn what_failed_twice_is_only_tried_again_for_the_person() {
             case.tree("failed again: as before", &before, &b.agents());
         }
     }
-    b.chmod(".hermes", 0o755);
+    b.chmod("library/notes", 0o755);
     b.unattended().unwrap();
-    let before = {
-        let mut tree = before;
-        tree.extend(
-            b.agents()
-                .into_iter()
-                .filter(|(path, _)| path == "~/.hermes"),
-        );
-        tree
-    };
     case.tree("nobody asked", &before, &b.agents());
     let round = b.ok("sync.run", json!({}));
     assert!(round["apply"]["error"].is_null(), "{round}");
@@ -255,7 +250,13 @@ fn a_switch_cut_short_never_shows_an_agent_what_waits() {
         let step = |what: &str| format!("killed after {links} links: {what}");
         assert!(b.killed("sync.run", &json!({}), || moved() >= links));
         case.fact(&step("not ended"), json!(true), json!(unfinished(b)[1]));
-        case.tree(&step("read"), &approved, &read(b));
+        // A link that was about to take its place leads to what was approved, too.
+        let (staged, now): (Tree, Tree) = (read(b).into_iter())
+            .partition(|(path, _)| path.contains("/.continuo-") && path.contains(".tmp/"));
+        for (path, node) in staged {
+            assert!(approved.values().any(|a| *a == node), "{path}");
+        }
+        case.tree(&step("read"), &approved, &now);
     }
     let error = refused_before(&mut case, b, 2);
     let path = error["details"]["path"].as_str().unwrap();

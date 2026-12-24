@@ -7,7 +7,7 @@ const SOUL: &str = "Soul.\n";
 
 impl House {
     /// Nothing of `agent` is on this computer: not the program, not a configuration.
-    fn uninstall(&self, agent: &str) {
+    pub(super) fn uninstall(&self, agent: &str) {
         let paths: &[&str] = match agent {
             "claude-code" => &["paper/cc", ".local/lib/node_modules/@anthropic-ai"],
             "codex" => &["paper/cx", ".codex", ".local/lib/node_modules/@openai"],
@@ -222,8 +222,15 @@ fn an_agent_that_is_there_but_cannot_be_taken_over_is_not_passed_over() {
         .unwrap_err();
     assert_eq!(e.code, "probe_failed");
 
-    // It reads another file than the one Continuo writes.
+    // A package beside it does not answer for it. Once it answers, its version counts, also
+    // when the package names one that is not supported.
     installed("0.177.4");
+    assert_eq!(house.blocked().0["kind"], "agent_silent");
+    installed("9.9.9");
+    house.program(".local/bin/codex", "echo 'codex-cli 0.177.4'");
+    assert_eq!(house.preview()["ready"], true);
+
+    // It reads another file than the one Continuo writes.
     house.put("paper/cx/AGENTS.override.md", "Mine.\n");
     let (_, detail) = house.blocked();
     assert!(detail.contains("AGENTS.override.md"), "{detail}");

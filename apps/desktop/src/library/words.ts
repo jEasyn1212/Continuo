@@ -1,4 +1,10 @@
-import { BY_HAND, effectName, type IconName } from "../common";
+import {
+  asksAfterwards,
+  BY_HAND,
+  effectName,
+  type IconName,
+  waitsForAgent,
+} from "../common";
 import type { Class, Kind, Reason, Row, Use } from "./types";
 
 export const KINDS: Record<Kind, { name: string; icon: IconName }> = {
@@ -28,18 +34,31 @@ const REASONS: Record<string, string> = {
   double_edit: "两台设备都改过它",
   layout: "这个落点还没应用过，或者刚变过",
   not_granted: "用到的密钥还没放行",
-  no_answer: "这次没有问到 agent 的版本，再同步一次就好",
-  version_unknown: "认不出 agent 的版本，认得出以后自动写入",
-  version_unsupported: "不支持 agent 现在的版本，对得上以后自动写入",
+  no_answer: "这次没有问到 agent 的版本",
+  version_unknown: "认不出 agent 的版本",
+  version_unsupported: "不支持 agent 现在的版本",
   ...BY_HAND,
   unisolated: "现在没法单独留住旧版本",
   shared: "别的落点也在用同一份，要一起确认",
+  order: "文字的先后变了，会让其中某一行开始起作用",
   summary: "有一批离线改动等你先看",
 };
 export const reasonText = ({ reason, kind }: Reason) =>
   reason === "effect"
     ? `涉及${effectName(kind ?? "")}`
     : (REASONS[reason] ?? "需要你看一眼");
+/** All of a landing; what comes after a version is known depends on the others. */
+export function reasonTexts(reasons: Reason[]): string[] {
+  const then = asksAfterwards({ reasons })
+    ? "版本对了以后会先问你"
+    : "版本对了以后，同步时自动写入";
+  const texts = reasons.map((one) =>
+    waitsForAgent({ reasons: [one] })
+      ? `${reasonText(one)}，${then}`
+      : reasonText(one),
+  );
+  return [...new Set(texts)];
+}
 
 /** `target:slot:id`, where a target may hold `/` but never `:`. */
 export function item(text: string) {

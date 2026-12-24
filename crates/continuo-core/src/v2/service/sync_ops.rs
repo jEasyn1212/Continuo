@@ -93,7 +93,7 @@ pub(super) fn join(ctx: &Ctx, params: &Value) -> Result<Value> {
     let s = staging(ctx.env);
     let lock = join_lock(ctx)?;
     s.init(&lock)?;
-    if s.worktree_head(&repo)?.is_none() {
+    if !s.owns(&repo)? {
         check_target(&repo)?;
     }
     let configured = s.remote()?;

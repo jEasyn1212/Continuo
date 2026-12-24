@@ -2,6 +2,7 @@
 //! this machine approved: nothing moves the approved commit over a change of it unless the
 //! person was told which connection loads it and which files changed.
 use super::{
+    at_once::{all_of, asked as change, checkout},
     decide::{round, waiting, LEDGER},
     *,
 };
@@ -12,8 +13,21 @@ const CRANE: &str = "claude-desk:mcp:crane";
 /// In a skill no landing installs: only the connection has to do with it.
 const SERVER: &str = "skills/tool/server.py";
 
+/// Another device sends other code.
 fn code(lab: &Lab, text: &str) -> String {
-    lab.reviewed(&[(SERVER, text.as_bytes(), false)])
+    lab.landed(&[(SERVER, text.as_bytes(), false)])
+}
+
+/// Somebody checked the library out at other code themselves.
+fn moved(lab: &Lab, text: &str) -> String {
+    let head = code(lab, text);
+    git(&lab.library(), &["checkout", "--quiet", "--detach", &head]);
+    head
+}
+
+/// All of what the change stopped.
+fn both(lab: &Lab, decision: &str) -> Value {
+    done(all_of(lab, change(lab).into_values().collect(), decision))
 }
 
 /// Two landings are applied with a connection that runs [`SERVER`].
@@ -27,7 +41,7 @@ fn loading() -> (Lab, String) {
         ("mcp/crane.toml", crane.as_bytes(), false),
         ("sets/common.toml", common, false),
     ]);
-    let head = code(&lab, "one = 1\n");
+    let head = lab.reviewed(&[(SERVER, b"one = 1\n", false)]);
     apply(&lab, TARGET);
     apply(&lab, "claude-trip");
     assert_eq!(approved(&lab, TARGET), head);
@@ -58,12 +72,13 @@ fn named(effects: &Value) {
     assert!(!detail.contains("SKILL.md"), "{detail}");
 }
 
+/// With the checkout at other code already, applying a landing approves what it runs then.
 #[test]
 fn applying_says_that_the_code_changed() {
     let (lab, old) = loading();
     let skill = b"---\nname: tool\ndescription: Folds.\n---\n\nFold twice.\n";
     lab.reviewed(&[("skills/tool/SKILL.md", skill, false)]);
-    let head = code(&lab, "two = 2\n");
+    let head = moved(&lab, "two = 2\n");
 
     let params = json!({ "target": TARGET });
     let plan = lab.ok("local.plan", params.clone());
@@ -93,41 +108,126 @@ fn applying_says_that_the_code_changed() {
     assert!(held.contains_key("claude-trip:mcp:crane") && !held.contains_key(CRANE));
 }
 
-/// Taking an apply back and forth moves the approved commit along, and says so both times.
+/// A rollback puts files of the agents back. The checkout stays, so a connection that is the
+/// same before and after stays approved with what is there; one that would go back to an approval
+/// of other code does not go back.
 #[test]
-fn rolling_back_says_it_too() {
+fn rolling_back_leaves_the_code() {
     let (lab, old) = loading();
     // Only an apply that wrote an agent's file can be taken back.
     let desk = note("Desk", "Use the green swatches.\n");
     lab.reviewed(&[("notes/desk.md", desk.as_bytes(), false)]);
-    let head = code(&lab, "two = 2\n");
+    let head = moved(&lab, "two = 2\n");
     let mut last = apply(&lab, TARGET)["receipt"].clone();
-    assert_eq!(approved(&lab, TARGET), head);
-    for commit in [&old, &head] {
+    for green in [false, true] {
+        assert_eq!(approved(&lab, TARGET), head);
         let params = json!({ "receipt": last });
         let preview = lab.ok("local.rollback_preview", params.clone());
-        named(&preview["effects"]);
-        let (result, shown) = grades::check("local.rollback script", || {
-            lab.confirmed("local.rollback", params)
-        });
-        last = done((result, shown))["receipt"].clone();
-        assert_eq!(approved(&lab, TARGET), *commit);
+        assert_eq!(preview["effects"], json!([]), "{preview:#}");
+        last = done(lab.confirmed("local.rollback", params))["receipt"].clone();
+        let now = text(&lab, ".claude-desk/CLAUDE.md");
+        assert_eq!(now.contains("green swatches"), green, "{now}");
     }
+    assert_eq!(approved(&lab, TARGET), head);
+
+    let crane =
+        format!("transport = \"stdio\"\ncommand = \"python3\"\nargs = [\"-u\", \"{SERVER}\"]\n");
+    lab.reviewed(&[("mcp/crane.toml", crane.as_bytes(), false)]);
+    let head = moved(&lab, "three = 3\n");
+    let last = apply(&lab, TARGET)["receipt"].clone();
+    assert_eq!(approved(&lab, TARGET), head);
+    let was = (text(&lab, LEDGER), text(&lab, ".claude-desk/.claude.json"));
+    let params = json!({ "receipt": last });
+    let preview = lab.fail("local.rollback_preview", params.clone(), "blocked");
+    let (e, shown) = lab.confirmed("local.rollback", params);
+    assert!(shown.is_empty());
+    for e in [preview, e.unwrap_err()] {
+        let details = e.details.unwrap();
+        assert_eq!(e.code, "blocked");
+        assert_eq!(details["item"], CRANE);
+        assert_eq!(details["holding"][0]["item"], CRANE);
+        assert!(details["next"]
+            .as_str()
+            .unwrap()
+            .contains("sync.undo_apply"));
+    }
+    assert_eq!(
+        (text(&lab, LEDGER), text(&lab, ".claude-desk/.claude.json")),
+        was
+    );
+    assert_ne!(old, head);
+}
+
+/// The person does not want that code, by refusing it or by taking it back. Whatever else
+/// changes, it is not asked about again; the next change of the code is.
+#[test]
+fn a_refusal_lasts_until_the_code_is_another() {
+    let (lab, old) = loading();
+    let mut count = 0;
+    let mut else_changes = || {
+        count += 1;
+        let words = note("Desk", &format!("Fold it {count} times.\n"));
+        lab.landed(&[("notes/desk.md", words.as_bytes(), false)]);
+        round(&lab);
+        assert!(text(&lab, ".claude-desk/CLAUDE.md").contains(&format!("{count} times")));
+    };
+    let runs = || fs::read_to_string(lab.library().join(SERVER)).unwrap();
+    let waits = |what: &str, wanted: bool| {
+        assert_eq!(waiting(&lab).contains_key(CRANE), wanted, "{what}");
+        assert_eq!(approved(&lab, TARGET), old, "{what}");
+        assert_eq!(runs(), "one = 1\n", "{what}");
+    };
+    code(&lab, "two = 2\n");
+    round(&lab);
+    let version = || {
+        let held = lab.ok("sync.held", json!({}))["held"].clone();
+        let mut rows = held.as_array().unwrap().iter();
+        rows.find(|h| h["item"] == CRANE).unwrap()["version"].clone()
+    };
+    let seen = version();
+    else_changes();
+    waits("the same question", true);
+    assert_eq!(version(), seen);
+    both(&lab, "revoke");
+    waits("refused", false);
+    else_changes();
+    waits("refused, and something else changed", false);
+
+    code(&lab, "three = 3\n");
+    round(&lab);
+    waits("other code", true);
+    let record = both(&lab, "accept")["record"].clone();
+    assert_eq!(runs(), "three = 3\n");
+    done(lab.confirmed("sync.undo_apply", json!({ "record": record })));
+    waits("taken back", false);
+    else_changes();
+    waits("taken back, and something else changed", false);
+    code(&lab, "four = 4\n");
+    round(&lab);
+    waits("other code after that", true);
+    both(&lab, "accept");
+    assert_ne!(approved(&lab, TARGET), old);
+    assert_eq!(runs(), "four = 4\n");
+    else_changes();
+    assert!(!waiting(&lab).contains_key(CRANE));
 }
 
 /// Rounds, decisions about something else and another layout leave it where it is.
 #[test]
 fn nothing_else_moves_it() {
-    let (lab, old) = loading();
+    let (lab, _) = loading();
     let house = note("House rules", "Run !`paper-date`.\n");
     let layout = LAYOUT.replace("Paper house", "Other house");
     lab.reviewed(&[
         ("notes/house.md", house.as_bytes(), false),
         ("layouts/other.toml", layout.as_bytes(), false),
     ]);
+    let old = checkout(&lab);
     let head = code(&lab, "two = 2\n");
     let stays = |what: &str| {
-        assert_eq!(approved(&lab, TARGET), old, "{what}");
+        let at = approved(&lab, TARGET);
+        let runs = git(&lab.staging(), &["show", &format!("{at}:{SERVER}")]);
+        assert_eq!(runs, "one = 1", "{what}");
         assert!(waiting(&lab).contains_key(CRANE), "{what}");
     };
     round(&lab);
@@ -136,18 +236,24 @@ fn nothing_else_moves_it() {
     done(lab.confirmed("sync.decide", item));
     assert!(text(&lab, ".claude-desk/CLAUDE.md").contains("paper-date"));
     stays("another decision");
-    let refused = lab.fail("local.plan", json!({ "target": TARGET }), "blocked");
-    assert_eq!(refused.details.unwrap()["items"], json!([CRANE]));
-    let preview = lab.ok("layout.preview_switch", json!({"layout": "other"}));
-    let select = json!({"layout": "other", "plan": preview["digest"]});
-    done(lab.confirmed("layout.select", select));
+    assert_eq!(checkout(&lab), old);
+    // What is live can be applied in the meantime, and nothing else is.
+    let plan = lab.ok("local.plan", json!({ "target": TARGET }));
+    assert_eq!(plan["effects"], json!([]));
+    assert_eq!(apply(&lab, TARGET)["writes"], 0);
+    // Another layout would need the checkout at what the library has.
+    lab.fail(
+        "layout.preview_switch",
+        json!({"layout": "other"}),
+        "blocked",
+    );
     stays("another layout");
 
-    let accept = json!({"item": CRANE, "decision": "accept"});
-    let (result, shown) = lab.confirmed("sync.decide", accept);
+    let (result, shown) = all_of(&lab, change(&lab).into_values().collect(), "accept");
     let record = done((result, shown.clone()))["record"].clone();
     named(&serde_json::to_value(&shown[0].effects).unwrap());
     assert_eq!(approved(&lab, TARGET), head);
+    assert_eq!(checkout(&lab), head);
     let undo = json!({ "record": record });
     let (result, shown) = grades::check("sync.undo_apply script", || {
         lab.confirmed("sync.undo_apply", undo)
@@ -160,7 +266,7 @@ fn nothing_else_moves_it() {
 #[test]
 fn a_takeover_says_it_too() {
     let (lab, old) = loading();
-    code(&lab, "two = 2\n");
+    moved(&lab, "two = 2\n");
     let preview = lab.ok("local.takeover_preview", json!({}));
     assert_eq!(preview["ready"], true, "{:#}", preview["blockers"]);
     let effects = preview["effects"].as_array().unwrap().iter();
@@ -186,10 +292,12 @@ fn words_do_not_count() {
 }
 
 /// Landing [`TARGET`] with these connections, by ID and the fields of each. `HOME` in `vars` is
-/// the home directory, and `way` in there is a link to the library.
+/// the home directory, `way` in there is a link to the library and `words` one to a file of it.
 fn connected(all: &[(&str, &str)], vars: &str, files: &[(&str, &[u8], bool)]) -> Lab {
     let lab = house();
-    std::os::unix::fs::symlink(lab.library(), lab.home.join("way")).unwrap();
+    for (name, to) in [("way", ""), ("words", "skills/tool/run.md")] {
+        std::os::unix::fs::symlink(lab.library().join(to), lab.home.join(name)).unwrap();
+    }
     let local = lab.home.join(".config/continuo/local.toml");
     let text = fs::read_to_string(&local).unwrap();
     let vars = vars.replace("HOME", lab.home.to_str().unwrap());
@@ -263,6 +371,8 @@ fn a_path_that_leads_into_the_library() {
         ("link", run("${var:link}/skills/tool/serve.py")),
         ("flag", run("--code=${var:lib}/skills/tool/serve.py")),
         ("unnamed", run("${home}/library/skills/tool/serve.py")),
+        ("others", run("${var:up}/lib*/skills/tool/serve.py")),
+        ("part", run("${var:lib}#tool")),
         (
             "program",
             "command = \"${var:lib}/skills/tool/serve.py\"".to_owned(),
@@ -276,29 +386,31 @@ fn a_path_that_leads_into_the_library() {
         ("outside", run("${var:other}/serve.py")),
     ];
     let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
-    let vars = "lib = \"HOME/library\"\ntilde = \"~/library\"\nhome = \"${home}/library\"\nlink = \"HOME/way\"\nother = \"HOME/elsewhere\"";
+    let vars = "lib = \"HOME/library\"\ntilde = \"~/library\"\nhome = \"${home}/library\"\nlink = \"HOME/way\"\nup = \"HOME\"\nother = \"HOME/elsewhere\"";
     let lab = connected(&all, vars, &[(FILE, b"one = 1\n", false)]);
     let mut wanted: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
     wanted.pop();
     assert_eq!(asked(&lab, FILE), ids(&wanted));
 }
 
-/// Markdown is words, but not when a connection names the file: `sh` runs that too.
+/// Markdown is words, but not to a connection that may run it: one that names such a file, or
+/// where nobody can tell what it reads. Then it does not matter which file it is.
 #[test]
-fn a_file_that_is_named_counts_whatever_it_is_called() {
+fn words_count_for_a_connection_that_may_run_them() {
     let run = |command: &str, arg: &str| format!("command = \"{command}\"\nargs = [\"{arg}\"]");
+    let line = |line: &str| format!("command = \"sh\"\nargs = [\"-c\", \"{line}\"]");
     let all = [
         ("shell", run("sh", "skills/tool/run.md")),
         ("inside", run("python3", "skills/tool/RUN.md")),
-        (
-            "line",
-            "command = \"sh\"\nargs = [\"-c\", \"cd skills/tool; sh ./run.md\"]".to_owned(),
-        ),
+        ("line", line("cd skills/tool; sh ./run.md")),
+        ("others", line("cat ${var:link}/skills/tool/*.md | sh")),
+        ("variable", line("f=run; sh skills/tool/$f.md")),
+        ("link", run("python3", "~/words")),
         (
             "path",
             run("/opt/bin/serve", "${var:link}/skills/tool/run.md"),
         ),
-        ("other", run("python3", "skills/tool/server.py")),
+        ("script", run("python3", "skills/tool/server.py")),
         ("package", run("npx", "paper-crane")),
     ];
     let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
@@ -310,7 +422,42 @@ fn a_file_that_is_named_counts_whatever_it_is_called() {
             ("skills/tool/more.md", b"Fold.\n", false),
         ],
     );
-    assert_eq!(asked(&lab, "skills/tool/more.md"), ids(&[]));
-    let named = ["shell", "inside", "line", "path"];
-    assert_eq!(asked(&lab, "skills/tool/run.md"), ids(&named));
+    let mut any: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
+    any.truncate(all.len() - 2);
+    assert_eq!(asked(&lab, "skills/tool/more.md"), ids(&any));
+}
+
+/// What is started from a package gets a pattern or a variable as it is written, so another note
+/// is nothing to it. Code still is, and so is a note where a shell, a path or Markdown is meant.
+#[test]
+fn a_note_is_nothing_to_a_package_that_gets_a_pattern() {
+    let run = |command: &str, args: &str| format!("command = \"{command}\"\nargs = [{args}]");
+    let all = [
+        (
+            "variable",
+            run("npx", "\"-y\", \"remote\", \"--header\", \"${env:AUTH}\""),
+        ),
+        ("extra", run("uvx", "\"paper-server[cli]>=1.2\"")),
+        ("star", run("npx", "\"paper\", \"--allow\", \"*\"")),
+        ("path", run("npx", "\"paper\", \"skills/*\"")),
+        ("markdown", run("uvx", "\"paper\", \"*.md\"")),
+        ("line", run("npx", "\"-c\", \"paper *\"")),
+        (
+            "part",
+            run("npx", "\"remote\", \"Authorization:${env:AUTH}\""),
+        ),
+    ];
+    let all: Vec<(&str, &str)> = all.iter().map(|(id, f)| (*id, f.as_str())).collect();
+    let files: [(&str, &[u8], bool); 2] = [
+        ("skills/tool/more.md", b"Fold.\n", false),
+        ("skills/tool/serve.py", b"one = 1\n", false),
+    ];
+    let every: Vec<&str> = all.iter().map(|(id, _)| *id).collect();
+    for (file, stopped) in [
+        ("skills/tool/more.md", &every[3..]),
+        ("skills/tool/serve.py", &every),
+    ] {
+        let lab = connected(&all, "link = \"HOME/way\"", &files);
+        assert_eq!(asked(&lab, file), ids(stopped), "{file}");
+    }
 }

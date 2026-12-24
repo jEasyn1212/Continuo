@@ -52,10 +52,11 @@ continuo sync repair --action review_main|resume_import|abandon|normalize_paths|
                           give_up|publish_again|rebuild_record
 continuo sync remove-path-backup --commit OID
 continuo sync rebuild [--path PATH]...
-continuo unpin --item TARGET:SLOT:ID
+continuo unpin --item TARGET:SLOT:ID [--item ITEM]...
 continuo acknowledge [--kind notices|summary|disclosure]
 continuo held
 continuo decide --item TARGET:SLOT:ID --decision accept|defer|revoke [--version SHA256] [--plan SHA256]
+continuo decide --item ITEM --item ITEM ... --decision ...   (what one change of library code stopped)
 continuo undo --record ID [--revert-repository]
 continuo describe | version
 continuo call METHOD [--input FILE|-]
@@ -128,6 +129,19 @@ fn require(params: &Map<String, Value>, keys: &[&str]) -> Result<()> {
         Ok(())
     } else {
         Err(usage("a required flag is missing; see --help"))
+    }
+}
+
+/// `item` when `--item` was given once, else `items`.
+fn item_or_items(params: &mut Map<String, Value>) {
+    let Some(Value::Array(mut items)) = params.remove("item") else {
+        return;
+    };
+    if items.len() == 1 {
+        params.insert("item".into(), items.remove(0));
+    } else {
+        let items = items.into_iter().map(|item| json!({ "item": item }));
+        params.insert("items".into(), items.collect());
     }
 }
 
@@ -358,8 +372,9 @@ pub fn parse(args: &[String]) -> Result<Command> {
             (method, (params, set))
         }
         "unpin" => {
-            let parsed = flags(rest, &[("--item", "item", false)], &[])?;
+            let mut parsed = flags(rest, &[("--item", "item", true)], &[])?;
             require(&parsed.0, &["item"])?;
+            item_or_items(&mut parsed.0);
             ("sync.unpin", parsed)
         }
         "acknowledge" => (
@@ -376,10 +391,10 @@ pub fn parse(args: &[String]) -> Result<Command> {
         }
         "held" => ("sync.held", flags(rest, none, &[])?),
         "decide" => {
-            let parsed = flags(
+            let mut parsed = flags(
                 rest,
                 &[
-                    ("--item", "item", false),
+                    ("--item", "item", true),
                     ("--decision", "decision", false),
                     ("--version", "version", false),
                     ("--plan", "plan", false),
@@ -387,6 +402,12 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 &[],
             )?;
             require(&parsed.0, &["item", "decision"])?;
+            item_or_items(&mut parsed.0);
+            if parsed.0.contains_key("items") && parsed.0.contains_key("version") {
+                return Err(usage(
+                    "--version goes with one --item; use --plan for several",
+                ));
+            }
             ("sync.decide", parsed)
         }
         "undo" => {
@@ -668,9 +689,16 @@ mod tests {
             json!({"paths": ["notes/a.md", "notes/b.md"]})
         );
         assert_eq!(
-            parse(&args("unpin --item x:always:y")).unwrap().method,
-            "sync.unpin"
+            parse(&args("unpin --item x:always:y")).unwrap().params,
+            json!({"item": "x:always:y"})
         );
+        let both = parse(&args("unpin --item a:mcp:y --item b:mcp:y")).unwrap();
+        assert_eq!(both.method, "sync.unpin");
+        assert_eq!(
+            both.params,
+            json!({"items": [{"item": "a:mcp:y"}, {"item": "b:mcp:y"}]})
+        );
+        assert!(parse(&args("unpin")).is_err());
         assert_eq!(
             parse(&args("acknowledge --kind notices")).unwrap().method,
             "sync.acknowledge"
@@ -691,6 +719,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(d.params["version"], "abc");
+        let two = "decide --item a:mcp:fold --item b:mcp:fold --decision accept --plan abc";
+        assert_eq!(
+            parse(&args(two)).unwrap().params,
+            json!({"items": [{"item": "a:mcp:fold"}, {"item": "b:mcp:fold"}], "decision": "accept", "plan": "abc"})
+        );
+        assert!(parse(&args(&format!("{two} --version abc"))).is_err());
         assert_eq!(
             parse(&args("undo --record r1")).unwrap().params["record"],
             "r1"

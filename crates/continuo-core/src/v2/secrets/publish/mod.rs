@@ -46,7 +46,7 @@ use model::*;
 pub(super) use reader::Reader;
 pub(crate) use record::{is_damaged, NewRecord};
 pub(crate) use sealing::Sealing;
-pub(crate) use service::list;
+pub(crate) use service::{commit, list, prepare};
 pub use service::{handler, with_local_input};
 
 #[derive(Deserialize)]

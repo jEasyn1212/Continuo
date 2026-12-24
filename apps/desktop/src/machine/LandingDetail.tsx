@@ -99,7 +99,12 @@ export function LandingDetail({
       <Panel title={title(id)} aside={<AgentLogo agent={landing.agent} />}>
         <Outcome change={change} />
         {state.about && <p>{state.about}</p>}
-        {stopped && <AgentStops items={[stopped]} />}
+        {stopped && (
+          <AgentStops
+            items={[stopped]}
+            byHand={fresh || givenBack(status, id)}
+          />
+        )}
         {landing.status.state === "blocked" && (
           <p className="muted">
             <Said text={landing.status.reason} />
@@ -384,6 +389,18 @@ function AppliedReceipt({
       </strong>
       {done.recovery != null && (
         <p>{removing ? "移除" : "写入"}前，先处理好了上次中断的写入。</p>
+      )}
+      {!!done.kept?.length && (
+        <p>
+          这些文件那时被其他程序改过，留着没动：
+          {done.kept.map((path, i) => (
+            <span key={path}>
+              {i > 0 && "、"}
+              <PathText path={path} />
+            </span>
+          ))}
+          。
+        </p>
       )}
       {done.writes > 0 && (
         <>

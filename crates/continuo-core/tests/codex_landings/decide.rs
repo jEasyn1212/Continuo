@@ -227,9 +227,9 @@ fn a_landing_that_keeps_something_else_there_stops_it() {
 }
 
 /// Approves, after something else happened on this machine.
-struct Meanwhile {
-    home: PathBuf,
-    then: fn(&Lab),
+pub(super) struct Meanwhile {
+    pub home: PathBuf,
+    pub then: fn(&Lab),
 }
 
 impl LocalConfirmer for Meanwhile {
@@ -303,7 +303,9 @@ fn a_write_that_fails_leaves_all_of_them_waiting() {
     let (e, _) = decide(&lab, &fold("codex"), "accept");
     let e = e.unwrap_err();
     mode(0o700);
-    assert_eq!(e.code, "io_error", "{e} {:?}", e.details);
+    assert_eq!(e.code, "blocked", "{e} {:?}", e.details);
+    let details = e.details.unwrap();
+    assert_eq!(details["path"], "~/.agents/skills", "{details}");
     assert_eq!(kept(&lab, &edge), before);
     assert_eq!(waiting(&lab).len(), 3);
     done(decide(&lab, &fold("codex"), "accept"));
