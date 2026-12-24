@@ -422,7 +422,8 @@ impl Writer {
         Ok(owned)
     }
 
-    /// The files an unfinished transaction has changed and not put back.
+    /// The files an unfinished transaction has changed and not put back, and what it staged next
+    /// to its nodes and did not take away.
     pub fn unfinished(&self) -> Result<Vec<PathBuf>> {
         let Some(j) = self.journal()? else {
             return Ok(Vec::new());
@@ -431,11 +432,17 @@ impl Writer {
         let back = |c: &&FileChange| {
             nodes::read_among(&managed, &c.path).is_ok_and(|now| same(&now, &c.before))
         };
-        Ok(j.changes
-            .effective()
+        let mut left: Vec<PathBuf> = (j.changes.effective())
             .filter(|c| !back(c))
             .map(|c| c.path.clone())
-            .collect())
+            .collect();
+        let staged = |(i, c): (usize, &FileChange)| {
+            let its = !c.is_noop() && !nodes::detached(&managed, &c.path);
+            its.then(|| temp_path(&j, i))
+        };
+        let staged = j.changes.changes.iter().enumerate().filter_map(staged);
+        left.extend(staged.filter(|tmp| tmp.symlink_metadata().is_ok()));
+        Ok(left)
     }
 
     /// Classify every node first. A single unknown state freezes the whole batch, unless it is in
