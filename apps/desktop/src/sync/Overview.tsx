@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import {
+  byWaiting,
   call,
   countsOf,
   describeError,
@@ -11,6 +12,7 @@ import {
   Panel,
   PathText,
   patient,
+  rightNow,
   SaveStates,
   StillOld,
   saveStates,
@@ -322,10 +324,17 @@ function Todos({
       "去看看",
       () => openTab("waiting"),
     ]);
+  const right =
+    !!held &&
+    byWaiting(held.held, held.code_changes).version.every((h) =>
+      rightNow((h.tied ?? h).item, held.stopped),
+    );
   if (version)
     rows.push([
-      `${version} 项改动因为 agent 的版本先不写，不用你确认`,
-      "看怎么处理",
+      right
+        ? `${version} 项改动还没写：agent 的版本已经可以用了，再同步一次就会接着写或者来问你`
+        : `${version} 项改动因为 agent 的版本先不写，不用你确认`,
+      right ? "去看看" : "看怎么处理",
       () => openTab("waiting"),
     ]);
   if (devices?.review)

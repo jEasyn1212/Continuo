@@ -3,7 +3,7 @@ import { PathText } from "./PathText";
 import { useNames, useTitle } from "./agents";
 import { changesOf, type CodeChange, type Declined } from "./decisions";
 import { useShell } from "./shell";
-import type { Sorted } from "./stopped";
+import { rightNow, SyncAgain, type Sorted } from "./stopped";
 import { visible } from "./visible";
 
 /** What both pages that name waiting entries read of `sync.held`. */
@@ -145,31 +145,57 @@ export function UnreachedLandings({
 /**
  * What holds up entries that are not decided now, each place or agent once.
  */
-export function StandsStill({ rows }: { rows: Sorted<HeldEntry>[] }) {
+export function StandsStill({
+  rows,
+  stopped,
+}: {
+  rows: Sorted<HeldEntry>[];
+  /** As `sync.held` has it: landings whose agent is not right now. */
+  stopped?: { target: string }[];
+}) {
   const title = useTitle();
-  const lines = new Map<string, ReactNode>();
+  const lines = new Map<string, { targets: Set<string>; why: ReactNode }>();
   for (const { item, unreachable } of rows.map((r) => r.tied ?? r)) {
-    const target = unreachable?.target ?? item.split(":")[0];
-    lines.set(
-      `${target} ${unreachable?.path}`,
-      <>
-        {title(target)}：
-        {unreachable ? (
-          <>
-            <PathText path={unreachable.path} /> {visible(unreachable.reason)}。
-          </>
-        ) : (
-          "agent 的版本现在不能用，所以先不写它。"
-        )}
-      </>,
-    );
+    const right = !unreachable && rightNow(item, stopped);
+    const key = unreachable
+      ? `${unreachable.path} ${unreachable.reason}`
+      : String(right);
+    const line = lines.get(key) ?? {
+      targets: new Set(),
+      why: unreachable ? (
+        <>
+          <PathText path={unreachable.path} /> {visible(unreachable.reason)}。
+        </>
+      ) : right ? (
+        "agent 的版本已经可以用了，还差再同步一次。"
+      ) : (
+        "agent 的版本现在不能用，所以先不写它。"
+      ),
+    };
+    line.targets.add(unreachable?.target ?? item.split(":")[0]);
+    lines.set(key, line);
   }
   return (
     <ul className="bullets">
-      {[...lines].map(([key, line]) => (
-        <li key={key}>{line}</li>
+      {[...lines].map(([key, { targets, why }]) => (
+        <li key={key}>
+          {[...targets].map(title).join("、")}：{why}
+        </li>
       ))}
     </ul>
+  );
+}
+/** The agents are right again, and nothing goes on before the next round. */
+export function RightAgain({ targets }: { targets: string[] }) {
+  const title = useTitle();
+  return (
+    <div className="notice">
+      <strong>
+        {targets.map(title).join("、")} 的版本已经可以用了，还没再同步
+      </strong>
+      <p>再同步一次，能自动写入的就会接着写，带命令或引用这类的会先问你。</p>
+      <SyncAgain />
+    </div>
   );
 }
 export const SAME_COPY =

@@ -2152,14 +2152,12 @@ test("One landing that stands still is named with what helps, and the sync did n
   await tab(/^等你处理$/);
   expect(panel()).toContain("2 项，不用你确认");
   expect(panel()).not.toContain("等你确认");
-  const [own, shared] = screen.getAllByRole("article");
-  for (const card of [own, shared]) {
-    expect(card.textContent).toContain("先停着，现在不用你决定");
-    expect(card.textContent).toContain(AWAY.reason);
-    expect(within(card).queryAllByRole("button")).toHaveLength(0);
-  }
-  expect(own.textContent).not.toContain("一起停着");
-  expect(shared.textContent).toMatch(/和 .+ 用同一个位置，一起停着/);
+  // One skill, one reason, two landings: one card.
+  const card = screen.getByRole("article");
+  expect(card.textContent).toContain("先停着，现在不用你决定");
+  expect(card.textContent!.split(AWAY.reason)).toHaveLength(2);
+  expect(card.textContent).toMatch(/codex 和 .+ 用同一个位置，一起停着/i);
+  expect(within(card).queryAllByRole("button")).toHaveLength(0);
 });
 
 test("How many landings stand still is said once the list of what waits is read", async () => {

@@ -19,6 +19,7 @@ import {
   useConnection,
   useLoad,
   useShell,
+  useTitle,
 } from "../common";
 import { LandingDetail, type Waiting } from "./LandingDetail";
 import { Layouts } from "./Layouts";
@@ -32,6 +33,7 @@ import { Variables } from "./Variables";
 /** 本机应用: what each landing looks like now, and every change to the native files. */
 export function MachinePage() {
   const { can } = useConnection();
+  const title = useTitle();
   const { sync, refresh, refreshing, openEntry } = useShell();
   const { layout, layouts, layoutsError, loading } = useAgents();
   const [round, setRound] = useState(0);
@@ -133,6 +135,7 @@ export function MachinePage() {
                       <button
                         type="button"
                         className="row"
+                        title={title(landing.id)}
                         aria-current={landing === shown?.landing}
                         onClick={() => {
                           setPicked(landing.id);

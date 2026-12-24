@@ -47,7 +47,7 @@ test.runIf(ownerDouble())(
     await click("同步");
     await click("立即同步");
     await says(/有 1 个落点没有更新，原因写在上面/);
-    expect(page()).toContain("1 个落点这次没有更新，别的都正常");
+    await says("1 个落点这次没有更新，别的都正常");
     expect(page()).toContain("~/.hermes/profiles/mambo 没有权限读这个目录");
     expect(page()).not.toContain("没有成功");
     expect(lab.read(".claude/CLAUDE.md")).toContain("动手之前");
@@ -126,14 +126,13 @@ test.runIf(ownerDouble())(
     const tab = await screen.findByRole("tab", { name: "等你处理" }, LONG);
     await act(async () => fireEvent.click(tab));
     const cards = await screen.findAllByRole("article", {}, LONG);
-    expect(cards).toHaveLength(2);
-    for (const card of cards) {
-      expect(card.textContent).toContain("~/.codex-two 没有权限");
-      expect(within(card).queryAllByRole("button")).toHaveLength(0);
-    }
-    expect(
-      cards.filter((c) => /用同一个位置，一起停着/.test(c.textContent!)),
-    ).toHaveLength(1);
+    // The same skill for the same reason: one card with both landings, and the change once.
+    expect(cards.map((c) => c.textContent)).toHaveLength(1);
+    const said = cards[0].textContent!;
+    expect(said.split("~/.codex-two 没有权限")).toHaveLength(2);
+    expect(said.split("先压平")).toHaveLength(2);
+    expect(said).toMatch(/Codex.*Codex.* 和 .*用同一个位置，一起停着/);
+    expect(within(cards[0]).queryAllByRole("button")).toHaveLength(0);
 
     await click("本机应用");
     await waitFor(

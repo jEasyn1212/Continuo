@@ -657,9 +657,9 @@ test("What waits for the version of its agent alone is not said to wait for a pe
       code_changes: [],
     });
   await open();
-  // The same words as on the sync page, and the way to ask again.
+  // The agent is not among those that are stopped now, so only a round is missing.
   await screen.findByText(
-    "先停着，现在不用你决定。版本对了再同步一次，就会自动写入。",
+    "先停着，现在不用你决定。版本已经可以用了，再同步一次，就会自动写入。",
   );
   expect(text()).toContain("上次同步时没有对上 agent 的版本");
   expect(text()).toContain("❄冻结中");
