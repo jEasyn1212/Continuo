@@ -10,6 +10,16 @@ test("What became of an interrupted operation says whether it has to be done aga
   expect(settledText({ title, publication: "published", error })).toBe(
     "上次中断的「发布密钥」已经推到私有仓：原文件已变化。",
   );
+  expect(
+    settledText({
+      title: "整份加密",
+      publication: "published",
+      tightened: ["/Users/paper/.one/RULES.md"],
+      not_tightened: [{ path: "/Users/paper/.two/RULES.md" }],
+    }),
+  ).toBe(
+    "上次中断的「整份加密」已经推到私有仓，不用重做。~/.one/RULES.md 已经改成只有你的账户能读。~/.two/RULES.md 别的账户还能读，到「本机应用」里看一下，再写入一次就会改好。",
+  );
   // Given up without knowing that it had arrived.
   const undo = "要取消信任，另外移除这台设备";
   expect(

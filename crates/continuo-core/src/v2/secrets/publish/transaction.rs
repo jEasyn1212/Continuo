@@ -794,6 +794,10 @@ impl Vault<'_> {
             }
             other => other?,
         }
+        // Like the answer of the operation, which nobody got.
+        if report["operation"] == "library.encrypt" {
+            self.tightened.report(&mut report);
+        }
         Ok(Some(report))
     }
 

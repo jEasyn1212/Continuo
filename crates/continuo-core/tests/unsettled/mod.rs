@@ -247,6 +247,33 @@ fn a_push_that_arrived_unanswered_is_only_finished() {
     }
 }
 
+/// The agent's file that others could read is closed late as well, and the round says so.
+#[test]
+fn an_encryption_finished_later_says_which_files_it_closed() {
+    let mode = |file: &Path| fs::metadata(file).unwrap().permissions().mode() & 0o777;
+    let rules = json!({"kind": "note", "id": "claude-code-instructions"});
+    for edited in [false, true] {
+        let desk = Desk::new();
+        let file = desk.lab.home.join(".claude/CLAUDE.md");
+        assert_eq!(mode(&file), 0o644);
+        desk.cut(&("library.encrypt", rules.clone()), true);
+        assert_eq!(mode(&file), 0o644);
+        if edited {
+            fs::write(&file, "Something else.\n").unwrap();
+        }
+        desk.online();
+        let settled = desk.round()["settled"].clone();
+        assert_eq!(settled["publication"], "published", "{settled}");
+        let (closed, left) = match edited {
+            false => (json!([file]), json!([])),
+            true => (json!([]), json!([{"path": file, "reason": "edited"}])),
+        };
+        assert_eq!(settled["tightened"], closed, "{settled}");
+        assert_eq!(settled["not_tightened"], left, "{settled}");
+        assert_eq!(mode(&file), if edited { 0o644 } else { 0o600 });
+    }
+}
+
 #[test]
 fn a_remote_that_went_on_without_it_is_merged_and_the_operation_withdrawn() {
     let desk = Desk::new();
@@ -387,4 +414,50 @@ fn another_remote_does_not_get_what_was_confirmed_for_the_old_one() {
     desk.round();
     desk.person(publish.0, publish.1).unwrap();
     assert_eq!(copy.main(), desk.lab.head());
+}
+
+/// Between the last look at the remote and the removal of the plain original nobody can keep the
+/// remote from changing (§9). The commit is still on this machine then: sent to the remote
+/// again, by hand and without force, everything goes on, and the text can be read.
+#[test]
+fn what_the_remote_lost_right_afterwards_is_still_here() {
+    for others in [false, true] {
+        let desk = Desk::new();
+        let lab = &desk.lab;
+        let before = lab.remote.main();
+        let mine = json!({"kind": "note", "id": "mine"});
+        desk.person("library.encrypt", mine).unwrap();
+        let child = lab.head();
+        assert!(!desk.plain().exists());
+        git(&lab.remote.dir, &["update-ref", "refs/heads/main", &before]);
+        if others {
+            lab.remote.publish("notes/theirs.md", "Theirs.\n");
+        }
+        let error = lab.call("sync.run", json!({})).unwrap_err();
+        assert_eq!(error.code, "push_rejected");
+        assert_eq!(lab.head(), child);
+
+        // As §9 says it. `git pull` would write the path of this machine into the message, and
+        // the checks refuse that.
+        let clone = lab.home.with_file_name("clone");
+        let (url, own) = (lab.remote.url(), lab.staging_dir());
+        git(&lab.home, &["clone", "-q", &url, clone.to_str().unwrap()]);
+        git(&clone, &["fetch", "-q", own.to_str().unwrap(), "main"]);
+        git(&clone, &["merge", "-q", "-m", "Take it in", "FETCH_HEAD"]);
+        git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+        lab.ok("sync.run", json!({}));
+        desk.finished("library.encrypt", &child);
+
+        let set = json!({"kind": "set", "id": "common"});
+        let read = lab.ok("library.read", set.clone());
+        let mut using = set;
+        using["expected"] = read["version"].clone();
+        using["content"] = json!("always = [\"claude-code-instructions\", \"mine\"]\n");
+        lab.ok("library.write", using);
+        while let Some(held) = lab.ok("sync.held", json!({}))["held"].get(0) {
+            let accept = json!({"item": held["item"], "decision": "accept"});
+            lab.ok("sync.decide", accept);
+        }
+        assert!(lab.native().contains("Only mine."), "{}", lab.native());
+    }
 }

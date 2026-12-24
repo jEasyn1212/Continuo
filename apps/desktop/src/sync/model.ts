@@ -118,6 +118,9 @@ export interface Settled {
   undo?: string;
   /** Published, but what goes with it could not be done here; or why it was not taken. */
   error?: { message: string };
+  /** Of an encryption: files of agents only this account reads now, and those left as they were. */
+  tightened?: string[];
+  not_tightened?: { path: string }[];
 }
 export interface RunReport {
   /** `null`: no remote is configured. */
