@@ -20,7 +20,7 @@ use crate::{
     v2::{
         adapter::onlookers::Onlooker,
         contract::{caller::Origin, error::Code, Confirmation, Instance, Ownership, TxLock},
-        effective::{exec, Ledger},
+        effective::{exec, standing::Standing, Ledger},
         import::batch,
         layout::single::Selection,
         takeover::store::load_state,
@@ -142,8 +142,8 @@ impl takeover::Hooks for ServiceHooks<'_> {
             .ready
             .into_iter()
             .map(|mut r| {
-                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
-                r.keep(&ledger, given_back);
+                let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
+                r.keep(&ledger, standing == Standing::GivenBack);
                 TakeoverLanding {
                     unreadable: (r.unreadable.iter())
                         .map(|(id, skill)| format!("{}；agent 里现有的那份不动", skill.words(id)))

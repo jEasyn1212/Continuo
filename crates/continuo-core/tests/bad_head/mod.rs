@@ -119,6 +119,21 @@ fn an_import_leaves_out_one_skill_or_quotes_its_description() {
 fn the_installed_version_of_an_unreadable_skill_stays() {
     let house = furnished();
     house.take_over();
+    the_installed_version_stays(&house);
+}
+
+/// The same where the takeover was given back and the landing applied again since.
+#[test]
+fn also_that_of_a_landing_applied_again_after_a_revert() {
+    let house = furnished();
+    let batch = house.take_over();
+    house.give_back(&batch);
+    fs::remove_dir_all(house.home.join("paper/cc/skills/fold")).unwrap();
+    house.ok("local.apply", json!({"target": "claude-code"}));
+    the_installed_version_stays(&house);
+}
+
+fn the_installed_version_stays(house: &House) {
     house.pushed_by_another("skills/fold/SKILL.md", &ORIGINAL.replace("Once.", "Twice."));
     house.pushed_by_another("notes/claude-code-instructions.md", "New desk rules.\n");
     for _ in 0..2 {
@@ -154,6 +169,9 @@ fn the_installed_version_of_an_unreadable_skill_stays() {
     assert_eq!(house.read(AT), FOLD);
     house.only_fold_waits();
 
+    let plan = house.ok("local.takeover_preview", json!({}));
+    let links = plan["links"].to_string();
+    assert!(links.contains("paper/cc/skills/fold"), "{links}");
     house.take_over();
     assert_eq!(house.read(AT), FOLD);
     house.follows();

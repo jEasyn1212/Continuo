@@ -94,8 +94,8 @@ impl Inputs {
             let ledger = effective_ops::ledger(ctx.env)?;
             let taken = load_state(ctx.env.paths())?;
             for r in &mut resolved {
-                let given_back = taken.given_back(&r.target.id, &r.instance).is_some();
-                r.keep(&ledger, given_back);
+                let standing = Standing::of(&ledger, &taken, &r.target.id, &r.instance);
+                r.keep(&ledger, standing == Standing::GivenBack);
             }
             let unreadable = resolved.iter().filter(|r| !r.unreadable.is_empty());
             let unreadable = unreadable.map(|r| {
