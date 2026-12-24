@@ -26,7 +26,7 @@ use super::{
     git::publish::Staging,
     secrets::sealed::{Confidential, Reach},
     sync::{graded, item_effects, joined},
-    writer::Writer,
+    writer::{check_permissions, Writer},
 };
 use crate::Result;
 pub(crate) use connection::digest as connection_digest;
@@ -792,6 +792,7 @@ impl Drift<'_> {
         // A restored file is written like any other apply: private when it holds encrypted text.
         let confidential = Confidential::load(self.staging);
         let tightened = confidential.tighten(&mut native, &owned, Reach::Written);
+        native.changes.iter().try_for_each(check_permissions)?;
         let mut rest = transforms::derive_effects(&native, &owned);
         if action != Action::Unmanage {
             rest.extend(transforms::fragment_effects(&native, &owned));

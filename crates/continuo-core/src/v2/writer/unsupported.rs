@@ -1,8 +1,5 @@
 //! The M1 writer needs pinned Unix directories and POSIX link and mode semantics.
-use super::{
-    places::{DirId, Places},
-    Code, NodeState, Result, Writer,
-};
+use super::{places::DirId, Code, NodeState, Result, Step, Writer};
 use std::{collections::BTreeSet, ffi::OsString, path::Path};
 
 fn unsupported<T>() -> Result<T> {
@@ -30,8 +27,17 @@ pub(super) fn dir_id(_: &Path) -> Result<Option<DirId>> {
 pub(super) fn names(_: &Path) -> Result<Vec<OsString>> {
     unsupported()
 }
+pub(super) fn append(_: &Path, _: bool, _: &str) -> Result<()> {
+    unsupported()
+}
 pub(super) fn sync_parent(_: &Path) -> Result<()> {
     unsupported()
+}
+pub(super) fn make_parent(_: &Path) -> Result<()> {
+    unsupported()
+}
+pub(super) fn displaced(_: &Path) -> crate::Error {
+    Code::Blocked.err("transactional native writes require Unix")
 }
 
 impl Writer {
@@ -42,7 +48,7 @@ impl Writer {
         _: &Option<NodeState>,
         _: &Option<NodeState>,
         _: &str,
-        _: Option<&Places>,
+        _: Option<Step<'_>>,
     ) -> Result<()> {
         unsupported()
     }

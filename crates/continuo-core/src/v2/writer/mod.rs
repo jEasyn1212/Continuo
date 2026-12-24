@@ -26,9 +26,11 @@ mod nodes;
 #[path = "unsupported.rs"]
 mod nodes;
 mod places;
+mod progress;
 mod state;
 mod switch;
 
+pub use state::Earlier;
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
@@ -39,6 +41,7 @@ use crate::{
     Result,
 };
 use places::Places;
+use progress::LEFT;
 use state::{make_receipt, receipt_name, temp_path, Journal};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -57,6 +60,14 @@ fn changed() -> crate::Error {
 // `NodeState` equality compares file modes and raw link target bytes (`demo` != `demo/`).
 fn same(left: &Option<NodeState>, right: &Option<NodeState>) -> bool {
     left == right
+}
+
+/// One node of the pending transaction, as [`Writer::replace`] has to know it.
+struct Step<'a> {
+    /// Where the transaction writes.
+    places: &'a Places,
+    /// The node its write is recorded for ([`progress`]); `None` on the way back.
+    begins: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,11 +157,6 @@ impl Writer {
             if !same(&nodes::read_among(&managed, &c.path)?, &c.before) {
                 return Err(changed());
             }
-            if let Some(NodeState::File { mode, .. } | NodeState::DirMode { mode }) = &c.after {
-                if mode & 0o7000 != 0 {
-                    return Err(Code::Blocked.err("setuid, setgid and sticky bits are not written"));
-                }
-            }
             for node in [&c.before, &c.after] {
                 if let Some(NodeState::Symlink { target }) = node {
                     if target.to_str().is_none()
@@ -161,7 +167,7 @@ impl Writer {
                     }
                 }
             }
-            check_directory(c)?;
+            check_permissions(c)?;
         }
         validate_tree(changes)?;
         self.checkpoint("apply", "verified")?;
@@ -186,11 +192,28 @@ impl Writer {
             seq,
             receipt,
             changes: changes.clone(),
-            places: Some(places.clone()),
+            places: None,
         };
-        self.prepare(&j)?;
-        for i in execution_order(changes) {
+        self.prepare(&j, &places)?;
+        let order = execution_order(changes);
+        // The directories to be made or kept come first.
+        let dirs = order.partition_point(|&i| is_dir(&changes.changes[i].after));
+        for &i in &order[..dirs] {
             self.write_node(&j, i, None, &places)?;
+        }
+        for &i in &order[dirs..] {
+            let c = &changes.changes[i];
+            if c.before.is_none() && c.after.is_some() {
+                nodes::make_parent(&c.path)?;
+            }
+        }
+        self.checkpoint("apply", "directories")?;
+        let made = places.with_made(changes)?;
+        if made != places {
+            self.save_places(&j, &made)?;
+        }
+        for &i in &order[dirs..] {
+            self.write_node(&j, i, None, &made)?;
         }
         verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
@@ -224,7 +247,11 @@ impl Writer {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| Code::Internal.err("invalid staging name"))?;
-        self.replace(phase, &c.path, from, to, name, Some(places))
+        let step = Step {
+            places,
+            begins: undo.is_none().then_some(index),
+        };
+        self.replace(phase, &c.path, from, to, name, Some(step))
     }
 
     /// Read-only inverse of receipt `id`. Every node it wrote must still be at the receipt's
@@ -383,20 +410,6 @@ impl Writer {
         Ok(owned)
     }
 
-    /// The directories of an unfinished transaction, and those that are not where they were.
-    fn places(&self, j: &Journal) -> (Places, Vec<PathBuf>) {
-        j.places
-            .as_ref()
-            .map(|p| p.resume(&self.dir))
-            .unwrap_or_default()
-    }
-
-    /// Directories an unfinished transaction wrote in that were moved or replaced since. What it
-    /// wrote may be wherever they went, so it can be neither finished nor taken back.
-    pub fn displaced(&self) -> Result<Vec<PathBuf>> {
-        Ok(self.journal()?.map_or_else(Vec::new, |j| self.places(&j).1))
-    }
-
     /// The files an unfinished transaction has changed and not put back.
     pub fn unfinished(&self) -> Result<Vec<PathBuf>> {
         let Some(j) = self.journal()? else {
@@ -426,15 +439,19 @@ impl Writer {
             });
         };
         // Files under a directory that is not the one written in say nothing about it.
-        let (places, displaced) = self.places(&j);
+        let (places, displaced) = self.places(&j)?;
         let mut paths = displaced.clone();
         let mut complete = true;
         // What is at each node that has to go back.
         let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();
-        // What somebody else made of a node, and the nodes not written yet: those at their old
-        // state, or with the new one still staged next to them.
+        // What somebody else made of a node, and the nodes this transaction certainly did not
+        // write: it never came to them, or the new one is still staged next to them.
         let mut theirs: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();
-        let mut unwritten = BTreeSet::new();
+        let progress = self.progress(&j)?;
+        let order = execution_order(&j.changes);
+        let mut unwritten: BTreeSet<usize> = order.iter().copied().collect();
+        unwritten.retain(|i| progress.untouched(*i));
+        let mut kept: Vec<usize> = Vec::new();
         let mut temps = Vec::new();
         let managed = managed(&j.changes);
         for (i, c) in j.changes.changes.iter().enumerate() {
@@ -451,18 +468,17 @@ impl Writer {
                 Err(e) => return Err(e),
             }
             match nodes::read_among(&managed, &c.path) {
+                // Somebody else did the same.
+                Ok(current) if unwritten.contains(&i) && same(&current, &c.after) => {
+                    complete = false;
+                    kept.push(i);
+                }
                 Ok(current) if same(&current, &c.after) => {
                     if !c.is_noop() {
                         undo.insert(i, current);
                     }
                 }
-                Ok(current) if same(&current, &c.before) => {
-                    complete = false;
-                    // A file below something else than its directory says nothing.
-                    if !nodes::detached(&managed, &c.path) {
-                        unwritten.insert(i);
-                    }
-                }
+                Ok(current) if same(&current, &c.before) => complete = false,
                 // Between the two halves of a swap: the old node is gone, the new one not there.
                 Ok(None) if c.swaps_kind() => {
                     complete = false;
@@ -498,16 +514,15 @@ impl Writer {
                 }
             }
         }
-        let order = execution_order(&j.changes);
-        let mut kept: Vec<PathBuf> = Vec::new();
         for (i, current) in &theirs {
             let c = &j.changes.changes[*i];
-            if not_written(c, current, *i, &order, &undo, &unwritten) {
-                kept.push(c.path.clone());
+            if left_alone(c, current, *i, &order, &undo, &unwritten) {
+                kept.push(*i);
             } else {
                 paths.push(c.path.clone());
             }
         }
+        let path = |i: usize| &j.changes.changes[i].path;
         if !complete {
             let mut removing: BTreeSet<&Path> = undo
                 .keys()
@@ -527,10 +542,11 @@ impl Writer {
                     continue;
                 }
                 // A new directory that somebody else's file is in stays with it.
-                if c.before.is_none() && left.iter().all(|path| kept.contains(path)) {
+                let stays = |left: &PathBuf| kept.iter().any(|i| path(*i) == left);
+                if c.before.is_none() && left.iter().all(stays) {
                     undo.remove(i);
                     removing.remove(c.path.as_path());
-                    kept.push(c.path.clone());
+                    kept.push(*i);
                 } else {
                     paths.push(c.path.clone());
                 }
@@ -545,10 +561,19 @@ impl Writer {
             });
         }
         self.checkpoint("recover", "verified")?;
+        // Once what is staged is gone, the next recovery could not tell any more.
+        for i in kept.iter().filter(|_| progress.known()) {
+            self.note(LEFT, *i)?;
+        }
+        let kept: Vec<PathBuf> = kept.into_iter().map(|i| path(i).clone()).collect();
         // One that cannot go back, or go away, does not keep the others from it.
-        let mut stuck = Vec::new();
+        let mut stuck: Vec<(PathBuf, crate::Error)> = Vec::new();
         for (tmp, node) in temps {
-            match self.replace("cleanup", &tmp, &node, &None, "", Some(&places)) {
+            let step = Step {
+                places: &places,
+                begins: None,
+            };
+            match self.replace("cleanup", &tmp, &node, &None, "", Some(step)) {
                 Err(e) if e.message == INTERRUPTED => return Err(e),
                 Err(e) => stuck.push((tmp, e)),
                 Ok(()) => {}
@@ -563,16 +588,27 @@ impl Writer {
                 receipt: j.receipt.id.clone(),
             }
         } else {
+            let mut recorded = self.saved_places(&j)?;
             for i in order.into_iter().rev() {
                 let Some(current) = undo.get(&i) else {
                     continue;
                 };
-                match self.write_node(&j, i, Some(current), &places) {
+                let c = &j.changes.changes[i];
+                // Directories go last. Once nothing of ours is left in one it made, that it is
+                // missing says nothing any more.
+                let empty = !stuck.iter().any(|(left, _)| left.starts_with(&c.path));
+                let mut forgotten = Ok(());
+                if let Some(recorded) = &mut recorded {
+                    if empty && !is_dir(&c.before) && recorded.forget(&c.path) {
+                        forgotten = self.save_places(&j, recorded);
+                    }
+                }
+                match forgotten.and_then(|()| self.write_node(&j, i, Some(current), &places)) {
                     Err(e) if e.message == INTERRUPTED => return Err(e),
                     Err(e) => {
-                        stuck.push((j.changes.changes[i].path.clone(), e));
+                        stuck.push((c.path.clone(), e));
                         // What is at the paths below a moved directory is not what was written.
-                        if !self.places(&j).1.is_empty() {
+                        if !self.places(&j)?.1.is_empty() {
                             break;
                         }
                     }
@@ -652,6 +688,33 @@ fn is_dir(node: &Option<NodeState>) -> bool {
     node.as_ref().is_some_and(NodeState::is_dir)
 }
 
+/// Whether the writer can put these permissions there and bring back the ones it finds. What
+/// plans a write asks too, so that a preview does not promise what `apply` refuses.
+pub fn check_permissions(c: &FileChange) -> Result<()> {
+    if c.is_noop() {
+        return Ok(());
+    }
+    let special = |node: &Option<NodeState>| match node {
+        Some(NodeState::File { mode, .. }) => mode & 0o7000 != 0,
+        _ => false,
+    };
+    let after_dir = matches!(&c.after, Some(NodeState::DirMode { mode }) if mode & 0o7000 != 0);
+    if special(&c.before) || special(&c.after) || after_dir {
+        return Err(special_permissions(
+            c,
+            "setuid, setgid and sticky bits are neither written nor brought back",
+        ));
+    }
+    check_directory(c)
+}
+
+fn special_permissions(c: &FileChange, message: &str) -> crate::Error {
+    Code::Blocked.err(message).details(serde_json::json!({
+        "path": c.path,
+        "reason": "special_permissions",
+    }))
+}
+
 /// What the writer can do with a directory: create it, remove it when it is empty, give it other
 /// permissions, and let it and a link take each other's place when its permissions are known. It
 /// can only come back when its owner may write into it.
@@ -663,9 +726,10 @@ fn check_directory(c: &FileChange) -> Result<()> {
         Some(NodeState::DirMode { mode })
             if !c.is_noop() && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
         {
-            Err(Code::Blocked
-                .err("the permissions of a directory this would change cannot be restored")
-                .details(serde_json::json!({ "path": c.path })))
+            Err(special_permissions(
+                c,
+                "the permissions of a directory this would change cannot be brought back",
+            ))
         }
         _ => Ok(()),
     }
@@ -683,11 +747,11 @@ fn verify(changes: &Changeset, before: bool, kept: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Whether node `i`, which holds `current` and neither of its two states, is one the transaction
-/// left alone. Nodes are written in `order`, so everything from an `unwritten` one on is; and what
-/// was to be removed is there. Any other node may have been written and changed since: it is not,
-/// nor is a directory or what one took the place of.
-fn not_written(
+/// Whether node `i`, which holds `current` and neither of its two states, can stay as it is while
+/// the others go back: one that is `unwritten`, or that was to be removed as the last one so far,
+/// whether or not it was. Any other node may have been written and changed since, so it cannot,
+/// nor can a directory or what one took the place of.
+fn left_alone(
     c: &FileChange,
     current: &Option<NodeState>,
     i: usize,
@@ -699,15 +763,11 @@ fn not_written(
         // It was not to be written at all.
         return is_dir(current) == is_dir(&c.before);
     };
-    let from = order
-        .iter()
-        .rposition(|o| undo.contains_key(o))
-        .map_or(0, |w| w + 1);
-    from <= at
-        && !c.swaps_kind()
+    let last = || order.iter().rposition(|o| undo.contains_key(o));
+    !c.swaps_kind()
         && !is_dir(current)
         && !is_dir(&c.before)
-        && (c.after.is_none() || order[from..=at].iter().any(|o| unwritten.contains(o)))
+        && (unwritten.contains(&i) || c.after.is_none() && last().is_none_or(|w| w < at))
 }
 
 /// What could not be put back. The journal stays, so the next recovery tries again.

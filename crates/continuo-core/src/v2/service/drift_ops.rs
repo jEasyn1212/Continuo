@@ -489,7 +489,7 @@ fn requested<T>(
                 },
             )
         })
-        .map_err(|e| ctx.env.probes().or_silent(e))
+        .map_err(|e| super::at_home(ctx.env.home(), ctx.env.probes().or_silent(e)))
 }
 
 fn required(action: Option<Action>) -> Result<Action> {

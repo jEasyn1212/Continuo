@@ -650,28 +650,39 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
     };
     if let Recovery::Blocked { paths: blocked } = &writer.action {
         let shown = |paths: &[PathBuf]| shortened(env.home(), json!(paths));
-        let moved = Writer::new(paths).displaced()?;
-        let mut next = "each listed file holds bytes that match neither the state before nor \
-                        after the interrupted write. Put back the bytes you want (the backup \
-                        under the writer state keeps the earlier version), or move away what \
-                        was not there before, then run the command again; nothing else is \
-                        changed until then"
+        let before: Vec<Value> = (Writer::new(paths).earlier(blocked)?.into_iter())
+            .map(|e| {
+                let mut row = json!({"path": below_home(env.home(), &e.path), "was": e.was});
+                if let Some(mode) = e.mode {
+                    row["mode"] = json!(format!("{mode:04o}"));
+                }
+                if let Some(backup) = &e.backup {
+                    row["backup"] = json!(below_home(env.home(), backup));
+                }
+                row
+            })
+            .collect();
+        let mut next = "each listed file was changed after the interrupted write, or it is not \
+                        known that it was not. Keep a copy of what you want of it, then make it \
+                        what it was before that write, with the same permissions; no other \
+                        content will do. `before` says what that was: `nothing` means move away \
+                        what is there now; of a `file` the `backup` holds the bytes as base64 \
+                        in `data.content`, of a `link` where it led in `data.target`. Then run \
+                        the command again; nothing else is changed until then"
             .to_owned();
-        if !moved.is_empty() {
-            next = format!(
-                "the directories in `moved` are not the ones the interrupted write was made in: \
-                 they were moved, replaced or removed meanwhile, and what is in them cannot be \
-                 confirmed. Move the original directory back to its place. For the rest, {next}"
-            );
+        let mut details = json!({
+            "journal": writer.journal,
+            "paths": shown(blocked),
+            "moved": [],
+            "before": before,
+        });
+        if let Some(how) = not_in_place(env, &mut details)? {
+            next = format!("{how}. For the rest, {next}");
         }
+        details["next"] = json!(next);
         return Err(Code::JournalPending
             .err("an interrupted write left files in an unknown state; resolve them first")
-            .details(json!({
-                "journal": writer.journal,
-                "paths": shown(blocked),
-                "moved": shown(&moved),
-                "next": next,
-            })));
+            .details(details));
     }
     if paths.git_state().exists() {
         Staging::new(paths, Git::default()).recover(lock)?;
@@ -686,6 +697,30 @@ fn end_writes(env: &ServiceEnv, lock: &TxLock) -> Result<RecoveryReport> {
         effective_ops::with_engine(env, lock, |e| e.recover()).map_err(|e| left_open(env, e))?;
     }
     Ok(writer)
+}
+
+/// Puts the directories that are not the ones an interrupted write was made in into `details`,
+/// and says what to do about them.
+fn not_in_place(env: &ServiceEnv, details: &mut Value) -> Result<Option<String>> {
+    let writer = Writer::new(env.paths());
+    let moved = writer.displaced()?;
+    if moved.is_empty() {
+        return Ok(None);
+    }
+    details["moved"] = shortened(env.home(), json!(moved));
+    let mut how = "the directories in `moved` are not the ones the interrupted write was made in: \
+                   they were moved, replaced or removed meanwhile, and what is in them cannot be \
+                   confirmed. Move the original ones back to their place, then run sync.run"
+        .to_owned();
+    if let Some(file) = writer.places_file()? {
+        details["aside"] = json!(below_home(env.home(), &file));
+        how.push_str(
+            ". When one is gone for good, move the file `aside` out of its directory instead and \
+             run sync.run: it then goes by what is at each path now, and names what else has to \
+             be put back",
+        );
+    }
+    Ok(Some(how))
 }
 
 fn below_home(home: &Path, path: &Path) -> String {
@@ -726,21 +761,14 @@ fn left_open(env: &ServiceEnv, error: Error) -> Error {
         return error;
     }
     let mut details = error.details.unwrap_or_else(|| json!({}));
-    let moved = Writer::new(env.paths()).displaced().unwrap_or_default();
-    details["next"] = match moved.is_empty() {
-        true if details["next"].is_string() => details["next"].clone(),
-        true => json!(
+    details["next"] = match not_in_place(env, &mut details).unwrap_or_default() {
+        Some(how) => json!(how),
+        None if details["next"].is_string() => details["next"].clone(),
+        None => json!(
             "run sync.run: it finishes the interrupted write or takes it back before anything \
              else. When it cannot, first undo what keeps the files in `paths` from going back: \
              missing permissions, a locked file or a later edit"
         ),
-        false => {
-            details["moved"] = json!(moved);
-            json!(
-                "the directories in `moved` are not the ones the interrupted write was made in. \
-                 Move the original ones back to their place, then run sync.run"
-            )
-        }
     };
     Code::JournalPending
         .err(error.message)

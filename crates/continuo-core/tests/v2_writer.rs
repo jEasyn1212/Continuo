@@ -833,11 +833,34 @@ fn modes_are_written_exactly_and_special_bits_are_refused() {
         None,
         Some(NodeState::file_mode("x", 0o4755)),
     )]);
-    assert_eq!(
-        h.writer.apply(&h.lock, &setuid).unwrap_err().code,
-        "blocked"
-    );
+    let refused = |batch: &Changeset| {
+        let e = h.writer.apply(&h.lock, batch).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e}");
+        let details = e.details.unwrap();
+        assert_eq!(details["reason"], "special_permissions");
+        assert_eq!(details["path"], serde_json::json!(batch.changes[0].path));
+    };
+    refused(&setuid);
     assert!(!h.root.join("suid").exists());
+    // One that is there could not come back once it is changed or removed.
+    for bit in [0o4000, 0o2000, 0o1000] {
+        let there = h.root.join(format!("there-{bit:o}"));
+        fs::write(&there, b"x").unwrap();
+        fs::set_permissions(&there, fs::Permissions::from_mode(bit | 0o644)).unwrap();
+        let was = Some(NodeState::file_mode("x", bit | 0o644));
+        for after in [Some(NodeState::file_mode("y", 0o644)), None] {
+            refused(&batch_of(vec![change(there.clone(), was.clone(), after)]));
+            assert_eq!(fs::read(&there).unwrap(), b"x");
+            assert_eq!(mode(&there), bit | 0o644);
+        }
+        // Next to others that change it may stay as it is.
+        let note = h.root.join(format!("note-{bit:o}"));
+        h.apply(&batch_of(vec![
+            change(there.clone(), was.clone(), was),
+            change(note, None, file("new")),
+        ]));
+        assert_eq!(mode(&there), bit | 0o644);
+    }
 }
 
 #[test]

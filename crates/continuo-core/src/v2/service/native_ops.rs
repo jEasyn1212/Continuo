@@ -51,7 +51,7 @@ use crate::{
             store::{load_state, resume},
             verify,
         },
-        writer::Writer,
+        writer::{check_permissions, Writer},
     },
     Result,
 };
@@ -113,6 +113,7 @@ pub(super) fn check_nodes(ctx: &Ctx, changes: &Changeset) -> Result<()> {
         if !changes.below_link(&c.path) {
             ctx.env.guard().verify_node(&c.path)?;
         }
+        check_permissions(c).map_err(|e| super::at_home(ctx.env.home(), e))?;
     }
     Ok(())
 }

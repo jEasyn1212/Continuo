@@ -744,12 +744,13 @@ fn an_untracked_neighbour_does_not_break_an_import_or_get_published() {
 
 const PENDING: &str = "state/import/pending.toml";
 
-/// A real interruption after the commit: the approved-root record cannot be written (a
-/// directory stands where the effective ledger goes), so the import stops at stage `local`
-/// with `main` and the worktree at the new commit and no `local.toml`. Returns the preview
-/// digest and the commit; the obstacle is gone afterwards.
+/// A real interruption after the commit: a directory stands where the effective ledger goes, so
+/// nobody can say what approved connections would load from the new version, and the import stops
+/// before the worktree moves. `main` is at the new commit, the worktree is not, and there is no
+/// `local.toml`. Returns the preview digest and the commit; the obstacle is gone afterwards.
 fn interrupted_import(lab: &Lab) -> (String, String) {
     lab.init_with_remote();
+    let worktree = lab.worktree_head();
     let obstacle = lab.config().join("effective.json");
     fs::create_dir_all(&obstacle).unwrap();
     let preview = lab.ok(
@@ -764,9 +765,10 @@ fn interrupted_import(lab: &Lab) -> (String, String) {
         "external_change",
     );
     let details = e.details.unwrap();
-    assert_eq!(details["stage"], "local");
+    assert_eq!(details["stage"], "checkout");
     let commit = details["commit"].as_str().unwrap().to_owned();
     assert_eq!(lab.head(), commit);
+    assert_eq!(lab.worktree_head(), worktree);
     assert!(!lab.config().join("local.toml").exists());
     assert!(lab.config().join(PENDING).is_file());
     fs::remove_dir(&obstacle).unwrap();
@@ -794,6 +796,7 @@ fn an_interrupted_import_is_finished_by_the_request_that_started_it() {
         json!({"agent": "claude-code", "root": "~/.claude", "preview": digest}),
     );
     assert_eq!(finished["commit"], commit.as_str());
+    assert_eq!(lab.worktree_head(), commit);
     assert!(lab.config().join("local.toml").is_file());
     assert!(lab.config().join("effective.json").is_file());
     assert!(!lab.config().join(PENDING).exists());
@@ -809,6 +812,7 @@ fn an_interrupted_import_is_finished_by_the_request_that_started_it() {
 fn another_root_or_digest_never_finishes_an_interrupted_import() {
     let lab = Lab::new(ORIGINAL);
     let (digest, commit) = interrupted_import(&lab);
+    let worktree = lab.worktree_head();
     let second = lab.home.join(".second");
     fs::create_dir_all(&second).unwrap();
     fs::write(second.join("CLAUDE.md"), b"# Second\n\nDifferent rules.\n").unwrap();
@@ -825,7 +829,7 @@ fn another_root_or_digest_never_finishes_an_interrupted_import() {
         assert_eq!(details["root"], "~/.claude", "{params}");
         assert_eq!(details["digest"], digest.as_str(), "{params}");
         assert_eq!(lab.head(), commit, "{params}");
-        assert_eq!(lab.worktree_head(), commit, "{params}");
+        assert_eq!(lab.worktree_head(), worktree, "{params}");
         assert!(!lab.config().join("local.toml").exists(), "{params}");
         assert!(!lab.config().join("effective.json").exists(), "{params}");
         assert_eq!(fs::read(lab.config().join(PENDING)).unwrap(), record);
@@ -837,7 +841,7 @@ fn another_root_or_digest_never_finishes_an_interrupted_import() {
         lab.fail("sync.run", json!({}), "blocked");
         assert_eq!(remote_main(&lab.remote), None, "{params}");
     }
-    lab.fail("local.plan", json!({}), "not_found");
+    lab.fail("local.plan", json!({}), "blocked");
     // The original request still finishes it.
     lab.ok(
         "import.commit",
@@ -1046,7 +1050,7 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
             after: Some(NodeState::file("rewritten\n")),
         };
         Writer::new(&paths)
-            .with_fault(|phase, step| (phase, step) == ("node", "fsync"))
+            .with_fault(|phase, step| (phase, step) == ("node", "rename"))
             .apply(
                 &lock,
                 &Changeset {
@@ -1082,7 +1086,10 @@ fn an_unresolvable_interrupted_write_says_where_and_what_next() {
     assert_eq!(details["paths"], json!(["~/.claude"]));
     assert_eq!(details["moved"], json!(["~/.claude"]));
     let next = details["next"].as_str().unwrap();
-    assert!(next.contains("Move the original directory back"));
+    assert!(next.contains("Move the original ones back"), "{next}");
+    let aside = "~/.config/continuo/state/writer/places.json";
+    assert_eq!(details["aside"], aside);
+    assert!(next.contains("gone for good"), "{next}");
     fs::remove_dir_all(&dir).unwrap();
     fs::rename(&away, &dir).unwrap();
     fs::write(lab.claude_md(), ORIGINAL).unwrap();

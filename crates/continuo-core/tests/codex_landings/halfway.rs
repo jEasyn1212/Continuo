@@ -5,6 +5,7 @@ use super::{
     install::{folded, install},
     *,
 };
+use continuo_core::v2::contract::NodeState;
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -344,6 +345,36 @@ fn files_that_cannot_go_back_are_named_until_they_can() {
     assert_eq!(open, stuck);
     lab.fail("sync.run", json!({}), "journal_pending");
     mode(0o700);
+    // Meanwhile somebody changes one that is back already. What it was before is asked for, and
+    // where that is; the new text would not do.
+    fs::write(copy.join("SKILL.md"), "mine\n").unwrap();
+    let e = lab.fail("sync.run", json!({}), "journal_pending");
+    let details = e.details.unwrap();
+    let name = "~/.claude-desk/skills/fold/SKILL.md";
+    assert_eq!(details["paths"], json!([name]), "{details:#}");
+    let before = &details["before"][0];
+    assert_eq!(
+        (&before["path"], &before["was"]),
+        (&json!(name), &json!("file"))
+    );
+    assert_eq!(before["mode"], "0644");
+    let next = details["next"].as_str().unwrap();
+    assert!(next.contains("what it was before that write"), "{next}");
+    assert!(!details.to_string().contains("mine"), "{details:#}");
+    let backup = before["backup"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("~/")
+        .unwrap();
+    let backup: Value = serde_json::from_str(&text(&lab, backup)).unwrap();
+    assert!(!details
+        .to_string()
+        .contains(backup["data"]["content"].as_str().unwrap()));
+    let kept: NodeState = serde_json::from_value(backup["data"].clone()).unwrap();
+    let NodeState::File { content, .. } = kept else {
+        panic!("{backup:#}");
+    };
+    fs::write(copy.join("SKILL.md"), content).unwrap();
     // It is taken back before the round, for which the new version waits like any other.
     round(&lab);
     let changed: Vec<_> = files()
@@ -458,4 +489,71 @@ fn a_git_that_is_killed() {
     let file = fs::read_to_string(lab.library().join("notes/house.md")).unwrap();
     assert!(file.contains("Label every shelf"));
     assert!(text(&lab, ".claude-desk/CLAUDE.md").contains("Label every shelf"));
+}
+
+/// The directory of the files being written goes away meanwhile, for good. Nobody says that it is
+/// back as it was; one file moved aside, and what the write had changed there is named with its
+/// backup. With that back in place everything goes on.
+#[test]
+fn a_directory_that_was_deleted_halfway() {
+    let lab = thirty(&TRIO);
+    round(&lab);
+    let copy = lab.home.join(".agents/skills/fold");
+    let (lib, gone) = (copy.join("lib"), lab.home.join("gone"));
+    let was = tree(&lab);
+    let accept = || decide(&lab, &fold("codex"), "accept");
+    let e = once_written(
+        &lib.join("15.md"),
+        || fs::rename(&lib, &gone).unwrap(),
+        || refused(accept()),
+    );
+    fs::remove_dir_all(&gone).unwrap();
+    assert_eq!(e["code"], "journal_pending", "{e:#}");
+    let details = &e["details"];
+    assert!(details["rolled_back"].is_null(), "{details:#}");
+    let name = "~/.agents/skills/fold/lib";
+    assert_eq!(details["moved"], json!([name]), "{details:#}");
+    let status = lab.fail("local.status", json!({}), "journal_pending");
+    let aside = "~/.config/continuo/state/writer/places.json";
+    for details in [details, &status.details.unwrap()] {
+        assert_eq!(details["aside"], aside, "{details:#}");
+        let next = details["next"].as_str().unwrap();
+        assert!(next.contains("`aside`"), "{next}");
+    }
+    let at = |name: &str| lab.home.join(name.strip_prefix("~/").unwrap());
+    fs::rename(at(aside), lab.home.join("aside.json")).unwrap();
+
+    let e = lab.fail("sync.run", json!({}), "journal_pending");
+    let details = e.details.unwrap();
+    assert_eq!(details["moved"], json!([]), "{details:#}");
+    assert!(details["aside"].is_null());
+    let mut before = details["before"].as_array().unwrap().clone();
+    before.sort_by_key(|row| row["path"].as_str().unwrap().to_owned());
+    for row in &before {
+        let path = at(row["path"].as_str().unwrap());
+        assert!(path.starts_with(&lib), "{row}");
+        if row["was"] == "directory" {
+            fs::create_dir(&path).unwrap();
+        } else {
+            assert_eq!(
+                (&row["was"], &row["mode"]),
+                (&json!("file"), &json!("0644"))
+            );
+            fs::write(&path, "one").unwrap();
+        }
+    }
+    round(&lab);
+    // What the write never came to is gone like any file somebody deletes.
+    let status = lab.ok("local.status", json!({}));
+    assert!(status.to_string().contains("\"deleted\""), "{status:#}");
+    for (path, (_, bytes)) in &was {
+        if !path.is_dir() && !path.ends_with("effective.json") {
+            assert!(!path.exists() || fs::read(path).unwrap() == *bytes);
+            if path.starts_with(&lib) {
+                fs::write(path, bytes).unwrap();
+            }
+        }
+    }
+    done(accept());
+    assert_eq!(text(&lab, ".agents/skills/fold/lib/29.md"), "two");
 }

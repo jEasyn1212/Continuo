@@ -42,6 +42,7 @@ use crate::{
             sealed::{self, Confidential, Reach},
         },
         takeover::verify,
+        writer::check_permissions,
     },
     Result,
 };
@@ -2482,6 +2483,7 @@ impl Engine<'_> {
                 changes.parent.as_deref().unwrap_or_default()
             ));
         }
+        (rendered.native.changes.iter()).try_for_each(check_permissions)?;
         if let Request::Decide { keys } = request {
             let landings: BTreeSet<&str> = moved.iter().map(|c| c.key.target.as_str()).collect();
             if landings.iter().any(|t| keys.iter().all(|k| k.target != *t)) {

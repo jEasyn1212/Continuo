@@ -58,7 +58,12 @@ test("A directory that was moved during a write is named", () => {
       new ServiceError("journal_pending", "", { paths: ["~/a"], moved }),
     );
   expect(pending(["~/.claude/skills"]).next).toContain("~/.claude/skills");
+  expect(pending(["~/.claude/skills"]).next).not.toContain("删掉");
   expect(pending([]).title).toBe(ERRORS.journal_pending[0]);
+  const aside = "~/.config/continuo/state/writer/places.json";
+  const gone = { paths: ["~/a"], moved: ["~/a"], aside };
+  const said = describeError(new ServiceError("journal_pending", "", gone));
+  expect(said.next).toContain(`把 ${aside} 挪到别的文件夹再同步`);
 });
 
 test("A write that failed halfway says what became of the files", () => {
@@ -100,6 +105,23 @@ test("A write that failed halfway says what became of the files", () => {
   const unknown = said("git_failed", { paths: [lock], git: [] });
   expect(unknown.title).toContain("没有做任何改动");
   expect(unknown.next).toContain("先关掉正在用这个知识库的 Git 程序");
+});
+
+test("A file changed after it was written says what to put back, and where that is", () => {
+  const said = (before: object[]) =>
+    describeError(new ServiceError("journal_pending", "raw", { before }));
+  const kept = "~/.config/continuo/state/writer/backup-1.json";
+  const { title, next } = said([
+    { path: "~/my notes/a.md", was: "file", mode: "0644", backup: kept },
+    { path: "~/b", was: "link", backup: kept },
+    { path: "~/c", was: "nothing" },
+  ]);
+  expect(title).toContain("后来又被改过");
+  expect(next).toContain("那次写入之前的样子");
+  expect(next).toContain(`raw -o - ${kept} | base64 -D > ~/'my notes/a.md'；`);
+  expect(next).toContain("（权限 0644）用终端放回");
+  expect(next).toContain(`~/b 那时是一个链接，指向哪里写在 ${kept}`);
+  expect(next).toContain("~/c 那时还没有，把现在的移走");
 });
 
 test("The state of this computer is not shown while a write is still open", () => {
@@ -217,6 +239,12 @@ test("What stands in the way of a release or of taking it back is told in plain 
     expect(title).toContain("要先手工改");
     expect(next).toBe(`${own}。`);
   }
+  const special = said("blocked", "raw words", {
+    ...{ reason: "special_permissions", path: "~/.codex/run" },
+  });
+  expect(special.title).toContain("没有做任何改动");
+  expect(special.next).toContain("~/.codex/run 的特殊权限位");
+  expect(special.title + special.next).not.toContain("raw words");
   const edited = said("blocked", "native_changed", {
     ...{ reason: "native_changed", path: "/tmp/config.toml" },
   });
