@@ -432,6 +432,8 @@ impl Hooks for Lib<'_> {
             native_profile: None,
             version: Some("2.1.341".into()),
             read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         let mut out = vec![(
             instance("claude-code", self.d.claude()),
@@ -456,7 +458,7 @@ impl Hooks for Lib<'_> {
         Ok(out)
     }
 
-    fn granted(&self, _: &TxLock, _: &str, _: &str) -> Result<bool> {
+    fn granted(&self, _: &TxLock, _: &str, _: &str, _: &str) -> Result<bool> {
         Ok(self.granted)
     }
 

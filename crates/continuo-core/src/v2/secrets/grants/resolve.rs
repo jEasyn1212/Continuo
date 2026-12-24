@@ -1,10 +1,10 @@
 use super::*;
 use crate::v2::{
     adapter::host::{filter::filter_structured_file, SecretLedger},
-    contract::{FieldRule, Ownership},
     git::control::{ls_tree, read_blobs},
+    library::Reviewed,
 };
-use destination::Slot;
+use place::{bound, differences, recorded, Asks, At, Layouts, Stopped, Taker};
 use program::Program;
 use sealed::Opener;
 use std::sync::Arc;
@@ -61,6 +61,7 @@ struct Item {
 
 pub(super) struct Batch {
     pub routes: Vec<Route>,
+    pub stopped: Vec<Stopped>,
     pub effective: effective::Loaded,
     pub head: String,
     pub generation: u64,
@@ -74,29 +75,6 @@ pub(super) struct Batch {
     pub inputs: String,
     ciphers: BTreeMap<String, String>,
 }
-pub(super) struct Route {
-    pub server: String,
-    pub active: bool,
-    program: Program,
-    pub pointer: String,
-    pub target: String,
-    pub op: PlanOp,
-    pub codec: McpCodec,
-    pub entry: Value,
-    rule: FieldRule,
-    pub slots: Vec<Slot>,
-    pub display: String,
-    pub fingerprint: String,
-    pub before: Option<NodeState>,
-    pub owners: Vec<Fragment>,
-    pub current: String,
-}
-impl Route {
-    pub fn key(&self, n: usize) -> Result<String> {
-        digest_json(&(&self.fingerprint, n))
-    }
-}
-
 fn read(env: &ServiceEnv, path: &Path) -> Result<Vec<u8>> {
     Ok(identity::read(env.guard(), path, true)?
         .ok_or_else(pending)?
@@ -142,6 +120,11 @@ fn native(env: &ServiceEnv, path: &Path) -> Result<Option<NodeState>> {
         let _ = bytes;
         Err(pending())
     }
+}
+/// (connection, secret ID) of every secret `m` asks for.
+fn uses(m: &ResolvedMcp) -> Vec<(String, String)> {
+    let ids = secret_ids(&m.fields).into_iter();
+    ids.map(|id| (m.id.clone(), id)).collect()
 }
 impl Batch {
     pub fn read(env: &ServiceEnv, host: Rc<Host>) -> Result<Self> {
@@ -238,6 +221,7 @@ impl Batch {
         }
         let mut result = Self {
             routes: vec![],
+            stopped: vec![],
             effective: effective::Ledger::load(env.paths(), &Writer::new(env.paths()))
                 .map_err(|_| reason("effective_ledger"))?,
             staging,
@@ -266,7 +250,6 @@ impl Batch {
         })?;
         expansion.require_active()?;
         let owned = Writer::new(env.paths()).ownership()?;
-        let mut destinations = BTreeSet::new();
         let local_binding = digest_json(&(
             &approval.list,
             approval.generation,
@@ -276,123 +259,197 @@ impl Batch {
             &approval.public,
             device.backend,
         ))?;
+        // Each landing says what it wants where. What cannot be judged stops there.
+        let mut places: BTreeMap<At, Vec<Taker>> = BTreeMap::new();
+        let mut stopped = Vec::new();
         for landing in expansion.ready() {
             let Some(target) = landing.ready() else {
                 continue;
             };
-            // Composition already narrows `x` to the selected agent's flat options (B5), the
-            // only members B3's codec accepts.
-            let mut resolved = match compose::resolve(&view, target.clone(), None, &expansion.vars)
-            {
-                // A landing stopped by an encrypted entry has nothing to release; the
-                // others do not wait for it.
-                Err(e) if sealed::refused(&e) => continue,
-                composed => composed?.target,
+            let mut stop = |server: Option<String>, uses, error| {
+                stopped.push(Stopped {
+                    target: target.id.clone(),
+                    server,
+                    uses,
+                    unsettled: unsettled(&error),
+                    error: diagnostic(error),
+                })
             };
-            if resolved.mcp.is_empty() {
-                continue;
-            }
-            let AdapterStatus::Available(adapter) = host.adapters.resolve(&resolved.agent) else {
-                continue;
-            };
-            let instance = Instance {
-                agent: resolved.agent.clone(),
-                home: resolved.home.clone(),
-                native_profile: resolved.native_profile.clone(),
-                version: host.versions.get(&resolved.id).cloned(),
-                read_only: false,
-            };
-            // Where a secret goes depends on the version; one slow answer must not cost a release.
-            if host.adapters.silent(&instance) {
-                return Err(Code::ProbeFailed.err(
-                    "the agent of a connection did not say its version; nothing was decided",
-                ));
-            }
-            let Some(codec) = adapter.mcp_codec(instance.version.as_deref()) else {
-                continue;
-            };
-            resolved.install = host
-                .adapters
-                .skill_install(&instance, landing.requested_install)
-                .map_err(|_| reason("plan_blocked"))?;
-            let mut parsed = BTreeMap::new();
-            for m in &resolved.mcp {
-                if !mcp_codec::find_secret_handles(&m.fields).is_empty() {
-                    parsed.insert(&m.id, destination::parse(m)?);
+            match result.taken(env, &host, &view, &expansion, target, landing) {
+                Err(e) => {
+                    let live = result.effective.ledger.landings.get(&target.id);
+                    let known = live.into_iter().flat_map(|l| &l.target.mcp);
+                    stop(None, known.flat_map(uses).collect(), e)
                 }
-            }
-            // C3 writes exactly one structured member. Do not plan unrelated
-            // instruction blocks, copies or links when releasing a secret.
-            let mut connections = resolved.clone();
-            connections.always.clear();
-            connections.on_demand.clear();
-            connections.skills.clear();
-            let rendered = host
-                .adapters
-                .render(&instance, &connections)
-                .map_err(|_| reason("plan_blocked"))?;
-            if rendered.plan.blocked()
-                || !rendered.secrets.is_empty()
-                || rendered.instance.read_only
-            {
-                return Err(reason("plan_blocked"));
-            }
-            for m in &resolved.mcp {
-                let pointer = codec.server_pointer(&m.id);
-                let mut ops = rendered
-                    .plan
-                    .ops
-                    .iter()
-                    .filter(|o| o.op.locator().as_ref() == Some(&pointer));
-                let op = ops.next().ok_or_else(pending)?.clone();
-                if ops.next().is_some()
-                    || !destinations.insert((op.op.path().to_owned(), pointer.clone()))
-                {
-                    return Err(pending());
+                Ok(found) => {
+                    for (m, taker) in found {
+                        match taker {
+                            Ok((at, taker)) => places.entry(at).or_default().push(taker),
+                            Err(e) => stop(Some(m.id.clone()), uses(&m), e),
+                        }
+                    }
                 }
-                let Some(destination) = parsed.remove(&m.id) else {
-                    continue;
-                };
-                let rule = rendered
-                    .scope
-                    .fields
-                    .iter()
-                    .find(|f| f.path == op.op.path() && f.format == codec.format)
-                    .ok_or_else(pending)?;
-                let route = result.route(
-                    env,
-                    &host,
-                    &local_binding,
-                    &owned,
-                    &resolved,
-                    m,
-                    &codec,
-                    op,
-                    destination,
-                    rule,
-                )?;
-                result.routes.push(route);
             }
         }
+        let readers = Readers::live(&host.adapters, &result.effective.ledger);
+        let dir = result.staging.dir().to_path_buf();
+        let commit = result.head.clone();
+        let mut layouts = Layouts::new(&dir, &commit);
+        for ((path, pointer), takers) in places {
+            let owners = owned.get(&path).cloned().unwrap_or_default();
+            let others = readers.of(&path, recorded(&owners, &pointer));
+            let server = takers[0].asks.mcp.id.clone();
+            let everybody: BTreeSet<String> = takers
+                .iter()
+                .map(|t| t.target.id.clone())
+                .chain(others.iter().cloned())
+                .collect();
+            // One that reads the file and cannot be judged may want something else there.
+            let blocked = stopped.iter().find(|s| {
+                everybody.contains(&s.target) && s.server.as_ref().is_none_or(|id| id == &server)
+            });
+            let wanted: Vec<_> = takers
+                .iter()
+                .map(|t| (t.target.id.clone(), uses(&t.asks.mcp)))
+                .collect();
+            let waits = blocked.is_some_and(|s| s.unsettled);
+            let route = match blocked {
+                Some(s) => Err(about(s.error.clone(), "target", json!(s.target))),
+                None => result.route(
+                    env,
+                    &local_binding,
+                    &mut layouts,
+                    (path, pointer),
+                    takers,
+                    others,
+                    owners,
+                ),
+            };
+            match route {
+                Ok(route) => result.routes.push(route),
+                Err(e) => {
+                    let error = match everybody.len() {
+                        1 => diagnostic(e),
+                        _ => about(diagnostic(e), "targets", json!(everybody)),
+                    };
+                    stopped.extend(wanted.into_iter().map(|(target, uses)| Stopped {
+                        target,
+                        server: Some(server.clone()),
+                        uses,
+                        error: error.clone(),
+                        unsettled: waits,
+                    }));
+                }
+            }
+        }
+        result.stopped = stopped;
         view.recheck()?;
         result.recheck(env)?;
         Ok(result)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn route(
+    /// The connections with a secret one landing takes, each with where it goes.
+    #[allow(clippy::type_complexity)]
+    fn taken(
         &self,
         env: &ServiceEnv,
         host: &Host,
-        local_binding: &str,
-        owned: &Ownership,
+        view: &Reviewed<'_>,
+        expansion: &single::Expansion,
         target: &ResolvedTarget,
-        m: &ResolvedMcp,
+        landing: &single::Landing,
+    ) -> Result<Vec<(ResolvedMcp, Result<(At, Taker)>)>> {
+        // Composition already narrows `x` to the selected agent's flat options (B5), the
+        // only members B3's codec accepts.
+        let mut resolved = match compose::resolve(view, target.clone(), None, &expansion.vars) {
+            // A landing stopped by an encrypted entry has nothing to release; the
+            // others do not wait for it.
+            Err(e) if sealed::refused(&e) => return Ok(vec![]),
+            composed => composed?.target,
+        };
+        let connections: Vec<ResolvedMcp> = std::mem::take(&mut resolved.mcp)
+            .into_iter()
+            .filter(|m| !mcp_codec::find_secret_handles(&m.fields).is_empty())
+            .collect();
+        if connections.is_empty() {
+            return Ok(vec![]);
+        }
+        let AdapterStatus::Available(adapter) = host.adapters.resolve(&resolved.agent) else {
+            return Ok(vec![]);
+        };
+        let instance = Instance {
+            agent: resolved.agent.clone(),
+            home: resolved.home.clone(),
+            native_profile: resolved.native_profile.clone(),
+            version: host.versions.get(&resolved.id).cloned(),
+            read_only: false,
+            skills_home: None,
+            skills_with: Vec::new(),
+        };
+        // Where a secret goes depends on the version; one slow answer must not cost a release.
+        if host.adapters.silent(&instance) {
+            return Err(Code::ProbeFailed
+                .err("the agent of a connection did not say its version; nothing was decided"));
+        }
+        let Some(codec) = adapter.mcp_codec(instance.version.as_deref()) else {
+            return Ok(vec![]);
+        };
+        resolved.install = host
+            .adapters
+            .skill_install(&instance, landing.requested_install)
+            .map_err(|_| reason("plan_blocked"))?;
+        // C3 writes exactly one structured member. Do not plan anything else when releasing a
+        // secret, so that nothing else can stop it either.
+        resolved.always.clear();
+        resolved.on_demand.clear();
+        resolved.skills.clear();
+        Ok(connections
+            .into_iter()
+            .map(|m| {
+                resolved.mcp = vec![m.clone()];
+                let taker = self.taker(env, host, &instance, &codec, &resolved);
+                (m, taker)
+            })
+            .collect())
+    }
+
+    /// What `target`, with this one connection, wants and where.
+    fn taker(
+        &self,
+        env: &ServiceEnv,
+        host: &Host,
+        instance: &Instance,
         codec: &McpCodec,
-        op: PlanOp,
-        (display, mut slots): (String, Vec<Slot>),
-        rule: &FieldRule,
-    ) -> Result<Route> {
+        target: &ResolvedTarget,
+    ) -> Result<(At, Taker)> {
+        let [m] = target.mcp.as_slice() else {
+            return Err(pending());
+        };
+        let (display, mut slots) = destination::parse(m)?;
+        let rendered = host
+            .adapters
+            .render(instance, target)
+            .map_err(|_| reason("plan_blocked"))?;
+        if rendered.plan.blocked() || !rendered.secrets.is_empty() || rendered.instance.read_only {
+            return Err(reason("plan_blocked"));
+        }
+        let member = codec.server_pointer(&m.id);
+        let mut ops = rendered
+            .plan
+            .ops
+            .iter()
+            .filter(|o| o.op.locator().as_ref() == Some(&member));
+        let op = ops.next().ok_or_else(pending)?.clone();
+        if ops.next().is_some() {
+            return Err(pending());
+        }
+        let rule = rendered
+            .scope
+            .fields
+            .iter()
+            .find(|f| f.path == op.op.path() && f.format == codec.format)
+            .ok_or_else(pending)?
+            .clone();
         let FileOp::StructKey {
             path,
             pointer,
@@ -440,49 +497,95 @@ impl Batch {
         } else {
             display
         };
-        let mut keys = vec![];
         for slot in &mut slots {
             if let Some(name) = host.variables.get(&(target.id.clone(), slot.id.clone())) {
                 slot.prefer_reference(codec, &mut symbolic.fields, name)?;
             }
-            keys.push(self.ciphers.get(&slot.id).ok_or_else(pending)?);
         }
-        let final_entry = codec.encode(&symbolic, None, extra.as_ref())?;
-        if !final_entry.unsupported.is_empty() {
+        let last = codec.encode(&symbolic, None, extra.as_ref())?;
+        if !last.unsupported.is_empty() {
             return Err(pending());
-        }
-        let before = native(env, path).map_err(|_| reason("native_mode"))?;
-        let current = transforms::fragment_sha256(&op.op, before.as_ref())
-            .map_err(|_| reason("native_format"))?;
-        let owners = owned.get(path).cloned().unwrap_or_default();
-        let owner = owners.iter().find(|f| f.locator.as_ref() == Some(pointer));
-        if owner.and_then(|f| f.sha256.as_ref()) != current.as_ref()
-            || owner.is_some_and(|f| f.readers != [target.id.as_str()])
-        {
-            return Err(reason("native_changed"));
         }
         let key = EntryKey::new(&target.id, EntrySlot::Mcp, &m.id);
         let live = &self.effective.ledger;
-        let active = if let Some(landing) = live.landings.get(&target.id) {
-            let instance = Instance {
-                agent: target.agent.clone(),
-                home: target.home.clone(),
-                native_profile: target.native_profile.clone(),
-                version: None,
-                read_only: false,
-            };
-            live.state(&key) == effective::State::Effective
-                && effective::identity(&landing.instance, &landing.target)?
-                    == effective::identity(&instance, target)?
-                && landing.target.mcp.iter().any(|old| old == m)
-        } else {
-            false
+        let active = match live.landings.get(&target.id) {
+            Some(landing) => {
+                live.state(&key) == effective::State::Effective
+                    && effective::identity(&landing.instance, &landing.target)?
+                        == effective::identity(instance, target)?
+                    && landing.target.mcp.iter().any(|old| old == m)
+            }
+            None => false,
         };
+        let at = (path.clone(), pointer.clone());
+        let taker = Taker {
+            target: target.clone(),
+            active,
+            display,
+            asks: Asks {
+                mcp: m.clone(),
+                op,
+                codec: codec.clone(),
+                rule,
+                slots,
+                program,
+                entry: last.entry,
+                version: instance.version.clone(),
+            },
+        };
+        Ok((at, taker))
+    }
+
+    /// The place as this machine has it now, for everybody who reads it.
+    #[allow(clippy::too_many_arguments)]
+    fn route(
+        &self,
+        env: &ServiceEnv,
+        local_binding: &str,
+        layouts: &mut Layouts,
+        (path, pointer): At,
+        takers: Vec<Taker>,
+        mut others: BTreeSet<String>,
+        owners: Vec<Fragment>,
+    ) -> Result<Route> {
+        let mut bindings = BTreeMap::new();
+        for t in &takers {
+            let how = t.active.then(|| bound(&t.target, layouts)).transpose()?;
+            bindings.insert(t.target.id.clone(), how);
+        }
+        let live: Vec<&Taker> = takers.iter().filter(|t| t.active).collect();
+        if let Some(differs) = differences(&live)? {
+            return Err(about(reason("readers_differ"), "differs", json!(differs)));
+        }
+        let before = native(env, &path).map_err(|_| reason("native_mode"))?;
+        // Landings whose live version is another one have no say in what is there.
+        let index = takers.iter().position(|t| t.active).unwrap_or(0);
+        let Taker { display, asks, .. } = takers.into_iter().nth(index).ok_or_else(pending)?;
+        transforms::unambiguous(&asks.op.op, before.as_ref())?;
+        let current = transforms::fragment_sha256(&asks.op.op, before.as_ref())
+            .map_err(|_| reason("native_format"))?;
+        let owner = owners.iter().find(|f| f.locator.as_ref() == Some(&pointer));
+        others.retain(|id| !bindings.get(id).is_some_and(Option::is_some));
+        let known = recorded(&owners, &pointer);
+        if owner.and_then(|f| f.sha256.as_ref()) != current.as_ref()
+            || known.is_some_and(|f| {
+                bindings
+                    .iter()
+                    .any(|(id, how)| how.is_some() && !f.readers.contains(id))
+            })
+        {
+            return Err(reason("native_changed"));
+        }
+        let keys = asks
+            .slots
+            .iter()
+            .map(|s| self.ciphers.get(&s.id).ok_or_else(pending))
+            .collect::<Result<Vec<_>>>()?;
         // Detect a changed-then-reverted Git destination even if no process
         // was running while the intermediate version was current.
-        let mcp_path = format!("mcp/{}.toml", m.id);
-        let layout_path = format!("layouts/{}.toml", target.layout);
-        let cipher_paths: Vec<_> = slots
+        let mcp_path = format!("mcp/{}.toml", asks.mcp.id);
+        let cipher_paths: Vec<_> = asks
+            .slots
             .iter()
             .map(|s| format!("secrets/{}.age", s.id))
             .collect();
@@ -492,12 +595,11 @@ impl Batch {
             &self.head,
             "--",
             &mcp_path,
-            &layout_path,
             "sets/",
             LIST,
         ];
         args.extend(cipher_paths.iter().map(String::as_str));
-        let program_paths = program.history_paths();
+        let program_paths = asks.program.history_paths();
         args.extend(program_paths.iter().map(String::as_str));
         // Hash the full set of relevant commits, independently of author
         // dates and traversal order. A later revert adds to this set.
@@ -506,62 +608,48 @@ impl Batch {
             .map_err(|_| pending())?
             .lines()
             .collect();
-        let landing = digest_json(&(
-            &target.id,
-            &target.layout,
-            &target.agent,
-            &target.home,
-            &target.native_profile,
-            &target.persona,
-            &target.extension,
-            host.versions.get(&target.id),
+        let fingerprint = digest_json(&(local_binding, &path, &pointer, &asks, keys, touch))?;
+        Ok(Route {
+            server: asks.mcp.id.clone(),
+            takers: bindings,
+            others,
             path,
             pointer,
-            codec,
-            rule,
-        ))?;
-        let fingerprint = digest_json(&(
-            local_binding,
-            &program,
-            landing,
-            m,
-            &final_entry.entry,
-            &slots,
-            keys,
-            touch,
-        ))?;
-        Ok(Route {
-            active,
-            program,
-            target: target.id.clone(),
-            server: m.id.clone(),
-            pointer: pointer.clone(),
-            codec: codec.clone(),
-            rule: rule.clone(),
-            op,
+            asks,
             display,
-            slots,
-            entry: final_entry.entry,
+            fingerprint,
             before,
             owners,
             current: digest_json(&current)?,
-            fingerprint,
         })
     }
 
-    pub fn unique(&self, target: &str, id: &str) -> Result<usize> {
-        let mut found = self
-            .routes
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.target == target)
-            .flat_map(|(i, r)| r.slots.iter().filter(move |s| s.id == id).map(move |_| i));
-        let i = found.next().ok_or_else(|| reason("no_route"))?;
-        if found.next().is_some() {
-            return Err(reason("ambiguous_route"));
+    /// The connection of `target` that takes secret `id`: `entry`, or the only one there is.
+    pub fn find(&self, target: &str, id: &str, entry: Option<&str>) -> Result<usize> {
+        let asked = |server: &str| entry.is_none_or(|e| e == server);
+        let taken = |r: &Route| {
+            let mut slots = r.asks.slots.iter();
+            asked(&r.server) && r.takers.contains_key(target) && slots.any(|s| s.id == id)
+        };
+        let found = self.routes.iter().position(taken);
+        // What cannot be judged now takes it too.
+        let mine = |s: &&Stopped| s.target == target;
+        let stopped = self.stopped.iter().filter(mine).flat_map(|s| {
+            let uses = s.uses.iter().filter(|(e, used)| used == id && asked(e));
+            uses.map(move |(server, _)| (server, &s.error))
+        });
+        let stopped: Vec<_> = stopped.collect();
+        let mut servers: BTreeSet<&String> = stopped.iter().map(|(server, _)| *server).collect();
+        servers.extend(self.routes.iter().filter(|r| taken(r)).map(|r| &r.server));
+        if servers.len() > 1 {
+            return Err(ambiguous(servers));
         }
+        let Some(i) = found else {
+            let why = stopped.first().map(|(_, e)| (*e).clone());
+            return Err(why.unwrap_or_else(|| reason("no_route")));
+        };
         let route = &self.routes[i];
-        if !route.active {
+        if route.takers[target].is_none() {
             let key = EntryKey::new(target, EntrySlot::Mcp, &route.server);
             let (code, next) = if self.effective.ledger.held(&key).is_some() {
                 ("held", "sync.decide")
@@ -586,13 +674,10 @@ impl Batch {
         }
         Ok(())
     }
-    pub fn check_release(&self, env: &ServiceEnv) -> Result<()> {
+    pub fn check_release(&self, env: &ServiceEnv, route: &Route) -> Result<()> {
         self.recheck(env)?;
         Library::open(&self.repo)?.reviewed(&self.inventory)?;
-        for route in &self.routes {
-            route.program.recheck(env)?;
-        }
-        Ok(())
+        route.asks.program.recheck(env)
     }
     pub fn materialize(
         &self,
@@ -600,18 +685,18 @@ impl Batch {
         route: &Route,
         writes: &mut private::Writes,
     ) -> Result<String> {
-        let mut op = private::Op(route.op.op.clone());
+        let mut op = private::Op(route.asks.op.op.clone());
         let FileOp::StructKey { value, .. } = &mut op.0 else {
             return Err(pending());
         };
-        let entry = value.insert(route.entry.clone());
+        let entry = value.insert(route.asks.entry.clone());
         let mut expected = Vec::new();
-        if route.slots.iter().any(|s| s.variable.is_none()) {
+        if route.asks.slots.iter().any(|s| s.variable.is_none()) {
             let key = identity::load(lock, self.backend, &self.account, false)?;
             if key.to_public().to_string() != self.public {
                 return Err(pending());
             }
-            for slot in route.slots.iter().filter(|s| s.variable.is_none()) {
+            for slot in route.asks.slots.iter().filter(|s| s.variable.is_none()) {
                 let bytes = self
                     .staging
                     .show(&self.head, &format!("secrets/{}.age", slot.id))?
@@ -622,7 +707,7 @@ impl Batch {
                 let secret = envelope::decrypt(&bytes, &key)?;
                 expected.push(sha256_hex(&secret));
                 slot.fill(
-                    &route.codec,
+                    &route.asks.codec,
                     entry,
                     std::str::from_utf8(&secret).map_err(|_| pending())?,
                 )?;
@@ -648,7 +733,7 @@ impl Batch {
         // match B3's sensitive-name rules. Do not persist such a value.
         if !expected.is_empty() {
             let mut ledger = SecretLedger::new();
-            let filtered = filter_structured_file(&route.rule, content, &mut ledger)?;
+            let filtered = filter_structured_file(&route.asks.rule, content, &mut ledger)?;
             if ledger.leaks_into(&filtered.bytes) {
                 return Err(pending());
             }
@@ -672,8 +757,8 @@ impl Batch {
         fragments.retain(|f| f.locator.as_ref() != Some(&route.pointer));
         fragments.push(Fragment {
             locator: Some(route.pointer.clone()),
-            sources: route.op.sources.clone(),
-            readers: vec![route.target.clone()],
+            sources: route.asks.op.sources.clone(),
+            readers: route.recorded(),
             sha256: digest,
             mode: None,
         });

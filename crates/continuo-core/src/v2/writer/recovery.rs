@@ -181,6 +181,9 @@ impl Writer {
         // Files under a directory that is not the one written in say nothing about it.
         let (places, displaced) = self.places(j);
         let mut unknown = displaced.clone();
+        // Nor does what a landing read through a link that leads elsewhere by now.
+        let away = j.changes.links.iter().filter(|l| !l.leads());
+        unknown.extend(away.map(|l| l.link.clone()));
         let mut closed: BTreeSet<PathBuf> = displaced.iter().cloned().collect();
         let mut complete = true;
         let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();

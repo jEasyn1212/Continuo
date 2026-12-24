@@ -117,7 +117,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
     if staging.worktree_head(&state.repo)?.as_deref() != Some(head.as_str()) {
         // Review B N2: C4 keeping the worktree back is not an unfinished import.
         if let Some(back) = held_back(env, state)? {
-            return Err(back.refusal());
+            return Err(back.refusal(env));
         }
         return Err(Code::Blocked
             .err("the active worktree is not at the library's latest commit; run sync, or the import that stopped, again to finish it")
@@ -138,15 +138,25 @@ pub(super) struct HeldBack {
 
 impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
-    pub fn refusal(&self) -> Error {
-        Code::Blocked
-            .err("changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first")
-            .details(json!({
-                "commit": self.head,
-                "checkout": self.checkout,
-                "items": self.ledger.waiting(None),
-                "next": "list them with sync.held and accept or revoke each with sync.decide; local.status, local.plan and local.reclaim keep working on everything else",
-            }))
+    pub fn refusal(&self, env: &ServiceEnv) -> Error {
+        let items = self.ledger.waiting(None);
+        let mut details = json!({
+            "commit": self.head,
+            "checkout": self.checkout,
+            "items": items,
+            "next": "list them with sync.held and accept or revoke each with sync.decide; local.status, local.plan and local.reclaim keep working on everything else",
+        });
+        let links = super::leaving::holding(env, self).unwrap_or_default();
+        let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
+        if !links.is_empty() {
+            details["links"] = json!(links);
+            if items.is_empty() {
+                details["next"] =
+                    json!("deal with each of `links` as it says, then run sync.run again");
+                message = super::leaving::held_by(env, &links);
+            }
+        }
+        Code::Blocked.err(message).details(details)
     }
 }
 

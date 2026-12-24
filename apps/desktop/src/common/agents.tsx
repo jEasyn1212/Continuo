@@ -25,6 +25,15 @@ export interface Instance {
   read_only: boolean;
   /** The agent did not say its version this time. Looking again is all it takes. */
   no_answer?: boolean;
+  /** Why it may not be one in use, told by names alone: a copy (`backup`, `dated`), the folder of
+   * another program, or nothing in it that says the agent ran with it. Not ticked by itself. */
+  aside?: "backup" | "dated" | "other_tool" | "unclear";
+  /** The configuration its skills directory belongs to, when it only has a link to it. */
+  skills_home?: string;
+  /** Other configurations of the agent that read the same skills directory. */
+  skills_with?: string[];
+  /** It cannot be imported, and why; the others can. */
+  refused?: { path: string; reason: string };
 }
 /** One landing (落点) of a layout, as `layout.list` describes it. */
 export interface Landing {

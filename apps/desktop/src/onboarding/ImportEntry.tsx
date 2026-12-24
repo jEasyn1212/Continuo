@@ -2,15 +2,16 @@ import { useState } from "react";
 import {
   call,
   desktopAvailable,
+  type LocalStatus,
   Page,
+  Said,
+  type TakenOver,
   useAgents,
-  useNames,
-  useTitle,
   useConnection,
   useLocalAction,
+  useNames,
   useShell,
-  type LocalStatus,
-  type TakenOver,
+  useTitle,
 } from "../common";
 import { Connections, byConnection } from "./Connections";
 import { ConnectRemote } from "./ConnectRemote";
@@ -209,9 +210,11 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
               ]
             : []),
         ]}
-        unverified={result?.unverified_native_capabilities.map((u) => u.reason)}
+        unverified={result?.unverified_native_capabilities.map((u) => (
+          <Said text={u.reason} />
+        ))}
         manual={[
-          ...(result?.manual_steps ?? []),
+          ...(result?.manual_steps ?? []).map((text) => <Said text={text} />),
           ...(result?.reload_required.map(
             (who) => `重新打开 ${who}，让它读到新内容。`,
           ) ?? []),

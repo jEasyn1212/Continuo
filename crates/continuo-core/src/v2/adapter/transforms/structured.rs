@@ -10,19 +10,30 @@
 //!   cannot distinguish `Some(null)` from `None` across JSON round-trips, and TOML has no null.
 //!   Use `None` to remove a key.
 //! - Keys outside the pointer (unknown fields, sibling servers, comments in TOML, unrelated
-//!   top-level YAML sections) stay unchanged.
+//!   top-level YAML sections) stay unchanged. JSON keeps every byte outside the member.
 //! - Removing a key changes that member and the separator next to it, nothing else: siblings,
 //!   comments on lines of their own, spacing and line endings stay byte for byte. The result is
 //!   held against the file; where it is written so that this cannot be done, removing returns
 //!   `blocked` and the person does it.
 //! - Malformed input files return `blocked` without quoting file contents.
+use super::json_splice;
 use crate::{
     v2::contract::{error::Code, sha256_hex, StructFormat},
     Result,
 };
-use serde::Serialize;
+use serde::{
+    de::{IgnoredAny, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use toml_edit::{Item, Table, TableLike};
+
+/// `details.reason` of a file that has one name twice where only one may stand.
+pub(super) const TWICE: &str = "duplicate_key";
+
+/// `details.reason` of a file that is spelled in a way that hides where a member stands.
+pub(super) const HIDDEN: &str = "unusual_format";
 
 /// The way a file is written does not let go of one member alone.
 fn entangled() -> crate::Error {
@@ -263,6 +274,9 @@ pub fn apply(
     if format == StructFormat::Yaml {
         return taken(apply_yaml(current, &segments, &doc, value.is_none())?);
     }
+    if !raw.trim().is_empty() {
+        return json_splice::preserve(raw, &doc, &segments).map(Some);
+    }
     let out = serde_json::to_string_pretty(&doc).map_err(|_| malformed(format))? + "\n";
     Ok(Some(out))
 }
@@ -401,12 +415,43 @@ fn apply_toml(
         out.pop();
     }
     if raw.contains("\r\n") {
-        out = out.replace('\n', "\r\n");
+        out = line_breaks(raw, &out);
     }
     if value.is_none() && !toml_is_without(raw, &out, segments) {
         return Err(entangled());
     }
     Ok(out)
+}
+
+/// `toml_edit` writes `\n` only. Every line that was there gets its own line break back, a new
+/// one gets `\r\n`.
+fn line_breaks(raw: &str, out: &str) -> String {
+    let bare = |line: &str| line.trim_end_matches(['\r', '\n']).to_owned();
+    let was: Vec<&str> = raw.split_inclusive('\n').collect();
+    let mut next = 0;
+    let line = |line: &str| {
+        let text = bare(line);
+        let ahead = match text.is_empty() {
+            // A blank line may be new; it is not one from further down.
+            true => 1,
+            false => was.len(),
+        };
+        let found = was
+            .iter()
+            .skip(next)
+            .take(ahead)
+            .position(|w| bare(w) == text);
+        let end = found.map_or("\r\n", |at| {
+            next += at + 1;
+            &was[next - 1][text.len()..]
+        });
+        match (line.ends_with('\n'), end) {
+            (false, _) => text,
+            (true, "") => text + "\r\n",
+            (true, end) => text + end,
+        }
+    };
+    out.split_inclusive('\n').map(line).collect()
 }
 
 /// Whether `out` says what `raw` says without the member. A table that existed only through its
@@ -527,13 +572,19 @@ fn apply_yaml(
         None => String::new(),
     };
 
+    // Which one counts would be up to the program that reads it, and the other one would stay.
+    if let Some(e) = yaml_twice(original, segments) {
+        return Err(e);
+    }
+    let exact = |text: &String| {
+        parse_document(StructFormat::Yaml, Some(text)).is_ok_and(|doc| &doc == expected)
+            && yaml_twice(text, segments).is_none()
+    };
+
     let lines: Vec<&str> = original.split_inclusive('\n').collect();
-    let plain_prefix = format!("{top_key}:");
-    let dq_prefix = format!("\"{top_key}\":");
-    let sq_prefix = format!("'{top_key}':");
-    let start = lines.iter().position(|l| {
-        l.starts_with(&plain_prefix) || l.starts_with(&dq_prefix) || l.starts_with(&sq_prefix)
-    });
+    let start = lines
+        .iter()
+        .position(|l| yaml_name(l).as_deref() == Some(top_key));
 
     let result = if let Some(start) = start {
         let end = ((start + 1)..lines.len())
@@ -557,9 +608,6 @@ fn apply_yaml(
                     yaml_child(block, key, top_value)?.map(&place),
                     yaml_emptied(block, top_value).map(&place),
                 ];
-                let exact = |text: &String| {
-                    parse_document(StructFormat::Yaml, Some(text)).is_ok_and(|doc| &doc == expected)
-                };
                 let edited = ways.into_iter().flatten().find(exact);
                 if edited.is_none() && removes {
                     return Err(entangled());
@@ -579,10 +627,91 @@ fn apply_yaml(
         base + &fragment
     };
 
-    if &parse_document(StructFormat::Yaml, Some(&result))? != expected {
-        return Err(malformed(StructFormat::Yaml));
+    // Read again it has to say what was asked for, and once.
+    if !exact(&result) {
+        return Err(Code::Blocked
+            .err(format!(
+                "「{top_key}」的写法认不出来，所以没有改这个文件。打开它，把这一段改成「{top_key}:」开头的普通写法，再试一次"
+            ))
+            .details(json!({"reason": HIDDEN, "table": [], "key": top_key})));
     }
     Ok(result)
+}
+
+/// A YAML mapping with every name that stands in it, also one that stands there twice.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Written {
+    Table(Names),
+    Other(IgnoredAny),
+}
+struct Names(Vec<(String, Written)>);
+
+impl<'de> Deserialize<'de> for Names {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        struct All;
+        impl<'de> Visitor<'de> for All {
+            type Value = Names;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a mapping")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Names, A::Error> {
+                let mut all = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    all.push(member);
+                }
+                Ok(Names(all))
+            }
+        }
+        from.deserialize_map(All)
+    }
+}
+
+/// Two members of one name on the way to `segments`, or anywhere in the table that holds it.
+pub(super) fn yaml_twice(text: &str, segments: &[String]) -> Option<crate::Error> {
+    let mut table = match serde_yaml::from_str(text).ok()? {
+        Written::Table(names) => names,
+        Written::Other(_) => return None,
+    };
+    for (n, name) in segments.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for (key, _) in &table.0 {
+            if !seen.insert(key) && (key == name || n + 1 == segments.len()) {
+                let place = match segments[..n].last() {
+                    Some(table) => format!("「{table}」里有两条「{key}」"),
+                    None => format!("最外层有两个「{key}」"),
+                };
+                return Some(
+                    Code::Blocked
+                        .err(format!(
+                            "{place}，不知道哪一条算数，所以没有改这个文件。打开它只留下一条，再试一次"
+                        ))
+                        .details(json!({"reason": TWICE, "table": segments[..n], "key": key})),
+                );
+            }
+        }
+        let below = table.0.into_iter().find(|(key, _)| key == name);
+        table = match below {
+            Some((_, Written::Table(names))) => names,
+            _ => return None,
+        };
+    }
+    None
+}
+
+/// The name a line of a block mapping starts with, however it is spelled. `None` for the
+/// `? name` form and for what is no name.
+fn yaml_name(line: &str) -> Option<String> {
+    let text = format!("{}\n", line.trim_end_matches(['\r', '\n']));
+    let end = flow_node(&text, 0, true)?;
+    if !text[flow_trivia(&text, end)..].starts_with(':') {
+        return None;
+    }
+    let member: Map<String, Value> = serde_yaml::from_str(&format!("{}: 0", &text[..end])).ok()?;
+    member.into_iter().next().map(|(name, _)| name)
 }
 
 fn yaml_content_end(lines: &[&str], start: usize, mut end: usize) -> usize {
@@ -783,13 +912,8 @@ fn yaml_child(block: &[&str], key: &str, table: Option<&Value>) -> Result<Option
         let text = line.strip_prefix(pad)?;
         (!yaml_trivia(text) && !text.starts_with(' ')).then_some((i, text))
     });
-    let key_forms = [
-        format!("{key}:"),
-        format!("'{key}':"),
-        format!("\"{key}\":"),
-    ];
     let (start, end) = if let Some((start, _)) =
-        members.find(|(_, text)| key_forms.iter().any(|prefix| text.starts_with(prefix)))
+        members.find(|(_, text)| yaml_name(text).as_deref() == Some(key))
     {
         let end = members.next().map_or(block.len(), |(index, _)| index);
         (start, yaml_content_end(block, start, end))

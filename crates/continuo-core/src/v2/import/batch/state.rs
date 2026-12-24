@@ -109,6 +109,7 @@ fn write(
                 fragments: vec![],
             }],
             reverts: None,
+            links: Vec::new(),
         };
         Writer::new(lock.paths()).apply(lock, &changes)?;
     }

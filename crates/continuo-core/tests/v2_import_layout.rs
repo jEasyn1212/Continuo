@@ -722,6 +722,10 @@ fn moved(house: &House, from: &str) -> Vec<String> {
 
 /// Every file below the native roots, with links as their target.
 fn everything(house: &House) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    everything_in(&house.home.join("paper"))
+}
+
+fn everything_in(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     fn walk(dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -737,7 +741,7 @@ fn everything(house: &House) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     let mut out = Default::default();
-    walk(&house.home.join("paper"), &mut out);
+    walk(root, &mut out);
     out
 }
 
@@ -996,4 +1000,263 @@ fn a_connection_is_recognised_without_its_secret() {
     assert_eq!(*both, setting, "{changed:#}");
     assert!(!changed.to_string().contains("other.invalid"));
     assert!(!changed.to_string().contains("fictional-value"));
+}
+
+/// The directories of a machine that kept its agents in line with links: a second Claude root
+/// whose skills are the first one's, skills that lie in a checkout, and copies put away.
+fn linked_house() -> House {
+    use std::os::unix::fs::symlink;
+    let house = House::new();
+    let rules = format!("<!-- my-skills:rules:start -->\n{LABELS}<!-- my-skills:rules:end -->\n");
+    house.put(".claude/CLAUDE.md", &format!("{rules}{CATALOG}"));
+    house.put(".claude-personal/CLAUDE.md", &format!("{rules}{SCRAPBOOK}"));
+    house.put("my-skills/press/SKILL.md", SKILL);
+    fs::create_dir(house.home.join(".claude/skills")).unwrap();
+    for (from, to) in [
+        ("my-skills/press", ".claude/skills/press"),
+        (".claude/skills", ".claude-personal/skills"),
+        (".claude", ".claude-link"),
+    ] {
+        symlink(house.home.join(from), house.home.join(to)).unwrap();
+    }
+    house.put(".claude-old/settings.json", "{}");
+    house.put(".claude-personal.bak/CLAUDE.md", "Old.\n");
+    house.put(".claude-20260102/CLAUDE.md", "Older.\n");
+    house.put(".claude-2026-01-02/skills/press/SKILL.md", SKILL);
+    // None of these is a configuration: an empty one, somebody's files, a file, another name.
+    fs::create_dir(house.home.join(".claude-cache")).unwrap();
+    house.put(".claude-notes/readme.md", "x");
+    house.put(".claude-file", "x");
+    house.put(".claudette/CLAUDE.md", "x");
+    house.put(".claude-gold/.claude.json", "{}");
+    house
+}
+
+/// What a scan says against each configuration of an agent, by the last part of its place.
+fn doubts(house: &House, agent: &str) -> Vec<(String, Value)> {
+    let found = house.ok("local.scan", json!({}));
+    let mine = found["instances"].as_array().unwrap().iter();
+    mine.filter(|i| i["agent"] == agent)
+        .map(|i| {
+            let home = Path::new(i["home"].as_str().unwrap());
+            let home = home.file_name().unwrap().to_str().unwrap();
+            let name = i["native_profile"].as_str().unwrap_or(home);
+            (name.to_owned(), i["aside"].clone())
+        })
+        .collect()
+}
+
+/// Everything a scan may come across, by name: what is not listed (`None`), and what is ticked
+/// from the start (`""`) or left to the person with the reason.
+#[test]
+fn only_what_is_surely_in_use_is_ticked_from_the_start() {
+    use std::os::unix::fs::symlink;
+    let house = House::empty();
+    // As a root in use looks, so only the name can speak against it.
+    let full = &["CLAUDE.md", "settings.json", ".claude.json"][..];
+    let table: &[(&str, &[&str], Option<&str>)] = &[
+        (".claude", &["settings.json"], Some("")),
+        (".claude-work", full, Some("")),
+        (".claude-gold", &[".claude.json"], Some("")),
+        // Two accounts, not two copies.
+        (".claude-2", full, Some("")),
+        // Directories of other programs.
+        (".claude-mem", &["settings.json"], Some("other_tool")),
+        (
+            ".claude-flow",
+            &["settings.json", "CLAUDE.md"],
+            Some("other_tool"),
+        ),
+        (".claude-server", full, Some("other_tool")),
+        (
+            ".claude-code-router",
+            &["settings.json"],
+            Some("other_tool"),
+        ),
+        // Copies.
+        (".claude-work copy", full, Some("backup")),
+        (".claude-work copy 2", full, Some("backup")),
+        (".claude-work的副本", full, Some("backup")),
+        (".claude-work 2", full, Some("backup")),
+        (".claude-work (1)", full, Some("backup")),
+        (".claude-work.orig", full, Some("backup")),
+        (".claude-work.save", full, Some("backup")),
+        (".claude-work-archive", full, Some("backup")),
+        (".claude-work-tmp", full, Some("backup")),
+        (".claude-work.bak", full, Some("backup")),
+        (".claude-work~", full, Some("backup")),
+        (".claude-backup", full, Some("backup")),
+        (".claude-old", full, Some("backup")),
+        (".claude-mem-backup", full, Some("backup")),
+        (".claude-20261223", full, Some("dated")),
+        (".claude-2026-12-23", full, Some("dated")),
+        // Nothing in them says that Claude Code ran with them.
+        (".claude-quiet", &["settings.json"], Some("unclear")),
+        (".claude-notes", &["CLAUDE.md"], Some("unclear")),
+        (
+            ".claude-crafts",
+            &["skills/press/SKILL.md"],
+            Some("unclear"),
+        ),
+        // Not configurations of Claude Code at all.
+        (".claude-empty", &[], None),
+        (".claude-papers", &["readme.md"], None),
+        (".claude copy", full, None),
+        (".claude.bak", full, None),
+        (".claudette", full, None),
+    ];
+    for (dir, files, _) in table {
+        fs::create_dir_all(house.home.join(dir)).unwrap();
+        for file in *files {
+            house.put(&format!("{dir}/{file}"), "{}");
+        }
+    }
+    let before = everything_in(&house.home);
+    let mut found = doubts(&house, "claude-code");
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected: Vec<(String, Value)> = (table.iter())
+        .filter_map(|(dir, _, why)| Some((dir.to_string(), why.as_ref()?)))
+        .map(|(dir, why)| {
+            (
+                dir,
+                if why.is_empty() {
+                    Value::Null
+                } else {
+                    json!(why)
+                },
+            )
+        })
+        .collect();
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(found, expected);
+    assert_eq!(everything_in(&house.home), before);
+
+    // The machine of the owner: both in use, and the skills of one are those of the other. The
+    // second one counts by its own file, and also by its instructions and the shared skills.
+    let house = House::empty();
+    house.put(".claude/CLAUDE.md", "Rules.\n");
+    house.put(".claude/skills/press/SKILL.md", SKILL);
+    house.put(".claude.json", "{}");
+    house.put(".claude-personal/CLAUDE.md", "Mine.\n");
+    symlink(
+        house.home.join(".claude/skills"),
+        house.home.join(".claude-personal/skills"),
+    )
+    .unwrap();
+    let both = [".claude", ".claude-personal"].map(|n| (n.to_owned(), Value::Null));
+    assert_eq!(doubts(&house, "claude-code"), both);
+    house.put(".claude-personal/.claude.json", "{}");
+    assert_eq!(doubts(&house, "claude-code"), both);
+    fs::remove_file(house.home.join(".claude-personal/CLAUDE.md")).unwrap();
+    assert_eq!(doubts(&house, "claude-code"), both);
+}
+
+/// Once a person put a configuration into the layout, its name is no reason to leave it out of
+/// a later import.
+#[test]
+fn what_the_layout_here_already_has_is_not_doubted() {
+    let house = House::new();
+    house.put(".claude-quiet/CLAUDE.md", CATALOG);
+    house.put(".claude-old/CLAUDE.md", SCRAPBOOK);
+    let doubt = |quiet: Value| {
+        let expected = [(".claude-old", json!("backup")), (".claude-quiet", quiet)];
+        let expected = expected.map(|(name, why)| (name.to_owned(), why));
+        assert_eq!(doubts(&house, "claude-code"), expected);
+    };
+    doubt(json!("unclear"));
+    let sources = json!([{"agent": "claude-code", "root": "~/.claude-quiet"}]);
+    let found = house.ok("import.batch_preview", json!({"sources": sources}));
+    house.import(sources, house.suggested(&found));
+    doubt(Value::Null);
+}
+
+/// Codex and Hermes have one root, and named profiles in it that can be copies as well.
+#[test]
+fn a_profile_that_is_a_copy_is_not_ticked_from_the_start() {
+    let house = House::empty();
+    house.put(".codex/AGENTS.md", LABELS);
+    for name in [
+        "work",
+        "work-old",
+        "work-copy",
+        "work-20261223",
+        "work copy",
+    ] {
+        house.put(&format!(".codex/{name}.config.toml"), "");
+    }
+    house.put(".codex/work.config.toml.bak", "");
+    house.put(".codex-backup/AGENTS.md", LABELS);
+    let said = |names: &[(&str, Value)]| -> Vec<(String, Value)> {
+        let all = names.iter();
+        all.map(|(n, why)| (n.to_string(), why.clone())).collect()
+    };
+    let sorted = |agent: &str| {
+        let mut all = doubts(&house, agent);
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let expected = [
+        (".codex", Value::Null),
+        ("work", Value::Null),
+        ("work-20261223", json!("dated")),
+        ("work-copy", json!("backup")),
+        ("work-old", json!("backup")),
+    ];
+    assert_eq!(sorted("codex"), said(&expected));
+
+    for name in ["mambo", "mambo-bak", "mambo copy"] {
+        house.put(&format!(".hermes/profiles/{name}/SOUL.md"), CATALOG);
+    }
+    house.put(".hermes/profiles/quiet/logs/today.txt", "");
+    house.put(".hermes/profiles/set/config.yaml", "");
+    let expected = [
+        (".hermes", Value::Null),
+        ("mambo", Value::Null),
+        ("mambo-bak", json!("backup")),
+        ("quiet", json!("unclear")),
+        ("set", Value::Null),
+    ];
+    assert_eq!(sorted("hermes"), said(&expected));
+}
+
+/// Nobody has to type where the second Claude root is, and a copy put away says that it is one.
+#[test]
+fn a_scan_finds_every_configuration_root_right_below_home() {
+    let house = linked_house();
+    let before = everything_in(&house.home);
+    let found = house.ok("local.scan", json!({}));
+    let claude: Vec<(String, &Value)> = found["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["agent"] == "claude-code")
+        .map(|i| {
+            let home = Path::new(i["home"].as_str().unwrap());
+            let name = home.strip_prefix(&house.home).unwrap();
+            (name.to_str().unwrap().to_owned(), &i["aside"])
+        })
+        .collect();
+    let (backup, dated) = (json!("backup"), json!("dated"));
+    let expected = [
+        (".claude", &Value::Null),
+        (".claude-2026-01-02", &dated),
+        (".claude-20260102", &dated),
+        (".claude-gold", &Value::Null),
+        (".claude-old", &backup),
+        (".claude-personal", &Value::Null),
+        (".claude-personal.bak", &backup),
+    ];
+    assert_eq!(claude, expected.map(|(name, why)| (name.to_owned(), why)));
+    // The other two keep to their own rules, and so does a search that names its places.
+    let others = found["instances"].as_array().unwrap().iter();
+    let others: Vec<_> = others.filter(|i| i["agent"] != "claude-code").collect();
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert_eq!(others[0]["agent"], "hermes");
+    let named = house.ok("local.scan", json!({"roots": ["~/.claude"]}));
+    let named = named["instances"].as_array().unwrap();
+    assert_eq!(
+        named.iter().filter(|i| i["agent"] == "claude-code").count(),
+        1
+    );
+    assert_eq!(everything_in(&house.home), before);
 }

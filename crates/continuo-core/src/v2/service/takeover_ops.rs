@@ -163,6 +163,16 @@ impl takeover::Hooks for ServiceHooks<'_> {
             unreadable: Vec::new(),
             kept: BTreeMap::new(),
         }));
+        // Nor one whose skills directory cannot be written.
+        out.extend(landed.unplaced.into_iter().map(|u| TakeoverLanding {
+            readiness: LandingReadiness::Blocked {
+                reason: targets::unplaced(&u.error).unwrap_or(u.error.message),
+            },
+            instance: u.instance,
+            target: u.target,
+            unreadable: Vec::new(),
+            kept: BTreeMap::new(),
+        }));
         // A folder alone is not an agent: its landing is not one to take over.
         self.listed.replace(landed.listed);
         let mut failed = landed.failed;

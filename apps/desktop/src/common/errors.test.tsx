@@ -140,6 +140,30 @@ test("A shared connection that cannot be released says what differs or what is m
   expect(missing.next).toContain("codex/work");
 });
 
+test("What stands in the way of a release or of taking it back is told in plain words", () => {
+  const said = (code: string, message: string, details: object) =>
+    describeError(
+      new ServiceError(code, message, { ...details }, "secret.revoke"),
+    );
+  for (const reason of ["duplicate_key", "unusual_format", "value_remains"]) {
+    const own = "/tmp/config.yaml 里有两条「press」，打开它只留下一条";
+    const { title, next } = said("blocked", own, { reason });
+    expect(title).toContain("要先手工改");
+    expect(next).toBe(`${own}。`);
+  }
+  const edited = said("blocked", "native_changed", {
+    ...{ reason: "native_changed", path: "/tmp/config.toml" },
+  });
+  expect(edited.title).toContain("手改过");
+  expect(edited.next).toContain("/tmp/config.toml");
+  expect(edited.title + edited.next).not.toContain("native_changed");
+  expect(
+    said("blocked", "raw", { reason: "ambiguous_route", entries: ["a", "b"] })
+      .title,
+  ).toContain("分不清要动哪一条");
+  expect(said("not_found", "raw", {}).title).toContain("没有可收回的");
+});
+
 test("Each reason a private repository could not be used has its own words", () => {
   const reasons = [
     ...read("crates/continuo-core/src/v2/git/publish/remote.rs").matchAll(

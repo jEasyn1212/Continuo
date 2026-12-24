@@ -8,24 +8,24 @@ import {
   ErrorNotice,
   Files,
   Fold,
-  Listed,
-  oneLine,
-  Panel,
-  PathText,
-  patient,
-  ServiceError,
-  useConnection,
-  useLoad,
-  useShell,
-  useTitle,
-  useItemName,
-  useNames,
+  type HeldEntry,
   isMove,
   isSameText,
   KeptPackages,
   type Beside,
-  type HeldEntry,
   type Landing,
+  Listed,
+  Panel,
+  PathText,
+  patient,
+  Said,
+  ServiceError,
+  useConnection,
+  useItemName,
+  useLoad,
+  useNames,
+  useShell,
+  useTitle,
 } from "../common";
 import { useChange, type Change } from "./change";
 import { History } from "./History";
@@ -81,6 +81,8 @@ export function LandingDetail({
       regions.some((r) => r.region.path === path),
     ) ?? [];
   const unavailable = status?.unavailable.find((u) => u.target === id);
+  const steps =
+    status?.targets.find((t) => t.target === id)?.manual_steps ?? [];
   const paused = status?.takeover?.paused_targets?.includes(id);
   const stuck = unfinished(status);
   const back = !stuck && givenBack(status, id);
@@ -101,7 +103,9 @@ export function LandingDetail({
         {state.about && <p>{state.about}</p>}
         {stopped && <AgentStops items={[stopped]} />}
         {landing.status.state === "blocked" && (
-          <p className="muted">{oneLine(landing.status.reason)}</p>
+          <p className="muted">
+            <Said text={landing.status.reason} />
+          </p>
         )}
         {unavailable && state === UNREADABLE && (
           <ErrorNotice
@@ -117,6 +121,7 @@ export function LandingDetail({
           <Waits items={held} round={round} />
         )}
         <KeptPackages items={kept} />
+        <Listed title="要先手工改" items={steps} />
         {exposed.length > 0 && (
           <div className="notice">
             <p>
@@ -146,6 +151,7 @@ export function LandingDetail({
           <LocalEdit
             key={`${region.region.path}\0${region.region.locator}`}
             region={region}
+            byHand={steps.some((step) => step.includes(region.region.path))}
             round={round}
             change={change}
           />

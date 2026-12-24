@@ -61,6 +61,7 @@ impl Engine<'_> {
         let changeset = Changeset {
             changes,
             reverts: None,
+            links: p.native.links.clone(),
         };
         let moves_worktree = p.to.is_some() && p.to != p.from;
         let mut report = Report {
@@ -176,8 +177,8 @@ impl Engine<'_> {
         }
         status.save(self.lock)?;
         // C3 observes every effective-version change, including removals and rollbacks.
-        for (target, secret) in &p.grants {
-            self.hooks.granted(self.lock, target, secret)?;
+        for (target, entry, secret) in &p.grants {
+            self.hooks.granted(self.lock, target, entry, secret)?;
         }
         // The switch has its receipt and no active reader points to discarded
         // copies. The cleanup gets its own journal and rechecks every node.

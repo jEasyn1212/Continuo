@@ -33,6 +33,8 @@ pub(super) fn listed(expansion: &Expansion) -> BTreeMap<String, Instance> {
             native_profile: target.native_profile.clone(),
             version: None,
             read_only: true,
+            skills_home: None,
+            skills_with: Vec::new(),
         };
         Some((l.id.clone(), instance))
     });

@@ -19,11 +19,17 @@ use crate::{
         },
         effects::{self as fx, Slot},
         secrets::{grants, publish},
+        takeover::verify,
+        writer::Writer,
     },
     Result,
 };
 use serde_json::{json, Value};
-use std::{any::Any, collections::BTreeMap, rc::Rc};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 pub enum Handler {
     /// Isolated fetch, local remote approval, then a separate checked-out tree approval.
@@ -180,6 +186,7 @@ pub(super) fn handler(method: &str) -> Option<Handler> {
         // N1 is closed by C4: a connection that loads library code indirectly is frozen
         // whenever that code changes, until this machine confirms (docs/m1-interfaces.md §6).
         "secret.grant" => grants::handler(),
+        "secret.revoke" => grants::revoke::handler(),
         "secret.list" => Handler::Read(secret_list),
         other => return publish::handler(other),
     })
@@ -293,7 +300,8 @@ fn local_programs(env: &ServiceEnv) -> Result<(Programs, Variables, Option<Strin
 }
 
 /// `secret.list` with `uses`: which connection of which target takes which secret, from what is
-/// live or frozen on this machine. IDs only.
+/// live or frozen on this machine, and `with` which other landings read the same place: one
+/// release is for all of them. IDs only.
 fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
     let mut out = publish::list(ctx, params)?;
     let ledger = effective_ops::ledger(ctx.env)?;
@@ -329,21 +337,54 @@ fn secret_list(ctx: &Ctx, params: &Value) -> Result<Value> {
             }
         }
     }
-    out["uses"] = uses
-        .into_iter()
-        .map(|((target, entry, id), status)| {
-            json!({
-                "id": id,
-                "target": target,
-                "entry": entry,
-                "status": match status {
-                    Some(true) => "granted",
-                    Some(false) => "pending",
-                    None => "unknown",
-                },
-            })
-        })
-        .collect();
+    // Where each connection is written, who reads it there, and whether a release that does not
+    // count any more is still in the file.
+    let owned = Writer::new(ctx.env.paths()).ownership()?;
+    let host = ctx.env.adapters();
+    let readers = grants::Readers::live(&host, &ledger);
+    let released = grants::Released {
+        live: &ledger,
+        host: &host,
+        paths: ctx.env.paths(),
+    };
+    let mut with: BTreeMap<(&String, &str), BTreeSet<String>> = BTreeMap::new();
+    let mut standing = BTreeSet::new();
+    for (path, f) in owned
+        .iter()
+        .flat_map(|(p, all)| all.iter().map(move |f| (p, f)))
+    {
+        let Some(entry) = grants::server(f).filter(|_| f.sha256.is_some()) else {
+            continue;
+        };
+        for target in &f.readers {
+            let all = with.entry((target, entry)).or_default();
+            all.extend(readers.of(path, Some(f)));
+            all.remove(target);
+        }
+        let node = verify::read_node(ctx.env.guard(), path).unwrap_or_default();
+        for target in released
+            .standing(path, f, node.as_ref())
+            .unwrap_or_default()
+        {
+            standing.insert((target, entry));
+        }
+    }
+    let mut rows = Vec::new();
+    for ((target, entry, id), status) in &uses {
+        rows.push(json!({
+            "id": id,
+            "with": with.get(&(target, entry.as_str())).cloned().unwrap_or_default(),
+            "target": target,
+            "entry": entry,
+            "status": match status {
+                Some(true) => "granted",
+                Some(false) if standing.contains(&(target.clone(), entry.as_str())) => "lapsed",
+                Some(false) => "pending",
+                None => "unknown",
+            },
+        }));
+    }
+    out["uses"] = json!(rows);
     Ok(out)
 }
 

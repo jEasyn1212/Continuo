@@ -43,6 +43,8 @@ fn instance(home: &Path) -> Instance {
         native_profile: None,
         version: Some("2.1.143".into()),
         read_only: false,
+        skills_home: None,
+        skills_with: Vec::new(),
     }
 }
 
@@ -914,6 +916,7 @@ fn round_trip_on_disk_keeps_outside_bytes_and_reapply_writes_nothing() {
             },
         ],
         reverts: None,
+        tightens: false,
     };
     let block = "<!-- continuo:note tone -->\nBe brief.\n";
     let owned = cc.read_owned(inst, &view, &receipt).unwrap();
@@ -1038,6 +1041,7 @@ fn read_owned_ignores_entries_it_does_not_own() {
             entry(path.clone(), Some(marked::START)),
         ],
         reverts: None,
+        tightens: false,
     };
     // File gone: the region is reported as missing.
     let owned = cc

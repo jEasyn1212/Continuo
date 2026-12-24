@@ -38,6 +38,7 @@ use crate::{
         layout::single::{self, Expansion, Selection},
         library::{materialize, Edit, Library, Reviewed, Storage},
         secrets::{
+            encrypt::Tighten,
             grants,
             publish::{Sealing, Vault},
             sealed::{self, Confidential, Opener},
@@ -496,8 +497,9 @@ struct Planned {
     unresolved: Vec<Unresolved>,
     /// Of an update: where the snapshot comes from and which commits it moves between.
     source: Option<Value>,
-    /// Of an encryption: what it does not undo, and the landings that use the entry.
-    sealed: Option<(&'static str, Vec<String>)>,
+    /// Of an encryption: what it does not undo, the landings that use the entry, and the files
+    /// other accounts stop reading.
+    sealed: Option<(&'static str, Vec<String>, Tighten)>,
 }
 
 /// Reads a library file on either side of an edit.
@@ -585,8 +587,8 @@ impl Landings {
 }
 
 /// An edit after which a landing no longer resolves (conflicting load modes, a missing
-/// trigger) is refused: this machine could not render it.
-/// So is one after which a skill there cannot be read any more.
+/// trigger, the root whose skills directory it shares gone) is refused: this machine could not
+/// render it. So is one after which a skill there cannot be read any more.
 fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
     let unreadable = after.ready.iter().flat_map(|now| {
         let old = before.ready.iter().find(|r| r.target.id == now.target.id);
@@ -604,19 +606,30 @@ fn refuse_broken(before: &Landings, after: &Landings) -> Result<()> {
             })
         })
     });
-    let broken: Vec<Value> = after
+    let failed: Vec<_> = after
         .failed
         .iter()
         .filter(|(id, _)| before.ready.iter().any(|r| r.target.id == *id))
+        .collect();
+    let broken: Vec<Value> = failed
+        .iter()
         .map(|(id, e)| json!({"target": id, "code": e.code, "message": e.message}))
         .chain(unreadable)
         .collect();
     if broken.is_empty() {
         return Ok(());
     }
+    let mut details = json!({ "targets": broken });
+    let unplaced: Vec<String> = (failed.iter().filter_map(|(_, e)| targets::unplaced(e))).collect();
+    if !unplaced.is_empty() {
+        details["reason"] = json!(format!(
+            "{}。要把那个移出布局，先移出这个",
+            unplaced.join("；")
+        ));
+    }
     Err(Code::Blocked
         .err("this machine could not render these targets after the edit; nothing was written")
-        .details(json!({"targets": broken})))
+        .details(details))
 }
 
 /// Compare the landings of both sides entry by entry, with the effects of each move.
@@ -924,16 +937,20 @@ fn planned(ctx: &Ctx, action: Action, params: &Value, impact: bool) -> Result<Pl
         }
         let unresolved = landed.unresolved(&titles);
         let expansion = landed.expansion.take();
+        let hidden = sealing.as_ref().map(|_| format!("{}/{id}", kind.dir()));
+        let open = match &hidden {
+            Some(entry) => Tighten::find(ctx.env, entry)?,
+            None => Tighten::default(),
+        };
         let sealed = sealing.as_ref().map(|s| {
             let uses = |r: &&Resolved| {
                 let items = effective::items(&r.target);
                 items.keys().any(|(slot, i)| i == id && slot.kind() == kind)
             };
             let users = landed.ready.iter().filter(uses);
-            (s.notice, users.map(|r| r.target.id.clone()).collect())
+            (s.notice, users.map(|r| r.target.id.clone()).collect(), open)
         });
         let mut reached = reached(before_edit, landed, &mut read)?;
-        let hidden = sealing.as_ref().map(|_| format!("{}/{id}", kind.dir()));
         let confidential = Confidential::load(main.staging).with(hidden.as_deref());
         for r in &mut reached {
             confidential.screen(&mut r.effects);
@@ -1196,6 +1213,7 @@ pub(super) fn rows(
             caller: ctx.caller,
             op: ctx.op,
             lock: Some(main.lock),
+            confirmed: None,
         },
         main,
         view: edited.view,
@@ -1595,9 +1613,10 @@ fn show(params: &Value, p: Planned) -> Result<Value> {
         "targets": p.reached,
         "unresolved": p.unresolved,
     });
-    if let Some((notice, readers)) = p.sealed {
+    if let Some((notice, readers, open)) = p.sealed {
         out["notice"] = json!(notice);
         out["readers"] = json!(readers);
+        out["tightens"] = json!(open.rows());
     }
     Ok(out)
 }
