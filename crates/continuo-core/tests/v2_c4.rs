@@ -9,12 +9,12 @@ use continuo_core::{
     v2::{
         adapter::{first_party, host::AdapterHost},
         contract::{
-            authorize, sha256_hex, ApprovedBinding, Caller, Code, Confirm, Confirmation,
+            authorize, sha256_hex, ApprovedBinding, Caller, Changeset, Code, Confirm, Confirmation,
             ConfirmationBinding, EffectKind, Effects, Instance, Layer, LegacyDirs, LocalPaths,
             PathGuard, Policy, RepoBlob, RepoChangeset, RepoFileChange, ResolvedMcp, ResolvedNote,
             ResolvedOnDemand, ResolvedSkill, ResolvedTarget, SkillFile, SkillInstall, TxLock,
         },
-        effective::{held, Ledger, State},
+        effective::{held, standing::Standing, Ledger, State},
         effects::{AutoApply, Class, EntryKey, Reason, Slot},
         git::{
             control::Git,
@@ -420,8 +420,8 @@ impl<'a> Lib<'a> {
 
 impl Hooks for Lib<'_> {
     /// A new landing is listed and decided here, as one that moved is with the service.
-    fn first_by_hand(&self) -> bool {
-        false
+    fn standing(&self, _: &Ledger, _: &str, _: &Instance) -> Standing {
+        Standing::Open
     }
 
     fn landings(&self, commit: &str) -> Result<Vec<(Instance, ResolvedTarget)>> {
@@ -518,7 +518,29 @@ impl<'a> Ctx<'a> {
         let prepared = e.prepare_decide(keys).unwrap();
         let caller = Caller::app(Policy::FULL, Box::new(approved(prepared.binding.clone())));
         let proof = e.authorize(&caller, &prepared).unwrap();
-        e.commit(prepared, proof.as_ref()).unwrap()
+        let done = e.commit(prepared, proof.as_ref()).unwrap();
+        self.started();
+        done
+    }
+
+    /// Record what `Lib::standing` says: with the service only an apply starts a landing.
+    fn started(&self) {
+        let mut loaded = Ledger::load(&self.d.paths, &self.writer).unwrap();
+        let ledger = &mut loaded.ledger;
+        let written = ledger.landings.iter();
+        let written: BTreeMap<_, _> = written
+            .map(|(id, l)| (id.clone(), l.instance.clone()))
+            .collect();
+        if ledger.started.as_ref() == Some(&written) {
+            return;
+        }
+        ledger.started = Some(written);
+        let changes = vec![ledger.change(&self.d.paths, &loaded.node).unwrap()];
+        let changes = Changeset {
+            changes,
+            ..Default::default()
+        };
+        self.writer.apply(&self.lock, &changes).unwrap();
     }
 
     fn accept_all(&self) -> Report {
@@ -850,6 +872,20 @@ fn exit_11_interrupted_switches_return_to_a_consistent_state_or_pause() {
         "the switch stays paused"
     );
     assert!(ctx.engine().round(&b.head(), None).is_err());
+    assert_eq!(
+        fs::read_to_string(&claude_md).unwrap(),
+        "third party wrote this\n"
+    );
+
+    // Once the person has it closed around that file, the switch follows and rounds go on.
+    let (_, kept) = ctx.writer.recover_keeping(&ctx.lock).unwrap();
+    assert_eq!(kept, [claude_md.clone()]);
+    assert_eq!(
+        ctx.engine().recover().unwrap(),
+        Some(SwitchOutcome::RolledBack)
+    );
+    assert!(ctx.writer.switch_pending().unwrap().is_none());
+    ctx.engine().round(&b.head(), None).unwrap();
     assert_eq!(
         fs::read_to_string(&claude_md).unwrap(),
         "third party wrote this\n"

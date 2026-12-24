@@ -41,7 +41,8 @@ export function SyncPage() {
   const [openedFor, setOpenedFor] = useState<typeof part>();
   if (part !== openedFor) {
     setOpenedFor(part);
-    setTab(part?.id === "waiting" ? "waiting" : "overview");
+    const place = part?.id;
+    setTab(place === "waiting" || place === "records" ? place : "overview");
   }
   const local = useLoad(
     layout && can("local.status") === "ready"

@@ -578,6 +578,7 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         "notices": status.notices,
         "paused": status.paused,
         "failure": status.failure,
+        "disagreeing": super::beside::status(ctx, &ledger),
     }))
 }
 

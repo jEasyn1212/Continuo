@@ -56,9 +56,16 @@ pub const TABLE: &[Row] = &[
     row("import.commit", &[]),
     row("local.takeover", &[("local.takeover", Owner)]),
     row("local.takeover_revert", &[("local.takeover_revert", Owner)]),
+    // Taking back an interrupted write is graded by what it puts back.
+    row("local.recover text", &[("local.recover", Presence)]),
+    row("local.recover script", &[("local.recover", Owner)]),
     // `plan` and `keep` choose what is confirmed, never how.
     row(
         "local.takeover_revert keep",
+        &[("local.takeover_revert", Owner)],
+    ),
+    row(
+        "local.takeover_revert restore",
         &[("local.takeover_revert", Owner)],
     ),
     // Writing a layout and taking it back are graded by what they do to the native files.

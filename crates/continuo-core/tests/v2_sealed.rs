@@ -1710,6 +1710,7 @@ fn reaching(d: &Device, method: &str) -> Vec<Value> {
             // Empty while something blocks the batch.
             vec![json!({"plan": if plan == "" { json!(zero) } else { plan }})]
         }
+        "local.recover" | "local.recover_preview" => vec![none],
         "local.takeover_revert" | "local.takeover_revert_preview" => vec![json!({"batch":"none"})],
         "import.preview" => vec![import],
         "import.commit" => {

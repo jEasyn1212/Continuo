@@ -263,8 +263,11 @@ fn apply_records_its_landing_and_rollback_reverts_it_with_the_files() {
     assert_eq!(synced["apply"]["applied"], json!([]), "{synced}");
     assert_eq!(synced["apply"]["held"], json!([]), "{synced}");
     // ... so the rollback reverts the native file and the ledger together; the count is
-    // native files.
-    let rolled = lab.ok("local.rollback", json!({}));
+    // native files. The landing is as if never applied, which nobody decides alone.
+    lab.fail("local.rollback", json!({}), "needs_local_confirmation");
+    let (rolled, asked) = lab.confirmed("local.rollback", json!({}));
+    let rolled = rolled.unwrap();
+    assert_eq!(asked[0].effects.0[0].kind, EffectKind::LayoutChange);
     assert_eq!(rolled["writes"], 1, "{rolled}");
     assert!(
         rolled["files"]
@@ -368,8 +371,8 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
     // The undone record is no longer live: the next rollback reaches the native apply, whose
     // ledger node the rounds rewrote since. The file goes back to its original bytes, the
-    // landing to what import approved, and what the rounds recorded (the pin, the records)
-    // stays.
+    // landing to what import approved, and the records of the rounds stay. Nobody applied the
+    // landing any more, so nothing of it is kept as it is either (§12.38).
     let records = lab.ledger()["records"].clone();
     let (result, _) = lab.confirmed("local.rollback", json!({}));
     let rolled = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
@@ -384,7 +387,7 @@ fn a_held_dynamic_command_waits_for_sync_decide_and_rollback_undoes_the_round() 
     );
     assert_eq!(ledger["records"], records, "{ledger}");
     let listed = lab.ok("sync.held", json!({}));
-    assert_eq!(listed["pins"][0]["item"], item.as_str(), "{listed}");
+    assert_eq!(listed["pins"], json!([]), "{listed}");
     // Status still trusts the ledger, and nothing is left to roll back.
     lab.ok("local.status", json!({}));
     let (result, _) = lab.confirmed("local.rollback", json!({}));
@@ -460,6 +463,46 @@ fn a_connection_bound_to_a_skill_copy_is_not_frozen_again_by_the_next_round() {
         fs::read_to_string(lab.home.join(".claude.json")).unwrap(),
         native
     );
+    lab.sentinel_intact();
+}
+
+/// The skill got a head nobody can read: it waits alone, and the connection that runs its script
+/// stays bound to the copy it has.
+#[test]
+fn a_connection_keeps_the_copy_of_a_skill_that_became_unreadable() {
+    let lab = Lab::new();
+    lab.imported();
+    let set = fs::read_to_string(lab.library().join("sets/common.toml")).unwrap();
+    let set = format!("{set}skills = [\"fold\"]\nmcp = [\"fold\"]\n");
+    lab.reviewed_files(&[
+        ("skills/fold/SKILL.md", FOLD_SKILL, false),
+        ("skills/fold/run.sh", FOLD_RUN, true),
+        ("mcp/fold.toml", FOLD_MCP, false),
+        ("sets/common.toml", set.as_bytes(), false),
+    ]);
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    let native = fs::read_to_string(lab.home.join(".claude.json")).unwrap();
+    let bound = lab.ledger()["landings"]["claude-code"]["bound"].clone();
+
+    let broken = b"---\nname: fold\ndescription: Use when: folding\n---\n\nFold twice.\n";
+    lab.reviewed_files(&[("skills/fold/SKILL.md", broken, false)]);
+    for _ in 0..2 {
+        lab.ok("sync.run", json!({}));
+        let listed = lab.ok("sync.held", json!({}));
+        let held = listed["held"].as_array().unwrap();
+        assert_eq!(held.len(), 1, "{listed}");
+        assert_eq!(held[0]["item"], "claude-code:skill:fold");
+        assert_eq!(held[0]["reasons"], json!([{"reason": "unreadable"}]));
+        assert_eq!(lab.ledger()["landings"]["claude-code"]["bound"], bound);
+    }
+    let plan = lab.ok("local.plan", json!({}));
+    let (result, _) = lab.confirmed("local.apply", json!({"plan": plan["binding"]}));
+    let again = result.unwrap_or_else(|e| panic!("{e} {:?}", e.details));
+    assert_eq!(again["writes"], 0, "{again}");
+    let after = fs::read_to_string(lab.home.join(".claude.json")).unwrap();
+    assert_eq!(after, native);
     lab.sentinel_intact();
 }
 

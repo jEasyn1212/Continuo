@@ -20,21 +20,25 @@
 //! state of that path recovery knows and undoes. While the path is a link, what the change set
 //! lists below it does not exist and is never looked up through the link.
 //! Transaction order and recovery extracted from K/native.rs @ fb30d4a.
+#[cfg(feature = "test-halfway")]
+mod halfway;
 #[cfg(unix)]
 mod nodes;
 #[cfg(not(unix))]
 #[path = "unsupported.rs"]
 mod nodes;
 mod places;
+mod recovery;
 mod state;
 mod switch;
 
+pub use recovery::{Found, Unfinished};
 pub use switch::{Switch, SwitchLink, SwitchNode, SwitchOutcome, SwitchReceipt};
 
 use crate::{
     v2::contract::{
         plan::Fragment, receipt::tightened, Changeset, Code, DirLink, FileChange, LocalPaths,
-        NodeState, Ownership, Receipt, ReceiptEntry, Recovery, RecoveryReport, TxLock,
+        NodeState, Ownership, PathGuard, Receipt, ReceiptEntry, TxLock,
     },
     Result,
 };
@@ -67,7 +71,10 @@ impl Writer {
     pub fn new(paths: &LocalPaths) -> Self {
         Self {
             dir: paths.writer_state(),
+            #[cfg(not(feature = "test-halfway"))]
             fault: None,
+            #[cfg(feature = "test-halfway")]
+            fault: halfway::fault(),
         }
     }
 
@@ -118,12 +125,17 @@ impl Writer {
     /// A path below a link or file of the same change set (`managed`) is not on disk and only
     /// gets the lexical checks: the node above it is checked itself, and no write reaches the
     /// path before a real directory is there.
-    fn validate_path(&self, lock: &TxLock, managed: &BTreeSet<&Path>, path: &Path) -> Result<()> {
+    fn validate_path(
+        &self,
+        guard: &PathGuard,
+        managed: &BTreeSet<&Path>,
+        path: &Path,
+    ) -> Result<()> {
         self.validate_shape(path)?;
         if nodes::detached(managed, path) {
-            return lock.guard().refuse(path);
+            return guard.refuse(path);
         }
-        lock.guard().verify_node(path)
+        guard.verify_node(path)
     }
 
     /// Re-verify the whole batch, including unchanged nodes, before the first backup.
@@ -137,7 +149,7 @@ impl Writer {
         let mut paths = BTreeSet::new();
         let managed = managed(changes);
         for c in &changes.changes {
-            self.validate_path(lock, &managed, &c.path)?;
+            self.validate_path(lock.guard(), &managed, &c.path)?;
             if !paths.insert(&c.path) {
                 return Err(Code::Blocked.err("multiple changes for one native path"));
             }
@@ -162,6 +174,7 @@ impl Writer {
             check_directory(c)?;
         }
         validate_tree(changes)?;
+        crate::v2::effective::standing::guard(lock, self, changes)?;
         self.checkpoint("apply", "verified")?;
 
         if changes.is_noop() {
@@ -190,7 +203,7 @@ impl Writer {
         for i in execution_order(changes) {
             self.write_node(&j, i, None, &places)?;
         }
-        verify(changes, false)?;
+        verify(changes, false, &[])?;
         self.checkpoint("apply", "readback")?;
         self.finish(&j, true)?;
         Ok(Some(j.receipt))
@@ -283,6 +296,24 @@ impl Writer {
         Ok(changes)
     }
 
+    /// [`Self::rollback_plan`] without the files somebody changed since: they keep their bytes
+    /// and their owner.
+    pub fn rollback_plan_keeping(&self, id: &str) -> Result<Changeset> {
+        self.check_pending()?;
+        let receipt = self
+            .receipt(id)?
+            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+        let managed = receipt.entries.iter().map(|e| e.path.as_path()).collect();
+        let changed = |e: &&ReceiptEntry| {
+            let now = nodes::read_among(&managed, &e.path);
+            e.written && !now.is_ok_and(|now| e.left(&now))
+        };
+        let kept: BTreeSet<&Path> = (receipt.entries.iter().filter(changed))
+            .map(|e| e.path.as_path())
+            .collect();
+        self.rollback_plan_except(id, &|path| path.ancestors().any(|at| kept.contains(at)))
+    }
+
     /// `current` is the file receipt `id` left, except that others lost permissions on it since
     /// ([`Receipt::tightens`]).
     fn only_tightened(
@@ -302,8 +333,8 @@ impl Writer {
 
     /// The node receipt `id` backed up before it wrote `path` (`None` when it created the
     /// node), re-verified against the receipt. `not_found` when the receipt did not write it.
+    /// A backup does not change: an unfinished transaction is no obstacle.
     pub fn backed_up(&self, id: &str, path: &Path) -> Result<Option<NodeState>> {
-        self.check_pending()?;
         let receipt = self
             .receipt(id)?
             .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
@@ -388,140 +419,6 @@ impl Writer {
         Ok(owned)
     }
 
-    /// The directories of an unfinished transaction, and those that are not where they were.
-    fn places(&self, j: &Journal) -> (Places, Vec<PathBuf>) {
-        j.places
-            .as_ref()
-            .map(|p| p.resume(&self.dir))
-            .unwrap_or_default()
-    }
-
-    /// Directories an unfinished transaction wrote in that were moved or replaced since. What it
-    /// wrote may be wherever they went, so it can be neither finished nor taken back.
-    pub fn displaced(&self) -> Result<Vec<PathBuf>> {
-        Ok(self.journal()?.map_or_else(Vec::new, |j| self.places(&j).1))
-    }
-
-    /// Classify every node first. A single unknown state freezes the whole batch.
-    pub fn recover(&self, lock: &TxLock) -> Result<RecoveryReport> {
-        self.check_lock(lock)?;
-        let Some(j) = self.journal()? else {
-            return Ok(RecoveryReport {
-                journal: None,
-                action: Recovery::None,
-            });
-        };
-        // Files under a directory that is not the one written in say nothing about it.
-        let (places, displaced) = self.places(&j);
-        let mut paths = displaced.clone();
-        // Nor does what a landing read through a link that leads elsewhere by now.
-        let away = j.changes.links.iter().filter(|l| !l.leads());
-        paths.extend(away.map(|l| l.link.clone()));
-        let mut complete = true;
-        // What is at each node that has to go back.
-        let mut undo: BTreeMap<usize, Option<NodeState>> = BTreeMap::new();
-        let mut temps = Vec::new();
-        let managed = managed(&j.changes);
-        for (i, c) in j.changes.changes.iter().enumerate() {
-            if displaced.iter().any(|dir| c.path.starts_with(dir)) {
-                continue;
-            }
-            // A link that appeared on the way freezes the batch like any unknown state.
-            match self.validate_path(lock, &managed, &c.path) {
-                Ok(()) => {}
-                Err(e) if Code::OutOfScope.is(&e) => {
-                    paths.push(c.path.clone());
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-            match nodes::read_among(&managed, &c.path) {
-                Ok(current) if same(&current, &c.after) => {
-                    if !c.is_noop() {
-                        undo.insert(i, current);
-                    }
-                }
-                Ok(current) if same(&current, &c.before) => complete = false,
-                // Between the two halves of a swap: the old node is gone, the new one not there.
-                Ok(None) if c.swaps_kind() => {
-                    complete = false;
-                    undo.insert(i, None);
-                }
-                Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
-                _ => {
-                    paths.push(c.path.clone());
-                    continue;
-                }
-            }
-            if !c.is_noop() && !nodes::detached(&managed, &c.path) {
-                let tmp = temp_path(&j, i);
-                match nodes::read(&tmp) {
-                    Ok(None) => {}
-                    Ok(node)
-                        if same(&node, &c.before)
-                            || same(&node, &c.after)
-                            || partial(&node, &c.before)
-                            || partial(&node, &c.after) =>
-                    {
-                        temps.push((tmp, node))
-                    }
-                    Err(e) if !Code::OutOfScope.is(&e) => return Err(e),
-                    _ => paths.push(tmp),
-                }
-            }
-        }
-        if !complete {
-            let mut removing = BTreeSet::new();
-            for &i in undo.keys() {
-                let c = &j.changes.changes[i];
-                if c.before.is_none() {
-                    removing.insert(c.path.as_path());
-                }
-            }
-            removing.extend(temps.iter().map(|(path, _)| path.as_path()));
-            for (&i, current) in &undo {
-                let c = &j.changes.changes[i];
-                if is_dir(current) && !is_dir(&c.before) && !others(&c.path, &removing)?.is_empty()
-                {
-                    paths.push(c.path.clone());
-                }
-            }
-        }
-        let journal = Some(j.receipt.id.clone());
-        if !paths.is_empty() {
-            return Ok(RecoveryReport {
-                journal,
-                action: Recovery::Blocked { paths },
-            });
-        }
-        self.checkpoint("recover", "verified")?;
-        for (tmp, node) in temps {
-            self.replace("cleanup", &tmp, &node, &None, "", Some(&places))?;
-        }
-        let action = if complete {
-            self.verify_backups(&j)?;
-            Recovery::Completed {
-                receipt: j.receipt.id.clone(),
-            }
-        } else {
-            for i in execution_order(&j.changes).into_iter().rev() {
-                if let Some(current) = undo.get(&i) {
-                    self.write_node(&j, i, Some(current), &places)?;
-                }
-            }
-            Recovery::RolledBack
-        };
-        // A crash in either direction could have followed rename but preceded fsync.
-        for c in j.changes.effective() {
-            if !nodes::detached(&managed, &c.path) {
-                nodes::sync_parent(&c.path)?;
-            }
-        }
-        verify(&j.changes, !complete)?;
-        self.finish(&j, complete)?;
-        Ok(RecoveryReport { journal, action })
-    }
-
     /// One stored receipt. An untrusted ID is never used as a path.
     pub fn receipt(&self, id: &str) -> Result<Option<Receipt>> {
         for (_, name) in self.receipt_files()? {
@@ -594,9 +491,10 @@ fn check_directory(c: &FileChange) -> Result<()> {
     }
 }
 
-fn verify(changes: &Changeset, before: bool) -> Result<()> {
+/// Every node but the `kept` ones is as before or after the write.
+fn verify(changes: &Changeset, before: bool, kept: &[PathBuf]) -> Result<()> {
     let managed = managed(changes);
-    for c in &changes.changes {
+    for c in changes.changes.iter().filter(|c| !kept.contains(&c.path)) {
         let expected = if before { &c.before } else { &c.after };
         if !same(&nodes::read_among(&managed, &c.path)?, expected) {
             return Err(changed());

@@ -240,6 +240,23 @@ pub(super) fn installs(agent: &str) -> Option<(&'static str, &'static [&'static 
     })
 }
 
+/// What an agent leaves in its configuration directory by running, besides the files an adapter
+/// reads: sign-in, settings, conversations. Only whether they are there is ever looked at.
+pub(super) fn traces(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude-code" => &[
+            "settings.json",
+            "projects",
+            "local/claude",
+            ".credentials.json",
+            "history.jsonl",
+        ],
+        "codex" => &["auth.json", "sessions", "history.jsonl"],
+        "hermes" => &[".env", "state.db", "auth.json", "sessions"],
+        _ => &[],
+    }
+}
+
 /// The first place that has the program has one that may not be run. It is the one a shell
 /// would start, so its version is not known, whatever else of the agent lies around.
 struct Unusable;

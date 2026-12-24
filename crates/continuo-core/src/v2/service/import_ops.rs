@@ -200,9 +200,31 @@ pub(super) fn detected_by(
         .detect(adapter.as_ref(), &host, &detect, env.guard())
 }
 
-/// Whether `agent` has a configuration file of its own on this machine, at its usual root or at
-/// one of `roots`. A root without one is only a folder, and skills do not count: other tools put
-/// them there too.
+/// Where `agent` keeps its configuration unless told otherwise, with each profile there. Its
+/// program is not asked anything.
+pub(super) fn usual(env: &ServiceEnv, agent: &str) -> Result<Vec<Instance>> {
+    let adapter = adapter::builtin(agent)?;
+    let host = host(env, Vec::new());
+    let scopes = adapter.detect_scope(&host)?;
+    // A root that is a link itself is not looked into for profiles.
+    let mut out = view(env, &scopes, &[])
+        .and_then(|view| adapter.detect(&host, &view))
+        .unwrap_or_default();
+    out.extend(scopes.into_iter().map(|scope| Instance {
+        agent: agent.to_owned(),
+        home: scope.root,
+        native_profile: None,
+        version: None,
+        read_only: true,
+        skills_home: None,
+        skills_with: Vec::new(),
+    }));
+    Ok(out)
+}
+
+/// Whether `agent` has a file of its own on this machine, at its usual root or at one of
+/// `roots`: its configuration, or what running it leaves there. A root without one is only a
+/// folder, and skills do not count: other tools put them there too.
 pub(super) fn configured(env: &ServiceEnv, agent: &str, roots: Vec<PathBuf>) -> Result<bool> {
     let adapter = adapter::builtin(agent)?;
     let usual = adapter.detect_scope(&host(env, Vec::new()))?;
@@ -220,7 +242,10 @@ pub(super) fn configured(env: &ServiceEnv, agent: &str, roots: Vec<PathBuf>) -> 
             skills_with: Vec::new(),
         });
         for instance in &instances {
-            for scope in env.adapters().scope(instance)?.read {
+            let mut scopes = env.adapters().scope(instance)?.read;
+            let traces = env.adapters().traces(agent).iter();
+            scopes.push(traces.fold(PathScope::new(&instance.home), |s, f| s.file(*f)));
+            for scope in scopes {
                 for file in &scope.files {
                     let file = scope.root.join(file);
                     env.guard().verify_node(&file)?;

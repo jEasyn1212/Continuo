@@ -113,12 +113,26 @@ const GIVEN_BACK: State = {
   about:
     "你退回了这里的接管，所以 Continuo 先不自动写它，知识库照常同步。要恢复，可以重新应用，或者重新接管。",
 };
+const LOST: State = {
+  rank: 1,
+  mark: "⚠",
+  text: "接管记录不见了",
+  about: "分不清这个落点你有没有退回过，所以先不写它。在下面的「接管」里处理。",
+};
 const ABSENT: State = {
   rank: 5,
   mark: "⚠",
   text: "本机没找到",
   about:
     "布局写的目录里没有这个 agent 的配置。先在这台电脑上装好并运行一次，再点「刷新」。",
+};
+/** Everything else of the landing goes on. */
+const SKIPPED: State = {
+  rank: 12,
+  mark: "⚠",
+  text: "有技能读不了",
+  about:
+    "知识库里有技能的 SKILL.md 开头读不了，所以只有它没更新，本机现有的那份不动。其他内容照常。到知识库里改好就行。",
 };
 /** What is wrong and what to do stands below it, in the words of the service. */
 const STOPPED: State = {
@@ -185,6 +199,7 @@ export function stateOf(
       };
     return code === "not_found" ? ABSENT : UNREADABLE;
   }
+  if (status.takeover?.lost) return LOST;
   if (givenBack(status, id)) return GIVEN_BACK;
   if (notStarted(status, id)) return NEVER;
   const stopped = stoppedOf(status, id);
@@ -199,6 +214,7 @@ export function stateOf(
         : (REGIONS[r.status] ?? UNKNOWN),
     );
   if (held.length) states.push(REGIONS.pending_review);
+  if (unreadableOf(status, id).length) states.push(SKIPPED);
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
   return states.reduce((worst, s) => (s.rank < worst.rank ? s : worst));
@@ -214,6 +230,14 @@ export const regionsOf = (
 ): Region[] => status?.targets.find((t) => t.target === target)?.regions ?? [];
 
 /** The person gave this landing back and did not have it written since. */
+/** What has to be finished before anything else can be previewed or written, and where. */
+export const unfinished = (status?: MachineStatus) =>
+  status?.interrupted
+    ? "上次的写入中断了。先在最上面把它处理好，再处理这里。"
+    : status?.takeover?.revert_incomplete
+      ? "上次整批退回没有做完。先在下面的「接管」里做完，再处理这里。"
+      : null;
+
 export const givenBack = (
   status: MachineStatus | undefined,
   target: string,
@@ -230,14 +254,24 @@ export const notStarted = (
   return !!status && (!row || !!row.not_started);
 };
 
-/** Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`. */
+const unreadableOf = (status: MachineStatus | undefined, target: string) =>
+  status?.targets.find((t) => t.target === target)?.unreadable ?? [];
+
+/**
+ * Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`.
+ * A skill that cannot be read waits for a correction instead, and keeps nothing else waiting.
+ */
 export const heldOf = (
   status: MachineStatus | undefined,
   target: string,
   waiting: string[] = [],
 ): string[] =>
-  [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter((i) =>
-    i.startsWith(`${target}:`),
+  [...new Set([...(status?.held_back?.items ?? []), ...waiting])].filter(
+    (i) =>
+      i.startsWith(`${target}:`) &&
+      !unreadableOf(status, target).some(
+        (s) => i === `${target}:skill:${s.id}`,
+      ),
   );
 
 /** Not readable where the layout points now: the landing moved, and that waits for a decision. */

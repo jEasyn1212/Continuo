@@ -12,6 +12,7 @@ import {
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { OPERATIONS } from "../operations";
+import type { Beside } from "../common";
 import type { Conflict, Held, Status } from "./model";
 import { runText } from "./runText";
 
@@ -248,6 +249,27 @@ test("A push this machine could not record is never told as not sent", async () 
   expect(panel()).toContain("取回的改动已经合进这台电脑，写进 agent 的有 1 项");
   expect(panel()).not.toContain("没有做任何改动");
   expect(panel()).not.toContain("没有推送上去");
+});
+
+test("Landings that disagree about a file are named with the way out", async () => {
+  const one = (target: string, why: Beside["why"]) => ({
+    target,
+    path: "~/.claude/skills/x/SKILL.md",
+    items: [`${target}:skill:x`],
+    why,
+  });
+  answers["sync.status"] = status({
+    disagreeing: [one("codex/home", "kept"), one("desk", "layout")],
+  });
+  await open();
+  const group = screen.getByRole("group", { name: "对不上的落点" });
+  expect(group.textContent).toContain("codex/home 的「x」你选过保持不变");
+  expect(group.textContent).toContain("布局给 desk 的内容和这里不一样");
+  within(group).getByRole("button", { name: "去知识库" });
+  await click("去记录");
+  expect(
+    screen.getByRole("tab", { name: /记录/ }).getAttribute("aria-selected"),
+  ).toBe("true");
 });
 
 test("A cancelled round says what it had merged before", async () => {
@@ -697,6 +719,28 @@ test("What cannot be accepted offers no accept button", async () => {
   expect(panel()).toContain("判断不了安不安全");
   await click("去本机应用", within(screen.getAllByRole("article")[0]));
   await screen.findByRole("heading", { level: 1, name: "本机应用" });
+});
+
+test("A skill that cannot be read says which line, and is no removal", async () => {
+  const detail = "技能「git-flow」先不写进 agent：SKILL.md 第 3 行读不了";
+  answers["sync.held"] = lists({
+    held: [
+      {
+        ...HELD,
+        class: "pause",
+        reasons: [{ reason: "unreadable" }],
+        effects: [{ kind: "unknown", detail }],
+      },
+    ],
+  });
+  await open();
+  await tab(/^等你处理/);
+  expect(panel()).toContain(detail);
+  expect(panel()).toContain("agent 里现有的那份不动，也不会删");
+  expect(panel()).not.toContain("接受后");
+  expect(screen.queryByRole("button", { name: "接受" })).toBeNull();
+  await click("去知识库改");
+  await screen.findByRole("heading", { level: 1, name: "知识库" });
 });
 
 const SCRIPT = { reason: "effect", kind: "executable_content" };

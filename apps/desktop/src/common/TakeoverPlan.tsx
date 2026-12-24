@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { AgentLabel, LandingLabel, useTitle } from "./agents";
+import { AgentLabel, agentName, LandingLabel, useTitle } from "./agents";
 import {
   Bullets,
   Degradations,
@@ -12,7 +12,7 @@ import {
 import { Fold } from "./Fold";
 import { PathText } from "./PathText";
 import { Said } from "./plain";
-import { oneLine } from "./visible";
+import { oneLine, visible } from "./visible";
 
 export interface LegacyEntry {
   id: string;
@@ -37,6 +37,8 @@ export interface TakeoverPreview {
     target?: string;
     path?: string;
     detail: string;
+    /** The agent that may be left out of this takeover instead, by naming it in `skip`. */
+    may_skip?: string;
     /** `unverified_link`: what is written in the link, and why it could not be let go. */
     link?: string;
     behind?: "unread" | "different";
@@ -54,8 +56,13 @@ export interface TakeoverPreview {
     mcp: string[];
     degradations: Degradation[];
   }[];
-  /** Agents this machine does not have: left out until they are installed. */
-  skipped?: { agent: string; targets: string[]; detail: string }[];
+  /** Left out: not on this machine, or `chosen` by the person this time. */
+  skipped?: {
+    agent: string;
+    targets: string[];
+    detail: string;
+    chosen?: boolean;
+  }[];
   resources: {
     path: string;
     targets: string[];
@@ -63,6 +70,8 @@ export interface TakeoverPreview {
     after_sha256: string | null;
     legacy_blocks_replaced: { tool: string }[];
     imported_duplicates_removed: number;
+    /** Which texts, and in how many places; no text when the library has it encrypted. */
+    imported_duplicates?: { note: string; text?: string; places: number }[];
     diff?: string;
     truncated?: boolean;
   }[];
@@ -102,12 +111,21 @@ const LEGACY: Record<LegacyEntry["state"], string> = {
   unknown: "看不出停没停",
 };
 
-/** Agents the takeover leaves out because they are not on this machine, and how to add them. */
-export function Skipped({ plan }: { plan: TakeoverPreview }) {
+/** The agents the person leaves out of this one takeover, and how to change that. */
+export interface Skip {
+  agents: string[];
+  set: (agents: string[]) => void;
+}
+/** What `local.takeover_preview` and `local.takeover` take for it. */
+export const skipParams = ({ agents }: Skip) =>
+  agents.length ? { skip: [...agents].sort() } : {};
+
+/** Agents the takeover leaves out, why, and how to add them. */
+export function Skipped({ plan, skip }: { plan: TakeoverPreview; skip: Skip }) {
   if (!plan.skipped?.length) return null;
   return (
     <ul className="rows" aria-label="跳过的 agent">
-      {plan.skipped.map(({ agent, detail }) => (
+      {plan.skipped.map(({ agent, detail, chosen }) => (
         <li key={agent}>
           <span>
             <AgentLabel agent={agent} />
@@ -115,7 +133,17 @@ export function Skipped({ plan }: { plan: TakeoverPreview }) {
               <Said text={detail} />
             </small>
           </span>
-          <span className="tag">跳过</span>
+          {chosen ? (
+            <button
+              type="button"
+              aria-label={`不跳过 ${agentName(agent)}`}
+              onClick={() => skip.set(skip.agents.filter((a) => a !== agent))}
+            >
+              不跳过
+            </button>
+          ) : (
+            <span className="tag">跳过</span>
+          )}
         </li>
       ))}
     </ul>
@@ -127,7 +155,7 @@ const replacedIn = (r: TakeoverPreview["resources"][number]) =>
   [
     ...r.legacy_blocks_replaced.map((b) => `${oneLine(b.tool)} 写的一段`),
     ...(r.imported_duplicates_removed
-      ? [`${r.imported_duplicates_removed} 段已经导入知识库的原文`]
+      ? [`${r.imported_duplicates_removed} 处已经导入知识库的原文`]
       : []),
   ].join("、");
 
@@ -165,10 +193,12 @@ function Blocker({ of }: { of: TakeoverPreview["blockers"][number] }) {
 
 export function TakeoverPlan({
   plan,
+  skip,
   retry,
   why,
 }: {
   plan: TakeoverPreview;
+  skip: Skip;
   /** Shown with the blockers. */
   retry: ReactNode;
   /** More about the blockers. */
@@ -188,12 +218,18 @@ export function TakeoverPlan({
           : ("modify" as const),
       note: replacedIn(r),
     }));
+  const repeats = plan.resources.flatMap((r) =>
+    (r.imported_duplicates ?? []).map((d) => ({ ...d, path: r.path })),
+  );
   const links = moved(plan).filter((link) => !chosen.has(link.path));
   // The same instructions come again among the steps; they belong to the tool.
   const steps = plan.manual_steps.filter(
     (step) =>
       !plan.legacy_entries.some((e) => step.includes(e.stop_instructions)),
   );
+  const skippable = [
+    ...new Set(plan.blockers.flatMap((b) => (b.may_skip ? [b.may_skip] : []))),
+  ];
   const waiting = [
     ...new Set(
       plan.effects.flatMap((e) =>
@@ -224,6 +260,26 @@ export function TakeoverPlan({
               </>
             ))}
           />
+          {skippable.length > 0 && (
+            <>
+              <p>
+                也可以这次先跳过它：它的文件一个字不动，知识库也不写它，其他的照常接管。以后能用了，再接管一次。
+              </p>
+              <div className="actions">
+                {skippable.map((agent) => (
+                  <button
+                    key={agent}
+                    type="button"
+                    onClick={() =>
+                      skip.set([...new Set([...skip.agents, agent])])
+                    }
+                  >
+                    这次先跳过 {agentName(agent)}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
           {why}
           {retry}
         </div>
@@ -242,7 +298,7 @@ export function TakeoverPlan({
           </li>
         ))}
       </ul>
-      <Skipped plan={plan} />
+      <Skipped plan={plan} skip={skip} />
       <h3>会改这些文件</h3>
       {plan.ready || files.length > 0 ? (
         // Dozens of skills are hundreds of files; the button below stays within reach.
@@ -251,6 +307,31 @@ export function TakeoverPlan({
         </div>
       ) : (
         <p className="muted">上面的都解决以后，才能列出会改哪些文件。</p>
+      )}
+      {repeats.length > 0 && (
+        <Fold
+          title={`会删掉 ${repeats.reduce((n, r) => n + r.places, 0)} 处重复的原文`}
+        >
+          <p className="muted">
+            它们和知识库里的文字一模一样，或者是它以前的版本。留着的话 agent
+            会读两遍。备份里有原来的文件。
+          </p>
+          <ul className="files" aria-label="会删掉的原文">
+            {repeats.map((r, index) => (
+              <li key={index}>
+                <PathText path={r.path} />
+                <small>
+                  {r.places} 处，笔记「{r.note}」
+                </small>
+                {r.text ? (
+                  <pre>{visible(r.text)}</pre>
+                ) : (
+                  <small>它在知识库里是加密的，这里不显示原文。</small>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Fold>
       )}
       {replaced.length > 0 && (
         <p>

@@ -7,7 +7,7 @@
 //! Pure read-only: `build_plan` NEVER writes to disk, NEVER mutates native files or Git,
 //! NEVER touches Hermes `memories/`, and NEVER leaks raw secrets in any output.
 use super::{
-    legacy::{strip_legacy_and_imported, LegacyBlock, LegacyEntry},
+    legacy::{strip_legacy_and_imported, Imported, LegacyBlock, LegacyEntry, Repeat, Stripped},
     store::{load_state, root, BackedNode, DriverSnapshot, TakeoverState},
     verify::{is_link, read_node, snapshot_drivers},
     Takeover,
@@ -17,6 +17,7 @@ use crate::{
     v2::{
         adapter::{
             host::{AdapterStatus, HostView},
+            onlookers::{alters, effect, names_at, How, Seen, Told},
             planner::{self, PhysicalPaths, PlanConflict, TargetPlan},
             transforms::{self, marked, swap},
         },
@@ -61,6 +62,11 @@ pub struct TakeoverLanding {
     pub instance: Instance,
     pub target: ResolvedTarget,
     pub readiness: LandingReadiness,
+    /// Skills of the library left out of `target` because their `SKILL.md` cannot be read, in
+    /// words. What the agent has of them stays.
+    pub unreadable: Vec<String>,
+    /// Those of them this machine installed at an earlier commit: they are in `target`.
+    pub kept: BTreeMap<String, String>,
 }
 
 impl TakeoverLanding {
@@ -69,6 +75,8 @@ impl TakeoverLanding {
             instance,
             target,
             readiness: LandingReadiness::Ready,
+            unreadable: Vec::new(),
+            kept: BTreeMap::new(),
         }
     }
 }
@@ -123,6 +131,11 @@ pub struct Blocker {
     /// Only with `link`: whether what it leads to was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<LinkBehind>,
+    /// The agent this is about, where the person may leave it out of this takeover instead
+    /// ([`super::Hooks::skip`]): its program is gone, says no version Continuo can write for,
+    /// or does not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_skip: Option<String>,
     pub detail: String,
 }
 
@@ -135,17 +148,41 @@ pub enum Without {
     Blocked {
         target: Option<String>,
         detail: String,
+        /// The landings the layout has for it, where only its configuration is left here and
+        /// the person may choose to pass it over.
+        leftover: Option<Vec<String>>,
     },
 }
 
-/// A required agent this takeover passes over because it is not on this machine. Once it is, a
-/// further takeover includes it.
+/// A required agent this takeover passes over: it is not on this machine, or the person chose
+/// to go on without it. Once it is there and works, a further takeover includes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Skipped {
     pub agent: String,
     /// The landings the layout has for it; without one it has to be added to the layout too.
     pub targets: Vec<String>,
+    /// The person chose it for this takeover; nothing of the agent is written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
     pub detail: String,
+}
+
+impl Skipped {
+    fn chosen(agent: &str, targets: Vec<String>, why: &str) -> Self {
+        let next = match targets.is_empty() {
+            true => "以后能用了，先在知识库页「再导入」，把它接进布局，再接管一次",
+            false => "以后能用了，再接管一次",
+        };
+        Self {
+            agent: agent.to_owned(),
+            detail: format!(
+                "按你的选择这次先跳过 {}（{why}）：它的文件一个字不动，知识库也不写它；{next}",
+                agent_name(agent)
+            ),
+            targets,
+            chosen: true,
+        }
+    }
 }
 
 /// The name people know a built-in agent by.
@@ -196,6 +233,9 @@ pub struct ResourcePreview {
     pub after_mode: Option<u32>,
     pub legacy_blocks_replaced: Vec<LegacyBlock>,
     pub imported_duplicates_removed: usize,
+    /// The texts these were, and in how many places each stood.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_duplicates: Vec<Repeat>,
     pub fragments: Vec<Fragment>,
     /// Screened diff (`v2::diff`): a structured file lists the keys that change; `None` for a
     /// link, a directory and binary content.
@@ -239,7 +279,7 @@ pub struct TakeoverPreview {
     pub effects: Effects,
     pub summary: Vec<String>,
     pub targets: Vec<TargetPreview>,
-    /// Required agents that are not on this machine.
+    /// Required agents that are not on this machine, or that the person passes over.
     #[serde(default)]
     pub skipped: Vec<Skipped>,
     pub resources: Vec<ResourcePreview>,
@@ -289,6 +329,7 @@ pub(super) fn blocker(
         path,
         link: None,
         behind: None,
+        may_skip: None,
         detail: redact(&detail.into()),
     }
 }
@@ -560,32 +601,62 @@ impl Takeover<'_> {
             }
         }
 
-        let landings = self.hooks.landings(&commit)?;
+        let mut landings = self.hooks.landings(&commit)?;
         let required_agents = self.hooks.required_agents();
+        let chosen = self.hooks.skip();
         let mut skipped = Vec::new();
+        // Landings the person passes over. Only what stops the takeover for a reason of its own
+        // can be: an agent that works again since is part of it, and that is another plan.
+        let mut passed: Vec<TakeoverLanding> = Vec::new();
+        for agent in &chosen {
+            let mut own = landings.iter().filter(|l| l.instance.agent == *agent);
+            let Some(stop) = own.find_map(|l| self.host.stopped(&l.instance)) else {
+                continue;
+            };
+            let from = passed.len();
+            passed.extend(landings.extract_if(.., |l| l.instance.agent == *agent));
+            let targets = passed[from..].iter().map(|l| l.target.id.clone()).collect();
+            skipped.push(Skipped::chosen(agent, targets, &stop.what));
+        }
         for agent in &required_agents {
             // A landing that is not ready names its own reason below.
-            if landings.iter().any(|l| l.instance.agent == *agent) {
+            if landings.iter().any(|l| l.instance.agent == *agent)
+                || skipped.iter().any(|s| s.agent == *agent)
+            {
                 continue;
             }
             match self.hooks.without(agent)? {
                 Without::NotInstalled { targets } => {
                     let next = match targets.is_empty() {
-                        true => "装好以后，先在知识库页「再导入」，把它接进布局，再接管一次",
-                        false => "装好并运行过以后，再接管一次",
+                        true => "它在这台电脑上能用以后，先在知识库页「再导入」，把它接进布局，再接管一次",
+                        false => "它在这台电脑上能用以后，再接管一次",
                     };
                     skipped.push(Skipped {
                         agent: agent.clone(),
-                        detail: format!("这台电脑上没装 {}，跳过；{next}", agent_name(agent)),
+                        detail: format!("没找到 {}，这次跳过；{next}", agent_name(agent)),
                         targets,
+                        chosen: false,
                     });
                 }
-                Without::Blocked { target, detail } => blockers.push(blocker(
-                    BlockerKind::MissingRequiredResource,
-                    target.as_deref(),
-                    None,
+                Without::Blocked {
+                    leftover: Some(targets),
+                    ..
+                } if chosen.contains(agent) => {
+                    skipped.push(Skipped::chosen(agent, targets, "找不到它的程序"));
+                }
+                Without::Blocked {
+                    target,
                     detail,
-                )),
+                    leftover,
+                } => blockers.push(Blocker {
+                    may_skip: leftover.map(|_| agent.clone()),
+                    ..blocker(
+                        BlockerKind::MissingRequiredResource,
+                        target.as_deref(),
+                        None,
+                        detail,
+                    )
+                }),
             }
         }
         if landings.is_empty() {
@@ -622,6 +693,12 @@ impl Takeover<'_> {
         // Several landings of one agent install the same copy: it is read once.
         let mut copies: BTreeSet<PathBuf> = BTreeSet::new();
 
+        // The commit a skill is taken from.
+        let commit_of = |id: &str| {
+            let kept = landings.iter().find_map(|l| l.kept.get(id));
+            kept.unwrap_or(&commit)
+        };
+
         // First collect all skills across landings so `${skill_dir:ID}` can resolve them.
         for l in &landings {
             for s in &l.target.skills {
@@ -643,7 +720,8 @@ impl Takeover<'_> {
                 let skill = resolved_skills_index.get(skill_id).ok_or_else(|| {
                     Code::Blocked.err("merge driver references a skill not present in commit")
                 })?;
-                let copy = held::skill(self.paths, self.staging, &commit, skill)?;
+                let from = commit_of(skill_id);
+                let copy = held::skill(self.paths, self.staging, from, skill)?;
                 for c in copy.changes {
                     held_copy_changes.insert(c.path.clone(), c);
                 }
@@ -772,7 +850,10 @@ impl Takeover<'_> {
                 };
                 let (what, next) = (stopped.what, stopped.next);
                 let detail = format!("{what}，整批停在预览。{next}{then}");
-                blockers.push(blocker(kind, Some(&tid), None, detail));
+                blockers.push(Blocker {
+                    may_skip: Some(stopped.agent),
+                    ..blocker(kind, Some(&tid), None, detail)
+                });
                 target_previews.push(preview_entry);
                 continue;
             }
@@ -793,8 +874,12 @@ impl Takeover<'_> {
                 target_commits.insert(effective::slot_key(Slot::OnDemand, &n.id), commit.clone());
             }
             for s in &logical_target.skills {
-                target_commits.insert(effective::slot_key(Slot::Skill, &s.id), commit.clone());
+                target_commits.insert(
+                    effective::slot_key(Slot::Skill, &s.id),
+                    commit_of(&s.id).clone(),
+                );
             }
+            all_manual_steps.extend(landing.unreadable.iter().cloned());
             for m in &logical_target.mcp {
                 target_commits.insert(effective::slot_key(Slot::Mcp, &m.id), commit.clone());
             }
@@ -805,7 +890,8 @@ impl Takeover<'_> {
                 .iter_mut()
                 .zip(logical_target.skills.iter_mut())
             {
-                if r_skill.root.starts_with("vendor/") {
+                let kept = landing.kept.contains_key(&r_skill.id);
+                if r_skill.root.starts_with("vendor/") && !kept {
                     let lock_path = format!("vendor/{}/lock.toml", r_skill.id);
                     if !commit_files.contains_key(&lock_path) {
                         blockers.push(blocker(
@@ -854,7 +940,7 @@ impl Takeover<'_> {
                 if !skill_ok {
                     continue;
                 }
-                if r_skill.install == SkillInstall::Copy {
+                if r_skill.install == SkillInstall::Copy || kept {
                     // Populate MemoryView with verified files from `commit` so pure read-only
                     // preview can expand Copy skills without writing to disk!
                     let dir = held::skill_dir(self.paths, &r_skill.id, &r_skill.files)?;
@@ -863,14 +949,15 @@ impl Takeover<'_> {
                         l_skill.source = dir;
                         continue;
                     }
-                    match held::skill(self.paths, self.staging, &commit, r_skill) {
+                    let from = commit_of(&r_skill.id);
+                    match held::skill(self.paths, self.staging, from, r_skill) {
                         Ok(copy) => {
                             copies.insert(dir);
                             for c in &copy.changes {
                                 held_copy_changes.insert(c.path.clone(), c.clone());
                             }
                             let repo_paths = held::skill_repo_paths(r_skill);
-                            let mut texts = self.staging.clear_all(&commit, &repo_paths)?;
+                            let mut texts = self.staging.clear_all(from, &repo_paths)?;
                             for (f, repo_path) in r_skill.files.iter().zip(&repo_paths) {
                                 if let Some(bytes) = texts.remove(repo_path) {
                                     let mode = if f.executable { 0o755 } else { 0o644 };
@@ -945,7 +1032,7 @@ impl Takeover<'_> {
                     };
                     bound_list.push(Bound {
                         skill: skill.clone(),
-                        commit: commit.clone(),
+                        commit: commit_of(&sid).clone(),
                     });
                 }
                 if !bound_list.is_empty() {
@@ -1450,7 +1537,7 @@ impl Takeover<'_> {
         // are now or were when they were imported: the library goes on before a takeover (so the
         // agent never reads imported content twice and no legacy markers remain after takeover!).
         let mut legacy_blocks_by_path: BTreeMap<PathBuf, Vec<LegacyBlock>> = BTreeMap::new();
-        let mut deduped_by_path: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut repeats_by_path: BTreeMap<PathBuf, (Vec<Repeat>, Vec<Repeat>)> = BTreeMap::new();
         for change in &mut changes {
             let has_continuo_block = change
                 .fragments
@@ -1523,19 +1610,29 @@ impl Takeover<'_> {
                         continue;
                     }
                 };
-            let mut bodies = BTreeSet::new();
+            let mut imported = Vec::new();
             for (id, body) in always_by_path.get(&change.path).into_iter().flatten() {
-                bodies.insert(body.clone());
+                let text = |text: String, current| Imported {
+                    note: id.clone(),
+                    text,
+                    current,
+                };
+                imported.push(text(body.clone(), true));
                 if !outside_before.trim().is_empty() {
-                    bodies.extend(self.staging.past_notes(&commit, id)?);
+                    let past = self.staging.past_notes(&commit, id)?;
+                    imported.extend(past.into_iter().map(|old| text(old, false)));
                 }
             }
-            // A version may be the beginning of a longer one.
-            let mut bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
-            bodies.sort_by_key(|body| std::cmp::Reverse(body.len()));
-            match strip_legacy_and_imported(&outside_before, &bodies) {
-                Ok((cleaned_outside, legacy_blocks, deduped)) => {
-                    if !legacy_blocks.is_empty() || deduped > 0 {
+            match strip_legacy_and_imported(&outside_before, &imported) {
+                Ok(Stripped {
+                    text: cleaned_outside,
+                    blocks: legacy_blocks,
+                    removed,
+                    left,
+                }) => {
+                    let strips = !legacy_blocks.is_empty() || !removed.is_empty();
+                    repeats_by_path.insert(change.path.clone(), (removed, left));
+                    if strips {
                         let base = if cleaned_outside.is_empty() {
                             None
                         } else {
@@ -1549,7 +1646,6 @@ impl Takeover<'_> {
                                     mode: *mode,
                                 });
                                 legacy_blocks_by_path.insert(change.path.clone(), legacy_blocks);
-                                deduped_by_path.insert(change.path.clone(), deduped);
                             }
                             Err(err) => {
                                 blockers.push(blocker(
@@ -1651,6 +1747,21 @@ impl Takeover<'_> {
         let mut manual_steps = manual_steps;
         manual_steps.extend(kept.steps());
         manual_steps.extend(tightened.iter().cloned());
+        for (path, (removed, left)) in &mut repeats_by_path {
+            for r in removed.iter_mut().chain(left.iter_mut()) {
+                let sealed = confidential.holds(EntryKind::Note, &r.note);
+                r.text = r.text.take().filter(|_| !sealed).map(|text| redact(&text));
+            }
+            manual_steps.extend(left.iter().map(|r| {
+                format!(
+                    "{} 里有 {} 处和笔记「{}」以前的版本一样的文字{}。太短，分不清是不是你自己写的，没有删；不要的话自己删",
+                    path.display(),
+                    r.places,
+                    r.note,
+                    r.text.as_ref().map(|text| format!("：「{text}」")).unwrap_or_default()
+                )
+            }));
+        }
         effects.extend(transforms::derive_effects(&native_changeset, &real_owned));
         effects.extend(transforms::fragment_effects(&native_changeset, &real_owned));
         let instances = logical_landings.values().map(|l| &l.instance);
@@ -1678,6 +1789,18 @@ impl Takeover<'_> {
             None,
             "这台电脑上的 agent 配置以后由 Continuo 写",
         );
+        let moves = worktree_before.as_deref() != Some(&commit);
+        let told = self.leave_alone(
+            &passed,
+            &skipped,
+            &landings,
+            &real_owned,
+            &native_changeset,
+            moves.then_some((worktree_before.as_deref(), &commit)),
+            &loaded_ledger.ledger,
+            &mut effects,
+            &mut blockers,
+        )?;
         if effects.tier() == Tier::Pause {
             blockers.push(blocker(
                 BlockerKind::UnknownEffect,
@@ -1706,6 +1829,21 @@ impl Takeover<'_> {
                 }
                 _ => false,
             };
+            // Nor a file with a second name: that one would keep the old content.
+            let two_names = matches!(c.before, Some(NodeState::File { .. }))
+                && !c.is_noop()
+                && names_at(&c.path) > 1;
+            if two_names && blockers.iter().all(|b| b.path.as_ref() != Some(&c.path)) {
+                blockers.push(blocker(
+                    BlockerKind::HandEdit,
+                    None,
+                    Some(c.path.clone()),
+                    format!(
+                        "{} 还有另一个名字（硬链接），Continuo 不写这样的文件。先把它换成单独的一份，再重新预览",
+                        c.path.display()
+                    ),
+                ));
+            }
             if stuck {
                 blockers.push(blocker(
                     BlockerKind::HandEdit,
@@ -1742,7 +1880,9 @@ impl Takeover<'_> {
         next_ledger.format = effective::FORMAT;
         next_ledger.applied = Some(commit.clone());
         next_ledger.checkout = Some(commit.clone());
+        next_ledger.told.extend(told);
 
+        let takeover = load_state(self.paths)?;
         let mut ledger_changes = Vec::new();
         let mut moved = Vec::new();
         for (tid, landing) in &logical_landings {
@@ -1769,16 +1909,16 @@ impl Takeover<'_> {
                     },
                 });
             }
-            next_ledger.start(tid, &landing.instance);
+            next_ledger.open(tid, &landing.instance, &takeover);
             let old = next_ledger.landings.insert(tid.clone(), landing.clone());
             let old = old.filter(|old| old.moved_to(&landing.instance));
             moved.extend(old.map(|old| old.place()));
         }
         let recorded = left::after(&real_owned, &native_changeset);
         left::keep(&mut next_ledger, moved, &recorded, self.host);
-        next_ledger.held.clear();
         next_ledger.records.push(Record {
-            id: uuid::Uuid::new_v4().to_string(),
+            // The batch by name: an apply in the same second looks the same otherwise.
+            id: active_batch_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToOwned::to_owned),
             kind: RecordKind::Confirmed,
             at: self.now,
             commit: Some(commit.clone()),
@@ -1853,6 +1993,9 @@ impl Takeover<'_> {
                 continue;
             }
             let shown = differ.file(c, &real_owned);
+            let imported_duplicates = repeats_by_path
+                .remove(&c.path)
+                .map_or_else(Vec::new, |(removed, _)| removed);
             resources.push(ResourcePreview {
                 path: c.path.clone(),
                 targets,
@@ -1861,7 +2004,8 @@ impl Takeover<'_> {
                 before_mode: c.before.as_ref().and_then(NodeState::mode),
                 after_mode: c.after.as_ref().and_then(NodeState::mode),
                 legacy_blocks_replaced: legacy_blocks_by_path.remove(&c.path).unwrap_or_default(),
-                imported_duplicates_removed: deduped_by_path.remove(&c.path).unwrap_or(0),
+                imported_duplicates_removed: imported_duplicates.iter().map(|r| r.places).sum(),
+                imported_duplicates,
                 fragments: c.fragments.clone(),
                 diff: shown.diff,
                 truncated: shown.truncated,
@@ -1876,7 +2020,11 @@ impl Takeover<'_> {
                 .iter()
                 .filter_map(|c| c.path.to_str().map(str::to_owned)),
         );
-        scope.extend(skipped.iter().map(|s| format!("skipped:{}", s.agent)));
+        scope.extend(skipped.iter().map(|s| match s.chosen {
+            // For which reason, too: another one is another choice.
+            true => format!("skipped:{}:{}", s.agent, s.detail),
+            false => format!("skipped:{}", s.agent),
+        }));
         scope.extend(legacy_entries.iter().map(|e| format!("legacy:{}", e.id)));
         scope.extend(
             replaced_links
@@ -1987,6 +2135,13 @@ impl Takeover<'_> {
                 r.path.display(),
                 r.targets.join("、")
             )));
+            if r.imported_duplicates_removed > 0 {
+                summary.push(redact(&format!(
+                    "在 {} 里删掉 {} 处已经导入过知识库的原文，全文在细节里",
+                    r.path.display(),
+                    r.imported_duplicates_removed
+                )));
+            }
         }
         summary.extend(native_changeset.linked(self.host.user_home()));
         summary.extend(tightened);
@@ -2028,6 +2183,142 @@ impl Takeover<'_> {
             ownership_before: real_owned,
             drivers: driver_snapshots,
         })
+    }
+
+    /// Who reads what this writes without being taken over. What was passed over by choice stays
+    /// byte for byte: nothing it reads is written for another agent, through whatever link it
+    /// reads it, and what it has from an earlier takeover is not swapped by moving the library's
+    /// folder on. For anyone else it is part of what is confirmed: an effect, and what the
+    /// person is told of from now on.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_alone(
+        &self,
+        passed: &[TakeoverLanding],
+        skipped: &[Skipped],
+        landings: &[TakeoverLanding],
+        owned: &Ownership,
+        changes: &Changeset,
+        moves: Option<(Option<&str>, &str)>,
+        ledger: &Ledger,
+        effects: &mut Effects,
+        blockers: &mut Vec<Blocker>,
+    ) -> Result<BTreeSet<Told>> {
+        let left: BTreeMap<&str, Option<&str>> = (skipped.iter())
+            .filter(|s| s.chosen)
+            .map(|s| (s.agent.as_str(), s.targets.first().map(String::as_str)))
+            .collect();
+        // The files of the library's folder that become others with this.
+        let mut moved = Vec::new();
+        if let Some((Some(from), to)) = moves {
+            let changed = self.staging.changed(from, to)?.into_iter();
+            moved.extend(changed.map(|rel| self.worktree.join(rel)));
+        }
+        let agent_of = |id: &String| {
+            let mut own = landings.iter().filter(|l| &l.target.id == id);
+            own.next().map(|l| l.instance.agent.as_str())
+        };
+        let mut places: Vec<(&Path, BTreeSet<&str>)> = Vec::new();
+        for c in &changes.changes {
+            let shows = |target: &Path| moved.iter().any(|path| path.starts_with(target));
+            let other = match &c.after {
+                Some(NodeState::Symlink { target }) => alters(c) || shows(target),
+                _ => alters(c),
+            };
+            if other {
+                let readers = c.fragments.iter().flat_map(|f| &f.readers);
+                places.push((&c.path, readers.filter_map(agent_of).collect()));
+            }
+        }
+        places.extend(moved.iter().map(|path| (path.as_path(), BTreeSet::new())));
+
+        let mut told = BTreeSet::new();
+        let taken = landings.iter().map(|l| l.target.id.clone()).collect();
+        for o in self.hooks.onlookers(&taken, ledger, owned)? {
+            let name = agent_name(&o.agent);
+            let skipped = left.get(o.agent.as_str());
+            let mut said = BTreeSet::new();
+            for (path, writers) in &places {
+                let own = || {
+                    let home = skipped.is_some() && path.starts_with(&o.home);
+                    home.then(|| Seen {
+                        through: path.to_path_buf(),
+                        place: path.to_path_buf(),
+                        how: How::Direct,
+                    })
+                };
+                let Some(seen) = o.meets(path, writers).or_else(own) else {
+                    continue;
+                };
+                let known = o.told(seen.clone());
+                if !said.insert(known.clone()) {
+                    continue;
+                }
+                let Some(target) = skipped else {
+                    if !ledger.told.contains(&known) {
+                        effects.0.push(effect(path, &name, &seen, None));
+                        told.insert(known);
+                    }
+                    continue;
+                };
+                let with: Vec<String> = writers.iter().map(|agent| agent_name(agent)).collect();
+                let with = match with.is_empty() {
+                    true => "知识库的文件夹".into(),
+                    false => with.join("、"),
+                };
+                let (through, place) = (seen.through.display(), seen.place.display());
+                let detail = match seen.how {
+                    How::Direct => format!("{name} 也读这里，和 {with} 共用，要改它就不能跳过 {name}"),
+                    How::Link => format!(
+                        "{name} 读的 {through} 经链接指到 {place}，和 {with} 共用。这次要改这里，所以不能跳过 {name}。先把链接换成单独的一份，或者等 {name} 能用以后一起接管"
+                    ),
+                    How::SameFile => format!(
+                        "{name} 读的 {through} 和 {} 是同一个文件（硬链接），和 {with} 共用。这次要改它，所以不能跳过 {name}。先把其中一个换成单独的一份，再重新预览",
+                        path.display()
+                    ),
+                    How::Unsure => format!(
+                        "{name} 读的 {through} 里内容太多，没有看完，说不准它和 {with} 有没有共用的文件，所以不能跳过 {name}。把这个目录移出去，或者清掉里面的依赖包，再重新预览"
+                    ),
+                };
+                // It may read the same from its usual place and from the one in the layout.
+                if blockers.iter().all(|b| b.detail != detail) {
+                    blockers.push(blocker(
+                        BlockerKind::PlannerConflict,
+                        *target,
+                        Some(path.to_path_buf()),
+                        detail,
+                    ));
+                }
+            }
+        }
+
+        let own = (ledger.landings.iter()).filter(|(_, l)| left.contains_key(&*l.instance.agent));
+        for (id, old) in own.filter(|_| moves.is_some()) {
+            let name = agent_name(&old.instance.agent);
+            let now = passed.iter().find(|l| &l.target.id == id);
+            let now = now.map_or_else(BTreeMap::new, |l| effective::items(&l.target));
+            for (key, item) in effective::items(&old.target) {
+                let linked = match &item {
+                    effective::Item::Skill(s) => s.install == SkillInstall::Symlink,
+                    item => item.worktree_backed(),
+                };
+                let same = match now.get(&key) {
+                    Some(new) => new.version()? == item.version()?,
+                    None => false,
+                };
+                if linked && !same {
+                    blockers.push(blocker(
+                        BlockerKind::PlannerConflict,
+                        Some(id),
+                        None,
+                        format!(
+                            "{name} 直接读着知识库文件夹里的「{}」，现在接管会把它换成新版本。先在同步页处理等着的改动，再跳过 {name}",
+                            key.1
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(told)
     }
 
     #[allow(clippy::too_many_arguments)]

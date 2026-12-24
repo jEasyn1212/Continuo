@@ -24,6 +24,7 @@ use std::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod writer_keeping;
 mod writer_links;
 mod writer_races;
 mod writer_swap;

@@ -102,6 +102,25 @@ test("Landings that want something else at one place are named with what they wa
   expect(text({ conflicts: other }).title).toBe(ERRORS.blocked[0]);
 });
 
+test("Why a landing is not written has its own words, and what to do", () => {
+  const standing = read("crates/continuo-core/src/v2/effective/standing.rs");
+  for (const reason of [
+    "given_back",
+    "not_started",
+    "takeover_lost",
+    "not_applied",
+    "takeover_record",
+  ]) {
+    if (!["not_applied", "takeover_record"].includes(reason))
+      expect(standing).toContain(`"${reason}"`);
+    const { title, next } = describeError(
+      new ServiceError("blocked", "raw words", { reason, target: "codex" }),
+    );
+    expect(title).not.toBe(ERRORS.blocked[0]);
+    expect(next).toContain("本机应用页");
+  }
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));

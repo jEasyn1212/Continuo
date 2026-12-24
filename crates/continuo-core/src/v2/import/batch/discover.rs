@@ -1,7 +1,7 @@
 use super::*;
 use crate::v2::{
     adapter::{host::AdapterStatus, transforms::marked},
-    effects::{note_effects, skill_effects},
+    effects::{note_effects, skill_effects, skill_text_effects},
     secrets::sealed::unquoted,
 };
 
@@ -46,6 +46,8 @@ fn candidate(
         encryption_prompt: None,
         fields: vec![],
         pins: vec![],
+        unreadable: None,
+        quote: None,
         external: None,
         warnings: vec![],
         selectable: true,
@@ -716,6 +718,42 @@ impl Inventory {
         let mut row = candidate(name, EntryKind::Skill, loc, item.column, digest, effects)?;
         if !selectable {
             row.column = attention("需提供来源锁")
+        }
+        let doc = match &content {
+            Content::Package(files) => files.get("SKILL.md"),
+            _ => None,
+        };
+        let doc = doc.and_then(|blob| std::str::from_utf8(&blob.content).ok());
+        if let Some(Err(why)) = doc.map(head::read) {
+            row.unreadable = Some(why.words());
+            // A line that looks like it holds a secret is not shown, and not imported either.
+            let fix = doc
+                .and_then(head::quoted)
+                .filter(|fix| redact::suspect(fix.before.as_bytes()).is_none());
+            row.column = attention("SKILL.md 的开头读不了");
+            selectable = fix.is_some();
+            if let Some(fix) = fix {
+                // What the adapter said about the file was about one with another head.
+                let file = file.display().to_string();
+                row.effects
+                    .0
+                    .retain(|e| e.path.as_deref() != Some(file.as_str()));
+                let mut said = skill_text_effects(name, "SKILL.md", None, &fix.text);
+                unquoted(&mut said);
+                row.column = match said.0.first() {
+                    Some(first) => attention(&first.detail),
+                    None => Column::Common,
+                };
+                for effect in &mut said.0 {
+                    effect.path = Some(file.clone());
+                }
+                row.effects.extend(said);
+                row.quote = Some(Quote {
+                    line: fix.line,
+                    before: fix.before,
+                    after: fix.after,
+                });
+            }
         }
         row.selectable = selectable;
         row.warnings = warnings;

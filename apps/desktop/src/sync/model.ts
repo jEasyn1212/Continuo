@@ -1,4 +1,5 @@
 import {
+  type Beside,
   byWaiting,
   call,
   patient,
@@ -45,6 +46,8 @@ export interface ApplyRecord {
   entries: string[];
   /** For an undo the record it undid, otherwise the undo that undid this one. */
   undo?: string | null;
+  /** The takeover that wrote it: given back as a whole, never undone by itself. */
+  batch?: string;
   changes?: FileChange[];
 }
 export interface Pin {
@@ -110,6 +113,8 @@ export type Status = SyncStatus & {
   repair?: { action: RepairAction } | null;
   publication?: Unfinished | null;
   external_paths?: string[];
+  /** Landings that share a file and want different things in it, from an earlier version. */
+  disagreeing?: Beside[];
 };
 /** What became of an operation whose push had been interrupted. */
 export interface Settled {
@@ -269,6 +274,7 @@ const REASONS: Record<string, string> = {
     "这次没有问到这个 agent 的版本，所以先不写它。再同步一次就会重新问版本。",
   version_unknown: "同步时认不出这个 agent 的版本，所以先不写它。",
   version_unsupported: "Continuo 不支持这个 agent 同步时的版本，所以先不写它。",
+  unreadable: "它的 SKILL.md 开头读不了，改好之前不会写进 agent。",
   unisolated: "有程序直接读着正在用的文件，现在换不到旧版本，所以先停下。",
   shared: "另一个落点也在用同一个文件，并且那边还在等确认。",
   summary: "它是离线期间积下的改动，要先看过汇总。",

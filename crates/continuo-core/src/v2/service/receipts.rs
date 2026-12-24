@@ -8,7 +8,7 @@
 //! leaves a trace in [`Moment`]; a list that was read across one is dropped and read again.
 use super::{
     effective_ops::{switch_owner, SwitchOwner},
-    native_ops::{candidates, inverse, live_record, newest},
+    native_ops::{applied, candidates, inverse, live_record, newest},
     repo_ops::text,
     state::active,
     unchanged::identity,
@@ -22,7 +22,7 @@ use crate::{
             TxLock,
         },
         diff::format_of,
-        effective::{Ledger, Record},
+        effective::{standing::Standing, Ledger, Loaded, Record},
         secrets::grants,
         sync::Back,
         takeover::{store, verify},
@@ -107,13 +107,14 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
     let config = ctx.env.paths().config_dir();
     let all = writer.receipts()?;
     let switches = writer.switch_receipts()?;
-    let ledger = Ledger::load_among(ctx.env.paths(), &all)?.ledger;
+    let Loaded { ledger, node } = Ledger::load_among(ctx.env.paths(), writer, &all)?;
     let takeover = store::load_state(ctx.env.paths())?;
     let back = Back::new(&ledger)?;
-    // Given back by the person: Continuo writes nothing there until they start again.
-    let given_back = |target: &String| {
-        let landing = ledger.landings.get(target);
-        landing.is_some_and(|l| takeover.given_back(target, &l.instance).is_some())
+    // Only what is open is written, and that goes for taking a write back as well: a landing
+    // the person gave back is theirs. `None` for one that is not on this machine any more.
+    let open = |target: &str| {
+        let at = &ledger.landings.get(target)?.instance;
+        Some(Standing::of(&ledger, &takeover, target, at) == Standing::Open)
     };
     let latest = newest(&all, &switches, &ledger, target, &repo, config);
     let latest = latest.as_ref().map(|chosen| chosen.receipt());
@@ -137,12 +138,13 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
             let native = |e: &&ReceiptEntry| written(e, config);
             r.entries.iter().filter(native)
         };
-        let mut targets: BTreeSet<&str> = r
+        let readers: BTreeSet<String> = r
             .entries
             .iter()
             .flat_map(|e| &e.fragments)
-            .flat_map(|f| f.readers.iter().map(String::as_str))
+            .flat_map(|f| f.readers.iter().cloned())
             .collect();
+        let targets: BTreeSet<String>;
         let mut row = json!({
             "id": r.id,
             "files": native()
@@ -159,7 +161,7 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                 let Some(batch) = batch else {
                     continue;
                 };
-                targets = batch.targets.iter().map(String::as_str).collect();
+                targets = batch.targets.iter().cloned().collect();
                 row["kind"] = json!("takeover");
                 row["batch"] = json!(batch.batch_id);
                 row["at"] = json!(batch.created_at);
@@ -173,10 +175,10 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                     continue;
                 };
                 let changes = record.changes.iter();
-                if changes.clone().any(|c| given_back(&c.key.target)) || !back.allows(record)? {
+                targets = changes.map(|c| c.key.target.clone()).collect();
+                if targets.iter().any(|t| open(t) == Some(false)) || !back.allows(record)? {
                     continue;
                 }
-                targets = changes.map(|c| c.key.target.as_str()).collect();
                 row["kind"] = json!("round");
                 row["at"] = json!(record.at);
                 row["record"] = json!(id);
@@ -188,19 +190,32 @@ fn listed(ctx: &Ctx, writer: &Writer, target: Option<&str>) -> Result<Value> {
                         now == e.after || now == tightened(&all[i + 1..], &e.path, &e.after)
                     })
                 });
-                // Where only secrets went in or out the record names the same sources after it.
-                // A release that was taken back does not come back, so these few are worked out.
-                if !intact || (records.silent.contains(&i) && inverse(ctx, writer, &r.id).is_err())
-                {
+                if !intact {
                     continue;
                 }
+                // Whose apply it was, or who reads what it wrote when the record does not say.
+                let wrote = applied(ctx, writer, &all, i, &node)?;
+                let closed = match &wrote {
+                    Some(of) => of.iter().any(|t| open(t) != Some(true)),
+                    None => {
+                        let mut known = readers.iter().filter_map(|t| open(t)).peekable();
+                        known.peek().is_some() && !known.any(|open| open)
+                    }
+                };
+                // Where only secrets went in or out the record names the same sources after it.
+                // A release that was taken back does not come back, so these few are worked out.
+                if closed || (records.silent.contains(&i) && inverse(ctx, writer, &r.id).is_err()) {
+                    continue;
+                }
+                targets = wrote.unwrap_or_else(|| readers.clone());
                 row["kind"] = json!("apply");
                 if let Some(at) = stored.get(&r.id) {
                     row["at"] = json!(at);
                 }
             }
         }
-        if target.is_some_and(|t| !targets.contains(t)) {
+        let reads = |t: &str| row["kind"] == "apply" && readers.contains(t);
+        if target.is_some_and(|t| !targets.contains(t) && !reads(t)) {
             continue;
         }
         row["targets"] = json!(targets);
