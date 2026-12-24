@@ -387,3 +387,35 @@ fn a_dropped_landing_waits_for_the_version_of_its_agent() {
     result.unwrap();
     assert_eq!(asked.len(), 1);
 }
+
+/// Before there is a library nothing is locked, but the agents are asked all the same: by the
+/// call itself, or for the page when it looks again.
+#[test]
+fn a_machine_without_a_library_asks_its_agents() {
+    let lab = Lab::new();
+    fs::create_dir_all(lab.home.join(".codex")).unwrap();
+    fs::write(lab.home.join(".codex/AGENTS.md"), "# Paper\n").unwrap();
+    let says = "echo 'codex-cli 0.177.4'";
+    fs::create_dir_all(lab.home.join(".local/bin")).unwrap();
+    stopped::run(&lab.home.join(".local/bin/codex"), says);
+    let codex = |list: &Value| {
+        let mut all = list["adapters"].as_array().unwrap().iter();
+        let found = all.find(|a| a["id"] == "codex").unwrap();
+        found["instances"][0]["support"].clone()
+    };
+    let page = Service::new(lab.service.env().clone().for_page());
+    let read = || {
+        let caller = Caller::web(Policy::FULL);
+        page.call(&caller, "adapter.list", json!({})).unwrap()
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut list = read();
+    assert_eq!(codex(&list), "asking");
+    while list.get("asking").is_some() {
+        assert!(Instant::now() < until, "nobody asked");
+        thread::sleep(Duration::from_millis(50));
+        list = read();
+    }
+    assert_eq!(codex(&list), "supported");
+    assert_eq!(codex(&lab.ok("adapter.list", json!({}))), "supported");
+}

@@ -457,15 +457,13 @@ impl Service {
             Handler::LockedRead(read) => {
                 // Before a machine has a library there is nothing to read, and taking the lock
                 // would create state for it: the handler says so itself.
-                if state::RepoState::load(env)?.is_none() {
-                    return read(&ctx, &params);
-                }
+                let library = state::RepoState::load(env)?.is_some();
                 // Everything is read under the lock, never a part of it before waiting.
                 asked_first(env, || {
-                    let lock = env.lock()?;
+                    let lock = library.then(|| env.lock()).transpose()?;
                     read(
                         &Ctx {
-                            lock: Some(&lock),
+                            lock: lock.as_ref(),
                             ..ctx
                         },
                         &params,
