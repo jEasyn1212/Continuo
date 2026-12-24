@@ -567,8 +567,16 @@ impl Keep<'_> {
             Some(at) => changes.changes[at].after.clone(),
             None => node.clone(),
         };
-        // Already gone with this change.
+        let more = [(&op.op, node.as_ref())];
+        let rest = |after: Option<&NodeState>| {
+            let rest = self.released.rest(path, f, node.as_ref(), after, &more);
+            (!rest.lines.is_empty() || rest.closed).then(|| remains(path, server, &rest))
+        };
+        // Already gone with this change, but for what stands beside it.
         if transforms::fragment_sha256(&op.op, after.as_ref())? != raw {
+            if let Some(e) = rest(after.as_ref()) {
+                stuck(e, kept);
+            }
             return Ok(());
         }
         let named = match transforms::materialize(&op.op, after.as_ref()) {
@@ -580,12 +588,8 @@ impl Keep<'_> {
             }
             Err(e) => return Err(e),
         };
-        let more = [(&op.op, node.as_ref())];
-        let rest = self
-            .released
-            .rest(path, f, node.as_ref(), named.as_ref(), &more);
-        if !rest.lines.is_empty() || rest.closed {
-            stuck(remains(path, server, &rest), kept);
+        if let Some(e) = rest(named.as_ref()) {
+            stuck(e, kept);
             return Ok(());
         }
         let at = match known {

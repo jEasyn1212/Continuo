@@ -298,6 +298,25 @@ fn it_is_found_without_the_copies_in_yaml() {
     by_hand(YAML, false);
 }
 
+/// The connection goes with the landing somebody else comes in place of. What was copied out of
+/// it stays, and the new one would read that.
+#[test]
+fn a_copy_of_a_connection_that_goes_keeps_the_next_landing_out() {
+    let kind = JSON;
+    let desk = kind.desk();
+    desk.release(kind.old, "press");
+    let text = desk.text(kind.file);
+    let copy = format!("{{\n  \"desk0\": {{\"keep\": \"{PRIVATE}\"}},");
+    let edited = text.replacen('{', &copy, 1);
+    kind.write(&desk, &edited);
+    kind.newcomer(&desk);
+    kind.waits(&desk, "第 2 行", "a copy");
+    // It is deleted, as the message says: then the landing comes in, and the connection goes.
+    kind.write(&desk, &text);
+    desk.ok("local.apply", json!({ "target": kind.new }));
+    assert!(!desk.text(kind.file).contains(PRIVATE));
+}
+
 /// What the person had before the first release is theirs, whatever the library says later; and
 /// an edit that changes more than the value is not released as if it were the library's.
 #[test]
