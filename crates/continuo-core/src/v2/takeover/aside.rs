@@ -27,11 +27,12 @@ impl Aside {
 
     /// Whether the node at `path`, where nothing is now, is only out of sight with a directory
     /// that is not there. It waits for that one then, unless the takeover took the directory
-    /// away itself, or made it.
+    /// away itself or put a link in its place, or made it.
     pub fn away(&mut self, owned: &Ownership, nodes: &[store::BackedNode], path: &Path) -> bool {
+        let there = Some(NodeState::Dir.sha256());
         let known = |dir: &Path| {
             let mut all = nodes.iter().filter(|n| n.path == dir);
-            all.any(|n| n.before.is_none() || n.left(&None))
+            all.any(|n| n.before.is_none() || n.after_sha256 != there)
         };
         let Some(o) = away(owned, path).filter(|o| !known(&o.at)) else {
             return false;
