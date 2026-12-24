@@ -2123,6 +2123,7 @@ fn counterexamples_unreviewed_hand_edit_secret_redaction_local_path_commit_and_c
             switch_id: None,
             keep: vec![],
             given_back: vec![],
+            left: vec![],
         });
         continuo_core::v2::takeover::store::save_state(&lock, &st).unwrap();
 
