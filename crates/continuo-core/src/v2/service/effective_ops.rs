@@ -12,7 +12,7 @@ use super::{
     history_view::{version, History},
     leaving,
     repo_ops::{downcast, text},
-    state::{active, trusted_staging, RepoState},
+    state::{active, shown, trusted_staging, RepoState},
     targets, Ctx, Prepared, ServiceEnv, Tx,
 };
 use crate::{
@@ -291,14 +291,10 @@ pub(super) fn remember(
         Ok(report) => {
             let rows = report["unreachable"].clone();
             let landings: Vec<Unreachable> = serde_json::from_value(rows).unwrap_or_default();
-            let each = landings
-                .iter()
-                .map(|l| format!("{}（{}：{}）", l.target, l.path, l.reason));
-            let each: Vec<String> = each.collect();
-            (!each.is_empty()).then(|| LastError {
+            (!landings.is_empty()).then(|| LastError {
                 at,
                 code: Code::Blocked.as_str().to_owned(),
-                message: format!("这些落点这次没有更新，别的照常：{}", each.join("；")),
+                message: format!("这些落点这次没有更新，别的照常：{}", shown(&landings)),
                 details: None,
                 landings,
             })

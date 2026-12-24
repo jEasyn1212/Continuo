@@ -325,6 +325,63 @@ fn a_directory_that_is_not_there_stops_only_its_own_landing() {
     }
 }
 
+/// Links into the library that are away with their directory keep the library where it is.
+/// Wherever somebody looks, it says so and names the directory, asks for nothing that cannot be
+/// decided meanwhile, and goes on with the first sync once the directory is back.
+#[test]
+fn the_library_says_which_directory_it_waits_for() {
+    let lab = furnished();
+    for (target, at) in [
+        ("claude-code", "~/.claude/skills"),
+        ("codex", "~/.agents/skills"),
+    ] {
+        println!("{at}");
+        let here = lab.home.join(at.trim_start_matches("~/"));
+        let away = lab.home.join("away");
+        fs::rename(&here, &away).unwrap();
+        let text = format!("News without {at}");
+        news(&lab, &text);
+        waits_alone(&lab, &[target], [at, AWAY]);
+        let library = || git(&lab.library(), &["rev-parse", "HEAD"]);
+        let stays = library();
+        round(&lab);
+        assert_eq!(library(), stays, "the library waits");
+
+        let whole =
+            "指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，放回来就一起继续";
+        names(&last_error(&lab)["message"], [at, whole]);
+        for (method, meanwhile) in [
+            ("local.status", "别的内容按现在生效的显示"),
+            ("layout.list", "布局按这台电脑确认过的版本列出"),
+        ] {
+            let back = lab.ok(method, json!({}))["held_back"].clone();
+            let next = back["next"].to_string();
+            names(&back["next"], [at, whole]);
+            names(&back["next"], [meanwhile, "再同步一次就继续"]);
+            assert!(!next.contains("sync.decide"), "{method}: {next}");
+            let places = back["unreachable"].as_array().unwrap();
+            assert_eq!(places.len(), 1, "{method}: {back:#}");
+            assert_eq!(places[0]["target"], target);
+            assert_eq!(places[0]["path"], at);
+        }
+        let switch = json!({"layout": "default"});
+        let e = lab.batch("layout.preview_switch", switch).unwrap_err();
+        assert_eq!(e.code, "blocked", "{e}");
+        names(&json!(e.message), [at, "要先处理好这些位置"]);
+        let next = &e.details.as_ref().unwrap()["next"];
+        assert!(!next.to_string().contains("sync.decide"), "{next}");
+
+        fs::rename(&away, &here).unwrap();
+        round(&lab);
+        assert_ne!(library(), stays, "it goes on");
+        for method in ["local.status", "layout.list"] {
+            let answer = lab.ok(method, json!({}));
+            assert!(answer["held_back"].is_null(), "{method}: {answer:#}");
+        }
+        all_told(&lab, &text);
+    }
+}
+
 /// What comes back is judged like anything else then: another text was written by hand, and what
 /// is missing was taken out by hand.
 #[test]

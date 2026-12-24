@@ -4,12 +4,15 @@
 //!
 //! Nothing here is a cache: the repository record is what `repo_mismatch` is judged against,
 //! and `local.toml` is only written once the first layout exists (format v1 section 4).
-use super::ServiceEnv;
+use super::{leaving::Holding, ServiceEnv};
 use crate::{
     format_v1,
     v2::{
         contract::{error::Code, is_id, paths, sha256_hex, RepoChangeset, TxLock},
-        effective::Ledger,
+        effective::{
+            status::{Status, Unreachable},
+            Ledger,
+        },
         git::{control::Git, publish::Staging, scan::Host},
         layout::single::Selection,
         library::Library,
@@ -18,7 +21,7 @@ use crate::{
     Error, Result,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
@@ -139,25 +142,85 @@ pub(super) struct HeldBack {
 impl HeldBack {
     /// What an operation that needs the active worktree at `main` answers meanwhile.
     pub fn refusal(&self, env: &ServiceEnv) -> Error {
-        let items = self.ledger.waiting(None);
-        let mut details = json!({
-            "commit": self.head,
-            "checkout": self.checkout,
-            "items": items,
-            "next": "先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）；别的内容照常能看、能应用（local.status、local.plan、local.reclaim）",
-        });
         let links = super::leaving::holding(env, self).unwrap_or_default();
-        let mut message =
-            "还有改动在等你决定，知识库先停在这台电脑确认过的版本；先决定那些改动".to_owned();
-        if !links.is_empty() {
-            details["links"] = json!(links);
-            if items.is_empty() {
-                details["next"] = json!("按每个链接写的办法处理，再运行一次同步（sync.run）");
-                message = super::leaving::held_by(env, &links);
-            }
-        }
+        let (decide, places) = self.waits(env);
+        let mut details = self.told(
+            env,
+            &links,
+            "别的内容照常能看、能应用（local.status、local.plan、local.reclaim）",
+        );
+        details["commit"] = json!(self.head);
+        details["checkout"] = json!(self.checkout);
+        let message = match (decide, places.is_empty(), links.is_empty()) {
+            (false, false, _) => format!(
+                "知识库先停在这台电脑确认过的版本，要先处理好这些位置：{}",
+                shown(&places)
+            ),
+            (false, true, false) => super::leaving::held_by(env, &links),
+            _ => "还有改动在等你决定，知识库先停在这台电脑确认过的版本；先决定那些改动".to_owned(),
+        };
         Code::Blocked.err(message).details(details)
     }
+
+    /// Whether anything waits that a person can decide on now, and the places that are in the
+    /// way: what waits for one of those goes on by itself.
+    fn waits(&self, env: &ServiceEnv) -> (bool, Vec<Unreachable>) {
+        let status = Status::load(env.paths()).unwrap_or_default();
+        let mut places = status.last_error.map(|e| e.landings).unwrap_or_default();
+        for place in self
+            .ledger
+            .held
+            .iter()
+            .filter_map(|h| h.unreachable.as_ref())
+        {
+            if !places
+                .iter()
+                .any(|p| (&p.target, &p.path) == (&place.target, &place.path))
+            {
+                places.push(place.clone());
+            }
+        }
+        let mut held = self.ledger.held.iter();
+        let decide = held.any(|h| h.unreachable.is_none()) || !self.ledger.pins.is_empty();
+        (decide, places)
+    }
+
+    /// `held_back` of an answer: what waits, and what a person does about each of it.
+    /// `meanwhile` is what holds until then.
+    pub fn told(&self, env: &ServiceEnv, links: &[Holding], meanwhile: &str) -> Value {
+        let items = self.ledger.waiting(None);
+        let (decide, places) = self.waits(env);
+        let mut next = Vec::new();
+        if decide || places.is_empty() && links.is_empty() {
+            next.push("先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）".to_owned());
+        }
+        if !places.is_empty() {
+            next.push(format!(
+                "这些位置处理好，再同步一次就继续，不用你决定什么：{}",
+                shown(&places)
+            ));
+        }
+        if !links.is_empty() {
+            next.push("按每个链接写的办法处理，再运行一次同步（sync.run）".to_owned());
+        }
+        next.push(meanwhile.to_owned());
+        let mut out = json!({"items": items, "next": next.join("；")});
+        if !places.is_empty() {
+            out["unreachable"] = json!(places);
+        }
+        if !links.is_empty() {
+            out["links"] = json!(links);
+        }
+        out
+    }
+}
+
+/// Each place in the way with what is wrong there.
+pub(super) fn shown(places: &[Unreachable]) -> String {
+    let each = places
+        .iter()
+        .map(|p| format!("{}（{}：{}）", p.target, p.path, p.reason));
+    each.collect::<Vec<_>>().join("；")
 }
 
 /// `Some` when the active worktree is behind `main` because a C4 round kept it there (see

@@ -93,10 +93,9 @@ pub(super) fn layout_list(ctx: &Ctx, _: &Value) -> Result<Value> {
     )?;
     let mut out = json!({"layouts": layouts});
     if let Some(back) = held_back {
-        out["held_back"] = json!({
-            "items": back.ledger.waiting(None),
-            "next": "layouts are listed as this machine approved them; switching needs these decided first with sync.held and sync.decide",
-        });
+        let links = leaving::holding(ctx.env, &back)?;
+        let meanwhile = "在那以前，布局按这台电脑确认过的版本列出，暂时不能换";
+        out["held_back"] = back.told(ctx.env, &links, meanwhile);
     }
     Ok(out)
 }

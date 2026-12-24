@@ -1778,7 +1778,7 @@ if (outcome.status === "stale") reload(); // 重新读 sync.held，让人再看�
 
 **冻结时的布局**
 
-有改动等本机决定、工作树停在旧提交时（§12.10 N2），`layout.list` 照常返回，内容是本机批准的那个版本，另有 `held_back: {items, next}`。`layout.preview_switch` 和 `layout.select` 照旧返回 `blocked`。
+有改动等本机决定、工作树停在旧提交时（§12.10 N2），`layout.list` 照常返回，内容是本机批准的那个版本，另有 `held_back: {items, next}`，`next` 是中文，可以直接显示；还可能有 `unreachable`（§12.37）和 `links`（§12.21）。`layout.preview_switch` 和 `layout.select` 照旧返回 `blocked`。
 
 **限制**
 
@@ -3052,7 +3052,10 @@ agent 的目录随时可能换成软链、换成文件、没有权限、不能�
 - 目录放回来，下一次同步就继续。放回来的内容和挪走以前不一样，照平时的手改处理。
 - 真的不用了：把这个落点移出布局，再接受移除。目录不在时也能接受，别的落点照常更新；里面的内容留着记录，进 `local.status.left`，哪天放回来了，用 `local.apply` 拿掉，不要了就 `unmanage`。换配置根时旧的那个不在，也是这样。
 - `~/.hermes` 整个不在时，装在里面的 Hermes 程序也没了。这时换到另一个配置根，要先让 Continuo 找得到程序（`~/.local/bin/hermes`），不然新的那边认不出版本，也停着。
-- 不在的目录里有指向知识库目录的技能链接时，知识库目录先不前进：不然它放回来的那一刻，会读到这台电脑还没确认过的版本。别的落点不受影响，它们读的是另存的那份新内容。
+- 不在的目录里有指向知识库目录的技能链接时，知识库目录先不前进：不然它放回来的那一刻，会读到这台电脑还没确认过的版本。别的落点不受影响，它们读的是另存的那份新内容。这时：
+  - `last_error` 里那一行的 `reason` 写明「这里有指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，放回来就一起继续」。
+  - `local.status` 和 `layout.list` 的 `held_back` 多一个 `unreachable`，和 `last_error.landings` 一样的行：`[{target, agent, path, reason}]`，没有就不出现。`next` 写明哪个落点、哪个位置，处理好再同步一次就继续；没有别的要决定时，不提 `sync.held` 和 `sync.decide`，因为那些条目现在接受不了。
+  - 需要知识库在最新版本的操作返回 `blocked`，`message` 写着同样的位置，`details` 也有 `unreachable`。
 
 **接管**（`m1-hardlink-preview`）整批一起写，有一处写不了就整批停在预览，不用先确认再失败：
 

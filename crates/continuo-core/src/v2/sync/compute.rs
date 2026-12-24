@@ -1422,6 +1422,30 @@ impl Engine<'_> {
         Ok(copies.into_values().collect())
     }
 
+    /// (landing, place) where links into the library went away with the directory they are in.
+    /// What a landing nobody writes any more reads is the person's own affair.
+    fn links_away(
+        &self,
+        approved: &[(Instance, ResolvedTarget)],
+        by_hand: &BTreeSet<String>,
+        owned: &Ownership,
+    ) -> Result<BTreeSet<(String, String)>> {
+        let mut out = BTreeSet::new();
+        for (instance, t) in approved.iter().filter(|(_, t)| !by_hand.contains(&t.id)) {
+            let scope = self.host.scope(instance)?;
+            let hidden = |(path, all): (&PathBuf, &Vec<Fragment>)| {
+                let its = all.iter().any(|f| f.readers.contains(&t.id))
+                    && view::allowed(&scope.write, path)
+                    && transforms::swap::linked(owned, path)
+                    && matches!(held::read_node(path), Ok(None));
+                its.then(|| away(owned, path)).flatten()
+            };
+            let hidden = owned.iter().filter_map(hidden);
+            out.extend(hidden.map(|why| (t.id.clone(), self.host.shown(why.path()))));
+        }
+        Ok(out)
+    }
+
     /// Readers of paths the switch from `h` to `c` changes stay on the approved version.
     fn isolated(
         &self,
@@ -1475,21 +1499,9 @@ impl Engine<'_> {
                 None => links.remove(&c.path),
             };
         }
-        // One in a directory that is away comes back with it, and leads there then. What a
-        // landing nobody writes any more reads is the person's own affair.
-        let live = approved.iter().filter(|(_, t)| !by_hand.contains(&t.id));
-        for (instance, t) in live {
-            let scope = self.host.scope(instance)?;
-            let hidden = |(path, all): (&PathBuf, &Vec<Fragment>)| {
-                all.iter().any(|f| f.readers.contains(&t.id))
-                    && view::allowed(&scope.write, path)
-                    && transforms::swap::linked(owned, path)
-                    && matches!(held::read_node(path), Ok(None))
-                    && away(owned, path).is_some()
-            };
-            if owned.iter().any(hidden) {
-                return Ok(false);
-            }
+        // One in a directory that is away comes back with it, and leads there then.
+        if !self.links_away(approved, by_hand, owned)?.is_empty() {
+            return Ok(false);
         }
         let served = |path: &Path, rel: &str| {
             worktree_sources.contains(&self.worktree.join(rel)) && !r.out_of_reach.contains(path)
@@ -2488,6 +2500,14 @@ impl Engine<'_> {
                 path,
                 reason: o.why.clone(),
             });
+        }
+        if want && !advance {
+            let links = self.links_away(&approved_rendered, &by_hand, &owned)?;
+            for place in &mut places {
+                if links.contains(&(place.target.clone(), place.path.clone())) {
+                    place.reason += "。这里有指向知识库的技能链接，所以知识库也先停在这台电脑确认过的版本，放回来就一起继续";
+                }
+            }
         }
         // Frozen entries: the first approved version stays the base, the candidate follows.
         let mut held_list = Vec::new();

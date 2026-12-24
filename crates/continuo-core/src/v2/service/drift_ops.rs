@@ -10,7 +10,7 @@
 //! one that is still approved although the layout dropped it, at its approved entries.
 use super::{
     effective_ops,
-    leaving::{self, Holding, Release},
+    leaving::{self, Release},
     native_ops,
     releases::Releases,
     repo_ops::{downcast, text},
@@ -47,10 +47,9 @@ struct Inputs {
     pairs: Pairs,
     /// Landings of the layout that cannot be judged now, with why.
     unavailable: Vec<(String, Error)>,
-    /// While C4 holds the active worktree back, the entries and the links it waits on: the
-    /// fragments are judged against what this machine has live, the effective ledger's landings
-    /// (review B N2).
-    held_back: Option<(Vec<String>, Vec<Holding>)>,
+    /// While C4 holds the active worktree back, what it waits on: the fragments are judged
+    /// against what this machine has live, the effective ledger's landings (review B N2).
+    held_back: Option<Value>,
 }
 
 impl Inputs {
@@ -65,11 +64,10 @@ impl Inputs {
                     Err(e) => unavailable.push((target.id, e)),
                 }
             }
+            let links = leaving::holding(ctx.env, &live.back)?;
+            let meanwhile = "在那以前，知识库停在这台电脑确认过的版本，别的内容按现在生效的显示";
             return Ok(Self {
-                held_back: Some((
-                    live.back.ledger.waiting(None),
-                    leaving::holding(ctx.env, &live.back)?,
-                )),
+                held_back: Some(live.back.told(ctx.env, &links, meanwhile)),
                 active: live.active,
                 host,
                 writer,
@@ -243,14 +241,8 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             "next": "这些文件里有加密内容，现在别的账户也能读；下一次应用（local.apply）会改回只有自己能读",
         });
     }
-    if let Some((items, links)) = &inputs.held_back {
-        out["held_back"] = json!({
-            "items": items,
-            "next": "决定这些改动以前（sync.held、sync.decide），知识库停在这台电脑确认过的版本；别的内容按现在生效的显示",
-        });
-        if !links.is_empty() {
-            out["held_back"]["links"] = json!(links);
-        }
+    if let Some(back) = &inputs.held_back {
+        out["held_back"] = back.clone();
     }
     // C5: the live takeover batch, an unfinished revert and legacy write-back. A sync records
     // write-back; this only looks.
