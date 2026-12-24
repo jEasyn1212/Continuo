@@ -213,3 +213,39 @@ fn a_write_that_breaks_the_head_names_the_line() {
     );
     assert_eq!(house.at_main("skills/fold/SKILL.md").unwrap(), FOLD);
 }
+
+/// The same slip in a note: each agent goes on with the text it has, and with everything else.
+#[test]
+fn a_note_nobody_can_read_waits_at_every_agent_that_uses_it() {
+    let house = furnished();
+    house.take_over();
+    let set = house.at_main("sets/common.toml").unwrap();
+    let mut set: Set = toml::from_str(&set).unwrap();
+    set.always.insert(0, "habits".into());
+    house.pushed_by_another("notes/habits.md", "Fold twice.\n");
+    house.pushed_by_another("sets/common.toml", &set.canonical_toml().unwrap());
+    house.follows();
+    let texts = [
+        "paper/cc/CLAUDE.md",
+        "paper/cx/AGENTS.md",
+        "paper/hm/SOUL.md",
+    ];
+    let old = texts.map(|path| house.read(path));
+    house.pushed_by_another("notes/habits.md", "---\ntitle: Habits\nFold thrice.\n");
+    house.pushed_by_another("notes/codex-instructions.md", "New codex rules.\n");
+    house.follows();
+    let items = house
+        .waiting_rows()
+        .iter()
+        .map(|h| h["item"].clone())
+        .collect::<Vec<_>>();
+    let all = ["claude-code", "codex", "hermes"].map(|t| format!("{t}:always:habits"));
+    assert_eq!(json!(items), json!(all));
+    let now = texts.map(|path| house.read(path));
+    assert!(now.iter().all(|text| text.contains("Fold twice.")));
+    assert_eq!((&now[0], &now[2]), (&old[0], &old[2]));
+    assert_eq!(now[1], old[1].replace("Codex rules.", "New codex rules."));
+    house.take_over();
+    house.follows();
+    assert_eq!(texts.map(|path| house.read(path)), now);
+}

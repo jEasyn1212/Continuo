@@ -140,8 +140,9 @@ pub fn items(target: &ResolvedTarget) -> Items {
     out
 }
 
-/// `shape` with its entries replaced by `chosen`, keeping `order`'s order for entries it
-/// has and appending the others in their previous order.
+/// `shape` with its entries replaced by `chosen`, in the order of the first of `order`. An entry
+/// only a later one has keeps its place: right after the one it followed there. So a file whose
+/// only change waits is not rewritten.
 pub fn with_items(
     shape: &ResolvedTarget,
     order: &[ResolvedTarget],
@@ -167,10 +168,21 @@ pub fn with_items(
             }
         }
     };
+    let mut keys: Vec<(Slot, String)> = Vec::new();
     for source in order {
+        let mut at = 0;
         for key in ordered_keys(source) {
-            push(&key, &mut t);
+            match keys.iter().position(|k| *k == key) {
+                Some(there) => at = there + 1,
+                None => {
+                    keys.insert(at, key);
+                    at += 1;
+                }
+            }
         }
+    }
+    for key in &keys {
+        push(key, &mut t);
     }
     for key in chosen.keys() {
         push(key, &mut t);
@@ -344,7 +356,7 @@ impl Held {
         self.reasons.iter().all(|r| r.place().is_some())
     }
 
-    /// The library's version of this skill cannot be read ([`Reason::Unreadable`]).
+    /// The library's version of this entry cannot be read ([`Reason::Unreadable`]).
     pub fn unreadable(&self) -> bool {
         self.reasons.contains(&Reason::Unreadable)
     }

@@ -105,7 +105,7 @@ impl Staging {
             .clone()
             .with_host(host)
             .build_commit(lock, changes, None, None)?;
-        self.validate_history(lock, &id, Some(base), &clean)?;
+        self.validate_history(lock, &id, Some(base), &clean, Whose::Own)?;
         self.check_publication(&clean, Some(base), &pause_on_recipient_change)?;
         require_confirmation(&self.rebuild_binding(lock, changes)?, proof)?;
         self.reviewed_update(old, &clean)?;
@@ -213,7 +213,7 @@ impl Staging {
             .clone()
             .with_host(host)
             .build_commit(lock, changes, None, None)?;
-        self.validate_history(lock, &id, Some(base), &commit)?;
+        self.validate_history(lock, &id, Some(base), &commit, Whose::Own)?;
         Ok(commit)
     }
 
@@ -281,7 +281,7 @@ impl Staging {
                 );
             }
         }
-        self.validate_history(lock, repo_id, None, &head)?;
+        self.validate_history(lock, repo_id, None, &head, Whose::Own)?;
         if let (None, Some(url)) = (configured, remote) {
             // Interrupted after fsync of the approval and before git config.
             self.approved(lock, url)?;
@@ -344,7 +344,8 @@ impl Staging {
         {
             return Err(Code::PlanChanged.err("join remote changed"));
         }
-        self.validate_history(lock, &plan.destination.repo_id, None, plan.remote())?;
+        let id = &plan.destination.repo_id;
+        self.validate_history(lock, id, None, plan.remote(), Whose::Received)?;
         self.finish_bootstrap(lock, active, plan.remote())
     }
 
@@ -459,7 +460,7 @@ impl Staging {
                 }
             }
         }
-        self.validate_history(lock, repo_id, None, &target)?;
+        self.validate_history(lock, repo_id, None, &target, Whose::Received)?;
         let pending_digest = record.as_deref().map(sha256_hex);
         let binding = ConfirmationBinding::new(
             "sync.repair",

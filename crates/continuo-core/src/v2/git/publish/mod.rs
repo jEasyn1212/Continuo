@@ -30,7 +30,9 @@ use crate::{
             TxLock,
         },
         git::{
-            control::{export_tree, failure, ls_tree, read, read_blobs, safe_relative, Entry, Git},
+            control::{
+                self, export_tree, failure, ls_tree, read, read_blobs, safe_relative, Entry, Git,
+            },
             scan,
         },
         secrets::sealed::{self, Opener},
@@ -75,6 +77,16 @@ pub struct Staging {
     /// Test synchronization point, called with the staging directory and a step name.
     hook: Option<fn(&Path, &str)>,
     visibility: fn(&str) -> Result<Visibility>,
+}
+
+/// See [`Staging::last_change`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct LastChange {
+    pub commit: String,
+    /// Seconds since the epoch.
+    pub at: u64,
+    /// Made with something else than Continuo: on the web, or with Git.
+    pub outside: bool,
 }
 
 /// Result of a push attempt that did not fail.
@@ -545,12 +557,12 @@ impl Staging {
             })
             .collect();
         scan::rejected(leftovers, "commit")?;
-        scan::precommit_with(
-            changes,
-            head.as_ref().map(|_| base.path()),
-            &self.host_with_roots(lock),
-            local,
-        )?;
+        let mut host = self.host_with_roots(lock);
+        // What a merge brings in was received. The scan of the finished commit, which knows both
+        // its parents, still refuses what neither of them has.
+        host.received = second.is_some();
+        let files = head.as_ref().map(|_| base.path());
+        scan::precommit_with(changes, files, &host, local)?;
         // The candidate export has already been consumed. Put the index in the
         // same private scratch directory so its lock shares the pinned cleanup.
         let index = base.path().join("index");
@@ -818,6 +830,26 @@ impl Staging {
             .collect())
     }
 
+    /// The last commit up to `commit` that changed something at one of `paths`, `None` where none
+    /// did.
+    pub(crate) fn last_change(&self, commit: &str, paths: &[&str]) -> Result<Option<LastChange>> {
+        self.require()?;
+        let commit = self.resolve(commit)?;
+        let format = "--format=%H%x09%ct%x09%ae";
+        let args = [&["log", "-1", format, &commit, "--"], paths].concat();
+        let out = self.run(&args, None)?;
+        let line = String::from_utf8_lossy(&out);
+        let mut fields = line.trim_end().splitn(3, '\t');
+        let (Some(commit), Some(at)) = (fields.next(), fields.next()) else {
+            return Ok(None);
+        };
+        Ok(Some(LastChange {
+            commit: commit.to_owned(),
+            at: at.parse().unwrap_or_default(),
+            outside: fields.next() != Some(control::AUTHOR_EMAIL),
+        }))
+    }
+
     /// Every (path, blob ID) the regular files under `dir` had in `commit` or before it.
     pub(crate) fn past_blobs(&self, commit: &str, dir: &str) -> Result<BTreeSet<(String, String)>> {
         self.require()?;
@@ -1022,7 +1054,7 @@ impl Staging {
         let commit = self.resolve(commit)?;
         let base = self.scratch(lock)?;
         export_tree(&self.git, &self.dir, &commit, base.path(), MAX_BLOB)?;
-        crate::format_v1::validate(base.path(), Some(local))?;
+        crate::format_v1::validate_found(base.path(), Some(local))?;
         Ok(())
     }
 

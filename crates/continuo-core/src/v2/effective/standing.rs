@@ -54,7 +54,7 @@ fn given_back<'a>(
 /// first file goes back.
 impl Ledger {
     /// The person applied or took over the landing: whatever it was, it is open from now on, and
-    /// what it waited for was confirmed with it. A skill nobody can read was not: it still waits.
+    /// what it waited for was confirmed with it. An entry nobody can read was not: it still waits.
     pub fn open(&mut self, target: &str, at: &Instance, takeover: &TakeoverState) {
         self.held
             .retain(|h| h.key.target != target || h.unreadable());

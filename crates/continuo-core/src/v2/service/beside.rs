@@ -103,6 +103,7 @@ fn approved(
             instance,
             target,
             unreadable: Default::default(),
+            first: false,
             kept: BTreeMap::new(),
         };
         if managed {

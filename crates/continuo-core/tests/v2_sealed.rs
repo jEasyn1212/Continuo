@@ -2141,3 +2141,44 @@ fn a_package_several_landings_link_becomes_a_private_copy_for_all_at_once() {
     a.ok("sync.decide", accept("codex"));
     private();
 }
+
+/// Somebody replaces an encrypted note by plain text. The list of the ciphertexts has to name
+/// every one there is, so an edit on the web stops the whole round, with a good head as with one
+/// nobody can read. Where the list was edited along with it, such a head does not make it a note
+/// that merely waits.
+#[test]
+fn an_encrypted_note_does_not_come_back_as_plain_text_nobody_can_read() {
+    let a = origin(SHARED);
+    AGENTS.iter().for_each(|target| drop(a.apply(target)));
+    a.timed();
+    let (remote, had) = (a.remote(), a.head());
+    let main = git(&remote, &["rev-parse", "main"], None);
+    let sealed = "notes/claude-code.md.age";
+    let list = git(&remote, &["show", &format!("main:{MANIFEST}")], None);
+    let mut list: toml::Table = list.parse().unwrap();
+    let files = list["files"].as_array_mut().unwrap();
+    files.retain(|row| row["path"].as_str() != Some(sealed));
+    let list = toml_edit::ser::to_string(&list).unwrap().into_bytes();
+    let bad = "---\ntitle: a: b\n---\nPlain.\n";
+    for (text, listed) in [("Plain.\n", false), (bad, false), (bad, true)] {
+        let plain = ("notes/claude-code.md", Some(text.as_bytes().to_vec()));
+        let mut edits = vec![(sealed, None), plain];
+        if listed {
+            edits.push((MANIFEST, Some(list.clone())));
+        }
+        let tip = commit(&remote, &edits);
+        let e = a.call("sync.run", json!({})).unwrap_err();
+        assert_eq!(e.code, "scan_rejected", "{e:?}");
+        if listed {
+            let details = e.details.as_ref().unwrap();
+            assert_eq!(details["reason"], "note_unsealed", "{e:?}");
+            assert!(e.message.contains("整份加密"), "{e}");
+        }
+        assert_eq!((a.head(), a.held("codex")), (had.clone(), vec![]));
+        landed(&a, 1);
+        let back = ["update-ref", "refs/heads/main", &main, &tip];
+        git(&remote, &back, None);
+    }
+    a.timed();
+    a.private();
+}

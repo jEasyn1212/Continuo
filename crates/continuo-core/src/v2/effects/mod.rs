@@ -215,7 +215,7 @@ pub enum Reason {
     GivenBack,
     /// Nobody applied the landing or took it over on this machine yet. The same as above.
     NotStarted,
-    /// The `SKILL.md` of the library's version has no head that can be read: only this skill
+    /// The library's version of this skill or note has no head that can be read: only this entry
     /// waits, until the library's is corrected.
     Unreadable,
     /// The takeover record is gone, so nobody knows which landings were given back.

@@ -121,6 +121,15 @@ impl Incoming {
     }
 }
 
+/// Whose commits a stretch of history is, to [`Staging::validate_history`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// Made here and not on the remote yet.
+    Own,
+    /// Fetched, or all there is.
+    Received,
+}
+
 impl Staging {
     fn scan_host(&self, lock: &TxLock, repo_id: &str) -> scan::Host {
         let mut host = self.host_with_roots(lock);
@@ -304,28 +313,28 @@ impl Staging {
         id: &str,
         base: Option<&str>,
         tip: &str,
+        whose: Whose,
     ) -> Result<()> {
         if self.library_id(tip)? != id {
             return Err(Code::RepoMismatch.err("library ID changed"));
         }
-        scan::outgoing_with(&self.git, &self.dir, base, tip, &self.scan_host(lock, id)).map_err(
-            |e| {
-                // Path names and Git diagnostics from an untrusted tree can themselves
-                // contain credentials. Never forward them to a client.
-                if Code::ScanRejected.is(&e)
-                    && e.details.as_ref().is_some_and(|d| d["reason"] == "non_nfc")
-                {
-                    e
-                } else if Code::RepoMismatch.is(&e) {
-                    Code::RepoMismatch.err("library ID changed in history")
-                } else if scan::head_of(&e).is_some() {
-                    // Only the ID of the note and a line, in words of our own.
-                    e
-                } else {
-                    Code::ScanRejected.err("isolated history failed the publication checks")
-                }
-            },
-        )?;
+        let mut host = self.scan_host(lock, id);
+        host.received = matches!(whose, Whose::Received);
+        scan::outgoing_with(&self.git, &self.dir, base, tip, &host).map_err(|e| {
+            // Path names and Git diagnostics from an untrusted tree can themselves
+            // contain credentials. Never forward them to a client.
+            if Code::ScanRejected.is(&e)
+                && e.details.as_ref().is_some_and(|d| d["reason"] == "non_nfc")
+            {
+                e
+            } else if Code::RepoMismatch.is(&e) {
+                Code::RepoMismatch.err("library ID changed in history")
+            } else if scan::bad_note(&e) {
+                e
+            } else {
+                Code::ScanRejected.err("isolated history failed the publication checks")
+            }
+        })?;
         self.validate_deletions(base, tip)
     }
 
@@ -408,7 +417,8 @@ impl Staging {
             }
         }
         if !checked {
-            self.validate_history(lock, &destination.repo_id, trusted.as_deref(), remote)?;
+            let id = &destination.repo_id;
+            self.validate_history(lock, id, trusted.as_deref(), remote, Whose::Received)?;
         }
         self.recipients(local, Some(remote), false, check)?;
         let base = local
@@ -417,7 +427,7 @@ impl Staging {
         let mut merge = Merge::default();
         if let (Some(head), Some(base)) = (local, &base) {
             if !checked {
-                self.validate_history(lock, &destination.repo_id, Some(base), head)
+                self.validate_history(lock, &destination.repo_id, Some(base), head, Whose::Own)
                     .or_else(|e| {
                         if Code::ScanRejected.is(&e) {
                             self.quarantine(head)?;
@@ -555,6 +565,7 @@ impl Staging {
             &plan.destination.repo_id,
             Some(&plan.remote),
             &candidate,
+            Whose::Own,
         )?;
         self.at("merge:validated");
         recheck()?;

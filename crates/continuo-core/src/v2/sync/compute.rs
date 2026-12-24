@@ -744,6 +744,25 @@ pub(crate) fn between(
     Ok(effects.dedup())
 }
 
+/// A note that cannot be read stays where this machine has it, also when the library uses it in
+/// another way by now: that is not a removal.
+fn placed(unreadable: Unreadable, approved: &Entries) -> Unreadable {
+    let moved = |mut key: EntryKey| {
+        let other = match key.slot {
+            Slot::Always => Slot::OnDemand,
+            Slot::OnDemand => Slot::Always,
+            _ => return key,
+        };
+        let there = EntryKey::new(&key.target, other, &key.id);
+        if !approved.contains_key(&key) && approved.contains_key(&there) {
+            key = there;
+        }
+        key
+    };
+    let unreadable = unreadable.into_iter();
+    unreadable.map(|(key, why)| (moved(key), why)).collect()
+}
+
 impl Engine<'_> {
     /// Desired entries of `commit`; a `${skill_dir:}` that names no skill of that commit
     /// leaves the connection unbound (`unknown`).
@@ -1720,7 +1739,7 @@ impl Engine<'_> {
             None => BTreeMap::new(),
         };
         let unreadable = match &commit {
-            Some(c) => self.hooks.unreadable(c)?,
+            Some(c) => placed(self.hooks.unreadable(c)?, &approved),
             None => Default::default(),
         };
         let mut absent = match &commit {

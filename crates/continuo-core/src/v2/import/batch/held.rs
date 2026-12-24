@@ -123,7 +123,10 @@ impl<'a> Held<'a> {
         for ((kind, id), _) in stored.iter().filter(|(_, s)| **s == Storage::Plain) {
             match kind {
                 EntryKind::Note => {
-                    out.notes.insert(id.clone(), view.note(id)?.2);
+                    let version = match view.read_note(id)? {
+                        Ok((.., version)) | Err((_, version)) => version,
+                    };
+                    out.notes.insert(id.clone(), version);
                 }
                 EntryKind::Skill => {
                     let files = view.skill_files(&format!("skills/{id}"))?;

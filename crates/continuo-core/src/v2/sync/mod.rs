@@ -70,7 +70,7 @@ use std::{
 /// Landings a layout has that are not rendered here → their root, when it is known.
 pub type Absent = BTreeMap<String, Option<PathBuf>>;
 
-/// Skills whose `SKILL.md` cannot be read → why, and the version of the entry that is about.
+/// Skills and notes whose head cannot be read → why, and the version of the entry that is about.
 pub type Unreadable = BTreeMap<EntryKey, (String, String)>;
 
 /// What the integrator supplies.
@@ -92,7 +92,7 @@ pub trait Hooks {
     fn absent(&self, _commit: &str) -> Result<Absent> {
         Ok(Absent::new())
     }
-    /// Skills left out of `landings(commit)` one by one because their `SKILL.md` cannot be read.
+    /// Entries left out of `landings(commit)` one by one because their head cannot be read.
     /// Never taken for removed: the version this machine approved stays, everything else goes on.
     fn unreadable(&self, _commit: &str) -> Result<Unreadable> {
         Ok(Unreadable::new())

@@ -351,6 +351,14 @@ impl<'a> Tree<'a> {
 
 /// Keep the original body slice, including CRLFs and any final newline.
 pub(crate) fn split_note<'a>(name: &str, text: &'a str) -> Result<(Note, &'a str)> {
+    read_note(name, text).map_err(|bad| bad.error(name))
+}
+
+/// [`split_note`], for whoever goes on without a note whose head cannot be read.
+pub(crate) fn read_note<'a>(
+    name: &str,
+    text: &'a str,
+) -> std::result::Result<(Note, &'a str), BadNote> {
     let mut lines = text.split_inclusive('\n');
     let delimiter = |line: &str| matches!(line, "---\n" | "---\r\n" | "---");
     let Some(open) = lines.next().filter(|line| delimiter(line)) else {
@@ -371,7 +379,7 @@ pub(crate) fn split_note<'a>(name: &str, text: &'a str) -> Result<(Note, &'a str
                     true => "写法不对：这里只能有 name、title、description 和 paths",
                     false => "不合 YAML 的写法，有冒号的文字多半要加引号",
                 };
-                bad_head(name, line, why)
+                BadNote { line, why }
             })?;
             let blank = |text: &Option<String>| text.as_ref().is_some_and(|t| t.trim().is_empty());
             let why = if note.name.as_deref().is_some_and(|n| n != name) {
@@ -389,19 +397,43 @@ pub(crate) fn split_note<'a>(name: &str, text: &'a str) -> Result<(Note, &'a str
             } else {
                 return Ok((note, &text[offset + line.len()..]));
             };
-            return Err(bad_head(name, at(why.0), why.1));
+            return Err(BadNote {
+                line: at(why.0),
+                why: why.1,
+            });
         }
         offset += line.len();
     }
     let why = "开始的开头没有结束：要再有一行 --- 把它括起来";
-    Err(bad_head(name, Some(1), why))
+    let line = Some(1);
+    Err(BadNote { line, why })
 }
 
 /// The head of a note cannot be read. Never quotes it: an encrypted note has one too.
-fn bad_head(note: &str, line: Option<usize>, why: &str) -> Error {
-    let at = line.map_or("开头".to_owned(), |line| format!("第 {line} 行"));
-    Error::new("invalid_format_v1", format!("笔记「{note}」{at}{why}"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadNote {
+    /// 1-based line of the file, where there is one to name.
+    pub line: Option<usize>,
+    why: &'static str,
+}
+
+impl BadNote {
+    /// Where, and what is wrong there.
+    pub fn words(&self) -> String {
+        let at = self
+            .line
+            .map_or("开头".to_owned(), |line| format!("第 {line} 行"));
+        format!("{at}{}", self.why)
+    }
+
+    pub(crate) fn error(&self, note: &str) -> Error {
+        let line = self.line;
+        Error::new(
+            "invalid_format_v1",
+            format!("笔记「{note}」{}", self.words()),
+        )
         .details(serde_json::json!({ "reason": BAD_HEAD, "note": note, "line": line }))
+    }
 }
 /// `details.reason` where the head of a note is what is wrong; `note` and `line` say where.
 pub const BAD_HEAD: &str = "note_head";
@@ -410,7 +442,7 @@ impl Set {
     fn check(
         mut self,
         path: &str,
-        notes: &Map<Option<Note>>,
+        notes: &Map<Head>,
         skills: &Names,
         connections: &Names,
     ) -> Result<()> {
@@ -426,15 +458,16 @@ impl Set {
             }
         }
         for demand in &mut self.on_demand {
-            let meta = notes[&demand.note].as_ref();
-            if demand.when.is_none() {
-                demand.when = meta.and_then(|note| note.description.clone());
+            let head = &notes[&demand.note];
+            if let (None, Head::Read(note)) = (&demand.when, head) {
+                demand.when = note.description.clone();
             }
             if demand.when.is_none() {
-                let reason = if meta.is_none() {
-                    "encrypted note requires explicit when"
-                } else {
-                    "requires when or description"
+                let reason = match head {
+                    // What it says about that cannot be read either. Nothing uses the note.
+                    Head::Bad => continue,
+                    Head::Sealed => "encrypted note requires explicit when",
+                    Head::Read(_) => "requires when or description",
                 };
                 return Err(invalid(path, format!("{} {reason}", demand.note)));
             }
@@ -616,6 +649,13 @@ pub(crate) fn check_header(repo_id: &str, common: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a tree says about a note.
+enum Head {
+    Read(Note),
+    Sealed,
+    Bad,
+}
+
 /// Read a caller-supplied fixture and return expanded target IDs by layout.
 /// Local settings are supplied separately and their paths are never opened.
 pub fn validate(root: &Path, local: Option<&str>) -> Result<BTreeMap<String, BTreeSet<String>>> {
@@ -627,7 +667,21 @@ pub fn validate_with(
     local: Option<&str>,
     verifier: &dyn SnapshotVerifier,
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    Ok(inspect(root, local, verifier)?.targets)
+    let verified = inspect(root, local, verifier)?;
+    match verified.bad_notes.first_key_value() {
+        Some((note, bad)) => Err(bad.error(note)),
+        None => Ok(verified.targets),
+    }
+}
+
+/// [`validate`] for a tree that is there already, whoever wrote it. A note whose head cannot be
+/// read stops only itself, so it is returned instead of refused; every other rule holds. Whoever
+/// adds to such a tree checks what they write with [`read_note`].
+pub(crate) fn validate_found(
+    root: &Path,
+    local: Option<&str>,
+) -> Result<BTreeMap<String, BadNote>> {
+    Ok(inspect(root, local, SNAPSHOTS)?.bad_notes)
 }
 
 pub(crate) fn inventory(root: &Path) -> Result<Names> {
@@ -638,6 +692,8 @@ pub(crate) struct Verified {
     pub paths: Names,
     pub vendor: Map<SnapshotFile>,
     targets: Map<Names>,
+    /// By ID, the plain notes whose head cannot be read.
+    bad_notes: Map<BadNote>,
 }
 
 pub(crate) fn inspect(
@@ -649,6 +705,7 @@ pub(crate) fn inspect(
     let mut deleted = Vec::new();
     let header = parse_header(&tree.text("continuo.toml")?)?;
     let mut notes = Map::new();
+    let mut bad_notes = Map::new();
     let mut sets = Names::new();
     let mut layouts = Names::new();
     let mut connections = Names::new();
@@ -659,12 +716,18 @@ pub(crate) fn inspect(
         match dir {
             "" if matches!(file, "continuo.toml" | ".gitattributes" | "README.md") => (),
             "notes" if id(name) && matches!(file.strip_prefix(name), Some(".md" | ".md.age")) => {
-                let meta = if file.ends_with(".age") {
-                    None
+                let head = if file.ends_with(".age") {
+                    Head::Sealed
                 } else {
-                    Some(split_note(name, &tree.text(path)?)?.0)
+                    match read_note(name, &tree.text(path)?) {
+                        Ok((note, _)) => Head::Read(note),
+                        Err(bad) => {
+                            bad_notes.insert(name.to_owned(), bad);
+                            Head::Bad
+                        }
+                    }
                 };
-                if notes.insert(name.to_owned(), meta).is_some() {
+                if notes.insert(name.to_owned(), head).is_some() {
                     return Err(invalid(path, "duplicate note"));
                 }
             }
@@ -765,5 +828,6 @@ pub(crate) fn inspect(
         paths: tree.paths,
         vendor,
         targets,
+        bad_notes,
     })
 }

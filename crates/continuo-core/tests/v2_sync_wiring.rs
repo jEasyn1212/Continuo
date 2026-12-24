@@ -1,5 +1,6 @@
 //! Real local service and two isolated homes. No system identity or keychain.
 #![cfg(unix)]
+mod bad_note;
 mod grades;
 mod grant_inputs;
 mod grant_shared;
