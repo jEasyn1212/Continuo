@@ -184,9 +184,10 @@ impl Inputs {
 /// Per-target state of the selected layout: each managed fragment's status, candidates and the
 /// actions that would resolve it. Reads the receipts under the service's lock.
 pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
-    let lock = ctx
-        .lock
-        .ok_or_else(|| Code::Internal.err("local.status reads under the service's lock"))?;
+    // Read without the lock only where there is no library to lock.
+    let Some(lock) = ctx.lock else {
+        return Err(Code::NotFound.err("initialize the library first"));
+    };
     // A takeover that is not taken back completely is in the answer itself.
     if super::takeover_ops::unsettled(ctx.env, lock)?.is_none() {
         super::settled(ctx.env).map_err(|mut e| {
