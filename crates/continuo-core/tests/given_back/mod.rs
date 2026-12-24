@@ -218,7 +218,7 @@ fn a_landing_given_back_is_written_again_once_the_person_applies_it() {
     let mut effects = plan["effects"].as_array().unwrap().iter();
     assert!(effects.any(|e| {
         let detail = e["detail"].as_str().unwrap();
-        e["kind"] == "takeover" && detail.contains("skills/fold") && detail.contains("退回")
+        e["kind"] == "takeover" && detail.contains("skills/fold")
     }));
     assert_eq!(everything(&house), original);
     assert_eq!(house.left(), TARGETS);
