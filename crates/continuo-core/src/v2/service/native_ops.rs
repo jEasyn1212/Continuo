@@ -37,7 +37,7 @@ use crate::{
             digest_json,
             error::Code,
             node_sha256,
-            paths::physical_path,
+            paths::{a_second_name, physical_path, InTheWay},
             receipt::tightened,
             Changeset, Confirmation, ConfirmationBinding, Effect, EffectKind, Effects, FileChange,
             Instance, NodeState, Ownership, Plan, Receipt, ReceiptEntry, Recovery, ResolvedSkill,
@@ -1038,8 +1038,8 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let two_names = |c: &&FileChange| alters(c) && names_at(&c.path) > 1;
     if let Some(c) = m.changes.changes.iter().find(two_names) {
         return Err(Code::Blocked
-            .err("a file this writes has another name (a hard link), which would keep the old content; make it a file of its own first")
-            .details(json!({ "path": c.path })));
+            .err(a_second_name(&c.path.display()))
+            .details(json!({ "path": c.path, "why": InTheWay::HardLink.code() })));
     }
     // Held back: the landing is the ledger's own, and the checkout stays where the round left it.
     let after = left::after(&m.owned, &m.changes);

@@ -196,10 +196,12 @@ export interface SecretList {
     /** Other landings that read the same file, also those without this connection. The ones with
      * it have their own row, and are released and taken back together with this one. */
     with?: string[];
-    /** Agents Continuo does not write for now that read the file through a link, in words. */
+    /** Agents that read the file through a link of their own, in words. */
     beside?: string[];
     /** Those of them who came after the release, which does not count for them. */
     newcomers?: string[];
+    /** What to do about the file before anything can be released into it. */
+    why?: string;
   }[];
 }
 

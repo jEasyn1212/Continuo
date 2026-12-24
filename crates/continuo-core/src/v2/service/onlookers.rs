@@ -1,6 +1,7 @@
-//! Which agents of this machine only look on while Continuo writes: a landing nobody applied or
-//! that was given back, one whose agent is stopped or paused, and an agent the layout does not
-//! have. What they read is worked out by `adapter::onlookers`.
+//! Which agents of this machine look on while Continuo writes. Some only do that: a landing nobody
+//! applied or that was given back, one whose agent is stopped or paused, and an agent the layout
+//! does not have. Those it writes may read what is another one's as well, through a link of the
+//! person's. What they read is worked out by `adapter::onlookers`.
 use super::{import_ops, targets, ServiceEnv};
 use crate::{
     v2::{
@@ -16,7 +17,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A landing of this machine; `written`: Continuo writes it now, so it is no onlooker.
+/// A landing of this machine; `written`: Continuo writes it now.
 #[derive(Clone)]
 pub(super) struct Place {
     pub instance: Instance,
@@ -55,7 +56,7 @@ pub(super) fn places(
     listed.iter().chain(recorded).map(place).collect()
 }
 
-/// Everybody but the landings of `open` whose agent runs here.
+/// Everybody, with the landings of `open` whose agent runs here as written.
 pub(crate) fn besides(
     env: &ServiceEnv,
     expansion: &Expansion,
@@ -67,17 +68,29 @@ pub(crate) fn besides(
         let at = open.get(id);
         at.is_some_and(|at| targets::stopped(env, at).is_none())
     };
-    onlookers(env, places(&listed(expansion), ledger, writes), owned)
+    everybody(env, places(&listed(expansion), ledger, writes), owned)
 }
 
+/// Those that are not written.
 pub(super) fn onlookers(
     env: &ServiceEnv,
-    mut places: Vec<Place>,
+    places: Vec<Place>,
     owned: &Ownership,
 ) -> Result<Vec<Onlooker>> {
+    let mut out = everybody(env, places, owned)?;
+    out.retain(|o| !o.written);
+    Ok(out)
+}
+
+fn everybody(env: &ServiceEnv, mut places: Vec<Place>, owned: &Ownership) -> Result<Vec<Onlooker>> {
     let host = env.adapters();
     for agent in adapter::builtin_ids() {
+        // One that is written elsewhere does not run in a usual folder nobody has made.
+        let elsewhere = places
+            .iter()
+            .any(|p| p.written && p.instance.agent == agent);
         let usual = import_ops::usual(env, agent)?.into_iter();
+        let usual = usual.filter(|i| !elsewhere || i.home.exists());
         places.extend(usual.map(|instance| Place {
             instance,
             written: false,
@@ -87,8 +100,9 @@ pub(super) fn onlookers(
         let home = physical_path(&i.home);
         (i.agent.clone(), home, i.native_profile.clone())
     };
-    let written = places.iter().filter(|p| p.written);
-    let mut done: BTreeSet<_> = written.map(|p| at(&p.instance)).collect();
+    // Listed twice, it is the one that is written, with the skills directory it really uses.
+    places.sort_by_key(|p| (!p.written, p.instance.skills_home.is_none()));
+    let mut done = BTreeSet::new();
     // A folder alone is not an agent, and nobody reads for one that is not here.
     let mut here: BTreeMap<&str, bool> = BTreeMap::new();
     for p in &places {
@@ -111,13 +125,15 @@ pub(super) fn onlookers(
         owned.get(path).is_some_and(whole)
     };
     let mut out = Vec::new();
-    for Place { instance, .. } in &places {
+    for Place { instance, written } in &places {
         if !here[instance.agent.as_str()] || !done.insert(at(instance)) {
             continue;
         }
         let read = host.scope(instance)?.read;
         let reads = Reads::of(&read, &host.shadowed(instance)?, &enter, &ours);
-        out.push(Onlooker::new(&instance.agent, &instance.home, read, reads));
+        let mut onlooker = Onlooker::new(&instance.agent, &instance.home, read, reads);
+        onlooker.written = *written;
+        out.push(onlooker);
     }
     Ok(out)
 }

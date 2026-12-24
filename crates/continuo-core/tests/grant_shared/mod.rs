@@ -4,6 +4,7 @@
 //! that runs a program, and both have a secret.
 mod ahead;
 mod beside;
+mod in_the_way;
 mod same_secret;
 mod taken_back;
 use super::*;

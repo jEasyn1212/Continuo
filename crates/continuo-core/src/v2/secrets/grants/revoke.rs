@@ -16,10 +16,22 @@ struct Forget {
     target: String,
 }
 
-fn forget(ledger: Ledger, target: &str, id: &str, entry: Option<&str>) -> Result<Prepared> {
+fn forget(
+    env: &ServiceEnv,
+    ledger: Ledger,
+    target: &str,
+    id: &str,
+    entry: Option<&str>,
+) -> Result<Prepared> {
     let found = ledger.recorded_with(target, id, entry);
-    let [(at, readers)] = found.as_slice() else {
-        return Err(ambiguous(Vec::<String>::new()));
+    let [(at, readers, _)] = found.as_slice() else {
+        // The record has no names: they are those of the connections in the library.
+        let mut names = connections(env).unwrap_or_default();
+        names.retain(|name| {
+            let name = ledger::hashed(name);
+            found.iter().any(|(_, _, entry)| *entry == name)
+        });
+        return Err(ambiguous(names));
     };
     let binding = ConfirmationBinding::new(
         "secret.revoke",
@@ -51,6 +63,13 @@ fn forget(ledger: Ledger, target: &str, id: &str, entry: Option<&str>) -> Result
     })
 }
 
+/// Of the library as it is here, whatever state it is in.
+fn connections(env: &ServiceEnv) -> Result<BTreeSet<String>> {
+    let files = crate::format_v1::inventory(&resolve::library(env)?)?;
+    let name = |p: &String| Some(p.strip_prefix("mcp/")?.strip_suffix(".toml")?.to_owned());
+    Ok(files.iter().filter_map(name).collect())
+}
+
 struct Revoke {
     ledger: Option<Ledger>,
     effective: effective::Loaded,
@@ -77,7 +96,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     if !live.open_by_name(target, &takeover) {
         match ledger {
             Some(ledger) if !ledger.recorded_with(target, id, entry).is_empty() => {
-                return forget(ledger, target, id, entry);
+                return forget(ctx.env, ledger, target, id, entry);
             }
             _ => {}
         }

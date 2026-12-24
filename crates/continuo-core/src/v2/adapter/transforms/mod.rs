@@ -17,9 +17,9 @@ pub mod swap;
 use crate::{
     v2::{
         contract::{
-            error::Code, not_implemented, sha256_hex, view, Changeset, EffectKind, Effects,
-            FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan, PlanOp,
-            ReadOnlyView, StructFormat,
+            error::Code, not_implemented, paths::no_file, sha256_hex, view, Changeset, EffectKind,
+            Effects, FileChange, FileOp, Fragment, NodeKind, NodeState, Ownership, PathScope, Plan,
+            PlanOp, ReadOnlyView, StructFormat,
         },
         secrets::sealed,
     },
@@ -107,7 +107,10 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
         }
         FileOp::Remove { .. } => None,
         FileOp::MarkedBlock {
-            start, end, body, ..
+            path,
+            start,
+            end,
+            body,
         } => {
             let (text, mode) =
                 match current {
@@ -118,9 +121,7 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                         })?),
                         *mode,
                     ),
-                    Some(_) => {
-                        return Err(Code::Blocked.err("marked block target is not a regular file"))
-                    }
+                    Some(node) => return Err(no_file(path, node)),
                 };
             if text.is_none() && body.is_none() {
                 return Ok(None);
@@ -145,9 +146,7 @@ pub fn materialize(op: &FileOp, current: Option<&NodeState>) -> Result<Option<No
                     })?),
                     *mode,
                 ),
-                Some(_) => {
-                    return Err(Code::Blocked.err("structured key target is not a regular file"))
-                }
+                Some(node) => return Err(no_file(path, node)),
             };
             let next = structured::apply(*format, text, pointer, value.as_ref());
             let Some(next) = next.map_err(|e| in_file(e, path))? else {
@@ -351,6 +350,11 @@ pub fn derive_effects(changes: &Changeset, owned: &Ownership) -> Effects {
             let Some(previous) = recorded.iter().find(|r| r.locator == fragment.locator) else {
                 continue;
             };
+            // What the person had there themselves is on record for nobody yet: its only reader is
+            // no new one.
+            if previous.readers.is_empty() && fragment.readers.len() < 2 {
+                continue;
+            }
             let readers = fragment.readers.iter();
             let more: Vec<&str> = readers
                 .filter(|r| !previous.readers.contains(r))

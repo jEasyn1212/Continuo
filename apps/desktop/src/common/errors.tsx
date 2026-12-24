@@ -302,7 +302,7 @@ type Title = (landing: string) => string;
 
 /** Why a secret is not released for one landing (`details.for`), and what comes first. */
 function notReleased(
-  { reason, why, entry, path }: ServiceError["details"],
+  { reason, why, entry, path, says }: ServiceError["details"],
   landing: string,
 ): [title: string, next: string] {
   const connection = entry ? `连接「${String(entry)}」` : "连接";
@@ -317,6 +317,13 @@ function notReleased(
           `${landing} 没有用到这个密钥的${connection}，不用放行`,
           "刷新以后，看列出来的是哪些连接。",
         ];
+  if (reason === "native_mode")
+    return [
+      `${landing} 的${connection}没有放行：它的配置文件现在不能写`,
+      says
+        ? `${plainText(String(says))}。`
+        : "先看看这个文件在不在、是不是你自己的，再放行。",
+    ];
   if (why === "own")
     return [
       `${landing} 的${connection}没有放行：已经有一条同名的，不是 Continuo 写的`,
@@ -477,6 +484,12 @@ export function describeError(
       detail: detailOf(code, message, details),
     };
   }
+  if (["link", "hard_link"].includes(String(details.why)))
+    return {
+      title: "要读写的地方有一个链接，没有做任何改动",
+      next: `${plainText(message)}。`,
+      detail: detailOf(code, message, details),
+    };
   if (details.reason === "native_changed")
     return {
       title: "这条连接在文件里被手改过，没有动它",

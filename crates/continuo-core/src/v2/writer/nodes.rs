@@ -7,6 +7,7 @@ use super::{
     places::{DirId, Places},
     same, Code, NodeState, Result, Writer,
 };
+use crate::v2::contract::paths::InTheWay;
 use std::{
     collections::BTreeSet,
     ffi::{CStr, CString, OsStr, OsString},
@@ -216,8 +217,17 @@ fn read_at(dir: &File, leaf: &CStr) -> Result<Option<NodeState>> {
     }
 }
 
+/// An error about a link says which one it is and what to do.
 pub(super) fn read(path: &Path) -> Result<Option<NodeState>> {
     validate(path)?;
+    // No home here: every link the person made is in the way.
+    read_node(path).map_err(|e| match Code::OutOfScope.is(&e) {
+        true => InTheWay::told(Path::new(""), path, e),
+        false => e,
+    })
+}
+
+fn read_node(path: &Path) -> Result<Option<NodeState>> {
     let Some(dir) = directory(path.parent().ok_or_else(unsafe_path)?, false)? else {
         return Ok(None);
     };

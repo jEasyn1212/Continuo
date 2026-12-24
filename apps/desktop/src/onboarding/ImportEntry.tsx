@@ -11,6 +11,7 @@ import {
   useLocalAction,
   useNames,
   useShell,
+  useReopen,
   useTitle,
 } from "../common";
 import { Connections, byConnection } from "./Connections";
@@ -47,6 +48,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
   const { layouts, layout, loading } = useAgents();
   const nameOf = useNames();
   const title = useTitle();
+  const reopen = useReopen();
   const { can } = useConnection();
   const { progress, update } = useProgress("import");
   const [result, setResult] = useState<TakenOver>();
@@ -215,9 +217,7 @@ export function ImportEntry({ onBack, onDone }: EntryProps) {
         ))}
         manual={[
           ...(result?.manual_steps ?? []).map((text) => <Said text={text} />),
-          ...(result?.reload_required.map(
-            (who) => `重新打开 ${who}，让它读到新内容。`,
-          ) ?? []),
+          ...(result?.reload_required.map((who) => `${reopen(who)}。`) ?? []),
           ...(taken && progress.connections.length
             ? byConnection(
                 progress.connections.filter(
