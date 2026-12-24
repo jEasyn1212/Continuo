@@ -145,6 +145,8 @@ struct Snapshot {
     obstacle: Option<crate::Error>,
     change: Option<FileChange>,
     effects: Effects,
+    /// What the library's text of a copied skill file does ([`skills::written`]).
+    written: Effects,
     candidate: Option<Candidate>,
 }
 
@@ -414,6 +416,7 @@ impl Drift<'_> {
             obstacle: None,
             change: None,
             effects: Effects::none(),
+            written: Effects::none(),
             candidate: None,
         };
         // Fail closed per fragment. A malformed or credential-bearing file does
@@ -542,7 +545,7 @@ impl Drift<'_> {
         row.actions.push(Action::Unmanage);
         snapshot.change = Some(change);
         snapshot.effects = effects_at(plan.effects, &op);
-        snapshot.effects.extend(skills::written(&plan.ops, &op)?);
+        snapshot.written = skills::written(&plan.ops, &op)?;
         Ok(())
     }
 
@@ -755,6 +758,7 @@ impl Drift<'_> {
             }
             Action::Restore => {
                 effects = snapshot.effects;
+                effects.extend(snapshot.written);
                 fragments[idx] = replacement;
             }
             Action::Reclaim => {
@@ -773,10 +777,11 @@ impl Drift<'_> {
                     }
                     Candidate::Copy(file) => {
                         effects = snapshot.effects;
-                        source = Some(self.reclaim_copy(file, &mut effects)?);
+                        source = Some(self.reclaim_copy(file, &snapshot.written, &mut effects)?);
                     }
                     Candidate::Converged => {
                         effects = snapshot.effects;
+                        effects.extend(snapshot.written);
                         // Equal renderings need only an ownership receipt.
                         replacement.sha256.clone_from(&review.current);
                         fragments[idx] = replacement;
