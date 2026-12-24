@@ -422,7 +422,7 @@ impl Engine<'_> {
                     // Something that goes there without any of them, like a secret to take out.
                     if !again {
                         let target = ids.first().map_or("", String::as_str);
-                        return Err(self.host.barred(target, &o));
+                        return Err(self.host.barred(target, "", &o));
                     }
                 }
             }

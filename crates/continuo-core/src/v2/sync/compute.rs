@@ -15,7 +15,7 @@ use crate::{
             host::{self, read_by, HostView, Obstacle, Stopped, TWICE},
             planner::{
                 self,
-                retire::{retire, Users},
+                retire::{away, retire, Users},
                 PhysicalPaths, PlanConflict, TargetPlan,
             },
             transforms,
@@ -25,7 +25,7 @@ use crate::{
             digest_json,
             display::{bounded, DETAIL_LIMIT},
             paths::{link_on_the_way, physical_path},
-            sha256_hex, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
+            sha256_hex, view, Changeset, Code, ConfirmationBinding, Effect, EffectKind, Effects,
             EntryKind, FieldRule, FileChange, FileOp, Fragment, Instance, LocalPaths, NodeState,
             Ownership, PathScope, PlanOp, ReadOnlyView, ResolvedTarget, ScopedView, SkillInstall,
         },
@@ -989,9 +989,10 @@ impl Engine<'_> {
     ) -> Result<()> {
         // A landing of this layout that is not rendered here keeps its place.
         for id in group {
-            let Some(old) = l.landings.get(*id).map(|l| &l.instance.home) else {
+            let Some(landing) = l.landings.get(*id).map(|l| &l.instance) else {
                 continue;
             };
+            let old = &landing.home;
             if pairs.iter().any(|(i, t)| t.id == *id && &i.home == old) {
                 continue;
             }
@@ -1001,7 +1002,7 @@ impl Engine<'_> {
                 .find(|(by, home)| by == id || home.as_ref().filter(same).is_some())
             {
                 if let Some(o) = self.host.root_obstacle(old) {
-                    return Err(self.host.barred(id, &o));
+                    return Err(self.host.barred(id, &landing.agent, &o));
                 }
                 let (message, next) = if by == id {
                     (
@@ -1430,6 +1431,7 @@ impl Engine<'_> {
         served: &[Served],
         approved: &[(Instance, ResolvedTarget)],
         staying: &[Reads],
+        by_hand: &BTreeSet<String>,
         owned: &Ownership,
     ) -> Result<bool> {
         let changed = self.staging.changed(h, c)?;
@@ -1472,6 +1474,22 @@ impl Engine<'_> {
                 Some(rel) => links.insert(c.path.clone(), Some(rel)),
                 None => links.remove(&c.path),
             };
+        }
+        // One in a directory that is away comes back with it, and leads there then. What a
+        // landing nobody writes any more reads is the person's own affair.
+        let live = approved.iter().filter(|(_, t)| !by_hand.contains(&t.id));
+        for (instance, t) in live {
+            let scope = self.host.scope(instance)?;
+            let hidden = |(path, all): (&PathBuf, &Vec<Fragment>)| {
+                all.iter().any(|f| f.readers.contains(&t.id))
+                    && view::allowed(&scope.write, path)
+                    && transforms::swap::linked(owned, path)
+                    && matches!(held::read_node(path), Ok(None))
+                    && away(owned, path).is_some()
+            };
+            if owned.iter().any(hidden) {
+                return Ok(false);
+            }
         }
         let served = |path: &Path, rel: &str| {
             worktree_sources.contains(&self.worktree.join(rel)) && !r.out_of_reach.contains(path)
@@ -2107,6 +2125,10 @@ impl Engine<'_> {
                 forgotten.record(&mut rendered.native, &owned);
                 // A landing with a place that cannot be read or written now waits as a whole.
                 // Whoever has the same place does too, and nobody else.
+                let agent = |id: &str| {
+                    let its = served.iter().find(|s| s.id == id);
+                    its.map_or("", |s| s.instance.agent.as_str())
+                };
                 let mut barred = rendered.barred.clone();
                 let mut unwritable = None;
                 let mut again = false;
@@ -2126,7 +2148,7 @@ impl Engine<'_> {
                         continue;
                     };
                     let Request::Round { .. } = request else {
-                        return Err(self.host.barred(&k.target, o));
+                        return Err(self.host.barred(&k.target, agent(&k.target), o));
                     };
                     let kind = EffectKind::Unknown;
                     if tiers.add(k, Reason::Effect { kind }) {
@@ -2140,7 +2162,7 @@ impl Engine<'_> {
                 }
                 // Not something a landing can go without, like a secret to take out of a file.
                 if let Some((id, o)) = unwritable {
-                    return Err(self.host.barred(&id, &o));
+                    return Err(self.host.barred(&id, agent(&id), &o));
                 }
                 let derived = Self::derived(
                     &rendered.native,
@@ -2309,6 +2331,7 @@ impl Engine<'_> {
                         &served,
                         &approved_rendered,
                         &staying,
+                        &by_hand,
                         &owned,
                     )? {
                         advance = false;

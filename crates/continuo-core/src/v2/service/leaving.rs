@@ -278,13 +278,16 @@ pub(super) fn unjudged(env: &ServiceEnv, place: &Landing) -> Option<crate::Error
     }
     let host = env.adapters();
     if let Some(o) = host.root_obstacle(&place.instance.home) {
-        return Some(host.barred(&place.target.id, &o));
+        return Some(host.barred(&place.target.id, &place.instance.agent, &o));
     }
-    let why = "the agent of this target cannot be judged on this machine now; what it left stays";
+    let why = format!(
+        "落点 {} 的 agent 现在没法判断，它留下的内容这次不动",
+        place.target.id
+    );
     Some(Code::Blocked.err(why).details(json!({
         "target": place.target.id,
         "home": place.instance.home,
-        "next": "make the agent and its directory available again, then repeat this",
+        "next": "让这个 agent 和它的目录恢复正常，再试一次",
     })))
 }
 

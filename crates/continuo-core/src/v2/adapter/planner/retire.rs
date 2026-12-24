@@ -27,6 +27,8 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{ErrorKind, Result as Io},
     path::{Path, PathBuf},
 };
 
@@ -414,6 +416,33 @@ pub fn removal(path: &Path, locator: Option<&str>, fields: &[FieldRule]) -> Opti
     })
 }
 
+/// Why nobody can say that what was on record at `path`, where nothing is now, is gone; `None`
+/// when it is. Folders Continuo made itself may have gone with everything in them; the one they
+/// were put into has to be here and readable.
+pub fn away(owned: &Ownership, path: &Path) -> Option<Unseen> {
+    let mut at = path;
+    while let Some(folder) = at.parent() {
+        match fs::read_dir(folder).and_then(|all| all.collect::<Io<Vec<_>>>()) {
+            Ok(_) => return None,
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Some(Unseen::Unread(folder.to_path_buf()))
+            }
+            // The folder of a note on demand is on nobody's record.
+            Err(_) if swap::whole(owned, folder).is_some() || at.ends_with("SKILL.md") => {
+                at = folder;
+            }
+            Err(_) => {
+                let missing = |p: &&Path| {
+                    fs::symlink_metadata(p).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                };
+                let first = folder.ancestors().take_while(missing).last();
+                return Some(Unseen::Folder(first.unwrap_or(folder).to_path_buf()));
+            }
+        }
+    }
+    Some(Unseen::Unread(path.to_path_buf()))
+}
+
 /// Take what nobody renders any more out of `changes`. `leaves` says whether a recorded reader
 /// gives a region up now; the region goes when no landing stays on it or uses it, and
 /// otherwise only loses the readers that leave. Regions of a rewritten file that this change
@@ -526,6 +555,13 @@ pub fn retire<'a>(
                     readers,
                     ..f.clone()
                 });
+                continue;
+            }
+            // It may have gone with the folder it was in: that one says nothing about it.
+            let away = change.before.is_none().then(|| away(owned, path));
+            if let Some(why) = away.flatten() {
+                out.unseen.push((region, why));
+                change.fragments.push(f.clone());
                 continue;
             }
             let Ok(current) = transforms::fragment_sha256(&op, change.before.as_ref()) else {

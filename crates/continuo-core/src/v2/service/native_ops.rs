@@ -942,7 +942,7 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let host = env.adapters();
     let its = |(c, _): &(&FileChange, _)| !read_by(c, &owned).is_empty();
     if let Some((_, o)) = host.unwritable(&changes).into_iter().find(its) {
-        return Err(host.barred(&target.id, &o));
+        return Err(host.barred(&target.id, &target.agent, &o));
     }
     installs::check(
         ctx,
