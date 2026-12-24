@@ -231,7 +231,7 @@ pub fn changeset<'a>(
 ) -> Result<Changeset> {
     let view = view.into();
     if plan.blocked() {
-        return Err(Code::Blocked.err("the plan contains a blocked item; nothing will be written"));
+        return Err(Code::Blocked.err("有内容这个 agent 用不了，什么都没写"));
     }
     let mut order: Vec<&Path> = Vec::new();
     let mut groups: Vec<Vec<&PlanOp>> = Vec::new();
@@ -393,7 +393,8 @@ fn widened(effects: &mut Effects, at: &Option<String>, before: u32, after: u32, 
 }
 
 /// How a hand edit that is in the way is settled.
-pub const BY_RECLAIM: &str = "local.status shows the edit and what can be done with it; settle it with local.reclaim, then try again";
+pub const BY_RECLAIM: &str =
+    "先看改了什么、能怎么处理（local.status），处理掉那处手改（local.reclaim），再试一次";
 
 /// Every managed region the plan writes must still be what this machine last wrote there,
 /// judged per path and locator against the newest recorded fragment:
@@ -437,17 +438,17 @@ pub fn check_owned(plan: &Plan, changes: &Changeset, owned: &Ownership) -> Resul
                 let mut details = at();
                 details["next"] = serde_json::json!(BY_RECLAIM);
                 return Err(Code::ExternalChange
-                    .err("a managed region was edited by hand since Continuo wrote it; nothing was written")
-                    .details(details))
+                    .err("这里被手工改过，和 Continuo 写进去的不一样，所以没有写")
+                    .details(details));
             }
             (Some(_), None) => {
                 return Err(Code::ExternalChange
-                    .err("a managed region was removed by hand since Continuo wrote it; nothing was written")
+                    .err("这里被手工删掉了，所以没有写")
                     .details(at()))
             }
             (None, Some(_)) => {
                 return Err(Code::Blocked
-                    .err("the file already has a managed region this machine has no record of; taking it over is not supported yet")
+                    .err("文件里已经有一段 Continuo 的内容，但这台电脑没有写过它的记录，所以没有写")
                     .details(at()))
             }
             (None, None) => {}

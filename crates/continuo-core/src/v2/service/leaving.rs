@@ -110,11 +110,11 @@ pub(super) fn applying(
         if expansion.get(id).is_some() {
             // Its new place is not written yet, so its old one cannot simply be taken.
             return Err(Code::Blocked
-                .err("another target of this layout moves away from these files; both change together")
+                .err("布局里另一个落点正要从这些文件搬走，两边要一起改")
                 .details(json!({
                     "target": target,
                     "moves": id,
-                    "next": "run sync.run, then accept the change with sync.decide",
+                    "next": "先运行一次同步（sync.run），再接受那个改动（sync.decide）",
                 })));
         }
         replaced.insert(id.clone());

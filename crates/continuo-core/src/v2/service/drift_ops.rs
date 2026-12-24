@@ -229,13 +229,13 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
     if !exposed.is_empty() {
         out["readable_by_others"] = json!({
             "paths": exposed,
-            "next": "these files hold encrypted content; the next local.apply makes them readable by their owner only again",
+            "next": "这些文件里有加密内容，现在别的账户也能读；下一次应用（local.apply）会改回只有自己能读",
         });
     }
     if let Some((items, links)) = &inputs.held_back {
         out["held_back"] = json!({
             "items": items,
-            "next": "the active library stays at the version this machine approved until these are decided with sync.held and sync.decide; every other entry is shown as it is live",
+            "next": "决定这些改动以前（sync.held、sync.decide），知识库停在这台电脑确认过的版本；别的内容按现在生效的显示",
         });
         if !links.is_empty() {
             out["held_back"]["links"] = json!(links);
@@ -407,9 +407,9 @@ fn addressed(ctx: &Ctx, drift: &Drift<'_>, params: &Value) -> Result<Review> {
         .collect();
     match matches.len() {
         1 => Ok(matches.into_iter().next().expect("one")),
-        0 => Err(Code::NotFound.err("no managed fragment of that target at that path")),
+        0 => Err(Code::NotFound.err("这个落点在那个位置没有 Continuo 写的内容")),
         _ => Err(Code::InvalidParams
-            .err("that file holds several managed fragments; pass locator")
+            .err("那个文件里有好几处 Continuo 写的内容，请指明是哪一处（locator）")
             .details(
                 json!({"locators": matches.iter().map(|r| &r.region.locator).collect::<Vec<_>>()}),
             )),
@@ -508,10 +508,10 @@ fn requested<T>(
         review = inputs.with(ctx, lock, |drift| addressed(ctx, drift, params))?;
     } else if !items.is_empty() && action.is_some() {
         return Err(Code::Blocked
-            .err("this fragment's entry waits for a decision on this machine; only its approved text can be restored before that")
+            .err("这一条还有改动在等你决定，在那以前只能换回确认过的内容")
             .details(json!({
                 "items": items,
-                "next": "undo the hand edit with action restore, then list the entry with sync.held and accept or revoke it with sync.decide",
+                "next": "先撤掉手改（action 写 restore），再看等着决定的改动（sync.held），接受或拒绝它（sync.decide）",
             })));
     }
     inputs
@@ -579,9 +579,7 @@ fn released(ctx: &Ctx, params: &Value) -> Result<Option<Release>> {
 
 fn check_shown(params: &Value, binding: &str) -> Result<()> {
     if text(params, "plan").is_some_and(|p| p != binding) {
-        return Err(
-            Code::PlanChanged.err("the hand edit changed since it was previewed; preview again")
-        );
+        return Err(Code::PlanChanged.err("预览以后这处手改又变了，请重新预览"));
     }
     Ok(())
 }
@@ -626,7 +624,7 @@ pub(super) fn reclaim_commit(
     confirmation: Option<Confirmation>,
 ) -> Result<Value> {
     let confirmation = confirmation
-        .ok_or_else(|| Code::NeedsLocalConfirmation.err("a reclaim is always confirmed locally"))?;
+        .ok_or_else(|| Code::NeedsLocalConfirmation.err("收回手改要在这台电脑上确认"))?;
     if let Some(LettingGo { target, changes }) = prepared.state.downcast_ref() {
         let receipt = Writer::new(ctx.env.paths()).apply(&tx.lock, changes)?;
         return Ok(json!({
@@ -634,7 +632,7 @@ pub(super) fn reclaim_commit(
             "target": target,
             "commit": null,
             "receipt": receipt.map(|r| r.id),
-            "next": "the records are gone and the files are as they were; the landing does not write there when it comes back, unless this receipt is rolled back or the place is taken over again",
+            "next": "记录去掉了，文件没有动；这个落点回来以后也不会写那里，除非退回这一次，或者重新接管那里",
         }));
     }
     let plan: ReclaimPlan = downcast(prepared)?;
@@ -654,7 +652,7 @@ pub(super) fn reclaim_commit(
         "target": plan.review.region.target,
         "commit": resolution.commit,
         "receipt": resolution.receipt.as_ref().map(|r| &r.id),
-        "next": "the reclaimed source went through this machine's apply rules (C4); nothing was pushed until the next sync",
+        "next": "收回的内容已经按这台电脑的规则应用，下一次同步才会推送",
     });
     // Review B M2: the confirmed reclaim commit goes through C4 in the same transaction, so
     // the effective ledger, the ownership record and the active worktree move with it. The

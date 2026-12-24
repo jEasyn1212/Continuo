@@ -398,7 +398,7 @@ impl PathGuard {
                     Err(_) => prefix.display().to_string(),
                 };
                 return Err(Code::OutOfScope
-                    .err("a directory on the way is a symbolic link; v2 does not follow unapproved links")
+                    .err("路径上有一个目录是链接，Continuo 不顺着它读写")
                     .details(json!({ "path": shown, "reason": "它是一个链接，不顺着它读写" })));
             }
             if let Ok(target) = fs::metadata(&prefix) {
@@ -431,7 +431,7 @@ impl PathGuard {
             match fs::symlink_metadata(&prefix) {
                 // Links that exist were accepted by `verify` (at or above home, or system).
                 Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => continue,
-                Ok(_) => return Err(Code::OutOfScope.err("a path component is not a directory")),
+                Ok(_) => return Err(Code::OutOfScope.err("路径上有一级不是目录")),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -700,7 +700,7 @@ impl TxLock {
     /// runs out, `cancelled` as soon as the current call is.
     pub fn acquire_within(guard: &PathGuard, paths: &LocalPaths, wait: Duration) -> Result<Self> {
         let held = Held::take(guard, paths, &paths.lock_file(), wait, || {
-            Code::Busy.err("another Continuo operation holds the local lock")
+            Code::Busy.err("这台电脑上另一个 Continuo 操作还没做完，请稍后再试")
         })?;
         Ok(Self {
             _held: held,

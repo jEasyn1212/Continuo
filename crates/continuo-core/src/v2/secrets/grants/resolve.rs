@@ -393,7 +393,7 @@ impl Batch {
         // Where a secret goes depends on the version; one slow answer must not cost a release.
         if host.adapters.silent(&instance) {
             return Err(Code::ProbeFailed
-                .err("the agent of a connection did not say its version; nothing was decided"));
+                .err("用这个连接的 agent 这次没答上来版本，什么都没做，请再试一次"));
         }
         let Some(codec) = adapter.mcp_codec(instance.version.as_deref()) else {
             return Ok(vec![]);

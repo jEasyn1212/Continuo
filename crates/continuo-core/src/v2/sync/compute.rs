@@ -193,7 +193,7 @@ fn waits_for_person(target: &str) -> crate::Error {
         .err("你退回了这个落点的接管，这里先不自动写；要恢复，请对它重新应用或者重新接管")
         .details(serde_json::json!({
             "target": target,
-            "next": "local.apply for this target, or local.takeover",
+            "next": "对这个落点重新应用（local.apply），或者接管（local.takeover）",
         }))
 }
 
@@ -202,7 +202,7 @@ fn waits_for_first_apply(target: &str) -> crate::Error {
         .err("还没有写进这个 agent；先应用到这个落点，或者接管，以后才会自动更新")
         .details(serde_json::json!({
             "target": target,
-            "next": "local.apply for this target, or local.takeover",
+            "next": "对这个落点重新应用（local.apply），或者接管（local.takeover）",
         }))
 }
 
@@ -1006,13 +1006,13 @@ impl Engine<'_> {
                 }
                 let (message, next) = if by == id {
                     (
-                        "this landing cannot be judged on this machine now; its files stay as they are",
-                        "bring its agent back or enable the landing (adapter.list and layout.list say what is missing), run sync.run, then decide again",
+                        "这台电脑现在没法判断这个落点，它的文件都不动",
+                        "让它的 agent 恢复正常，或者重新启用这个落点（缺什么看 adapter.list 和 layout.list），运行一次同步（sync.run），再决定一次",
                     )
                 } else {
                     (
-                        "a landing of this layout uses the same directory and is not ready on this machine; the files stay as they are",
-                        "enable that landing, or fix what stops it (layout.list says what), then decide again",
+                        "布局里另一个落点用同一个目录，它在这台电脑上还没准备好，所以文件都不动",
+                        "先启用那个落点，或者解决它停着的原因（看 layout.list），再决定一次",
                     )
                 };
                 return Err(Code::Blocked.err(message).details(serde_json::json!({
@@ -1530,7 +1530,7 @@ impl Engine<'_> {
                 let c = l
                     .applied
                     .clone()
-                    .ok_or_else(|| Code::NotFound.err("nothing is frozen on this machine"))?;
+                    .ok_or_else(|| Code::NotFound.err("这台电脑上没有等着决定的改动"))?;
                 let pairs = self.hooks.landings(&c)?;
                 (Some(c), pairs)
             }
@@ -1831,7 +1831,7 @@ impl Engine<'_> {
                 for k in &all {
                     let h = l
                         .held(k)
-                        .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                        .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
                     let runs = (approved.get(k)).is_some_and(|a| a.reads(self.worktree).is_some());
                     if given_back.contains(&k.target) && !runs {
                         return Err(waits_for_person(&k.target));
@@ -1871,9 +1871,7 @@ impl Engine<'_> {
                             details["reason"] = serde_json::json!(e.detail);
                         }
                         return Err(Code::Blocked
-                            .err(
-                                "the effect of this change could not be determined; it stays paused",
-                            )
+                            .err("判断不了这个改动会带来什么，先停在这里")
                             .details(details));
                     }
                     if let Some(why) = unopened.get(&k.target) {
@@ -1882,7 +1880,7 @@ impl Engine<'_> {
                     match hand.keys.get(k) {
                         Some(Reason::Effect { .. }) => {
                             return Err(Code::Blocked.err(
-                                "what this machine has for this entry cannot be judged now (agent missing or its version unknown); it stays as it is",
+                                "这台电脑现在没法判断这一条（agent 不在，或者认不出版本），先保持原样",
                             )
                             .details(which()))
                         }
@@ -1890,7 +1888,7 @@ impl Engine<'_> {
                             let mut details = which();
                             details["next"] = serde_json::json!(transforms::BY_RECLAIM);
                             return Err(Code::ExternalChange.err(
-                                "the native file was edited by hand; resolve that edit before accepting",
+                                "agent 的文件被手工改过，先处理那处手改，再接受",
                             )
                             .details(details))
                         }
@@ -1912,7 +1910,7 @@ impl Engine<'_> {
                     }
                     if unbound.contains(k) {
                         return Err(Code::Blocked
-                            .err("a ${skill_dir:} names no skill; it stays paused")
+                            .err("${skill_dir:} 指的技能不存在，先停在这里")
                             .details(which()));
                     }
                     if let Some(Item::Mcp(m)) = d.map(|v| &v.item) {
@@ -1940,14 +1938,12 @@ impl Engine<'_> {
                 method = "sync.undo_apply";
                 let r = l
                     .record(record)
-                    .ok_or_else(|| Code::NotFound.err("apply record not found"))?;
+                    .ok_or_else(|| Code::NotFound.err("找不到这次应用的记录"))?;
                 if r.kind == RecordKind::Undo {
-                    return Err(
-                        Code::Blocked.err("an undo is not undone; apply the entry again instead")
-                    );
+                    return Err(Code::Blocked.err("撤销不能再撤销，要恢复就把这一条重新应用一次"));
                 }
                 if r.undo.is_some() {
-                    return Err(Code::AlreadyExists.err("this apply was already undone"));
+                    return Err(Code::AlreadyExists.err("这次应用已经撤销过了"));
                 }
                 if let Some(change) =
                     (r.changes.iter()).find(|c| given_back.contains(&c.key.target))
@@ -1967,8 +1963,9 @@ impl Engine<'_> {
                     if status.source.is_some()
                         || !self.staging.source_drafts(self.worktree)?.is_empty()
                     {
-                        return Err(Code::Blocked
-                            .err("review source edits and conflicts before a repository revert"));
+                        return Err(Code::Blocked.err(
+                            "知识库里还有没处理的改动或冲突，先处理完，再撤回知识库里的提交",
+                        ));
                     }
                     inverse = Some(self.staging.inverse(r, super::merge::merge3)?);
                 }
@@ -2082,8 +2079,7 @@ impl Engine<'_> {
                         (true, Request::Round { .. }) => added |= tiers.add(k, Reason::Unisolated),
                         (false, _) if advance => stay = true,
                         _ => {
-                            return Err(Code::Blocked
-                                .err("an approved copy cannot be served; nothing was applied"))
+                            return Err(Code::Blocked.err("取不到已经确认过的那份内容，什么都没写"))
                         }
                     }
                 }
@@ -2214,7 +2210,7 @@ impl Engine<'_> {
                             .collect();
                         if hit.is_empty() {
                             return Err(Code::Blocked
-                                .err("the approved state cannot be planned; nothing was applied")
+                                .err("按已经确认过的内容排不出写法，什么都没写")
                                 .details(serde_json::json!({ "conflicts": rendered.conflicts })));
                         }
                         // Whoever has the same place as a landing that waits, waits with it.
@@ -2269,11 +2265,11 @@ impl Engine<'_> {
                         });
                         if !others.is_empty() {
                             details["others"] = serde_json::json!(others);
-                            details["next"] = "these landings use the same place and keep something else there: give all of them the same version and one way to install it, or decide what they wait for first".into();
+                            details["next"] = "这几个落点用同一个位置，想放的内容却不一样：给它们同一个版本、同一种装法，或者先决定它们各自在等的改动".into();
                         }
                     }
                     return Err(Code::Blocked
-                        .err("shared resource planning found conflicts; nothing will be written")
+                        .err("几个落点对同一个位置的要求不一样，什么都没写")
                         .details(details));
                 } else if !rendered.dropped.is_empty()
                     && rendered.dropped.iter().any(|(t, kind, id)| {
@@ -2292,9 +2288,7 @@ impl Engine<'_> {
                     return Err(match released.unsure(&owned, &read, moves) {
                         Some(unsure) => unsure.refuses(details),
                         None => Code::ExternalChange
-                            .err(
-                                "the native file was edited by hand; resolve that edit before applying",
-                            )
+                            .err("agent 的文件被手工改过，先处理那处手改，再应用")
                             .details(details),
                     });
                 } else if !rendered.blocked.is_empty()
@@ -2302,8 +2296,7 @@ impl Engine<'_> {
                         .iter()
                         .any(|k| rendered.blocked.contains(&k.target))
                 {
-                    return Err(Code::Blocked
-                        .err("the adapter for this target is unavailable; it stays paused"));
+                    return Err(Code::Blocked.err("这个落点的 agent 现在用不了，先停在这里"));
                 }
                 break Some((served, rendered, moving, derived, copies));
             };

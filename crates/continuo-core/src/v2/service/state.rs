@@ -92,14 +92,14 @@ pub(super) fn check_commit_identity(
     let text = staging
         .show(commit, "continuo.toml")?
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .ok_or_else(|| Code::InvalidFormat.err("the library commit has no continuo.toml"))?;
-    let head: Head = toml::from_str(&text)
-        .map_err(|_| Code::InvalidFormat.err("continuo.toml is unreadable"))?;
+        .ok_or_else(|| {
+            Code::InvalidFormat.err("这个版本里没有 continuo.toml，不像是 Continuo 的知识库")
+        })?;
+    let head: Head =
+        toml::from_str(&text).map_err(|_| Code::InvalidFormat.err("continuo.toml 读不了"))?;
     if head.repo_id != state.repo_id {
         return Err(Code::RepoMismatch
-            .err(
-                "the staging repository holds a different library than the one this machine trusts",
-            )
+            .err("本机存的不是这台电脑认可的那个知识库")
             .details(json!({"commit": commit})));
     }
     Ok(())
@@ -112,7 +112,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
     let staging = trusted_staging(env, state);
     let head = staging
         .head()?
-        .ok_or_else(|| Code::NotFound.err("the library has no commit yet"))?;
+        .ok_or_else(|| Code::NotFound.err("知识库里还没有任何内容"))?;
     check_commit_identity(&staging, &head, state)?;
     if staging.worktree_head(&state.repo)?.as_deref() != Some(head.as_str()) {
         // Review B N2: C4 keeping the worktree back is not an unfinished import.
@@ -120,7 +120,7 @@ pub(super) fn reviewed_head(env: &ServiceEnv, state: &RepoState) -> Result<Strin
             return Err(back.refusal(env));
         }
         return Err(Code::Blocked
-            .err("the active worktree is not at the library's latest commit; run sync, or the import that stopped, again to finish it")
+            .err("知识库目录还没到最新的版本；再同步一次，或者把停下的导入再做一次，就会接上")
             .details(json!({"commit": head})));
     }
     Ok(head)
@@ -144,15 +144,15 @@ impl HeldBack {
             "commit": self.head,
             "checkout": self.checkout,
             "items": items,
-            "next": "list them with sync.held and accept or revoke each with sync.decide; local.status, local.plan and local.reclaim keep working on everything else",
+            "next": "先看等着决定的改动（sync.held），逐条接受或拒绝（sync.decide）；别的内容照常能看、能应用（local.status、local.plan、local.reclaim）",
         });
         let links = super::leaving::holding(env, self).unwrap_or_default();
-        let mut message = "changes wait for a decision on this machine, so the active library stays at the version it approved; decide them first".to_owned();
+        let mut message =
+            "还有改动在等你决定，知识库先停在这台电脑确认过的版本；先决定那些改动".to_owned();
         if !links.is_empty() {
             details["links"] = json!(links);
             if items.is_empty() {
-                details["next"] =
-                    json!("deal with each of `links` as it says, then run sync.run again");
+                details["next"] = json!("按每个链接写的办法处理，再运行一次同步（sync.run）");
                 message = super::leaving::held_by(env, &links);
             }
         }
@@ -544,13 +544,12 @@ pub(super) struct Active {
 impl Active {
     /// The selected layout and this machine's choices; stops on settings not honoured yet.
     pub fn choice(&self) -> Result<&LocalChoice> {
-        let local = self.local.as_ref().ok_or_else(|| {
-            Code::NotFound.err("no layout is selected on this machine yet; import first")
-        })?;
+        let local = self
+            .local
+            .as_ref()
+            .ok_or_else(|| Code::NotFound.err("这台电脑还没有选布局，先导入"))?;
         if local.unsupported {
-            return Err(Code::Blocked.err(
-                "local.toml uses a setting this release cannot honour yet; nothing is rendered",
-            ));
+            return Err(Code::Blocked.err("local.toml 里有这个版本还不支持的设置，什么都没写"));
         }
         Ok(local)
     }
@@ -558,22 +557,20 @@ impl Active {
 
 pub(super) fn active(env: &ServiceEnv) -> Result<Active> {
     let state = RepoState::load(env)?
-        .ok_or_else(|| Code::NotFound.err("this machine has no library yet; run init first"))?;
+        .ok_or_else(|| Code::NotFound.err("这台电脑还没有知识库，先创建一个或者加入已有的"))?;
     checked(env, &state.repo)?;
     let library = Library::open(&state.repo)?;
     if library.repo_id() != state.repo_id {
-        return Err(Code::RepoMismatch.err(
-            "the active worktree holds a different library than the one this machine trusts",
-        ));
+        return Err(Code::RepoMismatch.err("知识库目录里不是这台电脑认可的那个知识库"));
     }
     let local = match read_state(env, &env.paths().local_toml())? {
         None => None,
         Some(text) => {
             let local: format_v1::Local = format_v1::parse("local.toml", &text)?;
             if expand_path(env, &local.repo)? != state.repo || local.device != state.device {
-                return Err(Code::RepoMismatch.err(
-                    "local.toml names another repository or device than this machine trusts",
-                ));
+                return Err(
+                    Code::RepoMismatch.err("local.toml 里写的知识库或设备，和这台电脑认可的不一样")
+                );
             }
             let unsupported = local.merge_drivers.is_some()
                 || local.projects.is_some()

@@ -126,9 +126,7 @@ pub(crate) fn read_node(path: &Path) -> Result<Option<NodeState>> {
 }
 
 fn tampered() -> crate::Error {
-    Code::ExternalChange.err(
-        "an approved held copy changed on disk; it was kept and nothing that reads it was applied",
-    )
+    Code::ExternalChange.err("确认过的那份内容在本机的副本被改过，它留着没动，用到它的都没有写")
 }
 
 /// Repository path of the file `rel` of `skill`.
@@ -348,8 +346,7 @@ pub fn note(
             _ => return Err(e),
         },
         bytes => bytes?.ok_or_else(|| {
-            Code::Blocked
-                .err("this note cannot be held as plain text; the worktree stays where it is")
+            Code::Blocked.err("这篇内容是加密的，不能另存成明文，所以知识库目录先停在原来的版本")
         })?,
     };
     if sha256_hex(&bytes) != note.sha256 {

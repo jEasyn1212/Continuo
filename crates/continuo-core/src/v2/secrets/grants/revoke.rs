@@ -52,7 +52,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         named.then_some(name)
     };
     if landing.is_none() && !places.iter().any(|(_, f)| mine(f).is_some()) {
-        return Err(Code::NotFound.err("this landing is not on this machine"));
+        return Err(Code::NotFound.err("这台电脑上没有这个落点"));
     }
     let on_record = |path: &Path, f: &Fragment| {
         let mut places = places.iter();
@@ -68,9 +68,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     // A value goes even when no record can be kept: releasing it again says what is wrong.
     let ledger = Ledger::or_afresh(ctx.env).ok();
     if all.is_empty() {
-        return Err(
-            Code::NotFound.err("no connection of this landing has this secret in a file here")
-        );
+        return Err(Code::NotFound.err("这个落点没有连接在文件里用这个密钥"));
     }
     if all.len() > 1 {
         // Where nothing was released there is nothing to take back.
@@ -93,7 +91,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         !matches!(look(path, f).1, Found::Nothing(_))
     };
     let Some((path, f, name)) = all.iter().find(has).or_else(|| all.first()).cloned() else {
-        return Err(Code::NotFound.err("this secret is not released for this landing"));
+        return Err(Code::NotFound.err("这个密钥没有放行给这个落点"));
     };
     let pointer = f.locator.clone().unwrap_or_default();
     let readers = Readers::live(&host, live).of(path, Some(f));
@@ -187,7 +185,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
         }
     });
     if change.is_none() && !evidence && !ledger.as_ref().is_some_and(|l| l.has(path, &pointer)) {
-        return Err(Code::NotFound.err("this secret is not released for this connection"));
+        return Err(Code::NotFound.err("这个密钥没有放行给这个连接"));
     }
 
     // Where the value is in another file too, that release is not over.

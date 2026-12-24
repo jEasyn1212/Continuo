@@ -550,13 +550,13 @@ impl Engine<'_> {
         let again = self.compute(&prepared.request, true, compute::Stuck::new())?;
         if again.binding.digest()? != prepared.binding {
             return Err(Code::ConfirmationStale
-                .err("the change was confirmed against an older state; preview again")
+                .err("确认以后情况又变了，请重新看一遍再确认")
                 .details(serde_json::json!({ "binding": prepared.binding })));
         }
         let needs = prepared.confirm == Confirm::Always || !again.effects.is_empty();
         if needs && proof.map(Confirmation::binding) != Some(prepared.binding.as_str()) {
             return Err(Code::NeedsLocalConfirmation
-                .err("confirm this change in the Continuo App or an interactive CLI")
+                .err("这个改动要在 Continuo App 或者命令行里当面确认")
                 .details(serde_json::json!({
                     "method": prepared.method,
                     "binding": prepared.binding,
@@ -577,7 +577,7 @@ impl Engine<'_> {
         let held = l
             .held(key)
             .cloned()
-            .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+            .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
         l.held.retain(|h| &h.key != key);
         l.pins.retain(|p| &p.key != key);
         l.pins.push(Pin {
@@ -594,7 +594,7 @@ impl Engine<'_> {
         let loaded = Ledger::load(self.lock.paths(), self.writer)?;
         let mut l = loaded.ledger.clone();
         if !l.pins.iter().any(|p| &p.key == key) {
-            return Err(Code::NotFound.err("this entry is not pinned"));
+            return Err(Code::NotFound.err("这一条没有停在旧版本"));
         }
         l.pins.retain(|p| &p.key != key);
         self.write_ledger(&l, &loaded.node)

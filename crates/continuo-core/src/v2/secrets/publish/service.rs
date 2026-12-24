@@ -471,9 +471,7 @@ fn ask(ctx: &Ctx, prepared: &Prepared) -> Result<Box<dyn Any>> {
         let lock = ctx.env.lock_for(ctx.op)?;
         let v = Vault::open(ctx.env)?;
         if !v.unchanged(plan, &prepared.binding)? {
-            return Err(
-                Code::PlanChanged.err("the plan changed after it was confirmed; preview again")
-            );
+            return Err(Code::PlanChanged.err("确认以后情况又变了，请重新看一遍再确认"));
         }
         if plan.method == "secret.set" {
             v.drafting(&lock)?;

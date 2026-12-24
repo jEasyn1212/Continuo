@@ -93,7 +93,7 @@ struct Checked<T> {
 }
 
 fn damaged() -> crate::Error {
-    Code::Io.err("the switch journal is incomplete or damaged; keep it and resolve by hand")
+    Code::Io.err("上一次写入的记录不完整或者坏了，请留着它，手工处理")
 }
 
 fn temp_name() -> String {

@@ -111,10 +111,7 @@ fn diagnostic(e: crate::Error) -> crate::Error {
 
 /// Something this release rests on is no longer what was confirmed a moment ago.
 fn changed(_: crate::Error) -> crate::Error {
-    Code::PlanChanged.err(
-        "what this release depends on changed on this machine after it was confirmed; nothing \
-         was written, preview and confirm it again",
-    )
+    Code::PlanChanged.err("确认以后，这次放行依据的内容又变了，什么都没写，请重新预览")
 }
 
 /// Trusted process-local adapter registry and environment *names*. The

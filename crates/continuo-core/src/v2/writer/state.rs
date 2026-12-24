@@ -17,7 +17,7 @@ struct Checked<T> {
 }
 
 fn corrupt() -> crate::Error {
-    Code::Io.err("writer state is incomplete or damaged; keep the journal and backups")
+    Code::Io.err("写入的记录不完整或者坏了，请留着记录和备份")
 }
 
 /// Writer state files are private: 0600.

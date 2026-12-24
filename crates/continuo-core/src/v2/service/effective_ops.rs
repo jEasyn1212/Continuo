@@ -527,9 +527,7 @@ fn prepared(p: sync::Prepared, wrap: impl FnOnce(sync::Prepared) -> Decision) ->
 fn check_plan(params: &Value, binding: &ConfirmationBinding) -> Result<()> {
     let digest = binding.digest()?;
     if text(params, "plan").is_some_and(|p| p != digest) {
-        return Err(
-            Code::PlanChanged.err("the frozen change moved since it was listed; list it again")
-        );
+        return Err(Code::PlanChanged.err("列出来以后这个改动又变了，请刷新再决定"));
     }
     Ok(())
 }
@@ -547,8 +545,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
             if let Some(seen) = text(params, "version") {
                 let now = accepted.as_ref().map(|all| version(&ledger, all));
                 if now.transpose()?.as_deref() != Some(seen) {
-                    return Err(Code::PlanChanged
-                        .err("this frozen change is not the one that was listed; list it again"));
+                    return Err(Code::PlanChanged.err("列出来以后这个改动又变了，请刷新再决定"));
                 }
             }
             match decision {
@@ -565,7 +562,7 @@ pub(super) fn decide_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                         .held()?
                         .into_iter()
                         .find(|h| h.key == key)
-                        .ok_or_else(|| Code::NotFound.err("this entry is not frozen"))?;
+                        .ok_or_else(|| Code::NotFound.err("这一条没有在等决定"))?;
                     // Bound to the candidate shown: a newer arrival makes the decision stale.
                     let binding = ConfirmationBinding::new(
                         "sync.decide",
@@ -650,9 +647,7 @@ pub(super) fn undo_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
     let repository = params["revert_repository"] == true;
     if repository {
         if !ctx.caller.can_confirm() {
-            return Err(
-                Code::NeedsLocalConfirmation.err("confirm the repository revert on this machine")
-            );
+            return Err(Code::NeedsLocalConfirmation.err("撤回知识库里的提交要在这台电脑上确认"));
         }
         super::repo_ops::sync_plan(ctx)?;
     }
@@ -780,7 +775,7 @@ pub(super) fn release_prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                     .pins()?
                     .into_iter()
                     .find(|p| p.key == key)
-                    .ok_or_else(|| Code::NotFound.err("this entry is not pinned"))?;
+                    .ok_or_else(|| Code::NotFound.err("这一条没有停在旧版本"))?;
                 let (name, words) = (key.to_string(), key.words());
                 (
                     Release::Pin(key),

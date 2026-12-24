@@ -264,9 +264,10 @@ impl Landing {
         for m in &mut t.mcp {
             let bound = self.bound.get(&m.id).cloned().unwrap_or_default();
             exec::expand(&mut m.fields, &mut |id| {
-                let b = bound.iter().find(|b| b.skill.id == id).ok_or_else(|| {
-                    Code::Blocked.err("an approved connection lost its skill copy")
-                })?;
+                let b = bound
+                    .iter()
+                    .find(|b| b.skill.id == id)
+                    .ok_or_else(|| Code::Blocked.err("确认过的一个连接要用的技能副本不见了"))?;
                 held::verify_skill(paths, &b.skill)
             })?;
         }
@@ -433,8 +434,7 @@ pub struct Loaded {
 }
 
 fn untrusted() -> crate::Error {
-    Code::ExternalChange
-        .err("the effective ledger is not the one this machine last wrote; nothing is applied")
+    Code::ExternalChange.err("生效记录和这台电脑上次写的不一样，什么都没写")
 }
 
 impl Ledger {
@@ -475,8 +475,7 @@ impl Ledger {
                 let mut ledger: Ledger =
                     serde_json::from_slice(content).map_err(|_| untrusted())?;
                 if ledger.format != FORMAT {
-                    return Err(Code::InvalidFormat
-                        .err("the effective ledger has an unknown format; upgrade Continuo"));
+                    return Err(Code::InvalidFormat.err("生效记录的格式不认识，请升级 Continuo"));
                 }
                 ledger.share_skills();
                 ledger

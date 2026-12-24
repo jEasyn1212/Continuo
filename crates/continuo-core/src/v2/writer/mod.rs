@@ -47,8 +47,7 @@ use std::{
 use uuid::Uuid;
 
 fn changed() -> crate::Error {
-    Code::ExternalChange
-        .err("a native node changed; preserve the current files and review the plan")
+    Code::ExternalChange.err("要写的文件刚刚被改过，现在的内容都留着，没有覆盖")
 }
 
 // `NodeState` equality compares file modes and raw link target bytes (`demo` != `demo/`).
@@ -256,7 +255,7 @@ impl Writer {
         self.check_pending()?;
         let receipt = self
             .receipt(id)?
-            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到那次写入的记录"))?;
         let earlier = self.ownership_until(Some(id))?;
         let mut changes = Changeset {
             changes: Vec::new(),
@@ -315,7 +314,7 @@ impl Writer {
         self.check_pending()?;
         let receipt = self
             .receipt(id)?
-            .ok_or_else(|| Code::NotFound.err("receipt not found"))?;
+            .ok_or_else(|| Code::NotFound.err("找不到那次写入的记录"))?;
         let (index, entry) = receipt
             .entries
             .iter()
@@ -627,14 +626,14 @@ fn is_dir(node: &Option<NodeState>) -> bool {
 /// can only come back when its owner may write into it.
 fn check_directory(c: &FileChange) -> Result<()> {
     if c.swaps_kind() && !c.checked_swap() {
-        return Err(Code::Blocked.err("cannot replace a directory with another node kind"));
+        return Err(Code::Blocked.err("这里现在是一个目录，不能换成文件"));
     }
     match &c.before {
         Some(NodeState::DirMode { mode })
             if !c.is_noop() && (mode & 0o700 != 0o700 || mode & 0o7000 != 0) =>
         {
             Err(Code::Blocked
-                .err("the permissions of a directory this would change cannot be restored")
+                .err("这个目录的权限不寻常，改了以后还原不回来，所以不动它")
                 .details(serde_json::json!({ "path": c.path })))
         }
         _ => Ok(()),
@@ -686,7 +685,7 @@ fn validate_tree(changes: &Changeset) -> Result<()> {
                 .skip(1)
                 .any(|p| non_directories.contains(p))
         {
-            return Err(Code::OutOfScope.err("planned parent is not a directory"));
+            return Err(Code::OutOfScope.err("要写的位置，上一级不是目录"));
         }
     }
     Ok(())

@@ -74,7 +74,7 @@ fn checked_out(
     let differ = staging.unreviewed(&active.state.repo, commit, &paths)?;
     if !differ.is_empty() {
         return Err(Code::Blocked
-            .err("the active worktree has changes that were never reviewed; nothing is rendered")
+            .err("知识库目录里有没经过确认的改动，什么都没写")
             .details(json!({"paths": differ})));
     }
     Ok(entries)
@@ -191,13 +191,13 @@ pub(super) fn pick(expansion: &Expansion, requested: Option<&str>) -> Result<Str
         return expansion
             .get(id)
             .map(|l| l.id.clone())
-            .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"));
+            .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"));
     }
     let ids: Vec<&str> = expansion.landings.iter().map(|l| l.id.as_str()).collect();
     match ids.as_slice() {
         [only] => Ok((*only).to_owned()),
         _ => Err(Code::InvalidParams
-            .err("this layout has several targets; pass target")
+            .err("这个布局有好几个落点，请指明是哪一个（target）")
             .details(json!({"targets": ids}))),
     }
 }
@@ -210,11 +210,9 @@ fn ready(landing: &Landing) -> Result<ResolvedTarget> {
             .target
             .clone()
             .ok_or_else(|| Code::Internal.err("a ready landing without a target")),
-        Status::Disabled => Err(Code::Blocked.err(
-            "this target is paused on this machine (local.toml disabled); nothing is written",
-        )),
+        Status::Disabled => Err(Code::Blocked.err("这个落点在这台电脑上停用了，什么都没写")),
         other => Err(Code::Blocked
-            .err("this target cannot be rendered on this machine yet")
+            .err("这个落点在这台电脑上还没准备好")
             .details(json!({"target": landing.id, "status": other}))),
     }
 }
@@ -227,7 +225,7 @@ pub(super) fn compose_landing(
 ) -> Result<Composition> {
     let landing = expansion
         .get(id)
-        .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
+        .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
     compose::resolve(view, ready(landing)?, None, &expansion.vars)
 }
 
@@ -259,7 +257,7 @@ fn resolve_among(
 ) -> Result<Resolved> {
     let landing = expansion
         .get(id)
-        .ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
+        .ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
     let mut target = ready(landing)?;
     root_open(env, id, &target.agent, &target.home, owned)?;
     checked(env, &target.home)?;
@@ -267,13 +265,13 @@ fn resolve_among(
     let instance = instances_at(env, adapter.as_ref(), &target.home)?
         .into_iter()
         .find(|i| i.native_profile == target.native_profile)
-        .ok_or_else(|| Code::NotFound.err("no configuration of this agent at that root"))?;
+        .ok_or_else(|| Code::NotFound.err("这个目录里没有这个 agent 的配置"))?;
     let host = env.adapters();
     let shadowed = host.shadowed(&instance)?;
     if !shadowed.is_empty() {
         let shown: Vec<String> = shadowed.iter().map(|p| portable(env.home(), p)).collect();
         return Err(Code::Blocked
-            .err("another file replaces this agent's instruction file; the target is paused until it is removed or emptied")
+            .err("这个 agent 会改读另一个文件，不读 Continuo 写的那份；移走或清空它以前，这个落点先停着")
             .details(json!({"target": target.id, "shadowed_by": shown})));
     }
     skills_place(env, expansion, id, &instance)?;
@@ -355,7 +353,7 @@ fn skills_place(
     }
     let shown = portable(env.home(), home);
     Err(Code::Blocked
-        .err("this target has its skills in the directory of another configuration root that is not written here")
+        .err("这个落点的技能目录是另一个配置目录的，那个目录这里没有在写")
         .details(json!({
             "target": id,
             "path": portable(env.home(), &instance.home),
@@ -382,7 +380,7 @@ pub(super) fn same_skills(
         None => "它自己的技能目录".to_owned(),
     };
     Err(Code::Blocked
-        .err("the skills directory of this target is not the one that was approved; it is paused")
+        .err("这个落点的技能目录和确认时不是同一个了，先停在这里")
         .details(json!({
             "target": id,
             "path": portable(env.home(), &approved.home),
@@ -438,7 +436,7 @@ pub(super) fn led_away(env: &ServiceEnv, e: crate::Error) -> crate::Error {
         return e;
     };
     Code::Blocked
-        .err("a link this write went by no longer leads there; nothing was written")
+        .err("那次写入时经过的链接现在指到别处了，什么都没写")
         .details(json!({
             "path": portable(env.home(), Path::new(link)),
             "reason": "那次写入时它指向另一个配置目录的技能目录，现在不是了；先改回原来的样子，再恢复",
@@ -517,7 +515,7 @@ pub(super) fn wanted(
 ) -> Result<ResolvedTarget> {
     let landing = expansion.get(id).and_then(|l| Some((l, l.target.clone()?)));
     let (landing, mut target) =
-        landing.ok_or_else(|| Code::NotFound.err("the selected layout has no such target"))?;
+        landing.ok_or_else(|| Code::NotFound.err("当前布局里没有这个落点"))?;
     target.install = env
         .adapters()
         .skill_install(instance, landing.requested_install)?;
@@ -608,7 +606,7 @@ pub(super) fn landed_at(
     let export = staging.export(lock, commit)?;
     let library = Library::open(export.path())?;
     if library.repo_id() != state.repo_id {
-        return Err(Code::RepoMismatch.err("that commit holds a different library"));
+        return Err(Code::RepoMismatch.err("那个提交是另一个知识库的"));
     }
     let view = library
         .reviewed(&entries)?

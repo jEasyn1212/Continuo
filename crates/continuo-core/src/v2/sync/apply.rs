@@ -29,7 +29,7 @@ use crate::{
 
 fn paused(detail: &str) -> crate::Error {
     Code::ExternalChange
-        .err("an interrupted apply could not be completed or rolled back; it is paused and nothing was overwritten")
+        .err("上一次写到一半停了，现在接不上也退不回去，所以先停着，没有覆盖任何内容")
         .details(serde_json::json!({ "detail": detail }))
 }
 
@@ -38,9 +38,9 @@ impl Engine<'_> {
         let paths = self.lock.paths();
         let mut status = Status::load(paths)?;
         if status.stopped(&p.plan) {
-            return Err(Code::Blocked.err(
-                "this change failed twice in a row and is not retried automatically; review it on this machine",
-            ));
+            return Err(
+                Code::Blocked.err("这个改动连着失败了两次，不再自动重试，请在这台电脑上处理")
+            );
         }
         let mut revert = None;
         if let Some(inverse) = &p.inverse {
@@ -192,7 +192,7 @@ impl Engine<'_> {
         let report = self.writer.recover(self.lock)?;
         if let Recovery::Blocked { paths } = &report.action {
             return Err(Code::ExternalChange
-                .err("an interrupted apply met files changed by someone else; they were kept and the apply is paused")
+                .err("上一次写到一半停了，之后有文件被改过；改过的内容都留着，写入先停在这里")
                 .details(serde_json::json!({ "paths": paths })));
         }
         let Some(sw) = self.writer.switch_pending()? else {
@@ -209,7 +209,7 @@ impl Engine<'_> {
         let ledger_now = self.writer.node_digest(&sw.ledger.path)?;
         if let Some(receipt) = done {
             if ledger_now != sw.ledger.after {
-                return Err(paused("the effective ledger changed after the apply"));
+                return Err(paused("写完以后，生效记录又变了"));
             }
             if head != sw.to {
                 if let Some(to) = &sw.to {
@@ -218,15 +218,15 @@ impl Engine<'_> {
                         let rollback = self
                             .writer
                             .rollback_plan(&receipt.id)
-                            .map_err(|_| paused("native files changed after the apply"))?;
+                            .map_err(|_| paused("写完以后，agent 的文件又变了"))?;
                         self.writer
                             .apply(self.lock, &rollback)
-                            .map_err(|_| paused("native files changed after the apply"))?;
+                            .map_err(|_| paused("写完以后，agent 的文件又变了"))?;
                         if head != sw.from {
                             if let Some(from) = &sw.from {
                                 self.staging
                                     .checkout(self.lock, &sw.worktree, from)
-                                    .map_err(|_| paused("the worktree cannot return"))?;
+                                    .map_err(|_| paused("知识库目录换不回原来的版本"))?;
                             }
                         }
                         self.writer.finish_switch(
@@ -249,7 +249,7 @@ impl Engine<'_> {
                     .as_deref()
                     .and_then(|id| ledger.record(id))
                     .filter(|r| r.kind == RecordKind::Undo)
-                    .ok_or_else(|| paused("missing receipt-backed undo record"))?;
+                    .ok_or_else(|| paused("找不到这次撤销的记录"))?;
                 if let Some(commit) = &undo.commit {
                     self.staging.finish_inverse(self.lock, commit)?;
                 }
@@ -263,19 +263,17 @@ impl Engine<'_> {
         let managed = sw.nodes.iter().map(|n| n.path.as_path()).collect();
         for node in &sw.nodes {
             if self.writer.digest_among(&managed, &node.path)? != node.before {
-                return Err(paused(
-                    "a native file is neither at its old nor its new bytes",
-                ));
+                return Err(paused("有个文件既不是写之前的样子，也不是写之后的样子"));
             }
         }
         if ledger_now != sw.ledger.before {
-            return Err(paused("the effective ledger is not at its old bytes"));
+            return Err(paused("生效记录不是写之前的样子"));
         }
         if head != sw.from {
             if let Some(from) = &sw.from {
                 self.staging
                     .checkout(self.lock, &sw.worktree, from)
-                    .map_err(|_| paused("the worktree cannot return to the approved commit"))?;
+                    .map_err(|_| paused("知识库目录换不回确认过的版本"))?;
             }
         }
         self.writer

@@ -581,17 +581,19 @@ fn change(ctx: &Ctx, params: &Value, change: Change) -> Result<Value> {
         params,
     )
     // A release that could be confirmed and cannot be made now is a changed one too.
-    .map_err(|e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
-        true => changed.err("what this release depends on changed after it was confirmed; nothing was written, preview it again"),
-        false => e,
-    })?;
+    .map_err(
+        |e| match confirmation.is_some() && super::secrets::grants::refused(&e) {
+            true => changed.err("确认以后，这次放行依据的内容又变了，什么都没写，请重新预览"),
+            false => e,
+        },
+    )?;
     if again.binding != prepared.binding || again.effects != prepared.effects {
         let message = if typed.is_some() {
-            "the plan changed while something was being typed; what was typed is discarded"
+            "输入的时候情况变了，刚才输入的内容没有保存，请重新来一次"
         } else if confirmation.is_some() {
-            "the plan changed after it was confirmed; preview again"
+            "确认以后情况又变了，请重新看一遍再确认"
         } else {
-            "the plan changed while waiting; preview again"
+            "等待的时候情况变了，请重新来一次"
         };
         return Err(discarded(match silenced {
             true => env.probes().no_answer(),
