@@ -45,6 +45,31 @@ impl Disk {
     }
 }
 
+#[test]
+fn who_reads_a_folder_by_itself_is_told_by_file() {
+    let disk = Disk::new();
+    let look = || {
+        let scope = PathScope::new(disk.at("cx"))
+            .file("RULES.md")
+            .tree("skills");
+        let reads = Reads::of(std::slice::from_ref(&scope), &[], &|_| true, &|_| false);
+        vec![Onlooker::new("cx", &disk.at("cx"), vec![scope], reads)]
+    };
+    let of = |all: &[Onlooker]| -> Vec<String> {
+        let files = ["RULES.md", "skills/crane", "skills/crane/new.sh"];
+        let found = straight(all, &disk.at("cc"), files);
+        found
+            .into_iter()
+            .map(|(file, ..)| file.to_owned())
+            .collect()
+    };
+    assert_eq!(of(&look()), Vec::<String>::new());
+    disk.link("../../cc/skills/crane", "cx/skills/crane");
+    assert_eq!(of(&look()), ["skills/crane", "skills/crane/new.sh"]);
+    disk.link("../cc/RULES.md", "cx/RULES.md");
+    assert_eq!(of(&look()).len(), 3);
+}
+
 fn by(through: &str, how: How) -> Option<(String, How)> {
     Some((through.to_owned(), how))
 }

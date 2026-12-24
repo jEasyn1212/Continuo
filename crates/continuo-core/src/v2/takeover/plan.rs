@@ -2218,22 +2218,25 @@ impl Takeover<'_> {
                 let detail = match seen.how {
                     How::Direct => format!("{name} 也读这里，和 {with} 共用，要改它就不能跳过 {name}"),
                     How::Link => format!(
-                        "{name} 读的 {through} 是一个链接，指到 {place}，和 {with} 共用。这次要改这里，所以不能跳过 {name}。先把这个链接换成单独的一份，或者等 {name} 能用以后一起接管"
+                        "{name} 读的 {through} 经链接指到 {place}，和 {with} 共用。这次要改这里，所以不能跳过 {name}。先把链接换成单独的一份，或者等 {name} 能用以后一起接管"
                     ),
                     How::SameFile => format!(
                         "{name} 读的 {through} 和 {} 是同一个文件（硬链接），和 {with} 共用。这次要改它，所以不能跳过 {name}。先把其中一个换成单独的一份，再重新预览",
                         path.display()
                     ),
                     How::Unsure => format!(
-                        "{name} 读的 {through} 里内容太多，没有看完，说不准它和 {with} 有没有共用的文件，所以不能跳过 {name}"
+                        "{name} 读的 {through} 里内容太多，没有看完，说不准它和 {with} 有没有共用的文件，所以不能跳过 {name}。把这个目录移出去，或者清掉里面的依赖包，再重新预览"
                     ),
                 };
-                blockers.push(blocker(
-                    BlockerKind::PlannerConflict,
-                    *target,
-                    Some(path.to_path_buf()),
-                    detail,
-                ));
+                // It may read the same from its usual place and from the one in the layout.
+                if blockers.iter().all(|b| b.detail != detail) {
+                    blockers.push(blocker(
+                        BlockerKind::PlannerConflict,
+                        *target,
+                        Some(path.to_path_buf()),
+                        detail,
+                    ));
+                }
             }
         }
 
