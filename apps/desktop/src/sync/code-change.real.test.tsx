@@ -7,6 +7,8 @@ import {
   screen,
   within,
 } from "@testing-library/react";
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { act } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -42,7 +44,7 @@ const copies = () =>
 /** Three connections that do not say what they load, a skill with a script, all in place. */
 async function house() {
   lab = new Lab();
-  invoke.mockImplementation(lab.invoke);
+  invoke.mockReset().mockImplementation(lab.invoke);
   const server = (command: string, arg: string) =>
     `transport = "stdio"\ncommand = "${command}"\nargs = ["${arg}"]\n`;
   lab.sevenLandings({
@@ -134,7 +136,7 @@ test.runIf(ownerDouble())(
     await screen.findByRole("tab", { name: "等你处理" }, LONG);
     await click("本机应用");
     await says(/^这处代码你选了不要，还在用旧的/);
-    expect(page()).toContain("还在用旧代码");
+    expect(page()).toContain("–用旧代码");
     expect(page()).not.toContain("等你决定");
     // Leads to the card, which asks again after one answer.
     await click("重新决定");
@@ -150,6 +152,24 @@ test.runIf(ownerDouble())(
     await says(/回到「等你确认」里了/);
     await screen.findByRole("tab", { name: "等你处理 (1)" }, LONG);
     expect((await ask("sync.held")).code_changes[0].items).toHaveLength(28);
+    expect(copies()).toEqual(Array(5).fill("one"));
+    expect(lab.read(`library/${RUN}`)).toContain("echo one");
+  },
+);
+
+test.runIf(ownerDouble())(
+  "A connection changed by hand keeps the new code out, and is named",
+  async () => {
+    await house();
+    const config = path.join(lab.home, ".claude.json");
+    writeFileSync(
+      config,
+      readFileSync(config, "utf8").replace("paper-kite", "paper-hawk"),
+    );
+    await waiting();
+    await click("看过了，全部接受");
+    await says(/的 kite：.+先处理这些，再试一次。/);
+    expect(page()).toContain("没有做任何改动");
     expect(copies()).toEqual(Array(5).fill("one"));
     expect(lab.read(`library/${RUN}`)).toContain("echo one");
   },

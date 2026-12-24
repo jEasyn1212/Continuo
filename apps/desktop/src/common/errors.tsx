@@ -413,6 +413,13 @@ export function describeError(
         .join("；")}。先处理这些，再试一次。`,
       detail: detailOf(code, message, details),
     };
+  // What waits, or was turned down, keeps the library folder of this machine where it is.
+  if (code === "blocked" && details.checkout && details.commit)
+    return {
+      title: "这一步要用知识库里最新的代码，没有做任何改动",
+      next: "到同步页的「等你处理」里，先决定还在等的改动；选过不要的代码，要点「重新决定」再接受。然后再试一次。",
+      detail: detailOf(code, message, details),
+    };
   // Connections that load the same code were not all named.
   const missing = names(details.missing);
   if (Array.isArray(details.together) && missing.length)

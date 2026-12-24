@@ -174,6 +174,19 @@ test("What keeps the library folder at its code is named, and so is what has to 
   );
 });
 
+test("A step that needs the latest code leads to what keeps the old one", () => {
+  const { title, next } = describeError(
+    new ServiceError("blocked", "raw", {
+      commit: "b",
+      checkout: "a",
+      items: ["codex:mcp:crane"],
+      next: "sync.unpin",
+    }),
+  );
+  expect(title).toContain("要用知识库里最新的代码，没有做任何改动");
+  expect(next).toContain("重新决定");
+});
+
 test("A shared connection that cannot be released says what differs or what is missing", () => {
   const said = (details: object) =>
     describeError(new ServiceError("blocked", "raw", { ...details }));

@@ -78,7 +78,10 @@ export function LandingDetail({
   const fresh = notStarted(status, id);
   const regions = fresh ? [] : regionsOf(status, id);
   const held = heldOf(status, id, sync?.held);
-  const asked = decidable(held, waits?.held);
+  const asked = decidable(
+    held.filter((item) => sync?.held.includes(item)),
+    waits?.held,
+  );
   const stopped = stoppedOf(status, id);
   // Nothing can be told or done about its files before that.
   const edits = stopped ? [] : editsOf(regions, held);

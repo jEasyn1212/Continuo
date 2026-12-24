@@ -1,5 +1,4 @@
 import {
-  declinedText,
   waitsForAgent,
   type DeclinedHere,
   type HeldEntry,
@@ -91,6 +90,14 @@ const HELD_BACK: State = {
   ...REGIONS.pending_review,
   about:
     "上次同步时 agent 的版本对不上，所以先停着，这里保持上次批准的样子。现在不用你决定，再同步一次就会重新看。",
+};
+/** What was undone here goes on as it was, until the person has it follow the library again. */
+const STAYS: State = {
+  rank: 18,
+  mark: "–",
+  text: "停在你选的版本",
+  about:
+    "这里有改动你撤回过，或者选了不要，所以保持原来的样子。想反悔，到同步页的「记录」里点「恢复跟随」。",
 };
 /** `kept` for one key of a file, where a folder has no locator. */
 const BY_HAND: State = {
@@ -202,16 +209,18 @@ export function stateOf(
         ? BY_HAND
         : (REGIONS[r.status] ?? UNKNOWN),
     );
-  if (held.length)
-    states.unshift(decidable(held, entries).length ? DECIDE : HELD_BACK);
-  // It has what was approved here, which is not what the library has.
   const [old] = declinedAt(declined, id);
+  const waits = held.filter((item) => waiting.includes(item));
+  if (waits.length)
+    states.unshift(decidable(waits, entries).length ? DECIDE : HELD_BACK);
+  else if (held.length && !old) states.push(STAYS);
+  // It has what was approved here, which is not what the library has.
   if (old)
     states.push({
       rank: 18,
       mark: "–",
-      text: "还在用旧代码",
-      about: `${declinedText(old)}。别的内容和知识库一样。`,
+      text: "用旧代码",
+      about: "除了下面这处代码，别的内容和知识库一样。",
     });
   // Written once, and the library has nothing for it now.
   if (!states.length) return REGIONS.clean;
@@ -252,7 +261,10 @@ export const notStarted = (
   return !!status && (!row || !!row.not_started);
 };
 
-/** Entries of a landing that wait for a decision (`target:slot:id`); `waiting` is `sync.status`. */
+/**
+ * Entries of a landing (`target:slot:id`) that stay as approved: those that wait, which is
+ * `waiting` of `sync.status`, and those that were turned down or undone here.
+ */
 export const heldOf = (
   status: MachineStatus | undefined,
   target: string,

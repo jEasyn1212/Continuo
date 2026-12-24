@@ -201,7 +201,8 @@ const pick = (role: "radio" | "checkbox", name: RegExp) =>
 const text = () => document.body.textContent!;
 
 test("Trouble comes first, and frozen entries lead to the sync page", async () => {
-  landings = ["fine", "new", "edited", "frozen", "broken"]
+  sync = { held: ["frozen:note:rules"] };
+  landings = ["fine", "new", "edited", "frozen", "undone", "broken"]
     .map((id) => landing(id))
     .concat(
       landing("unset", { state: "pending", missing: ["desk"] }),
@@ -222,6 +223,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
       { target: "new", agent: "new", regions: [], not_started: true },
       one("edited", "edited"),
       one("frozen", "clean"),
+      one("undone", "clean"),
       one("old-tool", "clean"),
       one("leaving", "remove"),
       one("newer", "something_new"),
@@ -232,7 +234,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     unavailable: [
       { target: "broken", error: { code: "io_error", message: "x" } },
     ],
-    held_back: { items: ["frozen:note:rules"] },
+    held_back: { items: ["frozen:note:rules", "undone:note:rules"] },
     takeover: {
       alerts: [],
       paused_targets: ["old-tool"],
@@ -252,6 +254,7 @@ test("Trouble comes first, and frozen entries lead to the sync page", async () =
     "−会移除",
     "○还没写入",
     "○还没写入",
+    "–停在你选的版本",
     "✔一致",
   ]);
   await click(/Frozen/);
@@ -523,7 +526,7 @@ test.each([
     }));
     await open();
     await screen.findByText(`${said}：crane、fold。`);
-    expect(text()).toContain("–还在用旧代码");
+    expect(text()).toContain("–用旧代码");
     expect(text()).not.toMatch(/等你决定|本机文件和知识库一样/);
     await click("重新决定");
     expect(openPage).toHaveBeenLastCalledWith(
