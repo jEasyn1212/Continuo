@@ -787,10 +787,18 @@ fn keep_readers(changes: &mut Changeset, owned: &Ownership, gone: &BTreeSet<Stri
     }
 }
 
+/// What a library edit does to one landing ([`impact`]).
+pub(super) struct Impact {
+    pub files: Vec<FileSummary>,
+    pub effects: BTreeMap<EntryKey, Effects>,
+    pub along: BTreeMap<EntryKey, Effects>,
+}
+
 /// Native files one landing would change if this machine rendered `shown` now, for the impact
 /// of a library edit: the same render, scope, hand-edit, removal and size checks as
 /// `local.plan`. Also what that native diff adds to the effects of the `moving` entries, judged
-/// as a round does against the `approved` landing.
+/// as a round does against the `approved` landing, and who else reads them: that is said where
+/// something asks, and asks nothing itself.
 pub(super) fn impact(
     ctx: &Ctx,
     resolved: &targets::Resolved,
@@ -801,7 +809,7 @@ pub(super) fn impact(
     confidential: Confidential,
     approved: Option<&(Instance, ResolvedTarget)>,
     moving: &BTreeSet<EntryKey>,
-) -> Result<(Vec<FileSummary>, BTreeMap<EntryKey, Effects>)> {
+) -> Result<Impact> {
     let m = materialize(
         ctx,
         resolved,
@@ -816,23 +824,32 @@ pub(super) fn impact(
     let adapter = BTreeMap::from([(shown.id.clone(), fresh_effects(&m.reported, before))]);
     let served = shown.skills.iter().map(|s| s.source.clone()).collect();
     let mut effects = Engine::derived(&m.changes, &m.owned, &adapter, &served, moving);
-    if m.changes.changes.iter().any(alters) {
+    let mut along: BTreeMap<EntryKey, Effects> = BTreeMap::new();
+    // Also a link that stays as it is: what is behind it may move.
+    if !m.changes.changes.is_empty() {
         let found = beside(ctx, resolved, ledger, expansion, &m.owned)?;
         let agent = |_: &str| Some(resolved.instance.agent.clone());
         let library = physical_path(&active(ctx.env)?.state.repo);
         let folder = (library.as_path(), Ahead::Reads);
         for (k, list) in noticed(&m.changes, &m.owned, moving, &agent, &found, folder) {
-            let new = list.into_iter().filter(|n| !ledger.told.contains(&n.told));
+            let (new, known): (Vec<_>, Vec<_>) =
+                list.into_iter().partition(|n| n.asks(&ledger.told));
+            let said = known.into_iter().map(|n| n.effect).collect();
+            along.insert(k.clone(), Effects(said));
             let of = effects.entry(k).or_default();
-            of.0.extend(new.map(|n| n.effect));
+            of.0.extend(new.into_iter().map(|n| n.effect));
         }
     }
-    for e in effects.values_mut() {
+    for e in effects.values_mut().chain(along.values_mut()) {
         m.confidential.screen(e);
     }
     let mut files = Differ::new(ctx.env.home(), m.confidential).files(&m.changes, &m.owned);
     files.retain(|f| f.change != Change::Unchanged);
-    Ok((files, effects))
+    Ok(Impact {
+        files,
+        effects,
+        along,
+    })
 }
 
 /// What the adapter reports of a landing as it is approved; nothing when it cannot be rendered.
@@ -864,15 +881,16 @@ fn arriving(
     graded(&m.changes, &m.owned, entries, rest, &m.confidential)
 }
 
-/// Agents nothing is written for now that read what `m` writes, where the person was not told.
+/// Other agents that read what `m` writes. Without [`Told`] it is only said where something asks
+/// anyway: Continuo writes them as well, or the person was told already.
 fn looking(
     ctx: &Ctx,
     resolved: &targets::Resolved,
     ledger: &Ledger,
     expansion: Option<&Expansion>,
     m: &Materialized,
-) -> Result<Vec<(Effect, Told)>> {
-    let mut out: Vec<(Effect, Told)> = Vec::new();
+) -> Result<Vec<(Effect, Option<Told>)>> {
+    let (mut out, mut known) = (Vec::new(), BTreeSet::new());
     let written: Vec<_> = m.changes.changes.iter().filter(|c| alters(c)).collect();
     if written.is_empty() {
         return Ok(out);
@@ -886,15 +904,16 @@ fn looking(
             };
             let effect = effect(&c.path, &agent_name(&o.agent), &seen, None);
             let told = o.told(seen);
-            if !ledger.told.contains(&told) && out.iter().all(|(_, known)| known != &told) {
-                out.push((effect, told));
+            if known.insert(told.clone()) {
+                let asks = !o.written && !ledger.told.contains(&told);
+                out.push((effect, asks.then_some(told)));
             }
         }
     }
     Ok(out)
 }
 
-/// The agents that only look on while the landing `resolved` is written.
+/// The agents that look on while the landing `resolved` is written.
 fn beside(
     ctx: &Ctx,
     resolved: &targets::Resolved,
@@ -994,16 +1013,15 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
     let record = match held_back {
         true => None,
         false => {
-            let told = looking.iter().map(|(_, told)| told.clone());
+            let told = looking.iter().filter_map(|(_, told)| told.clone());
             recorded(ctx, &resolved, &head, &bound, &m.replaced, &after, told)?
         }
     };
     let next = record.as_ref().map(|c| Ledger::parse(&c.after));
     let next = next.transpose()?;
     let mut effects = arriving(ctx, &ledger, next.as_ref(), &resolved.target.id, &m)?;
-    effects
-        .0
-        .extend(looking.into_iter().map(|(effect, _)| effect));
+    let (new, along): (Vec<_>, Vec<_>) = looking.into_iter().partition(|(_, told)| told.is_some());
+    effects.0.extend(new.into_iter().map(|(effect, _)| effect));
     let Materialized {
         plan,
         changes,
@@ -1053,6 +1071,10 @@ fn native_plan(ctx: &Ctx, params: &Value) -> Result<NativePlan> {
                 target.id
             ),
         );
+    }
+    if !effects.0.is_empty() {
+        let along = along.into_iter().map(|(effect, _)| effect);
+        effects.0.extend(along);
     }
     let mut manual_steps = plan.manual_steps;
     manual_steps.extend(

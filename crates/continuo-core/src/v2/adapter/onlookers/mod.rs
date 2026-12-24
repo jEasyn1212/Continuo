@@ -1,6 +1,6 @@
-//! Agents on this machine that Continuo does not write for now, and what they read all the same:
-//! their own files may be links to those of another agent, one entry at a time or a whole folder,
-//! or one file under two names (docs/m1-interfaces.md, "跳过").
+//! What the agents on this machine read besides what Continuo writes for them: their own files may
+//! be links to those of another agent, one entry at a time or a whole folder, or one file under two
+//! names (docs/m1-interfaces.md, "跳过").
 //!
 //! [`Reads`] follows every place an agent reads to where it really is, with nothing but `lstat`,
 //! `readlink` and directory listings: no file is opened. A place is known by what it is on the
@@ -64,11 +64,15 @@ pub struct Reads {
     unsure: Option<PathBuf>,
 }
 
-/// An agent that reads here without being written to, or without being written to now.
+/// An agent that reads here without being written to.
 #[derive(Debug)]
 pub struct Onlooker {
     pub agent: String,
     pub home: PathBuf,
+    /// Continuo writes it now, at other places. That it reads along asks nothing by itself then,
+    /// it is only said where something asks anyway. About any other the person is asked, once
+    /// ([`Told`]).
+    pub written: bool,
     scopes: Vec<PathScope>,
     reads: Reads,
 }
@@ -326,6 +330,7 @@ impl Onlooker {
         Self {
             agent: agent.to_owned(),
             home: home.to_path_buf(),
+            written: false,
             scopes,
             reads,
         }
@@ -348,11 +353,13 @@ impl Onlooker {
         self.reads.meets(path).or_else(unsure)
     }
 
-    /// Whether what the person was told of this agent is still so.
+    /// Whether what the person was told of this agent is still so. One that is written now is asked
+    /// about again once it is not any more.
     pub fn still(&self, told: &Told) -> bool {
         let same = |seen: &Seen| (&seen.through, &seen.place) == (&told.through, &told.place);
         let mut waiting = self.reads.missing.iter().map(|(_, _, seen)| seen);
-        self.agent == told.agent
+        !self.written
+            && self.agent == told.agent
             && (self.reads.at.values().any(same)
                 || self.reads.above.values().any(same)
                 || waiting.any(same)

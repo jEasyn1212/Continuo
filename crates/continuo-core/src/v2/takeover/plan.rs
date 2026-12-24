@@ -2249,13 +2249,20 @@ impl Takeover<'_> {
                 let Some(seen) = o.meets(path, writers).or_else(own) else {
                     continue;
                 };
+                // What it reads through now may be replaced by its own with this very takeover.
+                let replaced = |c: &FileChange| alters(c) && seen.through.starts_with(&c.path);
+                if o.written && changes.changes.iter().any(replaced) {
+                    continue;
+                }
                 let known = o.told(seen.clone());
                 if !said.insert(known.clone()) {
                     continue;
                 }
                 let Some(target) = skipped else {
-                    if !ledger.told.contains(&known) {
+                    if o.written || !ledger.told.contains(&known) {
                         effects.0.push(effect(path, &name, &seen, None));
+                    }
+                    if !o.written {
                         told.insert(known);
                     }
                     continue;

@@ -2234,7 +2234,7 @@ impl Engine<'_> {
                     }
                 };
                 let news = |list: &[Noticed]| -> Vec<Effect> {
-                    let new = list.iter().filter(|n| !l.told.contains(&n.told));
+                    let new = list.iter().filter(|n| n.asks(&l.told));
                     new.map(|n| n.effect.clone()).collect()
                 };
                 if let Request::Round { .. } = request {
@@ -2347,7 +2347,8 @@ impl Engine<'_> {
                 } else {
                     for (k, list) in &beside {
                         let of = derived.entry(k.clone()).or_default();
-                        // Known readers ask nothing again, but where something asks they are named.
+                        // Known readers ask nothing again, nor do those that are written anyway,
+                        // but where something asks they are named.
                         let asks =
                             !of.0.is_empty() || content.get(k).is_some_and(|e| !e.0.is_empty());
                         of.0.extend(match asks {
@@ -2539,7 +2540,7 @@ impl Engine<'_> {
             next.told
                 .retain(|told| onlookers.iter().any(|o| o.still(told)));
             next.told
-                .extend(beside.values().flatten().map(|n| n.told.clone()));
+                .extend(beside.values().flatten().filter_map(Noticed::tells));
         }
         let recorded = left::after(&owned, &rendered.native);
         left::keep(&mut next, left.iter().cloned(), &recorded, self.host);
