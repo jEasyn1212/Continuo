@@ -248,9 +248,8 @@ fn what_leaves_the_library_leaves_every_agent_after_one_confirmation() {
         receipts.push(done["receipt"].as_str().unwrap().to_owned());
 
         assert!(!exists(&lab, &format!("{}/fold", ROOTS[i])), "{target}");
-        // Nobody recorded who made the folder around the note, so it stays, empty.
-        let folder = lab.home.join(ROOTS[i]).join("desk");
-        assert_eq!(fs::read_dir(folder).unwrap().count(), 0, "{target}");
+        // The folder made around the note goes with it.
+        assert!(!exists(&lab, &format!("{}/desk", ROOTS[i])), "{target}");
         let (path, text) = MINE[i];
         assert_eq!(fs::read_to_string(lab.home.join(path)).unwrap(), text);
         assert_eq!(
@@ -400,6 +399,38 @@ fn an_arriving_removal_waits_and_is_carried_out_and_undone_per_entry() {
     }
     for record in records.iter().rev() {
         does(&lab, "sync.undo_apply", json!({ "record": record }));
+    }
+    same(&files(&natives(&lab)), &full);
+    lab.sentinel_intact();
+}
+
+/// The folder made around a note on demand goes with the note, also when Finder looked into it.
+/// What somebody put next to the note is theirs, and stays where it is. Taking the removal back
+/// brings back both.
+#[test]
+fn the_folder_of_a_note_goes_unless_something_else_is_in_it() {
+    let lab = furnished();
+    let desk = |i: usize| lab.home.join(ROOTS[i]).join("desk");
+    fs::write(desk(0).join("mine.md"), "Mine.\n").unwrap();
+    fs::write(desk(1).join(".DS_Store"), "finder").unwrap();
+    fs::create_dir(desk(2).join(".DS_Store")).unwrap();
+    let full = files(&natives(&lab));
+    uses(&lab, "");
+    let receipts = AGENTS.map(|target| apply(&lab, target)["receipt"].clone());
+    let within = |i: usize| -> Option<BTreeSet<String>> {
+        let entries = found(fs::read_dir(desk(i)))?;
+        let name = |e: std::io::Result<fs::DirEntry>| e.unwrap().file_name();
+        Some(entries.map(|e| name(e).into_string().unwrap()).collect())
+    };
+    assert_eq!(within(0), Some(set(&["mine.md"])));
+    assert_eq!(within(1), None);
+    assert_eq!(within(2), Some(set(&[".DS_Store"])));
+    for (target, receipt) in AGENTS.iter().zip(receipts).rev() {
+        does(
+            &lab,
+            "local.rollback",
+            json!({"target": target, "receipt": receipt}),
+        );
     }
     same(&files(&natives(&lab)), &full);
     lab.sentinel_intact();
@@ -593,7 +624,8 @@ fn a_skill_folder_with_something_of_the_person_in_it_stays_whole() {
     assert_eq!(plan["kept_packages"], fold, "{plan}");
     assert!(told(&plan["manual_steps"]), "{plan}");
     let gone = changed(&lab, &plan, "remove");
-    assert_eq!(gone, set(&[".hermes/skills/desk/SKILL.md"]), "{plan}");
+    let desk = set(&[".hermes/skills/desk", ".hermes/skills/desk/SKILL.md"]);
+    assert_eq!(gone, desk, "{plan}");
 
     // Through a sync: the entry says so while it waits, and so does the confirmation.
     let arrived = round(&lab);

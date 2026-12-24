@@ -462,6 +462,7 @@ pub fn retire<'a>(
     let view = view.into();
     let mut out = Retired::default();
     let mut dirs: Vec<(PathBuf, Fragment)> = Vec::new();
+    let mut around: Vec<(PathBuf, Fragment)> = Vec::new();
     let mut closed: Vec<PathBuf> = Vec::new();
     // Who stays on a region when some of its readers leave; `None` when none does.
     let using = |path: &Path, f: &Fragment| -> Option<BTreeSet<String>> {
@@ -604,6 +605,9 @@ pub fn retire<'a>(
                     }
                     Err(e) => return Err(e),
                 }
+                if let Some(folder) = note_folder(owned, path, f) {
+                    around.push((folder.to_path_buf(), released(f)));
+                }
                 out.removed.push(region);
             }
             touched = true;
@@ -624,16 +628,19 @@ pub fn retire<'a>(
     }
     // A folder goes only when everything in it goes; what Finder left goes along. Children first.
     dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-    for (path, fragment) in dirs {
-        let children = view.list(&path)?.into_iter().map(|name| path.join(name));
-        let litter = swap::only_litter(
+    let litter = |changes: &Changeset, path: &Path| -> Result<_> {
+        let children = view.list(path)?.into_iter().map(|name| path.join(name));
+        Ok(swap::only_litter(
             children,
             |child| swap::removes(&changes.changes, child),
             |child| match view::allowed(write, child) {
                 true => view.node(child),
                 false => Ok(None),
             },
-        );
+        ))
+    };
+    for (path, fragment) in dirs {
+        let litter = litter(changes, &path)?;
         // With its permissions, so a rollback gives back the same folder.
         let before = view.node(&path)?;
         let after = if let Some(litter) = litter {
@@ -654,5 +661,36 @@ pub fn retire<'a>(
             fragments: vec![fragment],
         });
     }
+    // What else is in the folder of a note is somebody's: it stays with it, and nothing is said.
+    for (path, fragment) in around {
+        let taken = changes.changes.iter().any(|c| c.path == path);
+        if taken || !view::allowed(write, &path) {
+            continue;
+        }
+        let Some(before) = view.node(&path).ok().flatten().filter(NodeState::is_dir) else {
+            continue;
+        };
+        let Ok(Some(litter)) = litter(changes, &path) else {
+            continue;
+        };
+        for (path, node) in litter {
+            let readers = fragment.readers.clone();
+            changes.changes.push(swap::gone(path, node, readers));
+        }
+        changes.changes.push(FileChange {
+            path,
+            before: Some(before),
+            after: None,
+            fragments: vec![fragment],
+        });
+    }
     Ok(out)
+}
+
+/// The folder made around `path` for a note on demand: it is on nobody's record, and there for
+/// that one file.
+fn note_folder<'p>(owned: &Ownership, path: &'p Path, f: &Fragment) -> Option<&'p Path> {
+    let note = f.locator.is_none() && f.sources.iter().any(|s| s.kind == EntryKind::Note);
+    let folder = path.parent()?;
+    (note && path.ends_with("SKILL.md") && swap::whole(owned, folder).is_none()).then_some(folder)
 }

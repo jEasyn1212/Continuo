@@ -108,6 +108,7 @@ fn stays_on_record(gone: &str) {
     assert_eq!(behind(&lab)["removable"], true);
     does(&lab, "local.apply", json!({"target": "hermes"}));
     assert!(!exists(&lab, ".hermes/skills/fold"));
+    assert!(!exists(&lab, ".hermes/skills/desk"));
     let old = |file: &str| fs::read_to_string(lab.home.join(OLD).join(file)).unwrap();
     assert!(!old("SOUL.md").contains("continuo:start"));
     assert_eq!(old("config.yaml"), MINE[2].1);
