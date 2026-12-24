@@ -144,10 +144,17 @@ fn the_layout_may_have_landings_for_an_agent_that_is_not_here() {
     };
     assert_eq!(row["target"], "hermes");
     assert_eq!(row["error"]["code"], "not_found");
-    let words = row["error"]["message"].as_str().unwrap();
-    assert!(words.contains(away), "{words}");
+    // Nobody takes anything over here: nothing asks for that.
+    let says = |words: &str| {
+        let waits = "paper/hm 现在不在，这个落点先停着";
+        assert!(words.contains(waits) && words.contains("放回来"), "{words}");
+        assert!(!words.contains("接管"), "{words}");
+    };
+    says(row["error"]["message"].as_str().unwrap());
     let details = &row["error"]["details"];
     assert_eq!(details["missing_directory"], "~/paper/hm");
+    let (applied, _) = house.asked("local.apply", json!({"target": "hermes"}));
+    says(&applied.unwrap_err().message);
 
     house.put(".hermes/hermes-agent/VERSION", "0.22.5\n");
     house.put("paper/hm/SOUL.md", SOUL);

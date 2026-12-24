@@ -293,7 +293,7 @@ fn nothing_at(env: &ServiceEnv, id: &str, root: &Path) -> crate::Error {
     let shown = portable(env.home(), root);
     Code::NotFound
         .err(format!(
-            "目录 {shown} 现在不在，这次不接管它。放回来以后，再接管一次"
+            "目录 {shown} 现在不在，这个落点先停着。移走了的，放回来；还没有的，先运行一次这个 agent，让它建好。然后同步一次就继续"
         ))
         .details(json!({ "target": id, "missing_directory": shown }))
 }

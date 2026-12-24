@@ -80,6 +80,8 @@ pub(crate) struct Unsure {
     left: bool,
     /// The connection is as this machine wrote it last.
     whole: bool,
+    /// It is on record, and not as this machine wrote it last.
+    changed: bool,
     /// The lines that hold one, counted from 1. Empty: nobody can tell.
     lines: Vec<usize>,
     /// Those of the lines that have a value nobody released yet: the library has it since.
@@ -148,9 +150,14 @@ impl Unsure {
         self.left
     }
 
-    /// The connection is as this machine wrote it last.
-    pub fn whole(&self) -> bool {
-        self.whole
+    /// What a person is told of the rest of the connection when only the value goes.
+    pub fn others(&self) -> &'static str {
+        match (self.gone, self.changed) {
+            (true, _) => "文件的其他内容都留着",
+            (false, true) => "这一条的其他内容不是 Continuo 写的，都留着",
+            // What the person let go of has no record to compare it with.
+            (false, false) => "这一条的其他内容都留着",
+        }
     }
 
     /// [`Rest::closed`].
@@ -414,6 +421,7 @@ impl Released<'_> {
             server,
             left: op.is_none(),
             whole: false,
+            changed: false,
             how: match (&op, &f.sha256) {
                 (None, _) => How::Left,
                 (_, None) => How::Unmanaged,
@@ -542,7 +550,9 @@ impl Released<'_> {
         unsure.longer = seen.longer;
         let now = member(format, &at, Some(node));
         unsure.gone = unsure.error.is_none() && now.is_none();
-        unsure.whole = f.sha256.is_some() && now.map(|(_, sha256)| sha256) == f.sha256;
+        let same = now.map(|(_, sha256)| sha256) == f.sha256;
+        unsure.whole = f.sha256.is_some() && same;
+        unsure.changed = f.sha256.is_some() && !same;
         let known_ones = known.sure && !unsure.guessed && unsure.longer.is_empty();
         if unsure.error.is_none() && known_ones {
             let after = names(format, node, &text, &known, seen.rest);

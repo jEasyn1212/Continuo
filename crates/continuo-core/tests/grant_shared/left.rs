@@ -3,6 +3,14 @@
 //! landing and the connection it was released for. What cannot be seen now is not in the way of
 //! anything else.
 use super::{taken_back::*, *};
+use continuo_core::v2::{
+    contract::{Changeset, FileChange, NodeState},
+    writer::Writer,
+};
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 const PERSONAL: &str = "claude-code-personal";
 
@@ -195,6 +203,99 @@ fn a_value_at_the_directory_before_is_in_nobodys_way() {
     assert!(desk.text(NEW).contains(PRIVATE));
 }
 
+/// How many files the write that dies still gets in place.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
+/// The process dies while a value is taken back where no landing uses it: what is there is its
+/// own doing, and nobody is told that they changed it.
+#[test]
+fn a_write_that_dies_at_the_directory_before_is_no_edit() {
+    let (desk, root, aside) = moves_away();
+    fs::rename(&aside, &root).unwrap();
+    let start = new_value::Kept::of(&desk);
+    let there = |path: &Path| {
+        let mode = fs::metadata(path).ok()?.permissions().mode() & 0o777;
+        Some(NodeState::file_mode(fs::read(path).unwrap(), mode))
+    };
+    let done = revoke(&desk, PERSONAL).0.unwrap();
+    let writer = Writer::new(desk.d.svc.env().paths());
+    let receipts = writer.receipts().unwrap();
+    let mut all = receipts.iter();
+    let entries = &all
+        .find(|r| done["receipt"] == json!(r.id))
+        .unwrap()
+        .entries;
+    let after: Vec<_> = entries.iter().map(|e| there(&e.path)).collect();
+    start.back(&desk);
+    let changes = entries.iter().zip(after).map(|(e, after)| FileChange {
+        path: e.path.clone(),
+        before: there(&e.path),
+        after,
+        fragments: e.fragments.clone(),
+    });
+    let changes = Changeset {
+        changes: changes.collect(),
+        ..Changeset::default()
+    };
+    let died = catch_unwind(AssertUnwindSafe(|| {
+        let lock = desk.d.svc.env().lock().unwrap();
+        // The file itself is the last one that got in place.
+        let at = entries.iter().position(|e| e.path.ends_with(FILES[1]));
+        LEFT.store(at.unwrap(), Ordering::SeqCst);
+        let dies = |phase: &str, step: &str| {
+            let one = |n: usize| n.checked_sub(1);
+            let falls = (phase, step) == ("node", "dirsync")
+                && LEFT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one) == Err(0);
+            assert!(!falls, "the process dies here");
+            false
+        };
+        writer.clone().with_fault(dies).apply(&lock, &changes)
+    }));
+    assert!(died.is_err());
+    assert!(!desk.text(FILES[1]).contains(PRIVATE));
+    let said = left(&desk)[PERSONAL].clone();
+    says(&said, &["中途停了", "运行一次同步"]);
+    assert!(!said.contains("手改") && !said.contains("手工"), "{said}");
+    says(&row(&desk, PERSONAL, "press").1, &["中途停了"]);
+    desk.d.timed().unwrap();
+    assert!(!left(&desk)[PERSONAL].contains("中途停了"));
+}
+
+/// Another landing comes to use the directory while the value is there: it is told to those who
+/// read it from then on, and the one that left is not among them.
+#[test]
+fn who_left_is_not_asked_to_be_released_again() {
+    let desk = Desk::new();
+    let root = desk.d.home.join(".claude-personal");
+    let aside = desk.d.home.join("aside");
+    desk.release(PERSONAL, "press");
+    let layout = fs::read_to_string(desk.d.root().join("layouts/default.toml")).unwrap();
+    let layout: toml_edit::DocumentMut = layout.parse().unwrap();
+    let mut all = layout["targets"].as_array_of_tables().unwrap().iter();
+    let place = all.find(|t| t["id"].as_str() == Some(PERSONAL)).unwrap();
+    fs::rename(&root, &aside).unwrap();
+    without(&desk, &[PERSONAL]);
+    desk.accept_all();
+    fs::rename(&aside, &root).unwrap();
+    // It sorts after the one that left.
+    let new = "claude-code-z";
+    desk.layout(|text| {
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let mut mine = place.clone();
+        mine["id"] = toml_edit::value(new);
+        let targets = doc["targets"].as_array_of_tables_mut().unwrap();
+        targets.push(mine);
+        doc.to_string()
+    });
+    desk.accept_all();
+    desk.asked();
+    desk.ok("local.apply", json!({ "target": new }));
+    let asked = desk.asked().pop().unwrap().summary.join("\n");
+    let way = format!("对落点 {new} 的连接「press」重新放行一次以后 {new} 才能用");
+    says(&asked, &[&way]);
+    assert!(!desk.text(FILES[1]).contains(PRIVATE));
+}
+
 /// The person lets go of what is away. They are told that a secret may be in there, are not
 /// asked about it again while nobody can see it, and are told once it is there again.
 #[test]
@@ -232,7 +333,9 @@ fn letting_go_of_what_is_away_names_the_secret() {
     let way = [&at(&whole, PRIVATE), "可以直接收回放行"];
     says(&row(&desk, PERSONAL, "press").1, &way);
     says(&steps(&desk, PERSONAL), &way);
-    revoke(&desk, PERSONAL).0.unwrap();
+    let (done, asked) = revoke(&desk, PERSONAL);
+    done.unwrap();
+    says(&asked, &["换回它的名字", "这一条的其他内容都留着"]);
     let name = format!("${{secret:{}}}", desk.press);
     assert_eq!(desk.text(FILES[1]), whole.replace(PRIVATE, &name));
     quiet("granted");

@@ -302,6 +302,8 @@ struct Place {
     pointer: String,
     server: String,
     readers: BTreeSet<String>,
+    /// Those of them that read the file once the change is made.
+    here: BTreeSet<String>,
     /// A landing that takes the connection here: it is released to that one, for all of them.
     taker: String,
     /// Those of them that keep an earlier version of it.
@@ -311,7 +313,7 @@ struct Place {
 impl Place {
     /// `why` in front of what to do now.
     fn again(&self, why: &str) -> String {
-        let readers: Vec<&str> = self.readers.iter().map(String::as_str).collect();
+        let readers: Vec<&str> = self.here.iter().map(String::as_str).collect();
         // Nothing is released for a version the person went back to.
         let first = match self.pinned.is_empty() {
             true => "，".to_owned(),
@@ -338,12 +340,16 @@ impl Keep<'_> {
             let key = EntryKey::new(id.as_str(), EntrySlot::Mcp, server);
             self.pins.contains(&key)
         };
+        let here = self.readers.of(path, None);
+        let mut takers = f.readers.iter();
+        let taker = takers.find(|id| here.contains(*id)).or(f.readers.first());
         Place {
             path: path.to_owned(),
             pointer: f.locator.clone().unwrap_or_default(),
             server: server.to_owned(),
             readers: self.readers.of(path, Some(f)),
-            taker: f.readers.first().cloned().unwrap_or_default(),
+            here,
+            taker: taker.cloned().unwrap_or_default(),
             pinned: f.readers.iter().filter(pinned).cloned().collect(),
         }
     }

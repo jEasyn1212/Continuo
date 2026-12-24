@@ -161,6 +161,8 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
         true => None,
         false => Some(Releases::load(ctx.env, &ledger)?),
     };
+    // A write that was cut off: what is there may be its own doing, and not a hand edit.
+    let unfinished = releases.as_ref().and_then(Releases::unfinished);
     // What a person has to do about the secrets in the files of a landing, and in those it had
     // before.
     let secrets = |target: &str| -> Vec<String> {
@@ -228,6 +230,11 @@ pub(super) fn status(ctx: &Ctx, _: &Value) -> Result<Value> {
             let mut words = secrets_behind(&target);
             words.extend((!here).then(|| secrets(&target)).into_iter().flatten());
             steps.extend(words.into_iter().map(Value::from));
+        }
+        if let (Some(words), Some(steps)) = (unfinished, row["manual_steps"].as_array_mut()) {
+            if !steps.is_empty() {
+                *steps = vec![json!(words)];
+            }
         }
     }
     let mut out = json!({"targets": rows, "unavailable": unavailable, "left": left});
@@ -635,7 +642,7 @@ pub(super) fn reclaim_commit(
             "target": target,
             "commit": null,
             "receipt": receipt.map(|r| r.id),
-            "next": "记录去掉了，文件没有动；这个落点回来以后也不会写那里，除非退回这一次，或者重新接管那里",
+            "next": "记录去掉了，文件没有动；这个落点回来以后也不会写那里，除非退回这一次（命令行是 local.rollback，只写 receipt，不写 target），或者重新接管那里",
         }));
     }
     let plan: ReclaimPlan = downcast(prepared)?;

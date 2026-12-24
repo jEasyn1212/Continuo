@@ -155,10 +155,7 @@ fn prepare(ctx: &Ctx, params: &Value) -> Result<Prepared> {
                 let mut said = format!(
                     "修改 {written}：只把第 {} 行里的密钥换回它的名字。{}",
                     numbers(&unsure.lines().iter().copied().collect()),
-                    match unsure.whole() {
-                        true => "这一条的其他内容都留着",
-                        false => "这一条的其他内容不是 Continuo 写的，都留着",
-                    }
+                    unsure.others()
                 );
                 for words in &apart {
                     said = format!("{said}；{words}");

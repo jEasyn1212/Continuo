@@ -158,6 +158,11 @@ impl Releases {
         })
     }
 
+    /// What a person does about a write that was cut off, if one was.
+    pub fn unfinished(&self) -> Option<&str> {
+        self.unfinished.as_deref()
+    }
+
     /// Whether the use counts as released, as far as anybody can tell now.
     fn counts(&self, key: &Use) -> Option<bool> {
         match &self.counts {
