@@ -14,7 +14,7 @@ use continuo_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -23,7 +23,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -126,6 +126,8 @@ struct Person {
     meanwhile: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
     /// Somebody has the pages of the App open at the same time (`Look`).
     looking: Arc<AtomicBool>,
+    /// Something was `busy` because of them, and is tried again.
+    kept_out: Arc<AtomicBool>,
 }
 impl LocalConfirmer for Person {
     fn confirm(&self, request: &ConfirmationRequest) -> Decision {
@@ -208,17 +210,23 @@ impl Machine {
         self.again_while_busy(|| self.by(person(), method, params.clone()))
     }
 
-    /// `busy`: nothing was done because somebody read something at that moment.
+    /// `busy`: nothing was done because somebody read something at that moment. The scheduled
+    /// round never waits in line, so the pages, which are read here without a pause as no
+    /// window does it, leave one then. A round that could not note its push (`recorded`) leaves
+    /// that to the next one.
     fn again_while_busy(&self, call: impl Fn() -> Result<Value>) -> Result<Value> {
         let mut done = call();
-        for _ in 0..100 {
-            match &done {
-                Err(e) if e.code == "busy" && self.person.looking.load(Ordering::SeqCst) => {
-                    thread::sleep(Duration::from_millis(100));
-                    done = call();
-                }
-                _ => break,
+        for _ in 0..600 {
+            let kept_out = match &done {
+                Ok(done) => done["recorded"] == false,
+                Err(e) => e.code == "busy",
+            };
+            if !kept_out || !self.person.looking.load(Ordering::SeqCst) {
+                break;
             }
+            self.person.kept_out.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(100));
+            done = call();
         }
         done
     }
@@ -373,16 +381,33 @@ impl Machine {
     pub fn looked_at(&self) -> Look {
         self.person.looking.store(true, Ordering::SeqCst);
         let looking = self.person.looking.clone();
+        let kept_out = self.person.kept_out.clone();
         let window = self.again();
         let answers = Arc::new(AtomicUsize::new(0));
         let count = answers.clone();
         let refused = thread::spawn(move || {
             let mut refused = BTreeSet::new();
-            while looking.load(Ordering::SeqCst) {
+            let mut took: BTreeMap<&str, Vec<u128>> = BTreeMap::new();
+            for pass in 0.. {
+                if !looking.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Before there is a library the App shows the wizard, not its pages.
+                if !window.env().paths().repo_state().exists() {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 for page in PAGES {
+                    // The records are opened now and then: P20 in docs/acceptance-m1.md.
+                    if page == "local.receipts" && pass % 5 != 0 {
+                        continue;
+                    }
                     let caller = Caller::cli_interactive(Policy::FULL, Box::new(Person::default()));
+                    let start = Instant::now();
                     match Service::new(window.env()).call(&caller, page, json!({})) {
                         Ok(value) => {
+                            let ms = start.elapsed().as_millis();
+                            took.entry(page).or_default().push(ms);
                             assert!(!value.to_string().contains(TOKEN), "{page}");
                             count.fetch_add(1, Ordering::SeqCst);
                         }
@@ -391,8 +416,18 @@ impl Machine {
                             refused.insert(e.code);
                         }
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    let pause = match kept_out.swap(false, Ordering::SeqCst) {
+                        true => 1000,
+                        false => 50,
+                    };
+                    thread::sleep(Duration::from_millis(pause));
                 }
+            }
+            // How long each page kept the others waiting: `-- --nocapture` shows it.
+            for (page, ms) in took {
+                let (count, most) = (ms.len(), ms.iter().max().unwrap());
+                let mean = ms.iter().sum::<u128>() / count as u128;
+                eprintln!("{page}: read {count} times, {mean} ms on average, {most} ms at most");
             }
             refused
         });

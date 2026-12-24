@@ -152,7 +152,9 @@ fn a_credential_is_released_to_a_file_several_landings_read() {
 
 #[test]
 fn a_library_goes_to_a_second_machine_and_an_edit_comes_back() {
-    mainline(&mut Case::new("G1"), &Pair::new());
+    let pair = Pair::new();
+    mainline(&mut Case::new("G1"), &pair);
+    secrets::sweep(&pair);
 }
 
 pub fn mainline(case: &mut Case, pair: &Pair) {
@@ -204,7 +206,6 @@ pub fn mainline(case: &mut Case, pair: &Pair) {
     case.fact("both see the same tip", json!(head(b)), json!(head(a)));
 
     script(case, pair, &mut now);
-    secrets::sweep(pair);
 }
 
 /// A script does not arrive by itself: the agents of A keep reading the old one.
